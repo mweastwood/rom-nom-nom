@@ -43,6 +43,7 @@ std::vector<int> CollectEligibleBlockLocalPseudos(
     size_t b, int max_regno, const MipsTargetConfig& mips_cfg, const HardRegSet& call_used,
     const absl::btree_set<int>& live_at_any_block_start,
     const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
     bool bump_caller_saves_refs, RtlControlFlowGraph* dst_out) {
   std::vector<int> eligible_pseudos;
   for (int p = kFirstPseudoRegister; p < max_regno; ++p) {
@@ -64,9 +65,16 @@ std::vector<int> CollectEligibleBlockLocalPseudos(
         sum_it->second.note_deaths >= 2) {
       continue;
     }
-    if (sum_it->second.def_count_in_block == 1 &&
-        sum_it->second.single_reg_md_class != MipsRegClass::kNoRegs &&
-        !sum_it->second.used_in_mem_address && sum_it->second.total_read_count <= 1) {
+    // Mirrors `local-alloc.c:76-77, 472-474`: skip pseudos whose preferred
+    // class is `CLASS_LIKELY_SPILLED_P` (size 1) when an alternate class exists.
+    if (auto fc_it = float_pseudo_reg_classes.find(p); fc_it != float_pseudo_reg_classes.end()) {
+      if (fc_it->second.alt_class != MipsRegClass::kNoRegs &&
+          IsMipsRegClassLikelySpilled(fc_it->second.pref_class)) {
+        continue;
+      }
+    } else if (sum_it->second.def_count_in_block == 1 &&
+               sum_it->second.single_reg_md_class != MipsRegClass::kNoRegs &&
+               !sum_it->second.used_in_mem_address && sum_it->second.total_read_count <= 1) {
       continue;
     }
     eligible_pseudos.push_back(p);
@@ -89,14 +97,14 @@ std::vector<int> CollectEligibleBlockLocalPseudos(
 }
 
 // Populates `reg_qty`, `target_hr_by_pseudo`, `pref_class`, and `alt_class`
-// for every block-local eligible pseudo (`config/mips/mips.h:2914-2929`,
-// `regclass.c:960`, `local-alloc.c:472-474`).
+// for every block-local eligible pseudo (`regclass.c:631-978`,
+// `config/mips/mips.h:2914-2929`, `local-alloc.c:472-474`).
 void InitLocalPseudoClassesAndTargets(
     const RtlControlFlowGraph& dst_out, const MipsTargetConfig& mips_cfg,
     const std::vector<int>& eligible_pseudos,
     const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
     const absl::btree_map<int, RegModeInfo>& pseudo_modes,
-    const absl::btree_set<int>& fp_op_pseudos, const absl::btree_set<int>& gr_or_mem_op_pseudos,
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
     std::vector<int>* reg_qty, std::vector<MipsRegClass>* pref_class,
     std::vector<MipsRegClass>* alt_class, absl::btree_map<int, int>* target_hr_by_pseudo) {
   for (int p : eligible_pseudos) {
@@ -109,27 +117,17 @@ void InitLocalPseudoClassesAndTargets(
         (m_it != pseudo_modes.end()) ? m_it->second : RegModeInfo{RtlMachineMode::kSi, ""};
     if (IsFpCcMode(pmode)) {
       (*pref_class)[p] = MipsRegClass::kStRegs;
-    } else if (IsFloatOrComplexFloatMode(pmode) && !mips_cfg.soft_float) {
-      // Pre-existing `regclass.c` stand-in extracted verbatim from
-      // `invert_global_alloc.cc`: uses only the Stage 4 target post-pass
-      // `reg_renumber` (`target_hr`, zero `pre_state` peeking) to disambiguate
-      // `SF`/`DF` pseudos without FP-ALU uses between `GR_REGS` and `FP_REGS`.
-      // Pure forward callers leave `dst_out.sideband.reg_renumber` empty
-      // (`target_hr == -1`). Slated for replacement by a pure forward
-      // `regclass.c:record_reg_classes` cost model in Sub-PR 2.
-      if (!fp_op_pseudos.contains(p) &&
-          ((target_hr >= 0 && target_hr < kFirstFprRegnum) || gr_or_mem_op_pseudos.contains(p))) {
-        if (target_hr >= kFirstFprRegnum) {
-          (*pref_class)[p] = MipsRegClass::kFpRegs;
-          (*alt_class)[p] =
-              mips_cfg.mem_move_cost_6 ? MipsRegClass::kAllRegs : MipsRegClass::kNoRegs;
-        } else {
-          (*pref_class)[p] = MipsRegClass::kGrRegs;
-          (*alt_class)[p] = MipsRegClass::kAllRegs;
-        }
+    } else if (auto fc_it = float_pseudo_reg_classes.find(p);
+               fc_it != float_pseudo_reg_classes.end()) {
+      (*pref_class)[p] = fc_it->second.pref_class;
+      (*alt_class)[p] = fc_it->second.alt_class;
+    } else if (IsFloatOrComplexFloatMode(pmode)) {
+      if (mips_cfg.soft_float || (mips_cfg.single_float && pmode.mode == RtlMachineMode::kDf)) {
+        (*pref_class)[p] = MipsRegClass::kGrRegs;
+        (*alt_class)[p] = MipsRegClass::kNoRegs;
       } else {
         (*pref_class)[p] = MipsRegClass::kFpRegs;
-        (*alt_class)[p] = mips_cfg.mem_move_cost_6 ? MipsRegClass::kAllRegs : MipsRegClass::kNoRegs;
+        (*alt_class)[p] = mips_cfg.mem_move_cost_6 ? MipsRegClass::kGrRegs : MipsRegClass::kNoRegs;
       }
     } else if (pseudo_summaries.at(p).total_def_count == 1 &&
                pseudo_summaries.at(p).single_reg_md_class != MipsRegClass::kNoRegs &&
@@ -367,27 +365,6 @@ int TryCombineLocalPseudoPair(const RtlExpr& u_raw, const RtlExpr& s_raw,
   return -1;
 }
 
-// Identifies `(clobber (reg:M hr))` scratch clobbers on MIPS `match_scratch`
-// `PARALLEL`s (`local-alloc.c:306-389, 1396-1402`).
-std::vector<std::pair<int, RegModeInfo>> CollectInsnMatchScratchClobbers(const RtlExpr& pat) {
-  std::vector<std::pair<int, RegModeInfo>> insn_scratches;
-  if (!IsMipsMatchScratchParallel(pat)) {
-    return insn_scratches;
-  }
-  for (const RtlExpr& elem : pat.children) {
-    if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
-        elem.children[0].op == RtlOp::kReg && !elem.children[0].IsArgPointerReg()) {
-      const int hr = elem.children[0].RegNo();
-      const bool is_fixed = (hr == 0 || hr == 1 || hr == 26 || hr == 27 || hr == 28 || hr == 29 ||
-                             hr == 31 || hr == 67);
-      if (hr >= 0 && hr < kFirstPseudoRegister && !is_fixed) {
-        insn_scratches.push_back({hr, {elem.children[0].mode, elem.children[0].raw_mode}});
-      }
-    }
-  }
-  return insn_scratches;
-}
-
 // Mirrors `local-alloc.c:1211-1297` (`block_alloc` operand-0 tying &
 // hard-register suggestions / pseudo-pseudo `combine_regs`), returning the
 // combined dying source pseudo regno or `-1`.
@@ -414,14 +391,27 @@ int RecordInsnTiesAndCombines(const RtlPatternAndNotes& pn, int insn_number,
 
   const RtlExpr& r0 = combine_set->children[0];
   const RtlExpr& rhs = combine_set->children[1];
+  // Per `local-alloc.c:1214-1215`, GCC only ties when
+  // `insn_operand_constraint[code][0][0] == '=' && [1] != '&'`. In
+  // `config/mips/mips.md`, the `define_insn`s violating this on operand 0 are:
+  //   - `ffssi2`/`ffsdi2` (`1597, 1633`, `"=&d"`)
+  //   - `movsi_ulw` (`2928`, `"=&d,&d"`)
+  //   - `ashldi3_internal`/`ashrdi3_internal`/`lshrdi3_internal`
+  //     (`3723, 3950, 4175`, `"=&d"`, `!TARGET_64BIT`, non-const shift count)
+  //   - `madsi`/`maddi`/`maddi_64bit`/`umaddi`/`umaddi_64bit`
+  //     (`1083-1139`, `"+l"`/`"+x"`/`"+a"`).
+  // Neither `mulsi3_internal` (`848-853`, `"=l"`) nor `mulsi3_r4000`
+  // (`860-866`, `"=d"`) has an earlyclobber `&` on operand 0.
   const bool earlyclobber_di =
       !st->mips_cfg.gp_64bit && r0.mode == RtlMachineMode::kDi &&
       (rhs.op == RtlOp::kAshift || rhs.op == RtlOp::kAshiftrt || rhs.op == RtlOp::kLshiftrt) &&
       rhs.children.size() == 2 && !rhs.children[1].IsConstInt();
-  // Neither `mulsi3_internal` (`config/mips/mips.md:848-853`, `"=l"`) nor
-  // `mulsi3_r4000` (`config/mips/mips.md:860-866`, `"=d"`) has an earlyclobber
-  // `&` on operand 0.
-  if (earlyclobber_di) {
+  const bool earlyclobber_ffs = (rhs.op == RtlOp::kFfs);
+  const bool earlyclobber_ulw =
+      (r0.mode == RtlMachineMode::kSi && rhs.op == RtlOp::kUnspec && rhs.int_val == 0);
+  const bool inout_madd = (pn.pattern.op == RtlOp::kParallel && rhs.op == RtlOp::kPlus &&
+                           !rhs.children.empty() && rhs.children[0].op == RtlOp::kMult);
+  if (earlyclobber_di || earlyclobber_ffs || earlyclobber_ulw || inout_madd) {
     return -1;
   }
 
@@ -613,10 +603,11 @@ int TryCombineNoConflictLibcall(size_t insn_idx, const std::vector<RtlPatternAnd
 // Mirrors `local-alloc.c:1369-1415`: processes `REG_DEAD` (`wipe_dead_reg`),
 // `note_stores` (`reg_is_born`), `REG_UNUSED`, `alloc_qty_for_scratch`
 // (`local-alloc.c:306-389`), and `regs_live_at` updates for one instruction.
-void UpdateLocalLivenessAndScratchesForInsn(
-    const RtlPatternAndNotes& pn, int insn_number, int combined_regno,
-    int* no_conflict_combined_regno, const std::vector<std::pair<int, RegModeInfo>>& insn_scratches,
-    LocalAllocBuilderState* st) {
+void UpdateLocalLivenessAndScratchesForInsn(const RtlPatternAndNotes& pn, size_t insn_idx,
+                                            int insn_number, int combined_regno,
+                                            int* no_conflict_combined_regno,
+                                            const std::vector<MipsMatchScratchSpec>& insn_scratches,
+                                            LocalAllocBuilderState* st) {
   const RtlExpr* primary_set = SingleSet(pn);
 
   for (const RtlRegNote& note : pn.reg_notes) {
@@ -633,8 +624,9 @@ void UpdateLocalLivenessAndScratchesForInsn(
   NoteStores(pn.pattern, [&](const RtlExpr& dest, const RtlExpr& setter) {
     if (setter.op == RtlOp::kClobber && dest.op == RtlOp::kReg && !dest.IsArgPointerReg()) {
       for (size_t si = 0; si < insn_scratches.size(); ++si) {
-        if (!scratch_store_consumed[si] && insn_scratches[si].first == dest.RegNo() &&
-            insn_scratches[si].second.mode == dest.mode) {
+        if (!scratch_store_consumed[si] && insn_scratches[si].allocated_hard_reg >= 0 &&
+            insn_scratches[si].allocated_hard_reg == dest.RegNo() &&
+            insn_scratches[si].mode.mode == dest.mode) {
           scratch_store_consumed[si] = true;
           return;
         }
@@ -650,8 +642,9 @@ void UpdateLocalLivenessAndScratchesForInsn(
       bool was_scratch = false;
       if (!note.datum.IsArgPointerReg()) {
         for (size_t si = 0; si < insn_scratches.size(); ++si) {
-          if (!scratch_note_consumed[si] && insn_scratches[si].first == note.datum.RegNo() &&
-              insn_scratches[si].second.mode == note.datum.mode) {
+          if (!scratch_note_consumed[si] && insn_scratches[si].allocated_hard_reg >= 0 &&
+              insn_scratches[si].allocated_hard_reg == note.datum.RegNo() &&
+              insn_scratches[si].mode.mode == note.datum.mode) {
             scratch_note_consumed[si] = true;
             was_scratch = true;
             break;
@@ -664,17 +657,19 @@ void UpdateLocalLivenessAndScratchesForInsn(
     }
   }
 
-  for (const auto& [scr_hr, scr_mode] : insn_scratches) {
+  for (const MipsMatchScratchSpec& scr : insn_scratches) {
     LocalBlockQty sq;
     sq.qty_id = static_cast<int>(st->model.qtys.size());
     sq.first_reg = -1;
-    sq.mode = scr_mode;
-    sq.size = ModeByteSize(scr_mode);
+    sq.mode = scr.mode;
+    sq.size = ModeByteSize(scr.mode);
     sq.birth = 2 * insn_number - 1;
     sq.death = 2 * insn_number + 1;
-    sq.min_class = RegNoRegClass(scr_hr);
+    sq.min_class = scr.reg_class;
     sq.alt_class = MipsRegClass::kNoRegs;
     sq.n_refs = 1;
+    sq.scratch_insn_idx = static_cast<int>(insn_idx);
+    sq.scratch_child_idx = scr.parallel_child_idx;
     st->model.qtys.push_back(std::move(sq));
   }
 
@@ -702,7 +697,8 @@ bool ModesTieableForLocalAlloc(const RegModeInfo& m1, const RegModeInfo& m2) {
 
 int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
                             const std::vector<int>* custom_pass2_order,
-                            absl::btree_map<int, int>* sim_hr_out) {
+                            absl::btree_map<int, int>* sim_hr_out,
+                            absl::btree_map<std::pair<size_t, size_t>, int>* sim_scratch_hr_out) {
   const int next_qty = static_cast<int>(m.qtys.size());
   std::vector<HardRegSet> regs_live_at = m.base_regs_live_at;
   std::vector<int> qty_phys_reg(next_qty, -1);
@@ -713,11 +709,13 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
 
   auto post_mark_life = [&](int regno, const RegModeInfo& mode, int birth, int death) {
     const int nregs = HardRegnoNregs(regno, mode, m.mips_cfg);
+    HardRegSet mask;
+    for (int k = 0; k < nregs && regno + k < kFirstPseudoRegister; ++k) {
+      mask.SetBit(regno + k);
+    }
     const int hi_idx = std::min(death, static_cast<int>(regs_live_at.size()));
     for (int ins = std::max(0, birth); ins < hi_idx; ++ins) {
-      for (int k = 0; k < nregs && regno + k < kFirstPseudoRegister; ++k) {
-        regs_live_at[ins].SetBit(regno + k);
-      }
+      regs_live_at[ins].Ior(mask);
     }
   };
 
@@ -781,12 +779,8 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     return -1;
   };
 
-  auto qty_pri = [&](int q) {
-    return ComputeLocalQtyPriority(m.qtys[q].n_refs, m.qtys[q].death - m.qtys[q].birth,
-                                   m.qtys[q].size);
-  };
-
   std::vector<int> custom_rank;
+  std::vector<int> qty_pri_cache;
   if (custom_pass2_order != nullptr) {
     custom_rank.assign(next_qty, next_qty);
     for (int pos = 0; pos < static_cast<int>(custom_pass2_order->size()); ++pos) {
@@ -794,6 +788,12 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
       if (q >= 0 && q < next_qty) {
         custom_rank[q] = pos;
       }
+    }
+  } else {
+    qty_pri_cache.resize(next_qty);
+    for (int q = 0; q < next_qty; ++q) {
+      qty_pri_cache[q] = ComputeLocalQtyPriority(m.qtys[q].n_refs,
+                                                 m.qtys[q].death - m.qtys[q].birth, m.qtys[q].size);
     }
   }
 
@@ -809,7 +809,7 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     if (!custom_rank.empty()) {
       return custom_rank[q1] - custom_rank[q2];
     }
-    return qty_pri(q2) - qty_pri(q1);
+    return qty_pri_cache[q2] - qty_pri_cache[q1];
   };
 
   std::vector<int> sugg_order(next_qty);
@@ -853,9 +853,7 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     if (!custom_rank.empty()) {
       return custom_rank[q1] - custom_rank[q2];
     }
-    const int p1 = qty_pri(q1);
-    const int p2 = qty_pri(q2);
-    return p2 - p1;
+    return qty_pri_cache[q2] - qty_pri_cache[q1];
   };
 
   std::vector<int> pass2_order(next_qty);
@@ -898,11 +896,41 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     }
   }
 
+  if (sim_hr_out == nullptr && sim_scratch_hr_out == nullptr && !m.reg_offset.empty()) {
+    std::vector<int> sim_hr_vec(m.reg_offset.size(), -1);
+    for (int q = 0; q < next_qty; ++q) {
+      if (qty_phys_reg[q] >= 0) {
+        for (size_t k = 0; k < m.qtys[q].member_regs.size(); ++k) {
+          const int mr = m.qtys[q].member_regs[k];
+          if (mr >= 0 && mr < static_cast<int>(sim_hr_vec.size())) {
+            sim_hr_vec[mr] = qty_phys_reg[q] + m.qtys[q].member_offsets[k];
+          }
+        }
+      }
+    }
+    int mismatches = 0;
+    for (const auto& [p, target] : m.target_hr_by_pseudo) {
+      const int got = (p >= 0 && p < static_cast<int>(sim_hr_vec.size())) ? sim_hr_vec[p] : -1;
+      if (got != target) {
+        ++mismatches;
+      }
+    }
+    return mismatches;
+  }
+
   absl::btree_map<int, int> sim_hr;
   for (int p : m.eligible_pseudos) {
     sim_hr[p] = -1;
   }
+  if (sim_scratch_hr_out != nullptr) {
+    sim_scratch_hr_out->clear();
+  }
   for (int q = 0; q < next_qty; ++q) {
+    if (m.qtys[q].first_reg == -1 && m.qtys[q].scratch_insn_idx >= 0 &&
+        sim_scratch_hr_out != nullptr) {
+      (*sim_scratch_hr_out)[{static_cast<size_t>(m.qtys[q].scratch_insn_idx),
+                             m.qtys[q].scratch_child_idx}] = qty_phys_reg[q];
+    }
     if (qty_phys_reg[q] >= 0) {
       for (size_t k = 0; k < m.qtys[q].member_regs.size(); ++k) {
         sim_hr[m.qtys[q].member_regs[k]] = qty_phys_reg[q] + m.qtys[q].member_offsets[k];
@@ -927,24 +955,38 @@ std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
     const MipsTargetConfig& mips_cfg, const absl::btree_set<int>& live_at_any_block_start,
     const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
     const absl::btree_map<int, RegModeInfo>& pseudo_modes,
-    const absl::btree_set<int>& fp_op_pseudos, const absl::btree_set<int>& gr_or_mem_op_pseudos,
-    bool bump_caller_saves_refs) {
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
+    bool bump_caller_saves_refs, bool include_scratch_only_blocks,
+    absl::btree_set<int>* unclosed_qty_pseudos_out,
+    const std::vector<RtlPatternAndNotes>* pre_parsed_insns) {
   const int max_regno = std::max(dst_out->sideband.max_regno, kFirstPseudoRegister);
   const HardRegSet call_used = CallUsedRegSet(mips_cfg);
-  std::vector<int> eligible_pseudos =
-      CollectEligibleBlockLocalPseudos(b, max_regno, mips_cfg, call_used, live_at_any_block_start,
-                                       pseudo_summaries, bump_caller_saves_refs, dst_out);
-  if (eligible_pseudos.empty()) {
+  std::vector<int> eligible_pseudos = CollectEligibleBlockLocalPseudos(
+      b, max_regno, mips_cfg, call_used, live_at_any_block_start, pseudo_summaries,
+      float_pseudo_reg_classes, bump_caller_saves_refs, dst_out);
+  if (eligible_pseudos.empty() && !include_scratch_only_blocks) {
     return std::nullopt;
   }
 
   const RtlBasicBlock& out_blk = dst_out->rpo_blocks[b];
   const RtlBasicBlock& live_blk = liveness_cfg.rpo_blocks[b];
-  std::vector<RtlPatternAndNotes> parsed_insns;
+  std::vector<RtlPatternAndNotes> owned_parsed_insns;
+  const std::vector<RtlPatternAndNotes>* parsed_insns_ptr = pre_parsed_insns;
   int insn_count = 0;
-  if (!ParseBlockInsnsForLocalAlloc(out_blk, live_blk, &parsed_insns, &insn_count)) {
-    return std::nullopt;
+  if (parsed_insns_ptr != nullptr) {
+    insn_count = out_blk.has_label ? 1 : 0;
+    for (const RtlPatternAndNotes& pn : *parsed_insns_ptr) {
+      if (pn.pattern.op != RtlOp::kNote) {
+        ++insn_count;
+      }
+    }
+  } else {
+    if (!ParseBlockInsnsForLocalAlloc(out_blk, live_blk, &owned_parsed_insns, &insn_count)) {
+      return std::nullopt;
+    }
+    parsed_insns_ptr = &owned_parsed_insns;
   }
+  const std::vector<RtlPatternAndNotes>& parsed_insns = *parsed_insns_ptr;
 
   LocalAllocBuilderState st{
       .dst_out = *dst_out,
@@ -964,7 +1006,7 @@ std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
   st.model.base_regs_live_at.assign(static_cast<size_t>(2 * insn_count + 2), {});
 
   InitLocalPseudoClassesAndTargets(*dst_out, mips_cfg, st.model.eligible_pseudos, pseudo_summaries,
-                                   pseudo_modes, fp_op_pseudos, gr_or_mem_op_pseudos, &st.reg_qty,
+                                   pseudo_modes, float_pseudo_reg_classes, &st.reg_qty,
                                    &st.pref_class, &st.alt_class, &st.model.target_hr_by_pseudo);
 
   if (auto live_it = dst_out->sideband.basic_block_live_at_start.find(static_cast<int>(b));
@@ -999,8 +1041,8 @@ std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
       continue;
     }
 
-    const std::vector<std::pair<int, RegModeInfo>> insn_scratches =
-        CollectInsnMatchScratchClobbers(pn.pattern);
+    const std::vector<MipsMatchScratchSpec> insn_scratches =
+        CollectMipsMatchScratchSpecs(pn.pattern, st.mips_cfg);
 
     int combined_regno = RecordInsnTiesAndCombines(pn, insn_number, &st);
     const int nc_comb = TryCombineNoConflictLibcall(i, parsed_insns, &st);
@@ -1009,14 +1051,24 @@ std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
       no_conflict_combined_regno = nc_comb;
     }
 
-    UpdateLocalLivenessAndScratchesForInsn(pn, insn_number, combined_regno,
+    UpdateLocalLivenessAndScratchesForInsn(pn, i, insn_number, combined_regno,
                                            &no_conflict_combined_regno, insn_scratches, &st);
   }
 
+  if (st.model.qtys.empty()) {
+    return std::nullopt;
+  }
+  bool any_unclosed = false;
   for (const LocalBlockQty& q : st.model.qtys) {
     if (q.birth < 0 || q.death < q.birth) {
-      return std::nullopt;
+      any_unclosed = true;
+      if (unclosed_qty_pseudos_out != nullptr && !q.member_regs.empty()) {
+        unclosed_qty_pseudos_out->insert(q.member_regs.back());
+      }
     }
+  }
+  if (any_unclosed) {
+    return std::nullopt;
   }
   return st.model;
 }

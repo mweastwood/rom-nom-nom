@@ -1,10 +1,12 @@
 #include "lifter/stack_frame_slot_classifier.h"
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 #include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
 #include "core/rtl_expr.h"
 #include "gtest/gtest.h"
 
@@ -186,6 +188,99 @@ TEST(StackFrameSlotClassifierTest, RejectsConflictingInvalidatedAndDisabledCases
   const CallerSaveCfgClassification disabled =
       ClassifyCallerSavePairsAcrossCfg(partial_conflict, disabled_opts);
   EXPECT_TRUE(disabled.hr_slot_bounds.empty());
+}
+
+TEST(StackFrameSlotClassifierTest, PreAlterRegPseudoAndFlaggedHardWebAndMipsOverlapHelpers) {
+  // Verify `ExtractMipsStackSlotOffset` (`$fp`-only when `frame_pointer_needed`,
+  // `$sp` or `$fp` when `!frame_pointer_needed`) and `ExprOverlapsMipsStackInterval`.
+  const RtlExpr sp_24 =
+      MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))")
+          .pattern.SetSrc()
+          .MemAddr();
+  const RtlExpr fp_24 =
+      MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 30 fp) (const_int 24))))")
+          .pattern.SetSrc()
+          .MemAddr();
+  EXPECT_EQ(ExtractMipsStackSlotOffset(sp_24, /*frame_pointer_needed=*/false, 16), 24);
+  EXPECT_EQ(ExtractMipsStackSlotOffset(fp_24, /*frame_pointer_needed=*/false, 16), 24);
+  EXPECT_EQ(ExtractMipsStackSlotOffset(sp_24, /*frame_pointer_needed=*/true, 16), std::nullopt);
+  EXPECT_EQ(ExtractMipsStackSlotOffset(fp_24, /*frame_pointer_needed=*/true, 16), 24);
+  EXPECT_EQ(ExtractMipsStackSlotOffset(sp_24, /*frame_pointer_needed=*/false, 32), std::nullopt);
+
+  const RtlExpr indexed_addr =
+      MustParsePn(
+          "(set (reg:SI 2 v0) (plus:SI (plus:SI (reg:SI 29 sp) (reg:SI 4 a0)) (const_int 20)))")
+          .pattern;
+  EXPECT_TRUE(ExprOverlapsMipsStackInterval(indexed_addr, /*frame_pointer_needed=*/false,
+                                            /*elim_to_reg=*/29, 16, 24));
+  EXPECT_FALSE(ExprOverlapsMipsStackInterval(indexed_addr, /*frame_pointer_needed=*/false,
+                                             /*elim_to_reg=*/29, 24, 32));
+
+  // Pre-`alter_reg` mode (`reg_renumber != nullptr`): matches pseudo save with
+  // optional `REG_DEAD` + pseudo restore, AND flagged hard-web lift (`reg/v`)
+  // across a call.
+  const std::vector<std::vector<RtlPatternAndNotes>> pre_alter_blocks = {
+      {
+          MustParsePn("(set (reg/v:SI 9 t1) (plus:SI (reg:SI 4 a0) (const_int 3)))"),
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 72)) "
+                      "(expr_list:REG_DEAD (reg:SI 72) (nil))"),
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 9 t1)) "
+                      "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))"),
+          MustParsePn("(call (mem:QI (symbol_ref:SI (\"callee\"))) (const_int 16))"),
+          MustParsePn("(set (reg:SI 73) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))"),
+          MustParsePn("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))"),
+          MustParsePn("(set (reg:SI 2 v0) (plus:SI (reg:SI 73) (reg/v:SI 9 t1))) "
+                      "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))"),
+      },
+  };
+  const absl::btree_map<int, int> reg_renumber = {{72, 8}, {73, 8}};
+  const absl::btree_set<int> cross_call_hrs;
+  const CallerSaveMatchOptions pre_opts{
+      .frame_pointer_needed = false,
+      .frame_size_bytes = 32,
+      .outgoing_args_size = 16,
+      .gp64 = false,
+      .fp64 = false,
+      .opt_caller_saves_enabled = true,
+      .reg_renumber = &reg_renumber,
+      .rtl_cross_call_hrs = &cross_call_hrs,
+      .allow_uneliminated_fp_slots = true,
+  };
+  const CallerSaveCfgClassification cls =
+      ClassifyCallerSavePairsAcrossCfg(pre_alter_blocks, pre_opts);
+  EXPECT_FALSE(cls.had_bound_conflict);
+  ASSERT_EQ(cls.block_matches.size(), 1u);
+  ASSERT_EQ(cls.block_matches[0].size(), 2u);
+  EXPECT_EQ(cls.block_matches[0][0].save_idx, 1u);
+  EXPECT_EQ(cls.block_matches[0][0].save_regno, 72);
+  ASSERT_EQ(cls.block_matches[0][0].restores.size(), 1u);
+  EXPECT_EQ(cls.block_matches[0][0].restores[0].restore_regno, 73);
+  EXPECT_FALSE(cls.block_matches[0][0].restores[0].lift_both_hard_webs);
+
+  EXPECT_EQ(cls.block_matches[0][1].save_idx, 2u);
+  EXPECT_EQ(cls.block_matches[0][1].save_regno, 9);
+  ASSERT_EQ(cls.block_matches[0][1].restores.size(), 1u);
+  EXPECT_EQ(cls.block_matches[0][1].restores[0].restore_regno, 9);
+  EXPECT_TRUE(cls.block_matches[0][1].restores[0].lift_both_hard_webs);
+
+  // Negative: conflicting bounds for the same hard reg across two blocks sets
+  // `had_bound_conflict == true` and returns empty matches.
+  const std::vector<std::vector<RtlPatternAndNotes>> conflict_blocks = {
+      {
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 72))"),
+          MustParsePn("(call (mem:QI (symbol_ref:SI (\"callee\"))) (const_int 16))"),
+          MustParsePn("(set (reg:SI 72) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))"),
+      },
+      {
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 72))"),
+          MustParsePn("(call (mem:QI (symbol_ref:SI (\"callee\"))) (const_int 16))"),
+          MustParsePn("(set (reg:SI 72) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))"),
+      },
+  };
+  const CallerSaveCfgClassification conflicted =
+      ClassifyCallerSavePairsAcrossCfg(conflict_blocks, pre_opts);
+  EXPECT_TRUE(conflicted.had_bound_conflict);
+  EXPECT_TRUE(conflicted.hr_slot_bounds.empty());
 }
 
 }  // namespace

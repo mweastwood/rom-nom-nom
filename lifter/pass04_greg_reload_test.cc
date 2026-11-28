@@ -464,6 +464,111 @@ TEST_P(Pass04GregReloadRoundTripTest, Stage04AndCumulativeSuffixAcrossAll4172Cas
                                   << exp_lreg_sum;
 }
 
+TEST_F(Pass04GregReloadTest,
+       RetryGlobalAllocRelocatedDiMulsidi3AndO0TieBreakPassStage4RightInverse) {
+  // 1. Regression for `reload1.c:3493-3497` (`spill_hard_reg`) &
+  //    `global.c:1203-1227` (`retry_global_alloc`): when a 32-bit `DI`
+  //    `mulsidi3` pseudo enters `global_alloc` unallocated (`reg_allocno >= 0`),
+  //    gets `64` (`HI..LO`), and is relocated to a GPR pair by
+  //    `retry_global_alloc` (`frame_size_bytes == 0`), `InvertPass04GregReload`
+  //    MUST erase that pseudo from the returned `.08.lreg` `reg_renumber` so
+  //    forward `global_alloc + reload` recreates `reg_allocno >= 0` and
+  //    relocates it to a GPR pair instead of spilling it to the stack.
+  {
+    const CompilationProfile o2_prof{2, {"-O2", "-mips1"}, {}};
+    trace_ctx->BeginFunction("harness_wide_mul_retry");
+    trace_hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+
+    RtlControlFlowGraph unren_lreg;
+    unren_lreg.pass = RtlPassKind::kLreg;
+    unren_lreg.sideband.max_regno = 75;
+    unren_lreg.sideband.reg_n_refs = {{72, 2}, {73, 2}, {74, 2}};
+    unren_lreg.sideband.reg_live_length = {{72, 4}, {73, 3}, {74, 1}};
+    unren_lreg.sideband.reg_n_deaths = {{72, 1}, {73, 1}, {74, 1}};
+    unren_lreg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7};
+    RtlBasicBlock bb0;
+    bb0.id = 0;
+    bb0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] ) "
+        "(expr_list:REG_UNUSED (scratch:SI) (expr_list:REG_UNUSED (scratch:SI) (nil)))");
+    bb0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 73) (mult:SI (reg:SI 5 a1) (reg:SI 6 a2))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (expr_list:REG_UNUSED (scratch:SI) "
+        "(expr_list:REG_UNUSED (scratch:SI) (nil))))");
+    bb0.AddPatternOnly(
+        "(parallel[ (set (reg:DI 74) (mult:DI (sign_extend:DI (reg:SI 4 a0)) "
+        "(sign_extend:DI (reg:SI 6 a2)))) (clobber (scratch:SI)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 6 a2) "
+        "(expr_list:REG_UNUSED (scratch:SI) (nil))))");
+    bb0.AddPatternOnly(
+        "(set (mem:DI (reg:SI 7 a3)) (reg:DI 74)) "
+        "(expr_list:REG_DEAD (reg:SI 7 a3) (expr_list:REG_DEAD (reg:DI 74) (nil)))");
+    bb0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+    bb0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    unren_lreg.rpo_blocks.push_back(std::move(bb0));
+
+    trace_ctx->MaterializeFromCfg(unren_lreg);
+    trace_hooks->RunGlobalAlloc();
+    const RtlControlFlowGraph greg_cfg =
+        trace_ctx->DematerializeToCfg(trace_ctx->GetInsns(), RtlPassKind::kGreg);
+    ASSERT_EQ(greg_cfg.sideband.frame_size_bytes, 0);
+
+    const RtlControlFlowGraph lifted_lreg = InvertPass04GregReload(greg_cfg, o2_prof);
+    ASSERT_FALSE(lifted_lreg.rpo_blocks.empty());
+    // Negative structural check: no pseudo on `64` (`kHiRegnum`) remains pinned
+    // in `lifted_lreg.sideband.reg_renumber` when `frame_size_bytes == 0`.
+    for (const auto& [p, hr] : lifted_lreg.sideband.reg_renumber) {
+      EXPECT_NE(hr, 64) << "r" << p << " remained local-pinned on HI (would spill on retry)";
+    }
+
+    verify_ctx->BeginFunction("verify_wide_mul_retry");
+    verify_hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult stage_res =
+        verifier->VerifyGlobalReloadStageRightInverse(greg_cfg, lifted_lreg);
+    EXPECT_TRUE(stage_res.matches) << stage_res.diff_detail;
+  }
+
+  // 2. Regression for `stupid.c:287-306` (`stupid_reg_compare`) &
+  //    `reload1.c:654-658`: at `-O0`, `CanonicalizeO0StupidTieBreakOrder`
+  //    orders allocated pseudos by target hard register ahead of spilled
+  //    pseudos so `stupid_life_analysis` reproduces exact register and spill
+  //    slot assignments across Stage 4.
+  {
+    const CompilationProfile o0_prof{0, {"-O0", "-mips2", "-mcpu=r4000"}, {}};
+    const std::string o0_src =
+        "extern int ExtTie0(int x);\n"
+        "int O0TieBreakPressure(const int* p) {\n"
+        "  int a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4];\n"
+        "  int a5 = p[5], a6 = p[6], a7 = p[7], a8 = p[8], a9 = p[9];\n"
+        "  int r = ExtTie0(a0 + a1);\n"
+        "  return r + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;\n"
+        "}\n";
+    trace_ctx->BeginFunction("harness_o0_tie");
+    trace_hooks->ApplyCompilationProfile(o0_prof);
+    regclass_init();
+    const FunctionCompilationTrace trace =
+        trace_hooks->TraceForwardCompilation(o0_src, "O0TieBreakPressure", o0_prof.c_flags);
+    ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kGreg));
+
+    const RtlControlFlowGraph& greg = trace.pass_snapshots.at(RtlPassKind::kGreg);
+    const RtlControlFlowGraph lifted = InvertPass04GregReload(greg, o0_prof);
+    ASSERT_FALSE(lifted.rpo_blocks.empty());
+
+    verify_ctx->BeginFunction("verify_o0_tie");
+    verify_hooks->ApplyCompilationProfile(o0_prof);
+    regclass_init();
+    const RightInverseResult stage_res =
+        verifier->VerifyGlobalReloadStageRightInverse(greg, lifted);
+    EXPECT_TRUE(stage_res.matches) << stage_res.diff_detail;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, Pass04GregReloadRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

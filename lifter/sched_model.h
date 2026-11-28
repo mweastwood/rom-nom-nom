@@ -128,6 +128,9 @@ struct RegFacts {
 
   static RegFacts FromCfg(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
                           Phase phase);
+  static RegFacts FromPrecomputedLiveness(
+      const RtlControlFlowGraph& live_cfg,
+      const std::vector<std::vector<RtlPatternAndNotes>>* parsed_blocks = nullptr);
 };
 
 // Block-level instruction descriptor consumed by `Analyze`, `Schedule`, and `UpdateLife`.
@@ -262,6 +265,9 @@ struct ParsedSchedRegion {
 };
 
 ParsedSchedRegion ParseBlockForSchedModel(const RtlBasicBlock& blk, size_t block_idx, Phase phase);
+ParsedSchedRegion ParseBlockForSchedModelFromParsed(const RtlBasicBlock& blk,
+                                                    absl::Span<const RtlPatternAndNotes> parsed_blk,
+                                                    size_t block_idx, Phase phase);
 
 // Narrow core `sched.c` primitives shared with companion libraries
 // (`sched_post_reload_projection` and `sched_stage0_attribution`).

@@ -2285,5 +2285,150 @@ TEST(SchedStage0AttributionTest,
         << cfg.FormatSummary();
   }
 }
+
+TEST(SchedStage0AttributionTest,
+     AttributeSched2ErasedMemAliasFlagsSunkStackSpillStoreAndFramePointerGuard) {
+  // Migrated from retired Stage 4 `MarkVaryingMemsCrossedBy*` coverage:
+  // Stage 0 `AttributeSched2ErasedMemAliasFlags` (`sched.c:817-840`,
+  // `rtlanal.c:96-102`) owns restoring erased `/u` & `/s` alias flags when
+  // `sched2` hoists a varying read-only load past a sunk `$sp` stack spill
+  // store (`!frame_pointer_needed`), while suppressing `/u` when the base
+  // pointer is written or when `$fp`-anchored stack stores (`frame_pointer_needed`)
+  // already separate without `/u`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile o2_fp_prof{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-fno-omit-frame-pointer", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto strip_alias_flags = [](std::string s) {
+    for (const char* tok : {"mem/s/u:", "mem/u:", "mem/s:"}) {
+      size_t pos = 0;
+      while ((pos = s.find(tok, pos)) != std::string::npos) {
+        s.replace(pos, std::strlen(tok), "mem:");
+      }
+    }
+    return s;
+  };
+
+  constexpr std::string_view kSrc = R"c(
+struct Pair {
+  int x;
+  int y;
+  int z;
+  int w;
+};
+int SynthSunkSpillAlias(const struct Pair* p, int* dst, int a, int b) {
+  int t0, t1, t2, t3;
+  t0 = p->x + a;
+  *dst = t0 + 1;
+  t1 = p->y + b;
+  *dst = t1 + t0;
+  t2 = p->z ^ a;
+  *dst = t2 + t1;
+  t3 = p->w - b;
+  return (t0 + t1) * (t2 + t3);
+}
+)c";
+
+  // Positive + Negative 1: under `-O2` (`!frame_pointer_needed`), erasing
+  // `/s`/`/u` on `SynthSunkSpillAlias`'s `.dbr` CFG and running
+  // `AttributeSched2ErasedMemAliasFlags` recovers `/u` on read-only `p` (`a0`)
+  // while never marking written `dst` (`a1`) as `/u`; inserting a varying write
+  // through `p` (`a0`) suppresses `/u` on `p`.
+  {
+    GccContext ctx;
+    FunctionHooks hooks(&ctx);
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "SynthSunkSpillAlias", o2_prof.c_flags);
+    const auto dbr_it = trace.pass_snapshots.find(RtlPassKind::kDbr);
+    ASSERT_NE(dbr_it, trace.pass_snapshots.end());
+    ASSERT_FALSE(dbr_it->second.rpo_blocks.empty());
+
+    RtlControlFlowGraph base_cfg = dbr_it->second;
+    for (RtlBasicBlock& blk : base_cfg.rpo_blocks) {
+      for (std::string& line : blk.instructions) {
+        line = strip_alias_flags(std::move(line));
+      }
+      blk.SyncRtlInsnsFromInstructions();
+    }
+
+    auto has_u_on_a0 = [](const RtlControlFlowGraph& cfg) {
+      for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
+        for (const std::string& line : blk.instructions) {
+          if (line.find(" 4 a0)") != std::string::npos &&
+              (line.find("mem/u:") != std::string::npos ||
+               line.find("mem/s/u:") != std::string::npos)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    RtlControlFlowGraph pos_cfg = base_cfg;
+    EXPECT_TRUE(AttributeSched2ErasedMemAliasFlags(&pos_cfg, trace.stage0_input.profile));
+    EXPECT_TRUE(has_u_on_a0(pos_cfg)) << pos_cfg.FormatSummary();
+    for (const std::string& line : pos_cfg.rpo_blocks[0].instructions) {
+      if (line.find(" 5 a1)") != std::string::npos && line.find("(mem") != std::string::npos) {
+        EXPECT_EQ(line.find("mem/u:"), std::string::npos) << line;
+        EXPECT_EQ(line.find("mem/s/u:"), std::string::npos) << line;
+      }
+    }
+
+    // Negative 1: a preceding varying store through `a0` suppresses `/u` on `a0`.
+    RtlControlFlowGraph written_a0_cfg = base_cfg;
+    auto& insns = written_a0_cfg.rpo_blocks[0].instructions;
+    size_t insert_at = 0;
+    while (insert_at < insns.size() &&
+           insns[insert_at].find("(reg:SI 29 sp)") != std::string::npos) {
+      ++insert_at;
+    }
+    insns.insert(insns.begin() + static_cast<ptrdiff_t>(insert_at),
+                 "(set (mem:SI (reg:SI 4 a0)) (const_int 1))");
+    written_a0_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeSched2ErasedMemAliasFlags(&written_a0_cfg, trace.stage0_input.profile);
+    EXPECT_FALSE(has_u_on_a0(written_a0_cfg)) << written_a0_cfg.FormatSummary();
+  }
+
+  // Negative 2 (`frame_pointer_needed == true`, `rtlanal.c:96-102`,
+  // `sched.c:817-839`): with `-fno-omit-frame-pointer`, `$fp` is fixed-address
+  // (`!rtx_addr_varies_p`), so a pure local `$fp` stack store crossing a
+  // varying load does not require `/u` when no non-stack varying store conflicts.
+  {
+    constexpr std::string_view kFpLocalOnly = R"c(
+int SynthFpLocalOnly(const int* p, int a, int b) {
+  int buf[2];
+  buf[0] = a + 1;
+  buf[1] = b + 2;
+  return p[0] + p[1] + buf[0] + buf[1];
+}
+)c";
+    GccContext ctx;
+    FunctionHooks hooks(&ctx);
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kFpLocalOnly, "SynthFpLocalOnly", o2_fp_prof.c_flags);
+    const auto dbr_it = trace.pass_snapshots.find(RtlPassKind::kDbr);
+    ASSERT_NE(dbr_it, trace.pass_snapshots.end());
+    EXPECT_TRUE(dbr_it->second.sideband.frame_pointer_needed);
+
+    RtlControlFlowGraph fp_cfg = dbr_it->second;
+    for (RtlBasicBlock& blk : fp_cfg.rpo_blocks) {
+      for (std::string& line : blk.instructions) {
+        line = strip_alias_flags(std::move(line));
+      }
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    AttributeSched2ErasedMemAliasFlags(&fp_cfg, trace.stage0_input.profile);
+    for (const RtlBasicBlock& blk : fp_cfg.rpo_blocks) {
+      for (const std::string& line : blk.instructions) {
+        if (line.find(" 4 a0)") != std::string::npos) {
+          EXPECT_EQ(line.find("mem/u:"), std::string::npos) << line;
+          EXPECT_EQ(line.find("mem/s/u:"), std::string::npos) << line;
+        }
+      }
+    }
+  }
+}
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

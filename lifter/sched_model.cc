@@ -881,15 +881,174 @@ void AttachDeathsInsn(const Insn& insn, const MachineModel& mm,
   }
 }
 
+// Dense O(1) register-liveness set for `ListScheduler` (`bb_live_regs_`),
+// avoiding `btree_set` copies and note-generation allocations during `Schedule`.
+class FastRegSet {
+ public:
+  explicit FastRegSet(int initial_cap = 128)
+      : bits_(static_cast<size_t>(std::max(1, initial_cap)), 0) {}
+
+  void Insert(int r) {
+    if (r < 0) {
+      return;
+    }
+    if (static_cast<size_t>(r) >= bits_.size()) {
+      bits_.resize(static_cast<size_t>(r) + 64, 0);
+    }
+    bits_[static_cast<size_t>(r)] = 1;
+  }
+
+  void Erase(int r) {
+    if (r >= 0 && static_cast<size_t>(r) < bits_.size()) {
+      bits_[static_cast<size_t>(r)] = 0;
+    }
+  }
+
+  bool Contains(int r) const {
+    return r >= 0 && static_cast<size_t>(r) < bits_.size() && bits_[static_cast<size_t>(r)] != 0;
+  }
+
+ private:
+  std::vector<uint8_t> bits_;
+};
+
+// Mirrors `sched.c:2280-2368` (`sched_note_set(..., /*death=*/1)`) on `FastRegSet`.
+void SchedNoteSetDeathFast(const RtlExpr& x, const MachineModel& mm, FastRegSet* bb_live_regs) {
+  if (x.children.empty()) {
+    return;
+  }
+  const RtlExpr* reg = &x.children[0];
+  bool subreg_p = false;
+  while (reg->op == RtlOp::kSubreg || reg->op == RtlOp::kStrictLowPart ||
+         reg->op == RtlOp::kSignExtract || reg->op == RtlOp::kZeroExtract) {
+    if (reg->children.empty()) {
+      return;
+    }
+    if (reg->op != RtlOp::kSubreg ||
+        ModeByteSize(reg->children[0].mode) > ModeByteSize(reg->mode)) {
+      subreg_p = true;
+    }
+    reg = &reg->children[0];
+  }
+  if (reg->op != RtlOp::kReg || subreg_p) {
+    return;
+  }
+  const int regno = reg->RegNo();
+  if (regno < kMipsFirstPseudoRegister) {
+    const int n = mm.HardRegNRegs(regno, reg->mode);
+    for (int j = 0; j < n; ++j) {
+      bb_live_regs->Erase(regno + j);
+    }
+  } else {
+    bb_live_regs->Erase(regno);
+  }
+}
+
+// Mirrors the `bb_live_regs` mutation of `AttachDeathsExpr` (`sched.c:2779-2965`)
+// when no `REG_DEAD` notes are requested (`out_notes == nullptr`).
+void MarkReadRegsLiveExpr(const RtlExpr& x, bool set_p, const MachineModel& mm,
+                          FastRegSet* bb_live_regs) {
+  switch (x.op) {
+    case RtlOp::kConstInt:
+    case RtlOp::kConstDouble:
+    case RtlOp::kLabelRef:
+    case RtlOp::kSymbolRef:
+    case RtlOp::kConst:
+    case RtlOp::kCodeLabel:
+    case RtlOp::kPc:
+    case RtlOp::kCc0:
+    case RtlOp::kScratch:
+    case RtlOp::kAsmInput:
+    case RtlOp::kAddrVec:
+    case RtlOp::kAddrDiffVec:
+    case RtlOp::kNote:
+      return;
+    case RtlOp::kReg: {
+      if (set_p) {
+        return;
+      }
+      const int regno = x.RegNo();
+      if (regno < kMipsFirstPseudoRegister) {
+        const int n_regs = mm.HardRegNRegs(regno, x.mode);
+        for (int j = 0; j < n_regs; ++j) {
+          bb_live_regs->Insert(regno + j);
+        }
+      } else {
+        bb_live_regs->Insert(regno);
+      }
+      return;
+    }
+    case RtlOp::kMem:
+      if (!x.children.empty()) {
+        MarkReadRegsLiveExpr(x.children[0], /*set_p=*/false, mm, bb_live_regs);
+      }
+      return;
+    case RtlOp::kSubreg:
+    case RtlOp::kStrictLowPart:
+      if (!x.children.empty()) {
+        MarkReadRegsLiveExpr(x.children[0], set_p, mm, bb_live_regs);
+      }
+      return;
+    case RtlOp::kZeroExtract:
+    case RtlOp::kSignExtract:
+      if (x.children.size() >= 1) {
+        MarkReadRegsLiveExpr(x.children[0], set_p, mm, bb_live_regs);
+      }
+      if (x.children.size() >= 2) {
+        MarkReadRegsLiveExpr(x.children[1], /*set_p=*/false, mm, bb_live_regs);
+      }
+      if (x.children.size() >= 3) {
+        MarkReadRegsLiveExpr(x.children[2], /*set_p=*/false, mm, bb_live_regs);
+      }
+      return;
+    default:
+      for (const RtlExpr& ch : x.children) {
+        MarkReadRegsLiveExpr(ch, /*set_p=*/false, mm, bb_live_regs);
+      }
+      return;
+  }
+}
+
+void MarkReadRegsLiveInsn(const Insn& insn, const MachineModel& mm, FastRegSet* bb_live_regs) {
+  const RtlExpr& x = insn.pn.pattern;
+  if (x.op == RtlOp::kSet && x.children.size() >= 2) {
+    MarkReadRegsLiveExpr(x.SetSrc(), /*set_p=*/false, mm, bb_live_regs);
+    MarkReadRegsLiveExpr(x.SetDest(), /*set_p=*/true, mm, bb_live_regs);
+  } else if (x.op == RtlOp::kParallel) {
+    for (size_t i = x.children.size(); i > 0; --i) {
+      const RtlExpr& elem = x.children[i - 1];
+      if (elem.op == RtlOp::kSet && elem.children.size() >= 2) {
+        MarkReadRegsLiveExpr(elem.SetSrc(), /*set_p=*/false, mm, bb_live_regs);
+        MarkReadRegsLiveExpr(elem.SetDest(), /*set_p=*/true, mm, bb_live_regs);
+      } else if (elem.op != RtlOp::kClobber) {
+        MarkReadRegsLiveExpr(elem, /*set_p=*/false, mm, bb_live_regs);
+      }
+    }
+  } else if (x.op == RtlOp::kClobber && !x.children.empty() && x.children[0].op == RtlOp::kMem &&
+             !x.children[0].children.empty()) {
+    MarkReadRegsLiveExpr(x.children[0].children[0], /*set_p=*/false, mm, bb_live_regs);
+  } else if (x.op != RtlOp::kClobber) {
+    MarkReadRegsLiveExpr(x, /*set_p=*/false, mm, bb_live_regs);
+  }
+
+  if (insn.kind == Insn::Kind::kCall) {
+    for (const RtlExpr& fu : insn.pn.call_fusage) {
+      if (!fu.children.empty()) {
+        MarkReadRegsLiveExpr(fu.children[0], /*set_p=*/fu.op == RtlOp::kClobber, mm, bb_live_regs);
+      }
+    }
+  }
+}
+
 // Mirrors `sched.c:2469-2501` (`birthing_insn_p`).
-bool BirthingInsnP(const RtlExpr& pat, const absl::btree_set<int>& bb_live_regs,
-                   const RegFacts& facts, Phase phase) {
+bool BirthingInsnP(const RtlExpr& pat, const FastRegSet& bb_live_regs, const RegFacts& facts,
+                   Phase phase) {
   if (phase == Phase::kSched2) {
     return false;
   }
   if (pat.op == RtlOp::kSet && pat.children.size() >= 2 && pat.SetDest().op == RtlOp::kReg) {
     const int regno = pat.SetDest().RegNo();
-    if (bb_live_regs.contains(regno)) {
+    if (bb_live_regs.Contains(regno)) {
       const auto it = facts.reg_n_sets.find(regno);
       return it != facts.reg_n_sets.end() && it->second == 1;
     }
@@ -1362,20 +1521,15 @@ int MachineModel::HardRegNRegs(int hard_regno, RtlMachineMode mode) const {
 // 2. RegFacts::FromCfg (deterministic, zero B4 sideband-presence branching)
 // =============================================================================
 
-RegFacts RegFacts::FromCfg(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
-                           Phase phase) {
+namespace {
+
+RegFacts BuildRegFactsFromFlowCfg(
+    const RtlControlFlowGraph& cfg, const RtlControlFlowGraph& flow_cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>* parsed_blocks) {
   RegFacts facts;
   facts.frame_pointer_needed = cfg.sideband.frame_pointer_needed;
-  facts.max_reg_num = std::max(kMipsFirstPseudoRegister, cfg.sideband.max_regno);
-
-  // Derive uniform baseline liveness facts from the CFG without branching on whether
-  // `cfg.sideband.basic_block_live_at_start` was pre-populated (resolving B4).
-  RtlControlFlowGraph flow_cfg = cfg;
-  ReconstructRtlLiveness(&flow_cfg, profile,
-                         {.reload_completed = (phase == Phase::kSched2),
-                          .update_reg_notes = false,
-                          .preserve_phantom_pseudos = true});
-  facts.max_reg_num = std::max(facts.max_reg_num, flow_cfg.sideband.max_regno);
+  facts.max_reg_num =
+      std::max({kMipsFirstPseudoRegister, cfg.sideband.max_regno, flow_cfg.sideband.max_regno});
 
   for (const auto& [r, v] : flow_cfg.sideband.reg_n_sets) {
     facts.reg_n_sets[r] = v;
@@ -1405,6 +1559,56 @@ RegFacts RegFacts::FromCfg(const RtlControlFlowGraph& cfg, const CompilationProf
 
   // Track `reg_basic_block[r] == REG_BLOCK_GLOBAL` (used in multiple blocks or live-in).
   absl::btree_map<int, int> seen_block;
+  auto process_parsed = [&](size_t b, const RtlPatternAndNotes& pn) {
+    auto record_reg = [&](const RtlExpr& e) {
+      if (e.op == RtlOp::kReg) {
+        const int r = e.RegNo();
+        if (r >= facts.max_reg_num) {
+          facts.max_reg_num = r + 1;
+        }
+        auto [it, inserted] = seen_block.emplace(r, static_cast<int>(b));
+        if (!inserted && it->second != static_cast<int>(b)) {
+          facts.reg_block_global.insert(r);
+        }
+      }
+    };
+    pn.pattern.Visit(record_reg);
+    for (const RtlRegNote& note : pn.reg_notes) {
+      note.datum.Visit(record_reg);
+    }
+
+    // `init_alias_analysis` (`sched.c:421-433`).
+    const RtlExpr* set = SingleSetOf(pn.pattern);
+    if (set != nullptr && set->SetDest().op == RtlOp::kReg &&
+        set->SetDest().RegNo() >= kMipsFirstPseudoRegister) {
+      const int regno = set->SetDest().RegNo();
+      const int n_sets = facts.reg_n_sets.contains(regno) ? facts.reg_n_sets.at(regno) : 0;
+      const RtlRegNote* chosen = nullptr;
+      for (const RtlRegNote& note : pn.reg_notes) {
+        if (note.kind == RtlMachineMode::kRegEqual && n_sets == 1) {
+          chosen = &note;
+          break;
+        }
+      }
+      if (chosen == nullptr) {
+        for (const RtlRegNote& note : pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegEquiv) {
+            chosen = &note;
+            break;
+          }
+        }
+      }
+      if (chosen != nullptr && chosen->datum.op != RtlOp::kExprList) {
+        facts.reg_known_value[regno] = chosen->datum;
+        if (chosen->kind == RtlMachineMode::kRegEquiv) {
+          facts.reg_known_equiv_p.insert(regno);
+        } else {
+          facts.reg_known_equiv_p.erase(regno);
+        }
+      }
+    }
+  };
+
   for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
     const auto live_it = flow_cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
     if (live_it != flow_cfg.sideband.basic_block_live_at_start.end()) {
@@ -1414,57 +1618,18 @@ RegFacts RegFacts::FromCfg(const RtlControlFlowGraph& cfg, const CompilationProf
         }
       }
     }
-    for (const std::string& pat_str : cfg.rpo_blocks[b].instructions) {
-      auto parsed = ParsePatternAndNotes(pat_str);
-      if (!parsed.ok()) {
-        continue;
+    if (parsed_blocks != nullptr && b < parsed_blocks->size() &&
+        (*parsed_blocks)[b].size() == cfg.rpo_blocks[b].instructions.size()) {
+      for (const RtlPatternAndNotes& pn : (*parsed_blocks)[b]) {
+        process_parsed(b, pn);
       }
-      auto record_reg = [&](const RtlExpr& e) {
-        if (e.op == RtlOp::kReg) {
-          const int r = e.RegNo();
-          if (r >= facts.max_reg_num) {
-            facts.max_reg_num = r + 1;
-          }
-          auto [it, inserted] = seen_block.emplace(r, static_cast<int>(b));
-          if (!inserted && it->second != static_cast<int>(b)) {
-            facts.reg_block_global.insert(r);
-          }
+    } else {
+      for (const std::string& pat_str : cfg.rpo_blocks[b].instructions) {
+        auto parsed = ParsePatternAndNotes(pat_str);
+        if (!parsed.ok()) {
+          continue;
         }
-      };
-      parsed->pattern.Visit(record_reg);
-      for (const RtlRegNote& note : parsed->reg_notes) {
-        note.datum.Visit(record_reg);
-      }
-
-      // `init_alias_analysis` (`sched.c:421-433`).
-      const RtlExpr* set = SingleSetOf(parsed->pattern);
-      if (set != nullptr && set->SetDest().op == RtlOp::kReg &&
-          set->SetDest().RegNo() >= kMipsFirstPseudoRegister) {
-        const int regno = set->SetDest().RegNo();
-        const int n_sets = facts.reg_n_sets.contains(regno) ? facts.reg_n_sets.at(regno) : 0;
-        const RtlRegNote* chosen = nullptr;
-        for (const RtlRegNote& note : parsed->reg_notes) {
-          if (note.kind == RtlMachineMode::kRegEqual && n_sets == 1) {
-            chosen = &note;
-            break;
-          }
-        }
-        if (chosen == nullptr) {
-          for (const RtlRegNote& note : parsed->reg_notes) {
-            if (note.kind == RtlMachineMode::kRegEquiv) {
-              chosen = &note;
-              break;
-            }
-          }
-        }
-        if (chosen != nullptr && chosen->datum.op != RtlOp::kExprList) {
-          facts.reg_known_value[regno] = chosen->datum;
-          if (chosen->kind == RtlMachineMode::kRegEquiv) {
-            facts.reg_known_equiv_p.insert(regno);
-          } else {
-            facts.reg_known_equiv_p.erase(regno);
-          }
-        }
+        process_parsed(b, *parsed);
       }
     }
   }
@@ -1472,12 +1637,40 @@ RegFacts RegFacts::FromCfg(const RtlControlFlowGraph& cfg, const CompilationProf
   return facts;
 }
 
+}  // namespace
+
+RegFacts RegFacts::FromCfg(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
+                           Phase phase) {
+  // Derive uniform baseline liveness facts from the CFG without branching on whether
+  // `cfg.sideband.basic_block_live_at_start` was pre-populated (resolving B4).
+  RtlControlFlowGraph flow_cfg = cfg;
+  ReconstructRtlLiveness(&flow_cfg, profile,
+                         {.reload_completed = (phase == Phase::kSched2),
+                          .update_reg_notes = false,
+                          .preserve_phantom_pseudos = true});
+  return BuildRegFactsFromFlowCfg(cfg, flow_cfg, /*parsed_blocks=*/nullptr);
+}
+
+RegFacts RegFacts::FromPrecomputedLiveness(
+    const RtlControlFlowGraph& live_cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>* parsed_blocks) {
+  return BuildRegFactsFromFlowCfg(live_cfg, live_cfg, parsed_blocks);
+}
+
 // =============================================================================
 // 3. Alias Analysis (`sched.c:370-882`, `rtlanal.c:76-183`)
 // =============================================================================
 
-RtlExpr CanonRtx(const RtlExpr& x, const RegFacts& facts) {
-  // Mirrors `sched.c:370-394`.
+namespace {
+
+// Zero-copy canonicalization helper matching `sched.c:370-394` (`canon_rtx`):
+// returns a reference directly to `x` or `facts.reg_known_value` whenever no
+// new `PLUS` node needs to be synthesized (the 99.9% common case), storing a
+// newly constructed node in `*owned` only when an operand actually changes.
+const RtlExpr& CanonRtxRef(const RtlExpr& x, const RegFacts& facts, std::optional<RtlExpr>* owned) {
+  if (facts.reg_known_value.empty()) {
+    return x;
+  }
   if (x.op == RtlOp::kReg && x.RegNo() >= kMipsFirstPseudoRegister &&
       x.RegNo() <= facts.max_reg_num) {
     const auto it = facts.reg_known_value.find(x.RegNo());
@@ -1487,28 +1680,44 @@ RtlExpr CanonRtx(const RtlExpr& x, const RegFacts& facts) {
     return x;
   }
   if (x.op == RtlOp::kPlus && x.children.size() == 2) {
-    RtlExpr x0 = CanonRtx(x.children[0], facts);
-    RtlExpr x1 = CanonRtx(x.children[1], facts);
-    if (x0 != x.children[0] || x1 != x.children[1]) {
+    std::optional<RtlExpr> o0;
+    std::optional<RtlExpr> o1;
+    const RtlExpr& x0 = CanonRtxRef(x.children[0], facts, &o0);
+    const RtlExpr& x1 = CanonRtxRef(x.children[1], facts, &o1);
+    if ((&x0 != &x.children[0] && x0 != x.children[0]) ||
+        (&x1 != &x.children[1] && x1 != x.children[1])) {
       if (x0.op == RtlOp::kConstInt) {
-        return PlusConstantForOutput(x1, x0.int_val);
+        owned->emplace(PlusConstantForOutput(x1, x0.int_val));
+        return **owned;
       }
       if (x1.op == RtlOp::kConstInt) {
-        return PlusConstantForOutput(x0, x1.int_val);
+        owned->emplace(PlusConstantForOutput(x0, x1.int_val));
+        return **owned;
       }
       RtlExpr res = x;
-      res.children[0] = std::move(x0);
-      res.children[1] = std::move(x1);
-      return res;
+      res.children[0] = o0.has_value() ? std::move(*o0) : x0;
+      res.children[1] = o1.has_value() ? std::move(*o1) : x1;
+      owned->emplace(std::move(res));
+      return **owned;
     }
   }
   return x;
 }
 
+}  // namespace
+
+RtlExpr CanonRtx(const RtlExpr& x, const RegFacts& facts) {
+  std::optional<RtlExpr> owned;
+  const RtlExpr& ref = CanonRtxRef(x, facts, &owned);
+  return owned.has_value() ? std::move(*owned) : ref;
+}
+
 bool RtxEqualForMemrefP(const RtlExpr& x_in, const RtlExpr& y_in, const RegFacts& facts) {
   // Mirrors `sched.c:446-555`.
-  const RtlExpr x = CanonRtx(x_in, facts);
-  const RtlExpr y = CanonRtx(y_in, facts);
+  std::optional<RtlExpr> owned_x;
+  std::optional<RtlExpr> owned_y;
+  const RtlExpr& x = CanonRtxRef(x_in, facts, &owned_x);
+  const RtlExpr& y = CanonRtxRef(y_in, facts, &owned_y);
 
   if (x.op != y.op || x.mode != y.mode) {
     return false;
@@ -1598,34 +1807,43 @@ bool MemrefsConflictP(int xsize, const RtlExpr& x_in, int ysize, const RtlExpr& 
   // Mirrors `sched.c:614-783` verbatim (including exact swap-without-negating-`c` at
   // `sched.c:636-643`, `MULT` division at `sched.c:727-750`, and `CONST` unwrapping gated on
   // `CONSTANT_P(x)` at `sched.c:753-774`).
-  RtlExpr x = (x_in.op == RtlOp::kHigh && !x_in.children.empty())       ? x_in.children[0]
-              : (x_in.op == RtlOp::kLoSum && x_in.children.size() >= 2) ? x_in.children[1]
-                                                                        : CanonRtx(x_in, facts);
-  RtlExpr y = (y_in.op == RtlOp::kHigh && !y_in.children.empty())       ? y_in.children[0]
-              : (y_in.op == RtlOp::kLoSum && y_in.children.size() >= 2) ? y_in.children[1]
-                                                                        : CanonRtx(y_in, facts);
+  std::optional<RtlExpr> owned_x;
+  std::optional<RtlExpr> owned_y;
+  const RtlExpr* px = (x_in.op == RtlOp::kHigh && !x_in.children.empty()) ? &x_in.children[0]
+                      : (x_in.op == RtlOp::kLoSum && x_in.children.size() >= 2)
+                          ? &x_in.children[1]
+                          : &CanonRtxRef(x_in, facts, &owned_x);
+  const RtlExpr* py = (y_in.op == RtlOp::kHigh && !y_in.children.empty()) ? &y_in.children[0]
+                      : (y_in.op == RtlOp::kLoSum && y_in.children.size() >= 2)
+                          ? &y_in.children[1]
+                          : &CanonRtxRef(y_in, facts, &owned_y);
 
   auto overlap = [&](int xs, int ys, int64_t off) -> bool {
     return xs == 0 || ys == 0 || (off >= 0 && xs > off) || (off < 0 && ys + off > 0);
   };
 
-  if (RtxEqualForMemrefP(x, y, facts)) {
+  if (RtxEqualForMemrefP(*px, *py, facts)) {
     return overlap(xsize, ysize, c);
   }
 
   // `sched.c:636-643`: intentionally leaves `c` unchanged when swapping `x` and `y`!
-  if (IsStackOrFramePointerRtx(y)) {
-    std::swap(x, y);
+  if (IsStackOrFramePointerRtx(*py)) {
+    std::swap(px, py);
     std::swap(xsize, ysize);
   }
+
+  const RtlExpr& x = *px;
+  const RtlExpr& y = *py;
 
   if (IsStackOrFramePointerRtx(x)) {
     if (IsConstantP(y)) {
       return false;
     }
     if (y.op == RtlOp::kPlus && y.children.size() == 2) {
-      const RtlExpr y0 = CanonRtx(y.children[0], facts);
-      const RtlExpr y1 = CanonRtx(y.children[1], facts);
+      std::optional<RtlExpr> oy0;
+      std::optional<RtlExpr> oy1;
+      const RtlExpr& y0 = CanonRtxRef(y.children[0], facts, &oy0);
+      const RtlExpr& y1 = CanonRtxRef(y.children[1], facts, &oy1);
       if (RtxEqualForMemrefP(y0, x, facts) && y1.op == RtlOp::kConstInt) {
         return overlap(xsize, ysize, c + y1.int_val);
       }
@@ -1682,13 +1900,17 @@ bool MemrefsConflictP(int xsize, const RtlExpr& x_in, int ysize, const RtlExpr& 
   // `sched.c:724-751`: `MULT` case.
   if (x.op == RtlOp::kMult && y.op == RtlOp::kMult && x.children.size() == 2 &&
       y.children.size() == 2) {
-    const RtlExpr x1 = CanonRtx(x.children[1], facts);
-    const RtlExpr y1 = CanonRtx(y.children[1], facts);
+    std::optional<RtlExpr> ox1;
+    std::optional<RtlExpr> oy1;
+    const RtlExpr& x1 = CanonRtxRef(x.children[1], facts, &ox1);
+    const RtlExpr& y1 = CanonRtxRef(y.children[1], facts, &oy1);
     if (!RtxEqualForMemrefP(x1, y1, facts)) {
       return true;
     }
-    const RtlExpr x0 = CanonRtx(x.children[0], facts);
-    const RtlExpr y0 = CanonRtx(y.children[0], facts);
+    std::optional<RtlExpr> ox0;
+    std::optional<RtlExpr> oy0;
+    const RtlExpr& x0 = CanonRtxRef(x.children[0], facts, &ox0);
+    const RtlExpr& y0 = CanonRtxRef(y.children[0], facts, &oy0);
     if (RtxEqualForMemrefP(x0, y0, facts)) {
       return overlap(xsize, ysize, c);
     }
@@ -1705,14 +1927,19 @@ bool MemrefsConflictP(int xsize, const RtlExpr& x_in, int ysize, const RtlExpr& 
       return overlap(xsize, ysize, c + (y.int_val - x.int_val));
     }
     if (x.op == RtlOp::kConst && !x.children.empty()) {
-      const RtlExpr cx = CanonRtx(x.children[0], facts);
+      std::optional<RtlExpr> ocx;
+      const RtlExpr& cx = CanonRtxRef(x.children[0], facts, &ocx);
       if (y.op == RtlOp::kConst && !y.children.empty()) {
-        return MemrefsConflictP(xsize, cx, ysize, CanonRtx(y.children[0], facts), c, facts, phase);
+        std::optional<RtlExpr> ocy;
+        return MemrefsConflictP(xsize, cx, ysize, CanonRtxRef(y.children[0], facts, &ocy), c, facts,
+                                phase);
       }
       return MemrefsConflictP(xsize, cx, ysize, y, c, facts, phase);
     }
     if (y.op == RtlOp::kConst && !y.children.empty()) {
-      return MemrefsConflictP(xsize, x, ysize, CanonRtx(y.children[0], facts), c, facts, phase);
+      std::optional<RtlExpr> ocy;
+      return MemrefsConflictP(xsize, x, ysize, CanonRtxRef(y.children[0], facts, &ocy), c, facts,
+                              phase);
     }
     if (IsConstantP(y)) {
       return RtxEqualForMemrefP(x, y, facts) && overlap(xsize, ysize, c);
@@ -1788,22 +2015,40 @@ class DepAnalyzer {
  public:
   DepAnalyzer(absl::Span<const Insn> block, const RegFacts& facts, const MachineModel& mm,
               Phase phase, bool enable_pending_list_flush_cap = true)
-      : block_(block),
-        facts_(facts),
+      : facts_(facts),
         mm_(mm),
         phase_(phase),
         enable_pending_list_flush_cap_(enable_pending_list_flush_cap),
+        n_(static_cast<int>(block.size())),
         max_reg_(std::max(kMipsFirstPseudoRegister, facts.max_reg_num)),
         reg_last_uses_(static_cast<size_t>(max_reg_)),
         reg_last_sets_(static_cast<size_t>(max_reg_), -1) {
+    owned_ptrs_.resize(block.size());
+    for (size_t i = 0; i < block.size(); ++i) {
+      owned_ptrs_[i] = &block[i];
+    }
     graph_.log_links.resize(block.size());
     graph_.sched_group_p.assign(block.size(), false);
   }
 
+  DepAnalyzer(absl::Span<const Insn* const> block_ptrs, const RegFacts& facts,
+              const MachineModel& mm, Phase phase, bool enable_pending_list_flush_cap = true)
+      : block_ptrs_(block_ptrs),
+        facts_(facts),
+        mm_(mm),
+        phase_(phase),
+        enable_pending_list_flush_cap_(enable_pending_list_flush_cap),
+        n_(static_cast<int>(block_ptrs.size())),
+        max_reg_(std::max(kMipsFirstPseudoRegister, facts.max_reg_num)),
+        reg_last_uses_(static_cast<size_t>(max_reg_)),
+        reg_last_sets_(static_cast<size_t>(max_reg_), -1) {
+    graph_.log_links.resize(block_ptrs.size());
+    graph_.sched_group_p.assign(block_ptrs.size(), false);
+  }
+
   DepGraph Run() {
-    const int n = static_cast<int>(block_.size());
-    for (int idx = 0; idx < n; ++idx) {
-      const Insn& insn = block_[static_cast<size_t>(idx)];
+    for (int idx = 0; idx < n_; ++idx) {
+      const Insn& insn = InsnAt(idx);
       const bool has_loop_notes = !insn.leading_loop_notes.empty();
       if (insn.kind == Insn::Kind::kInsn || insn.kind == Insn::Kind::kJump) {
         AnalyzeInsn(insn.pn.pattern, idx, has_loop_notes);
@@ -1812,10 +2057,11 @@ class DepAnalyzer {
         // 1. `SETJMP` or `call_used_regs` clobbers (`sched.c:2201-2234`).
         if (insn.setjmp_follows) {
           for (int r = 0; r < max_reg_; ++r) {
-            for (int u : reg_last_uses_[static_cast<size_t>(r)]) {
-              AddDependence(idx, u, DepKind::kAnti);
+            auto& uses = reg_last_uses_[static_cast<size_t>(r)];
+            for (auto it = uses.rbegin(); it != uses.rend(); ++it) {
+              AddDependence(idx, *it, DepKind::kAnti);
             }
-            reg_last_uses_[static_cast<size_t>(r)].clear();
+            uses.clear();
             if (reg_last_sets_[static_cast<size_t>(r)] >= 0) {
               // `sched.c:2211`: TRUE dependence `0`!
               AddDependence(idx, reg_last_sets_[static_cast<size_t>(r)], DepKind::kTrue);
@@ -1825,14 +2071,15 @@ class DepAnalyzer {
         } else {
           for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
             if (mm_.CallUsed(r)) {
-              for (int u : reg_last_uses_[static_cast<size_t>(r)]) {
-                AddDependence(idx, u, DepKind::kAnti);
+              auto& uses = reg_last_uses_[static_cast<size_t>(r)];
+              for (auto it = uses.rbegin(); it != uses.rend(); ++it) {
+                AddDependence(idx, *it, DepKind::kAnti);
               }
-              reg_last_uses_[static_cast<size_t>(r)].clear();
+              uses.clear();
               if (reg_last_sets_[static_cast<size_t>(r)] >= 0) {
                 AddDependence(idx, reg_last_sets_[static_cast<size_t>(r)], DepKind::kAnti);
               }
-              reg_pending_sets_.insert(r);
+              reg_pending_sets_.push_back(r);
             }
           }
         }
@@ -1859,6 +2106,11 @@ class DepAnalyzer {
   }
 
  private:
+  const Insn& InsnAt(int idx) const {
+    return owned_ptrs_.empty() ? *block_ptrs_[static_cast<size_t>(idx)]
+                               : *owned_ptrs_[static_cast<size_t>(idx)];
+  }
+
   void EnsureRegCapacity(int regno) {
     if (regno >= max_reg_) {
       max_reg_ = regno + 1;
@@ -1881,10 +2133,9 @@ class DepAnalyzer {
     if (insn_idx == elem_idx || elem_idx < 0) {
       return;
     }
-    const int n = static_cast<int>(block_.size());
     int next = elem_idx + 1;
-    if (next < n && graph_.sched_group_p[static_cast<size_t>(next)]) {
-      while (next + 1 < n && graph_.sched_group_p[static_cast<size_t>(next + 1)]) {
+    if (next < n_ && graph_.sched_group_p[static_cast<size_t>(next)]) {
+      while (next + 1 < n_ && graph_.sched_group_p[static_cast<size_t>(next + 1)]) {
         ++next;
       }
       if (insn_idx == next) {
@@ -1917,12 +2168,12 @@ class DepAnalyzer {
 
   void FlushPendingLists(int insn_idx) {
     // Mirrors `sched.c:1614-1653`.
-    for (const auto& [u, _] : pending_reads_) {
-      AddDependence(insn_idx, u, DepKind::kAnti);
+    for (auto it = pending_reads_.rbegin(); it != pending_reads_.rend(); ++it) {
+      AddDependence(insn_idx, it->first, DepKind::kAnti);
     }
     pending_reads_.clear();
-    for (const auto& [u, _] : pending_writes_) {
-      AddDependence(insn_idx, u, DepKind::kAnti);
+    for (auto it = pending_writes_.rbegin(); it != pending_writes_.rend(); ++it) {
+      AddDependence(insn_idx, it->first, DepKind::kAnti);
     }
     pending_writes_.clear();
     pending_lists_length_ = 0;
@@ -1964,14 +2215,15 @@ class DepAnalyzer {
         while (--i >= 0) {
           const int r = regno + i;
           EnsureRegCapacity(r);
-          for (int u : reg_last_uses_[static_cast<size_t>(r)]) {
-            AddDependence(insn_idx, u, DepKind::kAnti);
+          auto& uses = reg_last_uses_[static_cast<size_t>(r)];
+          for (auto it = uses.rbegin(); it != uses.rend(); ++it) {
+            AddDependence(insn_idx, *it, DepKind::kAnti);
           }
-          reg_last_uses_[static_cast<size_t>(r)].clear();
+          uses.clear();
           if (reg_last_sets_[static_cast<size_t>(r)] >= 0) {
             AddDependence(insn_idx, reg_last_sets_[static_cast<size_t>(r)], DepKind::kOutput);
           }
-          reg_pending_sets_.insert(r);
+          reg_pending_sets_.push_back(r);
           // Reproduces exact GCC 2.7.2 bug at `sched.c:1704`: indexes `call_used_regs[i]`
           // by word offset `i` instead of `regno + i` (hitting `call_used_regs[0] == 1` on MIPS)!
           if (mm_.CallUsed(i) && last_function_call_ >= 0) {
@@ -1980,14 +2232,15 @@ class DepAnalyzer {
         }
       } else {
         EnsureRegCapacity(regno);
-        for (int u : reg_last_uses_[static_cast<size_t>(regno)]) {
-          AddDependence(insn_idx, u, DepKind::kAnti);
+        auto& uses = reg_last_uses_[static_cast<size_t>(regno)];
+        for (auto it = uses.rbegin(); it != uses.rend(); ++it) {
+          AddDependence(insn_idx, *it, DepKind::kAnti);
         }
-        reg_last_uses_[static_cast<size_t>(regno)].clear();
+        uses.clear();
         if (reg_last_sets_[static_cast<size_t>(regno)] >= 0) {
           AddDependence(insn_idx, reg_last_sets_[static_cast<size_t>(regno)], DepKind::kOutput);
         }
-        reg_pending_sets_.insert(regno);
+        reg_pending_sets_.push_back(regno);
         if (phase_ == Phase::kSched1 && facts_.reg_known_equiv_p.contains(regno)) {
           const auto kv = facts_.reg_known_value.find(regno);
           if (kv != facts_.reg_known_value.end() && kv->second.op == RtlOp::kMem &&
@@ -2005,20 +2258,21 @@ class DepAnalyzer {
       if (enable_pending_list_flush_cap_ && pending_lists_length_ > 32) {
         FlushPendingLists(insn_idx);
       } else {
-        for (const auto& [u, pmem] : pending_reads_) {
-          if (!HasLink(insn_idx, u) && AntiDependence(pmem, *dest, facts_, phase_)) {
-            AddDependence(insn_idx, u, DepKind::kAnti);
+        for (auto it = pending_reads_.rbegin(); it != pending_reads_.rend(); ++it) {
+          if (!HasLink(insn_idx, it->first) && AntiDependence(*it->second, *dest, facts_, phase_)) {
+            AddDependence(insn_idx, it->first, DepKind::kAnti);
           }
         }
-        for (const auto& [u, pmem] : pending_writes_) {
-          if (!HasLink(insn_idx, u) && OutputDependence(pmem, *dest, facts_, phase_)) {
-            AddDependence(insn_idx, u, DepKind::kOutput);
+        for (auto it = pending_writes_.rbegin(); it != pending_writes_.rend(); ++it) {
+          if (!HasLink(insn_idx, it->first) &&
+              OutputDependence(*it->second, *dest, facts_, phase_)) {
+            AddDependence(insn_idx, it->first, DepKind::kOutput);
           }
         }
         if (last_pending_memory_flush_ >= 0) {
           AddDependence(insn_idx, last_pending_memory_flush_, DepKind::kAnti);
         }
-        pending_writes_.insert(pending_writes_.begin(), {insn_idx, *dest});
+        pending_writes_.push_back({insn_idx, dest});
         ++pending_lists_length_;
       }
       if (!dest->children.empty()) {
@@ -2050,8 +2304,7 @@ class DepAnalyzer {
           while (--i >= 0) {
             const int r = regno + i;
             EnsureRegCapacity(r);
-            reg_last_uses_[static_cast<size_t>(r)].insert(
-                reg_last_uses_[static_cast<size_t>(r)].begin(), insn_idx);
+            reg_last_uses_[static_cast<size_t>(r)].push_back(insn_idx);
             if (reg_last_sets_[static_cast<size_t>(r)] >= 0) {
               AddDependence(insn_idx, reg_last_sets_[static_cast<size_t>(r)], DepKind::kTrue);
             }
@@ -2061,8 +2314,7 @@ class DepAnalyzer {
           }
         } else {
           EnsureRegCapacity(regno);
-          reg_last_uses_[static_cast<size_t>(regno)].insert(
-              reg_last_uses_[static_cast<size_t>(regno)].begin(), insn_idx);
+          reg_last_uses_[static_cast<size_t>(regno)].push_back(insn_idx);
           if (reg_last_sets_[static_cast<size_t>(regno)] >= 0) {
             AddDependence(insn_idx, reg_last_sets_[static_cast<size_t>(regno)], DepKind::kTrue);
           }
@@ -2082,20 +2334,20 @@ class DepAnalyzer {
         return;
       }
       case RtlOp::kMem: {
-        for (const auto& [u, pmem] : pending_reads_) {
-          if (!HasLink(insn_idx, u) && ReadDependence(pmem, x)) {
-            AddDependence(insn_idx, u, DepKind::kAnti);
+        for (auto it = pending_reads_.rbegin(); it != pending_reads_.rend(); ++it) {
+          if (!HasLink(insn_idx, it->first) && ReadDependence(*it->second, x)) {
+            AddDependence(insn_idx, it->first, DepKind::kAnti);
           }
         }
-        for (const auto& [u, pmem] : pending_writes_) {
-          if (!HasLink(insn_idx, u) && TrueDependence(pmem, x, facts_, phase_)) {
-            AddDependence(insn_idx, u, DepKind::kTrue);
+        for (auto it = pending_writes_.rbegin(); it != pending_writes_.rend(); ++it) {
+          if (!HasLink(insn_idx, it->first) && TrueDependence(*it->second, x, facts_, phase_)) {
+            AddDependence(insn_idx, it->first, DepKind::kTrue);
           }
         }
         if (last_pending_memory_flush_ >= 0) {
           AddDependence(insn_idx, last_pending_memory_flush_, DepKind::kAnti);
         }
-        pending_reads_.insert(pending_reads_.begin(), {insn_idx, x});
+        pending_reads_.push_back({insn_idx, &x});
         ++pending_lists_length_;
         if (!x.children.empty()) {
           Analyze2(x.children[0], insn_idx);
@@ -2140,10 +2392,11 @@ class DepAnalyzer {
   void ApplyFullBarrier(int insn_idx) {
     // Mirrors `sched.c:1959-1970, 2060-2074`.
     for (int r = 0; r < max_reg_; ++r) {
-      for (int u : reg_last_uses_[static_cast<size_t>(r)]) {
-        AddDependence(insn_idx, u, DepKind::kAnti);
+      auto& uses = reg_last_uses_[static_cast<size_t>(r)];
+      for (auto it = uses.rbegin(); it != uses.rend(); ++it) {
+        AddDependence(insn_idx, *it, DepKind::kAnti);
       }
-      reg_last_uses_[static_cast<size_t>(r)].clear();
+      uses.clear();
       if (reg_last_sets_[static_cast<size_t>(r)] >= 0) {
         AddDependence(insn_idx, reg_last_sets_[static_cast<size_t>(r)], DepKind::kTrue);
       }
@@ -2169,7 +2422,7 @@ class DepAnalyzer {
       Analyze2(pat, insn_idx);
     }
 
-    const Insn& insn = block_[static_cast<size_t>(insn_idx)];
+    const Insn& insn = InsnAt(insn_idx);
     // `CALL_INSN_FUNCTION_USAGE` (`sched.c:2044-2051`) runs BEFORE committing `reg_pending_sets`!
     if (insn.kind == Insn::Kind::kCall) {
       for (const RtlExpr& fu : insn.pn.call_fusage) {
@@ -2212,7 +2465,7 @@ class DepAnalyzer {
     if (insn.kind == Insn::Kind::kCall || insn.kind == Insn::Kind::kJump) {
       int prev_dep = insn_idx;
       int dep = insn_idx - 1;
-      while (dep >= 0 && IsUseOfRegInsn(block_[static_cast<size_t>(dep)])) {
+      while (dep >= 0 && IsUseOfRegInsn(InsnAt(dep))) {
         graph_.sched_group_p[static_cast<size_t>(prev_dep)] = true;
         // Copy links in forward traversal order of `LOG_LINKS(dep)`.
         const std::vector<Link> dep_links = graph_.log_links[static_cast<size_t>(dep)];
@@ -2225,24 +2478,31 @@ class DepAnalyzer {
     }
   }
 
-  absl::Span<const Insn> block_;
+  std::vector<const Insn*> owned_ptrs_;
+  absl::Span<const Insn* const> block_ptrs_;
   const RegFacts& facts_;
   const MachineModel& mm_;
   Phase phase_;
   bool enable_pending_list_flush_cap_ = true;
+  int n_ = 0;
   int max_reg_ = kMipsFirstPseudoRegister;
   std::vector<std::vector<int>> reg_last_uses_;
   std::vector<int> reg_last_sets_;
-  absl::btree_set<int> reg_pending_sets_;
+  std::vector<int> reg_pending_sets_;
   bool reg_pending_sets_all_ = false;
-  std::vector<std::pair<int, RtlExpr>> pending_reads_;
-  std::vector<std::pair<int, RtlExpr>> pending_writes_;
+  std::vector<std::pair<int, const RtlExpr*>> pending_reads_;
+  std::vector<std::pair<int, const RtlExpr*>> pending_writes_;
   int pending_lists_length_ = 0;
   int last_pending_memory_flush_ = -1;
   int last_function_call_ = -1;
   std::vector<int> sched_before_next_call_;
   DepGraph graph_;
 };
+
+DepGraph AnalyzePtrs(absl::Span<const Insn* const> block_ptrs, const RegFacts& facts,
+                     const MachineModel& mm, Phase phase) {
+  return DepAnalyzer(block_ptrs, facts, mm, phase).Run();
+}
 
 }  // namespace
 
@@ -2272,12 +2532,16 @@ DepGraph Analyze(absl::Span<const Insn> block, const RegFacts& facts, const Mach
 
 namespace {
 
+struct PrecomputedUnitInfo {
+  bool recognized = false;
+  UnitUse unit_use;
+};
+
 class ListScheduler {
  public:
   ListScheduler(absl::Span<const Insn> block, const DepGraph& graph, const RegFacts& facts,
                 const MachineModel& mm, Phase phase, const absl::btree_set<int>& live_at_end)
-      : block_(block),
-        log_links_(graph.log_links),
+      : log_links_(graph.log_links),
         sched_group_p_(graph.sched_group_p),
         facts_(facts),
         mm_(mm),
@@ -2289,14 +2553,47 @@ class ListScheduler {
         insn_cost_cache_(static_cast<size_t>(n_), 0),
         insn_unit_use_(static_cast<size_t>(n_)),
         insn_recognized_(static_cast<size_t>(n_), false),
-        bb_live_regs_(live_at_end) {
+        bb_live_regs_(std::max(kMipsFirstPseudoRegister, facts.max_reg_num)) {
+    owned_ptrs_.resize(static_cast<size_t>(n_));
     for (int i = 0; i < n_; ++i) {
-      const auto& pn = block_[static_cast<size_t>(i)].pn;
+      owned_ptrs_[static_cast<size_t>(i)] = &block[static_cast<size_t>(i)];
+      const auto& pn = block[static_cast<size_t>(i)].pn;
       insn_recognized_[static_cast<size_t>(i)] = mm_.IsRecognized(pn);
       if (insn_recognized_[static_cast<size_t>(i)]) {
         insn_unit_use_[static_cast<size_t>(i)] =
             mm_.UnitOf(mm_.TypeOf(pn, phase_), mm_.AttrModeOf(pn));
       }
+    }
+    for (int r : live_at_end) {
+      bb_live_regs_.Insert(r);
+    }
+  }
+
+  ListScheduler(absl::Span<const Insn* const> block_ptrs, const DepGraph& graph,
+                absl::Span<const PrecomputedUnitInfo> unit_info, const RegFacts& facts,
+                const MachineModel& mm, Phase phase, const absl::btree_set<int>& live_at_end,
+                bool use_pos_as_luid)
+      : block_ptrs_(block_ptrs),
+        use_pos_as_luid_(use_pos_as_luid),
+        log_links_(graph.log_links),
+        sched_group_p_(graph.sched_group_p),
+        facts_(facts),
+        mm_(mm),
+        phase_(phase),
+        n_(static_cast<int>(block_ptrs.size())),
+        insn_priority_(static_cast<size_t>(n_), 0),
+        insn_ref_count_(static_cast<size_t>(n_), 0),
+        insn_tick_(static_cast<size_t>(n_), 0),
+        insn_cost_cache_(static_cast<size_t>(n_), 0),
+        insn_unit_use_(static_cast<size_t>(n_)),
+        insn_recognized_(static_cast<size_t>(n_), false),
+        bb_live_regs_(std::max(kMipsFirstPseudoRegister, facts.max_reg_num)) {
+    for (int i = 0; i < n_; ++i) {
+      insn_recognized_[static_cast<size_t>(i)] = unit_info[static_cast<size_t>(i)].recognized;
+      insn_unit_use_[static_cast<size_t>(i)] = unit_info[static_cast<size_t>(i)].unit_use;
+    }
+    for (int r : live_at_end) {
+      bb_live_regs_.Insert(r);
     }
   }
 
@@ -2305,7 +2602,7 @@ class ListScheduler {
     ready->reserve(static_cast<size_t>(n_));
     int last_tail = -1;
     int idx = n_ - 1;
-    while (idx >= 0 && IsTailPinnedInsn(block_[static_cast<size_t>(idx)])) {
+    while (idx >= 0 && IsTailPinnedInsn(InsnAt(idx))) {
       ComputePriority(idx);
       if (last_tail < 0) {
         ready->push_back(idx);
@@ -2386,7 +2683,7 @@ class ListScheduler {
     }
   }
 
-  ScheduleResult Run() {
+  ScheduleResult Run(bool record_trace = true) {
     ScheduleResult res;
     if (n_ == 0) {
       return res;
@@ -2413,11 +2710,13 @@ class ListScheduler {
 
       SchedSort(&ready, n_ready);
       StepTrace step;
-      step.clock = clock;
-      step.ready_before_select = ready;
-      step.priorities.reserve(ready.size());
-      for (int r : ready) {
-        step.priorities.push_back(insn_priority_[static_cast<size_t>(r)]);
+      if (record_trace) {
+        step.clock = clock;
+        step.ready_before_select = ready;
+        step.priorities.reserve(ready.size());
+        for (int r : ready) {
+          step.priorities.push_back(insn_priority_[static_cast<size_t>(r)]);
+        }
       }
 
       if (!ScheduleSelect(&ready, clock, q_ptr)) {
@@ -2428,8 +2727,10 @@ class ListScheduler {
       n_ready = static_cast<int>(ready.size());
       const int chosen = ready[0];
       last_scheduled_insn_ = chosen;
-      step.chosen = chosen;
-      res.trace.push_back(std::move(step));
+      if (record_trace) {
+        step.chosen = chosen;
+        res.trace.push_back(std::move(step));
+      }
 
       UpdateBbLiveRegsForGroup(chosen);
 
@@ -2564,8 +2865,8 @@ class ListScheduler {
         }
         // `adjust_priority` (`sched.c:2507-2549`): `REG_DEAD` notes were stripped before
         // scheduling, so only the `birthing_insn_p` promotion applies.
-        if (phase_ == Phase::kSched1 && BirthingInsnP(block_[static_cast<size_t>(prev)].pn.pattern,
-                                                      bb_live_regs_, facts_, phase_)) {
+        if (phase_ == Phase::kSched1 &&
+            BirthingInsnP(InsnAt(prev).pn.pattern, bb_live_regs_, facts_, phase_)) {
           if (max_pri > insn_priority_[static_cast<size_t>(prev)]) {
             insn_priority_[static_cast<size_t>(prev)] = max_pri;
           }
@@ -2646,7 +2947,7 @@ class ListScheduler {
         return cls_diff;
       }
     }
-    return block_[static_cast<size_t>(y)].luid - block_[static_cast<size_t>(x)].luid;
+    return use_pos_as_luid_ ? (y - x) : (InsnAt(y).luid - InsnAt(x).luid);
   }
 
   void SchedSort(std::vector<int>* ready, int old_ready) {
@@ -2736,30 +3037,36 @@ class ListScheduler {
   }
 
   void UpdateBbLiveRegsBackward(int insn_idx) {
-    const Insn& insn = block_[static_cast<size_t>(insn_idx)];
+    const Insn& insn = InsnAt(insn_idx);
     const RtlExpr& pat = insn.pn.pattern;
     if (pat.op == RtlOp::kSet || pat.op == RtlOp::kClobber) {
-      SchedNoteSet(pat, /*death=*/true, mm_, &bb_live_regs_);
+      SchedNoteSetDeathFast(pat, mm_, &bb_live_regs_);
     } else if (pat.op == RtlOp::kParallel) {
       for (size_t j = pat.children.size(); j > 0; --j) {
         const RtlExpr& ch = pat.children[j - 1];
         if (ch.op == RtlOp::kSet || ch.op == RtlOp::kClobber) {
-          SchedNoteSet(ch, /*death=*/true, mm_, &bb_live_regs_);
+          SchedNoteSetDeathFast(ch, mm_, &bb_live_regs_);
         }
       }
     }
     if (insn.kind == Insn::Kind::kCall) {
       for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
         if (mm_.CallUsed(r)) {
-          bb_live_regs_.erase(r);
+          bb_live_regs_.Erase(r);
         }
       }
     }
-    const absl::btree_set<int> old_live = bb_live_regs_;
-    AttachDeathsInsn(insn, mm_, old_live, &bb_live_regs_, /*out_notes=*/nullptr);
+    MarkReadRegsLiveInsn(insn, mm_, &bb_live_regs_);
   }
 
-  absl::Span<const Insn> block_;
+  const Insn& InsnAt(int idx) const {
+    return owned_ptrs_.empty() ? *block_ptrs_[static_cast<size_t>(idx)]
+                               : *owned_ptrs_[static_cast<size_t>(idx)];
+  }
+
+  std::vector<const Insn*> owned_ptrs_;
+  absl::Span<const Insn* const> block_ptrs_;
+  bool use_pos_as_luid_ = false;
   std::vector<std::vector<Link>> log_links_;
   std::vector<bool> sched_group_p_;
   const RegFacts& facts_;
@@ -2777,7 +3084,7 @@ class ListScheduler {
   std::array<int, kNumFunctionUnits> unit_n_insns_ = {0, 0, 0, 0, 0};
   std::array<std::vector<int>, kInsnQueueSize> insn_queue_;
   int last_scheduled_insn_ = -1;
-  absl::btree_set<int> bb_live_regs_;
+  FastRegSet bb_live_regs_;
 };
 
 // Phase 2 of `InvertBlockOrder`: forced reverse replay tracking `last_cmp[u][v]`
@@ -3026,10 +3333,23 @@ ForcedReplayResult RunForcedReplay(absl::Span<const Insn> block, const DepGraph&
 
 }  // namespace detail
 
+namespace {
+
+ScheduleResult SchedulePtrs(absl::Span<const Insn* const> block_ptrs, const DepGraph& graph,
+                            absl::Span<const PrecomputedUnitInfo> unit_info, const RegFacts& facts,
+                            const MachineModel& mm, Phase phase,
+                            const absl::btree_set<int>& live_at_end, bool use_pos_as_luid,
+                            bool record_trace) {
+  return ListScheduler(block_ptrs, graph, unit_info, facts, mm, phase, live_at_end, use_pos_as_luid)
+      .Run(record_trace);
+}
+
+}  // namespace
+
 ScheduleResult Schedule(absl::Span<const Insn> block, const DepGraph& graph, const RegFacts& facts,
                         const MachineModel& mm, Phase phase,
                         const absl::btree_set<int>& live_at_end) {
-  return ListScheduler(block, graph, facts, mm, phase, live_at_end).Run();
+  return ListScheduler(block, graph, facts, mm, phase, live_at_end).Run(/*record_trace=*/true);
 }
 
 // =============================================================================
@@ -3179,6 +3499,120 @@ bool RtxEqualP(const RtlExpr& a, const RtlExpr& b) {
   return true;
 }
 
+void InitializeSched1FlowSideband(const RtlControlFlowGraph& in,
+                                  const RtlControlFlowGraph& live_cfg, RtlControlFlowGraph* out) {
+  // Mirrors `FunctionHooks::RunScheduleInsns` (`flow_analysis` + `RestoreExistingFlowState`):
+  // rebuild `reg_n_sets`, `reg_live_length`, and `reg_n_calls_crossed` from active RTL
+  // flow stats while excluding pure dead-set pseudos that `flow.c:1479, 1705`
+  // (`propagate_block` -> `insn_dead_p`) omits from `mark_set_1`, and preserving positive
+  // `saved_live_length` on phantom pseudos that still carry `saved_n_refs > 0`
+  // (`function_hooks.cc:3277-3348`).
+  absl::btree_set<int> read_pseudos;
+  absl::btree_set<int> side_effect_set_pseudos;
+  for (const RtlBasicBlock& blk : in.rpo_blocks) {
+    for (const std::string& raw : blk.instructions) {
+      auto parsed = ParsePatternAndNotes(raw);
+      if (!parsed.ok()) {
+        continue;
+      }
+      const RtlExpr& pat = parsed->pattern;
+      bool has_se = false;
+      pat.Visit([&](const RtlExpr& node) {
+        if (node.op == RtlOp::kCall || node.op == RtlOp::kAsmInput ||
+            node.op == RtlOp::kAsmOperands || node.op == RtlOp::kUnspecVolatile ||
+            IsTrapIfExpr(node) || (node.op == RtlOp::kMem && node.flags.volatil)) {
+          has_se = true;
+        }
+      });
+      const bool is_live_parallel = (pat.op == RtlOp::kParallel && pat.children.size() > 1);
+      auto scan_reads = [&](auto& self, const RtlExpr& node) -> void {
+        if (node.op == RtlOp::kReg) {
+          if (node.RegNo() >= kMipsFirstPseudoRegister) {
+            read_pseudos.insert(node.RegNo());
+          }
+          return;
+        }
+        if (node.op == RtlOp::kSet && node.children.size() == 2) {
+          const RtlExpr& dst = node.SetDest();
+          if (dst.op == RtlOp::kReg && dst.RegNo() >= kMipsFirstPseudoRegister &&
+              (has_se || is_live_parallel)) {
+            side_effect_set_pseudos.insert(dst.RegNo());
+          } else if (dst.op != RtlOp::kReg) {
+            self(self, dst);
+          }
+          self(self, node.SetSrc());
+          return;
+        }
+        if (node.op == RtlOp::kClobber) {
+          // `flow.c:1792-1795` (`insn_dead_p`): an insn consisting solely of a
+          // `CLOBBER` is never dead, so `mark_set_1` always counts its target
+          // pseudo in `reg_n_sets` / `reg_live_length`.
+          if ((is_live_parallel || pat.op == RtlOp::kClobber) && !node.children.empty() &&
+              node.children[0].op == RtlOp::kReg &&
+              node.children[0].RegNo() >= kMipsFirstPseudoRegister) {
+            side_effect_set_pseudos.insert(node.children[0].RegNo());
+          }
+          return;
+        }
+        for (const RtlExpr& ch : node.children) {
+          self(self, ch);
+        }
+      };
+      scan_reads(scan_reads, pat);
+    }
+  }
+  auto active_in_gcc_flow = [&](int r) -> bool {
+    const auto active_it = live_cfg.sideband.reg_live_length.find(r);
+    if (active_it == live_cfg.sideband.reg_live_length.end() || active_it->second <= 0) {
+      return false;
+    }
+    if (r >= kMipsFirstPseudoRegister && !read_pseudos.contains(r) &&
+        !side_effect_set_pseudos.contains(r)) {
+      return false;
+    }
+    return true;
+  };
+
+  out->sideband.reg_n_sets.clear();
+  for (const auto& [r, sets] : live_cfg.sideband.reg_n_sets) {
+    if (active_in_gcc_flow(r)) {
+      out->sideband.reg_n_sets[r] = sets;
+    }
+  }
+  for (const auto& [r, sets] : in.sideband.reg_n_sets) {
+    if (sets > 0 && active_in_gcc_flow(r)) {
+      out->sideband.reg_n_sets[r] = sets;
+    }
+  }
+  out->sideband.reg_live_length.clear();
+  for (const auto& [r, len] : live_cfg.sideband.reg_live_length) {
+    if (active_in_gcc_flow(r)) {
+      out->sideband.reg_live_length[r] = len;
+    }
+  }
+  out->sideband.reg_n_calls_crossed.clear();
+  for (const auto& [r, cc] : live_cfg.sideband.reg_n_calls_crossed) {
+    if (active_in_gcc_flow(r)) {
+      out->sideband.reg_n_calls_crossed[r] = cc;
+    }
+  }
+  for (const auto& [r, len] : in.sideband.reg_live_length) {
+    if (len == 0) {
+      continue;
+    }
+    const auto ref_it = in.sideband.reg_n_refs.find(r);
+    const bool has_saved_refs = (ref_it != in.sideband.reg_n_refs.end() && ref_it->second > 0);
+    if (active_in_gcc_flow(r) || has_saved_refs) {
+      out->sideband.reg_live_length[r] = len;
+    }
+  }
+  for (const auto& [r, cc] : in.sideband.reg_n_calls_crossed) {
+    if (active_in_gcc_flow(r)) {
+      out->sideband.reg_n_calls_crossed[r] = cc;
+    }
+  }
+}
+
 }  // namespace
 
 RtlControlFlowGraph RunScheduleInsns(const RtlControlFlowGraph& in,
@@ -3210,115 +3644,7 @@ RtlControlFlowGraph RunScheduleInsns(const RtlControlFlowGraph& in,
   RegFacts facts = RegFacts::FromCfg(in, profile, phase);
 
   if (phase == Phase::kSched1) {
-    // Mirrors `FunctionHooks::RunScheduleInsns` (`flow_analysis` + `RestoreExistingFlowState`):
-    // rebuild `reg_n_sets`, `reg_live_length`, and `reg_n_calls_crossed` from active RTL
-    // flow stats while excluding pure dead-set pseudos that `flow.c:1670` (`insn_dead_p`)
-    // omits from `mark_set_1`, and preserving positive `saved_live_length` on phantom
-    // pseudos that still carry `saved_n_refs > 0` (`function_hooks.cc:3277-3348`).
-    absl::btree_set<int> read_pseudos;
-    absl::btree_set<int> side_effect_set_pseudos;
-    for (const RtlBasicBlock& blk : in.rpo_blocks) {
-      for (const std::string& raw : blk.instructions) {
-        auto parsed = ParsePatternAndNotes(raw);
-        if (!parsed.ok()) {
-          continue;
-        }
-        const RtlExpr& pat = parsed->pattern;
-        bool has_se = false;
-        pat.Visit([&](const RtlExpr& node) {
-          if (node.op == RtlOp::kCall || node.op == RtlOp::kAsmInput ||
-              node.op == RtlOp::kAsmOperands || node.op == RtlOp::kUnspecVolatile ||
-              IsTrapIfExpr(node) || (node.op == RtlOp::kMem && node.flags.volatil)) {
-            has_se = true;
-          }
-        });
-        const bool is_live_parallel = (pat.op == RtlOp::kParallel && pat.children.size() > 1);
-        auto scan_reads = [&](auto& self, const RtlExpr& node) -> void {
-          if (node.op == RtlOp::kReg) {
-            if (node.RegNo() >= kMipsFirstPseudoRegister) {
-              read_pseudos.insert(node.RegNo());
-            }
-            return;
-          }
-          if (node.op == RtlOp::kSet && node.children.size() == 2) {
-            const RtlExpr& dst = node.SetDest();
-            if (dst.op == RtlOp::kReg && dst.RegNo() >= kMipsFirstPseudoRegister &&
-                (has_se || is_live_parallel)) {
-              side_effect_set_pseudos.insert(dst.RegNo());
-            } else if (dst.op != RtlOp::kReg) {
-              self(self, dst);
-            }
-            self(self, node.SetSrc());
-            return;
-          }
-          if (node.op == RtlOp::kClobber) {
-            // `flow.c:1792-1795` (`insn_dead_p`): an insn consisting solely of a
-            // `CLOBBER` is never dead, so `mark_set_1` always counts its target
-            // pseudo in `reg_n_sets` / `reg_live_length`.
-            if ((is_live_parallel || pat.op == RtlOp::kClobber) && !node.children.empty() &&
-                node.children[0].op == RtlOp::kReg &&
-                node.children[0].RegNo() >= kMipsFirstPseudoRegister) {
-              side_effect_set_pseudos.insert(node.children[0].RegNo());
-            }
-            return;
-          }
-          for (const RtlExpr& ch : node.children) {
-            self(self, ch);
-          }
-        };
-        scan_reads(scan_reads, pat);
-      }
-    }
-    auto active_in_gcc_flow = [&](int r) -> bool {
-      const auto active_it = live_cfg.sideband.reg_live_length.find(r);
-      if (active_it == live_cfg.sideband.reg_live_length.end() || active_it->second <= 0) {
-        return false;
-      }
-      if (r >= kMipsFirstPseudoRegister && !read_pseudos.contains(r) &&
-          !side_effect_set_pseudos.contains(r)) {
-        return false;
-      }
-      return true;
-    };
-
-    out.sideband.reg_n_sets.clear();
-    for (const auto& [r, sets] : live_cfg.sideband.reg_n_sets) {
-      if (active_in_gcc_flow(r)) {
-        out.sideband.reg_n_sets[r] = sets;
-      }
-    }
-    for (const auto& [r, sets] : in.sideband.reg_n_sets) {
-      if (sets > 0 && active_in_gcc_flow(r)) {
-        out.sideband.reg_n_sets[r] = sets;
-      }
-    }
-    out.sideband.reg_live_length.clear();
-    for (const auto& [r, len] : live_cfg.sideband.reg_live_length) {
-      if (active_in_gcc_flow(r)) {
-        out.sideband.reg_live_length[r] = len;
-      }
-    }
-    out.sideband.reg_n_calls_crossed.clear();
-    for (const auto& [r, cc] : live_cfg.sideband.reg_n_calls_crossed) {
-      if (active_in_gcc_flow(r)) {
-        out.sideband.reg_n_calls_crossed[r] = cc;
-      }
-    }
-    for (const auto& [r, len] : in.sideband.reg_live_length) {
-      if (len == 0) {
-        continue;
-      }
-      const auto ref_it = in.sideband.reg_n_refs.find(r);
-      const bool has_saved_refs = (ref_it != in.sideband.reg_n_refs.end() && ref_it->second > 0);
-      if (active_in_gcc_flow(r) || has_saved_refs) {
-        out.sideband.reg_live_length[r] = len;
-      }
-    }
-    for (const auto& [r, cc] : in.sideband.reg_n_calls_crossed) {
-      if (active_in_gcc_flow(r)) {
-        out.sideband.reg_n_calls_crossed[r] = cc;
-      }
-    }
+    InitializeSched1FlowSideband(in, live_cfg, &out);
   }
 
   absl::btree_map<int, int> total_sched_live_length;
@@ -3839,22 +4165,26 @@ struct VerifyOutcome {
 // Exact forward verification: builds `pre_block[pos] = scheduled_block[cand[pos]]` with
 // `luid = pos`, runs `Analyze` + `Schedule`, and checks bit-exact reproduction of `0..n-1`.
 VerifyOutcome VerifyCandidateOrder(absl::Span<const Insn> scheduled_block,
-                                   absl::Span<const int> cand, const DepGraph& target_graph,
+                                   absl::Span<const int> cand,
+                                   absl::Span<const PrecomputedUnitInfo> unit_info,
+                                   const absl::btree_set<std::pair<int, int>>* target_log_edges,
                                    const RegFacts& facts, const MachineModel& mm, Phase phase,
                                    const absl::btree_set<int>& live_at_end) {
   const int n = static_cast<int>(scheduled_block.size());
   if (phase == Phase::kSched2 && HasMidBlockSched2NoopSelfMove(scheduled_block, cand)) {
     return {};
   }
-  std::vector<Insn> pre_block;
-  pre_block.reserve(static_cast<size_t>(n));
+  std::vector<const Insn*> pre_ptrs(static_cast<size_t>(n));
+  std::vector<PrecomputedUnitInfo> pre_units(static_cast<size_t>(n));
   for (int pos = 0; pos < n; ++pos) {
-    Insn insn = scheduled_block[static_cast<size_t>(cand[static_cast<size_t>(pos)])];
-    insn.luid = pos;
-    pre_block.push_back(std::move(insn));
+    const size_t orig = static_cast<size_t>(cand[static_cast<size_t>(pos)]);
+    pre_ptrs[static_cast<size_t>(pos)] = &scheduled_block[orig];
+    pre_units[static_cast<size_t>(pos)] = unit_info[orig];
   }
-  const DepGraph pre_graph = Analyze(pre_block, facts, mm, phase);
-  const ScheduleResult sched_res = Schedule(pre_block, pre_graph, facts, mm, phase, live_at_end);
+  const DepGraph pre_graph = AnalyzePtrs(pre_ptrs, facts, mm, phase);
+  const ScheduleResult sched_res =
+      SchedulePtrs(pre_ptrs, pre_graph, pre_units, facts, mm, phase, live_at_end,
+                   /*use_pos_as_luid=*/true, /*record_trace=*/false);
 
   VerifyOutcome out;
   if (static_cast<int>(sched_res.order.size()) == n) {
@@ -3874,22 +4204,18 @@ VerifyOutcome VerifyCandidateOrder(absl::Span<const Insn> scheduled_block,
     }
   }
 
-  // Compare directed edge sets in `scheduled_block` coordinates to detect DAG shifts
-  // (e.g., `pending_lists_length > 32` flush boundary shifting under `cand`).
-  absl::btree_set<std::pair<int, int>> target_edges;
-  for (int cons = 0; cons < n; ++cons) {
-    for (const Link& l : target_graph.log_links[static_cast<size_t>(cons)]) {
-      target_edges.insert({l.target, cons});
+  // Compare directed edge sets in `scheduled_block` coordinates only when
+  // `pending_lists_length > 32` flush-boundary shifts are possible.
+  if (target_log_edges != nullptr) {
+    absl::btree_set<std::pair<int, int>> cand_edges;
+    for (int cons_pos = 0; cons_pos < n; ++cons_pos) {
+      const int cons_orig = cand[static_cast<size_t>(cons_pos)];
+      for (const Link& l : pre_graph.log_links[static_cast<size_t>(cons_pos)]) {
+        cand_edges.insert({cand[static_cast<size_t>(l.target)], cons_orig});
+      }
     }
+    out.dag_differs = (*target_log_edges != cand_edges);
   }
-  absl::btree_set<std::pair<int, int>> cand_edges;
-  for (int cons_pos = 0; cons_pos < n; ++cons_pos) {
-    const int cons_orig = cand[static_cast<size_t>(cons_pos)];
-    for (const Link& l : pre_graph.log_links[static_cast<size_t>(cons_pos)]) {
-      cand_edges.insert({cand[static_cast<size_t>(l.target)], cons_orig});
-    }
-  }
-  out.dag_differs = (target_edges != cand_edges);
   return out;
 }
 
@@ -3932,19 +4258,47 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
   }
 
   const int num_super = static_cast<int>(members.size());
-  std::vector<absl::btree_set<int>> adj(static_cast<size_t>(num_super));
+  std::vector<std::vector<int>> adj(static_cast<size_t>(num_super));
   std::vector<int> indeg(static_cast<size_t>(num_super), 0);
-  for (const auto& [u, v] : edges) {
-    const int su = node_to_super[static_cast<size_t>(u)];
-    const int sv = node_to_super[static_cast<size_t>(v)];
-    if (su == sv) {
-      if (pos_in_chain[static_cast<size_t>(u)] > pos_in_chain[static_cast<size_t>(v)]) {
-        return std::nullopt;  // Edge goes backwards inside a contracted chain.
+  if (num_super <= 2048) {
+    const size_t words = (static_cast<size_t>(num_super) + 63) / 64;
+    std::vector<uint64_t> has_edge(static_cast<size_t>(num_super) * words, 0);
+    for (const auto& [u, v] : edges) {
+      const int su = node_to_super[static_cast<size_t>(u)];
+      const int sv = node_to_super[static_cast<size_t>(v)];
+      if (su == sv) {
+        if (pos_in_chain[static_cast<size_t>(u)] > pos_in_chain[static_cast<size_t>(v)]) {
+          return std::nullopt;  // Edge goes backwards inside a contracted chain.
+        }
+        continue;
       }
-      continue;
+      uint64_t& w = has_edge[static_cast<size_t>(su) * words + static_cast<size_t>(sv >> 6)];
+      const uint64_t bit = uint64_t{1} << (sv & 63);
+      if ((w & bit) == 0) {
+        w |= bit;
+        adj[static_cast<size_t>(su)].push_back(sv);
+        indeg[static_cast<size_t>(sv)] += 1;
+      }
     }
-    if (adj[static_cast<size_t>(su)].insert(sv).second) {
-      indeg[static_cast<size_t>(sv)] += 1;
+  } else {
+    for (const auto& [u, v] : edges) {
+      const int su = node_to_super[static_cast<size_t>(u)];
+      const int sv = node_to_super[static_cast<size_t>(v)];
+      if (su == sv) {
+        if (pos_in_chain[static_cast<size_t>(u)] > pos_in_chain[static_cast<size_t>(v)]) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      adj[static_cast<size_t>(su)].push_back(sv);
+    }
+    for (int s = 0; s < num_super; ++s) {
+      auto& list = adj[static_cast<size_t>(s)];
+      std::sort(list.begin(), list.end());
+      list.erase(std::unique(list.begin(), list.end()), list.end());
+      for (int sv : list) {
+        indeg[static_cast<size_t>(sv)] += 1;
+      }
     }
   }
 
@@ -4439,14 +4793,16 @@ std::vector<absl::btree_set<std::pair<int, int>>> CollectUnpinSchedGroupEdgeSets
 // Phase 1 of `InvertBlockOrder`: preference-respecting fast check.
 // Never short-circuit to identity `P` before checking `preferred_order` or `preferred_adjacent`.
 std::optional<std::vector<int>> TryFastCheckPreferenceOrder(
-    absl::Span<const Insn> scheduled_block, const DepGraph& target_graph, const RegFacts& facts,
-    const MachineModel& mm, Phase phase, const absl::btree_set<int>& live_at_end,
-    absl::Span<const int> preferred_order, absl::Span<const AdjacentPair> preferred_adjacent,
-    bool has_valid_pref, std::optional<std::vector<int>>* fallback_verified_pref) {
+    absl::Span<const Insn> scheduled_block, const DepGraph& target_graph,
+    absl::Span<const PrecomputedUnitInfo> unit_info, const RegFacts& facts, const MachineModel& mm,
+    Phase phase, const absl::btree_set<int>& live_at_end, absl::Span<const int> preferred_order,
+    absl::Span<const AdjacentPair> preferred_adjacent, bool has_valid_pref,
+    std::optional<std::vector<int>>* fallback_verified_pref) {
   const int n = static_cast<int>(scheduled_block.size());
   if (has_valid_pref) {
-    const VerifyOutcome pref_check = VerifyCandidateOrder(
-        scheduled_block, preferred_order, target_graph, facts, mm, phase, live_at_end);
+    const VerifyOutcome pref_check =
+        VerifyCandidateOrder(scheduled_block, preferred_order, unit_info,
+                             /*target_log_edges=*/nullptr, facts, mm, phase, live_at_end);
     if (pref_check.matches) {
       std::vector<int> pref_vec(preferred_order.begin(), preferred_order.end());
       if (SatisfiesAdjacentPairs(pref_vec, preferred_adjacent)) {
@@ -4461,8 +4817,23 @@ std::optional<std::vector<int>> TryFastCheckPreferenceOrder(
     for (int i = 0; i < n; ++i) {
       identity[static_cast<size_t>(i)] = i;
     }
-    if (VerifyCandidateOrder(scheduled_block, identity, target_graph, facts, mm, phase, live_at_end)
-            .matches) {
+    if (phase == Phase::kSched2 && HasMidBlockSched2NoopSelfMove(scheduled_block, identity)) {
+      return std::nullopt;
+    }
+    std::vector<const Insn*> id_ptrs(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      id_ptrs[static_cast<size_t>(i)] = &scheduled_block[static_cast<size_t>(i)];
+    }
+    const ScheduleResult sched_res =
+        SchedulePtrs(id_ptrs, target_graph, unit_info, facts, mm, phase, live_at_end,
+                     /*use_pos_as_luid=*/true, /*record_trace=*/false);
+    bool all_match = (static_cast<int>(sched_res.order.size()) == n);
+    for (int i = n - 1; all_match && i >= 0; --i) {
+      if (sched_res.order[static_cast<size_t>(i)] != i) {
+        all_match = false;
+      }
+    }
+    if (all_match) {
       return identity;
     }
   }
@@ -4473,6 +4844,7 @@ std::optional<std::vector<int>> TryFastCheckPreferenceOrder(
 struct InvertBlockOrderContext {
   absl::Span<const Insn> scheduled_block;
   const DepGraph& target_graph;
+  absl::Span<const PrecomputedUnitInfo> unit_info;
   const RegFacts& facts;
   const MachineModel& mm;
   Phase phase = Phase::kSched1;
@@ -4482,6 +4854,7 @@ struct InvertBlockOrderContext {
   bool has_valid_pref = false;
   int last_tail = -1;
   absl::btree_set<std::pair<int, int>> dag_edges;
+  absl::btree_set<std::pair<int, int>> target_log_edges;
   std::vector<int> hard_next;
   std::vector<int> hard_prev;
   std::vector<int> pref_rank;
@@ -4506,6 +4879,112 @@ absl::btree_set<std::pair<int, int>> BuildForcedReplayEdgeSet(
     const std::vector<int>& hard_prev, const std::vector<int>& ranks,
     absl::btree_set<std::pair<int, int>>* added_extra_out = nullptr) {
   absl::btree_set<std::pair<int, int>> edges = base_edges;
+  if (constraints.empty() || n <= 1) {
+    return edges;
+  }
+
+  // Contract `hard_next` / `hard_prev` chains identically to `SolveSupernodeKahn`.
+  std::vector<int> node_to_super(static_cast<size_t>(n), -1);
+  std::vector<int> pos_in_chain(static_cast<size_t>(n), 0);
+  int num_super = 0;
+  for (int v = 0; v < n; ++v) {
+    if (hard_prev[static_cast<size_t>(v)] != -1) {
+      continue;
+    }
+    const int sid = num_super++;
+    int cur = v;
+    int pos = 0;
+    while (cur != -1) {
+      if (node_to_super[static_cast<size_t>(cur)] != -1) {
+        return edges;  // Chain cycle: no edge addition can make it acyclic.
+      }
+      node_to_super[static_cast<size_t>(cur)] = sid;
+      pos_in_chain[static_cast<size_t>(cur)] = pos++;
+      cur = hard_next[static_cast<size_t>(cur)];
+    }
+  }
+  for (int v = 0; v < n; ++v) {
+    if (node_to_super[static_cast<size_t>(v)] == -1) {
+      return edges;
+    }
+  }
+
+  // Fallback for huge blocks (never hit in practice): run `SolveSupernodeKahn`.
+  if (num_super > 2048) {
+    for (const Constraint& c : constraints) {
+      if (c.than < 0 || c.than >= n || c.must_have_greater_luid < 0 ||
+          c.must_have_greater_luid >= n || c.than == c.must_have_greater_luid) {
+        continue;
+      }
+      const std::pair<int, int> edge = {c.than, c.must_have_greater_luid};
+      if (edges.contains(edge)) {
+        continue;
+      }
+      edges.insert(edge);
+      if (!SolveSupernodeKahn(n, edges, hard_next, hard_prev, ranks).has_value()) {
+        edges.erase(edge);
+      } else if (added_extra_out != nullptr) {
+        added_extra_out->insert(edge);
+      }
+    }
+    return edges;
+  }
+
+  // Build supernode adjacency for `base_edges`, check acyclicity via Kahn, and
+  // compute exact transitive reachability bitset in reverse topological order.
+  const size_t words = (static_cast<size_t>(num_super) + 63) / 64;
+  std::vector<std::vector<int>> adj(static_cast<size_t>(num_super));
+  std::vector<int> indeg(static_cast<size_t>(num_super), 0);
+  std::vector<uint64_t> has_edge(static_cast<size_t>(num_super) * words, 0);
+  for (const auto& [u, v] : base_edges) {
+    const int su = node_to_super[static_cast<size_t>(u)];
+    const int sv = node_to_super[static_cast<size_t>(v)];
+    if (su == sv) {
+      if (pos_in_chain[static_cast<size_t>(u)] > pos_in_chain[static_cast<size_t>(v)]) {
+        return edges;  // Already invalid.
+      }
+      continue;
+    }
+    uint64_t& w = has_edge[static_cast<size_t>(su) * words + static_cast<size_t>(sv >> 6)];
+    const uint64_t bit = uint64_t{1} << (sv & 63);
+    if ((w & bit) == 0) {
+      w |= bit;
+      adj[static_cast<size_t>(su)].push_back(sv);
+      indeg[static_cast<size_t>(sv)] += 1;
+    }
+  }
+  std::vector<int> topo;
+  topo.reserve(static_cast<size_t>(num_super));
+  for (int s = 0; s < num_super; ++s) {
+    if (indeg[static_cast<size_t>(s)] == 0) {
+      topo.push_back(s);
+    }
+  }
+  for (size_t head = 0; head < topo.size(); ++head) {
+    const int s = topo[head];
+    for (int nxt : adj[static_cast<size_t>(s)]) {
+      if (--indeg[static_cast<size_t>(nxt)] == 0) {
+        topo.push_back(nxt);
+      }
+    }
+  }
+  if (static_cast<int>(topo.size()) != num_super) {
+    return edges;  // Base graph is cyclic: no edge addition can succeed.
+  }
+
+  std::vector<uint64_t> reach(static_cast<size_t>(num_super) * words, 0);
+  for (int ti = num_super - 1; ti >= 0; --ti) {
+    const int s = topo[static_cast<size_t>(ti)];
+    uint64_t* rs = &reach[static_cast<size_t>(s) * words];
+    rs[static_cast<size_t>(s >> 6)] |= uint64_t{1} << (s & 63);
+    for (int nxt : adj[static_cast<size_t>(s)]) {
+      const uint64_t* rn = &reach[static_cast<size_t>(nxt) * words];
+      for (size_t wi = 0; wi < words; ++wi) {
+        rs[wi] |= rn[wi];
+      }
+    }
+  }
+
   for (const Constraint& c : constraints) {
     if (c.than < 0 || c.than >= n || c.must_have_greater_luid < 0 ||
         c.must_have_greater_luid >= n || c.than == c.must_have_greater_luid) {
@@ -4515,11 +4994,41 @@ absl::btree_set<std::pair<int, int>> BuildForcedReplayEdgeSet(
     if (edges.contains(edge)) {
       continue;
     }
+    const int su = node_to_super[static_cast<size_t>(edge.first)];
+    const int sv = node_to_super[static_cast<size_t>(edge.second)];
+    if (su == sv) {
+      if (pos_in_chain[static_cast<size_t>(edge.first)] >
+          pos_in_chain[static_cast<size_t>(edge.second)]) {
+        continue;
+      }
+      edges.insert(edge);
+      if (added_extra_out != nullptr) {
+        added_extra_out->insert(edge);
+      }
+      continue;
+    }
+    // Adding `su -> sv` introduces a cycle iff `su` is reachable from `sv`.
+    if ((reach[static_cast<size_t>(sv) * words + static_cast<size_t>(su >> 6)] &
+         (uint64_t{1} << (su & 63))) != 0) {
+      continue;
+    }
     edges.insert(edge);
-    if (!SolveSupernodeKahn(n, edges, hard_next, hard_prev, ranks).has_value()) {
-      edges.erase(edge);
-    } else if (added_extra_out != nullptr) {
+    if (added_extra_out != nullptr) {
       added_extra_out->insert(edge);
+    }
+    if ((reach[static_cast<size_t>(su) * words + static_cast<size_t>(sv >> 6)] &
+         (uint64_t{1} << (sv & 63))) == 0) {
+      const uint64_t* rsv = &reach[static_cast<size_t>(sv) * words];
+      const size_t su_word = static_cast<size_t>(su >> 6);
+      const uint64_t su_bit = uint64_t{1} << (su & 63);
+      for (int x = 0; x < num_super; ++x) {
+        uint64_t* rx = &reach[static_cast<size_t>(x) * words];
+        if ((rx[su_word] & su_bit) != 0) {
+          for (size_t wi = 0; wi < words; ++wi) {
+            rx[wi] |= rsv[wi];
+          }
+        }
+      }
     }
   }
   return edges;
@@ -4546,8 +5055,10 @@ std::optional<std::vector<int>> TrySupernodeKahnAndVerify(
   if (out_cand != nullptr) {
     *out_cand = *cand;
   }
-  VerifyOutcome outcome = VerifyCandidateOrder(ctx.scheduled_block, *cand, ctx.target_graph,
-                                               ctx.facts, ctx.mm, ctx.phase, ctx.live_at_end);
+  VerifyOutcome outcome =
+      VerifyCandidateOrder(ctx.scheduled_block, *cand, ctx.unit_info,
+                           ctx.check_pending_flush_artifacts ? &ctx.target_log_edges : nullptr,
+                           ctx.facts, ctx.mm, ctx.phase, ctx.live_at_end);
   if (out_outcome != nullptr) {
     *out_outcome = outcome;
   }
@@ -4772,11 +5283,9 @@ struct ConflictRefinementQueues {
 
 absl::btree_set<std::pair<int, int>> BuildEffectiveEdges(
     const absl::btree_set<std::pair<int, int>>& dag_edges, const ConflictSearchState& st) {
-  absl::btree_set<std::pair<int, int>> edges;
-  for (const auto& e : dag_edges) {
-    if (!st.dropped_dag_edges.contains(e)) {
-      edges.insert(e);
-    }
+  absl::btree_set<std::pair<int, int>> edges = dag_edges;
+  for (const auto& e : st.dropped_dag_edges) {
+    edges.erase(e);
   }
   for (const auto& e : st.extra_edges) {
     edges.insert(e);
@@ -5084,12 +5593,21 @@ std::optional<std::vector<int>> InvertBlockOrder(
 
   const DepGraph target_graph = Analyze(scheduled_block, facts, mm, phase);
   const bool has_valid_pref = IsValidPermutation(preferred_order, n);
+  std::vector<PrecomputedUnitInfo> unit_info(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    const auto& pn = scheduled_block[static_cast<size_t>(i)].pn;
+    unit_info[static_cast<size_t>(i)].recognized = mm.IsRecognized(pn);
+    if (unit_info[static_cast<size_t>(i)].recognized) {
+      unit_info[static_cast<size_t>(i)].unit_use =
+          mm.UnitOf(mm.TypeOf(pn, phase), mm.AttrModeOf(pn));
+    }
+  }
 
   // Phase 1: Preference-respecting fast check.
   std::optional<std::vector<int>> fallback_verified_pref;
-  if (auto fast = TryFastCheckPreferenceOrder(scheduled_block, target_graph, facts, mm, phase,
-                                              live_at_end, preferred_order, preferred_adjacent,
-                                              has_valid_pref, &fallback_verified_pref);
+  if (auto fast = TryFastCheckPreferenceOrder(
+          scheduled_block, target_graph, unit_info, facts, mm, phase, live_at_end, preferred_order,
+          preferred_adjacent, has_valid_pref, &fallback_verified_pref);
       fast.has_value()) {
     return fast;
   }
@@ -5102,6 +5620,7 @@ std::optional<std::vector<int>> InvertBlockOrder(
   InvertBlockOrderContext ctx{
       .scheduled_block = scheduled_block,
       .target_graph = target_graph,
+      .unit_info = unit_info,
       .facts = facts,
       .mm = mm,
       .phase = phase,
@@ -5162,6 +5681,11 @@ std::optional<std::vector<int>> InvertBlockOrder(
   }
   ctx.check_pending_flush_artifacts = ctx.total_pending_mem_ops > 32;
   if (ctx.check_pending_flush_artifacts) {
+    for (int cons = 0; cons < n; ++cons) {
+      for (const Link& l : target_graph.log_links[static_cast<size_t>(cons)]) {
+        ctx.target_log_edges.insert({l.target, cons});
+      }
+    }
     ctx.no_cap_graph = AnalyzeWithoutPendingListFlushCap(scheduled_block, facts, mm, phase);
     for (int cons = 0; cons < n; ++cons) {
       for (const Link& l : ctx.no_cap_graph->log_links[static_cast<size_t>(cons)]) {
@@ -5413,9 +5937,9 @@ Insn::Kind ClassifyModelInsnKind(const RtlExpr& pat) {
   return Insn::Kind::kInsn;
 }
 
-}  // namespace
-
-ParsedSchedRegion ParseBlockForSchedModel(const RtlBasicBlock& blk, size_t block_idx, Phase phase) {
+ParsedSchedRegion ParseBlockForSchedModelImpl(
+    const RtlBasicBlock& blk, const absl::Span<const RtlPatternAndNotes>* pre_parsed,
+    size_t block_idx, Phase phase) {
   ParsedSchedRegion region;
   struct RawEntry {
     bool is_note = false;
@@ -5423,6 +5947,8 @@ ParsedSchedRegion ParseBlockForSchedModel(const RtlBasicBlock& blk, size_t block
     Insn insn;
     size_t orig_idx = 0;
   };
+  const bool use_pre_parsed =
+      (pre_parsed != nullptr && pre_parsed->size() == blk.instructions.size());
   std::vector<RawEntry> entries;
   entries.reserve(blk.instructions.size());
   for (size_t i = 0; i < blk.instructions.size(); ++i) {
@@ -5434,17 +5960,21 @@ ParsedSchedRegion ParseBlockForSchedModel(const RtlBasicBlock& blk, size_t block
       entries.push_back(std::move(e));
       continue;
     }
-    auto parsed = ParsePatternAndNotes(blk.instructions[i]);
-    if (!parsed.ok()) {
-      region.valid = false;
-      return region;
+    if (use_pre_parsed) {
+      e.insn.pn = (*pre_parsed)[i];
+    } else {
+      auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+      if (!parsed.ok()) {
+        region.valid = false;
+        return region;
+      }
+      e.insn.pn = std::move(*parsed);
     }
     if (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage &&
-        !parsed->has_explicit_call_fusage) {
-      parsed->has_explicit_call_fusage = true;
-      parsed->call_fusage = blk.rtl_insns[i].call_fusage;
+        !e.insn.pn.has_explicit_call_fusage) {
+      e.insn.pn.has_explicit_call_fusage = true;
+      e.insn.pn.call_fusage = blk.rtl_insns[i].call_fusage;
     }
-    e.insn.pn = std::move(*parsed);
     e.insn.kind = ClassifyModelInsnKind(e.insn.pn.pattern);
     entries.push_back(std::move(e));
   }
@@ -5522,6 +6052,18 @@ ParsedSchedRegion ParseBlockForSchedModel(const RtlBasicBlock& blk, size_t block
     region.sched_orig_indices.push_back(entries[i].orig_idx);
   }
   return region;
+}
+
+}  // namespace
+
+ParsedSchedRegion ParseBlockForSchedModel(const RtlBasicBlock& blk, size_t block_idx, Phase phase) {
+  return ParseBlockForSchedModelImpl(blk, /*pre_parsed=*/nullptr, block_idx, phase);
+}
+
+ParsedSchedRegion ParseBlockForSchedModelFromParsed(const RtlBasicBlock& blk,
+                                                    absl::Span<const RtlPatternAndNotes> parsed_blk,
+                                                    size_t block_idx, Phase phase) {
+  return ParseBlockForSchedModelImpl(blk, &parsed_blk, block_idx, phase);
 }
 
 }  // namespace rom_nom_nom::lifter::sched_model

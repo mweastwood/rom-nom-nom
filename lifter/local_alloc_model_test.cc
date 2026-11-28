@@ -4,6 +4,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/btree_map.h"
@@ -88,8 +89,8 @@ class LocalAllocModelDifferentialTest : public ::testing::Test {
     for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
       std::optional<LocalBlockAllocModel> model = BuildSingleBlockLocalAllocModel(
           b, &out, liveness_cfg, mips_cfg, summary.live_at_any_block_start,
-          summary.pseudo_summaries, summary.pseudo_modes, summary.fp_op_pseudos,
-          summary.gr_or_mem_op_pseudos, /*bump_caller_saves_refs=*/false);
+          summary.pseudo_summaries, summary.pseudo_modes, summary.float_pseudo_reg_classes,
+          /*bump_caller_saves_refs=*/false);
       if (!model.has_value()) {
         continue;
       }
@@ -155,8 +156,8 @@ TEST_F(LocalAllocModelDifferentialTest, MatchesGccOnSingleBlockGprFprCopyPrefsAn
       AnalyzeCfgForMipsRegAlloc(check_out, liveness_cfg, mips_cfg);
   std::optional<LocalBlockAllocModel> model = BuildSingleBlockLocalAllocModel(
       0, &check_out, liveness_cfg, mips_cfg, summary.live_at_any_block_start,
-      summary.pseudo_summaries, summary.pseudo_modes, summary.fp_op_pseudos,
-      summary.gr_or_mem_op_pseudos, /*bump_caller_saves_refs=*/false);
+      summary.pseudo_summaries, summary.pseudo_modes, summary.float_pseudo_reg_classes,
+      /*bump_caller_saves_refs=*/false);
   ASSERT_TRUE(model.has_value());
   EXPECT_EQ(SimulateLocalBlockAlloc(*model, nullptr), 0);
   model->target_hr_by_pseudo[72] = 17;  // Wrong hard reg!
@@ -251,10 +252,278 @@ TEST_F(LocalAllocModelDifferentialTest, StratifiedCorpusParityAgainstLiveGccBloc
             << " pseudos_matched=" << pseudos_matched << "/" << pseudos_checked << "\n";
   ASSERT_GE(cases_checked, 40u);
   ASSERT_GT(pseudos_checked, 100u);
-  // Expect high exact forward parity against live GCC `block_alloc`.
+  // Expect near-exact forward parity against live GCC `block_alloc`
+  // (pure-forward `regclass.c` float model achieves 55/55 cases, 412/412 pseudos).
   const double match_rate =
       static_cast<double>(pseudos_matched) / static_cast<double>(pseudos_checked);
-  EXPECT_GE(match_rate, 0.95) << "pseudos_matched=" << pseudos_matched << "/" << pseudos_checked;
+  EXPECT_GE(match_rate, 0.99) << "pseudos_matched=" << pseudos_matched << "/" << pseudos_checked;
+}
+
+TEST_F(LocalAllocModelDifferentialTest, MatchesGccOnPreBlockAllocScratchesFfsSubregAndLoopMd) {
+  const CompilationProfile mips2_o2 = {.optimize_level = 2,
+                                       .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto verify_exact_gcc_parity = [&](const RtlControlFlowGraph& pre_cfg,
+                                     const CompilationProfile& profile, const char* label) {
+    ctx->BeginFunction("fuzz_reg_check");
+    hooks->ApplyCompilationProfile(profile);
+    regclass_init();
+    const SubfunctionBoundarySnapshot gcc_snap = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kBlockAlloc, pre_cfg, {}, profile.optimize_level, profile.c_flags);
+    const absl::btree_map<int, int> predicted = RunForwardLocalAllocModel(pre_cfg, profile);
+    absl::btree_map<int, int> actual;
+    for (const auto& [p, hr] : gcc_snap.post_state.sideband.reg_renumber) {
+      if (p >= kFirstPseudoRegister && hr >= 0) {
+        actual[p] = hr;
+      }
+    }
+    EXPECT_EQ(predicted, actual) << "Pure-forward mismatch on " << label;
+  };
+
+  // Case 1: Pre-`block_alloc` `(clobber (scratch:SI))` on `movstrsi_internal`
+  // + `udivmodsi4` changes `next_qty` from 3 (`local-alloc.c:1491` `case 3` bug)
+  // to 10 (`qsort`), flipping `r77`/`r78` allocation (`r78=2, r77=3`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 77) (symbol_ref:SI (\"__dst\")))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 78) (symbol_ref:SI (\"__src\")))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (mem:BLK (reg:SI 77)) (mem:BLK (reg:SI 78))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) "
+        "(clobber (scratch:SI)) (use (const_int 16)) (use (const_int 4)) (use (const_int 0)) ] )");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 76) (udiv:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(set (reg/i:SI 2 v0) (umod:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    ReconstructRtlLiveness(&cfg, mips2_o2, {.reload_completed = false, .update_reg_notes = true});
+    verify_exact_gcc_parity(cfg, mips2_o2, "PreBlockAllocMovstrsiAndUdivmodsi4Scratches");
+  }
+
+  // Case 2: `ffssi2` `"=&d"` earlyclobber (`config/mips/mips.md:1597`,
+  // `local-alloc.c:1214-1215`) must NOT coalesce dying input `r77` with output
+  // `r78`, and allocates 2 scratch qtys alongside `r74`/`r75`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:DF 75) (mult:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 77) (mem:SI (symbol_ref:SI (\"__in\"))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 78) (ffs:SI (reg:SI 77))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"__out\"))) (reg:SI 78))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/v:DF 74) (mem:DF (plus:SI (reg:SI 0 argp) (const_int 16)))) "
+        "(expr_list:REG_EQUIV (mem:DF (plus:SI (reg:SI 0 argp) (const_int 16))) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (minus:DF (reg:DF 75) (reg/v:DF 74)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    ReconstructRtlLiveness(&cfg, mips2_o2, {.reload_completed = false, .update_reg_notes = true});
+    verify_exact_gcc_parity(cfg, mips2_o2, "Ffssi2EarlyClobberAndScratchQtys");
+  }
+
+  // Case 3: `SImode` pseudo `r74` written via `(subreg:SF (reg/v:SI 74) 0)` gets
+  // `pref = FP_REGS, alt = GR_REGS` (`regclass.c:857-858, 931-976`), so Pass 1
+  // rejects `$v0` for `r74`, giving `r77 -> $v0 (2)` and `r74 -> $v1 (3)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 77) (const_int 2147418112))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (subreg:SF (reg/v:SI 74) 0) (reg:SF 44 $f12))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (and:SI (reg/v:SI 74) (reg:SI 77)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    ReconstructRtlLiveness(&cfg, mips2_o2, {.reload_completed = false, .update_reg_notes = true});
+    verify_exact_gcc_parity(cfg, mips2_o2, "SubregSfOnSiPseudoPrefFpAltGr");
+  }
+
+  // Case 4: `smulsi3_highpart` outside loop with store inside `NOTE_INSN_LOOP_BEG`
+  // flips `pref_class` from `HI_REG` to `GR_REGS`, making `r77` eligible for
+  // `block_alloc` (contrast: without the loop note, `r77` is deferred to global).
+  {
+    RtlControlFlowGraph looped;
+    looped.pass = RtlPassKind::kLreg;
+    looped.rpo_blocks.resize(1);
+    looped.rpo_blocks[0].id = 0;
+    looped.rpo_blocks[0].AddPatternOnly("(set (reg:SI 82) (mem:SI (symbol_ref:SI (\"__a\"))))");
+    looped.rpo_blocks[0].AddPatternOnly("(set (reg:SI 96) (mem:SI (symbol_ref:SI (\"__b\"))))");
+    looped.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 77) (truncate:SI (lshiftrt:DI (mult:DI "
+        "(sign_extend:DI (reg:SI 82)) (sign_extend:DI (reg:SI 96))) (const_int 32)))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    looped.rpo_blocks[0].AddLoopNote(RtlLoopNoteKind::kLoopBeg);
+    looped.rpo_blocks[0].AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"__o\"))) (reg:SI 77))");
+    looped.rpo_blocks[0].AddLoopNote(RtlLoopNoteKind::kLoopEnd);
+    ReconstructRtlLiveness(&looped, mips2_o2,
+                           {.reload_completed = false, .update_reg_notes = true});
+    verify_exact_gcc_parity(looped, mips2_o2, "LoopWeightedSmulsi3HighpartBecomesLocal");
+
+    RtlControlFlowGraph flat;
+    flat.pass = RtlPassKind::kLreg;
+    flat.rpo_blocks.resize(1);
+    flat.rpo_blocks[0].id = 0;
+    flat.rpo_blocks[0].AddPatternOnly("(set (reg:SI 82) (mem:SI (symbol_ref:SI (\"__a\"))))");
+    flat.rpo_blocks[0].AddPatternOnly("(set (reg:SI 96) (mem:SI (symbol_ref:SI (\"__b\"))))");
+    flat.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 77) (truncate:SI (lshiftrt:DI (mult:DI "
+        "(sign_extend:DI (reg:SI 82)) (sign_extend:DI (reg:SI 96))) (const_int 32)))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    flat.rpo_blocks[0].AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"__o\"))) (reg:SI 77))");
+    ReconstructRtlLiveness(&flat, mips2_o2, {.reload_completed = false, .update_reg_notes = true});
+    verify_exact_gcc_parity(flat, mips2_o2, "FlatSmulsi3HighpartStaysLikelySpilled");
+  }
+}
+
+TEST(LocalAllocModelUnitTest, ScratchOnlyBlockSimulationPredictsFirstInsnEarlyclobberConflict) {
+  const CompilationProfile mips1_o2 = {.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(mips1_o2));
+
+  auto run_scratch_sim = [&](bool prepend_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].has_label = false;
+    if (prepend_insn) {
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (const_int 1))");
+    }
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) "
+        "(clobber (scratch:SI)) (use (const_int 16)) (use (const_int 4)) (use (const_int 0)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    RtlControlFlowGraph liveness_cfg = cfg;
+    ReconstructRtlLiveness(&liveness_cfg, mips1_o2,
+                           {.reload_completed = false,
+                            .update_reg_notes = true,
+                            .preserve_phantom_pseudos = true,
+                            .include_call_reg_notes = true});
+    cfg.sideband.basic_block_live_at_start = liveness_cfg.sideband.basic_block_live_at_start;
+    const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, liveness_cfg, mips_cfg);
+
+    // Default (`include_scratch_only_blocks = false`) skips scratch-only blocks.
+    EXPECT_FALSE(BuildSingleBlockLocalAllocModel(
+                     0, &cfg, liveness_cfg, mips_cfg, summary.live_at_any_block_start,
+                     summary.pseudo_summaries, summary.pseudo_modes,
+                     summary.float_pseudo_reg_classes,
+                     /*bump_caller_saves_refs=*/false, /*include_scratch_only_blocks=*/false)
+                     .has_value());
+
+    std::optional<LocalBlockAllocModel> model = BuildSingleBlockLocalAllocModel(
+        0, &cfg, liveness_cfg, mips_cfg, summary.live_at_any_block_start, summary.pseudo_summaries,
+        summary.pseudo_modes, summary.float_pseudo_reg_classes,
+        /*bump_caller_saves_refs=*/false, /*include_scratch_only_blocks=*/true);
+    EXPECT_TRUE(model.has_value());
+    absl::btree_map<std::pair<size_t, size_t>, int> scratch_hrs;
+    if (model.has_value()) {
+      SimulateLocalBlockAlloc(*model, /*custom_pass2_order=*/nullptr, /*sim_hr_out=*/nullptr,
+                              &scratch_hrs);
+    }
+    return scratch_hrs;
+  };
+
+  // First insn (`insn_number == 1`, `local-alloc.c:1412-1417` never writes
+  // `basic_block_live_at_start` into `regs_live_at[1]`): the 4 `movstrsi_internal`
+  // scratches (`birth=1, death=3`) receive `$2, $3, $4, $5`, colliding with
+  // dying inputs `$4 a0` and `$5 a1`.
+  const auto first_insn = run_scratch_sim(/*prepend_insn=*/false);
+  ASSERT_EQ(first_insn.size(), 4u);
+  EXPECT_EQ(first_insn.at({0, 1}), 2);
+  EXPECT_EQ(first_insn.at({0, 2}), 3);
+  EXPECT_EQ(first_insn.at({0, 3}), 4);
+  EXPECT_EQ(first_insn.at({0, 4}), 5);
+
+  // Second insn (`insn_number == 2`, `regs_live_at[3]` already recorded
+  // `$4`/`$5` live after insn 0): scratches (`birth=3, death=5`) avoid `$4`/`$5`
+  // and receive `$2, $3, $6, $7`.
+  const auto second_insn = run_scratch_sim(/*prepend_insn=*/true);
+  ASSERT_EQ(second_insn.size(), 4u);
+  EXPECT_EQ(second_insn.at({1, 1}), 2);
+  EXPECT_EQ(second_insn.at({1, 2}), 3);
+  EXPECT_EQ(second_insn.at({1, 3}), 6);
+  EXPECT_EQ(second_insn.at({1, 4}), 7);
+}
+
+TEST(LocalAllocModelUnitTest, PreParsedInsnsAndFastCounterMatchFullLocalBlockModel) {
+  const CompilationProfile mips2_o2 = {.optimize_level = 2,
+                                       .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(mips2_o2));
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kLreg;
+  cfg.sideband.max_regno = 76;
+  cfg.sideband.reg_renumber = {{72, 2}, {73, 3}, {74, 8}, {75, 9}};
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (xor:SI (reg:SI 72) (reg:SI 73)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 74) (reg:SI 72)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 75) (reg:SI 73)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  RtlControlFlowGraph liveness_cfg = cfg;
+  ReconstructRtlLiveness(&liveness_cfg, mips2_o2,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .preserve_phantom_pseudos = true,
+                          .include_call_reg_notes = true});
+  cfg.rpo_blocks = liveness_cfg.rpo_blocks;
+  cfg.sideband.basic_block_live_at_start = liveness_cfg.sideband.basic_block_live_at_start;
+  cfg.sideband.reg_n_refs = liveness_cfg.sideband.reg_n_refs;
+  cfg.sideband.reg_n_sets = liveness_cfg.sideband.reg_n_sets;
+  cfg.sideband.reg_n_deaths = liveness_cfg.sideband.reg_n_deaths;
+  cfg.sideband.reg_live_length = liveness_cfg.sideband.reg_live_length;
+  cfg.sideband.reg_n_calls_crossed = liveness_cfg.sideband.reg_n_calls_crossed;
+  const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, liveness_cfg, mips_cfg);
+
+  std::vector<RtlPatternAndNotes> pre_parsed;
+  for (const std::string& raw : liveness_cfg.rpo_blocks[0].instructions) {
+    auto pn = ParsePatternAndNotes(raw);
+    ASSERT_TRUE(pn.ok()) << pn.status();
+    pre_parsed.push_back(std::move(*pn));
+  }
+
+  std::optional<LocalBlockAllocModel> uncached = BuildSingleBlockLocalAllocModel(
+      0, &cfg, liveness_cfg, mips_cfg, summary.live_at_any_block_start, summary.pseudo_summaries,
+      summary.pseudo_modes, summary.float_pseudo_reg_classes, /*bump_caller_saves_refs=*/false);
+  std::optional<LocalBlockAllocModel> cached = BuildSingleBlockLocalAllocModel(
+      0, &cfg, liveness_cfg, mips_cfg, summary.live_at_any_block_start, summary.pseudo_summaries,
+      summary.pseudo_modes, summary.float_pseudo_reg_classes, /*bump_caller_saves_refs=*/false,
+      /*include_scratch_only_blocks=*/false, /*unclosed_qty_pseudos_out=*/nullptr, &pre_parsed);
+  ASSERT_TRUE(uncached.has_value());
+  ASSERT_TRUE(cached.has_value());
+  ASSERT_EQ(cached->qtys.size(), uncached->qtys.size());
+
+  absl::btree_map<int, int> map_uncached;
+  absl::btree_map<int, int> map_cached;
+  const int mis_uncached =
+      SimulateLocalBlockAlloc(*uncached, /*custom_pass2_order=*/nullptr, &map_uncached);
+  const int mis_cached_map =
+      SimulateLocalBlockAlloc(*cached, /*custom_pass2_order=*/nullptr, &map_cached);
+  const int mis_cached_fast =
+      SimulateLocalBlockAlloc(*cached, /*custom_pass2_order=*/nullptr, /*sim_hr_out=*/nullptr);
+  EXPECT_EQ(map_cached, map_uncached);
+  EXPECT_EQ(mis_cached_map, mis_uncached);
+  EXPECT_EQ(mis_cached_fast, mis_uncached);
+
+  // Negative check: corrupting a target hard reg causes identical nonzero
+  // mismatch count in both map-building and null-output fast paths.
+  ASSERT_TRUE(map_cached.contains(72));
+  cached->target_hr_by_pseudo[72] = (map_cached.at(72) == 14) ? 15 : 14;
+  absl::btree_map<int, int> bad_map;
+  const int bad_map_mis =
+      SimulateLocalBlockAlloc(*cached, /*custom_pass2_order=*/nullptr, &bad_map);
+  const int bad_fast_mis =
+      SimulateLocalBlockAlloc(*cached, /*custom_pass2_order=*/nullptr, /*sim_hr_out=*/nullptr);
+  EXPECT_GT(bad_map_mis, 0);
+  EXPECT_EQ(bad_fast_mis, bad_map_mis);
 }
 
 }  // namespace

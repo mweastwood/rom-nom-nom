@@ -95,7 +95,7 @@ class GlobalAllocModelDifferentialTest : public ::testing::Test {
     const RtlControlFlowGraph empty_greg;
     const GlobalAllocModel model = BuildGlobalAllocModel(
         out, liveness_cfg, empty_greg, mips_cfg, summary.pseudo_summaries, summary.pseudo_modes,
-        summary.fp_op_pseudos, summary.gr_or_mem_op_pseudos, summary.scratch_hard_regs);
+        summary.float_pseudo_reg_classes, summary.scratch_hard_regs);
 
     absl::btree_map<int, int> predicted;
     if (model.max_allocno > 0) {
@@ -195,7 +195,7 @@ TEST_F(GlobalAllocModelDifferentialTest, MatchesGccOnMultiBlockDiamondAndPreserv
   const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(out, liveness_cfg, mips_cfg);
   GlobalAllocModel model = BuildGlobalAllocModel(
       out, liveness_cfg, snap.post_state, mips_cfg, summary.pseudo_summaries, summary.pseudo_modes,
-      summary.fp_op_pseudos, summary.gr_or_mem_op_pseudos, summary.scratch_hard_regs);
+      summary.float_pseudo_reg_classes, summary.scratch_hard_regs);
   const std::vector<int> order = SortAllocnoOrder(model);
   EXPECT_EQ(SimulateGlobalAlloc(model, order, /*simulate_reload_spills=*/false).primary_mismatches,
             0);
@@ -310,6 +310,78 @@ TEST_F(GlobalAllocModelDifferentialTest, StratifiedCorpusParityAgainstLiveGccGlo
   const double match_rate =
       static_cast<double>(allocnos_matched) / static_cast<double>(allocnos_checked);
   EXPECT_GE(match_rate, 0.95) << "allocnos_matched=" << allocnos_matched << "/" << allocnos_checked;
+}
+
+TEST_F(GlobalAllocModelDifferentialTest, ParsedCfgCacheAndScoreOnlySimulationMatchFullModel) {
+  const std::string source =
+      "int ext_combine(int a, int b);\n"
+      "int mix_loop(const int* p, int n) {\n"
+      "  int i, s0 = 1, s1 = 2, s2 = 3, s3 = 4;\n"
+      "  for (i = 0; i < n; ++i) {\n"
+      "    int v = p[i];\n"
+      "    s0 += ext_combine(v, s1);\n"
+      "    s1 ^= s2 + v;\n"
+      "    s2 += s3 ^ i;\n"
+      "    s3 -= s0;\n"
+      "  }\n"
+      "  return s0 + s1 + s2 + s3;\n"
+      "}\n";
+  const std::vector<std::string> flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const FunctionCompilationTrace trace = hooks->TraceForwardCompilation(source, "mix_loop", flags);
+  bool found = false;
+  for (const SubfunctionBoundarySnapshot& snap : trace.subfunction_snapshots) {
+    if (snap.subfunction_id != SubfunctionId::kGlobalAlloc) {
+      continue;
+    }
+    found = true;
+    const CompilationProfile& profile = trace.stage0_input.profile;
+    RtlControlFlowGraph liveness_cfg = snap.pre_state;
+    ReconstructRtlLiveness(
+        &liveness_cfg, profile,
+        {.reload_completed = false, .update_reg_notes = true, .include_call_reg_notes = true});
+    const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(profile));
+    const MipsCfgRegAllocSummary summary =
+        AnalyzeCfgForMipsRegAlloc(snap.pre_state, liveness_cfg, mips_cfg);
+
+    const ParsedGlobalAllocCfg parsed_cache = ParseCfgForGlobalAllocModel(
+        snap.pre_state, liveness_cfg, mips_cfg, summary.scratch_hard_regs);
+    const GlobalAllocModel uncached = BuildGlobalAllocModel(
+        snap.pre_state, liveness_cfg, snap.post_state, mips_cfg, summary.pseudo_summaries,
+        summary.pseudo_modes, summary.float_pseudo_reg_classes, summary.scratch_hard_regs);
+    GlobalAllocModel cached = BuildGlobalAllocModel(
+        snap.pre_state, liveness_cfg, snap.post_state, mips_cfg, summary.pseudo_summaries,
+        summary.pseudo_modes, summary.float_pseudo_reg_classes, summary.scratch_hard_regs,
+        &parsed_cache);
+
+    ASSERT_GT(uncached.max_allocno, 0);
+    EXPECT_EQ(cached.max_allocno, uncached.max_allocno);
+    EXPECT_EQ(cached.allocno_reg, uncached.allocno_reg);
+    EXPECT_EQ(cached.pref_class, uncached.pref_class);
+    EXPECT_EQ(cached.alt_class, uncached.alt_class);
+    EXPECT_EQ(cached.target_hr, uncached.target_hr);
+
+    const std::vector<int> order = SortAllocnoOrder(cached);
+    const SimResult full_sim =
+        SimulateGlobalAlloc(uncached, order, /*simulate_reload_spills=*/false);
+    GlobalAllocSimScratch scratch;
+    const auto [pri_ok, sec_ok] = SimulateGlobalAllocScoreOnly(cached, order, &scratch,
+                                                               /*simulate_reload_spills=*/false);
+    EXPECT_EQ(pri_ok, full_sim.primary_mismatches);
+    EXPECT_EQ(sec_ok, full_sim.secondary_mismatches);
+    EXPECT_EQ(pri_ok, 0);
+    EXPECT_EQ(sec_ok, 0);
+
+    // Negative check: corrupting a target hard reg while reusing the same
+    // `GlobalAllocSimScratch` must match full simulation's nonzero mismatch count.
+    cached.target_hr[0] = (cached.target_hr[0] == 23) ? 22 : 23;
+    const SimResult bad_full = SimulateGlobalAlloc(cached, order, /*simulate_reload_spills=*/false);
+    const auto [pri_bad, sec_bad] = SimulateGlobalAllocScoreOnly(cached, order, &scratch,
+                                                                 /*simulate_reload_spills=*/false);
+    EXPECT_EQ(pri_bad, bad_full.primary_mismatches);
+    EXPECT_EQ(sec_bad, bad_full.secondary_mismatches);
+    EXPECT_GT(pri_bad + sec_bad, 0);
+  }
+  EXPECT_TRUE(found);
 }
 
 }  // namespace
