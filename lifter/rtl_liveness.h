@@ -14,9 +14,16 @@ struct RtlLivenessOptions {
   // - When `true` (post-reload RTL, e.g., `.09.greg`..`.12.dbr`), `$0` is
   //   hardwired zero, `$30` is fixed/exit-live only when
   //   `cfg->sideband.frame_pointer_needed == true` (otherwise allocated as
-  //   ordinary callee-saved `s8`), and `epilogue_delay_pattern` / `(return)`
-  //   exit blocks are honored.
+  //   ordinary callee-saved `s8`), and `(return)` exit blocks are honored.
   bool reload_completed = false;
+
+  // When `true` (default, and ONLY honored when `reload_completed == true` and
+  // `cfg->pass == RtlPassKind::kDbr`), models `cfg->sideband.epilogue_delay_pattern`
+  // (`reorg.c:3156-3222`, `current_function_epilogue_delay_list`) as executing at
+  // non-`(return)` function exits. Pre-reload (`reload_completed == false`) and
+  // pre-`reorg` passes (`kGreg`/`kSched2`/`kJump2`) never parse or consult
+  // `epilogue_delay_pattern`.
+  bool include_epilogue_delay_slot = true;
 
   // When `true`, synthesizes per-instruction `REG_DEAD` and `REG_UNUSED` notes
   // (at `profile.optimize_level > 0`, mirroring `flow.c:propagate_block` with
@@ -35,18 +42,24 @@ struct RtlLivenessOptions {
   // `reg_n_deaths`, and `reg_live_length` cleared to `0` (absent).
   // When `true` (for post-`combine` stages `.06.combine`..`.08.lreg` where
   // `combine.c:56` eliminated all RTL occurrences of a temporary after
-  // `flow_analysis`), preserves incoming unallocated phantom pseudos
-  // (`r >= kMipsFirstPseudoRegister`, `reg_renumber` absent, `reg_n_refs > 0`,
-  // `reg_n_sets == 0`, zero RTL occurrences) along with their `reg_n_refs`,
-  // `reg_n_deaths`, `reg_live_length`, and `max_regno` bound.
+  // `flow_analysis`), deterministically preserves incoming unallocated phantom
+  // pseudos (`r >= kMipsFirstPseudoRegister`, `reg_renumber` absent,
+  // `reg_n_refs > 0`, `reg_n_sets == 0`, zero RTL occurrences) along with their
+  // `reg_n_refs`, `reg_n_deaths`, `reg_live_length`, and `max_regno` bound.
   bool preserve_phantom_pseudos = false;
 
-  // When `true` (at `profile.optimize_level > 0` with `reload_completed == false`,
-  // i.e. `.08.lreg` / `.07.greg` entering `global_alloc`), applies the post-`flow`
-  // `reg_live_length` updates performed by `sched.c:schedule_insns`
-  // (`sched_reg_live_length` when `ParsedCompilerFlags::RunsSched1()` is true)
-  // and `local-alloc.c:update_equiv_regs` (`reg_live_length[r] *= 2` on
-  // single-set `REG_EQUIV` definitions).
+  // Post-`flow` `reg_live_length` overlays (applied only when
+  // `profile.optimize_level > 0` and `reload_completed == false`):
+  // - `apply_sched1_live_length`: recomputes `reg_live_length` via
+  //   `sched.c:3191-3228, 3855-3872, 4915-4947` (`sched_reg_live_length`) when
+  //   `ParsedCompilerFlags::RunsSched1()` is true.
+  // - `apply_local_alloc_equiv_live_length`: applies `local-alloc.c:990-1000,
+  //   1019-1064` (`update_equiv_regs` `reg_live_length[r] *= 2` on single-set
+  //   `REG_EQUIV` definitions, excluding retroactive same-block store notes).
+  // - `apply_post_sched_and_equiv_live_length`: shorthand enabling both overlays
+  //   (for `.08.lreg` entering `global_alloc`).
+  bool apply_sched1_live_length = false;
+  bool apply_local_alloc_equiv_live_length = false;
   bool apply_post_sched_and_equiv_live_length = false;
 
   // When `true` (with `update_reg_notes == true` at `profile.optimize_level > 0`),

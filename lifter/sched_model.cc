@@ -1196,8 +1196,10 @@ MachineModel MachineModel::FromProfile(const CompilationProfile& profile) {
     }
   }
 
-  // `config/mips/elf64.h:26` (`MIPS_ISA_DEFAULT 3`) + `CC1_SPEC` defaults.
-  mm.mips_isa_ = (cc1_isa != 0) ? cc1_isa : 3;
+  // KMC GCC 2.7.2 (`tm.h:7` -> `config/mips/gnu.h`) does not define
+  // `MIPS_ISA_DEFAULT`, so `config/mips/mips.c:3160-3166` defaults `mips_isa`
+  // to `1` (`PROCESSOR_R3000` at `mips.c:3195-3204`) when `-mips*` is omitted.
+  mm.mips_isa_ = (cc1_isa != 0) ? cc1_isa : 1;
   if (cc1_isa == 3 || cc1_isa == 4) {
     mm.target_64bit_ = true;
     mm.target_float64_ = (!has_msingle_float && !has_m4650);
@@ -2527,7 +2529,7 @@ DepGraph Analyze(absl::Span<const Insn> block, const RegFacts& facts, const Mach
 }
 
 // =============================================================================
-// 5. Schedule (`sched.c:1100-1500, 2373-2704, 3144-3940`)
+// 5. Schedule (`sched.c:1100-1500, 2373-2704, 3144-3939`)
 // =============================================================================
 
 namespace {
@@ -2599,6 +2601,7 @@ class ListScheduler {
 
   // Tail pinning & priority computation (`sched.c:3293-3377`). Returns `last_tail`.
   int InitTailPinningAndPriorities(std::vector<int>* ready) {
+    InitActivePrefixFlowLinks();
     ready->reserve(static_cast<size_t>(n_));
     int last_tail = -1;
     int idx = n_ - 1;
@@ -2895,6 +2898,78 @@ class ListScheduler {
         log_links_[static_cast<size_t>(insn_idx)].begin(), Link{.target = elem_idx, .kind = kind});
   }
 
+  // Dynamically binds each skipped block-0 prefix definition (`sched.c:3197-3214`)
+  // to its exact `flow.c:2076-2092` first following consumer in `block_ptrs_`
+  // (candidate order), stopping at any intervening write or call clobber.
+  void InitActivePrefixFlowLinks() {
+    active_prefix_links_.clear();
+    if (phase_ != Phase::kSched1) {
+      return;
+    }
+    bool any_prefix = false;
+    for (int i = 0; i < n_; ++i) {
+      if (!InsnAt(i).prefix_flow_links.empty()) {
+        any_prefix = true;
+        break;
+      }
+    }
+    if (!any_prefix) {
+      return;
+    }
+    active_prefix_links_.resize(static_cast<size_t>(n_));
+    absl::btree_set<int> resolved_prefix_indices;
+    absl::btree_set<int> killed_regs;
+    for (int i = 0; i < n_; ++i) {
+      const Insn& insn = InsnAt(i);
+      for (const Insn::PrefixFlowLink& pl : insn.prefix_flow_links) {
+        if (pl.prefix_idx >= 0 && pl.def_reg >= 0 && !killed_regs.contains(pl.def_reg) &&
+            resolved_prefix_indices.insert(pl.prefix_idx).second) {
+          active_prefix_links_[static_cast<size_t>(i)].push_back(&pl);
+        }
+      }
+      auto kill_def = [&](const RtlExpr& elem) {
+        if ((elem.op != RtlOp::kSet && elem.op != RtlOp::kClobber) || elem.children.empty()) {
+          return;
+        }
+        const RtlExpr* d = &elem.children[0];
+        if (d->op == RtlOp::kMem) {
+          return;
+        }
+        while ((d->op == RtlOp::kSubreg || d->op == RtlOp::kStrictLowPart ||
+                d->op == RtlOp::kZeroExtract || d->op == RtlOp::kSignExtract) &&
+               !d->children.empty()) {
+          d = &d->children[0];
+        }
+        if (d->op == RtlOp::kReg && !d->IsArgPointerReg() && d->RegNo() >= 0) {
+          const int r = d->RegNo();
+          if (r < kMipsFirstPseudoRegister) {
+            const int nr = std::max(1, mm_.HardRegNRegs(r, d->mode));
+            for (int k = 0; k < nr; ++k) {
+              killed_regs.insert(r + k);
+            }
+          } else {
+            killed_regs.insert(r);
+          }
+        }
+      };
+      const RtlExpr& pat = insn.pn.pattern;
+      if (pat.op == RtlOp::kParallel) {
+        for (const RtlExpr& ch : pat.children) {
+          kill_def(ch);
+        }
+      } else {
+        kill_def(pat);
+      }
+      if (insn.kind == Insn::Kind::kCall) {
+        for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+          if (mm_.CallUsed(r)) {
+            killed_regs.insert(r);
+          }
+        }
+      }
+    }
+  }
+
   int ComputePriority(int insn_idx) {
     // Mirrors `sched.c:1424-1500`.
     if (insn_priority_[static_cast<size_t>(insn_idx)] > 0) {
@@ -2914,6 +2989,30 @@ class ListScheduler {
         max_pri = prev_pri;
       }
       insn_ref_count_[static_cast<size_t>(l.target)] += 1;
+    }
+    // `flow.c:2076-2092`, `sched.c:1435, 1488-1495, 3191-3215`: pre-existing
+    // `flow` `LOG_LINKS` pointing to skipped block-0 parameter-copy prefix
+    // insns contribute `priority(prefix) + insn_cost(prefix, kTrue, insn) - 1`
+    // and `prepare_unit(insn_unit(prefix))` (once per unique prefix insn).
+    if (phase_ == Phase::kSched1 && !active_prefix_links_.empty()) {
+      for (const Insn::PrefixFlowLink* pl : active_prefix_links_[static_cast<size_t>(insn_idx)]) {
+        if (!mm_.IsRecognized(pl->pn)) {
+          continue;
+        }
+        const int p_cost = insn_recognized_[static_cast<size_t>(insn_idx)]
+                               ? std::max(1, mm_.ResultReadyCost(pl->pn, phase_))
+                               : 1;
+        const int prev_pri = 1 + p_cost - 1;
+        if (prev_pri > max_pri) {
+          max_pri = prev_pri;
+        }
+        if (pl->prefix_idx >= 0 && prepared_prefix_indices_.insert(pl->prefix_idx).second) {
+          const UnitUse pu = mm_.UnitOf(mm_.TypeOf(pl->pn, phase_), mm_.AttrModeOf(pl->pn));
+          if (pu.unit >= 0 && pu.unit < kNumFunctionUnits) {
+            unit_n_insns_[static_cast<size_t>(pu.unit)] += 1;
+          }
+        }
+      }
     }
     const int unit = insn_unit_use_[static_cast<size_t>(insn_idx)].unit;
     if (unit >= 0 && unit < kNumFunctionUnits) {
@@ -3085,6 +3184,8 @@ class ListScheduler {
   std::array<std::vector<int>, kInsnQueueSize> insn_queue_;
   int last_scheduled_insn_ = -1;
   FastRegSet bb_live_regs_;
+  std::vector<std::vector<const Insn::PrefixFlowLink*>> active_prefix_links_;
+  absl::btree_set<int> prepared_prefix_indices_;
 };
 
 // Phase 2 of `InvertBlockOrder`: forced reverse replay tracking `last_cmp[u][v]`
@@ -4172,6 +4273,11 @@ VerifyOutcome VerifyCandidateOrder(absl::Span<const Insn> scheduled_block,
                                    const absl::btree_set<int>& live_at_end) {
   const int n = static_cast<int>(scheduled_block.size());
   if (phase == Phase::kSched2 && HasMidBlockSched2NoopSelfMove(scheduled_block, cand)) {
+    return {};
+  }
+  // `flow.c:447-452`: a `JUMP_INSN` always ends its basic block; placing any
+  // instruction after it splits the block on forward replay.
+  if (n > 0 && scheduled_block.back().kind == Insn::Kind::kJump && cand.back() != n - 1) {
     return {};
   }
   std::vector<const Insn*> pre_ptrs(static_cast<size_t>(n));
@@ -5419,13 +5525,13 @@ void SeedConflictRefinementWorklists(const InvertBlockOrderContext& ctx,
     st.use_pref_rank = true;
     queues->Enqueue(ctx, std::move(st));
   }
-  // Mirrors `sched.c:1740, 1748` (`pending_lists_length > 32`) for BOTH
-  // `kSched1` and `kSched2` even without a valid `preferred_order`: when
-  // Phase 3 failed on a `> 32`-memory block containing pure flush-cap
-  // artifact edges, seed Phase 4 with `no_cap` states (dropping all pure
-  // flush edges) and flush-dissolution / store-hub transfer candidates.
-  if (ctx.check_pending_flush_artifacts && relax.pref_relaxed_flush_edges.empty() &&
-      ctx.no_cap_graph.has_value()) {
+  // Mirrors `sched.c:1740-1748` (`pending_lists_length > 32`) for BOTH
+  // `kSched1` and `kSched2` regardless of whether `preferred_order` relaxed
+  // flush edges: when Phase 3 failed on a `> 32`-memory block containing pure
+  // flush-cap artifact edges, seed `fallback_worklist` with identity-ranked
+  // `no_cap` states (dropping all pure flush edges) and flush-dissolution
+  // candidates so a conflicting soft preference cannot hide a valid preimage.
+  if (ctx.check_pending_flush_artifacts && ctx.no_cap_graph.has_value()) {
     absl::btree_set<std::pair<int, int>> all_pending_flush_edges;
     for (const auto& [u, v] : ctx.dag_edges) {
       if (ctx.IsPurePendingFlushArtifact(u, v)) {
@@ -5448,10 +5554,10 @@ void SeedConflictRefinementWorklists(const InvertBlockOrderContext& ctx,
       ConflictSearchState nc_clean;
       nc_clean.dropped_dag_edges = all_pending_flush_edges;
       nc_clean.use_soft_adj = true;
-      // When `preferred_order` did not request inverting any flush edge,
-      // keep no-cap flush-dissolution states in `fallback_worklist`
-      // (`use_pref_rank = false`) so they never preempt preference-guided
-      // conflict refinement when a preference-preserving preimage exists.
+      // Keep identity-ranked no-cap flush-dissolution states in
+      // `fallback_worklist` (`use_pref_rank = false`) whenever `preferred_order`
+      // is valid so they never preempt preference-guided conflict refinement
+      // when a preference-preserving preimage exists.
       nc_clean.use_pref_rank = !ctx.has_valid_pref;
       const std::vector<int>& nc_ranks = nc_clean.use_pref_rank ? ctx.pref_rank : ctx.identity_rank;
       if (!phase3_cand.empty()) {
@@ -5569,6 +5675,33 @@ std::optional<std::vector<int>> RunConflictDrivenRefinementBfs(
         ConflictSearchState nxt = cur;
         nxt.extra_edges.insert(conflict_edge);
         queues.Enqueue(ctx, std::move(nxt));
+      }
+      // `flow.c:2076-2092`, `sched.c:1488, 3191-3215`: when `competitor` and
+      // `target` share a skipped block-0 prefix definition, placing `target`
+      // ahead of `competitor` transfers the `flow` `LOG_LINK` priority boost.
+      if (ctx.phase == Phase::kSched1 &&
+          !ctx.scheduled_block[static_cast<size_t>(outcome.competitor)].prefix_flow_links.empty() &&
+          !ctx.scheduled_block[static_cast<size_t>(outcome.target)].prefix_flow_links.empty()) {
+        bool shared_prefix = false;
+        for (const auto& cpl :
+             ctx.scheduled_block[static_cast<size_t>(outcome.competitor)].prefix_flow_links) {
+          for (const auto& tpl :
+               ctx.scheduled_block[static_cast<size_t>(outcome.target)].prefix_flow_links) {
+            if (cpl.prefix_idx >= 0 && cpl.prefix_idx == tpl.prefix_idx) {
+              shared_prefix = true;
+              break;
+            }
+          }
+          if (shared_prefix) {
+            break;
+          }
+        }
+        if (shared_prefix && !edges.contains(reverse_edge)) {
+          ConflictSearchState nxt = cur;
+          nxt.extra_edges.erase(conflict_edge);
+          nxt.extra_edges.insert(reverse_edge);
+          queues.Enqueue(ctx, std::move(nxt));
+        }
       }
       queues.EnqueueCallBugRelaxations(ctx, cur, outcome.competitor);
       queues.EnqueueCallBugRelaxations(ctx, cur, outcome.target);
@@ -5741,6 +5874,17 @@ std::optional<std::vector<int>> InvertBlockOrder(
   }
   if (fallback_verified_pref.has_value()) {
     return fallback_verified_pref;
+  }
+  // `preferred_order` and `preferred_adjacent` are soft biases; never let a
+  // conflicting soft preference exhaust `kMaxConflictRefinements` and mask a
+  // valid right-inverse (`sched.c:3144-3939`).
+  if (has_valid_pref) {
+    return InvertBlockOrder(scheduled_block, facts, mm, phase, live_at_end,
+                            /*preferred_order=*/{}, preferred_adjacent);
+  }
+  if (!preferred_adjacent.empty()) {
+    return InvertBlockOrder(scheduled_block, facts, mm, phase, live_at_end,
+                            /*preferred_order=*/{}, /*preferred_adjacent=*/{});
   }
   return std::nullopt;
 }
@@ -5915,8 +6059,11 @@ Insn::Kind ClassifyModelInsnKind(const RtlExpr& pat) {
   auto is_call_expr = [](const RtlExpr& e) {
     return e.op == RtlOp::kCall || (e.op == RtlOp::kSet && e.SetSrc().op == RtlOp::kCall);
   };
+  // `config/mips/mips.md:5928-5941` (`return` / `return_internal`),
+  // `emit-rtl.c:2709` (`emit_jump_insn`), `flow.c:447-452`: `(return)` and
+  // `(parallel [(return) (use (reg:SI 31))])` are `JUMP_INSN`s.
   auto is_jump_expr = [](const RtlExpr& e) {
-    return e.op == RtlOp::kSet && e.SetDest().op == RtlOp::kPc;
+    return e.op == RtlOp::kReturn || (e.op == RtlOp::kSet && e.SetDest().op == RtlOp::kPc);
   };
   if (is_call_expr(pat)) {
     return Insn::Kind::kCall;
@@ -6050,6 +6197,102 @@ ParsedSchedRegion ParseBlockForSchedModelImpl(
     pending_barriers.clear();
     region.sched_block.push_back(std::move(cur));
     region.sched_orig_indices.push_back(entries[i].orig_idx);
+  }
+
+  // `flow.c:2076-2092`, `sched.c:1451-1497, 3191-3215`: attach each block-0
+  // skipped parameter-copy prefix definition reaching the end of the prefix
+  // onto every `sched_block` reader of `def_reg` so `ListScheduler` can bind
+  // exact first-reader `LOG_LINKS` dynamically in candidate order.
+  if (phase == Phase::kSched1 && block_idx == 0 && head > 0 && !region.sched_block.empty()) {
+    auto has_asm_operands = [](const auto& self, const RtlExpr& e) -> bool {
+      if (e.op == RtlOp::kAsmOperands) {
+        return true;
+      }
+      for (const RtlExpr& ch : e.children) {
+        if (self(self, ch)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    absl::btree_map<int, Insn::PrefixFlowLink> live_prefix_defs;
+    absl::btree_set<int> consumed_or_killed_in_prefix;
+    for (size_t rev = head; rev > 0; --rev) {
+      const size_t p = rev - 1;
+      if (entries[p].is_note) {
+        continue;
+      }
+      const RtlExpr& pat = entries[p].insn.pn.pattern;
+      if (pat.op != RtlOp::kSet || pat.children.size() < 2) {
+        continue;
+      }
+      const RtlExpr* dst = &pat.SetDest();
+      while (dst->op == RtlOp::kSubreg && !dst->children.empty()) {
+        dst = &dst->children[0];
+      }
+      if (dst->op == RtlOp::kReg && !dst->IsArgPointerReg() && dst->RegNo() >= 0) {
+        const int r = dst->RegNo();
+        if (!consumed_or_killed_in_prefix.contains(r)) {
+          live_prefix_defs[r] = Insn::PrefixFlowLink{
+              .prefix_idx = static_cast<int>(p), .def_reg = r, .pn = entries[p].insn.pn};
+          consumed_or_killed_in_prefix.insert(r);
+        }
+      }
+      auto mark_src_consumed = [&](const auto& self, const RtlExpr& e) -> void {
+        if (e.op == RtlOp::kReg && !e.IsArgPointerReg() && e.RegNo() >= 0) {
+          consumed_or_killed_in_prefix.insert(e.RegNo());
+          return;
+        }
+        for (const RtlExpr& ch : e.children) {
+          self(self, ch);
+        }
+      };
+      mark_src_consumed(mark_src_consumed, pat.SetSrc());
+    }
+
+    if (!live_prefix_defs.empty()) {
+      for (Insn& insn : region.sched_block) {
+        absl::btree_set<int> read_regs;
+        auto mark_reads = [&](const auto& self, const RtlExpr& e) -> void {
+          if (e.op == RtlOp::kSet && e.children.size() == 2) {
+            if (e.SetDest().op == RtlOp::kMem && !e.SetDest().children.empty()) {
+              self(self, e.SetDest().children[0]);
+            } else if (e.SetDest().op != RtlOp::kReg && e.SetDest().op != RtlOp::kPc) {
+              self(self, e.SetDest());
+            }
+            self(self, e.SetSrc());
+            return;
+          }
+          if (e.op == RtlOp::kClobber) {
+            return;
+          }
+          if (e.op == RtlOp::kReg && !e.IsArgPointerReg() && e.RegNo() >= 0) {
+            read_regs.insert(e.RegNo());
+            return;
+          }
+          for (const RtlExpr& ch : e.children) {
+            self(self, ch);
+          }
+        };
+        mark_reads(mark_reads, insn.pn.pattern);
+        if (insn.kind == Insn::Kind::kCall) {
+          for (const RtlExpr& fu : insn.pn.call_fusage) {
+            if (fu.op == RtlOp::kUse) {
+              mark_reads(mark_reads, fu);
+            }
+          }
+        }
+        const bool is_asm = has_asm_operands(has_asm_operands, insn.pn.pattern);
+        for (int r : read_regs) {
+          if (r < kMipsFirstPseudoRegister && is_asm) {
+            continue;
+          }
+          if (const auto it = live_prefix_defs.find(r); it != live_prefix_defs.end()) {
+            insn.prefix_flow_links.push_back(it->second);
+          }
+        }
+      }
+    }
   }
   return region;
 }

@@ -2897,7 +2897,7 @@ TEST(ReconstructHardRegLivenessTest, StripStage0Jump2NoopMoveConsumedDeathsOnPoi
     return cfg;
   };
 
-  // Positive (`kDbr`, post-`jump2`): `jump.c:452-459` strips `REG_DEAD 2 v0`
+  // Positive (`kDbr`, post-`jump2`): `jump.c:452-458` strips `REG_DEAD 2 v0`
   // from `B1[3]` `(set (reg:SI 2 v0) (mem:SI (reg:SI 2 v0)))` because `B1[4]`
   // is a live branch reading `$v0` before label-less fallthrough `B2` setting
   // `$v0 = $v1` (in an unconditional jump delay slot).
@@ -2907,7 +2907,7 @@ TEST(ReconstructHardRegLivenessTest, StripStage0Jump2NoopMoveConsumedDeathsOnPoi
       TopLevelInsnHasNote(dbr_cfg.rpo_blocks[1].instructions[3], RtlMachineMode::kRegDead, 2))
       << dbr_cfg.rpo_blocks[1].instructions[3];
 
-  // Negative (`kSched2`, pre-`jump2`): before `jump2` runs (`toplev.c:3140-3143`),
+  // Negative (`kSched2`, pre-`jump2`): before `jump2` runs (`toplev.c:3140-3142`),
   // `B1[3]` retains its `REG_DEAD 2 v0` note.
   RtlControlFlowGraph sched2_cfg = make_cfg(RtlPassKind::kSched2);
   NormalizePostReloadHardRegNotes(&sched2_cfg, profile_o2);
@@ -3773,13 +3773,16 @@ TEST(ReconstructHardRegLivenessTest,
         << neg.rpo_blocks[1].instructions[0];
   }
 
-  // 2. `StripStage0Jump2NoopMoveConsumedDeaths` (`jump.c:452-459`):
+  // 2. `StripStage0Jump2NoopMoveConsumedDeaths` (`jump.c:427-463`):
   //    - Positive 1: non-arg call-clobbered FPR `$f10` with `REG_DEAD $f10`
   //      followed by `CALL` (with delay slot) and `(set $f10 $s3)` is stripped.
   //    - Positive 2: non-arg FPR `$f6` loaded from `CONST_DOUBLE` and consumed
   //      before `(set $f6 $s4)` is stripped.
-  //    - Negative: O32 call-arg GPR `$5 a1` read before direct `(set $5 $s0)`
-  //      (no intervening call clobber) retains `REG_DEAD $5`.
+  //    - Positive 3: straight-line O32 call-arg GPR `$5 a1` read before direct
+  //      `(set $5 $s0)` in the same `CODE_LABEL`-free run is stripped per
+  //      `jump.c:452-458`.
+  //    - Negative: placing a `CODE_LABEL` block boundary (`jump.c:453`) between
+  //      the read of `$5 a1` and `(set $5 $s0)` preserves `REG_DEAD $5`.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kDbr;
@@ -3812,9 +3815,9 @@ TEST(ReconstructHardRegLivenessTest,
         << cfg.rpo_blocks[0].instructions[5];
   }
   {
-    RtlControlFlowGraph neg_cfg;
-    neg_cfg.pass = RtlPassKind::kDbr;
-    neg_cfg.rpo_blocks = {
+    RtlControlFlowGraph pos_straight_cfg;
+    pos_straight_cfg.pass = RtlPassKind::kDbr;
+    pos_straight_cfg.rpo_blocks = {
         MakeBlock(0, false,
                   {
                       "(set (reg:SI 4 a0) (plus:SI (reg:SI 5 a1) (reg:SI 4 a0)))",
@@ -3826,10 +3829,34 @@ TEST(ReconstructHardRegLivenessTest,
                   },
                   {}),
     };
-    ReconstructPostDbrHardRegLivenessAndReturnUse(&neg_cfg, profile_o2);
-    EXPECT_TRUE(
-        TopLevelInsnHasNote(neg_cfg.rpo_blocks[0].instructions[0], RtlMachineMode::kRegDead, 5))
-        << neg_cfg.rpo_blocks[0].instructions[0];
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&pos_straight_cfg, profile_o2);
+    EXPECT_FALSE(TopLevelInsnHasNote(pos_straight_cfg.rpo_blocks[0].instructions[0],
+                                     RtlMachineMode::kRegDead, 5))
+        << pos_straight_cfg.rpo_blocks[0].instructions[0];
+  }
+  {
+    RtlControlFlowGraph neg_label_cfg;
+    neg_label_cfg.pass = RtlPassKind::kDbr;
+    neg_label_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 4 a0) (plus:SI (reg:SI 5 a1) (reg:SI 4 a0)))",
+                  },
+                  {1}),
+        MakeBlock(1, true,
+                  {
+                      "(set (reg:SI 5 a1) (reg:SI 16 s0))",
+                      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"ext_i\"))) "
+                      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&neg_label_cfg, profile_o2);
+    EXPECT_TRUE(TopLevelInsnHasNote(neg_label_cfg.rpo_blocks[0].instructions[0],
+                                    RtlMachineMode::kRegDead, 5))
+        << neg_label_cfg.rpo_blocks[0].instructions[0];
   }
 }
 
@@ -4004,7 +4031,7 @@ TEST(ReconstructHardRegLivenessTest,
      Stage0PinnedCallArgDefSuppressesSelfRmwDeadAndSubregPreservesDiModeDead) {
   const CompilationProfile o2_prof = MakeProfile(2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"});
 
-  // 1. Positive + Negative (`flow.c:2506-2515`, `sched.c:2872`,
+  // 1. Positive + Negative (`flow.c:2506-2513`, `sched.c:2872`,
   //    `Stage0DefReachesPinnedCallArgUse`):
   //    `$a0` is defined in `B0` and reaches both a `call_fusage` read in `B1`
   //    and a self-RMW `(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 1)))`
@@ -4357,6 +4384,388 @@ TEST(ReconstructHardRegLivenessTest,
     ASSERT_NE(a0_pos, std::string::npos) << st_insn;
     ASSERT_NE(mem_pos, std::string::npos) << st_insn;
     EXPECT_LT(a0_pos, mem_pos) << st_insn;
+  }
+}
+
+TEST(ReconstructHardRegLivenessTest,
+     NormalizePostReloadHardRegNotesSkipsMemInStructAndVolatileSpillDeadNotes) {
+  // Mirrors `function.c:667-728` (`assign_stack_local`) + `reload1.c:2352-2360`:
+  // compiler-allocated spill slots never carry `MEM_IN_STRUCT_P` (`mem/s`) or
+  // `MEM_VOLATILE_P` (`mem/v`). User stack-array / volatile stores must NOT
+  // produce `(REG_DEAD (mem/s ...))` or `(REG_DEAD (mem/v ...))` notes.
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto make_cfg = [](std::string_view mem_tag) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 128;
+    cfg.sideband.saved_gpr_regnos = {31};
+    cfg.sideband.saved_fpr_regnos = {52, 54, 56, 58, 60, 62};
+    const std::string slot =
+        "(" + std::string(mem_tag) + ":SF (plus:SI (reg:SI 29 sp) (const_int 28)))";
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -128)))",
+                      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))) (reg:SI 31 ra))",
+                      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 80))) (reg:DF 52 $f20))",
+                      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:DF 54 $f22))",
+                      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 96))) (reg:DF 56 $f24))",
+                      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 104))) (reg:DF 58 $f26))",
+                      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 112))) (reg:DF 60 $f28))",
+                      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 120))) (reg:DF 62 $f30))",
+                      "(set " + slot + " (reg:SF 44 $f12))",
+                      "(parallel[ (set (reg:SF 32 $f0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                      "(set (reg:SF 34 $f2) " + slot + ")",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 34 $f2))) "
+                      "(expr_list:REG_DEAD (reg:SF 34 $f2) (nil))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))))",
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 128)))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    return cfg;
+  };
+  auto has_mem_dead_note = [](const RtlControlFlowGraph& cfg) {
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("REG_DEAD (mem") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Positive: non-struct, non-volatile proven spill slot upgrades to `(REG_DEAD (mem:SF ...))`.
+  RtlControlFlowGraph pos = make_cfg("mem");
+  NormalizePostReloadHardRegNotes(&pos, prof);
+  EXPECT_TRUE(has_mem_dead_note(pos)) << pos.FormatSummary();
+
+  // Negative 1: `mem/s` (`MEM_IN_STRUCT_P`, e.g., local array element) does NOT.
+  RtlControlFlowGraph neg_struct = make_cfg("mem/s");
+  NormalizePostReloadHardRegNotes(&neg_struct, prof);
+  EXPECT_FALSE(has_mem_dead_note(neg_struct)) << neg_struct.FormatSummary();
+
+  // Negative 2: `mem/v` (`MEM_VOLATILE_P`) does NOT.
+  RtlControlFlowGraph neg_volatile = make_cfg("mem/v");
+  NormalizePostReloadHardRegNotes(&neg_volatile, prof);
+  EXPECT_FALSE(has_mem_dead_note(neg_volatile)) << neg_volatile.FormatSummary();
+}
+
+TEST(ReconstructHardRegLivenessTest,
+     NormalizePostReloadHardRegNotesSkipsSpillDeadNotesInCallFreeLeafWithoutCalleeSavedGprs) {
+  // Mirrors `global.c:904-1088` (`find_reg`) + `reload1.c:2309` (`alter_reg`):
+  // a call-free leaf that has not exhausted callee-saved GPRs (`$16..$23, $30`)
+  // cannot allocate reload GPR spill slots, whereas exhausting callee-saved GPRs
+  // enables Stage 0 `(REG_DEAD (mem:SI ...))` spill-slot upgrade.
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mcpu=r4000", "-Wa,-g"}};
+  auto make_cfg = [](bool exhaust_callee_saved_gprs) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 96;
+    if (exhaust_callee_saved_gprs) {
+      cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    }
+    std::vector<std::string> insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))",
+    };
+    if (exhaust_callee_saved_gprs) {
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))) (reg:SI 31 ra))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:SI 30 $fp))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 84))) (reg:SI 23 s7))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))) (reg:SI 22 s6))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 21 s5))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))) (reg:SI 20 s4))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 68))) (reg:SI 19 s3))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))) (reg:SI 18 s2))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 17 s1))");
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 16 s0))");
+    }
+    insns.push_back(
+        "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    insns.push_back(
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 8 t0)) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    insns.push_back("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))))");
+    insns.push_back(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 9 t1) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 9 t1) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    insns.push_back("(use (reg/i:SI 2 v0))");
+    insns.push_back("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, insns, {})};
+    return cfg;
+  };
+  auto has_mem_dead = [](const RtlControlFlowGraph& cfg) {
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("REG_DEAD (mem:SI") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Negative: call-free leaf without callee-saved GPRs does NOT upgrade to `REG_DEAD (mem:SI ...)`.
+  RtlControlFlowGraph leaf_out = make_cfg(/*exhaust_callee_saved_gprs=*/false);
+  NormalizePostReloadHardRegNotes(&leaf_out, prof);
+  EXPECT_FALSE(has_mem_dead(leaf_out)) << leaf_out.FormatSummary();
+
+  // Positive: when callee-saved GPRs are exhausted, big-endian spill slot `[sp+52]` upgrades.
+  RtlControlFlowGraph cs_out = make_cfg(/*exhaust_callee_saved_gprs=*/true);
+  NormalizePostReloadHardRegNotes(&cs_out, prof);
+  EXPECT_TRUE(has_mem_dead(cs_out)) << cs_out.FormatSummary();
+}
+
+TEST(ReconstructHardRegLivenessTest, NormalizeStage0CrossBankReloadOtherDeadNotes) {
+  // Mirrors `reload1.c:6102-6201, 6497` + `flow.c:2506-2513`: for a cross-bank
+  // `mtc1`/`fp_op`/`mfc1` reload triplet, Stage 0 moves `(REG_DEAD (reg:SF gpr))`
+  // from `mtc1` onto `fp_op` in operand order when the output GPR differs from
+  // the input GPR, and omits `(REG_DEAD gpr)` on in-place RMW (`dst_gpr == src_gpr`).
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  auto make_cfg = [](int out_gpr) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    const std::string out_reg = (out_gpr == 5) ? "(reg:SF 5 a1)" : "(reg:SF 7 a3)";
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SF 36 $f4) (reg:SF 7 a3)) "
+                      "(expr_list:REG_DEAD (reg:SF 7 a3) (nil))",
+                      "(set (reg:SF 36 $f4) (plus:SF (reg:SF 36 $f4) (reg:SF 44 $f12))) "
+                      "(expr_list:REG_DEAD (reg:SF 44 $f12) (nil))",
+                      "(set " + out_reg + " (reg:SF 36 $f4))",
+                      "(set (reg/i:SI 2 v0) (reg:SI " + std::to_string(out_gpr) +
+                          (out_gpr == 5 ? " a1))" : " a3))"),
+                      "(use (reg/i:SI 2 v0))",
+                  },
+                  {}),
+    };
+    return cfg;
+  };
+
+  // Positive: distinct output GPR (`a1 != a3`) moves `(REG_DEAD (reg:SF 7 a3))` onto `add.s`
+  // ahead of `(REG_DEAD (reg:SF 44 $f12))`.
+  {
+    RtlControlFlowGraph pos = make_cfg(/*out_gpr=*/5);
+    NormalizePostReloadHardRegNotes(&pos, prof);
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0], "(set (reg:SF 36 $f4) (reg:SF 7 a3))");
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[1],
+              "(set (reg:SF 36 $f4) (plus:SF (reg:SF 36 $f4) (reg:SF 44 $f12))) "
+              "(expr_list:REG_DEAD (reg:SF 7 a3) (expr_list:REG_DEAD (reg:SF 44 $f12) (nil)))");
+  }
+
+  // Negative (`flow.c:2506-2513`): in-place RMW (`a3 -> $f4 -> a3`) strips `(REG_DEAD a3)`
+  // from `mtc1` without attaching `(REG_DEAD a3)` onto `add.s`.
+  {
+    RtlControlFlowGraph neg = make_cfg(/*out_gpr=*/7);
+    NormalizePostReloadHardRegNotes(&neg, prof);
+    EXPECT_EQ(neg.rpo_blocks[0].instructions[0], "(set (reg:SF 36 $f4) (reg:SF 7 a3))");
+    EXPECT_EQ(neg.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SF 7 a3)"), std::string::npos)
+        << neg.FormatSummary();
+  }
+}
+
+TEST(ReconstructHardRegLivenessTest,
+     Stage0PrologueSaveDelaySlotCrossBankAndReorgShiftedLabelDeathStripping) {
+  const CompilationProfile prof = MakeProfile(2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"});
+  auto count_const_zero_dead = [](const std::string& insn_str) -> int {
+    auto parsed = ParsePatternAndNotes(insn_str);
+    if (!parsed.ok()) {
+      return 0;
+    }
+    const auto count_notes = [](const std::vector<RtlRegNote>& notes) {
+      int c = 0;
+      for (const RtlRegNote& n : notes) {
+        if (n.kind == RtlMachineMode::kRegDead && n.datum.IsConstInt() && n.datum.int_val == 0) {
+          ++c;
+        }
+      }
+      return c;
+    };
+    if (parsed->pattern.op == RtlOp::kSequence && parsed->pattern.children.size() == 2) {
+      auto slot = RtlPatternAndNotes::FromSequenceSubInsn(parsed->pattern.children[1]);
+      return slot.ok() ? count_notes(slot->reg_notes) : 0;
+    }
+    return count_notes(parsed->reg_notes);
+  };
+
+  // 1. Block 0 prologue saves (`toplev.c:3096-3103`, `function.c:5516-5537`,
+  //    `sched.c:3532-3585`), including a call delay-slot save, never carry
+  //    `REG_DEAD` (or `(const_int 0)`). Negative: a non-prologue dying store
+  //    into a pointer argument retains `REG_DEAD`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+                      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 16 s0))",
+                      "(set (mem:SI (reg:SI 4 a0)) (reg:SI 5 a1))",
+                      "(sequence [(call_insn (parallel[ (set (reg:SI 2 v0) "
+                      "(call (mem:SI (symbol_ref:SI (\"ext_fn\"))) (const_int 16))) "
+                      "(clobber (reg:SI 31 ra)) ] )) "
+                      "(insn (set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) "
+                      "(reg:SI 17 s1)))])",
+                      "(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))",
+                      "(set (reg:SI 17 s1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))",
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 32)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, prof);
+    EXPECT_FALSE(
+        TopLevelInsnHasNote(cfg.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 16))
+        << cfg.rpo_blocks[0].instructions[1];
+    EXPECT_TRUE(TopLevelInsnHasNote(cfg.rpo_blocks[0].instructions[2], RtlMachineMode::kRegDead, 5))
+        << cfg.rpo_blocks[0].instructions[2];
+    EXPECT_EQ(count_const_zero_dead(cfg.rpo_blocks[0].instructions[3]), 0)
+        << cfg.rpo_blocks[0].instructions[3];
+  }
+
+  // 2. Delay-slot cross-bank `mtc1` `(const_int 0)` stripping (`jump.c:452-458`,
+  //    `reload1.c:5641-6639`, `reorg.c:918-920`) + Stage 1 resolution skipping
+  //    `jump2`-consumed `$a3` in favor of self-RMW `$f0`.
+  auto make_cross_bank_slot_cfg = [](bool b1_has_label) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SF 36 $f4) (reg:SF 7 a3))",
+                      "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 5 a1) "
+                      "(const_int 0)) (label_ref L0) (pc)))) "
+                      "(insn (set (reg:SF 32 $f0) (minus:SF (reg:SF 32 $f0) (reg:SF 36 $f4))) "
+                      "(expr_list:REG_DEAD (const_int 0) (expr_list:REG_DEAD (const_int 0) "
+                      "(nil))))])",
+                  },
+                  {2, 1}),
+        MakeBlock(1, b1_has_label,
+                  {
+                      "(set (reg:SF 7 a3) (reg:SF 34 $f2))",
+                      "(set (reg:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 34 $f2)))",
+                  },
+                  {2}),
+        MakeBlock(2, true,
+                  {
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = make_cross_bank_slot_cfg(/*b1_has_label=*/false);
+    StripJump2NoopMoveConsumedDeaths(&pos, prof);
+    EXPECT_EQ(count_const_zero_dead(pos.rpo_blocks[0].instructions[1]), 1)
+        << pos.rpo_blocks[0].instructions[1];
+
+    RtlControlFlowGraph neg = make_cross_bank_slot_cfg(/*b1_has_label=*/true);
+    StripJump2NoopMoveConsumedDeaths(&neg, prof);
+    EXPECT_EQ(count_const_zero_dead(neg.rpo_blocks[0].instructions[1]), 2)
+        << neg.rpo_blocks[0].instructions[1];
+  }
+  {
+    auto make_unpacked_jump2 = [](bool b1_has_label) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kJump2;
+      cfg.rpo_blocks = {
+          MakeBlock(0, false,
+                    {
+                        "(set (reg:SF 36 $f4) (reg:SF 7 a3))",
+                        "(set (reg:SF 32 $f0) (minus:SF (reg:SF 32 $f0) (reg:SF 36 $f4))) "
+                        "(expr_list:REG_DEAD (const_int 0) (nil))",
+                        "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) "
+                        "(label_ref L0) (pc)))",
+                    },
+                    {2, 1}),
+          MakeBlock(1, b1_has_label,
+                    {
+                        "(set (reg:SF 7 a3) (reg:SF 34 $f2))",
+                        "(set (reg:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 34 $f2)))",
+                    },
+                    {2}),
+          MakeBlock(2, true,
+                    {
+                        "(use (reg/i:SF 32 $f0))",
+                        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                    },
+                    {}),
+      };
+      return cfg;
+    };
+    RtlControlFlowGraph pos = make_unpacked_jump2(/*b1_has_label=*/false);
+    ResolvePostReloadConstZeroRegDeadNotes(&pos, prof);
+    EXPECT_TRUE(
+        TopLevelInsnHasNote(pos.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 32))
+        << pos.rpo_blocks[0].instructions[1];
+    EXPECT_FALSE(
+        TopLevelInsnHasNote(pos.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 7))
+        << pos.rpo_blocks[0].instructions[1];
+
+    RtlControlFlowGraph neg = make_unpacked_jump2(/*b1_has_label=*/true);
+    ResolvePostReloadConstZeroRegDeadNotes(&neg, prof);
+    EXPECT_TRUE(TopLevelInsnHasNote(neg.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 7))
+        << neg.rpo_blocks[0].instructions[1];
+  }
+
+  // 3. `reorg.c:1594, 3506-3512, 3604` (`had_reorg_shifted_label` run boundary):
+  //    unlabeled `B1` whose leading insn was stolen into a branch delay slot
+  //    targeting `B2` (`insn/s`) acted as a `CODE_LABEL` during `jump2`.
+  auto make_reorg_shifted_cfg = [](bool has_stolen_slot) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    const std::string back_branch =
+        has_stolen_slot
+            ? "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 8 t0) (const_int 0)) "
+              "(label_ref L0) (pc)))) "
+              "(insn/s (set (reg:SI 5 a1) (reg:SI 16 s0)))])"
+            : "(set (pc) (if_then_else (ne:SI (reg:SI 8 t0) (const_int 0)) "
+              "(label_ref L0) (pc)))";
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 8 t0) (plus:SI (reg:SI 5 a1) (const_int 1))) "
+                      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+                  },
+                  {1}),
+        MakeBlock(1, false,
+                  {
+                      "(set (reg:SI 5 a1) (reg:SI 16 s0))",
+                  },
+                  {2}),
+        MakeBlock(2, true,
+                  {
+                      "(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (const_int -1)))",
+                      back_branch,
+                  },
+                  {2, 3}),
+        MakeBlock(3, false,
+                  {
+                      "(set (reg/i:SI 2 v0) (reg:SI 5 a1))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = make_reorg_shifted_cfg(/*has_stolen_slot=*/true);
+    StripJump2NoopMoveConsumedDeaths(&pos, prof);
+    EXPECT_TRUE(TopLevelInsnHasNote(pos.rpo_blocks[0].instructions[0], RtlMachineMode::kRegDead, 5))
+        << pos.rpo_blocks[0].instructions[0];
+
+    RtlControlFlowGraph neg = make_reorg_shifted_cfg(/*has_stolen_slot=*/false);
+    StripJump2NoopMoveConsumedDeaths(&neg, prof);
+    EXPECT_FALSE(
+        TopLevelInsnHasNote(neg.rpo_blocks[0].instructions[0], RtlMachineMode::kRegDead, 5))
+        << neg.rpo_blocks[0].instructions[0];
   }
 }
 

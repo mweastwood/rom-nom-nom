@@ -83,12 +83,29 @@ const Link* FindDepLink(const DepGraph& g, int insn_idx, int target_idx) {
 }
 
 TEST(SchedModelTest, MachineModelProfileUnitsAndBlockageRange) {
-  // 1. Default CPU resolution (`elf64.h:26`: `MIPS_ISA_DEFAULT = 3` -> `PROCESSOR_R4000`).
-  const MachineModel r4000 = MachineModel::FromProfile({.optimize_level = 2, .c_flags = {"-O2"}});
+  // 1. Default CPU resolution (`tm.h:7` -> `config/mips/gnu.h` leaves
+  //    `MIPS_ISA_DEFAULT` undefined, so `config/mips/mips.c:3160-3204` defaults
+  //    to `mips_isa = 1`, `PROCESSOR_R3000`).
+  const MachineModel default_o2 =
+      MachineModel::FromProfile({.optimize_level = 2, .c_flags = {"-O2"}});
+  EXPECT_EQ(default_o2.Cpu(), MipsCpu::kR3000);
+  EXPECT_EQ(default_o2.MipsIsa(), 1);
+  EXPECT_FALSE(default_o2.Target64Bit());
+  EXPECT_FALSE(default_o2.TargetFloat64());
+
+  const MachineModel r4000 =
+      MachineModel::FromProfile({.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}});
   EXPECT_EQ(r4000.Cpu(), MipsCpu::kR4000);
-  EXPECT_EQ(r4000.MipsIsa(), 3);
+  EXPECT_EQ(r4000.MipsIsa(), 2);
   EXPECT_FALSE(r4000.Target64Bit());
   EXPECT_FALSE(r4000.TargetFloat64());
+
+  const MachineModel mips3_default =
+      MachineModel::FromProfile({.optimize_level = 2, .c_flags = {"-O2", "-mips3"}});
+  EXPECT_EQ(mips3_default.Cpu(), MipsCpu::kR4000);
+  EXPECT_EQ(mips3_default.MipsIsa(), 3);
+  EXPECT_TRUE(mips3_default.Target64Bit());
+  EXPECT_TRUE(mips3_default.TargetFloat64());
 
   const MachineModel r3000 =
       MachineModel::FromProfile({.optimize_level = 2, .c_flags = {"-O2", "-mips1"}});
@@ -361,7 +378,7 @@ TEST(SchedModelTest, DeletesNonFinalNoopMovesPostReloadAndPreservesBlockEndNoop)
   EXPECT_EQ(post.rpo_blocks[0].instructions[1], "(set (reg/v:SI 5 a1) (reg:SI 5 a1))");
 }
 TEST(SchedModelTest, ClassifiesMulHighpartAsImulWithImuldivBlockage) {
-  const CompilationProfile r4000_profile = {2, {}, {}};
+  const CompilationProfile r4000_profile = {2, {"-O2", "-mips2", "-mcpu=r4000"}, {}};
   const MachineModel mm = MachineModel::FromProfile(r4000_profile);
   auto parsed = ParsePatternAndNotes(
       "(parallel[ (set (reg:SI 64 hi) (truncate:SI (lshiftrt:DI (mult:DI (zero_extend:DI (reg:SI 2 "
@@ -374,6 +391,15 @@ TEST(SchedModelTest, ClassifiesMulHighpartAsImulWithImuldivBlockage) {
   EXPECT_EQ(u.unit, 1);  // `imuldiv` unit
   EXPECT_EQ(u.min_blockage, 3);
   EXPECT_EQ(u.max_blockage, 69);
+
+  const MachineModel r3000 = MachineModel::FromProfile({2, {"-O2"}, {}});
+  EXPECT_EQ(r3000.ResultReadyCost(*parsed, Phase::kSched2), 12);
+  const UnitUse u_r3k =
+      r3000.UnitOf(r3000.TypeOf(*parsed, Phase::kSched2), r3000.AttrModeOf(*parsed));
+  EXPECT_EQ(u_r3k.unit, 1);
+  EXPECT_EQ(u_r3k.ready, 12);
+  EXPECT_EQ(u_r3k.issue, 12);
+  EXPECT_EQ(u_r3k.max_blockage, 69);
 }
 TEST(SchedModelTest, StopsBlock0ParamPinningAtCombineNarrowArgCopyAndOmitsCallRegNotes) {
   RtlControlFlowGraph pre;
@@ -1612,6 +1638,393 @@ TEST(SchedModelTest, PrecomputedLivenessAndParsedBlockMatchFromCfgParity) {
       EXPECT_EQ(r_fast.sched_block[i].kind, r_base.sched_block[i].kind);
       EXPECT_EQ(r_fast.sched_block[i].pn.pattern, r_base.sched_block[i].pn.pattern);
     }
+  }
+}
+
+TEST(SchedModelTest, ClassifyReturnParallelAsJumpAndPinToTail) {
+  const CompilationProfile prof{.optimize_level = 2,
+                                .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+
+  // Positive 1 (`config/mips/mips.md:5928-5941`, `emit-rtl.c:2709`,
+  // `flow.c:447-452`): both `(parallel [(return) (use (reg:SI 31 ra))])` and
+  // bare `(return)` are classified as `Insn::Kind::kJump` and pinned to the
+  // block tail even when `preferred_order` asks to place another insn after them.
+  {
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    blk.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 5 a1)))");
+    blk.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    blk.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 0, Phase::kSched2);
+    ASSERT_TRUE(reg.valid);
+    ASSERT_EQ(reg.sched_block.size(), 4u);
+    EXPECT_EQ(reg.sched_block[0].kind, Insn::Kind::kInsn);
+    EXPECT_EQ(reg.sched_block[3].kind, Insn::Kind::kJump);
+
+    // Preferred order deliberately puts `t0` AFTER the terminating `(return)`.
+    const std::vector<int> bad_pref = {1, 2, 3, 0};
+    const std::optional<std::vector<int>> inv = InvertBlockOrder(
+        reg.sched_block, RegFacts{}, mm, Phase::kSched2, /*live_at_end=*/{2, 31}, bad_pref);
+    ASSERT_TRUE(inv.has_value());
+    ASSERT_EQ(inv->size(), 4u);
+    EXPECT_EQ(inv->back(), 3);
+  }
+
+  // Positive 2: bare `(return)` is also classified as `Insn::Kind::kJump`.
+  {
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly("(return)");
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 0, Phase::kSched2);
+    ASSERT_TRUE(reg.valid);
+    ASSERT_EQ(reg.sched_block.size(), 1u);
+    EXPECT_EQ(reg.sched_block[0].kind, Insn::Kind::kJump);
+  }
+
+  // Negative: a non-return `(parallel [(set (reg:SI 65 lo) ...) (clobber ...)])`
+  // is classified as `Insn::Kind::kInsn`, NOT `kJump`, and can be reordered.
+  {
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly(
+        "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+    blk.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 6 a2) (const_int 1)))");
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 0, Phase::kSched2);
+    ASSERT_TRUE(reg.valid);
+    ASSERT_EQ(reg.sched_block.size(), 2u);
+    EXPECT_EQ(reg.sched_block[0].kind, Insn::Kind::kInsn);
+    EXPECT_EQ(reg.sched_block[1].kind, Insn::Kind::kInsn);
+  }
+}
+
+TEST(SchedModelTest, Block0XferPrefixFlowLinksPropagatePriority) {
+  const CompilationProfile mips1_prof{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_prof);
+
+  // Positive (`flow.c:2076-2092`, `sched.c:1451-1497, 3191-3215`):
+  // On block 0 before reload, leading GPR->FPR parameter copies
+  // `(set (reg:SF 44 $f12) (reg:SF 6 a2))` (`type = xfer`, `ready = 2`) are
+  // skipped into `prefix_orig_indices`, but `flow.c` still attached `LOG_LINKS`
+  // from `call 1` (`CALL_INSN_FUNCTION_USAGE: (use $f12)`) back to them.
+  // Therefore `call 1` inherits `priority == 2` (matching `$f14 = 76`'s `load`
+  // priority 2), so tie-breaking between `$f12 = 77` and `$f14 = 76` uses LUID.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.sideband.max_regno = 78;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& blk = cfg.rpo_blocks[0];
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:SF 44 $f12) (reg:SF 6 a2))");
+    blk.AddPatternOnly("(set (reg:SF 46 $f14) (reg:SF 7 a3))");
+    blk.AddPatternOnly(
+        "(set (reg/v:SF 76) (mem:SF (plus:SI (reg:SI 0 argp) (const_int 16)))) "
+        "(expr_list:REG_EQUIV (mem:SF (plus:SI (reg:SI 0 argp) (const_int 16))) (nil))");
+    blk.AddPatternOnly(
+        "(parallel[ (set (reg:SF 32 $f0) (call (mem:SI (reg:SI 4 a0)) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    blk.AddPatternOnly("(set (reg/v:SF 77) (reg:SF 32 $f0))");
+    blk.AddPatternOnly("(set (reg:SF 46 $f14) (reg/v:SF 76))");
+    blk.AddPatternOnly("(set (reg:SF 44 $f12) (reg/v:SF 77))");
+    blk.AddPatternOnly(
+        "(parallel[ (set (reg:SF 32 $f0) (call (mem:SI (reg:SI 5 a1)) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    blk.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    auto fu1 = RtlExpr::Parse("(use (reg:SF 44 $f12))");
+    auto fu2 = RtlExpr::Parse("(use (reg:SF 46 $f14))");
+    ASSERT_TRUE(fu1.ok() && fu2.ok());
+    blk.rtl_insns[3].has_explicit_call_fusage = true;
+    blk.rtl_insns[3].call_fusage = {*fu1, *fu2};
+    blk.rtl_insns[7].has_explicit_call_fusage = true;
+    blk.rtl_insns[7].call_fusage = {*fu1, *fu2};
+
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 0, Phase::kSched1);
+    ASSERT_TRUE(reg.valid);
+    ASSERT_EQ(reg.prefix_orig_indices.size(), 2u);
+    ASSERT_EQ(reg.sched_block.size(), 7u);
+    // `call 1` (`sched_block[1]`) must carry both prefix `xfer` flow links.
+    EXPECT_EQ(reg.sched_block[1].prefix_flow_links.size(), 2u);
+
+    const RegFacts facts = RegFacts::FromCfg(cfg, mips1_prof, Phase::kSched1);
+    const DepGraph g = Analyze(reg.sched_block, facts, mm, Phase::kSched1);
+    const ScheduleResult res = Schedule(reg.sched_block, g, facts, mm, Phase::kSched1, {});
+    // Backward from `call 2` (5): `$f12=77` (4, pri=2, luid=4) beats `$f14=76` (3, pri=2, luid=3),
+    // then `77=$f0` (2, birthing) runs before `$f14=76` (3) -> forward order `[3, 2, 4]`.
+    ASSERT_EQ(res.order.size(), 7u);
+    EXPECT_EQ(res.order, (std::vector<int>{0, 1, 3, 2, 4, 5, 6}));
+  }
+
+  // Positive 2 (`flow.c:2076-2092`): when two independent non-birthing stores
+  // read the same skipped `xfer` prefix pseudo (`73`) before a `CALL_INSN`,
+  // `ListScheduler` dynamically binds the `LOG_LINK` to whichever store appears
+  // first in candidate order (giving it `pri == 2`, so backward scheduling emits
+  // it closer to the call and places the other store first in forward order).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.sideband.max_regno = 74;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& blk = cfg.rpo_blocks[0];
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg/v:SF 73) (reg:SF 5 a1))");
+    blk.AddPatternOnly("(set (mem:SF (reg:SI 4 a0)) (reg/v:SF 73))");
+    blk.AddPatternOnly("(set (mem:SF (plus:SI (reg:SI 4 a0) (const_int 4))) (reg/v:SF 73))");
+    blk.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"sink\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 0, Phase::kSched1);
+    ASSERT_TRUE(reg.valid);
+    ASSERT_EQ(reg.prefix_orig_indices.size(), 1u);
+    ASSERT_EQ(reg.sched_block.size(), 3u);
+
+    const RegFacts facts = RegFacts::FromCfg(cfg, mips1_prof, Phase::kSched1);
+    const DepGraph g_fwd = Analyze(reg.sched_block, facts, mm, Phase::kSched1);
+    const ScheduleResult s_fwd = Schedule(reg.sched_block, g_fwd, facts, mm, Phase::kSched1, {});
+    // In `[0, 1, 2]`, store `0` is the first reader -> `pri(0) == 2 > pri(1) == 1`,
+    // emitted closest to `2` going backward -> forward order `[1, 0, 2]`.
+    EXPECT_EQ(s_fwd.order, (std::vector<int>{1, 0, 2}));
+
+    // Inverting `[0, 1, 2]` must swap `1` ahead of `0` (`[1, 0, 2]`), where `1`
+    // dynamically becomes the first reader (`pri(1) == 2`) so forward replay
+    // reproduces `[0, 1, 2]`.
+    const std::optional<std::vector<int>> inv =
+        InvertBlockOrder(reg.sched_block, facts, mm, Phase::kSched1, {});
+    ASSERT_TRUE(inv.has_value());
+    EXPECT_EQ(*inv, (std::vector<int>{1, 0, 2}));
+  }
+
+  // Negative: on non-entry block (`block_idx = 1`), `sched.c:3191` (`b == 0`) does
+  // NOT skip leading parameter copies into `prefix_orig_indices`, so
+  // `prefix_flow_links` remains empty.
+  {
+    RtlBasicBlock blk;
+    blk.id = 1;
+    blk.AddPatternOnly("(set (reg:SF 44 $f12) (reg:SF 6 a2))");
+    blk.AddPatternOnly(
+        "(parallel[ (set (reg:SF 32 $f0) (call (mem:SI (reg:SI 4 a0)) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    auto fu1 = RtlExpr::Parse("(use (reg:SF 44 $f12))");
+    ASSERT_TRUE(fu1.ok());
+    blk.rtl_insns[1].has_explicit_call_fusage = true;
+    blk.rtl_insns[1].call_fusage = {*fu1};
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 1, Phase::kSched1);
+    ASSERT_TRUE(reg.valid);
+    EXPECT_TRUE(reg.prefix_orig_indices.empty());
+    ASSERT_EQ(reg.sched_block.size(), 2u);
+    EXPECT_TRUE(reg.sched_block[1].prefix_flow_links.empty());
+  }
+}
+
+// Regression for Checkpoint F4 fuzz-exposed bug: KMC GCC 2.7.2 (`tm.h:7` ->
+// `config/mips/gnu.h`) leaves `MIPS_ISA_DEFAULT` undefined, so `mips.c:3160-3204`
+// defaults to `mips_isa = 1` (`PROCESSOR_R3000`, `memory` load latency `2` at
+// `mips.md:157-159`) when `-mips*`/`-mcpu=*` are omitted, whereas `-mips2
+// -mcpu=r4000` uses load latency `3` (`mips.md:153-155`). Verify both profiles
+// match real GCC `RunScheduleInsns` bit-for-bit on a distinguishing block.
+TEST(SchedModelTest, DefaultO2ProfileUsesR3000LoadLatencyMatchingRealGcc) {
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kGreg;
+  pre.sideband.max_regno = 72;
+  pre.sideband.basic_block_live_at_start[0] = {2, 4};
+  RtlBasicBlock blk;
+  blk.id = 0;
+  // 3-insn ALU chain (priority 3) followed by an independent load+consumer
+  // (priority 2+1=3 on R3000 -> stays after ALU by LUID tie; priority 3+1=4 on
+  // R4000 -> hoisted ahead of ALU!).
+  blk.AddPatternOnly("(set (reg:SI 13 t5) (const_int 37))");
+  blk.AddPatternOnly("(set (reg:SI 13 t5) (plus:SI (reg:SI 13 t5) (const_int 33)))");
+  blk.AddPatternOnly("(set (reg:SI 13 t5) (plus:SI (reg:SI 13 t5) (const_int 11)))");
+  blk.AddPatternOnly("(set (reg:SI 10 t2) (mem:SI (reg:SI 4 a0)))");
+  blk.AddPatternOnly("(set (reg:SI 11 t3) (plus:SI (reg:SI 10 t2) (const_int 1)))");
+  blk.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  pre.rpo_blocks.push_back(std::move(blk));
+
+  const CompilationProfile default_o2{.optimize_level = 2, .c_flags = {"-O2"}};
+  const CompilationProfile r4000_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  auto run_gcc = [&](const CompilationProfile& prof) {
+    ctx.BeginFunction("sched_model_default_isa_check");
+    hooks.ApplyCompilationProfile(prof);
+    ctx.MaterializeFromCfg(pre);
+    rtx_equal_function_value_matters = 0;
+    hooks.RunScheduleInsns();
+    return ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kSched2);
+  };
+
+  const RtlControlFlowGraph gcc_default = run_gcc(default_o2);
+  const RtlControlFlowGraph model_default = RunScheduleInsns(pre, default_o2, Phase::kSched2);
+  EXPECT_TRUE(model_default.CompareAgainst(gcc_default).MatchesExactly())
+      << model_default.CompareAgainst(gcc_default).mismatch_detail << "\nmodel:\n"
+      << model_default.FormatSummary() << "\ngcc:\n"
+      << gcc_default.FormatSummary();
+
+  const RtlControlFlowGraph gcc_r4000 = run_gcc(r4000_o2);
+  const RtlControlFlowGraph model_r4000 = RunScheduleInsns(pre, r4000_o2, Phase::kSched2);
+  EXPECT_TRUE(model_r4000.CompareAgainst(gcc_r4000).MatchesExactly())
+      << model_r4000.CompareAgainst(gcc_r4000).mismatch_detail << "\nmodel:\n"
+      << model_r4000.FormatSummary() << "\ngcc:\n"
+      << gcc_r4000.FormatSummary();
+
+  // Prove the test is genuinely discriminating: default `-O2` (R3000) and
+  // `-O2 -mips2 -mcpu=r4000` produce distinct schedules on this exact block.
+  EXPECT_FALSE(gcc_default.CompareAgainst(gcc_r4000).MatchesExactly());
+}
+
+TEST(SchedModelTest, InvertBlockOrderConflictingSoftPreferenceFallsBackToValidPreimage) {
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2"}};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+
+  // Positive: build a `sched.c:1740-1748` flush-stealing post-reload block:
+  //   - `Store1` (`mem/s` at `a0 + 8`) precedes 34 `mem/u` loads (`t3 += t4`),
+  //     `Store2` (`mem` at `g_sink`), and `Store3` (`mem/s:HI` at `a1 + 4`,
+  //     disjoint from non-struct `g_sink` under `output_dependence`).
+  //   - In `pre`, `Store1` sees `pending_lists_length <= 32` (no flush), so
+  //     `Store2` hits `> 32` and flushes, creating `Store2 -> Store3`.
+  //   - Real GCC `schedule_insns` hoists the high-priority `mem/u` chain ahead
+  //     of `Store1`, placing `Store1` past `> 32` pending reads. On re-schedule,
+  //     `Store1` steals the flush and resets `pending_lists_length = 0`, so
+  //     `Store2` no longer flushes and `Store3` floats ahead of `Store2`
+  //     (`id_matches == false`, strictly non-idempotent).
+  //   - Even under a conflicting soft `preferred_order` that keeps all `mem/u`
+  //     loads early while reversing the tail across the flush boundary,
+  //     `InvertBlockOrder` must dissolve the flush hub and recover a preimage
+  //     that replays bit-for-bit in real GCC.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kGreg;
+    pre.sideband.max_regno = 72;
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:SI 2 v0) (mem:SI (reg/v:SI 4 a0)))");
+    blk.AddPatternOnly("(set (reg:SI 3 v1) (mem/s:SI (plus:SI (reg/v:SI 4 a0) (const_int 4))))");
+    blk.AddPatternOnly(
+        "(set (reg/v:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    blk.AddPatternOnly(
+        "(set (mem/s:SI (plus:SI (reg/v:SI 4 a0) (const_int 8))) (reg/v:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg/v:SI 4 a0) (expr_list:REG_DEAD (reg/v:SI 2 v0) (nil)))");
+    blk.AddPatternOnly("(set (reg:SI 11 t3) (mem/u:SI (symbol_ref:SI (\"g_arr\"))))");
+    for (int i = 1; i <= 34; ++i) {
+      blk.AddPatternOnly(
+          absl::StrCat("(set (reg:SI 12 t4) (mem/u:SI (const:SI (plus:SI "
+                       "(symbol_ref:SI (\"g_arr\")) (const_int ",
+                       i * 4, ")))))"));
+      blk.AddPatternOnly(
+          "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 12 t4))) "
+          "(expr_list:REG_DEAD (reg:SI 12 t4) (nil))");
+    }
+    blk.AddPatternOnly(
+        "(set (mem:SI (symbol_ref:SI (\"g_sink\"))) (reg:SI 11 t3)) "
+        "(expr_list:REG_DEAD (reg:SI 11 t3) (nil))");
+    blk.AddPatternOnly(
+        "(set (mem/s:HI (plus:SI (reg/v:SI 5 a1) (const_int 4))) (subreg:HI (reg:SI 3 v1) 0)) "
+        "(expr_list:REG_DEAD (reg/v:SI 5 a1) (expr_list:REG_DEAD (reg:SI 3 v1) (nil)))");
+    pre.rpo_blocks.push_back(std::move(blk));
+
+    GccContext ctx;
+    FunctionHooks hooks(&ctx);
+    ctx.BeginFunction("sched_model_flush_pref_fallback");
+    hooks.ApplyCompilationProfile(prof);
+    ctx.MaterializeFromCfg(pre);
+    rtx_equal_function_value_matters = 0;
+    hooks.RunScheduleInsns();
+    const RtlControlFlowGraph gcc_out =
+        ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kSched2);
+
+    const ParsedSchedRegion region =
+        ParseBlockForSchedModel(gcc_out.rpo_blocks[0], 0, Phase::kSched2);
+    ASSERT_TRUE(region.valid);
+    const int n = static_cast<int>(region.sched_block.size());
+    ASSERT_GT(n, 70);
+
+    const RegFacts facts = RegFacts::FromCfg(gcc_out, prof, Phase::kSched2);
+
+    // Non-vacuity check: re-scheduling `gcc_out` directly (identity order)
+    // produces a different order because `Store1` steals the `> 32` flush.
+    const DepGraph g_id = Analyze(region.sched_block, facts, mm, Phase::kSched2);
+    const ScheduleResult sr_id =
+        Schedule(region.sched_block, g_id, facts, mm, Phase::kSched2, /*live_at_end=*/{});
+    bool id_matches = (static_cast<int>(sr_id.order.size()) == n);
+    for (int pos = 0; id_matches && pos < n; ++pos) {
+      if (sr_id.order[static_cast<size_t>(pos)] != pos) {
+        id_matches = false;
+      }
+    }
+    EXPECT_FALSE(id_matches) << "Fixture must be non-idempotent under >32 flush hub shift";
+
+    // Conflicting soft preference: keeps all `mem/u` loads ahead of the tail
+    // while reversing the tail (`n - 4 .. n - 1`) across the shifted flush hub.
+    std::vector<int> conflicting_pref(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      conflicting_pref[static_cast<size_t>(i)] = i;
+    }
+    std::reverse(conflicting_pref.end() - 4, conflicting_pref.end());
+    const std::optional<std::vector<int>> inv = InvertBlockOrder(
+        region.sched_block, facts, mm, Phase::kSched2, /*live_at_end=*/{}, conflicting_pref);
+    ASSERT_TRUE(inv.has_value());
+    ASSERT_EQ(static_cast<int>(inv->size()), n);
+
+    std::vector<Insn> cand(static_cast<size_t>(n));
+    for (int pos = 0; pos < n; ++pos) {
+      cand[static_cast<size_t>(pos)] = region.sched_block[static_cast<size_t>((*inv)[pos])];
+      cand[static_cast<size_t>(pos)].luid = pos;
+    }
+    const DepGraph g = Analyze(cand, facts, mm, Phase::kSched2);
+    const ScheduleResult sr = Schedule(cand, g, facts, mm, Phase::kSched2, /*live_at_end=*/{});
+    ASSERT_EQ(static_cast<int>(sr.order.size()), n);
+    for (int pos = 0; pos < n; ++pos) {
+      EXPECT_EQ((*inv)[static_cast<size_t>(sr.order[static_cast<size_t>(pos)])], pos);
+    }
+
+    // Real GCC replay check on the inverted preimage.
+    RtlControlFlowGraph inv_cfg = gcc_out;
+    inv_cfg.pass = RtlPassKind::kGreg;
+    std::vector<std::string> reordered;
+    reordered.reserve(static_cast<size_t>(n));
+    for (int pos = 0; pos < n; ++pos) {
+      reordered.push_back(
+          gcc_out.rpo_blocks[0].instructions[region.sched_orig_indices[static_cast<size_t>(
+              (*inv)[static_cast<size_t>(pos)])]]);
+    }
+    inv_cfg.rpo_blocks[0].instructions = std::move(reordered);
+    inv_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    ctx.BeginFunction("sched_model_flush_pref_fallback_replay");
+    hooks.ApplyCompilationProfile(prof);
+    ctx.MaterializeFromCfg(inv_cfg);
+    rtx_equal_function_value_matters = 0;
+    hooks.RunScheduleInsns();
+    const RtlControlFlowGraph gcc_replay =
+        ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kSched2);
+    EXPECT_TRUE(gcc_replay.CompareAgainst(gcc_out).MatchesExactly())
+        << gcc_replay.CompareAgainst(gcc_out).mismatch_detail;
+  }
+
+  // Negative: an unachievable post-reload block (a 1-cycle ALU placed before an
+  // independent higher-priority load+use chain) must still return `std::nullopt`
+  // even when soft `preferred_order` and `preferred_adjacent` trigger fallback.
+  {
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:SI 2 v0) (const_int 1))");
+    blk.AddPatternOnly("(set (reg:SI 10 t2) (mem:SI (reg:SI 4 a0)))");
+    blk.AddPatternOnly("(set (reg:SI 11 t3) (plus:SI (reg:SI 10 t2) (const_int 1)))");
+    const ParsedSchedRegion region = ParseBlockForSchedModel(blk, 0, Phase::kSched2);
+    ASSERT_TRUE(region.valid);
+    RegFacts facts;
+    const std::vector<int> pref = {1, 2, 0};
+    const std::vector<AdjacentPair> adj = {{.first = 1, .second = 2}};
+    EXPECT_FALSE(InvertBlockOrder(region.sched_block, facts, mm, Phase::kSched2,
+                                  /*live_at_end=*/{2, 11}, pref, adj)
+                     .has_value());
   }
 }
 

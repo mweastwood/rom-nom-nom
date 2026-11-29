@@ -69,7 +69,7 @@ struct UnitUse {
 class MachineModel {
  public:
   // Resolves `mips_isa`, `mips_cpu`, `TARGET_64BIT`, and `TARGET_FLOAT64`
-  // from `profile` (`config/mips/elf64.h:26`, `config/mips/mips.c:3160-3277`).
+  // from `profile` (`tm.h:7`, `config/mips/mips.c:3160-3277`).
   static MachineModel FromProfile(const CompilationProfile& profile);
 
   MipsCpu Cpu() const { return cpu_; }
@@ -108,8 +108,8 @@ class MachineModel {
   int HardRegNRegs(int hard_regno, RtlMachineMode mode) const;
 
  private:
-  MipsCpu cpu_ = MipsCpu::kR4000;
-  int mips_isa_ = 3;
+  MipsCpu cpu_ = MipsCpu::kR3000;
+  int mips_isa_ = 1;
   bool target_64bit_ = false;
   bool target_float64_ = false;
 };
@@ -137,12 +137,23 @@ struct RegFacts {
 struct Insn {
   enum class Kind { kInsn, kJump, kCall };
 
+  // Pre-existing `flow.c:2076-2092` `LOG_LINKS` pointing to a block-0
+  // `sched.c:3197-3214` skipped parameter-copy prefix insn. `sched.c:3212`
+  // pins `INSN_REF_COUNT = 1` so prefix insns never enter `ready`, while
+  // `sched.c:1451-1497` (`priority`) still walks these links.
+  struct PrefixFlowLink {
+    int prefix_idx = -1;
+    int def_reg = -1;
+    RtlPatternAndNotes pn;
+  };
+
   RtlPatternAndNotes pn;
   int luid = 0;
   Kind kind = Kind::kInsn;
   bool is_const_call = false;
   bool setjmp_follows = false;                      // `NOTE_INSN_SETJMP` immediately after call
   std::vector<RtlLoopNoteKind> leading_loop_notes;  // Mid-block `LOOP_BEG`/`LOOP_END` barriers
+  std::vector<PrefixFlowLink> prefix_flow_links;    // `flow.c:2076-2092` links to skipped prefix
 };
 
 // Exact `enum reg_note` ordering (`rtl.h:347-351`): `kTrue < kAnti < kOutput`.

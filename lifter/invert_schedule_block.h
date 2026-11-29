@@ -1,6 +1,8 @@
 #ifndef ROM_NOM_NOM_LIFTER_INVERT_SCHEDULE_BLOCK_H_
 #define ROM_NOM_NOM_LIFTER_INVERT_SCHEDULE_BLOCK_H_
 
+#include <vector>
+
 #include "core/rtl_cfg.h"
 
 namespace rom_nom_nom::lifter {
@@ -32,6 +34,25 @@ RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph& scheduled_cfg
 RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsns(const RtlControlFlowGraph& scheduled_cfg);
 RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsns(const RtlControlFlowGraph& scheduled_cfg,
                                                          const CompilationProfile& profile);
+
+// Restores non-block-end post-reload noop self-moves `(set r r)` (and shared /
+// early-return register moves) deleted by `sched2` (`sched.c:4803-4821` when
+// `reload_completed != 0` and `insn != basic_block_end[b]`).
+void RestoreSched2DeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile& profile);
+
+// Restores post-reload noop self-moves `(set r r)` deleted by `sched2` prior to
+// `schedule_block` (`sched.c:4803-4821`), including multi-cycle entry blocks,
+// non-entry pre-call argument self-moves, post-call return-value self-moves,
+// and `emit_no_conflict_block` (`optabs.c:2485-2526`) extend `REG_RETVAL` moves.
+void RestoreSched2PreScheduleDeletedNoopMoves(RtlControlFlowGraph* cfg,
+                                              const CompilationProfile& profile);
+
+// Read-only Stage 3 query returning the hard-register numbers of entry-block
+// (`B0`) incoming ABI parameter self-moves `(set (reg:M hr) (reg:M hr))` that
+// Stage 3 restores for `cfg` under `profile`, so `sched1` pre-image projection
+// keeps `reg_n_sets` aligned with Stage 4/5 `assign_parms` pseudo recovery.
+std::vector<int> PredictSched2RestoredEntryArgSelfMoveRegs(const RtlControlFlowGraph& cfg,
+                                                           const CompilationProfile& profile);
 
 }  // namespace rom_nom_nom::lifter
 

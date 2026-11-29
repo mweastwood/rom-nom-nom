@@ -687,7 +687,13 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
     // Step A: Strip any `REG_DEAD` note that `sched.c:2842-2860` (`attach_deaths`) can never
     // re-attach (fixed reg, unread reg, `dead_or_set_p` reg set/clobbered by the same insn,
     // reg read again later in the same block before redefinition, or duplicate `REG_DEAD`).
+    // When a structurally valid `REG_DEAD` note is stripped ONLY because `InvertScheduleBlock`
+    // reordered two independent readers of the same live range so a later insn now reads the
+    // register, retain its word set in `reordered_dead_words[i]` for Step B so `sched.c:3559-3609`
+    // forward `bb_live` still records the death and Step C (`sched.c:3764-3882`) relocates the
+    // `REG_DEAD` note to the new last reader rather than leaking the register into `bb_live_end`.
     bool block_changed = false;
+    std::vector<absl::btree_set<int>> reordered_dead_words(n);
     for (size_t i = 0; i < n; ++i) {
       if (!ok[i] || sums[i].is_note_or_pseudo || sums[i].is_call) {
         continue;
@@ -721,13 +727,14 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
           }
         }
         const int span = Sched1RegSpan(r, note.datum.mode, gp64, fp64);
-        bool valid = !IsFixedForSched1Deaths(r) &&
-                     !(r < kMipsFirstPseudoRegister && is_void_mode(note.datum));
-        for (int k = 0; k < span && valid; ++k) {
+        bool structurally_valid = !IsFixedForSched1Deaths(r) &&
+                                  (r >= kMipsFirstPseudoRegister || !is_void_mode(note.datum));
+        bool has_later_reader = false;
+        for (int k = 0; k < span && structurally_valid; ++k) {
           const int w = r + k;
           if (seen_dead_words.contains(w) || !sums[i].read_words.contains(w) ||
               sums[i].full_def_words.contains(w) || sums[i].unused_words.contains(w)) {
-            valid = false;
+            structurally_valid = false;
             break;
           }
           // Check if `w` is read again later in block `b` before being full-redefined.
@@ -736,7 +743,7 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
               continue;
             }
             if (sums[j].read_words.contains(w)) {
-              valid = false;
+              has_later_reader = true;
               break;
             }
             if (sums[j].full_def_words.contains(w) ||
@@ -745,12 +752,18 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
             }
           }
         }
-        if (valid) {
+        if (structurally_valid && !has_later_reader) {
           for (int k = 0; k < span; ++k) {
             seen_dead_words.insert(r + k);
           }
           kept_notes.push_back(note);
         } else {
+          if (structurally_valid && has_later_reader) {
+            for (int k = 0; k < span; ++k) {
+              seen_dead_words.insert(r + k);
+              reordered_dead_words[i].insert(r + k);
+            }
+          }
           insn_changed = true;
         }
       }
@@ -761,7 +774,8 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
     }
 
     // Step B: Simulate `sched.c:3540-3609` forward `bb_live` pass from `basic_block_live_at_start`
-    // using Step A's cleaned `REG_DEAD` and existing `REG_UNUSED` notes to obtain `bb_live_end`.
+    // using Step A's cleaned `REG_DEAD`, `reordered_dead_words`, and existing `REG_UNUSED` notes
+    // to obtain `bb_live_end`.
     absl::btree_set<int> bb_live;
     if (const auto it = live_cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
         it != live_cfg.sideband.basic_block_live_at_start.end()) {
@@ -786,6 +800,9 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
             bb_live.erase(r + k);
           }
         }
+      }
+      for (int w : reordered_dead_words[i]) {
+        bb_live.erase(w);
       }
     }
 

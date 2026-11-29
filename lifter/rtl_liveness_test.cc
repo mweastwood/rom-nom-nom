@@ -769,5 +769,137 @@ TEST(RtlLivenessTest, PostReloadLibcallClobberKillsPseudoWhilePreservingHardRegS
   EXPECT_TRUE(hard_cfg.sideband.basic_block_live_at_start.at(0).contains(3));
 }
 
+TEST(RtlLivenessTest, DecoupledPostFlowLiveLengthOverlaysModelSched1AndUpdateEquivRegs) {
+  // Mirrors `sched.c:3191-3228, 3855-3872, 4915-4947` (entry-block hard-reg
+  // argument copy prefix skip and `sched_reg_live_length`) and
+  // `local-alloc.c:990-1000, 1019-1064` (`update_equiv_regs` doubling
+  // `reg_live_length` on single-set `REG_EQUIV` definitions, excluding
+  // retroactive same-block store `REG_EQUIV` notes and multi-set pseudos).
+  RtlControlFlowGraph base;
+  base.pass = RtlPassKind::kLreg;
+  base.rpo_blocks.resize(1);
+  base.rpo_blocks[0].id = 0;
+  // Insn 0: entry hard-reg arg copy (skipped by `sched.c:3191-3215` prefix scan).
+  base.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+  // Insn 1: single-set constant `REG_EQUIV` pseudo `73` (eligible for `*= 2`).
+  base.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 73) (const_int 42)) (expr_list:REG_EQUIV (const_int 42) (nil))");
+  // Insn 2: single-set pseudo `74` with retroactive same-block store `REG_EQUIV`
+  // (`local-alloc.c:990-1000`, must NOT be doubled).
+  base.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 74) (plus:SI (reg:SI 72) (reg:SI 73))) "
+      "(expr_list:REG_EQUIV (mem:SI (reg:SI 29 sp)) (nil))");
+  // Insn 3: same-block store back to the `REG_EQUIV` memory location.
+  base.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 29 sp)) (reg:SI 74))");
+  // Insn 4-5: multi-set pseudo `75` with `REG_EQUIV` (`reg_n_sets == 2`, must NOT double).
+  base.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 75) (const_int 1)) (expr_list:REG_EQUIV (const_int 1) (nil))");
+  base.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 75) (reg:SI 74)))");
+  base.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 75))");
+  base.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  const CompilationProfile o2_sched{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o2_nosched{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips2", "-fno-schedule-insns"}};
+
+  // 1) Pure `flow.c` baseline: insn 0 is included in `72`'s `reg_live_length`,
+  //    and `73` is NOT doubled.
+  RtlControlFlowGraph flow_only = base;
+  ReconstructRtlLiveness(&flow_only, o2_sched,
+                         {.reload_completed = false, .update_reg_notes = false});
+  const int flow_len_72 = flow_only.sideband.reg_live_length.at(72);
+  const int flow_len_73 = flow_only.sideband.reg_live_length.at(73);
+  const int flow_len_74 = flow_only.sideband.reg_live_length.at(74);
+  const int flow_len_75 = flow_only.sideband.reg_live_length.at(75);
+  EXPECT_EQ(flow_len_72, 3);
+  EXPECT_EQ(flow_len_73, 2);
+  EXPECT_EQ(flow_len_74, 4);
+
+  // 2) `apply_sched1_live_length` alone under `-O2`: skips entry hard-reg arg copy
+  //    at insn 0 so `72` shrinks from 3 -> 2, while `73` is NOT doubled yet.
+  RtlControlFlowGraph sched1_only = base;
+  ReconstructRtlLiveness(
+      &sched1_only, o2_sched,
+      {.reload_completed = false, .update_reg_notes = false, .apply_sched1_live_length = true});
+  EXPECT_EQ(sched1_only.sideband.reg_live_length.at(72), 2);
+  EXPECT_EQ(sched1_only.sideband.reg_live_length.at(73), flow_len_73);
+  const int sched1_len_75 = sched1_only.sideband.reg_live_length.at(75);
+  EXPECT_EQ(sched1_len_75, 3);
+
+  //    Under `-fno-schedule-insns`, `RunsSched1()` is false so `72` stays at `flow` length.
+  RtlControlFlowGraph sched1_disabled = base;
+  ReconstructRtlLiveness(
+      &sched1_disabled, o2_nosched,
+      {.reload_completed = false, .update_reg_notes = false, .apply_sched1_live_length = true});
+  EXPECT_EQ(sched1_disabled.sideband.reg_live_length.at(72), flow_len_72);
+
+  // 3) `apply_local_alloc_equiv_live_length` alone: doubles single-set `73`,
+  //    leaves retroactive store `74` and multi-set `75` untouched, and does NOT run sched1.
+  RtlControlFlowGraph equiv_only = base;
+  ReconstructRtlLiveness(&equiv_only, o2_sched,
+                         {.reload_completed = false,
+                          .update_reg_notes = false,
+                          .apply_local_alloc_equiv_live_length = true});
+  EXPECT_EQ(equiv_only.sideband.reg_live_length.at(72), flow_len_72);
+  EXPECT_EQ(equiv_only.sideband.reg_live_length.at(73), flow_len_73 * 2);
+  EXPECT_EQ(equiv_only.sideband.reg_live_length.at(74), flow_len_74);
+  EXPECT_EQ(equiv_only.sideband.reg_live_length.at(75), flow_len_75);
+
+  // 4) Combined `apply_post_sched_and_equiv_live_length` shorthand applies both.
+  RtlControlFlowGraph combined = base;
+  ReconstructRtlLiveness(&combined, o2_sched,
+                         {.reload_completed = false,
+                          .update_reg_notes = false,
+                          .apply_post_sched_and_equiv_live_length = true});
+  EXPECT_EQ(combined.sideband.reg_live_length.at(72), 2);
+  EXPECT_EQ(combined.sideband.reg_live_length.at(73), flow_len_73 * 2);
+  EXPECT_EQ(combined.sideband.reg_live_length.at(74), flow_len_74);
+  EXPECT_EQ(combined.sideband.reg_live_length.at(75), sched1_len_75);
+}
+
+TEST(RtlLivenessTest, EpilogueDelayPatternIsScopedStrictlyToPostReorgDbrPass) {
+  // Mirrors `reorg.c:3156-3222` (`current_function_epilogue_delay_list`):
+  // `epilogue_delay_pattern` only exists on post-`reorg` `.12.dbr` CFGs with
+  // `reload_completed == true` and `include_epilogue_delay_slot == true`.
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto make_cfg = [](RtlPassKind pass, const std::string& ep_delay) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = pass;
+    cfg.sideband.epilogue_delay_pattern = ep_delay;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 5 a1) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    return cfg;
+  };
+
+  // 1) Pre-reload (`reload_completed == false`): never parsed into `max_regno` or liveness.
+  RtlControlFlowGraph pre_cfg = make_cfg(RtlPassKind::kFlow, "(set (reg:SI 95) (reg:SI 6 a2))");
+  ReconstructRtlLiveness(&pre_cfg, prof, {.reload_completed = false, .update_reg_notes = false});
+  EXPECT_EQ(pre_cfg.sideband.max_regno, kMipsFirstPseudoRegister);
+  EXPECT_FALSE(pre_cfg.sideband.basic_block_live_at_start[0].contains(6));
+
+  // 2) Post-reload pre-`reorg` (`kSched2` / `kGreg` / `kJump2`): Stage 1
+  //    `epilogue_delay_pattern` is ignored so `$6` is NOT made exit-live.
+  RtlControlFlowGraph sched2_cfg =
+      make_cfg(RtlPassKind::kSched2, "(set (reg/i:SI 2 v0) (reg:SI 6 a2))");
+  ReconstructRtlLiveness(&sched2_cfg, prof, {.reload_completed = true, .update_reg_notes = false});
+  EXPECT_FALSE(sched2_cfg.sideband.basic_block_live_at_start[0].contains(6));
+
+  // 3) Post-`reorg` `.12.dbr` with `include_epilogue_delay_slot == true`:
+  //    `$6` read in `epilogue_delay_pattern` IS live at block entry.
+  RtlControlFlowGraph dbr_cfg = make_cfg(RtlPassKind::kDbr, "(set (reg/i:SI 2 v0) (reg:SI 6 a2))");
+  ReconstructRtlLiveness(&dbr_cfg, prof, {.reload_completed = true, .update_reg_notes = false});
+  EXPECT_TRUE(dbr_cfg.sideband.basic_block_live_at_start[0].contains(6));
+
+  // 4) Post-`reorg` `.12.dbr` with `include_epilogue_delay_slot == false`: ignored.
+  RtlControlFlowGraph dbr_opt_out =
+      make_cfg(RtlPassKind::kDbr, "(set (reg/i:SI 2 v0) (reg:SI 6 a2))");
+  ReconstructRtlLiveness(
+      &dbr_opt_out, prof,
+      {.reload_completed = true, .include_epilogue_delay_slot = false, .update_reg_notes = false});
+  EXPECT_FALSE(dbr_opt_out.sideband.basic_block_live_at_start[0].contains(6));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter
