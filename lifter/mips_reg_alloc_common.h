@@ -40,6 +40,7 @@ struct MipsTargetConfig {
   bool caller_saves = true;
   bool mem_move_cost_6 = false;
   bool runs_sched1 = false;
+  bool expensive_optimizations = false;
 };
 
 ParsedCompilerFlags ParseProfileFlags(const CompilationProfile& profile);
@@ -170,6 +171,35 @@ int ComputeAllocnoPriority(int n_refs, int live_length, int size);
 // to `match_operand:SI 2 "register_operand"` at line 6006).
 bool IsMipsMatchScratchParallel(const RtlExpr& parallel_expr);
 
+// Mirrors `CLASS_LIKELY_SPILLED_P(CLASS)` (`local-alloc.c:76-77`:
+// `reg_class_size[(int)(CLASS)] == 1`, i.e., `HI_REG`, `LO_REG`, `HILO_REG`,
+// and `ST_REGS` on MIPS).
+bool IsMipsRegClassLikelySpilled(MipsRegClass cls);
+
+// Describes one `(clobber ...)` `match_scratch` operand on a MIPS `PARALLEL`
+// (`local-alloc.c:306-389, 1396-1402`).
+struct MipsMatchScratchSpec {
+  MipsRegClass reg_class = MipsRegClass::kNoRegs;
+  RegModeInfo mode;
+  // Non-negative when `block_alloc` has already replaced `(scratch:M)` with
+  // hard register `(reg:M hr)`; `-1` for pre-`block_alloc` `(scratch:M)`.
+  int allocated_hard_reg = -1;
+  // True when the active `config/mips/mips.md` alternative marks this
+  // `match_scratch` operand earlyclobber (`&`, e.g., `movstrsi_internal*`
+  // `3590-3593, 3649-3652, 3665-3668`, `ffssi2`/`ffsdi2` `1599-1600,
+  // 1635-1636`, `fix_trunc*si2` with `MEM` dest `2485-2489, 2510-2514`).
+  bool earlyclobber = false;
+  // Index of the enclosing `(clobber ...)` child in `parallel_expr.children`.
+  size_t parallel_child_idx = 0;
+};
+
+// Extracts ordered `alloc_qty_for_scratch` (`local-alloc.c:306-389, 1396-1402`)
+// descriptors for BOTH pre-`block_alloc` `(clobber (scratch:M))` and
+// post-`block_alloc` `(clobber (reg:M hr))` operands on MIPS `match_scratch`
+// `PARALLEL`s using verbatim `config/mips/mips.md` constraint letters.
+std::vector<MipsMatchScratchSpec> CollectMipsMatchScratchSpecs(const RtlExpr& parallel_expr,
+                                                               const MipsTargetConfig& mips_cfg);
+
 struct PseudoLivenessSummary {
   absl::btree_set<size_t> blocks_referenced;
   bool has_set_in_block = false;
@@ -186,12 +216,41 @@ struct PseudoLivenessSummary {
   int note_deaths = 0;
 };
 
+struct PseudoRegClassChoice {
+  MipsRegClass pref_class = MipsRegClass::kNoRegs;
+  MipsRegClass alt_class = MipsRegClass::kNoRegs;
+
+  bool operator==(const PseudoRegClassChoice& other) const {
+    return pref_class == other.pref_class && alt_class == other.alt_class;
+  }
+  bool operator!=(const PseudoRegClassChoice& other) const { return !(*this == other); }
+};
+
+// Pure-forward GCC 2.7.2 `regclass.c` cost classifier for MIPS pseudos with
+// non-trivial register class competition: float/complex-float pseudos
+// (`SF`/`DF`/`TF`/`SC`/`DC`), integer pseudos accessed via float-mode `SUBREG`
+// or FP instructions (e.g. `(subreg:SF (reg:SI p) 0)` in `movsf_internal1`),
+// and MD-class (`HI`/`LO`/`HILO`/`MD_REGS`) pseudos (`smul*highpart`,
+// `mul*3_internal`, `mulsidi3*`, `mad*`, or copies from `$hi`/`$lo`/`$hilo`).
+// Mirrors `regclass.c:236-354` (`reg_class_subunion`, `move_cost`,
+// `may_move_cost`), `regclass.c:631-978` (`regclass` 1- or 2-pass
+// `flag_expensive_optimizations` loop, `loop_cost`, `REG_EQUIV (MEM)` savings,
+// `SUBREG` unwrapping, and final `prefclass`/`altclass` selection),
+// `regclass.c:1008-1455` (`record_reg_classes`, single-reg-class copy bonus,
+// `copy_cost`), `regclass.c:1467-1613` (`record_address_regs`),
+// `config/mips/mips.h:1421-1613, 2914-2929`, and `config/mips/mips.md`
+// (`mul*`/`mad*`/`mov*`). Plain integer pseudos unaffected by float or MD
+// constraints are omitted (defaulting to `GR_REGS` / `NO_REGS`). Zero
+// `target_hr` peeking.
+absl::btree_map<int, PseudoRegClassChoice> ComputeMipsFloatPseudoRegClasses(
+    const RtlControlFlowGraph& liveness_cfg, const MipsTargetConfig& mips_cfg,
+    const absl::btree_map<int, RegModeInfo>& pseudo_modes);
+
 struct MipsCfgRegAllocSummary {
   absl::btree_set<int> live_at_any_block_start;
   absl::btree_map<int, PseudoLivenessSummary> pseudo_summaries;
   absl::btree_map<int, RegModeInfo> pseudo_modes;
-  absl::btree_set<int> fp_op_pseudos;
-  absl::btree_set<int> gr_or_mem_op_pseudos;
+  absl::btree_map<int, PseudoRegClassChoice> float_pseudo_reg_classes;
   HardRegSet scratch_hard_regs;
   absl::btree_set<int> all_di_mult_pseudos;
   int num_hard_non_hi_di_mults = 0;
@@ -200,8 +259,8 @@ struct MipsCfgRegAllocSummary {
 
 // Scans `out` (sideband `basic_block_live_at_start`) and `liveness_cfg`
 // (instruction patterns + death notes) deterministically to populate per-pseudo
-// summaries, modes, register-class hints, and MD clobber metadata shared by
-// `local_alloc_model`, `global_alloc_model`, and Stage 4/5 lifters.
+// summaries, modes, pure-forward float `regclass.c` choices, and MD clobber
+// metadata shared by `local_alloc_model`, `global_alloc_model`, and Stage 4/5 lifters.
 MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
                                                  const RtlControlFlowGraph& liveness_cfg,
                                                  const MipsTargetConfig& mips_cfg);

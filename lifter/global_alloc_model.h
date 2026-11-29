@@ -2,6 +2,7 @@
 #define ROM_NOM_NOM_LIFTER_GLOBAL_ALLOC_MODEL_H_
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "absl/container/btree_map.h"
@@ -34,11 +35,12 @@ struct GlobalAllocModel {
   std::vector<int> allocno_single_block;
   std::vector<MipsRegClass> pref_class;
   std::vector<MipsRegClass> alt_class;
-  // Optional Stage 4 target post-pass `reg_renumber` per allocno (`-1` when
-  // `greg_cfg` is empty; zero `pre_state` peeking). Extracted verbatim from
-  // `invert_global_alloc.cc` as a temporary `regclass.c` float-vs-GR
-  // tie-breaker and reload-MD-spill stand-in; slated for replacement by a pure
-  // forward `regclass.c` cost model in Sub-PR 2.
+  // Optional Stage 4 target post-pass `reg_renumber` per allocno and per pseudo
+  // (`-1` when `greg_cfg` is empty; zero pre-pass peeking), used only for
+  // mismatch scoring and reload-MD-spill gating in `SimulateGlobalAlloc` (never
+  // consulted during `regclass.c` class selection).
+  bool has_target_greg = false;
+  std::vector<int> target_reg_renumber;
   std::vector<int> target_hr;
 
   HardRegSet fixed_regs;
@@ -61,6 +63,14 @@ struct GlobalAllocModel {
   // Asymmetric conflict table `conflicts[i * max_allocno + j]` matching
   // `CONFLICTP(i, j)` (`global.c:123`).
   std::vector<uint8_t> conflicts;
+  // Precomputed symmetric conflict adjacency (`ConflictP(i, j) || ConflictP(j, i)`),
+  // per-allocno `HARD_REGNO_MODE_OK` masks, and fast-path flags for
+  // `SimulateGlobalAlloc` hot loops.
+  std::vector<std::vector<int>> sym_conflict_neighbors;
+  std::vector<HardRegSet> allocno_mode_ok;
+  std::vector<uint8_t> allocno_uniform_nregs_1;
+  bool has_any_local_reg = false;
+  bool has_any_md_activity = false;
 
   bool ConflictP(int i, int j) const { return conflicts[i * max_allocno + j] != 0; }
   void SetConflict(int i, int j) { conflicts[i * max_allocno + j] = 1; }
@@ -73,6 +83,40 @@ struct SimResult {
   int secondary_mismatches = 0;
 };
 
+// Reusable scratch buffers for allocation-free repeated `SimulateGlobalAlloc`
+// calls inside `SearchBestGlobalAllocOrder`.
+struct GlobalAllocSimScratch {
+  std::vector<int> reg_renumber;
+  std::vector<int> local_reg_n_refs;
+  std::vector<HardRegSet> hard_reg_conflicts;
+  std::vector<HardRegSet> hard_reg_preferences;
+  std::vector<HardRegSet> hard_reg_copy_preferences;
+  std::vector<HardRegSet> hard_reg_full_preferences;
+  std::vector<HardRegSet> regs_someone_prefers;
+  std::vector<int> nonempty_pref_pos;
+  std::vector<int> allocno_hr;
+};
+
+// Pre-parsed CFG instruction representation cached across repeated
+// `BuildGlobalAllocModel` calls on an unchanging RTL CFG (eliminating redundant
+// `ParsePatternAndNotes` string parsing inside `InvertGlobalAlloc`).
+struct ParsedGlobalAllocCfg {
+  struct BlockInsns {
+    std::vector<RtlPatternAndNotes> out_insns;
+    std::vector<bool> out_valid;
+    std::vector<RtlPatternAndNotes> live_insns;
+    std::vector<bool> live_valid;
+  };
+  std::vector<BlockInsns> blocks;
+  HardRegSet regs_ever_live;
+  std::vector<std::vector<int>> non_move_read_pseudo_groups;
+};
+
+ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
+                                                 const RtlControlFlowGraph& liveness_cfg,
+                                                 const MipsTargetConfig& mips_cfg,
+                                                 const HardRegSet& scratch_hard_regs);
+
 // Simulates GCC 2.7.2 `global.c:834-886` (`prune_preferences`) +
 // `global.c:904-1195` (`find_reg`, scanning hard registers in natural MIPS
 // order `0 .. 67` because `REG_ALLOC_ORDER` is undefined on MIPS at
@@ -81,7 +125,15 @@ struct SimResult {
 // (`global.c:580, 1203`, `reload1.c:709, 1611, 3445`). Pure forward callers
 // build `m` with an empty `greg_cfg` (`target_hr[a] == -1` for all allocnos).
 SimResult SimulateGlobalAlloc(const GlobalAllocModel& m, const std::vector<int>& order,
-                              bool simulate_reload_spills = true);
+                              bool simulate_reload_spills = true,
+                              GlobalAllocSimScratch* scratch = nullptr);
+
+// Fast score-only simulation reusing `scratch` (zero heap allocations per call)
+// for inner hill-climbing loops in `SearchBestGlobalAllocOrder`.
+std::pair<int, int> SimulateGlobalAllocScoreOnly(const GlobalAllocModel& m,
+                                                 const std::vector<int>& order,
+                                                 GlobalAllocSimScratch* scratch,
+                                                 bool simulate_reload_spills = true);
 
 // Returns allocnos sorted in GCC `global.c:589-610` (`allocno_compare`) order
 // (decreasing priority, breaking ties by ascending allocno index).
@@ -97,8 +149,8 @@ GlobalAllocModel BuildGlobalAllocModel(
     const RtlControlFlowGraph& greg_cfg, const MipsTargetConfig& mips_cfg,
     const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
     const absl::btree_map<int, RegModeInfo>& pseudo_modes,
-    const absl::btree_set<int>& fp_op_pseudos, const absl::btree_set<int>& gr_or_mem_op_pseudos,
-    const HardRegSet& scratch_hard_regs);
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
+    const HardRegSet& scratch_hard_regs, const ParsedGlobalAllocCfg* parsed_cache = nullptr);
 
 }  // namespace rom_nom_nom::lifter
 

@@ -199,7 +199,7 @@ TEST_F(InvertBlockAllocTest, ScratchClobbersAndSharedRegUnusedNotesRestoredAndRo
   EXPECT_TRUE(res.matches) << res.diff_detail;
 }
 
-TEST_F(InvertBlockAllocTest, PrunesLocalOnlyCalleeSavedRegsAndSupportsO0Profile) {
+TEST_F(InvertBlockAllocTest, PreservesSavedRegsUnchangedAndSupportsO0Profile) {
   BlockAllocOnlyInverseProvider provider;
   RightInverseVerifier verifier(ctx, hooks, &provider);
   ctx->BeginFunction("harness_callee_saved");
@@ -233,14 +233,18 @@ TEST_F(InvertBlockAllocTest, PrunesLocalOnlyCalleeSavedRegsAndSupportsO0Profile)
   ASSERT_EQ(snap.post_state.sideband.reg_renumber.at(72), 16);
   ASSERT_EQ(snap.post_state.sideband.reg_renumber.at(73), 52);
 
+  // Per GCC 2.7.2 (`local-alloc.c` vs `reload1.c:483-506, 2426-2450`),
+  // `block_alloc()` never writes `regs_ever_live`, so `InvertBlockAlloc` must
+  // leave `saved_gpr_regnos` / `saved_fpr_regnos` untouched (all `mark_home_live`
+  // pruning lives atomically in `InvertReload`).
   RtlControlFlowGraph lreg_with_saved = snap.post_state;
   lreg_with_saved.sideband.saved_gpr_regnos = {16, 17};
   lreg_with_saved.sideband.saved_fpr_regnos = {52, 53};
 
   absl::StatusOr<RtlControlFlowGraph> lifted = InvertBlockAlloc(lreg_with_saved, o2_profile);
   ASSERT_TRUE(lifted.ok()) << lifted.status();
-  EXPECT_EQ(lifted->sideband.saved_gpr_regnos, std::vector<int>({17}));
-  EXPECT_TRUE(lifted->sideband.saved_fpr_regnos.empty());
+  EXPECT_EQ(lifted->sideband.saved_gpr_regnos, std::vector<int>({16, 17}));
+  EXPECT_EQ(lifted->sideband.saved_fpr_regnos, std::vector<int>({52, 53}));
 
   hooks->ApplyCompilationProfile(o2_profile);
   const RightInverseResult ba_res = verifier.VerifyBlockAllocRightInverse(snap.post_state);
@@ -257,6 +261,54 @@ TEST_F(InvertBlockAllocTest, PrunesLocalOnlyCalleeSavedRegsAndSupportsO0Profile)
   const RightInverseResult o0_res =
       verifier.VerifyBlockAllocRightInverse(o0_trace.pass_snapshots.at(RtlPassKind::kLreg));
   EXPECT_TRUE(o0_res.matches) << o0_res.diff_detail;
+}
+
+TEST_F(InvertBlockAllocTest, RestoresMatchScratchViaSharedTableAndPreservesSavedRegs) {
+  const CompilationProfile o2_profile{.optimize_level = 2, .c_flags = {"-O2"}};
+
+  RtlControlFlowGraph lreg_cfg;
+  lreg_cfg.pass = RtlPassKind::kLreg;
+  lreg_cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+  lreg_cfg.sideband.saved_fpr_regnos = {52, 53};
+  lreg_cfg.sideband.reg_renumber[72] = 16;
+  lreg_cfg.sideband.reg_n_sets[16] = 1;
+  lreg_cfg.sideband.reg_n_sets[8] = 1;
+  lreg_cfg.sideband.reg_n_deaths[8] = 1;
+  lreg_cfg.rpo_blocks.resize(1);
+  lreg_cfg.rpo_blocks[0].id = 0;
+  // `ffssi2` (`config/mips/mips.md:1596-1600`): `(match_scratch:SI 2)` clobber
+  // allocated to `$t0` (`8`) MUST be restored to `(scratch:SI)` with matching
+  // `REG_UNUSED` note and `reg_n_sets`/`reg_n_deaths` decremented.
+  lreg_cfg.rpo_blocks[0].AddPatternOnly(
+      "(parallel[ (set (reg:SI 72) (ffs:SI (reg:SI 4 a0))) "
+      "(clobber (reg:SI 8 t0)) ] ) "
+      "(expr_list:REG_UNUSED (reg:SI 8 t0) (nil))");
+  // Non-`match_scratch` `PARALLEL` (`adddi3` `match_operand`, plus
+  // `unspec_volatile` with a hard-reg clobber) MUST NOT be rewritten to
+  // `(scratch:SI)`.
+  lreg_cfg.rpo_blocks[0].AddPatternOnly(
+      "(parallel[ (set (reg:DI 73) (plus:DI (reg:DI 4 a0) (reg:DI 6 a2))) "
+      "(clobber (reg:SI 9 t1)) ] )");
+  lreg_cfg.rpo_blocks[0].AddPatternOnly(
+      "(parallel[ (set (reg:SI 2 v0) (unspec_volatile:SI [ (reg:SI 72) ] 1)) "
+      "(clobber (reg:SI 16 s0)) ] )");
+  lreg_cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  absl::StatusOr<RtlControlFlowGraph> lifted = InvertBlockAlloc(lreg_cfg, o2_profile);
+  ASSERT_TRUE(lifted.ok()) << lifted.status();
+  EXPECT_TRUE(lifted->sideband.reg_renumber.empty());
+  EXPECT_EQ(lifted->rpo_blocks[0].instructions[0],
+            "(parallel[ (set (reg:SI 72) (ffs:SI (reg:SI 4 a0))) "
+            "(clobber (scratch:SI)) ] ) "
+            "(expr_list:REG_UNUSED (scratch:SI) (nil))");
+  EXPECT_EQ(lifted->rpo_blocks[0].instructions[1], lreg_cfg.rpo_blocks[0].instructions[1]);
+  EXPECT_EQ(lifted->rpo_blocks[0].instructions[2], lreg_cfg.rpo_blocks[0].instructions[2]);
+  EXPECT_FALSE(lifted->sideband.reg_n_sets.contains(8));
+  EXPECT_FALSE(lifted->sideband.reg_n_deaths.contains(8));
+  EXPECT_EQ(lifted->sideband.reg_n_sets.at(16), 1);
+  // `saved_gpr_regnos` / `saved_fpr_regnos` MUST remain untouched by `InvertBlockAlloc`.
+  EXPECT_EQ(lifted->sideband.saved_gpr_regnos, std::vector<int>({16, 17, 31}));
+  EXPECT_EQ(lifted->sideband.saved_fpr_regnos, std::vector<int>({52, 53}));
 }
 
 TEST_F(InvertBlockAllocTest, PreservesCallClobberRaPseudoClobbersAndFlowSideband) {

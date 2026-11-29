@@ -779,15 +779,16 @@ TEST_F(InvertGlobalAllocTest, HighPressureMixedGprFprSpillToFpAndLocalEvictionDe
 }
 
 TEST_F(InvertGlobalAllocTest,
-       FramePointerStackStoreDoesNotPolluteRegsEverLiveAndPrunesGlobalSavedRegs) {
-  // Verifies two post-`InvertReload` sideband invariants in `InvertGlobalAlloc`:
+       FramePointerStackStoreDoesNotPolluteRegsEverLiveAndPreservesSavedRegs) {
+  // Verifies two pre-`reload` invariants in `InvertGlobalAlloc`:
   // 1. A stack-frame store `(set (mem:SI (plus:SI (reg:SI 30 fp) (const_int 16))) ...)` must NOT
   //    count `$fp` (`30`) as a `note_stores` register write (`regs_ever_live[30] == 0`), so `$fp`
   //    is available only after `s0..s7` rather than jumping ahead as an "already-live" callee-saved
   //    register.
-  // 2. Post-reload `saved_gpr_regnos` entries belonging solely to lifted global pseudos (e.g.
-  //    `16 = s0`) are pruned from pre-`global_alloc` `saved_gpr_regnos` so `regs_ever_live`
-  //    entering `global_alloc` matches `flow`.
+  // 2. Per GCC 2.7.2 (`global.c:353-360, 580` vs `reload1.c:483-506, 2426-2450`),
+  //    `global_alloc()` prior to calling `reload()` never modifies `regs_ever_live`, so
+  //    `InvertGlobalAlloc` preserves `saved_gpr_regnos` / `saved_fpr_regnos` unchanged (all
+  //    `mark_home_live` pruning lives atomically in `InvertReload`).
   const CompilationProfile o2_prof{2, {"-O2", "-mips2", "-mcpu=r4000"}, {}};
   ctx->BeginFunction("harness_init");
   hooks->ApplyCompilationProfile(o2_prof);
@@ -797,7 +798,8 @@ TEST_F(InvertGlobalAllocTest,
   greg_cfg.pass = RtlPassKind::kGreg;
   greg_cfg.sideband.frame_pointer_needed = false;
   greg_cfg.sideband.outgoing_args_size = 24;
-  greg_cfg.sideband.saved_gpr_regnos = {16, 31};  // `16` came from post-reload `mark_home_live`!
+  greg_cfg.sideband.saved_gpr_regnos = {31};  // Clean pre-`reload` `regs_ever_live`.
+  greg_cfg.sideband.saved_fpr_regnos = {52, 53};
   greg_cfg.sideband.max_regno = 73;
   greg_cfg.sideband.reg_renumber[72] = 16;  // First call-crossing global pseudo -> `$s0` (`16`),
                                             // NOT `$fp` (`30`)!
@@ -834,6 +836,7 @@ TEST_F(InvertGlobalAllocTest,
   ASSERT_TRUE(lifted.ok()) << lifted.status();
   EXPECT_FALSE(lifted->sideband.reg_renumber.contains(72));
   EXPECT_EQ(lifted->sideband.saved_gpr_regnos, std::vector<int>({31}));
+  EXPECT_EQ(lifted->sideband.saved_fpr_regnos, std::vector<int>({52, 53}));
 
   SubfunctionBoundarySnapshot snap;
   snap.subfunction_id = SubfunctionId::kGlobalAlloc;
@@ -1797,6 +1800,277 @@ TEST_P(InvertGlobalAllocCorpusTest, RoundTripAll4172CasesAndOracleFreeSidebandSt
   EXPECT_TRUE(found) << "Missing kGlobalAlloc snapshot in " << tc.test_name;
 
   VerifyFreshCumulativeCompositionAndReplay(ctx, hooks, verifier, tc, trace.stage0_input);
+}
+
+TEST_F(InvertGlobalAllocTest, SuppressedSingleSetRegEquivEvictionAndDirectPrefSourceRightInverse) {
+  // 1. Regression for `global.c:386, 432-449, 614-775, 1141-1150`: high-pressure
+  //    8-arg stack-parameter function (`REG_EQUIV (MEM)` pseudos across call +
+  //    branch) compiled at `-O2 -mips2 -mcpu=r4000` must round-trip cleanly
+  //    through `InvertAlterReg -> InvertReload -> InvertGlobalAlloc` AND
+  //    standalone `VerifyGlobalAllocRightInverse` even when single-set
+  //    `REG_EQUIV (MEM)` pseudos were evicted by `find_reg` local-alloc eviction
+  //    and spurious `REG_EQUIV` global allocnos must be suppressed first.
+  const std::string equiv_src =
+      "extern int ExtEq(int x);\n"
+      "int StackArgsEquivEvict(int a, int b, int c, int d, int e, int f, int g, int h) {\n"
+      "  int t0 = a + 1, t1 = b + 2, t2 = c + 3, t3 = d + 4;\n"
+      "  int t4 = a ^ b, t5 = c ^ d, t6 = a - c, t7 = b - d;\n"
+      "  int r = ExtEq(t0 + t1);\n"
+      "  if (r > 0) {\n"
+      "    return r + t0 + t1 + t2 + t3 + t4 + t5 + t6 + t7 + e + f + g + h;\n"
+      "  }\n"
+      "  return t0 - t7 + e * 3 + f * 5 + g * 7 + h;\n"
+      "}\n";
+  const std::vector<std::string> o2_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  ctx->BeginFunction("harness_equiv_evict");
+  hooks->ApplyCompilationProfile({2, o2_flags, {}});
+  regclass_init();
+  const FunctionCompilationTrace equiv_trace =
+      hooks->TraceForwardCompilation(equiv_src, "StackArgsEquivEvict", o2_flags);
+  ASSERT_TRUE(equiv_trace.pass_snapshots.contains(RtlPassKind::kGreg));
+
+  GlobalAllocOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  const CompilationProfile& prof = equiv_trace.stage0_input.profile;
+
+  const RtlControlFlowGraph pre_alter =
+      InvertAlterReg(equiv_trace.pass_snapshots.at(RtlPassKind::kGreg), prof, 72);
+  ASSERT_FALSE(pre_alter.rpo_blocks.empty());
+  const absl::StatusOr<RtlControlFlowGraph> pre_reload = InvertReload(pre_alter, prof);
+  ASSERT_TRUE(pre_reload.ok()) << pre_reload.status();
+  hooks->ApplyCompilationProfile(prof);
+  regclass_init();
+  const RightInverseResult equiv_res = verifier.VerifyGlobalAllocRightInverse(*pre_reload);
+  EXPECT_TRUE(equiv_res.matches) << equiv_res.diff_detail;
+
+  // 2. Regression for `global.c:834-872, 1535-1605` (`prune_preferences` +
+  //    `set_preference`) & `reload1.c:1577-1584` global-vs-global
+  //    `hard_reg_n_uses` tie-break preservation: clearing local `reg_renumber`
+  //    on a high-pressure multi-block loop with call-used preference anchors
+  //    must still pass `VerifyGlobalAllocRightInverse` after `InvertGlobalAlloc`.
+  const std::string pref_src =
+      "extern int ExtMix(int x, int y);\n"
+      "int PrefAnchorAndUseOrder(const int* p, int n) {\n"
+      "  int s0 = p[0], s1 = p[1], s2 = p[2], s3 = p[3];\n"
+      "  int s4 = p[4], s5 = p[5], s6 = p[6], s7 = p[7];\n"
+      "  int s8 = p[8], s9 = p[9], s10 = p[10], i;\n"
+      "  for (i = 0; i < n; ++i) {\n"
+      "    int v = p[i];\n"
+      "    int r = ExtMix(s0 + v, s1 ^ i);\n"
+      "    s2 += r; s3 ^= s2; s4 += s3; s5 -= s4;\n"
+      "    s6 ^= s5; s7 += s6; s8 -= s7; s9 ^= s8; s10 += s9;\n"
+      "  }\n"
+      "  return s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10;\n"
+      "}\n";
+  const FunctionCompilationTrace pref_trace =
+      hooks->TraceForwardCompilation(pref_src, "PrefAnchorAndUseOrder", o2_flags);
+  bool found_global = false;
+  for (const SubfunctionBoundarySnapshot& snap : pref_trace.subfunction_snapshots) {
+    if (snap.subfunction_id == SubfunctionId::kGlobalAlloc) {
+      found_global = true;
+      RtlControlFlowGraph unren = snap.pre_state;
+      unren.sideband.reg_renumber.clear();
+      hooks->ApplyCompilationProfile(pref_trace.stage0_input.profile);
+      regclass_init();
+      const SubfunctionBoundarySnapshot fwd =
+          hooks->ExecuteSubfunctionBoundary(SubfunctionId::kGlobalAlloc, unren, {}, 2, o2_flags);
+      const RightInverseResult vres = verifier.VerifyGlobalAllocRightInverse(fwd.post_state);
+      EXPECT_TRUE(vres.matches) << vres.diff_detail;
+    }
+  }
+  EXPECT_TRUE(found_global);
+}
+
+TEST_F(InvertGlobalAllocTest, RegEquivPriorityReconciliationPreservesEvenLiveLength) {
+  // Mirrors `local-alloc.c:1049-1064` (`update_equiv_regs`): any single-set
+  // `REG_EQUIV` pseudo has its positive `reg_live_length` doubled (`*= 2`), so
+  // `ReconcileGlobalAllocPriorities` must pick an even positive `reg_live_length`
+  // (`>= 2`) rather than an odd value (e.g. `17`) that would truncate under
+  // `InvertUpdateEquivRegs` (`/= 2`) -> `update_equiv_regs` (`*= 2`).
+  const CompilationProfile o1_prof{1, {"-O1", "-mips2", "-mcpu=r4000"}, {}};
+  RtlControlFlowGraph greg;
+  greg.pass = RtlPassKind::kGreg;
+  greg.sideband.max_regno = 74;
+  // Both `r72` and `r73` live across B0 -> {B1, B2} with no hard-reg
+  // preferences; `r73` (`allocno 1`) is defined before `r72` (`allocno 0`), so
+  // natural `REG_EQUIV`-doubled live lengths are `len(r73) = 10` (`pri = 300`)
+  // and `len(r72) = 8` (`pri = 375`). Because `allocno 0 < 1`, placing `r73`
+  // ahead of `r72` (`r73 -> $2, r72 -> $3`) requires `pri(r72) < 300`, i.e.,
+  // `len(r72) > 10`. Without even-length enforcement,
+  // `FindBestRefsAndLengthInPriorityRange` chooses odd `len = 11` for `r72`,
+  // which truncates to `10` under `InvertUpdateEquivRegs` (`/ 2`) ->
+  // `update_equiv_regs` (`* 2`) and flips `allocno_compare` back to `r72` first.
+  greg.sideband.frame_pointer_needed = true;
+  greg.sideband.frame_size_bytes = 32;
+  greg.sideband.reg_renumber = {{72, 3}, {73, 2}};
+  greg.sideband.reg_n_refs = {{72, 3}, {73, 3}};
+  greg.sideband.reg_live_length = {{72, 8}, {73, 10}};
+  greg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+  greg.sideband.reg_n_deaths = {{72, 2}, {73, 2}};
+  greg.sideband.basic_block_live_at_start[0] = {5};
+  greg.sideband.basic_block_live_at_start[1] = {72, 73};
+  greg.sideband.basic_block_live_at_start[2] = {72, 73};
+
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.instructions = {
+      "(set (reg:SI 73) (mem/u:SI (plus:SI (reg:SI 30 fp) (const_int 20)))) "
+      "(expr_list:REG_EQUIV (mem/u:SI (plus:SI (reg:SI 30 fp) (const_int 20))) (nil))",
+      "(set (reg:SI 72) (mem/u:SI (plus:SI (reg:SI 30 fp) (const_int 16)))) "
+      "(expr_list:REG_EQUIV (mem/u:SI (plus:SI (reg:SI 30 fp) (const_int 16))) (nil))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) (label_ref L2) (pc))) "
+      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+  };
+  b0.SyncRtlInsnsFromInstructions();
+  b0.successors = {1, 2};
+  RtlBasicBlock b1;
+  b1.id = 1;
+  b1.instructions = {
+      "(set (mem:SI (plus:SI (reg:SI 30 fp) (const_int 0))) (reg:SI 72)) "
+      "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+      "(set (mem:SI (plus:SI (reg:SI 30 fp) (const_int 4))) (reg:SI 73)) "
+      "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+      "(set (pc) (label_ref L3))",
+  };
+  b1.SyncRtlInsnsFromInstructions();
+  b1.successors = {3};
+  RtlBasicBlock b2;
+  b2.id = 2;
+  b2.has_label = true;
+  b2.instructions = {
+      "(set (mem:SI (plus:SI (reg:SI 30 fp) (const_int 8))) (reg:SI 73)) "
+      "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+      "(set (mem:SI (plus:SI (reg:SI 30 fp) (const_int 12))) (reg:SI 72)) "
+      "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+  };
+  b2.SyncRtlInsnsFromInstructions();
+  b2.successors = {3};
+  RtlBasicBlock b3;
+  b3.id = 3;
+  b3.has_label = true;
+  b3.instructions = {"(set (reg/i:SI 2 v0) (const_int 0))", "(use (reg/i:SI 2 v0))"};
+  b3.SyncRtlInsnsFromInstructions();
+  greg.rpo_blocks.push_back(std::move(b0));
+  greg.rpo_blocks.push_back(std::move(b1));
+  greg.rpo_blocks.push_back(std::move(b2));
+  greg.rpo_blocks.push_back(std::move(b3));
+
+  const absl::StatusOr<RtlControlFlowGraph> lreg = InvertGlobalAlloc(greg, o1_prof);
+  ASSERT_TRUE(lreg.ok()) << lreg.status();
+  ASSERT_TRUE(lreg->sideband.reg_live_length.contains(72));
+  ASSERT_TRUE(lreg->sideband.reg_live_length.contains(73));
+  EXPECT_GT(lreg->sideband.reg_live_length.at(72), lreg->sideband.reg_live_length.at(73));
+  EXPECT_EQ(lreg->sideband.reg_live_length.at(72) % 2, 0);
+  EXPECT_GE(lreg->sideband.reg_live_length.at(73), 2);
+  EXPECT_EQ(lreg->sideband.reg_live_length.at(73) % 2, 0);
+
+  GlobalAllocOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  ctx->BeginFunction("harness_equiv_even_len");
+  hooks->ApplyCompilationProfile(o1_prof);
+  regclass_init();
+  const RightInverseResult res = verifier.VerifyGlobalAllocRightInverse(greg);
+  EXPECT_TRUE(res.matches) << res.diff_detail;
+}
+
+TEST_F(InvertGlobalAllocTest,
+       O0StupidTieBreakRemapsPointerRegnosSpillSlotsAndPreservesCallRegNotes) {
+  const CompilationProfile o0_prof{0, {"-O0", "-mips2", "-mcpu=r4000"}, {}};
+
+  // Positive: `r72` (target `$s1 = 17`) and `r73` (target `$s0 = 16`) have
+  // identical `(reg_where_dead - reg_where_born == 3, reg_n_refs == 2)` across
+  // a `CALL_INSN` (`stupid.c:287-306` `stupid_reg_compare` tie). `InvertGlobalAlloc`
+  // alpha-renames `72 <-> 73`, remaps `sideband.pointer_regnos` and
+  // `sideband.spill_slots`, and preserves/rewrites `REG_NOTES` on the top-level
+  // `CALL_INSN`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.max_regno = 74;
+    cfg.sideband.frame_pointer_needed = true;
+    cfg.sideband.reg_renumber = {{72, 17}, {73, 16}};
+    cfg.sideband.pointer_regnos = {72};
+    cfg.sideband.spill_slots = {RtlSpillSlotInfo{
+        .frame_offset = 16,
+        .byte_size = 4,
+        .recovered_pseudo_regno = 72,
+        .mode = RtlMachineMode::kSi,
+    }};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (mem:SI (symbol_ref:SI (\"g_ptr\"))))");
+    b0.AddPatternOnly("(set (reg:SI 73) (mem:SI (symbol_ref:SI (\"g_val\"))))");
+    RtlInsn call_insn;
+    call_insn.canonical_pattern =
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"ExtVoid\"))) (const_int 0)) "
+        "(clobber (reg:SI 31 ra)) ] ) (expr_list:REG_EQUAL (reg:SI 72) (nil))";
+    call_insn.has_explicit_call_fusage = true;
+    b0.AddInsn(std::move(call_insn));
+    b0.AddPatternOnly("(set (mem:SI (reg:SI 72)) (const_int 0))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_out\"))) (reg:SI 73))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const absl::StatusOr<RtlControlFlowGraph> lifted = InvertGlobalAlloc(cfg, o0_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_EQ(lifted->sideband.reg_renumber.at(72), 16);
+    EXPECT_EQ(lifted->sideband.reg_renumber.at(73), 17);
+    EXPECT_EQ(lifted->sideband.pointer_regnos, (std::vector<int>{73}));
+    ASSERT_EQ(lifted->sideband.spill_slots.size(), 1u);
+    EXPECT_EQ(lifted->sideband.spill_slots[0].recovered_pseudo_regno, 73);
+
+    const absl::StatusOr<RtlPatternAndNotes> call_pn =
+        ParsePatternAndNotes(lifted->rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(call_pn.ok()) << call_pn.status();
+    ASSERT_EQ(call_pn->reg_notes.size(), 1u);
+    EXPECT_EQ(call_pn->reg_notes[0].kind, RtlMachineMode::kRegEqual);
+    ASSERT_TRUE(call_pn->reg_notes[0].datum.IsPseudoReg());
+    EXPECT_EQ(call_pn->reg_notes[0].datum.RegNo(), 73);
+
+    ctx->BeginFunction("verify_o0_tie_remap");
+    hooks->ApplyCompilationProfile(o0_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot replayed = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kGlobalAlloc, *lifted, {}, o0_prof.optimize_level, o0_prof.c_flags);
+    EXPECT_EQ(replayed.post_state.sideband.reg_renumber, lifted->sideband.reg_renumber);
+  }
+
+  // Negative: when `r73` (`$s0 = 16`) strictly outlives `r72` (`$s1 = 17`),
+  // `stupid_reg_compare` already reproduces `{72 -> 17, 73 -> 16}` without
+  // tie-breaking, so `InvertGlobalAlloc` must NOT alpha-rename pseudos or
+  // perturb `sideband.pointer_regnos`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.max_regno = 74;
+    cfg.sideband.frame_pointer_needed = true;
+    cfg.sideband.reg_renumber = {{72, 17}, {73, 16}};
+    cfg.sideband.pointer_regnos = {72};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 73) (mem:SI (symbol_ref:SI (\"g_val\"))))");
+    b0.AddPatternOnly("(set (reg:SI 72) (mem:SI (symbol_ref:SI (\"g_ptr\"))))");
+    RtlInsn call_insn;
+    call_insn.canonical_pattern =
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"ExtVoid\"))) (const_int 0)) "
+        "(clobber (reg:SI 31 ra)) ] )";
+    call_insn.has_explicit_call_fusage = true;
+    b0.AddInsn(std::move(call_insn));
+    b0.AddPatternOnly("(set (mem:SI (reg:SI 72)) (const_int 0))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_out\"))) (reg:SI 73))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const absl::StatusOr<RtlControlFlowGraph> lifted = InvertGlobalAlloc(cfg, o0_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_EQ(lifted->sideband.reg_renumber.at(72), 17);
+    EXPECT_EQ(lifted->sideband.reg_renumber.at(73), 16);
+    EXPECT_EQ(lifted->sideband.pointer_regnos, (std::vector<int>{72}));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllCases, InvertGlobalAllocCorpusTest,

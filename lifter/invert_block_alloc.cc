@@ -1,67 +1,26 @@
 #include "lifter/invert_block_alloc.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
 
-#include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
+#include "absl/container/btree_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/mips_reg_alloc_common.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
-
-constexpr int kArgPointerRegno = 0;
-constexpr int kFramePointerRegno = 30;
-constexpr int kReturnAddressRegno = 31;
 
 struct RestoredScratchClobber {
   int regno = -1;
   RtlMachineMode mode = RtlMachineMode::kNone;
   bool consumed_in_notes = false;
 };
-
-int ModeByteSize(RtlMachineMode mode, const std::string& raw_mode) {
-  if (mode == RtlMachineMode::kUnknown) {
-    if (raw_mode == "CQI") return 2;
-    if (raw_mode == "CHI" || raw_mode == "CC_FP" || raw_mode == "CC_REV_FP") return 4;
-    if (raw_mode == "SC" || raw_mode == "CSI") return 8;
-    if (raw_mode == "DC" || raw_mode == "CDI") return 16;
-    if (raw_mode == "TC" || raw_mode == "CTI") return 32;
-  }
-  switch (mode) {
-    case RtlMachineMode::kQi:
-      return 1;
-    case RtlMachineMode::kHi:
-      return 2;
-    case RtlMachineMode::kSi:
-    case RtlMachineMode::kSf:
-    case RtlMachineMode::kCc:
-      return 4;
-    case RtlMachineMode::kDi:
-    case RtlMachineMode::kDf:
-      return 8;
-    case RtlMachineMode::kTi:
-    case RtlMachineMode::kTf:
-      return 16;
-    default:
-      return 4;
-  }
-}
-
-int HardRegSpanCount(int regno, RtlMachineMode mode, const std::string& raw_mode, bool gp64,
-                     bool fp64) {
-  const int bytes = ModeByteSize(mode, raw_mode);
-  const bool is_fpr = (regno >= 32 && regno < 64);
-  const int unit = is_fpr ? (fp64 ? 8 : 4) : (gp64 ? 8 : 4);
-  return std::max(1, (bytes + unit - 1) / unit);
-}
 
 bool ContainsUnknownOp(const RtlExpr& expr) {
   if (expr.op == RtlOp::kUnknown) {
@@ -97,81 +56,11 @@ RtlExpr* MutableUnwrapInsnContainer(RtlExpr* expr) {
   return expr;
 }
 
-bool ContainsCallUnspecVolatileOrAsm(const RtlExpr& expr) {
-  if (expr.op == RtlOp::kCall || expr.op == RtlOp::kCallInsn || expr.op == RtlOp::kUnspecVolatile ||
-      expr.op == RtlOp::kAsmOperands) {
-    return true;
-  }
-  for (const RtlExpr& child : expr.children) {
-    if (ContainsCallUnspecVolatileOrAsm(child)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool IsMipsFixedHardReg(int regno) {
-  return regno == 0 || regno == 1 || regno == 26 || regno == 27 || regno == 28 || regno == 29 ||
-         regno == kReturnAddressRegno || regno == 67;
-}
-
-bool ExprContainsOp(const RtlExpr& expr, RtlOp op) {
-  if (expr.op == op) {
-    return true;
-  }
-  for (const RtlExpr& child : expr.children) {
-    if (ExprContainsOp(child, op)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Returns true iff `parallel_expr` matches a `mips.md` `PARALLEL` pattern whose
-// `(clobber ...)` operands originate from `(match_scratch ...)`, as opposed to
-// `(match_operand ... "register_operand")` (such as `!gp64` `DImode` `adddi3`,
-// `subdi3`, `negdi2`, `ashldi3`, `ashrdi3`, `lshrdi3`, or `casesi_internal`).
-bool IsMipsMatchScratchParallel(const RtlExpr& parallel_expr) {
-  if (parallel_expr.op != RtlOp::kParallel) {
-    return false;
-  }
-  for (const RtlExpr& elem : parallel_expr.children) {
-    if (elem.op != RtlOp::kSet || elem.children.size() != 2) {
-      continue;
-    }
-    const RtlExpr& dst = elem.children[0];
-    const RtlExpr& src = elem.children[1];
-    if (dst.op == RtlOp::kMem && dst.mode == RtlMachineMode::kBlk && src.op == RtlOp::kMem &&
-        src.mode == RtlMachineMode::kBlk) {
-      return true;
-    }
-    switch (src.op) {
-      case RtlOp::kMult:
-      case RtlOp::kDiv:
-      case RtlOp::kMod:
-      case RtlOp::kUdiv:
-      case RtlOp::kUmod:
-      case RtlOp::kTruncate:
-      case RtlOp::kFfs:
-      case RtlOp::kFix:
-        return true;
-      case RtlOp::kPlus:
-        if (ExprContainsOp(src, RtlOp::kMult)) {
-          return true;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
-
-bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, bool gp64, bool fp64,
-                                  absl::flat_hash_set<int>* erased_hard_regs,
-                                  absl::flat_hash_map<int, int>* restored_scratch_set_counts,
-                                  absl::flat_hash_map<int, int>* restored_scratch_death_counts) {
-  if (ContainsCallUnspecVolatileOrAsm(parsed->pattern)) {
+bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, const MipsTargetConfig& mips_cfg,
+                                  const HardRegSet& fixed_regs,
+                                  absl::btree_map<int, int>* restored_scratch_set_counts,
+                                  absl::btree_map<int, int>* restored_scratch_death_counts) {
+  if (parsed->pattern.op == RtlOp::kCallInsn) {
     return false;
   }
   RtlExpr* inner = MutableUnwrapInsnContainer(&parsed->pattern);
@@ -179,11 +68,14 @@ bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, bool gp64, bool fp
     return false;
   }
 
+  // `config/mips/mips.md:2485-2574` (`fix_trunc*`): when the destination is an
+  // FPR (`alternative 1`), the FPR scratch constraint is `*X`, so any FPR
+  // clobber is not a `block_alloc` `(match_scratch ...)` allocation.
   bool is_fpr_dest_fix = false;
   for (const RtlExpr& elem : inner->children) {
     if (elem.op == RtlOp::kSet && elem.children.size() == 2 && elem.children[1].op == RtlOp::kFix &&
         elem.children[0].IsReg() && !elem.children[0].IsArgPointerReg() &&
-        elem.children[0].RegNo() >= 32 && elem.children[0].RegNo() < 64) {
+        elem.children[0].RegNo() >= kFirstFprRegnum && elem.children[0].RegNo() <= kLastFprRegnum) {
       is_fpr_dest_fix = true;
       break;
     }
@@ -196,13 +88,12 @@ bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, bool gp64, bool fp
       const int regno = elem.children[0].RegNo();
       const RtlMachineMode mode = elem.children[0].mode;
       const std::string raw_mode = elem.children[0].raw_mode;
-      if (is_fpr_dest_fix && regno >= 32 && regno < 64) {
+      if (is_fpr_dest_fix && regno >= kFirstFprRegnum && regno <= kLastFprRegnum) {
         continue;
       }
-      if (regno >= 0 && regno < kMipsFirstPseudoRegister && !IsMipsFixedHardReg(regno)) {
-        const int span = HardRegSpanCount(regno, mode, raw_mode, gp64, fp64);
+      if (regno >= 0 && regno < kMipsFirstPseudoRegister && !fixed_regs.TestBit(regno)) {
+        const int span = HardRegnoNregs(regno, {mode, raw_mode}, mips_cfg);
         for (int k = regno; k < regno + span && k < kMipsFirstPseudoRegister; ++k) {
-          erased_hard_regs->insert(k);
           (*restored_scratch_set_counts)[k] += 1;
         }
         restored_scratches.push_back(RestoredScratchClobber{
@@ -238,46 +129,6 @@ bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, bool gp64, bool fp
   }
 
   return true;
-}
-
-void RecordPseudoModesAndExplicitHardRegs(
-    const RtlPatternAndNotes& parsed, const std::vector<RtlExpr>& extra_fusage,
-    bool frame_pointer_needed, bool gp64, bool fp64,
-    absl::flat_hash_map<int, std::pair<RtlMachineMode, std::string>>* pseudo_modes,
-    absl::flat_hash_set<int>* explicit_hard_regs) {
-  auto visit_expr = [&](const RtlExpr& root) {
-    root.Visit([&](const RtlExpr& node) {
-      if (!node.IsReg() || node.IsArgPointerReg()) {
-        return;
-      }
-      const int r = node.RegNo();
-      if (r >= kMipsFirstPseudoRegister) {
-        pseudo_modes->try_emplace(r, std::make_pair(node.mode, node.raw_mode));
-        return;
-      }
-      if (r == kArgPointerRegno || (r == kFramePointerRegno && !frame_pointer_needed)) {
-        return;
-      }
-      const int span = HardRegSpanCount(r, node.mode, node.raw_mode, gp64, fp64);
-      for (int k = r; k < r + span && k < kMipsFirstPseudoRegister; ++k) {
-        explicit_hard_regs->insert(k);
-      }
-    });
-  };
-
-  visit_expr(parsed.pattern);
-  for (const RtlRegNote& note : parsed.reg_notes) {
-    if (note.datum.IsReg() && note.datum.RegNo() >= kMipsFirstPseudoRegister) {
-      pseudo_modes->try_emplace(note.datum.RegNo(),
-                                std::make_pair(note.datum.mode, note.datum.raw_mode));
-    }
-  }
-  for (const RtlExpr& fu : parsed.call_fusage) {
-    visit_expr(fu);
-  }
-  for (const RtlExpr& fu : extra_fusage) {
-    visit_expr(fu);
-  }
 }
 
 absl::Status ValidateSideband(const RtlSidebandState& sideband) {
@@ -374,33 +225,32 @@ absl::StatusOr<RtlControlFlowGraph> InvertBlockAlloc(const RtlControlFlowGraph& 
   } else {
     flags.ApplyOptimizationLevelDefaults(profile.optimize_level);
   }
-  bool gp64 = false;
-  bool fp64 = false;
+  MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(flags);
   for (const std::string& tok : flags.raw_tokens) {
     if (tok == "-mgp64" || tok == "-mips3" || tok == "-mips4") {
-      gp64 = true;
+      mips_cfg.gp_64bit = true;
     } else if (tok == "-mgp32" || tok == "-mips1" || tok == "-mips2") {
-      gp64 = false;
+      mips_cfg.gp_64bit = false;
     }
     if (tok == "-mfp64" || tok == "-mips3" || tok == "-mips4") {
-      fp64 = true;
+      mips_cfg.float_64bit = true;
     } else if (tok == "-mfp32" || tok == "-mips1" || tok == "-mips2") {
-      fp64 = false;
+      mips_cfg.float_64bit = false;
     }
   }
+  const HardRegSet fixed_regs = FixedRegSet(mips_cfg);
 
+  // Neither `local_alloc()` nor `block_alloc()` (`local-alloc.c`) ever
+  // modifies `regs_ever_live`; `mark_home_live()` and `mark_scratch_live()`
+  // run exclusively inside `reload()` (`reload1.c:483-506, 2426-2450`).
+  // Leave `saved_gpr_regnos` / `saved_fpr_regnos` untouched here — all
+  // post-reload `regs_ever_live` pruning lives atomically in `InvertReload`.
   RtlControlFlowGraph out = lreg_cfg;
   out.pass = RtlPassKind::kLreg;
   out.sideband.reg_renumber.clear();
 
-  absl::flat_hash_map<int, std::pair<RtlMachineMode, std::string>> pseudo_modes;
-  absl::flat_hash_set<int> explicit_hard_regs;
-  absl::flat_hash_set<int> erased_hard_regs;
-  absl::flat_hash_map<int, int> restored_scratch_set_counts;
-  absl::flat_hash_map<int, int> restored_scratch_death_counts;
-  if (out.sideband.frame_pointer_needed) {
-    explicit_hard_regs.insert(kFramePointerRegno);
-  }
+  absl::btree_map<int, int> restored_scratch_set_counts;
+  absl::btree_map<int, int> restored_scratch_death_counts;
 
   for (size_t b = 0; b < num_blocks; ++b) {
     RtlBasicBlock& blk = out.rpo_blocks[b];
@@ -445,20 +295,13 @@ absl::StatusOr<RtlControlFlowGraph> InvertBlockAlloc(const RtlControlFlowGraph& 
         }
       }
 
-      if (flags.opt_level > 0 &&
-          RestoreScratchClobbersInInsn(&(*parsed), gp64, fp64, &erased_hard_regs,
-                                       &restored_scratch_set_counts,
-                                       &restored_scratch_death_counts)) {
+      if (flags.opt_level > 0 && RestoreScratchClobbersInInsn(&(*parsed), mips_cfg, fixed_regs,
+                                                              &restored_scratch_set_counts,
+                                                              &restored_scratch_death_counts)) {
         pat_str = FormatGccPrintRtlPatternAndNotes(parsed->pattern, parsed->reg_notes,
                                                    parsed->bracketed_notes, /*call_fusage=*/{});
         modified_block = true;
       }
-
-      const std::vector<RtlExpr> empty_fusage;
-      const std::vector<RtlExpr>& extra_fusage =
-          (ii < blk.rtl_insns.size()) ? blk.rtl_insns[ii].call_fusage : empty_fusage;
-      RecordPseudoModesAndExplicitHardRegs(*parsed, extra_fusage, out.sideband.frame_pointer_needed,
-                                           gp64, fp64, &pseudo_modes, &explicit_hard_regs);
     }
     if (modified_block) {
       const std::vector<RtlInsn> prev_rtl = blk.rtl_insns;
@@ -494,43 +337,6 @@ absl::StatusOr<RtlControlFlowGraph> InvertBlockAlloc(const RtlControlFlowGraph& 
           out.sideband.reg_n_deaths.erase(it);
         }
       }
-    }
-    if (out.sideband.epilogue_delay_pattern.has_value() &&
-        !out.sideband.epilogue_delay_pattern->empty()) {
-      if (auto ep = ParsePatternAndNotes(*out.sideband.epilogue_delay_pattern); ep.ok()) {
-        RecordPseudoModesAndExplicitHardRegs(*ep, {}, out.sideband.frame_pointer_needed, gp64, fp64,
-                                             &pseudo_modes, &explicit_hard_regs);
-      }
-    }
-    for (const auto& [pseudo, hr] : lreg_cfg.sideband.reg_renumber) {
-      if (pseudo >= kMipsFirstPseudoRegister && hr >= 0 && hr < kMipsFirstPseudoRegister) {
-        auto m_it = pseudo_modes.find(pseudo);
-        const RtlMachineMode mode =
-            (m_it != pseudo_modes.end()) ? m_it->second.first : RtlMachineMode::kSi;
-        const std::string raw_mode = (m_it != pseudo_modes.end()) ? m_it->second.second : "";
-        const int span = HardRegSpanCount(hr, mode, raw_mode, gp64, fp64);
-        for (int k = hr; k < hr + span && k < kMipsFirstPseudoRegister; ++k) {
-          erased_hard_regs.insert(k);
-        }
-      }
-    }
-    if (!erased_hard_regs.empty()) {
-      auto& saved_gprs = out.sideband.saved_gpr_regnos;
-      saved_gprs.erase(std::remove_if(saved_gprs.begin(), saved_gprs.end(),
-                                      [&](int r) {
-                                        const bool callee_saved =
-                                            (r >= 16 && r <= 23) || r == kFramePointerRegno;
-                                        return callee_saved && erased_hard_regs.contains(r) &&
-                                               !explicit_hard_regs.contains(r);
-                                      }),
-                       saved_gprs.end());
-      auto& saved_fprs = out.sideband.saved_fpr_regnos;
-      saved_fprs.erase(std::remove_if(saved_fprs.begin(), saved_fprs.end(),
-                                      [&](int r) {
-                                        return r >= 52 && r <= 63 && erased_hard_regs.contains(r) &&
-                                               !explicit_hard_regs.contains(r);
-                                      }),
-                       saved_fprs.end());
     }
   }
 

@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
@@ -574,6 +575,435 @@ TEST(MipsRegAllocCommonTest, SingleSetUnwrapNoteStoresSideEffectsAndRegUnused) {
     EXPECT_TRUE(HasRegUnusedNoteForRegno(pn.reg_notes, 72));
     EXPECT_FALSE(HasRegUnusedNoteForRegno(pn.reg_notes, 4));
     EXPECT_FALSE(HasRegUnusedNoteForRegno(pn.reg_notes, 73));
+  }
+}
+
+// =============================================================================
+// Unit Tests: `ComputeMipsFloatPseudoRegClasses` (`regclass.c` + `mips.md`)
+// =============================================================================
+
+TEST(MipsRegAllocCommonTest, ComputeMipsFloatPseudoRegClassesMemMovesAndR3000VsR4000) {
+  // Mirrors `config/mips/mips.md:3449-3508` (`movsf_internal1` / `movdf_internal1`)
+  // and `regclass.c:1140-1143`: `*d` alternatives are ignored by `regclass`, so
+  // `SF`/`DF` memory-to-memory and GPR-sourced moves still prefer `FP_REGS`.
+  // `alt_class` is `NO_REGS` on R3000 (`MEMORY_MOVE_COST == 4`) and `GR_REGS`
+  // on R4000 (`MEMORY_MOVE_COST == 6`, `regclass.c:958-971`).
+  RtlControlFlowGraph cfg;
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].instructions = {
+      "(set (reg:SF 80) (mem:SF (reg:SI 4 a0)))",
+      "(set (mem:SF (reg:SI 5 a1)) (reg:SF 80))",
+      "(set (reg:DF 81) (mem:DF (reg:SI 4 a0)))",
+      "(set (mem:DF (reg:SI 5 a1)) (reg:DF 81))",
+      "(set (reg:SI 90) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+  };
+  const absl::btree_map<int, RegModeInfo> pseudo_modes = {
+      {80, {RtlMachineMode::kSf, ""}},
+      {81, {RtlMachineMode::kDf, ""}},
+      {90, {RtlMachineMode::kSi, ""}},
+  };
+
+  const MipsTargetConfig r3000_cfg =
+      ExtractMipsTargetConfig(ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2"}}));
+  const absl::btree_map<int, PseudoRegClassChoice> r3000 =
+      ComputeMipsFloatPseudoRegClasses(cfg, r3000_cfg, pseudo_modes);
+  ASSERT_TRUE(r3000.contains(80));
+  ASSERT_TRUE(r3000.contains(81));
+  EXPECT_FALSE(r3000.contains(90));  // Negative: integer pseudos are omitted.
+  EXPECT_EQ(r3000.at(80).pref_class, MipsRegClass::kFpRegs);
+  EXPECT_EQ(r3000.at(80).alt_class, MipsRegClass::kNoRegs);
+  EXPECT_EQ(r3000.at(81).pref_class, MipsRegClass::kFpRegs);
+  EXPECT_EQ(r3000.at(81).alt_class, MipsRegClass::kNoRegs);
+
+  const MipsTargetConfig r4000_cfg = ExtractMipsTargetConfig(
+      ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-mcpu=r4000"}}));
+  const absl::btree_map<int, PseudoRegClassChoice> r4000 =
+      ComputeMipsFloatPseudoRegClasses(cfg, r4000_cfg, pseudo_modes);
+  ASSERT_TRUE(r4000.contains(80));
+  ASSERT_TRUE(r4000.contains(81));
+  EXPECT_EQ(r4000.at(80).pref_class, MipsRegClass::kFpRegs);
+  EXPECT_EQ(r4000.at(80).alt_class, MipsRegClass::kGrRegs);
+  EXPECT_EQ(r4000.at(81).pref_class, MipsRegClass::kFpRegs);
+  EXPECT_EQ(r4000.at(81).alt_class, MipsRegClass::kGrRegs);
+}
+
+TEST(MipsRegAllocCommonTest, ComputeMipsFloatPseudoRegClassesRegEquivMemSavings) {
+  // Mirrors `regclass.c:768-780`: a stack-parameter `REG_EQUIV (MEM)` load
+  // subtracts `MEMORY_MOVE_COST * loop_cost` from `mem_cost`, eliminating
+  // `GR_REGS` from `alt_class` even on R4000 (`mem_move_cost_6 == true`).
+  const MipsTargetConfig r4000_cfg = ExtractMipsTargetConfig(
+      ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-mcpu=r4000"}}));
+  const absl::btree_map<int, RegModeInfo> pseudo_modes = {
+      {80, {RtlMachineMode::kSf, ""}},
+  };
+
+  RtlControlFlowGraph with_equiv;
+  with_equiv.rpo_blocks.resize(1);
+  with_equiv.rpo_blocks[0].id = 0;
+  with_equiv.rpo_blocks[0].instructions = {
+      "(set (reg:SF 80) (mem:SF (reg:SI 68 argp))) "
+      "(expr_list:REG_EQUIV (mem:SF (reg:SI 68 argp)) (nil))",
+      "(set (mem:SF (reg:SI 4 a0)) (reg:SF 80))",
+  };
+  const absl::btree_map<int, PseudoRegClassChoice> equiv_res =
+      ComputeMipsFloatPseudoRegClasses(with_equiv, r4000_cfg, pseudo_modes);
+  ASSERT_TRUE(equiv_res.contains(80));
+  EXPECT_EQ(equiv_res.at(80).pref_class, MipsRegClass::kFpRegs);
+  EXPECT_EQ(equiv_res.at(80).alt_class, MipsRegClass::kNoRegs);
+
+  // Non-vacuous contrast: dropping `REG_EQUIV (MEM)` restores `alt_class == GR_REGS`.
+  RtlControlFlowGraph without_equiv = with_equiv;
+  without_equiv.rpo_blocks[0].instructions[0] = "(set (reg:SF 80) (mem:SF (reg:SI 68 argp)))";
+  const absl::btree_map<int, PseudoRegClassChoice> plain_res =
+      ComputeMipsFloatPseudoRegClasses(without_equiv, r4000_cfg, pseudo_modes);
+  ASSERT_TRUE(plain_res.contains(80));
+  EXPECT_EQ(plain_res.at(80).pref_class, MipsRegClass::kFpRegs);
+  EXPECT_EQ(plain_res.at(80).alt_class, MipsRegClass::kGrRegs);
+}
+
+TEST(MipsRegAllocCommonTest, ComputeMipsFloatPseudoRegClassesSubregBitPunLoopAndTargetFlags) {
+  const MipsTargetConfig r4000_cfg = ExtractMipsTargetConfig(
+      ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-mcpu=r4000"}}));
+  const absl::btree_map<int, RegModeInfo> sf_df_modes = {
+      {80, {RtlMachineMode::kSf, ""}},
+      {81, {RtlMachineMode::kDf, ""}},
+  };
+
+  // Case 1: Pure integer `(subreg:SI (reg:SF 80) 0)` bit-pun (`regclass.c:857-858`)
+  // prefers `GR_REGS` (`alt_class == NO_REGS` because `subunion[GR][FP]` has size 32).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (subreg:SI (reg:SF 80) 0) (reg:SI 4 a0))",
+        "(set (reg:SI 2 v0) (ior:SI (subreg:SI (reg:SF 80) 0) (const_int 1)))",
+    };
+    const absl::btree_map<int, PseudoRegClassChoice> res =
+        ComputeMipsFloatPseudoRegClasses(cfg, r4000_cfg, {{80, {RtlMachineMode::kSf, ""}}});
+    ASSERT_TRUE(res.contains(80));
+    EXPECT_EQ(res.at(80).pref_class, MipsRegClass::kGrRegs);
+    EXPECT_EQ(res.at(80).alt_class, MipsRegClass::kNoRegs);
+  }
+
+  // Case 2: Tie vs loop-weighted `SUBREG:SI` (`regclass.c:729-735, 947-948`).
+  // At equal depth (`loop_cost = 1`), 1 FP op + 1 integer `subreg:SI` tie at
+  // cost 4 -> `subunion[FP_REGS][GR_REGS] == FP_REGS`. Wrapping the integer
+  // `subreg:SI` inside `NOTE_INSN_LOOP_BEG`/`END` (`loop_cost = 4`) tips `pref_class`
+  // to `GR_REGS`.
+  {
+    RtlControlFlowGraph tied_cfg;
+    tied_cfg.rpo_blocks.resize(1);
+    tied_cfg.rpo_blocks[0].id = 0;
+    tied_cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SF 80) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+        "(set (reg:SI 2 v0) (ior:SI (subreg:SI (reg:SF 80) 0) (const_int 1)))",
+    };
+    const absl::btree_map<int, PseudoRegClassChoice> tied =
+        ComputeMipsFloatPseudoRegClasses(tied_cfg, r4000_cfg, {{80, {RtlMachineMode::kSf, ""}}});
+    ASSERT_TRUE(tied.contains(80));
+    EXPECT_EQ(tied.at(80).pref_class, MipsRegClass::kFpRegs);
+    EXPECT_EQ(tied.at(80).alt_class, MipsRegClass::kGrRegs);
+
+    RtlControlFlowGraph looped_cfg;
+    looped_cfg.rpo_blocks.resize(1);
+    looped_cfg.rpo_blocks[0].id = 0;
+    looped_cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SF 80) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))");
+    looped_cfg.rpo_blocks[0].AddLoopNote(RtlLoopNoteKind::kLoopBeg);
+    looped_cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 2 v0) (ior:SI (subreg:SI (reg:SF 80) 0) (const_int 1)))");
+    looped_cfg.rpo_blocks[0].AddLoopNote(RtlLoopNoteKind::kLoopEnd);
+    const absl::btree_map<int, PseudoRegClassChoice> looped =
+        ComputeMipsFloatPseudoRegClasses(looped_cfg, r4000_cfg, {{80, {RtlMachineMode::kSf, ""}}});
+    ASSERT_TRUE(looped.contains(80));
+    EXPECT_EQ(looped.at(80).pref_class, MipsRegClass::kGrRegs);
+    EXPECT_EQ(looped.at(80).alt_class, MipsRegClass::kNoRegs);
+  }
+
+  // Case 3: `-msoft-float` forces both `SF` and `DF` to `GR_REGS`; `-msingle-float`
+  // keeps `SF` in `FP_REGS` while forcing `DF` (`movdf_internal2`, `config/mips/mips.md:3527-3538`)
+  // to `GR_REGS`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SF 80) (mem:SF (reg:SI 4 a0)))",
+        "(set (mem:SF (reg:SI 5 a1)) (reg:SF 80))",
+        "(set (reg:DF 81) (mem:DF (reg:SI 4 a0)))",
+        "(set (mem:DF (reg:SI 5 a1)) (reg:DF 81))",
+    };
+
+    const MipsTargetConfig soft_cfg = ExtractMipsTargetConfig(
+        ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-msoft-float"}}));
+    const absl::btree_map<int, PseudoRegClassChoice> soft_res =
+        ComputeMipsFloatPseudoRegClasses(cfg, soft_cfg, sf_df_modes);
+    ASSERT_TRUE(soft_res.contains(80));
+    ASSERT_TRUE(soft_res.contains(81));
+    EXPECT_EQ(soft_res.at(80).pref_class, MipsRegClass::kGrRegs);
+    EXPECT_EQ(soft_res.at(80).alt_class, MipsRegClass::kNoRegs);
+    EXPECT_EQ(soft_res.at(81).pref_class, MipsRegClass::kGrRegs);
+    EXPECT_EQ(soft_res.at(81).alt_class, MipsRegClass::kNoRegs);
+
+    const MipsTargetConfig single_cfg = ExtractMipsTargetConfig(
+        ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-msingle-float"}}));
+    const absl::btree_map<int, PseudoRegClassChoice> single_res =
+        ComputeMipsFloatPseudoRegClasses(cfg, single_cfg, sf_df_modes);
+    ASSERT_TRUE(single_res.contains(80));
+    ASSERT_TRUE(single_res.contains(81));
+    EXPECT_EQ(single_res.at(80).pref_class, MipsRegClass::kFpRegs);
+    EXPECT_EQ(single_res.at(80).alt_class, MipsRegClass::kNoRegs);
+    EXPECT_EQ(single_res.at(81).pref_class, MipsRegClass::kGrRegs);
+    EXPECT_EQ(single_res.at(81).alt_class, MipsRegClass::kNoRegs);
+  }
+}
+
+TEST(MipsRegAllocCommonTest, CollectMipsMatchScratchSpecsPreAndPostBlockAlloc) {
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(
+      ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}}));
+
+  // Pre-`block_alloc` `(clobber (scratch:SI))` on `movstrsi_internal`
+  // (`config/mips/mips.md:3587-3593`): 4x `kGrRegs`, `allocated_hard_reg == -1`.
+  {
+    auto pn = ParsePatternAndNotes(
+        "(parallel[ (set (mem:BLK (reg:SI 77)) (mem:BLK (reg:SI 78))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) "
+        "(clobber (scratch:SI)) (use (const_int 16)) (use (const_int 4)) (use (const_int 0)) ] )");
+    ASSERT_TRUE(pn.ok());
+    const std::vector<MipsMatchScratchSpec> specs =
+        CollectMipsMatchScratchSpecs(pn->pattern, mips_cfg);
+    ASSERT_EQ(specs.size(), 4u);
+    for (const MipsMatchScratchSpec& s : specs) {
+      EXPECT_EQ(s.reg_class, MipsRegClass::kGrRegs);
+      EXPECT_EQ(s.allocated_hard_reg, -1);
+    }
+  }
+
+  // Pre-`block_alloc` `mulsi3_internal` (`848-853`: `=h, =a`) vs `mulsi3_r4000`
+  // (`860-866`: `=h, =l, =a`) vs `smulsi3_highpart` (`986-993`: `=l, =a`).
+  {
+    auto mul_int = ParsePatternAndNotes(
+        "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    ASSERT_TRUE(mul_int.ok());
+    const auto specs = CollectMipsMatchScratchSpecs(mul_int->pattern, mips_cfg);
+    ASSERT_EQ(specs.size(), 2u);
+    EXPECT_EQ(specs[0].reg_class, MipsRegClass::kHiReg);
+    EXPECT_EQ(specs[1].reg_class, MipsRegClass::kHiloReg);
+  }
+  {
+    auto mul_r4k = ParsePatternAndNotes(
+        "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    ASSERT_TRUE(mul_r4k.ok());
+    const auto specs = CollectMipsMatchScratchSpecs(mul_r4k->pattern, mips_cfg);
+    ASSERT_EQ(specs.size(), 3u);
+    EXPECT_EQ(specs[0].reg_class, MipsRegClass::kHiReg);
+    EXPECT_EQ(specs[1].reg_class, MipsRegClass::kLoReg);
+    EXPECT_EQ(specs[2].reg_class, MipsRegClass::kHiloReg);
+  }
+  {
+    auto hi_part = ParsePatternAndNotes(
+        "(parallel[ (set (reg:SI 77) (truncate:SI (lshiftrt:DI (mult:DI "
+        "(sign_extend:DI (reg:SI 75)) (sign_extend:DI (reg:SI 76))) (const_int 32)))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    ASSERT_TRUE(hi_part.ok());
+    const auto specs = CollectMipsMatchScratchSpecs(hi_part->pattern, mips_cfg);
+    ASSERT_EQ(specs.size(), 2u);
+    EXPECT_EQ(specs[0].reg_class, MipsRegClass::kLoReg);
+    EXPECT_EQ(specs[1].reg_class, MipsRegClass::kHiloReg);
+  }
+
+  // `fix_truncdfsi2` (`2485-2489`): pseudo dst gets `[kGrRegs, kFpRegs]`, while
+  // FP hard-reg dst takes alt 1 (`*X`, `local-alloc.c:353-355`) -> `[kGrRegs]` only.
+  {
+    auto fix_pseudo = ParsePatternAndNotes(
+        "(parallel[ (set (reg:SI 72) (fix:SI (reg:DF 44 $f12))) "
+        "(clobber (scratch:SI)) (clobber (scratch:DF)) ] )");
+    ASSERT_TRUE(fix_pseudo.ok());
+    const auto specs = CollectMipsMatchScratchSpecs(fix_pseudo->pattern, mips_cfg);
+    ASSERT_EQ(specs.size(), 2u);
+    EXPECT_EQ(specs[0].reg_class, MipsRegClass::kGrRegs);
+    EXPECT_EQ(specs[1].reg_class, MipsRegClass::kFpRegs);
+
+    auto fix_fp = ParsePatternAndNotes(
+        "(parallel[ (set (reg:SI 32 $f0) (fix:SI (reg:DF 44 $f12))) "
+        "(clobber (scratch:SI)) (clobber (scratch:DF)) ] )");
+    ASSERT_TRUE(fix_fp.ok());
+    const auto fp_specs = CollectMipsMatchScratchSpecs(fix_fp->pattern, mips_cfg);
+    ASSERT_EQ(fp_specs.size(), 1u);
+    EXPECT_EQ(fp_specs[0].reg_class, MipsRegClass::kGrRegs);
+  }
+
+  // Post-`block_alloc` `(clobber (reg:SI hr))` on `ffssi2` (`1596-1600`) records
+  // `allocated_hard_reg`, while non-scratch `adddi3_internal_1` returns empty.
+  {
+    auto ffs_post = ParsePatternAndNotes(
+        "(parallel[ (set (reg:SI 78) (ffs:SI (reg:SI 77))) "
+        "(clobber (reg:SI 2 v0)) (clobber (reg:SI 3 v1)) ] )");
+    ASSERT_TRUE(ffs_post.ok());
+    const auto specs = CollectMipsMatchScratchSpecs(ffs_post->pattern, mips_cfg);
+    ASSERT_EQ(specs.size(), 2u);
+    EXPECT_EQ(specs[0].allocated_hard_reg, 2);
+    EXPECT_EQ(specs[1].allocated_hard_reg, 3);
+
+    auto adddi = ParsePatternAndNotes(
+        "(parallel[ (set (reg:DI 75) (plus:DI (reg:DI 72) (reg:DI 74))) "
+        "(clobber (reg:SI 76)) ] )");
+    ASSERT_TRUE(adddi.ok());
+    EXPECT_TRUE(CollectMipsMatchScratchSpecs(adddi->pattern, mips_cfg).empty());
+  }
+}
+
+TEST(MipsRegAllocCommonTest, ComputeMipsFloatPseudoRegClassesIntFloatSubregAndLoopMdClass) {
+  const MipsTargetConfig r4000_cfg = ExtractMipsTargetConfig(
+      ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}}));
+
+  // Case 1 (float-subreg on `SImode` pseudo, `regclass.c:857-858, 931-976`):
+  // `(set (subreg:SF (reg/v:SI 74) 0) (reg/v:SF 75))` + `andsi3` ties `FP_REGS`
+  // and `GR_REGS` at cost 4 -> `subunion[FP][GR] == FP_REGS`, `alt == GR_REGS`.
+  // Meanwhile plain `SImode` pseudo `77` is omitted.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 77) (const_int 2147418112))",
+        "(set (subreg:SF (reg/v:SI 74) 0) (reg/v:SF 75))",
+        "(set (reg/i:SI 2 v0) (and:SI (reg/v:SI 74) (reg:SI 77)))",
+    };
+    const absl::btree_map<int, RegModeInfo> modes = {
+        {74, {RtlMachineMode::kSi, ""}},
+        {75, {RtlMachineMode::kSf, ""}},
+        {77, {RtlMachineMode::kSi, ""}},
+    };
+    const auto res = ComputeMipsFloatPseudoRegClasses(cfg, r4000_cfg, modes);
+    ASSERT_TRUE(res.contains(74));
+    EXPECT_EQ(res.at(74).pref_class, MipsRegClass::kFpRegs);
+    EXPECT_EQ(res.at(74).alt_class, MipsRegClass::kGrRegs);
+    EXPECT_FALSE(res.contains(77));
+  }
+
+  // Case 2 (loop-weighted `smulsi3_highpart`, `regclass.c:729-735`,
+  // `config/mips/mips.md:986-998`): outside loop (`loop_cost = 1` for both),
+  // `cost[HI] == cost[GR] == 6` -> `pref = HI_REG` (likely spilled!), `alt = GR_REGS`.
+  // Wrapping the store inside `NOTE_INSN_LOOP_BEG`/`END` (`loop_cost = 4`)
+  // gives `cost[HI] = 24` vs `cost[GR] = 6` -> `pref = GR_REGS`, `alt = NO_REGS`.
+  {
+    const std::string k_smul =
+        "(parallel[ (set (reg:SI 77) (truncate:SI (lshiftrt:DI (mult:DI "
+        "(sign_extend:DI (reg:SI 82)) (sign_extend:DI (reg:SI 96))) (const_int 32)))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )";
+    const std::string k_store = "(set (mem:SI (symbol_ref:SI (\"__o\"))) (reg:SI 77))";
+    const absl::btree_map<int, RegModeInfo> modes = {
+        {77, {RtlMachineMode::kSi, ""}},
+        {82, {RtlMachineMode::kSi, ""}},
+        {96, {RtlMachineMode::kSi, ""}},
+    };
+
+    RtlControlFlowGraph flat_cfg;
+    flat_cfg.rpo_blocks.resize(1);
+    flat_cfg.rpo_blocks[0].id = 0;
+    flat_cfg.rpo_blocks[0].AddPatternOnly(k_smul);
+    flat_cfg.rpo_blocks[0].AddPatternOnly(k_store);
+    const auto flat_res = ComputeMipsFloatPseudoRegClasses(flat_cfg, r4000_cfg, modes);
+    ASSERT_TRUE(flat_res.contains(77));
+    EXPECT_EQ(flat_res.at(77).pref_class, MipsRegClass::kHiReg);
+    EXPECT_EQ(flat_res.at(77).alt_class, MipsRegClass::kGrRegs);
+    EXPECT_TRUE(IsMipsRegClassLikelySpilled(flat_res.at(77).pref_class));
+
+    RtlControlFlowGraph looped_cfg;
+    looped_cfg.rpo_blocks.resize(1);
+    looped_cfg.rpo_blocks[0].id = 0;
+    looped_cfg.rpo_blocks[0].AddPatternOnly(k_smul);
+    looped_cfg.rpo_blocks[0].AddLoopNote(RtlLoopNoteKind::kLoopBeg);
+    looped_cfg.rpo_blocks[0].AddPatternOnly(k_store);
+    looped_cfg.rpo_blocks[0].AddLoopNote(RtlLoopNoteKind::kLoopEnd);
+    const auto looped_res = ComputeMipsFloatPseudoRegClasses(looped_cfg, r4000_cfg, modes);
+    ASSERT_TRUE(looped_res.contains(77));
+    EXPECT_EQ(looped_res.at(77).pref_class, MipsRegClass::kGrRegs);
+    EXPECT_EQ(looped_res.at(77).alt_class, MipsRegClass::kNoRegs);
+    EXPECT_FALSE(IsMipsRegClassLikelySpilled(looped_res.at(77).pref_class));
+  }
+}
+
+TEST(MipsRegAllocCommonTest, CollectMipsMatchScratchSpecsEarlyclobberAndChildIndex) {
+  const MipsTargetConfig cfg32 =
+      ExtractMipsTargetConfig(ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2"}}));
+
+  // `movstrsi_internal` (`config/mips/mips.md:3587-3668`): 4 `"=&d"` scratches
+  // at parallel child indices 1..4.
+  {
+    const auto specs = CollectMipsMatchScratchSpecs(
+        MustParsePattern("(parallel[ (set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+                         "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) "
+                         "(clobber (scratch:SI)) (use (const_int 16)) (use (const_int 4)) (use "
+                         "(const_int 0)) ] )"),
+        cfg32);
+    ASSERT_EQ(specs.size(), 4u);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(specs[i].reg_class, MipsRegClass::kGrRegs);
+      EXPECT_TRUE(specs[i].earlyclobber);
+      EXPECT_EQ(specs[i].parallel_child_idx, i + 1);
+    }
+  }
+
+  // `ffssi2` (`config/mips/mips.md:1596-1600`): 2 `"=&d"` scratches at indices 1, 2.
+  {
+    const auto specs = CollectMipsMatchScratchSpecs(
+        MustParsePattern("(parallel[ (set (reg:SI 2 v0) (ffs:SI (reg:SI 4 a0))) "
+                         "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )"),
+        cfg32);
+    ASSERT_EQ(specs.size(), 2u);
+    EXPECT_TRUE(specs[0].earlyclobber);
+    EXPECT_EQ(specs[0].parallel_child_idx, 1u);
+    EXPECT_TRUE(specs[1].earlyclobber);
+    EXPECT_EQ(specs[1].parallel_child_idx, 2u);
+  }
+
+  // `fix_truncdfsi2` (`config/mips/mips.md:2485-2507`): op2 `match_scratch:SI` is
+  // `"=d,*d,&d,&d"` (`L2488`: earlyclobber `&d` on `MEM` dest alts 2-3, non-earlyclobber
+  // `=d`/`*d` on `REG` dest alts 0-1), while op3 `match_scratch:DF` is `"=f,*X,f,f"` (`L2489`).
+  {
+    const auto mem_specs = CollectMipsMatchScratchSpecs(
+        MustParsePattern("(parallel[ (set (mem:SI (reg:SI 4 a0)) (fix:SI (reg:DF 44 $f12))) "
+                         "(clobber (scratch:SI)) (clobber (scratch:DF)) ] )"),
+        cfg32);
+    ASSERT_EQ(mem_specs.size(), 2u);
+    EXPECT_EQ(mem_specs[0].reg_class, MipsRegClass::kGrRegs);
+    EXPECT_TRUE(mem_specs[0].earlyclobber);
+    EXPECT_EQ(mem_specs[0].parallel_child_idx, 1u);
+    EXPECT_EQ(mem_specs[1].reg_class, MipsRegClass::kFpRegs);
+    EXPECT_FALSE(mem_specs[1].earlyclobber);
+    EXPECT_EQ(mem_specs[1].parallel_child_idx, 2u);
+
+    const auto reg_specs = CollectMipsMatchScratchSpecs(
+        MustParsePattern("(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+                         "(clobber (scratch:SI)) (clobber (scratch:DF)) ] )"),
+        cfg32);
+    ASSERT_EQ(reg_specs.size(), 2u);
+    EXPECT_EQ(reg_specs[0].reg_class, MipsRegClass::kGrRegs);
+    EXPECT_FALSE(reg_specs[0].earlyclobber);
+    EXPECT_EQ(reg_specs[0].parallel_child_idx, 1u);
+    EXPECT_EQ(reg_specs[1].reg_class, MipsRegClass::kFpRegs);
+    EXPECT_FALSE(reg_specs[1].earlyclobber);
+    EXPECT_EQ(reg_specs[1].parallel_child_idx, 2u);
+  }
+
+  // Negative: `mulsi3_r4000` (`config/mips/mips.md:860-866`) has 3 non-earlyclobber
+  // clobbers (`=h`, `=l`, `=a`).
+  {
+    const auto mul_specs = CollectMipsMatchScratchSpecs(
+        MustParsePattern(
+            "(parallel[ (set (reg:SI 2 v0) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+            "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) ] )"),
+        cfg32);
+    ASSERT_EQ(mul_specs.size(), 3u);
+    for (const auto& sp : mul_specs) {
+      EXPECT_FALSE(sp.earlyclobber);
+    }
   }
 }
 

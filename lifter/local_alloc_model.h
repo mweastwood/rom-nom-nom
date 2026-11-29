@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/container/btree_map.h"
@@ -40,6 +41,10 @@ struct LocalBlockQty {
   int num_copy_sugg = 0;
   HardRegSet phys_sugg;
   int num_sugg = 0;
+  // For `match_scratch` quantities (`first_reg == -1`), the block instruction
+  // index and enclosing `(clobber ...)` child index in `PARALLEL`.
+  int scratch_insn_idx = -1;
+  size_t scratch_child_idx = 0;
 };
 
 // Complete per-block deterministic forward model of GCC 2.7.2 `local-alloc.c:block_alloc`.
@@ -52,11 +57,10 @@ struct LocalBlockAllocModel {
   std::vector<int> eligible_pseudos;
   std::vector<int> reg_offset;
   // Optional Stage 4 target post-pass `reg_renumber` per pseudo (`-1` when
-  // absent; zero `pre_state` peeking). Pure forward callers leave
-  // `dst_out->sideband.reg_renumber` empty so `target_hr == -1`. Extracted
-  // verbatim from `invert_global_alloc.cc` as a temporary `regclass.c`
-  // float-vs-GR tie-breaker stand-in; slated for replacement by a pure
-  // `regclass.c` cost model in Sub-PR 2.
+  // absent; zero pre-pass peeking), used only for mismatch scoring in
+  // `SimulateLocalBlockAlloc` (never consulted during `regclass.c` class
+  // selection). Pure forward callers leave `dst_out->sideband.reg_renumber`
+  // empty so `target_hr == -1`.
   absl::btree_map<int, int> target_hr_by_pseudo;
 };
 
@@ -68,10 +72,14 @@ struct LocalBlockAllocModel {
 // Returns the number of `eligible_pseudos` whose simulated hard register
 // differs from `target_hr_by_pseudo` (0 when `target_hr_by_pseudo` entries are
 // `-1`, i.e. pure forward mode). If `sim_hr_out != nullptr`, writes the
-// deterministic `pseudo -> hard_reg` map (`-1` if spilled).
-int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
-                            const std::vector<int>* custom_pass2_order,
-                            absl::btree_map<int, int>* sim_hr_out = nullptr);
+// deterministic `pseudo -> hard_reg` map (`-1` if spilled). If
+// `sim_scratch_hr_out != nullptr`, writes the deterministic
+// `(insn_idx, parallel_child_idx) -> hard_reg` map (`-1` if unallocated) for
+// all `match_scratch` quantities (`local-alloc.c:306-389`).
+int SimulateLocalBlockAlloc(
+    const LocalBlockAllocModel& m, const std::vector<int>* custom_pass2_order,
+    absl::btree_map<int, int>* sim_hr_out = nullptr,
+    absl::btree_map<std::pair<size_t, size_t>, int>* sim_scratch_hr_out = nullptr);
 
 // Builds the deterministic `LocalBlockAllocModel` for basic block `b`,
 // modeling `local-alloc.c:472-474` eligibility, `local-alloc.c:1211-1297`
@@ -79,15 +87,22 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
 // `local-alloc.c:1317-1352, 2282-2312` `REG_NO_CONFLICT` libcall combining,
 // `local-alloc.c:306-389` `alloc_qty_for_scratch`, and
 // `local-alloc.c:1369-1415, 1976-2065` liveness intervals.
-// Returns `std::nullopt` if block `b` has no eligible local pseudos, fails RTL
-// parsing, or contains an unclosed quantity interval (`birth < 0 || death < birth`).
+// Returns `std::nullopt` if block `b` has no eligible local pseudos (and
+// `include_scratch_only_blocks == false` or no `match_scratch` qtys exist),
+// fails RTL parsing, or contains an unclosed quantity interval
+// (`birth < 0 || death < birth`, mirroring `local-alloc.c:2092-2093`). When
+// `unclosed_qty_pseudos_out != nullptr`, inserts the trailing pseudo regno of
+// every unclosed pseudo quantity (`q.birth < 0 || q.death < q.birth`) before
+// returning `std::nullopt`.
 std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
     size_t b, RtlControlFlowGraph* dst_out, const RtlControlFlowGraph& liveness_cfg,
     const MipsTargetConfig& mips_cfg, const absl::btree_set<int>& live_at_any_block_start,
     const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
     const absl::btree_map<int, RegModeInfo>& pseudo_modes,
-    const absl::btree_set<int>& fp_op_pseudos, const absl::btree_set<int>& gr_or_mem_op_pseudos,
-    bool bump_caller_saves_refs);
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
+    bool bump_caller_saves_refs, bool include_scratch_only_blocks = false,
+    absl::btree_set<int>* unclosed_qty_pseudos_out = nullptr,
+    const std::vector<RtlPatternAndNotes>* pre_parsed_insns = nullptr);
 
 }  // namespace rom_nom_nom::lifter
 

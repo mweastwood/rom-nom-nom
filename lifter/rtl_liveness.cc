@@ -621,12 +621,17 @@ void StepSingleInsnBackward(const FlowEnv& env, RtlPatternAndNotes* pn, bool is_
 
   if (!IsStackPopConstPattern(pn->pattern)) {
     bool is_reload_libcall_clobber = false;
-    if (env.reload_completed && pn->pattern.op == RtlOp::kClobber) {
+    if (env.reload_completed && pn->pattern.op == RtlOp::kClobber &&
+        !pn->pattern.children.empty() && pn->pattern.children[0].IsReg() &&
+        pn->pattern.children[0].RegNo() < kMipsFirstPseudoRegister) {
       // Pre-reload `emit_no_conflict_block` (`optabs.c:2488,2521`) emits a standalone
       // `(clobber (reg:M target))` tagged with `REG_LIBCALL`. When `global_alloc` coalesces
-      // a `REG_NO_CONFLICT` input register into one subword of `target`, that input subword
+      // a `REG_NO_CONFLICT` input register into one subword of `target` (after `alter_reg`
+      // replaces `target` with a hard register `< FIRST_PSEUDO_REGISTER`), that input subword
       // remains live across the `CLOBBER` in GCC's pre-reload `flow` live sets, and `flow.c`
       // never attaches a partial-word `REG_UNUSED` note to the pre-reload pseudo `CLOBBER`.
+      // While `target` is still a pseudo (`>= FIRST_PSEUDO_REGISTER`), `flow.c:1917, 1933`
+      // (`mark_set_1`) unconditionally kills the pseudo at the `CLOBBER`.
       for (const RtlRegNote& note : pn->reg_notes) {
         if (note.kind == RtlMachineMode::kRegLibcall) {
           is_reload_libcall_clobber = true;
@@ -1131,6 +1136,169 @@ void ApplyPostSchedAndEquivLiveLength(const RtlControlFlowGraph& cfg,
   }
 }
 
+void ParseRtlLivenessBlocks(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
+                            std::vector<std::vector<ParsedInsnSlot>>* block_slots,
+                            int* max_seen_regno) {
+  const size_t n_blocks = cfg->rpo_blocks.size();
+  block_slots->assign(n_blocks, {});
+  int running_loop_depth = 1;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    RtlBasicBlock& blk = cfg->rpo_blocks[b];
+    if (blk.rtl_insns.size() != blk.instructions.size()) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    (*block_slots)[b].resize(blk.instructions.size());
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      ParsedInsnSlot& slot = (*block_slots)[b][i];
+      if (auto lk = ParseRtlLoopNoteKind(blk.instructions[i]); lk.has_value()) {
+        slot.valid = true;
+        slot.is_note = true;
+        slot.loop_note = lk;
+        if (*lk == RtlLoopNoteKind::kLoopBeg) {
+          ++running_loop_depth;
+        } else if (*lk == RtlLoopNoteKind::kLoopEnd) {
+          running_loop_depth = std::max(1, running_loop_depth - 1);
+        }
+        slot.forward_loop_depth = running_loop_depth;
+        continue;
+      }
+
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (!pn.ok()) {
+        continue;
+      }
+      slot.valid = true;
+      slot.forward_loop_depth = running_loop_depth;
+      slot.top_pn = std::move(*pn);
+      if (slot.top_pn.pattern.op == RtlOp::kNote) {
+        slot.is_note = true;
+        continue;
+      }
+
+      const RtlInsn& src_rinsn = blk.rtl_insns[i];
+      if (slot.top_pn.pattern.op == RtlOp::kSequence && slot.top_pn.pattern.children.size() == 2) {
+        auto h_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot.top_pn.pattern.children[0]);
+        auto s_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot.top_pn.pattern.children[1]);
+        if (h_pn.ok() && s_pn.ok()) {
+          slot.is_sequence = true;
+          slot.seq_head_wrap = slot.top_pn.pattern.children[0];
+          slot.seq_slot_wrap = slot.top_pn.pattern.children[1];
+          slot.head_pn = std::move(*h_pn);
+          slot.slot_pn = std::move(*s_pn);
+          slot.is_call_seq = (slot.seq_head_wrap.op == RtlOp::kCallInsn);
+          if (slot.is_call_seq && !slot.head_pn.has_explicit_call_fusage &&
+              src_rinsn.has_explicit_call_fusage) {
+            slot.head_pn.has_explicit_call_fusage = true;
+            slot.head_pn.call_fusage = src_rinsn.call_fusage;
+          }
+          slot.is_annulled_target_seq =
+              (slot.seq_head_wrap.op == RtlOp::kJumpInsn && slot.seq_head_wrap.flags.unchanging &&
+               slot.seq_slot_wrap.flags.in_struct && i + 1 == blk.instructions.size());
+          ScanMaxRegnoInPn(slot.head_pn, gp64, fp64, max_seen_regno);
+          ScanMaxRegnoInPn(slot.slot_pn, gp64, fp64, max_seen_regno);
+          continue;
+        }
+      }
+
+      if (!slot.top_pn.has_explicit_call_fusage && src_rinsn.has_explicit_call_fusage) {
+        slot.top_pn.has_explicit_call_fusage = true;
+        slot.top_pn.call_fusage = src_rinsn.call_fusage;
+      }
+      slot.is_call = (src_rinsn.has_explicit_call_fusage || IsCallPattern(slot.top_pn.pattern));
+      ScanMaxRegnoInPn(slot.top_pn, gp64, fp64, max_seen_regno);
+    }
+  }
+}
+
+void RunStupidLifeAnalysis(RtlControlFlowGraph* cfg, const RtlLivenessOptions& options, int nregs,
+                           bool gp64, std::vector<std::vector<ParsedInsnSlot>>* block_slots) {
+  const size_t n_blocks = cfg->rpo_blocks.size();
+  for (int r = 0; r < nregs; ++r) {
+    cfg->sideband.reg_n_deaths[r] = 1;
+  }
+
+  struct FlatStupidInsn {
+    const RtlPatternAndNotes* pn = nullptr;
+    bool is_call = false;
+  };
+  std::vector<FlatStupidInsn> flat_insns;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    bool block_mutated = false;
+    for (size_t i = 0; i < (*block_slots)[b].size(); ++i) {
+      ParsedInsnSlot& slot = (*block_slots)[b][i];
+      if (!slot.valid || slot.is_note) {
+        continue;
+      }
+      if (options.update_reg_notes) {
+        if (slot.is_sequence) {
+          const size_t prev_h = slot.head_pn.reg_notes.size();
+          const size_t prev_s = slot.slot_pn.reg_notes.size();
+          StripLivenessNotes(&slot.head_pn.reg_notes);
+          StripLivenessNotes(&slot.slot_pn.reg_notes);
+          if (slot.head_pn.reg_notes.size() != prev_h || slot.slot_pn.reg_notes.size() != prev_s) {
+            cfg->rpo_blocks[b].instructions[i] =
+                RtlExpr::MakeSequence(
+                    {
+                        RtlExpr::MakeInsnWrapper(slot.seq_head_wrap.op, slot.seq_head_wrap.flags,
+                                                 slot.head_pn),
+                        RtlExpr::MakeInsnWrapper(slot.seq_slot_wrap.op, slot.seq_slot_wrap.flags,
+                                                 slot.slot_pn),
+                    })
+                    .ToGccPrintRtlString();
+            block_mutated = true;
+          }
+        } else if (!slot.is_call) {
+          const size_t prev_n = slot.top_pn.reg_notes.size();
+          StripLivenessNotes(&slot.top_pn.reg_notes);
+          if (slot.top_pn.reg_notes.size() != prev_n) {
+            cfg->rpo_blocks[b].instructions[i] = slot.top_pn.ToGccPrintRtlString();
+            block_mutated = true;
+          }
+        }
+      }
+      if (slot.is_sequence) {
+        flat_insns.push_back(FlatStupidInsn{.pn = &slot.head_pn, .is_call = slot.is_call_seq});
+        flat_insns.push_back(FlatStupidInsn{.pn = &slot.slot_pn, .is_call = false});
+      } else {
+        flat_insns.push_back(FlatStupidInsn{.pn = &slot.top_pn, .is_call = slot.is_call});
+      }
+    }
+    if (block_mutated) {
+      cfg->rpo_blocks[b].SyncRtlInsnsFromInstructions();
+    }
+  }
+
+  int last_call_suid = static_cast<int>(flat_insns.size()) + 1;
+  std::vector<int> reg_where_born(static_cast<size_t>(nregs), 0);
+  std::vector<int> reg_where_dead(static_cast<size_t>(nregs), 0);
+  std::vector<uint8_t> regs_live(static_cast<size_t>(nregs), 0);
+  std::vector<int> refs(static_cast<size_t>(nregs), 0);
+  std::vector<int> calls_crossed(static_cast<size_t>(nregs), 0);
+
+  for (size_t idx = flat_insns.size(); idx > 0; --idx) {
+    const int suid = static_cast<int>(idx);
+    const FlatStupidInsn& item = flat_insns[idx - 1];
+    StupidMarkRefs(item.pn->pattern, suid, last_call_suid, gp64, &reg_where_born, &reg_where_dead,
+                   &regs_live, &refs, &calls_crossed);
+    if (item.is_call) {
+      last_call_suid = suid;
+      for (size_t fu_i = item.pn->call_fusage.size(); fu_i > 0; --fu_i) {
+        StupidMarkRefs(item.pn->call_fusage[fu_i - 1], suid, last_call_suid, gp64, &reg_where_born,
+                       &reg_where_dead, &regs_live, &refs, &calls_crossed);
+      }
+    }
+  }
+
+  for (int r = 0; r < nregs; ++r) {
+    if (refs[r] != 0) {
+      cfg->sideband.reg_n_refs[r] = refs[r];
+    }
+    if (calls_crossed[r] > 0) {
+      cfg->sideband.reg_n_calls_crossed[r] = calls_crossed[r];
+    }
+  }
+}
+
 }  // namespace
 
 void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
@@ -1185,82 +1353,73 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     return;
   }
 
-  ReconstructMissingCallFusage(cfg, profile);
-
   bool gp64 = false;
   bool fp64 = false;
   DetectMipsRegisterWidthFlags(*cfg, &profile, &gp64, &fp64);
   const ParsedCompilerFlags parsed_flags = ParseCompilationProfileFlags(profile);
 
   const size_t n_blocks = cfg->rpo_blocks.size();
-  std::vector<std::vector<ParsedInsnSlot>> block_slots(n_blocks);
+  std::vector<std::vector<ParsedInsnSlot>> block_slots;
   int max_seen_regno = kMipsFirstPseudoRegister - 1;
-  int running_loop_depth = 1;
+  ParseRtlLivenessBlocks(cfg, gp64, fp64, &block_slots, &max_seen_regno);
 
+  bool needs_call_fusage_reconstruct = false;
   for (size_t b = 0; b < n_blocks; ++b) {
     RtlBasicBlock& blk = cfg->rpo_blocks[b];
-    if (blk.rtl_insns.size() != blk.instructions.size()) {
-      blk.SyncRtlInsnsFromInstructions();
-    }
-    block_slots[b].resize(blk.instructions.size());
-    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+    for (size_t i = 0; i < block_slots[b].size(); ++i) {
       ParsedInsnSlot& slot = block_slots[b][i];
-      if (auto lk = ParseRtlLoopNoteKind(blk.instructions[i]); lk.has_value()) {
-        slot.valid = true;
-        slot.is_note = true;
-        slot.loop_note = lk;
-        if (*lk == RtlLoopNoteKind::kLoopBeg) {
-          ++running_loop_depth;
-        } else if (*lk == RtlLoopNoteKind::kLoopEnd) {
-          running_loop_depth = std::max(1, running_loop_depth - 1);
-        }
-        slot.forward_loop_depth = running_loop_depth;
+      if (!slot.valid || slot.is_note || blk.rtl_insns[i].has_explicit_call_fusage) {
         continue;
       }
-
-      auto pn = ParsePatternAndNotes(blk.instructions[i]);
-      if (!pn.ok()) {
-        continue;
-      }
-      slot.valid = true;
-      slot.forward_loop_depth = running_loop_depth;
-      slot.top_pn = std::move(*pn);
-      if (slot.top_pn.pattern.op == RtlOp::kNote) {
-        slot.is_note = true;
-        continue;
-      }
-
-      const RtlInsn& src_rinsn = blk.rtl_insns[i];
-      if (slot.top_pn.pattern.op == RtlOp::kSequence && slot.top_pn.pattern.children.size() == 2) {
-        auto h_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot.top_pn.pattern.children[0]);
-        auto s_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot.top_pn.pattern.children[1]);
-        if (h_pn.ok() && s_pn.ok()) {
-          slot.is_sequence = true;
-          slot.seq_head_wrap = slot.top_pn.pattern.children[0];
-          slot.seq_slot_wrap = slot.top_pn.pattern.children[1];
-          slot.head_pn = std::move(*h_pn);
-          slot.slot_pn = std::move(*s_pn);
-          slot.is_call_seq = (slot.seq_head_wrap.op == RtlOp::kCallInsn);
-          if (slot.is_call_seq && !slot.head_pn.has_explicit_call_fusage &&
-              src_rinsn.has_explicit_call_fusage) {
-            slot.head_pn.has_explicit_call_fusage = true;
-            slot.head_pn.call_fusage = src_rinsn.call_fusage;
-          }
-          slot.is_annulled_target_seq =
-              (slot.seq_head_wrap.op == RtlOp::kJumpInsn && slot.seq_head_wrap.flags.unchanging &&
-               slot.seq_slot_wrap.flags.in_struct && i + 1 == blk.instructions.size());
-          ScanMaxRegnoInPn(slot.head_pn, gp64, fp64, &max_seen_regno);
-          ScanMaxRegnoInPn(slot.slot_pn, gp64, fp64, &max_seen_regno);
+      if (slot.is_sequence) {
+        if (!slot.is_call_seq) {
           continue;
         }
+        if (slot.head_pn.has_explicit_call_fusage) {
+          blk.rtl_insns[i].has_explicit_call_fusage = true;
+          blk.rtl_insns[i].call_fusage = slot.head_pn.call_fusage;
+        } else if (slot.top_pn.has_explicit_call_fusage) {
+          slot.head_pn.has_explicit_call_fusage = true;
+          slot.head_pn.call_fusage = slot.top_pn.call_fusage;
+          blk.rtl_insns[i].has_explicit_call_fusage = true;
+          blk.rtl_insns[i].call_fusage = slot.top_pn.call_fusage;
+          ScanMaxRegnoInPn(slot.head_pn, gp64, fp64, &max_seen_regno);
+        } else {
+          needs_call_fusage_reconstruct = true;
+        }
+      } else if (slot.top_pn.has_explicit_call_fusage) {
+        blk.rtl_insns[i].has_explicit_call_fusage = true;
+        blk.rtl_insns[i].call_fusage = slot.top_pn.call_fusage;
+      } else if (slot.is_call) {
+        needs_call_fusage_reconstruct = true;
       }
-
-      if (!slot.top_pn.has_explicit_call_fusage && src_rinsn.has_explicit_call_fusage) {
-        slot.top_pn.has_explicit_call_fusage = true;
-        slot.top_pn.call_fusage = src_rinsn.call_fusage;
+    }
+  }
+  if (needs_call_fusage_reconstruct) {
+    ReconstructMissingCallFusage(cfg, profile);
+    for (size_t b = 0; b < n_blocks; ++b) {
+      const RtlBasicBlock& blk = cfg->rpo_blocks[b];
+      for (size_t i = 0; i < block_slots[b].size() && i < blk.rtl_insns.size(); ++i) {
+        if (!blk.rtl_insns[i].has_explicit_call_fusage) {
+          continue;
+        }
+        ParsedInsnSlot& slot = block_slots[b][i];
+        if (!slot.valid || slot.is_note) {
+          continue;
+        }
+        if (slot.is_sequence) {
+          if (slot.is_call_seq && !slot.head_pn.has_explicit_call_fusage) {
+            slot.head_pn.has_explicit_call_fusage = true;
+            slot.head_pn.call_fusage = blk.rtl_insns[i].call_fusage;
+            ScanMaxRegnoInPn(slot.head_pn, gp64, fp64, &max_seen_regno);
+          }
+        } else if (!slot.top_pn.has_explicit_call_fusage) {
+          slot.top_pn.has_explicit_call_fusage = true;
+          slot.top_pn.call_fusage = blk.rtl_insns[i].call_fusage;
+          slot.is_call = true;
+          ScanMaxRegnoInPn(slot.top_pn, gp64, fp64, &max_seen_regno);
+        }
       }
-      slot.is_call = (src_rinsn.has_explicit_call_fusage || IsCallPattern(slot.top_pn.pattern));
-      ScanMaxRegnoInPn(slot.top_pn, gp64, fp64, &max_seen_regno);
     }
   }
 
@@ -1298,91 +1457,7 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
 
   // `-O0`: `stupid.c:stupid_life_analysis`.
   if (parsed_flags.opt_level == 0) {
-    for (int r = 0; r < nregs; ++r) {
-      cfg->sideband.reg_n_deaths[r] = 1;
-    }
-
-    struct FlatStupidInsn {
-      const RtlPatternAndNotes* pn = nullptr;
-      bool is_call = false;
-    };
-    std::vector<FlatStupidInsn> flat_insns;
-    for (size_t b = 0; b < n_blocks; ++b) {
-      bool block_mutated = false;
-      for (size_t i = 0; i < block_slots[b].size(); ++i) {
-        ParsedInsnSlot& slot = block_slots[b][i];
-        if (!slot.valid || slot.is_note) {
-          continue;
-        }
-        if (options.update_reg_notes) {
-          if (slot.is_sequence) {
-            const size_t prev_h = slot.head_pn.reg_notes.size();
-            const size_t prev_s = slot.slot_pn.reg_notes.size();
-            StripLivenessNotes(&slot.head_pn.reg_notes);
-            StripLivenessNotes(&slot.slot_pn.reg_notes);
-            if (slot.head_pn.reg_notes.size() != prev_h ||
-                slot.slot_pn.reg_notes.size() != prev_s) {
-              cfg->rpo_blocks[b].instructions[i] =
-                  RtlExpr::MakeSequence(
-                      {
-                          RtlExpr::MakeInsnWrapper(slot.seq_head_wrap.op, slot.seq_head_wrap.flags,
-                                                   slot.head_pn),
-                          RtlExpr::MakeInsnWrapper(slot.seq_slot_wrap.op, slot.seq_slot_wrap.flags,
-                                                   slot.slot_pn),
-                      })
-                      .ToGccPrintRtlString();
-              block_mutated = true;
-            }
-          } else if (!slot.is_call) {
-            const size_t prev_n = slot.top_pn.reg_notes.size();
-            StripLivenessNotes(&slot.top_pn.reg_notes);
-            if (slot.top_pn.reg_notes.size() != prev_n) {
-              cfg->rpo_blocks[b].instructions[i] = slot.top_pn.ToGccPrintRtlString();
-              block_mutated = true;
-            }
-          }
-        }
-        if (slot.is_sequence) {
-          flat_insns.push_back(FlatStupidInsn{.pn = &slot.head_pn, .is_call = slot.is_call_seq});
-          flat_insns.push_back(FlatStupidInsn{.pn = &slot.slot_pn, .is_call = false});
-        } else {
-          flat_insns.push_back(FlatStupidInsn{.pn = &slot.top_pn, .is_call = slot.is_call});
-        }
-      }
-      if (block_mutated) {
-        cfg->rpo_blocks[b].SyncRtlInsnsFromInstructions();
-      }
-    }
-
-    int last_call_suid = static_cast<int>(flat_insns.size()) + 1;
-    std::vector<int> reg_where_born(static_cast<size_t>(nregs), 0);
-    std::vector<int> reg_where_dead(static_cast<size_t>(nregs), 0);
-    std::vector<uint8_t> regs_live(static_cast<size_t>(nregs), 0);
-    std::vector<int> refs(static_cast<size_t>(nregs), 0);
-    std::vector<int> calls_crossed(static_cast<size_t>(nregs), 0);
-
-    for (size_t idx = flat_insns.size(); idx > 0; --idx) {
-      const int suid = static_cast<int>(idx);
-      const FlatStupidInsn& item = flat_insns[idx - 1];
-      StupidMarkRefs(item.pn->pattern, suid, last_call_suid, gp64, &reg_where_born, &reg_where_dead,
-                     &regs_live, &refs, &calls_crossed);
-      if (item.is_call) {
-        last_call_suid = suid;
-        for (size_t fu_i = item.pn->call_fusage.size(); fu_i > 0; --fu_i) {
-          StupidMarkRefs(item.pn->call_fusage[fu_i - 1], suid, last_call_suid, gp64,
-                         &reg_where_born, &reg_where_dead, &regs_live, &refs, &calls_crossed);
-        }
-      }
-    }
-
-    for (int r = 0; r < nregs; ++r) {
-      if (refs[r] != 0) {
-        cfg->sideband.reg_n_refs[r] = refs[r];
-      }
-      if (calls_crossed[r] > 0) {
-        cfg->sideband.reg_n_calls_crossed[r] = calls_crossed[r];
-      }
-    }
+    RunStupidLifeAnalysis(cfg, options, nregs, gp64, &block_slots);
     restore_saved_phantoms();
     return;
   }

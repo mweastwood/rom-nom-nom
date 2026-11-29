@@ -1463,6 +1463,158 @@ TEST(SchedModelTest, InvertBlockOrderDissolvesPendingListFlushCapAcrossMultiStor
     }
   }
 }
+
+TEST(SchedModelTest, InvertBlockOrderHandlesMultiChainIncrementalForcedReplayClosure) {
+  // Exercises `BuildForcedReplayEdgeSet`'s incremental transitive-reachability
+  // cycle check and flat-vector `SolveSupernodeKahn` across 6 independent
+  // load->ALU chains interleaved by `Schedule(..., kSched1)` (positive) plus an
+  // unachievable reverse-dependency order (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  RegFacts facts;
+  facts.max_reg_num = 90;
+  for (int r = 72; r <= 89; ++r) {
+    facts.reg_n_sets[r] = 1;
+  }
+
+  std::vector<Insn> pre;
+  int id = 0;
+  for (int k = 0; k < 6; ++k) {
+    const int ld_r = 72 + 2 * k;
+    const int add_r = ld_r + 1;
+    pre.push_back(
+        MakeInsn(absl::StrCat("(set (reg:SI ", ld_r,
+                              ") (mem/u:SI (plus:SI (reg:SI 4 a0) (const_int ", k * 4, "))))"),
+                 id++));
+    pre.push_back(
+        MakeInsn(absl::StrCat("(set (reg:SI ", add_r, ") (plus:SI (reg:SI ", ld_r, ") (const_int ",
+                              k + 1, "))) (expr_list:REG_DEAD (reg:SI ", ld_r, ") (nil))"),
+                 id++));
+    pre.push_back(MakeInsn(
+        absl::StrCat("(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int ", k * 4, "))) (reg:SI ",
+                     add_r, ")) (expr_list:REG_DEAD (reg:SI ", add_r, ") (nil))"),
+        id++));
+  }
+  pre.push_back(MakeInsn("(set (reg/i:SI 2 v0) (const_int 0))", id++));
+  pre.push_back(MakeInsn("(use (reg/i:SI 2 v0))", id++));
+
+  const DepGraph g_pre = Analyze(pre, facts, mm, Phase::kSched1);
+  const ScheduleResult sr = Schedule(pre, g_pre, facts, mm, Phase::kSched1, /*live_at_end=*/{2});
+  ASSERT_EQ(sr.order.size(), pre.size());
+
+  std::vector<Insn> target;
+  target.reserve(pre.size());
+  for (size_t i = 0; i < sr.order.size(); ++i) {
+    Insn insn = pre[static_cast<size_t>(sr.order[i])];
+    insn.luid = static_cast<int>(i);
+    target.push_back(std::move(insn));
+  }
+
+  // Request a reverse-biased preference order across independent chains to
+  // force `BuildForcedReplayEdgeSet` to evaluate conflicting forced edges.
+  std::vector<int> pref(target.size());
+  for (size_t i = 0; i < pref.size(); ++i) {
+    pref[i] = static_cast<int>(pref.size() - 1 - i);
+  }
+  const std::optional<std::vector<int>> inv =
+      InvertBlockOrder(target, facts, mm, Phase::kSched1, /*live_at_end=*/{2}, pref);
+  ASSERT_TRUE(inv.has_value());
+  ASSERT_EQ(inv->size(), target.size());
+
+  std::vector<Insn> cand;
+  cand.reserve(target.size());
+  for (size_t i = 0; i < inv->size(); ++i) {
+    Insn insn = target[static_cast<size_t>((*inv)[i])];
+    insn.luid = static_cast<int>(i);
+    cand.push_back(std::move(insn));
+  }
+  const DepGraph g_cand = Analyze(cand, facts, mm, Phase::kSched1);
+  const ScheduleResult replay =
+      Schedule(cand, g_cand, facts, mm, Phase::kSched1, /*live_at_end=*/{2});
+  ASSERT_EQ(replay.order.size(), target.size());
+  for (size_t i = 0; i < target.size(); ++i) {
+    EXPECT_EQ((*inv)[static_cast<size_t>(replay.order[i])], static_cast<int>(i));
+  }
+
+  // Negative check: placing a consumer immediately after its 3-cycle load while
+  // 5 other independent loads are ready violates MIPS `kSched1` priority and
+  // must be rejected as unachievable.
+  std::vector<Insn> bad_order = pre;
+  for (size_t i = 0; i < bad_order.size(); ++i) {
+    bad_order[i].luid = static_cast<int>(i);
+  }
+  EXPECT_FALSE(IsAchievable(bad_order, facts, mm, Phase::kSched1, /*live_at_end=*/{2}));
+}
+
+TEST(SchedModelTest, PrecomputedLivenessAndParsedBlockMatchFromCfgParity) {
+  const CompilationProfile profile{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  RtlControlFlowGraph cfg;
+  cfg.sideband.max_regno = 76;
+  cfg.rpo_blocks.resize(2);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].successors = {1};
+  cfg.rpo_blocks[0].instructions = {
+      "(set (reg:SI 72) (reg:SI 4 a0))",
+      "(set (reg:SI 73) (mem:SI (reg:SI 72))) (expr_list:REG_EQUIV (mem:SI (reg:SI 72)) (nil))",
+      "(set (reg:SI 74) (plus:SI (reg:SI 73) (const_int 4)))",
+      "(set (pc) (if_then_else (ne (reg:SI 74) (const_int 0)) (label_ref 1) (pc)))",
+  };
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks[1].id = 1;
+  cfg.rpo_blocks[1].instructions = {
+      "(note NOTE_INSN_LOOP_BEG)",         "(set (reg:SI 75) (plus:SI (reg:SI 74) (reg:SI 72)))",
+      "(set (reg/i:SI 2 v0) (reg:SI 75))", "(use (reg/i:SI 2 v0))",
+      "(note NOTE_INSN_LOOP_END)",
+  };
+  cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+  const RegFacts baseline = RegFacts::FromCfg(cfg, profile, Phase::kSched1);
+
+  RtlControlFlowGraph live_cfg = cfg;
+  ReconstructRtlLiveness(&live_cfg, profile,
+                         RtlLivenessOptions{
+                             .reload_completed = false,
+                             .update_reg_notes = false,
+                             .preserve_phantom_pseudos = true,
+                         });
+  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(live_cfg.rpo_blocks.size());
+  for (size_t b = 0; b < live_cfg.rpo_blocks.size(); ++b) {
+    for (const std::string& insn : live_cfg.rpo_blocks[b].instructions) {
+      auto parsed = ParsePatternAndNotes(insn);
+      ASSERT_TRUE(parsed.ok()) << insn;
+      parsed_blocks[b].push_back(std::move(*parsed));
+    }
+  }
+
+  const RegFacts fast = RegFacts::FromPrecomputedLiveness(live_cfg, &parsed_blocks);
+  EXPECT_EQ(fast.frame_pointer_needed, baseline.frame_pointer_needed);
+  EXPECT_EQ(fast.max_reg_num, baseline.max_reg_num);
+  EXPECT_EQ(fast.reg_n_sets, baseline.reg_n_sets);
+  EXPECT_EQ(fast.reg_n_calls_crossed, baseline.reg_n_calls_crossed);
+  EXPECT_EQ(fast.reg_live_length, baseline.reg_live_length);
+  EXPECT_EQ(fast.reg_known_value, baseline.reg_known_value);
+  EXPECT_EQ(fast.reg_known_equiv_p, baseline.reg_known_equiv_p);
+  EXPECT_EQ(fast.reg_block_global, baseline.reg_block_global);
+
+  for (size_t b = 0; b < live_cfg.rpo_blocks.size(); ++b) {
+    const ParsedSchedRegion r_base =
+        ParseBlockForSchedModel(live_cfg.rpo_blocks[b], b, Phase::kSched1);
+    const ParsedSchedRegion r_fast = ParseBlockForSchedModelFromParsed(
+        live_cfg.rpo_blocks[b], parsed_blocks[b], b, Phase::kSched1);
+    EXPECT_EQ(r_fast.valid, r_base.valid);
+    EXPECT_EQ(r_fast.has_mid_block_loop_barrier, r_base.has_mid_block_loop_barrier);
+    EXPECT_EQ(r_fast.prefix_orig_indices, r_base.prefix_orig_indices);
+    EXPECT_EQ(r_fast.sched_orig_indices, r_base.sched_orig_indices);
+    EXPECT_EQ(r_fast.suffix_orig_indices, r_base.suffix_orig_indices);
+    ASSERT_EQ(r_fast.sched_block.size(), r_base.sched_block.size());
+    for (size_t i = 0; i < r_base.sched_block.size(); ++i) {
+      EXPECT_EQ(r_fast.sched_block[i].luid, r_base.sched_block[i].luid);
+      EXPECT_EQ(r_fast.sched_block[i].kind, r_base.sched_block[i].kind);
+      EXPECT_EQ(r_fast.sched_block[i].pn.pattern, r_base.sched_block[i].pn.pattern);
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

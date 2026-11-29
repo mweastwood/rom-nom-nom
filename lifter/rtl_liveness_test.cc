@@ -724,5 +724,50 @@ TEST(RtlLivenessTest, PostReloadLibcallClobberSuppressesPartialRegUnused) {
   EXPECT_NE(plain_insn.find("REG_UNUSED"), std::string::npos) << plain_insn;
 }
 
+TEST(RtlLivenessTest, PostReloadLibcallClobberKillsPseudoWhilePreservingHardRegSubword) {
+  // Mirrors `flow.c:1917, 1933` (`mark_set_1`) vs `optabs.c:2488, 2521`
+  // (`emit_no_conflict_block`): at `reload_completed`, a standalone
+  // `REG_LIBCALL` `(clobber (reg:DI 72))` on a pseudo MUST kill `72` (so `72`
+  // is NOT live at block entry), whereas after `alter_reg` replaces `72` with a
+  // hard register `(clobber (reg:DI 2 v0))`, an overlapping `REG_NO_CONFLICT`
+  // input word (`$3 v1`) remains live at block entry.
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  RtlControlFlowGraph pseudo_cfg;
+  pseudo_cfg.pass = RtlPassKind::kGreg;
+  pseudo_cfg.sideband.max_regno = 74;
+  pseudo_cfg.rpo_blocks.resize(1);
+  pseudo_cfg.rpo_blocks[0].id = 0;
+  pseudo_cfg.rpo_blocks[0].instructions = {
+      "(clobber (reg:DI 72)) (insn_list:REG_LIBCALL (nil))",
+      "(set (subreg:SI (reg:DI 72) 0) (const_int 0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))",
+      "(set (subreg:SI (reg:DI 72) 1) (reg:SI 4 a0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))",
+      "(set (reg/i:SI 2 v0) (subreg:SI (reg:DI 72) 1))",
+      "(use (reg/i:SI 2 v0))",
+  };
+  pseudo_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  ReconstructRtlLiveness(&pseudo_cfg, prof, {.reload_completed = true, .update_reg_notes = false});
+  ASSERT_TRUE(pseudo_cfg.sideband.basic_block_live_at_start.contains(0));
+  EXPECT_FALSE(pseudo_cfg.sideband.basic_block_live_at_start.at(0).contains(72));
+
+  RtlControlFlowGraph hard_cfg;
+  hard_cfg.pass = RtlPassKind::kGreg;
+  hard_cfg.sideband.max_regno = 72;
+  hard_cfg.rpo_blocks.resize(1);
+  hard_cfg.rpo_blocks[0].id = 0;
+  hard_cfg.rpo_blocks[0].instructions = {
+      "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))",
+      "(set (reg:SI 2 v0) (const_int 0)) (expr_list:REG_NO_CONFLICT (reg:SI 3 v1) (nil))",
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))",
+      "(use (reg/i:SI 2 v0))",
+  };
+  hard_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  ReconstructRtlLiveness(&hard_cfg, prof, {.reload_completed = true, .update_reg_notes = false});
+  ASSERT_TRUE(hard_cfg.sideband.basic_block_live_at_start.contains(0));
+  EXPECT_TRUE(hard_cfg.sideband.basic_block_live_at_start.at(0).contains(3));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

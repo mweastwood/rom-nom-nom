@@ -313,12 +313,73 @@ TEST_F(InvertUpdateEquivRegsTest, RestoresDeletedCrossBlockConstantAndStackParam
   EXPECT_EQ(lifted_mem->BlockCount(), 3u);
   EXPECT_EQ(lifted_mem->sideband.reg_n_refs.at(72), 2);
   EXPECT_EQ(lifted_mem->sideband.reg_n_deaths.at(72), 1);
+  // Prepending entry block 0 must shift `(label_ref L0)` -> `(label_ref L1)`
+  // inside both `block_asts` and `blk.instructions`.
+  EXPECT_NE(lifted_mem->rpo_blocks[1].instructions[1].find("(label_ref L1)"), std::string::npos)
+      << lifted_mem->rpo_blocks[1].instructions[1];
+  EXPECT_EQ(lifted_mem->rpo_blocks[1].instructions[1].find("(label_ref L0)"), std::string::npos)
+      << lifted_mem->rpo_blocks[1].instructions[1];
+  // Negative check: when no entry block is prepended (Case 1), the jump target
+  // label token in block 0 remains identical to `const_snap.post_state`.
+  EXPECT_NE(const_snap.post_state.rpo_blocks[0].instructions[0].find("(label_ref L0)"),
+            std::string::npos);
+  EXPECT_NE(lifted_const->rpo_blocks[0].instructions[1].find("(label_ref L0)"), std::string::npos)
+      << lifted_const->rpo_blocks[0].instructions[1];
 
   const RightInverseResult mem_res =
       verifier.VerifyUpdateEquivRegsRightInverse(mem_snap.post_state);
   EXPECT_TRUE(mem_res.matches) << mem_res.diff_detail;
   const RightInverseResult mem_snap_res = verifier.VerifySubfunctionBoundaryRightInverse(mem_snap);
   EXPECT_TRUE(mem_snap_res.matches) << mem_snap_res.diff_detail;
+}
+
+TEST_F(InvertUpdateEquivRegsTest, PrependEntryBasicBlockShiftsJumpAndRegLabelNotes) {
+  // Synthetic post-state where deleted pseudo `72` is live at entry of block 0,
+  // triggering `PrependEntryBasicBlock`. Verify `(label_ref L0)`, `(label_ref L1)`,
+  // and `REG_LABEL (code_label L0)` all shift by +1, whereas without live-at-entry
+  // they remain unshifted.
+  RtlControlFlowGraph post_cfg;
+  post_cfg.pass = RtlPassKind::kLreg;
+  post_cfg.rpo_blocks.resize(2);
+  post_cfg.rpo_blocks[0].id = 0;
+  post_cfg.rpo_blocks[0].has_label = true;
+  post_cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1))) "
+      "(expr_list:REG_LABEL (code_label L0) (nil))");
+  post_cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (pc) (if_then_else (gt:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+  post_cfg.rpo_blocks[0].successors = {0, 1};
+
+  post_cfg.rpo_blocks[1].id = 1;
+  post_cfg.rpo_blocks[1].has_label = true;
+  post_cfg.rpo_blocks[1].AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (mem:SI (plus:SI (reg:SI 0) (const_int 16))))");
+  post_cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+  post_cfg.sideband.reg_n_sets[72] = 1;
+  post_cfg.sideband.basic_block_live_at_start[0] = {72};
+  post_cfg.sideband.basic_block_live_at_start[1] = {72};
+
+  absl::StatusOr<RtlControlFlowGraph> shifted = InvertUpdateEquivRegs(post_cfg);
+  ASSERT_TRUE(shifted.ok()) << shifted.status();
+  ASSERT_EQ(shifted->BlockCount(), 3u);
+  EXPECT_NE(shifted->rpo_blocks[1].instructions[0].find("(code_label L1)"), std::string::npos)
+      << shifted->rpo_blocks[1].instructions[0];
+  EXPECT_NE(shifted->rpo_blocks[1].instructions[1].find("(label_ref L1)"), std::string::npos)
+      << shifted->rpo_blocks[1].instructions[1];
+  EXPECT_EQ(shifted->rpo_blocks[1].instructions[1].find("(label_ref L0)"), std::string::npos)
+      << shifted->rpo_blocks[1].instructions[1];
+
+  // Negative: remove deleted pseudo `72` so no entry block is prepended -> labels stay `L0`.
+  RtlControlFlowGraph no_prepend_cfg = post_cfg;
+  no_prepend_cfg.sideband.reg_n_sets.clear();
+  no_prepend_cfg.sideband.basic_block_live_at_start.clear();
+  absl::StatusOr<RtlControlFlowGraph> unshifted = InvertUpdateEquivRegs(no_prepend_cfg);
+  ASSERT_TRUE(unshifted.ok()) << unshifted.status();
+  ASSERT_EQ(unshifted->BlockCount(), 2u);
+  EXPECT_NE(unshifted->rpo_blocks[0].instructions[0].find("(code_label L0)"), std::string::npos)
+      << unshifted->rpo_blocks[0].instructions[0];
+  EXPECT_NE(unshifted->rpo_blocks[0].instructions[1].find("(label_ref L0)"), std::string::npos)
+      << unshifted->rpo_blocks[0].instructions[1];
 }
 
 TEST_F(InvertUpdateEquivRegsTest, ReversesMultiInsnOptimizeRegCopy1AndOptimizeRegCopy2) {
@@ -374,6 +435,367 @@ TEST_F(InvertUpdateEquivRegsTest, ReversesMultiInsnOptimizeRegCopy1AndOptimizeRe
   EXPECT_NE(copy2_lifted->rpo_blocks[0].instructions[1], "(set (reg:SI 72) (reg:SI 72))");
   EXPECT_TRUE(verifier.VerifyUpdateEquivRegsRightInverse(copy2_snap.post_state).matches);
   EXPECT_TRUE(verifier.VerifySubfunctionBoundaryRightInverse(copy2_snap).matches);
+}
+
+TEST_F(InvertUpdateEquivRegsTest, ReversesHardRegCopy1MultiInsnSpanDestDeathAndClampingAtTwo) {
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  ctx->BeginFunction("harness_func");
+  hooks->ApplyCompilationProfile({.optimize_level = 2, .c_flags = {"-O2"}});
+
+  // Case 1: Hard-reg `sregno` (`$a0`, `!SMALL_REGISTER_CLASSES`, `local-alloc.c:712-715`)
+  // with a multi-insn span `q in (insn, p]` (`local-alloc.c:755-790`).
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 4 a0) (reg:SI 73)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 74) (reg:SI 72)))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const SubfunctionBoundarySnapshot flow =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre);
+    const SubfunctionBoundarySnapshot snap =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state);
+    // Confirm GCC replaced `$a0` -> `72` in BOTH insns 1 and 2 and moved `REG_DEAD a0` to insn 0.
+    EXPECT_NE(snap.post_state.rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos);
+    EXPECT_EQ(snap.post_state.rpo_blocks[0].instructions[1].find("reg:SI 4"), std::string::npos);
+    EXPECT_EQ(snap.post_state.rpo_blocks[0].instructions[2].find("reg:SI 4"), std::string::npos);
+
+    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(snap.post_state);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    // Both insns in the span `(0, 2]` must revert to `$a0` and `REG_DEAD a0` moves to insn 2.
+    EXPECT_EQ(lifted->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[0];
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[1].find("reg:SI 4"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[1];
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[2].find("reg:SI 4"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[2];
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[2].find("REG_DEAD"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[2];
+
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const RightInverseResult snap_res = verifier.VerifySubfunctionBoundaryRightInverse(snap);
+    EXPECT_TRUE(snap_res.matches) << snap_res.diff_detail;
+  }
+
+  // Case 2 (Negative guard): Hard-reg `$a0` across a `CALL_INSN` cannot be
+  // propagated by `optimize_reg_copy_1` (`rtlanal.c:454-465` makes `reg_set_p(hard_reg, call)`
+  // true at `local-alloc.c:732`). Verify `InvertUpdateEquivRegs` leaves it untouched.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(parallel [(call (mem:QI (symbol_ref:SI \"ext_fn\")) (const_int 0)) "
+        "(clobber (reg:SI 31 ra))])");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 1)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 72)))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const SubfunctionBoundarySnapshot flow =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre);
+    const SubfunctionBoundarySnapshot snap =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state);
+
+    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(snap.post_state);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[0];
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[2].find("(reg:SI 72)"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[2];
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const RightInverseResult snap_res = verifier.VerifySubfunctionBoundaryRightInverse(snap);
+    EXPECT_TRUE(snap_res.matches) << snap_res.diff_detail;
+  }
+
+  // Case 3: Pseudo copy-1 across a `CALL_INSN` with `dest_death` relocation
+  // (`local-alloc.c:810-813, 831-832, 842-846`) and multi-insn span `(insn, p]`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 3)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 72))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 73) (const_int 5)))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(parallel [(call (mem:QI (symbol_ref:SI \"ext_fn\")) (const_int 0)) "
+        "(clobber (reg:SI 31 ra))])");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 72) (const_int 9)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 76) (plus:SI (reg:SI 72) (reg:SI 75)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 76) (reg:SI 74)))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const SubfunctionBoundarySnapshot flow =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre);
+    const SubfunctionBoundarySnapshot snap =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state);
+    // Verify GCC moved `REG_DEAD 73` from insn 2 to insn 5, incremented
+    // `reg_live_length[73]` by `d_length=3` and `reg_n_calls_crossed[73]` by `d_n_calls=1`,
+    // and decremented `reg_n_calls_crossed[72]` by `n_calls=1`.
+    ASSERT_EQ(snap.post_state.sideband.reg_n_calls_crossed.at(73), 1);
+    ASSERT_EQ(snap.post_state.sideband.reg_live_length.at(73),
+              flow.post_state.sideband.reg_live_length.at(73) + 3);
+    EXPECT_EQ(snap.post_state.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 73)"),
+              std::string::npos);
+    EXPECT_NE(snap.post_state.rpo_blocks[0].instructions[5].find("REG_DEAD (reg:SI 73)"),
+              std::string::npos);
+
+    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(snap.post_state);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 73)"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[2];
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[4].find("(reg:SI 72)"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[4];
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[5].find("REG_DEAD (reg:SI 72)"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[5];
+    EXPECT_EQ(lifted->sideband.reg_live_length.at(73),
+              flow.post_state.sideband.reg_live_length.at(73));
+    EXPECT_EQ(lifted->sideband.reg_n_calls_crossed.at(73), 0);
+    EXPECT_EQ(lifted->sideband.reg_n_calls_crossed.at(72), 1);
+
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const RightInverseResult snap_res = verifier.VerifySubfunctionBoundaryRightInverse(snap);
+    EXPECT_TRUE(snap_res.matches) << snap_res.diff_detail;
+  }
+
+  // Case 4: Clamping at `2` (`local-alloc.c:824-825`) — positive (`== 2`) vs
+  // non-vacuous negative guard (`== 1`, impossible output of `optimize_reg_copy_1`).
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 72))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 72) (const_int 2)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 74) (reg:SI 73)))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const SubfunctionBoundarySnapshot flow =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre);
+    const SubfunctionBoundarySnapshot snap =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state);
+
+    // Positive (`reg_live_length[72] == 2`): reverses and replays back to `2`.
+    RtlControlFlowGraph clamped_post = snap.post_state;
+    clamped_post.sideband.reg_live_length[72] = 2;
+    absl::StatusOr<RtlControlFlowGraph> lifted_clamped = InvertUpdateEquivRegs(clamped_post);
+    ASSERT_TRUE(lifted_clamped.ok()) << lifted_clamped.status();
+    EXPECT_GT(lifted_clamped->sideband.reg_live_length.at(72), 2);
+    EXPECT_NE(lifted_clamped->rpo_blocks[0].instructions[2].find("(reg:SI 72)"), std::string::npos)
+        << lifted_clamped->rpo_blocks[0].instructions[2];
+    const RightInverseResult clamped_res = verifier.VerifyUpdateEquivRegsRightInverse(clamped_post);
+    EXPECT_TRUE(clamped_res.matches) << clamped_res.diff_detail;
+
+    // Negative (`reg_live_length[72] == 1 < 2`): MUST NOT reverse (reversing would
+    // cause forward `local-alloc.c:824-825` to clamp `reg_live_length[72]` to `2 != 1`).
+    RtlControlFlowGraph unclamped_post = snap.post_state;
+    unclamped_post.sideband.reg_live_length[72] = 1;
+    absl::StatusOr<RtlControlFlowGraph> lifted_unclamped = InvertUpdateEquivRegs(unclamped_post);
+    ASSERT_TRUE(lifted_unclamped.ok()) << lifted_unclamped.status();
+    EXPECT_EQ(lifted_unclamped->sideband.reg_live_length.at(72), 1);
+    EXPECT_NE(lifted_unclamped->rpo_blocks[0].instructions[1].find("REG_DEAD"), std::string::npos);
+    const RightInverseResult unclamped_res =
+        verifier.VerifyUpdateEquivRegsRightInverse(unclamped_post);
+    EXPECT_TRUE(unclamped_res.matches) << unclamped_res.diff_detail;
+  }
+
+  // Case 5 (causal pass ordering: `local-alloc.c:990-1000, 1004-1007, 1049-1055`):
+  // Hard-reg entry copy `(set 72 a0)` feeds a later load+store pair whose load
+  // carries BOTH a Rule B `REG_EQUIV (mem/s:SI (reg:SI 73))` and a Rule A
+  // `REG_EQUIV (mem:SI (reg:SI 72))` referencing `72`. Stripping Rule A/B notes
+  // BEFORE `ReverseOptimizeRegCopy1` rewrites `72 -> a0` ensures both notes are
+  // cleanly stripped and re-synthesized identically by forward GCC.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (mem:SI (reg:SI 72)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (mem/s:SI (reg:SI 73)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 72)) (reg:SI 74))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const SubfunctionBoundarySnapshot flow_snap =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre);
+    const SubfunctionBoundarySnapshot snap =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow_snap.post_state);
+    ASSERT_NE(snap.post_state.rpo_blocks[0].instructions[2].find("REG_EQUIV (mem:SI (reg:SI 72))"),
+              std::string::npos)
+        << snap.post_state.rpo_blocks[0].instructions[2];
+    ASSERT_NE(
+        snap.post_state.rpo_blocks[0].instructions[2].find("REG_EQUIV (mem/s:SI (reg:SI 73))"),
+        std::string::npos)
+        << snap.post_state.rpo_blocks[0].instructions[2];
+
+    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(snap.post_state);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_EQ(lifted->rpo_blocks[0].instructions[2].find("REG_EQUIV"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[2];
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
+TEST_F(InvertUpdateEquivRegsTest, HalvesLiveLengthForInvariantPlusFramePointerRegEquiv) {
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  ctx->BeginFunction("harness_func");
+  hooks->ApplyCompilationProfile({.optimize_level = 2, .c_flags = {"-O2"}});
+
+  // Positive (`local-alloc.c:1049, 1058-1064`): pre-existing invariant
+  // `REG_EQUIV (plus:SI (reg:SI 30 fp) (const_int -16))` is NOT a constant and NOT
+  // a `MEM`, yet GCC still doubles `reg_live_length[72]`.
+  RtlControlFlowGraph pre_cfg;
+  pre_cfg.pass = RtlPassKind::kSched;
+  pre_cfg.rpo_blocks.resize(1);
+  pre_cfg.rpo_blocks[0].id = 0;
+  pre_cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 72) (plus:SI (reg:SI 30 fp) (const_int -16))) "
+      "(expr_list:REG_EQUIV (plus:SI (reg:SI 30 fp) (const_int -16)) (nil))");
+  // Negative control 1: pseudo `73` has no `REG_EQUIV` note -> not doubled / not halved.
+  pre_cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 7))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+  // Negative control 2: pseudo `74` has `REG_EQUIV` + `reg_live_length == -1`
+  // (`setjmp` sentinel, `local-alloc.c:1058`) -> not doubled / not halved.
+  pre_cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 74) (plus:SI (reg:SI 30 fp) (const_int -24))) "
+      "(expr_list:REG_EQUIV (plus:SI (reg:SI 30 fp) (const_int -24)) (nil))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 75) (plus:SI (reg:SI 72) (reg:SI 73))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 75) (reg:SI 74))) "
+      "(expr_list:REG_DEAD (reg:SI 75) (expr_list:REG_DEAD (reg:SI 74) (nil)))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+  const SubfunctionBoundarySnapshot flow_snap =
+      hooks->ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre_cfg);
+  RtlControlFlowGraph equiv_pre = flow_snap.post_state;
+  equiv_pre.sideband.reg_live_length[72] = 4;
+  equiv_pre.sideband.reg_live_length[73] = 3;
+  equiv_pre.sideband.reg_live_length[74] = -1;
+
+  const SubfunctionBoundarySnapshot snap =
+      hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, equiv_pre);
+  ASSERT_EQ(snap.post_state.sideband.reg_live_length.at(72), 8);
+  ASSERT_EQ(snap.post_state.sideband.reg_live_length.at(73), 3);
+  ASSERT_EQ(snap.post_state.sideband.reg_live_length.at(74), -1);
+
+  absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(snap.post_state);
+  ASSERT_TRUE(lifted.ok()) << lifted.status();
+  EXPECT_EQ(lifted->sideband.reg_live_length.at(72), 4);
+  EXPECT_EQ(lifted->sideband.reg_live_length.at(73), 3);
+  EXPECT_EQ(lifted->sideband.reg_live_length.at(74), -1);
+  EXPECT_NE(lifted->rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
+      << lifted->rpo_blocks[0].instructions[0];
+
+  const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+  EXPECT_TRUE(res.matches) << res.diff_detail;
+  const RightInverseResult snap_res = verifier.VerifySubfunctionBoundaryRightInverse(snap);
+  EXPECT_TRUE(snap_res.matches) << snap_res.diff_detail;
+}
+
+TEST_F(InvertUpdateEquivRegsTest, RestoresDeletedEquivOnlyWhenDominatedPathInvariantAndMipsLegal) {
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  ctx->BeginFunction("harness_func");
+  hooks->ApplyCompilationProfile({.optimize_level = 2, .c_flags = {"-O2"}});
+
+  // Positive + alias rejection: block 0 dominates block 2 via block 1. Block 1
+  // stores to `(mem:SI (plus:SI (reg:SI 30 fp) (const_int -8)))`, invalidating
+  // that `MEM` along `b0 -> b1 -> b2` (`validate_equiv_mem` / `sched_model::TrueDependence`),
+  // so restoring deleted pseudo `72` must skip the aliased stack load and select
+  // the legal constant `(const_int 29)` instead.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(3);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 72) (const_int 29)) (expr_list:REG_EQUAL (const_int 29) (nil))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    pre.rpo_blocks[0].successors = {2, 1};
+
+    pre.rpo_blocks[1].id = 1;
+    pre.rpo_blocks[1].AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 30 fp) (const_int -8))) (reg:SI 5 a1))");
+    pre.rpo_blocks[1].successors = {2};
+
+    pre.rpo_blocks[2].id = 2;
+    pre.rpo_blocks[2].has_label = true;
+    pre.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:SI 73) (mem:SI (plus:SI (reg:SI 30 fp) (const_int -8))))");
+    pre.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 72)))");
+    pre.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const SubfunctionBoundarySnapshot flow =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre);
+    const SubfunctionBoundarySnapshot snap =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state);
+    ASSERT_EQ(snap.post_state.rpo_blocks[0].instructions.size(), 1u);
+
+    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(snap.post_state);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    ASSERT_EQ(lifted->rpo_blocks[0].instructions.size(), 2u);
+    EXPECT_NE(lifted->rpo_blocks[0].instructions[0].find("(const_int 29)"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[0];
+    EXPECT_EQ(lifted->rpo_blocks[0].instructions[0].find("(mem:SI"), std::string::npos)
+        << lifted->rpo_blocks[0].instructions[0];
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const RightInverseResult snap_res = verifier.VerifySubfunctionBoundaryRightInverse(snap);
+    EXPECT_TRUE(snap_res.matches) << snap_res.diff_detail;
+  }
+
+  // Negative dominance guard: `b1` does NOT dominate `b2` (since `b0 -> b2` bypasses `b1`),
+  // and `72` is ONLY live at start of `b2` (NOT `b1`, so `b0` and `b1` both enter `live_blocks`
+  // with `b0` dominating `b2` while `b1` does not). When `b0` is in a loop (`loop_depth == 2`)
+  // and only non-dominating `b1` has `loop_depth == 1`, `RestoreDeletedEquivInitInsns` MUST NOT
+  // hoist `72` into non-dominating `b1`.
+  {
+    RtlControlFlowGraph post;
+    post.pass = RtlPassKind::kLreg;
+    post.rpo_blocks.resize(3);
+    post.rpo_blocks[0].id = 0;
+    post.rpo_blocks[0].AddPatternOnly("(note NOTE_INSN_LOOP_BEG)");
+    post.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    post.rpo_blocks[0].successors = {2, 1};
+
+    post.rpo_blocks[1].id = 1;
+    post.rpo_blocks[1].AddPatternOnly("(note NOTE_INSN_LOOP_END)");
+    post.rpo_blocks[1].AddPatternOnly("(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 1)))");
+    post.rpo_blocks[1].successors = {2};
+
+    post.rpo_blocks[2].id = 2;
+    post.rpo_blocks[2].has_label = true;
+    post.rpo_blocks[2].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 13)))");
+    post.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    post.sideband.reg_n_sets[72] = 1;
+    post.sideband.basic_block_live_at_start[2] = {72};
+
+    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(post);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    // Non-dominating `b1` must NOT receive a restored definition of `72`.
+    EXPECT_EQ(lifted->rpo_blocks[1].instructions.size(), 2u);
+    EXPECT_EQ(lifted->rpo_blocks[0].instructions.size(), 2u);
+  }
 }
 
 // =============================================================================
@@ -455,6 +877,269 @@ TEST_F(InvertUpdateEquivRegsTest, CorruptedInverseIsRejectedByRightInverseVerifi
 
   const RightInverseResult res = bad_verifier.VerifyUpdateEquivRegsRightInverse(cfg);
   EXPECT_FALSE(res.matches);
+}
+
+TEST_F(InvertUpdateEquivRegsTest, ReverseOptimizeRegCopy1RespectsValidateEquivMemBarrier) {
+  // Regression for `local-alloc.c:559-603, 700-857` + `sched.c:421-438`:
+  // When `r75` has a Rule-B `REG_EQUIV (mem "__in")` stripped in Pass 2 and
+  // `(set (reg:SI 85) (symbol_ref:SI ("__other")))` lacks a `REG_EQUAL`/
+  // `REG_EQUIV` note, `init_alias_analysis` (`sched.c:421-438`) leaves
+  // `reg_known_value[85] == (reg:SI 85)`, so `(set (mem:DI (reg:SI 85)) ...)`
+  // may alias `"__in"`. `ReverseOptimizeRegCopy1` must stop BEFORE the aliasing
+  // pointer store so `validate_equiv_mem` still attaches `REG_EQUIV` on re-run.
+  const CompilationProfile o2_profile = {.optimize_level = 2, .c_flags = {"-O2"}};
+  RtlControlFlowGraph pre_cfg;
+  pre_cfg.pass = RtlPassKind::kSched;
+  pre_cfg.rpo_blocks.resize(1);
+  pre_cfg.rpo_blocks[0].id = 0;
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (mem:SI (symbol_ref:SI (\"__in\"))))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 76) (reg:SI 75))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 77) (plus:SI (reg:SI 75) (const_int 3)))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"__o1\"))) (reg:SI 77))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"__o2\"))) (reg:SI 75))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 85) (symbol_ref:SI (\"__di_dst\")))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DI 89) (mem:DI (reg:SI 85)))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (mem:DI (reg:SI 85)) (reg:DI 89))");
+  pre_cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"__o3\"))) (reg:SI 76))");
+
+  ctx->BeginFunction("copy1_equiv_mem_barrier_fwd");
+  hooks->ApplyCompilationProfile(o2_profile);
+  regclass_init();
+  const SubfunctionBoundarySnapshot snap = hooks->ExecuteSubfunctionBoundary(
+      SubfunctionId::kUpdateEquivRegs, pre_cfg, {}, o2_profile.optimize_level, o2_profile.c_flags);
+  ASSERT_FALSE(snap.post_state.rpo_blocks.empty());
+  EXPECT_NE(snap.post_state.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos);
+
+  ctx->BeginFunction("copy1_equiv_mem_barrier_verify");
+  hooks->ApplyCompilationProfile(o2_profile);
+  regclass_init();
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+  EXPECT_TRUE(res.matches) << res.diff_detail;
+
+  // Contrast check: verify `InvertUpdateEquivRegs` kept `(reg:SI 76)` on the
+  // post-store `o3` store rather than moving `REG_DEAD r75` past `(mem:DI r85)`.
+  absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(snap.post_state, o2_profile);
+  ASSERT_TRUE(lifted.ok()) << lifted.status();
+  EXPECT_NE(lifted->rpo_blocks[0].instructions.back().find("(reg:SI 76)"), std::string::npos);
+}
+
+TEST_F(InvertUpdateEquivRegsTest, CrossClassSecondFloatArgOptimizeRegCopy1RightInverse) {
+  // Migrated from retired Stage 4 `RestoreCrossClassCallArgEquivReads`:
+  // cross-class `SFmode` GPR incoming call-arg equivalence propagation is owned
+  // by Stage 5 `local-alloc.c:700-857` (`optimize_reg_copy_1`) rather than Stage 4.
+  const std::vector<std::string> flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"};
+  const CompilationProfile prof = {.optimize_level = 2, .c_flags = flags};
+  ctx->BeginFunction("cross_cls_stage5_fwd");
+  hooks->ApplyCompilationProfile(prof);
+  regclass_init();
+
+  const FunctionCompilationTrace trace = hooks->TraceForwardCompilation(
+      "float CrossClassSecondFloatArg(int tag, float x, float* out) {\n"
+      "  float y = x + 2.0f;\n"
+      "  if (tag > 0) *out = x;\n"
+      "  return y;\n"
+      "}\n",
+      "CrossClassSecondFloatArg", flags);
+
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  int verified = 0;
+  for (const SubfunctionBoundarySnapshot& snap : trace.subfunction_snapshots) {
+    if (snap.subfunction_id != SubfunctionId::kUpdateEquivRegs) {
+      continue;
+    }
+    ctx->BeginFunction("cross_cls_stage5_verify");
+    hooks->ApplyCompilationProfile(prof);
+    regclass_init();
+    const RightInverseResult boundary_res = verifier.VerifySubfunctionBoundaryRightInverse(snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    const RightInverseResult direct_res =
+        verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state);
+    EXPECT_TRUE(direct_res.matches) << direct_res.diff_detail;
+    ++verified;
+  }
+  EXPECT_GT(verified, 0);
+
+  // Fresh Stage 0..4 -> `InvertBlockAlloc` -> Stage 5 right-inverse check.
+  const RtlControlFlowGraph p0 = InvertFinalAndGasFunction(trace.stage0_input);
+  ASSERT_FALSE(p0.rpo_blocks.empty());
+  const RtlControlFlowGraph p1 = InvertPass01DbrSchedule(p0, trace.stage0_input.profile);
+  const RtlControlFlowGraph p2 = InvertPass02Jump2CrossJump(p1, trace.stage0_input.profile);
+  const RtlControlFlowGraph p3 = InvertPass03Sched2PostReload(p2, trace.stage0_input.profile);
+  const RtlControlFlowGraph p4 = InvertPass04GregReload(p3, trace.stage0_input.profile);
+  absl::StatusOr<RtlControlFlowGraph> pre_block = InvertBlockAlloc(p4, trace.stage0_input.profile);
+  ASSERT_TRUE(pre_block.ok()) << pre_block.status();
+  ctx->BeginFunction("cross_cls_stage5_fresh");
+  hooks->ApplyCompilationProfile(trace.stage0_input.profile);
+  regclass_init();
+  const RightInverseResult fresh_res = verifier.VerifyUpdateEquivRegsRightInverse(*pre_block);
+  EXPECT_TRUE(fresh_res.matches) << fresh_res.diff_detail;
+}
+
+TEST_F(InvertUpdateEquivRegsTest,
+       ReverseOptimizeRegCopy1PreservesSched1AchievabilityAndAttachDeathsNoteOrder) {
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+  const CompilationProfile o2_prof = {.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile nosched_prof = {
+      .optimize_level = 2, .c_flags = {"-O2", "-fno-schedule-insns", "-mips2", "-mcpu=r4000"}};
+
+  // 1. `sched1` achievability guard (`local-alloc.c:700-857`, `toplev.c:3028`):
+  //    `(set r73 $v0) (REG_DEAD $v0); (set (mem "gHandle") r73); (set $a0 r73)`
+  //    is a valid `.07.sched` block, whereas reversing `r73 -> $v0` destroys the
+  //    RAW edge `[2] -> [3]` so `sched1` hoists the store above `(set r73 $v0)`.
+  //    At `-O2` (`RunsSched1() == true`), `ReverseOptimizeRegCopy1` must keep `r73`;
+  //    at `-O2 -fno-schedule-insns`, it reverses cleanly.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 5 a1))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"AllocFn\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 2 v0))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"gHandle\"))) (reg:SI 73))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 4 a0) (reg:SI 73))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 72))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"InitFn\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    ctx->BeginFunction("copy1_sched1_guard_fwd");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot flow = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kPropagateBlock, pre, {}, o2_prof.optimize_level, o2_prof.c_flags);
+    const SubfunctionBoundarySnapshot equiv =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state, {},
+                                          o2_prof.optimize_level, o2_prof.c_flags);
+
+    absl::StatusOr<RtlControlFlowGraph> lifted_o2 =
+        InvertUpdateEquivRegs(equiv.post_state, o2_prof);
+    ASSERT_TRUE(lifted_o2.ok()) << lifted_o2.status();
+    // At `-O2`, `[2]` retains `REG_DEAD v0` and `[3]` keeps `(reg:SI 73)` so `sched1` preserves
+    // order.
+    EXPECT_NE(lifted_o2->rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 2 v0)"),
+              std::string::npos)
+        << lifted_o2->FormatSummary();
+    EXPECT_NE(lifted_o2->rpo_blocks[0].instructions[3].find("(reg:SI 73)"), std::string::npos)
+        << lifted_o2->FormatSummary();
+    const RightInverseResult o2_equiv_res =
+        verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
+    EXPECT_TRUE(o2_equiv_res.matches) << o2_equiv_res.diff_detail;
+
+    // Verify `*lifted_o2` stays in `Image(sched1)` under live GCC `kScheduleBlockSched1`.
+    ctx->BeginFunction("copy1_sched1_guard_sched");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot sched_replay =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kScheduleBlockSched1, *lifted_o2, {},
+                                          o2_prof.optimize_level, o2_prof.c_flags);
+    EXPECT_EQ(sched_replay.post_state.rpo_blocks[0].instructions,
+              lifted_o2->rpo_blocks[0].instructions);
+
+    // Contrast at `-O2 -fno-schedule-insns`: `RunsSched1() == false`, so copy-1 reverses cleanly.
+    absl::StatusOr<RtlControlFlowGraph> lifted_nosched =
+        InvertUpdateEquivRegs(equiv.post_state, nosched_prof);
+    ASSERT_TRUE(lifted_nosched.ok()) << lifted_nosched.status();
+    EXPECT_EQ(lifted_nosched->rpo_blocks[0].instructions[2].find("REG_DEAD"), std::string::npos)
+        << lifted_nosched->FormatSummary();
+    EXPECT_NE(lifted_nosched->rpo_blocks[0].instructions[3].find("(reg:SI 2 v0)"),
+              std::string::npos)
+        << lifted_nosched->FormatSummary();
+    EXPECT_NE(lifted_nosched->rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SI 2 v0)"),
+              std::string::npos)
+        << lifted_nosched->FormatSummary();
+    ctx->BeginFunction("copy1_sched1_guard_nosched");
+    hooks->ApplyCompilationProfile(nosched_prof);
+    regclass_init();
+    const RightInverseResult nosched_res =
+        verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
+    EXPECT_TRUE(nosched_res.matches) << nosched_res.diff_detail;
+  }
+
+  // 2. Exact `sched.c:2770-2772, 2779-3018` (`attach_deaths_insn` / `create_reg_dead_note`)
+  //    `REG_DEAD` note order:
+  //    (a) On `(set (mem:SI (plus:SI (reg:SI 72) 4)) (reg:SI 2 v0))`, `REG_DEAD r72`
+  //        (`SET_DEST` address) precedes `REG_DEAD v0` (`SET_SRC`).
+  //    (b) On `(parallel[ (set r76 (mult a0 a1)) (clobber scratch)x3 ])`,
+  //        `REG_DEAD a0` precedes `REG_DEAD a1`, and BOTH precede `REG_UNUSED scratch`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 5 a1))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 76) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(clobber (scratch:SI)) (clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 4 a0) (ashift:SI (reg:SI 76) (const_int 3)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 72))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 72) (const_int 4))) (reg:SI 76))");
+    {
+      RtlInsn call_insn;
+      call_insn.canonical_pattern =
+          "(parallel[ (call (mem:SI (symbol_ref:SI (\"SinkFn\"))) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )";
+      call_insn.has_explicit_call_fusage = true;
+      RtlExpr u_a0;
+      u_a0.op = RtlOp::kUse;
+      u_a0.children.push_back(RtlExpr::MakeReg(RtlMachineMode::kSi, 4));
+      RtlExpr u_a1;
+      u_a1.op = RtlOp::kUse;
+      u_a1.children.push_back(RtlExpr::MakeReg(RtlMachineMode::kSi, 5));
+      call_insn.call_fusage = {std::move(u_a0), std::move(u_a1)};
+      pre.rpo_blocks[0].AddInsn(std::move(call_insn));
+    }
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    ctx->BeginFunction("copy1_note_order_fwd");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot flow = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kPropagateBlock, pre, {}, o2_prof.optimize_level, o2_prof.c_flags);
+    const SubfunctionBoundarySnapshot equiv =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state, {},
+                                          o2_prof.optimize_level, o2_prof.c_flags);
+
+    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(equiv.post_state, o2_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+
+    // Check `PARALLEL` multiply note order: `REG_DEAD a0` < `REG_DEAD a1` < `REG_UNUSED`.
+    const std::string& mul_insn = lifted->rpo_blocks[0].instructions[2];
+    const size_t pos_a0 = mul_insn.find("REG_DEAD (reg:SI 4 a0)");
+    const size_t pos_a1 = mul_insn.find("REG_DEAD (reg:SI 5 a1)");
+    const size_t pos_unused = mul_insn.find("REG_UNUSED");
+    ASSERT_NE(pos_a0, std::string::npos) << mul_insn;
+    ASSERT_NE(pos_a1, std::string::npos) << mul_insn;
+    ASSERT_NE(pos_unused, std::string::npos) << mul_insn;
+    EXPECT_LT(pos_a0, pos_a1) << mul_insn;
+    EXPECT_LT(pos_a1, pos_unused) << mul_insn;
+
+    // Check store note order: `REG_DEAD r72` (`SET_DEST`) < `REG_DEAD r76` (`SET_SRC`).
+    const std::string& store_insn = lifted->rpo_blocks[0].instructions[5];
+    const size_t pos_72 = store_insn.find("REG_DEAD (reg:SI 72)");
+    const size_t pos_76 = store_insn.find("REG_DEAD (reg:SI 76)");
+    ASSERT_NE(pos_72, std::string::npos) << store_insn;
+    ASSERT_NE(pos_76, std::string::npos) << store_insn;
+    EXPECT_LT(pos_72, pos_76) << store_insn;
+
+    ctx->BeginFunction("copy1_note_order_verify");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
 }
 
 // =============================================================================

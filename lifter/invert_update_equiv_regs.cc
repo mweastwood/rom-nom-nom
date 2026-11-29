@@ -8,15 +8,16 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
-#include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/sched_model.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -141,7 +142,7 @@ RtlExpr* MutableUnwrapInsnContainer(RtlExpr* expr) {
   return expr;
 }
 
-// Matches GCC 2.7.2 `CONSTANT_P(x)` (`rtl.h:269`):
+// Matches GCC 2.7.2 `CONSTANT_P(x)` (`rtl.h:237-240`):
 // `LABEL_REF`, `SYMBOL_REF`, `CONST_INT`, `CONST_DOUBLE`, `CONST`, `HIGH`.
 bool IsConstantP(const RtlExpr& expr) {
   switch (expr.op) {
@@ -208,7 +209,7 @@ RtlExpr* FindMutableSingleSet(RtlExpr* raw_pattern) {
   return nullptr;
 }
 
-void CollectAllRegsInExpr(const RtlExpr& expr, absl::flat_hash_set<int>* out_regs) {
+void CollectAllRegsInExpr(const RtlExpr& expr, absl::btree_set<int>* out_regs) {
   if (expr.IsReg() && expr.RegNo() >= 0) {
     out_regs->insert(expr.RegNo());
   }
@@ -217,8 +218,51 @@ void CollectAllRegsInExpr(const RtlExpr& expr, absl::flat_hash_set<int>* out_reg
   }
 }
 
+int HardRegSpanForMode(int regno, RtlMachineMode mode) {
+  if (regno < 0 || regno >= kMipsFirstPseudoRegister) {
+    return 1;
+  }
+  switch (mode) {
+    case RtlMachineMode::kDi:
+    case RtlMachineMode::kDf:
+      return 2;
+    case RtlMachineMode::kTi:
+    case RtlMachineMode::kTf:
+      return 4;
+    default:
+      return 1;
+  }
+}
+
+bool RegsOverlap(int r1, RtlMachineMode m1, int r2, RtlMachineMode m2) {
+  if (r1 < 0 || r2 < 0) {
+    return false;
+  }
+  if (r1 >= kMipsFirstPseudoRegister || r2 >= kMipsFirstPseudoRegister) {
+    return r1 == r2;
+  }
+  const int end1 = r1 + HardRegSpanForMode(r1, m1);
+  const int end2 = r2 + HardRegSpanForMode(r2, m2);
+  return r1 < end2 && r2 < end1;
+}
+
+bool ExprOverlapsReg(const RtlExpr& expr, int target_regno, RtlMachineMode target_mode) {
+  if (expr.IsReg()) {
+    if (expr.IsArgPointerReg()) {
+      return false;
+    }
+    return RegsOverlap(expr.RegNo(), expr.mode, target_regno, target_mode);
+  }
+  for (const RtlExpr& child : expr.children) {
+    if (ExprOverlapsReg(child, target_regno, target_mode)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void CollectDefinedRegsInPattern(const RtlExpr& raw_pattern,
-                                 absl::flat_hash_map<int, int>* def_counts) {
+                                 absl::btree_map<int, int>* def_counts) {
   const RtlExpr& pattern = UnwrapInsnContainer(raw_pattern);
   auto record_dest = [&](const RtlExpr& dest_expr) {
     const RtlExpr* d = &dest_expr;
@@ -248,7 +292,7 @@ void CollectDefinedRegsInPattern(const RtlExpr& raw_pattern,
 }
 
 bool IsRegSetInPattern(const RtlExpr& raw_pattern, int regno) {
-  absl::flat_hash_map<int, int> defs;
+  absl::btree_map<int, int> defs;
   CollectDefinedRegsInPattern(raw_pattern, &defs);
   return defs.contains(regno);
 }
@@ -260,6 +304,54 @@ bool ContainsCall(const RtlExpr& expr) {
   for (const RtlExpr& child : expr.children) {
     if (ContainsCall(child)) {
       return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `rtlanal.c:444-473` (`reg_set_p`): checks `REG_INC`, `CALL_INSN`
+// clobbering all hard registers (`rtlanal.c:454-465`) or `CLOBBER` in
+// `CALL_INSN_FUNCTION_USAGE`, and `note_stores` register overlap.
+bool RegSetInInsn(const RtlPatternAndNotes& pn, int regno, RtlMachineMode mode) {
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegInc && note.datum.IsReg() &&
+        !note.datum.IsArgPointerReg() &&
+        RegsOverlap(note.datum.RegNo(), note.datum.mode, regno, mode)) {
+      return true;
+    }
+  }
+  if (ContainsCall(pn.pattern)) {
+    if (regno < kMipsFirstPseudoRegister) {
+      return true;
+    }
+    for (const RtlExpr& fu : pn.call_fusage) {
+      if (fu.op == RtlOp::kClobber && !fu.children.empty() &&
+          ExprOverlapsReg(fu.children[0], regno, mode)) {
+        return true;
+      }
+    }
+  }
+  const RtlExpr& pattern = UnwrapInsnContainer(pn.pattern);
+  auto dest_overlaps = [&](const RtlExpr& raw_dest) -> bool {
+    const RtlExpr* d = &raw_dest;
+    while (d->op == RtlOp::kSubreg || d->op == RtlOp::kStrictLowPart ||
+           d->op == RtlOp::kZeroExtract || d->op == RtlOp::kSignExtract) {
+      if (d->children.empty()) {
+        break;
+      }
+      d = &d->children[0];
+    }
+    return d->IsReg() && !d->IsArgPointerReg() && RegsOverlap(d->RegNo(), d->mode, regno, mode);
+  };
+  if ((pattern.op == RtlOp::kSet || pattern.op == RtlOp::kClobber) && !pattern.children.empty()) {
+    return dest_overlaps(pattern.children[0]);
+  }
+  if (pattern.IsParallel()) {
+    for (const RtlExpr& elem : pattern.children) {
+      if ((elem.op == RtlOp::kSet || elem.op == RtlOp::kClobber) && !elem.children.empty() &&
+          dest_overlaps(elem.children[0])) {
+        return true;
+      }
     }
   }
   return false;
@@ -288,7 +380,7 @@ bool IsTerminatorJumpPattern(const RtlExpr& raw_pattern) {
 }
 
 int CountRegOccurrences(const RtlExpr& expr, int regno) {
-  int count = (expr.IsReg() && expr.RegNo() == regno) ? 1 : 0;
+  int count = (expr.IsReg() && !expr.IsArgPointerReg() && expr.RegNo() == regno) ? 1 : 0;
   for (const RtlExpr& child : expr.children) {
     count += CountRegOccurrences(child, regno);
   }
@@ -296,7 +388,7 @@ int CountRegOccurrences(const RtlExpr& expr, int regno) {
 }
 
 int ReplaceRegInExpr(RtlExpr* expr, int from_regno, const RtlExpr& replacement_reg) {
-  if (expr->IsReg() && expr->RegNo() == from_regno) {
+  if (expr->IsReg() && !expr->IsArgPointerReg() && expr->RegNo() == from_regno) {
     const RtlMachineMode preserved_mode =
         expr->mode != RtlMachineMode::kNone ? expr->mode : replacement_reg.mode;
     *expr = replacement_reg;
@@ -313,156 +405,187 @@ int ReplaceRegInExpr(RtlExpr* expr, int from_regno, const RtlExpr& replacement_r
 int FindRegDeadNoteIndex(const std::vector<RtlRegNote>& notes, int regno) {
   for (size_t i = 0; i < notes.size(); ++i) {
     if (notes[i].kind == RtlMachineMode::kRegDead && notes[i].datum.IsReg() &&
-        notes[i].datum.RegNo() == regno) {
+        !notes[i].datum.IsArgPointerReg() && notes[i].datum.RegNo() == regno) {
       return static_cast<int>(i);
     }
   }
   return -1;
 }
 
-int MemModeSizeBytes(const RtlExpr& mem_expr) {
-  switch (mem_expr.mode) {
-    case RtlMachineMode::kQi:
-      return 1;
-    case RtlMachineMode::kHi:
-      return 2;
-    case RtlMachineMode::kSi:
-    case RtlMachineMode::kSf:
-      return 4;
-    case RtlMachineMode::kDi:
-    case RtlMachineMode::kDf:
-      return 8;
-    case RtlMachineMode::kTi:
-    case RtlMachineMode::kTf:
-      return 16;
-    default:
-      return 0;
-  }
-}
-
-bool RtxAddrVariesP(const RtlExpr& expr) {
-  if (expr.op == RtlOp::kReg) {
-    if (expr.flags.unchanging) {
-      return false;
+// Inserts `moved_note` (`REG_DEAD`) into `*reg_notes` in the exact order
+// produced by GCC 2.7.2 `sched.c:2770-2772, 2779-3018` (`attach_deaths_insn` /
+// `create_reg_dead_note`) and `flow.c:2369-2554` (`mark_used_regs`):
+// `attach_deaths_insn` walks `SET_SRC` right-to-left then `SET_DEST` (and
+// `PARALLEL` elements right-to-left) and prepends each `REG_DEAD` note to the
+// head of `REG_NOTES(insn)`. Consequently, registers visited LATER appear
+// EARLIER in `REG_NOTES`, and all `REG_DEAD` notes precede non-`REG_DEAD`
+// notes (`REG_UNUSED`, `REG_EQUIV`, `REG_EQUAL`, `REG_NO_CONFLICT`).
+void InsertRegDeadNoteInAttachDeathsOrder(const RtlPatternAndNotes& insn, RtlRegNote moved_note,
+                                          std::vector<RtlRegNote>* reg_notes) {
+  absl::btree_map<int, int> visit_order;
+  int step = 0;
+  auto walk = [&](const auto& self, const RtlExpr& x, bool set_p) -> void {
+    switch (x.op) {
+      case RtlOp::kConstInt:
+      case RtlOp::kConstDouble:
+      case RtlOp::kLabelRef:
+      case RtlOp::kSymbolRef:
+      case RtlOp::kConst:
+      case RtlOp::kCodeLabel:
+      case RtlOp::kPc:
+      case RtlOp::kCc0:
+        return;
+      case RtlOp::kReg:
+        if (!set_p && !x.IsArgPointerReg()) {
+          visit_order.try_emplace(x.RegNo(), step++);
+        }
+        return;
+      case RtlOp::kMem:
+        if (!x.children.empty()) {
+          self(self, x.children[0], /*set_p=*/false);
+        }
+        return;
+      case RtlOp::kSubreg:
+      case RtlOp::kStrictLowPart:
+        if (!x.children.empty()) {
+          self(self, x.children[0], set_p);
+        }
+        return;
+      case RtlOp::kZeroExtract:
+      case RtlOp::kSignExtract:
+        if (!x.children.empty()) {
+          self(self, x.children[0], set_p);
+        }
+        for (size_t c = 1; c < x.children.size(); ++c) {
+          self(self, x.children[c], /*set_p=*/false);
+        }
+        return;
+      default:
+        // `sched.c:2956-2963`: walk operand children right-to-left.
+        for (size_t c = x.children.size(); c-- > 0;) {
+          self(self, x.children[c], /*set_p=*/false);
+        }
+        return;
     }
-    const int r = expr.RegNo();
-    return r != kFramePointerRegno && r != kArgPointerRegno;
-  }
-  if (expr.op == RtlOp::kLoSum) {
-    return expr.children.size() >= 1 && RtxAddrVariesP(expr.children[0]);
-  }
-  for (const RtlExpr& ch : expr.children) {
-    if (RtxAddrVariesP(ch)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-const RtlExpr& UnwrapMemBaseOffset(const RtlExpr& raw_addr, int64_t* offset_accum) {
-  const RtlExpr* cur = &raw_addr;
-  while (true) {
-    if (cur->op == RtlOp::kHigh && !cur->children.empty()) {
-      cur = &cur->children[0];
-      continue;
-    }
-    if (cur->op == RtlOp::kLoSum && cur->children.size() >= 2) {
-      cur = &cur->children[1];
-      continue;
-    }
-    if (cur->op == RtlOp::kConst && !cur->children.empty()) {
-      cur = &cur->children[0];
-      continue;
-    }
-    if (cur->op == RtlOp::kPlus && cur->children.size() == 2 &&
-        cur->children[1].op == RtlOp::kConstInt) {
-      *offset_accum += cur->children[1].int_val;
-      cur = &cur->children[0];
-      continue;
-    }
-    break;
-  }
-  return *cur;
-}
-
-bool IsStackOrFrameBaseReg(const RtlExpr& expr) {
-  return expr.IsReg() && (expr.RegNo() == kStackPointerRegno || expr.RegNo() == kFramePointerRegno);
-}
-
-// Mirrors GCC 2.7.2 `sched.c:memrefs_conflict_p` + `true_dependence` (`lines 614-840`).
-bool TrueDependence(const RtlExpr& store_mem, const RtlExpr& equiv_mem,
-                    const absl::flat_hash_map<int, RtlExpr>* reg_known_values = nullptr) {
-  if (equiv_mem.flags.unchanging && !store_mem.flags.unchanging) {
-    return false;
-  }
-  if (equiv_mem.flags.volatil && store_mem.flags.volatil) {
-    return true;
-  }
-  if (store_mem.children.empty() || equiv_mem.children.empty()) {
-    return true;
-  }
-
-  const int xsize = MemModeSizeBytes(store_mem);
-  const int ysize = MemModeSizeBytes(equiv_mem);
-  int64_t xoff = 0;
-  int64_t yoff = 0;
-  const RtlExpr* xbase_ptr = &UnwrapMemBaseOffset(store_mem.children[0], &xoff);
-  const RtlExpr* ybase_ptr = &UnwrapMemBaseOffset(equiv_mem.children[0], &yoff);
-  if (reg_known_values != nullptr) {
-    if (xbase_ptr->IsReg()) {
-      if (const auto it = reg_known_values->find(xbase_ptr->RegNo());
-          it != reg_known_values->end()) {
-        int64_t extra = 0;
-        xbase_ptr = &UnwrapMemBaseOffset(it->second, &extra);
-        xoff += extra;
-      }
-    }
-    if (ybase_ptr->IsReg()) {
-      if (const auto it = reg_known_values->find(ybase_ptr->RegNo());
-          it != reg_known_values->end()) {
-        int64_t extra = 0;
-        ybase_ptr = &UnwrapMemBaseOffset(it->second, &extra);
-        yoff += extra;
-      }
-    }
-  }
-  const RtlExpr& xbase = *xbase_ptr;
-  const RtlExpr& ybase = *ybase_ptr;
-  const int64_t c = yoff - xoff;
-  auto ranges_overlap = [&]() {
-    return xsize == 0 || ysize == 0 || (c >= 0 && xsize > c) || (c < 0 && ysize + c > 0);
   };
 
-  bool memrefs_conflict = true;
-  if (xbase == ybase) {
-    memrefs_conflict = ranges_overlap();
-  } else if ((IsStackOrFrameBaseReg(xbase) && IsConstantP(ybase)) ||
-             (IsStackOrFrameBaseReg(ybase) && IsConstantP(xbase))) {
-    memrefs_conflict = false;
-  } else if (IsConstantP(xbase) && IsConstantP(ybase)) {
-    memrefs_conflict = (xbase == ybase) && ranges_overlap();
+  const RtlExpr& pat = UnwrapInsnContainer(insn.pattern);
+  if (pat.op == RtlOp::kSet && pat.children.size() == 2) {
+    walk(walk, pat.SetSrc(), /*set_p=*/false);
+    walk(walk, pat.SetDest(), /*set_p=*/true);
+  } else if (pat.IsParallel()) {
+    for (size_t i = pat.children.size(); i-- > 0;) {
+      const RtlExpr& elem = pat.children[i];
+      if (elem.op == RtlOp::kSet && elem.children.size() == 2) {
+        walk(walk, elem.SetSrc(), /*set_p=*/false);
+        walk(walk, elem.SetDest(), /*set_p=*/true);
+      } else if (elem.op != RtlOp::kClobber) {
+        walk(walk, elem, /*set_p=*/false);
+      }
+    }
+  } else if (pat.op == RtlOp::kClobber) {
+    if (!pat.children.empty() && pat.children[0].op == RtlOp::kMem &&
+        !pat.children[0].children.empty()) {
+      walk(walk, pat.children[0].children[0], /*set_p=*/false);
+    }
+  } else {
+    walk(walk, pat, /*set_p=*/false);
+  }
+  if (ContainsCall(pat)) {
+    for (const RtlExpr& fu : insn.call_fusage) {
+      if (!fu.children.empty()) {
+        walk(walk, fu.children[0], /*set_p=*/fu.op == RtlOp::kClobber);
+      }
+    }
   }
 
-  if (!memrefs_conflict) {
-    return false;
-  }
+  const int moved_regno = (moved_note.datum.IsReg() && !moved_note.datum.IsArgPointerReg())
+                              ? moved_note.datum.RegNo()
+                              : -1;
+  const auto moved_it = visit_order.find(moved_regno);
+  const int moved_rank = (moved_it != visit_order.end()) ? moved_it->second : -1;
 
-  const bool store_varies = RtxAddrVariesP(store_mem.children[0]);
-  const bool equiv_varies = RtxAddrVariesP(equiv_mem.children[0]);
-  if (store_mem.flags.in_struct && store_varies && store_mem.mode != RtlMachineMode::kQi &&
-      !equiv_mem.flags.in_struct && !equiv_varies) {
-    return false;
+  auto insert_it = reg_notes->begin();
+  for (; insert_it != reg_notes->end(); ++insert_it) {
+    if (insert_it->kind != RtlMachineMode::kRegDead) {
+      break;
+    }
+    if (insert_it->datum.IsReg() && !insert_it->datum.IsArgPointerReg()) {
+      const auto cur_it = visit_order.find(insert_it->datum.RegNo());
+      const int cur_rank = (cur_it != visit_order.end()) ? cur_it->second : -1;
+      if (moved_rank > cur_rank) {
+        break;
+      }
+    }
   }
-  if (equiv_mem.flags.in_struct && equiv_varies && equiv_mem.mode != RtlMachineMode::kQi &&
-      !store_mem.flags.in_struct && !store_varies) {
-    return false;
-  }
-  return true;
+  reg_notes->insert(insert_it, std::move(moved_note));
 }
 
-bool StoreInvalidatesEquivMem(const RtlExpr& raw_pattern, const absl::flat_hash_set<int>& mem_regs,
-                              const RtlExpr& equiv_mem,
-                              const absl::flat_hash_map<int, RtlExpr>* reg_known_values = nullptr) {
+// Builds `sched_model::RegFacts` mirroring `local-alloc.c:956` ->
+// `sched.c:398-439` (`init_alias_analysis`) directly from `block_asts` so
+// `sched_model::TrueDependence` and `sched_model::RtxAddrVariesP` see exact
+// `reg_known_value` entries without duplicating `sched.c` alias analysis.
+sched_model::RegFacts BuildAliasRegFacts(
+    const RtlControlFlowGraph& cfg, const std::vector<std::vector<RtlPatternAndNotes>>& block_asts,
+    const absl::btree_map<int, int>& ast_def_counts) {
+  sched_model::RegFacts facts;
+  facts.max_reg_num = std::max(kMipsFirstPseudoRegister, cfg.sideband.max_regno);
+  facts.frame_pointer_needed = cfg.sideband.frame_pointer_needed;
+  for (const auto& [r, cnt] : ast_def_counts) {
+    facts.reg_n_sets[r] = cnt;
+    facts.max_reg_num = std::max(facts.max_reg_num, r + 1);
+  }
+  for (const auto& [r, cnt] : cfg.sideband.reg_n_sets) {
+    facts.reg_n_sets[r] = cnt;
+    facts.max_reg_num = std::max(facts.max_reg_num, r + 1);
+  }
+  for (const auto& asts : block_asts) {
+    for (const RtlPatternAndNotes& pn : asts) {
+      const RtlExpr* set = FindSingleSet(pn.pattern);
+      if (set == nullptr || !set->SetDest().IsReg() || set->SetDest().IsArgPointerReg()) {
+        continue;
+      }
+      const int r = set->SetDest().RegNo();
+      if (r < kMipsFirstPseudoRegister) {
+        continue;
+      }
+      facts.max_reg_num = std::max(facts.max_reg_num, r + 1);
+      const auto ns_it = facts.reg_n_sets.find(r);
+      const int n_sets = (ns_it != facts.reg_n_sets.end()) ? ns_it->second : 0;
+      const RtlRegNote* chosen = nullptr;
+      for (const RtlRegNote& note : pn.reg_notes) {
+        if (note.kind == RtlMachineMode::kRegEqual && n_sets == 1) {
+          chosen = &note;
+          break;
+        }
+      }
+      if (chosen == nullptr) {
+        for (const RtlRegNote& note : pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegEquiv) {
+            chosen = &note;
+            break;
+          }
+        }
+      }
+      // Verbatim `sched.c:421-438` (`init_alias_analysis`): only `REG_EQUAL`
+      // (with `reg_n_sets == 1`) or `REG_EQUIV` notes populate `reg_known_value`.
+      // Bare `(set (reg p) (symbol_ref ...))` without a note leaves
+      // `reg_known_value[p] == (reg p)`.
+      if (chosen != nullptr && chosen->datum.op != RtlOp::kExprList) {
+        facts.reg_known_value[r] = chosen->datum;
+        if (chosen->kind == RtlMachineMode::kRegEquiv) {
+          facts.reg_known_equiv_p.insert(r);
+        }
+      }
+    }
+  }
+  return facts;
+}
+
+// Mirrors `local-alloc.c:540-549` (`validate_equiv_mem_from_store`) delegating
+// `true_dependence` to core `sched_model::TrueDependence` (`sched.c:817-840`).
+bool StoreInvalidatesEquivMem(const RtlExpr& raw_pattern, const absl::btree_set<int>& mem_regs,
+                              const RtlExpr& equiv_mem, const sched_model::RegFacts& alias_facts) {
   const RtlExpr& pattern = UnwrapInsnContainer(raw_pattern);
   auto check_dest = [&](const RtlExpr& raw_dest) -> bool {
     const RtlExpr* d = &raw_dest;
@@ -473,10 +596,15 @@ bool StoreInvalidatesEquivMem(const RtlExpr& raw_pattern, const absl::flat_hash_
       }
       d = &d->children[0];
     }
-    if (d->IsReg() && mem_regs.contains(d->RegNo())) {
-      return true;
+    if (d->IsReg()) {
+      for (int mr : mem_regs) {
+        if (RegsOverlap(d->RegNo(), d->mode, mr, RtlMachineMode::kSi)) {
+          return true;
+        }
+      }
     }
-    if (d->op == RtlOp::kMem && TrueDependence(*d, equiv_mem, reg_known_values)) {
+    if (d->op == RtlOp::kMem &&
+        sched_model::TrueDependence(*d, equiv_mem, alias_facts, sched_model::Phase::kSched1)) {
       return true;
     }
     return false;
@@ -496,14 +624,14 @@ bool StoreInvalidatesEquivMem(const RtlExpr& raw_pattern, const absl::flat_hash_
   return false;
 }
 
-// Mirrors `local-alloc.c:validate_equiv_mem` (`lines 559-603`).
+// Mirrors `local-alloc.c:559-603` (`validate_equiv_mem`).
 bool CanValidateEquivMem(const std::vector<RtlPatternAndNotes>& parsed_insns, size_t start_idx,
                          int regno, const RtlExpr& mem_expr,
-                         const absl::flat_hash_map<int, RtlExpr>* reg_known_values = nullptr) {
+                         const sched_model::RegFacts& alias_facts) {
   if (mem_expr.flags.volatil) {
     return false;
   }
-  absl::flat_hash_set<int> mem_regs;
+  absl::btree_set<int> mem_regs;
   CollectAllRegsInExpr(mem_expr, &mem_regs);
   if (mem_regs.contains(regno)) {
     return false;
@@ -522,7 +650,7 @@ bool CanValidateEquivMem(const std::vector<RtlPatternAndNotes>& parsed_insns, si
     if (ContainsCall(pn.pattern) && !mem_expr.flags.unchanging && !is_const_call) {
       return false;
     }
-    if (StoreInvalidatesEquivMem(pn.pattern, mem_regs, mem_expr, reg_known_values)) {
+    if (StoreInvalidatesEquivMem(pn.pattern, mem_regs, mem_expr, alias_facts)) {
       return false;
     }
     for (const RtlRegNote& note : pn.reg_notes) {
@@ -535,9 +663,10 @@ bool CanValidateEquivMem(const std::vector<RtlPatternAndNotes>& parsed_insns, si
   return false;
 }
 
-// Mirrors `local-alloc.c:memref_referenced_p` (`lines 609-666`).
+// Mirrors `local-alloc.c:609-666` (`memref_referenced_p`) delegating
+// `true_dependence` to core `sched_model::TrueDependence`.
 bool MemrefReferencedP(const RtlExpr& memref, const RtlExpr& x,
-                       const absl::flat_hash_map<int, RtlExpr>* reg_known_values = nullptr) {
+                       const sched_model::RegFacts& alias_facts) {
   switch (x.op) {
     case RtlOp::kReg:
     case RtlOp::kConstInt:
@@ -551,7 +680,7 @@ bool MemrefReferencedP(const RtlExpr& memref, const RtlExpr& x,
     case RtlOp::kLoSum:
       return false;
     case RtlOp::kMem:
-      if (TrueDependence(memref, x, reg_known_values)) {
+      if (sched_model::TrueDependence(memref, x, alias_facts, sched_model::Phase::kSched1)) {
         return true;
       }
       break;
@@ -559,46 +688,47 @@ bool MemrefReferencedP(const RtlExpr& memref, const RtlExpr& x,
       if (x.children.size() == 2) {
         if (x.children[0].op == RtlOp::kMem) {
           if (!x.children[0].children.empty() &&
-              MemrefReferencedP(memref, x.children[0].children[0], reg_known_values)) {
+              MemrefReferencedP(memref, x.children[0].children[0], alias_facts)) {
             return true;
           }
-        } else if (MemrefReferencedP(memref, x.children[0], reg_known_values)) {
+        } else if (MemrefReferencedP(memref, x.children[0], alias_facts)) {
           return true;
         }
-        return MemrefReferencedP(memref, x.children[1], reg_known_values);
+        return MemrefReferencedP(memref, x.children[1], alias_facts);
       }
       break;
     default:
       break;
   }
   for (const RtlExpr& ch : x.children) {
-    if (MemrefReferencedP(memref, ch, reg_known_values)) {
+    if (MemrefReferencedP(memref, ch, alias_facts)) {
       return true;
     }
   }
   return false;
 }
 
+// Mirrors `local-alloc.c:672-686` (`memref_used_between_p`).
 bool MemrefUsedBetweenP(const std::vector<RtlPatternAndNotes>& parsed_insns, size_t start_idx,
                         size_t end_idx, const RtlExpr& memref,
-                        const absl::flat_hash_map<int, RtlExpr>* reg_known_values = nullptr) {
+                        const sched_model::RegFacts& alias_facts) {
   for (size_t i = start_idx + 1; i <= end_idx && i < parsed_insns.size(); ++i) {
     const RtlPatternAndNotes& pn = parsed_insns[i];
     if (pn.pattern.op == RtlOp::kNote || pn.pattern.op == RtlOp::kCodeLabel ||
         pn.pattern.op == RtlOp::kBarrier) {
       continue;
     }
-    if (MemrefReferencedP(memref, UnwrapInsnContainer(pn.pattern), reg_known_values)) {
+    if (MemrefReferencedP(memref, UnwrapInsnContainer(pn.pattern), alias_facts)) {
       return true;
     }
   }
   return false;
 }
 
-bool HasSubsequentMatchingStore(
-    const std::vector<RtlPatternAndNotes>& parsed_insns, size_t start_idx, int regno,
-    const RtlExpr& mem_expr, const absl::flat_hash_map<int, RtlExpr>* reg_known_values = nullptr) {
-  if (!CanValidateEquivMem(parsed_insns, start_idx, regno, mem_expr, reg_known_values)) {
+bool HasSubsequentMatchingStore(const std::vector<RtlPatternAndNotes>& parsed_insns,
+                                size_t start_idx, int regno, const RtlExpr& mem_expr,
+                                const sched_model::RegFacts& alias_facts) {
+  if (!CanValidateEquivMem(parsed_insns, start_idx, regno, mem_expr, alias_facts)) {
     return false;
   }
   for (size_t i = start_idx + 1; i < parsed_insns.size(); ++i) {
@@ -609,7 +739,7 @@ bool HasSubsequentMatchingStore(
     const RtlExpr& dest = set->SetDest();
     const RtlExpr& src = set->SetSrc();
     if (dest.op == RtlOp::kMem && src.IsReg() && src.RegNo() == regno && dest == mem_expr &&
-        !MemrefUsedBetweenP(parsed_insns, start_idx, i, mem_expr, reg_known_values)) {
+        !MemrefUsedBetweenP(parsed_insns, start_idx, i, mem_expr, alias_facts)) {
       return true;
     }
   }
@@ -636,18 +766,238 @@ std::vector<std::vector<int>> ComputeBlockInsnLoopDepths(const RtlControlFlowGra
   return depths;
 }
 
+// Computes standard CFG dominator sets (`dom[b][d] == true` iff block `d`
+// dominates block `b`) over `cfg.rpo_blocks`, respecting both `successors` and
+// `addr_vec_targets`.
+std::vector<std::vector<bool>> ComputeBlockDominators(const RtlControlFlowGraph& cfg) {
+  const size_t n = cfg.rpo_blocks.size();
+  std::vector<std::vector<size_t>> preds(n);
+  for (size_t b = 0; b < n; ++b) {
+    for (size_t succ : cfg.rpo_blocks[b].successors) {
+      if (succ < n) {
+        preds[succ].push_back(b);
+      }
+    }
+    for (size_t target : cfg.rpo_blocks[b].addr_vec_targets) {
+      if (target < n) {
+        preds[target].push_back(b);
+      }
+    }
+  }
+
+  std::vector<std::vector<bool>> dom(n, std::vector<bool>(n, true));
+  if (n == 0) {
+    return dom;
+  }
+  std::fill(dom[0].begin(), dom[0].end(), false);
+  dom[0][0] = true;
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t b = 1; b < n; ++b) {
+      std::vector<bool> next(n, false);
+      if (!preds[b].empty()) {
+        std::fill(next.begin(), next.end(), true);
+        for (size_t p : preds[b]) {
+          for (size_t d = 0; d < n; ++d) {
+            next[d] = next[d] && dom[p][d];
+          }
+        }
+      }
+      next[b] = true;
+      if (next != dom[b]) {
+        dom[b] = std::move(next);
+        changed = true;
+      }
+    }
+  }
+  return dom;
+}
+
+// Structural provenance classes for GCC 2.7.2 `local-alloc.c:1079-1115`
+// cross-block `reg_equiv_init_insn` deletion, ordered by GCC mechanism
+// specificity (no ad-hoc integer magic scores).
+enum class EquivOriginKind : int {
+  kNone = 0,
+  kVaryingAddrMem = 1,
+  kZeroConst = 2,
+  kNonZeroScalarConst = 3,
+  kSymbolicConst = 4,
+  kUnchangingMem = 5,
+  kFixedAddrMem = 6,
+};
+
 struct DeletedEquivCandidateMatch {
   size_t use_insn_idx = 0;
   RtlExpr* target_slot = nullptr;
   RtlExpr equiv_expr;
   RtlMachineMode reg_mode = RtlMachineMode::kSi;
-  int score = -1;
+  EquivOriginKind origin = EquivOriginKind::kNone;
 };
 
+bool IsFixedArgOrFrameMemAddr(const RtlExpr& mem_expr, const sched_model::RegFacts& alias_facts) {
+  if (!sched_model::RtxAddrVariesP(mem_expr, alias_facts, sched_model::Phase::kSched1)) {
+    return true;
+  }
+  // Also recognize bare `(reg:SI 0)` / `(reg:SI 30)` without symbolic reg name
+  // when all address registers are strictly `ARG_POINTER_REGNUM` (0) or
+  // `FRAME_POINTER_REGNUM` (30).
+  absl::btree_set<int> addr_regs;
+  if (!mem_expr.children.empty()) {
+    CollectAllRegsInExpr(mem_expr.children[0], &addr_regs);
+  }
+  if (addr_regs.empty()) {
+    return false;
+  }
+  for (int r : addr_regs) {
+    if (r != kArgPointerRegno && r != kFramePointerRegno) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Verifies that `mem_expr` remains valid (`local-alloc.c:540-603`
+// `validate_equiv_mem`) along every CFG block in `path_blocks` between `b_def`
+// and `(b_use, use_insn_idx)` using core `sched_model::TrueDependence`.
+bool IsEquivMemInvariantAlongCfgPath(size_t b_use, size_t use_insn_idx,
+                                     const absl::btree_set<size_t>& path_blocks,
+                                     const RtlControlFlowGraph& cfg,
+                                     const std::vector<std::vector<RtlPatternAndNotes>>& block_asts,
+                                     const RtlExpr& mem_expr,
+                                     const sched_model::RegFacts& alias_facts) {
+  if (mem_expr.flags.volatil) {
+    return false;
+  }
+  absl::btree_set<int> mem_regs;
+  CollectAllRegsInExpr(mem_expr, &mem_regs);
+
+  // Every non-argp/non-fp register referenced inside `mem_expr` must be live
+  // on entry to `b_use` if `basic_block_live_at_start[b_use]` is present.
+  const auto use_live_it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b_use));
+  if (use_live_it != cfg.sideband.basic_block_live_at_start.end()) {
+    for (int mr : mem_regs) {
+      if (mr != kArgPointerRegno && mr != kFramePointerRegno && !use_live_it->second.contains(mr)) {
+        return false;
+      }
+    }
+  }
+
+  auto block_invalidates = [&](size_t blk_idx, size_t limit_idx) -> bool {
+    const auto& asts = block_asts[blk_idx];
+    const size_t end = std::min(limit_idx, asts.size());
+    for (size_t i = 0; i < end; ++i) {
+      const RtlPatternAndNotes& pn = asts[i];
+      if (pn.pattern.op == RtlOp::kNote || pn.pattern.op == RtlOp::kCodeLabel ||
+          pn.pattern.op == RtlOp::kBarrier) {
+        continue;
+      }
+      const bool is_const_call = pn.pattern.flags.unchanging;
+      if (ContainsCall(pn.pattern) && !mem_expr.flags.unchanging && !is_const_call) {
+        return true;
+      }
+      if (StoreInvalidatesEquivMem(pn.pattern, mem_regs, mem_expr, alias_facts)) {
+        return true;
+      }
+      for (const RtlRegNote& note : pn.reg_notes) {
+        if ((note.kind == RtlMachineMode::kRegDead || note.kind == RtlMachineMode::kRegInc) &&
+            note.datum.IsReg() && mem_regs.contains(note.datum.RegNo())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (size_t s : path_blocks) {
+    if (s == b_use) {
+      continue;
+    }
+    if (block_invalidates(s, block_asts[s].size())) {
+      return false;
+    }
+  }
+  return !block_invalidates(b_use, use_insn_idx);
+}
+
+// Verifies `mips.md` `validate_replace_rtx` operand legality (`local-alloc.c:1104-1105`,
+// `config/mips/mips.h:1456` `INDEX_REG_CLASS NO_REGS`, `config/mips/mips.md:3294-3505`)
+// and `pointer_regnos` compatibility for replacing `node` back with `(reg regno)`.
+bool IsLegalMipsEquivReplacement(RtlOp parent_op, size_t child_idx, const RtlExpr* parent_node,
+                                 const RtlExpr& node, bool inside_mem_addr, bool is_ptr) {
+  if (!inside_mem_addr && node.op == RtlOp::kMem) {
+    if (node.flags.volatil) {
+      return false;
+    }
+    if (parent_op == RtlOp::kSet && child_idx == 1 && parent_node != nullptr &&
+        parent_node->children.size() == 2) {
+      // MIPS `mov*` predicates require at least one operand to be a register
+      // (`config/mips/mips.md:3294-3295, 3453-3454, 3502-3503`), so `(set (mem) (mem))`
+      // is never legal.
+      const RtlExpr& dst = parent_node->children[0];
+      return dst.IsReg() ||
+             (dst.op == RtlOp::kSubreg && !dst.children.empty() && dst.children[0].IsReg());
+    }
+    return parent_op == RtlOp::kSignExtend || parent_op == RtlOp::kZeroExtend ||
+           parent_op == RtlOp::kFloat || parent_op == RtlOp::kUnsignedFloat;
+  }
+
+  if (IsConstantP(node)) {
+    const bool is_branch_label =
+        node.op == RtlOp::kLabelRef &&
+        (parent_op == RtlOp::kIfThenElse ||
+         (parent_op == RtlOp::kSet && parent_node != nullptr && !parent_node->children.empty() &&
+          parent_node->children[0].op == RtlOp::kPc));
+    if (is_branch_label) {
+      return false;
+    }
+    // Per `config/mips/mips.h:1456` (`INDEX_REG_CLASS NO_REGS`), MIPS has no
+    // reg+reg indexed addressing, so a `const_int` displacement inside
+    // `(plus reg const_int)` cannot be replaced by a pseudo register.
+    if (inside_mem_addr &&
+        (parent_op != RtlOp::kMem || (node.op != RtlOp::kSymbolRef && node.op != RtlOp::kConst))) {
+      return false;
+    }
+    // `REGNO_POINTER_FLAG` (`pointer_regnos`) compatibility.
+    if (IsSymbolicPointerConstant(node) && !is_ptr) {
+      return false;
+    }
+    if (is_ptr && node.op == RtlOp::kConstDouble) {
+      return false;
+    }
+    // MIPS `mov*` stores from immediate only accept zero
+    // (`config/mips/mips.md:3296, 3455-3456, 3504-3505`).
+    if (!inside_mem_addr && parent_op == RtlOp::kSet && child_idx == 1 && parent_node != nullptr &&
+        !parent_node->children.empty() && parent_node->children[0].op == RtlOp::kMem) {
+      if (node.op == RtlOp::kConstInt) {
+        return node.int_val == 0;
+      }
+      if (node.op == RtlOp::kConstDouble) {
+        return !node.extra_ints.empty() &&
+               std::all_of(node.extra_ints.begin(), node.extra_ints.end(),
+                           [](int64_t w) { return w == 0; });
+      }
+      return false;
+    }
+    // Floating constants are only valid as `SET_SRC` (`movsf`/`movdf` `"F"`/`"G"`),
+    // never inside FP arithmetic operands (`"f"` `register_operand`).
+    if (node.op == RtlOp::kConstDouble && parent_op != RtlOp::kSet) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 void SearchDeletedEquivExprInNode(RtlExpr* node, RtlOp parent_op, size_t child_idx,
-                                  RtlMachineMode enclosing_mode, bool inside_mem_addr, bool is_ptr,
-                                  const absl::flat_hash_set<int>& invariant_mem_regs,
-                                  size_t use_insn_idx, DeletedEquivCandidateMatch* best) {
+                                  const RtlExpr* parent_node, RtlMachineMode enclosing_mode,
+                                  bool inside_mem_addr, bool is_ptr, size_t b_use,
+                                  size_t use_insn_idx, const absl::btree_set<size_t>& path_blocks,
+                                  const RtlControlFlowGraph& cfg,
+                                  const std::vector<std::vector<RtlPatternAndNotes>>& block_asts,
+                                  const sched_model::RegFacts& alias_facts,
+                                  DeletedEquivCandidateMatch* best) {
   if (node == nullptr) {
     return;
   }
@@ -665,59 +1015,43 @@ void SearchDeletedEquivExprInNode(RtlExpr* node, RtlOp parent_op, size_t child_i
 
   if (parent_op == RtlOp::kSet && child_idx == 0) {
     if (node->op == RtlOp::kMem && !node->children.empty()) {
-      SearchDeletedEquivExprInNode(&node->children[0], RtlOp::kMem, 0, RtlMachineMode::kSi,
-                                   /*inside_mem_addr=*/true, is_ptr, invariant_mem_regs,
-                                   use_insn_idx, best);
+      SearchDeletedEquivExprInNode(&node->children[0], RtlOp::kMem, 0, node, RtlMachineMode::kSi,
+                                   /*inside_mem_addr=*/true, is_ptr, b_use, use_insn_idx,
+                                   path_blocks, cfg, block_asts, alias_facts, best);
     }
     return;
   }
 
-  auto try_record = [&](int score, RtlMachineMode m) {
-    if (score > best->score) {
+  auto try_record = [&](EquivOriginKind origin, RtlMachineMode m) {
+    if (static_cast<int>(origin) > static_cast<int>(best->origin)) {
       best->use_insn_idx = use_insn_idx;
       best->target_slot = node;
       best->equiv_expr = *node;
       best->reg_mode = (m != RtlMachineMode::kNone) ? m : RtlMachineMode::kSi;
-      best->score = score;
+      best->origin = origin;
     }
   };
 
-  if (!inside_mem_addr && node->op == RtlOp::kMem && !node->flags.volatil &&
-      (parent_op == RtlOp::kSet || parent_op == RtlOp::kSignExtend ||
-       parent_op == RtlOp::kZeroExtend)) {
-    absl::flat_hash_set<int> mregs;
-    CollectAllRegsInExpr(*node, &mregs);
-    bool all_invariant = true;
-    bool uses_arg_or_frame = false;
-    for (int mr : mregs) {
-      if (mr == kArgPointerRegno || mr == kFramePointerRegno) {
-        uses_arg_or_frame = true;
-      } else if (!node->flags.unchanging && !invariant_mem_regs.contains(mr)) {
-        all_invariant = false;
-        break;
+  if (IsLegalMipsEquivReplacement(parent_op, child_idx, parent_node, *node, inside_mem_addr,
+                                  is_ptr)) {
+    if (node->op == RtlOp::kMem) {
+      if (IsEquivMemInvariantAlongCfgPath(b_use, use_insn_idx, path_blocks, cfg, block_asts, *node,
+                                          alias_facts)) {
+        const EquivOriginKind origin =
+            IsFixedArgOrFrameMemAddr(*node, alias_facts)
+                ? EquivOriginKind::kFixedAddrMem
+                : (node->flags.unchanging ? EquivOriginKind::kUnchangingMem
+                                          : EquivOriginKind::kVaryingAddrMem);
+        try_record(origin, node->mode != RtlMachineMode::kNone ? node->mode : enclosing_mode);
       }
-    }
-    if (all_invariant) {
-      const int score = uses_arg_or_frame ? 100 : (node->flags.unchanging ? 90 : 50);
-      try_record(score, node->mode != RtlMachineMode::kNone ? node->mode : enclosing_mode);
-    }
-  } else if (IsConstantP(*node)) {
-    const bool is_branch_label = node->op == RtlOp::kLabelRef &&
-                                 (parent_op == RtlOp::kIfThenElse || parent_op == RtlOp::kSet);
-    const bool valid_in_mem_addr =
-        !inside_mem_addr ||
-        (parent_op == RtlOp::kMem && (node->op == RtlOp::kSymbolRef || node->op == RtlOp::kConst));
-    const bool ptr_compatible = !IsSymbolicPointerConstant(*node) || is_ptr;
-    const bool non_ptr_float_ok = !is_ptr || node->op != RtlOp::kConstDouble;
-    if (!is_branch_label && valid_in_mem_addr && ptr_compatible && non_ptr_float_ok) {
-      int score = 70;
-      if (IsSymbolicPointerConstant(*node)) {
-        score = 85;
-      } else if (node->op == RtlOp::kConstInt && node->int_val == 0) {
-        score = 60;
-      }
+    } else if (IsConstantP(*node)) {
+      const EquivOriginKind origin = IsSymbolicPointerConstant(*node)
+                                         ? EquivOriginKind::kSymbolicConst
+                                         : ((node->op == RtlOp::kConstInt && node->int_val == 0)
+                                                ? EquivOriginKind::kZeroConst
+                                                : EquivOriginKind::kNonZeroScalarConst);
       const RtlMachineMode m = node->mode != RtlMachineMode::kNone ? node->mode : enclosing_mode;
-      try_record(score, m);
+      try_record(origin, m);
     }
   }
 
@@ -740,15 +1074,65 @@ void SearchDeletedEquivExprInNode(RtlExpr* node, RtlOp parent_op, size_t child_i
 
   const bool next_inside_mem = inside_mem_addr || (node->op == RtlOp::kMem);
   for (size_t i = 0; i < node->children.size(); ++i) {
-    SearchDeletedEquivExprInNode(&node->children[i], node->op, i, child_enclosing_mode,
-                                 next_inside_mem, is_ptr, invariant_mem_regs, use_insn_idx, best);
+    SearchDeletedEquivExprInNode(&node->children[i], node->op, i, node, child_enclosing_mode,
+                                 next_inside_mem, is_ptr, b_use, use_insn_idx, path_blocks, cfg,
+                                 block_asts, alias_facts, best);
   }
+}
+
+bool ShiftLabelRefsByOne(RtlExpr* expr) {
+  auto try_shift_label_tok = [](std::string* tok, int64_t* int_val) -> bool {
+    if (tok->size() < 2 || (*tok)[0] != 'L') {
+      return false;
+    }
+    const std::string_view suffix = std::string_view(*tok).substr(1);
+    int old_idx = -1;
+    for (char ch : suffix) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+    }
+    if (!absl::SimpleAtoi(suffix, &old_idx) || old_idx < 0) {
+      return false;
+    }
+    if (int_val != nullptr) {
+      *int_val = old_idx + 1;
+    }
+    *tok = absl::StrCat("L", old_idx + 1);
+    return true;
+  };
+
+  bool changed = false;
+  expr->Mutate([&](RtlExpr& node) {
+    if (node.op == RtlOp::kLabelRef && node.children.empty()) {
+      if (!node.str_val.empty()) {
+        if (try_shift_label_tok(&node.str_val, &node.int_val)) {
+          changed = true;
+        }
+      } else if (node.int_val >= 0) {
+        node.int_val += 1;
+        changed = true;
+      }
+    } else if (node.op == RtlOp::kCodeLabel) {
+      if (try_shift_label_tok(&node.str_val, &node.int_val)) {
+        changed = true;
+      }
+      for (RtlExpr::GenericItem& item : node.generic_items) {
+        if (item.kind == RtlExpr::GenericItem::Kind::kBareAtom &&
+            try_shift_label_tok(&item.text, nullptr)) {
+          changed = true;
+        }
+      }
+    }
+  });
+  return changed;
 }
 
 void PrependEntryBasicBlock(RtlControlFlowGraph* out,
                             std::vector<std::vector<RtlPatternAndNotes>>* block_asts,
                             std::vector<std::vector<int>>* loop_depths) {
-  for (RtlBasicBlock& blk : out->rpo_blocks) {
+  for (size_t b = 0; b < out->rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = out->rpo_blocks[b];
     blk.id += 1;
     for (size_t& succ : blk.successors) {
       succ += 1;
@@ -758,6 +1142,35 @@ void PrependEntryBasicBlock(RtlControlFlowGraph* out,
     }
     for (size_t& pred : blk.predecessors) {
       pred += 1;
+    }
+    bool block_insns_changed = false;
+    auto& asts = (*block_asts)[b];
+    for (size_t ii = 0; ii < asts.size(); ++ii) {
+      bool insn_changed = ShiftLabelRefsByOne(&asts[ii].pattern);
+      for (RtlRegNote& note : asts[ii].reg_notes) {
+        if (ShiftLabelRefsByOne(&note.datum)) {
+          insn_changed = true;
+        }
+      }
+      for (RtlExpr& fu : asts[ii].call_fusage) {
+        if (ShiftLabelRefsByOne(&fu)) {
+          insn_changed = true;
+        }
+      }
+      if (insn_changed && ii < blk.instructions.size()) {
+        blk.instructions[ii] = FormatGccPrintRtlPatternAndNotes(
+            asts[ii].pattern, asts[ii].reg_notes, asts[ii].bracketed_notes, /*call_fusage=*/{});
+        block_insns_changed = true;
+      }
+    }
+    if (block_insns_changed) {
+      blk.SyncRtlInsnsFromInstructions();
+      for (size_t ii = 0; ii < blk.rtl_insns.size() && ii < asts.size(); ++ii) {
+        if (asts[ii].has_explicit_call_fusage && !blk.rtl_insns[ii].has_explicit_call_fusage) {
+          blk.rtl_insns[ii].has_explicit_call_fusage = true;
+          blk.rtl_insns[ii].call_fusage = asts[ii].call_fusage;
+        }
+      }
     }
   }
   RtlBasicBlock entry_blk;
@@ -770,7 +1183,8 @@ void PrependEntryBasicBlock(RtlControlFlowGraph* out,
   block_asts->insert(block_asts->begin(), std::vector<RtlPatternAndNotes>{});
   loop_depths->insert(loop_depths->begin(), std::vector<int>{});
 
-  absl::flat_hash_map<int, absl::flat_hash_set<int>> shifted_live;
+  auto shifted_live = out->sideband.basic_block_live_at_start;
+  shifted_live.clear();
   for (auto& [bb_idx, regs] : out->sideband.basic_block_live_at_start) {
     shifted_live[bb_idx + 1] = std::move(regs);
   }
@@ -778,12 +1192,12 @@ void PrependEntryBasicBlock(RtlControlFlowGraph* out,
 }
 
 // Restores cross-block single-set / single-use `reg_equiv_init_insn` definitions
-// deleted by `local-alloc.c:1096-1115`.
+// deleted by `local-alloc.c:1079-1115`.
 void RestoreDeletedEquivInitInsns(RtlControlFlowGraph* out,
                                   std::vector<std::vector<RtlPatternAndNotes>>* block_asts,
                                   std::vector<std::vector<int>>* loop_depths,
-                                  const absl::flat_hash_map<int, int>& ast_reg_occurrences,
-                                  absl::flat_hash_set<int>* restored_regnos) {
+                                  const absl::btree_map<int, int>& ast_reg_occurrences,
+                                  absl::btree_set<int>* restored_regnos) {
   std::vector<int> deleted_candidates;
   for (const auto& [regno, n_sets] : out->sideband.reg_n_sets) {
     if (regno < kMipsFirstPseudoRegister || n_sets != 1) {
@@ -814,8 +1228,8 @@ void RestoreDeletedEquivInitInsns(RtlControlFlowGraph* out,
   }
   std::sort(deleted_candidates.begin(), deleted_candidates.end());
 
-  const absl::flat_hash_set<int> ptr_regno_set(out->sideband.pointer_regnos.begin(),
-                                               out->sideband.pointer_regnos.end());
+  const absl::btree_set<int> ptr_regno_set(out->sideband.pointer_regnos.begin(),
+                                           out->sideband.pointer_regnos.end());
 
   for (int regno : deleted_candidates) {
     if (out->sideband.basic_block_live_at_start.contains(0) &&
@@ -858,9 +1272,12 @@ void RestoreDeletedEquivInitInsns(RtlControlFlowGraph* out,
     }
     const size_t b_use = sink_blocks[0];
 
+    // Enforce CFG dominance (`b_def` strictly dominates `b_use`) and
+    // `loop_depth == 1` (`local-alloc.c:1079-1082`).
+    const std::vector<std::vector<bool>> dom = ComputeBlockDominators(*out);
     std::vector<size_t> pred_candidates;
     for (size_t p = 0; p < num_blocks; ++p) {
-      if (live_blocks.contains(p)) {
+      if (live_blocks.contains(p) || p == b_use || !dom[b_use][p]) {
         continue;
       }
       bool enters_live = false;
@@ -870,44 +1287,100 @@ void RestoreDeletedEquivInitInsns(RtlControlFlowGraph* out,
           break;
         }
       }
+      for (size_t target : out->rpo_blocks[p].addr_vec_targets) {
+        if (live_blocks.contains(target)) {
+          enters_live = true;
+          break;
+        }
+      }
       if (enters_live) {
-        pred_candidates.push_back(p);
+        const int end_depth = (*loop_depths)[p].empty() ? 1 : (*loop_depths)[p].back();
+        if (end_depth == 1) {
+          pred_candidates.push_back(p);
+        }
       }
     }
     if (pred_candidates.empty()) {
       continue;
     }
 
+    // Choose the deepest (closest) dominating predecessor of `b_use`
+    // deterministically (breaking ties by ascending block index).
     size_t b_def = pred_candidates[0];
+    size_t best_dom_depth = 0;
     for (size_t p : pred_candidates) {
-      const int end_depth = (*loop_depths)[p].empty() ? 1 : (*loop_depths)[p].back();
-      if (end_depth == 1) {
+      const size_t d_depth = static_cast<size_t>(std::count(dom[p].begin(), dom[p].end(), true));
+      if (d_depth > best_dom_depth) {
+        best_dom_depth = d_depth;
         b_def = p;
-        break;
       }
-    }
-    const int def_depth = (*loop_depths)[b_def].empty() ? 1 : (*loop_depths)[b_def].back();
-    if (def_depth != 1) {
-      continue;
     }
 
-    absl::flat_hash_set<int> invariant_mem_regs;
-    if (auto it = out->sideband.basic_block_live_at_start.find(static_cast<int>(b_use));
-        it != out->sideband.basic_block_live_at_start.end()) {
-      invariant_mem_regs = it->second;
-    }
-    for (size_t s : live_blocks) {
-      if (s == b_use) {
-        continue;
-      }
-      for (const RtlPatternAndNotes& pn : (*block_asts)[s]) {
-        absl::flat_hash_map<int, int> defs;
-        CollectDefinedRegsInPattern(pn.pattern, &defs);
-        for (const auto& [dr, _] : defs) {
-          invariant_mem_regs.erase(dr);
+    // Collect `path_blocks`: blocks in `live_blocks` reachable from `b_def`
+    // within `live_blocks` that can reach `b_use`.
+    absl::btree_set<size_t> fwd_live;
+    std::vector<size_t> work;
+    auto push_succs = [&](size_t u) {
+      for (size_t succ : out->rpo_blocks[u].successors) {
+        if (live_blocks.contains(succ) && fwd_live.insert(succ).second) {
+          work.push_back(succ);
         }
       }
+      for (size_t target : out->rpo_blocks[u].addr_vec_targets) {
+        if (live_blocks.contains(target) && fwd_live.insert(target).second) {
+          work.push_back(target);
+        }
+      }
+    };
+    push_succs(b_def);
+    while (!work.empty()) {
+      const size_t cur = work.back();
+      work.pop_back();
+      if (cur != b_use) {
+        push_succs(cur);
+      }
     }
+    absl::btree_set<size_t> path_blocks;
+    if (fwd_live.contains(b_use)) {
+      path_blocks.insert(b_use);
+      std::vector<size_t> rev_work = {b_use};
+      while (!rev_work.empty()) {
+        const size_t cur = rev_work.back();
+        rev_work.pop_back();
+        for (size_t cand : fwd_live) {
+          if (path_blocks.contains(cand)) {
+            continue;
+          }
+          bool edges_to_cur = false;
+          for (size_t s : out->rpo_blocks[cand].successors) {
+            if (s == cur) {
+              edges_to_cur = true;
+              break;
+            }
+          }
+          for (size_t t : out->rpo_blocks[cand].addr_vec_targets) {
+            if (t == cur) {
+              edges_to_cur = true;
+              break;
+            }
+          }
+          if (edges_to_cur) {
+            path_blocks.insert(cand);
+            rev_work.push_back(cand);
+          }
+        }
+      }
+    } else {
+      path_blocks = live_blocks;
+    }
+
+    absl::btree_map<int, int> cur_def_counts;
+    for (const auto& asts : *block_asts) {
+      for (const RtlPatternAndNotes& pn : asts) {
+        CollectDefinedRegsInPattern(pn.pattern, &cur_def_counts);
+      }
+    }
+    const sched_model::RegFacts alias_facts = BuildAliasRegFacts(*out, *block_asts, cur_def_counts);
 
     const bool is_ptr = ptr_regno_set.contains(regno);
     DeletedEquivCandidateMatch best;
@@ -918,18 +1391,13 @@ void RestoreDeletedEquivInitInsns(RtlControlFlowGraph* out,
       if (u_depth == 1 && u_pn.pattern.op != RtlOp::kNote && u_pn.pattern.op != RtlOp::kCodeLabel &&
           u_pn.pattern.op != RtlOp::kBarrier) {
         RtlExpr* inner = MutableUnwrapInsnContainer(&u_pn.pattern);
-        SearchDeletedEquivExprInNode(inner, RtlOp::kNil, 0, RtlMachineMode::kSi,
-                                     /*inside_mem_addr=*/false, is_ptr, invariant_mem_regs, u_idx,
-                                     &best);
-      }
-      absl::flat_hash_map<int, int> defs;
-      CollectDefinedRegsInPattern(u_pn.pattern, &defs);
-      for (const auto& [dr, _] : defs) {
-        invariant_mem_regs.erase(dr);
+        SearchDeletedEquivExprInNode(inner, RtlOp::kNil, 0, nullptr, RtlMachineMode::kSi,
+                                     /*inside_mem_addr=*/false, is_ptr, b_use, u_idx, path_blocks,
+                                     *out, *block_asts, alias_facts, &best);
       }
     }
 
-    if (best.target_slot == nullptr || best.score < 0) {
+    if (best.target_slot == nullptr || best.origin == EquivOriginKind::kNone) {
       continue;
     }
 
@@ -939,11 +1407,13 @@ void RestoreDeletedEquivInitInsns(RtlControlFlowGraph* out,
     }
 
     *best.target_slot = pseudo_reg;
-    use_asts[best.use_insn_idx].reg_notes.push_back(RtlRegNote{
-        .kind = RtlMachineMode::kRegDead,
-        .list_op = RtlOp::kExprList,
-        .datum = pseudo_reg,
-    });
+    InsertRegDeadNoteInAttachDeathsOrder(use_asts[best.use_insn_idx],
+                                         RtlRegNote{
+                                             .kind = RtlMachineMode::kRegDead,
+                                             .list_op = RtlOp::kExprList,
+                                             .datum = pseudo_reg,
+                                         },
+                                         &use_asts[best.use_insn_idx].reg_notes);
 
     RtlPatternAndNotes equiv_pn;
     equiv_pn.pattern = RtlExpr::MakeSet(pseudo_reg, best.equiv_expr);
@@ -1074,7 +1544,7 @@ int CountStructuralPseudoCallsCrossed(
 void ReverseOptimizeRegCopy2(RtlControlFlowGraph* out,
                              std::vector<std::vector<RtlPatternAndNotes>>* block_asts,
                              const std::vector<std::vector<int>>& loop_depths,
-                             const absl::flat_hash_map<int, int>& ast_reg_occurrences,
+                             const absl::btree_map<int, int>& ast_reg_occurrences,
                              int max_seen_regno) {
   std::vector<int> candidate_dregnos;
   for (const auto& [regno, n_sets] : out->sideband.reg_n_sets) {
@@ -1097,10 +1567,10 @@ void ReverseOptimizeRegCopy2(RtlControlFlowGraph* out,
     }
   }
   std::sort(candidate_dregnos.begin(), candidate_dregnos.end());
-  absl::flat_hash_set<int> consumed_dregnos;
+  absl::btree_set<int> consumed_dregnos;
   int next_synthetic_pseudo = std::max({72, max_seen_regno + 1, out->sideband.max_regno});
-  const absl::flat_hash_set<int> ptr_regno_set(out->sideband.pointer_regnos.begin(),
-                                               out->sideband.pointer_regnos.end());
+  const absl::btree_set<int> ptr_regno_set(out->sideband.pointer_regnos.begin(),
+                                           out->sideband.pointer_regnos.end());
 
   for (size_t b = 0; b < block_asts->size(); ++b) {
     auto& asts = (*block_asts)[b];
@@ -1261,58 +1731,738 @@ void ReverseOptimizeRegCopy2(RtlControlFlowGraph* out,
   }
 }
 
-// Reverses intra-block `optimize_reg_copy_1` propagations (`local-alloc.c:700-857`).
-void ReverseOptimizeRegCopy1(RtlControlFlowGraph* out,
-                             std::vector<std::vector<RtlPatternAndNotes>>* block_asts,
-                             const std::vector<std::vector<int>>& loop_depths) {
-  for (size_t b = 0; b < block_asts->size(); ++b) {
-    auto& asts = (*block_asts)[b];
-    auto is_live_out_of_block = [&](int regno) {
-      for (size_t succ : out->rpo_blocks[b].successors) {
-        if (auto it = out->sideband.basic_block_live_at_start.find(static_cast<int>(succ));
-            it != out->sideband.basic_block_live_at_start.end() && it->second.contains(regno)) {
-          return true;
+bool RegExprFlagsAndModeMatch(const RtlExpr& a, const RtlExpr& b) {
+  return a.IsReg() && b.IsReg() && a.IsArgPointerReg() == b.IsArgPointerReg() &&
+         a.RegNo() == b.RegNo() && a.mode == b.mode && a.raw_mode == b.raw_mode &&
+         a.flags.volatil == b.flags.volatil && a.flags.unchanging == b.flags.unchanging &&
+         a.flags.in_struct == b.flags.in_struct && a.flags.integrated == b.flags.integrated;
+}
+
+// Verifies that every occurrence of `dest_reg` inside `pn.pattern` can be
+// replaced back with `src_reg` so forward `local-alloc.c:766-775`
+// (`validate_replace_rtx(src, dest, q)`) reproduces `pn.pattern` bit-exactly.
+bool IsReplaceableInCopy1(const RtlPatternAndNotes& pn, const RtlExpr& dest_reg,
+                          const RtlExpr& src_reg) {
+  const RtlExpr& inner = UnwrapInsnContainer(pn.pattern);
+  if (inner.op == RtlOp::kUse || inner.op == RtlOp::kClobber || inner.op == RtlOp::kAsmInput ||
+      inner.op == RtlOp::kAsmOperands || inner.op == RtlOp::kUnspecVolatile) {
+    return false;
+  }
+  const int dregno = dest_reg.RegNo();
+  const int sregno = src_reg.RegNo();
+  if (ContainsCall(pn.pattern)) {
+    for (const RtlExpr& fu : pn.call_fusage) {
+      if (ExprOverlapsReg(fu, dregno, dest_reg.mode)) {
+        return false;
+      }
+    }
+  }
+
+  bool saw_dest = false;
+  bool ok = true;
+  auto check = [&](const auto& self, const RtlExpr& e, bool inside_subreg) -> void {
+    if (!ok) {
+      return;
+    }
+    if (e.op == RtlOp::kAsmInput || e.op == RtlOp::kAsmOperands) {
+      ok = false;
+      return;
+    }
+    if (e.IsReg() && !e.IsArgPointerReg()) {
+      if (RegsOverlap(e.RegNo(), e.mode, dregno, dest_reg.mode)) {
+        if (!RegExprFlagsAndModeMatch(e, dest_reg)) {
+          ok = false;
+          return;
+        }
+        if (sregno < kMipsFirstPseudoRegister && inside_subreg) {
+          ok = false;
+          return;
+        }
+        saw_dest = true;
+      }
+      return;
+    }
+    const bool next_subreg = inside_subreg || (e.op == RtlOp::kSubreg);
+    for (const RtlExpr& ch : e.children) {
+      self(self, ch, next_subreg);
+    }
+  };
+  check(check, inner, /*inside_subreg=*/false);
+  return ok && saw_dest;
+}
+
+// Reverses intra-block `optimize_reg_copy_1` propagations (`local-alloc.c:700-857`):
+// supports both pseudo and hard-register `sregno`/`dregno` (MIPS does not define
+// `SMALL_REGISTER_CLASSES`, `local-alloc.c:712-719`), multi-insn spans `q in (insn, p]`
+// (`L755-790`), `dest_death` relocation (`L810-813, 842-846`), `d_length`/`d_n_calls`
+// restoration (`L831-832`), and `reg_live_length[sregno]` clamping at `2` (`L824-825`).
+struct StrippedMemEquiv {
+  size_t block_idx = 0;
+  RtlExpr mem_expr;
+  absl::btree_set<int> mem_regs;
+};
+
+// Mirrors `local-alloc.c:583-599` (`validate_equiv_mem`): returns true iff
+// `pn` invalidates `me` when `sregno` does NOT die at `pn`.
+bool InsnInvalidatesStrippedMemEquiv(const RtlPatternAndNotes& pn, const StrippedMemEquiv& me,
+                                     const sched_model::RegFacts& alias_facts) {
+  const bool is_const_call = pn.pattern.flags.unchanging;
+  if (ContainsCall(pn.pattern) && !me.mem_expr.flags.unchanging && !is_const_call) {
+    return true;
+  }
+  if (StoreInvalidatesEquivMem(pn.pattern, me.mem_regs, me.mem_expr, alias_facts)) {
+    return true;
+  }
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if ((note.kind == RtlMachineMode::kRegDead || note.kind == RtlMachineMode::kRegInc) &&
+        note.datum.IsReg() && !note.datum.IsArgPointerReg() &&
+        me.mem_regs.contains(note.datum.RegNo())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+RtlBasicBlock FormatBlockFromAsts(const RtlBasicBlock& base_blk,
+                                  const std::vector<RtlPatternAndNotes>& asts) {
+  RtlBasicBlock blk = base_blk;
+  blk.instructions.resize(asts.size());
+  for (size_t i = 0; i < asts.size(); ++i) {
+    blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
+        asts[i].pattern, asts[i].reg_notes, asts[i].bracketed_notes, /*call_fusage=*/{});
+  }
+  blk.SyncRtlInsnsFromInstructions();
+  for (size_t i = 0; i < blk.rtl_insns.size() && i < asts.size(); ++i) {
+    if (asts[i].has_explicit_call_fusage && !blk.rtl_insns[i].has_explicit_call_fusage) {
+      blk.rtl_insns[i].has_explicit_call_fusage = true;
+      blk.rtl_insns[i].call_fusage = asts[i].call_fusage;
+    }
+  }
+  return blk;
+}
+
+bool IsBlockSched1Achievable(const RtlBasicBlock& base_blk, size_t block_idx,
+                             const std::vector<RtlPatternAndNotes>& asts,
+                             const sched_model::RegFacts& facts,
+                             const sched_model::MachineModel& mm,
+                             const absl::btree_set<int>& live_at_end) {
+  const RtlBasicBlock formatted = FormatBlockFromAsts(base_blk, asts);
+  const sched_model::ParsedSchedRegion region =
+      sched_model::ParseBlockForSchedModel(formatted, block_idx, sched_model::Phase::kSched1);
+  if (!region.valid || region.sched_block.size() <= 1) {
+    return true;
+  }
+  // Exact O(N) pre-check before full `InvertBlockOrder` BFS: if there are no
+  // unpaired `REG_LIBCALL` blocks and `RunForcedReplay` hits a strict non-LUID
+  // priority/readiness conflict (`had_conflict == true`) even after relaxing
+  // `sched.c:1740` pending-flush and `sched.c:1704` call-artifact edges, no
+  // LUID permutation can realize `region.sched_block`.
+  std::vector<sched_model::Insn> expanded;
+  sched_model::RegFacts expanded_facts;
+  if (!sched_model::detail::TryExpandUnpairedNoConflictRetvalForSched1(
+          region.sched_block, facts, &expanded, &expanded_facts)) {
+    const sched_model::DepGraph g =
+        sched_model::Analyze(region.sched_block, facts, mm, sched_model::Phase::kSched1);
+    const sched_model::ScheduleResult fwd = sched_model::Schedule(
+        region.sched_block, g, facts, mm, sched_model::Phase::kSched1, live_at_end);
+    bool is_identity = (fwd.order.size() == region.sched_block.size());
+    for (size_t idx = 0; is_identity && idx < fwd.order.size(); ++idx) {
+      if (fwd.order[idx] != static_cast<int>(idx)) {
+        is_identity = false;
+      }
+    }
+    if (is_identity) {
+      return true;
+    }
+    if (sched_model::detail::RunForcedReplay(region.sched_block, g, facts, mm,
+                                             sched_model::Phase::kSched1, live_at_end)
+            .had_conflict) {
+      sched_model::DepGraph relaxed = sched_model::detail::AnalyzeWithoutPendingListFlushCap(
+          region.sched_block, facts, mm, sched_model::Phase::kSched1);
+      for (int cons = 0; cons < static_cast<int>(region.sched_block.size()); ++cons) {
+        auto& links = relaxed.log_links[static_cast<size_t>(cons)];
+        links.erase(std::remove_if(links.begin(), links.end(),
+                                   [&](const sched_model::Link& l) {
+                                     return sched_model::detail::IsPureSched1704CallArtifactEdge(
+                                         region.sched_block, relaxed, l.target, cons, mm);
+                                   }),
+                    links.end());
+      }
+      if (sched_model::detail::RunForcedReplay(region.sched_block, relaxed, facts, mm,
+                                               sched_model::Phase::kSched1, live_at_end)
+              .had_conflict) {
+        return false;
+      }
+    }
+  }
+  return sched_model::IsAchievable(region.sched_block, facts, mm, sched_model::Phase::kSched1,
+                                   live_at_end);
+}
+
+struct Sched1AchievabilityState {
+  bool initialized = false;
+  sched_model::MachineModel mm;
+  sched_model::RegFacts facts;
+  size_t block_idx = static_cast<size_t>(-1);
+  absl::btree_set<int> live_at_end;
+  std::optional<bool> cur_block_achievable;
+};
+
+// When `-fschedule-insns` (`toplev.c:3028`) ran before `update_equiv_regs`,
+// `optimize_reg_copy_1` (`local-alloc.c:700-857`) is many-to-one on copies
+// `(set dest src) (REG_DEAD src); use(dest)`: reversing a copy that `sched1`
+// relied on for a RAW/WAR dependence can move the block outside `Image(sched1)`.
+// Reject any candidate reversal that transitions a `sched1`-achievable block
+// to a `sched1`-unachievable block.
+bool CandidatePreservesSched1Achievability(
+    const RtlControlFlowGraph& out, const std::vector<std::vector<RtlPatternAndNotes>>& block_asts,
+    size_t b, const std::vector<RtlPatternAndNotes>& cand_asts, const CompilationProfile& profile,
+    bool runs_sched1, int sregno, int n_calls, int dregno, int d_n_calls,
+    Sched1AchievabilityState* state) {
+  if (!runs_sched1) {
+    return true;
+  }
+  if (!state->initialized) {
+    state->mm = sched_model::MachineModel::FromProfile(profile);
+    RtlControlFlowGraph snap = out;
+    for (size_t bi = 0; bi < block_asts.size() && bi < snap.rpo_blocks.size(); ++bi) {
+      snap.rpo_blocks[bi] = FormatBlockFromAsts(out.rpo_blocks[bi], block_asts[bi]);
+    }
+    state->facts = sched_model::RegFacts::FromCfg(snap, profile, sched_model::Phase::kSched1);
+    state->initialized = true;
+  }
+  if (state->block_idx != b) {
+    state->block_idx = b;
+    state->cur_block_achievable.reset();
+    state->live_at_end.clear();
+    auto add_live_from = [&](size_t succ) {
+      if (const auto it = out.sideband.basic_block_live_at_start.find(static_cast<int>(succ));
+          it != out.sideband.basic_block_live_at_start.end()) {
+        state->live_at_end.insert(it->second.begin(), it->second.end());
+      }
+    };
+    for (size_t succ : out.rpo_blocks[b].successors) {
+      add_live_from(succ);
+    }
+    for (size_t target : out.rpo_blocks[b].addr_vec_targets) {
+      add_live_from(target);
+    }
+  }
+  if (!state->cur_block_achievable.has_value()) {
+    state->cur_block_achievable = IsBlockSched1Achievable(
+        out.rpo_blocks[b], b, block_asts[b], state->facts, state->mm, state->live_at_end);
+  }
+  if (!*state->cur_block_achievable) {
+    return true;
+  }
+  sched_model::RegFacts cand_facts = state->facts;
+  if (sregno >= kMipsFirstPseudoRegister && n_calls > 0) {
+    cand_facts.reg_n_calls_crossed[sregno] += n_calls;
+  }
+  if (dregno >= kMipsFirstPseudoRegister && d_n_calls > 0) {
+    cand_facts.reg_n_calls_crossed[dregno] -= d_n_calls;
+  }
+  return IsBlockSched1Achievable(out.rpo_blocks[b], b, cand_asts, cand_facts, state->mm,
+                                 state->live_at_end);
+}
+
+struct Copy1SpanStep {
+  size_t idx = 0;
+  bool is_call = false;
+  bool uses_dest = false;
+  bool replaceable = false;
+  int dest_dead_idx = -1;
+  bool dest_dead_mode_matches = false;
+};
+
+// Returns true iff any register overlapping `(regno, mode)` is read after
+// `after_idx` in block `b` before being killed (or is live-out of block `b`).
+bool IsRegLiveAfterInsnInBlock(const RtlControlFlowGraph& out, size_t b,
+                               const std::vector<RtlPatternAndNotes>& asts, size_t after_idx,
+                               int regno, RtlMachineMode mode) {
+  for (size_t jj = after_idx + 1; jj < asts.size(); ++jj) {
+    const RtlPatternAndNotes& pn = asts[jj];
+    const RtlExpr& inner = UnwrapInsnContainer(pn.pattern);
+    if (inner.op == RtlOp::kNote || inner.op == RtlOp::kCodeLabel || inner.op == RtlOp::kBarrier) {
+      continue;
+    }
+    bool reads = false;
+    auto scan_reads = [&](const auto& self, const RtlExpr& e, bool is_set_dst) -> void {
+      if (reads) {
+        return;
+      }
+      if (e.op == RtlOp::kSet && e.children.size() == 2) {
+        self(self, e.children[0], /*is_set_dst=*/true);
+        self(self, e.children[1], /*is_set_dst=*/false);
+        return;
+      }
+      if (e.op == RtlOp::kClobber) {
+        if (!e.children.empty() && e.children[0].op == RtlOp::kMem) {
+          self(self, e.children[0], /*is_set_dst=*/false);
+        }
+        return;
+      }
+      if (is_set_dst && e.IsReg()) {
+        return;
+      }
+      if (is_set_dst && e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].IsReg()) {
+        return;
+      }
+      if (e.IsReg() && !e.IsArgPointerReg() && RegsOverlap(e.RegNo(), e.mode, regno, mode)) {
+        reads = true;
+        return;
+      }
+      for (const RtlExpr& ch : e.children) {
+        self(self, ch, /*is_set_dst=*/false);
+      }
+    };
+    if (inner.IsParallel()) {
+      for (const RtlExpr& elem : inner.children) {
+        scan_reads(scan_reads, elem, /*is_set_dst=*/false);
+      }
+    } else {
+      scan_reads(scan_reads, inner, /*is_set_dst=*/false);
+    }
+    for (const RtlExpr& fu : pn.call_fusage) {
+      if (fu.op == RtlOp::kUse && !fu.children.empty() &&
+          ExprOverlapsReg(fu.children[0], regno, mode)) {
+        reads = true;
+      }
+    }
+    if (reads) {
+      return true;
+    }
+    if (RegSetInInsn(pn, regno, mode)) {
+      return false;
+    }
+  }
+  const int span = HardRegSpanForMode(regno, mode);
+  auto check_target = [&](size_t succ) -> bool {
+    const auto it = out.sideband.basic_block_live_at_start.find(static_cast<int>(succ));
+    if (it == out.sideband.basic_block_live_at_start.end()) {
+      return false;
+    }
+    for (int k = 0; k < span; ++k) {
+      if (it->second.contains(regno + k)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (size_t succ : out.rpo_blocks[b].successors) {
+    if (check_target(succ)) {
+      return true;
+    }
+  }
+  for (size_t target : out.rpo_blocks[b].addr_vec_targets) {
+    if (check_target(target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reverses `optimize_reg_copy_1` `dest_death` relocation (`local-alloc.c:810-813,
+// 831-832, 842-846`) on `steps.back()` when `REG_DEAD dest` sits at `index 0`
+// and an earlier active insn `q_dest in (ii, p)` retains a use of `dest`.
+bool TryReverseCopy1DestDeath(RtlControlFlowGraph* out,
+                              std::vector<std::vector<RtlPatternAndNotes>>* block_asts, size_t b,
+                              size_t ii, int dead_idx, const RtlExpr& dest_reg,
+                              const RtlExpr& src_reg, const std::vector<Copy1SpanStep>& steps,
+                              const std::vector<std::vector<int>>& loop_depths,
+                              const absl::btree_set<int>& pseudos_with_equiv_note,
+                              const CompilationProfile& profile, bool runs_sched1,
+                              Sched1AchievabilityState* sched1_state) {
+  if (steps.empty() || steps.back().dest_dead_idx < 0) {
+    return false;
+  }
+  auto& asts = (*block_asts)[b];
+  const int dregno = dest_reg.RegNo();
+  const int sregno = src_reg.RegNo();
+  const size_t p_si = steps.size() - 1;
+  const Copy1SpanStep& p_step = steps[p_si];
+  const int length = static_cast<int>(p_si + 1);
+  if (!p_step.replaceable || p_step.dest_dead_idx != 0 || !p_step.dest_dead_mode_matches ||
+      IsRegLiveAfterInsnInBlock(*out, b, asts, p_step.idx, sregno, src_reg.mode)) {
+    return false;
+  }
+  if (sregno >= kMipsFirstPseudoRegister && pseudos_with_equiv_note.contains(sregno)) {
+    const auto live_it = out->sideband.reg_live_length.find(sregno);
+    if (live_it != out->sideband.reg_live_length.end() && live_it->second > 2 &&
+        ((live_it->second + length) % 2) != 0) {
+      return false;
+    }
+  }
+  std::optional<size_t> q_dest_si;
+  for (size_t k = 0; k < p_si; ++k) {
+    if (steps[k].uses_dest && !q_dest_si.has_value()) {
+      q_dest_si = k;
+    }
+    if (steps[k].uses_dest && !steps[k].replaceable) {
+      q_dest_si = k;
+    }
+  }
+  if (!q_dest_si.has_value()) {
+    return false;
+  }
+
+  std::vector<size_t> replace_sis;
+  int delta_refs = 0;
+  for (size_t k = *q_dest_si + 1; k <= p_si; ++k) {
+    if (steps[k].uses_dest) {
+      replace_sis.push_back(k);
+      const size_t q_idx = steps[k].idx;
+      delta_refs += (q_idx < loop_depths[b].size()) ? loop_depths[b][q_idx] : 1;
+    }
+  }
+  if (replace_sis.empty()) {
+    return false;
+  }
+
+  // Per `local-alloc.c:794-813`: `d_length` counts active insns strictly after
+  // `q_dest` up to and including `p`; `d_n_calls` counts `CALL_INSN`s strictly
+  // between `q_dest` and `p`.
+  const int d_length = static_cast<int>(p_si - *q_dest_si);
+  int n_calls = 0;
+  for (size_t k = 0; k < p_si; ++k) {
+    if (steps[k].is_call) {
+      ++n_calls;
+    }
+  }
+  int d_n_calls = 0;
+  for (size_t k = *q_dest_si + 1; k < p_si; ++k) {
+    if (steps[k].is_call) {
+      ++d_n_calls;
+    }
+  }
+  if (dregno >= kMipsFirstPseudoRegister) {
+    if (auto dl_it = out->sideband.reg_live_length.find(dregno);
+        dl_it != out->sideband.reg_live_length.end() && dl_it->second < d_length) {
+      return false;
+    }
+    if (d_n_calls > 0) {
+      auto dc_it = out->sideband.reg_n_calls_crossed.find(dregno);
+      if (dc_it == out->sideband.reg_n_calls_crossed.end() || dc_it->second < d_n_calls) {
+        return false;
+      }
+    }
+    if (auto dr_it = out->sideband.reg_n_refs.find(dregno);
+        dr_it != out->sideband.reg_n_refs.end() && dr_it->second <= delta_refs) {
+      return false;
+    }
+  }
+
+  std::vector<RtlPatternAndNotes> cand_asts = asts;
+  for (size_t k : replace_sis) {
+    ReplaceRegInExpr(MutableUnwrapInsnContainer(&cand_asts[steps[k].idx].pattern), dregno, src_reg);
+  }
+  RtlRegNote moved_dest_dead = std::move(cand_asts[p_step.idx].reg_notes[p_step.dest_dead_idx]);
+  cand_asts[p_step.idx].reg_notes.erase(cand_asts[p_step.idx].reg_notes.begin() +
+                                        p_step.dest_dead_idx);
+  InsertRegDeadNoteInAttachDeathsOrder(cand_asts[steps[*q_dest_si].idx], std::move(moved_dest_dead),
+                                       &cand_asts[steps[*q_dest_si].idx].reg_notes);
+
+  RtlRegNote moved_src_dead = std::move(cand_asts[ii].reg_notes[dead_idx]);
+  cand_asts[ii].reg_notes.erase(cand_asts[ii].reg_notes.begin() + dead_idx);
+  InsertRegDeadNoteInAttachDeathsOrder(cand_asts[p_step.idx], std::move(moved_src_dead),
+                                       &cand_asts[p_step.idx].reg_notes);
+
+  if (!CandidatePreservesSched1Achievability(*out, *block_asts, b, cand_asts, profile, runs_sched1,
+                                             sregno, n_calls, dregno, d_n_calls, sched1_state)) {
+    return false;
+  }
+  asts = std::move(cand_asts);
+  if (sched1_state->initialized) {
+    if (sregno >= kMipsFirstPseudoRegister && n_calls > 0) {
+      sched1_state->facts.reg_n_calls_crossed[sregno] += n_calls;
+    }
+    if (dregno >= kMipsFirstPseudoRegister && d_n_calls > 0) {
+      sched1_state->facts.reg_n_calls_crossed[dregno] -= d_n_calls;
+    }
+    if (sched1_state->cur_block_achievable.has_value() && !*sched1_state->cur_block_achievable) {
+      sched1_state->cur_block_achievable.reset();
+    }
+  }
+  if (sregno >= kMipsFirstPseudoRegister) {
+    if (auto live_it = out->sideband.reg_live_length.find(sregno);
+        live_it != out->sideband.reg_live_length.end()) {
+      live_it->second += length;
+    }
+    if (n_calls > 0) {
+      out->sideband.reg_n_calls_crossed[sregno] += n_calls;
+    }
+    if (auto sref_it = out->sideband.reg_n_refs.find(sregno);
+        sref_it != out->sideband.reg_n_refs.end()) {
+      sref_it->second += delta_refs;
+    }
+  }
+  if (dregno >= kMipsFirstPseudoRegister) {
+    if (auto dl_it = out->sideband.reg_live_length.find(dregno);
+        dl_it != out->sideband.reg_live_length.end()) {
+      dl_it->second -= d_length;
+    }
+    if (d_n_calls > 0) {
+      out->sideband.reg_n_calls_crossed[dregno] -= d_n_calls;
+    }
+    if (auto dr_it = out->sideband.reg_n_refs.find(dregno);
+        dr_it != out->sideband.reg_n_refs.end()) {
+      dr_it->second -= delta_refs;
+    }
+  }
+  return true;
+}
+
+// Reverses non-`dest_death` `optimize_reg_copy_1` spans (`local-alloc.c:755-839`),
+// selecting the longest span that preserves `sched1` achievability in O(log S).
+void TryReverseCopy1NonDestDeath(RtlControlFlowGraph* out,
+                                 std::vector<std::vector<RtlPatternAndNotes>>* block_asts, size_t b,
+                                 size_t ii, int dead_idx, const RtlExpr& dest_reg,
+                                 const RtlExpr& src_reg, const std::vector<Copy1SpanStep>& steps,
+                                 const std::vector<std::vector<int>>& loop_depths,
+                                 const absl::btree_set<int>& pseudos_with_equiv_note,
+                                 const CompilationProfile& profile, bool runs_sched1,
+                                 Sched1AchievabilityState* sched1_state) {
+  auto& asts = (*block_asts)[b];
+  const int dregno = dest_reg.RegNo();
+  const int sregno = src_reg.RegNo();
+
+  struct NonDdCandidate {
+    size_t p_si = 0;
+    int length = 0;
+    int n_calls = 0;
+    int delta_refs = 0;
+    std::vector<size_t> replace_sis;
+  };
+  std::vector<NonDdCandidate> non_dd_cands;
+  bool all_monotonic_prefix = true;
+  int running_calls = 0;
+  std::vector<size_t> running_replace_sis;
+  int running_delta_refs = 0;
+  for (size_t p_si = 0; p_si < steps.size(); ++p_si) {
+    const Copy1SpanStep& p_step = steps[p_si];
+    if (p_step.replaceable) {
+      running_replace_sis.push_back(p_si);
+      const size_t q_idx = p_step.idx;
+      running_delta_refs += (q_idx < loop_depths[b].size()) ? loop_depths[b][q_idx] : 1;
+    }
+    const int length = static_cast<int>(p_si + 1);
+    const int n_calls = running_calls;
+    if (p_step.is_call) {
+      ++running_calls;
+    }
+    if (!p_step.replaceable || p_step.dest_dead_idx >= 0 ||
+        IsRegLiveAfterInsnInBlock(*out, b, asts, p_step.idx, sregno, src_reg.mode) ||
+        !IsRegLiveAfterInsnInBlock(*out, b, asts, p_step.idx, dregno, dest_reg.mode)) {
+      continue;
+    }
+    if (sregno >= kMipsFirstPseudoRegister && pseudos_with_equiv_note.contains(sregno)) {
+      const auto live_it = out->sideband.reg_live_length.find(sregno);
+      if (live_it != out->sideband.reg_live_length.end() && live_it->second > 2 &&
+          ((live_it->second + length) % 2) != 0) {
+        continue;
+      }
+    }
+    NonDdCandidate cand;
+    cand.p_si = p_si;
+    cand.length = length;
+    cand.n_calls = n_calls;
+    cand.delta_refs = running_delta_refs;
+    cand.replace_sis = running_replace_sis;
+    if (dregno >= kMipsFirstPseudoRegister) {
+      const auto dr_it = out->sideband.reg_n_refs.find(dregno);
+      if (dr_it != out->sideband.reg_n_refs.end() && dr_it->second <= cand.delta_refs) {
+        const int p_depth = (p_step.idx < loop_depths[b].size()) ? loop_depths[b][p_step.idx] : 1;
+        if (dr_it->second <= p_depth) {
+          continue;
+        }
+        cand.replace_sis = {p_si};
+        cand.delta_refs = p_depth;
+        all_monotonic_prefix = false;
+      }
+    }
+    non_dd_cands.push_back(std::move(cand));
+  }
+  if (non_dd_cands.empty()) {
+    return;
+  }
+
+  auto eval_non_dd = [&](const NonDdCandidate& cand,
+                         std::vector<RtlPatternAndNotes>* out_cand) -> bool {
+    *out_cand = asts;
+    for (size_t k : cand.replace_sis) {
+      ReplaceRegInExpr(MutableUnwrapInsnContainer(&(*out_cand)[steps[k].idx].pattern), dregno,
+                       src_reg);
+    }
+    const size_t p_idx = steps[cand.p_si].idx;
+    RtlRegNote moved_src_dead = std::move((*out_cand)[ii].reg_notes[dead_idx]);
+    (*out_cand)[ii].reg_notes.erase((*out_cand)[ii].reg_notes.begin() + dead_idx);
+    InsertRegDeadNoteInAttachDeathsOrder((*out_cand)[p_idx], std::move(moved_src_dead),
+                                         &(*out_cand)[p_idx].reg_notes);
+    return CandidatePreservesSched1Achievability(*out, *block_asts, b, *out_cand, profile,
+                                                 runs_sched1, sregno, cand.n_calls, dregno,
+                                                 /*d_n_calls=*/0, sched1_state);
+  };
+
+  std::optional<size_t> chosen_cand;
+  std::vector<RtlPatternAndNotes> chosen_asts;
+  if (runs_sched1 && all_monotonic_prefix && non_dd_cands.size() >= 3) {
+    // Test longest span first (1 call in the common achievable case); if it
+    // fails, test shortest prefix (2 calls reject unachievable copies in O(1));
+    // otherwise binary-search the maximal achievable prefix in O(log S).
+    std::vector<RtlPatternAndNotes> probe;
+    if (eval_non_dd(non_dd_cands.back(), &probe)) {
+      chosen_cand = non_dd_cands.size() - 1;
+      chosen_asts = std::move(probe);
+    } else if (eval_non_dd(non_dd_cands.front(), &probe)) {
+      size_t lo = 0;
+      size_t hi = non_dd_cands.size() - 1;
+      chosen_cand = 0;
+      chosen_asts = std::move(probe);
+      while (lo + 1 < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        std::vector<RtlPatternAndNotes> mid_probe;
+        if (eval_non_dd(non_dd_cands[mid], &mid_probe)) {
+          lo = mid;
+          chosen_cand = mid;
+          chosen_asts = std::move(mid_probe);
+        } else {
+          hi = mid;
         }
       }
-      return false;
-    };
+    }
+  } else {
+    for (size_t ci = non_dd_cands.size(); ci-- > 0;) {
+      std::vector<RtlPatternAndNotes> probe;
+      if (eval_non_dd(non_dd_cands[ci], &probe)) {
+        chosen_cand = ci;
+        chosen_asts = std::move(probe);
+        break;
+      }
+    }
+  }
 
-    for (size_t ii = 0; ii + 1 < asts.size(); ++ii) {
+  if (!chosen_cand.has_value()) {
+    return;
+  }
+  const NonDdCandidate& cand = non_dd_cands[*chosen_cand];
+  asts = std::move(chosen_asts);
+  if (sched1_state->initialized) {
+    if (sregno >= kMipsFirstPseudoRegister && cand.n_calls > 0) {
+      sched1_state->facts.reg_n_calls_crossed[sregno] += cand.n_calls;
+    }
+    if (sched1_state->cur_block_achievable.has_value() && !*sched1_state->cur_block_achievable) {
+      sched1_state->cur_block_achievable.reset();
+    }
+  }
+  if (sregno >= kMipsFirstPseudoRegister) {
+    if (auto live_it = out->sideband.reg_live_length.find(sregno);
+        live_it != out->sideband.reg_live_length.end()) {
+      live_it->second += cand.length;
+    }
+    if (cand.n_calls > 0) {
+      out->sideband.reg_n_calls_crossed[sregno] += cand.n_calls;
+    }
+    if (auto sref_it = out->sideband.reg_n_refs.find(sregno);
+        sref_it != out->sideband.reg_n_refs.end()) {
+      sref_it->second += cand.delta_refs;
+    }
+  }
+  if (dregno >= kMipsFirstPseudoRegister) {
+    if (auto dr_it = out->sideband.reg_n_refs.find(dregno);
+        dr_it != out->sideband.reg_n_refs.end() && dr_it->second > cand.delta_refs) {
+      dr_it->second -= cand.delta_refs;
+    }
+  }
+}
+
+void ReverseOptimizeRegCopy1(
+    RtlControlFlowGraph* out, std::vector<std::vector<RtlPatternAndNotes>>* block_asts,
+    const std::vector<std::vector<int>>& loop_depths,
+    const absl::btree_set<int>& pseudos_with_equiv_note,
+    const absl::btree_map<int, std::vector<StrippedMemEquiv>>& stripped_mem_equivs,
+    const sched_model::RegFacts& alias_facts, const CompilationProfile& profile, bool runs_sched1) {
+  Sched1AchievabilityState sched1_state;
+  for (size_t b = 0; b < block_asts->size(); ++b) {
+    auto& asts = (*block_asts)[b];
+    if (asts.size() < 2) {
+      continue;
+    }
+
+    // Scan in reverse order so chained `optimize_reg_copy_1` propagations undo
+    // in exact reverse execution order.
+    for (size_t ii = asts.size() - 1; ii-- > 0;) {
       const RtlExpr* copy_set = FindSingleSet(asts[ii].pattern);
       if (copy_set == nullptr) {
         continue;
       }
-      const RtlExpr& dest_reg = copy_set->SetDest();
-      const RtlExpr& src_reg = copy_set->SetSrc();
-      if (!dest_reg.IsReg() || !src_reg.IsReg()) {
+      const RtlExpr dest_reg = copy_set->SetDest();
+      const RtlExpr src_reg = copy_set->SetSrc();
+      if (!dest_reg.IsReg() || !src_reg.IsReg() || dest_reg.IsArgPointerReg() ||
+          src_reg.IsArgPointerReg()) {
         continue;
       }
       const int dregno = dest_reg.RegNo();
       const int sregno = src_reg.RegNo();
-      if (dregno < kMipsFirstPseudoRegister || sregno < kMipsFirstPseudoRegister ||
-          dregno == sregno) {
+      // `local-alloc.c:711-719`: disallow self-copy, overlapping hard regs,
+      // `STACK_POINTER_REGNUM`, or mismatched modes.
+      if (dregno == sregno || dregno == kStackPointerRegno || sregno == kStackPointerRegno ||
+          dest_reg.mode != src_reg.mode ||
+          RegsOverlap(dregno, dest_reg.mode, sregno, src_reg.mode)) {
         continue;
       }
+      // Do not disturb copies carrying `REG_EQUIV`/`REG_EQUAL` notes.
+      bool has_equiv_or_equal = false;
+      for (const RtlRegNote& note : asts[ii].reg_notes) {
+        if (note.kind == RtlMachineMode::kRegEquiv || note.kind == RtlMachineMode::kRegEqual) {
+          has_equiv_or_equal = true;
+          break;
+        }
+      }
+      if (has_equiv_or_equal) {
+        continue;
+      }
+      // `local-alloc.c:740-741`: `REG_DEAD` note for `src` must have exact mode.
       const int dead_idx = FindRegDeadNoteIndex(asts[ii].reg_notes, sregno);
       if (dead_idx < 0 || asts[ii].reg_notes[dead_idx].datum.mode != src_reg.mode) {
         continue;
       }
-
-      bool sreg_used_after_copy = is_live_out_of_block(sregno);
-      for (size_t jj = ii + 1; jj < asts.size() && !sreg_used_after_copy; ++jj) {
-        if (CountRegOccurrences(asts[jj].pattern, sregno) > 0) {
-          sreg_used_after_copy = true;
+      // `local-alloc.c:824-825`: if `optimize_reg_copy_1` ran on pseudo `sregno`,
+      // its post-pass `reg_live_length[sregno]` is clamped to `>= 2`.
+      if (sregno >= kMipsFirstPseudoRegister) {
+        const auto live_it = out->sideband.reg_live_length.find(sregno);
+        if (live_it != out->sideband.reg_live_length.end() && live_it->second < 2) {
+          continue;
         }
       }
-      if (sreg_used_after_copy) {
+
+      // If Pass 2 stripped a `validate_equiv_mem` `REG_EQUIV (MEM)` note on
+      // `sregno` in this block, moving `REG_DEAD sregno` past `ii` requires
+      // `validate_equiv_mem` (`local-alloc.c:559-603`) to still succeed when
+      // forward `update_equiv_regs` re-runs before reaching `copy_insn`.
+      const std::vector<StrippedMemEquiv>* src_mem_equivs = nullptr;
+      if (auto me_it = stripped_mem_equivs.find(sregno); me_it != stripped_mem_equivs.end()) {
+        src_mem_equivs = &me_it->second;
+      }
+      auto invalidates_src_mem_equiv = [&](const RtlPatternAndNotes& pn) -> bool {
+        if (src_mem_equivs == nullptr) {
+          return false;
+        }
+        for (const StrippedMemEquiv& me : *src_mem_equivs) {
+          if (me.block_idx == b && InsnInvalidatesStrippedMemEquiv(pn, me, alias_facts)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (invalidates_src_mem_equiv(asts[ii])) {
         continue;
       }
 
-      int length = 0;
-      int n_calls = 0;
+      std::vector<Copy1SpanStep> steps;
       for (size_t pp = ii + 1; pp < asts.size(); ++pp) {
-        RtlPatternAndNotes& cand_pn = asts[pp];
+        const RtlPatternAndNotes& cand_pn = asts[pp];
         const RtlExpr& cand_inner = UnwrapInsnContainer(cand_pn.pattern);
+        // `local-alloc.c:723-727`: stop at labels, jumps, and loop notes.
         if (cand_inner.op == RtlOp::kCodeLabel || IsTerminatorJumpPattern(cand_pn.pattern)) {
           break;
         }
@@ -1327,58 +2477,64 @@ void ReverseOptimizeRegCopy1(RtlControlFlowGraph* out,
         if (cand_inner.op == RtlOp::kNote || cand_inner.op == RtlOp::kBarrier) {
           continue;
         }
-        if (cand_inner.op == RtlOp::kUse || IsRegSetInPattern(cand_pn.pattern, dregno) ||
-            IsRegSetInPattern(cand_pn.pattern, sregno)) {
+        // `local-alloc.c:732-736`, `rtlanal.c:444-473`: stop if `src` or `dest`
+        // is set/clobbered (including `CALL_INSN` for hard regs), or if `src` is
+        // mentioned/killed anywhere in `(ii, pp]`.
+        if (RegSetInInsn(cand_pn, sregno, src_reg.mode) ||
+            RegSetInInsn(cand_pn, dregno, dest_reg.mode) ||
+            ExprOverlapsReg(cand_pn.pattern, sregno, src_reg.mode)) {
           break;
         }
-
-        ++length;
-        if (CountRegOccurrences(cand_pn.pattern, dregno) <= 0) {
-          if (ContainsCall(cand_pn.pattern)) {
-            ++n_calls;
-          }
-          continue;
-        }
-
-        if (ContainsCall(cand_pn.pattern) || FindRegDeadNoteIndex(cand_pn.reg_notes, dregno) >= 0) {
+        if (cand_inner.op == RtlOp::kUse && ExprOverlapsReg(cand_inner, dregno, dest_reg.mode)) {
           break;
         }
-        bool dreg_used_after_pp = is_live_out_of_block(dregno);
-        for (size_t jj = pp + 1; jj < asts.size() && !dreg_used_after_pp; ++jj) {
-          if (CountRegOccurrences(asts[jj].pattern, dregno) > 0) {
-            dreg_used_after_pp = true;
+        // Hard-reg `src` also stops if `dead_or_set_p(pp, src)` (`local-alloc.c:853-855`).
+        if (sregno < kMipsFirstPseudoRegister) {
+          bool kills_src = false;
+          for (const RtlRegNote& note : cand_pn.reg_notes) {
+            if ((note.kind == RtlMachineMode::kRegDead ||
+                 note.kind == RtlMachineMode::kRegUnused) &&
+                note.datum.IsReg() && !note.datum.IsArgPointerReg() &&
+                RegsOverlap(note.datum.RegNo(), note.datum.mode, sregno, src_reg.mode)) {
+              kills_src = true;
+              break;
+            }
+          }
+          if (kills_src) {
+            break;
           }
         }
-        if (!dreg_used_after_pp) {
+
+        const bool is_call = ContainsCall(cand_pn.pattern);
+        const bool uses_dest = ExprOverlapsReg(cand_pn.pattern, dregno, dest_reg.mode);
+        const bool replaceable = uses_dest && IsReplaceableInCopy1(cand_pn, dest_reg, src_reg);
+        const int d_dead = FindRegDeadNoteIndex(cand_pn.reg_notes, dregno);
+        const bool d_dead_exact =
+            d_dead >= 0 && cand_pn.reg_notes[d_dead].datum.mode == dest_reg.mode;
+        steps.push_back(Copy1SpanStep{
+            .idx = pp,
+            .is_call = is_call,
+            .uses_dest = uses_dest,
+            .replaceable = replaceable,
+            .dest_dead_idx = d_dead,
+            .dest_dead_mode_matches = d_dead_exact,
+        });
+        // `local-alloc.c:580-599`: `validate_equiv_mem` returns 1 at `REG_DEAD`
+        // BEFORE checking `CALL_INSN` / `note_stores` on `pp`, so `pp` itself
+        // may be an endpoint, but we must NOT scan past an invalidating insn.
+        if (d_dead >= 0 || invalidates_src_mem_equiv(cand_pn)) {
           break;
         }
-
-        RtlExpr* cand_mut = MutableUnwrapInsnContainer(&cand_pn.pattern);
-        const int replaced = ReplaceRegInExpr(cand_mut, dregno, src_reg);
-        if (replaced > 0) {
-          RtlRegNote moved_dead = std::move(asts[ii].reg_notes[dead_idx]);
-          asts[ii].reg_notes.erase(asts[ii].reg_notes.begin() + dead_idx);
-          cand_pn.reg_notes.push_back(std::move(moved_dead));
-
-          const int depth = (pp < loop_depths[b].size()) ? loop_depths[b][pp] : 1;
-          if (auto live_it = out->sideband.reg_live_length.find(sregno);
-              live_it != out->sideband.reg_live_length.end()) {
-            live_it->second += length;
-          }
-          if (n_calls > 0) {
-            out->sideband.reg_n_calls_crossed[sregno] += n_calls;
-          }
-          if (auto sref_it = out->sideband.reg_n_refs.find(sregno);
-              sref_it != out->sideband.reg_n_refs.end()) {
-            sref_it->second += depth;
-          }
-          if (auto dref_it = out->sideband.reg_n_refs.find(dregno);
-              dref_it != out->sideband.reg_n_refs.end() && dref_it->second > depth) {
-            dref_it->second -= depth;
-          }
-        }
-        break;
       }
+
+      if (TryReverseCopy1DestDeath(out, block_asts, b, ii, dead_idx, dest_reg, src_reg, steps,
+                                   loop_depths, pseudos_with_equiv_note, profile, runs_sched1,
+                                   &sched1_state)) {
+        continue;
+      }
+      TryReverseCopy1NonDestDeath(out, block_asts, b, ii, dead_idx, dest_reg, src_reg, steps,
+                                  loop_depths, pseudos_with_equiv_note, profile, runs_sched1,
+                                  &sched1_state);
     }
   }
 }
@@ -1416,7 +2572,7 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
   }
 
   std::vector<std::vector<RtlPatternAndNotes>> block_asts(initial_num_blocks);
-  absl::flat_hash_map<int, int> ast_reg_occurrences;
+  absl::btree_map<int, int> ast_reg_occurrences;
   int max_seen_regno = kMipsFirstPseudoRegister;
 
   for (size_t b = 0; b < initial_num_blocks; ++b) {
@@ -1446,7 +2602,7 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
           return note_reg_status;
         }
       }
-      absl::flat_hash_set<int> regs_in_insn;
+      absl::btree_set<int> regs_in_insn;
       CollectAllRegsInExpr(parsed->pattern, &regs_in_insn);
       for (const RtlRegNote& note : parsed->reg_notes) {
         CollectAllRegsInExpr(note.datum, &regs_in_insn);
@@ -1480,29 +2636,24 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
 
   std::vector<std::vector<int>> loop_depths = ComputeBlockInsnLoopDepths(out);
 
-  // Pass 1: Restore deleted `reg_equiv_init_insn` definitions (`local-alloc.c:1096-1115`).
-  absl::flat_hash_set<int> restored_deleted_equiv_regnos;
+  // Pass 1: Restore deleted `reg_equiv_init_insn` definitions (`local-alloc.c:1079-1115`).
+  absl::btree_set<int> restored_deleted_equiv_regnos;
   RestoreDeletedEquivInitInsns(&out, &block_asts, &loop_depths, ast_reg_occurrences,
                                &restored_deleted_equiv_regnos);
 
-  // Pass 2: Reverse `optimize_reg_copy_2` self-copy pairs (`local-alloc.c:874-936`).
-  if (flags.flag_expensive_optimizations) {
-    ReverseOptimizeRegCopy2(&out, &block_asts, loop_depths, ast_reg_occurrences, max_seen_regno);
-  }
-
-  // Pass 3: Reverse `optimize_reg_copy_1` propagations (`local-alloc.c:700-857`).
-  if (flags.flag_expensive_optimizations) {
-    ReverseOptimizeRegCopy1(&out, &block_asts, loop_depths);
-  }
-
-  // Recompute AST def counts and block-reference sets after Passes 1..3 for Pass 4.
+  // Pass 2: Reverse `REG_EQUIV` promotions/insertions (`local-alloc.c:990-1000,
+  // 1024-1055`) BEFORE `ReverseOptimizeRegCopy2` / `ReverseOptimizeRegCopy1` so
+  // Rule A/B `REG_EQUIV (MEM)` notes match the post-copy store/load patterns
+  // created by earlier `optimize_reg_copy_1` / `optimize_reg_copy_2` rewrites.
+  // Defer `reg_live_length /= 2` (`local-alloc.c:1058-1064`) to Pass 4 so
+  // `ReverseOptimizeRegCopy1` first restores `+length` on `sregno`.
   const size_t num_blocks = out.rpo_blocks.size();
-  absl::flat_hash_map<int, int> ast_def_counts;
-  absl::flat_hash_map<int, absl::flat_hash_set<size_t>> reg_blocks_used;
+  absl::btree_map<int, int> ast_def_counts;
+  absl::btree_map<int, absl::btree_set<size_t>> reg_blocks_used;
   for (size_t b = 0; b < num_blocks; ++b) {
     for (const RtlPatternAndNotes& pn : block_asts[b]) {
       CollectDefinedRegsInPattern(pn.pattern, &ast_def_counts);
-      absl::flat_hash_set<int> regs_in_insn;
+      absl::btree_set<int> regs_in_insn;
       CollectAllRegsInExpr(pn.pattern, &regs_in_insn);
       for (int r : regs_in_insn) {
         reg_blocks_used[r].insert(b);
@@ -1532,34 +2683,17 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
     return it->second.size() == 1 && it->second.contains(b);
   };
 
-  // Mirror `sched.c:init_alias_analysis` known base values for single-set
-  // pseudos carrying constant `REG_EQUIV` / `REG_EQUAL` notes.
-  absl::flat_hash_map<int, RtlExpr> reg_known_values;
-  for (size_t b = 0; b < num_blocks; ++b) {
-    for (const RtlPatternAndNotes& pn : block_asts[b]) {
-      const RtlExpr* set = FindSingleSet(pn.pattern);
-      if (set == nullptr || !set->SetDest().IsReg()) {
-        continue;
-      }
-      const int r = set->SetDest().RegNo();
-      if (r < kMipsFirstPseudoRegister || get_num_sets(r) != 1) {
-        continue;
-      }
-      if (IsConstantP(set->SetSrc())) {
-        reg_known_values[r] = set->SetSrc();
-      }
-      for (const RtlRegNote& note : pn.reg_notes) {
-        if ((note.kind == RtlMachineMode::kRegEquiv || note.kind == RtlMachineMode::kRegEqual) &&
-            IsConstantP(note.datum)) {
-          reg_known_values[r] = note.datum;
-          break;
-        }
-      }
-    }
-  }
+  const sched_model::RegFacts alias_facts = BuildAliasRegFacts(out, block_asts, ast_def_counts);
+  absl::btree_set<int> regnos_to_halve_live_length;
+  absl::btree_map<int, std::vector<StrippedMemEquiv>> stripped_mem_equivs;
+  auto record_stripped_mem_equiv = [&](int regno, size_t block_idx, const RtlExpr& mem_expr) {
+    StrippedMemEquiv me;
+    me.block_idx = block_idx;
+    me.mem_expr = mem_expr;
+    CollectAllRegsInExpr(mem_expr, &me.mem_regs);
+    stripped_mem_equivs[regno].push_back(std::move(me));
+  };
 
-  // Pass 4: Reverse `REG_EQUIV` note promotions/insertions and halve doubled
-  // `sideband.reg_live_length` entries (`local-alloc.c:990-1000, 1024-1065`).
   for (size_t b = 0; b < num_blocks; ++b) {
     auto& asts = block_asts[b];
     for (size_t ii = 0; ii < asts.size(); ++ii) {
@@ -1582,7 +2716,6 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
         continue;
       }
 
-      bool halved_live_length = false;
       bool seen_liveness_note_before = false;
       for (auto it = pn.reg_notes.begin(); it != pn.reg_notes.end();) {
         if (it->kind == RtlMachineMode::kRegDead || it->kind == RtlMachineMode::kRegUnused) {
@@ -1597,45 +2730,65 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
 
         if (IsConstantP(it->datum)) {
           // `local-alloc.c:1031-1032` mutated `REG_EQUAL <const>` in-place to
-          // `REG_EQUIV <const>`, and line 1064 doubled `reg_live_length[regno]`.
+          // `REG_EQUIV <const>`, and `local-alloc.c:1058-1064` doubled
+          // `reg_live_length[regno]`.
           it->kind = RtlMachineMode::kRegEqual;
           it->raw_kind.clear();
-          if (!halved_live_length) {
-            auto live_it = out.sideband.reg_live_length.find(regno);
-            if (live_it != out.sideband.reg_live_length.end() && live_it->second > 1) {
-              live_it->second /= 2;
-            }
-            halved_live_length = true;
-          }
+          regnos_to_halve_live_length.insert(regno);
           ++it;
           continue;
         }
 
         if (it->datum.op == RtlOp::kMem) {
           if (!seen_liveness_note_before && is_block_local(regno, b) && !(src == it->datum) &&
-              HasSubsequentMatchingStore(asts, ii, regno, it->datum, &reg_known_values)) {
+              HasSubsequentMatchingStore(asts, ii, regno, it->datum, alias_facts)) {
             // Attached later by Rule A (`local-alloc.c:990-1000`) when a
             // subsequent store `(set (mem ...) (reg regno))` in the same basic
             // block was visited. Because `insn` had already passed line 1058,
             // this note did not trigger `reg_live_length[regno]` doubling.
+            record_stripped_mem_equiv(regno, b, it->datum);
             it = pn.reg_notes.erase(it);
             continue;
           }
-          if (!halved_live_length) {
-            auto live_it = out.sideband.reg_live_length.find(regno);
-            if (live_it != out.sideband.reg_live_length.end() && live_it->second > 1) {
-              live_it->second /= 2;
-            }
-            halved_live_length = true;
-          }
+          regnos_to_halve_live_length.insert(regno);
           if (!seen_liveness_note_before && is_block_local(regno, b) && src.op == RtlOp::kMem &&
-              src == it->datum && CanValidateEquivMem(asts, ii, regno, src, &reg_known_values)) {
+              src == it->datum && CanValidateEquivMem(asts, ii, regno, src, alias_facts)) {
+            record_stripped_mem_equiv(regno, b, src);
             it = pn.reg_notes.erase(it);
             continue;
           }
+          ++it;
+          continue;
         }
+
+        // Pre-existing non-constant, non-`MEM` `REG_EQUIV` note (e.g. invariant
+        // `(plus:SI (reg:SI 30 fp) (const_int ...))`): `local-alloc.c:1049, 1058-1064`
+        // preserves the note and doubles `reg_live_length[regno]`.
+        regnos_to_halve_live_length.insert(regno);
         ++it;
       }
+    }
+  }
+
+  // Pass 3a: Reverse `optimize_reg_copy_2` self-copy pairs (`local-alloc.c:874-936`).
+  if (flags.flag_expensive_optimizations) {
+    ReverseOptimizeRegCopy2(&out, &block_asts, loop_depths, ast_reg_occurrences, max_seen_regno);
+  }
+
+  // Pass 3b: Reverse `optimize_reg_copy_1` propagations (`local-alloc.c:700-857`).
+  if (flags.flag_expensive_optimizations) {
+    const sched_model::RegFacts post_strip_alias_facts =
+        BuildAliasRegFacts(out, block_asts, ast_def_counts);
+    ReverseOptimizeRegCopy1(&out, &block_asts, loop_depths, regnos_to_halve_live_length,
+                            stripped_mem_equivs, post_strip_alias_facts, profile,
+                            flags.RunsSched1());
+  }
+
+  // Pass 4: Halve `sideband.reg_live_length` entries doubled at `local-alloc.c:1058-1064`.
+  for (int regno : regnos_to_halve_live_length) {
+    auto live_it = out.sideband.reg_live_length.find(regno);
+    if (live_it != out.sideband.reg_live_length.end() && live_it->second > 1) {
+      live_it->second /= 2;
     }
   }
 

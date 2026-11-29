@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 
@@ -56,6 +57,13 @@ bool IsMipsCallerSavableHardReg(int hr);
 // `(plus base_reg (const_int off))` (`base_reg` must not be `argp`).
 std::optional<int64_t> ExtractStackBaseOffset(const RtlExpr& addr, int base_regno);
 
+// Extracts the constant byte offset `>= min_offset` from an unflagged `SImode`
+// MIPS frame-slot address anchored at `$fp` (when `frame_pointer_needed`) or
+// `$sp`/`$fp` (when `!frame_pointer_needed`, covering both eliminated and
+// un-eliminated stack slots).
+std::optional<int64_t> ExtractMipsStackSlotOffset(const RtlExpr& addr, bool frame_pointer_needed,
+                                                  int64_t min_offset);
+
 // Rounds `offset` down to the nearest `kMipsSpillSlotBucketBytes` (8-byte)
 // boundary relative to `frame_base` (`reload1.c:663`, `function.c:679-699`).
 int64_t AlignDownToSpillBucket(int64_t offset, int64_t frame_base);
@@ -64,6 +72,13 @@ int64_t AlignDownToSpillBucket(int64_t offset, int64_t frame_base);
 // at `base_regno` overlaps `[interval_lo, interval_hi)`.
 bool ExprOverlapsStackInterval(const RtlExpr& root, int base_regno, int64_t interval_lo,
                                int64_t interval_hi);
+
+// MIPS-aware overlap predicate checking both direct `$fp`/`$sp` stack `MEM`
+// accesses (`ExtractMipsStackSlotOffset`) and outside-`MEM` address-taken
+// expressions anchored at `elim_to_reg` (including indexed `(plus (plus reg
+// idx) const_int)` forms).
+bool ExprOverlapsMipsStackInterval(const RtlExpr& root, bool frame_pointer_needed, int elim_to_reg,
+                                   int64_t interval_lo, int64_t interval_hi);
 
 // Verifies GCC 2.7.2 `caller-save.c:282-331` (`setup_save_areas`) monotonic
 // allocation invariant: scanning hard registers in ascending order
@@ -85,16 +100,29 @@ struct CallerSaveMatchOptions {
   bool gp64 = false;
   bool fp64 = false;
   bool opt_caller_saves_enabled = true;
+  // Optional pre-`alter_reg` (`invert_reload`) mode: when `reg_renumber != nullptr`,
+  // resolves pseudo registers via `*reg_renumber`, accepts optional `REG_DEAD`
+  // notes on saves, checks `rtl_cross_call_hrs` and flagged hard-web lifting
+  // eligibility, and rejects flagged `MEM`s (`!mem.flags.Any()`).
+  const absl::btree_map<int, int>* reg_renumber = nullptr;
+  const absl::btree_set<int>* rtl_cross_call_hrs = nullptr;
+  bool allow_uneliminated_fp_slots = false;
 };
 
 struct MatchedCallerSaveRestore {
   size_t restore_idx = 0;
   int restore_span = 0;
+  int restore_regno = -1;
+  RtlMachineMode mode = RtlMachineMode::kSi;
+  bool lift_both_hard_webs = false;
 };
 
 struct MatchedCallerSaveGroup {
   size_t save_idx = 0;
+  size_t call_idx = 0;
   int save_span = 0;
+  int save_regno = -1;
+  RtlMachineMode mode = RtlMachineMode::kSi;
   std::vector<MatchedCallerSaveRestore> restores;
   std::vector<std::pair<int, StackSlotBound>> word_bounds;
 };
@@ -109,13 +137,15 @@ struct CallerSaveCfgClassification {
   std::vector<std::vector<int>> restore_span;
   // 8-byte aligned pre-caller-save frame offset (`reload1.c:663`), or `0` if none matched.
   int64_t aligned_caller_save_base = 0;
+  // True when two matched saves for the same hard register disagree on stack bounds.
+  bool had_bound_conflict = false;
 };
 
 // Deterministically identifies intra-block `caller-save` save/restore pairs
 // (`caller-save.c:261-340` `setup_save_areas`, `caller-save.c:349-509`
 // `save_call_clobbered_regs`, `caller-save.c:517-542` `set_reg_live`,
 // `caller-save.c:646-770` `insert_save_restore`, `reload1.c:663`) across
-// post-`alter_reg` hard-register `parsed_blocks`.
+// post-`reload` or post-`alter_reg` `parsed_blocks`.
 CallerSaveCfgClassification ClassifyCallerSavePairsAcrossCfg(
     const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
     const CallerSaveMatchOptions& options);

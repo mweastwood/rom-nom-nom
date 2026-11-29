@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -108,6 +109,7 @@ MipsTargetConfig ExtractMipsTargetConfig(const ParsedCompilerFlags& flags) {
   // `schedule_insns` overwrites positive `reg_live_length[r]` with
   // `sched_reg_live_length[r]` while preserving `reg_n_refs[r]`.
   cfg.runs_sched1 = flags.RunsSched1();
+  cfg.expensive_optimizations = flags.flag_expensive_optimizations;
   int mips_isa = 1;
   std::string cpu_str;
   for (const std::string& tok : flags.raw_tokens) {
@@ -376,6 +378,157 @@ bool IsMipsMatchScratchParallel(const RtlExpr& parallel_expr) {
     }
   }
   return false;
+}
+
+bool IsMipsRegClassLikelySpilled(MipsRegClass cls) {
+  switch (cls) {
+    case MipsRegClass::kHiReg:
+    case MipsRegClass::kLoReg:
+    case MipsRegClass::kHiloReg:
+    case MipsRegClass::kStRegs:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::vector<MipsMatchScratchSpec> CollectMipsMatchScratchSpecs(const RtlExpr& parallel_expr,
+                                                               const MipsTargetConfig& mips_cfg) {
+  std::vector<MipsMatchScratchSpec> specs;
+  if (!IsMipsMatchScratchParallel(parallel_expr)) {
+    return specs;
+  }
+
+  // Determine the ordered per-clobber `match_scratch` constraint classes for
+  // pre-`block_alloc` `(clobber (scratch:M))` operands from `config/mips/mips.md`.
+  // `std::nullopt` marks `*X` (skipped by `local-alloc.c:353-355`).
+  std::vector<std::optional<MipsRegClass>> scratch_classes;
+  std::vector<bool> scratch_earlyclobbers;
+  int total_clobbers = 0;
+  for (const RtlExpr& elem : parallel_expr.children) {
+    if (elem.op == RtlOp::kClobber && elem.children.size() == 1) {
+      ++total_clobbers;
+    }
+  }
+  const RtlExpr* first_set = nullptr;
+  for (const RtlExpr& elem : parallel_expr.children) {
+    if (elem.op == RtlOp::kSet && elem.children.size() == 2) {
+      first_set = &elem;
+      break;
+    }
+  }
+  if (first_set != nullptr) {
+    const RtlExpr& dst = first_set->children[0];
+    const RtlExpr& src = first_set->children[1];
+    if (dst.op == RtlOp::kMem && dst.mode == RtlMachineMode::kBlk && src.op == RtlOp::kMem &&
+        src.mode == RtlMachineMode::kBlk) {
+      // `movstrsi_internal*` (`config/mips/mips.md:3587-3668`): 4x `"=&d"`.
+      scratch_classes = {MipsRegClass::kGrRegs, MipsRegClass::kGrRegs, MipsRegClass::kGrRegs,
+                         MipsRegClass::kGrRegs};
+      scratch_earlyclobbers = {true, true, true, true};
+    } else if (src.op == RtlOp::kFfs) {
+      // `ffssi2` / `ffsdi2` (`config/mips/mips.md:1596-1636`): 2x `"=&d"`.
+      scratch_classes = {MipsRegClass::kGrRegs, MipsRegClass::kGrRegs};
+      scratch_earlyclobbers = {true, true};
+    } else if (src.op == RtlOp::kFix) {
+      // `fix_trunc{df,sf}{si,di}2` (`config/mips/mips.md:2485-2574`):
+      // alt 1 (`*f`) uses `*X` for the FP scratch when op0 is an FP hard reg
+      // (`local-alloc.c:320-322, 353-355`), and alts 2-3 (`R,o` `MEM` dest)
+      // mark operand 2 earlyclobber (`"&d"`).
+      const bool dst_is_fp_hard = dst.op == RtlOp::kReg && !dst.IsArgPointerReg() &&
+                                  dst.RegNo() >= kFirstFprRegnum && dst.RegNo() <= kLastFprRegnum;
+      const std::optional<MipsRegClass> fp_scr =
+          (dst_is_fp_hard || mips_cfg.soft_float)
+              ? std::nullopt
+              : std::optional<MipsRegClass>(MipsRegClass::kFpRegs);
+      if (dst.mode == RtlMachineMode::kDi) {
+        scratch_classes = {fp_scr};
+        scratch_earlyclobbers = {false};
+      } else {
+        scratch_classes = {MipsRegClass::kGrRegs, fp_scr};
+        scratch_earlyclobbers = {dst.op == RtlOp::kMem, false};
+      }
+    } else if (src.op == RtlOp::kDiv || src.op == RtlOp::kMod || src.op == RtlOp::kUdiv ||
+               src.op == RtlOp::kUmod) {
+      // `divmod*`/`udivmod*`/`div*`/`mod*`/`udiv*`/`umod*`
+      // (`config/mips/mips.md:1285-1482`): `"=l"`, `"=h"`, `"=a"`.
+      scratch_classes = {MipsRegClass::kLoReg, MipsRegClass::kHiReg, MipsRegClass::kHiloReg};
+    } else if (src.op == RtlOp::kTruncate && ExprContainsOp(src, RtlOp::kMult)) {
+      // `smul*3_highpart` / `umul*3_highpart` (`config/mips/mips.md:986-1072`):
+      // `"=l"`, `"=a"`.
+      scratch_classes = {MipsRegClass::kLoReg, MipsRegClass::kHiloReg};
+    } else if (src.op == RtlOp::kPlus && ExprContainsOp(src, RtlOp::kMult)) {
+      if (dst.mode == RtlMachineMode::kSi) {
+        // `madsi` (`config/mips/mips.md:1082-1088`): `"=h"`, `"=a"`.
+        scratch_classes = {MipsRegClass::kHiReg, MipsRegClass::kHiloReg};
+      } else if (total_clobbers == 1) {
+        // `maddi` / `umaddi` (`config/mips/mips.md:1095-1102, 1124-1131`): `"=a"`.
+        scratch_classes = {MipsRegClass::kHiloReg};
+      } else {
+        // `maddi_64bit` / `umaddi_64bit` (`config/mips/mips.md:1109-1117, 1138-1146`):
+        // `"=l"`, `"=h"`.
+        scratch_classes = {MipsRegClass::kLoReg, MipsRegClass::kHiReg};
+      }
+    } else if (src.op == RtlOp::kMult) {
+      const bool is_widening =
+          dst.mode == RtlMachineMode::kDi && src.children.size() == 2 &&
+          (src.children[0].op == RtlOp::kSignExtend || src.children[0].op == RtlOp::kZeroExtend);
+      if (is_widening && total_clobbers == 1) {
+        // `mulsidi3_internal` / `umulsidi3_internal`
+        // (`config/mips/mips.md:963-967, 1014-1018`): `"=a"`.
+        scratch_classes = {MipsRegClass::kHiloReg};
+      } else if (is_widening && total_clobbers == 2) {
+        // `mulsidi3_64bit` / `umulsidi3_64bit`
+        // (`config/mips/mips.md:974-979, 1025-1030`): `"=l"`, `"=h"`.
+        scratch_classes = {MipsRegClass::kLoReg, MipsRegClass::kHiReg};
+      } else if (total_clobbers == 2) {
+        // `mulsi3_internal` / `muldi3_internal`
+        // (`config/mips/mips.md:848-853, 912-917`): `"=h"`, `"=a"`.
+        scratch_classes = {MipsRegClass::kHiReg, MipsRegClass::kHiloReg};
+      } else if (total_clobbers >= 3) {
+        // `mulsi3_r4000` (`860-866`), `mulsi3_r4650` (`883-889`),
+        // `muldi3_r4000` (`924-930`): `"=h"`, `"=l"`, `"=a"`.
+        scratch_classes = {MipsRegClass::kHiReg, MipsRegClass::kLoReg, MipsRegClass::kHiloReg};
+      }
+    }
+  }
+
+  size_t clobber_idx = 0;
+  for (size_t child_idx = 0; child_idx < parallel_expr.children.size(); ++child_idx) {
+    const RtlExpr& elem = parallel_expr.children[child_idx];
+    if (elem.op != RtlOp::kClobber || elem.children.size() != 1) {
+      continue;
+    }
+    const RtlExpr& inner = elem.children[0];
+    const RegModeInfo mode{inner.mode, inner.raw_mode};
+    const bool is_earlyclobber =
+        clobber_idx < scratch_earlyclobbers.size() && scratch_earlyclobbers[clobber_idx];
+    if (inner.op == RtlOp::kReg && !inner.IsArgPointerReg()) {
+      const int hr = inner.RegNo();
+      const bool is_fixed = (hr == 0 || hr == 1 || hr == 26 || hr == 27 || hr == 28 || hr == 29 ||
+                             hr == 31 || hr == 67);
+      if (hr >= 0 && hr < kFirstPseudoRegister && !is_fixed) {
+        specs.push_back(MipsMatchScratchSpec{
+            .reg_class = RegNoRegClass(hr),
+            .mode = mode,
+            .allocated_hard_reg = hr,
+            .earlyclobber = is_earlyclobber,
+            .parallel_child_idx = child_idx,
+        });
+      }
+    } else if (inner.op == RtlOp::kScratch && clobber_idx < scratch_classes.size() &&
+               scratch_classes[clobber_idx].has_value()) {
+      specs.push_back(MipsMatchScratchSpec{
+          .reg_class = *scratch_classes[clobber_idx],
+          .mode = mode,
+          .allocated_hard_reg = -1,
+          .earlyclobber = is_earlyclobber,
+          .parallel_child_idx = child_idx,
+      });
+    }
+    ++clobber_idx;
+  }
+  return specs;
 }
 
 void CollectUsedPseudoRegsInExpr(const RtlExpr& expr, bool in_mem_addr,
@@ -835,6 +988,1210 @@ bool RegOverlapMentionedP(const RtlExpr& x, const RtlExpr& in, const MipsTargetC
   return ExprRefersToRegRange(regno, endregno, in, mips_cfg);
 }
 
+namespace {
+
+constexpr int kNumMipsRegClasses = 9;
+constexpr int kInitRegClassCost = 10000;
+
+constexpr std::array<int, kNumMipsRegClasses> kMipsRegClassSize = {
+    0,   // NO_REGS
+    32,  // GR_REGS
+    32,  // FP_REGS
+    1,   // HI_REG
+    1,   // LO_REG
+    1,   // HILO_REG
+    2,   // MD_REGS
+    1,   // ST_REGS
+    68,  // ALL_REGS
+};
+
+// Mirrors `CLASS_MAX_NREGS(CLASS, MODE)` (`config/mips/mips.h:1606-1613`).
+int ClassMaxNregs(int cls, const RegModeInfo& info, const MipsTargetConfig& cfg) {
+  const int size = ModeByteSize(info);
+  if (static_cast<MipsRegClass>(cls) == MipsRegClass::kFpRegs) {
+    const int units8 = std::max(1, (size + 7) / 8);
+    return cfg.float_64bit ? units8 : 2 * units8;
+  }
+  const int units_per_word = cfg.gp_64bit ? 8 : 4;
+  return std::max(1, (size + units_per_word - 1) / units_per_word);
+}
+
+// Mirrors `REGISTER_MOVE_COST(FROM, TO)` (`config/mips/mips.h:2914-2925`),
+// preserving GCC 2.7.2's exact line 2923 condition `(FROM) == HILO_REG`.
+int MipsRegisterMoveCost(int from_cls, int to_cls) {
+  const auto f = static_cast<MipsRegClass>(from_cls);
+  const auto t = static_cast<MipsRegClass>(to_cls);
+  if (f == MipsRegClass::kGrRegs && t == MipsRegClass::kGrRegs) {
+    return 2;
+  }
+  if (f == MipsRegClass::kFpRegs && t == MipsRegClass::kFpRegs) {
+    return 2;
+  }
+  if ((f == MipsRegClass::kGrRegs && t == MipsRegClass::kFpRegs) ||
+      (f == MipsRegClass::kFpRegs && t == MipsRegClass::kGrRegs)) {
+    return 4;
+  }
+  if ((f == MipsRegClass::kHiReg || f == MipsRegClass::kLoReg || f == MipsRegClass::kMdRegs ||
+       f == MipsRegClass::kHiloReg) &&
+      t == MipsRegClass::kGrRegs) {
+    return 6;
+  }
+  if ((t == MipsRegClass::kHiReg || t == MipsRegClass::kLoReg || t == MipsRegClass::kMdRegs ||
+       f == MipsRegClass::kHiloReg) &&
+      f == MipsRegClass::kGrRegs) {
+    return 6;
+  }
+  return 12;
+}
+
+struct MipsRegClassTables {
+  std::array<std::array<int, kNumMipsRegClasses>, kNumMipsRegClasses> subunion{};
+  std::array<std::array<int, kNumMipsRegClasses>, kNumMipsRegClasses> move_cost{};
+  std::array<std::array<int, kNumMipsRegClasses>, kNumMipsRegClasses> may_move_cost{};
+};
+
+// Mirrors `regclass.c:236-354` (`init_reg_sets_1`).
+const MipsRegClassTables& GetMipsRegClassTables() {
+  static const MipsRegClassTables* tables = []() {
+    auto* t = new MipsRegClassTables();
+    std::array<HardRegSet, kNumMipsRegClasses> contents{};
+    for (int i = 0; i < kNumMipsRegClasses; ++i) {
+      contents[i] = RegClassContents(static_cast<MipsRegClass>(i));
+    }
+    auto is_subset = [](const HardRegSet& a, const HardRegSet& b) {
+      return (a.lo & ~b.lo) == 0 && ((a.hi & 0xfULL) & ~(b.hi & 0xfULL)) == 0;
+    };
+
+    for (int i = 0; i < kNumMipsRegClasses; ++i) {
+      for (int j = 0; j < kNumMipsRegClasses; ++j) {
+        HardRegSet uni = contents[i];
+        uni.Ior(contents[j]);
+        int best_k = 0;
+        for (int k = 0; k < kNumMipsRegClasses; ++k) {
+          if (is_subset(contents[k], uni) && !is_subset(contents[k], contents[best_k])) {
+            best_k = k;
+          }
+        }
+        t->subunion[i][j] = best_k;
+      }
+    }
+
+    std::array<std::vector<int>, kNumMipsRegClasses> subclasses;
+    for (int i = 1; i < kNumMipsRegClasses; ++i) {
+      for (int j = i + 1; j < kNumMipsRegClasses; ++j) {
+        if (is_subset(contents[i], contents[j])) {
+          subclasses[j].push_back(i);
+        }
+      }
+    }
+
+    for (int i = 0; i < kNumMipsRegClasses; ++i) {
+      for (int j = 0; j < kNumMipsRegClasses; ++j) {
+        int cost = (i == j) ? 2 : MipsRegisterMoveCost(i, j);
+        for (int p2 : subclasses[j]) {
+          if (p2 != i) {
+            cost = std::max(cost, MipsRegisterMoveCost(i, p2));
+          }
+        }
+        for (int p1 : subclasses[i]) {
+          if (p1 != j) {
+            cost = std::max(cost, MipsRegisterMoveCost(p1, j));
+          }
+          for (int p2 : subclasses[j]) {
+            if (p1 != p2) {
+              cost = std::max(cost, MipsRegisterMoveCost(p1, p2));
+            }
+          }
+        }
+        t->move_cost[i][j] = cost;
+        t->may_move_cost[i][j] = is_subset(contents[i], contents[j]) ? 0 : cost;
+      }
+    }
+    return t;
+  }();
+  return *tables;
+}
+
+// Mirrors `mips_char_to_class` (`config/mips/mips.c:3400-3408`).
+int MipsCharToRegClass(char c, const MipsTargetConfig& cfg) {
+  switch (c) {
+    case 'd':
+    case 'y':
+      return static_cast<int>(MipsRegClass::kGrRegs);
+    case 'f':
+      return cfg.soft_float ? static_cast<int>(MipsRegClass::kNoRegs)
+                            : static_cast<int>(MipsRegClass::kFpRegs);
+    case 'h':
+      return static_cast<int>(MipsRegClass::kHiReg);
+    case 'l':
+      return static_cast<int>(MipsRegClass::kLoReg);
+    case 'a':
+      return static_cast<int>(MipsRegClass::kHiloReg);
+    case 'x':
+      return static_cast<int>(MipsRegClass::kMdRegs);
+    case 'z':
+      return static_cast<int>(MipsRegClass::kStRegs);
+    case 'b':
+      return static_cast<int>(MipsRegClass::kAllRegs);
+    default:
+      return static_cast<int>(MipsRegClass::kNoRegs);
+  }
+}
+
+bool IsConstantExpr(const RtlExpr& expr) {
+  switch (expr.op) {
+    case RtlOp::kConstInt:
+    case RtlOp::kConstDouble:
+    case RtlOp::kSymbolRef:
+    case RtlOp::kLabelRef:
+    case RtlOp::kConst:
+    case RtlOp::kHigh:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Mirrors `CONST_OK_FOR_LETTER_P` (`config/mips/mips.h:1510-1525`).
+bool MipsConstOkForLetterP(int64_t val, char c) {
+  const uint64_t uval = static_cast<uint64_t>(val);
+  switch (c) {
+    case 'I':
+      return static_cast<uint64_t>(val + 0x8000) < 0x10000ULL;
+    case 'J':
+      return val == 0;
+    case 'K':
+      return uval < 0x10000ULL;
+    case 'L':
+      return (val & 0x0000ffffLL) == 0 && ((val & ~int64_t{2147483647}) == 0 ||
+                                           (val & ~int64_t{2147483647}) == ~int64_t{2147483647});
+    case 'M':
+      return !MipsConstOkForLetterP(val, 'I') && !MipsConstOkForLetterP(val, 'K') &&
+             !MipsConstOkForLetterP(val, 'L');
+    case 'N':
+      return (val & ~int64_t{0x0000ffff}) == ~int64_t{0x0000ffff};
+    case 'O':
+      return val > 0 && (uval & (uval - 1)) == 0;
+    case 'P':
+      return val != 0 && (val & ~int64_t{0x0000ffff}) == 0;
+    default:
+      return false;
+  }
+}
+
+// Mirrors `simple_memory_operand` (`config/mips/mips.c:520-559`) for `'R'` / `'Q'`.
+bool IsSimpleMemoryOperand(const RtlExpr& op, const MipsTargetConfig& cfg) {
+  if (op.op != RtlOp::kMem || op.children.empty()) {
+    return false;
+  }
+  const int units_per_word = cfg.gp_64bit ? 8 : 4;
+  if (ModeByteSize({op.mode, op.raw_mode}) > units_per_word) {
+    return false;
+  }
+  const RtlExpr& addr = op.children[0];
+  if (addr.op == RtlOp::kReg) {
+    return true;
+  }
+  if (addr.op == RtlOp::kConstInt) {
+    return MipsConstOkForLetterP(addr.int_val, 'I');
+  }
+  if (addr.op == RtlOp::kPlus && addr.children.size() == 2) {
+    const RtlExpr& a0 = addr.children[0];
+    const RtlExpr& a1 = addr.children[1];
+    if (a0.op == RtlOp::kReg && a1.op == RtlOp::kConstInt &&
+        MipsConstOkForLetterP(a1.int_val, 'I')) {
+      return true;
+    }
+    if (a1.op == RtlOp::kReg && a0.op == RtlOp::kConstInt &&
+        MipsConstOkForLetterP(a0.int_val, 'I')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `PREFERRED_RELOAD_CLASS` (`config/mips/mips.h:1561-1570`).
+int MipsPreferredReloadClass(const RegModeInfo& mode, int cls, const MipsTargetConfig& cfg) {
+  if (static_cast<MipsRegClass>(cls) != MipsRegClass::kAllRegs) {
+    return cls;
+  }
+  if (IsFloatOrComplexFloatMode(mode)) {
+    return cfg.soft_float ? static_cast<int>(MipsRegClass::kGrRegs)
+                          : static_cast<int>(MipsRegClass::kFpRegs);
+  }
+  if (IsIntMode(mode) || mode.mode == RtlMachineMode::kNone) {
+    return static_cast<int>(MipsRegClass::kGrRegs);
+  }
+  return cls;
+}
+
+// Mirrors `mips_secondary_reload_class` (`config/mips/mips.c:5582-5629`).
+int MipsSecondaryReloadClass(int cls, const RegModeInfo& mode, const RtlExpr& x, bool in_p) {
+  int regno = -1;
+  if (x.op == RtlOp::kReg) {
+    regno = x.IsArgPointerReg() ? kArgPointerRegnum : x.RegNo();
+  } else if (x.op == RtlOp::kSubreg && !x.children.empty() && x.children[0].op == RtlOp::kReg) {
+    regno = x.children[0].IsArgPointerReg() ? kArgPointerRegnum : x.children[0].RegNo();
+  }
+  const auto c = static_cast<MipsRegClass>(cls);
+  const bool is_gp = (regno >= 0 && regno < kFirstFprRegnum);
+  if (c == MipsRegClass::kHiloReg && regno != 0) {
+    if (!in_p && is_gp && ModeByteSize(mode) <= 4) {
+      return static_cast<int>(MipsRegClass::kNoRegs);
+    }
+    return static_cast<int>(MipsRegClass::kGrRegs);
+  }
+  if (regno == kHiloRegnum) {
+    if (in_p && c == MipsRegClass::kGrRegs && ModeByteSize(mode) <= 4) {
+      return static_cast<int>(MipsRegClass::kNoRegs);
+    }
+    return static_cast<int>(MipsRegClass::kGrRegs);
+  }
+  if (c == MipsRegClass::kHiReg || c == MipsRegClass::kLoReg || c == MipsRegClass::kMdRegs) {
+    return is_gp ? static_cast<int>(MipsRegClass::kNoRegs)
+                 : static_cast<int>(MipsRegClass::kGrRegs);
+  }
+  if (regno == kHiRegnum || regno == kLoRegnum) {
+    return (c == MipsRegClass::kGrRegs) ? static_cast<int>(MipsRegClass::kNoRegs)
+                                        : static_cast<int>(MipsRegClass::kGrRegs);
+  }
+  return static_cast<int>(MipsRegClass::kNoRegs);
+}
+
+// Mirrors `regclass.c:1404-1455` (`copy_cost`).
+int RegclassCopyCost(const RtlExpr& x, const RegModeInfo& mode, int cls, int to_p,
+                     const MipsTargetConfig& cfg, const MipsRegClassTables& tables) {
+  if (x.op == RtlOp::kScratch) {
+    return 0;
+  }
+  cls = MipsPreferredReloadClass(mode, cls, cfg);
+  int sec_cls = static_cast<int>(MipsRegClass::kNoRegs);
+  if (to_p == 1) {
+    sec_cls = MipsSecondaryReloadClass(cls, mode, x, /*in_p=*/true);
+  } else if (to_p == 0) {
+    sec_cls = MipsSecondaryReloadClass(cls, mode, x, /*in_p=*/false);
+  }
+  if (sec_cls != static_cast<int>(MipsRegClass::kNoRegs)) {
+    return tables.move_cost[sec_cls][cls] +
+           RegclassCopyCost(x, mode, sec_cls, /*to_p=*/2, cfg, tables);
+  }
+  const int mem_move_cost = cfg.mem_move_cost_6 ? 6 : 4;
+  if (x.op == RtlOp::kMem || cls == static_cast<int>(MipsRegClass::kNoRegs)) {
+    return mem_move_cost;
+  }
+  if (x.op == RtlOp::kReg) {
+    const int regno = x.IsArgPointerReg() ? kArgPointerRegnum : x.RegNo();
+    return tables.move_cost[static_cast<int>(RegNoRegClass(regno))][cls];
+  }
+  return 2;
+}
+
+struct RegclassCosts {
+  std::array<int, kNumMipsRegClasses> cost{};
+  int mem_cost = 0;
+};
+
+// Mirrors `regclass.c:1467-1613` (`record_address_regs`) on MIPS
+// (`MAX_REGS_PER_ADDRESS == 1`, `BASE_REG_CLASS == GR_REGS`, `INDEX_REG_CLASS == NO_REGS`).
+void RecordAddressRegs(const RtlExpr& x, int cls, int scale, const MipsTargetConfig& cfg,
+                       const MipsRegClassTables& tables,
+                       absl::btree_map<int, RegclassCosts>* costs) {
+  switch (x.op) {
+    case RtlOp::kConstInt:
+    case RtlOp::kConst:
+    case RtlOp::kCc0:
+    case RtlOp::kPc:
+    case RtlOp::kSymbolRef:
+    case RtlOp::kLabelRef:
+      return;
+    case RtlOp::kPlus:
+      if (!x.children.empty()) {
+        const RtlExpr* arg0 = &x.children[0];
+        if (arg0->op == RtlOp::kSubreg && !arg0->children.empty()) {
+          arg0 = &arg0->children[0];
+        }
+        RecordAddressRegs(*arg0, cls, scale, cfg, tables, costs);
+      }
+      return;
+    case RtlOp::kReg:
+      if (!x.IsArgPointerReg() && x.RegNo() >= kFirstPseudoRegister) {
+        const int mem_move_cost = cfg.mem_move_cost_6 ? 6 : 4;
+        RegclassCosts& pp = (*costs)[x.RegNo()];
+        pp.mem_cost += (mem_move_cost * scale) / 2;
+        for (int c = 0; c < kNumMipsRegClasses; ++c) {
+          pp.cost[c] += (tables.may_move_cost[c][cls] * scale) / 2;
+        }
+      }
+      return;
+    default:
+      for (const RtlExpr& ch : x.children) {
+        RecordAddressRegs(ch, cls, scale, cfg, tables, costs);
+      }
+      return;
+  }
+}
+
+struct RegclassInsnDesc {
+  int n_alts = 0;
+  std::vector<const RtlExpr*> ops;
+  std::vector<RegModeInfo> modes;
+  std::vector<std::string> constraints;
+};
+
+int CountConstraintAlternatives(const std::string& c) {
+  int alts = 1;
+  for (char ch : c) {
+    if (ch == ',') {
+      ++alts;
+    }
+  }
+  return alts;
+}
+
+// Extracts operand expressions and GCC 2.7.2 `config/mips/mips.md` constraint
+// strings for any instruction touching a float/complex-float pseudo (directly
+// or via `SUBREG`).
+bool ExtractMipsInsnRegclassDesc(const RtlPatternAndNotes& pn, const MipsTargetConfig& cfg,
+                                 RegclassInsnDesc* desc) {
+  const RtlExpr& pat = pn.pattern;
+  const RtlExpr* sset = SingleSet(pn);
+
+  if (sset != nullptr && sset->children.size() == 2) {
+    const RtlExpr& dst = sset->children[0];
+    const RtlExpr& src = sset->children[1];
+    const RegModeInfo dst_mode{dst.mode, dst.raw_mode};
+    const RegModeInfo src_mode{src.mode, src.raw_mode};
+
+    // Plain moves (`movsf_internal*`, `movdf_internal*`, `movsi_internal2`,
+    // `movdi`/`movhi`/`movqi`).
+    const bool is_move_rhs = src.op == RtlOp::kReg || src.op == RtlOp::kSubreg ||
+                             src.op == RtlOp::kMem || IsConstantExpr(src);
+    if (is_move_rhs) {
+      desc->ops = {&dst, &src};
+      desc->modes = {dst_mode, dst_mode};
+      if (dst.mode == RtlMachineMode::kSf) {
+        if (!cfg.soft_float) {
+          // `movsf_internal1` (`config/mips/mips.md:3449-3451`).
+          desc->constraints = {"=f,f,f,f,R,m,*f,*d,*d,*d,*d,*R,*m",
+                               "f,G,R,Fm,fG,fG,*d,*f,*G*d,*R,*F*m,*d,*d"};
+        } else {
+          // `movsf_internal2` (`config/mips/mips.md:3463-3465`).
+          desc->constraints = {"=d,d,d,R,m", "Gd,R,Fm,d,d"};
+        }
+      } else if (dst.mode == RtlMachineMode::kDf) {
+        if (!cfg.soft_float && !cfg.single_float) {
+          if (cfg.float_64bit && !cfg.gp_64bit) {
+            // `movdf_internal1a` (`config/mips/mips.md:3511-3513`).
+            desc->constraints = {"=f,f,R,R,o,o,f,*d,*d,*d,*o,*R", "f,o,f,G,f,G,F,*F,*o,*R,*d,*d"};
+          } else {
+            // `movdf_internal1` (`config/mips/mips.md:3497-3499`).
+            desc->constraints = {"=f,f,f,R,o,f,*f,*d,*d,*d,*d,*R,*o",
+                                 "f,R,o,fG,fG,F,*d,*f,*d*G,*R,*o*F,*d,*d"};
+          }
+        } else {
+          // `movdf_internal2` (`config/mips/mips.md:3527-3529`).
+          desc->constraints = {"=d,d,d,R,o", "dG,R,oF,d,d"};
+        }
+      } else if (dst.mode == RtlMachineMode::kDi) {
+        if (!cfg.gp_64bit) {
+          // `movdi_internal` (`config/mips/mips.md:3037-3039`).
+          desc->constraints = {"=d,d,d,d,R,o,*d,*x", "d,iF,R,o,d,d,*x,*d"};
+        } else {
+          // `movdi_internal2` (`config/mips/mips.md:3061-3063`).
+          desc->constraints = {"=d,d,d,d,d,d,R,m,*d,*x,*a", "d,S,IKL,Mnis,R,m,dJ,dJ,*x,*d,*I"};
+        }
+      } else if (IsIntMode(dst_mode)) {
+        // `movsi_internal2` (`config/mips/mips.md:3290-3292`) and equivalent
+        // `QI`/`HI` move constraints (all non-`*` reg alternatives are `GR_REGS`).
+        desc->constraints = {"=d,d,d,d,d,d,R,m,*d,*z,*x,*d,*x,*d",
+                             "d,S,IKL,Mnis,R,m,dJ,dJ,*z,*d,I,*x,*d,*a"};
+      } else {
+        return false;
+      }
+      desc->n_alts = CountConstraintAlternatives(desc->constraints[0]);
+      return true;
+    }
+
+    // `fix_trunc{df,sf}{si,di}2` (`config/mips/mips.md:2485-2574`).
+    if ((src.op == RtlOp::kFix || src.op == RtlOp::kUnsignedFix) && src.children.size() == 1) {
+      desc->ops = {&dst, &src.children[0]};
+      desc->modes = {dst_mode, {src.children[0].mode, src.children[0].raw_mode}};
+      desc->constraints = {"=d,*f,R,o", "f,*f,f,f"};
+      desc->n_alts = 4;
+      return true;
+    }
+
+    // `float{si,di}{sf,df}2` (`config/mips/mips.md:2595-2649`).
+    if ((src.op == RtlOp::kFloat || src.op == RtlOp::kUnsignedFloat) && src.children.size() == 1) {
+      desc->ops = {&dst, &src.children[0]};
+      desc->modes = {dst_mode, {src.children[0].mode, src.children[0].raw_mode}};
+      desc->constraints = {"=f,f,f", "d,R,m"};
+      desc->n_alts = 3;
+      return true;
+    }
+
+    // Pure FP unary (`abs`, `neg`, `sqrt`, `float_extend`, `float_truncate`).
+    if ((src.op == RtlOp::kFloatExtend || src.op == RtlOp::kFloatTruncate ||
+         src.op == RtlOp::kSqrt ||
+         ((src.op == RtlOp::kAbs || src.op == RtlOp::kNeg) &&
+          IsFloatOrComplexFloatMode(dst_mode))) &&
+        src.children.size() == 1) {
+      desc->ops = {&dst, &src.children[0]};
+      desc->modes = {dst_mode, {src.children[0].mode, src.children[0].raw_mode}};
+      desc->constraints = {"=f", "f"};
+      desc->n_alts = 1;
+      return true;
+    }
+
+    // Pure FP binary (`add`, `sub`, `mul`, `div` in float mode).
+    if (IsFloatOrComplexFloatMode(dst_mode) &&
+        (src.op == RtlOp::kPlus || src.op == RtlOp::kMinus || src.op == RtlOp::kMult ||
+         src.op == RtlOp::kDiv) &&
+        src.children.size() == 2) {
+      desc->ops = {&dst, &src.children[0], &src.children[1]};
+      desc->modes = {dst_mode,
+                     {src.children[0].mode, src.children[0].raw_mode},
+                     {src.children[1].mode, src.children[1].raw_mode}};
+      desc->constraints = {"=f", "f", "f"};
+      desc->n_alts = 1;
+      return true;
+    }
+
+    // FP compare (`seq_df`..`sge_sf`, `config/mips/mips.md:5574-5776`).
+    if ((src.op == RtlOp::kEq || src.op == RtlOp::kNe || src.op == RtlOp::kLt ||
+         src.op == RtlOp::kLe || src.op == RtlOp::kGt || src.op == RtlOp::kGe) &&
+        src.children.size() == 2 &&
+        (IsFpCcMode(src_mode) ||
+         IsFloatOrComplexFloatMode({src.children[0].mode, src.children[0].raw_mode}))) {
+      desc->ops = {&src.children[0], &src.children[1]};
+      desc->modes = {{src.children[0].mode, src.children[0].raw_mode},
+                     {src.children[1].mode, src.children[1].raw_mode}};
+      desc->constraints = {"f", "f"};
+      desc->n_alts = 1;
+      return true;
+    }
+
+    // MIPS IV FP conditional move (`config/mips/mips.md:6521-6570`).
+    if (IsFloatOrComplexFloatMode(dst_mode) && src.op == RtlOp::kIfThenElse &&
+        src.children.size() == 3) {
+      desc->ops = {&dst, &src.children[1], &src.children[2]};
+      desc->modes = {dst_mode, dst_mode, dst_mode};
+      desc->constraints = {"=f,f", "f,0", "0,f"};
+      desc->n_alts = 2;
+      return true;
+    }
+
+    // MD-class output patterns (`config/mips/mips.md:848-1146`):
+    // - `smul{si,di}3_highpart` / `umul{si,di}3_highpart` (`986-1072`): `"=h"`.
+    // - `mulsidi3_internal` / `umulsidi3_internal` (`963-968, 1014-1019`): `"=x"`.
+    // - `mulsidi3_64bit` / `umulsidi3_64bit` (`974-980, 1025-1031`): `"=a"`.
+    // - `mul{si,di}3_internal` (`848-854, 912-918`, 3-element `PARALLEL`): `"=l"`.
+    // - `madsi` (`1082-1088`): `"+l"`, `maddi`/`umaddi` (`1095-1146`): `"+x"`/`"+a"`.
+    auto unwrap_extend = [](const RtlExpr& e) -> const RtlExpr& {
+      if ((e.op == RtlOp::kSignExtend || e.op == RtlOp::kZeroExtend) && !e.children.empty()) {
+        return e.children[0];
+      }
+      return e;
+    };
+    if (src.op == RtlOp::kTruncate && src.children.size() == 1 &&
+        src.children[0].op == RtlOp::kLshiftrt && src.children[0].children.size() == 2 &&
+        src.children[0].children[0].op == RtlOp::kMult &&
+        src.children[0].children[0].children.size() == 2) {
+      const RtlExpr& m0 = unwrap_extend(src.children[0].children[0].children[0]);
+      const RtlExpr& m1 = unwrap_extend(src.children[0].children[0].children[1]);
+      desc->ops = {&dst, &m0, &m1};
+      desc->modes = {dst_mode, {m0.mode, m0.raw_mode}, {m1.mode, m1.raw_mode}};
+      desc->constraints = {"=h", "d", "d"};
+      desc->n_alts = 1;
+      return true;
+    }
+    if (dst.mode == RtlMachineMode::kDi && src.op == RtlOp::kMult &&
+        src.mode == RtlMachineMode::kDi && src.children.size() == 2 &&
+        (src.children[0].op == RtlOp::kSignExtend || src.children[0].op == RtlOp::kZeroExtend)) {
+      const RtlExpr& m0 = unwrap_extend(src.children[0]);
+      const RtlExpr& m1 = unwrap_extend(src.children[1]);
+      desc->ops = {&dst, &m0, &m1};
+      desc->modes = {dst_mode, {m0.mode, m0.raw_mode}, {m1.mode, m1.raw_mode}};
+      desc->constraints = {cfg.gp_64bit ? "=a" : "=x", "d", "d"};
+      desc->n_alts = 1;
+      return true;
+    }
+    if (pat.op == RtlOp::kParallel && pat.children.size() == 3 && src.op == RtlOp::kMult &&
+        src.children.size() == 2 && pat.children[1].op == RtlOp::kClobber &&
+        pat.children[2].op == RtlOp::kClobber &&
+        (dst.mode != RtlMachineMode::kDi || cfg.gp_64bit)) {
+      desc->ops = {&dst, &src.children[0], &src.children[1]};
+      desc->modes = {dst_mode,
+                     {src.children[0].mode, src.children[0].raw_mode},
+                     {src.children[1].mode, src.children[1].raw_mode}};
+      desc->constraints = {"=l", "d", "d"};
+      desc->n_alts = 1;
+      return true;
+    }
+    if (pat.op == RtlOp::kParallel && src.op == RtlOp::kPlus && src.children.size() == 2 &&
+        src.children[0].op == RtlOp::kMult && src.children[0].children.size() == 2) {
+      const RtlExpr& m0 = unwrap_extend(src.children[0].children[0]);
+      const RtlExpr& m1 = unwrap_extend(src.children[0].children[1]);
+      desc->ops = {&dst, &m0, &m1};
+      desc->modes = {dst_mode, {m0.mode, m0.raw_mode}, {m1.mode, m1.raw_mode}};
+      const char* dst_c = (dst.mode == RtlMachineMode::kSi) ? "+l" : (cfg.gp_64bit ? "+a" : "+x");
+      desc->constraints = {dst_c, "d", "d"};
+      desc->n_alts = 1;
+      return true;
+    }
+
+    // General integer ALU / shift / compare / extend / bitfield instruction
+    // (relevant whenever a float or MD pseudo appears directly or via `SUBREG`):
+    // every register operand in MIPS integer patterns uses `"d"` (`GR_REGS`).
+    if (!IsFloatOrComplexFloatMode(dst_mode)) {
+      if (dst.op == RtlOp::kReg || dst.op == RtlOp::kSubreg) {
+        desc->ops.push_back(&dst);
+        desc->modes.push_back(dst_mode);
+        desc->constraints.push_back("=d");
+      }
+      auto collect_int_inputs = [&](const auto& self, const RtlExpr& e) -> void {
+        if (e.op == RtlOp::kReg || e.op == RtlOp::kSubreg) {
+          desc->ops.push_back(&e);
+          desc->modes.push_back({e.mode, e.raw_mode});
+          desc->constraints.push_back("d");
+          return;
+        }
+        if (e.op == RtlOp::kMem) {
+          desc->ops.push_back(&e);
+          desc->modes.push_back({e.mode, e.raw_mode});
+          desc->constraints.push_back("m");
+          return;
+        }
+        for (const RtlExpr& ch : e.children) {
+          self(self, ch);
+        }
+      };
+      collect_int_inputs(collect_int_inputs, src);
+      if (!desc->ops.empty()) {
+        desc->n_alts = 1;
+        return true;
+      }
+    }
+  }
+
+  // Fallback for multi-SET `PARALLEL` or compare-and-branch touching a float
+  // pseudo via integer `SUBREG`: register operands default to `"d"` (`GR_REGS`)
+  // for integer modes and `"f"` (`FP_REGS`) for float modes.
+  auto collect_fallback = [&](const auto& self, const RtlExpr& e, bool is_dst) -> void {
+    if (e.op == RtlOp::kSet && e.children.size() == 2) {
+      self(self, e.children[0], /*is_dst=*/true);
+      self(self, e.children[1], /*is_dst=*/false);
+      return;
+    }
+    if (e.op == RtlOp::kClobber) {
+      return;
+    }
+    if (e.op == RtlOp::kReg || e.op == RtlOp::kSubreg) {
+      const RegModeInfo m{e.mode, e.raw_mode};
+      const bool use_fp = IsFloatOrComplexFloatMode(m) && !cfg.soft_float &&
+                          (!cfg.single_float || m.mode != RtlMachineMode::kDf);
+      desc->ops.push_back(&e);
+      desc->modes.push_back(m);
+      desc->constraints.push_back(is_dst ? (use_fp ? "=f" : "=d") : (use_fp ? "f" : "d"));
+      return;
+    }
+    if (e.op == RtlOp::kMem) {
+      desc->ops.push_back(&e);
+      desc->modes.push_back({e.mode, e.raw_mode});
+      desc->constraints.push_back(is_dst ? "=m" : "m");
+      return;
+    }
+    for (const RtlExpr& ch : e.children) {
+      self(self, ch, /*is_dst=*/false);
+    }
+  };
+  collect_fallback(collect_fallback, pat, /*is_dst=*/false);
+  if (!desc->ops.empty()) {
+    desc->n_alts = 1;
+    return true;
+  }
+  return false;
+}
+
+// Mirrors `regclass.c:1008-1355` (`record_reg_classes`) + `regclass.c:853-907`.
+void RecordRegClassesForInsn(const RegclassInsnDesc& desc, const RtlPatternAndNotes& pn,
+                             int loop_cost, const MipsTargetConfig& cfg,
+                             const MipsRegClassTables& tables,
+                             const absl::btree_map<int, int>* pref_pass0,
+                             absl::btree_map<int, RegclassCosts>* costs) {
+  const size_t n_ops = desc.ops.size();
+  if (n_ops == 0 || desc.n_alts <= 0) {
+    return;
+  }
+
+  std::vector<const RtlExpr*> ops(n_ops);
+  std::vector<RegclassCosts> op_costs(n_ops);
+  for (size_t i = 0; i < n_ops; ++i) {
+    op_costs[i].mem_cost = kInitRegClassCost;
+    op_costs[i].cost.fill(kInitRegClassCost);
+    const RtlExpr* op = desc.ops[i];
+    // `regclass.c:857-858`: unwrap `SUBREG` to inner `REG`.
+    if (op->op == RtlOp::kSubreg && !op->children.empty()) {
+      op = &op->children[0];
+    }
+    ops[i] = op;
+    // `regclass.c:860-862`: record `MEM` address registers in `BASE_REG_CLASS`.
+    if (op->op == RtlOp::kMem && !op->children.empty()) {
+      RecordAddressRegs(op->children[0], static_cast<int>(MipsRegClass::kGrRegs), loop_cost * 2,
+                        cfg, tables, costs);
+    }
+  }
+
+  enum class OpType { kRead, kWrite, kReadWrite };
+  std::vector<OpType> op_types(n_ops, OpType::kRead);
+  std::vector<size_t> c_pos(n_ops, 0);
+  const int mem_move_cost = cfg.mem_move_cost_6 ? 6 : 4;
+
+  auto is_pseudo = [](const RtlExpr* e) {
+    return e->op == RtlOp::kReg && !e->IsArgPointerReg() && e->RegNo() >= kFirstPseudoRegister;
+  };
+  auto hard_reg_fits_class = [&](const RtlExpr* e, int cls) {
+    if (e->op != RtlOp::kReg || is_pseudo(e)) {
+      return false;
+    }
+    const int regno = e->IsArgPointerReg() ? kArgPointerRegnum : e->RegNo();
+    const HardRegSet cls_bits = RegClassContents(static_cast<MipsRegClass>(cls));
+    const int nregs = HardRegnoNregs(regno, {e->mode, e->raw_mode}, cfg);
+    for (int k = 0; k < nregs; ++k) {
+      if (!cls_bits.TestBit(regno + k)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  for (int alt = 0; alt < desc.n_alts; ++alt) {
+    std::vector<RegclassCosts> this_op_costs(n_ops);
+    std::vector<int> classes(n_ops, static_cast<int>(MipsRegClass::kNoRegs));
+    bool alt_fail = false;
+    int alt_cost = 0;
+
+    for (size_t i = 0; i < n_ops; ++i) {
+      const std::string& cstr = desc.constraints[i];
+      size_t p = c_pos[i];
+      const RtlExpr* op = ops[i];
+      const RegModeInfo& mode = desc.modes[i];
+      int allows_mem = 0;
+      bool win = false;
+
+      if (p >= cstr.size()) {
+        if (is_pseudo(op)) {
+          this_op_costs[i] = RegclassCosts{};
+        }
+        continue;
+      }
+      if (cstr[p] == '%') {
+        ++p;
+      }
+
+      // Matching-operand constraint (`regclass.c:1064-1122`).
+      if (p < cstr.size() && cstr[p] >= '0' && cstr[p] < static_cast<char>('0' + i) &&
+          (p + 1 >= cstr.size() || cstr[p + 1] == ',')) {
+        const size_t j = static_cast<size_t>(cstr[p] - '0');
+        classes[i] = classes[j];
+        if (!is_pseudo(op)) {
+          if (*ops[j] == *op) {
+            win = true;
+          } else if (classes[j] != static_cast<int>(MipsRegClass::kNoRegs)) {
+            alt_cost += RegclassCopyCost(*op, mode, classes[j], /*to_p=*/1, cfg, tables);
+            win = true;
+          }
+        } else if (!is_pseudo(ops[j])) {
+          if (classes[j] == static_cast<int>(MipsRegClass::kNoRegs)) {
+            alt_fail = true;
+          } else {
+            alt_cost += RegclassCopyCost(*ops[j], mode, classes[j], /*to_p=*/1, cfg, tables);
+          }
+        } else {
+          this_op_costs[i] = this_op_costs[j];
+          bool has_dead = false;
+          for (const RtlRegNote& note : pn.reg_notes) {
+            if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kReg &&
+                !note.datum.IsArgPointerReg() && note.datum.RegNo() == op->RegNo()) {
+              has_dead = true;
+              break;
+            }
+          }
+          if (op->RegNo() != ops[j]->RegNo() && !has_dead) {
+            alt_cost += 2;
+          }
+          while (p < cstr.size() && cstr[p++] != ',') {
+          }
+          c_pos[i] = p;
+          continue;
+        }
+      }
+
+      classes[i] = static_cast<int>(MipsRegClass::kNoRegs);
+      while (p < cstr.size()) {
+        const char c = cstr[p++];
+        if (c == ',') {
+          break;
+        }
+        switch (c) {
+          case '=':
+            op_types[i] = OpType::kWrite;
+            break;
+          case '+':
+            op_types[i] = OpType::kReadWrite;
+            break;
+          case '*':
+            // `regclass.c:1140-1143`: ignore next constraint letter for regclass!
+            if (p < cstr.size()) {
+              ++p;
+            }
+            break;
+          case '%':
+          case '?':
+          case '!':
+          case '#':
+          case '&':
+          case '0':
+          case '1':
+          case '2':
+          case '3':
+          case '4':
+          case 'p':
+            break;
+          case 'm':
+          case 'o':
+          case 'V':
+            allows_mem = 1;
+            if (op->op == RtlOp::kMem) {
+              win = true;
+            }
+            break;
+          case 'E':
+          case 'F':
+            if (op->op == RtlOp::kConstDouble) {
+              win = true;
+            }
+            break;
+          case 'G':
+            // `CONST_DOUBLE_OK_FOR_LETTER_P`: floating-point 0
+            // (`config/mips/mips.h:1534-1536`).
+            if (op->op == RtlOp::kConstDouble && !op->extra_ints.empty() &&
+                std::all_of(op->extra_ints.begin(), op->extra_ints.end(),
+                            [](int64_t w) { return w == 0; })) {
+              win = true;
+            }
+            break;
+          case 's':
+            if (op->op == RtlOp::kConstInt ||
+                (op->op == RtlOp::kConstDouble && op->mode == RtlMachineMode::kNone)) {
+              break;
+            }
+            if (IsConstantExpr(*op)) {
+              win = true;
+            }
+            break;
+          case 'i':
+            if (IsConstantExpr(*op)) {
+              win = true;
+            }
+            break;
+          case 'n':
+            if (op->op == RtlOp::kConstInt ||
+                (op->op == RtlOp::kConstDouble && op->mode == RtlMachineMode::kNone)) {
+              win = true;
+            }
+            break;
+          case 'I':
+          case 'J':
+          case 'K':
+          case 'L':
+          case 'M':
+          case 'N':
+          case 'O':
+          case 'P':
+            if (op->op == RtlOp::kConstInt && MipsConstOkForLetterP(op->int_val, c)) {
+              win = true;
+            }
+            break;
+          case 'X':
+            win = true;
+            break;
+          case 'Q':
+            if (op->op == RtlOp::kMem && !IsSimpleMemoryOperand(*op, cfg)) {
+              win = true;
+            }
+            break;
+          case 'R':
+            if (IsSimpleMemoryOperand(*op, cfg)) {
+              win = true;
+            }
+            break;
+          case 'S':
+            break;
+          case 'g':
+            if (op->op == RtlOp::kMem || IsConstantExpr(*op)) {
+              win = true;
+            }
+            allows_mem = 1;
+            classes[i] = tables.subunion[classes[i]][static_cast<int>(MipsRegClass::kGrRegs)];
+            break;
+          case 'r':
+            classes[i] = tables.subunion[classes[i]][static_cast<int>(MipsRegClass::kGrRegs)];
+            break;
+          default:
+            classes[i] = tables.subunion[classes[i]][MipsCharToRegClass(c, cfg)];
+            break;
+        }
+      }
+      c_pos[i] = p;
+
+      if (is_pseudo(op)) {
+        if (classes[i] == static_cast<int>(MipsRegClass::kNoRegs)) {
+          alt_fail = true;
+        } else {
+          for (int c = 0; c < kNumMipsRegClasses; ++c) {
+            this_op_costs[i].cost[c] = tables.may_move_cost[c][classes[i]];
+          }
+          this_op_costs[i].mem_cost = mem_move_cost - allows_mem;
+          if (pref_pass0 != nullptr) {
+            const auto pref_it = pref_pass0->find(op->RegNo());
+            const int pcls = (pref_it != pref_pass0->end())
+                                 ? pref_it->second
+                                 : static_cast<int>(MipsRegClass::kGrRegs);
+            alt_cost += tables.may_move_cost[pcls][classes[i]];
+          }
+        }
+      } else if (win || hard_reg_fits_class(op, classes[i])) {
+        // Zero cost for this operand in this alternative.
+      } else if (classes[i] != static_cast<int>(MipsRegClass::kNoRegs)) {
+        if (op_types[i] != OpType::kWrite) {
+          alt_cost += RegclassCopyCost(*op, mode, classes[i], /*to_p=*/1, cfg, tables);
+        }
+        if (op_types[i] != OpType::kRead) {
+          alt_cost += RegclassCopyCost(*op, mode, classes[i], /*to_p=*/0, cfg, tables);
+        }
+      } else if (IsConstantExpr(*op) && allows_mem != 0) {
+        alt_cost += mem_move_cost;
+      } else {
+        alt_fail = true;
+      }
+    }
+
+    if (alt_fail) {
+      continue;
+    }
+
+    for (size_t i = 0; i < n_ops; ++i) {
+      if (is_pseudo(ops[i])) {
+        const int scale = 1 + (op_types[i] == OpType::kReadWrite ? 1 : 0);
+        op_costs[i].mem_cost =
+            std::min(op_costs[i].mem_cost, (this_op_costs[i].mem_cost + alt_cost) * scale);
+        for (int c = 0; c < kNumMipsRegClasses; ++c) {
+          op_costs[i].cost[c] =
+              std::min(op_costs[i].cost[c], (this_op_costs[i].cost[c] + alt_cost) * scale);
+        }
+      }
+    }
+  }
+
+  // `regclass.c:1361-1395`: if this insn is a single set copying operand 1 to
+  // operand 0 and one is a pseudo while the other is a hard reg (or pass-0
+  // pseudo) whose register class size equals `CLASS_MAX_NREGS(cls, mode)`,
+  // give that class cost `-1`.
+  const RtlExpr* sset = SingleSet(pn);
+  if (sset != nullptr && sset->children.size() == 2 && n_ops >= 2 && ops[0] == &sset->children[0] &&
+      ops[1] == &sset->children[1] && ops[0]->op == RtlOp::kReg && ops[1]->op == RtlOp::kReg) {
+    for (size_t i = 0; i <= 1; ++i) {
+      if (!is_pseudo(ops[i])) {
+        continue;
+      }
+      const RtlExpr* other = ops[1 - i];
+      const int other_regno = other->IsArgPointerReg() ? kArgPointerRegnum : other->RegNo();
+      const RegModeInfo other_mode{other->mode, other->raw_mode};
+      if (other_regno >= kFirstPseudoRegister) {
+        if (pref_pass0 != nullptr) {
+          if (auto pref_it = pref_pass0->find(other_regno); pref_it != pref_pass0->end()) {
+            const int pcls = pref_it->second;
+            if (pcls > 0 && pcls < kNumMipsRegClasses &&
+                kMipsRegClassSize[pcls] == ClassMaxNregs(pcls, other_mode, cfg)) {
+              op_costs[i].cost[pcls] = -1;
+            }
+          }
+        }
+      } else if (other_regno >= 0) {
+        const int nregs = HardRegnoNregs(other_regno, other_mode, cfg);
+        for (int c = 1; c < kNumMipsRegClasses; ++c) {
+          const HardRegSet cbits = RegClassContents(static_cast<MipsRegClass>(c));
+          if (!cbits.TestBit(other_regno) ||
+              kMipsRegClassSize[c] != ClassMaxNregs(c, other_mode, cfg)) {
+            continue;
+          }
+          if (kMipsRegClassSize[c] == 1) {
+            op_costs[i].cost[c] = -1;
+          } else {
+            bool all_in = true;
+            for (int nr = 0; nr < nregs; ++nr) {
+              if (!cbits.TestBit(other_regno + nr)) {
+                all_in = false;
+                break;
+              }
+            }
+            if (all_in) {
+              op_costs[i].cost[c] = -1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i < n_ops; ++i) {
+    if (is_pseudo(ops[i])) {
+      RegclassCosts& acc = (*costs)[ops[i]->RegNo()];
+      acc.mem_cost += op_costs[i].mem_cost * loop_cost;
+      for (int c = 0; c < kNumMipsRegClasses; ++c) {
+        acc.cost[c] += op_costs[i].cost[c] * loop_cost;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+absl::btree_map<int, PseudoRegClassChoice> ComputeMipsFloatPseudoRegClassesImpl(
+    const RtlControlFlowGraph& liveness_cfg, const MipsTargetConfig& mips_cfg,
+    const absl::btree_map<int, RegModeInfo>& pseudo_modes,
+    std::vector<std::vector<std::optional<RtlPatternAndNotes>>>* pre_parsed_blocks) {
+  absl::btree_map<int, RegModeInfo> tracked_pseudos;
+  for (const auto& [regno, info] : pseudo_modes) {
+    if (regno >= kFirstPseudoRegister && IsFloatOrComplexFloatMode(info)) {
+      tracked_pseudos.emplace(regno, info);
+    }
+  }
+
+  auto track_pseudo = [&](int regno, const RegModeInfo& fallback_mode) {
+    if (regno < kFirstPseudoRegister) {
+      return;
+    }
+    auto it = pseudo_modes.find(regno);
+    const RegModeInfo& info = (it != pseudo_modes.end()) ? it->second : fallback_mode;
+    if (!IsFpCcMode(info)) {
+      tracked_pseudos.try_emplace(regno, info);
+    }
+  };
+
+  struct ParsedInsnEntry {
+    RtlPatternAndNotes pn;
+    std::optional<RtlLoopNoteKind> loop_note;
+    bool touches_tracked_pseudo = false;
+  };
+  std::vector<ParsedInsnEntry> parsed_insns;
+  for (size_t b = 0; b < liveness_cfg.rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& blk = liveness_cfg.rpo_blocks[b];
+    const bool use_pre = (pre_parsed_blocks != nullptr && b < pre_parsed_blocks->size() &&
+                          (*pre_parsed_blocks)[b].size() == blk.instructions.size());
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      const std::string& insn_str = blk.instructions[i];
+      ParsedInsnEntry entry;
+      entry.loop_note = ParseRtlLoopNoteKind(insn_str);
+      if (use_pre) {
+        if (!(*pre_parsed_blocks)[b][i].has_value()) {
+          if (entry.loop_note.has_value()) {
+            parsed_insns.push_back(std::move(entry));
+          }
+          continue;
+        }
+        entry.pn = std::move(*(*pre_parsed_blocks)[b][i]);
+      } else {
+        absl::StatusOr<RtlPatternAndNotes> parsed = ParsePatternAndNotes(insn_str);
+        if (!parsed.ok()) {
+          if (entry.loop_note.has_value()) {
+            parsed_insns.push_back(std::move(entry));
+          }
+          continue;
+        }
+        entry.pn = *std::move(parsed);
+      }
+
+      // Discover integer pseudos competing with non-`GR_REGS` constraints:
+      // 1. Float-mode `SUBREG`s (e.g. `(subreg:SF (reg:SI p) 0)` in `movsf_internal1`).
+      // 2. MD-class outputs (`smul*highpart`, `mul*3_internal`, `mulsidi3*`, `mad*`).
+      // 3. Direct copies to/from `$hi`/`$lo`/`$hilo` (`64..66`).
+      entry.pn.pattern.Visit([&](const RtlExpr& e) {
+        if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
+            !e.children[0].IsArgPointerReg() && IsFloatOrComplexFloatMode({e.mode, e.raw_mode})) {
+          track_pseudo(e.children[0].RegNo(), {e.children[0].mode, e.children[0].raw_mode});
+        }
+      });
+      absl::btree_map<int, MipsRegClass> single_md;
+      CollectSingleRegMdOutputClasses(entry.pn.pattern, mips_cfg, &single_md);
+      for (const auto& [regno, _] : single_md) {
+        track_pseudo(regno, {RtlMachineMode::kSi, ""});
+      }
+      absl::btree_set<int> di_mult_dests;
+      CollectDiMultDestRegs(entry.pn.pattern, &di_mult_dests, nullptr);
+      for (int regno : di_mult_dests) {
+        track_pseudo(regno, {RtlMachineMode::kDi, ""});
+      }
+      if (const RtlExpr* sset = SingleSet(entry.pn);
+          sset != nullptr && sset->children.size() == 2) {
+        const RtlExpr& d = sset->children[0];
+        const RtlExpr& s = sset->children[1];
+        if (entry.pn.pattern.op == RtlOp::kParallel && s.op == RtlOp::kPlus &&
+            !s.children.empty() && s.children[0].op == RtlOp::kMult && d.op == RtlOp::kReg &&
+            !d.IsArgPointerReg()) {
+          track_pseudo(d.RegNo(), {d.mode, d.raw_mode});
+        }
+        if (d.op == RtlOp::kReg && s.op == RtlOp::kReg && !d.IsArgPointerReg() &&
+            !s.IsArgPointerReg()) {
+          const int dr = d.RegNo();
+          const int sr = s.RegNo();
+          if (dr >= kFirstPseudoRegister && sr >= kHiRegnum && sr <= kHiloRegnum) {
+            track_pseudo(dr, {d.mode, d.raw_mode});
+          } else if (sr >= kFirstPseudoRegister && dr >= kHiRegnum && dr <= kHiloRegnum) {
+            track_pseudo(sr, {s.mode, s.raw_mode});
+          }
+        }
+      }
+
+      parsed_insns.push_back(std::move(entry));
+    }
+  }
+
+  absl::btree_map<int, PseudoRegClassChoice> result;
+  if (tracked_pseudos.empty()) {
+    return result;
+  }
+
+  std::vector<ParsedInsnEntry> flat_insns;
+  for (ParsedInsnEntry& entry : parsed_insns) {
+    if (!entry.loop_note.has_value()) {
+      entry.pn.pattern.Visit([&](const RtlExpr& e) {
+        if (e.op == RtlOp::kReg && !e.IsArgPointerReg() && tracked_pseudos.contains(e.RegNo())) {
+          entry.touches_tracked_pseudo = true;
+        }
+      });
+    }
+    if (entry.loop_note.has_value() || entry.touches_tracked_pseudo) {
+      flat_insns.push_back(std::move(entry));
+    }
+  }
+
+  const MipsRegClassTables& tables = GetMipsRegClassTables();
+  const int mem_move_cost = mips_cfg.mem_move_cost_6 ? 6 : 4;
+  const int num_passes = mips_cfg.expensive_optimizations ? 2 : 1;
+
+  absl::btree_map<int, int> pref_pass0;
+  for (int pass = 0; pass < num_passes; ++pass) {
+    absl::btree_map<int, RegclassCosts> costs;
+    for (const auto& [regno, _] : tracked_pseudos) {
+      costs[regno] = RegclassCosts{};
+    }
+
+    int loop_depth = 0;
+    int loop_cost = 1;
+    for (const ParsedInsnEntry& entry : flat_insns) {
+      if (entry.loop_note.has_value()) {
+        // `regclass.c:729-735`: loop nesting cost weight `1 << (2 * MIN(loop_depth, 5))`.
+        if (*entry.loop_note == RtlLoopNoteKind::kLoopBeg) {
+          ++loop_depth;
+        } else if (*entry.loop_note == RtlLoopNoteKind::kLoopEnd) {
+          --loop_depth;
+        }
+        const int clamped = std::clamp(loop_depth, 0, 5);
+        loop_cost = 1 << (2 * clamped);
+        continue;
+      }
+      if (!entry.touches_tracked_pseudo) {
+        continue;
+      }
+      const RtlOp top_op = entry.pn.pattern.op;
+      if (top_op == RtlOp::kNote || top_op == RtlOp::kCodeLabel || top_op == RtlOp::kBarrier ||
+          top_op == RtlOp::kUse || top_op == RtlOp::kClobber || top_op == RtlOp::kAsmInput ||
+          top_op == RtlOp::kAddrVec || top_op == RtlOp::kAddrDiffVec) {
+        continue;
+      }
+
+      // `regclass.c:768-780`: stack-parameter `REG_EQUIV (MEM)` load represents
+      // a savings if the pseudo is placed in memory.
+      const RtlExpr* sset = SingleSet(entry.pn);
+      if (sset != nullptr && sset->children.size() == 2 && sset->children[0].op == RtlOp::kReg &&
+          !sset->children[0].IsArgPointerReg() &&
+          sset->children[0].RegNo() >= kFirstPseudoRegister &&
+          sset->children[1].op == RtlOp::kMem) {
+        bool has_mem_equiv = false;
+        for (const RtlRegNote& note : entry.pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegEquiv && note.datum.op == RtlOp::kMem) {
+            has_mem_equiv = true;
+            break;
+          }
+        }
+        if (has_mem_equiv) {
+          costs[sset->children[0].RegNo()].mem_cost -= mem_move_cost * loop_cost;
+          if (!sset->children[1].children.empty()) {
+            RecordAddressRegs(sset->children[1].children[0],
+                              static_cast<int>(MipsRegClass::kGrRegs), loop_cost * 2, mips_cfg,
+                              tables, &costs);
+          }
+          continue;
+        }
+      }
+
+      RegclassInsnDesc desc;
+      if (ExtractMipsInsnRegclassDesc(entry.pn, mips_cfg, &desc)) {
+        RecordRegClassesForInsn(desc, entry.pn, loop_cost, mips_cfg, tables,
+                                (pass > 0) ? &pref_pass0 : nullptr, &costs);
+      }
+    }
+
+    // `regclass.c:922-976`: choose `best` (preferred) and `alt` (alternate) class.
+    for (const auto& [regno, pmode] : tracked_pseudos) {
+      const RegclassCosts& p = costs[regno];
+      int best_cost = (1 << 30) - 1;
+      int best = static_cast<int>(MipsRegClass::kAllRegs);
+      int alt = static_cast<int>(MipsRegClass::kNoRegs);
+
+      for (int cls = static_cast<int>(MipsRegClass::kAllRegs) - 1; cls > 0; --cls) {
+        if (ClassMaxNregs(cls, pmode, mips_cfg) > kMipsRegClassSize[cls]) {
+          continue;
+        }
+        if (p.cost[cls] < best_cost) {
+          best_cost = p.cost[cls];
+          best = cls;
+        } else if (p.cost[cls] == best_cost) {
+          best = tables.subunion[best][cls];
+        }
+      }
+
+      if (pass == num_passes - 1) {
+        for (int cls = 0; cls < kNumMipsRegClasses; ++cls) {
+          if (p.cost[cls] < p.mem_cost &&
+              kMipsRegClassSize[tables.subunion[alt][cls]] > kMipsRegClassSize[alt]) {
+            alt = tables.subunion[alt][cls];
+          }
+        }
+        if (alt == best) {
+          alt = static_cast<int>(MipsRegClass::kNoRegs);
+        }
+        result[regno] = PseudoRegClassChoice{
+            .pref_class = static_cast<MipsRegClass>(best),
+            .alt_class = static_cast<MipsRegClass>(alt),
+        };
+      }
+      pref_pass0[regno] = best;
+    }
+  }
+
+  return result;
+}
+
+absl::btree_map<int, PseudoRegClassChoice> ComputeMipsFloatPseudoRegClasses(
+    const RtlControlFlowGraph& liveness_cfg, const MipsTargetConfig& mips_cfg,
+    const absl::btree_map<int, RegModeInfo>& pseudo_modes) {
+  return ComputeMipsFloatPseudoRegClassesImpl(liveness_cfg, mips_cfg, pseudo_modes,
+                                              /*pre_parsed_blocks=*/nullptr);
+}
+
 MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
                                                  const RtlControlFlowGraph& liveness_cfg,
                                                  const MipsTargetConfig& mips_cfg) {
@@ -851,11 +2208,14 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
   }
 
   res.block_insn_clobbers_md.resize(liveness_cfg.rpo_blocks.size());
+  std::vector<std::vector<std::optional<RtlPatternAndNotes>>> pre_parsed_blocks(
+      liveness_cfg.rpo_blocks.size());
   for (size_t b = 0; b < liveness_cfg.rpo_blocks.size(); ++b) {
     const RtlBasicBlock& blk = liveness_cfg.rpo_blocks[b];
     absl::btree_set<int> defined_so_far_in_block;
     absl::btree_set<int> died_in_block;
     res.block_insn_clobbers_md[b].resize(blk.instructions.size(), false);
+    pre_parsed_blocks[b].resize(blk.instructions.size());
 
     for (size_t i = 0; i < blk.instructions.size(); ++i) {
       absl::StatusOr<RtlPatternAndNotes> parsed = ParsePatternAndNotes(blk.instructions[i]);
@@ -863,52 +2223,42 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
         continue;
       }
 
+      // Mirrors `local-alloc.c:1399, 1557`, `global.c:451`, `reload1.c:504-506`,
+      // and `config/mips/mips.md`: only `match_scratch` clobbers (`hi`/`lo`/
+      // `accum` on `mult`/`div`/`mod` at `mips.md:834-1482`, `ffs` at
+      // `1599-1636`, `fix` at `2488-2574`, and `movstrsi_internal` `BLKmode`
+      // moves at `3590-3668`) enter `scratch_list`; `match_operand` clobbers
+      // (e.g. `adddi3`/`subdi3` at `mips.md:411-747`) and `CALL_INSN`
+      // `(clobber ra)` are ordinary explicit hard-register clobbers that set
+      // `regs_ever_live`.
+      bool insn_has_gpr_or_fpr_match_scratch = false;
+      if (parsed->pattern.op == RtlOp::kParallel && !parsed->pattern.children.empty() &&
+          parsed->pattern.children[0].op == RtlOp::kSet &&
+          parsed->pattern.children[0].children.size() == 2) {
+        const RtlExpr& dst0 = parsed->pattern.children[0].children[0];
+        const RtlExpr& src0 = parsed->pattern.children[0].children[1];
+        if (src0.op == RtlOp::kFfs || src0.op == RtlOp::kFix || src0.op == RtlOp::kUnsignedFix ||
+            (dst0.op == RtlOp::kMem && dst0.mode == RtlMachineMode::kBLK &&
+             src0.op == RtlOp::kMem && src0.mode == RtlMachineMode::kBLK)) {
+          insn_has_gpr_or_fpr_match_scratch = true;
+        }
+      }
       parsed->pattern.Visit([&](const RtlExpr& expr) {
         if (expr.op == RtlOp::kReg && !expr.IsArgPointerReg() &&
             expr.RegNo() >= kFirstPseudoRegister) {
           res.pseudo_modes.try_emplace(expr.RegNo(), RegModeInfo{expr.mode, expr.raw_mode});
         }
-        if ((expr.op == RtlOp::kFloat || expr.op == RtlOp::kUnsignedFloat ||
-             expr.op == RtlOp::kFix || expr.op == RtlOp::kUnsignedFix ||
-             expr.op == RtlOp::kFloatExtend || expr.op == RtlOp::kFloatTruncate ||
-             expr.op == RtlOp::kSqrt || expr.op == RtlOp::kAbs ||
-             ((expr.op == RtlOp::kPlus || expr.op == RtlOp::kMinus || expr.op == RtlOp::kMult ||
-               expr.op == RtlOp::kDiv || expr.op == RtlOp::kNeg) &&
-              IsFloatOrComplexFloatMode({expr.mode, expr.raw_mode})) ||
-             ((expr.op == RtlOp::kEq || expr.op == RtlOp::kNe || expr.op == RtlOp::kLt ||
-               expr.op == RtlOp::kLe || expr.op == RtlOp::kGt || expr.op == RtlOp::kGe) &&
-              (expr.raw_mode == "CC_FP" || expr.raw_mode == "CC_REV_FP" ||
-               (!expr.children.empty() &&
-                IsFloatOrComplexFloatMode({expr.children[0].mode, expr.children[0].raw_mode})))))) {
-          expr.Visit([&](const RtlExpr& sub) {
-            if (sub.op == RtlOp::kReg && !sub.IsArgPointerReg() &&
-                sub.RegNo() >= kFirstPseudoRegister) {
-              res.fp_op_pseudos.insert(sub.RegNo());
-            }
-          });
-        }
-        if (expr.op == RtlOp::kSet && expr.children.size() == 2) {
-          const RtlExpr& d = expr.children[0];
-          const RtlExpr& s = expr.children[1];
-          if (d.op == RtlOp::kReg && !d.IsArgPointerReg() && d.RegNo() >= kFirstPseudoRegister &&
-              ((s.op == RtlOp::kReg && !s.IsArgPointerReg() && s.RegNo() < kFirstFprRegnum) ||
-               s.op == RtlOp::kMem)) {
-            res.gr_or_mem_op_pseudos.insert(d.RegNo());
-          }
-          if (s.op == RtlOp::kReg && !s.IsArgPointerReg() && s.RegNo() >= kFirstPseudoRegister &&
-              ((d.op == RtlOp::kReg && !d.IsArgPointerReg() && d.RegNo() < kFirstFprRegnum) ||
-               d.op == RtlOp::kMem)) {
-            res.gr_or_mem_op_pseudos.insert(s.RegNo());
-          }
-        }
         if (expr.op == RtlOp::kClobber && !expr.children.empty() &&
             expr.children[0].op == RtlOp::kReg && !expr.children[0].IsArgPointerReg() &&
             expr.children[0].RegNo() < kFirstPseudoRegister) {
           const int hr = expr.children[0].RegNo();
-          const int nregs =
-              HardRegnoNregs(hr, {expr.children[0].mode, expr.children[0].raw_mode}, mips_cfg);
-          for (int k = hr; k < hr + nregs && k < kFirstPseudoRegister; ++k) {
-            res.scratch_hard_regs.SetBit(k);
+          const bool is_md_scratch = (hr == kHiRegnum || hr == kLoRegnum || hr == 66);
+          if (is_md_scratch || insn_has_gpr_or_fpr_match_scratch) {
+            const int nregs =
+                HardRegnoNregs(hr, {expr.children[0].mode, expr.children[0].raw_mode}, mips_cfg);
+            for (int k = hr; k < hr + nregs && k < kFirstPseudoRegister; ++k) {
+              res.scratch_hard_regs.SetBit(k);
+            }
           }
         }
       });
@@ -987,8 +2337,11 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
           summary.alive_after_redef = false;
         }
       }
+      pre_parsed_blocks[b][i] = std::move(*parsed);
     }
   }
+  res.float_pseudo_reg_classes = ComputeMipsFloatPseudoRegClassesImpl(
+      liveness_cfg, mips_cfg, res.pseudo_modes, &pre_parsed_blocks);
   return res;
 }
 
