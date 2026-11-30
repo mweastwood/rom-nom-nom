@@ -2,8 +2,19 @@
 #define ROM_NOM_NOM_LIFTER_SCHED_STAGE0_ATTRIBUTION_H_
 
 #include "core/rtl_cfg.h"
+#include "lifter/hard_reg_dataflow.h"
 
 namespace rom_nom_nom::lifter::sched_model {
+
+// Stage 0 pre-`REG_EQUIV` `sched2` erased memory alias (`/u`, `/s`) and MMIO
+// volatile (`/v`) flag attribution (`expr.c:4569-4578, 4881-4890`,
+// `sched.c:817-864, 1425-1500, 1740-1756, 2385-2429`, `reload1.c:6389-6400`,
+// `rtlanal.c:96-103`): recovers prologue-hoisted `mem/u` pointers (plus
+// `pending_lists_length > 32` flush dead-note transfer), indexed array/struct
+// `mem/s` accesses, priority-inverted `mem/u` loads, `mult:DI`/sunk
+// output-reload spill-crossed `mem/u` loads, and MMIO `mem/v` bases.
+void AttributeStage0PreEquivMemAliasAndVolatileFlags(RtlControlFlowGraph* cfg,
+                                                     const CompilationProfile& profile);
 
 // Stage 0 `sched1`-unsplit `SImode` `(const_double:VOID ...)` constant-load
 // recovery (`varasm.c:1857-1895`, `config/mips/mips.md:3208-3221`,
@@ -46,6 +57,41 @@ bool AttributeSched2ErasedMemAliasFlags(RtlControlFlowGraph* cfg,
 // `PreservesPostReloadOrderSafety`, and `IsAchievable(kSched1)`.
 void AttributeSched2PureReaderRegDeadNotes(RtlControlFlowGraph* cfg,
                                            const CompilationProfile& profile);
+
+// Recovers `combine.c:10831-10846` (`distribute_notes`) `(use (reg:M r))`
+// death-marker insns emitted at natural loop-header `CODE_LABEL`s when an
+// earlier register died without a carrier insn, placing the `USE` using
+// `sched_model::MachineModel::ResultReadyCost` under `-fschedule-insns2`.
+bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardRegDataflowResult& df,
+                                         const CompilationProfile& profile);
+
+// Normalizes Stage 0 post-reload `REG_DEAD`/`REG_UNUSED`/`REG_EQUIV` notes
+// across `MD_REGS`/FPR/earlyclobber/caller-save/spill reloads, split
+// local-to-global RMW webs, `local-alloc.c:947-1055` memory equivalences, and
+// optional `jump.c:427-465` noop-move death consumption.
+void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDataflowResult& df,
+                                       const CompilationProfile& profile,
+                                       bool strip_jump2_consumed_deaths = true);
+
+// Strips `REG_DEAD` notes consumed by subsequent same-run reg-to-reg moves
+// during `jump2` (`toplev.c:3140-3142`, `jump.c:427-465`, `reorg.c:918-920`).
+void StripStage0Jump2NoopMoveConsumedDeaths(RtlControlFlowGraph* cfg,
+                                            const HardRegDataflowResult& df,
+                                            const CompilationProfile& profile);
+
+// Refreshes `update_equiv_regs`-synthesized `(expr_list:REG_EQUIV (mem ...) ...)`
+// notes (`local-alloc.c:540-587, 947-1055`, `function.c:3817-3833`) on `cfg`.
+void SynthesizeStage0PostReloadMemRegEquivNotes(RtlControlFlowGraph* cfg,
+                                                const HardRegDataflowResult& df,
+                                                const CompilationProfile& profile);
+
+// Pure-forward `global_alloc_model` (`SimulateGlobalAlloc` H0-vs-H1) shared-
+// return witness query for Stage 0 CFGs (unpacks `SEQUENCE` delay slots and
+// normalizes the exit block before delegating to
+// `post_reload_noop_model::RequiresSharedReturnNoopMove`).
+bool HasStage0DeletedSharedReturnMoveWitness(const RtlControlFlowGraph& cfg,
+                                             const CompilationProfile& profile, int ret_hr,
+                                             RtlMachineMode ret_mode);
 
 }  // namespace rom_nom_nom::lifter::sched_model
 

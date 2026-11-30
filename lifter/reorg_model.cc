@@ -1,16 +1,310 @@
 #include "lifter/reorg_model.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
+#include "absl/container/btree_set.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
+#include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 #include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
+
+ParsedCompilerFlags ParseProfileFlagsForReorg(const CompilationProfile& profile) {
+  std::vector<std::string> tokens;
+  tokens.reserve(profile.c_flags.size() + 1);
+  tokens.push_back(absl::StrCat("-O", profile.optimize_level));
+  tokens.insert(tokens.end(), profile.c_flags.begin(), profile.c_flags.end());
+  return ParsedCompilerFlags::Parse(tokens);
+}
+
+bool ExprHasVolatileForReorg(const RtlExpr& expr) {
+  bool found = false;
+  expr.Visit([&found](const RtlExpr& node) {
+    if (found) {
+      return;
+    }
+    // `rtl.h:499, 538`: `volatil` (`MEM_VOLATILE_P`) denotes volatility only on
+    // `MEM` and `ASM_OPERANDS`; on `REG`, `/v` is `REG_USERVAR_P`.
+    if (node.op == RtlOp::kUnspecVolatile ||
+        ((node.op == RtlOp::kMem || node.op == RtlOp::kAsmOperands) && node.flags.volatil)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+bool ExprWritesMemOrCalls(const RtlExpr& expr) {
+  bool writes = false;
+  expr.Visit([&writes](const RtlExpr& node) {
+    if (writes) {
+      return;
+    }
+    if (node.op == RtlOp::kCall || (node.IsSet() && node.SetDest().IsMem())) {
+      writes = true;
+    }
+  });
+  return writes;
+}
+
+bool IsMipsCallClobberedReg(int regno) {
+  return regno == 1 || (regno >= 2 && regno <= 15) || regno == 24 || regno == 25 || regno == 31 ||
+         (regno >= 32 && regno <= 51);
+}
+
+bool ExprTouchesCallClobberedReg(const RtlExpr& expr) {
+  bool touches = false;
+  expr.Visit([&touches](const RtlExpr& node) {
+    if (touches || !node.IsReg() || node.IsArgPointerReg()) {
+      return;
+    }
+    const int base = node.RegNo();
+    const int span = (node.mode == RtlMachineMode::kDi || node.mode == RtlMachineMode::kDf) ? 2 : 1;
+    for (int r = base; r < base + span; ++r) {
+      if (IsMipsCallClobberedReg(r)) {
+        touches = true;
+        return;
+      }
+    }
+  });
+  return touches;
+}
+
+}  // namespace
+
+// Mirrors `reorg.c:712-732` (`resource_conflicts_p`): conservatively checks
+// register RAW/WAR/WAW, memory read/write/volatile, and call-clobber conflicts.
+bool PatternsConflictForReorg(const RtlExpr& a, const RtlExpr& b) {
+  if (ExpressionsConflict(a, b)) {
+    return true;
+  }
+  if (ExprHasVolatileForReorg(a) || ExprHasVolatileForReorg(b)) {
+    return true;
+  }
+  const bool a_writes_mem = ExprWritesMemOrCalls(a);
+  const bool b_writes_mem = ExprWritesMemOrCalls(b);
+  if ((a_writes_mem && (ExprHasMem(b) || b_writes_mem)) ||
+      (b_writes_mem && (ExprHasMem(a) || a_writes_mem))) {
+    return true;
+  }
+  if (ContainsCallInExpr(a) && ExprTouchesCallClobberedReg(b)) {
+    return true;
+  }
+  if (ContainsCallInExpr(b) && ExprTouchesCallClobberedReg(a)) {
+    return true;
+  }
+  return false;
+}
+
+namespace {
+
+void InsertHardRegSpanForReorg(int regno, RtlMachineMode mode, absl::btree_set<int>* out) {
+  if (regno < 0 || regno >= 64) {
+    return;
+  }
+  const int span = (mode == RtlMachineMode::kDi || mode == RtlMachineMode::kDf) ? 2 : 1;
+  for (int i = 0; i < span; ++i) {
+    out->insert(regno + i);
+  }
+}
+
+void CollectReadRegsForReorg(const RtlExpr& expr, absl::btree_set<int>* reads) {
+  if (expr.IsReg() && !expr.IsArgPointerReg()) {
+    InsertHardRegSpanForReorg(expr.RegNo(), expr.mode, reads);
+    return;
+  }
+  if (expr.op == RtlOp::kSubreg && !expr.children.empty() && expr.children[0].IsReg() &&
+      !expr.children[0].IsArgPointerReg()) {
+    InsertHardRegSpanForReorg(TrueRegnum(expr), expr.mode, reads);
+    return;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    CollectReadRegsForReorg(ch, reads);
+  }
+}
+
+// Collects immediate read/write hard-register sets of a `CALL_INSN` `PATTERN`
+// with `include_delayed_effects = 0` (`reorg.c:348-353, 374-462, 530-597`):
+//   - `(call (mem addr) op1)` reads only `addr` and `op1`, never `memory` (`348-353`).
+//   - `(set dst (call ...))` skips marking `dst` in `set` (`582-593`); only
+//     explicit `CLOBBER`s (`595-597`) and non-`CALL` `SET`s mark `writes`.
+void CollectCallBearerImmediateRegResources(const RtlExpr& expr, absl::btree_set<int>* reads,
+                                            absl::btree_set<int>* writes) {
+  if (expr.op == RtlOp::kParallel) {
+    for (const RtlExpr& ch : expr.children) {
+      CollectCallBearerImmediateRegResources(ch, reads, writes);
+    }
+    return;
+  }
+  if (expr.op == RtlOp::kCall) {
+    if (!expr.children.empty()) {
+      const RtlExpr& fn_mem = expr.children[0];
+      if (fn_mem.IsMem() && !fn_mem.children.empty()) {
+        CollectReadRegsForReorg(fn_mem.children[0], reads);
+      } else {
+        CollectReadRegsForReorg(fn_mem, reads);
+      }
+    }
+    if (expr.children.size() > 1) {
+      CollectReadRegsForReorg(expr.children[1], reads);
+    }
+    return;
+  }
+  if (expr.IsSet()) {
+    const RtlExpr& dst = expr.SetDest();
+    const RtlExpr& src = expr.SetSrc();
+    if (src.op == RtlOp::kCall) {
+      if (dst.IsMem() && !dst.children.empty()) {
+        CollectReadRegsForReorg(dst.children[0], reads);
+      }
+      CollectCallBearerImmediateRegResources(src, reads, writes);
+      return;
+    }
+    if (dst.IsReg() && !dst.IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(dst.RegNo(), dst.mode, writes);
+    } else if (dst.op == RtlOp::kSubreg && !dst.children.empty() && dst.children[0].IsReg() &&
+               !dst.children[0].IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(TrueRegnum(dst), dst.mode, writes);
+    } else if (dst.IsMem() && !dst.children.empty()) {
+      CollectReadRegsForReorg(dst.children[0], reads);
+    }
+    CollectReadRegsForReorg(src, reads);
+    return;
+  }
+  if (expr.op == RtlOp::kClobber && !expr.children.empty()) {
+    const RtlExpr& c = expr.children[0];
+    if (c.IsReg() && !c.IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(c.RegNo(), c.mode, writes);
+    } else if (c.op == RtlOp::kSubreg && !c.children.empty() && c.children[0].IsReg() &&
+               !c.children[0].IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(TrueRegnum(c), c.mode, writes);
+    }
+    return;
+  }
+  if (expr.op == RtlOp::kUse) {
+    CollectReadRegsForReorg(expr, reads);
+  }
+}
+
+void CollectTrialRegResourcesForReorg(const RtlExpr& expr, absl::btree_set<int>* reads,
+                                      absl::btree_set<int>* writes) {
+  if (expr.op == RtlOp::kParallel) {
+    for (const RtlExpr& ch : expr.children) {
+      CollectTrialRegResourcesForReorg(ch, reads, writes);
+    }
+    return;
+  }
+  if (expr.IsSet()) {
+    const RtlExpr& dst = expr.SetDest();
+    if (dst.IsReg() && !dst.IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(dst.RegNo(), dst.mode, writes);
+    } else if (dst.op == RtlOp::kSubreg && !dst.children.empty() && dst.children[0].IsReg() &&
+               !dst.children[0].IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(TrueRegnum(dst), dst.mode, writes);
+    } else if (dst.IsMem() && !dst.children.empty()) {
+      CollectReadRegsForReorg(dst.children[0], reads);
+    } else {
+      CollectReadRegsForReorg(dst, reads);
+    }
+    CollectReadRegsForReorg(expr.SetSrc(), reads);
+    return;
+  }
+  if (expr.op == RtlOp::kClobber && !expr.children.empty()) {
+    const RtlExpr& c = expr.children[0];
+    if (c.IsReg() && !c.IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(c.RegNo(), c.mode, writes);
+    } else if (c.op == RtlOp::kSubreg && !c.children.empty() && c.children[0].IsReg() &&
+               !c.children[0].IsArgPointerReg()) {
+      InsertHardRegSpanForReorg(TrueRegnum(c), c.mode, writes);
+    }
+    return;
+  }
+  CollectReadRegsForReorg(expr, reads);
+}
+
+bool RegSetsIntersect(const absl::btree_set<int>& a, const absl::btree_set<int>& b) {
+  for (int r : a) {
+    if (b.contains(r)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `reorg.c:2905-2906`: backward delay-slot search marks the delay
+// bearer with `include_delayed_effects = 0`, so for a `CALL_INSN`
+// (`reorg.c:348-353, 374-462, 530-597`) neither `(call (mem ...))`'s memory
+// operand nor `SET_DEST` of `CALL` participates in conflicts—only the call
+// target address expression, call operand 1, explicit `CLOBBER`s, volatiles,
+// and nested calls conflict.
+bool PatternsConflictWithDelayBearer(const RtlExpr& trial, const RtlExpr& bearer) {
+  if (!ContainsCallInExpr(bearer)) {
+    return PatternsConflictForReorg(trial, bearer);
+  }
+  if (ContainsCallInExpr(trial) || ExprHasVolatileForReorg(trial) ||
+      ExprHasVolatileForReorg(bearer)) {
+    return true;
+  }
+  absl::btree_set<int> bearer_reads;
+  absl::btree_set<int> bearer_writes;
+  CollectCallBearerImmediateRegResources(bearer, &bearer_reads, &bearer_writes);
+  absl::btree_set<int> trial_reads;
+  absl::btree_set<int> trial_writes;
+  CollectTrialRegResourcesForReorg(trial, &trial_reads, &trial_writes);
+  return RegSetsIntersect(trial_writes, bearer_reads) ||
+         RegSetsIntersect(trial_writes, bearer_writes) ||
+         RegSetsIntersect(trial_reads, bearer_writes);
+}
+
+bool BlockHasActiveInsn(const RtlBasicBlock& blk) {
+  for (const std::string& s : blk.instructions) {
+    auto parsed = ParsePatternAndNotes(s);
+    if (parsed.ok() && parsed->pattern.op != RtlOp::kNote && parsed->pattern.op != RtlOp::kUse &&
+        parsed->pattern.op != RtlOp::kClobber) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<RtlExpr> ExtractInStructCondSlotTargeting(const RtlControlFlowGraph& cfg,
+                                                        size_t jumper_b, size_t expected_target_b) {
+  if (jumper_b >= cfg.rpo_blocks.size()) {
+    return std::nullopt;
+  }
+  const RtlBasicBlock& blk = cfg.rpo_blocks[jumper_b];
+  if (blk.instructions.empty() || blk.successors.size() != 2) {
+    return std::nullopt;
+  }
+  const size_t taken_target =
+      (blk.successors[0] == jumper_b + 1) ? blk.successors[1] : blk.successors[0];
+  if (taken_target != expected_target_b) {
+    return std::nullopt;
+  }
+  auto last_parsed = ParsePatternAndNotes(blk.instructions.back());
+  if (!last_parsed.ok() || last_parsed->pattern.op != RtlOp::kSequence ||
+      last_parsed->pattern.children.size() != 2 ||
+      last_parsed->pattern.children[0].op != RtlOp::kJumpInsn ||
+      !last_parsed->pattern.children[1].flags.in_struct) {
+    return std::nullopt;
+  }
+  auto jump_pn = RtlPatternAndNotes::FromSequenceSubInsn(last_parsed->pattern.children[0]);
+  auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(last_parsed->pattern.children[1]);
+  if (!jump_pn.ok() || !slot_pn.ok() || !IsCondJumpExpr(jump_pn->pattern)) {
+    return std::nullopt;
+  }
+  return slot_pn->pattern;
+}
 
 bool IsSimpleMipsMemAddr(const RtlExpr& addr) {
   if (addr.IsReg() && addr.RegNo() >= 0 && addr.RegNo() < 32) {
@@ -81,6 +375,12 @@ int RareDestinationScore(const RtlControlFlowGraph& cfg, size_t start_b) {
       const RtlExpr* pat = &parsed->pattern;
       if (pat->op == RtlOp::kSequence && !pat->children.empty() &&
           !pat->children[0].children.empty()) {
+        // `reorg.c:1295-1298`: stepping into `XVECEXP(PATTERN(insn), 0, 0)` on
+        // a `CALL_INSN` `SEQUENCE` walks only the detached delay-slot sub-insn
+        // chain and terminates returning 1.
+        if (pat->children[0].op == RtlOp::kCallInsn) {
+          return 1;
+        }
         pat = &pat->children[0].children[0];
       }
       if (pat->op == RtlOp::kBarrier) {
@@ -126,6 +426,70 @@ int RareDestinationScore(const RtlControlFlowGraph& cfg, size_t start_b) {
 
 }  // namespace
 
+// Models 1-word `PARALLEL` `define_insn` patterns in `config/mips/mips.md`
+// with `dslot == "no"` and `length == "1"` (`mips.md:79-82, 125-138`):
+//   - `mulsi3_internal` (`mips.md:848-858`), `muldi3_internal` (`912-922`),
+//     `mulsidi3_internal`/`64bit` (`963-984`), `umulsidi3_internal`/`64bit`
+//     (`1014-1035`), and `smulsi3_highpart`/`umulsi3_highpart`/
+//     `smuldi3_highpart`/`umuldi3_highpart` (`986-998, 1037-1077`):
+//     `type = "imul"`, `length = "1"`, writing `HI`/`LO`/`ACCUM` (`64..66`)
+//     with `CLOBBER`s on `64..66` (contrasting with `mulsi3_r4000`
+//     `mips.md:860-881`, `length = "3"`, which writes a GPR `0..31`).
+//   - `movstrsi_internal3` (`mips.md:3662-3676`): `type = "store"`,
+//     `length = "1"` final block-move store (`(use (const_int 2))`).
+bool IsEligibleMipsParallelForDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& options) {
+  if (pat.op != RtlOp::kParallel || pat.children.size() < 2 || !pat.children[0].IsSet()) {
+    return false;
+  }
+  const RtlExpr& set0 = pat.children[0];
+  const RtlExpr& dst = set0.SetDest();
+  const RtlExpr& src = set0.SetSrc();
+
+  // `movstrsi_internal3` (`config/mips/mips.md:3662-3676`).
+  if (dst.IsMem() && dst.mode == RtlMachineMode::kBlk && src.IsMem() &&
+      src.mode == RtlMachineMode::kBlk && !pat.children.empty() &&
+      pat.children.back().op == RtlOp::kUse && pat.children.back().children.size() == 1 &&
+      pat.children.back().children[0].IsConstInt() &&
+      pat.children.back().children[0].IntVal() == 2) {
+    return true;
+  }
+
+  // `type = "imul"`, `length = "1"` multiply into `HI`/`LO`/`ACCUM` (`64..66`).
+  if (!dst.IsReg() || dst.RegNo() < 64 || dst.RegNo() > 66) {
+    return false;
+  }
+  for (size_t i = 1; i < pat.children.size(); ++i) {
+    const RtlExpr& elem = pat.children[i];
+    if (elem.op != RtlOp::kClobber || elem.children.size() != 1) {
+      return false;
+    }
+    const RtlExpr& c = elem.children[0];
+    if (c.op != RtlOp::kScratch && (!c.IsReg() || c.RegNo() < 64 || c.RegNo() > 66)) {
+      return false;
+    }
+  }
+  if (src.op == RtlOp::kMult && src.children.size() == 2) {
+    if (dst.mode == RtlMachineMode::kSi && src.mode == RtlMachineMode::kSi) {
+      return true;  // `mulsi3_internal` (`mips.md:848-858`).
+    }
+    if (dst.mode == RtlMachineMode::kDi && src.mode == RtlMachineMode::kDi) {
+      const bool is_widening =
+          (src.children[0].op == RtlOp::kSignExtend || src.children[0].op == RtlOp::kZeroExtend) &&
+          (src.children[1].op == RtlOp::kSignExtend || src.children[1].op == RtlOp::kZeroExtend);
+      return is_widening || options.gp64;  // `mulsidi3_*`/`umulsidi3_*`/`muldi3_internal`.
+    }
+    return false;
+  }
+  // `smulsi3_highpart`/`umulsi3_highpart`/`smuldi3_highpart`/`umuldi3_highpart`
+  // (`config/mips/mips.md:986-998, 1037-1077`).
+  if (src.op == RtlOp::kTruncate && src.children.size() == 1 &&
+      src.children[0].op == RtlOp::kLshiftrt && src.children[0].children.size() == 2 &&
+      src.children[0].children[0].op == RtlOp::kMult) {
+    return dst.mode == RtlMachineMode::kSi || (options.gp64 && dst.mode == RtlMachineMode::kDi);
+  }
+  return false;
+}
+
 bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& options) {
   // `config/mips/mips.md:125-138`:
   //   - `ANNUL_IFTRUE` (slot 1) is `(nil)` for branch, jump, and call.
@@ -143,9 +507,14 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
     return false;
   }
 
+  if (pat.op == RtlOp::kParallel) {
+    return IsEligibleMipsParallelForDelaySlot(pat, options);
+  }
+
   // `config/mips/mips.md:79-82, 125-138`: only single-instruction `SET` patterns
-  // with `dslot == "no"` and `length == 1` are eligible. Reject `PARALLEL`,
-  // `SEQUENCE`, `CALL`, jumps/returns, `USE`/`CLOBBER`/`NOTE`, unaligned/asm/unspec.
+  // (plus the 1-word `PARALLEL`s checked above) with `dslot == "no"` and
+  // `length == 1` are eligible. Reject `SEQUENCE`, `CALL`, jumps/returns,
+  // `USE`/`CLOBBER`/`NOTE`, unaligned/asm/unspec.
   if (!pat.IsSet() || IsAnyJumpOrReturnTopExpr(pat)) {
     return false;
   }
@@ -200,15 +569,12 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
     if (!valid_store_src) {
       return false;
     }
-    const RtlExpr& addr = dst.children[0];
-    if (IsSimpleMipsMemAddr(addr)) {
-      return true;
-    }
-    if (options.allow_sdata_symbolic_store &&
-        (addr.op == RtlOp::kSymbolRef || addr.op == RtlOp::kConst)) {
-      return true;
-    }
-    return false;
+    // `config/mips/mips.c:520-596` (`simple_memory_operand`, `R` constraint;
+    // `SYMBOL_REF`/`CONST` are disabled under `#if 0` at lines 563-592) and
+    // `config/mips/mips.md:3278-3300, 3352-3374, 3416-3426, 3449-3474`
+    // (`R` => `length = 1`, `m` => `length = 2`): symbolic stores are never
+    // `length == 1` delay-slot eligible in GCC 2.7.2 even under `-G N`.
+    return IsSimpleMipsMemAddr(dst.children[0]);
   }
 
   const int dst_reg = TrueRegnum(dst);
@@ -542,6 +908,593 @@ bool BlockStartsWithUseOrClobberInsn(const RtlBasicBlock& blk) {
     return parsed->pattern.op == RtlOp::kUse || parsed->pattern.op == RtlOp::kClobber;
   }
   return false;
+}
+
+bool RunsDbrSchedule(const CompilationProfile& profile) {
+  return ParseProfileFlagsForReorg(profile).RunsDbrSchedule();
+}
+
+MipsDelaySlotOptions MakeMipsDelaySlotOptions(const CompilationProfile& profile,
+                                              MipsDelaySlotKind kind,
+                                              MipsDelaySlotAnnulMode annul_mode, bool gp64,
+                                              bool fp64) {
+  const ParsedCompilerFlags flags = ParseProfileFlagsForReorg(profile);
+  // `config/mips/mips.c:3160-3183`: GCC 2.7.2 `cc1` defaults `mips_isa` to 1
+  // when no explicit `-mips1..4` flag is supplied (unlike GAS's default 3).
+  int mips_isa = 1;
+  bool abicalls = false;
+  bool effective_gp64 = gp64;
+  bool effective_fp64 = fp64;
+  for (const std::string& tok : flags.raw_tokens) {
+    if (tok == "-mips1") {
+      mips_isa = 1;
+    } else if (tok == "-mips2") {
+      mips_isa = 2;
+    } else if (tok == "-mips3") {
+      mips_isa = 3;
+    } else if (tok == "-mips4") {
+      mips_isa = 4;
+    } else if (tok == "-mabicalls") {
+      abicalls = true;
+    } else if (tok == "-mno-abicalls") {
+      abicalls = false;
+    } else if (tok == "-mgp64") {
+      effective_gp64 = true;
+    } else if (tok == "-mgp32") {
+      effective_gp64 = false;
+    } else if (tok == "-mfp64") {
+      effective_fp64 = true;
+    } else if (tok == "-mfp32") {
+      effective_fp64 = false;
+    }
+  }
+  return MipsDelaySlotOptions{
+      .gp64 = effective_gp64,
+      .fp64 = effective_fp64,
+      .mips_isa = mips_isa,
+      .abicalls = abicalls,
+      .kind = kind,
+      .annul_mode = annul_mode,
+  };
+}
+
+std::string CanonicalLabelTokenForBlock(const RtlControlFlowGraph& cfg, size_t target_b) {
+  size_t label_idx = 0;
+  const size_t limit = std::min(target_b, cfg.rpo_blocks.size());
+  for (size_t i = 0; i < limit; ++i) {
+    if (cfg.rpo_blocks[i].has_label) {
+      ++label_idx;
+    }
+  }
+  return absl::StrCat("L", label_idx);
+}
+
+bool IsReorgStopSearchPattern(const RtlExpr& pat) {
+  return IsAnyJumpOrReturnTopExpr(pat) || pat.op == RtlOp::kBarrier || pat.op == RtlOp::kSequence ||
+         pat.op == RtlOp::kAsmInput || pat.op == RtlOp::kAsmOperands;
+}
+
+std::optional<size_t> FindSharedUseBridgeTarget(const RtlControlFlowGraph& cfg,
+                                                absl::Span<const std::vector<size_t>> preds,
+                                                size_t pred_b) {
+  const size_t num_blocks = cfg.rpo_blocks.size();
+  if (pred_b + 2 >= num_blocks || pred_b + 2 >= preds.size()) {
+    return std::nullopt;
+  }
+  const RtlBasicBlock& pred_blk = cfg.rpo_blocks[pred_b];
+  if (pred_blk.instructions.empty() || pred_blk.successors.size() != 1 ||
+      pred_blk.successors[0] != pred_b + 1) {
+    return std::nullopt;
+  }
+  const size_t bridge_b = pred_b + 1;
+  const size_t after_b = pred_b + 2;
+  const RtlBasicBlock& bridge_blk = cfg.rpo_blocks[bridge_b];
+  if (!bridge_blk.has_label || bridge_blk.successors.size() != 1 ||
+      bridge_blk.successors[0] != after_b || !BlockHasOnlyUseOrClobberInsns(bridge_blk)) {
+    return std::nullopt;
+  }
+  auto last_parsed = ParsePatternAndNotes(pred_blk.instructions.back());
+  if (!last_parsed.ok() || IsAnyJumpOrReturnTopExpr(last_parsed->pattern)) {
+    return std::nullopt;
+  }
+  for (size_t p1 : preds[bridge_b]) {
+    if (p1 == pred_b) {
+      continue;
+    }
+    const std::optional<RtlExpr> slot1 = ExtractInStructCondSlotTargeting(cfg, p1, bridge_b);
+    if (!slot1.has_value()) {
+      continue;
+    }
+    for (size_t p2 : preds[after_b]) {
+      if (p2 == bridge_b) {
+        continue;
+      }
+      const std::optional<RtlExpr> slot2 = ExtractInStructCondSlotTargeting(cfg, p2, after_b);
+      if (slot2.has_value() && *slot2 == *slot1) {
+        return bridge_b;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool HasBackwardSimpleDelaySlotCandidateBefore(const RtlBasicBlock& blk, size_t bearer_idx,
+                                               const RtlExpr& delay_bearer_pat,
+                                               const MipsDelaySlotOptions& options) {
+  if (bearer_idx == 0 || bearer_idx > blk.instructions.size()) {
+    return false;
+  }
+  std::vector<RtlExpr> intervening;
+  for (size_t i = bearer_idx; i > 0;) {
+    --i;
+    auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+    if (!parsed.ok()) {
+      return false;
+    }
+    const RtlExpr& pat = parsed->pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber) {
+      continue;
+    }
+    if (IsReorgStopSearchPattern(pat)) {
+      return false;
+    }
+    bool conflicts = PatternsConflictWithDelayBearer(pat, delay_bearer_pat);
+    if (!conflicts) {
+      for (const RtlExpr& later : intervening) {
+        if (PatternsConflictForReorg(pat, later)) {
+          conflicts = true;
+          break;
+        }
+      }
+    }
+    if (!conflicts && IsEligibleForMipsDelaySlot(pat, options)) {
+      return true;
+    }
+    intervening.push_back(pat);
+  }
+  return false;
+}
+
+bool HasBackwardSimpleDelaySlotCandidate(const RtlBasicBlock& blk, const RtlExpr& delay_bearer_pat,
+                                         const MipsDelaySlotOptions& options) {
+  if (blk.instructions.size() < 2) {
+    return false;
+  }
+  return HasBackwardSimpleDelaySlotCandidateBefore(blk, blk.instructions.size() - 1,
+                                                   delay_bearer_pat, options);
+}
+
+bool CanBackwardSimpleDelayScanPickSlotAt(absl::Span<const std::string> without_slot,
+                                          size_t cand_blk_pos, size_t orig_head_blk,
+                                          const RtlPatternAndNotes& slot_pn,
+                                          const RtlExpr& delay_bearer_pat,
+                                          const MipsDelaySlotOptions& options,
+                                          bool allow_update_reg_dead_notes) {
+  if (cand_blk_pos > orig_head_blk || orig_head_blk > without_slot.size()) {
+    return false;
+  }
+  if (cand_blk_pos == orig_head_blk) {
+    return true;
+  }
+  auto reg_dead_notes_conflict = [](const std::vector<RtlRegNote>& notes,
+                                    const RtlExpr& expr) -> bool {
+    for (const RtlRegNote& note : notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsReg() &&
+          expr.ContainsReg(note.datum.RegNo())) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<RtlPatternAndNotes> window;
+  window.reserve(orig_head_blk - cand_blk_pos);
+  for (size_t i = cand_blk_pos; i < orig_head_blk; ++i) {
+    auto parsed = ParsePatternAndNotes(without_slot[i]);
+    if (!parsed.ok()) {
+      return false;
+    }
+    const RtlExpr& pat = parsed->pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber) {
+      // `reorg.c:2917-2918`: `fill_simple_delay_slots` skips `USE` and
+      // `CLOBBER` insns before checking resource conflicts.
+      continue;
+    }
+    if (IsReorgStopSearchPattern(pat) || ContainsCallInExpr(pat)) {
+      return false;
+    }
+    if (PatternsConflictForReorg(pat, slot_pn.pattern) ||
+        (!allow_update_reg_dead_notes &&
+         (reg_dead_notes_conflict(slot_pn.reg_notes, pat) ||
+          reg_dead_notes_conflict(parsed->reg_notes, slot_pn.pattern)))) {
+      return false;
+    }
+    window.push_back(std::move(*parsed));
+  }
+  for (size_t m = 0; m < window.size(); ++m) {
+    const RtlExpr& m_pat = window[m].pattern;
+    if (m_pat.op == RtlOp::kNote || m_pat.op == RtlOp::kUse || m_pat.op == RtlOp::kClobber) {
+      continue;
+    }
+    if (!IsEligibleForMipsDelaySlot(m_pat, options) ||
+        PatternsConflictWithDelayBearer(m_pat, delay_bearer_pat)) {
+      continue;
+    }
+    bool blocked_by_later = false;
+    for (size_t later = m + 1; later < window.size(); ++later) {
+      if (PatternsConflictForReorg(m_pat, window[later].pattern)) {
+        blocked_by_later = true;
+        break;
+      }
+    }
+    if (!blocked_by_later) {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace {
+
+// Models `reorg.c:3300, 3380, 3399` + `emit-rtl.c:2006-2075` (`try_split (pat,
+// trial, 0)`): returns true when a multi-instruction MIPS pattern matches a
+// non-debug `define_split` in `config/mips/mips.md` whose first split
+// instruction has `dslot == "no"` and `length == "1"`, making it eligible for
+// a forward thread delay slot under `options`.
+bool CanTrySplitProduceFirstEligibleMipsDelaySlot(const RtlExpr& pat,
+                                                  const MipsDelaySlotOptions& options) {
+  if (options.annul_mode == MipsDelaySlotAnnulMode::kAnnulTrue) {
+    return false;
+  }
+  if (options.annul_mode == MipsDelaySlotAnnulMode::kAnnulFalse &&
+      (options.kind != MipsDelaySlotKind::kBranch || options.mips_isa < 2)) {
+    return false;
+  }
+  if (options.kind == MipsDelaySlotKind::kCall && options.abicalls) {
+    return false;
+  }
+  auto is_gpr = [](const RtlExpr& e) {
+    return e.IsReg() && !e.IsArgPointerReg() && e.RegNo() >= 0 && e.RegNo() < 32;
+  };
+  if (pat.IsSet()) {
+    const RtlExpr& dst = pat.SetDest();
+    const RtlExpr& src = pat.SetSrc();
+    // `config/mips/mips.md:3208-3221` + `config/mips/mips.c:416-436`
+    // (`large_int` `movsi` -> `lui` + `ori`, first insn `length == 1`).
+    if (is_gpr(dst) && dst.mode == RtlMachineMode::kSi && src.IsConstInt()) {
+      const int64_t v = src.IntVal();
+      const bool fits_single = (v >= -32768 && v <= 65535) || ((v & 0xffffLL) == 0);
+      return !fits_single;
+    }
+    if (options.gp64) {
+      return false;
+    }
+    // `config/mips/mips.md:3050-3059` (`movdi` GPR-to-GPR) and
+    // `config/mips/mips.md:3540-3548` (`movdf` GPR-to-GPR) -> two `SI` moves.
+    if (is_gpr(dst) && is_gpr(src) &&
+        ((dst.mode == RtlMachineMode::kDi && src.mode == RtlMachineMode::kDi) ||
+         (dst.mode == RtlMachineMode::kDf && src.mode == RtlMachineMode::kDf))) {
+      return true;
+    }
+    if (!is_gpr(dst) || dst.mode != RtlMachineMode::kDi || src.mode != RtlMachineMode::kDi) {
+      return false;
+    }
+    // `config/mips/mips.md:1781-1790, 1824-1835` (`not:DI`, `not:DI (ior:DI ...)`).
+    if (src.op == RtlOp::kNot && src.children.size() == 1) {
+      const RtlExpr& inner = src.children[0];
+      if (is_gpr(inner)) {
+        return true;
+      }
+      if (inner.op == RtlOp::kIor && inner.mode == RtlMachineMode::kDi &&
+          inner.children.size() == 2 && is_gpr(inner.children[0]) && is_gpr(inner.children[1])) {
+        return true;
+      }
+      return false;
+    }
+    // `config/mips/mips.md:1876-1887, 1934-1945, 1979-1990` (`and`/`ior`/`xor`:DI).
+    if ((src.op == RtlOp::kAnd || src.op == RtlOp::kIor || src.op == RtlOp::kXor) &&
+        src.children.size() == 2 && is_gpr(src.children[0]) && is_gpr(src.children[1])) {
+      return true;
+    }
+    return false;
+  }
+  if (!options.gp64 && pat.op == RtlOp::kParallel && pat.children.size() == 2 &&
+      pat.children[0].IsSet() && pat.children[1].op == RtlOp::kClobber &&
+      pat.children[1].children.size() == 1 && is_gpr(pat.children[1].children[0]) &&
+      pat.children[1].children[0].mode == RtlMachineMode::kSi) {
+    const RtlExpr& dst = pat.children[0].SetDest();
+    const RtlExpr& src = pat.children[0].SetSrc();
+    if (!is_gpr(dst) || dst.mode != RtlMachineMode::kDi || src.mode != RtlMachineMode::kDi ||
+        src.children.size() != 2 || !is_gpr(src.children[0])) {
+      return false;
+    }
+    // `config/mips/mips.md:424-480` (`adddi3` GPR+GPR).
+    if (src.op == RtlOp::kPlus && is_gpr(src.children[1])) {
+      return dst.RegNo() != src.children[0].RegNo() || dst.RegNo() != src.children[1].RegNo();
+    }
+    // `config/mips/mips.md:652-704` (`subdi3` GPR-GPR).
+    if (src.op == RtlOp::kMinus && is_gpr(src.children[1])) {
+      return true;
+    }
+    // `config/mips/mips.md:496-540, 720-764` (`adddi3`/`subdi3` positive `small_int`).
+    if ((src.op == RtlOp::kPlus || src.op == RtlOp::kMinus) && src.children[1].IsConstInt()) {
+      const int64_t v = src.children[1].IntVal();
+      return v > 0 && v <= 32767;
+    }
+    // `config/mips/mips.md:3773-3893, 3999-4118, 4225-4344` (32-bit `DI` constant shifts).
+    if ((src.op == RtlOp::kAshift || src.op == RtlOp::kAshiftrt || src.op == RtlOp::kLshiftrt) &&
+        src.children[1].IsConstInt()) {
+      const int64_t v = src.children[1].IntVal();
+      return v >= -32768 && v <= 32767 && (v & 63) != 0;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool CanThreadSupplyDelaySlot(const RtlControlFlowGraph& cfg,
+                              absl::Span<const std::vector<size_t>> preds, size_t start_b,
+                              size_t jumper_b, const MipsDelaySlotOptions& options,
+                              bool allow_annul_false) {
+  const size_t num_blocks = cfg.rpo_blocks.size();
+  if (start_b >= num_blocks || preds.size() < num_blocks) {
+    return false;
+  }
+  size_t cur_b = start_b;
+  for (size_t steps = 0; steps < num_blocks && cur_b < num_blocks; ++steps) {
+    const RtlBasicBlock& blk = cfg.rpo_blocks[cur_b];
+    if (BlockHasActiveInsn(blk)) {
+      break;
+    }
+    if (blk.successors.size() != 1 || blk.successors[0] >= num_blocks) {
+      return false;
+    }
+    cur_b = blk.successors[0];
+  }
+  if (cur_b >= num_blocks || !BlockHasActiveInsn(cfg.rpo_blocks[cur_b])) {
+    return false;
+  }
+
+  const RtlBasicBlock& blk = cfg.rpo_blocks[cur_b];
+  bool own_thread = false;
+  if (cur_b == jumper_b + 1) {
+    own_thread = !blk.has_label && preds[cur_b].size() == 1 && preds[cur_b][0] == jumper_b;
+  } else {
+    const bool prev_falls_through =
+        cur_b > 0 && std::find(cfg.rpo_blocks[cur_b - 1].successors.begin(),
+                               cfg.rpo_blocks[cur_b - 1].successors.end(),
+                               cur_b) != cfg.rpo_blocks[cur_b - 1].successors.end();
+    own_thread = !prev_falls_through && preds[cur_b].size() == 1 && preds[cur_b][0] == jumper_b;
+  }
+
+  MipsDelaySlotOptions annul_false_opts = options;
+  annul_false_opts.annul_mode = MipsDelaySlotAnnulMode::kAnnulFalse;
+
+  std::vector<RtlExpr> earlier;
+  for (const std::string& insn_str : blk.instructions) {
+    auto parsed = ParsePatternAndNotes(insn_str);
+    if (!parsed.ok()) {
+      return false;
+    }
+    const RtlExpr& pat = parsed->pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber) {
+      continue;
+    }
+    if (pat.op == RtlOp::kSequence) {
+      // `reorg.c:1624-1627, 3500-3512, 4330-4332`: `fill_simple_delay_slots`
+      // wraps all `CALL_INSN`s and backward-fillable `JUMP_INSN`s before
+      // `fill_eager_delay_slots` scans `jumper_b`. `stop_search_p` stops at a
+      // `SEQUENCE`, and `steal_delay_list_from_target` (`reorg.c:1625`) only
+      // steals from a `JUMP_INSN` `SEQUENCE` whose head is dominated by the
+      // incoming condition — for an unconditional jump (`const_true_rtx`), only
+      // an unconditional jump or `RETURN` `SEQUENCE` qualifies (never a
+      // conditional branch `SEQUENCE`, nor a `CALL_INSN` `SEQUENCE`).
+      if (cur_b > jumper_b && pat.children.size() == 2 && pat.children[0].op == RtlOp::kJumpInsn &&
+          !pat.children[1].flags.in_struct) {
+        auto head_pn = RtlPatternAndNotes::FromSequenceSubInsn(pat.children[0]);
+        auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(pat.children[1]);
+        const bool head_is_uncond_or_return =
+            head_pn.ok() &&
+            (IsSimpleUncondJumpExpr(head_pn->pattern) || IsReturnExpr(head_pn->pattern));
+        if (head_is_uncond_or_return && slot_pn.ok()) {
+          bool conflicts = false;
+          for (const RtlExpr& prev : earlier) {
+            if (PatternsConflictForReorg(slot_pn->pattern, prev)) {
+              conflicts = true;
+              break;
+            }
+          }
+          if (!conflicts) {
+            if (options.kind == MipsDelaySlotKind::kJump) {
+              if (IsEligibleForMipsDelaySlot(slot_pn->pattern, options)) {
+                return true;
+              }
+            } else {
+              const bool is_mem_store =
+                  slot_pn->pattern.IsSet() && slot_pn->pattern.SetDest().IsMem();
+              if (!PatternMayTrapForReorg(slot_pn->pattern) && !is_mem_store &&
+                  IsEligibleForMipsDelaySlot(slot_pn->pattern, options)) {
+                return true;
+              }
+              if (allow_annul_false &&
+                  IsEligibleForMipsDelaySlot(slot_pn->pattern, annul_false_opts)) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    }
+    if (IsReorgStopSearchPattern(pat)) {
+      return false;
+    }
+    bool conflicts = false;
+    for (const RtlExpr& prev : earlier) {
+      if (PatternsConflictForReorg(pat, prev)) {
+        conflicts = true;
+        break;
+      }
+    }
+    if (!conflicts) {
+      const auto eligible_with_split = [&](const MipsDelaySlotOptions& opts) {
+        return IsEligibleForMipsDelaySlot(pat, opts) ||
+               CanTrySplitProduceFirstEligibleMipsDelaySlot(pat, opts);
+      };
+      if (options.kind == MipsDelaySlotKind::kJump) {
+        if (eligible_with_split(options)) {
+          return true;
+        }
+      } else {
+        const bool is_mem_store = pat.IsSet() && pat.SetDest().IsMem();
+        // `reorg.c:3300`: `try_split` splits the first insn of `thread`
+        // (`earlier.empty()`) before the loop's `may_trap_p` test (`3377`),
+        // turning a 32-bit GPR `movdf` into a non-trapping `SImode` move.
+        const bool split_removes_fp_trap =
+            earlier.empty() && pat.IsSet() && pat.SetDest().mode == RtlMachineMode::kDf &&
+            CanTrySplitProduceFirstEligibleMipsDelaySlot(pat, options);
+        if ((!PatternMayTrapForReorg(pat) || split_removes_fp_trap) && !is_mem_store &&
+            eligible_with_split(options)) {
+          return true;
+        }
+        if (allow_annul_false && eligible_with_split(annul_false_opts)) {
+          return true;
+        }
+      }
+    }
+    if (!own_thread) {
+      break;
+    }
+    earlier.push_back(pat);
+  }
+  return false;
+}
+
+bool HasAnyUnfilledTrivialSimpleDelaySlot(const RtlControlFlowGraph& cfg,
+                                          const CompilationProfile& profile) {
+  for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
+    if (blk.instructions.size() < 2) {
+      continue;
+    }
+    for (size_t i = 1; i < blk.instructions.size(); ++i) {
+      auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+      if (!parsed.ok() || parsed->pattern.op == RtlOp::kSequence ||
+          IsTableJumpExpr(parsed->pattern)) {
+        continue;
+      }
+      const RtlExpr& pat = parsed->pattern;
+      std::optional<MipsDelaySlotKind> kind;
+      if (ContainsCallInExpr(pat)) {
+        // `reorg.c:4330` (`fill_simple_delay_slots(first, 1)`): calls are
+        // interior insns whose delay slots are filled before jumps.
+        kind = MipsDelaySlotKind::kCall;
+      } else if (i + 1 == blk.instructions.size()) {
+        if (IsCondJumpExpr(pat)) {
+          kind = MipsDelaySlotKind::kBranch;
+        } else if (IsSimpleUncondJumpExpr(pat) || IsReturnExpr(pat)) {
+          kind = MipsDelaySlotKind::kJump;
+        }
+      }
+      if (!kind.has_value()) {
+        continue;
+      }
+      const MipsDelaySlotOptions opts = MakeMipsDelaySlotOptions(profile, *kind);
+      if (HasBackwardSimpleDelaySlotCandidateBefore(blk, i, pat, opts)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void MarkSelfLoopSpinWaitLoadsVolatile(RtlControlFlowGraph* cfg) {
+  if (cfg == nullptr) {
+    return;
+  }
+  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = cfg->rpo_blocks[b];
+    bool has_self_edge = false;
+    for (size_t succ : blk.successors) {
+      if (succ == b) {
+        has_self_edge = true;
+        break;
+      }
+    }
+    if (!has_self_edge || blk.instructions.size() < 2) {
+      continue;
+    }
+
+    auto last_parsed = ParsePatternAndNotes(blk.instructions.back());
+    if (!last_parsed.ok() || last_parsed->pattern.op == RtlOp::kSequence ||
+        !last_parsed->pattern.IsSet() || last_parsed->pattern.SetDest().op != RtlOp::kPc ||
+        last_parsed->pattern.SetSrc().op != RtlOp::kIfThenElse) {
+      continue;
+    }
+
+    auto first_parsed = ParsePatternAndNotes(blk.instructions.front());
+    if (!first_parsed.ok() || !first_parsed->pattern.IsSet() ||
+        !first_parsed->pattern.SetDest().IsReg()) {
+      continue;
+    }
+    bool first_has_mem = false;
+    std::vector<int> addr_regs;
+    first_parsed->pattern.SetSrc().Visit([&](const RtlExpr& node) {
+      if (node.IsMem()) {
+        first_has_mem = true;
+        node.MemAddr().Visit([&](const RtlExpr& addr_node) {
+          if (addr_node.IsReg()) {
+            addr_regs.push_back(addr_node.RegNo());
+          }
+        });
+      }
+    });
+    if (!first_has_mem) {
+      continue;
+    }
+
+    bool invalidated_in_loop = false;
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      auto p = ParsePatternAndNotes(blk.instructions[i]);
+      if (!p.ok()) {
+        invalidated_in_loop = true;
+        break;
+      }
+      p->pattern.Visit([&](const RtlExpr& node) {
+        if (node.op == RtlOp::kCall || node.op == RtlOp::kUnspecVolatile ||
+            node.op == RtlOp::kAsmInput || node.op == RtlOp::kAsmOperands) {
+          invalidated_in_loop = true;
+        }
+        if ((node.IsSet() || node.op == RtlOp::kClobber) && !node.children.empty()) {
+          const RtlExpr& d = node.children[0];
+          if (d.IsMem()) {
+            invalidated_in_loop = true;
+          } else if (d.IsReg()) {
+            for (int ar : addr_regs) {
+              if (d.RegNo() == ar) {
+                invalidated_in_loop = true;
+              }
+            }
+          }
+        }
+      });
+      if (invalidated_in_loop) {
+        break;
+      }
+    }
+    if (invalidated_in_loop) {
+      continue;
+    }
+
+    first_parsed->pattern.MutableSetSrc().Mutate([](RtlExpr& node) {
+      if (node.IsMem()) {
+        node.flags.volatil = true;
+      }
+    });
+    blk.instructions.front() = FormatGccPrintRtlPatternAndNotes(
+        first_parsed->pattern, first_parsed->reg_notes, first_parsed->bracketed_notes,
+        /*call_fusage=*/{});
+    blk.SyncRtlInsnsFromInstructions();
+  }
 }
 
 }  // namespace rom_nom_nom::lifter

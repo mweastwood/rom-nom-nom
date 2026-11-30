@@ -121,12 +121,28 @@ RtlBasicBlock MakeBlock(uint32_t id, bool has_label, std::vector<std::string> in
   return blk;
 }
 
+// `PrepareReorgState` (used by `ExecuteSubfunctionBoundary`) populates GCC's
+// global `unfilled_slots_obstack` without freeing it afterwards, whereas
+// `dbr_schedule` (`reorg.c:4218-4238`) appends to it when
+// `unfilled_firstobj != 0`. Running `RunMakeReturnInsns` on a trivial
+// 0-delay-slot CFG re-initializes `unfilled_slots_obstack` cleanly empty
+// before invoking `RunDbrSchedule` / `VerifyDbrStageRightInverse`.
+void ResetUnfilledSlotsObstack(GccContext* ctx, FunctionHooks* hooks) {
+  RtlControlFlowGraph noop_cfg;
+  noop_cfg.pass = RtlPassKind::kDbr;
+  noop_cfg.rpo_blocks.resize(1);
+  noop_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 2 v0) (const_int 0))");
+  ctx->MaterializeFromCfg(noop_cfg);
+  hooks->RunMakeReturnInsns();
+}
+
 class Pass01DbrScheduleTest : public ::testing::Test {
  protected:
   void SetUp() override {
     RtlControlFlowGraph dummy;
     hooks_.ExecuteSubfunctionBoundary(SubfunctionId::kFillSimpleDelaySlots, dummy, {}, 2,
                                       {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"});
+    ResetUnfilledSlotsObstack(&ctx_, &hooks_);
   }
 
   GccContext ctx_;
@@ -373,6 +389,220 @@ float clamp_or_lookup(int bypass, int idx, float x) {
   EXPECT_TRUE(stage0_res.matches) << stage0_res.diff_detail;
 }
 
+// Genuine 2-pass `MAX_REORG_PASSES = 2` (`reorg.c:1090, 4326-4334`) positive
+// test: constructs clean-room `.11.jump2` CFGs where real GCC pass 1 exposes a
+// new pass 2 transformation, asserts non-vacuously that 1-pass != 2-pass
+// against real GCC, and verifies `VerifyDbrStageRightInverse` matches
+// bit-for-bit.
+TEST_F(Pass01DbrScheduleTest, GenuineTwoPassMaxReorgPassesPositiveRightInverse) {
+  auto run_one_pass_dbr = [&](const RtlControlFlowGraph& jump2_cfg, int opt_level,
+                              const std::vector<std::string>& flags) {
+    RtlControlFlowGraph cur = jump2_cfg;
+    for (SubfunctionId sub_id : {
+             SubfunctionId::kFillSimpleDelaySlots,
+             SubfunctionId::kFillEagerDelaySlots,
+             SubfunctionId::kRelaxDelaySlots,
+             SubfunctionId::kMakeReturnInsns,
+         }) {
+      cur = hooks_.ExecuteSubfunctionBoundary(sub_id, cur, {}, opt_level, flags).post_state;
+    }
+    return cur;
+  };
+
+  auto run_real_two_pass_dbr = [&](const RtlControlFlowGraph& jump2_cfg,
+                                   const CompilationProfile& profile) {
+    ResetUnfilledSlotsObstack(&ctx_, &hooks_);
+    hooks_.ApplyCompilationProfile(profile);
+    ctx_.MaterializeFromCfg(jump2_cfg);
+    hooks_.RunDbrSchedule();
+    return ctx_.DematerializeToCfg(nullptr, RtlPassKind::kDbr);
+  };
+
+  // Case 1 (`reorg.c:3822-3852` -> Pass 2 `fill_eager_delay_slots`
+  // `reorg.c:3674-3697` / `fill_slots_from_thread` `reorg.c:3258-3620`):
+  // Under `-O2 -mips1`, `B0`'s load is ineligible for a `-mips1` delay slot,
+  // pass 1 `relax_delay_slots` swaps bare backward `bne` in `B1` with bare
+  // `j L2` in `B2`, redirecting `B2` to `B1` (`L0`); pass 2
+  // `fill_eager_delay_slots` / `fill_slots_from_thread` then steals
+  // `v0 = v0 - 1` from `B1` into `B2`'s delay slot (matching the comment at
+  // `reorg.c:3824-3825`: "The next pass might be able to fill the slots").
+  // On inverse, pass 1 (`pass == 0`) unpacks `B2`'s `SEQUENCE` leaving `(eq:SI`
+  // in `B1`, and pass 2 (`pass == 1`) of `InvertPass01DbrSchedule` is required
+  // to invert `B1`/`B2` back to `(ne:SI`!
+  {
+    const CompilationProfile mips1_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-Wa,-g"}};
+    RtlControlFlowGraph jump2_cfg;
+    jump2_cfg.pass = RtlPassKind::kJump2;
+    jump2_cfg.sideband.saved_gpr_regnos = {31};
+    jump2_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (reg:SI 2 v0) (mem:SI (reg:SI 5 a1)))",
+                   "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L1) (pc)))"},
+                  {3, 1}),
+        MakeBlock(1, true,
+                  {"(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int -1)))",
+                   "(set (pc) (if_then_else (ne:SI (reg:SI 2 v0) (const_int 0)) "
+                   "(label_ref L0) (pc)))"},
+                  {1, 2}),
+        MakeBlock(2, false, {"(set (pc) (label_ref L2))"}, {4}),
+        MakeBlock(3, true, {"(set (reg/i:SI 2 v0) (const_int -1))"}, {4}),
+        MakeBlock(4, true,
+                  {"(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    for (auto& blk : jump2_cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+
+    const RtlControlFlowGraph one_pass = run_one_pass_dbr(jump2_cfg, 2, mips1_o2.c_flags);
+    const RtlControlFlowGraph two_pass = run_real_two_pass_dbr(jump2_cfg, mips1_o2);
+    ASSERT_FALSE(one_pass.CompareAgainst(two_pass).MatchesExactly())
+        << "Expected real GCC pass 2 to transform the CFG beyond pass 1!\n1-pass:\n"
+        << one_pass.FormatSummary() << "\n2-pass:\n"
+        << two_pass.FormatSummary();
+
+    // Non-vacuously verify that pass 1 alone leaves `(eq:SI` in `B1` while
+    // full 2-pass `InvertPass01DbrSchedule` fires on `pass == 1` to recover
+    // `(ne:SI` in `B1`.
+    RtlControlFlowGraph one_pass_inv = InvertMakeReturnInsns(two_pass, mips1_o2);
+    one_pass_inv = InvertRelaxDelaySlots(one_pass_inv, mips1_o2);
+    one_pass_inv = InvertFillEagerDelaySlots(one_pass_inv, mips1_o2);
+    one_pass_inv = InvertFillSimpleDelaySlots(one_pass_inv, mips1_o2);
+    const RtlControlFlowGraph two_pass_inv = InvertPass01DbrSchedule(two_pass, mips1_o2);
+    ASSERT_GT(one_pass_inv.rpo_blocks.size(), 1u);
+    ASSERT_GT(two_pass_inv.rpo_blocks.size(), 1u);
+    ASSERT_FALSE(one_pass_inv.rpo_blocks[1].instructions.empty());
+    ASSERT_FALSE(two_pass_inv.rpo_blocks[1].instructions.empty());
+    EXPECT_NE(one_pass_inv.rpo_blocks[1].instructions.back().find("(eq:SI"), std::string::npos)
+        << "Expected 1-pass inverse to still have swapped `(eq:SI` in B1:\n"
+        << one_pass_inv.FormatSummary();
+    EXPECT_NE(two_pass_inv.rpo_blocks[1].instructions.back().find("(ne:SI"), std::string::npos)
+        << "Expected 2-pass InvertPass01DbrSchedule to recover `(ne:SI` in B1 on pass == 1:\n"
+        << two_pass_inv.FormatSummary();
+    EXPECT_FALSE(one_pass_inv.CompareAgainst(two_pass_inv).MatchesExactly());
+
+    hooks_.ApplyCompilationProfile(mips1_o2);
+    const RightInverseResult res = verifier_.VerifyDbrStageRightInverse(two_pass);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nexpected:\n"
+                             << res.expected_summary << "\nactual:\n"
+                             << res.actual_summary;
+  }
+
+  // Case 2 (`reorg.c:3940-3974` -> Pass 2 `fill_simple_delay_slots` on `(return)`):
+  // Under `-O2 -mips2 -mcpu=r4000`, pass 1 leaves `(return)` bare because `L1:`
+  // blocks backward search during pass 1 `fill_simple_delay_slots`, while pass 1
+  // `relax_delay_slots` (`reorg.c:3940-3974`) eliminates `L0:`/`L1:` and unwraps
+  // `v0 = 7` immediately before `(use v0); (return)` (`one_pass` has 0
+  // `SEQUENCE`s). Pass 2 `fill_simple_delay_slots` (`reorg.c:4326-4334`) then
+  // fills `(return)`'s delay slot with `v0 = 7` (`two_pass` has 1 `SEQUENCE`).
+  {
+    const CompilationProfile mips2_o2{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+    RtlControlFlowGraph jump2_cfg;
+    jump2_cfg.pass = RtlPassKind::kJump2;
+    jump2_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))",
+                   "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L0) (pc)))"},
+                  {2, 1}),
+        MakeBlock(1, false, {"(set (reg/i:SI 2 v0) (const_int 7))", "(set (pc) (label_ref L1))"},
+                  {3}),
+        MakeBlock(2, true, {"(set (pc) (label_ref L1))"}, {3}),
+        MakeBlock(3, true,
+                  {"(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    for (auto& blk : jump2_cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+
+    const RtlControlFlowGraph one_pass = run_one_pass_dbr(jump2_cfg, 2, mips2_o2.c_flags);
+    const RtlControlFlowGraph two_pass = run_real_two_pass_dbr(jump2_cfg, mips2_o2);
+    ASSERT_FALSE(one_pass.CompareAgainst(two_pass).MatchesExactly())
+        << "Expected real GCC pass 2 to fill the newly exposed return delay slot!\n1-pass:\n"
+        << one_pass.FormatSummary() << "\n2-pass:\n"
+        << two_pass.FormatSummary();
+    auto count_sequences = [](const RtlControlFlowGraph& cfg) {
+      size_t count = 0;
+      for (const auto& blk : cfg.rpo_blocks) {
+        for (const auto& insn : blk.rtl_insns) {
+          const auto parsed = insn.ParseExpr();
+          if (parsed.ok() && parsed->op == RtlOp::kSequence) {
+            ++count;
+          }
+        }
+      }
+      return count;
+    };
+    EXPECT_EQ(count_sequences(one_pass), 0u) << "1-pass:\n" << one_pass.FormatSummary();
+    EXPECT_EQ(count_sequences(two_pass), 1u) << "2-pass:\n" << two_pass.FormatSummary();
+
+    hooks_.ApplyCompilationProfile(mips2_o2);
+    const RightInverseResult res = verifier_.VerifyDbrStageRightInverse(two_pass);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nexpected:\n"
+                             << res.expected_summary << "\nactual:\n"
+                             << res.actual_summary;
+  }
+}
+
+// Negative / idempotency test for `MAX_REORG_PASSES = 2`: verifies that a
+// 1-pass fixed-point CFG and an already-unpacked `.11.jump2` CFG terminate
+// cleanly on pass 2 without double-inverting, and pass `VerifyDbrStageRightInverse`.
+TEST_F(Pass01DbrScheduleTest, AlreadyUnpackedOnePassFixedPointTerminatesCleanlyRightInverse) {
+  const CompilationProfile mips2_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  hooks_.ApplyCompilationProfile(mips2_o2);
+
+  // 1. Clean 1-pass `.12.dbr` CFG: lifting once unpacks all `SEQUENCE`s into a
+  //    clean 3-block `.11.jump2` fixed point without spurious pass-2
+  //    relaxation; lifting a second time must be a no-op (zero
+  //    double-inversion), and `VerifyDbrStageRightInverse` must pass.
+  RtlControlFlowGraph dbr_cfg;
+  dbr_cfg.pass = RtlPassKind::kDbr;
+  dbr_cfg.rpo_blocks = {
+      MakeBlock(0, false,
+                {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int "
+                 "0)) (label_ref L0) (pc)))) (insn (set (reg:SI 3 v1) (const_int 1)))])"},
+                {2, 1}),
+      MakeBlock(1, false,
+                {"(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+                 "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 3 v1))))])"},
+                {}),
+      MakeBlock(2, true,
+                {"(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+                 "(insn (set (reg/i:SI 2 v0) (const_int 0)))])"},
+                {}),
+  };
+  for (auto& blk : dbr_cfg.rpo_blocks) {
+    blk.SyncRtlInsnsFromInstructions();
+  }
+
+  const RtlControlFlowGraph lifted_once = InvertPass01DbrSchedule(dbr_cfg, mips2_o2);
+  ASSERT_EQ(lifted_once.pass, RtlPassKind::kJump2);
+  ASSERT_EQ(lifted_once.rpo_blocks.size(), 3u) << lifted_once.FormatSummary();
+  for (const auto& blk : lifted_once.rpo_blocks) {
+    for (const auto& insn : blk.rtl_insns) {
+      const auto parsed = insn.ParseExpr();
+      ASSERT_TRUE(parsed.ok()) << parsed.status();
+      EXPECT_NE(parsed->op, RtlOp::kSequence) << lifted_once.FormatSummary();
+    }
+  }
+  const RtlControlFlowGraph lifted_twice = InvertPass01DbrSchedule(lifted_once, mips2_o2);
+  EXPECT_TRUE(lifted_twice.CompareAgainst(lifted_once).MatchesExactly())
+      << "once:\n"
+      << lifted_once.FormatSummary() << "\ntwice:\n"
+      << lifted_twice.FormatSummary();
+
+  const RightInverseResult res = verifier_.VerifyDbrStageRightInverse(dbr_cfg);
+  EXPECT_TRUE(res.matches) << res.diff_detail;
+
+  // 2. Already-unpacked CFG under `-O0` (`!RunsDbrSchedule`): terminates on
+  //    pass 1 unchanged.
+  const CompilationProfile o0_profile{.optimize_level = 0, .c_flags = {"-O0"}};
+  const RtlControlFlowGraph lifted_o0 = InvertPass01DbrSchedule(lifted_once, o0_profile);
+  EXPECT_TRUE(lifted_o0.CompareAgainst(lifted_once).MatchesExactly());
+}
+
 class Pass01DbrScheduleRoundTripTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {
@@ -434,7 +664,8 @@ TEST_P(Pass01DbrScheduleRoundTripTest, RoundTrip2480Cases) {
   }
 
   // 2. Whole-stage `InvertPass01DbrSchedule` (`provider->InvertDbrSchedule`)
-  // composition right-inverse on `.12.dbr`.
+  // composition right-inverse on `.12.dbr` (verifying 2-pass `MAX_REORG_PASSES`
+  // idempotency on 1-pass `TraceForwardCompilation` `.12.dbr` snapshots).
   const RtlControlFlowGraph pre_dbr =
       provider->InvertDbrSchedule(post_dbr, trace.stage0_input.profile);
   ASSERT_FALSE(pre_dbr.rpo_blocks.empty()) << "Empty InvertPass01DbrSchedule for " << tc.test_name;

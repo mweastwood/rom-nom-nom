@@ -1,0 +1,2141 @@
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
+#include "absl/strings/str_cat.h"
+#include "core/compiler_flags.h"
+#include "core/rtl_cfg.h"
+#include "core/rtl_expr.h"
+#include "lifter/sched_model.h"
+#include "lifter/sched_stage0_attribution.h"
+#include "lifter/stack_frame_slot_classifier.h"
+
+namespace rom_nom_nom::lifter::sched_model {
+namespace {
+
+struct Stage0PreReorgBlockInsn {
+  bool is_sequence = false;
+  RtlExpr seq_head_wrap;
+  RtlExpr seq_slot_wrap;
+  RtlPatternAndNotes top_pn;
+  RtlPatternAndNotes head_pn;
+  RtlPatternAndNotes slot_pn;
+  bool mutated = false;
+};
+
+struct Stage0PreReorgExecStep {
+  size_t insn_idx = 0;
+  RtlPatternAndNotes* pn = nullptr;
+  bool* mutated = nullptr;
+  absl::btree_set<int> read_regs;
+  absl::btree_set<int> write_regs;
+  bool reads_mem = false;
+  bool writes_mem = false;
+  bool has_side_effects = false;
+  bool is_const_call = false;
+};
+
+ParsedCompilerFlags ParseProfileFlags(const CompilationProfile& profile) {
+  std::vector<std::string> tokens;
+  tokens.reserve(profile.c_flags.size() + 1);
+  tokens.push_back(absl::StrCat("-O", profile.optimize_level));
+  tokens.insert(tokens.end(), profile.c_flags.begin(), profile.c_flags.end());
+  return ParsedCompilerFlags::Parse(tokens);
+}
+
+void InsertRegSpan(int regno, RtlMachineMode mode, bool gp64, bool fp64,
+                   absl::btree_set<int>* out) {
+  if (regno <= 0) {
+    return;
+  }
+  const int nregs = std::max(1, StackSlotHardRegNregs(regno, mode, gp64, fp64));
+  for (int k = 0; k < nregs; ++k) {
+    out->insert(regno + k);
+  }
+}
+
+void AnalyzeSourceExpr(const RtlExpr& expr, bool gp64, bool fp64, absl::btree_set<int>* reads,
+                       bool* reads_mem, bool* has_side_effects) {
+  if (expr.op == RtlOp::kMem) {
+    *reads_mem = true;
+    if (expr.flags.volatil) {
+      *has_side_effects = true;
+    }
+  }
+  if (expr.op == RtlOp::kCall || expr.op == RtlOp::kUnspecVolatile || expr.op == RtlOp::kAsmInput ||
+      expr.op == RtlOp::kAsmOperands || expr.op == RtlOp::kReturn) {
+    *has_side_effects = true;
+  }
+  if (expr.op == RtlOp::kReg && !expr.IsArgPointerReg()) {
+    InsertRegSpan(expr.RegNo(), expr.mode, gp64, fp64, reads);
+    return;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    AnalyzeSourceExpr(ch, gp64, fp64, reads, reads_mem, has_side_effects);
+  }
+}
+
+void AnalyzeDestExpr(const RtlExpr& dst, bool gp64, bool fp64, absl::btree_set<int>* reads,
+                     absl::btree_set<int>* writes, bool* writes_mem, bool* has_side_effects) {
+  if (dst.op == RtlOp::kMem) {
+    *writes_mem = true;
+    if (dst.flags.volatil) {
+      *has_side_effects = true;
+    }
+    for (const RtlExpr& ch : dst.children) {
+      bool dummy_reads_mem = false;
+      AnalyzeSourceExpr(ch, gp64, fp64, reads, &dummy_reads_mem, has_side_effects);
+    }
+    return;
+  }
+  const RtlExpr* inner = &dst;
+  while (inner->op == RtlOp::kSubreg && !inner->children.empty()) {
+    inner = &inner->children[0];
+  }
+  if (inner->op == RtlOp::kReg && !inner->IsArgPointerReg()) {
+    InsertRegSpan(inner->RegNo(), dst.mode, gp64, fp64, writes);
+    return;
+  }
+  for (const RtlExpr& ch : dst.children) {
+    AnalyzeDestExpr(ch, gp64, fp64, reads, writes, writes_mem, has_side_effects);
+  }
+}
+
+void AnalyzeStmt(const RtlExpr& stmt, bool gp64, bool fp64, Stage0PreReorgExecStep* step) {
+  if (stmt.op == RtlOp::kSet && stmt.children.size() == 2) {
+    if (stmt.children[0].op == RtlOp::kPc) {
+      step->has_side_effects = true;
+    } else {
+      AnalyzeDestExpr(stmt.children[0], gp64, fp64, &step->read_regs, &step->write_regs,
+                      &step->writes_mem, &step->has_side_effects);
+    }
+    AnalyzeSourceExpr(stmt.children[1], gp64, fp64, &step->read_regs, &step->reads_mem,
+                      &step->has_side_effects);
+    return;
+  }
+  if (stmt.op == RtlOp::kClobber && !stmt.children.empty()) {
+    AnalyzeDestExpr(stmt.children[0], gp64, fp64, &step->read_regs, &step->write_regs,
+                    &step->writes_mem, &step->has_side_effects);
+    return;
+  }
+  if (stmt.op == RtlOp::kUse && !stmt.children.empty()) {
+    AnalyzeSourceExpr(stmt.children[0], gp64, fp64, &step->read_regs, &step->reads_mem,
+                      &step->has_side_effects);
+    return;
+  }
+  if (stmt.op == RtlOp::kParallel) {
+    for (const RtlExpr& elem : stmt.children) {
+      AnalyzeStmt(elem, gp64, fp64, step);
+    }
+    return;
+  }
+  step->has_side_effects = true;
+  AnalyzeSourceExpr(stmt, gp64, fp64, &step->read_regs, &step->reads_mem, &step->has_side_effects);
+}
+
+bool BuildPreReorgSteps(const RtlBasicBlock& blk, bool gp64, bool fp64,
+                        std::vector<Stage0PreReorgBlockInsn>* parsed_insns,
+                        std::vector<Stage0PreReorgExecStep>* steps) {
+  parsed_insns->clear();
+  steps->clear();
+  parsed_insns->resize(blk.instructions.size());
+  for (size_t i = 0; i < blk.instructions.size(); ++i) {
+    auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+    if (!parsed.ok()) {
+      return false;
+    }
+    Stage0PreReorgBlockInsn& item = (*parsed_insns)[i];
+    if (parsed->pattern.op == RtlOp::kSequence && parsed->pattern.children.size() == 2) {
+      auto head_pn = RtlPatternAndNotes::FromSequenceSubInsn(parsed->pattern.children[0]);
+      auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(parsed->pattern.children[1]);
+      if (!head_pn.ok() || !slot_pn.ok()) {
+        return false;
+      }
+      item.is_sequence = true;
+      item.seq_head_wrap = parsed->pattern.children[0];
+      item.seq_slot_wrap = parsed->pattern.children[1];
+      item.head_pn = std::move(*head_pn);
+      item.slot_pn = std::move(*slot_pn);
+      if (!item.seq_slot_wrap.flags.in_struct) {
+        Stage0PreReorgExecStep slot_step{
+            .insn_idx = i, .pn = &item.slot_pn, .mutated = &item.mutated};
+        AnalyzeStmt(item.slot_pn.pattern, gp64, fp64, &slot_step);
+        steps->push_back(std::move(slot_step));
+      }
+      Stage0PreReorgExecStep head_step{
+          .insn_idx = i,
+          .pn = &item.head_pn,
+          .mutated = &item.mutated,
+          .is_const_call = item.seq_head_wrap.flags.unchanging,
+      };
+      AnalyzeStmt(item.head_pn.pattern, gp64, fp64, &head_step);
+      steps->push_back(std::move(head_step));
+    } else {
+      item.top_pn = std::move(*parsed);
+      Stage0PreReorgExecStep top_step{
+          .insn_idx = i,
+          .pn = &item.top_pn,
+          .mutated = &item.mutated,
+          .is_const_call = item.top_pn.pattern.flags.unchanging,
+      };
+      AnalyzeStmt(item.top_pn.pattern, gp64, fp64, &top_step);
+      steps->push_back(std::move(top_step));
+    }
+  }
+  return true;
+}
+
+void FlushMutatedBlockInsns(const std::vector<Stage0PreReorgBlockInsn>& parsed_insns,
+                            RtlBasicBlock* blk) {
+  const bool had_synced_rtl = (blk->rtl_insns.size() == blk->instructions.size());
+  bool any_mutated = false;
+  for (size_t i = 0; i < parsed_insns.size(); ++i) {
+    const Stage0PreReorgBlockInsn& item = parsed_insns[i];
+    if (!item.mutated) {
+      continue;
+    }
+    any_mutated = true;
+    if (item.is_sequence) {
+      RtlPatternAndNotes seq_head_pn = item.head_pn;
+      if (item.seq_head_wrap.op == RtlOp::kCallInsn) {
+        seq_head_pn.reg_notes.clear();
+        seq_head_pn.has_explicit_call_fusage = false;
+        seq_head_pn.call_fusage.clear();
+      }
+      blk->instructions[i] =
+          RtlExpr::MakeSequence(
+              {
+                  RtlExpr::MakeInsnWrapper(item.seq_head_wrap.op, item.seq_head_wrap.flags,
+                                           seq_head_pn),
+                  RtlExpr::MakeInsnWrapper(item.seq_slot_wrap.op, item.seq_slot_wrap.flags,
+                                           item.slot_pn),
+              })
+              .ToGccPrintRtlString();
+    } else {
+      blk->instructions[i] = FormatGccPrintRtlPatternAndNotes(
+          item.top_pn.pattern, item.top_pn.reg_notes, item.top_pn.bracketed_notes,
+          /*call_fusage=*/{});
+    }
+    if (had_synced_rtl) {
+      blk->rtl_insns[i].canonical_pattern = blk->instructions[i];
+    }
+  }
+  if (any_mutated && !had_synced_rtl) {
+    blk->SyncRtlInsnsFromInstructions();
+  }
+}
+
+bool ExprHasCall(const RtlExpr& pat) {
+  if (pat.op == RtlOp::kCall) {
+    return true;
+  }
+  for (const RtlExpr& ch : pat.children) {
+    if (ExprHasCall(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ExprIsJumpOrReturn(const RtlExpr& pat) {
+  if (pat.op == RtlOp::kReturn) {
+    return true;
+  }
+  if (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc) {
+    return true;
+  }
+  if (pat.op == RtlOp::kParallel) {
+    for (const RtlExpr& elem : pat.children) {
+      if (ExprIsJumpOrReturn(elem)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool ExprIsReturn(const RtlExpr& pat) {
+  if (pat.op == RtlOp::kReturn) {
+    return true;
+  }
+  if (pat.op == RtlOp::kParallel) {
+    for (const RtlExpr& elem : pat.children) {
+      if (elem.op == RtlOp::kReturn) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool ExprHasMem(const RtlExpr& expr) {
+  if (expr.IsMem()) {
+    return true;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (ExprHasMem(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+RtlExpr* ExtractRegLoadMem(RtlExpr* pat) {
+  if (!pat->IsSet() || pat->children.size() != 2 || !pat->children[0].IsHardReg()) {
+    return nullptr;
+  }
+  RtlExpr* rhs = &pat->children[1];
+  if ((rhs->op == RtlOp::kSignExtend || rhs->op == RtlOp::kZeroExtend) &&
+      rhs->children.size() == 1) {
+    rhs = &rhs->children[0];
+  }
+  return rhs->IsMem() ? rhs : nullptr;
+}
+
+bool HasOnlyFlowLivenessNotes(const RtlPatternAndNotes& pn) {
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind != RtlMachineMode::kRegDead && note.kind != RtlMachineMode::kRegUnused) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool MatchPrologueSpDecrement(const RtlExpr& pat, int* out_tsize) {
+  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
+    return false;
+  }
+  const RtlExpr& dst = pat.children[0];
+  const RtlExpr& src = pat.children[1];
+  if (dst.op != RtlOp::kReg || dst.RegNo() != 29 || src.children.size() != 2 ||
+      src.children[0].op != RtlOp::kReg || src.children[0].RegNo() != 29) {
+    return false;
+  }
+  if (src.op == RtlOp::kMinus && src.children[1].op == RtlOp::kConstInt &&
+      src.children[1].int_val > 0) {
+    *out_tsize = static_cast<int>(src.children[1].int_val);
+    return true;
+  }
+  if (src.op == RtlOp::kPlus && src.children[1].op == RtlOp::kConstInt &&
+      src.children[1].int_val < 0) {
+    *out_tsize = static_cast<int>(-src.children[1].int_val);
+    return true;
+  }
+  return false;
+}
+
+bool MatchPrologueSaveStore(const RtlExpr& pat, int tsize, int* out_saved_regno) {
+  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
+    return false;
+  }
+  const RtlExpr& dst = pat.children[0];
+  const RtlExpr& src = pat.children[1];
+  if (dst.op != RtlOp::kMem || dst.children.size() != 1 || dst.flags.volatil ||
+      dst.flags.in_struct || src.op != RtlOp::kReg || src.flags.volatil || src.flags.in_struct) {
+    return false;
+  }
+  const int regno = src.RegNo();
+  const bool is_callee_saved_gpr = (regno >= 16 && regno <= 23) || regno == 30 || regno == 31;
+  const bool is_callee_saved_fpr = (regno >= 52 && regno <= 63);
+  if (!is_callee_saved_gpr && !is_callee_saved_fpr) {
+    return false;
+  }
+  const std::optional<int64_t> off = ExtractStackBaseOffset(dst.children[0], /*base_regno=*/29);
+  if (!off.has_value() || *off < 0 || *off >= tsize) {
+    return false;
+  }
+  *out_saved_regno = regno;
+  return true;
+}
+
+bool IsDiMultToHi(const RtlExpr& pat) {
+  return pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet() &&
+         pat.children[0].SetDest().IsHardReg() &&
+         pat.children[0].SetDest().mode == RtlMachineMode::kDi &&
+         pat.children[0].SetDest().RegNo() == 64 && pat.children[0].SetSrc().op == RtlOp::kMult;
+}
+
+bool ExtractStackDisp(const RtlExpr& mem, bool allow_fp, int* out_base, int64_t* out_off,
+                      int64_t* out_sz) {
+  if (!mem.IsMem() || mem.children.empty()) {
+    return false;
+  }
+  const int sz = StackSlotModeByteSize(mem.mode);
+  if (sz <= 0) {
+    return false;
+  }
+  const RtlExpr& addr = mem.children[0];
+  int base = -1;
+  std::optional<int64_t> off = ExtractStackBaseOffset(addr, /*base_regno=*/29);
+  if (off.has_value()) {
+    base = 29;
+  } else if (allow_fp) {
+    off = ExtractStackBaseOffset(addr, /*base_regno=*/30);
+    if (off.has_value()) {
+      base = 30;
+    }
+  }
+  if (!off.has_value()) {
+    return false;
+  }
+  if (out_base != nullptr) *out_base = base;
+  if (out_off != nullptr) *out_off = *off;
+  if (out_sz != nullptr) *out_sz = sz;
+  return true;
+}
+
+// Tracks constant-initialized and `$sp`-derived registers through a straight-line
+// instruction step (`config/mips/mips.c:4639-4676` large-frame `save_restore_insns`
+// derives `$13` via `lui`/`ori` + `addu $13, $sp, $13`).
+void UpdateStackDerivedRegsForStep(const Stage0PreReorgExecStep& step, RtlMachineMode ptr_mode,
+                                   bool frame_pointer_needed, absl::btree_set<int>* const_regs,
+                                   absl::btree_set<int>* sp_derived_regs) {
+  const RtlExpr& pat = step.pn->pattern;
+  std::optional<int> next_const;
+  std::optional<int> next_sp_derived;
+  if (pat.IsSet() && pat.SetDest().IsHardReg() && !pat.SetDest().IsArgPointerReg()) {
+    const int dst = pat.SetDest().RegNo();
+    const RtlExpr& src = pat.SetSrc();
+    if (dst >= 1 && dst < 29) {
+      if (src.IsConstInt() || src.op == RtlOp::kHigh || src.op == RtlOp::kConst) {
+        next_const = dst;
+      } else if ((src.op == RtlOp::kIor || src.op == RtlOp::kPlus || src.op == RtlOp::kMinus) &&
+                 src.children.size() == 2 && src.children[0].IsHardReg() &&
+                 const_regs->contains(src.children[0].RegNo()) && src.children[1].IsConstInt()) {
+        next_const = dst;
+      }
+    }
+    if (pat.SetDest().mode == ptr_mode && dst >= 1 && dst < 31 && dst != 29 &&
+        (dst != 30 || !frame_pointer_needed)) {
+      if (src.IsHardReg() && !src.IsArgPointerReg() && sp_derived_regs->contains(src.RegNo())) {
+        next_sp_derived = dst;
+      } else if (src.op == RtlOp::kPlus && src.children.size() == 2) {
+        const RtlExpr& c0 = src.children[0];
+        const RtlExpr& c1 = src.children[1];
+        const bool c0_sp =
+            c0.IsHardReg() && !c0.IsArgPointerReg() && sp_derived_regs->contains(c0.RegNo());
+        const bool c1_sp =
+            c1.IsHardReg() && !c1.IsArgPointerReg() && sp_derived_regs->contains(c1.RegNo());
+        const bool c0_const = c0.IsConstInt() || (c0.IsHardReg() && !c0.IsArgPointerReg() &&
+                                                  const_regs->contains(c0.RegNo()));
+        const bool c1_const = c1.IsConstInt() || (c1.IsHardReg() && !c1.IsArgPointerReg() &&
+                                                  const_regs->contains(c1.RegNo()));
+        if ((c0_sp && c1_const) || (c1_sp && c0_const)) {
+          next_sp_derived = dst;
+        }
+      }
+    }
+  }
+  for (int w : step.write_regs) {
+    const_regs->erase(w);
+    if (w != 29 && (w != 30 || !frame_pointer_needed)) {
+      sp_derived_regs->erase(w);
+    }
+  }
+  if (next_const.has_value()) {
+    const_regs->insert(*next_const);
+  }
+  if (next_sp_derived.has_value()) {
+    sp_derived_regs->insert(*next_sp_derived);
+  }
+}
+
+// Identifies `$sp`-derived registers initialized in block 0's prologue
+// (`config/mips/mips.c:4639-4676`, e.g. large-frame `$13 = $sp + const`).
+// On small frames (`tsize < 32768`), `$13` (`$t5`) is NOT derived from `$sp`
+// and remains a normal caller-saved pointer register.
+absl::btree_set<int> CollectBlock0PrologueSpDerivedRegs(
+    const std::vector<Stage0PreReorgExecStep>& b0_steps, bool frame_pointer_needed,
+    RtlMachineMode ptr_mode) {
+  absl::btree_set<int> sp_derived_regs = {29};
+  if (frame_pointer_needed) {
+    sp_derived_regs.insert(30);
+  }
+  absl::btree_set<int> const_regs;
+  for (const Stage0PreReorgExecStep& st : b0_steps) {
+    if (ExprHasCall(st.pn->pattern) || ExprIsJumpOrReturn(st.pn->pattern)) {
+      break;
+    }
+    UpdateStackDerivedRegsForStep(st, ptr_mode, frame_pointer_needed, &const_regs,
+                                  &sp_derived_regs);
+  }
+  return sp_derived_regs;
+}
+
+int ExtractGeneralVaryingPtrBase(const RtlExpr& addr, const absl::btree_set<int>& sp_derived_regs) {
+  if (addr.op == RtlOp::kLoSum || addr.op == RtlOp::kSymbolRef || addr.op == RtlOp::kLabelRef ||
+      addr.op == RtlOp::kConst || addr.op == RtlOp::kConstInt) {
+    return -1;
+  }
+  const RtlExpr* base = &addr;
+  if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+      addr.children[1].op == RtlOp::kConstInt) {
+    base = &addr.children[0];
+  }
+  if (base->op != RtlOp::kReg || base->IsArgPointerReg()) {
+    return -1;
+  }
+  const int breg = base->RegNo();
+  if (breg < 1 || breg >= 32 || sp_derived_regs.contains(breg)) {
+    return -1;
+  }
+  return breg;
+}
+
+std::vector<Insn> BuildSchedModelInsns(const std::vector<Stage0PreReorgExecStep>& steps, size_t lo,
+                                       size_t hi) {
+  std::vector<Insn> out;
+  if (hi <= lo || hi > steps.size()) {
+    return out;
+  }
+  out.reserve(hi - lo);
+  for (size_t i = lo; i < hi; ++i) {
+    const RtlExpr& pat = steps[i].pn->pattern;
+    Insn::Kind kind = Insn::Kind::kInsn;
+    if (ExprHasCall(pat)) {
+      kind = Insn::Kind::kCall;
+    } else if (ExprIsJumpOrReturn(pat)) {
+      kind = Insn::Kind::kJump;
+    }
+    out.push_back(Insn{
+        .pn = *steps[i].pn,
+        .luid = static_cast<int>(i - lo),
+        .kind = kind,
+        .is_const_call = steps[i].is_const_call,
+    });
+  }
+  return out;
+}
+
+void CollectReadAndWriteMems(const RtlExpr& pat, std::vector<const RtlExpr*>* read_mems,
+                             std::vector<const RtlExpr*>* write_mems) {
+  auto walk_reads = [&](const auto& self, const RtlExpr& e) -> void {
+    if (e.op == RtlOp::kMem) {
+      read_mems->push_back(&e);
+      for (const RtlExpr& ch : e.children) self(self, ch);
+      return;
+    }
+    for (const RtlExpr& ch : e.children) self(self, ch);
+  };
+  auto walk_stmt = [&](const auto& self, const RtlExpr& s) -> void {
+    if (s.op == RtlOp::kSet && s.children.size() == 2) {
+      if (s.children[0].op == RtlOp::kMem) {
+        write_mems->push_back(&s.children[0]);
+        for (const RtlExpr& ch : s.children[0].children) walk_reads(walk_reads, ch);
+      } else {
+        walk_reads(walk_reads, s.children[0]);
+      }
+      walk_reads(walk_reads, s.children[1]);
+      return;
+    }
+    if (s.op == RtlOp::kParallel) {
+      for (const RtlExpr& el : s.children) self(self, el);
+      return;
+    }
+    if (s.op == RtlOp::kClobber && !s.children.empty() && s.children[0].op == RtlOp::kMem) {
+      write_mems->push_back(&s.children[0]);
+      return;
+    }
+    walk_reads(walk_reads, s);
+  };
+  walk_stmt(walk_stmt, pat);
+}
+
+// Queries `sched_model::Analyze`'s `DepGraph` for the earliest store step where
+// `sched.c:1740` (`pending_lists_length > 32`, `flush_pending_lists`) emitted a
+// pure flush-cap `kAnti` link from an earlier register-independent non-aliasing
+// memory read (`!sched_model::AntiDependence`).
+std::optional<size_t> FindFirstPendingFlushStoreStep(
+    const std::vector<Stage0PreReorgExecStep>& steps, size_t limit, const DepGraph& graph,
+    const RegFacts& facts) {
+  const size_t n = std::min({limit, steps.size(), graph.log_links.size()});
+  for (size_t i = 0; i < n; ++i) {
+    if (!steps[i].writes_mem) {
+      continue;
+    }
+    std::vector<const RtlExpr*> i_read_mems;
+    std::vector<const RtlExpr*> i_write_mems;
+    CollectReadAndWriteMems(steps[i].pn->pattern, &i_read_mems, &i_write_mems);
+    if (i_write_mems.empty()) {
+      continue;
+    }
+    for (const Link& lk : graph.log_links[i]) {
+      if (lk.kind != DepKind::kAnti || lk.target < 0 || static_cast<size_t>(lk.target) >= i) {
+        continue;
+      }
+      const size_t r = static_cast<size_t>(lk.target);
+      if (!steps[r].reads_mem || steps[r].writes_mem || steps[r].has_side_effects) {
+        continue;
+      }
+      bool reg_anti = false;
+      for (int w : steps[i].write_regs) {
+        if (steps[r].read_regs.contains(w)) {
+          reg_anti = true;
+          break;
+        }
+      }
+      if (reg_anti) {
+        continue;
+      }
+      std::vector<const RtlExpr*> r_read_mems;
+      std::vector<const RtlExpr*> r_write_mems;
+      CollectReadAndWriteMems(steps[r].pn->pattern, &r_read_mems, &r_write_mems);
+      if (r_read_mems.empty()) {
+        continue;
+      }
+      bool any_semantic_anti = false;
+      for (const RtlExpr* rm : r_read_mems) {
+        for (const RtlExpr* wm : i_write_mems) {
+          if (AntiDependence(*rm, *wm, facts, Phase::kSched2)) {
+            any_semantic_anti = true;
+            break;
+          }
+        }
+        if (any_semantic_anti) break;
+      }
+      if (!any_semantic_anti) {
+        return i;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+PostReloadFrameSlotClassification ClassifyStage0FrameSlotsForAttribution(
+    const RtlControlFlowGraph& cfg, bool gp64, bool fp64) {
+  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(cfg.rpo_blocks.size());
+  for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
+    std::vector<Stage0PreReorgBlockInsn> pi;
+    std::vector<Stage0PreReorgExecStep> st;
+    if (!BuildPreReorgSteps(cfg.rpo_blocks[b], gp64, fp64, &pi, &st)) {
+      continue;
+    }
+    parsed_blocks[b].reserve(st.size());
+    for (const Stage0PreReorgExecStep& step : st) {
+      parsed_blocks[b].push_back(*step.pn);
+    }
+  }
+  return ClassifyPostReloadFrameSlots(cfg, parsed_blocks, gp64, fp64);
+}
+
+// Mirrors `sched.c:1740-1756, 2428`: when `sched2` hoisted `mem/u` loads ahead
+// of prologue saves and `sched_model::Analyze` shows `pending_lists_length > 32`
+// flushed pending stores, transfer `(REG_DEAD breg)` from flush-trapped readers
+// back onto the last hoisted load in ascending `.09.greg` LUID order.
+void TransferPendingFlushHoistedPtrDeadNotes(std::vector<Stage0PreReorgExecStep>* steps_ptr,
+                                             const std::vector<bool>& is_prologue,
+                                             size_t last_prologue_store_step,
+                                             bool frame_pointer_needed,
+                                             const absl::btree_set<int>& sp_derived_regs,
+                                             const MachineModel& mm) {
+  std::vector<Stage0PreReorgExecStep>& steps = *steps_ptr;
+  std::optional<size_t> first_call_step;
+  for (size_t s = 0; s < steps.size(); ++s) {
+    if (ExprHasCall(steps[s].pn->pattern)) {
+      first_call_step = s;
+      break;
+    }
+    if (ExprIsJumpOrReturn(steps[s].pn->pattern)) {
+      break;
+    }
+  }
+  if (!first_call_step.has_value() || *first_call_step == 0) {
+    return;
+  }
+
+  auto is_sp_reg_store = [](const Stage0PreReorgExecStep& st) -> bool {
+    if (st.has_side_effects || st.reads_mem || !st.writes_mem) {
+      return false;
+    }
+    const RtlExpr& p = st.pn->pattern;
+    if (p.op != RtlOp::kSet || p.children.size() != 2 || p.children[0].op != RtlOp::kMem ||
+        p.children[0].flags.volatil || p.children[0].children.size() != 1 ||
+        p.children[1].op != RtlOp::kReg) {
+      return false;
+    }
+    return ExtractStackBaseOffset(p.children[0].children[0], /*base_regno=*/29).has_value();
+  };
+
+  RegFacts facts;
+  facts.frame_pointer_needed = frame_pointer_needed;
+  const std::vector<Insn> prefix_insns = BuildSchedModelInsns(steps, 0, *first_call_step);
+  const DepGraph prefix_graph = Analyze(prefix_insns, facts, mm, Phase::kSched2);
+  const std::optional<size_t> first_flush_store_step =
+      FindFirstPendingFlushStoreStep(steps, *first_call_step, prefix_graph, facts);
+
+  std::optional<size_t> max_body_sp_store_step;
+  for (size_t i = 0; i < *first_call_step; ++i) {
+    if (!is_prologue[i] && is_sp_reg_store(steps[i])) {
+      max_body_sp_store_step = i;
+    }
+  }
+  if (!first_flush_store_step.has_value() || !max_body_sp_store_step.has_value() ||
+      last_prologue_store_step >= *max_body_sp_store_step) {
+    return;
+  }
+
+  struct HoistedPtrLoadCand {
+    size_t l_s = 0;
+    int breg = -1;
+    size_t consumer_s = 0;
+    bool dst_callee_saved = false;
+  };
+  std::vector<HoistedPtrLoadCand> cands;
+  for (size_t l_s = 0; l_s < last_prologue_store_step; ++l_s) {
+    if (is_prologue[l_s] || steps[l_s].has_side_effects || steps[l_s].writes_mem ||
+        !steps[l_s].reads_mem) {
+      continue;
+    }
+    const RtlExpr& lpat = steps[l_s].pn->pattern;
+    if (lpat.op != RtlOp::kSet || lpat.children.size() != 2 || lpat.children[0].op != RtlOp::kReg) {
+      continue;
+    }
+    const int load_dst = lpat.children[0].RegNo();
+    if (load_dst < 1 || load_dst >= 64 || load_dst == 29 ||
+        (frame_pointer_needed && load_dst == 30)) {
+      continue;
+    }
+    const bool dst_callee_saved =
+        !mm.CallUsed(load_dst) && (!frame_pointer_needed || load_dst != 30);
+    const RtlExpr* load_rhs = &lpat.children[1];
+    if ((load_rhs->op == RtlOp::kSignExtend || load_rhs->op == RtlOp::kZeroExtend) &&
+        load_rhs->children.size() == 1) {
+      load_rhs = &load_rhs->children[0];
+    }
+    if (load_rhs->op != RtlOp::kMem || !load_rhs->flags.unchanging || load_rhs->flags.volatil ||
+        load_rhs->children.size() != 1) {
+      continue;
+    }
+    const int breg = ExtractGeneralVaryingPtrBase(load_rhs->children[0], sp_derived_regs);
+    if (breg == -1 || breg == load_dst) {
+      continue;
+    }
+    std::optional<size_t> consumer_s;
+    bool blocked = false;
+    const size_t scan_limit = dst_callee_saved ? steps.size() : *first_call_step;
+    for (size_t k = l_s + 1; k < scan_limit; ++k) {
+      if (steps[k].read_regs.contains(load_dst)) {
+        consumer_s = k;
+        break;
+      }
+      if (ExprIsJumpOrReturn(steps[k].pn->pattern)) {
+        break;
+      }
+      if (k < *first_call_step) {
+        if (steps[k].has_side_effects || steps[k].write_regs.contains(load_dst) ||
+            steps[k].write_regs.contains(breg) ||
+            (steps[k].writes_mem && !is_sp_reg_store(steps[k]))) {
+          blocked = true;
+          break;
+        }
+      } else {
+        if (ExprHasCall(steps[k].pn->pattern)) {
+          continue;
+        }
+        if (steps[k].has_side_effects || steps[k].write_regs.contains(load_dst)) {
+          blocked = true;
+          break;
+        }
+      }
+    }
+    if (!blocked && consumer_s.has_value()) {
+      cands.push_back(HoistedPtrLoadCand{
+          .l_s = l_s,
+          .breg = breg,
+          .consumer_s = *consumer_s,
+          .dst_callee_saved = dst_callee_saved,
+      });
+    }
+  }
+
+  auto is_call_used_unchanging_load_from = [&](size_t s_idx, int base_r) -> bool {
+    const RtlExpr& p = steps[s_idx].pn->pattern;
+    if (steps[s_idx].has_side_effects || steps[s_idx].writes_mem || !steps[s_idx].reads_mem ||
+        p.op != RtlOp::kSet || p.children.size() != 2 || p.children[0].op != RtlOp::kReg) {
+      return false;
+    }
+    const int dst_r = p.children[0].RegNo();
+    if (!mm.CallUsed(dst_r)) {
+      return false;
+    }
+    const RtlExpr* rhs = &p.children[1];
+    if ((rhs->op == RtlOp::kSignExtend || rhs->op == RtlOp::kZeroExtend) &&
+        rhs->children.size() == 1) {
+      rhs = &rhs->children[0];
+    }
+    if (rhs->op != RtlOp::kMem || !rhs->flags.unchanging || rhs->flags.volatil ||
+        rhs->children.size() != 1) {
+      return false;
+    }
+    const int br = ExtractGeneralVaryingPtrBase(rhs->children[0], sp_derived_regs);
+    return br >= 0 && br == base_r && br != dst_r;
+  };
+
+  for (size_t m = last_prologue_store_step + 1; m < *first_call_step; ++m) {
+    auto& m_notes = steps[m].pn->reg_notes;
+    for (size_t ni = 0; ni < m_notes.size();) {
+      if (m_notes[ni].kind != RtlMachineMode::kRegDead || m_notes[ni].datum.op != RtlOp::kReg ||
+          m_notes[ni].datum.IsArgPointerReg()) {
+        ++ni;
+        continue;
+      }
+      const int breg = m_notes[ni].datum.RegNo();
+      if (!steps[m].read_regs.contains(breg)) {
+        ++ni;
+        continue;
+      }
+      std::optional<size_t> best_l_s;
+      for (const HoistedPtrLoadCand& c : cands) {
+        if (c.breg != breg || c.l_s >= m) {
+          continue;
+        }
+        const bool m_trapped_after_flush_store =
+            (m > *first_flush_store_step && c.dst_callee_saved &&
+             is_call_used_unchanging_load_from(m, breg));
+        if (c.consumer_s <= m && !m_trapped_after_flush_store) {
+          continue;
+        }
+        if (c.consumer_s <= *max_body_sp_store_step && m > *max_body_sp_store_step &&
+            !m_trapped_after_flush_store) {
+          continue;
+        }
+        bool breg_used_other_after_consumer = false;
+        for (size_t k = c.consumer_s; k < *first_call_step; ++k) {
+          if (m_trapped_after_flush_store && k > *first_flush_store_step &&
+              !steps[k].write_regs.contains(breg) && is_call_used_unchanging_load_from(k, breg)) {
+            continue;
+          }
+          if (steps[k].read_regs.contains(breg) || steps[k].write_regs.contains(breg)) {
+            breg_used_other_after_consumer = true;
+            break;
+          }
+        }
+        if (breg_used_other_after_consumer) {
+          continue;
+        }
+        if (!best_l_s.has_value() || c.l_s > *best_l_s) {
+          best_l_s = c.l_s;
+        }
+      }
+      if (!best_l_s.has_value()) {
+        ++ni;
+        continue;
+      }
+      RtlRegNote moved_note = m_notes[ni];
+      m_notes.erase(m_notes.begin() + static_cast<ptrdiff_t>(ni));
+      *steps[m].mutated = true;
+      bool l_has_dead = false;
+      for (const RtlRegNote& ln : steps[*best_l_s].pn->reg_notes) {
+        if (ln.kind == RtlMachineMode::kRegDead && ln.datum.op == RtlOp::kReg &&
+            !ln.datum.IsArgPointerReg() && ln.datum.RegNo() == breg) {
+          l_has_dead = true;
+          break;
+        }
+      }
+      if (!l_has_dead) {
+        steps[*best_l_s].pn->reg_notes.push_back(std::move(moved_note));
+        *steps[*best_l_s].mutated = true;
+      }
+    }
+  }
+}
+
+// Mirrors `sched.c:817-840` (`true_dependence`), `rtlanal.c:96-103`
+// (`rtx_varies_p`: `stack_pointer_rtx` varies), and `config/mips/mips.c:4679-4695`
+// (`save_restore_insns`): a general varying pointer load can only be scheduled
+// ahead of a `$sp`-based callee-saved prologue store when `RTX_UNCHANGING_P == 1`.
+void AttributePrologueHoistedUnchangingPtrMems(RtlControlFlowGraph* cfg,
+                                               const ParsedCompilerFlags& flags,
+                                               const MachineModel& mm) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty() || cfg->rpo_blocks[0].instructions.empty()) {
+    return;
+  }
+  const bool gp64 = mm.Target64Bit();
+  const bool fp64 = mm.TargetFloat64();
+  const RtlMachineMode ptr_mode = gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+
+  RtlBasicBlock& entry = cfg->rpo_blocks[0];
+  std::vector<Stage0PreReorgBlockInsn> parsed_insns;
+  std::vector<Stage0PreReorgExecStep> steps;
+  if (!BuildPreReorgSteps(entry, gp64, fp64, &parsed_insns, &steps)) {
+    return;
+  }
+
+  std::optional<size_t> sp_dec_step;
+  int tsize = 0;
+  for (size_t s = 0; s < steps.size(); ++s) {
+    int sp_dec = 0;
+    if (HasOnlyFlowLivenessNotes(*steps[s].pn) &&
+        MatchPrologueSpDecrement(steps[s].pn->pattern, &sp_dec) && sp_dec > 0) {
+      sp_dec_step = s;
+      tsize = sp_dec;
+      break;
+    }
+    if (ExprHasCall(steps[s].pn->pattern) || ExprIsJumpOrReturn(steps[s].pn->pattern) ||
+        steps[s].write_regs.contains(29)) {
+      break;
+    }
+  }
+  if (!sp_dec_step.has_value()) {
+    return;
+  }
+
+  std::vector<bool> is_prologue(steps.size(), false);
+  is_prologue[*sp_dec_step] = true;
+  bool frame_pointer_needed = cfg->sideband.frame_pointer_needed;
+  absl::btree_set<int> stripped_saves;
+  absl::btree_set<int> body_writes;
+  std::optional<size_t> last_prologue_store_step;
+  for (size_t s = *sp_dec_step + 1; s < steps.size(); ++s) {
+    const RtlExpr& pat = steps[s].pn->pattern;
+    if (ExprHasCall(pat) || ExprIsJumpOrReturn(pat)) {
+      break;
+    }
+    if (HasOnlyFlowLivenessNotes(*steps[s].pn)) {
+      int saved_reg = -1;
+      if (MatchPrologueSaveStore(pat, tsize, &saved_reg) && !stripped_saves.contains(saved_reg) &&
+          !body_writes.contains(saved_reg)) {
+        const RtlMachineMode src_mode = pat.children[1].mode;
+        const bool second_half_clobbered =
+            StackSlotHardRegNregs(saved_reg, src_mode, gp64, fp64) == 2 &&
+            body_writes.contains(saved_reg + 1);
+        if (!second_half_clobbered) {
+          stripped_saves.insert(saved_reg);
+          is_prologue[s] = true;
+          last_prologue_store_step = s;
+          continue;
+        }
+      }
+      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kReg &&
+          pat.children[0].RegNo() == 30 && !pat.children[0].flags.volatil &&
+          pat.children[1].op == RtlOp::kReg && pat.children[1].RegNo() == 29 &&
+          !body_writes.contains(30)) {
+        frame_pointer_needed = true;
+        is_prologue[s] = true;
+        continue;
+      }
+    }
+    if (steps[s].write_regs.contains(29)) {
+      break;
+    }
+    for (int r : steps[s].write_regs) {
+      body_writes.insert(r);
+    }
+  }
+  if (!last_prologue_store_step.has_value()) {
+    return;
+  }
+
+  // Track `$sp`-derived registers step-by-step (e.g. large-frame `$13 = $sp + c`
+  // from `config/mips/mips.c:4639-4676`) without blindly excluding `$13` on
+  // small frames where `$13` is an ordinary caller-saved GPR.
+  absl::btree_set<int> sp_derived_regs = {29};
+  if (frame_pointer_needed) {
+    sp_derived_regs.insert(30);
+  }
+  absl::btree_set<int> const_regs;
+
+  absl::btree_set<int> unchanging_ptr_regs;
+  auto mark_read_mems = [&](auto& self, RtlExpr* expr, bool before_prologue_store) -> bool {
+    bool changed = false;
+    if (expr->op == RtlOp::kMem && !expr->children.empty()) {
+      const int breg = ExtractGeneralVaryingPtrBase(expr->children[0], sp_derived_regs);
+      if (!expr->flags.volatil && breg != -1) {
+        if (before_prologue_store || expr->flags.unchanging) {
+          unchanging_ptr_regs.insert(breg);
+          if (!expr->flags.unchanging) {
+            expr->flags.unchanging = true;
+            changed = true;
+          }
+        } else if (unchanging_ptr_regs.contains(breg)) {
+          expr->flags.unchanging = true;
+          changed = true;
+        }
+      }
+      if (self(self, &expr->children[0], before_prologue_store)) {
+        changed = true;
+      }
+      return changed;
+    }
+    for (RtlExpr& ch : expr->children) {
+      if (self(self, &ch, before_prologue_store)) {
+        changed = true;
+      }
+    }
+    return changed;
+  };
+  auto mark_stmt_reads = [&](auto& self, RtlExpr* stmt, bool before_prologue_store) -> bool {
+    if (stmt->op == RtlOp::kSet && stmt->children.size() == 2) {
+      bool changed = false;
+      if (stmt->children[0].op == RtlOp::kMem && !stmt->children[0].children.empty()) {
+        const int w_breg =
+            ExtractGeneralVaryingPtrBase(stmt->children[0].children[0], sp_derived_regs);
+        if (w_breg != -1) {
+          unchanging_ptr_regs.erase(w_breg);
+        }
+        if (mark_read_mems(mark_read_mems, &stmt->children[0].children[0], before_prologue_store)) {
+          changed = true;
+        }
+      }
+      if (mark_read_mems(mark_read_mems, &stmt->children[1], before_prologue_store)) {
+        changed = true;
+      }
+      return changed;
+    }
+    if (stmt->op == RtlOp::kParallel) {
+      bool changed = false;
+      for (RtlExpr& elem : stmt->children) {
+        if (self(self, &elem, before_prologue_store)) {
+          changed = true;
+        }
+      }
+      return changed;
+    }
+    if (stmt->op == RtlOp::kClobber) {
+      return false;
+    }
+    return mark_read_mems(mark_read_mems, stmt, before_prologue_store);
+  };
+
+  for (size_t s = 0; s < steps.size(); ++s) {
+    if (!is_prologue[s]) {
+      const bool before_prologue_store = (s < *last_prologue_store_step);
+      if (mark_stmt_reads(mark_stmt_reads, &steps[s].pn->pattern, before_prologue_store)) {
+        *steps[s].mutated = true;
+      }
+      const RtlExpr& pat = steps[s].pn->pattern;
+      int preserved_dst = -1;
+      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kReg &&
+          !pat.children[0].IsArgPointerReg()) {
+        const int dst_reg = pat.children[0].RegNo();
+        const RtlExpr& rhs = pat.children[1];
+        int src_ptr_reg = -1;
+        if (rhs.op == RtlOp::kReg && !rhs.IsArgPointerReg()) {
+          src_ptr_reg = rhs.RegNo();
+        } else if (rhs.op == RtlOp::kPlus && rhs.children.size() == 2 &&
+                   rhs.children[0].op == RtlOp::kReg && !rhs.children[0].IsArgPointerReg() &&
+                   rhs.children[1].op == RtlOp::kConstInt) {
+          src_ptr_reg = rhs.children[0].RegNo();
+        } else if (rhs.op == RtlOp::kPlus && rhs.children.size() == 2 &&
+                   rhs.children[0].op == RtlOp::kReg && !rhs.children[0].IsArgPointerReg() &&
+                   rhs.children[1].op == RtlOp::kReg && !rhs.children[1].IsArgPointerReg()) {
+          if (unchanging_ptr_regs.contains(rhs.children[0].RegNo())) {
+            src_ptr_reg = rhs.children[0].RegNo();
+          } else if (unchanging_ptr_regs.contains(rhs.children[1].RegNo())) {
+            src_ptr_reg = rhs.children[1].RegNo();
+          }
+        }
+        if (dst_reg >= 1 && dst_reg < 32 && unchanging_ptr_regs.contains(src_ptr_reg)) {
+          unchanging_ptr_regs.insert(dst_reg);
+          preserved_dst = dst_reg;
+        }
+      }
+      for (int w : steps[s].write_regs) {
+        if (w != preserved_dst) {
+          unchanging_ptr_regs.erase(w);
+        }
+      }
+      if (ExprHasCall(pat)) {
+        for (int r = 1; r < 32; ++r) {
+          if (mm.CallUsed(r)) {
+            unchanging_ptr_regs.erase(r);
+          }
+        }
+      }
+    }
+    UpdateStackDerivedRegsForStep(steps[s], ptr_mode, frame_pointer_needed, &const_regs,
+                                  &sp_derived_regs);
+  }
+
+  if (flags.RunsSched2()) {
+    const absl::btree_set<int> b0_sp_derived =
+        CollectBlock0PrologueSpDerivedRegs(steps, frame_pointer_needed, ptr_mode);
+    TransferPendingFlushHoistedPtrDeadNotes(&steps, is_prologue, *last_prologue_store_step,
+                                            frame_pointer_needed, b0_sp_derived, mm);
+  }
+  FlushMutatedBlockInsns(parsed_insns, &entry);
+}
+
+// Mirrors `expr.c:4569-4578` (`INDIRECT_REF` with `PLUS_EXPR` address),
+// `expr.c:4881-4890` (`COMPONENT_REF`), and `sched.c:834-863`
+// (`true_dependence`/`anti_dependence`): marks non-`QImode` indexed
+// array/struct-element memory accesses (`base + idx * stride`, field offset
+// `0 <= off && off + sizeof(mode) <= stride`) as `MEM_IN_STRUCT_P` (`mem/s`).
+void AttributeIndexedArrayInStructMems(RtlControlFlowGraph* cfg, const ParsedCompilerFlags& flags,
+                                       const MachineModel& mm) {
+  if (cfg == nullptr || !flags.RunsSched2()) {
+    return;
+  }
+  const bool gp64 = mm.Target64Bit();
+  const bool fp64 = mm.TargetFloat64();
+  const RtlMachineMode ptr_mode = gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+  struct ScaledIdx {
+    int base_reg = -1;
+    int64_t stride = 0;
+  };
+  auto extract_mem_for_in_struct = [](RtlExpr* pat) -> RtlExpr* {
+    if (!pat->IsSet() || pat->children.size() != 2) {
+      return nullptr;
+    }
+    if (pat->SetDest().IsMem()) {
+      return &pat->children[0];
+    }
+    return ExtractRegLoadMem(pat);
+  };
+
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    if (blk.instructions.empty()) {
+      continue;
+    }
+    std::vector<Stage0PreReorgBlockInsn> parsed_insns;
+    std::vector<Stage0PreReorgExecStep> steps;
+    if (!BuildPreReorgSteps(blk, gp64, fp64, &parsed_insns, &steps)) {
+      continue;
+    }
+    absl::btree_map<int, ScaledIdx> scaled_idx_info;
+    absl::btree_map<int, int64_t> array_elem_ptr_stride;
+    bool blk_changed = false;
+
+    for (size_t s_idx = 0; s_idx < steps.size(); ++s_idx) {
+      const Stage0PreReorgExecStep& step = steps[s_idx];
+      RtlExpr& pat = step.pn->pattern;
+      if (ExprHasCall(pat)) {
+        for (int r = 1; r < 32; ++r) {
+          if (mm.CallUsed(r)) {
+            scaled_idx_info.erase(r);
+            array_elem_ptr_stride.erase(r);
+          }
+        }
+        continue;
+      }
+      if (RtlExpr* mem = extract_mem_for_in_struct(&pat);
+          mem != nullptr && !mem->flags.volatil && !mem->flags.in_struct &&
+          mem->mode != RtlMachineMode::kQi && mem->children.size() == 1) {
+        int ptr_reg = -1;
+        int64_t off = 0;
+        const RtlExpr& addr = mem->children[0];
+        if (addr.IsHardReg()) {
+          ptr_reg = addr.RegNo();
+        } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+                   addr.children[0].IsHardReg() && addr.children[1].IsConstInt()) {
+          ptr_reg = addr.children[0].RegNo();
+          off = addr.children[1].int_val;
+        }
+        if (ptr_reg >= 0 && off >= 0) {
+          if (auto it = array_elem_ptr_stride.find(ptr_reg); it != array_elem_ptr_stride.end()) {
+            const int64_t mode_sz = StackSlotModeByteSize(mem->mode);
+            if (mode_sz > 0 && off + mode_sz <= it->second) {
+              mem->flags.in_struct = true;
+              *step.mutated = true;
+              blk_changed = true;
+            }
+          }
+        }
+      }
+      std::optional<std::pair<int, ScaledIdx>> next_scaled;
+      std::optional<std::pair<int, int64_t>> next_ptr;
+      if (pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().mode == ptr_mode) {
+        const int dst = pat.SetDest().RegNo();
+        if (dst >= 1 && dst < 29) {
+          const RtlExpr& src = pat.SetSrc();
+          if (src.op == RtlOp::kAshift && src.children.size() == 2 && src.children[0].IsHardReg() &&
+              src.children[1].IsConstInt() && src.children[1].int_val >= 1 &&
+              src.children[1].int_val <= 6) {
+            const int sr = src.children[0].RegNo();
+            const int sh = static_cast<int>(src.children[1].int_val);
+            if (auto it = scaled_idx_info.find(sr); it != scaled_idx_info.end()) {
+              next_scaled = {dst, ScaledIdx{it->second.base_reg, it->second.stride << sh}};
+            } else {
+              next_scaled = {dst, ScaledIdx{sr, int64_t{1} << sh}};
+            }
+          } else if (src.op == RtlOp::kPlus && src.children.size() == 2 &&
+                     src.children[0].IsHardReg() && src.children[1].IsHardReg()) {
+            const int r0 = src.children[0].RegNo();
+            const int r1 = src.children[1].RegNo();
+            if (r0 != r1 && r0 >= 1 && r0 < 31 && r1 >= 1 && r1 < 31) {
+              auto it0 = scaled_idx_info.find(r0);
+              auto it1 = scaled_idx_info.find(r1);
+              if (it0 != scaled_idx_info.end() && it0->second.base_reg == r1) {
+                next_scaled = {dst, ScaledIdx{r1, it0->second.stride + 1}};
+              } else if (it1 != scaled_idx_info.end() && it1->second.base_reg == r0) {
+                next_scaled = {dst, ScaledIdx{r0, it1->second.stride + 1}};
+              } else if (it0 != scaled_idx_info.end()) {
+                next_ptr = {dst, it0->second.stride};
+              } else if (it1 != scaled_idx_info.end()) {
+                next_ptr = {dst, it1->second.stride};
+              }
+            }
+          } else if (src.op == RtlOp::kMinus && src.children.size() == 2 &&
+                     src.children[0].IsHardReg() && src.children[1].IsHardReg()) {
+            const int r0 = src.children[0].RegNo();
+            const int r1 = src.children[1].RegNo();
+            if (r0 != r1 && r0 >= 1 && r0 < 31 && r1 >= 1 && r1 < 31) {
+              if (auto it0 = scaled_idx_info.find(r0); it0 != scaled_idx_info.end() &&
+                                                       it0->second.base_reg == r1 &&
+                                                       it0->second.stride >= 3) {
+                next_scaled = {dst, ScaledIdx{r1, it0->second.stride - 1}};
+              }
+            }
+          }
+        }
+      }
+      for (int w : step.write_regs) {
+        scaled_idx_info.erase(w);
+        for (auto& [k, info] : scaled_idx_info) {
+          if (info.base_reg == w) {
+            info.base_reg = -1;
+          }
+        }
+        array_elem_ptr_stride.erase(w);
+      }
+      if (next_scaled.has_value()) {
+        scaled_idx_info[next_scaled->first] = next_scaled->second;
+      }
+      if (next_ptr.has_value()) {
+        array_elem_ptr_stride[next_ptr->first] = next_ptr->second;
+      }
+    }
+    if (blk_changed) {
+      FlushMutatedBlockInsns(parsed_insns, &blk);
+    }
+  }
+}
+
+// Mirrors `sched.c:828, 845, 1425-1500, 1740, 2385-2396`: queries
+// `sched_model::Analyze` + `MachineModel::ResultReadyCost` on a call-free
+// post-`sched2` block (before any `pending_lists_length > 32` flush); if a
+// non-stack varying load `L` (whose defs have no later `kTrue` readers in
+// `DepGraph::log_links`) follows a non-prologue `$sp` store `S` and immediately
+// precedes an independent non-memory instruction `X` (fresh dst, no transitive
+// dependence on `S` in `DepGraph::log_links`) with
+// `data_depth(S) > max_dep_depth(X)`, then `L` must carry `RTX_UNCHANGING_P` (`/u`).
+void AttributePriorityInvertedUnchangingLoads(RtlControlFlowGraph* cfg,
+                                              const ParsedCompilerFlags& flags,
+                                              const MachineModel& mm) {
+  if (cfg == nullptr || !flags.RunsSched2()) {
+    return;
+  }
+  const bool gp64 = mm.Target64Bit();
+  const bool fp64 = mm.TargetFloat64();
+  const RtlMachineMode ptr_mode = gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    if (blk.instructions.size() < 3) {
+      continue;
+    }
+    std::vector<Stage0PreReorgBlockInsn> parsed_insns;
+    std::vector<Stage0PreReorgExecStep> steps;
+    if (!BuildPreReorgSteps(blk, gp64, fp64, &parsed_insns, &steps) || steps.size() < 3) {
+      continue;
+    }
+    bool seen_call = false;
+    for (const Stage0PreReorgExecStep& st : steps) {
+      if (ExprHasCall(st.pn->pattern)) {
+        seen_call = true;
+        break;
+      }
+    }
+    if (seen_call) {
+      continue;
+    }
+
+    int tsize = 0;
+    for (size_t i = 0; i < steps.size(); ++i) {
+      int sp_dec = 0;
+      if (MatchPrologueSpDecrement(steps[i].pn->pattern, &sp_dec) && sp_dec > 0) {
+        tsize = sp_dec;
+        break;
+      }
+      if (ExprIsJumpOrReturn(steps[i].pn->pattern) || steps[i].write_regs.contains(29)) {
+        break;
+      }
+    }
+
+    const size_t n = steps.size();
+    RegFacts facts;
+    facts.frame_pointer_needed = cfg->sideband.frame_pointer_needed;
+    const std::vector<Insn> block_insns = BuildSchedModelInsns(steps, 0, n);
+    const DepGraph graph = Analyze(block_insns, facts, mm, Phase::kSched2);
+    const std::optional<size_t> first_flush_step =
+        FindFirstPendingFlushStoreStep(steps, n, graph, facts);
+
+    std::vector<int> ready_cost(n, 1);
+    std::vector<int> data_depth(n, 1);
+    std::vector<int> max_dep_depth(n, 1);
+    std::vector<bool> has_mem(n, false);
+    std::vector<int> max_non_prologue_sp_store_depth_before(n, 0);
+    std::vector<size_t> max_non_prologue_sp_store_idx_before(n, n);
+    std::vector<bool> x_dst_fresh_before(n, false);
+    std::vector<bool> load_base_non_stack_varying(n, false);
+
+    absl::btree_set<int> touched_regs;
+    absl::btree_set<int> const_regs;
+    absl::btree_set<int> stack_derived_regs = {29};
+    if (cfg->sideband.frame_pointer_needed) {
+      stack_derived_regs.insert(30);
+    }
+
+    int cur_max_sp_store_depth = 0;
+    size_t cur_max_sp_store_idx = n;
+    for (size_t i = 0; i < n; ++i) {
+      const RtlExpr& pat = steps[i].pn->pattern;
+      ready_cost[i] = mm.ResultReadyCost(*steps[i].pn, Phase::kSched2);
+      has_mem[i] = ExprHasMem(pat);
+
+      int d = 1;
+      int md = 1;
+      for (const Link& lk : graph.log_links[i]) {
+        if (lk.target < 0 || static_cast<size_t>(lk.target) >= i) {
+          continue;
+        }
+        const size_t t = static_cast<size_t>(lk.target);
+        bool is_reg_true = false;
+        if (lk.kind == DepKind::kTrue) {
+          for (int w : steps[t].write_regs) {
+            if (steps[i].read_regs.contains(w)) {
+              is_reg_true = true;
+              break;
+            }
+          }
+        }
+        if (is_reg_true) {
+          d = std::max(d, data_depth[t] + ready_cost[t] - 1);
+          md = std::max(md, max_dep_depth[t] + ready_cost[t] - 1);
+        } else {
+          md = std::max(md, max_dep_depth[t]);
+        }
+      }
+      data_depth[i] = d;
+      max_dep_depth[i] = md;
+      max_non_prologue_sp_store_depth_before[i] = cur_max_sp_store_depth;
+      max_non_prologue_sp_store_idx_before[i] = cur_max_sp_store_idx;
+
+      bool dst_fresh = !steps[i].write_regs.empty();
+      for (int w : steps[i].write_regs) {
+        if (touched_regs.contains(w)) {
+          dst_fresh = false;
+          break;
+        }
+      }
+      x_dst_fresh_before[i] = dst_fresh;
+
+      if (RtlExpr* lmem = ExtractRegLoadMem(&steps[i].pn->pattern);
+          lmem != nullptr && !lmem->flags.volatil && !lmem->flags.unchanging &&
+          lmem->children.size() == 1 &&
+          ExtractGeneralVaryingPtrBase(lmem->children[0], stack_derived_regs) != -1) {
+        load_base_non_stack_varying[i] = true;
+      }
+
+      if (pat.IsSet() && pat.SetDest().IsMem() && !pat.SetDest().flags.volatil &&
+          !pat.SetDest().flags.unchanging && !pat.SetDest().children.empty() &&
+          ExtractStackBaseOffset(pat.SetDest().children[0], /*base_regno=*/29).has_value()) {
+        int saved_reg = -1;
+        const bool is_prologue_save = (tsize > 0 && MatchPrologueSaveStore(pat, tsize, &saved_reg));
+        if (!is_prologue_save && data_depth[i] > cur_max_sp_store_depth) {
+          cur_max_sp_store_depth = data_depth[i];
+          cur_max_sp_store_idx = i;
+        }
+      }
+
+      for (int r : steps[i].read_regs) touched_regs.insert(r);
+      for (int w : steps[i].write_regs) touched_regs.insert(w);
+      UpdateStackDerivedRegsForStep(steps[i], ptr_mode, cfg->sideband.frame_pointer_needed,
+                                    &const_regs, &stack_derived_regs);
+    }
+
+    bool blk_changed = false;
+    for (size_t l = 1; l + 1 < n; ++l) {
+      if (!load_base_non_stack_varying[l] ||
+          (first_flush_step.has_value() && l >= *first_flush_step) ||
+          max_non_prologue_sp_store_depth_before[l] <= 1) {
+        continue;
+      }
+      const size_t x = l + 1;
+      const size_t s = max_non_prologue_sp_store_idx_before[l];
+      if (s >= l || has_mem[x] || !x_dst_fresh_before[x] ||
+          ExprIsJumpOrReturn(steps[x].pn->pattern) ||
+          max_non_prologue_sp_store_depth_before[l] <= max_dep_depth[x]) {
+        continue;
+      }
+      // Transitive dependence from `s` to `x` directly over `DepGraph::log_links`.
+      std::vector<bool> dep_on_s(x + 1, false);
+      dep_on_s[s] = true;
+      for (size_t k = s + 1; k <= x; ++k) {
+        for (const Link& lk : graph.log_links[k]) {
+          if (lk.target >= static_cast<int>(s) && dep_on_s[static_cast<size_t>(lk.target)]) {
+            dep_on_s[k] = true;
+            break;
+          }
+        }
+      }
+      if (dep_on_s[x]) {
+        continue;
+      }
+      bool x_dep_on_l = false;
+      for (const Link& lk : graph.log_links[x]) {
+        if (lk.target == static_cast<int>(l)) {
+          x_dep_on_l = true;
+          break;
+        }
+      }
+      if (x_dep_on_l) {
+        continue;
+      }
+      bool l_dst_read_later = false;
+      for (size_t k = l + 1; k < n && !l_dst_read_later; ++k) {
+        for (const Link& lk : graph.log_links[k]) {
+          if (lk.target == static_cast<int>(l) && lk.kind == DepKind::kTrue) {
+            l_dst_read_later = true;
+            break;
+          }
+        }
+      }
+      if (l_dst_read_later) {
+        continue;
+      }
+      if (RtlExpr* lmem = ExtractRegLoadMem(&steps[l].pn->pattern);
+          lmem != nullptr && !lmem->flags.unchanging) {
+        lmem->flags.unchanging = true;
+        *steps[l].mutated = true;
+        blk_changed = true;
+      }
+    }
+    if (blk_changed) {
+      FlushMutatedBlockInsns(parsed_insns, &blk);
+    }
+  }
+}
+
+// Mirrors `reload1.c:6389-6400` (`emit_reload_insns`), `sched.c:817-840, 852-863`
+// (`true_dependence`/`anti_dependence`), and `rtlanal.c:96-103`: when
+// `!frame_pointer_needed`, `reload` emits a `DI`-mode `mult:DI` output reload
+// `s1 = (set (reg:DI gpr) (reg:DI 64 hi))` and its secondary spill store
+// `s2 = (set (mem:DI [sp+off]) (reg:DI gpr))` back-to-back right after `mult:DI`;
+// a non-stack varying load `L` can cross `s2` only if `RTX_UNCHANGING_P(L) == 1`.
+void AttributeMdOutputSpillCrossedUnchangingLoads(
+    RtlControlFlowGraph* cfg, const ParsedCompilerFlags& flags, const MachineModel& mm,
+    const PostReloadFrameSlotClassification& frame_slots) {
+  if (cfg == nullptr || cfg->sideband.frame_pointer_needed || !flags.RunsSched2() ||
+      mm.Target64Bit()) {
+    return;
+  }
+  const bool gp64 = mm.Target64Bit();
+  const bool fp64 = mm.TargetFloat64();
+
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    if (blk.instructions.size() < 4) {
+      continue;
+    }
+    std::vector<Stage0PreReorgBlockInsn> parsed_insns;
+    std::vector<Stage0PreReorgExecStep> steps;
+    if (!BuildPreReorgSteps(blk, gp64, fp64, &parsed_insns, &steps) || steps.size() < 4) {
+      continue;
+    }
+    bool blk_changed = false;
+    for (size_t m_idx = 0; m_idx + 2 < steps.size(); ++m_idx) {
+      if (!IsDiMultToHi(steps[m_idx].pn->pattern)) {
+        continue;
+      }
+      size_t s1_idx = steps.size();
+      int dst_gpr = -1;
+      for (size_t k = m_idx + 1; k < steps.size(); ++k) {
+        const RtlExpr& pat = steps[k].pn->pattern;
+        if (pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().mode == RtlMachineMode::kDi &&
+            pat.SetSrc().IsHardReg() && pat.SetSrc().mode == RtlMachineMode::kDi &&
+            pat.SetSrc().RegNo() == 64) {
+          dst_gpr = pat.SetDest().RegNo();
+          s1_idx = k;
+          break;
+        }
+        if (ExprHasCall(pat) || ExprIsJumpOrReturn(pat) || steps[k].write_regs.contains(64) ||
+            steps[k].write_regs.contains(65)) {
+          break;
+        }
+      }
+      if (s1_idx >= steps.size() || dst_gpr < 2 || dst_gpr > 24 || (dst_gpr % 2) != 0) {
+        continue;
+      }
+      size_t s2_idx = steps.size();
+      for (size_t k = s1_idx + 1; k < steps.size(); ++k) {
+        const RtlExpr& pat = steps[k].pn->pattern;
+        int64_t soff = 0;
+        if (pat.IsSet() && pat.SetDest().IsMem() && !pat.SetDest().flags.volatil &&
+            !pat.SetDest().flags.in_struct && pat.SetDest().mode == RtlMachineMode::kDi &&
+            pat.SetSrc().IsHardReg() && pat.SetSrc().mode == RtlMachineMode::kDi &&
+            pat.SetSrc().RegNo() == dst_gpr &&
+            ExtractStackDisp(pat.SetDest(), /*allow_fp=*/false, nullptr, &soff, nullptr) &&
+            (soff % kMipsSpillSlotBucketBytes) == 0) {
+          s2_idx = k;
+          break;
+        }
+        if (ExprHasCall(pat) || ExprIsJumpOrReturn(pat) || steps[k].write_regs.contains(dst_gpr) ||
+            steps[k].write_regs.contains(dst_gpr + 1)) {
+          break;
+        }
+      }
+      if (s2_idx >= steps.size()) {
+        continue;
+      }
+
+      std::vector<bool> must_follow_m(s2_idx, false);
+      must_follow_m[m_idx] = true;
+      absl::btree_set<int> dep_touched_regs;
+      absl::btree_map<int, size_t> def_since_m;
+      dep_touched_regs.insert(steps[m_idx].read_regs.begin(), steps[m_idx].read_regs.end());
+      for (int w : steps[m_idx].write_regs) {
+        dep_touched_regs.insert(w);
+        def_since_m[w] = m_idx;
+      }
+      bool non_stack_store_before_m = false;
+      for (size_t pre = 0; pre < m_idx; ++pre) {
+        const RtlExpr& ppat = steps[pre].pn->pattern;
+        if (ExprHasCall(ppat) || ppat.op == RtlOp::kAsmOperands ||
+            ppat.op == RtlOp::kUnspecVolatile ||
+            (ppat.IsSet() && ppat.SetDest().IsMem() &&
+             (!ExtractStackDisp(ppat.SetDest(), /*allow_fp=*/false, nullptr, nullptr, nullptr) ||
+              IsNonPrologueNonSpillSpStore(ppat, frame_slots)))) {
+          non_stack_store_before_m = true;
+          break;
+        }
+      }
+      bool seen_non_stack_store = false;
+      bool seen_gap_barrier_or_non_spill_sp = false;
+      for (size_t k = m_idx + 1; k < s2_idx; ++k) {
+        bool kd = (k == s1_idx);
+        if (!kd) {
+          for (int r : steps[k].read_regs) {
+            if (auto it = def_since_m.find(r);
+                it != def_since_m.end() && must_follow_m[it->second]) {
+              kd = true;
+              break;
+            }
+          }
+        }
+        if (!kd) {
+          for (int w : steps[k].write_regs) {
+            if (dep_touched_regs.contains(w)) {
+              kd = true;
+              break;
+            }
+          }
+        }
+        must_follow_m[k] = kd;
+        if (kd) {
+          dep_touched_regs.insert(steps[k].read_regs.begin(), steps[k].read_regs.end());
+          dep_touched_regs.insert(steps[k].write_regs.begin(), steps[k].write_regs.end());
+        }
+        for (int w : steps[k].write_regs) def_since_m[w] = k;
+
+        const RtlExpr& pat = steps[k].pn->pattern;
+        if (pat.op == RtlOp::kAsmOperands || pat.op == RtlOp::kUnspecVolatile) {
+          seen_gap_barrier_or_non_spill_sp = true;
+          continue;
+        }
+        if (pat.IsSet() && pat.SetDest().IsMem()) {
+          if (!ExtractStackDisp(pat.SetDest(), /*allow_fp=*/false, nullptr, nullptr, nullptr)) {
+            seen_non_stack_store = true;
+          } else if (IsNonPrologueNonSpillSpStore(pat, frame_slots)) {
+            seen_gap_barrier_or_non_spill_sp = true;
+          }
+          continue;
+        }
+        if (seen_non_stack_store) {
+          continue;
+        }
+        bool gap_load_ok = false;
+        if (!must_follow_m[k] && k < s1_idx && !non_stack_store_before_m &&
+            !seen_gap_barrier_or_non_spill_sp && !steps[k].write_regs.empty()) {
+          absl::btree_set<int> dep_from_k = steps[k].write_regs;
+          bool feeds_before_s2 = false;
+          bool stores_safe = true;
+          for (size_t j = k + 1; j < steps.size(); ++j) {
+            const RtlExpr& jpat = steps[j].pn->pattern;
+            if (ExprIsJumpOrReturn(jpat)) {
+              break;
+            }
+            if (ExprHasCall(jpat) || jpat.op == RtlOp::kAsmOperands ||
+                jpat.op == RtlOp::kUnspecVolatile) {
+              stores_safe = false;
+              break;
+            }
+            bool j_dep = false;
+            for (int r : steps[j].read_regs) {
+              if (dep_from_k.contains(r)) {
+                j_dep = true;
+                break;
+              }
+            }
+            if (j_dep) {
+              if (j < s2_idx) {
+                feeds_before_s2 = true;
+              }
+              dep_from_k.insert(steps[j].write_regs.begin(), steps[j].write_regs.end());
+            } else {
+              for (int w : steps[j].write_regs) dep_from_k.erase(w);
+            }
+            if (j != s2_idx && jpat.IsSet() && jpat.SetDest().IsMem() &&
+                (!ExtractStackDisp(jpat.SetDest(), /*allow_fp=*/false, nullptr, nullptr, nullptr) ||
+                 IsNonPrologueNonSpillSpStore(jpat, frame_slots)) &&
+                !j_dep) {
+              stores_safe = false;
+              break;
+            }
+          }
+          gap_load_ok = feeds_before_s2 && stores_safe;
+        }
+        if (!must_follow_m[k] && !gap_load_ok) {
+          continue;
+        }
+        if (RtlExpr* lmem = ExtractRegLoadMem(&steps[k].pn->pattern);
+            lmem != nullptr && !lmem->flags.volatil && !lmem->flags.unchanging) {
+          if (!ExtractStackDisp(*lmem, /*allow_fp=*/false, nullptr, nullptr, nullptr) &&
+              lmem->children.size() == 1 &&
+              (lmem->children[0].IsHardReg() ||
+               (lmem->children[0].op == RtlOp::kPlus && lmem->children[0].children.size() == 2 &&
+                lmem->children[0].children[0].IsHardReg() &&
+                lmem->children[0].children[1].IsConstInt()))) {
+            lmem->flags.unchanging = true;
+            *steps[k].mutated = true;
+            blk_changed = true;
+          }
+        }
+      }
+    }
+    if (blk_changed) {
+      FlushMutatedBlockInsns(parsed_insns, &blk);
+    }
+  }
+}
+
+// Mirrors `reload1.c:6389-6400` (`emit_reload_insns`), `sched.c:834-863, 2425-2429`,
+// and `rtlanal.c:96-103`: when `!frame_pointer_needed`, an output-reload spill
+// store `s = (set (mem:M [sp+off]) (reg:M r))` emitted right after `r`'s producer
+// `p` can only be sunk by `sched2` past intervening non-stack loads when those
+// loads carry `MEM_UNCHANGING_P` (`/u`).
+void AttributeSunkOutputReloadCrossedUnchangingLoads(
+    RtlControlFlowGraph* cfg, const ParsedCompilerFlags& flags, const MachineModel& mm,
+    const PostReloadFrameSlotClassification& frame_slots) {
+  if (cfg == nullptr || cfg->sideband.frame_pointer_needed || !flags.RunsSched2() ||
+      frame_slots.read_back_sp_offsets.empty()) {
+    return;
+  }
+  const bool gp64 = mm.Target64Bit();
+  const bool fp64 = mm.TargetFloat64();
+
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    std::vector<Stage0PreReorgBlockInsn> parsed_insns;
+    std::vector<Stage0PreReorgExecStep> steps;
+    if (!BuildPreReorgSteps(blk, gp64, fp64, &parsed_insns, &steps) || steps.size() < 3) {
+      continue;
+    }
+    bool blk_changed = false;
+    bool seen_varying_store = false;
+    bool seen_non_spill_sp_store = false;
+    for (size_t s = 0; s < steps.size(); ++s) {
+      const RtlExpr& pat = steps[s].pn->pattern;
+      if (ExprHasCall(pat)) {
+        seen_varying_store = false;
+        seen_non_spill_sp_store = false;
+        continue;
+      }
+      int64_t soff = 0;
+      int64_t ssz = 0;
+      if (pat.IsSet() && pat.SetDest().IsMem() &&
+          !ExtractStackDisp(pat.SetDest(), /*allow_fp=*/false, nullptr, nullptr, nullptr)) {
+        seen_varying_store = true;
+        continue;
+      }
+      if (IsNonPrologueNonSpillSpStore(pat, frame_slots)) {
+        seen_non_spill_sp_store = true;
+        continue;
+      }
+      if (seen_varying_store || !pat.IsSet() || !pat.SetDest().IsMem() ||
+          pat.SetDest().flags.volatil || pat.SetDest().flags.in_struct ||
+          !pat.SetSrc().IsHardReg() ||
+          !ExtractStackDisp(pat.SetDest(), /*allow_fp=*/false, nullptr, &soff, &ssz) || ssz <= 0 ||
+          ssz > kMipsSpillSlotBucketBytes ||
+          (soff % kMipsSpillSlotBucketBytes) != (kMipsSpillSlotBucketBytes - ssz) ||
+          !frame_slots.read_back_sp_offsets.contains(soff) ||
+          frame_slots.prologue_save_offsets.contains(soff)) {
+        continue;
+      }
+      const int src_r = pat.SetSrc().RegNo();
+      if (src_r < 2 || src_r >= 64 || src_r == 29 || src_r == 30 || src_r == 31) {
+        continue;
+      }
+      bool src_dead_at_s = false;
+      for (const RtlRegNote& n : steps[s].pn->reg_notes) {
+        if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() && n.datum.RegNo() == src_r) {
+          src_dead_at_s = true;
+          break;
+        }
+      }
+      if (src_dead_at_s) {
+        continue;
+      }
+      size_t prod = steps.size();
+      for (size_t rev = s; rev > 0; --rev) {
+        const size_t k = rev - 1;
+        if (steps[k].write_regs.contains(src_r)) {
+          prod = k;
+          break;
+        }
+        if (ExprHasCall(steps[k].pn->pattern) || ExprIsJumpOrReturn(steps[k].pn->pattern)) {
+          break;
+        }
+      }
+      if (prod >= steps.size() || prod + 1 >= s || !steps[prod].pn->pattern.IsSet() ||
+          steps[prod].pn->pattern.SetSrc().IsReg()) {
+        continue;
+      }
+      bool varying_store_after_s = false;
+      bool non_spill_sp_store_after_s = false;
+      for (size_t k = s + 1; k < steps.size(); ++k) {
+        const RtlExpr& kpat = steps[k].pn->pattern;
+        if (ExprHasCall(kpat) || ExprIsJumpOrReturn(kpat)) {
+          break;
+        }
+        if (kpat.IsSet() && kpat.SetDest().IsMem() &&
+            !ExtractStackDisp(kpat.SetDest(), /*allow_fp=*/false, nullptr, nullptr, nullptr)) {
+          varying_store_after_s = true;
+          break;
+        }
+        if (IsNonPrologueNonSpillSpStore(kpat, frame_slots)) {
+          non_spill_sp_store_after_s = true;
+        }
+      }
+      const RtlExpr* prod_mem = ExtractRegLoadMem(&steps[prod].pn->pattern);
+      const bool prod_is_in_struct_load =
+          prod_mem != nullptr && prod_mem->flags.in_struct && !prod_mem->flags.volatil;
+
+      std::vector<bool> must_follow_prod(s, false);
+      must_follow_prod[prod] = true;
+      absl::btree_set<int> dep_touched_regs;
+      absl::btree_map<int, size_t> def_since_prod;
+      dep_touched_regs.insert(steps[prod].read_regs.begin(), steps[prod].read_regs.end());
+      for (int w : steps[prod].write_regs) {
+        dep_touched_regs.insert(w);
+        def_since_prod[w] = prod;
+      }
+      for (size_t k = prod + 1; k < s; ++k) {
+        bool kd = false;
+        for (int r : steps[k].read_regs) {
+          if (auto it = def_since_prod.find(r);
+              it != def_since_prod.end() && must_follow_prod[it->second]) {
+            kd = true;
+            break;
+          }
+        }
+        if (!kd) {
+          for (int w : steps[k].write_regs) {
+            if (dep_touched_regs.contains(w)) {
+              kd = true;
+              break;
+            }
+          }
+        }
+        must_follow_prod[k] = kd;
+        if (kd) {
+          dep_touched_regs.insert(steps[k].read_regs.begin(), steps[k].read_regs.end());
+          dep_touched_regs.insert(steps[k].write_regs.begin(), steps[k].write_regs.end());
+        }
+        for (int w : steps[k].write_regs) def_since_prod[w] = k;
+
+        if (RtlExpr* lmem = ExtractRegLoadMem(&steps[k].pn->pattern);
+            lmem != nullptr && !lmem->flags.volatil && !lmem->flags.unchanging &&
+            (must_follow_prod[k] ||
+             (!varying_store_after_s && !seen_non_spill_sp_store && !non_spill_sp_store_after_s &&
+              prod_is_in_struct_load && lmem->flags.in_struct)) &&
+            !ExtractStackDisp(*lmem, /*allow_fp=*/false, nullptr, nullptr, nullptr) &&
+            lmem->children.size() == 1 &&
+            (lmem->children[0].IsHardReg() ||
+             (lmem->children[0].op == RtlOp::kPlus && lmem->children[0].children.size() == 2 &&
+              lmem->children[0].children[0].IsHardReg() &&
+              lmem->children[0].children[1].IsConstInt()))) {
+          lmem->flags.unchanging = true;
+          *steps[k].mutated = true;
+          blk_changed = true;
+        }
+      }
+    }
+    if (blk_changed) {
+      FlushMutatedBlockInsns(parsed_insns, &blk);
+    }
+  }
+}
+
+bool ExtractNonStackBaseDispMem(const RtlExpr& mem, const absl::btree_set<int>& excluded_bases,
+                                int* out_base, int64_t* out_off, int64_t* out_size) {
+  if (mem.op != RtlOp::kMem || mem.children.size() != 1) {
+    return false;
+  }
+  const int64_t sz = StackSlotModeByteSize(mem.mode);
+  if (sz <= 0) {
+    return false;
+  }
+  const RtlExpr& addr = mem.children[0];
+  int base = -1;
+  int64_t off = 0;
+  if (addr.op == RtlOp::kReg && !addr.IsArgPointerReg()) {
+    base = addr.RegNo();
+  } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+             addr.children[0].op == RtlOp::kReg && !addr.children[0].IsArgPointerReg() &&
+             addr.children[1].op == RtlOp::kConstInt) {
+    base = addr.children[0].RegNo();
+    off = addr.children[1].int_val;
+  } else {
+    return false;
+  }
+  if (base < 1 || base >= 32 || base == 28 || base == 29 || base == 30 ||
+      excluded_bases.contains(base)) {
+    return false;
+  }
+  *out_base = base;
+  *out_off = off;
+  *out_size = sz;
+  return true;
+}
+
+bool MarkVolatileMemsOnBaseInExpr(RtlExpr* expr, const absl::btree_set<int>& volatile_bases,
+                                  const absl::btree_set<int>& excluded_bases) {
+  bool changed = false;
+  int base = -1;
+  int64_t off = 0;
+  int64_t sz = 0;
+  if (ExtractNonStackBaseDispMem(*expr, excluded_bases, &base, &off, &sz) &&
+      volatile_bases.contains(base) && !expr->flags.volatil) {
+    expr->flags.volatil = true;
+    changed = true;
+  }
+  for (RtlExpr& child : expr->children) {
+    if (MarkVolatileMemsOnBaseInExpr(&child, volatile_bases, excluded_bases)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+bool IsIdentityOrder(const std::vector<int>& order, size_t n) {
+  if (order.size() != n) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (order[i] != static_cast<int>(i)) return false;
+  }
+  return true;
+}
+
+bool DepGraphsEqual(const DepGraph& a, const DepGraph& b) {
+  if (a.log_links.size() != b.log_links.size() || a.sched_group_p != b.sched_group_p) {
+    return false;
+  }
+  for (size_t i = 0; i < a.log_links.size(); ++i) {
+    if (a.log_links[i].size() != b.log_links[i].size()) return false;
+    for (size_t j = 0; j < a.log_links[i].size(); ++j) {
+      if (a.log_links[i][j].target != b.log_links[i][j].target ||
+          a.log_links[i][j].kind != b.log_links[i][j].kind) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Tests `sched.c:807-882` H0-vs-H1 refutation on a straight-line window:
+// returns true iff marking `base_reg` `MEM`s `volatil` adds at least one
+// dependence edge, H1 is `kSched2`-achievable, and H0 (without `mem/v`) is NOT
+// `kSched2`-achievable.
+bool WindowProvesVolatileBase(const std::vector<Stage0PreReorgExecStep>& seg, size_t win_lo,
+                              size_t win_hi, int base_reg,
+                              const absl::btree_set<int>& excluded_bases, const RegFacts& facts,
+                              const MachineModel& mm) {
+  const std::vector<Insn> w_h0 = BuildSchedModelInsns(seg, win_lo, win_hi + 1);
+  if (w_h0.size() < 2) return false;
+  std::vector<Insn> w_h1 = w_h0;
+  const absl::btree_set<int> target_set = {base_reg};
+  bool marked_any = false;
+  for (Insn& insn : w_h1) {
+    if (MarkVolatileMemsOnBaseInExpr(&insn.pn.pattern, target_set, excluded_bases)) {
+      marked_any = true;
+    }
+  }
+  if (!marked_any) return false;
+
+  const DepGraph g_h0 = Analyze(w_h0, facts, mm, Phase::kSched2);
+  const DepGraph g_h1 = Analyze(w_h1, facts, mm, Phase::kSched2);
+  if (DepGraphsEqual(g_h0, g_h1)) {
+    return false;
+  }
+  const absl::btree_set<int> empty_live_at_end;
+  // Fast O(n) check: if H0 already schedules in observed order, H0 is NOT refuted.
+  if (IsIdentityOrder(Schedule(w_h0, g_h0, facts, mm, Phase::kSched2, empty_live_at_end).order,
+                      w_h0.size())) {
+    return false;
+  }
+  // Confirm H1 is `kSched2`-achievable (fast O(n) check before bounded search).
+  const bool h1_ok =
+      IsIdentityOrder(Schedule(w_h1, g_h1, facts, mm, Phase::kSched2, empty_live_at_end).order,
+                      w_h1.size()) ||
+      IsAchievable(w_h1, facts, mm, Phase::kSched2, empty_live_at_end);
+  if (!h1_ok) {
+    return false;
+  }
+  // Refute H0 across all pre-schedule permutations.
+  return !IsAchievable(w_h0, facts, mm, Phase::kSched2, empty_live_at_end);
+}
+
+// Mirrors `sched.c:807-882` (`read_dependence`/`true_dependence`/
+// `anti_dependence`/`output_dependence` volatile ordering barrier): recovers
+// `MEM_VOLATILE_P` (`mem/v`) on unmodified non-stack hardware struct pointer
+// bases via exact forward `sched_model::Analyze` + `IsAchievable(kSched2)`
+// H0-vs-H1 refutation.
+void AttributeMmioVolatileMemBaseRegs(RtlControlFlowGraph* cfg, const ParsedCompilerFlags& flags,
+                                      const MachineModel& mm) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty() || !flags.RunsSched2()) {
+    return;
+  }
+  const bool gp64 = mm.Target64Bit();
+  const bool fp64 = mm.TargetFloat64();
+  const RtlMachineMode ptr_mode = gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+
+  absl::btree_set<int> written_gprs;
+  std::vector<std::vector<Stage0PreReorgBlockInsn>> all_parsed(cfg->rpo_blocks.size());
+  std::vector<std::vector<Stage0PreReorgExecStep>> all_steps(cfg->rpo_blocks.size());
+  std::optional<RtlPatternAndNotes> epilogue_delay_pn;
+  bool epilogue_delay_mutated = false;
+  std::optional<Stage0PreReorgExecStep> epilogue_delay_step;
+  if (cfg->sideband.epilogue_delay_pattern.has_value() &&
+      !cfg->sideband.epilogue_delay_pattern->empty()) {
+    auto ep_pn = ParsePatternAndNotes(*cfg->sideband.epilogue_delay_pattern);
+    if (ep_pn.ok()) {
+      epilogue_delay_pn = std::move(*ep_pn);
+      Stage0PreReorgExecStep ep_st{
+          .insn_idx = 0, .pn = &*epilogue_delay_pn, .mutated = &epilogue_delay_mutated};
+      AnalyzeStmt(epilogue_delay_pn->pattern, gp64, fp64, &ep_st);
+      for (int w : ep_st.write_regs) {
+        if (w >= 1 && w < 32) written_gprs.insert(w);
+      }
+      epilogue_delay_step = std::move(ep_st);
+    }
+  }
+  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+    if (!BuildPreReorgSteps(cfg->rpo_blocks[b], gp64, fp64, &all_parsed[b], &all_steps[b])) {
+      return;
+    }
+    for (const Stage0PreReorgExecStep& st : all_steps[b]) {
+      for (int w : st.write_regs) {
+        if (w >= 1 && w < 32) written_gprs.insert(w);
+      }
+      if (ExprHasCall(st.pn->pattern)) {
+        for (int r = 1; r < 32; ++r) {
+          if (mm.CallUsed(r)) written_gprs.insert(r);
+        }
+      }
+    }
+    for (const Stage0PreReorgBlockInsn& item : all_parsed[b]) {
+      if (item.is_sequence && item.seq_slot_wrap.flags.in_struct) {
+        Stage0PreReorgExecStep slot_step;
+        AnalyzeStmt(item.slot_pn.pattern, gp64, fp64, &slot_step);
+        for (int w : slot_step.write_regs) {
+          if (w >= 1 && w < 32) written_gprs.insert(w);
+        }
+      }
+    }
+  }
+
+  absl::btree_set<int> excluded_bases = CollectBlock0PrologueSpDerivedRegs(
+      all_steps[0], cfg->sideband.frame_pointer_needed, ptr_mode);
+  excluded_bases.insert(written_gprs.begin(), written_gprs.end());
+
+  auto byte_ranges_disjoint = [](int64_t off1, int64_t sz1, int64_t off2, int64_t sz2) {
+    return (off1 + sz1 <= off2) || (off2 + sz2 <= off1);
+  };
+
+  RegFacts facts;
+  facts.frame_pointer_needed = cfg->sideband.frame_pointer_needed;
+  absl::btree_set<int> volatile_bases;
+
+  for (size_t b = 0; b < all_steps.size(); ++b) {
+    std::vector<Stage0PreReorgExecStep> blk_steps;
+    blk_steps.reserve(all_steps[b].size() + 1);
+    bool has_return_step = false;
+    for (const Stage0PreReorgExecStep& st : all_steps[b]) {
+      const RtlOp op = st.pn->pattern.op;
+      if (op == RtlOp::kClobber || op == RtlOp::kNote) {
+        continue;
+      }
+      if (ExprIsReturn(st.pn->pattern)) {
+        has_return_step = true;
+      }
+      blk_steps.push_back(st);
+    }
+    // `fill_simple_delay_slots` (`reorg.c:2916-2918`, `reorg.c:3185-3214`)
+    // skips `USE` insns when pulling a preceding insn into a `(return)` or
+    // epilogue delay slot, whereas `schedule_block` (`sched.c:3293-3310`) pins
+    // trailing `USE`s at block end. Restore pre-`reorg` order so the delay-slot
+    // insn precedes trailing `USE`s and retains its `LOG_LINKS` during H0/H1.
+    if (has_return_step && blk_steps.size() >= 3 && ExprIsReturn(blk_steps.back().pn->pattern)) {
+      const Stage0PreReorgExecStep& ret_step = blk_steps.back();
+      const Stage0PreReorgExecStep& slot_step = blk_steps[blk_steps.size() - 2];
+      if (ret_step.insn_idx == slot_step.insn_idx && slot_step.pn->pattern.op != RtlOp::kUse) {
+        size_t use_lo = blk_steps.size() - 2;
+        while (use_lo > 0 && blk_steps[use_lo - 1].pn->pattern.op == RtlOp::kUse) {
+          --use_lo;
+        }
+        if (use_lo < blk_steps.size() - 2) {
+          std::rotate(blk_steps.begin() + static_cast<ptrdiff_t>(use_lo),
+                      blk_steps.begin() + static_cast<ptrdiff_t>(blk_steps.size() - 2),
+                      blk_steps.begin() + static_cast<ptrdiff_t>(blk_steps.size() - 1));
+        }
+      }
+    } else if (cfg->rpo_blocks[b].successors.empty() && !cfg->rpo_blocks[b].has_trailing_barrier &&
+               !has_return_step && epilogue_delay_step.has_value()) {
+      size_t insert_pos = blk_steps.size();
+      while (insert_pos > 0 && blk_steps[insert_pos - 1].pn->pattern.op == RtlOp::kUse) {
+        --insert_pos;
+      }
+      blk_steps.insert(blk_steps.begin() + static_cast<ptrdiff_t>(insert_pos),
+                       *epilogue_delay_step);
+    }
+
+    // Split `blk_steps` into maximal straight-line segments (retaining trailing
+    // `(use ...)` + `(return)` so exit-block return loads keep real `LOG_LINKS`).
+    std::vector<std::vector<Stage0PreReorgExecStep>> segments;
+    std::vector<Stage0PreReorgExecStep> cur_seg;
+    for (const Stage0PreReorgExecStep& st : blk_steps) {
+      const bool is_call = ExprHasCall(st.pn->pattern);
+      const bool is_ret = ExprIsReturn(st.pn->pattern);
+      const bool is_non_ret_jump = ExprIsJumpOrReturn(st.pn->pattern) && !is_ret;
+      if (is_call || is_non_ret_jump) {
+        if (!cur_seg.empty()) {
+          segments.push_back(std::move(cur_seg));
+          cur_seg.clear();
+        }
+        continue;
+      }
+      cur_seg.push_back(st);
+      if (is_ret) {
+        segments.push_back(std::move(cur_seg));
+        cur_seg.clear();
+      }
+    }
+    if (!cur_seg.empty()) {
+      segments.push_back(std::move(cur_seg));
+    }
+
+    for (const std::vector<Stage0PreReorgExecStep>& seg : segments) {
+      struct BaseAccess {
+        size_t idx = 0;
+        int64_t off = 0;
+        int64_t sz = 0;
+        bool is_store = false;
+      };
+      absl::btree_map<int, std::vector<BaseAccess>> base_accesses;
+      for (size_t i = 0; i < seg.size(); ++i) {
+        std::vector<const RtlExpr*> read_mems;
+        std::vector<const RtlExpr*> write_mems;
+        CollectReadAndWriteMems(seg[i].pn->pattern, &read_mems, &write_mems);
+        for (const RtlExpr* wm : write_mems) {
+          int base = -1;
+          int64_t off = 0, sz = 0;
+          if (!wm->flags.volatil &&
+              ExtractNonStackBaseDispMem(*wm, excluded_bases, &base, &off, &sz)) {
+            base_accesses[base].push_back(
+                BaseAccess{.idx = i, .off = off, .sz = sz, .is_store = true});
+          }
+        }
+        for (const RtlExpr* rm : read_mems) {
+          int base = -1;
+          int64_t off = 0, sz = 0;
+          if (!rm->flags.volatil &&
+              ExtractNonStackBaseDispMem(*rm, excluded_bases, &base, &off, &sz)) {
+            base_accesses[base].push_back(
+                BaseAccess{.idx = i, .off = off, .sz = sz, .is_store = false});
+          }
+        }
+      }
+
+      for (const auto& [base_reg, accesses] : base_accesses) {
+        if (volatile_bases.contains(base_reg) || accesses.size() < 2) {
+          continue;
+        }
+        bool has_disjoint_store_pair = false;
+        for (size_t i = 0; i < accesses.size() && !has_disjoint_store_pair; ++i) {
+          for (size_t j = i + 1; j < accesses.size(); ++j) {
+            if ((accesses[i].is_store || accesses[j].is_store) &&
+                byte_ranges_disjoint(accesses[i].off, accesses[i].sz, accesses[j].off,
+                                     accesses[j].sz)) {
+              has_disjoint_store_pair = true;
+              break;
+            }
+          }
+        }
+        if (!has_disjoint_store_pair) {
+          continue;
+        }
+        // Soundness invariant: `sched2` functional-unit occupancy and in-flight
+        // multi-cycle latencies are NOT preserved under mid-block truncation,
+        // so H0-vs-H1 refutation MUST run on the complete straight-line segment.
+        constexpr size_t kMaxSegmentLen = 48;
+        if (seg.size() <= kMaxSegmentLen &&
+            WindowProvesVolatileBase(seg, 0, seg.size() - 1, base_reg, excluded_bases, facts, mm)) {
+          volatile_bases.insert(base_reg);
+        }
+      }
+    }
+  }
+  if (volatile_bases.empty()) {
+    return;
+  }
+
+  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+    for (Stage0PreReorgBlockInsn& item : all_parsed[b]) {
+      if (item.is_sequence) {
+        if (MarkVolatileMemsOnBaseInExpr(&item.head_pn.pattern, volatile_bases, excluded_bases)) {
+          item.mutated = true;
+        }
+        if (MarkVolatileMemsOnBaseInExpr(&item.slot_pn.pattern, volatile_bases, excluded_bases)) {
+          item.mutated = true;
+        }
+      } else if (MarkVolatileMemsOnBaseInExpr(&item.top_pn.pattern, volatile_bases,
+                                              excluded_bases)) {
+        item.mutated = true;
+      }
+    }
+    FlushMutatedBlockInsns(all_parsed[b], &cfg->rpo_blocks[b]);
+  }
+  if (cfg->sideband.epilogue_delay_pattern.has_value() &&
+      !cfg->sideband.epilogue_delay_pattern->empty()) {
+    auto ep_pn = ParsePatternAndNotes(*cfg->sideband.epilogue_delay_pattern);
+    if (ep_pn.ok() &&
+        MarkVolatileMemsOnBaseInExpr(&ep_pn->pattern, volatile_bases, excluded_bases)) {
+      cfg->sideband.epilogue_delay_pattern = FormatGccPrintRtlPatternAndNotes(
+          ep_pn->pattern, ep_pn->reg_notes, ep_pn->bracketed_notes, /*call_fusage=*/{});
+    }
+  }
+}
+
+}  // namespace
+
+void AttributeStage0PreEquivMemAliasAndVolatileFlags(RtlControlFlowGraph* cfg,
+                                                     const CompilationProfile& profile) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty() || profile.optimize_level <= 0) {
+    return;
+  }
+  const ParsedCompilerFlags flags = ParseProfileFlags(profile);
+  const MachineModel mm = MachineModel::FromProfile(profile);
+  AttributePrologueHoistedUnchangingPtrMems(cfg, flags, mm);
+  AttributeIndexedArrayInStructMems(cfg, flags, mm);
+  AttributePriorityInvertedUnchangingLoads(cfg, flags, mm);
+  const PostReloadFrameSlotClassification frame_slots =
+      ClassifyStage0FrameSlotsForAttribution(*cfg, mm.Target64Bit(), mm.TargetFloat64());
+  AttributeMdOutputSpillCrossedUnchangingLoads(cfg, flags, mm, frame_slots);
+  AttributeSunkOutputReloadCrossedUnchangingLoads(cfg, flags, mm, frame_slots);
+  AttributeMmioVolatileMemBaseRegs(cfg, flags, mm);
+}
+
+}  // namespace rom_nom_nom::lifter::sched_model

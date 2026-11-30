@@ -14,9 +14,22 @@
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 #include "lifter/rtl_cfg_utils.h"
+#include "lifter/sched_model.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
+
+sched_model::MachineModel ResolveIdiomMachineModel(bool gp64, bool fp64,
+                                                   const CompilationProfile* profile) {
+  if (profile != nullptr) {
+    return sched_model::MachineModel::FromProfile(*profile);
+  }
+  CompilationProfile default_profile;
+  default_profile.optimize_level = 2;
+  default_profile.c_flags = {gp64 ? "-mips3" : "-mips2", gp64 ? "-mgp64" : "-mgp32",
+                             fp64 ? "-mfp64" : "-mfp32", "-mcpu=r4000"};
+  return sched_model::MachineModel::FromProfile(default_profile);
+}
 
 bool IsIdiomControlTopExpr(const RtlExpr& expr) {
   return IsAnyJumpOrReturnTopExpr(expr) || expr.op == RtlOp::kAddrVec ||
@@ -394,10 +407,12 @@ std::optional<NoConflictExtendMatch> FindNoConflictExtendMatch(
 
 // Helper 2 of `RestoreNoConflictExtendClobbersInBlock`: computes the exact
 // block insertion position for `(clobber (reg:DI match.dh))` accounting for
-// `sched2` (`sched.c:2384-2430`) load-stall hoisting, prologue saves,
-// consumer-fed loads, and callee-saved cross-call FP stall slots.
+// `sched2` (`sched.c:1382, 2384-2430`, `config/mips/mips.md:153-163`) load-stall
+// hoisting, prologue saves, consumer-fed loads, and callee-saved cross-call FP
+// stall slots.
 size_t ComputeClobberInsertPos(const std::vector<NoConflictBlockInsn>& insns,
-                               const NoConflictExtendMatch& match, bool runs_sched2) {
+                               const NoConflictExtendMatch& match, bool runs_sched2,
+                               const sched_model::MachineModel& mm) {
   const int dh = match.dh;
   const int dl = dh + 1;
   const int src_reg = match.src_reg;
@@ -417,16 +432,24 @@ size_t ComputeClobberInsertPos(const std::vector<NoConflictBlockInsn>& insns,
       break;
     }
     if (insns[cand].write_regs.Test(src_reg)) {
-      // `optabs.c:2485-2525` + `sched.c:2384-2430`: when a zero-extend `lo`
-      // consumer immediately follows an ALU producer of `src_reg` stalled on an
-      // earlier load within 2 insns, `sched2` schedules the zero-cost `clobber`
-      // into the load-delay slot ahead of that producer.
+      // `optabs.c:2429-2526` + `sched.c:1382, 2384-2430` +
+      // `config/mips/mips.md:153-163`: when a zero-extend `lo` consumer
+      // immediately follows an ALU producer of `src_reg` that is stalled on an
+      // earlier load (`result_ready_cost > distance`), `sched2` schedules the
+      // zero-cost `clobber` into the unfilled load-delay stall ahead of `cand`.
       if (is_zero_extend_hi_after_lo && cand == lo_pos - 1 && cand > 0) {
         bool stalled_on_recent_load = false;
-        const size_t lo_win = (cand >= 2) ? (cand - 2) : 0;
+        const int max_load_ready =
+            mm.UnitOf(sched_model::InsnType::kLoad, RtlMachineMode::kSi).ready;
+        const size_t max_dist = (max_load_ready > 1) ? static_cast<size_t>(max_load_ready - 1) : 0;
+        const size_t lo_win = (cand > max_dist) ? (cand - max_dist) : 0;
         for (size_t m = lo_win; m < cand; ++m) {
           const RtlExpr& mpat = insns[m].parsed.pattern;
-          if (mpat.IsSet() && mpat.SetDest().IsHardReg() && mpat.SetSrc().IsMem() &&
+          if (mpat.IsSet() && mpat.SetDest().IsHardReg() &&
+              mm.TypeOf(insns[m].parsed, sched_model::Phase::kSched2) ==
+                  sched_model::InsnType::kLoad &&
+              mm.ResultReadyCost(insns[m].parsed, sched_model::Phase::kSched2) >
+                  static_cast<int>(cand - m) &&
               insns[cand].read_regs.Test(mpat.SetDest().RegNo())) {
             stalled_on_recent_load = true;
             break;
@@ -497,9 +520,10 @@ size_t ComputeClobberInsertPos(const std::vector<NoConflictBlockInsn>& insns,
     break;
   }
 
-  // `optabs.c:2485-2525` + `sched.c:1920-2020, 2384-2430`: `sched1` may hoist
-  // a callee-saved `(clobber (reg:DI dh))` across a `CALL_INSN`, and `sched2`
-  // may schedule it into a 1-cycle unfilled `const_double -> FP arith` stall.
+  // `optabs.c:2429-2526` + `sched.c:1382, 2384-2430` +
+  // `config/mips/mips.md:153-163`: `sched1` may hoist a callee-saved
+  // `(clobber (reg:DI dh))` across a `CALL_INSN`, and `sched2` may schedule it
+  // into an unfilled `const_double -> FP arith` stall (`result_ready_cost > dist`).
   if (runs_sched2 && insert_pos == lo_pos && dh >= 16 && dh <= 22 && (dh % 2) == 0) {
     bool crossed_call = false;
     for (size_t rev = lo_pos; rev > 0; --rev) {
@@ -545,12 +569,16 @@ size_t ComputeClobberInsertPos(const std::vector<NoConflictBlockInsn>& insns,
       };
       const RtlExpr& p_u = insns[u].parsed.pattern;
       const RtlExpr& p_prev = insns[u - 1].parsed.pattern;
-      const bool order_move_then_xfer = is_fp_const_load(p_u) &&
-                                        is_fp_arith_using(u + 1, p_u.SetDest().RegNo()) &&
-                                        is_gpr_reg_move(u - 1) && gpr_indep_of(u - 1, u, u + 1);
-      const bool order_xfer_then_move = is_fp_const_load(p_prev) &&
-                                        is_fp_arith_using(u + 1, p_prev.SetDest().RegNo()) &&
-                                        is_gpr_reg_move(u) && gpr_indep_of(u, u - 1, u + 1);
+      const bool order_move_then_xfer =
+          is_fp_const_load(p_u) &&
+          mm.ResultReadyCost(insns[u].parsed, sched_model::Phase::kSched2) > 1 &&
+          is_fp_arith_using(u + 1, p_u.SetDest().RegNo()) && is_gpr_reg_move(u - 1) &&
+          gpr_indep_of(u - 1, u, u + 1);
+      const bool order_xfer_then_move =
+          is_fp_const_load(p_prev) &&
+          mm.ResultReadyCost(insns[u - 1].parsed, sched_model::Phase::kSched2) > 2 &&
+          is_fp_arith_using(u + 1, p_prev.SetDest().RegNo()) && is_gpr_reg_move(u) &&
+          gpr_indep_of(u, u - 1, u + 1);
       if (order_move_then_xfer || order_xfer_then_move) {
         insert_pos = u + 1;
         break;
@@ -866,6 +894,7 @@ void SpliceClobberInsnsIntoBlock(std::vector<std::pair<size_t, int>> insertions,
 
 void RestoreNoConflictExtendClobbersInBlock(
     const RtlControlFlowGraph& cfg, size_t b, bool gp64, bool fp64, bool runs_sched2,
+    const sched_model::MachineModel& mm,
     std::optional<TailDelaySlotDiConsumerFn> tail_di_consumer_check, RtlBasicBlock* blk) {
   if (blk->instructions.size() < 2) {
     return;
@@ -895,7 +924,7 @@ void RestoreNoConflictExtendClobbersInBlock(
     if (!match.has_value()) {
       continue;
     }
-    const size_t insert_pos = ComputeClobberInsertPos(insns, *match, runs_sched2);
+    const size_t insert_pos = ComputeClobberInsertPos(insns, *match, runs_sched2, mm);
     ApplyExtendSubregAndNoConflictNotes(cfg, gp64, fp64, runs_sched2, *match, insert_pos, &insns,
                                         blk);
     used_indices.insert(match->lo_idx);
@@ -1013,7 +1042,7 @@ void UpdateMuldi3CrossMulNotes(size_t first_mul, size_t last_mul, int a_hi, int 
 // `(subreg:SI (reg:DI A/B) 0/1)` operands on 32-bit `muldi3` 3-multiply
 // sequences.
 void RestoreMuldi3SubregOperandsInBlock(bool gp64, bool fp64, bool runs_sched2,
-                                        RtlBasicBlock* blk) {
+                                        const sched_model::MachineModel& mm, RtlBasicBlock* blk) {
   if (gp64 || blk->instructions.size() < 3) {
     return;
   }
@@ -1138,7 +1167,14 @@ void RestoreMuldi3SubregOperandsInBlock(bool gp64, bool fp64, bool runs_sched2,
       wrap_b = true;
     }
     if (runs_sched2) {
-      for (size_t k = last_mul + 1; k < n; ++k) {
+      // `config/mips/mips.md:169-183` + `sched.c:1382`: `sched2` can schedule
+      // independent subword overwrites of `a_hi` / `b_hi` inside the `imul`
+      // result-ready latency shadow before `mflo` reads `lo` (`reg 65`).
+      const int mul_ready_cost =
+          mm.ResultReadyCost(insns[last_mul].parsed, sched_model::Phase::kSched2);
+      const size_t scan_limit =
+          std::min(n, last_mul + 1 + static_cast<size_t>(std::max(1, mul_ready_cost)));
+      for (size_t k = last_mul + 1; k < scan_limit; ++k) {
         if (insns[k].is_call || insns[k].is_jump_or_ret || insns[k].read_regs.Test(65)) {
           break;
         }
@@ -1207,14 +1243,16 @@ void RestoreMuldi3SubregOperandsInBlock(bool gp64, bool fp64, bool runs_sched2,
 
 void RestoreNoConflictExtendClobbersImpl(
     RtlControlFlowGraph* cfg, bool gp64, bool fp64, bool runs_sched2,
-    std::optional<TailDelaySlotDiConsumerFn> tail_di_consumer_check) {
+    std::optional<TailDelaySlotDiConsumerFn> tail_di_consumer_check,
+    const CompilationProfile* profile) {
   if (cfg == nullptr || gp64) {
     return;
   }
+  const sched_model::MachineModel mm = ResolveIdiomMachineModel(gp64, fp64, profile);
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
-    RestoreNoConflictExtendClobbersInBlock(*cfg, b, gp64, fp64, runs_sched2, tail_di_consumer_check,
-                                           &cfg->rpo_blocks[b]);
-    RestoreMuldi3SubregOperandsInBlock(gp64, fp64, runs_sched2, &cfg->rpo_blocks[b]);
+    RestoreNoConflictExtendClobbersInBlock(*cfg, b, gp64, fp64, runs_sched2, mm,
+                                           tail_di_consumer_check, &cfg->rpo_blocks[b]);
+    RestoreMuldi3SubregOperandsInBlock(gp64, fp64, runs_sched2, mm, &cfg->rpo_blocks[b]);
   }
 }
 
@@ -1786,14 +1824,16 @@ bool TryRecombineAdjacentSplitMovstrsiInBlock(std::vector<RtlPatternAndNotes>* i
 }
 
 void RestoreNoConflictExtendClobbers(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
-                                     bool runs_sched2) {
-  RestoreNoConflictExtendClobbersImpl(cfg, gp64, fp64, runs_sched2, std::nullopt);
+                                     bool runs_sched2, const CompilationProfile* profile) {
+  RestoreNoConflictExtendClobbersImpl(cfg, gp64, fp64, runs_sched2, std::nullopt, profile);
 }
 
-void RestoreNoConflictExtendClobbersWithTailCheck(
-    RtlControlFlowGraph* cfg, bool gp64, bool fp64, bool runs_sched2,
-    TailDelaySlotDiConsumerFn tail_di_consumer_check) {
-  RestoreNoConflictExtendClobbersImpl(cfg, gp64, fp64, runs_sched2, tail_di_consumer_check);
+void RestoreNoConflictExtendClobbersWithTailCheck(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
+                                                  bool runs_sched2,
+                                                  TailDelaySlotDiConsumerFn tail_di_consumer_check,
+                                                  const CompilationProfile* profile) {
+  RestoreNoConflictExtendClobbersImpl(cfg, gp64, fp64, runs_sched2, tail_di_consumer_check,
+                                      profile);
 }
 
 }  // namespace rom_nom_nom::lifter

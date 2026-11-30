@@ -3,8 +3,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
+#include "absl/container/btree_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/types/span.h"
 #include "core/rtl_cfg.h"
@@ -91,6 +94,64 @@ void ApplyCallClobbersAndUses(const RtlPatternAndNotes& call_pn, bool gp64, bool
 std::vector<MipsHardRegSet> ComputeHardRegLiveIn(const RtlControlFlowGraph& cfg, bool gp64,
                                                  bool fp64);
 
+void CollectCompareDiamondDiPairs(const std::vector<std::vector<RtlPatternAndNotes>>& blocks,
+                                  absl::btree_set<int>* out_di_even_regs);
+void CollectExistingDiEvenRegs(const std::vector<std::vector<RtlPatternAndNotes>>& blocks,
+                               absl::btree_set<int>* out_di_even_regs, bool* out_has_any_di);
+
+// Folds `mips.md` `!TARGET_64BIT` multi-instruction `DImode` arithmetic, shift,
+// and widening multiply templates (`mulsidi3_internal`, `umulsidi3_internal`,
+// `adddi3_internal_1`, `adddi3_internal_2`, `subdi3_internal`,
+// `ashldi3_internal2/3`, `ashrdi3_internal2/3`, `lshrdi3_internal2/3`).
+bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t b,
+                                         bool mark_newly_folded_sentinel,
+                                         std::vector<RtlPatternAndNotes>* insns,
+                                         bool compute_live_in_when_sideband_empty = false);
+
+struct MipsWitnessedDiFoldOptions {
+  // True in Stage 1 (`reorg.c:try_split` after delay-slot unpacking) where the
+  // two halves of a `movdi` register/HILO move may be separated by non-conflicting
+  // instructions in the same block; false in Stage 0 (`final_scan_insn`) where
+  // `mips_move_2words` emits contiguous instruction pairs.
+  bool allow_noncontiguous_reg_move = false;
+  bool mark_newly_folded_sentinel = false;
+};
+
+// Folds `mips.md` `!TARGET_64BIT` witnessed `DImode` bitwise, memory, register/HILO
+// move, 64-bit constant load, and `$2` `DImode` return `(use ...)` patterns.
+bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size,
+                                  const absl::btree_set<int>& compare_di_pairs,
+                                  const absl::btree_set<int>& existing_di_regs,
+                                  const MipsWitnessedDiFoldOptions& options,
+                                  std::vector<std::vector<RtlPatternAndNotes>>* blocks);
+
+// Folds contiguous 2-word `SImode` memory load/store pairs (`mips_move_2words`)
+// into `DFmode` for GPR pairs `r` (`r < 32`, even) that already appear as
+// `(reg:DF r)` in `blocks` (and are not `DImode`-witnessed).
+bool TryFoldGp32DfInGprPairMoves(const RtlControlFlowGraph& cfg, int frame_size,
+                                 const absl::btree_set<int>& compare_di_pairs,
+                                 const absl::btree_set<int>& existing_di_regs,
+                                 bool mark_newly_folded_sentinel,
+                                 std::vector<std::vector<RtlPatternAndNotes>>* blocks);
+
+struct MipsMovstrsiFoldOptions {
+  bool gp64 = false;
+  bool fp64 = false;
+  bool has_di_witness = false;
+  bool skip_unfilled_dbr_jump_tail = false;
+  bool allow_delay_slot_split_movstrsi = false;
+  bool mark_newly_folded_sentinel = false;
+  bool compute_live_in_when_sideband_empty = false;
+};
+
+// Folds `mips_expand_block_move` / `output_block_move` (`mips.md:3573,3609`)
+// load-then-store bursts into `movstrsi_internal` (and, when enabled,
+// `movstrsi_internal2` + `movstrsi_internal3` split across a trailing delay slot).
+bool TryFoldMovstrsiBlockMovesInBlock(
+    const RtlControlFlowGraph& cfg, size_t b, const MipsMovstrsiFoldOptions& options,
+    std::vector<RtlPatternAndNotes>* insns,
+    std::optional<RtlPatternAndNotes>* epilogue_delay_pn = nullptr);
+
 // Coalesces adjacent `movstrsi_internal` (`split_kind = 0`) batches emitted by
 // `output_block_move` (`config/mips/mips.c:2217, 2361-2378`,
 // `bytes_a == MAX_MOVE_BYTES`, `bytes_a + bytes_b <= 2 * MAX_MOVE_BYTES`) back
@@ -106,6 +167,11 @@ bool TryCoalesceMultiBatchMovstrsiInBlock(std::vector<RtlPatternAndNotes>* insns
 bool TryRecombineAdjacentSplitMovstrsiInBlock(std::vector<RtlPatternAndNotes>* insns,
                                               bool mark_newly_folded_sentinel, bool gp64 = false);
 
+// Recombines adjacent `(subreg:SI (reg:DI dst) 0/1) <- (subreg:SI (reg:DI src) 0/1)`
+// pairs split by `reorg.c:try_split` (`config/mips/mips.md:3050-3059`, `movdi`
+// splitter) back into `(set (reg:DI dst) (reg:DI src))` preserving `REG_DEAD src`.
+bool TryFoldAdjacentDiSubregCopyPairInBlock(std::vector<std::string>* instructions);
+
 // Optional Stage-0 callback for checking whether a `DImode` pair `dh` is
 // consumed after recombining a trailing `(sequence ...)` delay slot or
 // `epilogue_delay_pattern` (`config/mips/mips.md` multi-insn idioms).
@@ -120,13 +186,15 @@ using TailDelaySlotDiConsumerFn = absl::FunctionRef<bool(
 // (`local-alloc.c:1317-1352`), and `muldi3` 3-multiply `SUBREG` operands.
 // Idempotent when the `CLOBBER` marker is already present.
 void RestoreNoConflictExtendClobbers(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
-                                     bool runs_sched2 = false);
+                                     bool runs_sched2 = false,
+                                     const CompilationProfile* profile = nullptr);
 
 // Overload accepting a Stage-0 tail delay-slot `DImode` consumer check for
 // `.12.dbr` CFGs that still contain `(sequence ...)` or `epilogue_delay_pattern`.
 void RestoreNoConflictExtendClobbersWithTailCheck(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
                                                   bool runs_sched2,
-                                                  TailDelaySlotDiConsumerFn tail_di_consumer_check);
+                                                  TailDelaySlotDiConsumerFn tail_di_consumer_check,
+                                                  const CompilationProfile* profile = nullptr);
 
 }  // namespace rom_nom_nom::lifter
 

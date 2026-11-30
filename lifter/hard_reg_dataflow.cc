@@ -1,0 +1,3264 @@
+#include "lifter/hard_reg_dataflow.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "core/compiler_flags.h"
+#include "core/rtl_cfg.h"
+#include "core/rtl_expr.h"
+#include "lifter/stack_frame_slot_classifier.h"
+
+namespace rom_nom_nom::lifter {
+namespace {
+
+using RegMask = HardRegMask;
+
+void CollectReadRegs(const RtlExpr& expr, bool gp64, bool fp64, HardRegElemSummary* out) {
+  if (expr.IsReg()) {
+    const int regno = expr.RegNo();
+    if (regno >= 0 && regno < kMipsFirstPseudoRegister) {
+      const RegMask m = HardRegBitMask(regno, expr.mode, gp64, fp64);
+      const bool had_reg = (out->uses & (RegMask{1} << regno)) != 0;
+      const int new_nregs = MipsHardRegNregs(regno, expr.mode, gp64, fp64);
+      const int old_nregs =
+          had_reg ? MipsHardRegNregs(regno, out->use_modes[regno], gp64, fp64) : 0;
+      out->uses |= m;
+      if (!had_reg || new_nregs >= old_nregs) {
+        out->use_modes[regno] = expr.mode;
+        out->use_raw_modes[regno] = expr.raw_mode;
+      }
+      for (int k = 1; k < new_nregs && regno + k < kMipsFirstPseudoRegister; ++k) {
+        if ((out->uses & (RegMask{1} << (regno + k))) == 0 ||
+            out->use_modes[regno + k] == RtlMachineMode::kSi) {
+          out->use_modes[regno + k] = (regno + k < 32)
+                                          ? (gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi)
+                                          : (fp64 ? RtlMachineMode::kDf : RtlMachineMode::kSf);
+          out->use_raw_modes[regno + k].clear();
+        }
+      }
+      if (expr.flags.integrated) {
+        out->integrated_ret_regs |= (m & kRetCandMask);
+      }
+    }
+    return;
+  }
+  if (expr.IsSubreg() && !expr.children.empty() && expr.children[0].IsReg()) {
+    // Both `flow.c:2387-2405` (`mark_used_regs`, `case SUBREG:`) and
+    // `sched.c:2937-2942` (`attach_deaths`, `case SUBREG:`) treat a read of
+    // `(subreg:M1 (reg:M2 base) word)` identically to a read of `(reg:M2 base)`.
+    CollectReadRegs(expr.children[0], gp64, fp64, out);
+    return;
+  }
+  for (const RtlExpr& child : expr.children) {
+    CollectReadRegs(child, gp64, fp64, out);
+  }
+}
+
+absl::btree_set<std::string> CollectJumpTableLabels(const RtlControlFlowGraph& cfg) {
+  absl::btree_set<std::string> labels;
+  for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
+    for (const std::string& insn_str : blk.instructions) {
+      auto pn = ParsePatternAndNotes(insn_str);
+      if (!pn.ok()) {
+        continue;
+      }
+      pn->pattern.Visit([&](const RtlExpr& node) {
+        if (node.op == RtlOp::kUse && !node.children.empty() &&
+            node.children[0].op == RtlOp::kLabelRef && !node.children[0].str_val.empty()) {
+          labels.insert(node.children[0].str_val);
+        }
+      });
+    }
+  }
+  return labels;
+}
+
+bool PatternSrcContainsAnyLabelRef(const RtlExpr& pat, const absl::btree_set<std::string>& labels) {
+  if (labels.empty() || !pat.IsSet()) {
+    return false;
+  }
+  bool found = false;
+  pat.SetSrc().Visit([&](const RtlExpr& node) {
+    if (node.op == RtlOp::kLabelRef && labels.contains(node.str_val)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+void ComputeSpLocalLimitAndAddrTakenOffsets(const RtlControlFlowGraph& cfg,
+                                            const CompilationProfile* profile, bool is_unoptimized,
+                                            const HardRegDataflowResult& res,
+                                            int64_t* out_effective_sp_local_limit,
+                                            absl::btree_set<int64_t>* out_addr_taken) {
+  int64_t effective_sp_local_limit = cfg.sideband.frame_size_bytes;
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  if (!cfg.sideband.frame_pointer_needed && n_blocks > 0) {
+    int64_t b0_tsize = 0;
+    int64_t min_prologue_save_off = std::numeric_limits<int64_t>::max();
+    bool saw_b0_sp_dec = false;
+    for (const HardRegInsnSummary& isum : res.block_summaries[0]) {
+      if (!isum.valid) continue;
+      auto inspect_prologue_pat = [&](const RtlExpr& pat, const HardRegElemSummary& esum) -> bool {
+        if (esum.is_call || IsAnyControlTransferPattern(pat)) {
+          return false;
+        }
+        if (!saw_b0_sp_dec) {
+          if (pat.IsSet() && pat.SetDest().IsReg() && pat.SetDest().RegNo() == 29 &&
+              pat.SetSrc().op == RtlOp::kPlus && pat.SetSrc().children.size() == 2 &&
+              pat.SetSrc().children[0].IsReg() && pat.SetSrc().children[0].RegNo() == 29 &&
+              pat.SetSrc().children[1].IsConstInt() && pat.SetSrc().children[1].int_val < 0) {
+            b0_tsize = -pat.SetSrc().children[1].int_val;
+            saw_b0_sp_dec = true;
+          }
+          return true;
+        }
+        if (pat.IsSet() && pat.SetDest().IsMem() && !pat.SetDest().children.empty() &&
+            pat.SetSrc().IsReg()) {
+          const int sr = pat.SetSrc().RegNo();
+          const bool is_callee_saved_reg =
+              (sr >= 16 && sr <= 23) || sr == 30 || sr == 31 || (sr >= 52 && sr <= 63);
+          if (is_callee_saved_reg) {
+            const auto off = ExtractStackBaseOffset(pat.SetDest().children[0], 29);
+            if (off.has_value() && *off >= 0 && *off < b0_tsize) {
+              min_prologue_save_off = std::min(min_prologue_save_off, *off);
+            }
+          }
+        }
+        return true;
+      };
+      if (isum.is_sequence) {
+        if (!inspect_prologue_pat(isum.head_pn.pattern, isum.head) ||
+            !inspect_prologue_pat(isum.slot_pn.pattern, isum.slot)) {
+          break;
+        }
+      } else if (!inspect_prologue_pat(isum.top_pn.pattern, isum.single)) {
+        break;
+      }
+    }
+    if (b0_tsize > 0) {
+      const int64_t derived_limit =
+          (min_prologue_save_off < b0_tsize) ? min_prologue_save_off : b0_tsize;
+      effective_sp_local_limit = std::max(effective_sp_local_limit, derived_limit);
+    }
+  }
+  out_addr_taken->clear();
+  const int64_t scan_limit = std::max<int64_t>(
+      effective_sp_local_limit,
+      static_cast<int64_t>(cfg.sideband.outgoing_args_size) + cfg.sideband.frame_size_bytes);
+  if (profile != nullptr && !is_unoptimized && !cfg.sideband.frame_pointer_needed &&
+      scan_limit > 0) {
+    auto scan_sp_addr_taken = [&](const auto& self, const RtlExpr& expr) -> void {
+      if (expr.op == RtlOp::kMem) {
+        return;
+      }
+      if (expr.op == RtlOp::kPlus && expr.children.size() == 2 && expr.children[0].IsReg() &&
+          expr.children[0].RegNo() == 29 && expr.children[1].IsConstInt()) {
+        out_addr_taken->insert(expr.children[1].int_val);
+        return;
+      }
+      for (const RtlExpr& ch : expr.children) {
+        self(self, ch);
+      }
+    };
+    for (size_t b = 0; b < n_blocks; ++b) {
+      for (const HardRegInsnSummary& isum : res.block_summaries[b]) {
+        if (!isum.valid) continue;
+        auto scan_pat = [&](const RtlExpr& pat) {
+          if (pat.IsSet() && pat.SetDest().IsReg() && pat.SetDest().RegNo() == 29) {
+            return;
+          }
+          scan_sp_addr_taken(scan_sp_addr_taken, pat);
+        };
+        if (isum.is_sequence) {
+          scan_pat(isum.head_pn.pattern);
+          scan_pat(isum.slot_pn.pattern);
+        } else {
+          scan_pat(isum.top_pn.pattern);
+        }
+      }
+    }
+  }
+  *out_effective_sp_local_limit = effective_sp_local_limit;
+}
+
+// Mirrors `calls.c:1850-1915`, `local-alloc.c:2158`: classifies computed
+// pointer-address defs `(set (reg:SI a_r) (plus:SI ...))` and `$a0..$a3`
+// registers read only inside `MEM` addresses.
+RegMask ClassifyAddrScratchArgDef(const RtlExpr& pat, bool gp64, bool fp64) {
+  if (!pat.IsSet() || !pat.SetDest().IsReg() || IsCallPattern(pat)) {
+    return 0;
+  }
+  const int dst_r = pat.SetDest().RegNo();
+  if (dst_r < 4 || dst_r > 7 || pat.SetSrc().op != RtlOp::kPlus) {
+    return 0;
+  }
+  return HardRegBitMask(dst_r, pat.SetDest().mode, gp64, fp64) & (RegMask{0xF} << 4);
+}
+
+RegMask CollectMemAddrOnlyGprArgReads(const RtlExpr& pat, bool gp64, bool fp64) {
+  if (IsCallPattern(pat)) {
+    return 0;
+  }
+  RegMask in_mem_addr = 0;
+  RegMask outside_mem_addr = 0;
+  auto walk = [&](const auto& self, const RtlExpr& e, bool in_mem, bool is_set_dest) -> void {
+    if (e.op == RtlOp::kSet && e.children.size() >= 2) {
+      if (e.children[0].op == RtlOp::kMem) {
+        self(self, e.children[0], true, false);
+      } else {
+        self(self, e.children[0], in_mem, true);
+      }
+      for (size_t k = 1; k < e.children.size(); ++k) {
+        self(self, e.children[k], in_mem, false);
+      }
+      return;
+    }
+    if (e.op == RtlOp::kMem) {
+      for (const RtlExpr& ch : e.children) {
+        self(self, ch, true, false);
+      }
+      return;
+    }
+    if (e.IsReg() && !is_set_dest) {
+      const int r = e.RegNo();
+      if (r >= 4 && r <= 7) {
+        const RegMask bit = HardRegBitMask(r, e.mode, gp64, fp64) & (RegMask{0xF} << 4);
+        if (in_mem) {
+          in_mem_addr |= bit;
+        } else {
+          outside_mem_addr |= bit;
+        }
+      }
+      return;
+    }
+    for (const RtlExpr& ch : e.children) {
+      self(self, ch, in_mem, is_set_dest);
+    }
+  };
+  walk(walk, pat, false, false);
+  return in_mem_addr & ~outside_mem_addr;
+}
+
+RegMask CloseO32ArgPrefix(RegMask args, RegMask allowed_valid) {
+  RegMask out_args = args;
+  const bool has_fp_lead = ((out_args & ((RegMask{1} << 44) | (RegMask{1} << 46))) != 0);
+  if ((out_args & (RegMask{1} << 46)) != 0) {
+    out_args |= (RegMask{1} << 44) & allowed_valid;
+  }
+  if ((out_args & (RegMask{1} << 7)) != 0) {
+    out_args |= (RegMask{1} << 6) & allowed_valid;
+  }
+  if (!has_fp_lead) {
+    if ((out_args & (RegMask{1} << 6)) != 0) {
+      out_args |= (RegMask{1} << 5) & allowed_valid;
+    }
+    if ((out_args & (RegMask{1} << 5)) != 0) {
+      out_args |= (RegMask{1} << 4) & allowed_valid;
+    }
+  }
+  return out_args;
+}
+
+RegMask DeadArgMaskFromNotes(const RtlPatternAndNotes& pn, bool gp64, bool fp64) {
+  RegMask dead = 0;
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegDead && note.datum.IsReg()) {
+      dead |= HardRegBitMask(note.datum.RegNo(), note.datum.mode, gp64, fp64) & kArgRegMask;
+    }
+  }
+  return dead;
+}
+
+struct ArgScratchState {
+  RegMask in_scratch = 0;
+  RegMask out_spill_cand = 0;
+  RegMask addr_scratch = 0;
+};
+
+struct CallArgFusageContext {
+  const RtlControlFlowGraph& cfg;
+  const CompilationProfile* profile = nullptr;
+  bool is_unoptimized = false;
+  const absl::btree_set<std::string>& jt_table_labels;
+  int64_t effective_sp_local_limit = 0;
+  int64_t spill_sp_limit = 0;
+  absl::btree_set<int64_t> addr_taken_sp_offsets;
+  absl::btree_set<int64_t> proven_gpr_spill_offsets;
+  bool gp64 = false;
+  bool fp64 = false;
+
+  bool ExtractLocalSpDisp(const RtlExpr& mem_expr, int64_t* out_off) const {
+    if (!mem_expr.IsMem() || mem_expr.flags.volatil || mem_expr.children.empty()) {
+      return false;
+    }
+    const auto off = ExtractStackBaseOffset(mem_expr.children[0], 29);
+    if (!off.has_value() || *off < 0 || *off >= effective_sp_local_limit ||
+        addr_taken_sp_offsets.contains(*off)) {
+      return false;
+    }
+    *out_off = *off;
+    return true;
+  }
+
+  RegMask ClassifyReloadScratchArgDef(const RtlExpr& pat, bool saw_call_in_block,
+                                      const absl::btree_set<uint64_t>& saved_before_call) const {
+    if (profile == nullptr || is_unoptimized || !pat.IsSet() || !pat.SetDest().IsReg()) {
+      return 0;
+    }
+    const int dst_r = pat.SetDest().RegNo();
+    if (dst_r < 4 || dst_r > 7) {
+      return 0;
+    }
+    const RegMask dst_bits =
+        HardRegBitMask(dst_r, pat.SetDest().mode, gp64, fp64) & (RegMask{0xF} << 4);
+    const RtlExpr& src = pat.SetSrc();
+    if (src.IsReg() && (src.RegNo() == 64 || src.RegNo() == 65)) {
+      return dst_bits;
+    }
+    if (!cfg.sideband.frame_pointer_needed && effective_sp_local_limit > 0) {
+      int64_t off = 0;
+      if (ExtractLocalSpDisp(src, &off)) {
+        const uint64_t key = (static_cast<uint64_t>(off) << 8) | static_cast<uint64_t>(dst_r);
+        if (!(saw_call_in_block && saved_before_call.contains(key))) {
+          return dst_bits;
+        }
+      }
+    }
+    return 0;
+  }
+
+  RegMask ClassifyOutSpillScratchDef(const RtlExpr& pat) const {
+    if (proven_gpr_spill_offsets.empty() || !pat.IsSet() || !pat.SetDest().IsReg() ||
+        IsCallPattern(pat)) {
+      return 0;
+    }
+    const int dst_r = pat.SetDest().RegNo();
+    const RtlExpr& src = pat.SetSrc();
+    if (dst_r < 4 || dst_r > 7 || src.op == RtlOp::kReg || src.op == RtlOp::kMem) {
+      return 0;
+    }
+    return HardRegBitMask(dst_r, pat.SetDest().mode, gp64, fp64) & (RegMask{0xF} << 4);
+  }
+
+  RegMask MatchProvenGprSpillStore(const RtlExpr& pat) const {
+    if (proven_gpr_spill_offsets.empty() || !pat.IsSet() || !pat.SetSrc().IsReg()) {
+      return 0;
+    }
+    const int s_r = pat.SetSrc().RegNo();
+    const RtlExpr& dst = pat.SetDest();
+    if (s_r < 4 || s_r > 7 || !dst.IsMem() || dst.flags.volatil || dst.children.size() != 1) {
+      return 0;
+    }
+    const auto s_off = ExtractStackBaseOffset(dst.children[0], 29);
+    if (s_off.has_value() && *s_off >= 0 && *s_off < spill_sp_limit &&
+        proven_gpr_spill_offsets.contains(*s_off)) {
+      return HardRegBitMask(s_r, pat.SetSrc().mode, gp64, fp64) & (RegMask{0xF} << 4);
+    }
+    return 0;
+  }
+
+  void StepArgElem(const HardRegElemSummary& e, const RtlPatternAndNotes& pn,
+                   bool* saw_call_in_block, absl::btree_set<uint64_t>* pending_saves,
+                   absl::btree_set<uint64_t>* active_call_saves, RegMask* must_valid,
+                   RegMask* may_explicit, RegMask* may_unread_explicit,
+                   ArgScratchState* active_scratch) const {
+    if (e.is_call) {
+      *saw_call_in_block = true;
+      active_call_saves->insert(pending_saves->begin(), pending_saves->end());
+      pending_saves->clear();
+      *must_valid = 0;
+      *may_explicit = 0;
+      *may_unread_explicit = 0;
+      *active_scratch = {};
+      return;
+    }
+    if (pn.pattern.op == RtlOp::kNote) {
+      return;
+    }
+    if (is_unoptimized && (e.defs & ((RegMask{1} << 29) | (RegMask{1} << 30))) != 0) {
+      *must_valid = 0;
+      *may_explicit = 0;
+      *may_unread_explicit = 0;
+      *active_scratch = {};
+      return;
+    }
+    if (!is_unoptimized && !cfg.sideband.frame_pointer_needed &&
+        cfg.sideband.frame_size_bytes > 0 && pn.pattern.IsSet() && pn.pattern.SetSrc().IsReg()) {
+      const int s_r = pn.pattern.SetSrc().RegNo();
+      int64_t s_off = 0;
+      if (s_r >= 4 && s_r <= 7 && ExtractLocalSpDisp(pn.pattern.SetDest(), &s_off)) {
+        pending_saves->insert((static_cast<uint64_t>(s_off) << 8) | static_cast<uint64_t>(s_r));
+      }
+    }
+    const bool is_jt_base_set = PatternSrcContainsAnyLabelRef(pn.pattern, jt_table_labels);
+    const RegMask arg_explicit_sets = is_jt_base_set ? RegMask{0} : e.explicit_sets;
+    const RegMask dead_notes = DeadArgMaskFromNotes(pn, gp64, fp64) & ~arg_explicit_sets;
+    RegMask clobbered = (e.defs & ~arg_explicit_sets) | dead_notes;
+    if (!fp64) {
+      for (int even_fpr : {44, 46}) {
+        if ((arg_explicit_sets & (RegMask{1} << even_fpr)) != 0 &&
+            (arg_explicit_sets & (RegMask{1} << (even_fpr + 1))) == 0) {
+          clobbered |= (RegMask{1} << (even_fpr + 1));
+        }
+      }
+    }
+    *must_valid = ((*must_valid & ~clobbered) | (arg_explicit_sets & kArgRegMask)) & kArgRegMask;
+    if (profile != nullptr) {
+      const RegMask read_without_set = (e.uses & kArgRegMask) & ~arg_explicit_sets;
+      *may_unread_explicit &= ~read_without_set;
+      if (is_unoptimized) {
+        *must_valid &= ~read_without_set;
+        *may_explicit &= ~read_without_set;
+      } else {
+        const RegMask spill_st_reg = MatchProvenGprSpillStore(pn.pattern);
+        const RegMask addr_only_read =
+            CollectMemAddrOnlyGprArgReads(pn.pattern, gp64, fp64) & read_without_set;
+        const RegMask consumed_scratch = (active_scratch->in_scratch & read_without_set) |
+                                         (active_scratch->out_spill_cand & spill_st_reg);
+        const RegMask consumed_addr_scratch = active_scratch->addr_scratch & addr_only_read;
+        *must_valid &= ~consumed_scratch;
+        *may_explicit &= ~(consumed_scratch | consumed_addr_scratch);
+        active_scratch->in_scratch &= ~read_without_set;
+        active_scratch->out_spill_cand &= ~read_without_set;
+        active_scratch->addr_scratch &= ~read_without_set;
+      }
+    }
+    active_scratch->in_scratch &= ~(clobbered | arg_explicit_sets);
+    active_scratch->out_spill_cand &= ~(clobbered | arg_explicit_sets);
+    active_scratch->addr_scratch &= ~(clobbered | arg_explicit_sets);
+    active_scratch->in_scratch |=
+        ClassifyReloadScratchArgDef(pn.pattern, *saw_call_in_block, *active_call_saves);
+    active_scratch->out_spill_cand |= ClassifyOutSpillScratchDef(pn.pattern);
+    active_scratch->addr_scratch |= ClassifyAddrScratchArgDef(pn.pattern, gp64, fp64);
+    *may_explicit =
+        ((*may_explicit & ~clobbered) | (arg_explicit_sets & kArgRegMask)) & kArgRegMask;
+    *may_unread_explicit =
+        ((*may_unread_explicit & ~clobbered) | (arg_explicit_sets & kArgRegMask)) & kArgRegMask;
+  }
+};
+
+// Phase 1 of `RefineCallArgumentFusageAcrossCfg`: applies exact `optabs.c` /
+// `expr.c` argument masks to unannotated compiler runtime calls.
+void ApplyKnownLibcallArgMasks(const CompilationProfile* profile, HardRegDataflowResult* res) {
+  for (auto& blk_sums : res->block_summaries) {
+    for (HardRegInsnSummary& isum : blk_sums) {
+      if (!isum.valid) continue;
+      auto apply_one = [&](HardRegElemSummary* call_elem, const RtlPatternAndNotes& call_pn) {
+        if (call_pn.has_explicit_call_fusage) {
+          return;
+        }
+        const std::optional<RegMask> known_mask = LookupKnownGccLibcallArgMask(
+            ExtractCalleeSymbolRef(call_pn.pattern), res->gp64, res->fp64, profile);
+        if (!known_mask.has_value()) {
+          return;
+        }
+        HardRegElemSummary direct_only;
+        AnalyzeHardRegPatternAst(call_pn.pattern, res->gp64, res->fp64, &direct_only);
+        call_elem->arg_fusage_uses = *known_mask;
+        call_elem->uses = direct_only.uses | *known_mask;
+      };
+      if (isum.is_sequence && isum.is_call_seq) {
+        apply_one(&isum.head, isum.head_pn);
+      } else if (!isum.is_sequence && isum.single.is_call) {
+        apply_one(&isum.single, isum.top_pn);
+      }
+    }
+  }
+}
+
+// Phase 2 of `RefineCallArgumentFusageAcrossCfg`: computes incoming parameter
+// registers at Block 0 via backward non-call read reachability and checks for
+// Block-0 forwarded incoming explicit arguments.
+RegMask ComputeIncomingParamArgRegs(const RtlControlFlowGraph& cfg,
+                                    const HardRegDataflowResult& res,
+                                    const std::vector<bool>& arg_reachable,
+                                    const CompilationProfile* profile, bool is_unoptimized,
+                                    RegMask* out_b0_forwarded_explicit) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  std::vector<RegMask> noncall_arg_in(n_blocks, 0);
+  auto step_noncall_bwd = [](const HardRegElemSummary& e, RegMask cur) -> RegMask {
+    if (e.is_call) {
+      return 0;
+    }
+    return ((cur & ~e.defs) | (e.uses & kArgRegMask)) & kArgRegMask;
+  };
+  bool changed_nc = true;
+  while (changed_nc) {
+    changed_nc = false;
+    for (size_t rev = n_blocks; rev > 0; --rev) {
+      const size_t b = rev - 1;
+      RegMask cur = 0;
+      for (size_t sb : cfg.rpo_blocks[b].successors) {
+        if (sb < n_blocks) {
+          cur |= noncall_arg_in[sb];
+        }
+      }
+      for (auto it = res.block_summaries[b].rbegin(); it != res.block_summaries[b].rend(); ++it) {
+        if (!it->valid) continue;
+        if (it->is_sequence) {
+          if (it->is_call_seq) {
+            cur = step_noncall_bwd(it->slot, step_noncall_bwd(it->head, cur));
+          } else if (it->is_annulled_target_seq && b + 1 < n_blocks &&
+                     std::find(cfg.rpo_blocks[b].successors.begin(),
+                               cfg.rpo_blocks[b].successors.end(),
+                               b + 1) != cfg.rpo_blocks[b].successors.end()) {
+            RegMask taken_nc = 0;
+            for (size_t sb : cfg.rpo_blocks[b].successors) {
+              if (sb != b + 1 && sb < n_blocks) {
+                taken_nc |= noncall_arg_in[sb];
+              }
+            }
+            cur = step_noncall_bwd(it->head,
+                                   step_noncall_bwd(it->slot, taken_nc) | noncall_arg_in[b + 1]);
+          } else {
+            cur = step_noncall_bwd(it->head, step_noncall_bwd(it->slot, cur));
+          }
+        } else {
+          cur = step_noncall_bwd(it->single, cur);
+        }
+      }
+      if (cur != noncall_arg_in[b]) {
+        noncall_arg_in[b] = cur;
+        changed_nc = true;
+      }
+    }
+  }
+  const RegMask incoming_param_regs = CloseO32ArgPrefix(noncall_arg_in[0], kArgRegMask);
+  *out_b0_forwarded_explicit = 0;
+  if (is_unoptimized || profile == nullptr || n_blocks == 0 || incoming_param_regs == 0) {
+    return incoming_param_regs;
+  }
+
+  bool any_reachable_call = false;
+  RegMask noncall_reads_outside_b0 = 0;
+  RegMask all_reads_outside_b0 = 0;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    if (!arg_reachable[b]) continue;
+    for (const HardRegInsnSummary& isum : res.block_summaries[b]) {
+      if (!isum.valid) continue;
+      auto scan_e = [&](const HardRegElemSummary& e) {
+        if (e.is_call) {
+          any_reachable_call = true;
+        } else if (b > 0) {
+          noncall_reads_outside_b0 |= (e.uses & kArgRegMask);
+          all_reads_outside_b0 |= e.uses;
+        }
+      };
+      if (isum.is_sequence) {
+        scan_e(isum.head);
+        scan_e(isum.slot);
+      } else {
+        scan_e(isum.single);
+      }
+    }
+  }
+  if (!any_reachable_call) {
+    return incoming_param_regs;
+  }
+
+  struct B0Step {
+    const HardRegElemSummary* esum = nullptr;
+    const RtlPatternAndNotes* pn = nullptr;
+  };
+  std::vector<B0Step> b0_steps;
+  for (const HardRegInsnSummary& isum : res.block_summaries[0]) {
+    if (!isum.valid) continue;
+    if (isum.is_sequence) {
+      if (isum.is_call_seq) {
+        b0_steps.push_back({&isum.slot, &isum.slot_pn});
+        b0_steps.push_back({&isum.head, &isum.head_pn});
+      } else {
+        b0_steps.push_back({&isum.head, &isum.head_pn});
+        if (!isum.seq_slot_wrap.flags.in_struct) {
+          b0_steps.push_back({&isum.slot, &isum.slot_pn});
+        }
+      }
+    } else {
+      b0_steps.push_back({&isum.single, &isum.top_pn});
+    }
+  }
+
+  for (int arg_r = 4; arg_r <= 7; ++arg_r) {
+    const RegMask arg_bit = (RegMask{1} << arg_r);
+    if ((incoming_param_regs & arg_bit) == 0 || (noncall_reads_outside_b0 & arg_bit) != 0) {
+      continue;
+    }
+    bool modified_in_b0 = false;
+    size_t first_call_s = b0_steps.size();
+    size_t last_read_s = b0_steps.size();
+    for (size_t s = 0; s < b0_steps.size(); ++s) {
+      if (b0_steps[s].esum->is_call) {
+        if (first_call_s == b0_steps.size()) first_call_s = s;
+        continue;
+      }
+      if ((b0_steps[s].esum->defs & arg_bit) != 0) {
+        modified_in_b0 = true;
+        break;
+      }
+      if ((b0_steps[s].esum->uses & arg_bit) != 0) {
+        last_read_s = s;
+      }
+    }
+    if (modified_in_b0 || last_read_s >= first_call_s) {
+      continue;
+    }
+    const RtlExpr& pat = b0_steps[last_read_s].pn->pattern;
+    if (!pat.IsSet() || !pat.SetDest().IsReg() || pat.SetDest().IsArgPointerReg() ||
+        pat.SetDest().flags.integrated) {
+      continue;
+    }
+    const int dst_r = pat.SetDest().RegNo();
+    const RtlMachineMode dm = pat.SetDest().mode;
+    const bool word_or_subword_int = dm == RtlMachineMode::kQi || dm == RtlMachineMode::kHi ||
+                                     dm == RtlMachineMode::kSi ||
+                                     (res.gp64 && dm == RtlMachineMode::kDi);
+    if (!word_or_subword_int || dst_r == arg_r || dst_r < 3 ||
+        (dst_r > 15 && dst_r != 24 && dst_r != 25)) {
+      continue;
+    }
+    const RtlExpr& rhs = pat.SetSrc();
+    if (rhs.op == RtlOp::kMult || rhs.children.empty() || !rhs.children[0].IsReg() ||
+        rhs.children[0].RegNo() != arg_r || rhs.children[0].mode != dm) {
+      continue;
+    }
+    const RegMask dst_bit = (RegMask{1} << dst_r);
+    if ((incoming_param_regs & dst_bit) != 0) {
+      continue;
+    }
+    bool dst_touched_before = false;
+    for (size_t s = 0; s < last_read_s; ++s) {
+      if (((b0_steps[s].esum->defs | b0_steps[s].esum->uses) & dst_bit) != 0) {
+        dst_touched_before = true;
+        break;
+      }
+    }
+    bool dst_used_in_call_or_copy = false;
+    bool dst_redefined_in_b0 = false;
+    for (size_t s = last_read_s + 1; s < b0_steps.size(); ++s) {
+      if (b0_steps[s].esum->is_call && (b0_steps[s].esum->uses & dst_bit) != 0) {
+        dst_used_in_call_or_copy = true;
+        break;
+      }
+      const RtlExpr& sp = b0_steps[s].pn->pattern;
+      if (sp.IsSet() && sp.SetDest().IsReg() && sp.SetSrc().IsReg() &&
+          sp.SetSrc().RegNo() == dst_r) {
+        dst_used_in_call_or_copy = true;
+        break;
+      }
+      if ((b0_steps[s].esum->defs & dst_bit) != 0) {
+        dst_redefined_in_b0 = true;
+        break;
+      }
+    }
+    if (!dst_touched_before && !dst_used_in_call_or_copy &&
+        (dst_redefined_in_b0 || (all_reads_outside_b0 & dst_bit) == 0)) {
+      *out_b0_forwarded_explicit |= arg_bit;
+    }
+  }
+  return incoming_param_regs;
+}
+
+// Phase 3 of `RefineCallArgumentFusageAcrossCfg`: prunes intra-block reload
+// scratch writes into `$a0..$a3` that are consumed before an unannotated call.
+void PruneIntraBlockReloadScratchCallArgs(const CallArgFusageContext& ctx,
+                                          HardRegDataflowResult* res) {
+  if (ctx.profile == nullptr || ctx.is_unoptimized) {
+    return;
+  }
+  const size_t n_blocks = ctx.cfg.rpo_blocks.size();
+  for (size_t b = 0; b < n_blocks; ++b) {
+    bool saw_call = false;
+    absl::btree_set<uint64_t> pending_saves;
+    absl::btree_set<uint64_t> active_call_saves;
+    RegMask active_scratch = 0;
+    RegMask active_out_spill_cand = 0;
+    RegMask consumed_scratch = 0;
+    auto prune_elem = [&](HardRegElemSummary* e, const RtlPatternAndNotes& pn) {
+      if (e->is_call) {
+        if (!pn.has_explicit_call_fusage &&
+            !LookupKnownGccLibcallArgMask(ExtractCalleeSymbolRef(pn.pattern), res->gp64, res->fp64,
+                                          ctx.profile)
+                 .has_value() &&
+            consumed_scratch != 0) {
+          const RegMask dead_on_call = DeadArgMaskFromNotes(pn, res->gp64, res->fp64);
+          const RegMask drop = consumed_scratch & ~dead_on_call;
+          if (drop != 0) {
+            HardRegElemSummary direct_only;
+            AnalyzeHardRegPatternAst(pn.pattern, res->gp64, res->fp64, &direct_only);
+            e->arg_fusage_uses &= ~drop;
+            e->uses = (e->uses & ~drop) | (direct_only.uses & drop) | e->arg_fusage_uses;
+          }
+        }
+        saw_call = true;
+        active_call_saves.insert(pending_saves.begin(), pending_saves.end());
+        pending_saves.clear();
+        active_scratch = 0;
+        active_out_spill_cand = 0;
+        consumed_scratch = 0;
+        return;
+      }
+      if (pn.pattern.op == RtlOp::kNote) {
+        return;
+      }
+      if (!ctx.cfg.sideband.frame_pointer_needed && ctx.cfg.sideband.frame_size_bytes > 0 &&
+          pn.pattern.IsSet() && pn.pattern.SetSrc().IsReg()) {
+        const int s_r = pn.pattern.SetSrc().RegNo();
+        int64_t s_off = 0;
+        if (s_r >= 4 && s_r <= 7 && ctx.ExtractLocalSpDisp(pn.pattern.SetDest(), &s_off)) {
+          pending_saves.insert((static_cast<uint64_t>(s_off) << 8) | static_cast<uint64_t>(s_r));
+        }
+      }
+      const bool is_jt_base_set = PatternSrcContainsAnyLabelRef(pn.pattern, ctx.jt_table_labels);
+      const RegMask arg_explicit_sets = is_jt_base_set ? RegMask{0} : e->explicit_sets;
+      const RegMask read_without_set = (e->uses & kArgRegMask) & ~arg_explicit_sets;
+      const RegMask spill_st_reg = ctx.MatchProvenGprSpillStore(pn.pattern);
+      consumed_scratch &= ~(read_without_set & ~spill_st_reg);
+      consumed_scratch |=
+          (active_scratch & read_without_set) | (active_out_spill_cand & spill_st_reg);
+      active_scratch &= ~(read_without_set | e->defs | arg_explicit_sets);
+      active_out_spill_cand &= ~(read_without_set | e->defs | arg_explicit_sets);
+      consumed_scratch &= ~(e->defs | arg_explicit_sets);
+      active_scratch |= ctx.ClassifyReloadScratchArgDef(pn.pattern, saw_call, active_call_saves);
+      active_out_spill_cand |= ctx.ClassifyOutSpillScratchDef(pn.pattern);
+    };
+    for (HardRegInsnSummary& isum : res->block_summaries[b]) {
+      if (!isum.valid) continue;
+      if (isum.is_sequence) {
+        if (isum.is_call_seq) {
+          prune_elem(&isum.slot, isum.slot_pn);
+          prune_elem(&isum.head, isum.head_pn);
+        } else {
+          prune_elem(&isum.head, isum.head_pn);
+          prune_elem(&isum.slot, isum.slot_pn);
+        }
+      } else {
+        prune_elem(&isum.single, isum.top_pn);
+      }
+    }
+  }
+}
+
+// Phase 4 of `RefineCallArgumentFusageAcrossCfg`: forward inter-block dataflow
+// + two-pass per-callee call-site `CALL_INSN_FUNCTION_USAGE` synthesis.
+void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
+                               const std::vector<bool>& arg_reachable, RegMask incoming_param_regs,
+                               RegMask b0_forwarded_incoming_explicit,
+                               const std::vector<std::vector<uint64_t>>& caller_saved_arg_masks,
+                               HardRegDataflowResult* res) {
+  const size_t n_blocks = ctx.cfg.rpo_blocks.size();
+  std::vector<RegMask> must_valid_in(n_blocks, ctx.is_unoptimized ? RegMask{0} : kArgRegMask);
+  std::vector<RegMask> may_explicit_in(n_blocks, 0);
+  std::vector<RegMask> may_unread_in(n_blocks, 0);
+  std::vector<bool> has_arg_init(n_blocks, ctx.is_unoptimized);
+  if (!ctx.is_unoptimized && ctx.profile != nullptr && n_blocks > 0 && incoming_param_regs != 0) {
+    must_valid_in[0] = incoming_param_regs;
+    may_explicit_in[0] = b0_forwarded_incoming_explicit;
+    has_arg_init[0] = true;
+  }
+
+  bool changed_arg_fwd = !ctx.is_unoptimized;
+  while (changed_arg_fwd) {
+    changed_arg_fwd = false;
+    std::vector<RegMask> next_valid_in(n_blocks, kArgRegMask);
+    std::vector<RegMask> next_explicit_in(n_blocks, 0);
+    std::vector<RegMask> next_unread_in(n_blocks, 0);
+    std::vector<bool> next_init(n_blocks, false);
+    next_valid_in[0] = incoming_param_regs;
+    next_explicit_in[0] = b0_forwarded_incoming_explicit;
+    next_init[0] = true;
+
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (!arg_reachable[b] || !has_arg_init[b]) {
+        continue;
+      }
+      bool saw_call_in_block = false;
+      absl::btree_set<uint64_t> pending_saves;
+      absl::btree_set<uint64_t> active_call_saves;
+      RegMask cur_valid = must_valid_in[b];
+      RegMask cur_explicit = may_explicit_in[b];
+      RegMask cur_unread = may_unread_in[b];
+      ArgScratchState cur_scratch;
+      RegMask ft_valid = 0;
+      RegMask ft_explicit = 0;
+      RegMask ft_unread = 0;
+      RegMask taken_valid = 0;
+      RegMask taken_explicit = 0;
+      RegMask taken_unread = 0;
+      bool split_edges = false;
+      const size_t n_insns = res->block_summaries[b].size();
+      const bool is_cond = (ctx.cfg.rpo_blocks[b].successors.size() >= 2);
+
+      for (size_t i = 0; i < n_insns; ++i) {
+        const HardRegInsnSummary& isum = res->block_summaries[b][i];
+        if (!isum.valid) continue;
+        if (isum.is_sequence && !isum.is_call_seq && is_cond && i + 1 == n_insns &&
+            isum.is_annulled_target_seq) {
+          ctx.StepArgElem(isum.head, isum.head_pn, &saw_call_in_block, &pending_saves,
+                          &active_call_saves, &cur_valid, &cur_explicit, &cur_unread, &cur_scratch);
+          ft_valid = cur_valid;
+          ft_explicit = cur_explicit;
+          ft_unread = cur_unread;
+          taken_valid = cur_valid;
+          taken_explicit = cur_explicit;
+          taken_unread = cur_unread;
+          bool taken_saw_call = saw_call_in_block;
+          absl::btree_set<uint64_t> taken_pending_saves = pending_saves;
+          absl::btree_set<uint64_t> taken_active_saves = active_call_saves;
+          ArgScratchState taken_scratch = cur_scratch;
+          ctx.StepArgElem(isum.slot, isum.slot_pn, &taken_saw_call, &taken_pending_saves,
+                          &taken_active_saves, &taken_valid, &taken_explicit, &taken_unread,
+                          &taken_scratch);
+          split_edges = true;
+          break;
+        }
+        if (isum.is_sequence) {
+          if (isum.is_call_seq) {
+            ctx.StepArgElem(isum.slot, isum.slot_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+            ctx.StepArgElem(isum.head, isum.head_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+          } else {
+            ctx.StepArgElem(isum.head, isum.head_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+            ctx.StepArgElem(isum.slot, isum.slot_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+          }
+        } else {
+          ctx.StepArgElem(isum.single, isum.top_pn, &saw_call_in_block, &pending_saves,
+                          &active_call_saves, &cur_valid, &cur_explicit, &cur_unread, &cur_scratch);
+        }
+      }
+
+      for (size_t sb : ctx.cfg.rpo_blocks[b].successors) {
+        if (sb >= n_blocks || !arg_reachable[sb]) continue;
+        const RegMask edge_valid =
+            split_edges ? ((sb == b + 1) ? ft_valid : taken_valid) : cur_valid;
+        const RegMask edge_explicit =
+            split_edges ? ((sb == b + 1) ? ft_explicit : taken_explicit) : cur_explicit;
+        const RegMask edge_unread =
+            split_edges ? ((sb == b + 1) ? ft_unread : taken_unread) : cur_unread;
+        next_valid_in[sb] &= edge_valid;
+        next_explicit_in[sb] |= edge_explicit;
+        next_unread_in[sb] |= edge_unread;
+        next_init[sb] = true;
+      }
+    }
+
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (!arg_reachable[b]) continue;
+      if (next_init[b] != has_arg_init[b] || next_valid_in[b] != must_valid_in[b] ||
+          next_explicit_in[b] != may_explicit_in[b] || next_unread_in[b] != may_unread_in[b]) {
+        has_arg_init[b] = next_init[b];
+        must_valid_in[b] = next_valid_in[b];
+        may_explicit_in[b] = next_explicit_in[b];
+        may_unread_in[b] = next_unread_in[b];
+        changed_arg_fwd = true;
+      }
+    }
+  }
+
+  absl::btree_map<std::string, RegMask> callee_observed_args;
+  absl::btree_map<std::string, RegMask> callee_valid_intersection;
+  absl::btree_map<std::string, RegMask> callee_unread_args;
+  absl::btree_map<std::string, int> callee_call_count;
+  for (int pass_idx = 0; pass_idx < 2; ++pass_idx) {
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (!arg_reachable[b] || !has_arg_init[b]) {
+        continue;
+      }
+      bool saw_call_in_block = false;
+      absl::btree_set<uint64_t> pending_saves;
+      absl::btree_set<uint64_t> active_call_saves;
+      RegMask cur_valid = must_valid_in[b];
+      RegMask cur_explicit = may_explicit_in[b];
+      RegMask cur_unread = may_unread_in[b];
+      ArgScratchState cur_scratch;
+      for (size_t i = 0; i < res->block_summaries[b].size(); ++i) {
+        HardRegInsnSummary& isum = res->block_summaries[b][i];
+        if (!isum.valid) continue;
+        auto process_call = [&](HardRegElemSummary* call_elem, const RtlPatternAndNotes& call_pn) {
+          const std::string sym = ExtractCalleeSymbolRef(call_pn.pattern);
+          if (call_pn.has_explicit_call_fusage ||
+              LookupKnownGccLibcallArgMask(sym, res->gp64, res->fp64, ctx.profile).has_value()) {
+            ctx.StepArgElem(*call_elem, call_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+            return;
+          }
+          const RegMask cs_mask = static_cast<RegMask>(caller_saved_arg_masks[b][i]);
+          const RegMask call_valid = cur_valid & ~cs_mask;
+          const RegMask base_explicit =
+              (call_elem->arg_fusage_uses | (call_valid & cur_explicit)) & ~cs_mask;
+          const RegMask closed_explicit = CloseO32ArgPrefix(base_explicit, call_valid);
+          if (pass_idx == 0) {
+            if (!ctx.is_unoptimized && !sym.empty()) {
+              callee_observed_args[sym] |= closed_explicit;
+              ++callee_call_count[sym];
+              callee_unread_args[sym] |= (call_valid & cur_unread);
+              auto [vit, inserted] = callee_valid_intersection.emplace(sym, call_valid);
+              if (!inserted) {
+                vit->second &= call_valid;
+              }
+            }
+          } else {
+            RegMask inferred = closed_explicit;
+            if (!ctx.is_unoptimized && !sym.empty()) {
+              if (auto it = callee_observed_args.find(sym); it != callee_observed_args.end()) {
+                inferred |= (call_valid & it->second);
+              }
+            }
+            RegMask candidate = (call_elem->arg_fusage_uses | inferred) & ~cs_mask;
+            if (!ctx.is_unoptimized && !sym.empty() && callee_call_count[sym] >= 2) {
+              const RegMask dead_on_call = DeadArgMaskFromNotes(call_pn, res->gp64, res->fp64);
+              const RegMask drop_cand = candidate & ~cur_unread & ~dead_on_call &
+                                        ~callee_valid_intersection[sym] & ~callee_unread_args[sym];
+              if (drop_cand != 0) {
+                const RegMask pruned = candidate & ~drop_cand;
+                candidate = CloseO32ArgPrefix(pruned, call_valid) & candidate;
+              }
+            }
+            // In GCC 2.7.2 (`config/mips/mips.c:function_arg`), `$f12` (44) and
+            // `$a0` (4) occupy `cum->arg_words == 0` mutually exclusively.
+            if ((candidate & (RegMask{1} << 44)) != 0 && (candidate & (RegMask{1} << 4)) != 0) {
+              const bool f12_unread = (cur_unread & (RegMask{1} << 44)) != 0;
+              const bool r4_unread = (cur_unread & (RegMask{1} << 4)) != 0;
+              if (f12_unread && !r4_unread) {
+                candidate &= ~(RegMask{1} << 4);
+                if (!res->gp64 && !res->fp64 && (candidate & (RegMask{1} << 45)) != 0 &&
+                    (cur_unread & (RegMask{1} << 5)) == 0) {
+                  candidate &= ~(RegMask{1} << 5);
+                }
+              } else if (r4_unread && !f12_unread) {
+                candidate &= ~(RegMask{0xF} << 44);
+              }
+            }
+            HardRegElemSummary direct_only;
+            AnalyzeHardRegPatternAst(call_pn.pattern, res->gp64, res->fp64, &direct_only);
+            call_elem->arg_fusage_uses = candidate;
+            call_elem->uses = direct_only.uses | candidate;
+          }
+          ctx.StepArgElem(*call_elem, call_pn, &saw_call_in_block, &pending_saves,
+                          &active_call_saves, &cur_valid, &cur_explicit, &cur_unread, &cur_scratch);
+        };
+
+        if (isum.is_sequence) {
+          if (isum.is_call_seq) {
+            ctx.StepArgElem(isum.slot, isum.slot_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+            process_call(&isum.head, isum.head_pn);
+          } else {
+            ctx.StepArgElem(isum.head, isum.head_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+            ctx.StepArgElem(isum.slot, isum.slot_pn, &saw_call_in_block, &pending_saves,
+                            &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
+                            &cur_scratch);
+          }
+        } else if (isum.single.is_call) {
+          process_call(&isum.single, isum.top_pn);
+        } else {
+          ctx.StepArgElem(isum.single, isum.top_pn, &saw_call_in_block, &pending_saves,
+                          &active_call_saves, &cur_valid, &cur_explicit, &cur_unread, &cur_scratch);
+        }
+      }
+    }
+  }
+}
+
+struct EntryPreCallElem {
+  const HardRegElemSummary* esum = nullptr;
+  const RtlPatternAndNotes* pn = nullptr;
+};
+
+struct EntryPreCallCopyCand {
+  size_t copy_pos = 0;
+  int saved_reg = -1;
+  int arg_reg = -1;
+  int saved_span = 1;
+  int arg_span = 1;
+  bool saved_reg_read_before_call = false;
+};
+
+bool IsCalleeSavedMipsReg(int r) {
+  // Callee-saved GPRs (`$s0..$s7`, `$fp`) and FPRs (`$f20..$f30`) per
+  // `config/mips/mips.h:1203-1210` (`CALL_USED_REGISTERS`).
+  return (r >= 16 && r <= 23) || r == 30 || (r >= 52 && r < 64);
+}
+
+bool MatchPrologueSpCalleeSave(const RtlExpr& pat, int* out_reg, RtlMachineMode* out_mode) {
+  if (!pat.IsSet() || pat.SetDest().op != RtlOp::kMem || pat.SetSrc().op != RtlOp::kReg ||
+      pat.SetDest().children.size() != 1) {
+    return false;
+  }
+  const auto off = ExtractStackBaseOffset(pat.SetDest().children[0], 29);
+  if (!off.has_value() || *off < 0) {
+    return false;
+  }
+  *out_reg = pat.SetSrc().RegNo();
+  *out_mode = pat.SetSrc().mode;
+  return true;
+}
+
+void CollectEntryPreCallSaveCandidates(
+    const HardRegDataflowResult& res, const std::vector<EntryPreCallElem>& pre_elems,
+    const HardRegElemSummary& first_call_elem, RegMask read_after_first_call,
+    RegMask* out_arg_gpr_live_into_call, RegMask* out_arg_word_occupied_by_fpr,
+    RegMask* out_arg_gpr_saved_in_callee_reg, std::vector<EntryPreCallCopyCand>* out_cands) {
+  constexpr RegMask kGprArgMask =
+      (RegMask{1} << 4) | (RegMask{1} << 5) | (RegMask{1} << 6) | (RegMask{1} << 7);
+  RegMask arg_gpr_live_into_call = first_call_elem.arg_fusage_uses & kGprArgMask;
+  for (int r = 4; r <= 7; ++r) {
+    int last_def = -1;
+    for (size_t idx = 0; idx < pre_elems.size(); ++idx) {
+      if ((pre_elems[idx].esum->defs & (RegMask{1} << r)) != 0) {
+        last_def = ((pre_elems[idx].esum->explicit_sets & (RegMask{1} << r)) != 0)
+                       ? static_cast<int>(idx)
+                       : -1;
+      }
+    }
+    if (last_def >= 0) {
+      arg_gpr_live_into_call |= (RegMask{1} << r);
+    }
+  }
+
+  auto fpr_live_into_call = [&](int regno, bool* out_is_df) -> bool {
+    if ((first_call_elem.arg_fusage_uses & (RegMask{1} << regno)) != 0) {
+      if (out_is_df != nullptr) {
+        *out_is_df = ((first_call_elem.arg_fusage_uses & (RegMask{1} << (regno + 1))) != 0);
+      }
+      return true;
+    }
+    int last_def = -1;
+    for (size_t idx = 0; idx < pre_elems.size(); ++idx) {
+      if ((pre_elems[idx].esum->defs & (RegMask{1} << regno)) != 0) {
+        last_def = ((pre_elems[idx].esum->explicit_sets & (RegMask{1} << regno)) != 0)
+                       ? static_cast<int>(idx)
+                       : -1;
+      }
+    }
+    if (last_def < 0) {
+      return false;
+    }
+    if (out_is_df != nullptr) {
+      *out_is_df = res.fp64 ? (pre_elems[static_cast<size_t>(last_def)].esum->def_modes[regno] ==
+                               RtlMachineMode::kDf)
+                            : ((pre_elems[static_cast<size_t>(last_def)].esum->explicit_sets &
+                                (RegMask{1} << (regno + 1))) != 0);
+    }
+    return true;
+  };
+
+  RegMask arg_word_occupied_by_fpr = 0;
+  bool f12_is_df = false;
+  if (fpr_live_into_call(44, &f12_is_df)) {
+    arg_word_occupied_by_fpr |= (RegMask{1} << 4);
+    if (!res.gp64 && f12_is_df) {
+      arg_word_occupied_by_fpr |= (RegMask{1} << 5);
+    }
+    bool f14_is_df = false;
+    if (fpr_live_into_call(46, &f14_is_df)) {
+      if (res.gp64) {
+        arg_word_occupied_by_fpr |= (RegMask{1} << 5);
+      } else if (f12_is_df) {
+        arg_word_occupied_by_fpr |= (RegMask{1} << 6);
+        if (f14_is_df) {
+          arg_word_occupied_by_fpr |= (RegMask{1} << 7);
+        }
+      } else {
+        arg_word_occupied_by_fpr |= (RegMask{1} << 5);
+        if (f14_is_df) {
+          arg_word_occupied_by_fpr |= (RegMask{1} << 6) | (RegMask{1} << 7);
+        }
+      }
+    }
+  }
+
+  RegMask arg_gpr_saved_in_callee_reg = 0;
+  for (size_t idx = 0; idx < pre_elems.size(); ++idx) {
+    const RtlExpr& pat = pre_elems[idx].pn->pattern;
+    if (pre_elems[idx].esum->is_call || pre_elems[idx].esum->is_note_or_pseudo || !pat.IsSet() ||
+        pat.SetDest().op != RtlOp::kReg || pat.SetSrc().op != RtlOp::kReg) {
+      continue;
+    }
+    const RtlMachineMode mode = pat.SetDest().mode;
+    if (mode != pat.SetSrc().mode || (mode != RtlMachineMode::kSi && mode != RtlMachineMode::kSf &&
+                                      mode != RtlMachineMode::kDi && mode != RtlMachineMode::kDf)) {
+      continue;
+    }
+    const int saved_reg = pat.SetDest().RegNo();
+    const int arg_reg = pat.SetSrc().RegNo();
+    const int saved_span = MipsHardRegNregs(saved_reg, mode, res.gp64, res.fp64);
+    const int arg_span = MipsHardRegNregs(arg_reg, mode, res.gp64, res.fp64);
+    if (!IsCalleeSavedMipsReg(saved_reg) || arg_reg < 4 || arg_reg + arg_span - 1 > 7) {
+      continue;
+    }
+    if (saved_span == 2 && !IsCalleeSavedMipsReg(saved_reg + 1)) {
+      continue;
+    }
+    bool valid = true;
+    bool saved_reg_read_before_call = false;
+    for (int off = 0; off < saved_span; ++off) {
+      const int sr = saved_reg + off;
+      if ((read_after_first_call & (RegMask{1} << sr)) == 0) {
+        valid = false;
+      }
+      // Per `jump.c:434-465` (`find_equiv_reg`), reading `saved_reg` before
+      // the call preserves `saved_reg == arg_reg`; only a write invalidates it.
+      for (size_t k = idx + 1; k < pre_elems.size(); ++k) {
+        if ((pre_elems[k].esum->defs & (RegMask{1} << sr)) != 0) {
+          valid = false;
+        }
+        if ((pre_elems[k].esum->uses & (RegMask{1} << sr)) != 0) {
+          saved_reg_read_before_call = true;
+        }
+      }
+    }
+    for (int off = 0; off < arg_span; ++off) {
+      const int ar = arg_reg + off;
+      if ((arg_word_occupied_by_fpr & (RegMask{1} << ar)) != 0) {
+        valid = false;
+      }
+      for (size_t k = 0; k < idx; ++k) {
+        if ((pre_elems[k].esum->defs & (RegMask{1} << ar)) != 0) {
+          valid = false;
+        }
+      }
+      for (size_t k = idx + 1; k < pre_elems.size(); ++k) {
+        if ((pre_elems[k].esum->defs & (RegMask{1} << ar)) != 0 ||
+            (pre_elems[k].esum->uses & (RegMask{1} << ar)) != 0) {
+          valid = false;
+        }
+      }
+    }
+    if (!valid) {
+      continue;
+    }
+    out_cands->push_back(EntryPreCallCopyCand{idx, saved_reg, arg_reg, saved_span, arg_span,
+                                              saved_reg_read_before_call});
+    for (int off = 0; off < arg_span; ++off) {
+      arg_gpr_saved_in_callee_reg |= (RegMask{1} << (arg_reg + off));
+    }
+  }
+  *out_arg_gpr_live_into_call = arg_gpr_live_into_call;
+  *out_arg_word_occupied_by_fpr = arg_word_occupied_by_fpr;
+  *out_arg_gpr_saved_in_callee_reg = arg_gpr_saved_in_callee_reg;
+}
+
+// Accounts for `jump.c:434-465` (`jump_optimize` with `noop_moves = 1`), which
+// deletes redundant `(set (reg:M arg_reg) (reg:M saved_reg))` moves before
+// `B0`'s first `CALL_INSN` while keeping `(use (reg:M arg_reg))` in
+// `CALL_INSN_FUNCTION_USAGE` and stripping `REG_DEAD(arg_reg)` via
+// `remove_death`.
+void InferEntryFirstCallDeletedNoopArgMoves(const CompilationProfile* profile,
+                                            HardRegDataflowResult* res) {
+  if (profile == nullptr || profile->optimize_level <= 0 || res->block_summaries.empty()) {
+    return;
+  }
+  const size_t n_blocks = res->block_summaries.size();
+  std::vector<EntryPreCallElem> pre_elems;
+  HardRegElemSummary* first_call_elem = nullptr;
+  const RtlPatternAndNotes* first_call_pn = nullptr;
+  size_t first_call_insn_idx = 0;
+  bool b0_ok = true;
+  for (size_t i = 0; i < res->block_summaries[0].size(); ++i) {
+    HardRegInsnSummary& isum = res->block_summaries[0][i];
+    if (!isum.valid) {
+      b0_ok = false;
+      break;
+    }
+    if (isum.is_sequence) {
+      if (isum.is_call_seq) {
+        pre_elems.push_back(EntryPreCallElem{&isum.slot, &isum.slot_pn});
+        first_call_elem = &isum.head;
+        first_call_pn = &isum.head_pn;
+        first_call_insn_idx = i;
+      }
+      break;
+    }
+    if (IsAnyControlTransferPattern(isum.top_pn.pattern)) {
+      break;
+    }
+    if (isum.single.is_call) {
+      first_call_elem = &isum.single;
+      first_call_pn = &isum.top_pn;
+      first_call_insn_idx = i;
+      break;
+    }
+    pre_elems.push_back(EntryPreCallElem{&isum.single, &isum.top_pn});
+  }
+  if (!b0_ok || first_call_elem == nullptr || first_call_pn->has_explicit_call_fusage ||
+      LookupKnownGccLibcallArgMask(ExtractCalleeSymbolRef(first_call_pn->pattern), res->gp64,
+                                   res->fp64, profile)
+          .has_value()) {
+    return;
+  }
+
+  int ra_save_pos = -1;
+  absl::btree_map<int, size_t> callee_save_pos;
+  for (size_t idx = 0; idx < pre_elems.size(); ++idx) {
+    int saved_reg = -1;
+    RtlMachineMode save_mode = RtlMachineMode::kSi;
+    if (MatchPrologueSpCalleeSave(pre_elems[idx].pn->pattern, &saved_reg, &save_mode)) {
+      if (saved_reg == 31 && ra_save_pos < 0) {
+        ra_save_pos = static_cast<int>(idx);
+      } else if (IsCalleeSavedMipsReg(saved_reg)) {
+        const int span = MipsHardRegNregs(saved_reg, save_mode, res->gp64, res->fp64);
+        for (int off = 0; off < span; ++off) {
+          if (IsCalleeSavedMipsReg(saved_reg + off)) {
+            callee_save_pos.try_emplace(saved_reg + off, idx);
+          }
+        }
+      }
+    }
+  }
+  if (ra_save_pos < 0) {
+    return;
+  }
+
+  RegMask read_after_first_call = 0;
+  for (size_t i = first_call_insn_idx + 1; i < res->block_summaries[0].size(); ++i) {
+    const HardRegInsnSummary& s = res->block_summaries[0][i];
+    if (!s.valid) continue;
+    read_after_first_call |= s.is_sequence ? (s.head.uses | s.slot.uses) : s.single.uses;
+  }
+  for (size_t b = 1; b < n_blocks; ++b) {
+    for (const HardRegInsnSummary& s : res->block_summaries[b]) {
+      if (!s.valid) continue;
+      read_after_first_call |= s.is_sequence ? (s.head.uses | s.slot.uses) : s.single.uses;
+    }
+  }
+
+  RegMask arg_gpr_live_into_call = 0;
+  RegMask arg_word_occupied_by_fpr = 0;
+  RegMask arg_gpr_saved_in_callee_reg = 0;
+  std::vector<EntryPreCallCopyCand> cands;
+  CollectEntryPreCallSaveCandidates(*res, pre_elems, *first_call_elem, read_after_first_call,
+                                    &arg_gpr_live_into_call, &arg_word_occupied_by_fpr,
+                                    &arg_gpr_saved_in_callee_reg, &cands);
+
+  auto has_cand = [&](int sr, int ar) -> bool {
+    for (const EntryPreCallCopyCand& c : cands) {
+      if (c.saved_reg == sr && c.arg_reg == ar && c.saved_span == 1 && c.arg_span == 1) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const bool runs_sched2 = ParseCompilationProfileFlags(*profile).RunsSched2();
+  bool ra_sank_into_indirect_target_load_shadow = false;
+  if (runs_sched2) {
+    int indirect_target_reg = -1;
+    first_call_pn->pattern.Visit([&indirect_target_reg](const RtlExpr& n) {
+      if (n.op == RtlOp::kCall && !n.children.empty() && n.children[0].op == RtlOp::kMem &&
+          !n.children[0].children.empty() && n.children[0].children[0].op == RtlOp::kReg) {
+        indirect_target_reg = n.children[0].children[0].RegNo();
+      }
+    });
+    if (indirect_target_reg >= 1 && indirect_target_reg < 32 &&
+        (indirect_target_reg < 4 || indirect_target_reg > 7)) {
+      std::optional<size_t> target_def_pos;
+      bool target_def_is_mem_load = false;
+      for (size_t idx = 0; idx < pre_elems.size(); ++idx) {
+        if ((pre_elems[idx].esum->defs & (RegMask{1} << indirect_target_reg)) != 0) {
+          target_def_pos = idx;
+          const RtlExpr& dpat = pre_elems[idx].pn->pattern;
+          bool has_mem = false;
+          if (dpat.IsSet()) {
+            dpat.SetSrc().Visit([&has_mem](const RtlExpr& n) {
+              if (n.op == RtlOp::kMem) has_mem = true;
+            });
+          }
+          target_def_is_mem_load = has_mem;
+        }
+      }
+      if (target_def_pos.has_value() && target_def_is_mem_load &&
+          *target_def_pos < static_cast<size_t>(ra_save_pos)) {
+        ra_sank_into_indirect_target_load_shadow = true;
+      }
+    }
+  }
+
+  int64_t call_arg_bytes = 0;
+  first_call_pn->pattern.Visit([&call_arg_bytes](const RtlExpr& n) {
+    if (n.op == RtlOp::kCall && n.children.size() >= 2 && n.children[1].op == RtlOp::kConstInt) {
+      call_arg_bytes = std::max(call_arg_bytes, n.children[1].int_val);
+    }
+  });
+
+  bool arg6_written_as_8byte = false;
+  if (!res->gp64 && (arg_gpr_live_into_call & (RegMask{1} << 6)) != 0 &&
+      (arg_gpr_live_into_call & (RegMask{1} << 7)) != 0) {
+    for (size_t k = pre_elems.size(); k > 0; --k) {
+      const RegMask d = pre_elems[k - 1].esum->defs;
+      if ((d & ((RegMask{1} << 6) | (RegMask{1} << 7))) != 0) {
+        const RtlExpr& kp = pre_elems[k - 1].pn->pattern;
+        if (kp.IsSet() && kp.SetDest().IsHardReg() && kp.SetDest().RegNo() == 6 &&
+            (kp.SetDest().mode == RtlMachineMode::kDf ||
+             kp.SetDest().mode == RtlMachineMode::kDi)) {
+          arg6_written_as_8byte = true;
+        }
+        break;
+      }
+    }
+  }
+
+  for (const EntryPreCallCopyCand& cand : cands) {
+    bool save_hoisted_before_ra = false;
+    if (!ra_sank_into_indirect_target_load_shadow && !cand.saved_reg_read_before_call) {
+      for (int off = 0; off < cand.saved_span; ++off) {
+        auto it = callee_save_pos.find(cand.saved_reg + off);
+        if (it != callee_save_pos.end() && it->second < static_cast<size_t>(ra_save_pos) &&
+            it->second < cand.copy_pos) {
+          bool preceded_by_non_copy_gpr_alu = false;
+          if (runs_sched2 && cand.saved_reg >= 32 && call_arg_bytes <= 16) {
+            for (size_t k = 0; k < it->second; ++k) {
+              const RtlExpr& kp = pre_elems[k].pn->pattern;
+              if (kp.IsSet() && kp.SetDest().IsHardReg() && kp.SetDest().RegNo() >= 2 &&
+                  kp.SetDest().RegNo() < 29 && !kp.SetSrc().IsHardReg() && !kp.SetSrc().IsMem()) {
+                preceded_by_non_copy_gpr_alu = true;
+                break;
+              }
+            }
+          }
+          if (!preceded_by_non_copy_gpr_alu) {
+            save_hoisted_before_ra = true;
+          }
+        }
+      }
+      if (!res->gp64 && cand.saved_span == 1 && cand.arg_span == 1 && (cand.saved_reg % 2) == 1 &&
+          cand.arg_reg == 7 && has_cand(cand.saved_reg - 1, 6)) {
+        auto it_hi = callee_save_pos.find(cand.saved_reg - 1);
+        if (it_hi != callee_save_pos.end() && it_hi->second < static_cast<size_t>(ra_save_pos) &&
+            it_hi->second < cand.copy_pos) {
+          save_hoisted_before_ra = true;
+        }
+      }
+    }
+
+    bool higher_arg_written = false;
+    for (int r = cand.arg_reg + cand.arg_span; r <= 7; ++r) {
+      if (cand.arg_reg == 5 && cand.arg_span == 1 && arg6_written_as_8byte) {
+        break;
+      }
+      if ((arg_gpr_live_into_call & (RegMask{1} << r)) != 0) {
+        higher_arg_written = true;
+      }
+    }
+
+    const bool is_o32_aligned_pair_at_6 =
+        (cand.arg_span == 2 && cand.arg_reg == 6) ||
+        (!res->gp64 && cand.saved_span == 1 && cand.arg_span == 1 &&
+         ((cand.arg_reg == 6 && (cand.saved_reg % 2) == 0 && has_cand(cand.saved_reg + 1, 7)) ||
+          (cand.arg_reg == 7 && (cand.saved_reg % 2) == 1 && has_cand(cand.saved_reg - 1, 6))));
+
+    bool all_lower_args_supplied = true;
+    for (int r = 4; r < cand.arg_reg; ++r) {
+      if (is_o32_aligned_pair_at_6 && r == 5) {
+        continue;
+      }
+      if (((arg_gpr_live_into_call | arg_gpr_saved_in_callee_reg | arg_word_occupied_by_fpr) &
+           (RegMask{1} << r)) == 0) {
+        all_lower_args_supplied = false;
+      }
+    }
+
+    if (all_lower_args_supplied && (save_hoisted_before_ra || higher_arg_written)) {
+      for (int off = 0; off < cand.arg_span; ++off) {
+        const RegMask bit = RegMask{1} << (cand.arg_reg + off);
+        first_call_elem->arg_fusage_uses |= bit;
+        first_call_elem->uses |= bit;
+      }
+    }
+  }
+}
+
+void RefineCallArgumentFusageAcrossCfg(
+    const RtlControlFlowGraph& cfg, const CompilationProfile* profile, bool is_unoptimized,
+    const absl::btree_set<std::string>& jt_table_labels,
+    const std::vector<std::vector<RtlPatternAndNotes>>& top_level_blocks,
+    const std::vector<std::vector<uint64_t>>& caller_saved_arg_masks, HardRegDataflowResult* res) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  if (n_blocks == 0) {
+    return;
+  }
+  ApplyKnownLibcallArgMasks(profile, res);
+
+  std::vector<bool> arg_reachable(n_blocks, false);
+  std::vector<size_t> wl = {0};
+  arg_reachable[0] = true;
+  while (!wl.empty()) {
+    const size_t u = wl.back();
+    wl.pop_back();
+    for (size_t v : cfg.rpo_blocks[u].successors) {
+      if (v < n_blocks && !arg_reachable[v]) {
+        arg_reachable[v] = true;
+        wl.push_back(v);
+      }
+    }
+  }
+
+  RegMask b0_forwarded_explicit = 0;
+  const RegMask incoming_param_regs = ComputeIncomingParamArgRegs(
+      cfg, *res, arg_reachable, profile, is_unoptimized, &b0_forwarded_explicit);
+
+  int64_t effective_sp_local_limit = 0;
+  absl::btree_set<int64_t> addr_taken_sp_offsets;
+  ComputeSpLocalLimitAndAddrTakenOffsets(cfg, profile, is_unoptimized, *res,
+                                         &effective_sp_local_limit, &addr_taken_sp_offsets);
+  const int64_t spill_sp_limit = std::max<int64_t>(
+      effective_sp_local_limit,
+      static_cast<int64_t>(cfg.sideband.outgoing_args_size) + cfg.sideband.frame_size_bytes);
+  absl::btree_set<int64_t> proven_gpr_spill_offsets;
+  if (profile != nullptr && !is_unoptimized) {
+    proven_gpr_spill_offsets = CollectProvenGprSpillOffsetsForCallFusage(
+        cfg, top_level_blocks, res->gp64, spill_sp_limit, addr_taken_sp_offsets);
+  }
+
+  const CallArgFusageContext ctx{
+      .cfg = cfg,
+      .profile = profile,
+      .is_unoptimized = is_unoptimized,
+      .jt_table_labels = jt_table_labels,
+      .effective_sp_local_limit = effective_sp_local_limit,
+      .spill_sp_limit = spill_sp_limit,
+      .addr_taken_sp_offsets = std::move(addr_taken_sp_offsets),
+      .proven_gpr_spill_offsets = std::move(proven_gpr_spill_offsets),
+      .gp64 = res->gp64,
+      .fp64 = res->fp64,
+  };
+  PruneIntraBlockReloadScratchCallArgs(ctx, res);
+  SolveInterBlockCallFusage(ctx, arg_reachable, incoming_param_regs, b0_forwarded_explicit,
+                            caller_saved_arg_masks, res);
+  if (!is_unoptimized) {
+    InferEntryFirstCallDeletedNoopArgMoves(profile, res);
+  }
+}
+
+std::vector<RegMask> ComputeMayRetDefExit(const RtlControlFlowGraph& cfg,
+                                          const HardRegDataflowResult& res, RegMask ret_cand_mask) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  std::vector<RegMask> may_ret_def_in(n_blocks, 0);
+  std::vector<RegMask> may_ret_def_exit(n_blocks, 0);
+  if ((res.live_at_exit & ret_cand_mask) == 0 || n_blocks == 0) {
+    return may_ret_def_exit;
+  }
+  bool changed_may = true;
+  while (changed_may) {
+    changed_may = false;
+    for (size_t b = 0; b < n_blocks; ++b) {
+      RegMask cur = may_ret_def_in[b];
+      RegMask taken_may = 0;
+      RegMask ft_may = 0;
+      bool split_edges = false;
+      const size_t n_insns = res.block_summaries[b].size();
+      const bool is_cond = (cfg.rpo_blocks[b].successors.size() >= 2) ||
+                           (res.can_exit[b] && !cfg.rpo_blocks[b].successors.empty()) ||
+                           (!res.block_summaries[b].empty() &&
+                            res.block_summaries[b].back().is_annulled_target_seq &&
+                            !cfg.rpo_blocks[b].successors.empty());
+      for (size_t i = 0; i < n_insns; ++i) {
+        const HardRegInsnSummary& isum = res.block_summaries[b][i];
+        if (!isum.valid) continue;
+        if (isum.is_sequence && !isum.is_call_seq && is_cond && i + 1 == n_insns &&
+            isum.is_annulled_target_seq) {
+          ft_may = cur | (isum.head.explicit_sets & ret_cand_mask);
+          taken_may = ft_may | (isum.slot.explicit_sets & ret_cand_mask);
+          cur = ft_may;
+          split_edges = true;
+          break;
+        }
+        if (isum.is_sequence) {
+          cur |= ((isum.head.explicit_sets | isum.slot.explicit_sets) & ret_cand_mask);
+        } else {
+          cur |= (isum.single.explicit_sets & ret_cand_mask);
+        }
+      }
+      RegMask ex_may = cur;
+      if (res.uses_epilogue_delay_at_exit[b]) {
+        ex_may |= (res.epilogue_delay.explicit_sets & ret_cand_mask);
+      }
+      if (ex_may != may_ret_def_exit[b]) {
+        may_ret_def_exit[b] = ex_may;
+        changed_may = true;
+      }
+      const bool both_may_to_ft =
+          split_edges && !cfg.rpo_blocks[b].successors.empty() &&
+          std::all_of(cfg.rpo_blocks[b].successors.begin(), cfg.rpo_blocks[b].successors.end(),
+                      [b](size_t s) { return s == b + 1; });
+      for (size_t sb : cfg.rpo_blocks[b].successors) {
+        if (sb >= n_blocks) continue;
+        const RegMask edge_may = both_may_to_ft
+                                     ? (ft_may | taken_may)
+                                     : (split_edges ? ((sb == b + 1) ? ft_may : taken_may) : cur);
+        if ((may_ret_def_in[sb] | edge_may) != may_ret_def_in[sb]) {
+          may_ret_def_in[sb] |= edge_may;
+          changed_may = true;
+        }
+      }
+    }
+  }
+  return may_ret_def_exit;
+}
+
+bool InferExitV0LivenessFromBlockReads(const RtlControlFlowGraph& cfg,
+                                       const HardRegDataflowResult& res,
+                                       const std::vector<bool>& reachable) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  for (size_t b = 0; b < n_blocks; ++b) {
+    if (!reachable[b] || !res.can_exit[b]) {
+      continue;
+    }
+    bool v0_read_in_succ = false;
+    RegMask succ_reads_all = 0;
+    std::vector<bool> vis(n_blocks, false);
+    std::vector<size_t> q(cfg.rpo_blocks[b].successors.begin(), cfg.rpo_blocks[b].successors.end());
+    while (!q.empty()) {
+      const size_t sb = q.back();
+      q.pop_back();
+      if (sb >= n_blocks || vis[sb]) continue;
+      vis[sb] = true;
+      for (const HardRegInsnSummary& ss : res.block_summaries[sb]) {
+        if (!ss.valid) continue;
+        const RegMask u = ss.is_sequence ? (ss.head.uses | ss.slot.uses) : ss.single.uses;
+        succ_reads_all |= u;
+        if ((u & (RegMask{1} << 2)) != 0) {
+          v0_read_in_succ = true;
+        }
+      }
+      for (size_t nxt : cfg.rpo_blocks[sb].successors) {
+        if (nxt < n_blocks && !vis[nxt]) q.push_back(nxt);
+      }
+    }
+    if (v0_read_in_succ) {
+      continue;
+    }
+    struct ExitStep {
+      const HardRegElemSummary* esum = nullptr;
+      const RtlExpr* pat = nullptr;
+    };
+    std::vector<ExitStep> b_steps;
+    for (const HardRegInsnSummary& isum : res.block_summaries[b]) {
+      if (!isum.valid) continue;
+      if (isum.is_sequence) {
+        if (isum.is_call_seq) {
+          b_steps.push_back({&isum.slot, &isum.slot_pn.pattern});
+          b_steps.push_back({&isum.head, &isum.head_pn.pattern});
+        } else {
+          if (!isum.seq_slot_wrap.flags.in_struct) {
+            b_steps.push_back({&isum.slot, &isum.slot_pn.pattern});
+          }
+          b_steps.push_back({&isum.head, &isum.head_pn.pattern});
+        }
+      } else {
+        b_steps.push_back({&isum.single, &isum.top_pn.pattern});
+      }
+    }
+    RtlExpr ep_pat;
+    if (res.uses_epilogue_delay_at_exit[b] && cfg.sideband.epilogue_delay_pattern.has_value()) {
+      if (auto ep = ParsePatternAndNotes(*cfg.sideband.epilogue_delay_pattern); ep.ok()) {
+        ep_pat = std::move(ep->pattern);
+        b_steps.push_back({&res.epilogue_delay, &ep_pat});
+      }
+    }
+    size_t last_v0_s = b_steps.size();
+    size_t def_v0_s = b_steps.size();
+    int v0_defs_in_b = 0;
+    for (size_t s = 0; s < b_steps.size(); ++s) {
+      if ((b_steps[s].esum->defs & (RegMask{1} << 2)) != 0) {
+        if (!b_steps[s].esum->is_call) {
+          ++v0_defs_in_b;
+          def_v0_s = s;
+        }
+        last_v0_s = s;
+      } else if ((b_steps[s].esum->uses & (RegMask{1} << 2)) != 0) {
+        last_v0_s = s;
+      }
+    }
+    if (last_v0_s >= b_steps.size() || (b_steps[last_v0_s].esum->uses & (RegMask{1} << 2)) == 0 ||
+        (b_steps[last_v0_s].esum->defs & (RegMask{1} << 2)) != 0) {
+      continue;
+    }
+    bool call_after = false;
+    for (size_t s = last_v0_s + 1; s < b_steps.size(); ++s) {
+      if (b_steps[s].esum->is_call) {
+        call_after = true;
+        break;
+      }
+    }
+    if (call_after) {
+      continue;
+    }
+    const RtlExpr& pat = *b_steps[last_v0_s].pat;
+    if (n_blocks == 1 && b == 0 && v0_defs_in_b == 1 && def_v0_s < last_v0_s) {
+      const RtlExpr& def_pat = *b_steps[def_v0_s].pat;
+      const RtlMachineMode ptr_m = res.gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+      if (def_pat.IsSet() && def_pat.SetDest().IsHardReg() && def_pat.SetDest().RegNo() == 2 &&
+          def_pat.SetDest().mode == ptr_m && def_pat.SetSrc().IsHardReg() &&
+          def_pat.SetSrc().RegNo() == 4 && def_pat.SetSrc().mode == ptr_m) {
+        bool a0_read_before_redef = false;
+        for (size_t s = def_v0_s + 1; s < b_steps.size(); ++s) {
+          if ((b_steps[s].esum->uses & (RegMask{1} << 4)) != 0) {
+            a0_read_before_redef = true;
+            break;
+          }
+          if ((b_steps[s].esum->defs & (RegMask{1} << 4)) != 0) {
+            break;
+          }
+        }
+        const bool stores_via_v0 =
+            (pat.IsSet() && pat.SetDest().op == RtlOp::kMem && pat.SetDest().ContainsReg(2)) ||
+            (pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet() &&
+             pat.children[0].SetDest().op == RtlOp::kMem &&
+             pat.children[0].SetDest().ContainsReg(2));
+        if (!a0_read_before_redef && stores_via_v0) {
+          return true;
+        }
+      }
+    }
+    if (!pat.IsSet() || !pat.SetDest().IsReg() || pat.SetDest().IsArgPointerReg() ||
+        pat.SetDest().flags.integrated) {
+      continue;
+    }
+    const int dst_r = pat.SetDest().RegNo();
+    const RtlMachineMode dm = pat.SetDest().mode;
+    const bool word_or_subword_int = dm == RtlMachineMode::kQi || dm == RtlMachineMode::kHi ||
+                                     dm == RtlMachineMode::kSi ||
+                                     (res.gp64 && dm == RtlMachineMode::kDi);
+    if (!word_or_subword_int || dst_r < 3 || (dst_r > 15 && dst_r != 24 && dst_r != 25) ||
+        (succ_reads_all & (RegMask{1} << dst_r)) != 0) {
+      continue;
+    }
+    bool dst_copied_to_reg = false;
+    for (size_t s = last_v0_s + 1; s < b_steps.size(); ++s) {
+      const RtlExpr& sp = *b_steps[s].pat;
+      if (sp.IsSet() && sp.SetDest().IsReg() && sp.SetSrc().IsReg() &&
+          sp.SetSrc().RegNo() == dst_r) {
+        dst_copied_to_reg = true;
+        break;
+      }
+      if ((b_steps[s].esum->defs & (RegMask{1} << dst_r)) != 0) {
+        break;
+      }
+    }
+    if (dst_copied_to_reg) {
+      continue;
+    }
+    const bool witness_a = (dst_r == 3 && (b_steps[last_v0_s].esum->uses & (RegMask{1} << 3)) == 0);
+    const RtlExpr& rhs = pat.SetSrc();
+    bool v0_born_pure_in_b = false;
+    if (def_v0_s < last_v0_s) {
+      for (size_t s = def_v0_s + 1; s > 0; --s) {
+        const size_t idx = s - 1;
+        if ((b_steps[idx].esum->defs & (RegMask{1} << 2)) != 0) {
+          if ((b_steps[idx].esum->uses & (RegMask{1} << 2)) == 0 && !b_steps[idx].esum->is_call) {
+            v0_born_pure_in_b = true;
+            break;
+          }
+        } else if ((b_steps[idx].esum->uses & (RegMask{1} << 2)) != 0) {
+          break;
+        }
+      }
+    }
+    const bool witness_b =
+        (v0_born_pure_in_b && rhs.op != RtlOp::kMult && !rhs.children.empty() &&
+         rhs.children[0].IsReg() && rhs.children[0].RegNo() == 2 && rhs.children[0].mode == dm);
+    if (witness_a || witness_b) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Phase 1 of `RunHardRegDataflow`: parses all blocks, builds top-level
+// instruction summaries, and populates `top_level_blocks` for
+// `stack_frame_slot_classifier`.
+RegMask SummarizeCfgBlocksForHardRegDataflow(
+    const RtlControlFlowGraph& cfg, bool is_unoptimized,
+    const absl::btree_set<std::string>& jt_table_labels,
+    std::vector<std::vector<RtlPatternAndNotes>>* top_level_blocks, HardRegDataflowResult* res) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  res->can_exit.assign(n_blocks, false);
+  res->uses_epilogue_delay_at_exit.assign(n_blocks, false);
+  res->live_in.assign(n_blocks, 0);
+  res->live_out.assign(n_blocks, 0);
+  res->block_summaries.resize(n_blocks);
+  top_level_blocks->resize(n_blocks);
+
+  RegMask any_integrated_ret = 0;
+  if (cfg.sideband.epilogue_delay_pattern.has_value() &&
+      !cfg.sideband.epilogue_delay_pattern->empty()) {
+    auto ep_pn = ParsePatternAndNotes(*cfg.sideband.epilogue_delay_pattern);
+    if (ep_pn.ok()) {
+      RegMask dummy_args = 0;
+      res->epilogue_delay =
+          SummarizeHardRegSingleElem(*ep_pn, /*force_call=*/false, res->gp64, res->fp64,
+                                     is_unoptimized, jt_table_labels, &dummy_args);
+      res->has_epilogue_delay = true;
+      any_integrated_ret |= res->epilogue_delay.integrated_ret_regs;
+    }
+  }
+
+  for (size_t b = 0; b < n_blocks; ++b) {
+    const RtlBasicBlock& blk = cfg.rpo_blocks[b];
+    res->can_exit[b] = blk.successors.empty();
+    bool ends_with_ret_insn = false;
+    if (!blk.instructions.empty()) {
+      auto last_p = ParsePatternAndNotes(blk.instructions.back());
+      if (last_p.ok()) {
+        if (IsReturnJumpPattern(last_p->pattern)) {
+          ends_with_ret_insn = true;
+          res->can_exit[b] = true;
+        } else if (b + 1 == n_blocks && blk.successors.size() == 1 &&
+                   IsConditionalJumpPattern(last_p->pattern)) {
+          res->can_exit[b] = true;
+        }
+      }
+    }
+    res->uses_epilogue_delay_at_exit[b] =
+        res->can_exit[b] && !ends_with_ret_insn && res->has_epilogue_delay;
+
+    RegMask pending_arg_defs = 0;
+    res->block_summaries[b].resize(blk.instructions.size());
+    (*top_level_blocks)[b].resize(blk.instructions.size());
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      HardRegInsnSummary& isum = res->block_summaries[b][i];
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (!pn.ok()) {
+        continue;
+      }
+      isum.valid = true;
+      isum.top_pn = std::move(*pn);
+      const RtlInsn* src_rinsn = (i < blk.rtl_insns.size()) ? &blk.rtl_insns[i] : nullptr;
+      if (isum.top_pn.pattern.op == RtlOp::kSequence && isum.top_pn.pattern.children.size() == 2) {
+        auto h_pn = RtlPatternAndNotes::FromSequenceSubInsn(isum.top_pn.pattern.children[0]);
+        auto s_pn = RtlPatternAndNotes::FromSequenceSubInsn(isum.top_pn.pattern.children[1]);
+        if (h_pn.ok() && s_pn.ok()) {
+          isum.is_sequence = true;
+          isum.seq_head_wrap = isum.top_pn.pattern.children[0];
+          isum.seq_slot_wrap = isum.top_pn.pattern.children[1];
+          isum.head_pn = std::move(*h_pn);
+          isum.slot_pn = std::move(*s_pn);
+          isum.is_call_seq = (isum.seq_head_wrap.op == RtlOp::kCallInsn);
+          if (isum.is_call_seq && !isum.head_pn.has_explicit_call_fusage && src_rinsn != nullptr &&
+              src_rinsn->has_explicit_call_fusage) {
+            isum.head_pn.has_explicit_call_fusage = true;
+            isum.head_pn.call_fusage = src_rinsn->call_fusage;
+            isum.top_pn.has_explicit_call_fusage = true;
+            isum.top_pn.call_fusage = src_rinsn->call_fusage;
+          }
+          isum.is_annulled_target_seq =
+              (isum.seq_head_wrap.op == RtlOp::kJumpInsn && isum.seq_head_wrap.flags.unchanging &&
+               isum.seq_slot_wrap.flags.in_struct && i + 1 == blk.instructions.size());
+          if (isum.is_call_seq) {
+            isum.slot =
+                SummarizeHardRegSingleElem(isum.slot_pn, /*force_call=*/false, res->gp64, res->fp64,
+                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
+            isum.head =
+                SummarizeHardRegSingleElem(isum.head_pn, /*force_call=*/true, res->gp64, res->fp64,
+                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
+          } else {
+            isum.head =
+                SummarizeHardRegSingleElem(isum.head_pn, /*force_call=*/false, res->gp64, res->fp64,
+                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
+            isum.slot =
+                SummarizeHardRegSingleElem(isum.slot_pn, /*force_call=*/false, res->gp64, res->fp64,
+                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
+          }
+          any_integrated_ret |= isum.head.integrated_ret_regs | isum.slot.integrated_ret_regs;
+          (*top_level_blocks)[b][i] = isum.top_pn;
+          continue;
+        }
+      }
+      if (!isum.top_pn.has_explicit_call_fusage && src_rinsn != nullptr &&
+          src_rinsn->has_explicit_call_fusage) {
+        isum.top_pn.has_explicit_call_fusage = true;
+        isum.top_pn.call_fusage = src_rinsn->call_fusage;
+      }
+      isum.single =
+          SummarizeHardRegSingleElem(isum.top_pn, /*force_call=*/false, res->gp64, res->fp64,
+                                     is_unoptimized, jt_table_labels, &pending_arg_defs);
+      any_integrated_ret |= isum.single.integrated_ret_regs;
+      (*top_level_blocks)[b][i] = isum.top_pn;
+    }
+  }
+  return any_integrated_ret;
+}
+
+// Phase 2 of `RunHardRegDataflow`: infers non-void scalar return registers
+// (`$v0`/`$v1` or `$f0`/`$f1`) reaching all function exits when Stage 0 assembly
+// lacks `REG_FUNCTION_VALUE_P` (`reg/i`) annotations.
+RegMask InferStage0ExitReturnRegisterMask(const RtlControlFlowGraph& cfg, bool is_unoptimized,
+                                          const HardRegDataflowResult& res) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  if (n_blocks == 0) {
+    return 0;
+  }
+  std::vector<bool> reachable(n_blocks, false);
+  std::vector<size_t> worklist = {0};
+  reachable[0] = true;
+  while (!worklist.empty()) {
+    const size_t u = worklist.back();
+    worklist.pop_back();
+    for (size_t v : cfg.rpo_blocks[u].successors) {
+      if (v < n_blocks && !reachable[v]) {
+        reachable[v] = true;
+        worklist.push_back(v);
+      }
+    }
+  }
+
+  std::vector<RegMask> live_no_exit_in(n_blocks, 0);
+  auto has_ft_edge = [&](size_t b) -> bool {
+    if (b + 1 >= n_blocks) return false;
+    const auto& succs = cfg.rpo_blocks[b].successors;
+    return std::find(succs.begin(), succs.end(), b + 1) != succs.end();
+  };
+  bool changed_no_exit = true;
+  while (changed_no_exit) {
+    changed_no_exit = false;
+    for (size_t rev = n_blocks; rev > 0; --rev) {
+      const size_t b = rev - 1;
+      RegMask up = 0;
+      for (size_t sb : cfg.rpo_blocks[b].successors) {
+        if (sb < n_blocks) up |= live_no_exit_in[sb];
+      }
+      for (auto it = res.block_summaries[b].rbegin(); it != res.block_summaries[b].rend(); ++it) {
+        if (!it->valid) continue;
+        if (it->is_sequence) {
+          if (it->is_call_seq) {
+            up = (up & ~it->head.defs) | it->head.uses;
+            up = (up & ~it->slot.defs) | it->slot.uses;
+          } else if (it->is_annulled_target_seq && has_ft_edge(b)) {
+            RegMask taken_up = 0;
+            for (size_t sb : cfg.rpo_blocks[b].successors) {
+              if (sb != b + 1 && sb < n_blocks) taken_up |= live_no_exit_in[sb];
+            }
+            const RegMask before_slot =
+                ((taken_up & ~it->slot.defs) | it->slot.uses) | live_no_exit_in[b + 1];
+            up = (before_slot & ~it->head.defs) | it->head.uses;
+          } else {
+            up = (up & ~it->slot.defs) | it->slot.uses;
+            up = (up & ~it->head.defs) | it->head.uses;
+          }
+        } else {
+          up = (up & ~it->single.defs) | it->single.uses;
+        }
+      }
+      up &= ~RegMask{1};
+      if (up != live_no_exit_in[b]) {
+        live_no_exit_in[b] = up;
+        changed_no_exit = true;
+      }
+    }
+  }
+
+  auto step_def = [](const HardRegElemSummary& e, RegMask state) -> RegMask {
+    state &= ~(e.defs & ~e.explicit_sets);
+    state |= (e.explicit_sets & kRetCandMask);
+    return state;
+  };
+  auto step_unread_any = [](const HardRegElemSummary& e, RegMask state) -> RegMask {
+    state &= ~(e.uses | e.defs);
+    state |= (e.explicit_sets & kRetCandMask);
+    return state;
+  };
+  auto step_unread_noncall = [](const HardRegElemSummary& e, RegMask state) -> RegMask {
+    state &= ~(e.uses | e.defs);
+    if (!e.is_call) {
+      state |= (e.explicit_sets & kRetCandMask);
+    }
+    return state;
+  };
+
+  std::vector<RegMask> must_def_in(n_blocks, kRetCandMask);
+  std::vector<RegMask> must_unread_in(n_blocks, kRetCandMask);
+  std::vector<RegMask> may_noncall_in(n_blocks, 0);
+  must_def_in[0] = 0;
+  must_unread_in[0] = 0;
+  std::vector<RegMask> must_def_exit(n_blocks, kRetCandMask);
+  std::vector<RegMask> must_unread_exit(n_blocks, kRetCandMask);
+  std::vector<RegMask> may_noncall_exit(n_blocks, 0);
+  std::vector<bool> has_pred_init(n_blocks, false);
+  has_pred_init[0] = true;
+
+  bool changed_fwd = true;
+  while (changed_fwd) {
+    changed_fwd = false;
+    std::vector<RegMask> next_def_in(n_blocks, kRetCandMask);
+    std::vector<RegMask> next_unread_in(n_blocks, kRetCandMask);
+    std::vector<RegMask> next_noncall_in = may_noncall_in;
+    std::vector<bool> next_has_pred(n_blocks, false);
+    next_def_in[0] = 0;
+    next_unread_in[0] = 0;
+    next_has_pred[0] = true;
+
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (!reachable[b] || !has_pred_init[b]) continue;
+      RegMask cur_def = must_def_in[b];
+      RegMask cur_unread = must_unread_in[b];
+      RegMask cur_noncall = may_noncall_in[b];
+      const size_t n_insns = res.block_summaries[b].size();
+      const bool is_cond_branch_blk = (cfg.rpo_blocks[b].successors.size() >= 2) ||
+                                      (res.can_exit[b] && !cfg.rpo_blocks[b].successors.empty()) ||
+                                      (!res.block_summaries[b].empty() &&
+                                       res.block_summaries[b].back().is_annulled_target_seq &&
+                                       !cfg.rpo_blocks[b].successors.empty());
+      RegMask taken_def = 0;
+      RegMask taken_unread = 0;
+      RegMask taken_noncall = 0;
+      RegMask ft_def = 0;
+      RegMask ft_unread = 0;
+      RegMask ft_noncall = 0;
+      bool split_branch_edges = false;
+
+      for (size_t i = 0; i < n_insns; ++i) {
+        const HardRegInsnSummary& isum = res.block_summaries[b][i];
+        if (!isum.valid) continue;
+        if (isum.is_sequence && !isum.is_call_seq && is_cond_branch_blk && i + 1 == n_insns) {
+          const RegMask h_def = step_def(isum.head, cur_def);
+          const RegMask h_unread = step_unread_any(isum.head, cur_unread);
+          const RegMask h_noncall = step_unread_noncall(isum.head, cur_noncall);
+          if (isum.is_annulled_target_seq) {
+            ft_def = h_def;
+            ft_unread = h_unread;
+            ft_noncall = h_noncall;
+            taken_def = step_def(isum.slot, h_def);
+            taken_unread = step_unread_any(isum.slot, h_unread);
+            taken_noncall = step_unread_noncall(isum.slot, h_noncall);
+          } else {
+            const RegMask raw_def = step_def(isum.slot, h_def);
+            const RegMask raw_unread = step_unread_any(isum.slot, h_unread);
+            const RegMask raw_noncall = step_unread_noncall(isum.slot, h_noncall);
+            RegMask taken_live_no_exit = 0;
+            for (size_t sb : cfg.rpo_blocks[b].successors) {
+              if (sb != b + 1 && sb < n_blocks) taken_live_no_exit |= live_no_exit_in[sb];
+            }
+            const RegMask ft_live_no_exit = (b + 1 < n_blocks) ? live_no_exit_in[b + 1] : 0;
+            const RegMask stolen_ft =
+                isum.slot.explicit_sets & ft_live_no_exit & ~taken_live_no_exit;
+            const RegMask stolen_tgt =
+                isum.slot.explicit_sets & isum.head.uses & taken_live_no_exit & ~ft_live_no_exit;
+            ft_def = (raw_def & ~stolen_tgt) | (h_def & ~isum.slot.defs);
+            ft_unread = raw_unread & ~stolen_tgt;
+            ft_noncall = raw_noncall & ~stolen_tgt;
+            taken_def = raw_def;
+            taken_unread = raw_unread & ~stolen_ft;
+            taken_noncall = raw_noncall & ~stolen_ft;
+          }
+          cur_def = ft_def;
+          cur_unread = ft_unread;
+          cur_noncall = ft_noncall;
+          split_branch_edges = true;
+          break;
+        }
+        if (isum.is_sequence) {
+          if (isum.is_call_seq) {
+            cur_def = step_def(isum.head, step_def(isum.slot, cur_def));
+            cur_unread = step_unread_any(isum.head, step_unread_any(isum.slot, cur_unread));
+            cur_noncall =
+                step_unread_noncall(isum.head, step_unread_noncall(isum.slot, cur_noncall));
+          } else {
+            cur_def = step_def(isum.slot, step_def(isum.head, cur_def));
+            cur_unread = step_unread_any(isum.slot, step_unread_any(isum.head, cur_unread));
+            cur_noncall =
+                step_unread_noncall(isum.slot, step_unread_noncall(isum.head, cur_noncall));
+          }
+        } else {
+          cur_def = step_def(isum.single, cur_def);
+          cur_unread = step_unread_any(isum.single, cur_unread);
+          cur_noncall = step_unread_noncall(isum.single, cur_noncall);
+        }
+      }
+
+      must_def_exit[b] = cur_def;
+      must_unread_exit[b] = cur_unread;
+      may_noncall_exit[b] = cur_noncall;
+
+      const bool both_edges_to_ft =
+          split_branch_edges && !cfg.rpo_blocks[b].successors.empty() &&
+          std::all_of(cfg.rpo_blocks[b].successors.begin(), cfg.rpo_blocks[b].successors.end(),
+                      [b](size_t s) { return s == b + 1; });
+      for (size_t sb : cfg.rpo_blocks[b].successors) {
+        if (sb >= n_blocks) continue;
+        const bool is_ft = (sb == b + 1);
+        RegMask e_def = both_edges_to_ft
+                            ? (ft_def & taken_def)
+                            : (split_branch_edges ? (is_ft ? ft_def : taken_def) : cur_def);
+        const RegMask e_unread =
+            both_edges_to_ft
+                ? (ft_unread & taken_unread)
+                : (split_branch_edges ? (is_ft ? ft_unread : taken_unread) : cur_unread);
+        RegMask e_noncall =
+            both_edges_to_ft
+                ? (ft_noncall | taken_noncall)
+                : (split_branch_edges ? (is_ft ? ft_noncall : taken_noncall) : cur_noncall);
+        if (cfg.rpo_blocks[b].successors.size() >= 2 &&
+            (live_no_exit_in[sb] & (RegMask{1} << 3)) == 0) {
+          bool sibling_uses_r3_only = false;
+          for (size_t other_sb : cfg.rpo_blocks[b].successors) {
+            if (other_sb != sb && other_sb < n_blocks &&
+                (live_no_exit_in[other_sb] & (RegMask{1} << 3)) != 0 &&
+                (live_no_exit_in[other_sb] & (RegMask{1} << 2)) == 0) {
+              sibling_uses_r3_only = true;
+              break;
+            }
+          }
+          if (sibling_uses_r3_only) {
+            e_def &= ~(RegMask{1} << 3);
+            e_noncall &= ~(RegMask{1} << 3);
+          }
+        }
+        if (sb != 0) {
+          next_def_in[sb] &= e_def;
+          next_unread_in[sb] &= e_unread;
+          next_has_pred[sb] = true;
+        }
+        next_noncall_in[sb] |= e_noncall;
+      }
+    }
+
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (!reachable[b]) continue;
+      if (next_has_pred[b] != has_pred_init[b] || next_def_in[b] != must_def_in[b] ||
+          next_unread_in[b] != must_unread_in[b] || next_noncall_in[b] != may_noncall_in[b]) {
+        has_pred_init[b] = next_has_pred[b];
+        must_def_in[b] = next_def_in[b];
+        must_unread_in[b] = next_unread_in[b];
+        may_noncall_in[b] = next_noncall_in[b];
+        changed_fwd = true;
+      }
+    }
+  }
+
+  RegMask all_exits_def = kRetCandMask;
+  RegMask all_exits_unread = kRetCandMask;
+  RegMask any_exit_noncall = 0;
+  bool saw_reachable_exit = false;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    if (!reachable[b] || !res.can_exit[b]) continue;
+    saw_reachable_exit = true;
+    RegMask ex_def = must_def_exit[b];
+    RegMask ex_unread = must_unread_exit[b];
+    RegMask ex_noncall = may_noncall_exit[b];
+    if (res.uses_epilogue_delay_at_exit[b]) {
+      ex_def = step_def(res.epilogue_delay, ex_def);
+      ex_unread = step_unread_any(res.epilogue_delay, ex_unread);
+      ex_noncall = step_unread_noncall(res.epilogue_delay, ex_noncall);
+    }
+    all_exits_def &= ex_def;
+    all_exits_unread &= ex_unread;
+    any_exit_noncall |= ex_noncall;
+  }
+  if (!saw_reachable_exit) {
+    return 0;
+  }
+
+  RegMask inferred = ((all_exits_def & any_exit_noncall) | all_exits_unread) & kRetCandMask;
+  if ((inferred & (RegMask{1} << 32)) != 0) {
+    const bool prefer_f0 =
+        ((all_exits_unread & (RegMask{1} << 2)) == 0 ||
+         (all_exits_unread & (RegMask{1} << 32)) != 0) &&
+        (res.epilogue_delay.explicit_sets & ((RegMask{1} << 2) | (RegMask{1} << 3))) == 0;
+    if (prefer_f0) {
+      inferred &= ~((RegMask{1} << 2) | (RegMask{1} << 3));
+    } else {
+      inferred &= ~((RegMask{1} << 32) | (RegMask{1} << 33));
+    }
+  } else {
+    inferred &= ~(RegMask{1} << 33);
+  }
+  if ((inferred & (RegMask{1} << 2)) == 0) {
+    inferred &= ~(RegMask{1} << 3);
+  }
+  if (!res.gp64 && (inferred & (RegMask{1} << 3)) != 0) {
+    bool has_di_v0 = false;
+    bool loop_derefs_and_bumps_v1 = false;
+    bool exit_sets_narrow_v0_without_v1 = false;
+    bool narrow_v1_feeds_v0 = false;
+    auto check_di_v0 = [&](const RtlExpr& pat) {
+      pat.Visit([&](const RtlExpr& n) {
+        if (n.IsReg() && !n.IsArgPointerReg() && n.RegNo() == 2 && n.mode == RtlMachineMode::kDi) {
+          has_di_v0 = true;
+        }
+      });
+    };
+    auto expr_derefs_v1 = [](const RtlExpr& pat) {
+      bool hit = false;
+      pat.Visit([&](const RtlExpr& n) {
+        if (n.op == RtlOp::kMem) {
+          n.Visit([&](const RtlExpr& ch) {
+            if (ch.IsReg() && !ch.IsArgPointerReg() && ch.RegNo() == 3) hit = true;
+          });
+        }
+      });
+      return hit;
+    };
+    auto expr_narrow_v1_feeds_v0 = [](const RtlExpr& root) {
+      bool hit = false;
+      root.Visit([&](const RtlExpr& n) {
+        if (n.IsSet() && n.SetDest().IsReg() && !n.SetDest().IsArgPointerReg() &&
+            n.SetDest().RegNo() == 2 && n.SetDest().mode != RtlMachineMode::kDi) {
+          n.SetSrc().Visit([&](const RtlExpr& ch) {
+            if (ch.IsReg() && !ch.IsArgPointerReg() && ch.RegNo() == 3 &&
+                ch.mode != RtlMachineMode::kDi) {
+              hit = true;
+            }
+          });
+        }
+      });
+      return hit;
+    };
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (!reachable[b]) continue;
+      bool has_backedge = false;
+      for (size_t succ : cfg.rpo_blocks[b].successors) {
+        if (succ <= b) has_backedge = true;
+      }
+      bool b_derefs_v1 = false;
+      RegMask b_defs = 0;
+      for (const HardRegInsnSummary& isum : res.block_summaries[b]) {
+        if (!isum.valid) continue;
+        if (isum.is_sequence) {
+          check_di_v0(isum.head_pn.pattern);
+          check_di_v0(isum.slot_pn.pattern);
+          b_derefs_v1 = b_derefs_v1 || expr_derefs_v1(isum.head_pn.pattern) ||
+                        expr_derefs_v1(isum.slot_pn.pattern);
+          narrow_v1_feeds_v0 = narrow_v1_feeds_v0 ||
+                               expr_narrow_v1_feeds_v0(isum.head_pn.pattern) ||
+                               expr_narrow_v1_feeds_v0(isum.slot_pn.pattern);
+          b_defs |= isum.head.defs | isum.slot.defs;
+        } else {
+          check_di_v0(isum.top_pn.pattern);
+          b_derefs_v1 = b_derefs_v1 || expr_derefs_v1(isum.top_pn.pattern);
+          narrow_v1_feeds_v0 = narrow_v1_feeds_v0 || expr_narrow_v1_feeds_v0(isum.top_pn.pattern);
+          b_defs |= isum.single.defs;
+        }
+      }
+      if (has_backedge && (b_defs & (RegMask{1} << 3)) != 0 && b_derefs_v1) {
+        loop_derefs_and_bumps_v1 = true;
+      }
+      if (res.can_exit[b]) {
+        RegMask ex_b_defs = b_defs;
+        if (res.uses_epilogue_delay_at_exit[b]) ex_b_defs |= res.epilogue_delay.defs;
+        if ((ex_b_defs & (RegMask{1} << 2)) != 0 && (ex_b_defs & (RegMask{1} << 3)) == 0) {
+          exit_sets_narrow_v0_without_v1 = true;
+        }
+      }
+    }
+    if (cfg.sideband.epilogue_delay_pattern.has_value()) {
+      if (auto ep = ParsePatternAndNotes(*cfg.sideband.epilogue_delay_pattern); ep.ok()) {
+        check_di_v0(ep->pattern);
+        narrow_v1_feeds_v0 = narrow_v1_feeds_v0 || expr_narrow_v1_feeds_v0(ep->pattern);
+      }
+    }
+    if (!has_di_v0 && (loop_derefs_and_bumps_v1 || narrow_v1_feeds_v0) &&
+        exit_sets_narrow_v0_without_v1) {
+      inferred &= ~(RegMask{1} << 3);
+    }
+  }
+  if (!is_unoptimized && (res.live_at_exit & kRetCandMask) == 0 && (inferred & kRetCandMask) == 0 &&
+      (all_exits_def & (RegMask{1} << 2)) != 0 &&
+      InferExitV0LivenessFromBlockReads(cfg, res, reachable)) {
+    inferred |= (RegMask{1} << 2);
+  }
+  return inferred;
+}
+
+// Phase 3 of `RunHardRegDataflow`: solves the backward liveness fixed point
+// across `cfg` (including `reorg.c:2699-2748` `mark_target_live_regs` markers
+// when `dbr_post_simple_markers` is true).
+void SolveBackwardHardRegLivenessFixpoint(const RtlControlFlowGraph& cfg,
+                                          bool dbr_post_simple_markers,
+                                          HardRegDataflowResult* res) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  const std::vector<RegMask> may_ret_def_exit = ComputeMayRetDefExit(cfg, *res, kRetCandMask);
+  auto exit_live_for_block = [&](size_t b) -> RegMask {
+    if (!res->can_exit[b]) return 0;
+    const RegMask base_exit_live = (res->live_at_exit & ~kRetCandMask) |
+                                   (res->live_at_exit & kRetCandMask & may_ret_def_exit[b]);
+    if (res->uses_epilogue_delay_at_exit[b]) {
+      return (base_exit_live & ~res->epilogue_delay.defs) | res->epilogue_delay.uses;
+    }
+    return base_exit_live;
+  };
+  auto has_fallthrough_edge = [&](size_t b) -> bool {
+    if (b + 1 >= n_blocks) return false;
+    const auto& succs = cfg.rpo_blocks[b].successors;
+    return std::find(succs.begin(), succs.end(), b + 1) != succs.end();
+  };
+  auto taken_also_goes_to_ft = [&](size_t b) -> bool {
+    if (b + 1 >= n_blocks) return false;
+    const auto& succs = cfg.rpo_blocks[b].successors;
+    return !succs.empty() &&
+           std::all_of(succs.begin(), succs.end(), [b](size_t s) { return s == b + 1; });
+  };
+  auto backward_transfer = [&](const HardRegInsnSummary& isum, size_t b,
+                               RegMask after_live) -> RegMask {
+    if (!isum.valid) return after_live;
+    if (isum.is_sequence) {
+      if (isum.is_call_seq) {
+        const RegMask before_call = (after_live & ~isum.head.defs) | isum.head.uses;
+        return (before_call & ~isum.slot.defs) | isum.slot.uses;
+      }
+      if (isum.is_annulled_target_seq && has_fallthrough_edge(b)) {
+        RegMask taken_live = exit_live_for_block(b);
+        for (size_t sb : cfg.rpo_blocks[b].successors) {
+          if ((sb != b + 1 || taken_also_goes_to_ft(b)) && sb < n_blocks) {
+            taken_live |= res->live_in[sb];
+          }
+        }
+        const RegMask before_slot =
+            ((taken_live & ~isum.slot.defs) | isum.slot.uses) | res->live_in[b + 1];
+        return (before_slot & ~isum.head.defs) | isum.head.uses;
+      }
+      const RegMask before_slot = (after_live & ~isum.slot.defs) | isum.slot.uses;
+      return (before_slot & ~isum.head.defs) | isum.head.uses;
+    }
+    return (after_live & ~isum.single.defs) | isum.single.uses;
+  };
+
+  bool changed_bwd = true;
+  while (changed_bwd) {
+    changed_bwd = false;
+    for (size_t rev = n_blocks; rev > 0; --rev) {
+      const size_t b = rev - 1;
+      RegMask out_mask = exit_live_for_block(b);
+      for (size_t sb : cfg.rpo_blocks[b].successors) {
+        if (sb < n_blocks) out_mask |= res->live_in[sb];
+      }
+      res->live_out[b] = out_mask;
+      RegMask cur = out_mask;
+      for (size_t rev_i = res->block_summaries[b].size(); rev_i > 0; --rev_i) {
+        const size_t i = rev_i - 1;
+        const HardRegInsnSummary& isum = res->block_summaries[b][i];
+        if (isum.valid && !isum.is_sequence && isum.top_pn.pattern.op == RtlOp::kUse &&
+            i + 1 < res->block_summaries[b].size() && res->block_summaries[b][i + 1].valid &&
+            res->block_summaries[b][i + 1].is_sequence &&
+            IsReturnJumpPattern(res->block_summaries[b][i + 1].top_pn.pattern)) {
+          cur = (cur & ~isum.single.defs) |
+                (isum.single.uses & ~res->block_summaries[b][i + 1].slot.defs);
+          continue;
+        }
+        cur = backward_transfer(isum, b, cur);
+      }
+      if (dbr_post_simple_markers && cfg.rpo_blocks[b].successors.size() >= 2 &&
+          res->block_summaries[b].size() >= 2) {
+        std::vector<const HardRegInsnSummary*> active_insns;
+        active_insns.reserve(res->block_summaries[b].size());
+        for (const HardRegInsnSummary& s : res->block_summaries[b]) {
+          if (s.valid && (s.is_sequence || !s.single.is_note_or_pseudo)) {
+            active_insns.push_back(&s);
+          }
+        }
+        if (active_insns.size() >= 2) {
+          const HardRegInsnSummary* last_active = active_insns.back();
+          if (last_active->is_sequence && !last_active->is_call_seq &&
+              !last_active->is_annulled_target_seq && !last_active->seq_slot_wrap.flags.in_struct &&
+              last_active->slot.explicit_sets != 0) {
+            // `reorg.c:2699-2748` (`mark_target_live_regs`): a non-annulled
+            // conditional `SEQUENCE` slot set with no prefix redefinition stays
+            // live in `res->regs`.
+            bool no_prefix_seq_or_redef =
+                (last_active->head.uses & last_active->slot.explicit_sets) == 0;
+            for (size_t ai = active_insns.size() - 1; ai > 0 && no_prefix_seq_or_redef; --ai) {
+              const HardRegInsnSummary* prefix = active_insns[ai - 1];
+              if (prefix->is_sequence ||
+                  (prefix->single.defs & last_active->slot.explicit_sets) != 0) {
+                no_prefix_seq_or_redef = false;
+              }
+            }
+            if (no_prefix_seq_or_redef) {
+              cur |= last_active->slot.explicit_sets;
+            }
+          }
+        }
+      }
+      cur &= ~RegMask{1};
+      if (cur != res->live_in[b]) {
+        res->live_in[b] = cur;
+        changed_bwd = true;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+int MipsModeByteSize(RtlMachineMode mode) {
+  switch (mode) {
+    case RtlMachineMode::kQi:
+      return 1;
+    case RtlMachineMode::kHi:
+      return 2;
+    case RtlMachineMode::kSi:
+    case RtlMachineMode::kSf:
+    case RtlMachineMode::kCc:
+      return 4;
+    case RtlMachineMode::kDi:
+    case RtlMachineMode::kDf:
+      return 8;
+    case RtlMachineMode::kTi:
+    case RtlMachineMode::kTf:
+      return 16;
+    default:
+      return 4;
+  }
+}
+
+int MipsHardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
+  const bool is_fp = (regno >= 32 && regno < 64);
+  const int unit_bytes = is_fp ? (fp64 ? 8 : 4) : (gp64 ? 8 : 4);
+  return std::max(1, (MipsModeByteSize(mode) + unit_bytes - 1) / unit_bytes);
+}
+
+HardRegMask HardRegBitMask(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
+  if (regno < 0 || regno >= kMipsFirstPseudoRegister) {
+    return 0;
+  }
+  const int nregs = MipsHardRegNregs(regno, mode, gp64, fp64);
+  HardRegMask mask = 0;
+  for (int r = regno; r < regno + nregs && r < kMipsFirstPseudoRegister; ++r) {
+    mask |= (HardRegMask{1} << r);
+  }
+  return mask;
+}
+
+void DetectMipsRegisterWidthFlags(const RtlControlFlowGraph& cfg, const CompilationProfile* profile,
+                                  bool* gp64, bool* fp64) {
+  *gp64 = false;
+  *fp64 = false;
+  if (profile != nullptr && !profile->c_flags.empty()) {
+    int cc1_isa = 0;
+    bool has_msingle_float = false;
+    bool has_m4650 = false;
+    for (const std::string& flag : profile->c_flags) {
+      if (flag == "-mips1") {
+        cc1_isa = 1;
+      } else if (flag == "-mips2") {
+        cc1_isa = 2;
+      } else if (flag == "-mips3") {
+        cc1_isa = 3;
+      } else if (flag == "-mips4") {
+        cc1_isa = 4;
+      } else if (flag == "-msingle-float") {
+        has_msingle_float = true;
+      } else if (flag == "-mdouble-float") {
+        has_msingle_float = false;
+      } else if (flag == "-m4650") {
+        has_m4650 = true;
+      } else if (flag == "-mno-4650") {
+        has_m4650 = false;
+      }
+    }
+    if (cc1_isa == 3 || cc1_isa == 4) {
+      *gp64 = true;
+      if (!has_msingle_float && !has_m4650) {
+        *fp64 = true;
+      }
+    }
+    for (const std::string& flag : profile->c_flags) {
+      if (flag == "-mgp64") {
+        *gp64 = true;
+      } else if (flag == "-mgp32") {
+        *gp64 = false;
+      } else if (flag == "-mfp64") {
+        *fp64 = true;
+      } else if (flag == "-mfp32") {
+        *fp64 = false;
+      }
+    }
+    return;
+  }
+  auto check_di_alu_set = [&](const RtlExpr& set_expr, bool has_si_clobber) {
+    if (has_si_clobber || !set_expr.IsSet() || !set_expr.SetDest().IsReg() ||
+        set_expr.SetDest().RegNo() >= 32 || set_expr.SetSrc().mode != RtlMachineMode::kDi) {
+      return;
+    }
+    const RtlOp op = set_expr.SetSrc().op;
+    if (op == RtlOp::kPlus || op == RtlOp::kMinus || op == RtlOp::kAshift ||
+        op == RtlOp::kAshiftrt || op == RtlOp::kLshiftrt || op == RtlOp::kSignExtend ||
+        op == RtlOp::kZeroExtend) {
+      *gp64 = true;
+    }
+  };
+  auto check_top_expr = [&](const RtlExpr& top) {
+    if (top.IsParallel()) {
+      bool has_si_clobber = false;
+      for (const RtlExpr& c : top.children) {
+        if (c.op == RtlOp::kClobber && !c.children.empty() &&
+            c.children[0].mode == RtlMachineMode::kSi) {
+          has_si_clobber = true;
+          break;
+        }
+      }
+      for (const RtlExpr& c : top.children) {
+        check_di_alu_set(c, has_si_clobber);
+      }
+    } else {
+      check_di_alu_set(top, /*has_si_clobber=*/false);
+    }
+  };
+  for (const auto& blk : cfg.rpo_blocks) {
+    for (const std::string& s : blk.instructions) {
+      auto parsed = ParsePatternAndNotes(s);
+      if (!parsed.ok()) continue;
+      if (parsed->pattern.op == RtlOp::kSequence) {
+        for (const RtlExpr& sub : parsed->pattern.children) {
+          auto sub_pn = RtlPatternAndNotes::FromSequenceSubInsn(sub);
+          if (sub_pn.ok()) check_top_expr(sub_pn->pattern);
+        }
+      } else {
+        check_top_expr(parsed->pattern);
+      }
+      parsed->pattern.Visit([&](const RtlExpr& node) {
+        if (node.IsReg() && node.RegNo() >= 32 && node.RegNo() < 64 && (node.RegNo() % 2) == 1) {
+          *fp64 = true;
+        }
+        if (node.IsReg() && node.RegNo() >= 1 && node.RegNo() < 32 && (node.RegNo() % 2) == 1 &&
+            node.mode == RtlMachineMode::kDi) {
+          *gp64 = true;
+        }
+      });
+    }
+  }
+}
+
+ParsedCompilerFlags ParseCompilationProfileFlags(const CompilationProfile& profile) {
+  std::vector<std::string> tokens;
+  tokens.reserve(profile.c_flags.size() + 1);
+  tokens.push_back(absl::StrCat("-O", profile.optimize_level));
+  tokens.insert(tokens.end(), profile.c_flags.begin(), profile.c_flags.end());
+  return ParsedCompilerFlags::Parse(tokens);
+}
+
+bool IsUnoptimizedProfile(const CompilationProfile* profile) {
+  if (profile == nullptr) {
+    return false;
+  }
+  if (!profile->c_flags.empty()) {
+    return ParsedCompilerFlags::Parse(profile->c_flags).opt_level == 0;
+  }
+  return profile->optimize_level == 0;
+}
+
+bool IsReturnJumpPattern(const RtlExpr& pat) {
+  if (pat.op == RtlOp::kReturn) return true;
+  if (pat.IsParallel() && !pat.children.empty() && pat.children[0].op == RtlOp::kReturn) {
+    return true;
+  }
+  if (pat.op == RtlOp::kSequence && !pat.children.empty() &&
+      pat.children[0].op == RtlOp::kJumpInsn && !pat.children[0].children.empty()) {
+    return IsReturnJumpPattern(pat.children[0].children[0]);
+  }
+  return false;
+}
+
+bool IsConditionalJumpPattern(const RtlExpr& pat) {
+  if (pat.IsSet() && pat.SetDest().op == RtlOp::kPc) {
+    return pat.SetSrc().op == RtlOp::kIfThenElse;
+  }
+  if (pat.IsParallel() && !pat.children.empty() && pat.children[0].IsSet() &&
+      pat.children[0].SetDest().op == RtlOp::kPc) {
+    return pat.children[0].SetSrc().op == RtlOp::kIfThenElse;
+  }
+  if (pat.op == RtlOp::kSequence && !pat.children.empty() &&
+      pat.children[0].op == RtlOp::kJumpInsn && !pat.children[0].children.empty()) {
+    return IsConditionalJumpPattern(pat.children[0].children[0]);
+  }
+  return false;
+}
+
+bool IsAnyControlTransferPattern(const RtlExpr& pat) {
+  if (IsReturnJumpPattern(pat)) return true;
+  if (pat.IsSet() && pat.SetDest().op == RtlOp::kPc) return true;
+  if (pat.IsParallel() && !pat.children.empty() && pat.children[0].IsSet() &&
+      pat.children[0].SetDest().op == RtlOp::kPc) {
+    return true;
+  }
+  if (pat.op == RtlOp::kSequence && !pat.children.empty() &&
+      pat.children[0].op == RtlOp::kJumpInsn && !pat.children[0].children.empty()) {
+    return IsAnyControlTransferPattern(pat.children[0].children[0]);
+  }
+  return false;
+}
+
+bool HasExistingReturnUse(const RtlControlFlowGraph& cfg) {
+  for (const auto& blk : cfg.rpo_blocks) {
+    for (const std::string& pat : blk.instructions) {
+      auto parsed = ParsePatternAndNotes(pat);
+      if (!parsed.ok() || parsed->pattern.op != RtlOp::kUse) continue;
+      bool has_ret_reg = false;
+      parsed->pattern.Visit([&has_ret_reg](const RtlExpr& node) {
+        if (node.IsReg()) {
+          const int r = node.RegNo();
+          if (r == 2 || r == 3 || r == 32 || r == 33) has_ret_reg = true;
+        }
+      });
+      if (has_ret_reg) return true;
+    }
+  }
+  return false;
+}
+
+bool HasRegNote(const std::vector<RtlRegNote>& notes, RtlMachineMode kind, int regno) {
+  for (const RtlRegNote& n : notes) {
+    if (n.kind == kind && n.datum.IsReg() && n.datum.RegNo() == regno) return true;
+  }
+  return false;
+}
+
+RtlExpr MakeGccHardRegWithRawMode(RtlMachineMode mode, int regno, RtlFlags flags,
+                                  std::string_view raw_mode) {
+  RtlExpr reg = RtlExpr::MakeReg(mode, regno, flags);
+  if (!raw_mode.empty()) reg.raw_mode = std::string(raw_mode);
+  if (regno == 30) reg.str_val = "$fp";
+  return reg;
+}
+
+size_t CountConstZeroRegDeadNotes(const std::vector<RtlRegNote>& notes) {
+  size_t count = 0;
+  for (const RtlRegNote& n : notes) {
+    if (n.kind == RtlMachineMode::kRegDead && n.datum.IsConstInt() && n.datum.int_val == 0) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::string ExtractCalleeSymbolRef(const RtlExpr& pat) {
+  const RtlExpr* call_node = nullptr;
+  if (pat.op == RtlOp::kCall) {
+    call_node = &pat;
+  } else if (pat.IsSet() && pat.SetSrc().op == RtlOp::kCall) {
+    call_node = &pat.SetSrc();
+  } else if (pat.IsParallel() && !pat.children.empty()) {
+    const RtlExpr& c0 = pat.children[0];
+    if (c0.op == RtlOp::kCall) {
+      call_node = &c0;
+    } else if (c0.IsSet() && c0.SetSrc().op == RtlOp::kCall) {
+      call_node = &c0.SetSrc();
+    }
+  }
+  if (call_node != nullptr && !call_node->children.empty() && call_node->children[0].IsMem() &&
+      !call_node->children[0].children.empty() &&
+      call_node->children[0].children[0].IsSymbolRef()) {
+    return std::string(call_node->children[0].children[0].SymbolName());
+  }
+  return "";
+}
+
+std::optional<HardRegMask> LookupKnownGccLibcallArgMask(std::string_view sym, bool gp64, bool fp64,
+                                                        const CompilationProfile* profile) {
+  if (sym.empty()) {
+    return std::nullopt;
+  }
+  bool soft_float = false;
+  bool single_float = false;
+  if (profile != nullptr) {
+    const ParsedCompilerFlags flags = ParseCompilationProfileFlags(*profile);
+    single_float = flags.flag_single_float;
+    for (const std::string& tok : profile->c_flags) {
+      if (tok == "-msoft-float") {
+        soft_float = true;
+      } else if (tok == "-mhard-float") {
+        soft_float = false;
+      }
+    }
+  }
+  // Unary C libm builtins (`expr.c:7239-7285`).
+  if (sym == "sqrtf" || sym == "sinf" || sym == "cosf") {
+    return HardRegBitMask(soft_float ? 4 : 44, RtlMachineMode::kSf, gp64, fp64);
+  }
+  if (sym == "sqrt" || sym == "sin" || sym == "cos") {
+    return HardRegBitMask((soft_float || single_float) ? 4 : 44, RtlMachineMode::kDf, gp64, fp64);
+  }
+  if (sym.size() < 4 || !absl::StartsWith(sym, "__")) {
+    return std::nullopt;
+  }
+  if (sym == "__fixsfsi" || sym == "__fixsfdi" || sym == "__fixunssfsi" || sym == "__fixunssfdi" ||
+      sym == "__extendsfdf2" || sym == "__ftruncsf2" || sym == "__negsf2") {
+    return HardRegBitMask(soft_float ? 4 : 44, RtlMachineMode::kSf, gp64, fp64);
+  }
+  if (sym == "__fixdfsi" || sym == "__fixdfdi" || sym == "__fixunsdfsi" || sym == "__fixunsdfdi" ||
+      sym == "__truncdfsf2" || sym == "__ftruncdf2" || sym == "__negdf2") {
+    return HardRegBitMask((soft_float || single_float) ? 4 : 44, RtlMachineMode::kDf, gp64, fp64);
+  }
+  if (sym == "__floatsisf" || sym == "__floatsidf" || sym == "__negsi2" || sym == "__one_cmplsi2" ||
+      sym == "__ffssi2") {
+    return HardRegBitMask(4, RtlMachineMode::kSi, gp64, fp64);
+  }
+  if (sym == "__floatdisf" || sym == "__floatdidf" || sym == "__negdi2" || sym == "__one_cmpldi2" ||
+      sym == "__ffsdi2") {
+    return HardRegBitMask(4, RtlMachineMode::kDi, gp64, fp64);
+  }
+  if (sym == "__addsi3" || sym == "__subsi3" || sym == "__mulsi3" || sym == "__divsi3" ||
+      sym == "__udivsi3" || sym == "__modsi3" || sym == "__umodsi3" || sym == "__andsi3" ||
+      sym == "__iorsi3" || sym == "__xorsi3" || sym == "__ashlsi3" || sym == "__ashrsi3" ||
+      sym == "__lshrsi3" || sym == "__cmpsi2" || sym == "__ucmpsi2") {
+    return HardRegBitMask(4, RtlMachineMode::kSi, gp64, fp64) |
+           HardRegBitMask(5, RtlMachineMode::kSi, gp64, fp64);
+  }
+  if (sym == "__ashldi3" || sym == "__ashrdi3" || sym == "__lshrdi3") {
+    return HardRegBitMask(4, RtlMachineMode::kDi, gp64, fp64) |
+           HardRegBitMask(gp64 ? 5 : 6, gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi, gp64,
+                          fp64);
+  }
+  if (sym == "__adddi3" || sym == "__subdi3" || sym == "__muldi3" || sym == "__divdi3" ||
+      sym == "__udivdi3" || sym == "__moddi3" || sym == "__umoddi3" || sym == "__anddi3" ||
+      sym == "__iordi3" || sym == "__xordi3" || sym == "__cmpdi2" || sym == "__ucmpdi2" ||
+      sym == "__mindi3" || sym == "__maxdi3" || sym == "__umindi3" || sym == "__umaxdi3") {
+    return HardRegBitMask(4, RtlMachineMode::kDi, gp64, fp64) |
+           HardRegBitMask(gp64 ? 5 : 6, RtlMachineMode::kDi, gp64, fp64);
+  }
+  if (sym == "__addsf3" || sym == "__subsf3" || sym == "__mulsf3" || sym == "__divsf3" ||
+      sym == "__eqsf2" || sym == "__nesf2" || sym == "__gtsf2" || sym == "__gesf2" ||
+      sym == "__ltsf2" || sym == "__lesf2" || sym == "__cmpsf2") {
+    return soft_float ? (HardRegBitMask(4, RtlMachineMode::kSf, gp64, fp64) |
+                         HardRegBitMask(5, RtlMachineMode::kSf, gp64, fp64))
+                      : (HardRegBitMask(44, RtlMachineMode::kSf, gp64, fp64) |
+                         HardRegBitMask(46, RtlMachineMode::kSf, gp64, fp64));
+  }
+  if (sym == "__adddf3" || sym == "__subdf3" || sym == "__muldf3" || sym == "__divdf3" ||
+      sym == "__eqdf2" || sym == "__nedf2" || sym == "__gtdf2" || sym == "__gedf2" ||
+      sym == "__ltdf2" || sym == "__ledf2" || sym == "__cmpdf2") {
+    return (soft_float || single_float)
+               ? (HardRegBitMask(4, RtlMachineMode::kDf, gp64, fp64) |
+                  HardRegBitMask(gp64 ? 5 : 6, RtlMachineMode::kDf, gp64, fp64))
+               : (HardRegBitMask(44, RtlMachineMode::kDf, gp64, fp64) |
+                  HardRegBitMask(46, RtlMachineMode::kDf, gp64, fp64));
+  }
+  return std::nullopt;
+}
+
+void AnalyzeHardRegPatternAst(const RtlExpr& pat, bool gp64, bool fp64, HardRegElemSummary* out) {
+  if (pat.op == RtlOp::kAddrVec || pat.op == RtlOp::kAddrDiffVec || pat.op == RtlOp::kNote) {
+    return;
+  }
+  if (pat.IsParallel()) {
+    for (const RtlExpr& child : pat.children) {
+      AnalyzeHardRegPatternAst(child, gp64, fp64, out);
+    }
+    return;
+  }
+  if (pat.IsSet()) {
+    const RtlExpr& dst = pat.SetDest();
+    const RtlExpr& src = pat.SetSrc();
+    CollectReadRegs(src, gp64, fp64, out);
+    if (dst.IsReg()) {
+      const int regno = dst.RegNo();
+      if (regno >= 0 && regno < kMipsFirstPseudoRegister) {
+        const RegMask m = HardRegBitMask(regno, dst.mode, gp64, fp64);
+        out->defs |= m;
+        out->explicit_sets |= m;
+        out->def_modes[regno] = dst.mode;
+        out->def_raw_modes[regno] = dst.raw_mode;
+        if (dst.flags.integrated) {
+          out->integrated_ret_regs |= (m & kRetCandMask);
+        }
+      }
+    } else if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsReg()) {
+      const int base_regno = dst.children[0].RegNo();
+      if (base_regno >= 0 && base_regno < kMipsFirstPseudoRegister) {
+        const int regno = base_regno + static_cast<int>(dst.int_val);
+        if (regno >= 0 && regno < kMipsFirstPseudoRegister) {
+          const RegMask m = HardRegBitMask(regno, dst.mode, gp64, fp64);
+          out->defs |= m;
+          out->explicit_sets |= m;
+          out->def_modes[regno] = dst.mode;
+          out->def_raw_modes[regno] = dst.raw_mode;
+          if (dst.children[0].flags.integrated) {
+            out->integrated_ret_regs |= (m & kRetCandMask);
+          }
+        }
+      }
+    } else {
+      CollectReadRegs(dst, gp64, fp64, out);
+    }
+    return;
+  }
+  if (pat.op == RtlOp::kClobber) {
+    if (!pat.children.empty()) {
+      const RtlExpr* dst = &pat.children[0];
+      RtlMachineMode mode = dst->mode;
+      std::string raw_mode = dst->raw_mode;
+      int word_off = 0;
+      if (dst->IsSubreg() && !dst->children.empty()) {
+        word_off = static_cast<int>(dst->int_val);
+        dst = &dst->children[0];
+      }
+      if (dst->IsReg()) {
+        const int base_regno = dst->RegNo();
+        if (base_regno >= 0 && base_regno < kMipsFirstPseudoRegister) {
+          const int regno = base_regno + word_off;
+          if (regno >= 0 && regno < kMipsFirstPseudoRegister) {
+            out->defs |= HardRegBitMask(regno, mode, gp64, fp64);
+            out->def_modes[regno] = mode;
+            out->def_raw_modes[regno] = raw_mode;
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (pat.op == RtlOp::kUse || pat.op == RtlOp::kCall || pat.op == RtlOp::kReturn) {
+    CollectReadRegs(pat, gp64, fp64, out);
+  }
+}
+
+HardRegElemSummary SummarizeHardRegSingleElem(const RtlPatternAndNotes& pn, bool force_call,
+                                              bool gp64, bool fp64, bool is_unoptimized,
+                                              const absl::btree_set<std::string>& jt_table_labels,
+                                              HardRegMask* pending_arg_defs) {
+  HardRegElemSummary s;
+  s.use_modes.fill(RtlMachineMode::kSi);
+  s.def_modes.fill(RtlMachineMode::kSi);
+  const RtlExpr& pat = pn.pattern;
+  if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber) {
+    s.is_note_or_pseudo = true;
+  }
+  s.is_call = force_call || IsCallPattern(pat);
+  bool is_no_conflict_libcall_clobber = false;
+  if (pat.op == RtlOp::kClobber) {
+    for (const RtlRegNote& note : pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegLibcall) {
+        is_no_conflict_libcall_clobber = true;
+        break;
+      }
+    }
+  }
+  if (!is_no_conflict_libcall_clobber) {
+    AnalyzeHardRegPatternAst(pat, gp64, fp64, &s);
+  }
+
+  if (s.is_call) {
+    if (pn.has_explicit_call_fusage) {
+      for (const RtlExpr& item : pn.call_fusage) {
+        if (item.op == RtlOp::kUse && !item.children.empty() && item.children[0].IsReg()) {
+          const int r = item.children[0].RegNo();
+          s.arg_fusage_uses |= HardRegBitMask(r, item.children[0].mode, gp64, fp64) & kArgRegMask;
+        }
+      }
+      s.uses |= s.arg_fusage_uses;
+    } else {
+      s.arg_fusage_uses |= *pending_arg_defs;
+      for (const RtlRegNote& note : pn.reg_notes) {
+        if (note.kind == RtlMachineMode::kRegDead && note.datum.IsReg()) {
+          const int r = note.datum.RegNo();
+          s.arg_fusage_uses |= HardRegBitMask(r, note.datum.mode, gp64, fp64) & kArgRegMask;
+        }
+      }
+      s.uses |= s.arg_fusage_uses;
+    }
+    s.defs |= kCallClobberedMask;
+    *pending_arg_defs = 0;
+  } else if (pat.op != RtlOp::kNote) {
+    if (is_unoptimized && (s.defs & ((RegMask{1} << 29) | (RegMask{1} << 30))) != 0) {
+      *pending_arg_defs = 0;
+    } else {
+      const bool is_jt_base_set = PatternSrcContainsAnyLabelRef(pat, jt_table_labels);
+      const RegMask arg_explicit_sets = is_jt_base_set ? RegMask{0} : s.explicit_sets;
+      *pending_arg_defs &= ~(s.defs & ~arg_explicit_sets);
+      if (is_unoptimized) {
+        *pending_arg_defs &= ~((s.uses & kArgRegMask) & ~arg_explicit_sets);
+      }
+      if (!fp64) {
+        for (int even_fpr : {44, 46}) {
+          if ((arg_explicit_sets & (RegMask{1} << even_fpr)) != 0 &&
+              (arg_explicit_sets & (RegMask{1} << (even_fpr + 1))) == 0) {
+            *pending_arg_defs &= ~(RegMask{1} << (even_fpr + 1));
+          }
+        }
+      }
+      *pending_arg_defs |= (arg_explicit_sets & kArgRegMask);
+    }
+  }
+  return s;
+}
+
+bool MarkExitReachingReturnSetsInExpr(RtlExpr* pat, HardRegMask needed_ret, bool gp64, bool fp64) {
+  if (needed_ret == 0) return false;
+  bool changed = false;
+  auto mark_one_set = [&](RtlExpr* elem) {
+    if (!elem->IsSet()) return;
+    RtlExpr* dst = &elem->MutableSetDest();
+    RtlMachineMode dst_mode = dst->mode;
+    int word_off = 0;
+    if (dst->IsSubreg() && !dst->children.empty()) {
+      word_off = static_cast<int>(dst->int_val);
+      dst = &dst->children[0];
+    }
+    if (dst->IsReg()) {
+      const int base_regno = dst->RegNo();
+      const int regno = (base_regno >= 0 && base_regno < kMipsFirstPseudoRegister)
+                            ? (base_regno + word_off)
+                            : base_regno;
+      const RegMask m = HardRegBitMask(regno, dst_mode, gp64, fp64);
+      if ((m & needed_ret) != 0 && !dst->flags.integrated) {
+        dst->flags.integrated = true;
+        changed = true;
+      }
+    }
+  };
+  if (pat->IsParallel()) {
+    for (RtlExpr& child : pat->children) mark_one_set(&child);
+  } else {
+    mark_one_set(pat);
+  }
+  return changed;
+}
+
+bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& esum,
+                              HardRegMask live_after, HardRegMask fixed_mask, bool gp64, bool fp64,
+                              bool in_delay_slot, HardRegMask call_arg_need_after,
+                              bool force_reverse_clobbers) {
+  if (esum.is_call || esum.is_note_or_pseudo) return false;
+  bool changed = false;
+  const RegMask dead_mask = esum.uses & ~esum.defs & ~live_after & ~fixed_mask;
+  const RegMask unused_mask = esum.defs & ~live_after & ~fixed_mask;
+  auto is_two_word_use_partially_overwritten_dead = [&](int r) -> bool {
+    if ((esum.uses & ~fixed_mask & (RegMask{1} << r)) == 0) return false;
+    const int nregs = MipsHardRegNregs(r, esum.use_modes[r], gp64, fp64);
+    if (nregs != 2 || r + 1 >= kMipsFirstPseudoRegister) return false;
+    return (esum.defs & (RegMask{1} << r)) != 0 && (dead_mask & (RegMask{1} << (r + 1))) != 0;
+  };
+  auto all_words_dead = [&](int r, RtlMachineMode mode) -> bool {
+    const int nregs = MipsHardRegNregs(r, mode, gp64, fp64);
+    for (int k = 0; k < nregs && r + k < kMipsFirstPseudoRegister; ++k) {
+      if ((dead_mask & (RegMask{1} << (r + k))) == 0) return false;
+    }
+    return true;
+  };
+  if (in_delay_slot) {
+    // `reorg.c:915-920` (`emit_delay_sequence`): `REG_DEAD` notes on delay-slot
+    // instructions carry `(const_int 0)` (`const0_rtx`).
+    size_t expected_dead_count = 0;
+    for (int r = 1; r < kMipsFirstPseudoRegister;) {
+      if ((dead_mask & (RegMask{1} << r)) != 0) {
+        ++expected_dead_count;
+        const RtlMachineMode mode = esum.use_modes[r];
+        r += all_words_dead(r, mode) ? MipsHardRegNregs(r, mode, gp64, fp64) : 1;
+      } else if (is_two_word_use_partially_overwritten_dead(r)) {
+        ++expected_dead_count;
+        r += 2;
+      } else {
+        ++r;
+      }
+    }
+    size_t existing_zero_dead = CountConstZeroRegDeadNotes(pn->reg_notes);
+    while (existing_zero_dead < expected_dead_count) {
+      pn->reg_notes.push_back(RtlRegNote{
+          .kind = RtlMachineMode::kRegDead,
+          .list_op = RtlOp::kExprList,
+          .datum = RtlExpr::MakeConstInt(0),
+      });
+      ++existing_zero_dead;
+      changed = true;
+    }
+  } else {
+    for (int r = 1; r < kMipsFirstPseudoRegister;) {
+      if ((dead_mask & (RegMask{1} << r)) != 0) {
+        const RtlMachineMode mode = esum.use_modes[r];
+        const bool full_dead = all_words_dead(r, mode);
+        // `flow.c:2527-2553` / `sched.c:2885-2906`: full wide `REG_DEAD` when
+        // all words die, else per-word `reg_raw_mode` partial `REG_DEAD` notes.
+        const RtlMachineMode note_mode =
+            full_dead ? mode
+                      : ((r < 32) ? (gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi)
+                                  : (fp64 ? RtlMachineMode::kDf : RtlMachineMode::kSf));
+        const std::string& raw_mode = full_dead ? esum.use_raw_modes[r] : std::string();
+        if (!HasRegNote(pn->reg_notes, RtlMachineMode::kRegDead, r)) {
+          pn->reg_notes.push_back(RtlRegNote{
+              .kind = RtlMachineMode::kRegDead,
+              .list_op = RtlOp::kExprList,
+              .datum = MakeGccHardRegWithRawMode(note_mode, r, {}, raw_mode),
+          });
+          changed = true;
+        }
+        r += full_dead ? MipsHardRegNregs(r, mode, gp64, fp64) : 1;
+      } else if (is_two_word_use_partially_overwritten_dead(r)) {
+        const RtlMachineMode mode = esum.use_modes[r];
+        if (!HasRegNote(pn->reg_notes, RtlMachineMode::kRegDead, r)) {
+          pn->reg_notes.push_back(RtlRegNote{
+              .kind = RtlMachineMode::kRegDead,
+              .list_op = RtlOp::kExprList,
+              .datum = MakeGccHardRegWithRawMode(mode, r, {}, esum.use_raw_modes[r]),
+          });
+          changed = true;
+        }
+        r += MipsHardRegNregs(r, mode, gp64, fp64);
+      } else {
+        ++r;
+      }
+    }
+  }
+  RegMask emitted_unused = 0;
+  auto emit_unused_for_reg = [&](int r) -> int {
+    if (r <= 0 || r >= kMipsFirstPseudoRegister ||
+        ((unused_mask & ~emitted_unused) & (RegMask{1} << r)) == 0) {
+      return 1;
+    }
+    const RtlMachineMode mode = esum.def_modes[r];
+    const int nregs = MipsHardRegNregs(r, mode, gp64, fp64);
+    bool all_unused = true;
+    for (int k = 1; k < nregs && r + k < kMipsFirstPseudoRegister; ++k) {
+      if ((unused_mask & (RegMask{1} << (r + k))) == 0) {
+        all_unused = false;
+        break;
+      }
+    }
+    const RtlMachineMode note_mode =
+        all_unused ? mode : ((gp64 && r < 32) ? RtlMachineMode::kDi : RtlMachineMode::kSi);
+    const int span = all_unused ? nregs : 1;
+    for (int k = 0; k < span && r + k < kMipsFirstPseudoRegister; ++k) {
+      emitted_unused |= (RegMask{1} << (r + k));
+    }
+    if (!HasRegNote(pn->reg_notes, RtlMachineMode::kRegUnused, r)) {
+      pn->reg_notes.push_back(RtlRegNote{
+          .kind = RtlMachineMode::kRegUnused,
+          .list_op = RtlOp::kExprList,
+          .datum =
+              MakeGccHardRegWithRawMode(note_mode, r, {}, all_unused ? esum.def_raw_modes[r] : ""),
+      });
+      changed = true;
+    }
+    return span;
+  };
+
+  if (pn->pattern.IsParallel()) {
+    bool has_pinned_low_set_dest = false;
+    bool has_truncate = false;
+    pn->pattern.Visit([&](const RtlExpr& n) {
+      if (n.op == RtlOp::kTruncate) has_truncate = true;
+    });
+    std::vector<int> clobber_regs;
+    for (const RtlExpr& elem : pn->pattern.children) {
+      if (elem.IsSet() && elem.SetDest().IsReg() && !elem.SetDest().IsArgPointerReg()) {
+        const int sr = elem.SetDest().RegNo();
+        emit_unused_for_reg(sr);
+        if ((sr >= 0 && sr < 64 &&
+             (elem.SetDest().flags.integrated || elem.SetDest().flags.frame_related || sr == 1 ||
+              sr == 28 || sr == 29 || ((call_arg_need_after & (RegMask{1} << sr)) != 0))) ||
+            (sr == 65 && ((call_arg_need_after & (RegMask{1} << 65)) != 0))) {
+          has_pinned_low_set_dest = true;
+        }
+      } else if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+                 elem.children[0].IsReg() && !elem.children[0].IsArgPointerReg()) {
+        const int cr = elem.children[0].RegNo();
+        if (cr > 0 && cr < kMipsFirstPseudoRegister && cr != 31) {
+          clobber_regs.push_back(cr);
+        }
+      }
+    }
+    const bool reverse_clobbers =
+        clobber_regs.size() >= 2 &&
+        (has_pinned_low_set_dest || has_truncate || force_reverse_clobbers);
+    if (reverse_clobbers) {
+      for (auto it = clobber_regs.rbegin(); it != clobber_regs.rend(); ++it) {
+        emit_unused_for_reg(*it);
+      }
+    } else {
+      for (int cr : clobber_regs) emit_unused_for_reg(cr);
+    }
+  }
+
+  for (int r = 1; r < kMipsFirstPseudoRegister;) {
+    if (((unused_mask & ~emitted_unused) & (RegMask{1} << r)) != 0) {
+      r += emit_unused_for_reg(r);
+    } else {
+      ++r;
+    }
+  }
+  return changed;
+}
+
+HardRegDataflowResult RunHardRegDataflow(const RtlControlFlowGraph& cfg,
+                                         const CompilationProfile* profile,
+                                         bool dbr_post_simple_markers) {
+  HardRegDataflowResult res;
+  DetectMipsRegisterWidthFlags(cfg, profile, &res.gp64, &res.fp64);
+  const bool is_unoptimized = IsUnoptimizedProfile(profile);
+  const absl::btree_set<std::string> jt_table_labels = CollectJumpTableLabels(cfg);
+  const size_t n_blocks = cfg.rpo_blocks.size();
+
+  std::vector<std::vector<RtlPatternAndNotes>> top_level_blocks;
+  const RegMask any_integrated_ret = SummarizeCfgBlocksForHardRegDataflow(
+      cfg, is_unoptimized, jt_table_labels, &top_level_blocks, &res);
+
+  bool caller_saves_enabled = true;
+  if (profile != nullptr) {
+    const ParsedCompilerFlags flags = ParseCompilationProfileFlags(*profile);
+    caller_saves_enabled = (flags.opt_level > 0 && flags.flag_caller_saves);
+  }
+  const std::vector<std::vector<uint64_t>> caller_saved_arg_masks =
+      ComputeCallerSavedArgMasksForCallFusage(top_level_blocks, caller_saves_enabled, res.gp64,
+                                              res.fp64);
+  for (size_t b = 0; b < n_blocks; ++b) {
+    for (size_t i = 0; i < res.block_summaries[b].size(); ++i) {
+      const RegMask cs_mask = static_cast<RegMask>(caller_saved_arg_masks[b][i]);
+      if (cs_mask == 0) continue;
+      HardRegInsnSummary& isum = res.block_summaries[b][i];
+      auto strip_cs = [&](HardRegElemSummary* call_elem, const RtlPatternAndNotes& call_pn) {
+        HardRegElemSummary direct_only;
+        AnalyzeHardRegPatternAst(call_pn.pattern, res.gp64, res.fp64, &direct_only);
+        call_elem->arg_fusage_uses &= ~cs_mask;
+        call_elem->uses = (call_elem->uses & ~cs_mask) | (direct_only.uses & cs_mask);
+      };
+      if (isum.is_sequence && isum.is_call_seq) {
+        strip_cs(&isum.head, isum.head_pn);
+      } else if (!isum.is_sequence && isum.single.is_call) {
+        strip_cs(&isum.single, isum.top_pn);
+      }
+    }
+  }
+
+  RefineCallArgumentFusageAcrossCfg(cfg, profile, is_unoptimized, jt_table_labels, top_level_blocks,
+                                    caller_saved_arg_masks, &res);
+
+  res.live_at_exit = (RegMask{1} << 29) | (RegMask{1} << 31) | any_integrated_ret;
+  if (cfg.sideband.frame_pointer_needed) {
+    res.live_at_exit |= (RegMask{1} << 30);
+  }
+  if (profile != nullptr && any_integrated_ret == 0 && n_blocks > 0) {
+    res.live_at_exit |= InferStage0ExitReturnRegisterMask(cfg, is_unoptimized, res);
+  }
+  SolveBackwardHardRegLivenessFixpoint(cfg, dbr_post_simple_markers, &res);
+  return res;
+}
+
+void WriteLiveInToSideband(const HardRegDataflowResult& df, RtlControlFlowGraph* cfg) {
+  cfg->sideband.basic_block_live_at_start.clear();
+  for (size_t b = 0; b < df.live_in.size(); ++b) {
+    const RegMask mask = df.live_in[b];
+    if (mask == 0) continue;
+    auto& dst_set = cfg->sideband.basic_block_live_at_start[static_cast<int>(b)];
+    for (int r = 1; r < kMipsFirstPseudoRegister; ++r) {
+      if ((mask & (RegMask{1} << r)) != 0) dst_set.insert(r);
+    }
+  }
+}
+
+void ApplyMissingCallFusageFromDataflow(const HardRegDataflowResult& df, RtlControlFlowGraph* cfg) {
+  auto build_call_fusage_exprs = [&](RegMask arg_mask) -> std::vector<RtlExpr> {
+    std::vector<RtlExpr> fusage;
+    const RtlMachineMode gpr_mode = df.gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+    for (int r = 7; r >= 4; --r) {
+      if ((arg_mask & (RegMask{1} << r)) != 0) {
+        fusage.push_back(RtlExpr::MakeUse(RtlExpr::MakeReg(gpr_mode, r)));
+      }
+    }
+    if (!df.fp64) {
+      for (int r : {46, 44}) {
+        const bool lo = (arg_mask & (RegMask{1} << r)) != 0;
+        const bool hi = (arg_mask & (RegMask{1} << (r + 1))) != 0;
+        if (lo || hi) {
+          fusage.push_back(RtlExpr::MakeUse(
+              RtlExpr::MakeReg(hi ? RtlMachineMode::kDf : RtlMachineMode::kSf, r)));
+        }
+      }
+    } else {
+      for (int r : {47, 46, 45, 44}) {
+        if ((arg_mask & (RegMask{1} << r)) != 0) {
+          fusage.push_back(RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kDf, r)));
+        }
+      }
+    }
+    return fusage;
+  };
+
+  const int min_reg_parm_bytes = df.gp64 ? 32 : 16;
+  const RtlMachineMode ptr_mode = df.gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+  auto extract_call_arg_bytes = [](const RtlExpr& pat) -> int64_t {
+    int64_t bytes = 0;
+    pat.Visit([&bytes](const RtlExpr& n) {
+      if (n.op == RtlOp::kCall && n.children.size() >= 2 && n.children[1].IsConstInt()) {
+        bytes = std::max(bytes, n.children[1].int_val);
+      }
+    });
+    return bytes;
+  };
+  auto record_sp_stack_arg_store = [&](const RtlExpr& stmt,
+                                       std::vector<std::pair<int64_t, RtlMachineMode>>* stores) {
+    if (!stmt.IsSet() || !stmt.SetDest().IsMem() || stmt.SetDest().flags.volatil ||
+        stmt.SetDest().children.size() != 1) {
+      return;
+    }
+    const RtlMachineMode m = stmt.SetDest().mode;
+    if (MipsModeByteSize(m) <= 0) return;
+    const auto off = ExtractStackBaseOffset(stmt.SetDest().children[0], 29);
+    if (!off.has_value() || *off < min_reg_parm_bytes) return;
+    for (auto& kv : *stores) {
+      if (kv.first == *off) {
+        kv.second = m;
+        return;
+      }
+    }
+    stores->emplace_back(*off, m);
+  };
+
+  const size_t n_blocks = cfg->rpo_blocks.size();
+  for (size_t b = 0; b < n_blocks; ++b) {
+    RtlBasicBlock& blk = cfg->rpo_blocks[b];
+    if (blk.rtl_insns.size() != blk.instructions.size()) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    std::vector<std::pair<int64_t, RtlMachineMode>> pending_stack_args;
+    const size_t limit = std::min(blk.rtl_insns.size(), df.block_summaries[b].size());
+    for (size_t i = 0; i < limit; ++i) {
+      const HardRegInsnSummary& isum = df.block_summaries[b][i];
+      auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+      if (!isum.valid || (!isum.is_call_seq && (isum.is_sequence || !isum.single.is_call))) {
+        if (parsed.ok()) {
+          if (parsed->pattern.op == RtlOp::kSequence && parsed->pattern.children.size() >= 2 &&
+              !parsed->pattern.children[0].children.empty() &&
+              !parsed->pattern.children[1].children.empty()) {
+            record_sp_stack_arg_store(parsed->pattern.children[0].children[0], &pending_stack_args);
+            record_sp_stack_arg_store(parsed->pattern.children[1].children[0], &pending_stack_args);
+          } else {
+            record_sp_stack_arg_store(parsed->pattern, &pending_stack_args);
+          }
+        }
+        continue;
+      }
+      if (parsed.ok() && isum.is_call_seq && parsed->pattern.op == RtlOp::kSequence &&
+          parsed->pattern.children.size() >= 2 && !parsed->pattern.children[1].children.empty()) {
+        record_sp_stack_arg_store(parsed->pattern.children[1].children[0], &pending_stack_args);
+      }
+      const int64_t call_bytes = parsed.ok() ? extract_call_arg_bytes(parsed->pattern) : 0;
+      RtlInsn& rinsn = blk.rtl_insns[i];
+      if (!rinsn.has_explicit_call_fusage) {
+        const RegMask fusage_mask =
+            isum.is_call_seq ? isum.head.arg_fusage_uses : isum.single.arg_fusage_uses;
+        rinsn.has_explicit_call_fusage = true;
+        rinsn.call_fusage = build_call_fusage_exprs(fusage_mask);
+        if (call_bytes > min_reg_parm_bytes) {
+          for (const auto& [off, m] : pending_stack_args) {
+            const int sz = MipsModeByteSize(m);
+            if (off >= min_reg_parm_bytes && off + sz <= call_bytes) {
+              RtlExpr addr = (off == 0) ? RtlExpr::MakeReg(ptr_mode, 29)
+                                        : RtlExpr::MakeBinary(RtlOp::kPlus, ptr_mode,
+                                                              RtlExpr::MakeReg(ptr_mode, 29),
+                                                              RtlExpr::MakeConstInt(off));
+              rinsn.call_fusage.push_back(RtlExpr::MakeUse(RtlExpr::MakeMem(m, std::move(addr))));
+            }
+          }
+        }
+      }
+      pending_stack_args.clear();
+    }
+  }
+}
+
+void ReconstructMissingCallFusage(RtlControlFlowGraph* cfg, const CompilationProfile& profile) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty()) return;
+  bool has_missing_call_fusage = false;
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    if (blk.rtl_insns.size() != blk.instructions.size()) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      if (blk.rtl_insns[i].has_explicit_call_fusage) continue;
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (!pn.ok()) continue;
+      if (pn->has_explicit_call_fusage) {
+        blk.rtl_insns[i].has_explicit_call_fusage = true;
+        blk.rtl_insns[i].call_fusage = std::move(pn->call_fusage);
+        continue;
+      }
+      if (IsCallPattern(pn->pattern) ||
+          (pn->pattern.op == RtlOp::kSequence && !pn->pattern.children.empty() &&
+           pn->pattern.children[0].op == RtlOp::kCallInsn)) {
+        has_missing_call_fusage = true;
+      }
+    }
+  }
+  if (!has_missing_call_fusage) return;
+  const HardRegDataflowResult df =
+      RunHardRegDataflow(*cfg, &profile, /*dbr_post_simple_markers=*/false);
+  ApplyMissingCallFusageFromDataflow(df, cfg);
+}
+
+void RecomputePostReloadLiveAtStart(RtlControlFlowGraph* cfg, const CompilationProfile& profile) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty() ||
+      static_cast<int>(cfg->pass) <= static_cast<int>(RtlPassKind::kGreg)) {
+    return;
+  }
+  const ParsedCompilerFlags flags = ParseCompilationProfileFlags(profile);
+  if (flags.opt_level <= 0) {
+    cfg->sideband.basic_block_live_at_start.clear();
+    return;
+  }
+  bool has_pseudo = false;
+  auto check_pseudo = [&has_pseudo](const RtlExpr& node) {
+    if (node.IsReg() && node.RegNo() >= kMipsFirstPseudoRegister) has_pseudo = true;
+  };
+  if (cfg->sideband.epilogue_delay_pattern.has_value() &&
+      !cfg->sideband.epilogue_delay_pattern->empty()) {
+    if (auto ep_parsed = ParsePatternAndNotes(*cfg->sideband.epilogue_delay_pattern);
+        ep_parsed.ok()) {
+      ep_parsed->pattern.Visit(check_pseudo);
+    }
+    if (has_pseudo) return;
+  }
+  for (const auto& blk : cfg->rpo_blocks) {
+    for (const std::string& pat : blk.instructions) {
+      auto parsed = ParsePatternAndNotes(pat);
+      if (!parsed.ok()) continue;
+      parsed->pattern.Visit(check_pseudo);
+      if (has_pseudo) return;
+    }
+  }
+  const HardRegDataflowResult df = RunHardRegDataflow(
+      *cfg, &profile, /*dbr_post_simple_markers=*/(cfg->pass == RtlPassKind::kDbr));
+  WriteLiveInToSideband(df, cfg);
+}
+
+void RecomputePostReloadLiveAtStart(RtlControlFlowGraph* cfg) {
+  const CompilationProfile default_profile{.optimize_level = 2};
+  RecomputePostReloadLiveAtStart(cfg, default_profile);
+}
+
+bool IsAnyDefinedHardRegLiveAtBlockEntry(const RtlControlFlowGraph& cfg, const RtlExpr& def_pat,
+                                         size_t block_idx) {
+  if (block_idx >= cfg.rpo_blocks.size()) return false;
+  const HardRegDataflowResult df = RunHardRegDataflow(
+      cfg, /*profile=*/nullptr, /*dbr_post_simple_markers=*/(cfg.pass == RtlPassKind::kDbr));
+  HardRegElemSummary sum;
+  AnalyzeHardRegPatternAst(def_pat, df.gp64, df.fp64, &sum);
+  return (df.live_in[block_idx] & sum.defs) != 0;
+}
+
+std::vector<std::vector<int>> ComputePostReloadHardRegLiveIn(const RtlControlFlowGraph& cfg) {
+  std::vector<std::vector<int>> out(cfg.rpo_blocks.size());
+  if (cfg.rpo_blocks.empty()) return out;
+  const HardRegDataflowResult df = RunHardRegDataflow(
+      cfg, /*profile=*/nullptr, /*dbr_post_simple_markers=*/(cfg.pass == RtlPassKind::kDbr));
+  for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
+    const RegMask mask = df.live_in[b];
+    for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+      if ((mask & (RegMask{1} << r)) != 0) out[b].push_back(r);
+    }
+  }
+  return out;
+}
+
+}  // namespace rom_nom_nom::lifter

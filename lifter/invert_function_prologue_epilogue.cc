@@ -19,6 +19,7 @@
 #include "absl/types/span.h"
 #include "core/rtl_cfg.h"
 #include "lifter/invert_final_scan_insn.h"
+#include "lifter/stack_frame_slot_classifier.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -40,10 +41,6 @@ constexpr int kRegRa = 31;  // $31 / $ra
 
 int PopCount32(uint32_t mask) {
   return __builtin_popcount(mask);
-}
-
-int AlignStack8(int bytes) {
-  return (bytes + 7) & ~7;
 }
 
 bool ParseSignedInt(std::string_view token, int64_t* out) {
@@ -876,11 +873,11 @@ PrologueEpilogueFrameSpec InvertFunctionPrologueEpilogue(std::string_view asm_te
 
   const int num_gp = PopCount32(saved_gpr_mask);
   const int gp_reg_size = 4 * num_gp;
-  const int gp_reg_rounded = AlignStack8(gp_reg_size);
+  const int gp_reg_rounded = AlignMipsStackBytes(gp_reg_size);
 
   const int num_fp_regs = PopCount32(saved_fpr_mask);
   const int fp_reg_size = 4 * num_fp_regs;
-  const int fp_reg_rounded = AlignStack8(fp_reg_size);
+  const int fp_reg_rounded = AlignMipsStackBytes(fp_reg_size);
 
   if (has_frame_comment) {
     if (comment_ngp != num_gp || comment_nfp != (num_fp_regs / 2)) {
@@ -1302,7 +1299,7 @@ void InferLeafAndOutgoingArgsSize(absl::Span<const std::string> asm_lines,
       const bool is_frame_base =
           (sreg == kRegSp) || (sideband->frame_pointer_needed && sreg == kRegFp);
       if (dreg.has_value() && *dreg != kRegSp &&
-          !(sideband->frame_pointer_needed && *dreg == kRegFp) && is_frame_base &&
+          (!sideband->frame_pointer_needed || *dreg != kRegFp) && is_frame_base &&
           ParseSignedInt(insn.ops[2], &off) && off >= 16 && off < non_reg_size) {
         mark_local_range(off, non_reg_size - static_cast<int>(off));
       }
@@ -1391,8 +1388,8 @@ void InferLeafAndOutgoingArgsSize(absl::Span<const std::string> asm_lines,
     }
   }
 
-  sideband->outgoing_args_size = std::min(non_reg_size, AlignStack8(max_arg_end));
-  sideband->frame_size_bytes = non_reg_size - sideband->outgoing_args_size;
+  SplitMipsNonRegFrameSize(non_reg_size, max_arg_end, /*gp64=*/false, &sideband->outgoing_args_size,
+                           &sideband->frame_size_bytes);
 }
 
 }  // namespace

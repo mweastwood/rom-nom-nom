@@ -68,6 +68,22 @@ std::optional<int64_t> ExtractMipsStackSlotOffset(const RtlExpr& addr, bool fram
 // boundary relative to `frame_base` (`reload1.c:663`, `function.c:679-699`).
 int64_t AlignDownToSpillBucket(int64_t offset, int64_t frame_base);
 
+// Mirrors GCC 2.7.2 `MIPS_STACK_ALIGN(LOC)` (`config/mips/mips.h:2061`).
+int AlignMipsStackBytes(int bytes);
+
+// Mirrors GCC 2.7.2 `REG_PARM_STACK_SPACE` (`config/mips/mips.h:1820-1828`) and
+// `compute_frame_size` (`config/mips/mips.c:4464-4465`): aligns an observed
+// outgoing-arg high-water mark to an 8-byte boundary, enforces the ABI
+// register-parm floor (`16` for 32-bit GPRs, `32` for 64-bit GPRs), and clamps
+// to `non_reg_size` when `non_reg_size >= min_reg_parm_bytes`.
+int ComputeMipsOutgoingArgsBytes(int observed_arg_end, bool gp64, int non_reg_size);
+
+// Splits a combined `non_reg_size = outgoing_args_size + frame_size_bytes`
+// region (`config/mips/mips.c:4464-4475`) into aligned `outgoing_args_size`
+// (clamped to `non_reg_size`) and remaining local `frame_size_bytes`.
+void SplitMipsNonRegFrameSize(int non_reg_size, int observed_arg_end, bool gp64,
+                              int* out_outgoing_args_size, int* out_frame_size_bytes);
+
 // Returns true if any `MEM` or address-taken expression inside `root` anchored
 // at `base_regno` overlaps `[interval_lo, interval_hi)`.
 bool ExprOverlapsStackInterval(const RtlExpr& root, int base_regno, int64_t interval_lo,
@@ -150,13 +166,33 @@ CallerSaveCfgClassification ClassifyCallerSavePairsAcrossCfg(
     const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
     const CallerSaveMatchOptions& options);
 
+// Optional Stage 0 / dataflow overrides for `ClassifyPostReloadFrameSlots`.
+struct PostReloadFrameSlotOptions {
+  // Optional per-block hard-register live-in bitmasks (`0 .. 63`). When
+  // non-null and sized to `parsed_blocks.size()`, consulted instead of
+  // `cfg.sideband.basic_block_live_at_start`.
+  const std::vector<uint64_t>* live_in_masks = nullptr;
+  // Optional block-0 per-step delay-slot markers so a callee-saved prologue
+  // store placed in a non-annulled delay slot is still recognized.
+  const std::vector<bool>* b0_step_in_slot = nullptr;
+  const std::vector<bool>* b0_step_is_annulled_head = nullptr;
+  // Optional explicit outgoing-args floor (`>= 0` overrides sideband/call scan
+  // when computing `min_spill_bucket`).
+  int64_t min_outgoing_args_override = -1;
+};
+
 // Deterministic post-reload MIPS stack-frame partition (`config/mips/mips.c:4587, 4891`,
 // `caller-save.c:249-340, 349-509, 646-770`, `reload1.c:663, 1446, 2352, 2384`,
-// `function.c:676-704`): separates block-0 prologue save area (`>= min_prologue_save_off`),
+// `function.c:667-728`): separates block-0 prologue save area (`>= min_prologue_save_off`),
 // Zone-2 `caller-save` save-area offsets, and Zone-1/Zone-3 8-byte aligned big-endian
 // `alter_reg` reload spill-slot offsets (`off == bk + (8 - sz)`).
 struct PostReloadFrameSlotClassification {
+  bool found_sp_dec = false;
+  size_t sp_dec_idx = 0;
   int min_prologue_save_off = 0;
+  absl::btree_set<size_t> prologue_save_indices;
+  absl::btree_set<int64_t> prologue_save_offsets;
+  absl::btree_set<int64_t> read_back_sp_offsets;
   absl::btree_set<int64_t> caller_save_offsets;
   absl::btree_set<int64_t> proven_reload_spill_offsets;
   CallerSaveCfgClassification caller_save_classification;
@@ -164,7 +200,34 @@ struct PostReloadFrameSlotClassification {
 
 PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
     const RtlControlFlowGraph& cfg,
-    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks, bool gp64, bool fp64);
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks, bool gp64, bool fp64,
+    const PostReloadFrameSlotOptions& options = {});
+
+// Returns true iff `pat` stores to a `$sp + off` slot that is neither a block-0
+// prologue callee-saved save (`slots.prologue_save_offsets`) nor a big-endian
+// 8-byte-bucket read-back spill candidate (`slots.read_back_sp_offsets`,
+// `reload1.c:2352`, `function.c:682-704`).
+bool IsNonPrologueNonSpillSpStore(const RtlExpr& pat,
+                                  const PostReloadFrameSlotClassification& slots);
+
+// Identifies MIPS O32/N32 argument registers (`$4..$7`, `$f12..$f15`) that are
+// caller-saved and restored across each unannotated `CALL_INSN` (`caller-save.c`),
+// returning a per-block, per-top-level-insn bitmask (`0 .. 63`) of caller-saved
+// argument hard registers so call-fusage dataflow does not confuse them with
+// outgoing arguments.
+std::vector<std::vector<uint64_t>> ComputeCallerSavedArgMasksForCallFusage(
+    const std::vector<std::vector<RtlPatternAndNotes>>& top_level_blocks, bool caller_saves_enabled,
+    bool gp64, bool fp64);
+
+// Identifies `$sp + off` stack slots proven to be `reload1.c:2352` GPR pseudo
+// spill slots (`function.c:667-728` 8-byte aligned big-endian `bk + (8 - sz)`
+// accessed by `>= 2` distinct registers when all callee-saved GPRs `16..23, 30`
+// are in use), so output-reload scratch stores to those slots do not synthesize
+// spurious outgoing call arguments.
+absl::btree_set<int64_t> CollectProvenGprSpillOffsetsForCallFusage(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& top_level_blocks, bool gp64,
+    int64_t effective_sp_local_limit, const absl::btree_set<int64_t>& addr_taken_sp_offsets);
 
 }  // namespace rom_nom_nom::lifter
 

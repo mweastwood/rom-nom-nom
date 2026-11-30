@@ -7,11 +7,11 @@ namespace rom_nom_nom::lifter {
 
 // Right-inverse $g_{\text{make\_return\_insns}}$ of KMC GCC 2.7.2's
 // `reorg.c:make_return_insns` (and trailing `end_of_function_label` cleanup at
-// `reorg.c:4349-4355`).
+// `reorg.c:4350-4355`).
 //
 // On stock MIPS (`mips.md` `return` / `return_internal`), return jumps have the
 // `(parallel [(return) (use (reg:SI 31 ra))])` pattern rather than bare
-// `(return)`, so `make_return_insns` (`reorg.c:4058-4172`) only deletes an
+// `(return)`, so `make_return_insns` (`reorg.c:4058-4173`) only deletes an
 // unused `end_of_function_label` (`--LABEL_NUSES == 0`) while preserving all
 // valid `return_internal` jumps and delay-slot `SEQUENCE` bundles. Given a
 // post-`dbr_schedule` control-flow graph `dbr_return_cfg_x` (`RtlPassKind::kDbr`),

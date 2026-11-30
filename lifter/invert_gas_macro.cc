@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,8 +14,9 @@
 #include <vector>
 
 #include "absl/base/casts.h"
+#include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
@@ -25,6 +27,7 @@
 #include "core/rtl_cfg.h"
 #include "lifter/invert_gas_append_insn.h"
 #include "lifter/invert_gas_mips_ip.h"
+#include "lifter/mips_opcode_table.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -937,18 +940,24 @@ bool MatchPairedFpDoubleReloc(std::string_view next_line, int expected_base_reg,
   return false;
 }
 
+bool InsnWritesGpr31(uint32_t w, uint32_t pinfo) {
+  // Binutils 2.6 `opcodes/mips-opc.c:150, 182` omits `WR_31` on `bltzall` /
+  // `bgezall` (`0x04120000` / `0x04130000`), even though MIPS hardware writes `$31`.
+  return (pinfo & kInsnWriteGpr31) != 0u || (w & 0xfc1e0000u) == 0x04120000u;
+}
+
 bool WordWritesGpr(uint32_t w, uint32_t reg) {
   if (reg == 0u) {
     return false;
   }
   const uint32_t pinfo = GetInsnPinfo(w);
-  if ((pinfo & 0x00000001u) != 0u && Rd(w) == reg) {
+  if ((pinfo & kInsnWriteGprD) != 0u && Rd(w) == reg) {
     return true;
   }
-  if ((pinfo & 0x00000002u) != 0u && Rt(w) == reg) {
+  if ((pinfo & kInsnWriteGprT) != 0u && Rt(w) == reg) {
     return true;
   }
-  if ((pinfo & 0x01000000u) != 0u && reg == 31u) {
+  if (InsnWritesGpr31(w, pinfo) && reg == 31u) {
     return true;
   }
   return false;
@@ -956,9 +965,10 @@ bool WordWritesGpr(uint32_t w, uint32_t reg) {
 
 bool IsTempregReusedByLaterLo16(
     absl::Span<const AsmItem> items, size_t start_idx, int tempreg,
-    const absl::flat_hash_map<size_t, const Stage0Relocation*>& reloc_by_word) {
+    const absl::btree_map<size_t, const Stage0Relocation*>& reloc_by_word) {
   // `$1` (`$at`) is strictly GAS's macro scratch register (`FIXED_REGISTERS[1] == 1`
-  // in `mips.h`) and is never CSE'd or allocated across instructions by GCC.
+  // in `config/mips/mips.h:1186-1197`) and is never CSE'd or allocated across
+  // instructions by GCC.
   if (tempreg <= 1) {
     return false;
   }
@@ -1024,7 +1034,7 @@ bool IsTempregReusedByLaterLo16(
 
 bool TryCollapseMips1TruncMacroItems(
     absl::Span<const AsmItem> raw_items, size_t start_idx,
-    const absl::flat_hash_map<size_t, const Stage0Relocation*>* reloc_by_word,
+    const absl::btree_map<size_t, const Stage0Relocation*>* reloc_by_word,
     std::string* out_macro_asm, size_t* out_consumed_items) {
   auto valid_reorder_item = [&](size_t idx) -> bool {
     if (idx >= raw_items.size() || raw_items[idx].kind != AsmItemKind::kReorderInsn ||
@@ -1093,172 +1103,169 @@ bool TryCollapseMips1TruncMacroItems(
   return true;
 }
 
-}  // namespace
-
-std::string InvertGasMacro(absl::Span<const uint32_t> macro_words_x) {
-  if (macro_words_x.empty()) {
-    return "";
-  }
-  for (uint32_t w : macro_words_x) {
-    if (InvertGasMipsIp(w).empty()) {
-      return "";
-    }
-  }
-
-  switch (macro_words_x.size()) {
-    case 1:
-      return InvertOneWord(macro_words_x[0]);
-    case 2:
-      return InvertTwoWords(macro_words_x[0], macro_words_x[1]);
-    case 3:
-      return InvertThreeWords(macro_words_x[0], macro_words_x[1], macro_words_x[2]);
-    case 4:
-      return InvertFourWords(macro_words_x[0], macro_words_x[1], macro_words_x[2],
-                             macro_words_x[3]);
-    case 5:
-      return InvertFiveWords(macro_words_x);
-    case 6:
-      return InvertSixWords(macro_words_x);
-    case 8:
-      return InvertEightWords(macro_words_x);
-    case 10:
-      return InvertTenWords(macro_words_x);
-    case 11:
-      return InvertElevenWords(macro_words_x);
-    case 12:
-      return InvertTwelveWords(macro_words_x);
-    default:
-      return "";
-  }
+bool IsNopDelayBranchOrReorder(const AsmItem& it) {
+  return it.kind == AsmItemKind::kReorderInsn ||
+         (it.kind == AsmItemKind::kNoreorderBranchSeq && it.delay_word == 0x00000000u &&
+          it.delay_label.empty());
 }
 
-std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmItem> raw_items) {
-  // Pass 1: collapse multi-word `InvertGasMacro` expansions (`M_DIV_3`,
-  // `M_REM_3`, `M_DIVU_3`, `M_REMU_3`, `M_LI`) and normalize single-instruction
-  // mnemonics (`lwc1`/`swc1`/`ldc1`/`sdc1`, `jal`).
-  std::vector<AsmItem> items;
-  items.reserve(raw_items.size());
-  const auto is_nop_delay_branch_or_reorder = [](const AsmItem& it) {
-    return it.kind == AsmItemKind::kReorderInsn ||
-           (it.kind == AsmItemKind::kNoreorderBranchSeq && it.delay_word == 0x00000000u &&
-            it.delay_label.empty());
-  };
-  for (size_t i = 0; i < raw_items.size(); ++i) {
-    AsmItem item = raw_items[i];
-    if (item.kind == AsmItemKind::kReorderInsn) {
-      std::string trunc_macro_asm;
-      size_t trunc_consumed = 0;
-      if (TryCollapseMips1TruncMacroItems(raw_items, i, nullptr, &trunc_macro_asm,
-                                          &trunc_consumed)) {
-        item.line = std::move(trunc_macro_asm);
-        item.unswapped_from_branch = false;
-        item.preceded_by_active_hazard = false;
-        items.push_back(std::move(item));
-        i += trunc_consumed - 1;
-        continue;
-      }
+std::string TryFormatMips1RelocFreeFpDoublePair(uint32_t w0, uint32_t w1) {
+  const uint32_t op0 = Opcode(w0);
+  const uint32_t op1 = Opcode(w1);
+  if ((op0 == 0x31u || op0 == 0x39u) && op1 == op0 && Rs(w1) == Rs(w0) && (Rt(w1) % 2u) == 0u &&
+      Rt(w0) == Rt(w1) + 1u && Simm16(w0) <= 0x7fff - 4 && Simm16(w1) == Simm16(w0) + 4) {
+    return absl::StrFormat("%s $f%u,%d($%u)", op0 == 0x31u ? "l.d" : "s.d", Rt(w1),
+                           static_cast<int>(Simm16(w0)), Rs(w0));
+  }
+  return "";
+}
 
-      // 11-word signed `div`/`rem` (`M_DIV_3` / `M_REM_3`) spanning 10 `AsmItem`s:
-      if (i + 9 < raw_items.size() && is_nop_delay_branch_or_reorder(raw_items[i + 1]) &&
-          raw_items[i + 2].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 2].word == 0x0007000du && raw_items[i + 3].kind == AsmItemKind::kLabel &&
-          raw_items[i + 4].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 5].kind == AsmItemKind::kNoreorderBranchSeq &&
-          is_nop_delay_branch_or_reorder(raw_items[i + 6]) &&
-          raw_items[i + 7].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 7].word == 0x0006000du && raw_items[i + 8].kind == AsmItemKind::kLabel &&
-          raw_items[i + 9].kind == AsmItemKind::kReorderInsn) {
-        const uint32_t macro11[11] = {
-            item.word,
-            raw_items[i + 1].word,
-            0x00000000u,
-            raw_items[i + 2].word,
-            raw_items[i + 4].word,
-            raw_items[i + 5].word,
-            raw_items[i + 5].delay_word,
-            raw_items[i + 6].word,
-            0x00000000u,
-            raw_items[i + 7].word,
-            raw_items[i + 9].word,
-        };
-        const std::string macro_asm = InvertGasMacro(macro11);
-        if (!macro_asm.empty()) {
-          item.line = macro_asm;
-          item.unswapped_from_branch = false;
-          item.preceded_by_active_hazard = false;
-          items.push_back(std::move(item));
-          i += 9;
-          continue;
-        }
-      }
+std::string TryFormatConstantPoolLiD(const Stage0ConstantPoolEntry* cp,
+                                     std::string_view target_fpreg, bool require_rodata_section) {
+  if (cp == nullptr || cp->words.size() != 2 || !absl::StartsWith(target_fpreg, "$f")) {
+    return "";
+  }
+  if (require_rodata_section && cp->section_name != ".rdata" && cp->section_name != ".rodata") {
+    return "";
+  }
+  const uint64_t bits = (uint64_t{cp->words[0]} << 32) | static_cast<uint64_t>(cp->words[1]);
+  const double dv = absl::bit_cast<double>(bits);
+  if (!std::isfinite(dv)) {
+    return "";
+  }
+  const bool allow_lit8 = !require_rodata_section && cp->section_name == ".lit8";
+  if (!allow_lit8 && (std::abs(dv) <= 1.0e-300 || std::abs(dv) >= 1.0e300)) {
+    return "";
+  }
+  return absl::StrFormat("li.d %s,%.17e", target_fpreg, dv);
+}
 
-      // 5-word unsigned `divu`/`remu` (`M_DIVU_3` / `M_REMU_3`) spanning 5 `AsmItem`s:
-      if (i + 4 < raw_items.size() && is_nop_delay_branch_or_reorder(raw_items[i + 1]) &&
-          raw_items[i + 2].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 2].word == 0x0007000du && raw_items[i + 3].kind == AsmItemKind::kLabel &&
-          raw_items[i + 4].kind == AsmItemKind::kReorderInsn) {
-        const uint32_t macro5[5] = {
-            item.word,
-            raw_items[i + 1].word,
-            0x00000000u,
-            raw_items[i + 2].word,
-            raw_items[i + 4].word,
-        };
-        const std::string macro_asm = InvertGasMacro(macro5);
-        if (!macro_asm.empty()) {
-          item.line = macro_asm;
-          item.unswapped_from_branch = false;
-          item.preceded_by_active_hazard = false;
-          items.push_back(std::move(item));
-          i += 4;
-          continue;
-        }
-      }
-
-      if (i + 2 < raw_items.size() && raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 2].kind == AsmItemKind::kReorderInsn && !IsBranchOrJumpWord(item.word) &&
-          !IsBranchOrJumpWord(raw_items[i + 1].word) &&
-          !IsBranchOrJumpWord(raw_items[i + 2].word)) {
-        const uint32_t triple[3] = {item.word, raw_items[i + 1].word, raw_items[i + 2].word};
-        const std::string macro_asm = InvertGasMacro(triple);
-        if (!macro_asm.empty() && absl::StartsWith(macro_asm, "li.s ")) {
-          item.line = macro_asm;
-          item.unswapped_from_branch = false;
-          items.push_back(std::move(item));
-          i += 2;
-          continue;
-        }
-      }
-
-      if (i + 1 < raw_items.size() && raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
-          !IsBranchOrJumpWord(item.word) && !IsBranchOrJumpWord(raw_items[i + 1].word)) {
-        const uint32_t pair[2] = {item.word, raw_items[i + 1].word};
-        const std::string macro_asm = InvertGasMacro(pair);
-        if (!macro_asm.empty() &&
-            (absl::StartsWith(macro_asm, "li ") || absl::StartsWith(macro_asm, "li\t") ||
-             absl::StartsWith(macro_asm, "li.s "))) {
-          item.line = macro_asm;
-          item.unswapped_from_branch = false;
-          items.push_back(std::move(item));
-          ++i;
-          continue;
-        }
-      }
-      item.line = NormalizeCop1LoadStoreMnemonic(item.line);
-      if (item.line == "jal 0x0" || item.line == "jal\t0x0") {
-        item.line = "jal __callee_0";
-      }
-    } else if (item.kind == AsmItemKind::kNoreorderBranchSeq) {
-      item.line = NormalizeCop1LoadStoreMnemonic(item.line);
-      if (item.line == "jal 0x0" || item.line == "jal\t0x0") {
-        item.line = "jal __callee_0";
-      }
-      item.delay_line = NormalizeCop1LoadStoreMnemonic(item.delay_line);
-    }
-    items.push_back(std::move(item));
+// Shared Pass 1 matcher for relocation-free GAS macros (`M_TRUNCWS`/`M_TRUNCWD`,
+// `M_DIV_3`/`M_REM_3`, `M_DIVU_3`/`M_REMU_3`, 3-word `li.s`, optional MIPS I
+// paired `l.d`/`s.d`, and 2-word `li`/`li.s`).
+bool TryCollapseRelocFreePass1Macro(
+    absl::Span<const AsmItem> raw_items, size_t i,
+    const absl::btree_map<size_t, const Stage0Relocation*>* reloc_by_word,
+    bool collapse_mips1_fp_double_pair, bool restrict_sched1_li_to_at, AsmItem* out_item,
+    size_t* out_consumed) {
+  const AsmItem& item = raw_items[i];
+  std::string trunc_macro_asm;
+  size_t trunc_consumed = 0;
+  if (TryCollapseMips1TruncMacroItems(raw_items, i, reloc_by_word, &trunc_macro_asm,
+                                      &trunc_consumed)) {
+    *out_item = item;
+    out_item->line = std::move(trunc_macro_asm);
+    out_item->unswapped_from_branch = false;
+    out_item->preceded_by_active_hazard = false;
+    *out_consumed = trunc_consumed;
+    return true;
   }
 
-  // Pass 2: collapse 2/3/4-instruction GAS symbolic macros (`lui $<tempreg>,0x0`
+  // 11-word signed `div`/`rem` (`M_DIV_3` / `M_REM_3`) spanning 10 `AsmItem`s:
+  if (i + 9 < raw_items.size() && IsNopDelayBranchOrReorder(raw_items[i + 1]) &&
+      raw_items[i + 2].kind == AsmItemKind::kReorderInsn && raw_items[i + 2].word == 0x0007000du &&
+      raw_items[i + 3].kind == AsmItemKind::kLabel &&
+      raw_items[i + 4].kind == AsmItemKind::kReorderInsn &&
+      raw_items[i + 5].kind == AsmItemKind::kNoreorderBranchSeq &&
+      IsNopDelayBranchOrReorder(raw_items[i + 6]) &&
+      raw_items[i + 7].kind == AsmItemKind::kReorderInsn && raw_items[i + 7].word == 0x0006000du &&
+      raw_items[i + 8].kind == AsmItemKind::kLabel &&
+      raw_items[i + 9].kind == AsmItemKind::kReorderInsn) {
+    const uint32_t macro11[11] = {
+        item.word,
+        raw_items[i + 1].word,
+        0x00000000u,
+        raw_items[i + 2].word,
+        raw_items[i + 4].word,
+        raw_items[i + 5].word,
+        raw_items[i + 5].delay_word,
+        raw_items[i + 6].word,
+        0x00000000u,
+        raw_items[i + 7].word,
+        raw_items[i + 9].word,
+    };
+    const std::string macro_asm = InvertGasMacro(macro11);
+    if (!macro_asm.empty()) {
+      *out_item = item;
+      out_item->line = macro_asm;
+      out_item->unswapped_from_branch = false;
+      out_item->preceded_by_active_hazard = false;
+      *out_consumed = 10;
+      return true;
+    }
+  }
+
+  // 5-word unsigned `divu`/`remu` (`M_DIVU_3` / `M_REMU_3`) spanning 5 `AsmItem`s:
+  if (i + 4 < raw_items.size() && IsNopDelayBranchOrReorder(raw_items[i + 1]) &&
+      raw_items[i + 2].kind == AsmItemKind::kReorderInsn && raw_items[i + 2].word == 0x0007000du &&
+      raw_items[i + 3].kind == AsmItemKind::kLabel &&
+      raw_items[i + 4].kind == AsmItemKind::kReorderInsn) {
+    const uint32_t macro5[5] = {
+        item.word, raw_items[i + 1].word, 0x00000000u, raw_items[i + 2].word, raw_items[i + 4].word,
+    };
+    const std::string macro_asm = InvertGasMacro(macro5);
+    if (!macro_asm.empty()) {
+      *out_item = item;
+      out_item->line = macro_asm;
+      out_item->unswapped_from_branch = false;
+      out_item->preceded_by_active_hazard = false;
+      *out_consumed = 5;
+      return true;
+    }
+  }
+
+  auto has_reloc = [&](size_t idx) -> bool {
+    return reloc_by_word != nullptr && reloc_by_word->contains(raw_items[idx].word_index);
+  };
+
+  if (i + 2 < raw_items.size() && raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
+      raw_items[i + 2].kind == AsmItemKind::kReorderInsn && !IsBranchOrJumpWord(item.word) &&
+      !IsBranchOrJumpWord(raw_items[i + 1].word) && !IsBranchOrJumpWord(raw_items[i + 2].word) &&
+      !has_reloc(i) && !has_reloc(i + 1) && !has_reloc(i + 2)) {
+    const uint32_t triple[3] = {item.word, raw_items[i + 1].word, raw_items[i + 2].word};
+    const std::string macro_asm = InvertGasMacro(triple);
+    if (!macro_asm.empty() && absl::StartsWith(macro_asm, "li.s ")) {
+      *out_item = item;
+      out_item->line = macro_asm;
+      out_item->unswapped_from_branch = false;
+      *out_consumed = 3;
+      return true;
+    }
+  }
+
+  if (i + 1 < raw_items.size() && raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
+      !IsBranchOrJumpWord(item.word) && !IsBranchOrJumpWord(raw_items[i + 1].word) &&
+      !has_reloc(i) && !has_reloc(i + 1)) {
+    if (collapse_mips1_fp_double_pair) {
+      if (std::string pair_fp =
+              TryFormatMips1RelocFreeFpDoublePair(item.word, raw_items[i + 1].word);
+          !pair_fp.empty()) {
+        *out_item = item;
+        out_item->line = std::move(pair_fp);
+        out_item->unswapped_from_branch = false;
+        *out_consumed = 2;
+        return true;
+      }
+    }
+    const uint32_t pair[2] = {item.word, raw_items[i + 1].word};
+    const std::string macro_asm = InvertGasMacro(pair);
+    const bool is_li_int =
+        absl::StartsWith(macro_asm, "li ") || absl::StartsWith(macro_asm, "li\t");
+    if (!macro_asm.empty() && ((is_li_int && (!restrict_sched1_li_to_at || Rt(item.word) == 1u)) ||
+                               absl::StartsWith(macro_asm, "li.s "))) {
+      *out_item = item;
+      out_item->line = macro_asm;
+      out_item->unswapped_from_branch = false;
+      *out_consumed = 2;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+std::vector<AsmItem> CollapsePureWordPass2SymbolicMacros(absl::Span<const AsmItem> items) {
+  // Collapse 2/3/4-instruction GAS symbolic macros (`lui $<tempreg>,0x0`
   // followed by symbolic load/store or `daddiu`/`addiu` for `la`).
   std::vector<AsmItem> collapsed;
   collapsed.reserve(items.size());
@@ -1267,10 +1274,7 @@ std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmIt
     if (item.kind == AsmItemKind::kReorderInsn) {
       const int tempreg = ParseLuiZeroReg(item.line);
       if (tempreg >= 1) {
-        // 1) 3-instruction (or 4-instruction paired `l.d`/`s.d`) indexed symbolic load/store:
-        //    `lui $<tempreg>,0x0`
-        //    `addu/daddu $<tempreg>,$<tempreg>,$<breg>`
-        //    `<memop> <reg>,<off>($<tempreg>)`
+        // 1) 3-instruction (or 4-instruction paired `l.d`/`s.d`) indexed symbolic load/store.
         int base_reg = -1;
         if (i + 2 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn &&
             items[i + 2].kind == AsmItemKind::kReorderInsn &&
@@ -1296,9 +1300,7 @@ std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmIt
           }
         }
 
-        // 2) 2-instruction (or 3-instruction paired `l.d`/`s.d`) absolute symbolic load/store:
-        //    `lui $<tempreg>,0x0`
-        //    `<memop> <reg>,<off>($<tempreg>)`
+        // 2) 2-instruction (or 3-instruction paired `l.d`/`s.d`) absolute symbolic load/store.
         if (i + 1 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn) {
           std::string mnem;
           std::string reg;
@@ -1320,9 +1322,7 @@ std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmIt
             continue;
           }
 
-          // 3) 2-instruction `la $<tempreg>,__sym_0+<off>` (`M_LA_AB`):
-          //    `lui $<tempreg>,0x0`
-          //    `daddiu/addiu $<tempreg>,$<tempreg>,<off>`
+          // 3) 2-instruction `la $<tempreg>,__sym_0+<off>` (`M_LA_AB`).
           int32_t la_off = 0;
           if (ParseSameRegAddiuOffset(items[i + 1].line, tempreg, &la_off)) {
             item.line = absl::StrFormat("la $%d,%s", tempreg, FormatSymOffset(la_off));
@@ -1336,10 +1336,13 @@ std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmIt
     }
     collapsed.push_back(std::move(item));
   }
+  return collapsed;
+}
 
-  // Pass 3: flatten into assembly lines, emitting any remaining non-hazard,
-  // non-multi-line un-swapped `[delay_item, branch_item]` pairs as
-  // `.set noreorder` `SEQUENCE`s.
+// Shared Pass 3: flatten collapsed `AsmItem`s into assembly lines, preserving
+// `.set noreorder` branch sequences and un-swapped `[delay_item, branch_item]`
+// pairs.
+std::vector<std::string> FlattenCollapsedAsmItems(absl::Span<const AsmItem> collapsed) {
   std::vector<std::string> lines;
   lines.reserve(collapsed.size() * 2);
   for (size_t i = 0; i < collapsed.size(); ++i) {
@@ -1380,27 +1383,71 @@ std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmIt
 
     lines.push_back(item.line);
   }
-
   return lines;
 }
 
-std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
-    const Stage0FunctionInput& stage0_input, std::vector<Stage0JumpTable>* out_jump_tables,
-    std::vector<Stage0ConstantPoolEntry>* out_constant_pool) {
-  std::vector<Stage0JumpTable> norm_jts = stage0_input.jump_tables;
-  std::vector<Stage0ConstantPoolEntry> norm_cps = stage0_input.constant_pool;
+struct LinkedRomSymTarget {
+  std::string symbol_name;
+  int64_t addend = 0;
+  bool is_literal_sec = false;
+};
 
-  if (stage0_input.base_vram == 0u || !stage0_input.relocations.empty()) {
-    if (out_jump_tables != nullptr) {
-      *out_jump_tables = std::move(norm_jts);
+struct LinkedRomSizedRange {
+  uint32_t start_vram = 0;
+  uint32_t end_vram = 0;
+  std::string symbol_name;
+};
+
+struct LinkedRomSymbolIndex {
+  absl::btree_map<uint32_t, LinkedRomSymTarget> exact_targets;
+  absl::btree_map<uint32_t, std::vector<size_t>> vram_to_jt_indices;
+  std::vector<LinkedRomSizedRange> sized_ranges;
+
+  bool ResolveAddress(uint32_t addr, LinkedRomSymTarget* out) const {
+    if (const auto it = exact_targets.find(addr); it != exact_targets.end()) {
+      *out = it->second;
+      return true;
     }
-    if (out_constant_pool != nullptr) {
-      *out_constant_pool = std::move(norm_cps);
+    for (const LinkedRomSizedRange& r : sized_ranges) {
+      if (addr >= r.start_vram && addr < r.end_vram) {
+        *out = LinkedRomSymTarget{
+            .symbol_name = r.symbol_name,
+            .addend = static_cast<int64_t>(addr - r.start_vram),
+            .is_literal_sec = false,
+        };
+        return true;
+      }
     }
-    return stage0_input.relocations;
+    return false;
   }
+};
 
-  absl::flat_hash_set<std::string> used_sym_names;
+struct LinkedRomHiDef {
+  size_t lui_word_index = 0;
+  uint16_t hi16 = 0;
+  bool is_indexed = false;
+  bool operator==(const LinkedRomHiDef& other) const {
+    return lui_word_index == other.lui_word_index && hi16 == other.hi16 &&
+           is_indexed == other.is_indexed;
+  }
+};
+
+struct LinkedRomGprLattice {
+  bool has_non_hi_def = false;
+  std::vector<LinkedRomHiDef> hi_defs;
+  std::vector<size_t> jt_indices;
+};
+
+struct LinkedRomWordInState {
+  bool reachable = false;
+  bool gp_intact = false;
+  std::array<LinkedRomGprLattice, 32> regs;
+};
+
+void NormalizeLinkedRomTablesAndPools(const Stage0FunctionInput& stage0_input,
+                                      std::vector<Stage0JumpTable>* norm_jts,
+                                      std::vector<Stage0ConstantPoolEntry>* norm_cps) {
+  absl::btree_set<std::string, std::less<>> used_sym_names;
   for (const auto& [vram, sym] : stage0_input.vram_to_symbol) {
     (void)vram;
     if (!sym.empty()) {
@@ -1408,11 +1455,11 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
     }
   }
 
-  for (size_t i = 0; i < norm_jts.size(); ++i) {
-    if (norm_jts[i].label_name.empty() || used_sym_names.contains(norm_jts[i].label_name)) {
-      norm_jts[i].label_name = absl::StrFormat("__jt_%zu", i);
+  for (size_t i = 0; i < norm_jts->size(); ++i) {
+    if ((*norm_jts)[i].label_name.empty() || used_sym_names.contains((*norm_jts)[i].label_name)) {
+      (*norm_jts)[i].label_name = absl::StrFormat("__jt_%zu", i);
     }
-    used_sym_names.insert(norm_jts[i].label_name);
+    used_sym_names.insert((*norm_jts)[i].label_name);
   }
 
   auto parse_lc_num = [](std::string_view label, int* out_num) -> bool {
@@ -1428,7 +1475,7 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
 
   int next_lc_num = 0;
   int next_lit_num = 0;
-  for (const Stage0ConstantPoolEntry& cp : norm_cps) {
+  for (const Stage0ConstantPoolEntry& cp : *norm_cps) {
     int lc = -1;
     if (parse_lc_num(cp.label_name, &lc)) {
       next_lc_num = std::max(next_lc_num, lc + 1);
@@ -1439,7 +1486,7 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
       }
     }
   }
-  for (Stage0ConstantPoolEntry& cp : norm_cps) {
+  for (Stage0ConstantPoolEntry& cp : *norm_cps) {
     const bool is_lit_sec = (cp.section_name == ".lit4" || cp.section_name == ".lit8");
     int lc = -1;
     if (is_lit_sec) {
@@ -1457,18 +1504,11 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
     }
     used_sym_names.insert(cp.label_name);
   }
+}
 
+absl::Span<const uint32_t> SelectLinkedRomActiveWords(const Stage0FunctionInput& stage0_input,
+                                                      absl::Span<const Stage0JumpTable> norm_jts) {
   const absl::Span<const uint32_t> full_words(stage0_input.machine_words);
-  if (full_words.empty()) {
-    if (out_jump_tables != nullptr) {
-      *out_jump_tables = std::move(norm_jts);
-    }
-    if (out_constant_pool != nullptr) {
-      *out_constant_pool = std::move(norm_cps);
-    }
-    return {};
-  }
-
   absl::Span<const uint32_t> words = StripSectionAlignmentPadding(full_words);
   bool keep_full = false;
   for (const Stage0JumpTable& jt : norm_jts) {
@@ -1499,23 +1539,18 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
       }
     }
   }
-  if (keep_full) {
-    words = full_words;
-  }
-  const size_t num_words = words.size();
+  return keep_full ? full_words : words;
+}
 
-  struct ResolvedSymTarget {
-    std::string symbol_name;
-    int64_t addend = 0;
-    bool is_literal_sec = false;
-  };
-  absl::flat_hash_map<uint32_t, ResolvedSymTarget> exact_targets;
-  absl::flat_hash_map<uint32_t, std::vector<size_t>> vram_to_jt_indices;
+LinkedRomSymbolIndex BuildLinkedRomSymbolIndex(const Stage0FunctionInput& stage0_input,
+                                               absl::Span<const Stage0JumpTable> norm_jts,
+                                               absl::Span<const Stage0ConstantPoolEntry> norm_cps) {
+  LinkedRomSymbolIndex index;
   for (size_t jt_idx = 0; jt_idx < norm_jts.size(); ++jt_idx) {
     const Stage0JumpTable& jt = norm_jts[jt_idx];
     if (jt.table_vram != 0u) {
-      vram_to_jt_indices[jt.table_vram].push_back(jt_idx);
-      exact_targets[jt.table_vram] = ResolvedSymTarget{
+      index.vram_to_jt_indices[jt.table_vram].push_back(jt_idx);
+      index.exact_targets[jt.table_vram] = LinkedRomSymTarget{
           .symbol_name = jt.label_name,
           .addend = 0,
           .is_literal_sec = false,
@@ -1525,36 +1560,30 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
   for (const Stage0ConstantPoolEntry& cp : norm_cps) {
     if (cp.entry_vram != 0u) {
       const bool is_lit = (cp.section_name == ".lit4" || cp.section_name == ".lit8");
-      exact_targets[cp.entry_vram] = ResolvedSymTarget{
+      index.exact_targets[cp.entry_vram] = LinkedRomSymTarget{
           .symbol_name = cp.label_name,
           .addend = 0,
           .is_literal_sec = is_lit,
       };
       if (cp.byte_size == 8u || cp.words.size() == 2u) {
-        exact_targets.try_emplace(cp.entry_vram + 4u, ResolvedSymTarget{
-                                                          .symbol_name = cp.label_name,
-                                                          .addend = 4,
-                                                          .is_literal_sec = is_lit,
-                                                      });
+        index.exact_targets.try_emplace(cp.entry_vram + 4u, LinkedRomSymTarget{
+                                                                .symbol_name = cp.label_name,
+                                                                .addend = 4,
+                                                                .is_literal_sec = is_lit,
+                                                            });
       }
     }
   }
   for (const auto& [sym_vram, sym_name] : stage0_input.vram_to_symbol) {
     if (!sym_name.empty()) {
-      exact_targets.try_emplace(sym_vram, ResolvedSymTarget{
-                                              .symbol_name = sym_name,
-                                              .addend = 0,
-                                              .is_literal_sec = false,
-                                          });
+      index.exact_targets.try_emplace(sym_vram, LinkedRomSymTarget{
+                                                    .symbol_name = sym_name,
+                                                    .addend = 0,
+                                                    .is_literal_sec = false,
+                                                });
     }
   }
 
-  struct SizedSymRange {
-    uint32_t start_vram = 0;
-    uint32_t end_vram = 0;
-    std::string symbol_name;
-  };
-  std::vector<SizedSymRange> sized_ranges;
   for (const auto& [sym_vram, byte_size] : stage0_input.vram_to_symbol_size) {
     if (byte_size == 0u) {
       continue;
@@ -1565,275 +1594,246 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
     }
     const uint64_t end64 = static_cast<uint64_t>(sym_vram) + static_cast<uint64_t>(byte_size);
     const uint32_t end_vram = end64 > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(end64);
-    sized_ranges.push_back(SizedSymRange{
+    index.sized_ranges.push_back(LinkedRomSizedRange{
         .start_vram = sym_vram,
         .end_vram = end_vram,
         .symbol_name = sym_it->second,
     });
   }
-  std::sort(
-      sized_ranges.begin(), sized_ranges.end(),
-      [](const SizedSymRange& a, const SizedSymRange& b) { return a.start_vram < b.start_vram; });
+  std::sort(index.sized_ranges.begin(), index.sized_ranges.end(),
+            [](const LinkedRomSizedRange& a, const LinkedRomSizedRange& b) {
+              return a.start_vram < b.start_vram;
+            });
+  return index;
+}
 
-  auto resolve_address = [&](uint32_t addr, ResolvedSymTarget* out) -> bool {
-    if (const auto it = exact_targets.find(addr); it != exact_targets.end()) {
-      *out = it->second;
-      return true;
+void AppendUniqueJumpTables(const std::vector<size_t>& src, std::vector<size_t>* dst) {
+  for (size_t jt_idx : src) {
+    if (std::find(dst->begin(), dst->end(), jt_idx) == dst->end()) {
+      dst->push_back(jt_idx);
     }
-    for (const SizedSymRange& r : sized_ranges) {
-      if (addr >= r.start_vram && addr < r.end_vram) {
-        *out = ResolvedSymTarget{
-            .symbol_name = r.symbol_name,
-            .addend = static_cast<int64_t>(addr - r.start_vram),
-            .is_literal_sec = false,
-        };
-        return true;
+  }
+}
+
+void KillLinkedRomGpr(LinkedRomWordInState* st, uint32_t reg) {
+  if (reg == 0u || reg >= 32u) {
+    return;
+  }
+  st->regs[reg].has_non_hi_def = true;
+  st->regs[reg].hi_defs.clear();
+  st->regs[reg].jt_indices.clear();
+  if (reg == 28u) {
+    st->gp_intact = false;
+  }
+}
+
+void ExecLinkedRomDataflowWord(
+    uint32_t w, size_t w_idx, uint32_t gp_vram,
+    const absl::btree_map<uint32_t, std::vector<size_t>>& vram_to_jt_indices,
+    LinkedRomWordInState* st) {
+  const uint32_t op = Opcode(w);
+  if (op == 0x0fu && Rs(w) == 0u) {
+    const uint32_t rt = Rt(w);
+    if (rt != 0u) {
+      st->regs[rt].has_non_hi_def = false;
+      st->regs[rt].hi_defs = {LinkedRomHiDef{
+          .lui_word_index = w_idx,
+          .hi16 = static_cast<uint16_t>(Uimm16(w)),
+          .is_indexed = false,
+      }};
+      st->regs[rt].jt_indices.clear();
+      if (rt == 28u) {
+        st->gp_intact = false;
       }
     }
-    return false;
-  };
+    return;
+  }
 
-  struct HiDef {
-    size_t lui_word_index = 0;
-    uint16_t hi16 = 0;
-    bool is_indexed = false;
-    bool operator==(const HiDef& other) const {
-      return lui_word_index == other.lui_word_index && hi16 == other.hi16 &&
-             is_indexed == other.is_indexed;
-    }
-  };
-  struct GprLattice {
-    bool has_non_hi_def = false;
-    std::vector<HiDef> hi_defs;
-    std::vector<size_t> jt_indices;
-  };
-  struct WordInState {
-    bool reachable = false;
-    bool gp_intact = false;
-    std::array<GprLattice, 32> regs;
-  };
-
-  auto append_unique_jts = [](const std::vector<size_t>& src, std::vector<size_t>* dst) {
-    for (size_t jt_idx : src) {
-      if (std::find(dst->begin(), dst->end(), jt_idx) == dst->end()) {
-        dst->push_back(jt_idx);
-      }
-    }
-  };
-
-  auto kill_gpr = [](WordInState* st, uint32_t reg) {
-    if (reg == 0u || reg >= 32u) {
-      return;
-    }
-    st->regs[reg].has_non_hi_def = true;
-    st->regs[reg].hi_defs.clear();
-    st->regs[reg].jt_indices.clear();
-    if (reg == 28u) {
-      st->gp_intact = false;
-    }
-  };
-
-  auto exec_word = [&](uint32_t w, size_t w_idx, WordInState* st) {
-    const uint32_t op = Opcode(w);
-    if (op == 0x0fu && Rs(w) == 0u) {
-      const uint32_t rt = Rt(w);
-      if (rt != 0u) {
-        st->regs[rt].has_non_hi_def = false;
-        st->regs[rt].hi_defs = {HiDef{
-            .lui_word_index = w_idx,
-            .hi16 = static_cast<uint16_t>(Uimm16(w)),
-            .is_indexed = false,
-        }};
-        st->regs[rt].jt_indices.clear();
-        if (rt == 28u) {
-          st->gp_intact = false;
+  if (op == 0x00u && Sa(w) == 0u) {
+    const uint32_t funct = Funct(w);
+    const uint32_t rs = Rs(w);
+    const uint32_t rt = Rt(w);
+    const uint32_t rd = Rd(w);
+    if ((funct == 0x21u || funct == 0x2du || funct == 0x25u) && (rs == 0u || rt == 0u)) {
+      if (rd != 0u) {
+        const uint32_t src = (rs != 0u) ? rs : rt;
+        if (src == 0u) {
+          KillLinkedRomGpr(st, rd);
+        } else {
+          st->regs[rd] = st->regs[src];
+          if (rd == 28u && src != 28u) {
+            st->gp_intact = false;
+          }
         }
       }
       return;
     }
-
-    if (op == 0x00u && Sa(w) == 0u) {
-      const uint32_t funct = Funct(w);
-      const uint32_t rs = Rs(w);
-      const uint32_t rt = Rt(w);
-      const uint32_t rd = Rd(w);
-      if ((funct == 0x21u || funct == 0x2du || funct == 0x25u) && (rs == 0u || rt == 0u)) {
-        if (rd != 0u) {
-          const uint32_t src = (rs != 0u) ? rs : rt;
-          if (src == 0u) {
-            kill_gpr(st, rd);
-          } else {
-            st->regs[rd] = st->regs[src];
-            if (rd == 28u && src != 28u) {
-              st->gp_intact = false;
-            }
+    if ((funct == 0x21u || funct == 0x2du) && rs != 0u && rt != 0u) {
+      if (rd != 0u) {
+        const bool rs_has_jt = !st->regs[rs].jt_indices.empty();
+        const bool rt_has_jt = !st->regs[rt].jt_indices.empty();
+        const bool rs_is_hi = !st->regs[rs].has_non_hi_def && !st->regs[rs].hi_defs.empty();
+        const bool rt_is_hi = !st->regs[rt].has_non_hi_def && !st->regs[rt].hi_defs.empty();
+        if (rs != rt && (rs_has_jt != rt_has_jt)) {
+          std::vector<size_t> next_jts =
+              rs_has_jt ? st->regs[rs].jt_indices : st->regs[rt].jt_indices;
+          KillLinkedRomGpr(st, rd);
+          st->regs[rd].jt_indices = std::move(next_jts);
+        } else if (rs != rt && (rs_is_hi != rt_is_hi)) {
+          const LinkedRomGprLattice& hi_src = rs_is_hi ? st->regs[rs] : st->regs[rt];
+          std::vector<LinkedRomHiDef> indexed_defs = hi_src.hi_defs;
+          for (LinkedRomHiDef& d : indexed_defs) {
+            d.is_indexed = true;
           }
-        }
-        return;
-      }
-      if ((funct == 0x21u || funct == 0x2du) && rs != 0u && rt != 0u) {
-        if (rd != 0u) {
-          const bool rs_has_jt = !st->regs[rs].jt_indices.empty();
-          const bool rt_has_jt = !st->regs[rt].jt_indices.empty();
-          const bool rs_is_hi = !st->regs[rs].has_non_hi_def && !st->regs[rs].hi_defs.empty();
-          const bool rt_is_hi = !st->regs[rt].has_non_hi_def && !st->regs[rt].hi_defs.empty();
-          if (rs != rt && (rs_has_jt != rt_has_jt)) {
-            std::vector<size_t> next_jts =
-                rs_has_jt ? st->regs[rs].jt_indices : st->regs[rt].jt_indices;
-            kill_gpr(st, rd);
-            st->regs[rd].jt_indices = std::move(next_jts);
-          } else if (rs != rt && (rs_is_hi != rt_is_hi)) {
-            const GprLattice& hi_src = rs_is_hi ? st->regs[rs] : st->regs[rt];
-            std::vector<HiDef> indexed_defs = hi_src.hi_defs;
-            for (HiDef& d : indexed_defs) {
-              d.is_indexed = true;
-            }
-            st->regs[rd].has_non_hi_def = false;
-            st->regs[rd].hi_defs = std::move(indexed_defs);
-            st->regs[rd].jt_indices.clear();
-            if (rd == 28u) {
-              st->gp_intact = false;
-            }
-          } else {
-            kill_gpr(st, rd);
+          st->regs[rd].has_non_hi_def = false;
+          st->regs[rd].hi_defs = std::move(indexed_defs);
+          st->regs[rd].jt_indices.clear();
+          if (rd == 28u) {
+            st->gp_intact = false;
           }
+        } else {
+          KillLinkedRomGpr(st, rd);
         }
-        return;
-      }
-    }
-
-    if (op == 0x09u || op == 0x19u) {
-      const uint32_t rs = Rs(w);
-      const uint32_t rt = Rt(w);
-      const int16_t simm = Simm16(w);
-      std::vector<size_t> next_jts;
-      if (rs != 0u && rs != 28u && rs != 29u && !st->regs[rs].has_non_hi_def &&
-          !st->regs[rs].hi_defs.empty()) {
-        for (const HiDef& d : st->regs[rs].hi_defs) {
-          if (!d.is_indexed) {
-            const uint32_t addr = (static_cast<uint32_t>(d.hi16) << 16) +
-                                  static_cast<uint32_t>(static_cast<int32_t>(simm));
-            if (const auto jt_it = vram_to_jt_indices.find(addr);
-                jt_it != vram_to_jt_indices.end()) {
-              append_unique_jts(jt_it->second, &next_jts);
-            }
-          }
-        }
-      } else if (rs == 28u && st->gp_intact && stage0_input.gp_vram != 0u) {
-        const uint32_t addr =
-            stage0_input.gp_vram + static_cast<uint32_t>(static_cast<int32_t>(simm));
-        if (const auto jt_it = vram_to_jt_indices.find(addr); jt_it != vram_to_jt_indices.end()) {
-          append_unique_jts(jt_it->second, &next_jts);
-        }
-      } else if (rs != 0u && simm == 0 && !st->regs[rs].jt_indices.empty()) {
-        next_jts = st->regs[rs].jt_indices;
-      }
-      kill_gpr(st, rt);
-      if (rt != 0u && !next_jts.empty()) {
-        st->regs[rt].jt_indices = std::move(next_jts);
       }
       return;
     }
+  }
 
-    if (op == 0x23u || op == 0x27u || op == 0x37u) {
-      const uint32_t rs = Rs(w);
-      const uint32_t rt = Rt(w);
-      const int16_t simm = Simm16(w);
-      std::vector<size_t> next_jts;
-      if (rs != 0u && !st->regs[rs].jt_indices.empty()) {
-        next_jts = st->regs[rs].jt_indices;
-      } else if (rs != 0u && rs != 28u && rs != 29u && !st->regs[rs].has_non_hi_def &&
-                 !st->regs[rs].hi_defs.empty()) {
-        for (const HiDef& d : st->regs[rs].hi_defs) {
+  if (op == 0x09u || op == 0x19u) {
+    const uint32_t rs = Rs(w);
+    const uint32_t rt = Rt(w);
+    const int16_t simm = Simm16(w);
+    std::vector<size_t> next_jts;
+    if (rs != 0u && rs != 28u && rs != 29u && !st->regs[rs].has_non_hi_def &&
+        !st->regs[rs].hi_defs.empty()) {
+      for (const LinkedRomHiDef& d : st->regs[rs].hi_defs) {
+        if (!d.is_indexed) {
           const uint32_t addr = (static_cast<uint32_t>(d.hi16) << 16) +
                                 static_cast<uint32_t>(static_cast<int32_t>(simm));
           if (const auto jt_it = vram_to_jt_indices.find(addr); jt_it != vram_to_jt_indices.end()) {
-            append_unique_jts(jt_it->second, &next_jts);
+            AppendUniqueJumpTables(jt_it->second, &next_jts);
           }
         }
-      } else if (rs == 28u && st->gp_intact && stage0_input.gp_vram != 0u) {
-        const uint32_t addr =
-            stage0_input.gp_vram + static_cast<uint32_t>(static_cast<int32_t>(simm));
+      }
+    } else if (rs == 28u && st->gp_intact && gp_vram != 0u) {
+      const uint32_t addr = gp_vram + static_cast<uint32_t>(static_cast<int32_t>(simm));
+      if (const auto jt_it = vram_to_jt_indices.find(addr); jt_it != vram_to_jt_indices.end()) {
+        AppendUniqueJumpTables(jt_it->second, &next_jts);
+      }
+    } else if (rs != 0u && simm == 0 && !st->regs[rs].jt_indices.empty()) {
+      next_jts = st->regs[rs].jt_indices;
+    }
+    KillLinkedRomGpr(st, rt);
+    if (rt != 0u && !next_jts.empty()) {
+      st->regs[rt].jt_indices = std::move(next_jts);
+    }
+    return;
+  }
+
+  if (op == 0x23u || op == 0x27u || op == 0x37u) {
+    const uint32_t rs = Rs(w);
+    const uint32_t rt = Rt(w);
+    const int16_t simm = Simm16(w);
+    std::vector<size_t> next_jts;
+    if (rs != 0u && !st->regs[rs].jt_indices.empty()) {
+      next_jts = st->regs[rs].jt_indices;
+    } else if (rs != 0u && rs != 28u && rs != 29u && !st->regs[rs].has_non_hi_def &&
+               !st->regs[rs].hi_defs.empty()) {
+      for (const LinkedRomHiDef& d : st->regs[rs].hi_defs) {
+        const uint32_t addr = (static_cast<uint32_t>(d.hi16) << 16) +
+                              static_cast<uint32_t>(static_cast<int32_t>(simm));
         if (const auto jt_it = vram_to_jt_indices.find(addr); jt_it != vram_to_jt_indices.end()) {
-          append_unique_jts(jt_it->second, &next_jts);
+          AppendUniqueJumpTables(jt_it->second, &next_jts);
         }
       }
-      kill_gpr(st, rt);
-      if (rt != 0u && !next_jts.empty()) {
-        st->regs[rt].jt_indices = std::move(next_jts);
+    } else if (rs == 28u && st->gp_intact && gp_vram != 0u) {
+      const uint32_t addr = gp_vram + static_cast<uint32_t>(static_cast<int32_t>(simm));
+      if (const auto jt_it = vram_to_jt_indices.find(addr); jt_it != vram_to_jt_indices.end()) {
+        AppendUniqueJumpTables(jt_it->second, &next_jts);
       }
-      return;
     }
+    KillLinkedRomGpr(st, rt);
+    if (rt != 0u && !next_jts.empty()) {
+      st->regs[rt].jt_indices = std::move(next_jts);
+    }
+    return;
+  }
 
-    const uint32_t pinfo = GetInsnPinfo(w);
-    if ((pinfo & 0x00000001u) != 0u) {
-      kill_gpr(st, Rd(w));
-    }
-    if ((pinfo & 0x00000002u) != 0u) {
-      kill_gpr(st, Rt(w));
-    }
-    if ((pinfo & 0x01000000u) != 0u) {
-      kill_gpr(st, 31u);
-    }
-  };
+  const uint32_t pinfo = GetInsnPinfo(w);
+  if ((pinfo & kInsnWriteGprD) != 0u) {
+    KillLinkedRomGpr(st, Rd(w));
+  }
+  if ((pinfo & kInsnWriteGprT) != 0u) {
+    KillLinkedRomGpr(st, Rt(w));
+  }
+  if (InsnWritesGpr31(w, pinfo)) {
+    KillLinkedRomGpr(st, 31u);
+  }
+}
 
-  auto merge_state = [](const WordInState& src, WordInState* dst) -> bool {
-    if (!src.reachable) {
-      return false;
-    }
-    if (!dst->reachable) {
-      *dst = src;
-      return true;
-    }
-    bool changed = false;
-    if (dst->gp_intact && !src.gp_intact) {
-      dst->gp_intact = false;
+bool MergeLinkedRomWordState(const LinkedRomWordInState& src, LinkedRomWordInState* dst) {
+  if (!src.reachable) {
+    return false;
+  }
+  if (!dst->reachable) {
+    *dst = src;
+    return true;
+  }
+  bool changed = false;
+  if (dst->gp_intact && !src.gp_intact) {
+    dst->gp_intact = false;
+    changed = true;
+  }
+  for (size_t r = 1; r < 32; ++r) {
+    LinkedRomGprLattice& d_lat = dst->regs[r];
+    const LinkedRomGprLattice& s_lat = src.regs[r];
+    if (!d_lat.has_non_hi_def && s_lat.has_non_hi_def) {
+      d_lat.has_non_hi_def = true;
+      d_lat.hi_defs.clear();
       changed = true;
-    }
-    for (size_t r = 1; r < 32; ++r) {
-      GprLattice& d_lat = dst->regs[r];
-      const GprLattice& s_lat = src.regs[r];
-      if (!d_lat.has_non_hi_def && s_lat.has_non_hi_def) {
-        d_lat.has_non_hi_def = true;
-        d_lat.hi_defs.clear();
-        changed = true;
-      } else if (!d_lat.has_non_hi_def) {
-        for (const HiDef& def : s_lat.hi_defs) {
-          if (std::find(d_lat.hi_defs.begin(), d_lat.hi_defs.end(), def) == d_lat.hi_defs.end()) {
-            if (d_lat.hi_defs.size() < 16u) {
-              d_lat.hi_defs.push_back(def);
-              changed = true;
-            } else {
-              d_lat.has_non_hi_def = true;
-              d_lat.hi_defs.clear();
-              changed = true;
-              break;
-            }
+    } else if (!d_lat.has_non_hi_def) {
+      for (const LinkedRomHiDef& def : s_lat.hi_defs) {
+        if (std::find(d_lat.hi_defs.begin(), d_lat.hi_defs.end(), def) == d_lat.hi_defs.end()) {
+          if (d_lat.hi_defs.size() < 16u) {
+            d_lat.hi_defs.push_back(def);
+            changed = true;
+          } else {
+            d_lat.has_non_hi_def = true;
+            d_lat.hi_defs.clear();
+            changed = true;
+            break;
           }
         }
       }
-      for (size_t jt_idx : s_lat.jt_indices) {
-        if (std::find(d_lat.jt_indices.begin(), d_lat.jt_indices.end(), jt_idx) ==
-            d_lat.jt_indices.end()) {
-          d_lat.jt_indices.push_back(jt_idx);
-          changed = true;
-        }
+    }
+    for (size_t jt_idx : s_lat.jt_indices) {
+      if (std::find(d_lat.jt_indices.begin(), d_lat.jt_indices.end(), jt_idx) ==
+          d_lat.jt_indices.end()) {
+        d_lat.jt_indices.push_back(jt_idx);
+        changed = true;
       }
     }
-    return changed;
-  };
+  }
+  return changed;
+}
 
-  std::vector<std::optional<size_t>> delay_owner(num_words);
+std::vector<LinkedRomWordInState> RunLinkedRomHiLoForwardDataflow(
+    absl::Span<const uint32_t> words, const Stage0FunctionInput& stage0_input,
+    absl::Span<const Stage0JumpTable> norm_jts,
+    const absl::btree_map<uint32_t, std::vector<size_t>>& vram_to_jt_indices,
+    std::vector<std::optional<size_t>>* out_delay_owner) {
+  const size_t num_words = words.size();
+  out_delay_owner->assign(num_words, std::nullopt);
   for (size_t pc = 0; pc < num_words;) {
     if (IsBranchOrJumpWord(words[pc]) && pc + 1 < num_words) {
-      delay_owner[pc + 1] = pc;
+      (*out_delay_owner)[pc + 1] = pc;
       pc += 2;
     } else {
       ++pc;
     }
   }
 
-  std::vector<WordInState> in_state(num_words);
+  std::vector<LinkedRomWordInState> in_state(num_words);
   in_state[0].reachable = true;
   in_state[0].gp_intact = (stage0_input.gp_vram != 0u);
   for (size_t r = 1; r < 32; ++r) {
@@ -1845,8 +1845,9 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
   in_queue[0] = true;
   size_t q_head = 0;
 
-  auto propagate = [&](size_t target_pc, const WordInState& st) {
-    if (target_pc < num_words && merge_state(st, &in_state[target_pc]) && !in_queue[target_pc]) {
+  auto propagate = [&](size_t target_pc, const LinkedRomWordInState& st) {
+    if (target_pc < num_words && MergeLinkedRomWordState(st, &in_state[target_pc]) &&
+        !in_queue[target_pc]) {
       in_queue[target_pc] = true;
       worklist.push_back(target_pc);
     }
@@ -1865,53 +1866,56 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
       const uint32_t pinfo = GetInsnPinfo(w);
       const uint32_t op = Opcode(w);
 
-      if ((pinfo & 0x00080000u) != 0u) {
-        // `INSN_COND_BRANCH_LIKELY`: delay slot executes only on the taken edge.
-        WordInState taken_st = in_state[pc];
-        if ((pinfo & 0x01000000u) != 0u) {
-          kill_gpr(&taken_st, 31u);
+      if ((pinfo & kInsnCondBranchLikely) != 0u) {
+        // `INSN_COND_BRANCH_LIKELY` (`include/opcode/mips.h:220`): delay slot executes only
+        // on the taken edge.
+        LinkedRomWordInState taken_st = in_state[pc];
+        if (InsnWritesGpr31(w, pinfo)) {
+          KillLinkedRomGpr(&taken_st, 31u);
         }
-        exec_word(d_w, d_pc, &taken_st);
+        ExecLinkedRomDataflowWord(d_w, d_pc, stage0_input.gp_vram, vram_to_jt_indices, &taken_st);
         const int64_t target_pc = static_cast<int64_t>(pc) + 1 + static_cast<int64_t>(Simm16(w));
         if (target_pc >= 0 && static_cast<size_t>(target_pc) < num_words) {
           propagate(static_cast<size_t>(target_pc), taken_st);
         }
 
-        WordInState fall_st = in_state[pc];
-        if ((pinfo & 0x01000000u) != 0u) {
-          kill_gpr(&fall_st, 31u);
+        LinkedRomWordInState fall_st = in_state[pc];
+        if (InsnWritesGpr31(w, pinfo)) {
+          KillLinkedRomGpr(&fall_st, 31u);
         }
         propagate(pc + 2, fall_st);
-      } else if ((pinfo & 0x00040000u) != 0u) {
-        // `INSN_COND_BRANCH_DELAY`: delay slot executes on both edges.
-        WordInState after_d = in_state[pc];
-        if ((pinfo & 0x01000000u) != 0u) {
-          kill_gpr(&after_d, 31u);
+      } else if ((pinfo & kInsnCondBranchDelay) != 0u) {
+        // `INSN_COND_BRANCH_DELAY` (`include/opcode/mips.h:218`): delay slot executes on
+        // both edges.
+        LinkedRomWordInState after_d = in_state[pc];
+        if (InsnWritesGpr31(w, pinfo)) {
+          KillLinkedRomGpr(&after_d, 31u);
         }
-        exec_word(d_w, d_pc, &after_d);
+        ExecLinkedRomDataflowWord(d_w, d_pc, stage0_input.gp_vram, vram_to_jt_indices, &after_d);
         const int64_t target_pc = static_cast<int64_t>(pc) + 1 + static_cast<int64_t>(Simm16(w));
         if (target_pc >= 0 && static_cast<size_t>(target_pc) < num_words) {
           propagate(static_cast<size_t>(target_pc), after_d);
         }
         propagate(pc + 2, after_d);
       } else {
-        // `INSN_UNCOND_BRANCH_DELAY`: `jal`, `jalr`, `j`, `jr`.
+        // `INSN_UNCOND_BRANCH_DELAY` (`include/opcode/mips.h:216`): `jal`, `jalr`, `j`, `jr`.
         if (op == 0x03u || (op == 0x00u && Funct(w) == 0x09u)) {
-          WordInState after_call = in_state[pc];
-          kill_gpr(&after_call, op == 0x03u ? 31u : Rd(w));
-          exec_word(d_w, d_pc, &after_call);
+          LinkedRomWordInState after_call = in_state[pc];
+          KillLinkedRomGpr(&after_call, op == 0x03u ? 31u : Rd(w));
+          ExecLinkedRomDataflowWord(d_w, d_pc, stage0_input.gp_vram, vram_to_jt_indices,
+                                    &after_call);
           // Clobber MIPS O32/N32 caller-saved GPRs (`$1..$15`, `$24..$25`, `$31`),
           // preserving callee-saved `$s0..$s7` (`$16..$23`), `$gp`, `$sp`, `$fp`.
           for (uint32_t caller_reg = 1; caller_reg <= 15; ++caller_reg) {
-            kill_gpr(&after_call, caller_reg);
+            KillLinkedRomGpr(&after_call, caller_reg);
           }
-          kill_gpr(&after_call, 24u);
-          kill_gpr(&after_call, 25u);
-          kill_gpr(&after_call, 31u);
+          KillLinkedRomGpr(&after_call, 24u);
+          KillLinkedRomGpr(&after_call, 25u);
+          KillLinkedRomGpr(&after_call, 31u);
           propagate(pc + 2, after_call);
         } else if (op == 0x02u) {
-          WordInState after_d = in_state[pc];
-          exec_word(d_w, d_pc, &after_d);
+          LinkedRomWordInState after_d = in_state[pc];
+          ExecLinkedRomDataflowWord(d_w, d_pc, stage0_input.gp_vram, vram_to_jt_indices, &after_d);
           const uint32_t target_vram =
               (stage0_input.base_vram & 0xf0000000u) | ((w & 0x03ffffffu) << 2);
           if (target_vram >= stage0_input.base_vram &&
@@ -1921,8 +1925,8 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
           }
         } else if (op == 0x00u && Funct(w) == 0x08u && Rs(w) != 31u) {
           const std::vector<size_t> target_jts = in_state[pc].regs[Rs(w)].jt_indices;
-          WordInState after_d = in_state[pc];
-          exec_word(d_w, d_pc, &after_d);
+          LinkedRomWordInState after_d = in_state[pc];
+          ExecLinkedRomDataflowWord(d_w, d_pc, stage0_input.gp_vram, vram_to_jt_indices, &after_d);
           for (size_t jt_idx : target_jts) {
             if (jt_idx < norm_jts.size()) {
               for (size_t target_pc : norm_jts[jt_idx].target_word_indices) {
@@ -1933,12 +1937,18 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
         }
       }
     } else {
-      WordInState next_st = in_state[pc];
-      exec_word(w, pc, &next_st);
+      LinkedRomWordInState next_st = in_state[pc];
+      ExecLinkedRomDataflowWord(w, pc, stage0_input.gp_vram, vram_to_jt_indices, &next_st);
       propagate(pc + 1, next_st);
     }
   }
+  return in_state;
+}
 
+std::vector<Stage0Relocation> CollectAndEmitLinkedRomRelocations(
+    absl::Span<const uint32_t> words, const Stage0FunctionInput& stage0_input,
+    const LinkedRomSymbolIndex& sym_index, const std::vector<LinkedRomWordInState>& in_state,
+    const std::vector<std::optional<size_t>>& delay_owner) {
   auto is_mem_lo_opcode = [](uint32_t op) -> bool {
     return (op >= 0x20u && op <= 0x2eu) || op == 0x31u || op == 0x35u || op == 0x37u ||
            op == 0x39u || op == 0x3du || op == 0x3fu;
@@ -1952,11 +1962,12 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
     bool is_gp_rel = false;
     std::vector<size_t> lui_word_indices;
     bool resolved = false;
-    ResolvedSymTarget target;
+    LinkedRomSymTarget target;
   };
   std::vector<CandidateAccess> candidates;
-  absl::flat_hash_set<uint32_t> resolved_mem_addrs;
+  absl::btree_set<uint32_t> resolved_mem_addrs;
 
+  const size_t num_words = words.size();
   for (size_t w_idx = 0; w_idx < num_words; ++w_idx) {
     const uint32_t w = words[w_idx];
     if (IsBranchOrJumpWord(w)) {
@@ -1969,21 +1980,21 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
       continue;
     }
 
-    WordInState eff_state = in_state[w_idx];
+    LinkedRomWordInState eff_state = in_state[w_idx];
     if (delay_owner[w_idx].has_value()) {
       const size_t br_pc = *delay_owner[w_idx];
       if (in_state[br_pc].reachable) {
-        WordInState br_st = in_state[br_pc];
+        LinkedRomWordInState br_st = in_state[br_pc];
         const uint32_t br_w = words[br_pc];
         const uint32_t br_op = Opcode(br_w);
         if (br_op == 0x03u) {
-          kill_gpr(&br_st, 31u);
+          KillLinkedRomGpr(&br_st, 31u);
         } else if (br_op == 0x00u && Funct(br_w) == 0x09u) {
-          kill_gpr(&br_st, Rd(br_w));
-        } else if ((GetInsnPinfo(br_w) & 0x01000000u) != 0u) {
-          kill_gpr(&br_st, 31u);
+          KillLinkedRomGpr(&br_st, Rd(br_w));
+        } else if (InsnWritesGpr31(br_w, GetInsnPinfo(br_w))) {
+          KillLinkedRomGpr(&br_st, 31u);
         }
-        merge_state(br_st, &eff_state);
+        MergeLinkedRomWordState(br_st, &eff_state);
       }
     }
     if (!eff_state.reachable) {
@@ -1998,7 +2009,7 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
       cand.full_addr = stage0_input.gp_vram + static_cast<uint32_t>(static_cast<int32_t>(simm));
       cand.is_mem = is_mem;
       cand.is_gp_rel = true;
-      if (resolve_address(cand.full_addr, &cand.target)) {
+      if (sym_index.ResolveAddress(cand.full_addr, &cand.target)) {
         cand.resolved = true;
         if (is_mem) {
           resolved_mem_addrs.insert(cand.full_addr);
@@ -2006,13 +2017,13 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
       }
       candidates.push_back(std::move(cand));
     } else if (rs != 0u && rs != 28u && rs != 29u) {
-      const GprLattice& lat = eff_state.regs[rs];
+      const LinkedRomGprLattice& lat = eff_state.regs[rs];
       if (lat.has_non_hi_def || lat.hi_defs.empty()) {
         continue;
       }
       const uint16_t common_hi16 = lat.hi_defs[0].hi16;
       bool all_agree = true;
-      for (const HiDef& d : lat.hi_defs) {
+      for (const LinkedRomHiDef& d : lat.hi_defs) {
         if (d.hi16 != common_hi16 || (is_addiu && d.is_indexed)) {
           all_agree = false;
           break;
@@ -2027,10 +2038,10 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
                        static_cast<uint32_t>(static_cast<int32_t>(simm));
       cand.is_mem = is_mem;
       cand.is_gp_rel = false;
-      for (const HiDef& d : lat.hi_defs) {
+      for (const LinkedRomHiDef& d : lat.hi_defs) {
         cand.lui_word_indices.push_back(d.lui_word_index);
       }
-      if (resolve_address(cand.full_addr, &cand.target)) {
+      if (sym_index.ResolveAddress(cand.full_addr, &cand.target)) {
         cand.resolved = true;
         if (is_mem) {
           resolved_mem_addrs.insert(cand.full_addr);
@@ -2055,7 +2066,7 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
     const auto sym_it = stage0_input.vram_to_symbol.find(base_addr);
     if (sym_it != stage0_input.vram_to_symbol.end() && !sym_it->second.empty()) {
       cand.resolved = true;
-      cand.target = ResolvedSymTarget{
+      cand.target = LinkedRomSymTarget{
           .symbol_name = sym_it->second,
           .addend = 4,
           .is_literal_sec = false,
@@ -2065,10 +2076,10 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
 
   struct LuiUser {
     size_t word_index = 0;
-    ResolvedSymTarget target;
+    LinkedRomSymTarget target;
   };
   std::vector<Stage0Relocation> relocs;
-  absl::flat_hash_map<size_t, std::vector<LuiUser>> lui_users;
+  absl::btree_map<size_t, std::vector<LuiUser>> lui_users;
   for (const CandidateAccess& cand : candidates) {
     if (!cand.resolved) {
       continue;
@@ -2126,6 +2137,589 @@ std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
                    [](const Stage0Relocation& a, const Stage0Relocation& b) {
                      return a.word_index < b.word_index;
                    });
+  return relocs;
+}
+
+struct Stage0MacroCollapseContext {
+  const Stage0FunctionInput* stage0_input = nullptr;
+  bool is_linked_rom = false;
+  int mips_isa = 3;
+  bool runs_sched1 = false;
+  absl::btree_map<size_t, const Stage0Relocation*> reloc_by_word;
+  absl::btree_map<std::string, std::string, std::less<>> jt_sym_to_label;
+  absl::btree_map<std::string, const Stage0ConstantPoolEntry*, std::less<>> cp_by_label;
+
+  std::string MapSymbol(std::string_view sym) const {
+    if (auto it = jt_sym_to_label.find(sym); it != jt_sym_to_label.end()) {
+      return it->second;
+    }
+    return std::string(sym);
+  }
+
+  std::string FormatSymAddend(std::string_view sym, int64_t addend) const {
+    const std::string base = MapSymbol(sym);
+    if (addend == 0) {
+      return base;
+    }
+    if (addend > 0) {
+      return absl::StrFormat("%s+%d", base, static_cast<int32_t>(addend));
+    }
+    return absl::StrFormat("%s%d", base, static_cast<int32_t>(addend));
+  }
+
+  std::string RewriteSingleInsn(std::string line, uint32_t w, size_t w_idx) const {
+    line = NormalizeCop1LoadStoreMnemonic(line);
+    const uint32_t op = Opcode(w);
+    auto rel_it = reloc_by_word.find(w_idx);
+    const Stage0Relocation* rel = (rel_it != reloc_by_word.end()) ? rel_it->second : nullptr;
+
+    if (rel != nullptr) {
+      if (rel->kind == Stage0RelocKind::kMips26) {
+        if (op == 0x03u) {
+          return absl::StrFormat("jal %s", FormatSymAddend(rel->symbol_name, rel->addend));
+        }
+        if (op == 0x02u && rel->symbol_name != ".text") {
+          return absl::StrFormat("j %s", FormatSymAddend(rel->symbol_name, rel->addend));
+        }
+      } else if (rel->kind == Stage0RelocKind::kMipsLiteral) {
+        std::string mnem;
+        std::string reg;
+        int32_t off = 0;
+        if (ParseAnyMemInsnWithBase(line, static_cast<int>(Rs(w)), &mnem, &reg, &off)) {
+          auto cp_it = cp_by_label.find(rel->symbol_name);
+          const Stage0ConstantPoolEntry* cp =
+              (cp_it != cp_by_label.end()) ? cp_it->second : nullptr;
+          if (cp != nullptr && rel->addend == 0) {
+            if (mnem == "l.s" && cp->words.size() == 1 && absl::StartsWith(reg, "$f")) {
+              const float fv = absl::bit_cast<float>(cp->words[0]);
+              if (std::isfinite(fv) && (cp->section_name == ".lit4" ||
+                                        (std::abs(fv) > 1.0e-38f && std::abs(fv) < 1.0e38f))) {
+                return absl::StrFormat("li.s %s,%.9e", reg, static_cast<double>(fv));
+              }
+            }
+            if (mnem == "l.d") {
+              if (std::string li_d_line =
+                      TryFormatConstantPoolLiD(cp, reg, /*require_rodata_section=*/false);
+                  !li_d_line.empty()) {
+                return li_d_line;
+              }
+            }
+          }
+          return absl::StrFormat("%s %s,%s", mnem, reg,
+                                 FormatSymAddend(rel->symbol_name, rel->addend));
+        }
+      } else if (rel->kind == Stage0RelocKind::kMipsGpRel16) {
+        if ((op == 0x09u || op == 0x19u) && Rs(w) == 28u) {
+          return absl::StrFormat("%s $%u,%s", op == 0x19u ? "dla" : "la", Rt(w),
+                                 FormatSymAddend(rel->symbol_name, rel->addend));
+        }
+        std::string mnem;
+        std::string reg;
+        int32_t off = 0;
+        if (ParseAnyMemInsnWithBase(line, static_cast<int>(Rs(w)), &mnem, &reg, &off)) {
+          if (Rs(w) == 28u) {
+            return absl::StrFormat("%s %s,%s", mnem, reg,
+                                   FormatSymAddend(rel->symbol_name, rel->addend));
+          }
+          return absl::StrFormat("%s %s,%s($%u)", mnem, reg,
+                                 FormatSymAddend(rel->symbol_name, rel->addend), Rs(w));
+        }
+      }
+      return line;
+    }
+
+    if (is_linked_rom && (op == 0x03u || op == 0x02u)) {
+      if (op == 0x02u && (absl::StartsWith(line, "j $L") || absl::StartsWith(line, "j\t$L"))) {
+        return line;
+      }
+      const uint32_t target_vram =
+          (stage0_input->base_vram & 0xf0000000u) | ((w & 0x03ffffffu) << 2);
+      auto sym_it = stage0_input->vram_to_symbol.find(target_vram);
+      const std::string sym = (sym_it != stage0_input->vram_to_symbol.end())
+                                  ? sym_it->second
+                                  : absl::StrFormat("func_%08x", target_vram);
+      return absl::StrFormat("%s %s", op == 0x03u ? "jal" : "j", sym);
+    }
+
+    if (line == "jal 0x0" || line == "jal\t0x0") {
+      return "jal __callee_0";
+    }
+    return line;
+  }
+
+  std::string RewriteUncollapsedHiLo(std::string line, uint32_t w, size_t w_idx) const {
+    auto rel_it = reloc_by_word.find(w_idx);
+    if (rel_it == reloc_by_word.end()) {
+      return line;
+    }
+    const Stage0Relocation* rel = rel_it->second;
+    const std::string sym_expr = FormatSymAddend(rel->symbol_name, rel->addend);
+    if (rel->kind == Stage0RelocKind::kMipsHi16 && Opcode(w) == 0x0fu) {
+      return absl::StrFormat("lui $%u,%%hi(%s)", Rt(w), sym_expr);
+    }
+    if (rel->kind == Stage0RelocKind::kMipsLo16) {
+      const uint32_t op = Opcode(w);
+      if (op == 0x09u || op == 0x19u) {
+        return absl::StrFormat("%s $%u,$%u,%%lo(%s)", op == 0x19u ? "daddiu" : "addiu", Rt(w),
+                               Rs(w), sym_expr);
+      }
+      std::string mnem;
+      std::string reg;
+      int32_t off = 0;
+      if (ParseAnyMemInsnWithBase(line, static_cast<int>(Rs(w)), &mnem, &reg, &off)) {
+        return absl::StrFormat("%s %s,%%lo(%s)($%u)", mnem, reg, sym_expr, Rs(w));
+      }
+    }
+    return line;
+  }
+};
+
+bool BuildStage0MacroCollapseContext(const Stage0FunctionInput& stage0_input, bool is_linked_rom,
+                                     absl::Span<const Stage0Relocation> active_relocs,
+                                     absl::Span<const Stage0JumpTable> active_jump_tables,
+                                     absl::Span<const Stage0ConstantPoolEntry> active_constant_pool,
+                                     const absl::flat_hash_map<size_t, std::string>& word_to_label,
+                                     std::vector<Stage0ResolvedJumpTable>* out_jump_tables,
+                                     Stage0MacroCollapseContext* out_ctx) {
+  out_ctx->stage0_input = &stage0_input;
+  out_ctx->is_linked_rom = is_linked_rom;
+  const ParsedCompilerFlags parsed_flags = ParsedCompilerFlags::Parse(stage0_input.profile.c_flags);
+  out_ctx->mips_isa = parsed_flags.mips_isa;
+  out_ctx->runs_sched1 = parsed_flags.RunsSched1();
+
+  absl::btree_set<std::string, std::less<>> referenced_reloc_syms;
+  for (const Stage0Relocation& rel : active_relocs) {
+    out_ctx->reloc_by_word[rel.word_index] = &rel;
+    if (!rel.symbol_name.empty()) {
+      referenced_reloc_syms.insert(rel.symbol_name);
+    }
+  }
+
+  // Build jump-table symbol -> synthetic local label (`$L<100000 + jt_idx>`) map
+  // exclusively for jump tables referenced by at least one relocation.
+  for (size_t jt_idx = 0; jt_idx < active_jump_tables.size(); ++jt_idx) {
+    const Stage0JumpTable& jt = active_jump_tables[jt_idx];
+    if (!referenced_reloc_syms.contains(jt.label_name)) {
+      continue;
+    }
+    const std::string tbl_tok = absl::StrFormat("L%zu", 100000 + jt_idx);
+    out_ctx->jt_sym_to_label[jt.label_name] = absl::StrCat("$", tbl_tok);
+    if (out_jump_tables != nullptr) {
+      Stage0ResolvedJumpTable resolved;
+      resolved.table_label_token = tbl_tok;
+      resolved.target_labels.reserve(jt.target_word_indices.size());
+      for (size_t target_w_idx : jt.target_word_indices) {
+        auto it = word_to_label.find(target_w_idx);
+        if (it == word_to_label.end()) {
+          return false;
+        }
+        std::string_view lbl = it->second;
+        if (absl::StartsWith(lbl, "$")) {
+          lbl.remove_prefix(1);
+        }
+        resolved.target_labels.emplace_back(lbl);
+      }
+      out_jump_tables->push_back(std::move(resolved));
+    }
+  }
+
+  for (const Stage0ConstantPoolEntry& cp : active_constant_pool) {
+    out_ctx->cp_by_label[cp.label_name] = &cp;
+  }
+  return true;
+}
+
+bool TryCollapseGpRelOrLiteralFpDoublePair(absl::Span<const AsmItem> raw_items, size_t i,
+                                           const Stage0MacroCollapseContext& ctx,
+                                           AsmItem* out_item) {
+  if (i + 1 >= raw_items.size() || raw_items[i + 1].kind != AsmItemKind::kReorderInsn ||
+      IsBranchOrJumpWord(raw_items[i].word) || IsBranchOrJumpWord(raw_items[i + 1].word) ||
+      Rs(raw_items[i].word) != 28u || Rs(raw_items[i + 1].word) != 28u) {
+    return false;
+  }
+  auto r0_it = ctx.reloc_by_word.find(raw_items[i].word_index);
+  auto r1_it = ctx.reloc_by_word.find(raw_items[i + 1].word_index);
+  if (r0_it == ctx.reloc_by_word.end() || r1_it == ctx.reloc_by_word.end()) {
+    return false;
+  }
+  const Stage0Relocation* r0 = r0_it->second;
+  const Stage0Relocation* r1 = r1_it->second;
+  if ((r0->kind != Stage0RelocKind::kMipsGpRel16 && r0->kind != Stage0RelocKind::kMipsLiteral) ||
+      r1->kind != r0->kind) {
+    return false;
+  }
+  const std::string line0 = NormalizeCop1LoadStoreMnemonic(raw_items[i].line);
+  const std::string line1 = NormalizeCop1LoadStoreMnemonic(raw_items[i + 1].line);
+  std::string mnem0;
+  std::string reg0;
+  int32_t off0 = 0;
+  std::string even_fpreg;
+  if (!ParseAnyMemInsnWithBase(line0, 28, &mnem0, &reg0, &off0) ||
+      !MatchPairedFpDoubleReloc(line1, 28, mnem0, reg0, r0, r1, &even_fpreg)) {
+    return false;
+  }
+  *out_item = raw_items[i];
+  out_item->unswapped_from_branch = false;
+  if (r0->kind == Stage0RelocKind::kMipsLiteral && mnem0 == "l.s" && r0->addend == 0) {
+    auto cp_it = ctx.cp_by_label.find(r0->symbol_name);
+    const Stage0ConstantPoolEntry* cp = (cp_it != ctx.cp_by_label.end()) ? cp_it->second : nullptr;
+    if (std::string li_d_line =
+            TryFormatConstantPoolLiD(cp, even_fpreg, /*require_rodata_section=*/false);
+        !li_d_line.empty()) {
+      out_item->line = std::move(li_d_line);
+      return true;
+    }
+  }
+  out_item->line = absl::StrFormat("%s %s,%s", mnem0 == "l.s" ? "l.d" : "s.d", even_fpreg,
+                                   ctx.FormatSymAddend(r0->symbol_name, r0->addend));
+  return true;
+}
+
+std::vector<AsmItem> CollapseStage0Pass1Macros(absl::Span<const AsmItem> raw_items,
+                                               const Stage0MacroCollapseContext& ctx) {
+  std::vector<AsmItem> items;
+  items.reserve(raw_items.size());
+  for (size_t i = 0; i < raw_items.size(); ++i) {
+    AsmItem item = raw_items[i];
+    if (item.kind == AsmItemKind::kReorderInsn) {
+      AsmItem collapsed_item;
+      size_t consumed = 0;
+      if (TryCollapseRelocFreePass1Macro(raw_items, i, &ctx.reloc_by_word,
+                                         /*collapse_mips1_fp_double_pair=*/ctx.mips_isa < 2,
+                                         /*restrict_sched1_li_to_at=*/ctx.runs_sched1,
+                                         &collapsed_item, &consumed)) {
+        items.push_back(std::move(collapsed_item));
+        i += consumed - 1;
+        continue;
+      }
+      if (TryCollapseGpRelOrLiteralFpDoublePair(raw_items, i, ctx, &collapsed_item)) {
+        items.push_back(std::move(collapsed_item));
+        ++i;
+        continue;
+      }
+      item.line = ctx.RewriteSingleInsn(std::move(item.line), item.word, item.word_index);
+    } else if (item.kind == AsmItemKind::kNoreorderBranchSeq) {
+      item.line = ctx.RewriteSingleInsn(std::move(item.line), item.word, item.word_index);
+      item.delay_line =
+          ctx.RewriteSingleInsn(std::move(item.delay_line), item.delay_word, item.delay_word_index);
+      item.delay_line = ctx.RewriteUncollapsedHiLo(std::move(item.delay_line), item.delay_word,
+                                                   item.delay_word_index);
+    }
+    items.push_back(std::move(item));
+  }
+  return items;
+}
+
+std::vector<AsmItem> CollapseStage0Pass2SymbolicMacros(absl::Span<const AsmItem> items,
+                                                       const Stage0MacroCollapseContext& ctx) {
+  // Collapse adjacent GAS symbolic macros (`la`, `li.d`, direct/indexed
+  // symbolic loads & stores, paired `l.d`/`s.d`) when matching GAS `tempreg`
+  // rules, and rewrite remaining split `%hi`/`%lo` instructions explicitly.
+  std::vector<AsmItem> collapsed;
+  collapsed.reserve(items.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    AsmItem item = items[i];
+    if (item.kind == AsmItemKind::kReorderInsn) {
+      auto hi_it = ctx.reloc_by_word.find(item.word_index);
+      const Stage0Relocation* rel_hi =
+          (hi_it != ctx.reloc_by_word.end() && hi_it->second->kind == Stage0RelocKind::kMipsHi16 &&
+           Opcode(item.word) == 0x0fu && Rs(item.word) == 0u)
+              ? hi_it->second
+              : nullptr;
+      const int tempreg = (rel_hi != nullptr) ? static_cast<int>(Rt(item.word)) : -1;
+
+      if (tempreg >= 1 && !item.unswapped_from_branch) {
+        // 1) Indexed symbolic load/store.
+        int base_reg = -1;
+        if (i + 2 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn &&
+            items[i + 2].kind == AsmItemKind::kReorderInsn &&
+            !ctx.reloc_by_word.contains(items[i + 1].word_index) &&
+            ParseIndexedAddrAddu(items[i + 1].line, tempreg, &base_reg)) {
+          auto lo_it = ctx.reloc_by_word.find(items[i + 2].word_index);
+          const Stage0Relocation* rel_lo = (lo_it != ctx.reloc_by_word.end() &&
+                                            lo_it->second->kind == Stage0RelocKind::kMipsLo16 &&
+                                            lo_it->second->symbol_name == rel_hi->symbol_name &&
+                                            lo_it->second->addend == rel_hi->addend)
+                                               ? lo_it->second
+                                               : nullptr;
+          std::string mnem;
+          std::string reg;
+          int32_t off = 0;
+          if (rel_lo != nullptr &&
+              ParseAnyMemInsnWithBase(items[i + 2].line, tempreg, &mnem, &reg, &off) &&
+              MatchesGasMacroTempreg(mnem, reg, base_reg, tempreg)) {
+            const std::string sym_expr = ctx.FormatSymAddend(rel_lo->symbol_name, rel_lo->addend);
+            if (i + 3 < items.size() && items[i + 3].kind == AsmItemKind::kReorderInsn) {
+              auto lo2_it = ctx.reloc_by_word.find(items[i + 3].word_index);
+              const Stage0Relocation* rel_lo2 =
+                  (lo2_it != ctx.reloc_by_word.end()) ? lo2_it->second : nullptr;
+              std::string even_fpreg;
+              if (MatchPairedFpDoubleReloc(items[i + 3].line, tempreg, mnem, reg, rel_lo, rel_lo2,
+                                           &even_fpreg) &&
+                  !IsTempregReusedByLaterLo16(items, i + 4, tempreg, ctx.reloc_by_word)) {
+                item.line = absl::StrFormat("%s %s,%s($%d)", mnem == "l.s" ? "l.d" : "s.d",
+                                            even_fpreg, sym_expr, base_reg);
+                item.unswapped_from_branch = false;
+                collapsed.push_back(std::move(item));
+                i += 3;
+                continue;
+              }
+            }
+            if (!IsTempregReusedByLaterLo16(items, i + 3, tempreg, ctx.reloc_by_word)) {
+              item.line = absl::StrFormat("%s %s,%s($%d)", mnem, reg, sym_expr, base_reg);
+              item.unswapped_from_branch = false;
+              collapsed.push_back(std::move(item));
+              i += 2;
+              continue;
+            }
+          }
+        }
+
+        // 2) Direct symbolic load/store or `la` / `li.d`.
+        if (i + 1 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn) {
+          auto lo_it = ctx.reloc_by_word.find(items[i + 1].word_index);
+          const Stage0Relocation* rel_lo = (lo_it != ctx.reloc_by_word.end() &&
+                                            lo_it->second->kind == Stage0RelocKind::kMipsLo16 &&
+                                            lo_it->second->symbol_name == rel_hi->symbol_name &&
+                                            lo_it->second->addend == rel_hi->addend)
+                                               ? lo_it->second
+                                               : nullptr;
+          if (rel_lo != nullptr) {
+            const std::string sym_expr = ctx.FormatSymAddend(rel_lo->symbol_name, rel_lo->addend);
+            std::string mnem;
+            std::string reg;
+            int32_t off = 0;
+            if (ParseAnyMemInsnWithBase(items[i + 1].line, tempreg, &mnem, &reg, &off) &&
+                MatchesGasMacroTempreg(mnem, reg, /*breg=*/0, tempreg)) {
+              auto try_recover_li_d = [&](std::string_view target_fpreg) -> std::string {
+                if (tempreg != 1 || rel_lo->addend != 0) {
+                  return "";
+                }
+                auto cp_it = ctx.cp_by_label.find(rel_lo->symbol_name);
+                const Stage0ConstantPoolEntry* cp =
+                    (cp_it != ctx.cp_by_label.end()) ? cp_it->second : nullptr;
+                return TryFormatConstantPoolLiD(cp, target_fpreg, /*require_rodata_section=*/true);
+              };
+
+              // Paired 3-word `l.d` / `s.d` (`mips_isa == 1`).
+              if (i + 2 < items.size() && items[i + 2].kind == AsmItemKind::kReorderInsn) {
+                auto lo2_it = ctx.reloc_by_word.find(items[i + 2].word_index);
+                const Stage0Relocation* rel_lo2 =
+                    (lo2_it != ctx.reloc_by_word.end()) ? lo2_it->second : nullptr;
+                std::string even_fpreg;
+                if (MatchPairedFpDoubleReloc(items[i + 2].line, tempreg, mnem, reg, rel_lo, rel_lo2,
+                                             &even_fpreg) &&
+                    !IsTempregReusedByLaterLo16(items, i + 3, tempreg, ctx.reloc_by_word)) {
+                  if (mnem == "l.s") {
+                    if (std::string li_d_line = try_recover_li_d(even_fpreg); !li_d_line.empty()) {
+                      item.line = std::move(li_d_line);
+                      item.unswapped_from_branch = false;
+                      collapsed.push_back(std::move(item));
+                      i += 2;
+                      continue;
+                    }
+                  }
+                  item.line = absl::StrFormat("%s %s,%s", mnem == "l.s" ? "l.d" : "s.d", even_fpreg,
+                                              sym_expr);
+                  item.unswapped_from_branch = false;
+                  collapsed.push_back(std::move(item));
+                  i += 2;
+                  continue;
+                }
+              }
+
+              if (!IsTempregReusedByLaterLo16(items, i + 2, tempreg, ctx.reloc_by_word)) {
+                if (mnem == "l.d") {
+                  if (std::string li_d_line = try_recover_li_d(reg); !li_d_line.empty()) {
+                    item.line = std::move(li_d_line);
+                    item.unswapped_from_branch = false;
+                    collapsed.push_back(std::move(item));
+                    ++i;
+                    continue;
+                  }
+                }
+                item.line = absl::StrFormat("%s %s,%s", mnem, reg, sym_expr);
+                item.unswapped_from_branch = false;
+                collapsed.push_back(std::move(item));
+                ++i;
+                continue;
+              }
+            }
+
+            // `la` / `dla` (`M_LA_AB`): `lui $<tempreg>` + `addiu/daddiu $<tempreg>,$<tempreg>`.
+            const uint32_t lo_op = Opcode(items[i + 1].word);
+            if ((lo_op == 0x09u || lo_op == 0x19u) &&
+                static_cast<int>(Rs(items[i + 1].word)) == tempreg &&
+                static_cast<int>(Rt(items[i + 1].word)) == tempreg &&
+                !IsTempregReusedByLaterLo16(items, i + 2, tempreg, ctx.reloc_by_word)) {
+              item.line =
+                  absl::StrFormat("%s $%d,%s", lo_op == 0x19u ? "dla" : "la", tempreg, sym_expr);
+              item.unswapped_from_branch = false;
+              collapsed.push_back(std::move(item));
+              ++i;
+              continue;
+            }
+          }
+        }
+      }
+
+      // Split `%lo(sym)($breg)` paired `l.d` / `s.d` (`mips_isa == 1`).
+      if (ctx.mips_isa < 2 && i + 1 < items.size() &&
+          items[i + 1].kind == AsmItemKind::kReorderInsn) {
+        auto lo0_it = ctx.reloc_by_word.find(item.word_index);
+        auto lo1_it = ctx.reloc_by_word.find(items[i + 1].word_index);
+        const Stage0Relocation* r0 = (lo0_it != ctx.reloc_by_word.end()) ? lo0_it->second : nullptr;
+        const Stage0Relocation* r1 = (lo1_it != ctx.reloc_by_word.end()) ? lo1_it->second : nullptr;
+        if (r0 != nullptr && r1 != nullptr && r0->kind == Stage0RelocKind::kMipsLo16 &&
+            r1->kind == Stage0RelocKind::kMipsLo16 && Rs(item.word) == Rs(items[i + 1].word)) {
+          const int breg = static_cast<int>(Rs(item.word));
+          std::string mnem0;
+          std::string reg0;
+          int32_t off0 = 0;
+          std::string even_fpreg;
+          if (ParseAnyMemInsnWithBase(item.line, breg, &mnem0, &reg0, &off0) &&
+              MatchPairedFpDoubleReloc(items[i + 1].line, breg, mnem0, reg0, r0, r1, &even_fpreg)) {
+            item.line =
+                absl::StrFormat("%s %s,%%lo(%s)($%d)", mnem0 == "l.s" ? "l.d" : "s.d", even_fpreg,
+                                ctx.FormatSymAddend(r0->symbol_name, r0->addend), breg);
+            item.unswapped_from_branch = false;
+            collapsed.push_back(std::move(item));
+            ++i;
+            continue;
+          }
+        }
+      }
+
+      // Relocation-free paired `l.d` / `s.d` (`mips_isa == 1`) exposed after un-swapping `-Wa,-O2`.
+      if (ctx.mips_isa < 2 && i + 1 < items.size() &&
+          items[i + 1].kind == AsmItemKind::kReorderInsn && !IsBranchOrJumpWord(item.word) &&
+          !IsBranchOrJumpWord(items[i + 1].word) && !ctx.reloc_by_word.contains(item.word_index) &&
+          !ctx.reloc_by_word.contains(items[i + 1].word_index)) {
+        if (std::string pair_fp = TryFormatMips1RelocFreeFpDoublePair(item.word, items[i + 1].word);
+            !pair_fp.empty()) {
+          item.line = std::move(pair_fp);
+          item.unswapped_from_branch = false;
+          collapsed.push_back(std::move(item));
+          ++i;
+          continue;
+        }
+      }
+
+      // Not collapsed into a GAS macro: emit explicit `%hi(...)` / `%lo(...)` if relocated.
+      item.line = ctx.RewriteUncollapsedHiLo(std::move(item.line), item.word, item.word_index);
+    }
+    collapsed.push_back(std::move(item));
+  }
+  return collapsed;
+}
+
+}  // namespace
+
+std::string InvertGasMacro(absl::Span<const uint32_t> macro_words_x) {
+  if (macro_words_x.empty()) {
+    return "";
+  }
+  for (uint32_t w : macro_words_x) {
+    if (InvertGasMipsIp(w).empty()) {
+      return "";
+    }
+  }
+
+  switch (macro_words_x.size()) {
+    case 1:
+      return InvertOneWord(macro_words_x[0]);
+    case 2:
+      return InvertTwoWords(macro_words_x[0], macro_words_x[1]);
+    case 3:
+      return InvertThreeWords(macro_words_x[0], macro_words_x[1], macro_words_x[2]);
+    case 4:
+      return InvertFourWords(macro_words_x[0], macro_words_x[1], macro_words_x[2],
+                             macro_words_x[3]);
+    case 5:
+      return InvertFiveWords(macro_words_x);
+    case 6:
+      return InvertSixWords(macro_words_x);
+    case 8:
+      return InvertEightWords(macro_words_x);
+    case 10:
+      return InvertTenWords(macro_words_x);
+    case 11:
+      return InvertElevenWords(macro_words_x);
+    case 12:
+      return InvertTwelveWords(macro_words_x);
+    default:
+      return "";
+  }
+}
+
+std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmItem> raw_items) {
+  std::vector<AsmItem> items;
+  items.reserve(raw_items.size());
+  for (size_t i = 0; i < raw_items.size(); ++i) {
+    AsmItem item = raw_items[i];
+    if (item.kind == AsmItemKind::kReorderInsn) {
+      AsmItem collapsed_item;
+      size_t consumed = 0;
+      if (TryCollapseRelocFreePass1Macro(raw_items, i, /*reloc_by_word=*/nullptr,
+                                         /*collapse_mips1_fp_double_pair=*/false,
+                                         /*restrict_sched1_li_to_at=*/false, &collapsed_item,
+                                         &consumed)) {
+        items.push_back(std::move(collapsed_item));
+        i += consumed - 1;
+        continue;
+      }
+      item.line = NormalizeCop1LoadStoreMnemonic(item.line);
+      if (item.line == "jal 0x0" || item.line == "jal\t0x0") {
+        item.line = "jal __callee_0";
+      }
+    } else if (item.kind == AsmItemKind::kNoreorderBranchSeq) {
+      item.line = NormalizeCop1LoadStoreMnemonic(item.line);
+      if (item.line == "jal 0x0" || item.line == "jal\t0x0") {
+        item.line = "jal __callee_0";
+      }
+      item.delay_line = NormalizeCop1LoadStoreMnemonic(item.delay_line);
+    }
+    items.push_back(std::move(item));
+  }
+  const std::vector<AsmItem> collapsed = CollapsePureWordPass2SymbolicMacros(items);
+  return FlattenCollapsedAsmItems(collapsed);
+}
+
+std::vector<Stage0Relocation> SynthesizeLinkedRomRelocations(
+    const Stage0FunctionInput& stage0_input, std::vector<Stage0JumpTable>* out_jump_tables,
+    std::vector<Stage0ConstantPoolEntry>* out_constant_pool) {
+  std::vector<Stage0JumpTable> norm_jts = stage0_input.jump_tables;
+  std::vector<Stage0ConstantPoolEntry> norm_cps = stage0_input.constant_pool;
+
+  if (stage0_input.base_vram == 0u || !stage0_input.relocations.empty()) {
+    if (out_jump_tables != nullptr) {
+      *out_jump_tables = std::move(norm_jts);
+    }
+    if (out_constant_pool != nullptr) {
+      *out_constant_pool = std::move(norm_cps);
+    }
+    return stage0_input.relocations;
+  }
+
+  NormalizeLinkedRomTablesAndPools(stage0_input, &norm_jts, &norm_cps);
+  if (stage0_input.machine_words.empty()) {
+    if (out_jump_tables != nullptr) {
+      *out_jump_tables = std::move(norm_jts);
+    }
+    if (out_constant_pool != nullptr) {
+      *out_constant_pool = std::move(norm_cps);
+    }
+    return {};
+  }
+
+  const absl::Span<const uint32_t> words = SelectLinkedRomActiveWords(stage0_input, norm_jts);
+  const LinkedRomSymbolIndex sym_index =
+      BuildLinkedRomSymbolIndex(stage0_input, norm_jts, norm_cps);
+  std::vector<std::optional<size_t>> delay_owner;
+  const std::vector<LinkedRomWordInState> in_state = RunLinkedRomHiLoForwardDataflow(
+      words, stage0_input, norm_jts, sym_index.vram_to_jt_indices, &delay_owner);
+  std::vector<Stage0Relocation> relocs =
+      CollectAndEmitLinkedRomRelocations(words, stage0_input, sym_index, in_state, delay_owner);
 
   if (out_jump_tables != nullptr) {
     *out_jump_tables = std::move(norm_jts);
@@ -2174,631 +2768,16 @@ std::vector<std::string> CollapseGasMacrosAndFlattenLines(
   const absl::Span<const Stage0Relocation> active_relocs =
       is_linked_rom ? absl::MakeConstSpan(synthesized_relocs)
                     : absl::MakeConstSpan(stage0_input.relocations);
-  absl::flat_hash_map<size_t, const Stage0Relocation*> reloc_by_word;
-  absl::flat_hash_set<std::string> referenced_reloc_syms;
-  for (const Stage0Relocation& rel : active_relocs) {
-    reloc_by_word[rel.word_index] = &rel;
-    if (!rel.symbol_name.empty()) {
-      referenced_reloc_syms.insert(rel.symbol_name);
-    }
+  Stage0MacroCollapseContext ctx;
+  if (!BuildStage0MacroCollapseContext(stage0_input, is_linked_rom, active_relocs,
+                                       active_jump_tables, active_constant_pool, word_to_label,
+                                       out_jump_tables, &ctx)) {
+    return {};
   }
 
-  // Build jump-table symbol -> synthetic local label (`$L<100000 + jt_idx>`) map
-  // exclusively for jump tables referenced by at least one relocation.
-  absl::flat_hash_map<std::string, std::string> jt_sym_to_label;
-  for (size_t jt_idx = 0; jt_idx < active_jump_tables.size(); ++jt_idx) {
-    const Stage0JumpTable& jt = active_jump_tables[jt_idx];
-    if (!referenced_reloc_syms.contains(jt.label_name)) {
-      continue;
-    }
-    const std::string tbl_tok = absl::StrFormat("L%zu", 100000 + jt_idx);
-    jt_sym_to_label[jt.label_name] = absl::StrCat("$", tbl_tok);
-    if (out_jump_tables != nullptr) {
-      Stage0ResolvedJumpTable resolved;
-      resolved.table_label_token = tbl_tok;
-      resolved.target_labels.reserve(jt.target_word_indices.size());
-      for (size_t target_w_idx : jt.target_word_indices) {
-        auto it = word_to_label.find(target_w_idx);
-        if (it == word_to_label.end()) {
-          return {};
-        }
-        std::string_view lbl = it->second;
-        if (absl::StartsWith(lbl, "$")) {
-          lbl.remove_prefix(1);
-        }
-        resolved.target_labels.emplace_back(lbl);
-      }
-      out_jump_tables->push_back(std::move(resolved));
-    }
-  }
-
-  absl::flat_hash_map<std::string, const Stage0ConstantPoolEntry*> cp_by_label;
-  for (const Stage0ConstantPoolEntry& cp : active_constant_pool) {
-    cp_by_label[cp.label_name] = &cp;
-  }
-
-  auto map_symbol = [&](std::string_view sym) -> std::string {
-    if (auto it = jt_sym_to_label.find(sym); it != jt_sym_to_label.end()) {
-      return it->second;
-    }
-    return std::string(sym);
-  };
-
-  auto format_sym_addend = [&](std::string_view sym, int64_t addend) -> std::string {
-    const std::string base = map_symbol(sym);
-    if (addend == 0) {
-      return base;
-    }
-    if (addend > 0) {
-      return absl::StrFormat("%s+%d", base, static_cast<int32_t>(addend));
-    }
-    return absl::StrFormat("%s%d", base, static_cast<int32_t>(addend));
-  };
-
-  auto rewrite_single_insn = [&](std::string line, uint32_t w, size_t w_idx) -> std::string {
-    line = NormalizeCop1LoadStoreMnemonic(line);
-    const uint32_t op = Opcode(w);
-    auto rel_it = reloc_by_word.find(w_idx);
-    const Stage0Relocation* rel = (rel_it != reloc_by_word.end()) ? rel_it->second : nullptr;
-
-    if (rel != nullptr) {
-      if (rel->kind == Stage0RelocKind::kMips26) {
-        if (op == 0x03u) {
-          return absl::StrFormat("jal %s", format_sym_addend(rel->symbol_name, rel->addend));
-        }
-        if (op == 0x02u && rel->symbol_name != ".text") {
-          return absl::StrFormat("j %s", format_sym_addend(rel->symbol_name, rel->addend));
-        }
-      } else if (rel->kind == Stage0RelocKind::kMipsLiteral) {
-        std::string mnem;
-        std::string reg;
-        int32_t off = 0;
-        if (ParseAnyMemInsnWithBase(line, static_cast<int>(Rs(w)), &mnem, &reg, &off)) {
-          auto cp_it = cp_by_label.find(rel->symbol_name);
-          const Stage0ConstantPoolEntry* cp =
-              (cp_it != cp_by_label.end()) ? cp_it->second : nullptr;
-          if (cp != nullptr && rel->addend == 0) {
-            if (mnem == "l.s" && cp->words.size() == 1 && absl::StartsWith(reg, "$f")) {
-              const uint32_t bits = cp->words[0];
-              const float fv = absl::bit_cast<float>(bits);
-              if (std::isfinite(fv) && (cp->section_name == ".lit4" ||
-                                        (std::abs(fv) > 1.0e-38f && std::abs(fv) < 1.0e38f))) {
-                return absl::StrFormat("li.s %s,%.9e", reg, static_cast<double>(fv));
-              }
-            }
-            if (mnem == "l.d" && cp->words.size() == 2 && absl::StartsWith(reg, "$f")) {
-              const uint64_t bits =
-                  (uint64_t{cp->words[0]} << 32) | static_cast<uint64_t>(cp->words[1]);
-              const double dv = absl::bit_cast<double>(bits);
-              if (std::isfinite(dv) && (cp->section_name == ".lit8" ||
-                                        (std::abs(dv) > 1.0e-300 && std::abs(dv) < 1.0e300))) {
-                return absl::StrFormat("li.d %s,%.17e", reg, dv);
-              }
-            }
-          }
-          return absl::StrFormat("%s %s,%s", mnem, reg,
-                                 format_sym_addend(rel->symbol_name, rel->addend));
-        }
-      } else if (rel->kind == Stage0RelocKind::kMipsGpRel16) {
-        if ((op == 0x09u || op == 0x19u) && Rs(w) == 28u) {
-          return absl::StrFormat("%s $%u,%s", op == 0x19u ? "dla" : "la", Rt(w),
-                                 format_sym_addend(rel->symbol_name, rel->addend));
-        }
-        std::string mnem;
-        std::string reg;
-        int32_t off = 0;
-        if (ParseAnyMemInsnWithBase(line, static_cast<int>(Rs(w)), &mnem, &reg, &off)) {
-          if (Rs(w) == 28u) {
-            return absl::StrFormat("%s %s,%s", mnem, reg,
-                                   format_sym_addend(rel->symbol_name, rel->addend));
-          }
-          return absl::StrFormat("%s %s,%s($%u)", mnem, reg,
-                                 format_sym_addend(rel->symbol_name, rel->addend), Rs(w));
-        }
-      }
-      return line;
-    }
-
-    if (is_linked_rom && (op == 0x03u || op == 0x02u)) {
-      if (op == 0x02u && (absl::StartsWith(line, "j $L") || absl::StartsWith(line, "j\t$L"))) {
-        return line;
-      }
-      const uint32_t target_vram =
-          (stage0_input.base_vram & 0xf0000000u) | ((w & 0x03ffffffu) << 2);
-      auto sym_it = stage0_input.vram_to_symbol.find(target_vram);
-      const std::string sym = (sym_it != stage0_input.vram_to_symbol.end())
-                                  ? sym_it->second
-                                  : absl::StrFormat("func_%08x", target_vram);
-      return absl::StrFormat("%s %s", op == 0x03u ? "jal" : "j", sym);
-    }
-
-    if (line == "jal 0x0" || line == "jal\t0x0") {
-      return "jal __callee_0";
-    }
-    return line;
-  };
-
-  auto rewrite_uncollapsed_hilo = [&](std::string line, uint32_t w, size_t w_idx) -> std::string {
-    auto rel_it = reloc_by_word.find(w_idx);
-    if (rel_it == reloc_by_word.end()) {
-      return line;
-    }
-    const Stage0Relocation* rel = rel_it->second;
-    const std::string sym_expr = format_sym_addend(rel->symbol_name, rel->addend);
-    if (rel->kind == Stage0RelocKind::kMipsHi16 && Opcode(w) == 0x0fu) {
-      return absl::StrFormat("lui $%u,%%hi(%s)", Rt(w), sym_expr);
-    }
-    if (rel->kind == Stage0RelocKind::kMipsLo16) {
-      const uint32_t op = Opcode(w);
-      if (op == 0x09u || op == 0x19u) {
-        return absl::StrFormat("%s $%u,$%u,%%lo(%s)", op == 0x19u ? "daddiu" : "addiu", Rt(w),
-                               Rs(w), sym_expr);
-      }
-      std::string mnem;
-      std::string reg;
-      int32_t off = 0;
-      if (ParseAnyMemInsnWithBase(line, static_cast<int>(Rs(w)), &mnem, &reg, &off)) {
-        return absl::StrFormat("%s %s,%%lo(%s)($%u)", mnem, reg, sym_expr, Rs(w));
-      }
-    }
-    return line;
-  };
-
-  const ParsedCompilerFlags parsed_flags = ParsedCompilerFlags::Parse(stage0_input.profile.c_flags);
-  const int mips_isa = parsed_flags.mips_isa;
-
-  // Pass 1: collapse relocation-free multi-word `InvertGasMacro` expansions
-  // (`M_DIV_3`, `M_REM_3`, `M_DIVU_3`, `M_REMU_3`, `M_LI`) and resolve `jal` /
-  // `$gp`-relative / literal relocations.
-  std::vector<AsmItem> items;
-  items.reserve(raw_items.size());
-  const auto is_nop_delay_branch_or_reorder = [](const AsmItem& it) {
-    return it.kind == AsmItemKind::kReorderInsn ||
-           (it.kind == AsmItemKind::kNoreorderBranchSeq && it.delay_word == 0x00000000u &&
-            it.delay_label.empty());
-  };
-  for (size_t i = 0; i < raw_items.size(); ++i) {
-    AsmItem item = raw_items[i];
-    if (item.kind == AsmItemKind::kReorderInsn) {
-      std::string trunc_macro_asm;
-      size_t trunc_consumed = 0;
-      if (TryCollapseMips1TruncMacroItems(raw_items, i, &reloc_by_word, &trunc_macro_asm,
-                                          &trunc_consumed)) {
-        item.line = std::move(trunc_macro_asm);
-        item.unswapped_from_branch = false;
-        item.preceded_by_active_hazard = false;
-        items.push_back(std::move(item));
-        i += trunc_consumed - 1;
-        continue;
-      }
-
-      if (i + 9 < raw_items.size() && is_nop_delay_branch_or_reorder(raw_items[i + 1]) &&
-          raw_items[i + 2].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 2].word == 0x0007000du && raw_items[i + 3].kind == AsmItemKind::kLabel &&
-          raw_items[i + 4].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 5].kind == AsmItemKind::kNoreorderBranchSeq &&
-          is_nop_delay_branch_or_reorder(raw_items[i + 6]) &&
-          raw_items[i + 7].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 7].word == 0x0006000du && raw_items[i + 8].kind == AsmItemKind::kLabel &&
-          raw_items[i + 9].kind == AsmItemKind::kReorderInsn) {
-        const uint32_t macro11[11] = {
-            item.word,
-            raw_items[i + 1].word,
-            0x00000000u,
-            raw_items[i + 2].word,
-            raw_items[i + 4].word,
-            raw_items[i + 5].word,
-            raw_items[i + 5].delay_word,
-            raw_items[i + 6].word,
-            0x00000000u,
-            raw_items[i + 7].word,
-            raw_items[i + 9].word,
-        };
-        const std::string macro_asm = InvertGasMacro(macro11);
-        if (!macro_asm.empty()) {
-          item.line = macro_asm;
-          item.unswapped_from_branch = false;
-          item.preceded_by_active_hazard = false;
-          items.push_back(std::move(item));
-          i += 9;
-          continue;
-        }
-      }
-
-      if (i + 4 < raw_items.size() && is_nop_delay_branch_or_reorder(raw_items[i + 1]) &&
-          raw_items[i + 2].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 2].word == 0x0007000du && raw_items[i + 3].kind == AsmItemKind::kLabel &&
-          raw_items[i + 4].kind == AsmItemKind::kReorderInsn) {
-        const uint32_t macro5[5] = {
-            item.word,
-            raw_items[i + 1].word,
-            0x00000000u,
-            raw_items[i + 2].word,
-            raw_items[i + 4].word,
-        };
-        const std::string macro_asm = InvertGasMacro(macro5);
-        if (!macro_asm.empty()) {
-          item.line = macro_asm;
-          item.unswapped_from_branch = false;
-          item.preceded_by_active_hazard = false;
-          items.push_back(std::move(item));
-          i += 4;
-          continue;
-        }
-      }
-
-      if (i + 2 < raw_items.size() && raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
-          raw_items[i + 2].kind == AsmItemKind::kReorderInsn && !IsBranchOrJumpWord(item.word) &&
-          !IsBranchOrJumpWord(raw_items[i + 1].word) &&
-          !IsBranchOrJumpWord(raw_items[i + 2].word) && !reloc_by_word.contains(item.word_index) &&
-          !reloc_by_word.contains(raw_items[i + 1].word_index) &&
-          !reloc_by_word.contains(raw_items[i + 2].word_index)) {
-        const uint32_t triple[3] = {item.word, raw_items[i + 1].word, raw_items[i + 2].word};
-        const std::string macro_asm = InvertGasMacro(triple);
-        if (!macro_asm.empty() && absl::StartsWith(macro_asm, "li.s ")) {
-          item.line = macro_asm;
-          item.unswapped_from_branch = false;
-          items.push_back(std::move(item));
-          i += 2;
-          continue;
-        }
-      }
-
-      if (i + 1 < raw_items.size() && raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
-          !IsBranchOrJumpWord(item.word) && !IsBranchOrJumpWord(raw_items[i + 1].word)) {
-        if (!reloc_by_word.contains(item.word_index) &&
-            !reloc_by_word.contains(raw_items[i + 1].word_index)) {
-          if (mips_isa < 2) {
-            const uint32_t w0 = item.word;
-            const uint32_t w1 = raw_items[i + 1].word;
-            const uint32_t op0 = Opcode(w0);
-            const uint32_t op1 = Opcode(w1);
-            if ((op0 == 0x31u || op0 == 0x39u) && op1 == op0 && Rs(w1) == Rs(w0) &&
-                (Rt(w1) % 2u) == 0u && Rt(w0) == Rt(w1) + 1u && Simm16(w0) <= 0x7fff - 4 &&
-                Simm16(w1) == Simm16(w0) + 4) {
-              item.line = absl::StrFormat("%s $f%u,%d($%u)", op0 == 0x31u ? "l.d" : "s.d", Rt(w1),
-                                          static_cast<int>(Simm16(w0)), Rs(w0));
-              item.unswapped_from_branch = false;
-              items.push_back(std::move(item));
-              ++i;
-              continue;
-            }
-          }
-          const uint32_t pair[2] = {item.word, raw_items[i + 1].word};
-          const std::string macro_asm = InvertGasMacro(pair);
-          const bool is_li_int =
-              absl::StartsWith(macro_asm, "li ") || absl::StartsWith(macro_asm, "li\t");
-          if (!macro_asm.empty() &&
-              ((is_li_int && (!parsed_flags.RunsSched1() || Rt(item.word) == 1u)) ||
-               absl::StartsWith(macro_asm, "li.s "))) {
-            item.line = macro_asm;
-            item.unswapped_from_branch = false;
-            items.push_back(std::move(item));
-            ++i;
-            continue;
-          }
-        } else if (Rs(item.word) == 28u && Rs(raw_items[i + 1].word) == 28u) {
-          // Collapse MIPS1 2-word `$gp`-relative (`kMipsGpRel16` `.sdata`) or
-          // `.lit8` (`kMipsLiteral`) `l.d`/`s.d`/`li.d` expansions (`lwc1`/`swc1` pair).
-          auto r0_it = reloc_by_word.find(item.word_index);
-          auto r1_it = reloc_by_word.find(raw_items[i + 1].word_index);
-          const Stage0Relocation* r0 = (r0_it != reloc_by_word.end()) ? r0_it->second : nullptr;
-          const Stage0Relocation* r1 = (r1_it != reloc_by_word.end()) ? r1_it->second : nullptr;
-          if (r0 != nullptr && r1 != nullptr &&
-              (r0->kind == Stage0RelocKind::kMipsGpRel16 ||
-               r0->kind == Stage0RelocKind::kMipsLiteral) &&
-              r1->kind == r0->kind) {
-            const std::string line0 = NormalizeCop1LoadStoreMnemonic(item.line);
-            const std::string line1 = NormalizeCop1LoadStoreMnemonic(raw_items[i + 1].line);
-            std::string mnem0;
-            std::string reg0;
-            int32_t off0 = 0;
-            std::string even_fpreg;
-            if (ParseAnyMemInsnWithBase(line0, 28, &mnem0, &reg0, &off0) &&
-                MatchPairedFpDoubleReloc(line1, 28, mnem0, reg0, r0, r1, &even_fpreg)) {
-              if (r0->kind == Stage0RelocKind::kMipsLiteral && mnem0 == "l.s" && r0->addend == 0) {
-                auto cp_it = cp_by_label.find(r0->symbol_name);
-                const Stage0ConstantPoolEntry* cp =
-                    (cp_it != cp_by_label.end()) ? cp_it->second : nullptr;
-                if (cp != nullptr && cp->words.size() == 2) {
-                  const uint64_t bits =
-                      (uint64_t{cp->words[0]} << 32) | static_cast<uint64_t>(cp->words[1]);
-                  const double dv = absl::bit_cast<double>(bits);
-                  if (std::isfinite(dv) && (cp->section_name == ".lit8" ||
-                                            (std::abs(dv) > 1.0e-300 && std::abs(dv) < 1.0e300))) {
-                    item.line = absl::StrFormat("li.d %s,%.17e", even_fpreg, dv);
-                    item.unswapped_from_branch = false;
-                    items.push_back(std::move(item));
-                    ++i;
-                    continue;
-                  }
-                }
-              }
-              item.line = absl::StrFormat("%s %s,%s", mnem0 == "l.s" ? "l.d" : "s.d", even_fpreg,
-                                          format_sym_addend(r0->symbol_name, r0->addend));
-              item.unswapped_from_branch = false;
-              items.push_back(std::move(item));
-              ++i;
-              continue;
-            }
-          }
-        }
-      }
-
-      item.line = rewrite_single_insn(item.line, item.word, item.word_index);
-    } else if (item.kind == AsmItemKind::kNoreorderBranchSeq) {
-      item.line = rewrite_single_insn(item.line, item.word, item.word_index);
-      item.delay_line =
-          rewrite_single_insn(item.delay_line, item.delay_word, item.delay_word_index);
-      item.delay_line =
-          rewrite_uncollapsed_hilo(item.delay_line, item.delay_word, item.delay_word_index);
-    }
-    items.push_back(std::move(item));
-  }
-
-  // Pass 2: collapse adjacent GAS symbolic macros (`la`, `li.d`, direct/indexed
-  // symbolic loads & stores, paired `l.d`/`s.d`) when matching GAS `tempreg`
-  // rules, and rewrite remaining split `%hi`/`%lo` instructions explicitly.
-  std::vector<AsmItem> collapsed;
-  collapsed.reserve(items.size());
-  for (size_t i = 0; i < items.size(); ++i) {
-    AsmItem item = items[i];
-    if (item.kind == AsmItemKind::kReorderInsn) {
-      auto hi_it = reloc_by_word.find(item.word_index);
-      const Stage0Relocation* rel_hi =
-          (hi_it != reloc_by_word.end() && hi_it->second->kind == Stage0RelocKind::kMipsHi16 &&
-           Opcode(item.word) == 0x0fu && Rs(item.word) == 0u)
-              ? hi_it->second
-              : nullptr;
-      const int tempreg = (rel_hi != nullptr) ? static_cast<int>(Rt(item.word)) : -1;
-
-      if (tempreg >= 1 && !item.unswapped_from_branch) {
-        // 1) Indexed symbolic load/store:
-        //    `lui $<tempreg>, %hi(sym+add)`
-        //    `addu/daddu $<tempreg>, $<tempreg>, $<breg>`
-        //    `<memop> <reg>, %lo(sym+add)($<tempreg>)`
-        int base_reg = -1;
-        if (i + 2 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn &&
-            items[i + 2].kind == AsmItemKind::kReorderInsn &&
-            !reloc_by_word.contains(items[i + 1].word_index) &&
-            ParseIndexedAddrAddu(items[i + 1].line, tempreg, &base_reg)) {
-          auto lo_it = reloc_by_word.find(items[i + 2].word_index);
-          const Stage0Relocation* rel_lo =
-              (lo_it != reloc_by_word.end() && lo_it->second->kind == Stage0RelocKind::kMipsLo16 &&
-               lo_it->second->symbol_name == rel_hi->symbol_name &&
-               lo_it->second->addend == rel_hi->addend)
-                  ? lo_it->second
-                  : nullptr;
-          std::string mnem;
-          std::string reg;
-          int32_t off = 0;
-          if (rel_lo != nullptr &&
-              ParseAnyMemInsnWithBase(items[i + 2].line, tempreg, &mnem, &reg, &off) &&
-              MatchesGasMacroTempreg(mnem, reg, base_reg, tempreg)) {
-            const std::string sym_expr = format_sym_addend(rel_lo->symbol_name, rel_lo->addend);
-            if (i + 3 < items.size() && items[i + 3].kind == AsmItemKind::kReorderInsn) {
-              auto lo2_it = reloc_by_word.find(items[i + 3].word_index);
-              const Stage0Relocation* rel_lo2 =
-                  (lo2_it != reloc_by_word.end()) ? lo2_it->second : nullptr;
-              std::string even_fpreg;
-              if (MatchPairedFpDoubleReloc(items[i + 3].line, tempreg, mnem, reg, rel_lo, rel_lo2,
-                                           &even_fpreg) &&
-                  !IsTempregReusedByLaterLo16(items, i + 4, tempreg, reloc_by_word)) {
-                item.line = absl::StrFormat("%s %s,%s($%d)", mnem == "l.s" ? "l.d" : "s.d",
-                                            even_fpreg, sym_expr, base_reg);
-                item.unswapped_from_branch = false;
-                collapsed.push_back(std::move(item));
-                i += 3;
-                continue;
-              }
-            }
-            if (!IsTempregReusedByLaterLo16(items, i + 3, tempreg, reloc_by_word)) {
-              item.line = absl::StrFormat("%s %s,%s($%d)", mnem, reg, sym_expr, base_reg);
-              item.unswapped_from_branch = false;
-              collapsed.push_back(std::move(item));
-              i += 2;
-              continue;
-            }
-          }
-        }
-
-        // 2) Direct symbolic load/store or `la` / `li.d`:
-        if (i + 1 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn) {
-          auto lo_it = reloc_by_word.find(items[i + 1].word_index);
-          const Stage0Relocation* rel_lo =
-              (lo_it != reloc_by_word.end() && lo_it->second->kind == Stage0RelocKind::kMipsLo16 &&
-               lo_it->second->symbol_name == rel_hi->symbol_name &&
-               lo_it->second->addend == rel_hi->addend)
-                  ? lo_it->second
-                  : nullptr;
-          if (rel_lo != nullptr) {
-            const std::string sym_expr = format_sym_addend(rel_lo->symbol_name, rel_lo->addend);
-            std::string mnem;
-            std::string reg;
-            int32_t off = 0;
-            if (ParseAnyMemInsnWithBase(items[i + 1].line, tempreg, &mnem, &reg, &off) &&
-                MatchesGasMacroTempreg(mnem, reg, /*breg=*/0, tempreg)) {
-              auto try_recover_li_d = [&](std::string_view target_fpreg) -> std::string {
-                if (tempreg != 1 || rel_lo->addend != 0 || !absl::StartsWith(target_fpreg, "$f")) {
-                  return "";
-                }
-                auto cp_it = cp_by_label.find(rel_lo->symbol_name);
-                const Stage0ConstantPoolEntry* cp =
-                    (cp_it != cp_by_label.end()) ? cp_it->second : nullptr;
-                if (cp != nullptr && cp->words.size() == 2 &&
-                    (cp->section_name == ".rdata" || cp->section_name == ".rodata")) {
-                  const uint64_t bits =
-                      (uint64_t{cp->words[0]} << 32) | static_cast<uint64_t>(cp->words[1]);
-                  const double dv = absl::bit_cast<double>(bits);
-                  if (std::isfinite(dv) && std::abs(dv) > 1.0e-300 && std::abs(dv) < 1.0e300) {
-                    return absl::StrFormat("li.d %s,%.17e", target_fpreg, dv);
-                  }
-                }
-                return "";
-              };
-
-              // Paired 3-word `l.d` / `s.d` (`mips_isa == 1`).
-              if (i + 2 < items.size() && items[i + 2].kind == AsmItemKind::kReorderInsn) {
-                auto lo2_it = reloc_by_word.find(items[i + 2].word_index);
-                const Stage0Relocation* rel_lo2 =
-                    (lo2_it != reloc_by_word.end()) ? lo2_it->second : nullptr;
-                std::string even_fpreg;
-                if (MatchPairedFpDoubleReloc(items[i + 2].line, tempreg, mnem, reg, rel_lo, rel_lo2,
-                                             &even_fpreg) &&
-                    !IsTempregReusedByLaterLo16(items, i + 3, tempreg, reloc_by_word)) {
-                  if (mnem == "l.s") {
-                    if (std::string li_d_line = try_recover_li_d(even_fpreg); !li_d_line.empty()) {
-                      item.line = std::move(li_d_line);
-                      item.unswapped_from_branch = false;
-                      collapsed.push_back(std::move(item));
-                      i += 2;
-                      continue;
-                    }
-                  }
-                  item.line = absl::StrFormat("%s %s,%s", mnem == "l.s" ? "l.d" : "s.d", even_fpreg,
-                                              sym_expr);
-                  item.unswapped_from_branch = false;
-                  collapsed.push_back(std::move(item));
-                  i += 2;
-                  continue;
-                }
-              }
-
-              if (!IsTempregReusedByLaterLo16(items, i + 2, tempreg, reloc_by_word)) {
-                // Reconstruct `li.d $f<even>, <double>` (`M_LI_DD`) for 8-byte
-                // `.rdata`/`.rodata` `mips_const_double_ok` double literal loads.
-                if (mnem == "l.d") {
-                  if (std::string li_d_line = try_recover_li_d(reg); !li_d_line.empty()) {
-                    item.line = std::move(li_d_line);
-                    item.unswapped_from_branch = false;
-                    collapsed.push_back(std::move(item));
-                    ++i;
-                    continue;
-                  }
-                }
-
-                item.line = absl::StrFormat("%s %s,%s", mnem, reg, sym_expr);
-                item.unswapped_from_branch = false;
-                collapsed.push_back(std::move(item));
-                ++i;
-                continue;
-              }
-            }
-
-            // `la` / `dla` (`M_LA_AB`): `lui $<tempreg>` + `addiu/daddiu $<tempreg>,$<tempreg>`.
-            const uint32_t lo_op = Opcode(items[i + 1].word);
-            if ((lo_op == 0x09u || lo_op == 0x19u) &&
-                static_cast<int>(Rs(items[i + 1].word)) == tempreg &&
-                static_cast<int>(Rt(items[i + 1].word)) == tempreg &&
-                !IsTempregReusedByLaterLo16(items, i + 2, tempreg, reloc_by_word)) {
-              item.line =
-                  absl::StrFormat("%s $%d,%s", lo_op == 0x19u ? "dla" : "la", tempreg, sym_expr);
-              item.unswapped_from_branch = false;
-              collapsed.push_back(std::move(item));
-              ++i;
-              continue;
-            }
-          }
-        }
-      }
-
-      // Split `%lo(sym)($breg)` paired `l.d` / `s.d` (`mips_isa == 1`).
-      if (mips_isa < 2 && i + 1 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn) {
-        auto lo0_it = reloc_by_word.find(item.word_index);
-        auto lo1_it = reloc_by_word.find(items[i + 1].word_index);
-        const Stage0Relocation* r0 = (lo0_it != reloc_by_word.end()) ? lo0_it->second : nullptr;
-        const Stage0Relocation* r1 = (lo1_it != reloc_by_word.end()) ? lo1_it->second : nullptr;
-        if (r0 != nullptr && r1 != nullptr && r0->kind == Stage0RelocKind::kMipsLo16 &&
-            r1->kind == Stage0RelocKind::kMipsLo16 && Rs(item.word) == Rs(items[i + 1].word)) {
-          const int breg = static_cast<int>(Rs(item.word));
-          std::string mnem0;
-          std::string reg0;
-          int32_t off0 = 0;
-          std::string even_fpreg;
-          if (ParseAnyMemInsnWithBase(item.line, breg, &mnem0, &reg0, &off0) &&
-              MatchPairedFpDoubleReloc(items[i + 1].line, breg, mnem0, reg0, r0, r1, &even_fpreg)) {
-            item.line =
-                absl::StrFormat("%s %s,%%lo(%s)($%d)", mnem0 == "l.s" ? "l.d" : "s.d", even_fpreg,
-                                format_sym_addend(r0->symbol_name, r0->addend), breg);
-            item.unswapped_from_branch = false;
-            collapsed.push_back(std::move(item));
-            ++i;
-            continue;
-          }
-        }
-      }
-
-      // Relocation-free paired `l.d` / `s.d` (`mips_isa == 1`) exposed after un-swapping `-Wa,-O2`.
-      if (mips_isa < 2 && i + 1 < items.size() && items[i + 1].kind == AsmItemKind::kReorderInsn &&
-          !IsBranchOrJumpWord(item.word) && !IsBranchOrJumpWord(items[i + 1].word) &&
-          !reloc_by_word.contains(item.word_index) &&
-          !reloc_by_word.contains(items[i + 1].word_index)) {
-        const uint32_t w0 = item.word;
-        const uint32_t w1 = items[i + 1].word;
-        const uint32_t op0 = Opcode(w0);
-        const uint32_t op1 = Opcode(w1);
-        if ((op0 == 0x31u || op0 == 0x39u) && op1 == op0 && Rs(w1) == Rs(w0) &&
-            (Rt(w1) % 2u) == 0u && Rt(w0) == Rt(w1) + 1u && Simm16(w0) <= 0x7fff - 4 &&
-            Simm16(w1) == Simm16(w0) + 4) {
-          item.line = absl::StrFormat("%s $f%u,%d($%u)", op0 == 0x31u ? "l.d" : "s.d", Rt(w1),
-                                      static_cast<int>(Simm16(w0)), Rs(w0));
-          item.unswapped_from_branch = false;
-          collapsed.push_back(std::move(item));
-          ++i;
-          continue;
-        }
-      }
-
-      // Not collapsed into a GAS macro: emit explicit `%hi(...)` / `%lo(...)` if relocated.
-      item.line = rewrite_uncollapsed_hilo(item.line, item.word, item.word_index);
-    }
-    collapsed.push_back(std::move(item));
-  }
-
-  // Pass 3: flatten into assembly lines, preserving `.set noreorder` branch
-  // sequences and any remaining un-swapped `[delay_item, branch_item]` pairs.
-  std::vector<std::string> lines;
-  lines.reserve(collapsed.size() * 2);
-  for (size_t i = 0; i < collapsed.size(); ++i) {
-    const AsmItem& item = collapsed[i];
-    if (item.kind == AsmItemKind::kLabel) {
-      lines.push_back(item.line);
-      continue;
-    }
-    if (item.kind == AsmItemKind::kNoreorderBranchSeq) {
-      lines.push_back(".set\tnoreorder");
-      lines.push_back(item.line);
-      if (!item.delay_label.empty()) {
-        lines.push_back(item.delay_label);
-      }
-      lines.push_back(item.delay_line);
-      lines.push_back(".set\treorder");
-      continue;
-    }
-
-    if (item.unswapped_from_branch && i + 1 < collapsed.size() &&
-        collapsed[i + 1].kind == AsmItemKind::kReorderInsn &&
-        collapsed[i + 1].unswapped_from_branch && !IsBranchOrJumpWord(item.word) &&
-        IsBranchOrJumpWord(collapsed[i + 1].word)) {
-      const bool part_of_prev_float_si =
-          i > 0 && collapsed[i - 1].kind == AsmItemKind::kReorderInsn &&
-          (absl::StartsWith(collapsed[i - 1].line, "mtc1 ") ||
-           absl::StartsWith(collapsed[i - 1].line, "l.s ")) &&
-          (absl::StartsWith(item.line, "cvt.s.w ") || absl::StartsWith(item.line, "cvt.d.w "));
-      if (!item.preceded_by_active_hazard && !part_of_prev_float_si) {
-        lines.push_back(".set\tnoreorder");
-        lines.push_back(collapsed[i + 1].line);
-        lines.push_back(item.line);
-        lines.push_back(".set\treorder");
-        ++i;
-        continue;
-      }
-    }
-
-    lines.push_back(item.line);
-  }
-
-  return lines;
+  const std::vector<AsmItem> items = CollapseStage0Pass1Macros(raw_items, ctx);
+  const std::vector<AsmItem> collapsed = CollapseStage0Pass2SymbolicMacros(items, ctx);
+  return FlattenCollapsedAsmItems(collapsed);
 }
 
 }  // namespace rom_nom_nom::lifter

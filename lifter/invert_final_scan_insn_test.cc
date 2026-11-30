@@ -977,55 +977,10 @@ int guard_then_discard_call(int* p, int flag) {
   }
 }
 
-TEST_F(InvertFinalScanInsnTest,
-       RecoversPrologueHoistedUnchangingPtrMemFlagAndPropagatesInEntryBlock) {
-  // In `sched2`, a non-volatile general-pointer load `lw $5, 0($4)` can only be hoisted ahead of a
-  // `$sp`-based callee-saved prologue store `sw $31, 20($sp)` when `RTX_UNCHANGING_P(mem) == 1`
-  // (`mem/u`). Verify Stage 0 `InvertFinalScanInsnLinesToCfg` recovers `mem/u` directly in
-  // `.12.dbr` both on the hoisted load (`0($4)`) and on subsequent entry-block reads (`4($4)`)
-  // before `$4` is clobbered by `jal`, while stopping propagation after `jal` clobbers caller-saved
-  // `$4`.
-  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-g"}};
-
-  RtlSidebandState sideband;
-  sideband.frame_size_bytes = 24;
-  sideband.outgoing_args_size = 16;
-  sideband.saved_gpr_regnos = {16, 31};
-  sideband.is_leaf_function = false;
-
-  const std::vector<std::string> asm_lines = {
-      "subu\t$sp,$sp,24", "lw\t$5,0($4)", "sw\t$31,20($sp)", "sw\t$16,16($sp)", "lw\t$16,4($4)",
-      "jal\t__callee_0",  "move\t$4,$5",  "lw\t$6,8($4)",    "addu\t$2,$2,$16", "addu\t$2,$2,$6",
-  };
-
-  const RtlControlFlowGraph cfg =
-      InvertFinalScanInsnLinesToCfg(asm_lines, sideband, {}, {}, &o2_prof);
-  ASSERT_EQ(cfg.rpo_blocks.size(), 1u);
-  ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 7u);
-
-  const auto hoisted_load = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[1]);
-  ASSERT_TRUE(hoisted_load.ok()) << hoisted_load.status();
-  ASSERT_TRUE(hoisted_load->pattern.IsSet());
-  ASSERT_EQ(hoisted_load->pattern.SetSrc().op, RtlOp::kMem);
-  EXPECT_TRUE(hoisted_load->pattern.SetSrc().flags.unchanging) << cfg.rpo_blocks[0].instructions[1];
-
-  const auto downstream_load = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[4]);
-  ASSERT_TRUE(downstream_load.ok()) << downstream_load.status();
-  ASSERT_TRUE(downstream_load->pattern.IsSet());
-  ASSERT_EQ(downstream_load->pattern.SetSrc().op, RtlOp::kMem);
-  EXPECT_TRUE(downstream_load->pattern.SetSrc().flags.unchanging)
-      << cfg.rpo_blocks[0].instructions[4];
-
-  // After `jal` clobbers caller-saved `$4`, `lw $6, 8($4)` at index 7 must NOT be marked `mem/u`.
-  ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 8u);
-  const auto post_call_load = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[7]);
-  ASSERT_TRUE(post_call_load.ok()) << post_call_load.status();
-  ASSERT_TRUE(post_call_load->pattern.IsSet());
-  ASSERT_EQ(post_call_load->pattern.SetSrc().op, RtlOp::kMem);
-  EXPECT_FALSE(post_call_load->pattern.SetSrc().flags.unchanging)
-      << cfg.rpo_blocks[0].instructions[7];
-
-  // Also test on a forward-compiled `const` struct pointer function with a call.
+TEST_F(InvertFinalScanInsnTest, RecoversPrologueHoistedUnchangingPtrMemFlagEndToEndRightInverse) {
+  // End-to-end `kFinalScanInsn` right-inverse integration check for a `const`
+  // struct pointer function with a call (direct unit tests live in
+  // `sched_stage0_attribution_test.cc`).
   constexpr std::string_view kConstSrc = R"(
 struct Pair {
   const int a;
@@ -1450,232 +1405,45 @@ TEST_F(InvertFinalScanInsnTest, NarrowsCrossBlockAndDelaySlotSubwordConstLoadsPo
     EXPECT_TRUE(absl::StrContains(summary, "(set (reg:SI 2 v0) (const_int 193))")) << summary;
     EXPECT_TRUE(absl::StrContains(summary, "(set (reg:SI 2 v0) (const_int 197))")) << summary;
   }
-}
 
-TEST_F(InvertFinalScanInsnTest, MarkPrologueHoistedUnchangingPtrMemsAscendingLuidAndFlushTrapped) {
-  const CompilationProfile prof{2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-O2"}, {}};
-  hooks_.ApplyCompilationProfile(prof);
-
-  // Mirrors `sched.c:1740, 1748, 2428`: when >32 MEM ops precede a `jal` and
-  // two callee-saved `mem/u` loads from the same base pointer `$2` (`v0`) are
-  // hoisted ahead of `last_prologue_store_step`, `(REG_DEAD $v0)` on a
-  // flush-trapped call-used `mem/u` load after `first_flush_store_step` must
-  // transfer to the LARGEST `l_s` (the second hoisted load, ascending `.09.greg`
-  // LUID order) — NOT the first hoisted load (positive). When a non-`mem/u`
-  // arithmetic consumer reads `$v0` after `c.consumer_s` before the call
-  // (negative), `(REG_DEAD $v0)` must NOT transfer to the prologue-hoisted load.
-  auto build_asm = [](bool extra_non_mem_v0_use_before_call) {
-    std::vector<std::string> asm_lines = {
-        "subu\t$sp,$sp,128",
-        "sw\t$31,124($sp)",
-        "sw\t$16,120($sp)",
-        "sw\t$17,116($sp)",
-        "move\t$2,$4",
-        // Two callee-saved `mem/u` loads from `$2` hoisted ahead of the last prologue save.
-        "lw\t$16,0($2)",
-        "lw\t$17,4($2)",
-        "sw\t$18,112($sp)",
+  // 3. Positive (`reorg.c:1953-2141, 3349` `redundant_insn` witness): when a
+  //    target-stolen `in_struct` delay slot `(set (reg:SI 2) (const_int 2))`
+  //    sits on `beq $4, $2, $L3` whose prior fallthrough delay slot already
+  //    executed an identical `li $2, 2`, `reorg` could only retain the slot
+  //    when the stolen insn had subword mode (`QImode`, feeding `sb $2, ...`).
+  {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    const std::vector<std::string> asm_lines = {
+        "li\t$2,1",      ".set\tnoreorder", "beq\t$4,$2,$L2", "li\t$2,2",
+        ".set\treorder", ".set\tnoreorder", "beq\t$4,$2,$L3", "li\t$2,2",
+        ".set\treorder", "j\t$31",          "$L2:",           "j\t$31",
+        "$L3:",          "sb\t$2,0($5)",    "j\t$31",
     };
-    // Emit 31 independent stack loads + a spill store to trip `pending_lists_len > 32`.
-    for (int k = 0; k < 31; ++k) {
-      asm_lines.push_back("lw\t$8," + std::to_string((k % 8) * 4 + 32) + "($sp)");
-    }
-    // `first_flush_store_step` (`pending_lists_len > 32` at this store) + body sp store.
-    asm_lines.push_back("sw\t$8,64($sp)");
-    // Flush-trapped call-used `mem/u` load from `$2` (holds `(REG_DEAD $v0)` before transfer).
-    asm_lines.push_back("lw\t$9,8($2)");
-    if (extra_non_mem_v0_use_before_call) {
-      // Consume both `$16` and `$17` first, then read `$2` in a non-`mem/u` op
-      // before `jal` so `breg_used_other_after_consumer` blocks the transfer.
-      asm_lines.push_back("addu\t$10,$9,$16");
-      asm_lines.push_back("addu\t$11,$10,$17");
-      asm_lines.push_back("addu\t$4,$11,$2");
-    } else {
-      asm_lines.push_back("addu\t$4,$9,$16");
-    }
-    asm_lines.push_back("jal\t__callee_0");
-    // Use `$17` after the call so `c.consumer_s` for the second hoisted load is post-call.
-    asm_lines.push_back("addu\t$2,$2,$17");
-    return asm_lines;
-  };
+    const RtlControlFlowGraph lifted =
+        InvertFinalScanInsnLinesToCfg(asm_lines, sideband, {}, {}, &prof);
+    const std::string summary = lifted.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(summary, "(insn/s (set (reg:QI 2 v0) (const_int 2))")) << summary;
+  }
 
-  RtlSidebandState sideband;
-  sideband.is_leaf_function = false;
-  sideband.frame_size_bytes = 128;
-  sideband.outgoing_args_size = 16;
-  sideband.saved_gpr_regnos = {16, 17, 18, 31};
-
-  // Positive: `(REG_DEAD (reg:SI 2 v0))` transfers to the second hoisted load
-  // (`lw $17, 4($2)` — largest `l_s`), NOT the first (`lw $16, 0($2)`).
+  // 4. Negative contrast: when the preceding `li $2, 3` has a different
+  //    constant than the target-stolen `in_struct` `li $2, 2` on
+  //    `beq $4, $2, $L3`, `redundant_insn` does not force narrowing, so the
+  //    branch-read `in_struct` guard preserves `SImode`.
   {
-    const RtlControlFlowGraph lifted = InvertFinalScanInsnLinesToCfg(
-        build_asm(/*extra_non_mem_v0_use_before_call=*/false), sideband, {}, {}, &prof);
-    ASSERT_FALSE(lifted.rpo_blocks.empty());
-    bool first_load_has_dead_v0 = false;
-    bool second_load_has_dead_v0 = false;
-    bool trapped_load_has_dead_v0 = false;
-    for (const std::string& insn : lifted.rpo_blocks[0].instructions) {
-      const bool has_dead_v0 = absl::StrContains(insn, "REG_DEAD (reg:SI 2 v0)");
-      if (absl::StrContains(insn, "(set (reg:SI 16 s0) (mem/u:SI (reg:SI 2 v0)))")) {
-        first_load_has_dead_v0 = has_dead_v0;
-      }
-      if (absl::StrContains(
-              insn, "(set (reg:SI 17 s1) (mem/u:SI (plus:SI (reg:SI 2 v0) (const_int 4))))")) {
-        second_load_has_dead_v0 = has_dead_v0;
-      }
-      if (absl::StrContains(
-              insn, "(set (reg:SI 9 t1) (mem/u:SI (plus:SI (reg:SI 2 v0) (const_int 8))))")) {
-        trapped_load_has_dead_v0 = has_dead_v0;
-      }
-    }
-    EXPECT_FALSE(first_load_has_dead_v0) << lifted.FormatSummary();
-    EXPECT_TRUE(second_load_has_dead_v0) << lifted.FormatSummary();
-    EXPECT_FALSE(trapped_load_has_dead_v0) << lifted.FormatSummary();
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    const std::vector<std::string> asm_lines = {
+        "li\t$2,1",      ".set\tnoreorder", "beq\t$4,$2,$L2", "li\t$2,3",
+        ".set\treorder", ".set\tnoreorder", "beq\t$4,$2,$L3", "li\t$2,2",
+        ".set\treorder", "j\t$31",          "$L2:",           "j\t$31",
+        "$L3:",          "sb\t$2,0($5)",    "j\t$31",
+    };
+    const RtlControlFlowGraph lifted =
+        InvertFinalScanInsnLinesToCfg(asm_lines, sideband, {}, {}, &prof);
+    const std::string summary = lifted.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(summary, "(insn/s (set (reg:SI 2 v0) (const_int 2))")) << summary;
   }
-
-  // Negative: when a non-`mem/u` consumer (`addu $10, $9, $2`) uses `$2` before
-  // the call, neither hoisted prologue load receives `(REG_DEAD (reg:SI 2 v0))`.
-  {
-    const RtlControlFlowGraph lifted = InvertFinalScanInsnLinesToCfg(
-        build_asm(/*extra_non_mem_v0_use_before_call=*/true), sideband, {}, {}, &prof);
-    ASSERT_FALSE(lifted.rpo_blocks.empty());
-    for (const std::string& insn : lifted.rpo_blocks[0].instructions) {
-      if (absl::StrContains(insn, "(set (reg:SI 16 s0) (mem/u:SI") ||
-          absl::StrContains(insn, "(set (reg:SI 17 s1) (mem/u:SI")) {
-        EXPECT_FALSE(absl::StrContains(insn, "REG_DEAD (reg:SI 2 v0)")) << lifted.FormatSummary();
-      }
-    }
-  }
-}
-
-TEST_F(InvertFinalScanInsnTest, IndexedArrayAccessMarksInStructWithoutUnsoundSpillUnchanging) {
-  CompilationProfile prof;
-  prof.optimize_level = 2;
-  prof.c_flags = {"-O2", "-mcpu=r4000"};
-  RtlSidebandState sideband;
-  sideband.frame_size_bytes = 32;
-  sideband.saved_gpr_regnos = {31};
-
-  // Positive: `base + (idx << 2)` SImode load/store gets `mem/s`.
-  // Negative: QImode `sb` does NOT get `mem/s`, and a mutable `int *a` whose
-  // `addu` precedes a non-prologue `$sp` spill store does NOT receive `/u`
-  // (`RTX_UNCHANGING_P`) without genuine scheduling/hoisting proof.
-  const std::vector<std::string> lines = {
-      "subu\t$sp,$sp,32", "sll\t$8,$5,2",     "addu\t$9,$8,$4",
-      "sw\t$31,24($sp)",  "lw\t$10,0($9)",    "addu\t$11,$8,$6",
-      "sw\t$10,16($sp)",  // non-prologue stack spill store
-      "lw\t$12,0($11)",   // mutable pointer after spill store -> `mem/s`, NOT `/u`
-      "addu\t$13,$sp,8",  "addu\t$14,$8,$13",
-      "sw\t$12,20($sp)",  // non-prologue stack spill store
-      "lw\t$15,0($14)",   // stack-derived base -> `mem/s`, NOT `/u`
-      "sw\t$12,0($9)",    // indexed SImode store -> `mem/s`
-      "sb\t$12,0($9)",    // QImode store -> NOT `mem/s`
-      "addu\t$2,$12,$15",
-  };
-  const RtlControlFlowGraph lifted = InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &prof);
-  ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
-  bool saw_prologue_sep_load = false;
-  bool saw_spill_sep_load = false;
-  bool saw_stack_base_load = false;
-  bool saw_si_store = false;
-  bool saw_qi_store = false;
-  for (const std::string& insn : lifted.rpo_blocks[0].instructions) {
-    if (absl::StrContains(insn, "(set (reg:SI 10 t2) (mem")) {
-      saw_prologue_sep_load = true;
-      EXPECT_TRUE(absl::StrContains(insn, "(mem/s:SI (reg:SI 9 t1))")) << insn;
-      EXPECT_FALSE(absl::StrContains(insn, "/u:")) << insn;
-    }
-    if (absl::StrContains(insn, "(set (reg:SI 12 t4) (mem")) {
-      saw_spill_sep_load = true;
-      EXPECT_TRUE(absl::StrContains(insn, "(mem/s:SI (reg:SI 11 t3))")) << insn;
-      EXPECT_FALSE(absl::StrContains(insn, "/u:")) << insn;
-    }
-    if (absl::StrContains(insn, "(set (reg:SI 15 t7) (mem")) {
-      saw_stack_base_load = true;
-      EXPECT_TRUE(absl::StrContains(insn, "(mem/s:SI (reg:SI 14 t6))")) << insn;
-      EXPECT_FALSE(absl::StrContains(insn, "/u:")) << insn;
-    }
-    if (absl::StrContains(insn, "(mem/s:SI (reg:SI 9 t1)) (reg:SI 12 t4)")) {
-      saw_si_store = true;
-    }
-    if (absl::StrContains(insn, "(mem:QI (reg:SI 9 t1))")) {
-      saw_qi_store = true;
-    }
-  }
-  EXPECT_TRUE(saw_prologue_sep_load) << lifted.FormatSummary();
-  EXPECT_TRUE(saw_spill_sep_load) << lifted.FormatSummary();
-  EXPECT_TRUE(saw_stack_base_load) << lifted.FormatSummary();
-  EXPECT_TRUE(saw_si_store) << lifted.FormatSummary();
-  EXPECT_TRUE(saw_qi_store) << lifted.FormatSummary();
-}
-
-TEST_F(InvertFinalScanInsnTest, PrologueHoistedUnchangingPtrPropagatesThroughPlusRegAndPriority) {
-  CompilationProfile prof;
-  prof.optimize_level = 2;
-  prof.c_flags = {"-O2", "-mips1"};
-  RtlSidebandState sideband;
-  sideband.frame_size_bytes = 32;
-  sideband.saved_gpr_regnos = {31, 16};
-
-  // Positive 1: `$4` is proven `unchanging` via prologue-hoisted load `lw $8, 0($4)`
-  // before `sw $31, 24($sp)`; `addu $9, $4, $5` (`plus(reg, reg)`) propagates
-  // `unchanging_ptr_regs` so `lw $10, 0($9)` receives `mem/u:SI`.
-  // Positive 2: `mul.s $f10, $f12, $f14` (fmul SF latency 7 on -mips1) ->
-  // `s.s $f10, 8($sp)` has `data_prio = 7`, followed by `lw $16, 0($6)`
-  // (dst `$16` unread in block) and immediately followed by independent
-  // `add.s $f0, $f12, $f14` (`data_prio = 1 < 7`, fresh dst `$f0`): proves
-  // `lw $16, 0($6)` must carry `/u` (`sched.c:828, 1488, 2395`).
-  const std::vector<std::string> lines = {
-      "subu\t$sp,$sp,32", "lw\t$8,0($4)",         "sw\t$31,24($sp)",       "sw\t$16,20($sp)",
-      "addu\t$9,$4,$5",   "lw\t$10,0($9)",        "mul.s\t$f10,$f12,$f14", "s.s\t$f10,8($sp)",
-      "lw\t$16,0($6)",    "add.s\t$f0,$f12,$f14", "addu\t$2,$8,$10",
-  };
-  const RtlControlFlowGraph lifted = InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &prof);
-  ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
-  bool saw_plus_reg_propagated = false;
-  bool saw_priority_inverted = false;
-  for (const std::string& insn : lifted.rpo_blocks[0].instructions) {
-    if (absl::StrContains(insn, "(set (reg:SI 10 t2) (mem")) {
-      saw_plus_reg_propagated = true;
-      EXPECT_TRUE(absl::StrContains(insn, "(mem/u:SI (reg:SI 9 t1))")) << insn;
-    }
-    if (absl::StrContains(insn, "(set (reg:SI 16 s0) (mem")) {
-      saw_priority_inverted = true;
-      EXPECT_TRUE(absl::StrContains(insn, "(mem/u:SI (reg:SI 6 a2))")) << insn;
-    }
-  }
-  EXPECT_TRUE(saw_plus_reg_propagated) << lifted.FormatSummary();
-  EXPECT_TRUE(saw_priority_inverted) << lifted.FormatSummary();
-}
-
-TEST_F(InvertFinalScanInsnTest, PriorityInvertedUnchangingLoadRequiresPureDataCone) {
-  CompilationProfile prof;
-  prof.optimize_level = 2;
-  prof.c_flags = {"-O2", "-mips1"};
-  RtlSidebandState sideband;
-  sideband.frame_size_bytes = 32;
-  sideband.saved_gpr_regnos = {31, 16};
-
-  // Negative: `S (s.s $f10, 8($sp))` -> `P (lw $11, 0($5))` -> `L (lw $16, 0($6))`
-  // -> `X (addu $12, $11, $4)`. Even though `X` has no direct `mem` and writes
-  // fresh `$12` with `data_prio[X] = 2 < data_prio[S] = 7`, `X` transitively
-  // reads `P` (a memory load), so `pure_data_cone[X]` is false and `L` must NOT
-  // receive `/u` (`sched.c:828, 1488, 2395`).
-  const std::vector<std::string> lines = {
-      "subu\t$sp,$sp,32",      "sw\t$31,24($sp)",  "sw\t$16,20($sp)",
-      "mul.s\t$f10,$f12,$f14", "s.s\t$f10,8($sp)", "lw\t$11,0($5)",
-      "lw\t$16,0($6)",         "addu\t$12,$11,$4", "addu\t$2,$12,$4",
-  };
-  const RtlControlFlowGraph lifted = InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &prof);
-  ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
-  bool saw_mutable_load = false;
-  for (const std::string& insn : lifted.rpo_blocks[0].instructions) {
-    if (absl::StrContains(insn, "(set (reg:SI 16 s0) (mem")) {
-      saw_mutable_load = true;
-      EXPECT_FALSE(absl::StrContains(insn, "mem/u")) << insn;
-    }
-  }
-  EXPECT_TRUE(saw_mutable_load) << lifted.FormatSummary();
 }
 
 TEST_F(InvertFinalScanInsnTest, VariadicPrologueArgHomeStoresNotFoldedIntoDf) {
@@ -1926,125 +1694,6 @@ TEST_F(InvertFinalScanInsnTest, Adddi3ScratchFoldsBeforeCallUnlessReadByNonCall)
   }
 }
 
-TEST_F(InvertFinalScanInsnTest, MdOutputSpillMarksUnchangingLoadsAndTransfersInheritedDeadNotes) {
-  CompilationProfile o2_prof;
-  o2_prof.optimize_level = 2;
-  o2_prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
-  RtlSidebandState sideband;
-  sideband.frame_size_bytes = 32;
-  sideband.saved_gpr_regnos = {16, 17, 18, 19};
-
-  // Positive (`reload1.c:5186-5258, 6583, 6631`, `sched.c:817-839, 852`):
-  // `mult $4,$5` -> dependent load `lw $4,0($6)` (anti-dependent on `$4` read
-  // by `mult`, proving it originated after `sw $16/$17, 16($sp)`) + independent
-  // load `lw $8,0($7)` -> `mfhi/mflo $16/$17` -> `sw $16/$17, 16($sp)` (never
-  // read) + inherited `move $2/$3, $16/$17` -> matching-operand `adddi3`
-  // consumer on `$2/$3`. Stage 0 marks ONLY the `must_follow_m` load
-  // `lw $4,0($6)` as `mem/u` (leaving independent `lw $8,0($7)` mutable so
-  // `anti_dependence` with later stores is preserved) and transfers
-  // `REG_DEAD (reg:DI 16)` to `REG_DEAD (mem:DI 16($sp))` on `adddi3`.
-  const std::vector<std::string> base_lines = {
-      "subu\t$sp,$sp,32", "sw\t$16,24($sp)", "mult\t$4,$5",     "lw\t$4,0($6)",    "lw\t$8,0($7)",
-      "mfhi\t$16",        "mflo\t$17",       "sw\t$16,16($sp)", "sw\t$17,20($sp)", "move\t$2,$16",
-      "move\t$3,$17",     "addu\t$3,$3,$19", "sltu\t$9,$3,$19", "addu\t$2,$2,$18", "addu\t$2,$2,$9",
-      "addu\t$2,$2,$4",   "addu\t$2,$2,$8",
-  };
-  {
-    const RtlControlFlowGraph lifted =
-        InvertFinalScanInsnLinesToCfg(base_lines, sideband, {}, {}, &o2_prof);
-    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
-    const std::string summary = lifted.FormatSummary();
-    EXPECT_TRUE(absl::StrContains(summary, "(set (reg:SI 4 a0) (mem/u:SI (reg:SI 6 a2)))"))
-        << summary;
-    // Negative (F2 Class-B soundness): independent `lw $8,0($7)` in
-    // `(m_idx, s1_idx)` could have preceded `mult` in `.09.greg`, so it must
-    // NOT be marked `mem/u`.
-    EXPECT_FALSE(absl::StrContains(summary, "(set (reg:SI 8 t0) (mem/u:SI (reg:SI 7 a3)))"))
-        << summary;
-    EXPECT_TRUE(
-        absl::StrContains(summary, "REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16)))"))
-        << summary;
-  }
-
-  // Negative 1: an intervening non-stack store before `lw $4,0($6)` prevents
-  // marking `lw $4,0($6)` as `mem/u` (`sched.c:817-839`).
-  {
-    std::vector<std::string> with_store = base_lines;
-    with_store.insert(with_store.begin() + 3, "sw\t$5,0($7)");
-    const RtlControlFlowGraph lifted =
-        InvertFinalScanInsnLinesToCfg(with_store, sideband, {}, {}, &o2_prof);
-    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
-    EXPECT_FALSE(
-        absl::StrContains(lifted.FormatSummary(), "(set (reg:SI 4 a0) (mem/u:SI (reg:SI 6 a2)))"))
-        << lifted.FormatSummary();
-  }
-
-  // Negative 2: when the stack slot `16($sp)` IS read later, `REG_DEAD (mem:DI)`
-  // is NOT transferred onto the `adddi3` consumer.
-  {
-    std::vector<std::string> with_slot_read = base_lines;
-    with_slot_read.push_back("lw\t$10,16($sp)");
-    with_slot_read.push_back("addu\t$2,$2,$10");
-    const RtlControlFlowGraph lifted =
-        InvertFinalScanInsnLinesToCfg(with_slot_read, sideband, {}, {}, &o2_prof);
-    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
-    EXPECT_FALSE(absl::StrContains(lifted.FormatSummary(),
-                                   "REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16)))"))
-        << lifted.FormatSummary();
-  }
-}
-
-TEST_F(InvertFinalScanInsnTest, StripsInheritedCrossBankFpReloadDeadNotesOnlyWithoutSched2) {
-  // Mirrors `reload1.c:5186-5258` (`StripInheritedCrossBankFpReloadDeadNotes`):
-  // at `-O1` (`!RunsSched2()`), an inherited cross-bank GPR->FPR reload
-  // (`mtc1 $s1,$f6` -> `add.s` -> `sub.s`) has no `REG_DEAD $f6` when the
-  // backing GPR `$s1` remains live after the FP consumers (positive), whereas
-  // `-O2` (`RunsSched2()`) or a dead backing GPR keeps `REG_DEAD $f6` (negative).
-  RtlSidebandState sideband;
-  sideband.frame_size_bytes = 32;
-  sideband.saved_gpr_regnos = {17};
-
-  const std::vector<std::string> live_backing_lines = {
-      "subu\t$sp,$sp,32",   "sw\t$17,16($sp)", "add.s\t$f6,$f0,$f2", "mfc1\t$17,$f6",
-      "sub.s\t$f4,$f6,$f2", "mtc1\t$17,$f8",   "add.s\t$f0,$f4,$f8",
-  };
-  const std::vector<std::string> dead_backing_lines = {
-      "subu\t$sp,$sp,32", "sw\t$17,16($sp)",    "add.s\t$f6,$f0,$f2",
-      "mfc1\t$17,$f6",    "sub.s\t$f0,$f6,$f2",
-  };
-
-  CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
-  CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
-
-  auto has_dead_f6_on_sub = [](const RtlControlFlowGraph& cfg) {
-    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
-      if (absl::StrContains(insn, "minus:SF") &&
-          absl::StrContains(insn, "REG_DEAD (reg:SF 38 $f6)")) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // Positive (`-O1`, backing `$17` live after `sub.s`): `REG_DEAD $f6` stripped.
-  const RtlControlFlowGraph o1_live =
-      InvertFinalScanInsnLinesToCfg(live_backing_lines, sideband, {}, {}, &o1_prof);
-  ASSERT_EQ(o1_live.rpo_blocks.size(), 1u);
-  EXPECT_FALSE(has_dead_f6_on_sub(o1_live)) << o1_live.FormatSummary();
-
-  // Negative 1 (`-O2`, `RunsSched2()`): `REG_DEAD $f6` preserved.
-  const RtlControlFlowGraph o2_live =
-      InvertFinalScanInsnLinesToCfg(live_backing_lines, sideband, {}, {}, &o2_prof);
-  ASSERT_EQ(o2_live.rpo_blocks.size(), 1u);
-  EXPECT_TRUE(has_dead_f6_on_sub(o2_live)) << o2_live.FormatSummary();
-
-  // Negative 2 (`-O1`, backing `$17` dead at `sub.s`): `REG_DEAD $f6` preserved.
-  const RtlControlFlowGraph o1_dead =
-      InvertFinalScanInsnLinesToCfg(dead_backing_lines, sideband, {}, {}, &o1_prof);
-  ASSERT_EQ(o1_dead.rpo_blocks.size(), 1u);
-  EXPECT_TRUE(has_dead_f6_on_sub(o1_dead)) << o1_dead.FormatSummary();
-}
-
 TEST_F(InvertFinalScanInsnTest, PromotesPureSfModeCalleeSavedGprsAndLeavesIntegerGprsUntouched) {
   // Mirrors `mips.md:3449-3460` (`movsf_internal1`, `PromoteGprAllocatedSfModeRegs`):
   // callee-saved GPRs whose non-prologue/epilogue uses are purely `SFmode`
@@ -2068,113 +1717,6 @@ TEST_F(InvertFinalScanInsnTest, PromotesPureSfModeCalleeSavedGprsAndLeavesIntege
   EXPECT_TRUE(absl::StrContains(summary, "(set (reg:SF 18 s2) (const_double:SF")) << summary;
   EXPECT_TRUE(absl::StrContains(summary, "(set (reg:SI 19 s3) (mem:SI")) << summary;
   EXPECT_FALSE(absl::StrContains(summary, "(reg:SF 19 s3)")) << summary;
-}
-
-TEST_F(InvertFinalScanInsnTest,
-       MarksSunkOutputReloadCrossedUnchangingLoadsOnlyWithoutFpOrVaryingStores) {
-  // Mirrors `reload1.c:6583, 6631` + `sched.c:837-839`
-  // (`MarkSunkOutputReloadCrossedUnchangingLoads`):
-  // when `!frame_pointer_needed` and no varying non-stack store exists in the
-  // function, a non-stack varying load (`l.s $f2, 4($4)`) sitting between a
-  // producer (`add.s $f8, $f12, $f14`) and a sunk read-back `$sp` output-reload
-  // store (`s.s $f8, 20($sp)` later read by `l.s $f6, 20($sp)`) must have
-  // carried `/u` (`MEM_UNCHANGING_P`) so `sched2` could sink the `$sp` store
-  // past it.
-  const CompilationProfile mips1_o2{.optimize_level = 2,
-                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
-  auto build_lines = [](bool include_varying_store_before, bool make_load_dependent_on_prod,
-                        bool include_varying_store_after) {
-    std::vector<std::string> lines = {
-        "subu\t$sp,$sp,40",
-        "sw\t$31,36($sp)",
-    };
-    if (include_varying_store_before) {
-      lines.push_back("s.s\t$f12,0($5)");
-    }
-    lines.push_back("add.s\t$f8,$f12,$f14");
-    // When `make_load_dependent_on_prod` is true, overwrite `$f14` (read by
-    // `prod`), establishing an anti-dependence (`must_follow_prod == true`)
-    // that proves the load originated after `s.s $f8, 20($sp)`.
-    lines.push_back(make_load_dependent_on_prod ? "l.s\t$f14,4($4)" : "l.s\t$f2,4($4)");
-    lines.push_back("s.s\t$f8,20($sp)");
-    if (include_varying_store_after) {
-      lines.push_back("s.s\t$f8,0($5)");
-    }
-    lines.push_back(make_load_dependent_on_prod ? "add.s\t$f4,$f8,$f14" : "add.s\t$f4,$f8,$f2");
-    lines.push_back("l.s\t$f6,20($sp)");
-    lines.push_back("add.s\t$f0,$f6,$f4");
-    return lines;
-  };
-
-  auto crossed_load_has_u = [](const RtlControlFlowGraph& cfg, std::string_view dst_reg) {
-    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
-      if (absl::StrContains(insn, absl::StrCat("(set ", dst_reg, " (mem"))) {
-        return absl::StrContains(insn, "(mem/u:SF ");
-      }
-    }
-    return false;
-  };
-
-  // Positive: `!frame_pointer_needed`, no varying store, big-endian aligned
-  // spill slot `20($sp)` (`20 % 8 == 4 == 8 - 4`), and load anti-dependent on
-  // `prod` (`must_follow_prod == true`) -> crossed load gets `/u`.
-  {
-    RtlSidebandState sideband;
-    sideband.frame_size_bytes = 40;
-    sideband.saved_gpr_regnos = {31};
-    sideband.frame_pointer_needed = false;
-    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(
-        build_lines(/*include_varying_store_before=*/false, /*make_load_dependent_on_prod=*/true,
-                    /*include_varying_store_after=*/false),
-        sideband, {}, {}, &mips1_o2);
-    ASSERT_EQ(cfg.rpo_blocks.size(), 1u);
-    EXPECT_TRUE(crossed_load_has_u(cfg, "(reg:SF 46 $f14)")) << cfg.FormatSummary();
-  }
-
-  // Negative 1: `frame_pointer_needed == true` -> crossed load does NOT get `/u`.
-  {
-    RtlSidebandState sideband;
-    sideband.frame_size_bytes = 40;
-    sideband.saved_gpr_regnos = {30, 31};
-    sideband.frame_pointer_needed = true;
-    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(
-        build_lines(/*include_varying_store_before=*/false, /*make_load_dependent_on_prod=*/true,
-                    /*include_varying_store_after=*/false),
-        sideband, {}, {}, &mips1_o2);
-    ASSERT_EQ(cfg.rpo_blocks.size(), 1u);
-    EXPECT_FALSE(crossed_load_has_u(cfg, "(reg:SF 46 $f14)")) << cfg.FormatSummary();
-  }
-
-  // Negative 2: preceding varying non-stack store (`s.s $f12, 0($5)`) ->
-  // crossed load does NOT get `/u`.
-  {
-    RtlSidebandState sideband;
-    sideband.frame_size_bytes = 40;
-    sideband.saved_gpr_regnos = {31};
-    sideband.frame_pointer_needed = false;
-    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(
-        build_lines(/*include_varying_store_before=*/true, /*make_load_dependent_on_prod=*/true,
-                    /*include_varying_store_after=*/false),
-        sideband, {}, {}, &mips1_o2);
-    ASSERT_EQ(cfg.rpo_blocks.size(), 1u);
-    EXPECT_FALSE(crossed_load_has_u(cfg, "(reg:SF 46 $f14)")) << cfg.FormatSummary();
-  }
-
-  // Negative 3 (`sched.c:828, 852`, `rtlanal.c:101-102`): an independent
-  // mutable load (`l.s $f2, 4($4)`, `!must_follow_prod`) in `(prod, s)`
-  // followed by a varying store after `s` does NOT receive `/u`.
-  {
-    RtlSidebandState sideband;
-    sideband.frame_size_bytes = 40;
-    sideband.saved_gpr_regnos = {31};
-    sideband.frame_pointer_needed = false;
-    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(
-        build_lines(/*include_varying_store_before=*/false, /*make_load_dependent_on_prod=*/false,
-                    /*include_varying_store_after=*/true),
-        sideband, {}, {}, &mips1_o2);
-    ASSERT_EQ(cfg.rpo_blocks.size(), 1u);
-    EXPECT_FALSE(crossed_load_has_u(cfg, "(reg:SF 34 $f2)")) << cfg.FormatSummary();
-  }
 }
 
 TEST_F(InvertFinalScanInsnTest,
@@ -2423,70 +1965,7 @@ TEST_F(InvertFinalScanInsnTest,
   }
 }
 
-TEST_F(InvertFinalScanInsnTest,
-       Stage0MdDiGapLoadUnchangingAndAshrdi3KloZeroAndMuldi3InterveningDead) {
-  const CompilationProfile o2_prof{
-      .optimize_level = 2,
-      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
-  };
-
-  // 1. Positive + Negative (`sched.c:828, 834-839, 852, 858-863`,
-  //    `rtlanal.c:101-102`, `reload1.c:6631`):
-  //    a load hoisted into the `mult:DI -> mfhi/mflo` latency gap ahead of a
-  //    stack spill store (`8($sp)`) with no preceding non-stack or non-spill
-  //    `[sp+off]` store and whose only later non-spill store transitively
-  //    depends on it recovers `mem/u` (positive); when a non-stack store or a
-  //    non-spill `[sp+off]` store precedes `mult:DI`, or an independent
-  //    non-spill `[sp+off]` store follows `k`, `/u` is NOT set (negatives).
-  enum class MdGapCase {
-    kPositive,
-    kNegNonStackStoreBeforeMult,
-    kNegNonSpillSpStoreBeforeMult,
-    kNegIndepNonSpillSpStoreAfterK,
-  };
-  auto build_md_gap_lines = [](MdGapCase mode) {
-    std::vector<std::string> lines = {
-        "subu\t$sp,$sp,24",
-    };
-    if (mode == MdGapCase::kNegNonStackStoreBeforeMult) {
-      lines.push_back("sw\t$8,0($13)");
-    } else if (mode == MdGapCase::kNegNonSpillSpStoreBeforeMult) {
-      lines.push_back("sw\t$8,4($sp)");
-    }
-    lines.push_back("lw\t$3,0($11)");
-    lines.push_back("xor\t$2,$3,$25");
-    lines.push_back("mult\t$3,$2");
-    lines.push_back("lw\t$4,0($12)");
-    lines.push_back("mfhi\t$16");
-    lines.push_back("mflo\t$17");
-    lines.push_back("addu\t$2,$4,$24");
-    lines.push_back("sw\t$16,8($sp)");
-    lines.push_back("sw\t$17,12($sp)");
-    if (mode == MdGapCase::kNegIndepNonSpillSpStoreAfterK) {
-      lines.push_back("sw\t$8,4($sp)");
-    }
-    lines.push_back("sw\t$2,0($13)");
-    lines.push_back("addu\t$sp,$sp,24");
-    return lines;
-  };
-  {
-    RtlSidebandState sb;
-    sb.frame_size_bytes = 24;
-    const RtlControlFlowGraph pos = InvertFinalScanInsnLinesToCfg(
-        build_md_gap_lines(MdGapCase::kPositive), sb, {}, {}, &o2_prof);
-    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "mem/u:SI (reg:SI 12 t4)"))
-        << pos.FormatSummary();
-
-    for (MdGapCase neg_case :
-         {MdGapCase::kNegNonStackStoreBeforeMult, MdGapCase::kNegNonSpillSpStoreBeforeMult,
-          MdGapCase::kNegIndepNonSpillSpStoreAfterK}) {
-      const RtlControlFlowGraph neg =
-          InvertFinalScanInsnLinesToCfg(build_md_gap_lines(neg_case), sb, {}, {}, &o2_prof);
-      EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "mem/u:SI (reg:SI 12 t4)"))
-          << neg.FormatSummary();
-    }
-  }
-
+TEST_F(InvertFinalScanInsnTest, Stage0Ashrdi3KloZeroAndMuldi3InterveningDead) {
   // 2. Positive + Negative (`config/mips/mips.md:3983-3996, 4015-4028`):
   //    `ashrdi3_internal2` with `k_lo == 0` (`sra $3, $4, 0; sra $2, $4, 31`)
   //    folds to `(ashiftrt:DI (reg:DI 4 a0) (const_int 32))` even when `$5 a1`
@@ -2578,47 +2057,6 @@ TEST_F(InvertFinalScanInsnTest,
     RestoreNoConflictExtendClobbers(&pos, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true);
     EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[0].instructions[2], "REG_DEAD (reg:DI 2 v0)"))
         << pos.FormatSummary();
-  }
-}
-
-TEST_F(InvertFinalScanInsnTest, Stage0IndexedStructArrayInStructMemsPositiveAndNegative) {
-  // Mirrors `expr.c:4569-4578, 4880-4890` + `sched.c:834-882`:
-  // `MarkIndexedArrayAccessInStructMems` tracks scaled struct-array element
-  // strides including linear combinations `((idx << 1) + idx) << 2` (stride 12)
-  // and marks non-`QImode` loads/stores (including `zero_extend(mem:HI)`) with
-  // `0 <= off && off + sizeof(mode) <= stride` as `MEM_IN_STRUCT_P` (`/s`),
-  // while leaving `QImode` accesses and out-of-stride offsets unmarked.
-  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
-  RtlSidebandState sb;
-  const std::vector<std::string> lines = {
-      "sll\t$2,$5,1",  "addu\t$2,$2,$5", "sll\t$2,$2,2",  "addu\t$2,$2,$4", "sw\t$6,4($2)",
-      "lhu\t$3,8($2)", "lb\t$7,10($2)",  "lw\t$8,12($2)", "addu\t$2,$3,$7", "addu\t$2,$2,$8",
-  };
-  const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
-  const std::string summary = cfg.FormatSummary();
-  // Positive: `sw $6, 4($2)` (off 4, sz 4 <= 12) and `lhu $3, 8($2)` (off 8, sz 2 <= 12).
-  EXPECT_TRUE(absl::StrContains(summary, "mem/s:SI (plus:SI (reg:SI 2 v0) (const_int 4))"))
-      << summary;
-  EXPECT_TRUE(
-      absl::StrContains(summary, "zero_extend:SI (mem/s:HI (plus:SI (reg:SI 2 v0) (const_int 8)))"))
-      << summary;
-  // Negative 1: `QImode` access (`lb $7, 10($2)`) must NOT receive `/s`.
-  EXPECT_FALSE(absl::StrContains(summary, "mem/s:QI")) << summary;
-  // Negative 2: out-of-stride offset (`lw $8, 12($2)`, 12 + 4 > 12) must NOT receive `/s`.
-  EXPECT_FALSE(absl::StrContains(summary, "mem/s:SI (plus:SI (reg:SI 2 v0) (const_int 12))"))
-      << summary;
-
-  // Negative 3: clobbering `$5` (the unscaled `base_reg`) invalidates linear
-  // combination `scaled_idx - $5` while keeping `$2`'s existing `stride` valid
-  // for `base_ptr + $2` (`sll $2,$5,1; addiu $5,$6,1; subu $2,$2,$5; ...`).
-  {
-    const std::vector<std::string> stale_base_lines = {
-        "sll\t$2,$5,2", "addiu\t$5,$6,1", "subu\t$2,$2,$5", "addu\t$2,$2,$4", "lw\t$3,0($2)",
-    };
-    const RtlControlFlowGraph stale_cfg =
-        InvertFinalScanInsnLinesToCfg(stale_base_lines, sb, {}, {}, &o2_prof);
-    EXPECT_FALSE(absl::StrContains(stale_cfg.FormatSummary(), "mem/s:SI"))
-        << stale_cfg.FormatSummary();
   }
 }
 
