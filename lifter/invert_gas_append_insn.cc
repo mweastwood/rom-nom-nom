@@ -7,8 +7,9 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -17,44 +18,15 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "lifter/invert_gas_mips_ip.h"
+#include "lifter/mips_opcode_table.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
 
-// Instruction property flags from Binutils 2.6 `include/opcode/mips.h`
-// (`lines 150-245`).
-constexpr uint32_t kInsnWriteGprD = 0x00000001u;
-constexpr uint32_t kInsnWriteGprT = 0x00000002u;
-constexpr uint32_t kInsnWriteFprD = 0x00000004u;
-constexpr uint32_t kInsnWriteFprS = 0x00000008u;
-constexpr uint32_t kInsnWriteFprT = 0x00000010u;
-constexpr uint32_t kInsnReadGprS = 0x00000020u;
-constexpr uint32_t kInsnReadGprT = 0x00000040u;
-constexpr uint32_t kInsnReadFprS = 0x00000080u;
-constexpr uint32_t kInsnReadFprT = 0x00000100u;
-constexpr uint32_t kInsnReadFprR = 0x00000200u;
-constexpr uint32_t kInsnReadCondCode = 0x00000400u;
-constexpr uint32_t kInsnWriteCondCode = 0x00000800u;
-constexpr uint32_t kInsnReadLo = 0x00001000u;
-constexpr uint32_t kInsnReadHi = 0x00002000u;
-constexpr uint32_t kInsnWriteLo = 0x00004000u;
-constexpr uint32_t kInsnWriteHi = 0x00008000u;
-constexpr uint32_t kInsnCop = 0x00010000u;
-constexpr uint32_t kInsnUncondBranchDelay = 0x00020000u;
-constexpr uint32_t kInsnCondBranchDelay = 0x00040000u;
-constexpr uint32_t kInsnCondBranchLikely = 0x00080000u;
-constexpr uint32_t kInsnLoadCoprocDelay = 0x00100000u;
-constexpr uint32_t kInsnCoprocMoveDelay = 0x00200000u;
-constexpr uint32_t kInsnCoprocMemoryDelay = 0x00400000u;
-constexpr uint32_t kInsnLoadMemoryDelay = 0x00800000u;
-constexpr uint32_t kInsnWriteGpr31 = 0x01000000u;
-constexpr uint32_t kInsnStoreMemory = 0x02000000u;
-constexpr uint32_t kInsnTrap = 0x04000000u;
-
 // Instructions whose `pinfo` causes `append_insn` / `mips_emit_delays` in
 // `.set reorder` mode (`interlocks = 0`) to insert automatic hazard `nop`s when
 // followed by a dependent instruction, label, `.set noreorder`, or end of
-// assembly (`tc-mips.c:1295-1425, 1768-1816`).
+// assembly (`gas/config/tc-mips.c:1295-1425, 1768-1816`).
 constexpr uint32_t kReorderHazardPinfoMask =
     kInsnLoadCoprocDelay | kInsnCoprocMoveDelay | kInsnWriteCondCode | kInsnReadLo | kInsnReadHi;
 
@@ -71,7 +43,7 @@ bool IsPcRelativeBranchWord(uint32_t w) {
   return IsBranchOrJumpWord(w);
 }
 
-// Mirrors `tc-mips.c:1208-1251`: `insn_uses_reg(ip, reg, /*fpr=*/0)`.
+// Mirrors `gas/config/tc-mips.c:1208-1251`: `insn_uses_reg(ip, reg, /*fpr=*/0)`.
 bool InsnUsesGpr(uint32_t w, uint32_t pinfo, uint32_t reg) {
   if (reg == 0u) {
     return false;
@@ -87,7 +59,7 @@ bool InsnUsesGpr(uint32_t w, uint32_t pinfo, uint32_t reg) {
   return false;
 }
 
-// Mirrors `tc-mips.c:1217-1234`: `insn_uses_reg(ip, reg, /*fpr=*/1)`.
+// Mirrors `gas/config/tc-mips.c:1217-1234`: `insn_uses_reg(ip, reg, /*fpr=*/1)`.
 bool InsnUsesFpr(uint32_t w, uint32_t pinfo, uint32_t reg) {
   const uint32_t reg_even = reg & ~1u;
   const uint32_t ft = (w >> 16) & 0x1fu;
@@ -101,7 +73,7 @@ bool InsnUsesFpr(uint32_t w, uint32_t pinfo, uint32_t reg) {
   return false;
 }
 
-// Mirrors `tc-mips.c:1768-1816`: number of `nop` words emitted by
+// Mirrors `gas/config/tc-mips.c:1768-1816`: number of `nop` words emitted by
 // `mips_emit_delays()` when turning on `.set noreorder` or defining a label.
 size_t MipsEmitDelaysNops(uint32_t prev_w, uint32_t prev_prev_w, int mips_isa = 3) {
   const uint32_t prev_pinfo = GetInsnPinfo(prev_w);
@@ -118,11 +90,11 @@ size_t MipsEmitDelaysNops(uint32_t prev_w, uint32_t prev_prev_w, int mips_isa = 
   return 0;
 }
 
-// Mirrors `tc-mips.c:1295-1425`: number of `nop` words emitted by
+// Mirrors `gas/config/tc-mips.c:1295-1425`: number of `nop` words emitted by
 // `append_insn` before instruction `cur_w` in `.set reorder` mode
-// (`interlocks = 0`, `mips_optimize = 2`).
-size_t AppendInsnHazardNops(uint32_t prev_w, uint32_t prev_prev_w, uint32_t cur_w,
-                            int mips_isa = 3) {
+// (`interlocks = 0`), parameterized by `mips_isa` and `mips_optimize`.
+size_t AppendInsnHazardNops(uint32_t prev_w, uint32_t prev_prev_w, uint32_t cur_w, int mips_isa = 3,
+                            int mips_optimize = 2) {
   const uint32_t prev_pinfo = GetInsnPinfo(prev_w);
   const uint32_t prev_prev_pinfo = GetInsnPinfo(prev_prev_w);
   const uint32_t cur_pinfo = GetInsnPinfo(cur_w);
@@ -130,36 +102,37 @@ size_t AppendInsnHazardNops(uint32_t prev_w, uint32_t prev_prev_w, uint32_t cur_
 
   if ((prev_pinfo & kInsnLoadCoprocDelay) != 0u ||
       (mips_isa < 2 && (prev_pinfo & kInsnLoadMemoryDelay) != 0u)) {
-    if (InsnUsesGpr(cur_w, cur_pinfo, (prev_w >> 16) & 0x1fu)) {
+    if (mips_optimize == 0 || InsnUsesGpr(cur_w, cur_pinfo, (prev_w >> 16) & 0x1fu)) {
       ++nops;
     }
   } else if ((prev_pinfo & kInsnCoprocMoveDelay) != 0u ||
              (mips_isa < 2 && (prev_pinfo & kInsnCoprocMemoryDelay) != 0u)) {
     if ((prev_pinfo & kInsnWriteFprT) != 0u) {
-      if (InsnUsesFpr(cur_w, cur_pinfo, (prev_w >> 16) & 0x1fu)) {
+      if (mips_optimize == 0 || InsnUsesFpr(cur_w, cur_pinfo, (prev_w >> 16) & 0x1fu)) {
         ++nops;
       }
     } else if ((prev_pinfo & kInsnWriteFprS) != 0u) {
-      if (InsnUsesFpr(cur_w, cur_pinfo, (prev_w >> 11) & 0x1fu)) {
+      if (mips_optimize == 0 || InsnUsesFpr(cur_w, cur_pinfo, (prev_w >> 11) & 0x1fu)) {
         ++nops;
       }
     } else {
-      if ((prev_pinfo & kInsnWriteCondCode) != 0u && (cur_pinfo & kInsnReadCondCode) != 0u) {
+      if (mips_optimize == 0 ||
+          ((prev_pinfo & kInsnWriteCondCode) != 0u && (cur_pinfo & kInsnReadCondCode) != 0u)) {
         nops += 2;
       } else if ((cur_pinfo & kInsnCop) != 0u) {
         ++nops;
       }
     }
   } else if ((prev_pinfo & kInsnWriteCondCode) != 0u) {
-    if ((cur_pinfo & kInsnReadCondCode) != 0u) {
+    if (mips_optimize == 0 || (cur_pinfo & kInsnReadCondCode) != 0u) {
       ++nops;
     }
   } else if ((prev_pinfo & kInsnReadLo) != 0u) {
-    if ((cur_pinfo & kInsnWriteLo) != 0u) {
+    if (mips_optimize == 0 || (cur_pinfo & kInsnWriteLo) != 0u) {
       nops += 2;
     }
   } else if ((prev_pinfo & kInsnReadHi) != 0u) {
-    if ((cur_pinfo & kInsnWriteHi) != 0u) {
+    if (mips_optimize == 0 || (cur_pinfo & kInsnWriteHi) != 0u) {
       nops += 2;
     }
   }
@@ -173,11 +146,15 @@ size_t AppendInsnHazardNops(uint32_t prev_w, uint32_t prev_prev_w, uint32_t cur_
     }
   }
 
+  // `gas/config/tc-mips.c:1424-1425`: an explicit `nop` absorbs one hazard `nop`.
+  if (nops > 0 && cur_w == 0x00000000u) {
+    --nops;
+  }
   return nops;
 }
 
-// Mirrors `tc-mips.c:1530-1665`: returns true iff `append_insn` in `.set
-// reorder` mode (`mips_optimize >= 2`, `interlocks = 0`, `mips_pic = NO_PIC`,
+// Mirrors `gas/config/tc-mips.c:1530-1665`: returns true iff `append_insn` in
+// `.set reorder` mode (`mips_optimize >= 2`, `interlocks = 0`, `mips_pic = NO_PIC`,
 // `prev_prev_insn_unreordered = 0`, `insn_label = NULL`) will swap a preceding
 // instruction `delay_w` (preceded by `prev_prev_w`) into the delay slot of
 // `branch_w`.
@@ -250,321 +227,16 @@ std::string ReplaceTargetWithLabel(std::string_view insn_line, std::string_view 
   return std::string(insn_line);
 }
 
-}  // namespace
-
-uint32_t GetInsnPinfo(uint32_t w) {
-  if (w == 0x00000000u) {
-    return 0u;
-  }
-
-  const uint32_t op = (w >> 26) & 0x3fu;
-  const uint32_t rs = (w >> 21) & 0x1fu;
-  const uint32_t rt = (w >> 16) & 0x1fu;
-  const uint32_t funct = w & 0x3fu;
-
-  switch (op) {
-    case 0x00u: {
-      switch (funct) {
-        case 0x00u:
-        case 0x02u:
-        case 0x03u:
-        case 0x38u:
-        case 0x3au:
-        case 0x3bu:
-        case 0x3cu:
-        case 0x3eu:
-        case 0x3fu:
-          return kInsnWriteGprD | kInsnReadGprT;
-        case 0x04u:
-        case 0x06u:
-        case 0x07u:
-        case 0x14u:
-        case 0x16u:
-        case 0x17u:
-        case 0x20u:
-        case 0x21u:
-        case 0x22u:
-        case 0x23u:
-        case 0x24u:
-        case 0x25u:
-        case 0x26u:
-        case 0x27u:
-        case 0x2au:
-        case 0x2bu:
-        case 0x2cu:
-        case 0x2du:
-        case 0x2eu:
-        case 0x2fu:
-          return kInsnWriteGprD | kInsnReadGprS | kInsnReadGprT;
-        case 0x08u:
-          return kInsnUncondBranchDelay | kInsnReadGprS;
-        case 0x09u:
-          return kInsnUncondBranchDelay | kInsnWriteGprD | kInsnReadGprS;
-        case 0x0cu:
-        case 0x0du:
-          return kInsnTrap;
-        case 0x0fu:
-          return 0u;
-        case 0x10u:
-          return kInsnWriteGprD | kInsnReadHi;
-        case 0x11u:
-          return kInsnReadGprS | kInsnWriteHi;
-        case 0x12u:
-          return kInsnWriteGprD | kInsnReadLo;
-        case 0x13u:
-          return kInsnReadGprS | kInsnWriteLo;
-        case 0x18u:
-        case 0x19u:
-        case 0x1au:
-        case 0x1bu:
-        case 0x1cu:
-        case 0x1du:
-        case 0x1eu:
-        case 0x1fu:
-          return kInsnReadGprS | kInsnReadGprT | kInsnWriteLo | kInsnWriteHi;
-        case 0x30u:
-        case 0x31u:
-        case 0x32u:
-        case 0x33u:
-        case 0x34u:
-        case 0x36u:
-          return kInsnTrap | kInsnReadGprS | kInsnReadGprT;
-        default:
-          return 0u;
-      }
-    }
-    case 0x01u: {
-      switch (rt) {
-        case 0x00u:
-        case 0x01u:
-          return kInsnCondBranchDelay | kInsnReadGprS;
-        case 0x02u:
-        case 0x03u:
-          return kInsnCondBranchLikely | kInsnReadGprS;
-        case 0x08u:
-        case 0x09u:
-        case 0x0au:
-        case 0x0bu:
-        case 0x0cu:
-        case 0x0eu:
-          return kInsnTrap | kInsnReadGprS;
-        case 0x10u:
-        case 0x11u:
-          return kInsnCondBranchDelay | kInsnWriteGpr31 | kInsnReadGprS;
-        case 0x12u:
-        case 0x13u:
-          return kInsnCondBranchLikely | kInsnWriteGpr31 | kInsnReadGprS;
-        default:
-          return 0u;
-      }
-    }
-    case 0x02u:
-      return kInsnUncondBranchDelay;
-    case 0x03u:
-      return kInsnUncondBranchDelay | kInsnWriteGpr31;
-    case 0x04u:
-    case 0x05u:
-      return kInsnCondBranchDelay | kInsnReadGprS | kInsnReadGprT;
-    case 0x06u:
-    case 0x07u:
-      return kInsnCondBranchDelay | kInsnReadGprS;
-    case 0x08u:
-    case 0x09u:
-    case 0x0au:
-    case 0x0bu:
-    case 0x0cu:
-    case 0x0du:
-    case 0x0eu:
-    case 0x18u:
-    case 0x19u:
-    case 0x1au:
-    case 0x1bu:
-    case 0x37u:
-      return kInsnWriteGprT | kInsnReadGprS;
-    case 0x0fu:
-      return kInsnWriteGprT;
-    case 0x10u:
-    case 0x12u:
-    case 0x13u:
-      switch (rs) {
-        case 0x00u:
-        case 0x01u:
-        case 0x02u:
-          return kInsnLoadCoprocDelay | kInsnWriteGprT | kInsnCop;
-        case 0x04u:
-        case 0x05u:
-          return kInsnCoprocMoveDelay | kInsnReadGprT | kInsnCop;
-        case 0x06u:
-          return kInsnCoprocMoveDelay | kInsnReadGprT | kInsnWriteCondCode | kInsnCop;
-        case 0x08u:
-          return (rt < 0x02u) ? (kInsnCondBranchDelay | kInsnReadCondCode | kInsnCop)
-                              : (kInsnCondBranchLikely | kInsnReadCondCode | kInsnCop);
-        default:
-          return kInsnCop;
-      }
-    case 0x11u:
-      switch (rs) {
-        case 0x00u:
-        case 0x01u:
-        case 0x02u:
-          return kInsnLoadCoprocDelay | kInsnWriteGprT | kInsnReadFprS;
-        case 0x04u:
-        case 0x05u:
-          return kInsnCoprocMoveDelay | kInsnReadGprT | kInsnWriteFprS;
-        case 0x06u:
-          return kInsnCoprocMoveDelay | kInsnReadGprT | kInsnWriteCondCode | kInsnCop;
-        case 0x08u:
-          return (rt < 0x02u) ? (kInsnCondBranchDelay | kInsnReadCondCode)
-                              : (kInsnCondBranchLikely | kInsnReadCondCode);
-        case 0x10u:
-        case 0x11u:
-        case 0x14u:
-        case 0x15u:
-          if (funct >= 0x30u && funct <= 0x3fu) {
-            return kInsnReadFprS | kInsnReadFprT | kInsnWriteCondCode;
-          }
-          if (funct <= 0x03u) {
-            return kInsnWriteFprD | kInsnReadFprS | kInsnReadFprT;
-          }
-          return kInsnWriteFprD | kInsnReadFprS;
-        default:
-          return 0u;
-      }
-    case 0x14u:
-    case 0x15u:
-      return kInsnCondBranchLikely | kInsnReadGprS | kInsnReadGprT;
-    case 0x16u:
-    case 0x17u:
-      return kInsnCondBranchLikely | kInsnReadGprS;
-    case 0x20u:
-    case 0x21u:
-    case 0x22u:
-    case 0x23u:
-    case 0x24u:
-    case 0x25u:
-    case 0x26u:
-    case 0x27u:
-    case 0x30u:
-    case 0x34u:
-      return kInsnLoadMemoryDelay | kInsnReadGprS | kInsnWriteGprT;
-    case 0x28u:
-    case 0x29u:
-    case 0x2au:
-    case 0x2bu:
-    case 0x2cu:
-    case 0x2du:
-    case 0x2eu:
-    case 0x3fu:
-      return kInsnStoreMemory | kInsnReadGprS | kInsnReadGprT;
-    case 0x2fu:
-      return kInsnReadGprS;
-    case 0x31u:
-    case 0x35u:
-      return kInsnCoprocMemoryDelay | kInsnReadGprS | kInsnWriteFprT;
-    case 0x38u:
-    case 0x3cu:
-      return kInsnStoreMemory | kInsnReadGprS | kInsnReadGprT | kInsnWriteGprT;
-    case 0x39u:
-    case 0x3du:
-      return kInsnStoreMemory | kInsnReadGprS | kInsnReadFprT;
-    default:
-      return 0u;
-  }
-}
-
-bool IsBranchOrJumpWord(uint32_t w) {
-  const uint32_t pinfo = GetInsnPinfo(w);
-  return (pinfo & (kInsnUncondBranchDelay | kInsnCondBranchDelay | kInsnCondBranchLikely)) != 0u;
-}
-
-absl::Span<const uint32_t> StripSectionAlignmentPadding(
-    absl::Span<const uint32_t> machine_words_x) {
-  if (machine_words_x.size() < 4 || (machine_words_x.size() % 4) != 0) {
-    return machine_words_x;
-  }
-
-  size_t cand_len = machine_words_x.size();
-  while (cand_len > 2 && cand_len + 3 >= machine_words_x.size() &&
-         machine_words_x[cand_len - 1] == 0x00000000u &&
-         !IsBranchOrJumpWord(machine_words_x[cand_len - 2])) {
-    --cand_len;
-  }
-  if (cand_len == machine_words_x.size() || !IsBranchOrJumpWord(machine_words_x[cand_len - 2])) {
-    return machine_words_x;
-  }
-
-  // Ensure no branch or local jump in `0 .. cand_len - 2` targets `>= cand_len`.
-  for (size_t i = 0; i < cand_len;) {
-    const uint32_t w = machine_words_x[i];
-    if (IsBranchOrJumpWord(w)) {
-      if (i + 1 >= cand_len) {
-        return machine_words_x;
-      }
-      const uint32_t op = (w >> 26) & 0x3fu;
-      if (op == 0x02u) {
-        const size_t target_idx = static_cast<size_t>(w & 0x03ffffffu);
-        if (target_idx >= cand_len && target_idx < machine_words_x.size()) {
-          return machine_words_x;
-        }
-      } else if (IsPcRelativeBranchWord(w)) {
-        const int16_t simm = static_cast<int16_t>(w & 0xffffu);
-        const int64_t target_idx = static_cast<int64_t>(i) + 1 + static_cast<int64_t>(simm);
-        if (target_idx >= static_cast<int64_t>(cand_len) &&
-            target_idx < static_cast<int64_t>(machine_words_x.size())) {
-          return machine_words_x;
-        }
-      }
-      i += 2;
-    } else {
-      ++i;
-    }
-  }
-
-  return machine_words_x.subspan(0, cand_len);
-}
-
-namespace {
-
-bool DoesGasSwapBranchesForProfile(const CompilationProfile& profile) {
-  int opt = profile.optimize_level;
-  for (std::string_view flag : profile.c_flags) {
-    if (flag == "-O0") {
-      opt = 0;
-    } else if (flag == "-O" || flag == "-O1") {
-      opt = 1;
-    } else if (flag == "-O2") {
-      opt = 2;
-    } else if (flag == "-O3") {
-      opt = 3;
-    }
-  }
-  int mips_opt = (opt <= 0) ? 1 : 2;
-  for (std::string_view flag : profile.c_flags) {
-    if (absl::StartsWith(flag, "-Wa,")) {
-      for (std::string_view wa_opt : absl::StrSplit(flag.substr(4), ',')) {
-        if (wa_opt == "-g" || wa_opt == "-g2") {
-          mips_opt = 0;
-        } else if (wa_opt == "-O0") {
-          mips_opt = 1;
-        } else if (absl::StartsWith(wa_opt, "-O")) {
-          mips_opt = 2;
-        }
-      }
-    }
-  }
-  return mips_opt >= 2;
-}
-
 std::vector<std::string> InvertGasAppendInsnInternal(
     absl::Span<const uint32_t> words_x, uint32_t linked_base_vram,
-    absl::Span<const size_t> extra_label_indices,
-    const absl::flat_hash_set<size_t>& external_j_indices,
-    absl::flat_hash_map<size_t, std::string>* out_target_labels, bool gas_swaps_branches = true,
+    absl::Span<const size_t> extra_label_indices, const absl::btree_set<size_t>& external_j_indices,
+    absl::btree_map<size_t, std::string>* out_target_labels, int mips_optimize = 2,
     int mips_isa = 3) {
   if (words_x.empty()) {
     return {};
   }
 
+  const bool gas_swaps_branches = mips_optimize >= 2;
   std::vector<std::string> base_disasm(words_x.size());
   for (size_t i = 0; i < words_x.size(); ++i) {
     base_disasm[i] = InvertGasMipsIp(words_x[i]);
@@ -597,7 +269,7 @@ std::vector<std::string> InvertGasAppendInsnInternal(
 
   // Pass 1: Validate branch/delay-slot structure and assign local `$L<N>`
   // labels to in-bounds branch, local `j`, and `.rodata` jump-table targets.
-  absl::flat_hash_map<size_t, std::string> target_labels;
+  absl::btree_map<size_t, std::string> target_labels;
   int next_label_id = 2;
   for (size_t i = 0; i < words_x.size();) {
     const uint32_t w = words_x[i];
@@ -634,7 +306,7 @@ std::vector<std::string> InvertGasAppendInsnInternal(
 
   // Pass 2: Emit pre-`append_insn` assembly lines, tracking `prev_insn_valid`,
   // `prev_insn_is_delay_slot`, `prev_insn_word`, and `prev_prev_insn_word`
-  // across `.set reorder` segments.
+  // across `.set reorder` segments (`gas/config/tc-mips.c:1254-1745`).
   const uint32_t hazard_pinfo_mask = ReorderHazardPinfoMask(mips_isa);
   std::vector<std::string> lines;
   lines.reserve(words_x.size() + target_labels.size());
@@ -779,6 +451,94 @@ std::vector<std::string> InvertGasAppendInsnInternal(
 
 }  // namespace
 
+uint32_t GetInsnPinfo(uint32_t w) {
+  return LookupMipsInsnPinfo(w);
+}
+
+bool IsBranchOrJumpWord(uint32_t w) {
+  const uint32_t pinfo = GetInsnPinfo(w);
+  return (pinfo & (kInsnUncondBranchDelay | kInsnCondBranchDelay | kInsnCondBranchLikely)) != 0u;
+}
+
+int ResolveGasMipsOptimizeForProfile(const CompilationProfile& profile) {
+  // Mirrors GNU Binutils 2.6 `gas/config/tc-mips.c:631, 5835-5852` and GCC 2.7.2
+  // MIPS `ASM_SPEC` (`-O0` passes `-O0` -> `mips_optimize = 1`, `-O1/-O2/-O3`
+  // passes `-O2` -> `mips_optimize = 2`, `-Wa,-g`/`-Wa,-g2` sets `mips_optimize = 0`).
+  int opt = profile.optimize_level;
+  for (std::string_view flag : profile.c_flags) {
+    if (flag == "-O0") {
+      opt = 0;
+    } else if (flag == "-O" || flag == "-O1") {
+      opt = 1;
+    } else if (flag == "-O2") {
+      opt = 2;
+    } else if (flag == "-O3") {
+      opt = 3;
+    }
+  }
+  int mips_opt = (opt <= 0) ? 1 : 2;
+  for (std::string_view flag : profile.c_flags) {
+    if (absl::StartsWith(flag, "-Wa,")) {
+      for (std::string_view wa_opt : absl::StrSplit(flag.substr(4), ',')) {
+        if (wa_opt == "-g" || wa_opt == "-g2") {
+          mips_opt = 0;
+        } else if (wa_opt == "-O0") {
+          mips_opt = 1;
+        } else if (absl::StartsWith(wa_opt, "-O")) {
+          mips_opt = 2;
+        }
+      }
+    }
+  }
+  return mips_opt;
+}
+
+absl::Span<const uint32_t> StripSectionAlignmentPadding(
+    absl::Span<const uint32_t> machine_words_x) {
+  if (machine_words_x.size() < 4 || (machine_words_x.size() % 4) != 0) {
+    return machine_words_x;
+  }
+
+  size_t cand_len = machine_words_x.size();
+  while (cand_len > 2 && cand_len + 3 >= machine_words_x.size() &&
+         machine_words_x[cand_len - 1] == 0x00000000u &&
+         !IsBranchOrJumpWord(machine_words_x[cand_len - 2])) {
+    --cand_len;
+  }
+  if (cand_len == machine_words_x.size() || !IsBranchOrJumpWord(machine_words_x[cand_len - 2])) {
+    return machine_words_x;
+  }
+
+  // Ensure no branch or local jump in `0 .. cand_len - 2` targets `>= cand_len`.
+  for (size_t i = 0; i < cand_len;) {
+    const uint32_t w = machine_words_x[i];
+    if (IsBranchOrJumpWord(w)) {
+      if (i + 1 >= cand_len) {
+        return machine_words_x;
+      }
+      const uint32_t op = (w >> 26) & 0x3fu;
+      if (op == 0x02u) {
+        const size_t target_idx = static_cast<size_t>(w & 0x03ffffffu);
+        if (target_idx >= cand_len && target_idx < machine_words_x.size()) {
+          return machine_words_x;
+        }
+      } else if (IsPcRelativeBranchWord(w)) {
+        const int16_t simm = static_cast<int16_t>(w & 0xffffu);
+        const int64_t target_idx = static_cast<int64_t>(i) + 1 + static_cast<int64_t>(simm);
+        if (target_idx >= static_cast<int64_t>(cand_len) &&
+            target_idx < static_cast<int64_t>(machine_words_x.size())) {
+          return machine_words_x;
+        }
+      }
+      i += 2;
+    } else {
+      ++i;
+    }
+  }
+
+  return machine_words_x.subspan(0, cand_len);
+}
+
 std::vector<std::string> InvertGasAppendInsn(absl::Span<const uint32_t> words_x) {
   return InvertGasAppendInsnInternal(words_x, /*linked_base_vram=*/0u, /*extra_label_indices=*/{},
                                      /*external_j_indices=*/{}, /*out_target_labels=*/nullptr);
@@ -787,13 +547,13 @@ std::vector<std::string> InvertGasAppendInsn(absl::Span<const uint32_t> words_x)
 std::vector<std::string> InvertGasAppendInsn(absl::Span<const uint32_t> words_x,
                                              absl::Span<const std::string> c_flags) {
   // Bare assembly lines verified at the `kGasAppendInsn` subfunction boundary
-  // are re-assembled by `RunGasMdAssembleWithMetadata` with `mips_optimize = 2`
-  // (`gas_swaps_branches = true`), while `.ent` full-function assembly in
-  // `InvertGasAppendInsnToItems` uses `DoesGasSwapBranchesForProfile(profile)`.
+  // are re-assembled by `RunGasMdAssembleWithMetadata` with `mips_optimize = 2`,
+  // while `.ent` full-function assembly in `InvertGasAppendInsnToItems` uses
+  // `ResolveGasMipsOptimizeForProfile(profile)`.
   const int mips_isa = ParsedCompilerFlags::Parse(c_flags).mips_isa;
   return InvertGasAppendInsnInternal(words_x, /*linked_base_vram=*/0u, /*extra_label_indices=*/{},
                                      /*external_j_indices=*/{}, /*out_target_labels=*/nullptr,
-                                     /*gas_swaps_branches=*/true, mips_isa);
+                                     /*mips_optimize=*/2, mips_isa);
 }
 
 bool BuildAsmItemsFromAppendInsn(absl::Span<const uint32_t> words,
@@ -823,8 +583,6 @@ bool BuildAsmItemsFromAppendInsn(absl::Span<const uint32_t> words,
       }
       const size_t body_len = end_nr - (i + 1);
       if (body_len == 1) {
-        // 3-line `.set noreorder / <hazard_insn> / .set reorder` emitted by
-        // `InvertGasAppendInsn` for a single hazard instruction.
         if (w_idx >= words.size()) {
           return false;
         }
@@ -894,7 +652,6 @@ bool BuildAsmItemsFromAppendInsn(absl::Span<const uint32_t> words,
         out_items->push_back(std::move(item));
         w_idx += 2;
       } else {
-        // `InvertGasAppendInsn` emitted `[delay_line, branch_line]` in `.set reorder`.
         if (i + 1 >= raw_lines.size()) {
           return false;
         }
@@ -932,7 +689,7 @@ bool BuildAsmItemsFromAppendInsn(absl::Span<const uint32_t> words,
   return w_idx == words.size();
 }
 
-void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa) {
+void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa, int mips_optimize) {
   std::vector<AsmItem> out;
   out.reserve(items->size());
 
@@ -944,7 +701,7 @@ void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa) {
   for (size_t i = 0; i < items->size();) {
     // Check if consecutive `nop` (`0x00000000u`) items starting at `i` were
     // automatically inserted by `append_insn` or `mips_emit_delays()` due to
-    // `(prev_w, prev_prev_w)`.
+    // `(prev_w, prev_prev_w)` (`gas/config/tc-mips.c:1295-1425, 1768-1816`).
     if (((GetInsnPinfo(prev_w) & hazard_pinfo_mask) != 0u ||
          (GetInsnPinfo(prev_prev_w) & hazard_pinfo_mask) != 0u) &&
         (*items)[i].kind == AsmItemKind::kReorderInsn && (*items)[i].word == 0x00000000u) {
@@ -960,7 +717,8 @@ void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa) {
         expected_nops = MipsEmitDelaysNops(prev_w, prev_prev_w, mips_isa);
       } else {
         const AsmItem& next_item = (*items)[next_idx];
-        expected_nops = AppendInsnHazardNops(prev_w, prev_prev_w, next_item.word, mips_isa);
+        expected_nops =
+            AppendInsnHazardNops(prev_w, prev_prev_w, next_item.word, mips_isa, mips_optimize);
         // If `next_item` was un-swapped from `[branch_w, delay_w]` and
         // `AppendInsnHazardNops` does not account for `nop_count` whereas
         // `MipsEmitDelaysNops` does, `[branch_w, delay_w]` was emitted as a
@@ -983,13 +741,11 @@ void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa) {
             expected_nops = emit_delays_nops;
           }
         }
-        // Under `-Wa,-g` (`mips_optimize == 0`), `tc-mips.c:append_insn`
-        // unconditionally emits `MipsEmitDelaysNops(prev_w, prev_prev_w)`
-        // hazard `nop`s after coprocessor/HI/LO/MIPS-I-load hazard instructions
-        // even when `next_item` does not read the hazard register. Since
-        // `RunFinal()` never emits explicit `nop`s after hazard instructions in
-        // `.set reorder` mode, any `nop_count <= MipsEmitDelaysNops(...)` was
-        // inserted by GAS.
+        // Under `-Wa,-g` (`mips_optimize == 0`), `tc-mips.c:1305-1396` already
+        // yields the exact unconditional `expected_nops`. When `expected_nops == 0`
+        // (e.g., `mips_emit_delays()` flushed before a multi-word GAS macro
+        // whose first word is a `.set reorder` insn such as `lui` / `cfc1`),
+        // any `nop_count <= MipsEmitDelaysNops(...)` was still GAS-inserted.
         if (expected_nops == 0) {
           const size_t max_emit_nops = MipsEmitDelaysNops(prev_w, prev_prev_w, mips_isa);
           if (nop_count <= max_emit_nops) {
@@ -1024,8 +780,8 @@ void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa) {
     AsmItem& cur = (*items)[i];
     // If `InvertGasAppendInsnInternal` wrapped `[branch, nop]` in
     // `.set noreorder` only because an earlier `.set noreorder / <load> /
-    // .set reorder` hid `prev_prev_w` (`tc-mips.c:1656-1664`), unwrap `cur`
-    // back to a `.set reorder` branch item.
+    // .set reorder` hid `prev_prev_w` (`gas/config/tc-mips.c:1656-1664`),
+    // unwrap `cur` back to a `.set reorder` branch item.
     if (cur.kind == AsmItemKind::kNoreorderBranchSeq && cur.delay_word == 0x00000000u &&
         cur.delay_label.empty() && (GetInsnPinfo(cur.word) & kInsnCondBranchLikely) == 0u &&
         prev_w != 0u && !prev_w_is_delay_slot &&
@@ -1044,7 +800,6 @@ void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa) {
       continue;
     }
 
-    // `cur.kind == AsmItemKind::kReorderInsn`
     if (MipsEmitDelaysNops(prev_w, prev_prev_w, mips_isa) > 0) {
       cur.preceded_by_active_hazard = true;
     }
@@ -1056,13 +811,13 @@ void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa) {
       } else if (cur.unswapped_from_branch) {
         prev_prev_w = cur.word;
       } else {
-        // Branch in `.set reorder` mode with `nop` delay slot.
         prev_prev_w = cur.word;
         prev_w = 0u;
       }
       prev_w_is_delay_slot = true;
     } else {
-      const size_t auto_nops = AppendInsnHazardNops(prev_w, prev_prev_w, cur.word, mips_isa);
+      const size_t auto_nops =
+          AppendInsnHazardNops(prev_w, prev_prev_w, cur.word, mips_isa, mips_optimize);
       if (auto_nops > 0) {
         prev_prev_w = 0u;
       } else {
@@ -1121,7 +876,7 @@ bool InvertGasAppendInsnToItems(const Stage0FunctionInput& stage0_input,
       (stage0_input.base_vram != 0u && stage0_input.relocations.empty()) ? stage0_input.base_vram
                                                                          : 0u;
 
-  absl::flat_hash_set<size_t> external_j_indices;
+  absl::btree_set<size_t> external_j_indices;
   for (const Stage0Relocation& rel : stage0_input.relocations) {
     if (rel.kind == Stage0RelocKind::kMips26 && rel.word_index < full_words.size() &&
         ((full_words[rel.word_index] >> 26) & 0x3fu) == 0x02u && rel.symbol_name != ".text") {
@@ -1185,12 +940,12 @@ bool InvertGasAppendInsnToItems(const Stage0FunctionInput& stage0_input,
     return false;
   }
 
-  absl::flat_hash_map<size_t, std::string> target_labels;
-  const bool gas_swaps_branches = DoesGasSwapBranchesForProfile(stage0_input.profile);
+  absl::btree_map<size_t, std::string> target_labels;
+  const int mips_optimize = ResolveGasMipsOptimizeForProfile(stage0_input.profile);
   const int mips_isa = ParsedCompilerFlags::Parse(stage0_input.profile.c_flags).mips_isa;
   const std::vector<std::string> raw_lines =
       InvertGasAppendInsnInternal(words, linked_base_vram, extra_label_indices, external_j_indices,
-                                  &target_labels, gas_swaps_branches, mips_isa);
+                                  &target_labels, mips_optimize, mips_isa);
   if (raw_lines.empty()) {
     return false;
   }
@@ -1200,9 +955,11 @@ bool InvertGasAppendInsnToItems(const Stage0FunctionInput& stage0_input,
     return false;
   }
 
-  StripGasInsertedHazardNops(out_items, mips_isa);
+  StripGasInsertedHazardNops(out_items, mips_isa, mips_optimize);
   if (out_word_to_label != nullptr) {
-    *out_word_to_label = std::move(target_labels);
+    for (auto& [idx, label] : target_labels) {
+      out_word_to_label->emplace(idx, std::move(label));
+    }
   }
   return !out_items->empty();
 }

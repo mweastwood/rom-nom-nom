@@ -75,10 +75,17 @@ bool BuildAsmItemsFromAppendInsn(absl::Span<const uint32_t> words,
                                  absl::Span<const std::string> raw_lines,
                                  std::vector<AsmItem>* out_items);
 
+// Resolves GNU Binutils 2.6 `gas/config/tc-mips.c:631, 5835-5852`
+// `mips_optimize` (`0` for `-Wa,-g`/`-Wa,-g2`, `1` for `-O0`/`-Wa,-O0`, `2`
+// for `-O1`/`-O2`/`-O3`/`-Wa,-O1`/`-Wa,-O2`) from `profile`.
+int ResolveGasMipsOptimizeForProfile(const CompilationProfile& profile);
+
 // Strips `nop` items (`0x00000000u`) that `RunGasMdAssemble` automatically
 // inserts via `append_insn` hazard checks or `mips_emit_delays()` when hazard
-// instructions are emitted in `.set reorder` mode by `RunFinal()`.
-void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa = 3);
+// instructions are emitted in `.set reorder` mode by `RunFinal()`
+// (`gas/config/tc-mips.c:1295-1425, 1768-1816`).
+void StripGasInsertedHazardNops(std::vector<AsmItem>* items, int mips_isa = 3,
+                                int mips_optimize = 2);
 
 // High-level stream inverse of `append_insn` for a whole function's machine
 // words: strips trailing section-alignment padding, runs `InvertGasAppendInsn`,
@@ -104,6 +111,7 @@ using lifter::GetInsnPinfo;
 using lifter::InvertGasAppendInsn;
 using lifter::InvertGasAppendInsnToItems;
 using lifter::IsBranchOrJumpWord;
+using lifter::ResolveGasMipsOptimizeForProfile;
 using lifter::StripGasInsertedHazardNops;
 using lifter::StripSectionAlignmentPadding;
 

@@ -9,6 +9,7 @@
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 #include "gtest/gtest.h"
+#include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -100,11 +101,16 @@ TEST(ReorgModelTest, MipsDelaySlotEligibilityPositiveAndNegativePatterns) {
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(
       MustParse("(set (reg:SI 2 v0) (le:SI (reg:SI 4 a0) (const_int 10)))"), mips1_o32));
 
-  // Small-data symbolic store depends on `-G N` (`allow_sdata_symbolic_store`).
+  // `config/mips/mips.c:563-592` (`#if 0` in `simple_memory_operand`) and
+  // `config/mips/mips.md:3290-3300`: symbolic stores are never `length == 1`
+  // delay-slot eligible in GCC 2.7.2, even under `-G 8`.
   const RtlExpr sym_store = MustParse("(set (mem:SI (symbol_ref:SI (\"g_sdata\"))) (reg:SI 4 a0))");
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(sym_store, mips1_o32));
-  EXPECT_TRUE(IsEligibleForMipsDelaySlot(sym_store,
-                                         MipsDelaySlotOptions{.allow_sdata_symbolic_store = true}));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(
+      sym_store,
+      MakeMipsDelaySlotOptions(
+          CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-G", "8"}},
+          MipsDelaySlotKind::kCall)));
 
   // Negative cases: loads (`dslot == yes`), HI/LO/FPSW, xfer, multi-insn templates,
   // calls, branches, parallels, unspecs, 2-word immediates, DI/DF on 32-bit.
@@ -278,6 +284,1120 @@ TEST(ReorgModelTest, RegDeadConstZeroAndUseClobberBlockHelpers) {
   const RtlBasicBlock empty = MakeBlock(2, false, {});
   EXPECT_FALSE(BlockHasOnlyUseOrClobberInsns(empty));
   EXPECT_FALSE(BlockStartsWithUseOrClobberInsn(empty));
+}
+
+TEST(ReorgModelTest, RunsDbrScheduleAndMakeMipsDelaySlotOptionsFollowProfileFlags) {
+  EXPECT_FALSE(RunsDbrSchedule(CompilationProfile{.optimize_level = 0}));
+  EXPECT_TRUE(RunsDbrSchedule(CompilationProfile{.optimize_level = 1}));
+  EXPECT_TRUE(RunsDbrSchedule(CompilationProfile{.optimize_level = 2}));
+  EXPECT_FALSE(
+      RunsDbrSchedule(CompilationProfile{.optimize_level = 2, .c_flags = {"-fno-delayed-branch"}}));
+  EXPECT_TRUE(
+      RunsDbrSchedule(CompilationProfile{.optimize_level = 0, .c_flags = {"-O1", "-mips1"}}));
+  EXPECT_FALSE(RunsDbrSchedule(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O0", "-fdelayed-branch"}}));
+
+  const MipsDelaySlotOptions mips1_sdata = MakeMipsDelaySlotOptions(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-G", "8"}},
+      MipsDelaySlotKind::kJump);
+  EXPECT_EQ(mips1_sdata.mips_isa, 1);
+  EXPECT_FALSE(mips1_sdata.abicalls);
+  EXPECT_EQ(mips1_sdata.kind, MipsDelaySlotKind::kJump);
+
+  const MipsDelaySlotOptions abicalls_64 = MakeMipsDelaySlotOptions(
+      CompilationProfile{.optimize_level = 2,
+                         .c_flags = {"-O2", "-mips2", "-mabicalls", "-mgp64", "-mfp64"}},
+      MipsDelaySlotKind::kCall);
+  EXPECT_EQ(abicalls_64.mips_isa, 2);
+  EXPECT_TRUE(abicalls_64.abicalls);
+  EXPECT_TRUE(abicalls_64.gp64);
+  EXPECT_TRUE(abicalls_64.fp64);
+}
+
+TEST(ReorgModelTest, CanonicalLabelTokenAndFindSharedUseBridgeTarget) {
+  RtlControlFlowGraph bridge_cfg;
+  bridge_cfg.rpo_blocks = {
+      MakeBlock(
+          0, false,
+          {"(set (reg/i:SI 2 v0) (reg:SI 6 a2))",
+           "(sequence [(jump_insn/u (set (pc) (if_then_else (ne:SI (reg/i:SI 2 v0) (reg:SI 4 a0)) "
+           "(label_ref L1) (pc)))) (insn/s (set (reg/i:SI 2 v0) (const_int 0)))])"},
+          {4, 1}),
+      MakeBlock(1, false,
+                {"(sequence [(jump_insn/u (set (pc) (if_then_else (ne:SI (reg:SI 5 a1) "
+                 "(const_int 0)) (label_ref L0) (pc)))) "
+                 "(insn/s (set (reg/i:SI 2 v0) (const_int 0)))])"},
+                {3, 2}),
+      MakeBlock(2, false,
+                {"(set (reg:SI 8 t0) (const_int 1))",
+                 "(set (reg/i:SI 2 v0) (plus:SI (reg/i:SI 2 v0) (reg:SI 8 t0)))"},
+                {3}),
+      MakeBlock(3, true, {"(use (reg/i:SI 2 v0))"}, {4}),
+      MakeBlock(4, true, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+  };
+  EXPECT_EQ(CanonicalLabelTokenForBlock(bridge_cfg, 3), "L0");
+  EXPECT_EQ(CanonicalLabelTokenForBlock(bridge_cfg, 4), "L1");
+
+  const auto preds = BuildPredecessors(bridge_cfg);
+  EXPECT_EQ(FindSharedUseBridgeTarget(bridge_cfg, preds, /*pred_b=*/2), 3u);
+  EXPECT_EQ(FindSharedUseBridgeTarget(bridge_cfg, preds, /*pred_b=*/0), std::nullopt);
+
+  // Negative: differing stolen delay-slot patterns across bridge must not match.
+  RtlControlFlowGraph mismatched_slot_cfg = bridge_cfg;
+  mismatched_slot_cfg.rpo_blocks[0].instructions[1] =
+      "(sequence [(jump_insn/u (set (pc) (if_then_else (ne:SI (reg/i:SI 2 v0) (reg:SI 4 a0)) "
+      "(label_ref L1) (pc)))) (insn/s (set (reg/i:SI 2 v0) (const_int 1)))])";
+  EXPECT_EQ(FindSharedUseBridgeTarget(mismatched_slot_cfg, preds, /*pred_b=*/2), std::nullopt);
+
+  // Negative: bridge containing an active instruction (not USE/CLOBBER-only) must not match.
+  RtlControlFlowGraph active_bridge_cfg = bridge_cfg;
+  active_bridge_cfg.rpo_blocks[3].instructions.push_back("(set (reg:SI 3 v1) (const_int 9))");
+  EXPECT_EQ(FindSharedUseBridgeTarget(active_bridge_cfg, preds, /*pred_b=*/2), std::nullopt);
+}
+
+TEST(ReorgModelTest, StopSearchAndBackwardAndThreadDelaySlotFillability) {
+  EXPECT_TRUE(IsReorgStopSearchPattern(MustParse("(set (pc) (label_ref L0))")));
+  EXPECT_TRUE(IsReorgStopSearchPattern(MustParse("(barrier)")));
+  EXPECT_TRUE(
+      IsReorgStopSearchPattern(MustParse("(sequence [(jump_insn (set (pc) (label_ref L0))) "
+                                         "(insn (set (reg:SI 2 v0) (const_int 1)))])")));
+  EXPECT_FALSE(IsReorgStopSearchPattern(
+      MustParse("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))")));
+
+  const MipsDelaySlotOptions mips1_branch = MakeMipsDelaySlotOptions(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}},
+      MipsDelaySlotKind::kBranch);
+  const MipsDelaySlotOptions mips2_branch = MakeMipsDelaySlotOptions(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}},
+      MipsDelaySlotKind::kBranch);
+  const MipsDelaySlotOptions mips1_jump = MakeMipsDelaySlotOptions(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}},
+      MipsDelaySlotKind::kJump);
+
+  const RtlExpr beq_a0 = MustParse(
+      "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+
+  // Backward scan: independent set before branch is fillable; dependent set or load-only is not.
+  const RtlBasicBlock fillable_blk = MakeBlock(
+      0, false, {"(set (reg:SI 2 v0) (const_int 1))", beq_a0.ToGccPrintRtlString()}, {2, 1});
+  EXPECT_TRUE(HasBackwardSimpleDelaySlotCandidate(fillable_blk, beq_a0, mips1_branch));
+
+  const RtlBasicBlock dep_blk = MakeBlock(
+      0, false,
+      {"(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))", beq_a0.ToGccPrintRtlString()},
+      {2, 1});
+  EXPECT_FALSE(HasBackwardSimpleDelaySlotCandidate(dep_blk, beq_a0, mips1_branch));
+
+  const RtlBasicBlock load_blk = MakeBlock(
+      0, false, {"(set (reg:SI 2 v0) (mem:SI (reg:SI 5 a1)))", beq_a0.ToGccPrintRtlString()},
+      {2, 1});
+  EXPECT_FALSE(HasBackwardSimpleDelaySlotCandidate(load_blk, beq_a0, mips1_branch));
+
+  // Thread scan: own target starting with load + independent eligible store:
+  // - Jump can steal the store (`kJump`, `own_thread == true`).
+  // - MIPS1 non-annulled branch cannot steal a memory store (`allow_annul_false == false`).
+  // - MIPS2 branch with `allow_annul_false == true` can annul-steal the store.
+  RtlControlFlowGraph thread_cfg;
+  thread_cfg.rpo_blocks = {
+      dep_blk,
+      MakeBlock(1, false,
+                {"(set (reg:SI 6 a2) (mem:SI (reg:SI 5 a1)))",
+                 "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                {}),
+      MakeBlock(2, true,
+                {"(set (reg:SI 7 a3) (mem:SI (reg:SI 5 a1)))",
+                 "(set (mem:SI (reg:SI 6 a2)) (reg:SI 2 v0))",
+                 "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                {}),
+  };
+  const auto preds = BuildPredecessors(thread_cfg);
+  EXPECT_FALSE(CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/1, /*jumper_b=*/0,
+                                        mips1_branch, /*allow_annul_false=*/true));
+  // In block 2, the store conflicts with the earlier load via memory-write-after-read,
+  // so neither jump nor branch can hoist it past the load.
+  EXPECT_FALSE(
+      CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, mips1_jump));
+
+  // When block 2 starts directly with a memory store, jump and MIPS2 annulled branch can steal it,
+  // while MIPS1 non-annulled branch cannot.
+  thread_cfg.rpo_blocks[2].instructions.erase(thread_cfg.rpo_blocks[2].instructions.begin());
+  EXPECT_TRUE(
+      CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, mips1_jump));
+  EXPECT_FALSE(CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/2, /*jumper_b=*/0,
+                                        mips1_branch, /*allow_annul_false=*/false));
+  EXPECT_TRUE(CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/2, /*jumper_b=*/0,
+                                       mips2_branch, /*allow_annul_false=*/true));
+
+  // `HasAnyUnfilledTrivialSimpleDelaySlot`: true while block 2's store sits unfilled
+  // before `return`, false once block 2's `return` is packed, and true again once
+  // block 0 gets an independent set before its unfilled branch.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  EXPECT_TRUE(HasAnyUnfilledTrivialSimpleDelaySlot(thread_cfg, o2_mips1));
+  thread_cfg.rpo_blocks[2].instructions = {
+      "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+      "(insn (set (mem:SI (reg:SI 6 a2)) (reg:SI 2 v0)))])"};
+  EXPECT_FALSE(HasAnyUnfilledTrivialSimpleDelaySlot(thread_cfg, o2_mips1));
+  // A forward target (`cur_b > jumper_b`) with a leading non-`in_struct`
+  // `SEQUENCE` had its slot insn sitting first in `.11.jump2`, whereas a
+  // backward target (`cur_b <= jumper_b`) or an `in_struct` eager `SEQUENCE`
+  // stops the search.
+  EXPECT_TRUE(
+      CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, mips1_jump));
+  EXPECT_FALSE(
+      CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/2, /*jumper_b=*/2, mips1_jump));
+  thread_cfg.rpo_blocks[2].instructions = {
+      "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) "
+      "(label_ref L0) (pc)))) (insn/s (set (reg:SI 2 v0) (const_int 1)))])"};
+  EXPECT_FALSE(
+      CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, mips1_jump));
+
+  // `reg/v` (`REG_USERVAR_P`, `rtl.h:499`) is NOT volatile memory: an
+  // independent `zero_extend` touching `reg/v` after a load in an owned thread
+  // is still fillable, whereas a volatile memory load (`mem/v`, `rtl.h:538`)
+  // blocks hoisting past it.
+  thread_cfg.rpo_blocks[1].instructions = {
+      "(set (reg/v:SI 3 v1) (mem/s:SI (plus:SI (reg/v:SI 4 a0) (const_int 4))))",
+      "(set (reg:SI 2 v0) (zero_extend:SI (reg/v:HI 6 a2)))",
+      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+  };
+  EXPECT_TRUE(CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/1, /*jumper_b=*/0,
+                                       mips2_branch, /*allow_annul_false=*/true));
+  thread_cfg.rpo_blocks[1].instructions[0] =
+      "(set (reg/v:SI 3 v1) (mem/v:SI (plus:SI (reg/v:SI 4 a0) (const_int 4))))";
+  EXPECT_FALSE(CanThreadSupplyDelaySlot(thread_cfg, preds, /*start_b=*/1, /*jumper_b=*/0,
+                                        mips2_branch, /*allow_annul_false=*/true));
+
+  thread_cfg.rpo_blocks[0] = fillable_blk;
+  EXPECT_TRUE(HasAnyUnfilledTrivialSimpleDelaySlot(thread_cfg, o2_mips1));
+
+  // Interior `CALL_INSN` (`reorg.c:348-353, 582-597, 2901-2955, 4330`):
+  //   - Argument setup, non-volatile stack store (`sw`), and write to `CALL`'s
+  //     `SET_DEST` (`v0`) before a direct `jal` are trivially fillable (`true`)
+  //     because `include_delayed_effects = 0` ignores `(call (mem ...))` memory
+  //     and `SET_DEST` of `CALL`.
+  //   - Load (`dslot = yes`), volatile store (`mem/v`), `$ra` clobber conflict,
+  //     and write to an indirect `jalr`'s target register (`v0`) are not (`false`).
+  RtlControlFlowGraph call_cfg;
+  call_cfg.rpo_blocks.resize(2);
+  call_cfg.rpo_blocks[0].instructions = {
+      "(set (reg:SI 4 a0) (reg/v:SI 17 s1))",
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16))) "
+      "(clobber (reg:SI 31 ra)) ] )",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  call_cfg.rpo_blocks[0].successors = {1, 1};
+  call_cfg.rpo_blocks[1].has_label = true;
+  call_cfg.rpo_blocks[1].instructions = {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"};
+  EXPECT_TRUE(HasAnyUnfilledTrivialSimpleDelaySlot(call_cfg, o2_mips1));
+
+  // Positive: non-volatile stack store (`sw $t0, 16($sp)`) before direct `jal`.
+  call_cfg.rpo_blocks[0].instructions[0] =
+      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 8 t0))";
+  EXPECT_TRUE(HasAnyUnfilledTrivialSimpleDelaySlot(call_cfg, o2_mips1));
+
+  // Positive: write to `CALL`'s `SET_DEST` (`$v0`) before direct `jal` (`reorg.c:587-590`).
+  call_cfg.rpo_blocks[0].instructions[0] = "(set (reg:SI 2 v0) (reg/v:SI 17 s1))";
+  EXPECT_TRUE(HasAnyUnfilledTrivialSimpleDelaySlot(call_cfg, o2_mips1));
+
+  // Negative: load (`dslot = yes`) is ineligible for delay slot.
+  call_cfg.rpo_blocks[0].instructions[0] = "(set (reg:SI 4 a0) (mem:SI (reg/v:SI 17 s1)))";
+  EXPECT_FALSE(HasAnyUnfilledTrivialSimpleDelaySlot(call_cfg, o2_mips1));
+
+  // Negative: volatile store (`mem/v`) conflicts with `CALL` bearer.
+  call_cfg.rpo_blocks[0].instructions[0] =
+      "(set (mem/v:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 8 t0))";
+  EXPECT_FALSE(HasAnyUnfilledTrivialSimpleDelaySlot(call_cfg, o2_mips1));
+
+  // Negative: explicit `(clobber (reg:SI 31 ra))` conflicts with trial reading/writing `$ra`.
+  call_cfg.rpo_blocks[0].instructions[0] = "(set (reg:SI 4 a0) (reg:SI 31 ra))";
+  EXPECT_FALSE(HasAnyUnfilledTrivialSimpleDelaySlot(call_cfg, o2_mips1));
+
+  // Negative: write to indirect `jalr` target register (`$v0`) conflicts via `reorg.c:351`.
+  call_cfg.rpo_blocks[0].instructions[0] = "(set (reg:SI 2 v0) (reg/v:SI 17 s1))";
+  call_cfg.rpo_blocks[0].instructions[1] =
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (reg:SI 2 v0)) (const_int 16))) "
+      "(clobber (reg:SI 31 ra)) ] )";
+  EXPECT_FALSE(HasAnyUnfilledTrivialSimpleDelaySlot(call_cfg, o2_mips1));
+}
+
+TEST(ReorgModelTest, CanBackwardSimpleDelayScanPickSlotAtModelsUniquenessAndSdataAndNotes) {
+  const CompilationProfile o2_g0{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-G", "0"}};
+  const CompilationProfile o2_g8{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-G", "8"}};
+  const MipsDelaySlotOptions branch_g0 =
+      MakeMipsDelaySlotOptions(o2_g0, MipsDelaySlotKind::kBranch);
+  const MipsDelaySlotOptions branch_g8 =
+      MakeMipsDelaySlotOptions(o2_g8, MipsDelaySlotKind::kBranch);
+
+  const auto slot_pn = ParsePatternAndNotes("(set (reg:SI 16 s0) (const_int 1))");
+  ASSERT_TRUE(slot_pn.ok());
+  const auto branch_pn = ParsePatternAndNotes(
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))");
+  ASSERT_TRUE(branch_pn.ok());
+
+  // Intervening compare feeds the branch (`v0`), so `reorg.c:2901-2955` skips it
+  // and selects `slot_pn` from index 0.
+  const std::vector<std::string> skipped_cmp_blk = {
+      "(set (reg:SI 2 v0) (lt:SI (reg:SI 4 a0) (const_int 10)))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(skipped_cmp_blk, 0, 1, *slot_pn,
+                                                   branch_pn->pattern, branch_g0));
+
+  // Intervening independent ALU insn would be picked ahead of `slot_pn`.
+  const std::vector<std::string> competing_alu_blk = {
+      "(set (reg:SI 8 t0) (const_int 42))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(competing_alu_blk, 0, 1, *slot_pn,
+                                                    branch_pn->pattern, branch_g0));
+
+  // `config/mips/mips.c:520-596` (`#if 0` at 563-592): symbolic stores are
+  // always `length == 2` (`dslot`-ineligible) even under `-G 8`, whereas a
+  // simple register-indirect store (`R`, `length == 1`) is delay-slot eligible
+  // and blocks scanning past it.
+  const std::vector<std::string> sym_store_blk = {
+      "(set (mem:SI (symbol_ref:SI (\"g_flag\"))) (reg:SI 8 t0))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(sym_store_blk, 0, 1, *slot_pn,
+                                                   branch_pn->pattern, branch_g0));
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(sym_store_blk, 0, 1, *slot_pn,
+                                                   branch_pn->pattern, branch_g8));
+  const std::vector<std::string> reg_store_blk = {
+      "(set (mem:SI (reg:SI 9 t1)) (reg:SI 8 t0))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(reg_store_blk, 0, 1, *slot_pn,
+                                                    branch_pn->pattern, branch_g0));
+
+  // Intervening pure reader carrying `REG_DEAD` on a register read by `slot_pn`
+  // (`reorg.c:2283-2306`): rejected unless `allow_update_reg_dead_notes == true`.
+  const auto slot_reads_a0 = ParsePatternAndNotes("(set (reg:SI 16 s0) (reg:SI 4 a0))");
+  ASSERT_TRUE(slot_reads_a0.ok());
+  const std::vector<std::string> dead_note_blk = {
+      "(set (reg:SI 2 v0) (lt:SI (reg:SI 4 a0) (const_int 10))) (expr_list:REG_DEAD (reg:SI 4 a0) "
+      "(nil))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(dead_note_blk, 0, 1, *slot_reads_a0,
+                                                    branch_pn->pattern, branch_g0,
+                                                    /*allow_update_reg_dead_notes=*/false));
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(dead_note_blk, 0, 1, *slot_reads_a0,
+                                                   branch_pn->pattern, branch_g0,
+                                                   /*allow_update_reg_dead_notes=*/true));
+
+  // Intervening `USE`/`CLOBBER` is skipped before resource-conflict checks
+  // (`reorg.c:2917-2918`), whereas a real insn reading `$s0` conflicts.
+  const std::vector<std::string> use_clobber_blk = {
+      "(use (reg/i:SI 16 s0))",
+      "(clobber (reg:SI 16 s0))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(use_clobber_blk, 0, 2, *slot_pn,
+                                                   branch_pn->pattern, branch_g0));
+  const std::vector<std::string> real_reader_blk = {
+      "(set (reg:SI 9 t1) (plus:SI (reg:SI 16 s0) (const_int 1)))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(real_reader_blk, 0, 1, *slot_pn,
+                                                    branch_pn->pattern, branch_g0));
+
+  // `slot_pn` carrying `REG_DEAD` on a register also read by an intervening
+  // ineligible pure reader (`reorg.c:2922-2924`, `sched.c:3532-3610`):
+  // rejected when `allow_update_reg_dead_notes == false`, accepted when `true`.
+  const auto slot_dead_v1 = ParsePatternAndNotes(
+      "(set (reg:SI 16 s0) (plus:SI (reg:SI 3 v1) (const_int 1))) "
+      "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))");
+  ASSERT_TRUE(slot_dead_v1.ok());
+  const std::vector<std::string> pure_store_v1_blk = {
+      "(set (mem:SI (symbol_ref:SI (\"g_flag\"))) (reg:SI 3 v1))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(pure_store_v1_blk, 0, 1, *slot_dead_v1,
+                                                    branch_pn->pattern, branch_g0,
+                                                    /*allow_update_reg_dead_notes=*/false));
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(pure_store_v1_blk, 0, 1, *slot_dead_v1,
+                                                   branch_pn->pattern, branch_g0,
+                                                   /*allow_update_reg_dead_notes=*/true));
+}
+
+bool TopLevelInsnHasRegNote(std::string_view insn_text, RtlMachineMode kind, int regno) {
+  auto parsed = ParsePatternAndNotes(insn_text);
+  if (!parsed.ok()) {
+    return false;
+  }
+  for (const RtlRegNote& n : parsed->reg_notes) {
+    if (n.kind == kind && n.datum.IsReg() && !n.datum.IsArgPointerReg() &&
+        n.datum.RegNo() == regno) {
+      return true;
+    }
+  }
+  return false;
+}
+
+RtlBasicBlock MakeConstZeroTestBlock(uint32_t id, bool has_label, std::vector<std::string> insns,
+                                     std::vector<size_t> succs) {
+  RtlBasicBlock blk;
+  blk.id = id;
+  blk.has_label = has_label;
+  blk.instructions = std::move(insns);
+  blk.successors = std::move(succs);
+  blk.SyncRtlInsnsFromInstructions();
+  return blk;
+}
+
+TEST(ReorgModelTest, ResolvePostReloadConstZeroRegDeadNotesBasicAndMdAndLiveRangeDedup) {
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  // 1. Basic resolution with `sideband.reg_renumber` populated (`reorg.c:918-920`).
+  {
+    RtlControlFlowGraph unpacked_jump2;
+    unpacked_jump2.pass = RtlPassKind::kJump2;
+    unpacked_jump2.sideband.reg_renumber = {{72, 3}};
+    unpacked_jump2.rpo_blocks = {
+        MakeConstZeroTestBlock(0, false,
+                               {
+                                   "(set (reg:SI 3 v1) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+                                   "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                                   "(set (reg/i:SI 2 v0) (reg:SI 3 v1)) "
+                                   "(expr_list:REG_DEAD (const_int 0) (nil))",
+                                   "(use (reg/i:SI 2 v0))",
+                                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                               },
+                               {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&unpacked_jump2);
+    EXPECT_TRUE(TopLevelInsnHasRegNote(unpacked_jump2.rpo_blocks[0].instructions[1],
+                                       RtlMachineMode::kRegDead, 3));
+  }
+
+  // 2. Single-MD vs multi-MD block proxy attribution (`hi`/`lo`).
+  {
+    RtlControlFlowGraph single_md_cfg;
+    single_md_cfg.pass = RtlPassKind::kDbr;
+    single_md_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {
+                "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 hilo)) ] )",
+                "(set (reg:SI 3 v1) (reg:SI 65 lo))",
+                "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 6 a2))) "
+                "(expr_list:REG_DEAD (const_int 0) (nil))",
+                "(use (reg/i:SI 2 v0))",
+            },
+            {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&single_md_cfg, o2_mips1);
+    EXPECT_TRUE(TopLevelInsnHasRegNote(single_md_cfg.rpo_blocks[0].instructions[2],
+                                       RtlMachineMode::kRegDead, 65));
+    EXPECT_FALSE(TopLevelInsnHasRegNote(single_md_cfg.rpo_blocks[0].instructions[2],
+                                        RtlMachineMode::kRegDead, 3));
+
+    RtlControlFlowGraph multi_md_cfg;
+    multi_md_cfg.pass = RtlPassKind::kDbr;
+    multi_md_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {
+                "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 hilo)) ] )",
+                "(set (reg:SI 3 v1) (reg:SI 65 lo))",
+                "(set (reg:SI 7 a3) (plus:SI (reg:SI 3 v1) (reg:SI 6 a2))) "
+                "(expr_list:REG_DEAD (const_int 0) (nil))",
+                "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 7 a3) (reg:SI 4 a0))) "
+                "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 hilo)) ] )",
+                "(set (reg/i:SI 2 v0) (reg:SI 65 lo))",
+                "(use (reg/i:SI 2 v0))",
+            },
+            {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&multi_md_cfg, o2_mips1);
+    EXPECT_TRUE(TopLevelInsnHasRegNote(multi_md_cfg.rpo_blocks[0].instructions[2],
+                                       RtlMachineMode::kRegDead, 3));
+    EXPECT_FALSE(TopLevelInsnHasRegNote(multi_md_cfg.rpo_blocks[0].instructions[2],
+                                        RtlMachineMode::kRegDead, 65));
+  }
+
+  // 3. Earlier attributed death in the same live range (`flow.c:2510-2554`) vs redefinition.
+  {
+    RtlControlFlowGraph dedup_cfg;
+    dedup_cfg.pass = RtlPassKind::kSched2;
+    dedup_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(0, false,
+                               {
+                                   "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+                                   "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                                   "(set (mem:SI (reg:SI 5 a1)) (reg:SI 4 a0)) "
+                                   "(expr_list:REG_DEAD (const_int 0) (nil))",
+                                   "(use (reg/i:SI 2 v0))",
+                                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                               },
+                               {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&dedup_cfg, o2_mips2);
+    EXPECT_TRUE(TopLevelInsnHasRegNote(dedup_cfg.rpo_blocks[0].instructions[1],
+                                       RtlMachineMode::kRegDead, 5))
+        << dedup_cfg.rpo_blocks[0].instructions[1];
+    EXPECT_FALSE(TopLevelInsnHasRegNote(dedup_cfg.rpo_blocks[0].instructions[1],
+                                        RtlMachineMode::kRegDead, 4))
+        << dedup_cfg.rpo_blocks[0].instructions[1];
+
+    RtlControlFlowGraph redef_cfg;
+    redef_cfg.pass = RtlPassKind::kSched2;
+    redef_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(0, false,
+                               {
+                                   "(set (reg:SI 3 v1) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+                                   "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                                   "(set (reg:SI 4 a0) (plus:SI (reg:SI 3 v1) (const_int 2))) "
+                                   "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                                   "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 3))) "
+                                   "(expr_list:REG_DEAD (const_int 0) (nil))",
+                                   "(use (reg/i:SI 2 v0))",
+                                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                               },
+                               {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&redef_cfg, o2_mips2);
+    EXPECT_TRUE(TopLevelInsnHasRegNote(redef_cfg.rpo_blocks[0].instructions[2],
+                                       RtlMachineMode::kRegDead, 4))
+        << redef_cfg.rpo_blocks[0].instructions[2];
+  }
+}
+
+TEST(ReorgModelTest, ResolvePostReloadConstZeroRegDeadNotesCrossBankFprDfSpanAndJump2Move) {
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. Live vs dead cross-bank `"f"` FPR input reload (`reload1.c:5640-6679`).
+  {
+    RtlControlFlowGraph unpacked;
+    unpacked.pass = RtlPassKind::kSched2;
+    unpacked.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {
+                "(set (reg:SF 62 $f30) (mem/u:SF (reg:SI 4 a0)))",
+                "(set (reg:SF 16 s0) (mem/u:SF (reg:SI 5 a1)))",
+                "(set (reg:SF 40 $f8) (reg:SF 16 s0))",
+                "(set (reg:SF 62 $f30) (plus:SF (reg:SF 62 $f30) (reg:SF 40 $f8))) "
+                "(expr_list:REG_DEAD (const_int 0) (nil))",
+                "(set (reg:SF 32 $f0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                "(const_int 16)))",
+                "(set (mem:SF (reg:SI 4 a0)) (reg:SF 16 s0))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 62 $f30)))",
+                "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+            },
+            {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&unpacked, o2_mips1);
+    EXPECT_TRUE(TopLevelInsnHasRegNote(unpacked.rpo_blocks[0].instructions[3],
+                                       RtlMachineMode::kRegDead, 62))
+        << unpacked.rpo_blocks[0].instructions[3];
+    EXPECT_FALSE(TopLevelInsnHasRegNote(unpacked.rpo_blocks[0].instructions[3],
+                                        RtlMachineMode::kRegDead, 40))
+        << unpacked.rpo_blocks[0].instructions[3];
+  }
+  {
+    RtlControlFlowGraph unpacked;
+    unpacked.pass = RtlPassKind::kSched2;
+    unpacked.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {
+                "(set (reg:SF 62 $f30) (mem/u:SF (reg:SI 4 a0)))",
+                "(set (reg:SF 16 s0) (mem/u:SF (reg:SI 5 a1)))",
+                "(set (reg:SF 40 $f8) (reg:SF 16 s0))",
+                "(set (reg:SF 62 $f30) (plus:SF (reg:SF 62 $f30) (reg:SF 40 $f8))) "
+                "(expr_list:REG_DEAD (const_int 0) (nil))",
+                "(set (reg/i:SF 32 $f0) (reg:SF 62 $f30))",
+                "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+            },
+            {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&unpacked, o2_mips1);
+    EXPECT_TRUE(TopLevelInsnHasRegNote(unpacked.rpo_blocks[0].instructions[3],
+                                       RtlMachineMode::kRegDead, 16))
+        << unpacked.rpo_blocks[0].instructions[3];
+  }
+
+  // 2. Multi-word `DFmode` earlier death covers both `$f0` and `$f1` (`33`).
+  {
+    RtlControlFlowGraph unpacked_df;
+    unpacked_df.pass = RtlPassKind::kSched2;
+    unpacked_df.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {
+                "(set (reg:DF 54 $f22) (mem/u:DF (reg:SI 5 a1)))",
+                "(set (reg:DF 32 $f0) (mem/u:DF (plus:SI (reg:SI 5 a1) (const_int 8))))",
+                "(set (reg:DF 6 a2) (reg:DF 32 $f0)) "
+                "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))",
+                "(set (reg:DF 54 $f22) (plus:DF (reg:DF 54 $f22) (reg:DF 32 $f0))) "
+                "(expr_list:REG_DEAD (const_int 0) (nil))",
+                "(set (reg:DF 54 $f22) (mult:DF (reg:DF 54 $f22) (reg:DF 52 $f20)))",
+                "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 54 $f22)))",
+            },
+            {}),
+    };
+    ResolvePostReloadConstZeroRegDeadNotes(&unpacked_df, o2_mips1);
+    EXPECT_FALSE(TopLevelInsnHasRegNote(unpacked_df.rpo_blocks[0].instructions[3],
+                                        RtlMachineMode::kRegDead, 33))
+        << unpacked_df.rpo_blocks[0].instructions[3];
+  }
+
+  // 3. `jump.c:452-458` consumed death in same `CODE_LABEL`-free run vs label barrier.
+  {
+    auto make_unpacked_jump2 = [](bool b1_has_label) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kJump2;
+      cfg.rpo_blocks = {
+          MakeConstZeroTestBlock(
+              0, false,
+              {
+                  "(set (reg:SF 36 $f4) (reg:SF 7 a3))",
+                  "(set (reg:SF 32 $f0) (minus:SF (reg:SF 32 $f0) (reg:SF 36 $f4))) "
+                  "(expr_list:REG_DEAD (const_int 0) (nil))",
+                  "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) "
+                  "(label_ref L0) (pc)))",
+              },
+              {2, 1}),
+          MakeConstZeroTestBlock(
+              1, b1_has_label,
+              {
+                  "(set (reg:SF 7 a3) (reg:SF 34 $f2))",
+                  "(set (reg:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 34 $f2)))",
+              },
+              {2}),
+          MakeConstZeroTestBlock(2, true,
+                                 {
+                                     "(use (reg/i:SF 32 $f0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {}),
+      };
+      return cfg;
+    };
+    RtlControlFlowGraph pos = make_unpacked_jump2(/*b1_has_label=*/false);
+    ResolvePostReloadConstZeroRegDeadNotes(&pos, o2_mips1);
+    EXPECT_TRUE(
+        TopLevelInsnHasRegNote(pos.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 32))
+        << pos.rpo_blocks[0].instructions[1];
+    EXPECT_FALSE(
+        TopLevelInsnHasRegNote(pos.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 7))
+        << pos.rpo_blocks[0].instructions[1];
+
+    RtlControlFlowGraph neg = make_unpacked_jump2(/*b1_has_label=*/true);
+    ResolvePostReloadConstZeroRegDeadNotes(&neg, o2_mips1);
+    EXPECT_TRUE(
+        TopLevelInsnHasRegNote(neg.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 7))
+        << neg.rpo_blocks[0].instructions[1];
+  }
+}
+
+TEST(ReorgModelTest, ResolvePostReloadConstZeroRegDeadNotesSpillSlotUpgradeAndLiveStrip) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto make_spill_cfg = [](bool reload_slot_again_later) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 0;
+    // Exhaust all callee-saved GPRs ($16..$23, $30) so `ClassifyPostReloadFrameSlots`
+    // classifies the 8-byte-bucket big-endian slot `[sp+20]` as a proven reload spill slot.
+    std::vector<std::string> insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 17 s1))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 18 s2))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 19 s3))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 20 s4))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 21 s5))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 22 s6))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 23 s7))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 30 $fp))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 4 a0))",
+        "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 5 a1) (reg:SI 8 t0))) "
+        "(expr_list:REG_DEAD (const_int 0) (nil))",
+    };
+    if (reload_slot_again_later) {
+      insns.push_back("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
+      insns.push_back("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 9 t1)))");
+    }
+    insns.push_back("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))");
+    insns.push_back("(use (reg/i:SI 2 v0))");
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeConstZeroTestBlock(0, false, std::move(insns), {})};
+    return cfg;
+  };
+
+  // Positive: spill slot dies at the consumer -> `(REG_DEAD (const_int 0))` upgrades to
+  // `(REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))`.
+  {
+    RtlControlFlowGraph pos = make_spill_cfg(/*reload_slot_again_later=*/false);
+    ResolvePostReloadConstZeroRegDeadNotes(&pos, o2_mips2);
+    const auto parsed = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[12]);
+    ASSERT_TRUE(parsed.ok()) << parsed.status();
+    bool saw_mem_dead = false;
+    for (const RtlRegNote& note : parsed->reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsMem()) {
+        saw_mem_dead = true;
+      }
+    }
+    EXPECT_TRUE(saw_mem_dead) << pos.rpo_blocks[0].instructions[12];
+    EXPECT_FALSE(
+        TopLevelInsnHasRegNote(pos.rpo_blocks[0].instructions[12], RtlMachineMode::kRegDead, 8))
+        << pos.rpo_blocks[0].instructions[12];
+  }
+
+  // Negative: spill slot is reloaded later -> scratch `REG_DEAD` is stripped rather than upgraded.
+  {
+    RtlControlFlowGraph neg = make_spill_cfg(/*reload_slot_again_later=*/true);
+    ResolvePostReloadConstZeroRegDeadNotes(&neg, o2_mips2);
+    const auto parsed = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[12]);
+    ASSERT_TRUE(parsed.ok()) << parsed.status();
+    bool saw_any_dead = false;
+    for (const RtlRegNote& note : parsed->reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead) {
+        saw_any_dead = true;
+      }
+    }
+    EXPECT_FALSE(saw_any_dead) << neg.rpo_blocks[0].instructions[12];
+  }
+}
+
+TEST(ReorgModelTest, ResolvePostReloadConstZeroRegDeadNotesPreservesEvenDfFprBaseRegs) {
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kJump2;
+  cfg.rpo_blocks = {
+      MakeConstZeroTestBlock(
+          0, false,
+          {
+              "(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16)))) "
+              "(expr_list:REG_EQUIV (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (nil))",
+              "(set (reg:DF 32 $f0) (reg:DF 6 a2)) (expr_list:REG_DEAD (reg:DF 6 a2) (nil))",
+              "(set (pc) (if_then_else (gt:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc))) "
+              "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+          },
+          {2, 1}),
+      MakeConstZeroTestBlock(
+          1, false,
+          {
+              "(set (reg/i:DF 32 $f0) (minus:DF (reg:DF 32 $f0) (reg:DF 34 $f2))) "
+              "(expr_list:REG_DEAD (reg:DF 34 $f2) (expr_list:REG_DEAD (const_int 0) (nil)))",
+              "(set (pc) (label_ref L1))",
+          },
+          {3}),
+      MakeConstZeroTestBlock(
+          2, true,
+          {
+              "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 34 $f2))) "
+              "(expr_list:REG_DEAD (const_int 0) (expr_list:REG_DEAD (const_int 0) (nil)))",
+          },
+          {3}),
+      MakeConstZeroTestBlock(3, true,
+                             {
+                                 "(use (reg/i:DF 32 $f0))",
+                                 "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                             },
+                             {}),
+  };
+  ResolvePostReloadConstZeroRegDeadNotes(&cfg, o2_mips1);
+  // B1 already has REG_DEAD $f2 (34); the second (const_int 0) must resolve to
+  // self-RMW $f0 (32), never odd high half $f1 (33).
+  EXPECT_TRUE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[1].instructions[0], RtlMachineMode::kRegDead, 32))
+      << cfg.rpo_blocks[1].instructions[0];
+  EXPECT_FALSE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[1].instructions[0], RtlMachineMode::kRegDead, 33))
+      << cfg.rpo_blocks[1].instructions[0];
+  // B2 has two (const_int 0) notes; they must resolve to $f2 (34) and $f0 (32),
+  // never odd halves $f1 (33) / $f3 (35).
+  EXPECT_TRUE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[2].instructions[0], RtlMachineMode::kRegDead, 32))
+      << cfg.rpo_blocks[2].instructions[0];
+  EXPECT_TRUE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[2].instructions[0], RtlMachineMode::kRegDead, 34))
+      << cfg.rpo_blocks[2].instructions[0];
+  EXPECT_FALSE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[2].instructions[0], RtlMachineMode::kRegDead, 33))
+      << cfg.rpo_blocks[2].instructions[0];
+  EXPECT_FALSE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[2].instructions[0], RtlMachineMode::kRegDead, 35))
+      << cfg.rpo_blocks[2].instructions[0];
+}
+
+TEST(ReorgModelTest, ResolvePostReloadConstZeroRegDeadNotesPreservesLiveAcrossRegLibcallClobber) {
+  // Mirrors `optabs.c:2429-2526` (`emit_no_conflict_block`): a post-reload
+  // `(clobber (reg:DI 16 s0)) (insn_list:REG_LIBCALL (nil))` before
+  // `REG_NO_CONFLICT` subreg writes reading `$s0` must NOT kill `$s0` in
+  // liveness, so `(REG_DEAD (const_int 0))` on `a1 = s0 + a1` resolves to
+  // self-RMW `a1` (5) rather than still-live `s0` (16).
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kJump2;
+  cfg.rpo_blocks = {
+      MakeConstZeroTestBlock(
+          0, false,
+          {
+              "(set (reg:SI 16 s0) (reg:SI 2 v0))",
+              "(set (reg:SI 5 a1) (plus:SI (reg:SI 16 s0) (reg:SI 5 a1))) "
+              "(expr_list:REG_DEAD (const_int 0) (nil))",
+              "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (reg:SI 3 v1)) (const_int 16))) "
+              "(clobber (reg:SI 31 ra)) ] )",
+              "(clobber (reg:DI 16 s0)) (insn_list:REG_LIBCALL (nil))",
+              "(set (subreg:SI (reg:DI 16 s0) 1) (reg:SI 16 s0)) "
+              "(expr_list:REG_NO_CONFLICT (reg:SI 16 s0) (nil))",
+              "(set (subreg:SI (reg:DI 16 s0) 0) (ashiftrt:SI (reg:SI 16 s0) (const_int 31))) "
+              "(expr_list:REG_DEAD (reg:SI 16 s0) (expr_list:REG_NO_CONFLICT (reg:SI 16 s0) "
+              "(nil)))",
+              "(set (reg/i:DI 2 v0) (reg:DI 16 s0))",
+              "(use (reg/i:DI 2 v0))",
+          },
+          {}),
+  };
+  ResolvePostReloadConstZeroRegDeadNotes(&cfg, o2_mips2);
+  EXPECT_TRUE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 5))
+      << cfg.rpo_blocks[0].instructions[1];
+  EXPECT_FALSE(
+      TopLevelInsnHasRegNote(cfg.rpo_blocks[0].instructions[1], RtlMachineMode::kRegDead, 16))
+      << cfg.rpo_blocks[0].instructions[1];
+}
+
+TEST(ReorgModelTest, MakeMipsDelaySlotOptionsDefaultsToMips1) {
+  // Mirrors `config/mips/mips.c:3160-3183` and `config/mips/mips.md:102-128`:
+  // without an explicit `-mips2`/`-mips3`/`-mips4` flag, `mips_isa` defaults
+  // to 1 (`branch_likely == no`), rejecting `kAnnulFalse` slots; with `-mips2`,
+  // `branch_likely == yes` enables `kAnnulFalse`.
+  const CompilationProfile default_o2{.optimize_level = 2, .c_flags = {"-O2"}};
+  const CompilationProfile mips2_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  const MipsDelaySlotOptions def_annul = MakeMipsDelaySlotOptions(
+      default_o2, MipsDelaySlotKind::kBranch, MipsDelaySlotAnnulMode::kAnnulFalse);
+  const MipsDelaySlotOptions mips2_annul = MakeMipsDelaySlotOptions(
+      mips2_o2, MipsDelaySlotKind::kBranch, MipsDelaySlotAnnulMode::kAnnulFalse);
+  EXPECT_EQ(def_annul.mips_isa, 1);
+  EXPECT_EQ(mips2_annul.mips_isa, 2);
+
+  auto add_pat = ParsePatternAndNotes("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+  ASSERT_TRUE(add_pat.ok());
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(add_pat->pattern, def_annul));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(add_pat->pattern, mips2_annul));
+}
+
+TEST(ReorgModelTest, EligibleMipsParallelMulHighpartAndDivmod) {
+  // Mirrors `config/mips/mips.md:848-881, 963-998, 1285-1308`:
+  // single-instruction `mult`/`multu` parallels (`mulsi3_internal`,
+  // `mulsidi3_internal`, `smulsi3_highpart`) have `dslot=no, length=1` and are
+  // eligible for delay slots, whereas `mulsi3_r4000` (writes GPR + clobbers
+  // `lo`) and `divmodsi4` (multi-insn) are ineligible.
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MipsDelaySlotOptions branch_opts =
+      MakeMipsDelaySlotOptions(o2_mips2, MipsDelaySlotKind::kBranch);
+
+  const char* const eligible_parallels[] = {
+      "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )",
+      "(parallel[ (set (reg:DI 64 hi) (mult:DI (sign_extend:DI (reg:SI 4 a0)) "
+      "(sign_extend:DI (reg:SI 5 a1)))) (clobber (reg:SI 66 accum)) ] )",
+      "(parallel[ (set (reg:SI 64 hi) (truncate:SI (lshiftrt:DI (mult:DI "
+      "(sign_extend:DI (reg:SI 4 a0)) (sign_extend:DI (reg:SI 5 a1))) (const_int 32)))) "
+      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )",
+  };
+  for (const char* s : eligible_parallels) {
+    auto p = ParsePatternAndNotes(s);
+    ASSERT_TRUE(p.ok()) << s;
+    EXPECT_TRUE(IsEligibleForMipsDelaySlot(p->pattern, branch_opts)) << s;
+  }
+
+  const char* const ineligible_parallels[] = {
+      "(parallel[ (set (reg:SI 2 v0) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )",
+      "(parallel[ (set (reg:SI 2 v0) (div:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(set (reg:SI 3 v1) (mod:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )",
+  };
+  for (const char* s : ineligible_parallels) {
+    auto p = ParsePatternAndNotes(s);
+    ASSERT_TRUE(p.ok()) << s;
+    EXPECT_FALSE(IsEligibleForMipsDelaySlot(p->pattern, branch_opts)) << s;
+  }
+}
+
+TEST(ReorgModelTest, CanThreadSupplyDelaySlotRejectsForwardCallAndCondJumpSequences) {
+  // Mirrors `reorg.c:1624-1627, 3500-3512, 4330-4332`: `CanThreadSupplyDelaySlot`
+  // must reject forward `CALL_INSN` and conditional `JUMP_INSN` `SEQUENCE`s,
+  // while accepting a forward unconditional `JUMP_INSN` `SEQUENCE` with an
+  // eligible non-`in_struct` slot.
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MipsDelaySlotOptions jump_opts =
+      MakeMipsDelaySlotOptions(o2_mips2, MipsDelaySlotKind::kJump);
+
+  auto make_cfg = [](const std::string& target_seq, std::vector<size_t> target_succs) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))"},
+            {2, 1}),
+        MakeConstZeroTestBlock(1, false, {"(set (reg:SI 2 v0) (const_int 1))"}, {2}),
+        MakeConstZeroTestBlock(2, true, {target_seq}, std::move(target_succs)),
+        MakeConstZeroTestBlock(3, true, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph call_cfg = make_cfg(
+        "(sequence [(call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI "
+        "(symbol_ref:SI (\"helper\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg:SI 4 a0) (const_int 1)))])",
+        {3});
+    const auto preds = BuildPredecessors(call_cfg);
+    EXPECT_FALSE(
+        CanThreadSupplyDelaySlot(call_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, jump_opts));
+  }
+  {
+    const RtlControlFlowGraph cond_cfg = make_cfg(
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) "
+        "(label_ref L1) (pc)))) (insn (set (reg:SI 9 t1) (const_int 31)))])",
+        {3, 3});
+    const auto preds = BuildPredecessors(cond_cfg);
+    EXPECT_FALSE(
+        CanThreadSupplyDelaySlot(cond_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, jump_opts));
+  }
+  {
+    const RtlControlFlowGraph uncond_cfg = make_cfg(
+        "(sequence [(jump_insn (set (pc) (label_ref L1))) "
+        "(insn (set (reg:SI 9 t1) (const_int 31)))])",
+        {3});
+    const auto preds = BuildPredecessors(uncond_cfg);
+    EXPECT_TRUE(
+        CanThreadSupplyDelaySlot(uncond_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, jump_opts));
+  }
+}
+
+TEST(ReorgModelTest, CanThreadSupplyDelaySlotModelsTrySplitForMovdiAndLargeInt) {
+  // Mirrors `reorg.c:3300, 3380` + `emit-rtl.c:2006-2075` + `config/mips/mips.md:3050-3059,
+  // 3208-3221`: 32-bit GPR-to-GPR `movdi` and `large_int` `movsi` split into
+  // 1-insn `SImode` moves/`lui` whose first instruction is delay-slot eligible,
+  // whereas a 32-bit `DI` memory load has no `define_split` and remains ineligible.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MipsDelaySlotOptions jump_opts =
+      MakeMipsDelaySlotOptions(o2_mips1, MipsDelaySlotKind::kJump);
+
+  auto make_cfg = [](const std::string& target_first_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))"},
+            {2, 1}),
+        MakeConstZeroTestBlock(1, false, {"(set (reg:SI 2 v0) (const_int 1))"}, {2}),
+        MakeConstZeroTestBlock(2, true, {target_first_insn}, {3}),
+        MakeConstZeroTestBlock(3, false, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph movdi_cfg = make_cfg("(set (reg:DI 10 t2) (reg:DI 8 t0))");
+    const auto preds = BuildPredecessors(movdi_cfg);
+    EXPECT_TRUE(
+        CanThreadSupplyDelaySlot(movdi_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, jump_opts));
+  }
+  {
+    const RtlControlFlowGraph large_int_cfg = make_cfg("(set (reg:SI 2 v0) (const_int 305419896))");
+    const auto preds = BuildPredecessors(large_int_cfg);
+    EXPECT_TRUE(
+        CanThreadSupplyDelaySlot(large_int_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, jump_opts));
+  }
+  {
+    const RtlControlFlowGraph di_load_cfg = make_cfg("(set (reg:DI 10 t2) (mem:DI (reg:SI 4 a0)))");
+    const auto preds = BuildPredecessors(di_load_cfg);
+    EXPECT_FALSE(
+        CanThreadSupplyDelaySlot(di_load_cfg, preds, /*start_b=*/2, /*jumper_b=*/0, jump_opts));
+  }
+}
+
+TEST(ReorgModelTest, MarkSelfLoopSpinWaitLoadsVolatileMarksPollingLoopOnlyWhenInvariant) {
+  // Mirrors `reorg.c:3349-3368` (`fill_slots_from_thread` calling
+  // `redundant_insn`): a pure self-loop polling load gets `mem/v` (positive),
+  // whereas modifying the address register or storing memory inside the loop
+  // leaves the load non-volatile (negatives).
+  auto make_loop = [](std::vector<std::string> body_insns) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(0, true, std::move(body_insns), {0, 1}),
+        MakeConstZeroTestBlock(1, false, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    return cfg;
+  };
+
+  RtlControlFlowGraph pos = make_loop({
+      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  });
+  MarkSelfLoopSpinWaitLoadsVolatile(&pos);
+  EXPECT_EQ(pos.rpo_blocks[0].instructions[0], "(set (reg:SI 2 v0) (mem/v:SI (reg:SI 4 a0)))");
+
+  RtlControlFlowGraph neg_addr_mod = make_loop({
+      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+      "(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 4)))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  });
+  MarkSelfLoopSpinWaitLoadsVolatile(&neg_addr_mod);
+  EXPECT_EQ(neg_addr_mod.rpo_blocks[0].instructions[0],
+            "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))");
+
+  RtlControlFlowGraph neg_store = make_loop({
+      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+      "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))",
+      "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+  });
+  MarkSelfLoopSpinWaitLoadsVolatile(&neg_store);
+  EXPECT_EQ(neg_store.rpo_blocks[0].instructions[0], "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))");
+}
+
+TEST(ReorgModelTest, RecoverStage0TargetStealInStructFlagsCoversI1I2AndTryMergeGuard) {
+  using RegMask = unsigned __int128;
+  auto slot_is_in_struct = [](const std::string& insn_str) -> bool {
+    auto parsed = ParsePatternAndNotes(insn_str);
+    return parsed.ok() && parsed->pattern.op == RtlOp::kSequence &&
+           parsed->pattern.children.size() == 2 && parsed->pattern.children[1].flags.in_struct;
+  };
+
+  // 1. (I1) Branch condition reads `$4` defined by delay slot; `$4` is dead on
+  //    fallthrough and live on taken target -> marks `/s` (`in_struct`).
+  RtlControlFlowGraph i1_cfg;
+  i1_cfg.pass = RtlPassKind::kDbr;
+  i1_cfg.rpo_blocks = {
+      MakeConstZeroTestBlock(
+          0, false,
+          {"(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+           "(label_ref L0) (pc)))) (insn (set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int "
+           "1))))])"},
+          {2, 1}),
+      MakeConstZeroTestBlock(1, false, {"(set (reg:SI 2 v0) (const_int 0))"}, {3}),
+      MakeConstZeroTestBlock(2, true, {"(set (reg:SI 2 v0) (reg:SI 4 a0))"}, {3}),
+      MakeConstZeroTestBlock(3, true, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+  };
+  const std::vector<RegMask> i1_live_in = {RegMask{1} << 4, 0, RegMask{1} << 4, RegMask{1} << 2};
+  const std::vector<RegMask> i1_exit_live = {0, 0, 0, RegMask{1} << 2};
+  const std::vector<size_t> i1_marked =
+      RecoverStage0TargetStealInStructFlags(&i1_cfg, i1_live_in, i1_exit_live, false, false);
+  EXPECT_EQ(i1_marked, std::vector<size_t>({0}));
+  EXPECT_TRUE(slot_is_in_struct(i1_cfg.rpo_blocks[0].instructions[0]));
+
+  // 2. (I2) Opposite-arithmetic compensation (`$5 += 4` in slot, `$5 -= 4` at
+  //    head of single-pred unlabeled fallthrough `b + 1`, `reorg.c:3525-3586`).
+  RtlControlFlowGraph i2_cfg;
+  i2_cfg.pass = RtlPassKind::kDbr;
+  i2_cfg.rpo_blocks = {
+      MakeConstZeroTestBlock(
+          0, false,
+          {"(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+           "(label_ref L0) (pc)))) (insn (set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int "
+           "4))))])"},
+          {2, 1}),
+      MakeConstZeroTestBlock(1, false,
+                             {"(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int -4)))",
+                              "(set (reg:SI 2 v0) (reg:SI 5 a1))"},
+                             {3}),
+      MakeConstZeroTestBlock(2, true, {"(set (reg:SI 2 v0) (reg:SI 5 a1))"}, {3}),
+      MakeConstZeroTestBlock(3, true, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+  };
+  const std::vector<RegMask> i2_live_in = {
+      (RegMask{1} << 4) | (RegMask{1} << 5),
+      RegMask{1} << 5,
+      RegMask{1} << 5,
+      RegMask{1} << 2,
+  };
+  const std::vector<size_t> i2_marked =
+      RecoverStage0TargetStealInStructFlags(&i2_cfg, i2_live_in, i1_exit_live, false, false);
+  EXPECT_EQ(i2_marked, std::vector<size_t>({0}));
+  EXPECT_TRUE(slot_is_in_struct(i2_cfg.rpo_blocks[0].instructions[0]));
+
+  // 3. (I3 `reorg.c:1796-1848, 4039-4041`): matching standalone `ft_b[0]` only
+  //    witnesses `/s` when `ft_b` has `> 1` predecessors (`try_merge_delay_insns`
+  //    would have merged and cleared `/s` on an own-thread fallthrough).
+  auto make_i3_cfg = [](bool shared_ft) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(set (pc) (if_then_else (eq:SI (reg:SI 6 a2) (const_int 0)) (label_ref L1) (pc)))"},
+            shared_ft ? std::vector<size_t>{2, 1} : std::vector<size_t>{3, 1}),
+        MakeConstZeroTestBlock(
+            1, false,
+            {"(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+             "(label_ref L2) (pc)))) (insn (set (reg:SI 2 v0) (const_int 7)))])"},
+            {3, 2}),
+        MakeConstZeroTestBlock(2, shared_ft, {"(set (reg:SI 2 v0) (const_int 7))"}, {4}),
+        MakeConstZeroTestBlock(3, true, {"(set (reg:SI 3 v1) (reg:SI 2 v0))"}, {4}),
+        MakeConstZeroTestBlock(4, true, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    return cfg;
+  };
+  const std::vector<RegMask> i3_live_in = {
+      (RegMask{1} << 4) | (RegMask{1} << 6), RegMask{1} << 4, 0, RegMask{1} << 2, RegMask{1} << 2,
+  };
+  const std::vector<RegMask> i3_exit_live = {0, 0, 0, 0, RegMask{1} << 2};
+  RtlControlFlowGraph own_ft = make_i3_cfg(/*shared_ft=*/false);
+  EXPECT_TRUE(RecoverStage0TargetStealInStructFlags(&own_ft, i3_live_in, i3_exit_live, false, false)
+                  .empty());
+  EXPECT_FALSE(slot_is_in_struct(own_ft.rpo_blocks[1].instructions[0]));
+
+  RtlControlFlowGraph shared_ft = make_i3_cfg(/*shared_ft=*/true);
+  EXPECT_EQ(
+      RecoverStage0TargetStealInStructFlags(&shared_ft, i3_live_in, i3_exit_live, false, false),
+      std::vector<size_t>({1}));
+  EXPECT_TRUE(slot_is_in_struct(shared_ft.rpo_blocks[1].instructions[0]));
+
+  // 4. (`rtl.h:499, 538` / `reorg_model.cc:37-40`): `/v` on `symbol_ref/v`
+  //    denotes `-G 8` small-data (`SYMBOL_REF_FLAG`), NOT volatility; target-
+  //    steal recovery must allow `(set (reg:SI 4) (symbol_ref/v:SI "g_sdata"))`
+  //    while rejecting `(unspec_volatile ...)` in a delay slot.
+  auto make_sdata_slot_cfg = [](const std::string& slot_pat) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {std::string("(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) "
+                         "(const_int 0)) (label_ref L0) (pc)))) (insn ") +
+             slot_pat + ")])"},
+            {2, 1}),
+        MakeConstZeroTestBlock(1, false, {"(set (reg:SI 2 v0) (const_int 0))"}, {3}),
+        MakeConstZeroTestBlock(2, true, {"(set (reg:SI 2 v0) (reg:SI 4 a0))"}, {3}),
+        MakeConstZeroTestBlock(3, true, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    return cfg;
+  };
+  const std::vector<RegMask> sdata_live_in = {RegMask{1} << 4, 0, RegMask{1} << 4, RegMask{1} << 2};
+  const std::vector<RegMask> sdata_exit_live = {0, 0, 0, RegMask{1} << 2};
+
+  RtlControlFlowGraph sdata_cfg =
+      make_sdata_slot_cfg("(set (reg:SI 4 a0) (high:SI (symbol_ref/v:SI (\"g_sdata\"))))");
+  EXPECT_EQ(RecoverStage0TargetStealInStructFlags(&sdata_cfg, sdata_live_in, sdata_exit_live, false,
+                                                  false),
+            std::vector<size_t>({0}));
+  EXPECT_TRUE(slot_is_in_struct(sdata_cfg.rpo_blocks[0].instructions[0]));
+
+  RtlControlFlowGraph unspec_vol_cfg =
+      make_sdata_slot_cfg("(set (reg:SI 4 a0) (unspec_volatile:SI[ (const_int 0) ] 1))");
+  EXPECT_TRUE(RecoverStage0TargetStealInStructFlags(&unspec_vol_cfg, sdata_live_in, sdata_exit_live,
+                                                    false, false)
+                  .empty());
+  EXPECT_FALSE(slot_is_in_struct(unspec_vol_cfg.rpo_blocks[0].instructions[0]));
 }
 
 }  // namespace

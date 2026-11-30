@@ -17,6 +17,7 @@
 #include "gcc_harness/function_hooks.h"
 #include "gcc_harness/gcc_context.h"
 #include "gtest/gtest.h"
+#include "lifter/hard_reg_dataflow.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
 #include "lifter/sched_post_reload_projection.h"
@@ -2430,5 +2431,1178 @@ int SynthFpLocalOnly(const int* p, int a, int b) {
     }
   }
 }
+
+TEST(SchedStage0AttributionTest, PreEquivPrologueHoistedUnchangingPtrPropagatesAndStopsAtCall) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-g"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kDbr;
+  cfg.sideband.frame_size_bytes = 24;
+  cfg.sideband.outgoing_args_size = 16;
+  cfg.sideband.saved_gpr_regnos = {16, 31};
+  cfg.sideband.is_leaf_function = false;
+  cfg.rpo_blocks.push_back(RtlBasicBlock{
+      .id = 0,
+      .instructions =
+          {
+              "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -24)))",
+              "(set (reg:SI 5 a1) (mem:SI (reg:SI 4 a0)))",
+              "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 31 ra))",
+              "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 16 s0))",
+              "(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))",
+              "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"__callee_0\"))) "
+              "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+              "(set (reg:SI 4 a0) (reg:SI 5 a1))",
+              "(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 8))))",
+              "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 16 s0)))",
+              "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 6 a2)))",
+          },
+  });
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+  AttributeStage0PreEquivMemAliasAndVolatileFlags(&cfg, o2_prof);
+
+  const auto hoisted_load = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[1]);
+  ASSERT_TRUE(hoisted_load.ok()) << hoisted_load.status();
+  EXPECT_TRUE(hoisted_load->pattern.SetSrc().flags.unchanging) << cfg.rpo_blocks[0].instructions[1];
+
+  const auto downstream_load = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[4]);
+  ASSERT_TRUE(downstream_load.ok()) << downstream_load.status();
+  EXPECT_TRUE(downstream_load->pattern.SetSrc().flags.unchanging)
+      << cfg.rpo_blocks[0].instructions[4];
+
+  // After `jal` clobbers caller-saved `$4`, `8($4)` at index 7 must NOT be marked `mem/u`.
+  const auto post_call_load = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[7]);
+  ASSERT_TRUE(post_call_load.ok()) << post_call_load.status();
+  EXPECT_FALSE(post_call_load->pattern.SetSrc().flags.unchanging)
+      << cfg.rpo_blocks[0].instructions[7];
+}
+
+TEST(SchedStage0AttributionTest, PreEquivPrologueHoistedUnchangingPtrAscendingLuidAndFlushTrapped) {
+  const CompilationProfile prof{2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-O2"}, {}};
+
+  // Mirrors `sched.c:1740-1756, 2428`: when >32 MEM ops precede a `jal` and
+  // two callee-saved `mem/u` loads from the same base pointer `$2` (`v0`) are
+  // hoisted ahead of `last_prologue_store_step`, `(REG_DEAD $v0)` on a
+  // flush-trapped call-used `mem/u` load after `first_flush_store_step` must
+  // transfer to the LARGEST `l_s` (the second hoisted load, ascending `.09.greg`
+  // LUID order) — NOT the first hoisted load (positive). When a non-`mem/u`
+  // arithmetic consumer reads `$v0` after `c.consumer_s` before the call
+  // (negative), `(REG_DEAD $v0)` must NOT transfer to the prologue-hoisted load.
+  auto build_cfg = [](bool extra_non_mem_v0_use_before_call) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.frame_size_bytes = 128;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 31};
+
+    std::vector<std::string> insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -128)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 124))) (reg:SI 31 ra))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 120))) (reg:SI 16 s0))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 116))) (reg:SI 17 s1))",
+        "(set (reg:SI 2 v0) (reg:SI 4 a0))",
+        "(set (reg:SI 16 s0) (mem:SI (reg:SI 2 v0)))",
+        "(set (reg:SI 17 s1) (mem:SI (plus:SI (reg:SI 2 v0) (const_int 4))))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 112))) (reg:SI 18 s2))",
+    };
+    for (int k = 0; k < 31; ++k) {
+      const int off = (k % 8) * 4 + 32;
+      insns.push_back(absl::StrCat("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int ",
+                                   off, "))))"));
+    }
+    insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))) (reg:SI 8 t0))");
+    if (extra_non_mem_v0_use_before_call) {
+      insns.push_back("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 2 v0) (const_int 8))))");
+      insns.push_back("(set (reg:SI 10 t2) (plus:SI (reg:SI 9 t1) (reg:SI 16 s0)))");
+      insns.push_back("(set (reg:SI 11 t3) (plus:SI (reg:SI 10 t2) (reg:SI 17 s1)))");
+      insns.push_back(
+          "(set (reg:SI 4 a0) (plus:SI (reg:SI 11 t3) (reg:SI 2 v0))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    } else {
+      insns.push_back(
+          "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 2 v0) (const_int 8)))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+      insns.push_back("(set (reg:SI 4 a0) (plus:SI (reg:SI 9 t1) (reg:SI 16 s0)))");
+    }
+    insns.push_back(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"__callee_0\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    insns.push_back("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 17 s1)))");
+
+    cfg.rpo_blocks.push_back(RtlBasicBlock{.id = 0, .instructions = std::move(insns)});
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  {
+    RtlControlFlowGraph pos = build_cfg(/*extra_non_mem_v0_use_before_call=*/false);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&pos, prof);
+    bool first_load_has_dead_v0 = false;
+    bool second_load_has_dead_v0 = false;
+    bool trapped_load_has_dead_v0 = false;
+    for (const std::string& insn : pos.rpo_blocks[0].instructions) {
+      const bool has_dead_v0 = insn.find("REG_DEAD (reg:SI 2 v0)") != std::string::npos;
+      if (insn.find("(set (reg:SI 16 s0) (mem/u:SI (reg:SI 2 v0)))") != std::string::npos) {
+        first_load_has_dead_v0 = has_dead_v0;
+      }
+      if (insn.find("(set (reg:SI 17 s1) (mem/u:SI (plus:SI (reg:SI 2 v0) (const_int 4))))") !=
+          std::string::npos) {
+        second_load_has_dead_v0 = has_dead_v0;
+      }
+      if (insn.find("(set (reg:SI 9 t1) (mem/u:SI (plus:SI (reg:SI 2 v0) (const_int 8))))") !=
+          std::string::npos) {
+        trapped_load_has_dead_v0 = has_dead_v0;
+      }
+    }
+    EXPECT_FALSE(first_load_has_dead_v0) << pos.FormatSummary();
+    EXPECT_TRUE(second_load_has_dead_v0) << pos.FormatSummary();
+    EXPECT_FALSE(trapped_load_has_dead_v0) << pos.FormatSummary();
+  }
+
+  {
+    RtlControlFlowGraph neg = build_cfg(/*extra_non_mem_v0_use_before_call=*/true);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg, prof);
+    for (const std::string& insn : neg.rpo_blocks[0].instructions) {
+      if (insn.find("(set (reg:SI 16 s0) (mem/u:SI") != std::string::npos ||
+          insn.find("(set (reg:SI 17 s1) (mem/u:SI") != std::string::npos) {
+        EXPECT_EQ(insn.find("REG_DEAD (reg:SI 2 v0)"), std::string::npos) << neg.FormatSummary();
+      }
+    }
+  }
+}
+
+TEST(SchedStage0AttributionTest, PreEquivIndexedArrayInStructPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mcpu=r4000"}};
+
+  // Part 1: `base + (idx << 2)` SImode loads/stores get `mem/s`, never `/u`
+  // across non-prologue spill stores; `QImode` store does NOT get `mem/s`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.saved_gpr_regnos = {31};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+                "(set (reg:SI 8 t0) (ashift:SI (reg:SI 5 a1) (const_int 2)))",
+                "(set (reg:SI 9 t1) (plus:SI (reg:SI 8 t0) (reg:SI 4 a0)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 31 ra))",
+                "(set (reg:SI 10 t2) (mem:SI (reg:SI 9 t1)))",
+                "(set (reg:SI 11 t3) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 10 t2))",
+                "(set (reg:SI 12 t4) (mem:SI (reg:SI 11 t3)))",
+                "(set (reg:SI 13 t5) (plus:SI (reg:SI 29 sp) (const_int 8)))",
+                "(set (reg:SI 14 t6) (plus:SI (reg:SI 8 t0) (reg:SI 13 t5)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 12 t4))",
+                "(set (reg:SI 15 t7) (mem:SI (reg:SI 14 t6)))",
+                "(set (mem:SI (reg:SI 9 t1)) (reg:SI 12 t4))",
+                "(set (mem:QI (reg:SI 9 t1)) (reg:QI 12 t4))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 12 t4) (reg:SI 15 t7)))",
+            },
+    });
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&cfg, o2_prof);
+
+    bool saw_prologue_sep_load = false;
+    bool saw_spill_sep_load = false;
+    bool saw_stack_base_load = false;
+    bool saw_si_store = false;
+    bool saw_qi_store = false;
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(set (reg:SI 10 t2) (mem") != std::string::npos) {
+        saw_prologue_sep_load = true;
+        EXPECT_NE(insn.find("(mem/s:SI (reg:SI 9 t1))"), std::string::npos) << insn;
+        EXPECT_EQ(insn.find("/u:"), std::string::npos) << insn;
+      }
+      if (insn.find("(set (reg:SI 12 t4) (mem") != std::string::npos) {
+        saw_spill_sep_load = true;
+        EXPECT_NE(insn.find("(mem/s:SI (reg:SI 11 t3))"), std::string::npos) << insn;
+        EXPECT_EQ(insn.find("/u:"), std::string::npos) << insn;
+      }
+      if (insn.find("(set (reg:SI 15 t7) (mem") != std::string::npos) {
+        saw_stack_base_load = true;
+        EXPECT_NE(insn.find("(mem/s:SI (reg:SI 14 t6))"), std::string::npos) << insn;
+        EXPECT_EQ(insn.find("/u:"), std::string::npos) << insn;
+      }
+      if (insn.find("(mem/s:SI (reg:SI 9 t1)) (reg:SI 12 t4)") != std::string::npos) {
+        saw_si_store = true;
+      }
+      if (insn.find("(mem:QI (reg:SI 9 t1))") != std::string::npos) {
+        saw_qi_store = true;
+      }
+    }
+    EXPECT_TRUE(saw_prologue_sep_load) << cfg.FormatSummary();
+    EXPECT_TRUE(saw_spill_sep_load) << cfg.FormatSummary();
+    EXPECT_TRUE(saw_stack_base_load) << cfg.FormatSummary();
+    EXPECT_TRUE(saw_si_store) << cfg.FormatSummary();
+    EXPECT_TRUE(saw_qi_store) << cfg.FormatSummary();
+  }
+
+  // Part 2 (`expr.c:4569-4578, 4881-4890`): linear-combination struct-array
+  // stride `((idx << 1) + idx) << 2` (stride 12) marks in-stride `SI`/`HI`
+  // accesses as `mem/s`, rejects `QI` and out-of-stride `12($2)`, and
+  // invalidates stale unscaled base after clobber.
+  {
+    const CompilationProfile mips2_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 2 v0) (ashift:SI (reg:SI 5 a1) (const_int 1)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))",
+                "(set (reg:SI 2 v0) (ashift:SI (reg:SI 2 v0) (const_int 2)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))",
+                "(set (mem:SI (plus:SI (reg:SI 2 v0) (const_int 4))) (reg:SI 6 a2))",
+                "(set (reg:SI 3 v1) (zero_extend:SI (mem:HI (plus:SI (reg:SI 2 v0) "
+                "(const_int 8)))))",
+                "(set (reg:SI 7 a3) (sign_extend:SI (mem:QI (plus:SI (reg:SI 2 v0) "
+                "(const_int 10)))))",
+                "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 2 v0) (const_int 12))))",
+            },
+    });
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&cfg, mips2_o2);
+    const std::string summary = cfg.FormatSummary();
+    EXPECT_NE(summary.find("mem/s:SI (plus:SI (reg:SI 2 v0) (const_int 4))"), std::string::npos)
+        << summary;
+    EXPECT_NE(summary.find("zero_extend:SI (mem/s:HI (plus:SI (reg:SI 2 v0) (const_int 8)))"),
+              std::string::npos)
+        << summary;
+    EXPECT_EQ(summary.find("mem/s:QI"), std::string::npos) << summary;
+    EXPECT_EQ(summary.find("mem/s:SI (plus:SI (reg:SI 2 v0) (const_int 12))"), std::string::npos)
+        << summary;
+
+    RtlControlFlowGraph stale_cfg;
+    stale_cfg.pass = RtlPassKind::kDbr;
+    stale_cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 2 v0) (ashift:SI (reg:SI 5 a1) (const_int 2)))",
+                "(set (reg:SI 5 a1) (plus:SI (reg:SI 6 a2) (const_int 1)))",
+                "(set (reg:SI 2 v0) (minus:SI (reg:SI 2 v0) (reg:SI 5 a1)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))",
+                "(set (reg:SI 3 v1) (mem:SI (reg:SI 2 v0)))",
+            },
+    });
+    stale_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&stale_cfg, mips2_o2);
+    EXPECT_EQ(stale_cfg.FormatSummary().find("mem/s:SI"), std::string::npos)
+        << stale_cfg.FormatSummary();
+  }
+}
+
+TEST(SchedStage0AttributionTest, PreEquivPrologueHoistedPlusRegPropagationAndPriorityInversion) {
+  const CompilationProfile mips1_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // Positive 1: `$4` hoisted -> `addu $9, $4, $5` -> `lw $10, 0($9)` gets `mem/u`.
+  // Positive 2: `mul.s` (latency 7) -> `s.s 8($sp)` (`data_prio = 7`) ->
+  // `lw $16, 0($6)` -> independent `add.s` (`data_prio = 1 < 7`) marks `0($6)` `mem/u`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.saved_gpr_regnos = {31, 16};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+                "(set (reg:SI 8 t0) (mem:SI (reg:SI 4 a0)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 31 ra))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 16 s0))",
+                "(set (reg:SI 9 t1) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                "(set (reg:SI 10 t2) (mem:SI (reg:SI 9 t1)))",
+                "(set (reg:SF 42 $f10) (mult:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 8))) (reg:SF 42 $f10))",
+                "(set (reg:SI 16 s0) (mem:SI (reg:SI 6 a2)))",
+                "(set (reg:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 10 t2)))",
+            },
+    });
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&cfg, mips1_o2);
+
+    bool saw_plus_reg = false;
+    bool saw_prio_inv = false;
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(set (reg:SI 10 t2) (mem") != std::string::npos) {
+        saw_plus_reg = true;
+        EXPECT_NE(insn.find("(mem/u:SI (reg:SI 9 t1))"), std::string::npos) << insn;
+      }
+      if (insn.find("(set (reg:SI 16 s0) (mem") != std::string::npos) {
+        saw_prio_inv = true;
+        EXPECT_NE(insn.find("(mem/u:SI (reg:SI 6 a2))"), std::string::npos) << insn;
+      }
+    }
+    EXPECT_TRUE(saw_plus_reg) << cfg.FormatSummary();
+    EXPECT_TRUE(saw_prio_inv) << cfg.FormatSummary();
+  }
+
+  // Negative (`sched.c:828, 1488, 2395`): `X` (`addu $12, $11, $4`) transitively
+  // reads memory load `P` (`lw $11, 0($5)`), so `pure_data_cone[X]` is false
+  // and `lw $16, 0($6)` must NOT receive `/u`.
+  {
+    RtlControlFlowGraph neg_cfg;
+    neg_cfg.pass = RtlPassKind::kDbr;
+    neg_cfg.sideband.frame_size_bytes = 32;
+    neg_cfg.sideband.saved_gpr_regnos = {31, 16};
+    neg_cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 31 ra))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 16 s0))",
+                "(set (reg:SF 42 $f10) (mult:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 8))) (reg:SF 42 $f10))",
+                "(set (reg:SI 11 t3) (mem:SI (reg:SI 5 a1)))",
+                "(set (reg:SI 16 s0) (mem:SI (reg:SI 6 a2)))",
+                "(set (reg:SI 12 t4) (plus:SI (reg:SI 11 t3) (reg:SI 4 a0)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 12 t4) (reg:SI 4 a0)))",
+            },
+    });
+    neg_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg_cfg, mips1_o2);
+
+    bool saw_mutable_load = false;
+    for (const std::string& insn : neg_cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(set (reg:SI 16 s0) (mem") != std::string::npos) {
+        saw_mutable_load = true;
+        EXPECT_EQ(insn.find("mem/u"), std::string::npos) << insn;
+      }
+    }
+    EXPECT_TRUE(saw_mutable_load) << neg_cfg.FormatSummary();
+  }
+}
+
+TEST(SchedStage0AttributionTest, PreEquivMdOutputSpillUnchangingLoadsAndInheritedDeadNotes) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  // Part 1: `mult:DI` -> anti-dependent `lw $4, 0($6)` + independent `lw $8, 0($7)`
+  // -> `mov:DI $16 <- hi` -> spill `16($sp) <- $16` (never read) -> inherited
+  // `mov:DI $2 <- $16 (REG_DEAD $16)` -> matching-operand `adddi3` on `$2`.
+  auto build_base = []() {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0))",
+                "(parallel[ (set (reg:DI 64 hi) (mult:DI (sign_extend:DI (reg:SI 4 a0)) "
+                "(sign_extend:DI (reg:SI 5 a1)))) (clobber (reg:SI 66 accum)) ] )",
+                "(set (reg:SI 4 a0) (mem:SI (reg:SI 6 a2)))",
+                "(set (reg:SI 8 t0) (mem:SI (reg:SI 7 a3)))",
+                "(set (reg:DI 16 s0) (reg:DI 64 hi))",
+                "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DI 16 s0))",
+                "(set (reg:DI 2 v0) (reg:DI 16 s0)) (expr_list:REG_DEAD (reg:DI 16 s0) (nil))",
+                "(parallel[ (set (reg:DI 2 v0) (plus:DI (reg:DI 2 v0) (reg:DI 18 s2))) "
+                "(clobber (reg:SI 9 t1)) ] )",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 8 t0)))",
+            },
+    });
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  {
+    RtlControlFlowGraph pos = build_base();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&pos, o2_prof);
+    const HardRegDataflowResult df = RunHardRegDataflow(pos, &o2_prof);
+    NormalizeStage0PostReloadRegNotes(&pos, df, o2_prof, /*strip_jump2_consumed_deaths=*/false);
+    const std::string summary = pos.FormatSummary();
+    EXPECT_NE(summary.find("(set (reg:SI 4 a0) (mem/u:SI (reg:SI 6 a2)))"), std::string::npos)
+        << summary;
+    EXPECT_EQ(summary.find("(set (reg:SI 8 t0) (mem/u:SI (reg:SI 7 a3)))"), std::string::npos)
+        << summary;
+    EXPECT_NE(summary.find("REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16)))"),
+              std::string::npos)
+        << summary;
+  }
+
+  // Negative 1: intervening non-stack store blocks `mem/u` on `lw $4, 0($6)`.
+  {
+    RtlControlFlowGraph neg = build_base();
+    neg.rpo_blocks[0].instructions.insert(neg.rpo_blocks[0].instructions.begin() + 3,
+                                          "(set (mem:SI (reg:SI 7 a3)) (reg:SI 5 a1))");
+    neg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg, o2_prof);
+    EXPECT_EQ(neg.FormatSummary().find("(set (reg:SI 4 a0) (mem/u:SI (reg:SI 6 a2)))"),
+              std::string::npos)
+        << neg.FormatSummary();
+  }
+
+  // Negative 2: later read of `16($sp)` prevents transferring `REG_DEAD (mem:DI ...)`.
+  {
+    RtlControlFlowGraph neg = build_base();
+    neg.rpo_blocks[0].instructions.push_back(
+        "(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))");
+    neg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const HardRegDataflowResult df = RunHardRegDataflow(neg, &o2_prof);
+    NormalizeStage0PostReloadRegNotes(&neg, df, o2_prof, /*strip_jump2_consumed_deaths=*/false);
+    EXPECT_EQ(neg.FormatSummary().find("REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16)))"),
+              std::string::npos)
+        << neg.FormatSummary();
+  }
+
+  // Part 2: `mult:DI` latency-gap load hoisting with positive + 3 store-barrier negatives.
+  enum class MdGapCase {
+    kPositive,
+    kNegNonStackStoreBeforeMult,
+    kNegNonSpillSpStoreBeforeMult,
+    kNegIndepNonSpillSpStoreAfterK,
+  };
+  auto build_md_gap = [](MdGapCase mode) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 24;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -24)))",
+    };
+    if (mode == MdGapCase::kNegNonStackStoreBeforeMult) {
+      insns.push_back("(set (mem:SI (reg:SI 13 t5)) (reg:SI 8 t0))");
+    } else if (mode == MdGapCase::kNegNonSpillSpStoreBeforeMult) {
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))) (reg:SI 8 t0))");
+    }
+    insns.push_back("(set (reg:SI 3 v1) (mem:SI (reg:SI 11 t3)))");
+    insns.push_back("(set (reg:SI 2 v0) (xor:SI (reg:SI 3 v1) (reg:SI 25 t9)))");
+    insns.push_back(
+        "(parallel[ (set (reg:DI 64 hi) (mult:DI (sign_extend:DI (reg:SI 3 v1)) "
+        "(sign_extend:DI (reg:SI 2 v0)))) (clobber (reg:SI 66 accum)) ] )");
+    insns.push_back("(set (reg:SI 4 a0) (mem:SI (reg:SI 12 t4)))");
+    insns.push_back("(set (reg:DI 16 s0) (reg:DI 64 hi))");
+    insns.push_back("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 24 t8)))");
+    insns.push_back("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 8))) (reg:DI 16 s0))");
+    if (mode == MdGapCase::kNegIndepNonSpillSpStoreAfterK) {
+      insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))) (reg:SI 8 t0))");
+    }
+    insns.push_back("(set (mem:SI (reg:SI 13 t5)) (reg:SI 2 v0))");
+    insns.push_back("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 24)))");
+    cfg.rpo_blocks.push_back(RtlBasicBlock{.id = 0, .instructions = std::move(insns)});
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  {
+    RtlControlFlowGraph pos = build_md_gap(MdGapCase::kPositive);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&pos, o2_prof);
+    EXPECT_NE(pos.FormatSummary().find("mem/u:SI (reg:SI 12 t4)"), std::string::npos)
+        << pos.FormatSummary();
+
+    for (MdGapCase neg_case :
+         {MdGapCase::kNegNonStackStoreBeforeMult, MdGapCase::kNegNonSpillSpStoreBeforeMult,
+          MdGapCase::kNegIndepNonSpillSpStoreAfterK}) {
+      RtlControlFlowGraph neg = build_md_gap(neg_case);
+      AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg, o2_prof);
+      EXPECT_EQ(neg.FormatSummary().find("mem/u:SI (reg:SI 12 t4)"), std::string::npos)
+          << neg.FormatSummary();
+    }
+  }
+}
+
+TEST(SchedStage0AttributionTest,
+     PreEquivSunkOutputReloadCrossedUnchangingLoadsPositiveAndNegative) {
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  auto build_cfg = [](bool fp_needed, bool varying_store_before, bool load_dep_on_prod,
+                      bool varying_store_after) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 40;
+    cfg.sideband.saved_gpr_regnos = fp_needed ? std::vector<int>{30, 31} : std::vector<int>{31};
+    cfg.sideband.frame_pointer_needed = fp_needed;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -40)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 31 ra))",
+    };
+    if (varying_store_before) {
+      insns.push_back("(set (mem:SF (reg:SI 5 a1)) (reg:SF 44 $f12))");
+    }
+    insns.push_back("(set (reg:SF 40 $f8) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))");
+    insns.push_back(load_dep_on_prod
+                        ? "(set (reg:SF 46 $f14) (mem:SF (plus:SI (reg:SI 4 a0) (const_int 4))))"
+                        : "(set (reg:SF 34 $f2) (mem:SF (plus:SI (reg:SI 4 a0) (const_int 4))))");
+    insns.push_back("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SF 40 $f8))");
+    if (varying_store_after) {
+      insns.push_back("(set (mem:SF (reg:SI 5 a1)) (reg:SF 40 $f8))");
+    }
+    insns.push_back(load_dep_on_prod
+                        ? "(set (reg:SF 36 $f4) (plus:SF (reg:SF 40 $f8) (reg:SF 46 $f14)))"
+                        : "(set (reg:SF 36 $f4) (plus:SF (reg:SF 40 $f8) (reg:SF 34 $f2)))");
+    insns.push_back("(set (reg:SF 38 $f6) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 20))))");
+    insns.push_back("(set (reg:SF 32 $f0) (plus:SF (reg:SF 38 $f6) (reg:SF 36 $f4)))");
+    cfg.rpo_blocks.push_back(RtlBasicBlock{.id = 0, .instructions = std::move(insns)});
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  auto crossed_load_has_u = [](const RtlControlFlowGraph& cfg, std::string_view dst_reg) {
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find(absl::StrCat("(set ", dst_reg, " (mem")) != std::string::npos) {
+        return insn.find("(mem/u:SF ") != std::string::npos;
+      }
+    }
+    return false;
+  };
+
+  {
+    RtlControlFlowGraph pos = build_cfg(false, false, true, false);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&pos, mips1_o2);
+    EXPECT_TRUE(crossed_load_has_u(pos, "(reg:SF 46 $f14)")) << pos.FormatSummary();
+  }
+  {
+    RtlControlFlowGraph neg_fp = build_cfg(true, false, true, false);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg_fp, mips1_o2);
+    EXPECT_FALSE(crossed_load_has_u(neg_fp, "(reg:SF 46 $f14)")) << neg_fp.FormatSummary();
+  }
+  {
+    RtlControlFlowGraph neg_pre_store = build_cfg(false, true, true, false);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg_pre_store, mips1_o2);
+    EXPECT_FALSE(crossed_load_has_u(neg_pre_store, "(reg:SF 46 $f14)"))
+        << neg_pre_store.FormatSummary();
+  }
+  {
+    RtlControlFlowGraph neg_indep = build_cfg(false, false, false, true);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg_indep, mips1_o2);
+    EXPECT_FALSE(crossed_load_has_u(neg_indep, "(reg:SF 34 $f2)")) << neg_indep.FormatSummary();
+  }
+}
+
+TEST(SchedStage0AttributionTest,
+     CanonicalizePostReloadStripsInheritedCrossBankFpDeadNotesOnlyWithoutSched2) {
+  auto build_cfg = [](bool backing_live_after_sub) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.saved_gpr_regnos = {17};
+    std::vector<std::string> insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 17 s1))",
+        "(set (reg:SF 38 $f6) (plus:SF (reg:SF 32 $f0) (reg:SF 34 $f2)))",
+        "(set (reg:SF 17 s1) (reg:SF 38 $f6))",
+        "(set (reg:SF 36 $f4) (minus:SF (reg:SF 38 $f6) (reg:SF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:SF 38 $f6) (nil))",
+    };
+    if (backing_live_after_sub) {
+      insns.push_back("(set (reg:SF 40 $f8) (reg:SF 17 s1))");
+      insns.push_back("(set (reg:SF 32 $f0) (plus:SF (reg:SF 36 $f4) (reg:SF 40 $f8)))");
+    }
+    cfg.rpo_blocks.push_back(RtlBasicBlock{.id = 0, .instructions = std::move(insns)});
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  auto has_dead_f6_on_sub = [](const RtlControlFlowGraph& cfg) {
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("minus:SF") != std::string::npos &&
+          insn.find("REG_DEAD (reg:SF 38 $f6)") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  RtlControlFlowGraph o1_live = build_cfg(/*backing_live_after_sub=*/true);
+  NormalizeStage0PostReloadRegNotes(&o1_live, RunHardRegDataflow(o1_live, &o1_prof), o1_prof,
+                                    /*strip_jump2_consumed_deaths=*/false);
+  EXPECT_FALSE(has_dead_f6_on_sub(o1_live)) << o1_live.FormatSummary();
+
+  RtlControlFlowGraph o2_live = build_cfg(/*backing_live_after_sub=*/true);
+  NormalizeStage0PostReloadRegNotes(&o2_live, RunHardRegDataflow(o2_live, &o2_prof), o2_prof,
+                                    /*strip_jump2_consumed_deaths=*/false);
+  EXPECT_TRUE(has_dead_f6_on_sub(o2_live)) << o2_live.FormatSummary();
+
+  RtlControlFlowGraph o1_dead = build_cfg(/*backing_live_after_sub=*/false);
+  NormalizeStage0PostReloadRegNotes(&o1_dead, RunHardRegDataflow(o1_dead, &o1_prof), o1_prof,
+                                    /*strip_jump2_consumed_deaths=*/false);
+  EXPECT_TRUE(has_dead_f6_on_sub(o1_dead)) << o1_dead.FormatSummary();
+}
+
+TEST(SchedStage0AttributionTest, PreEquivMmioVolatileMemBaseRegsPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto build_mmio_cfg = [](bool clobber_base, bool overlapping_offsets) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 8 t0) (plus:SI (reg:SI 5 a1) (const_int 1)))",
+        "(set (mem:SI (reg:SI 4 a0)) (reg:SI 6 a2))",
+        overlapping_offsets ? "(set (mem:SI (reg:SI 4 a0)) (reg:SI 8 t0))"
+                            : "(set (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))) (reg:SI 8 t0))",
+        "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 8))))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 2)))",
+    };
+    if (clobber_base) {
+      insns.push_back("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 4)))");
+    }
+    cfg.rpo_blocks.push_back(RtlBasicBlock{.id = 0, .instructions = std::move(insns)});
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive: unmodified MMIO base `$4` with anti-dependent ALU + two disjoint
+  // stores + load + consumer marks all `$4` memory accesses `mem/v`.
+  {
+    RtlControlFlowGraph pos = build_mmio_cfg(/*clobber_base=*/false, /*overlapping_offsets=*/false);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&pos, o2_prof);
+    const std::string summary = pos.FormatSummary();
+    EXPECT_NE(summary.find("(set (mem/v:SI (reg:SI 4 a0)) (reg:SI 6 a2))"), std::string::npos)
+        << summary;
+    EXPECT_NE(summary.find("(set (mem/v:SI (plus:SI (reg:SI 4 a0) (const_int 4))) (reg:SI 8 t0))"),
+              std::string::npos)
+        << summary;
+    EXPECT_NE(summary.find("(set (reg:SI 8 t0) (mem/v:SI (plus:SI (reg:SI 4 a0) (const_int 8))))"),
+              std::string::npos)
+        << summary;
+  }
+
+  // Negative 1: clobbered base register `$4` must NOT be marked `mem/v`.
+  {
+    RtlControlFlowGraph neg = build_mmio_cfg(/*clobber_base=*/true, /*overlapping_offsets=*/false);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg, o2_prof);
+    EXPECT_EQ(neg.FormatSummary().find("mem/v:"), std::string::npos) << neg.FormatSummary();
+  }
+
+  // Negative 2: overlapping store offsets on `$4` do not prove a volatile barrier.
+  {
+    RtlControlFlowGraph neg = build_mmio_cfg(/*clobber_base=*/false, /*overlapping_offsets=*/true);
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&neg, o2_prof);
+    EXPECT_EQ(neg.FormatSummary().find("mem/v:"), std::string::npos) << neg.FormatSummary();
+  }
+
+  // Negative 3: multi-cycle FP pipeline ending in 3 disjoint stores to `$4`
+  // is `kSched2`-achievable across the complete segment without `mem/v` and
+  // must NOT be falsely attributed `mem/v` via mid-block truncation.
+  {
+    const CompilationProfile o2_wag{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-g"}};
+    RtlControlFlowGraph fp_stores;
+    fp_stores.pass = RtlPassKind::kDbr;
+    fp_stores.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 32 $f0) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 20))))",
+                "(set (reg:SF 42 $f10) (reg:SF 6 a2))",
+                "(set (reg:SF 40 $f8) (mult:SF (reg:SF 42 $f10) (reg:SF 32 $f0)))",
+                "(set (reg:SF 32 $f0) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                "(set (reg:SF 42 $f10) (reg:SF 7 a3))",
+                "(set (reg:SF 38 $f6) (mult:SF (reg:SF 42 $f10) (reg:SF 32 $f0)))",
+                "(set (reg:SF 34 $f2) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 16))))",
+                "(set (reg:SF 32 $f0) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 28))))",
+                "(set (reg:SF 36 $f4) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 32))))",
+                "(set (reg:SF 34 $f2) (mult:SF (reg:SF 34 $f2) (reg:SF 32 $f0)))",
+                "(set (reg:SF 40 $f8) (plus:SF (reg:SF 40 $f8) (reg:SF 36 $f4)))",
+                "(set (reg:SF 32 $f0) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 36))))",
+                "(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) (reg:SF 32 $f0)))",
+                "(set (mem:SF (reg:SI 4 a0)) (reg:SF 40 $f8))",
+                "(set (mem:SF (plus:SI (reg:SI 4 a0) (const_int 8))) (reg:SF 34 $f2))",
+                "(set (mem:SF (plus:SI (reg:SI 4 a0) (const_int 4))) (reg:SF 38 $f6))",
+            },
+    });
+    fp_stores.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&fp_stores, o2_wag);
+    EXPECT_EQ(fp_stores.FormatSummary().find("mem/v:"), std::string::npos)
+        << fp_stores.FormatSummary();
+  }
+
+  // Positive 2 (`reorg.c:2916-2918`, `reorg.c:3185-3214`, `sched.c:3293-3310`):
+  // when `lw $2, 16($4)` was moved across trailing `(use (reg/i:SI 2 v0))` into
+  // either `sideband.epilogue_delay_pattern` OR a `(return)` `SEQUENCE` delay
+  // slot, restoring pre-`reorg` order keeps the `lw -> use` `LOG_LINK` so H0
+  // is refuted and `$4` is marked `mem/v` across both block insns and the slot.
+  for (bool use_return_sequence : {false, true}) {
+    RtlControlFlowGraph exit_mmio;
+    exit_mmio.pass = RtlPassKind::kDbr;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 2 v0) (const_int 16711680))",
+        "(set (reg:SI 2 v0) (ior:SI (reg:SI 2 v0) (const_int 65535)))",
+        "(set (reg:SI 2 v0) (and:SI (reg:SI 5 a1) (reg:SI 2 v0)))",
+        "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 7 a3) (const_int -1)))",
+        "(set (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))) (reg:SI 6 a2))",
+        "(set (mem:SI (plus:SI (reg:SI 4 a0) (const_int 12))) (reg:SI 2 v0))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    if (use_return_sequence) {
+      insns.push_back(
+          "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+          "(insn (set (reg/i:SI 2 v0) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 16)))))])");
+    } else {
+      exit_mmio.sideband.epilogue_delay_pattern =
+          "(set (reg/i:SI 2 v0) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 16))))";
+    }
+    exit_mmio.rpo_blocks.push_back(RtlBasicBlock{.id = 0, .instructions = std::move(insns)});
+    exit_mmio.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&exit_mmio, o2_prof);
+    const std::string summary = exit_mmio.FormatSummary();
+    EXPECT_NE(summary.find("(set (mem/v:SI (plus:SI (reg:SI 4 a0) (const_int 4))) (reg:SI 6 a2))"),
+              std::string::npos)
+        << summary;
+    EXPECT_NE(summary.find("(set (mem/v:SI (plus:SI (reg:SI 4 a0) (const_int 12))) (reg:SI 2 v0))"),
+              std::string::npos)
+        << summary;
+    if (use_return_sequence) {
+      EXPECT_NE(summary.find("(mem/v:SI (plus:SI (reg:SI 4 a0) (const_int 16)))"),
+                std::string::npos)
+          << summary;
+    } else {
+      ASSERT_TRUE(exit_mmio.sideband.epilogue_delay_pattern.has_value());
+      EXPECT_NE(exit_mmio.sideband.epilogue_delay_pattern->find(
+                    "(mem/v:SI (plus:SI (reg:SI 4 a0) (const_int 16)))"),
+                std::string::npos)
+          << *exit_mmio.sideband.epilogue_delay_pattern;
+    }
+  }
+}
+
+TEST(SchedStage0AttributionTest,
+     MaybeInsertStage0DeadLoopCombineUseUsesMachineModelLatencyAtLoopHeader) {
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile o1_mips2{.optimize_level = 1,
+                                    .c_flags = {"-O1", "-mips2", "-mcpu=r4000"}};
+
+  auto build_cfg = [](bool leading_load, bool is_loop) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(3);
+    // Block 0: touches `$2` (`v0`) so an earlier caller reg is globally touched,
+    // and defines `$16` (`s0`) live across the loop so a higher reg is multiblock.
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 2 v0) (const_int 0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (const_int 0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 4 a0))");
+
+    // Block 1: natural loop header (`has_label = true`, backedge `1 -> 1`).
+    // `$3` (`v1`) is defined and consumed purely inside Block 1 while `$2` is free
+    // in Block 1 and `$16` is multiblock-live, witnessing a deleted loop combine
+    // death on `$3`.
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].successors = is_loop ? std::vector<size_t>{1, 2} : std::vector<size_t>{2};
+    cfg.rpo_blocks[1].AddPatternOnly(
+        leading_load ? "(set (reg:SI 8 t0) (mem:SI (reg:SI 16 s0)))"
+                     : "(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (const_int 4)))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 3 v1) (plus:SI (reg:SI 5 a1) (const_int 1)))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (mem:SI (reg:SI 16 s0)) (plus:SI (reg:SI 8 t0) (reg:SI 3 v1)))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (const_int 4)))");
+    if (is_loop) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (pc) (if_then_else (ne:SI (reg:SI 16 s0) (const_int 0)) (label_ref L1) (pc)))");
+    }
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 16 s0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive 1 (`combine.c:10831-10846`, `sched.c:1382`): under `-O2`
+  // (`RunsSched2`), a leading independent `mem:SI` load (`ResultReadyCost == 2`)
+  // outranks the 1-cycle `(use (reg:SI 3 v1))`, placing the USE at index 1.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*leading_load=*/true, /*is_loop=*/true);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips2);
+    EXPECT_TRUE(MaybeInsertStage0DeadLoopCombineUse(&cfg, df, o2_mips2));
+    ASSERT_GE(cfg.rpo_blocks[1].instructions.size(), 2u);
+    EXPECT_NE(cfg.rpo_blocks[1].instructions[1].find("(use (reg:SI 3 v1))"), std::string::npos)
+        << cfg.FormatSummary();
+    EXPECT_NE(cfg.rpo_blocks[1].instructions[1].find("REG_DEAD (reg:SI 3 v1)"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Positive 2: when the leading independent insn is a 1-cycle ALU op
+  // (`ResultReadyCost == 1`), the USE is placed at index 0.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*leading_load=*/false, /*is_loop=*/true);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips2);
+    EXPECT_TRUE(MaybeInsertStage0DeadLoopCombineUse(&cfg, df, o2_mips2));
+    EXPECT_NE(cfg.rpo_blocks[1].instructions[0].find("(use (reg:SI 3 v1))"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Positive 3: under `-O1` (`!RunsSched2`), even a leading load keeps the USE at index 0.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*leading_load=*/true, /*is_loop=*/true);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o1_mips2);
+    EXPECT_TRUE(MaybeInsertStage0DeadLoopCombineUse(&cfg, df, o1_mips2));
+    EXPECT_NE(cfg.rpo_blocks[1].instructions[0].find("(use (reg:SI 3 v1))"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Negative: without a backedge (`is_loop == false`), no USE is inserted.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*leading_load=*/true, /*is_loop=*/false);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips2);
+    EXPECT_FALSE(MaybeInsertStage0DeadLoopCombineUse(&cfg, df, o2_mips2));
+  }
+}
+
+TEST(SchedStage0AttributionTest,
+     NormalizeStage0PostReloadRegNotesStripsDiEarlyclobberOutputReloadDeadNote) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o2_mips3{.optimize_level = 2, .c_flags = {"-O2", "-mips3"}};
+
+  auto build_cfg = [](bool plus_imm_same_dst_integrated) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& blk = cfg.rpo_blocks[0];
+    blk.id = 0;
+    if (plus_imm_same_dst_integrated) {
+      // `adddi3_internal_2` (`config/mips/mips.md:482-486`): `"=d,d,d"` has NO
+      // earlyclobber when adding an immediate to `a0` into an integrated temp.
+      blk.AddPatternOnly(
+          "(parallel[ (set (reg/i:DI 8 t0) (plus:DI (reg:DI 4 a0) (const_int 1))) "
+          "(clobber (reg:SI 10 t2)) ] )");
+    } else {
+      // `adddi3_internal_1` (`config/mips/mips.md:407-411`): `"=d,&d"` forces
+      // an earlyclobber output reload `(set (reg:DI 4 a0) (reg:DI 8 t0))` after
+      // `flow`, so `REG_DEAD (reg:DI 8 t0)` must be stripped.
+      blk.AddPatternOnly(
+          "(parallel[ (set (reg:DI 8 t0) (plus:DI (reg:DI 4 a0) (reg:DI 6 a2))) "
+          "(clobber (reg:SI 10 t2)) ] )");
+    }
+    blk.AddPatternOnly(
+        "(set (reg:DI 4 a0) (reg:DI 8 t0)) (expr_list:REG_DEAD (reg:DI 8 t0) (nil))");
+    blk.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 4 a0))");
+    blk.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    blk.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive: under 32-bit `-mips2`, `adddi3_internal_1` output reload strips `REG_DEAD t0`.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*plus_imm_same_dst_integrated=*/false);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips2);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_mips2, /*strip_jump2_consumed_deaths=*/false);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Negative 1: `plus_imm_same_dst` with `/i` dest preserves `REG_DEAD t0`.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*plus_imm_same_dst_integrated=*/true);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips2);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_mips2, /*strip_jump2_consumed_deaths=*/false);
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Negative 2: under 64-bit `-mips3` (`gp64 == true`), `DImode` fits in one GPR
+  // and does not use the 32-bit `"=&d"` earlyclobber output reload.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*plus_imm_same_dst_integrated=*/false);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips3);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_mips3, /*strip_jump2_consumed_deaths=*/false);
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+}
+
+TEST(SchedStage0AttributionTest, StripStage0Jump2NoopMoveConsumedDeathsRespectsLabelsAndOptLevel) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0_prof{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  auto build_cfg = [](bool label_between) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 8 t0) (plus:SI (reg:SI 6 a2) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = label_between;
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 6 a2) (reg:SI 4 a0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive (`jump.c:427-465`): same label-free run consumes prior `REG_DEAD a2`.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*label_between=*/false);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    StripStage0Jump2NoopMoveConsumedDeaths(&cfg, df, o2_prof);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 6 a2)"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Negative 1: a `CODE_LABEL` barrier stops backward death consumption.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*label_between=*/true);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    StripStage0Jump2NoopMoveConsumedDeaths(&cfg, df, o2_prof);
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 6 a2)"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Negative 2: `-O0` does not strip notes.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*label_between=*/false);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o0_prof);
+    StripStage0Jump2NoopMoveConsumedDeaths(&cfg, df, o0_prof);
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 6 a2)"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+}
+
+TEST(SchedStage0AttributionTest,
+     SynthesizeStage0PostReloadMemRegEquivNotesSynthesizesAndGuardsClobbers) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto build_cfg = [](bool clobber_mem_between) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& blk = cfg.rpo_blocks[0];
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (symbol_ref:SI (\"g_val\"))))");
+    if (clobber_mem_between) {
+      blk.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_val\"))) (reg:SI 5 a1))");
+    }
+    blk.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    blk.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    blk.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive (`local-alloc.c:1049-1055`): unmodified static memory load gets `REG_EQUIV`.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*clobber_mem_between=*/false);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_prof);
+    EXPECT_NE(
+        cfg.rpo_blocks[0].instructions[0].find("REG_EQUIV (mem:SI (symbol_ref:SI (\"g_val\")))"),
+        std::string::npos)
+        << cfg.FormatSummary();
+  }
+
+  // Negative: an intervening store to `"g_val"` invalidates `validate_equiv_mem`.
+  {
+    RtlControlFlowGraph cfg = build_cfg(/*clobber_mem_between=*/true);
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_prof);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
+        << cfg.FormatSummary();
+  }
+}
+
+TEST(SchedStage0AttributionTest, PreEquivPrologueHoistedTemp2Reg13SmallFrameVsLargeFrame) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Positive (small frame, `config/mips/mips.c:4639-4676`): `$13` (`t5`) is NOT
+  // derived from `$sp` in the prologue; a load through `$13` hoisted ahead of a
+  // prologue save store MUST be attributed `mem/u`.
+  {
+    RtlControlFlowGraph small_frame;
+    small_frame.pass = RtlPassKind::kDbr;
+    small_frame.sideband.frame_size_bytes = 32;
+    small_frame.sideband.saved_gpr_regnos = {31};
+    small_frame.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+                "(set (reg:SI 13 t5) (reg:SI 4 a0))",
+                "(set (reg:SI 8 t0) (mem:SI (reg:SI 13 t5)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 31 ra))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 1)))",
+            },
+    });
+    small_frame.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&small_frame, o2_prof);
+    EXPECT_NE(small_frame.FormatSummary().find("(set (reg:SI 8 t0) (mem/u:SI (reg:SI 13 t5)))"),
+              std::string::npos)
+        << small_frame.FormatSummary();
+  }
+
+  // Negative (large-frame `$sp`-derived `$13` per `config/mips/mips.c:4639-4676`):
+  // when the prologue computes `$13 = $sp + const`, `$13` is a stack-derived
+  // frame pointer and a load through `$13` ahead of a prologue save MUST NOT be
+  // attributed `mem/u`.
+  {
+    RtlControlFlowGraph large_frame;
+    large_frame.pass = RtlPassKind::kDbr;
+    large_frame.sideband.frame_size_bytes = 40960;
+    large_frame.sideband.saved_gpr_regnos = {31};
+    large_frame.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -40960)))",
+                "(set (reg:SI 13 t5) (const_int 32768))",
+                "(set (reg:SI 13 t5) (plus:SI (reg:SI 13 t5) (reg:SI 29 sp)))",
+                "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 13 t5) (const_int 16))))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 31 ra))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 1)))",
+            },
+    });
+    large_frame.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&large_frame, o2_prof);
+    EXPECT_EQ(large_frame.FormatSummary().find("mem/u:"), std::string::npos)
+        << large_frame.FormatSummary();
+  }
+}
+
+TEST(SchedStage0AttributionTest,
+     HasStage0DeletedSharedReturnMoveWitnessSingleWebCallLiveConflictAndBridge) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. Single-web Stage 0 `kDbr` diamond (including a `SEQUENCE` delay slot in
+  //    B1 and `(return)` in B3): `$3` (`v1`) skips free `$2` (`v0`) ONLY when
+  //    it crosses no call and does not conflict with a live `$2`
+  //    (`global.c:781-883, 951-975`).
+  auto build_single_web = [](bool cross_call, bool conflict_v0_live) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = !cross_call;
+    cfg.rpo_blocks.resize(4);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 3 v1) (mem:SI (reg:SI 4 a0)))");
+    if (cross_call) {
+      cfg.rpo_blocks[0].AddPatternOnly(
+          "(parallel[ (call (mem:SI (symbol_ref:SI (\"helper\"))) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )");
+    }
+    if (conflict_v0_live) {
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 2 v0) (const_int 7))");
+    }
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) (label_ref L1) (pc)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {3};
+    cfg.rpo_blocks[1].AddPatternOnly(
+        conflict_v0_live ? "(sequence [(jump_insn (set (pc) (label_ref L2))) "
+                           "(insn (set (reg:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 2 v0))))])"
+                         : "(sequence [(jump_insn (set (pc) (label_ref L2))) "
+                           "(insn (set (reg:SI 2 v0) (plus:SI (reg:SI 3 v1) (const_int 2))))])");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 5 a1)))");
+
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].predecessors = {1, 2};
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  EXPECT_TRUE(HasStage0DeletedSharedReturnMoveWitness(
+      build_single_web(/*cross_call=*/false, /*conflict_v0_live=*/false), o2_prof, 2,
+      RtlMachineMode::kSi));
+  EXPECT_FALSE(HasStage0DeletedSharedReturnMoveWitness(
+      build_single_web(/*cross_call=*/true, /*conflict_v0_live=*/false), o2_prof, 2,
+      RtlMachineMode::kSi));
+  EXPECT_FALSE(HasStage0DeletedSharedReturnMoveWitness(
+      build_single_web(/*cross_call=*/false, /*conflict_v0_live=*/true), o2_prof, 2,
+      RtlMachineMode::kSi));
+
+  // 2. Two-hop preference bridge (`p0 -> p_ret -> p1`) in a Stage 0 `kDbr` CFG
+  //    with `SEQUENCE` delay slots: positive when observed `(p0=$3, p1=$6)` can
+  //    only be explained by the shared return pseudo bridging `$6 a2` into `p1`,
+  //    and negative for the natural `(p0=$6, p1=$3)` allocation.
+  auto build_bridge_cfg = [](bool swapped_obs_regs) {
+    const std::string r0 = swapped_obs_regs ? "(reg:SI 3 v1)" : "(reg:SI 6 a2)";
+    const std::string r1 = swapped_obs_regs ? "(reg:SI 6 a2)" : "(reg:SI 3 v1)";
+    const int hr0 = swapped_obs_regs ? 3 : 6;
+    const int hr1 = swapped_obs_regs ? 6 : 3;
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6, 29, 31}},     {1, {4, 5, hr0, 29, 31}}, {2, {4, 5, hr0, 29, 31}},
+        {3, {5, hr0, hr1, 29, 31}}, {4, {hr0, hr1, 29, 31}},  {5, {hr1, 29, 31}},
+        {6, {2, 29, 31}},
+    };
+    cfg.rpo_blocks.resize(7);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set " + r0 +
+                                     " (reg:SI 6 a2)) (expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 2 v0) (ltu:SI (reg:SI 4 a0) (const_int 2)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L1) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {3};
+    cfg.rpo_blocks[1].AddPatternOnly("(set " + r1 + " (plus:SI " + r0 + " (const_int 10)))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (label_ref L2))) (insn (set " + r1 + " (xor:SI " + r1 +
+        " (const_int 5))))])");
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[2].AddPatternOnly("(set " + r1 + " (plus:SI " + r0 + " (const_int -7)))");
+    cfg.rpo_blocks[2].AddPatternOnly("(set " + r1 + " (xor:SI " + r1 + " (const_int 3)))");
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].predecessors = {1, 2};
+    cfg.rpo_blocks[3].successors = {5, 4};
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg:SI 2 v0) (ltu:SI (reg:SI 5 a1) (const_int 2)))");
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L4) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    cfg.rpo_blocks[4].id = 4;
+    cfg.rpo_blocks[4].predecessors = {3};
+    cfg.rpo_blocks[4].successors = {6};
+    cfg.rpo_blocks[4].AddPatternOnly("(set (reg:SI 2 v0) (ashift:SI " + r1 +
+                                     " (const_int 1))) (expr_list:REG_DEAD " + r1 + " (nil))");
+    cfg.rpo_blocks[4].AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (label_ref L5))) "
+        "(insn (set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) " +
+        r0 + ")) (expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD " + r0 + " (nil))))])");
+    cfg.rpo_blocks[5].id = 5;
+    cfg.rpo_blocks[5].has_label = true;
+    cfg.rpo_blocks[5].predecessors = {3};
+    cfg.rpo_blocks[5].successors = {6};
+    cfg.rpo_blocks[5].AddPatternOnly("(set (reg:SI 2 v0) (and:SI " + r1 +
+                                     " (const_int 4095))) (expr_list:REG_DEAD " + r1 + " (nil))");
+    cfg.rpo_blocks[6].id = 6;
+    cfg.rpo_blocks[6].has_label = true;
+    cfg.rpo_blocks[6].predecessors = {4, 5};
+    cfg.rpo_blocks[6].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[6].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  EXPECT_TRUE(HasStage0DeletedSharedReturnMoveWitness(build_bridge_cfg(/*swapped_obs_regs=*/true),
+                                                      o2_prof, 2, RtlMachineMode::kSi));
+  EXPECT_FALSE(HasStage0DeletedSharedReturnMoveWitness(build_bridge_cfg(/*swapped_obs_regs=*/false),
+                                                       o2_prof, 2, RtlMachineMode::kSi));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

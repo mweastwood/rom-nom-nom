@@ -372,5 +372,114 @@ TEST(StackFrameSlotClassifierTest, PostReloadFrameSlotsPartitionsZonesAndRejects
   EXPECT_TRUE(non_mono.caller_save_offsets.empty());
 }
 
+TEST(StackFrameSlotClassifierTest, MipsOutgoingArgsAlignmentAndFrameSplit) {
+  // Mirrors `config/mips/mips.h:1820-1828, 2061` and `config/mips/mips.c:4464-4475`.
+  EXPECT_EQ(AlignMipsStackBytes(0), 0);
+  EXPECT_EQ(AlignMipsStackBytes(16), 16);
+  EXPECT_EQ(AlignMipsStackBytes(20), 24);
+  EXPECT_EQ(AlignMipsStackBytes(24), 24);
+
+  // 32-bit O32 (`gp64=false`): minimum 16 bytes, rounded up to 8-byte boundary,
+  // clamped to `non_reg_size` when `non_reg_size >= 16`.
+  EXPECT_EQ(ComputeMipsOutgoingArgsBytes(0, /*gp64=*/false, /*non_reg_size=*/32), 16);
+  EXPECT_EQ(ComputeMipsOutgoingArgsBytes(20, /*gp64=*/false, /*non_reg_size=*/32), 24);
+  EXPECT_EQ(ComputeMipsOutgoingArgsBytes(40, /*gp64=*/false, /*non_reg_size=*/32), 32);
+  EXPECT_EQ(ComputeMipsOutgoingArgsBytes(20, /*gp64=*/false, /*non_reg_size=*/0), 24);
+
+  // 64-bit (`gp64=true`): minimum 32 bytes.
+  EXPECT_EQ(ComputeMipsOutgoingArgsBytes(16, /*gp64=*/true, /*non_reg_size=*/48), 32);
+  EXPECT_EQ(ComputeMipsOutgoingArgsBytes(36, /*gp64=*/true, /*non_reg_size=*/48), 40);
+
+  // Combined `non_reg_size` split preserves `outgoing + frame == non_reg_size`.
+  int outgoing = 0;
+  int frame = 0;
+  SplitMipsNonRegFrameSize(/*non_reg_size=*/40, /*observed_arg_end=*/20, /*gp64=*/false, &outgoing,
+                           &frame);
+  EXPECT_EQ(outgoing, 24);
+  EXPECT_EQ(frame, 16);
+
+  // Small `non_reg_size < 16` clamps outgoing args cleanly without negative frame size.
+  SplitMipsNonRegFrameSize(/*non_reg_size=*/8, /*observed_arg_end=*/16, /*gp64=*/false, &outgoing,
+                           &frame);
+  EXPECT_EQ(outgoing, 8);
+  EXPECT_EQ(frame, 0);
+}
+
+TEST(StackFrameSlotClassifierTest, CallFusageCallerSavedArgMasksAndProvenGprSpills) {
+  // 1. Caller-saved arg register `$4` (`a0`) saved at `[sp+16]` before call and
+  //    restored after call is flagged in the call's mask; disabled flag returns 0.
+  const std::vector<std::vector<RtlPatternAndNotes>> cs_blocks = {{
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 4 a0))"),
+      MustParsePn("(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+                  "(clobber (reg:SI 31 ra)) ] )"),
+      MustParsePn("(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))"),
+  }};
+  const auto enabled_masks = ComputeCallerSavedArgMasksForCallFusage(
+      cs_blocks, /*caller_saves_enabled=*/true, /*gp64=*/false, /*fp64=*/false);
+  ASSERT_EQ(enabled_masks.size(), 1u);
+  ASSERT_EQ(enabled_masks[0].size(), 3u);
+  EXPECT_EQ(enabled_masks[0][1], uint64_t{1} << 4);
+  const auto disabled_masks = ComputeCallerSavedArgMasksForCallFusage(
+      cs_blocks, /*caller_saves_enabled=*/false, /*gp64=*/false, /*fp64=*/false);
+  EXPECT_EQ(disabled_masks[0][1], 0u);
+
+  // 2. Proven GPR spill slot at `[sp+20]` (big-endian `bk=16, bk+4=20`, written
+  //    by `$4` and loaded into `$5` when all callee-saved GPRs `16..23, 30` are
+  //    saved) is returned, while `mem/s` (`in_struct`) or non-exhausted callee
+  //    saves are rejected.
+  RtlControlFlowGraph cfg;
+  cfg.sideband.outgoing_args_size = 16;
+  cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+  const std::vector<std::vector<RtlPatternAndNotes>> spill_blocks = {{
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 4 a0))"),
+      MustParsePn("(set (reg:SI 5 a1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))"),
+  }};
+  EXPECT_EQ(CollectProvenGprSpillOffsetsForCallFusage(cfg, spill_blocks, /*gp64=*/false,
+                                                      /*effective_sp_local_limit=*/32, {}),
+            absl::btree_set<int64_t>({20}));
+
+  RtlControlFlowGraph non_exhausted_cfg = cfg;
+  non_exhausted_cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+  EXPECT_TRUE(CollectProvenGprSpillOffsetsForCallFusage(non_exhausted_cfg, spill_blocks,
+                                                        /*gp64=*/false,
+                                                        /*effective_sp_local_limit=*/32, {})
+                  .empty());
+}
+
+TEST(StackFrameSlotClassifierTest,
+     ClassifyPostReloadFrameSlotsExposesPrologueAndReadBackOffsetsAndNonSpillPredicate) {
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kDbr;
+  cfg.sideband.frame_size_bytes = 40;
+  cfg.sideband.saved_gpr_regnos = {31};
+  const std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks = {{
+      MustParsePn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -40)))"),
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 31 ra))"),
+      MustParsePn("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SF 40 $f8))"),
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))) (reg:SI 8 t0))"),
+      MustParsePn("(set (reg:SF 38 $f6) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 20))))"),
+  }};
+
+  const PostReloadFrameSlotClassification slots =
+      ClassifyPostReloadFrameSlots(cfg, parsed_blocks, /*gp64=*/false, /*fp64=*/false);
+  EXPECT_EQ(slots.prologue_save_offsets, absl::btree_set<int64_t>({36}));
+  EXPECT_EQ(slots.read_back_sp_offsets, absl::btree_set<int64_t>({20}));
+
+  // Prologue save store is NOT a non-spill store.
+  EXPECT_FALSE(IsNonPrologueNonSpillSpStore(parsed_blocks[0][1].pattern, slots));
+  // Aligned read-back spill store (`20 % 8 == 8 - 4`) is NOT a non-spill store.
+  EXPECT_FALSE(IsNonPrologueNonSpillSpStore(parsed_blocks[0][2].pattern, slots));
+  // Never-read local `$sp + 4` store IS a non-spill store.
+  EXPECT_TRUE(IsNonPrologueNonSpillSpStore(parsed_blocks[0][3].pattern, slots));
+  // Flagged `mem/s` store at a read-back offset IS a non-spill store.
+  EXPECT_TRUE(IsNonPrologueNonSpillSpStore(
+      MustParsePn("(set (mem/s:SF (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SF 40 $f8))")
+          .pattern,
+      slots));
+  // Non-stack store returns false.
+  EXPECT_FALSE(IsNonPrologueNonSpillSpStore(
+      MustParsePn("(set (mem:SI (reg:SI 4 a0)) (reg:SI 8 t0))").pattern, slots));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

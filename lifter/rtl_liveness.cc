@@ -14,7 +14,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
-#include "lifter/reconstruct_hard_reg_liveness.h"
+#include "lifter/hard_reg_dataflow.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -50,20 +50,6 @@ RtlMachineMode RawModeForMipsHardReg(int regno, bool gp64, bool fp64) {
 int RegWordsSize(RtlMachineMode mode, bool gp64) {
   const int unit_bytes = gp64 ? 8 : 4;
   return std::max(1, (MipsModeByteSize(mode) + unit_bytes - 1) / unit_bytes);
-}
-
-bool IsReturnJumpPattern(const RtlExpr& pat) {
-  if (pat.op == RtlOp::kReturn) {
-    return true;
-  }
-  if (pat.IsParallel() && !pat.children.empty() && pat.children[0].op == RtlOp::kReturn) {
-    return true;
-  }
-  if (pat.op == RtlOp::kSequence && !pat.children.empty() &&
-      pat.children[0].op == RtlOp::kJumpInsn && !pat.children[0].children.empty()) {
-    return IsReturnJumpPattern(pat.children[0].children[0]);
-  }
-  return false;
 }
 
 bool IsStackPopConstPattern(const RtlExpr& pat) {

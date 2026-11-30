@@ -673,6 +673,32 @@ int64_t AlignDownToSpillBucket(int64_t offset, int64_t frame_base) {
   return frame_base + ((offset - frame_base) & ~(kMipsSpillSlotBucketBytes - 1));
 }
 
+int AlignMipsStackBytes(int bytes) {
+  return (bytes + 7) & ~7;
+}
+
+int ComputeMipsOutgoingArgsBytes(int observed_arg_end, bool gp64, int non_reg_size) {
+  const int min_reg_parm_bytes = gp64 ? 32 : 16;
+  int call_bytes = std::max(min_reg_parm_bytes, AlignMipsStackBytes(observed_arg_end));
+  if (non_reg_size >= min_reg_parm_bytes) {
+    call_bytes = std::min(call_bytes, non_reg_size);
+  }
+  return call_bytes;
+}
+
+void SplitMipsNonRegFrameSize(int non_reg_size, int observed_arg_end, bool gp64,
+                              int* out_outgoing_args_size, int* out_frame_size_bytes) {
+  const int min_reg_parm_bytes = gp64 ? 32 : 16;
+  const int aligned_args = std::max(min_reg_parm_bytes, AlignMipsStackBytes(observed_arg_end));
+  const int outgoing = std::max(0, std::min(non_reg_size, aligned_args));
+  if (out_outgoing_args_size != nullptr) {
+    *out_outgoing_args_size = outgoing;
+  }
+  if (out_frame_size_bytes != nullptr) {
+    *out_frame_size_bytes = non_reg_size - outgoing;
+  }
+}
+
 bool ExprOverlapsStackInterval(const RtlExpr& root, int base_regno, int64_t interval_lo,
                                int64_t interval_hi) {
   bool overlaps = false;
@@ -991,41 +1017,76 @@ bool CallInsnFusageReadsReg(const RtlPatternAndNotes& pn, int target_hr, bool gp
   return false;
 }
 
-}  // namespace
-
-PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
-    const RtlControlFlowGraph& cfg,
-    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks, bool gp64, bool fp64) {
-  PostReloadFrameSlotClassification out;
-  const size_t n_blocks = parsed_blocks.size();
-  if (n_blocks == 0) {
-    return out;
-  }
-
-  // 1. Identify block-0 prologue `$sp` decrement and callee-saved register save
-  //    area (`config/mips/mips.c:4587, 4891` `save_restore_insns` / `mips_expand_prologue`).
-  int tsize = 0;
+struct PostReloadPrologueScan {
   bool found_sp_dec = false;
   size_t sp_dec_idx = 0;
+  int min_prologue_save_off = 0;
+  absl::btree_set<size_t> prologue_save_indices;
+  absl::btree_set<int64_t> prologue_save_offsets;
+  bool all_saved_gprs_16_23 = false;
+  bool all_saved_gprs_used = false;
+  bool all_saved_fprs_used = false;
+};
+
+struct PostReloadSpOffSummary {
+  int n_stores = 0;
+  int n_loads = 0;
+  int64_t sz = 0;
+  RtlMachineMode mode = RtlMachineMode::kNone;
+  bool all_reg_moves = true;
+  int uniform_reg = -2;
+  std::vector<std::pair<size_t, size_t>> store_locs;
+  std::vector<std::pair<size_t, size_t>> load_locs;
+};
+
+struct PostReloadSpScan {
+  absl::btree_map<int64_t, PostReloadSpOffSummary> off_map;
+  absl::btree_set<int64_t> invalidated_buckets;
+  absl::btree_set<int64_t> read_back_sp_offsets;
+  int max_call_arg_bytes = 0;
+  bool has_any_call = false;
+};
+
+// Phase 1 of `ClassifyPostReloadFrameSlots`: identifies block-0 `$sp`
+// decrement and callee-saved register save area (`config/mips/mips.c:4587, 4891`).
+PostReloadPrologueScan ScanPostReloadPrologueFrame(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks, bool gp64, bool fp64,
+    const PostReloadFrameSlotOptions& options) {
+  PostReloadPrologueScan pscan;
+  int tsize = 0;
   for (size_t i = 0; i < parsed_blocks[0].size(); ++i) {
     if (IsSpPrologueDecrement(parsed_blocks[0][i].pattern, &tsize) && tsize > 0) {
-      found_sp_dec = true;
-      sp_dec_idx = i;
+      pscan.found_sp_dec = true;
+      pscan.sp_dec_idx = i;
       break;
     }
   }
 
-  int min_prologue_save_off = tsize;
-  absl::btree_set<size_t> prologue_save_indices;
+  pscan.min_prologue_save_off = tsize;
   absl::btree_set<int> saved_gprs(cfg.sideband.saved_gpr_regnos.begin(),
                                   cfg.sideband.saved_gpr_regnos.end());
   absl::btree_set<int> saved_fprs(cfg.sideband.saved_fpr_regnos.begin(),
                                   cfg.sideband.saved_fpr_regnos.end());
-  if (found_sp_dec) {
+  const bool has_slot_meta = options.b0_step_in_slot != nullptr &&
+                             options.b0_step_is_annulled_head != nullptr &&
+                             options.b0_step_in_slot->size() == parsed_blocks[0].size() &&
+                             options.b0_step_is_annulled_head->size() == parsed_blocks[0].size();
+  if (pscan.found_sp_dec) {
     absl::btree_set<int> written_or_saved_regs;
-    for (size_t i = sp_dec_idx + 1; i < parsed_blocks[0].size(); ++i) {
+    bool stop_after_delay_slot = false;
+    for (size_t i = pscan.sp_dec_idx + 1; i < parsed_blocks[0].size(); ++i) {
+      const bool in_slot = has_slot_meta && (*options.b0_step_in_slot)[i];
+      if (stop_after_delay_slot && !in_slot) {
+        break;
+      }
       const RtlExpr& pat = parsed_blocks[0][i].pattern;
       if (IsControlFlowBoundaryForCallerSave(pat)) {
+        if (has_slot_meta && i + 1 < parsed_blocks[0].size() && (*options.b0_step_in_slot)[i + 1] &&
+            !(*options.b0_step_is_annulled_head)[i]) {
+          stop_after_delay_slot = true;
+          continue;
+        }
         break;
       }
       int64_t save_off = 0;
@@ -1044,8 +1105,10 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
         }
         if (!already_touched && ((saved_reg >= 16 && saved_reg <= 23) || saved_reg == 30 ||
                                  saved_reg == 31 || (saved_reg >= 52 && saved_reg <= 63))) {
-          prologue_save_indices.insert(i);
-          min_prologue_save_off = std::min(min_prologue_save_off, static_cast<int>(save_off));
+          pscan.prologue_save_indices.insert(i);
+          pscan.prologue_save_offsets.insert(save_off);
+          pscan.min_prologue_save_off =
+              std::min(pscan.min_prologue_save_off, static_cast<int>(save_off));
           for (int w = 0; w < nw; ++w) {
             written_or_saved_regs.insert(saved_reg + w);
             if (saved_reg + w < 32) {
@@ -1063,51 +1126,42 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
           written_or_saved_regs.insert(w);
         }
       }
+      if (in_slot) {
+        break;
+      }
     }
   } else if (cfg.sideband.frame_size_bytes > 0 || cfg.sideband.outgoing_args_size > 0) {
-    min_prologue_save_off = cfg.sideband.outgoing_args_size + cfg.sideband.frame_size_bytes;
+    pscan.min_prologue_save_off = cfg.sideband.outgoing_args_size + cfg.sideband.frame_size_bytes;
   }
-  out.min_prologue_save_off = min_prologue_save_off;
 
-  bool all_saved_gprs_16_23 = true;
+  pscan.all_saved_gprs_16_23 = true;
   for (int r = 16; r <= 23; ++r) {
     if (!saved_gprs.contains(r)) {
-      all_saved_gprs_16_23 = false;
+      pscan.all_saved_gprs_16_23 = false;
       break;
     }
   }
-  const bool all_saved_gprs_used =
-      all_saved_gprs_16_23 && (cfg.sideband.frame_pointer_needed || saved_gprs.contains(30));
-  bool all_saved_fprs_used = true;
+  pscan.all_saved_gprs_used =
+      pscan.all_saved_gprs_16_23 && (cfg.sideband.frame_pointer_needed || saved_gprs.contains(30));
+  pscan.all_saved_fprs_used = true;
   for (int r = 52; r <= 62; r += 2) {
     if (!saved_fprs.contains(r)) {
-      all_saved_fprs_used = false;
+      pscan.all_saved_fprs_used = false;
       break;
     }
   }
+  return pscan;
+}
 
-  if (cfg.sideband.frame_pointer_needed || (!found_sp_dec && cfg.sideband.frame_size_bytes <= 0) ||
-      min_prologue_save_off <= 0) {
-    return out;
-  }
-
-  // 2. Scan all non-prologue `$sp`-relative accesses in `[0, min_prologue_save_off)`
-  //    using deterministic `absl::btree_map` / `absl::btree_set`, tracking invalidated
-  //    8-byte spill buckets (`function.c:676-704`, `reload1.c:663, 2352`).
-  struct SpOffSummary {
-    int n_stores = 0;
-    int n_loads = 0;
-    int64_t sz = 0;
-    RtlMachineMode mode = RtlMachineMode::kNone;
-    bool all_reg_moves = true;
-    int uniform_reg = -2;
-    std::vector<std::pair<size_t, size_t>> store_locs;
-    std::vector<std::pair<size_t, size_t>> load_locs;
-  };
-  absl::btree_map<int64_t, SpOffSummary> off_map;
-  absl::btree_set<int64_t> invalidated_buckets;
-  int max_call_arg_bytes = 0;
-  bool has_any_call = false;
+// Phase 2 of `ClassifyPostReloadFrameSlots`: scans all non-prologue `$sp`
+// accesses in `[0, min_prologue_save_off)` and records invalidated 8-byte
+// spill buckets (`function.c:667-728`, `reload1.c:663, 2352-2360`).
+PostReloadSpScan ScanPostReloadSpAccesses(
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
+    const PostReloadPrologueScan& pscan) {
+  PostReloadSpScan scan;
+  const size_t n_blocks = parsed_blocks.size();
+  const int min_prologue_save_off = pscan.min_prologue_save_off;
 
   auto scan_non_mem_sp = [&](const auto& self, const RtlExpr& e, bool inside_mem) -> void {
     if (e.op == RtlOp::kMem) {
@@ -1121,7 +1175,8 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
         e.children[1].IsConstInt()) {
       const int64_t off = e.children[1].int_val;
       if (off >= 0 && off < min_prologue_save_off) {
-        invalidated_buckets.insert((off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes);
+        scan.invalidated_buckets.insert((off / kMipsSpillSlotBucketBytes) *
+                                        kMipsSpillSlotBucketBytes);
       }
     }
     for (const RtlExpr& ch : e.children) {
@@ -1131,16 +1186,17 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
 
   for (size_t b = 0; b < n_blocks; ++b) {
     for (size_t i = 0; i < parsed_blocks[b].size(); ++i) {
-      if (b == 0 && ((found_sp_dec && i <= sp_dec_idx) || prologue_save_indices.contains(i))) {
+      if (b == 0 && ((pscan.found_sp_dec && i <= pscan.sp_dec_idx) ||
+                     pscan.prologue_save_indices.contains(i))) {
         continue;
       }
       const RtlExpr& pat = parsed_blocks[b][i].pattern;
       pat.Visit([&](const RtlExpr& n) {
         if (n.op == RtlOp::kCall) {
-          has_any_call = true;
+          scan.has_any_call = true;
           if (n.children.size() >= 2 && n.children[1].IsConstInt()) {
-            max_call_arg_bytes =
-                std::max(max_call_arg_bytes, static_cast<int>(n.children[1].int_val));
+            scan.max_call_arg_bytes =
+                std::max(scan.max_call_arg_bytes, static_cast<int>(n.children[1].int_val));
           }
         }
       });
@@ -1158,30 +1214,35 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
                 n.children[0].children[0].IsHardReg() &&
                 n.children[0].children[0].RegNo() == kStackPointerRegno))) {
             for (int64_t bk = 0; bk < min_prologue_save_off; bk += kMipsSpillSlotBucketBytes) {
-              invalidated_buckets.insert(bk);
+              scan.invalidated_buckets.insert(bk);
             }
           }
           return;
+        }
+        if (pat.IsSet() && &pat.SetSrc() == &n && pat.SetDest().IsHardReg() && !n.flags.in_struct) {
+          scan.read_back_sp_offsets.insert(off);
         }
         if (off < 0 || off >= min_prologue_save_off) {
           return;
         }
         const int64_t bk = (off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
-        if (sz <= 0 ||
+        // Compiler-allocated reload/caller-save spill slots (`function.c:667-728`,
+        // `reload1.c:2352-2360`) never carry `MEM_IN_STRUCT_P` (`mem/s`).
+        if (n.flags.in_struct || sz <= 0 ||
             ((off + sz - 1) / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes != bk) {
-          invalidated_buckets.insert(bk);
+          scan.invalidated_buckets.insert(bk);
           return;
         }
         const bool is_simple_store = pat.IsSet() && &pat.SetDest() == &n &&
                                      pat.SetSrc().IsHardReg() && !pat.SetSrc().flags.integrated;
         const bool is_simple_load = pat.IsSet() && &pat.SetSrc() == &n &&
                                     pat.SetDest().IsHardReg() && !pat.SetDest().flags.integrated;
-        SpOffSummary& sum = off_map[off];
+        PostReloadSpOffSummary& sum = scan.off_map[off];
         if (sum.mode == RtlMachineMode::kNone) {
           sum.mode = n.mode;
           sum.sz = sz;
         } else if (sum.mode != n.mode || sum.sz != sz) {
-          invalidated_buckets.insert(bk);
+          scan.invalidated_buckets.insert(bk);
         }
         if (is_simple_store) {
           ++sum.n_stores;
@@ -1195,26 +1256,210 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
           sum.uniform_reg = (sum.uniform_reg == -2) ? r : (sum.uniform_reg == r ? r : -1);
         } else {
           sum.all_reg_moves = false;
-          invalidated_buckets.insert(bk);
+          scan.invalidated_buckets.insert(bk);
         }
       });
     }
   }
+  return scan;
+}
 
-  // 3. Classify Zone-2 `caller-save` pairs via `ClassifyCallerSavePairsAcrossCfg`
-  //    (`caller-save.c:249-340, 349-509, 646-770`), excluding any single-slot
-  //    big-endian `align == -1` spill slot (`off % 8 != 0`, `function.c:682-704`)
-  //    whose bank is exhausted and whose save reg was neither live-in nor read earlier.
+bool IsValidPostReloadCallerSaveOffset(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
+    const PostReloadPrologueScan& pscan, const PostReloadSpScan& scan,
+    const absl::btree_map<int64_t, std::vector<int64_t>>& bucket_offsets,
+    const absl::btree_set<int64_t>& matched_cs_offsets, bool had_bound_conflict,
+    const PostReloadFrameSlotOptions& options, bool gp64, bool fp64, int64_t off,
+    const PostReloadSpOffSummary& sum) {
+  const int64_t bk = (off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
+  if (scan.invalidated_buckets.contains(bk) || !sum.all_reg_moves || sum.n_stores < 1 ||
+      sum.n_loads < 1 || !IsMipsCallerSavableHardReg(sum.uniform_reg)) {
+    return false;
+  }
+  const int cs_r = sum.uniform_reg;
+  const int cs_nw = std::max(1, StackSlotHardRegNregs(cs_r, sum.mode, gp64, fp64));
+  auto reads_any = [&](const RtlExpr& expr) -> bool {
+    for (int w = 0; w < cs_nw; ++w) {
+      if (ExprReadsHardRegWord(expr, cs_r + w, gp64, fp64)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto fusage_reads_any = [&](const RtlPatternAndNotes& pn) -> bool {
+    for (int w = 0; w < cs_nw; ++w) {
+      if (CallInsnFusageReadsReg(pn, cs_r + w, gp64, fp64)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto is_live_in_block = [&](size_t b) -> bool {
+    if (options.live_in_masks != nullptr && options.live_in_masks->size() == parsed_blocks.size()) {
+      for (int w = 0; w < cs_nw; ++w) {
+        if (cs_r + w < 64 && (((*options.live_in_masks)[b] & (uint64_t{1} << (cs_r + w))) != 0)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    const auto lit = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
+    if (lit == cfg.sideband.basic_block_live_at_start.end()) {
+      return false;
+    }
+    for (int w = 0; w < cs_nw; ++w) {
+      if (lit->second.contains(cs_r + w)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const auto& [b, s_idx] : sum.store_locs) {
+    bool found_call = false;
+    for (size_t k = s_idx + 1; k < parsed_blocks[b].size(); ++k) {
+      const RtlPatternAndNotes& pn = parsed_blocks[b][k];
+      if (ContainsCallInExpr(pn.pattern)) {
+        if (fusage_reads_any(pn) || reads_any(pn.pattern)) {
+          return false;
+        }
+        found_call = true;
+        break;
+      }
+      if (reads_any(pn.pattern) || InsnWritesHardRegRange(pn.pattern, cs_r, cs_nw, gp64, fp64)) {
+        return false;
+      }
+    }
+    if (!found_call) {
+      return false;
+    }
+    const bool bank_exhausted = (cs_r < 32) ? pscan.all_saved_gprs_used : pscan.all_saved_fprs_used;
+    if (bucket_offsets.at(bk).size() == 1 && bank_exhausted &&
+        (sum.sz != 4 || (off % kMipsSpillSlotBucketBytes) != 0)) {
+      bool read_before_save = false;
+      for (size_t prev = s_idx; prev > 0; --prev) {
+        const RtlExpr& ppat = parsed_blocks[b][prev - 1].pattern;
+        const bool reads = reads_any(ppat);
+        const bool writes = InsnWritesHardRegRange(ppat, cs_r, cs_nw, gp64, fp64);
+        if (reads && !writes) {
+          read_before_save = true;
+          break;
+        }
+        if (writes) {
+          break;
+        }
+      }
+      if (!read_before_save && !is_live_in_block(b)) {
+        return false;
+      }
+    }
+  }
+  for (const auto& [b, l_idx] : sum.load_locs) {
+    bool found_call = false;
+    for (size_t prev = l_idx; prev > 0; --prev) {
+      const RtlExpr& ppat = parsed_blocks[b][prev - 1].pattern;
+      if (ContainsCallInExpr(ppat)) {
+        if (InsnWritesHardRegRange(ppat, cs_r, cs_nw, gp64, fp64)) {
+          return false;
+        }
+        found_call = true;
+        break;
+      }
+      if (reads_any(ppat) || InsnWritesHardRegRange(ppat, cs_r, cs_nw, gp64, fp64)) {
+        return false;
+      }
+    }
+    if (!found_call) {
+      return false;
+    }
+  }
+  return matched_cs_offsets.contains(off) || !had_bound_conflict;
+}
+
+uint64_t StackSlotRegBitMask(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
+  if (regno < 0 || regno >= 64) {
+    return 0;
+  }
+  const int nregs = std::max(1, StackSlotHardRegNregs(regno, mode, gp64, fp64));
+  uint64_t mask = 0;
+  for (int i = 0; i < nregs && regno + i < 64; ++i) {
+    mask |= (uint64_t{1} << (regno + i));
+  }
+  return mask;
+}
+
+bool ExtractNonVolatileSpOrFpMem(const RtlExpr& mem, int* out_base, int64_t* out_off,
+                                 int64_t* out_sz) {
+  if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) {
+    return false;
+  }
+  const RtlExpr& addr = mem.children[0];
+  int base = -1;
+  int64_t off = 0;
+  if (const auto sp_off = ExtractStackBaseOffset(addr, kStackPointerRegno); sp_off.has_value()) {
+    base = kStackPointerRegno;
+    off = *sp_off;
+  } else if (const auto fp_off = ExtractStackBaseOffset(addr, kFramePointerRegno);
+             fp_off.has_value()) {
+    base = kFramePointerRegno;
+    off = *fp_off;
+  } else {
+    return false;
+  }
+  if (off < 0) {
+    return false;
+  }
+  const int sz = StackSlotModeByteSize(mem.mode);
+  if (sz <= 0) {
+    return false;
+  }
+  *out_base = base;
+  *out_off = off;
+  *out_sz = sz;
+  return true;
+}
+
+}  // namespace
+
+PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks, bool gp64, bool fp64,
+    const PostReloadFrameSlotOptions& options) {
+  PostReloadFrameSlotClassification out;
+  if (parsed_blocks.empty()) {
+    return out;
+  }
+
+  const PostReloadPrologueScan pscan =
+      ScanPostReloadPrologueFrame(cfg, parsed_blocks, gp64, fp64, options);
+  out.found_sp_dec = pscan.found_sp_dec;
+  out.sp_dec_idx = pscan.sp_dec_idx;
+  out.min_prologue_save_off = pscan.min_prologue_save_off;
+  out.prologue_save_indices = pscan.prologue_save_indices;
+  out.prologue_save_offsets = pscan.prologue_save_offsets;
+
+  if (cfg.sideband.frame_pointer_needed ||
+      (!pscan.found_sp_dec && cfg.sideband.frame_size_bytes <= 0) ||
+      pscan.min_prologue_save_off <= 0) {
+    return out;
+  }
+
+  const PostReloadSpScan scan = ScanPostReloadSpAccesses(parsed_blocks, pscan);
+  out.read_back_sp_offsets = scan.read_back_sp_offsets;
+
+  // Classify Zone-2 `caller-save` pairs (`caller-save.c:249-340, 349-509, 646-770`).
   const int min_reg_parm_bytes = gp64 ? 32 : 16;
   int eff_outgoing_args = std::max(0, cfg.sideband.outgoing_args_size);
-  if (eff_outgoing_args == 0 && has_any_call) {
-    const int inferred = (max_call_arg_bytes > 0)
-                             ? std::max(min_reg_parm_bytes, (max_call_arg_bytes + 7) & ~7)
-                             : std::min(min_reg_parm_bytes, min_prologue_save_off);
-    eff_outgoing_args = std::min(inferred, min_prologue_save_off);
+  if (eff_outgoing_args == 0 && scan.has_any_call) {
+    const int inferred =
+        (scan.max_call_arg_bytes > 0)
+            ? std::max(min_reg_parm_bytes, AlignMipsStackBytes(scan.max_call_arg_bytes))
+            : std::min(min_reg_parm_bytes, pscan.min_prologue_save_off);
+    eff_outgoing_args = std::min(inferred, pscan.min_prologue_save_off);
   }
-  const int eff_frame_size = std::max(0, min_prologue_save_off - eff_outgoing_args);
-  if (has_any_call && eff_frame_size > 0) {
+  const int eff_frame_size = std::max(0, pscan.min_prologue_save_off - eff_outgoing_args);
+  if (scan.has_any_call && eff_frame_size > 0) {
     const CallerSaveMatchOptions cs_opts{
         .frame_pointer_needed = false,
         .frame_size_bytes = eff_frame_size,
@@ -1227,137 +1472,42 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
   }
 
   absl::btree_map<int64_t, std::vector<int64_t>> bucket_offsets;
-  for (const auto& [off, _] : off_map) {
+  for (const auto& [off, _] : scan.off_map) {
     bucket_offsets[(off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes].push_back(off);
   }
-
   absl::btree_set<int64_t> matched_cs_offsets;
   for (const auto& [_, bound] : out.caller_save_classification.hr_slot_bounds) {
     matched_cs_offsets.insert(bound.offset);
   }
 
-  auto is_valid_cs_offset = [&](int64_t off, const SpOffSummary& sum) -> bool {
-    const int64_t bk = (off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
-    if (invalidated_buckets.contains(bk) || !sum.all_reg_moves || sum.n_stores < 1 ||
-        sum.n_loads < 1 || !IsMipsCallerSavableHardReg(sum.uniform_reg)) {
-      return false;
-    }
-    const int cs_r = sum.uniform_reg;
-    const int cs_nw = std::max(1, StackSlotHardRegNregs(cs_r, sum.mode, gp64, fp64));
-    auto reads_any = [&](const RtlExpr& expr) -> bool {
-      for (int w = 0; w < cs_nw; ++w) {
-        if (ExprReadsHardRegWord(expr, cs_r + w, gp64, fp64)) {
-          return true;
-        }
-      }
-      return false;
-    };
-    auto fusage_reads_any = [&](const RtlPatternAndNotes& pn) -> bool {
-      for (int w = 0; w < cs_nw; ++w) {
-        if (CallInsnFusageReadsReg(pn, cs_r + w, gp64, fp64)) {
-          return true;
-        }
-      }
-      return false;
-    };
-    for (const auto& [b, s_idx] : sum.store_locs) {
-      bool found_call = false;
-      for (size_t k = s_idx + 1; k < parsed_blocks[b].size(); ++k) {
-        const RtlPatternAndNotes& pn = parsed_blocks[b][k];
-        if (ContainsCallInExpr(pn.pattern)) {
-          if (fusage_reads_any(pn) || reads_any(pn.pattern)) {
-            return false;
-          }
-          found_call = true;
-          break;
-        }
-        if (reads_any(pn.pattern) || InsnWritesHardRegRange(pn.pattern, cs_r, cs_nw, gp64, fp64)) {
-          return false;
-        }
-      }
-      if (!found_call) {
-        return false;
-      }
-      const bool bank_exhausted = (cs_r < 32) ? all_saved_gprs_used : all_saved_fprs_used;
-      if (bucket_offsets[bk].size() == 1 && bank_exhausted &&
-          (sum.sz != 4 || (off % kMipsSpillSlotBucketBytes) != 0)) {
-        bool read_before_save = false;
-        for (size_t prev = s_idx; prev > 0; --prev) {
-          const RtlExpr& ppat = parsed_blocks[b][prev - 1].pattern;
-          const bool reads = reads_any(ppat);
-          const bool writes = InsnWritesHardRegRange(ppat, cs_r, cs_nw, gp64, fp64);
-          if (reads && !writes) {
-            read_before_save = true;
-            break;
-          }
-          if (writes) {
-            break;
-          }
-        }
-        if (!read_before_save) {
-          const auto lit = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
-          bool live_in = false;
-          if (lit != cfg.sideband.basic_block_live_at_start.end()) {
-            for (int w = 0; w < cs_nw; ++w) {
-              if (lit->second.contains(cs_r + w)) {
-                live_in = true;
-                break;
-              }
-            }
-          }
-          if (!live_in) {
-            return false;
-          }
-        }
-      }
-    }
-    for (const auto& [b, l_idx] : sum.load_locs) {
-      bool found_call = false;
-      for (size_t prev = l_idx; prev > 0; --prev) {
-        const RtlExpr& ppat = parsed_blocks[b][prev - 1].pattern;
-        if (ContainsCallInExpr(ppat)) {
-          if (InsnWritesHardRegRange(ppat, cs_r, cs_nw, gp64, fp64)) {
-            return false;
-          }
-          found_call = true;
-          break;
-        }
-        if (reads_any(ppat) || InsnWritesHardRegRange(ppat, cs_r, cs_nw, gp64, fp64)) {
-          return false;
-        }
-      }
-      if (!found_call) {
-        return false;
-      }
-    }
-    return matched_cs_offsets.contains(off) || !out.caller_save_classification.had_bound_conflict;
-  };
-
   const int64_t prologue_bucket =
-      (min_prologue_save_off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
+      (pscan.min_prologue_save_off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
   int64_t min_caller_save_bucket = prologue_bucket;
   int64_t max_caller_save_bucket = -1;
   absl::btree_map<int, StackSlotBound> candidate_cs_bounds;
   std::vector<int64_t> candidate_cs_buckets;
   bool cs_bounds_consistent = true;
   for (const auto& [bk, offs] : bucket_offsets) {
-    if (invalidated_buckets.contains(bk) || offs.empty()) {
+    if (scan.invalidated_buckets.contains(bk) || offs.empty()) {
       continue;
     }
     bool bucket_ok = true;
     for (size_t idx = 0; idx < offs.size(); ++idx) {
-      if (!is_valid_cs_offset(offs[idx], off_map.at(offs[idx]))) {
+      if (!IsValidPostReloadCallerSaveOffset(
+              cfg, parsed_blocks, pscan, scan, bucket_offsets, matched_cs_offsets,
+              out.caller_save_classification.had_bound_conflict, options, gp64, fp64, offs[idx],
+              scan.off_map.at(offs[idx]))) {
         bucket_ok = false;
         break;
       }
-      if (idx + 1 < offs.size() && offs[idx] + off_map.at(offs[idx]).sz > offs[idx + 1]) {
+      if (idx + 1 < offs.size() && offs[idx] + scan.off_map.at(offs[idx]).sz > offs[idx + 1]) {
         bucket_ok = false;
         break;
       }
     }
     if (bucket_ok) {
       for (int64_t o : offs) {
-        const SpOffSummary& sum = off_map.at(o);
+        const PostReloadSpOffSummary& sum = scan.off_map.at(o);
         const StackSlotBound bound{.offset = o, .byte_size = static_cast<int>(sum.sz)};
         auto [it, inserted] = candidate_cs_bounds.try_emplace(sum.uniform_reg, bound);
         if (!inserted && it->second != bound) {
@@ -1377,37 +1527,40 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
     }
   }
 
-  // 4. Identify Zone-1 (`reload1.c:663, 2352`) and Zone-3 (`reload1.c:1446, 2352`)
-  //    8-byte aligned big-endian `alter_reg` spill slots (`function.c:682-704`).
+  // Identify Zone-1 (`reload1.c:663, 2352`) and Zone-3 (`reload1.c:1446, 2352`)
+  // 8-byte aligned big-endian `alter_reg` spill slots (`function.c:682-704`).
   auto try_add_spill_bucket = [&](int64_t bk) -> bool {
-    if (invalidated_buckets.contains(bk)) {
+    if (scan.invalidated_buckets.contains(bk)) {
       return false;
     }
     const auto bit = bucket_offsets.find(bk);
     if (bit == bucket_offsets.end()) {
-      return all_saved_gprs_used || all_saved_fprs_used || all_saved_gprs_16_23;
+      return pscan.all_saved_gprs_used || pscan.all_saved_fprs_used || pscan.all_saved_gprs_16_23;
     }
     if (bit->second.size() != 1) {
       return false;
     }
     const int64_t off = bit->second[0];
-    const SpOffSummary& sum = off_map.at(off);
+    const PostReloadSpOffSummary& sum = scan.off_map.at(off);
     if (!sum.all_reg_moves || sum.n_stores < 1 || sum.n_loads < 1 ||
         off != bk + (kMipsSpillSlotBucketBytes - sum.sz)) {
       return false;
     }
     const bool is_fp = (sum.mode == RtlMachineMode::kSf || sum.mode == RtlMachineMode::kDf);
     const bool is_di_gpr = (!gp64 && sum.mode == RtlMachineMode::kDi);
-    if (is_fp ? !all_saved_fprs_used : (is_di_gpr ? !all_saved_gprs_16_23 : !all_saved_gprs_used)) {
+    if (is_fp ? !pscan.all_saved_fprs_used
+              : (is_di_gpr ? !pscan.all_saved_gprs_16_23 : !pscan.all_saved_gprs_used)) {
       return false;
     }
     out.proven_reload_spill_offsets.insert(off);
     return true;
   };
 
+  const int64_t spill_outgoing_floor = (options.min_outgoing_args_override >= 0)
+                                           ? options.min_outgoing_args_override
+                                           : std::max<int64_t>(0, cfg.sideband.outgoing_args_size);
   const int64_t min_spill_bucket =
-      ((std::max<int64_t>(0, cfg.sideband.outgoing_args_size) + 7) / kMipsSpillSlotBucketBytes) *
-      kMipsSpillSlotBucketBytes;
+      ((spill_outgoing_floor + 7) / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
   for (int64_t bk = min_caller_save_bucket - kMipsSpillSlotBucketBytes; bk >= min_spill_bucket;
        bk -= kMipsSpillSlotBucketBytes) {
     if (!try_add_spill_bucket(bk)) {
@@ -1420,6 +1573,455 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
       if (!try_add_spill_bucket(bk)) {
         break;
       }
+    }
+  }
+  return out;
+}
+
+bool IsNonPrologueNonSpillSpStore(const RtlExpr& pat,
+                                  const PostReloadFrameSlotClassification& slots) {
+  if (!pat.IsSet() || !pat.SetDest().IsMem() || pat.SetDest().children.empty()) {
+    return false;
+  }
+  const RtlExpr& dst = pat.SetDest();
+  const int sz = StackSlotModeByteSize(dst.mode);
+  const std::optional<int64_t> off =
+      ExtractStackBaseOffset(dst.children[0], /*base_regno=*/kStackPointerRegno);
+  if (!off.has_value()) {
+    return false;
+  }
+  if (slots.prologue_save_offsets.contains(*off)) {
+    return false;
+  }
+  return dst.flags.in_struct || dst.flags.volatil || sz <= 0 || sz > kMipsSpillSlotBucketBytes ||
+         (*off % kMipsSpillSlotBucketBytes) != (kMipsSpillSlotBucketBytes - sz) ||
+         !slots.read_back_sp_offsets.contains(*off);
+}
+
+std::vector<std::vector<uint64_t>> ComputeCallerSavedArgMasksForCallFusage(
+    const std::vector<std::vector<RtlPatternAndNotes>>& top_level_blocks, bool caller_saves_enabled,
+    bool gp64, bool fp64) {
+  const size_t n_blocks = top_level_blocks.size();
+  std::vector<std::vector<uint64_t>> out(n_blocks);
+  for (size_t b = 0; b < n_blocks; ++b) {
+    out[b].assign(top_level_blocks[b].size(), 0);
+  }
+  if (!caller_saves_enabled) {
+    return out;
+  }
+
+  constexpr uint64_t kArgRegMask = (uint64_t{1} << 4) | (uint64_t{1} << 5) | (uint64_t{1} << 6) |
+                                   (uint64_t{1} << 7) | (uint64_t{1} << 44) | (uint64_t{1} << 45) |
+                                   (uint64_t{1} << 46) | (uint64_t{1} << 47);
+
+  auto match_arg_save = [&](const RtlExpr& pat, int* out_base, int64_t* out_off, int64_t* out_sz,
+                            int* out_reg, RtlMachineMode* out_mode) -> bool {
+    if (!pat.IsSet()) return false;
+    const RtlExpr& dst = pat.SetDest();
+    const RtlExpr& src = pat.SetSrc();
+    if (dst.op != RtlOp::kMem || dst.flags.Any() || src.op != RtlOp::kReg || src.flags.Any() ||
+        dst.mode != src.mode) {
+      return false;
+    }
+    const int r = src.RegNo();
+    const uint64_t bits = StackSlotRegBitMask(r, src.mode, gp64, fp64);
+    if (bits == 0 || (bits & ~kArgRegMask) != 0) {
+      return false;
+    }
+    if (!ExtractNonVolatileSpOrFpMem(dst, out_base, out_off, out_sz) || *out_off < 16) {
+      return false;
+    }
+    *out_reg = r;
+    *out_mode = src.mode;
+    return true;
+  };
+
+  auto match_arg_restore = [&](const RtlExpr& pat, int* out_base, int64_t* out_off, int64_t* out_sz,
+                               int* out_reg, RtlMachineMode* out_mode) -> bool {
+    if (!pat.IsSet()) return false;
+    const RtlExpr& dst = pat.SetDest();
+    const RtlExpr& src = pat.SetSrc();
+    if (dst.op != RtlOp::kReg || dst.flags.Any() || src.op != RtlOp::kMem || src.flags.Any() ||
+        dst.mode != src.mode) {
+      return false;
+    }
+    const int r = dst.RegNo();
+    const uint64_t bits = StackSlotRegBitMask(r, dst.mode, gp64, fp64);
+    if (bits == 0 || (bits & ~kArgRegMask) != 0) {
+      return false;
+    }
+    if (!ExtractNonVolatileSpOrFpMem(src, out_base, out_off, out_sz) || *out_off < 16) {
+      return false;
+    }
+    *out_reg = r;
+    *out_mode = dst.mode;
+    return true;
+  };
+
+  struct SlotAccess {
+    int base = -1;
+    int64_t off = 0;
+    int64_t sz = 0;
+    int reg = -1;
+    RtlMachineMode mode = RtlMachineMode::kNone;
+    bool is_save = false;
+    bool is_restore = false;
+  };
+  std::vector<SlotAccess> all_stack_accesses;
+  absl::btree_set<int64_t> addr_taken_offsets;
+  bool has_volatile_stack_mem = false;
+
+  auto scan_non_mem_addrs = [&](const auto& self, const RtlExpr& expr, bool top_sp_fp_set) -> void {
+    if (expr.op == RtlOp::kMem) {
+      if (expr.flags.volatil && !expr.children.empty()) {
+        const RtlExpr& a = expr.children[0];
+        if ((a.op == RtlOp::kReg &&
+             (a.RegNo() == kStackPointerRegno || a.RegNo() == kFramePointerRegno)) ||
+            (a.op == RtlOp::kPlus && !a.children.empty() && a.children[0].op == RtlOp::kReg &&
+             (a.children[0].RegNo() == kStackPointerRegno ||
+              a.children[0].RegNo() == kFramePointerRegno))) {
+          has_volatile_stack_mem = true;
+        }
+      }
+      return;
+    }
+    if (!top_sp_fp_set && expr.op == RtlOp::kPlus && expr.children.size() == 2 &&
+        expr.children[0].op == RtlOp::kReg &&
+        (expr.children[0].RegNo() == kStackPointerRegno ||
+         expr.children[0].RegNo() == kFramePointerRegno) &&
+        expr.children[1].op == RtlOp::kConstInt) {
+      addr_taken_offsets.insert(expr.children[1].IntVal());
+      return;
+    }
+    for (const RtlExpr& ch : expr.children) {
+      self(self, ch, false);
+    }
+  };
+
+  auto inspect_elem_pat = [&](const RtlExpr& pat) {
+    const bool is_sp_fp_set = pat.IsSet() && pat.SetDest().op == RtlOp::kReg &&
+                              (pat.SetDest().RegNo() == kStackPointerRegno ||
+                               pat.SetDest().RegNo() == kFramePointerRegno);
+    scan_non_mem_addrs(scan_non_mem_addrs, pat, is_sp_fp_set);
+
+    int base = -1;
+    int64_t off = 0;
+    int64_t sz = 0;
+    int reg = -1;
+    RtlMachineMode mode = RtlMachineMode::kNone;
+    if (match_arg_save(pat, &base, &off, &sz, &reg, &mode)) {
+      all_stack_accesses.push_back({base, off, sz, reg, mode, true, false});
+      return;
+    }
+    if (match_arg_restore(pat, &base, &off, &sz, &reg, &mode)) {
+      all_stack_accesses.push_back({base, off, sz, reg, mode, false, true});
+      return;
+    }
+    pat.Visit([&](const RtlExpr& n) {
+      int mb = -1;
+      int64_t mo = 0;
+      int64_t ms = 0;
+      if (ExtractNonVolatileSpOrFpMem(n, &mb, &mo, &ms)) {
+        all_stack_accesses.push_back({mb, mo, ms, -1, RtlMachineMode::kNone, false, false});
+      }
+    });
+  };
+
+  for (size_t b = 0; b < n_blocks; ++b) {
+    for (const RtlPatternAndNotes& pn : top_level_blocks[b]) {
+      if (pn.pattern.op == RtlOp::kSequence && pn.pattern.children.size() == 2 &&
+          !pn.pattern.children[0].children.empty() && !pn.pattern.children[1].children.empty()) {
+        inspect_elem_pat(pn.pattern.children[0].children[0]);
+        inspect_elem_pat(pn.pattern.children[1].children[0]);
+      } else {
+        inspect_elem_pat(pn.pattern);
+      }
+    }
+  }
+  if (has_volatile_stack_mem) {
+    return out;
+  }
+
+  struct PureCsSlot {
+    int base = -1;
+    int64_t off = 0;
+    int64_t sz = 0;
+    int reg = -1;
+    RtlMachineMode mode = RtlMachineMode::kNone;
+  };
+  std::vector<PureCsSlot> pure_slots;
+  for (const SlotAccess& cand : all_stack_accesses) {
+    if (!cand.is_save || addr_taken_offsets.contains(cand.off)) {
+      continue;
+    }
+    bool already_added = false;
+    for (const PureCsSlot& ps : pure_slots) {
+      if (ps.base == cand.base && ps.off == cand.off && ps.sz == cand.sz) {
+        already_added = true;
+        break;
+      }
+    }
+    if (already_added) {
+      continue;
+    }
+    bool pure = true;
+    bool saw_restore = false;
+    for (const SlotAccess& other : all_stack_accesses) {
+      if (other.off < cand.off + cand.sz && cand.off < other.off + other.sz) {
+        if ((!other.is_save && !other.is_restore) || other.base != cand.base ||
+            other.off != cand.off || other.sz != cand.sz || other.reg != cand.reg ||
+            other.mode != cand.mode) {
+          pure = false;
+          break;
+        }
+        if (other.is_restore) {
+          saw_restore = true;
+        }
+      }
+    }
+    if (pure && saw_restore) {
+      pure_slots.push_back({cand.base, cand.off, cand.sz, cand.reg, cand.mode});
+    }
+  }
+  if (pure_slots.empty()) {
+    return out;
+  }
+
+  struct FlatElem {
+    const RtlExpr* pat = nullptr;
+    size_t insn_idx = 0;
+    bool is_call = false;
+    bool is_target_call = false;
+  };
+  for (size_t b = 0; b < n_blocks; ++b) {
+    std::vector<FlatElem> flat;
+    flat.reserve(top_level_blocks[b].size() * 2);
+    for (size_t i = 0; i < top_level_blocks[b].size(); ++i) {
+      const RtlPatternAndNotes& pn = top_level_blocks[b][i];
+      if (pn.pattern.op == RtlOp::kSequence && pn.pattern.children.size() == 2 &&
+          !pn.pattern.children[0].children.empty() && !pn.pattern.children[1].children.empty()) {
+        const bool is_call_seq = (pn.pattern.children[0].op == RtlOp::kCallInsn);
+        const RtlExpr* head_pat = &pn.pattern.children[0].children[0];
+        const RtlExpr* slot_pat = &pn.pattern.children[1].children[0];
+        if (is_call_seq) {
+          flat.push_back({slot_pat, i, false, false});
+          flat.push_back({head_pat, i, true, !pn.has_explicit_call_fusage});
+        } else {
+          flat.push_back({head_pat, i, false, false});
+          flat.push_back({slot_pat, i, false, false});
+        }
+      } else {
+        const bool is_call = ContainsCallInExpr(pn.pattern);
+        flat.push_back({&pn.pattern, i, is_call, is_call && !pn.has_explicit_call_fusage});
+      }
+    }
+    for (size_t pos = 0; pos < flat.size(); ++pos) {
+      if (!flat[pos].is_target_call) {
+        continue;
+      }
+      for (const PureCsSlot& slot : pure_slots) {
+        const uint64_t arg_bits =
+            StackSlotRegBitMask(slot.reg, slot.mode, gp64, fp64) & kArgRegMask;
+        const int slot_nw = std::max(1, StackSlotHardRegNregs(slot.reg, slot.mode, gp64, fp64));
+        bool found_pre_save = false;
+        for (size_t rev = pos; rev > 0; --rev) {
+          const FlatElem& prev = flat[rev - 1];
+          int b_in = -1;
+          int r_in = -1;
+          int64_t o_in = 0;
+          int64_t s_in = 0;
+          RtlMachineMode m_in = RtlMachineMode::kNone;
+          if (match_arg_save(*prev.pat, &b_in, &o_in, &s_in, &r_in, &m_in) && b_in == slot.base &&
+              o_in == slot.off && r_in == slot.reg && m_in == slot.mode) {
+            found_pre_save = true;
+            break;
+          }
+          if (prev.is_call || InsnWritesHardRegRange(*prev.pat, slot.reg, slot_nw, gp64, fp64)) {
+            break;
+          }
+        }
+        if (!found_pre_save) {
+          continue;
+        }
+        bool found_post_restore = false;
+        for (size_t fwd = pos + 1; fwd < flat.size(); ++fwd) {
+          const FlatElem& next = flat[fwd];
+          int b_in = -1;
+          int r_in = -1;
+          int64_t o_in = 0;
+          int64_t s_in = 0;
+          RtlMachineMode m_in = RtlMachineMode::kNone;
+          if (match_arg_restore(*next.pat, &b_in, &o_in, &s_in, &r_in, &m_in) &&
+              b_in == slot.base && o_in == slot.off && r_in == slot.reg && m_in == slot.mode) {
+            found_post_restore = true;
+            break;
+          }
+          if (next.is_call || InsnWritesHardRegRange(*next.pat, slot.reg, slot_nw, gp64, fp64)) {
+            break;
+          }
+        }
+        if (found_post_restore) {
+          out[b][flat[pos].insn_idx] |= arg_bits;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+absl::btree_set<int64_t> CollectProvenGprSpillOffsetsForCallFusage(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& top_level_blocks, bool gp64,
+    int64_t effective_sp_local_limit, const absl::btree_set<int64_t>& addr_taken_sp_offsets) {
+  absl::btree_set<int64_t> out;
+  if (cfg.sideband.frame_pointer_needed || effective_sp_local_limit <= 0 ||
+      !addr_taken_sp_offsets.empty() || top_level_blocks.empty()) {
+    return out;
+  }
+
+  uint32_t saved_gpr_mask = 0;
+  for (int r : cfg.sideband.saved_gpr_regnos) {
+    if ((r >= 16 && r <= 23) || r == kFramePointerRegno) {
+      saved_gpr_mask |= (uint32_t{1} << r);
+    }
+  }
+  int b0_tsize = 0;
+  bool saw_b0_sp_dec = false;
+  auto inspect_b0 = [&](const RtlExpr& pat) -> bool {
+    if (IsControlFlowBoundaryForCallerSave(pat)) {
+      return false;
+    }
+    if (!saw_b0_sp_dec) {
+      if (IsSpPrologueDecrement(pat, &b0_tsize)) {
+        saw_b0_sp_dec = true;
+      }
+      return true;
+    }
+    if (pat.IsSet() && pat.SetDest().IsMem() && pat.SetDest().children.size() == 1 &&
+        pat.SetSrc().IsReg()) {
+      const int sr = pat.SetSrc().RegNo();
+      if ((sr >= 16 && sr <= 23) || sr == kFramePointerRegno) {
+        const auto off = ExtractStackBaseOffset(pat.SetDest().children[0], kStackPointerRegno);
+        if (off.has_value() && *off >= 0 && *off < b0_tsize) {
+          saved_gpr_mask |= (uint32_t{1} << sr);
+        }
+      }
+    }
+    return true;
+  };
+  for (const RtlPatternAndNotes& pn : top_level_blocks[0]) {
+    if (pn.pattern.op == RtlOp::kSequence && pn.pattern.children.size() == 2 &&
+        !pn.pattern.children[0].children.empty() && !pn.pattern.children[1].children.empty()) {
+      if (!inspect_b0(pn.pattern.children[0].children[0]) ||
+          !inspect_b0(pn.pattern.children[1].children[0])) {
+        break;
+      }
+    } else if (!inspect_b0(pn.pattern)) {
+      break;
+    }
+  }
+  constexpr uint32_t kAllCalleeSavedGprsMask = 0x40ff0000u;
+  if ((saved_gpr_mask & kAllCalleeSavedGprsMask) != kAllCalleeSavedGprsMask) {
+    return out;
+  }
+
+  struct SlotStat {
+    int n_stores = 0;
+    int n_loads = 0;
+    int64_t sz = 0;
+    RtlMachineMode mode = RtlMachineMode::kNone;
+    int uniform_reg = -2;
+  };
+  absl::btree_map<int64_t, SlotStat> slot_stats;
+  absl::btree_map<int64_t, int64_t> bucket_unique_off;
+  absl::btree_set<int64_t> bad_buckets;
+  bool any_var_sp_mem = false;
+
+  auto scan_pat = [&](const RtlExpr& pat) {
+    pat.Visit([&](const RtlExpr& n) {
+      if (any_var_sp_mem || n.op != RtlOp::kMem) {
+        return;
+      }
+      if (n.children.size() != 1) {
+        if (n.ContainsReg(kStackPointerRegno)) {
+          any_var_sp_mem = true;
+        }
+        return;
+      }
+      const auto off_opt = ExtractStackBaseOffset(n.children[0], kStackPointerRegno);
+      if (!off_opt.has_value()) {
+        if (n.children[0].ContainsReg(kStackPointerRegno)) {
+          any_var_sp_mem = true;
+        }
+        return;
+      }
+      const int64_t off = *off_opt;
+      if (off < 0 || off >= effective_sp_local_limit) {
+        return;
+      }
+      const int64_t sz = StackSlotModeByteSize(n.mode);
+      const int64_t bk = (off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
+      if (n.flags.volatil || n.flags.in_struct || sz <= 0 ||
+          ((off + sz - 1) / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes != bk) {
+        bad_buckets.insert(bk);
+        return;
+      }
+      const bool is_st = pat.IsSet() && &pat.SetDest() == &n && pat.SetSrc().IsReg() &&
+                         !pat.SetSrc().flags.integrated;
+      const bool is_ld = pat.IsSet() && &pat.SetSrc() == &n && pat.SetDest().IsReg() &&
+                         !pat.SetDest().flags.integrated;
+      if (!is_st && !is_ld) {
+        bad_buckets.insert(bk);
+        return;
+      }
+      if (const auto bit = bucket_unique_off.find(bk);
+          bit != bucket_unique_off.end() && bit->second != off) {
+        bad_buckets.insert(bk);
+      } else {
+        bucket_unique_off[bk] = off;
+      }
+      SlotStat& st = slot_stats[off];
+      if (st.mode == RtlMachineMode::kNone) {
+        st.mode = n.mode;
+        st.sz = sz;
+      } else if (st.mode != n.mode || st.sz != sz) {
+        bad_buckets.insert(bk);
+      }
+      const int r = is_st ? pat.SetSrc().RegNo() : pat.SetDest().RegNo();
+      st.uniform_reg = (st.uniform_reg == -2) ? r : (st.uniform_reg == r ? r : -1);
+      if (is_st) {
+        ++st.n_stores;
+      } else {
+        ++st.n_loads;
+      }
+    });
+  };
+
+  for (const auto& blk_pns : top_level_blocks) {
+    for (const RtlPatternAndNotes& pn : blk_pns) {
+      if (pn.pattern.op == RtlOp::kSequence && pn.pattern.children.size() == 2 &&
+          !pn.pattern.children[0].children.empty() && !pn.pattern.children[1].children.empty()) {
+        scan_pat(pn.pattern.children[0].children[0]);
+        scan_pat(pn.pattern.children[1].children[0]);
+      } else {
+        scan_pat(pn.pattern);
+      }
+    }
+  }
+  if (any_var_sp_mem) {
+    return out;
+  }
+  const int64_t min_spill_bk =
+      ((std::max<int64_t>(gp64 ? 32 : 16, cfg.sideband.outgoing_args_size) + 7) /
+       kMipsSpillSlotBucketBytes) *
+      kMipsSpillSlotBucketBytes;
+  for (const auto& [off, st] : slot_stats) {
+    const int64_t bk = (off / kMipsSpillSlotBucketBytes) * kMipsSpillSlotBucketBytes;
+    const bool valid_gpr_mode = (st.mode == RtlMachineMode::kSi && st.sz == 4 && off == bk + 4) ||
+                                (gp64 && st.mode == RtlMachineMode::kDi && st.sz == 8 && off == bk);
+    if (bk >= min_spill_bk && !bad_buckets.contains(bk) && valid_gpr_mode && st.n_stores >= 1 &&
+        st.n_loads >= 1 && st.uniform_reg == -1) {
+      out.insert(off);
     }
   }
   return out;

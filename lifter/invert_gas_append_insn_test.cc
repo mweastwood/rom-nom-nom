@@ -537,6 +537,63 @@ TEST(InvertGasAppendInsnTest, Mips1LoadDelayHazardNopsAndPrevPrevLoadBranchNonSw
   EXPECT_EQ(item_lines, expected_lines);
 }
 
+TEST(InvertGasAppendInsnTest, ResolveGasMipsOptimizeAndWaFlagsHazardNopThreading) {
+  // Verifies `gas/config/tc-mips.c:631, 5835-5852` `mips_optimize` resolution.
+  EXPECT_EQ(ResolveGasMipsOptimizeForProfile({.optimize_level = 2, .c_flags = {"-O2", "-Wa,-g"}}),
+            0);
+  EXPECT_EQ(ResolveGasMipsOptimizeForProfile({.optimize_level = 2, .c_flags = {"-O2", "-Wa,-g2"}}),
+            0);
+  EXPECT_EQ(ResolveGasMipsOptimizeForProfile({.optimize_level = 0, .c_flags = {"-O0"}}), 1);
+  EXPECT_EQ(ResolveGasMipsOptimizeForProfile({.optimize_level = 2, .c_flags = {"-O2", "-Wa,-O0"}}),
+            1);
+  EXPECT_EQ(ResolveGasMipsOptimizeForProfile({.optimize_level = 2, .c_flags = {"-O2", "-Wa,-O1"}}),
+            2);
+  EXPECT_EQ(ResolveGasMipsOptimizeForProfile({.optimize_level = 2, .c_flags = {"-O2", "-Wa,-O2"}}),
+            2);
+  EXPECT_EQ(ResolveGasMipsOptimizeForProfile(
+                {.optimize_level = 2, .c_flags = {"-O2", "-Wa,-g", "-Wa,-O2"}}),
+            2);
+
+  // Under `-Wa,-g` (`mips_optimize == 0`), `append_insn` emits unconditional
+  // hazard `nop`s after `mflo` even before an unrelated ALU instruction, and
+  // does NOT swap branches (`tc-mips.c:1383, 1533`).
+  Stage0FunctionInput wa_g_input;
+  wa_g_input.profile = {.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-g"}};
+  wa_g_input.machine_words = {
+      0x00001012u,  // mflo $2
+      0x00000000u,  // -Wa,-g unconditional hazard nop 1
+      0x00000000u,  // -Wa,-g unconditional hazard nop 2
+      0x24830001u,  // addiu $3,$4,1
+      0x03e00008u,  // jr $31
+      0x24420005u,  // addiu $2,$2,5 (delay slot: under -Wa,-g, must stay .set noreorder)
+  };
+  std::vector<AsmItem> items;
+  ASSERT_TRUE(InvertGasAppendInsnToItems(wa_g_input, &items, /*out_word_to_label=*/nullptr));
+  ASSERT_EQ(items.size(), 3u);
+  EXPECT_EQ(items[0].line, "mflo $2");
+  EXPECT_EQ(items[1].line, "addiu $3,$4,1");
+  EXPECT_EQ(items[2].kind, AsmItemKind::kNoreorderBranchSeq);
+  EXPECT_EQ(items[2].line, "jr $31");
+  EXPECT_EQ(items[2].delay_line, "addiu $2,$2,5");
+
+  // Contrast with `-Wa,-O2` (`mips_optimize == 2`): `jr $31` + `addiu $2,$2,5`
+  // un-swaps in `.set reorder` mode (`unswapped_from_branch == true`).
+  Stage0FunctionInput wa_o2_input = wa_g_input;
+  wa_o2_input.profile = {.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-O2"}};
+  wa_o2_input.machine_words = {
+      0x24830001u,  // addiu $3,$4,1
+      0x03e00008u,  // jr $31
+      0x24420005u,  // addiu $2,$2,5
+  };
+  std::vector<AsmItem> o2_items;
+  ASSERT_TRUE(InvertGasAppendInsnToItems(wa_o2_input, &o2_items, /*out_word_to_label=*/nullptr));
+  ASSERT_EQ(o2_items.size(), 3u);
+  EXPECT_EQ(o2_items[1].kind, AsmItemKind::kReorderInsn);
+  EXPECT_TRUE(o2_items[1].unswapped_from_branch);
+  EXPECT_EQ(o2_items[1].line, "addiu $2,$2,5");
+  EXPECT_EQ(o2_items[2].line, "jr $31");
+}
+
 class InvertGasAppendInsnRoundTripCorpusTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {

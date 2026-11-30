@@ -15,8 +15,8 @@ Stage0FunctionInput BakeLinkedRomStage0Input(const Stage0FunctionInput& reloc_in
                                              const LinkedRomBakeOptions& options) {
   Stage0FunctionInput linked;
   linked.machine_words = reloc_input.machine_words;
-  linked.base_vram = 0x80020000u;
-  linked.gp_vram = 0x80060000u;
+  linked.base_vram = options.base_vram;
+  linked.gp_vram = options.gp_vram;
   linked.profile = reloc_input.profile;
   linked.profile.gp_symbol_sizes.clear();
   linked.jump_tables = reloc_input.jump_tables;
@@ -33,10 +33,13 @@ Stage0FunctionInput BakeLinkedRomStage0Input(const Stage0FunctionInput& reloc_in
     return false;
   };
 
-  uint32_t next_rodata = 0x80030000u;
-  uint32_t next_func = 0x80040000u;
-  uint32_t next_gp_data = 0x80059000u;
-  uint32_t next_data = options.same_hi_page_for_globals ? 0x80031000u : 0x80070000u;
+  uint32_t next_rodata = options.rodata_base_vram;
+  uint32_t next_func = options.func_base_vram;
+  uint32_t next_gp_data = options.gp_vram - 0x7000u;
+  uint32_t next_data =
+      (options.data_base_vram != 0u)
+          ? options.data_base_vram
+          : (options.same_hi_page_for_globals ? (options.rodata_base_vram + 0x1000u) : 0x80070000u);
 
   for (Stage0JumpTable& jt : linked.jump_tables) {
     jt.table_vram = next_rodata;

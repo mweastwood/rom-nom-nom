@@ -3,11 +3,33 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 package(default_visibility = ["//visibility:private"])
 
 cc_library(
+    name = "mips_opcode_table",
+    srcs = ["mips_opcode_table.cc"],
+    hdrs = ["mips_opcode_table.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "mips_opcode_table_test",
+    size = "small",
+    srcs = ["mips_opcode_table_test.cc"],
+    deps = [
+        ":mips_opcode_table",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "invert_gas_mips_ip",
     srcs = ["invert_gas_mips_ip.cc"],
     hdrs = ["invert_gas_mips_ip.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_opcode_table",
         "@abseil-cpp//absl/strings:str_format",
     ],
 )
@@ -39,10 +61,11 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":invert_gas_mips_ip",
+        ":mips_opcode_table",
         "//core:compiler_flags",
         "//core:rtl_cfg",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:span",
@@ -82,11 +105,12 @@ cc_library(
     deps = [
         ":invert_gas_append_insn",
         ":invert_gas_mips_ip",
+        ":mips_opcode_table",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:span",
@@ -127,6 +151,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":invert_final_scan_insn",
+        ":stack_frame_slot_classifier",
         "//core:rtl_cfg",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/strings",
@@ -156,19 +181,52 @@ cc_test(
 )
 
 cc_library(
+    name = "hard_reg_dataflow",
+    srcs = ["hard_reg_dataflow.cc"],
+    hdrs = ["hard_reg_dataflow.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":rtl_cfg_utils",
+        ":stack_frame_slot_classifier",
+        "//core:compiler_flags",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "hard_reg_dataflow_test",
+    size = "small",
+    srcs = ["hard_reg_dataflow_test.cc"],
+    deps = [
+        ":hard_reg_dataflow",
+        "//core:compiler_flags",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "reconstruct_hard_reg_liveness",
     srcs = ["reconstruct_hard_reg_liveness.cc"],
     hdrs = ["reconstruct_hard_reg_liveness.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":hard_reg_dataflow",
+        ":mips_reg_alloc_common",
+        ":reorg_model",
+        ":rtl_cfg_utils",
+        ":sched_stage0_attribution",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
-        "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/strings",
-        "@abseil-cpp//absl/types:span",
     ],
 )
 
@@ -178,12 +236,10 @@ cc_library(
     hdrs = ["mips_multi_insn_idioms.h"],
     deps = [
         ":mips_idiom_utils",
-        ":reconstruct_hard_reg_liveness",
         ":rtl_cfg_utils",
-        "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
-        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/types:span",
     ],
 )
@@ -194,11 +250,8 @@ cc_test(
     srcs = ["mips_multi_insn_idioms_test.cc"],
     testonly = True,
     deps = [
-        ":mips_idiom_utils",
         ":mips_multi_insn_idioms",
         "//core:rtl_cfg",
-        "//core:rtl_expr",
-        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -211,7 +264,7 @@ cc_library(
     hdrs = ["rtl_liveness.h"],
     visibility = ["//visibility:public"],
     deps = [
-        ":reconstruct_hard_reg_liveness",
+        ":hard_reg_dataflow",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -256,13 +309,25 @@ cc_library(
 
 cc_library(
     name = "sched_stage0_attribution",
-    srcs = ["sched_stage0_attribution.cc"],
+    srcs = [
+        "sched_stage0_attribution.cc",
+        "sched_stage0_mem_and_reload_attribution.cc",
+        "sched_stage0_mem_equiv_attribution.cc",
+        "sched_stage0_post_reload_internal.h",
+        "sched_stage0_post_reload_notes.cc",
+        "sched_stage0_rmw_dead_notes.cc",
+    ],
     hdrs = ["sched_stage0_attribution.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":hard_reg_dataflow",
+        ":mips_reg_alloc_common",
+        ":post_reload_noop_move_model",
+        ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
         ":sched_post_reload_projection",
+        ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -323,6 +388,7 @@ cc_test(
     srcs = ["sched_stage0_attribution_test.cc"],
     linkstatic = True,
     deps = [
+        ":hard_reg_dataflow",
         ":rtl_liveness",
         ":sched_model",
         ":sched_post_reload_projection",
@@ -508,13 +574,16 @@ cc_library(
         ":mips_multi_insn_idioms",
         ":reconstruct_hard_reg_liveness",
         ":reconstruct_o0_final_scan",
+        ":reorg_model",
         ":rtl_liveness",
         ":sched_model",
         ":sched_stage0_attribution",
+        ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status:statusor",
@@ -618,6 +687,42 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "pass00_final_and_gas_fuzz_test",
+    size = "medium",
+    srcs = ["pass00_final_and_gas_fuzz_test.cc"],
+    linkstatic = True,
+    shard_count = 32,
+    testonly = True,
+    deps = [
+        ":fuzz_test_utils",
+        ":invert_final_scan_insn",
+        ":invert_function_prologue_epilogue",
+        ":invert_gas_append_insn",
+        ":invert_gas_macro",
+        ":invert_gas_mips_ip",
+        ":pass00_final_and_gas",
+        ":rtl_cfg_utils",
+        ":stage0_test_utils",
+        "//core:compiler_flags",
+        "//core:round_trip_test_cases",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "//gcc_harness:function_hooks",
+        "//gcc_harness:gcc_context",
+        "//gcc_harness:right_inverse_verifier",
+        "//gcc_harness:shared_corpus_trace_loader",
+        "//gcc_harness:subfunction_inverse_provider",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "rtl_cfg_utils",
     srcs = ["rtl_cfg_utils.cc"],
@@ -647,14 +752,25 @@ cc_test(
 
 cc_library(
     name = "reorg_model",
-    srcs = ["reorg_model.cc"],
+    srcs = [
+        "reorg_const_zero_dead_notes.cc",
+        "reorg_model.cc",
+        "reorg_target_steal_recovery.cc",
+    ],
     hdrs = ["reorg_model.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_idiom_utils",
+        ":mips_reg_alloc_common",
         ":rtl_cfg_utils",
+        ":stack_frame_slot_classifier",
+        "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
     ],
 )
 
@@ -664,6 +780,7 @@ cc_test(
     srcs = ["reorg_model_test.cc"],
     deps = [
         ":reorg_model",
+        ":rtl_cfg_utils",
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@googletest//:gtest",
@@ -728,11 +845,15 @@ cc_test(
 
 cc_library(
     name = "mips_idiom_utils",
-    srcs = ["mips_idiom_utils.cc"],
+    srcs = [
+        "mips_idiom_folding.cc",
+        "mips_idiom_utils.cc",
+    ],
     hdrs = ["mips_idiom_utils.h"],
     visibility = ["//visibility:public"],
     deps = [
         ":rtl_cfg_utils",
+        ":sched_model",
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",
@@ -749,6 +870,7 @@ cc_test(
         ":mips_idiom_utils",
         "//core:rtl_cfg",
         "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/strings",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -778,12 +900,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
-        ":invert_fill_eager_delay_slots",
-        ":invert_fill_simple_delay_slots",
         ":invert_make_return_insns",
-        ":invert_relax_delay_slots",
-        ":pass00_final_and_gas",
-        ":pass01_dbr_schedule",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
         "//gcc_harness:function_hooks",
@@ -810,7 +927,6 @@ cc_library(
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -822,6 +938,7 @@ cc_test(
     shard_count = 32,
     deps = [
         ":invert_relax_delay_slots",
+        ":pass01_dbr_schedule",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -843,6 +960,7 @@ cc_library(
     hdrs = ["invert_fill_eager_delay_slots.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_idiom_utils",
         ":reconstruct_hard_reg_liveness",
         ":reorg_model",
         ":rtl_cfg_utils",
@@ -852,7 +970,6 @@ cc_library(
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",
-        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
@@ -867,6 +984,9 @@ cc_test(
     shard_count = 32,
     deps = [
         ":invert_fill_eager_delay_slots",
+        ":invert_fill_simple_delay_slots",
+        ":pass00_final_and_gas",
+        ":pass01_dbr_schedule",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
         "//gcc_harness:function_hooks",
@@ -887,8 +1007,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":mips_idiom_utils",
-        ":mips_multi_insn_idioms",
-        ":post_reload_noop_moves",
+        ":post_reload_noop_move_model",
         ":reconstruct_hard_reg_liveness",
         ":reorg_model",
         ":rtl_cfg_utils",
@@ -900,7 +1019,6 @@ cc_library(
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",
-        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
@@ -969,6 +1087,43 @@ cc_test(
         "//gcc_harness:shared_corpus_trace_loader",
         "//gcc_harness:subfunction_inverse_provider",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "pass01_dbr_schedule_fuzz_test",
+    size = "medium",
+    srcs = ["pass01_dbr_schedule_fuzz_test.cc"],
+    linkstatic = True,
+    shard_count = 32,
+    testonly = True,
+    deps = [
+        ":fuzz_test_utils",
+        ":invert_fill_eager_delay_slots",
+        ":invert_fill_simple_delay_slots",
+        ":invert_make_return_insns",
+        ":invert_relax_delay_slots",
+        ":pass00_final_and_gas",
+        ":pass01_dbr_schedule",
+        ":reorg_model",
+        ":rtl_cfg_utils",
+        ":rtl_liveness",
+        "//core:compiler_flags",
+        "//core:round_trip_test_cases",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "//gcc_harness:function_hooks",
+        "//gcc_harness:gcc_context",
+        "//gcc_harness:right_inverse_verifier",
+        "//gcc_harness:shared_corpus_trace_loader",
+        "//gcc_harness:subfunction_inverse_provider",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest",
         "@googletest//:gtest_main",

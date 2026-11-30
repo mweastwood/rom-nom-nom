@@ -8,27 +8,48 @@
 
 namespace rom_nom_nom::lifter {
 
-// Stage 1 (`reorg.c:dbr_schedule`) right-inverse stitcher composing the four
-// `reorg.c` subfunction inverses in reverse compilation order:
-//   1. `InvertMakeReturnInsns`
-//   2. `InvertRelaxDelaySlots`
-//   3. `InvertFillEagerDelaySlots`
-//   4. `InvertFillSimpleDelaySlots`
+// Stage 1 (`reorg.c:dbr_schedule`, `reorg.c:1090, 4326-4355`) right-inverse
+// stitcher inverting `make_return_insns` once (`reorg.c:4350-4355`) followed by
+// up to `MAX_REORG_PASSES` (`reorg.c:1090`, 2) reverse passes of:
+//   1. `InvertRelaxDelaySlots` (`reorg.c:4333`)
+//   2. `InvertFillEagerDelaySlots` (`reorg.c:4332`)
+//   3. `InvertFillSimpleDelaySlots` (`reorg.c:4330-4331`)
 RtlControlFlowGraph InvertPass01DbrSchedule(const RtlControlFlowGraph& dbr_cfg_x,
                                             const CompilationProfile& profile) {
   RtlControlFlowGraph cfg = InvertMakeReturnInsns(dbr_cfg_x, profile);
   if (cfg.rpo_blocks.empty()) {
     return {};
   }
-  cfg = InvertRelaxDelaySlots(cfg, profile);
-  if (cfg.rpo_blocks.empty()) {
-    return {};
+  if (dbr_cfg_x.pass == RtlPassKind::kJump2 && cfg.CompareAgainst(dbr_cfg_x).MatchesExactly()) {
+    cfg.pass = RtlPassKind::kJump2;
   }
-  cfg = InvertFillEagerDelaySlots(cfg, profile);
-  if (cfg.rpo_blocks.empty()) {
-    return {};
+  constexpr int kMaxReorgPasses = 2;  // `reorg.c:1090` (`MAX_REORG_PASSES`).
+  for (int pass = 0; pass < kMaxReorgPasses; ++pass) {
+    const RtlControlFlowGraph prev = cfg;
+    cfg = InvertRelaxDelaySlots(cfg, profile);
+    if (cfg.rpo_blocks.empty()) {
+      return {};
+    }
+    // On pass 2, `prev` is already an unpacked `.11.jump2` CFG with zero
+    // `SEQUENCE` wrappers left from pass 1. Stop early when
+    // `InvertRelaxDelaySlots` finds no second-pass relaxation to unwind so
+    // already-unpacked `.11.jump2` blocks are preserved verbatim.
+    if (pass > 0 && cfg.CompareAgainst(prev).MatchesExactly()) {
+      cfg = prev;
+      break;
+    }
+    cfg = InvertFillEagerDelaySlots(cfg, profile);
+    if (cfg.rpo_blocks.empty()) {
+      return {};
+    }
+    cfg = InvertFillSimpleDelaySlots(cfg, profile);
+    if (cfg.rpo_blocks.empty()) {
+      return {};
+    }
+    if (cfg.CompareAgainst(prev).MatchesExactly()) {
+      break;
+    }
   }
-  cfg = InvertFillSimpleDelaySlots(cfg, profile);
   return cfg;
 }
 
