@@ -8904,7 +8904,8 @@ RtlControlFlowGraph InvertFinalScanInsnLinesToCfg(
       MarkSelfLoopSpinWaitLoadsVolatile(&cfg);
     }
     UpgradeCallOutgoingArgBytes(&cfg, *profile);
-    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, *profile);
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, *profile,
+                                                  /*strip_jump2_consumed_deaths=*/false);
     if (FoldFinalScanMultiInsnTemplates(&cfg, *profile)) {
       StripRegDeadAndUnusedNotesOnCfg(&cfg);
       for (RtlBasicBlock& blk : cfg.rpo_blocks) {
@@ -8913,7 +8914,8 @@ RtlControlFlowGraph InvertFinalScanInsnLinesToCfg(
           rinsn.call_fusage.clear();
         }
       }
-      ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, *profile);
+      ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, *profile,
+                                                    /*strip_jump2_consumed_deaths=*/false);
     }
     if (profile->optimize_level > 0) {
       const bool narrowed_const = NarrowDeadSubwordConstLoadsInBlocks(&cfg);
@@ -8921,7 +8923,8 @@ RtlControlFlowGraph InvertFinalScanInsnLinesToCfg(
       const bool promoted_sf_gprs = PromoteGprAllocatedSfModeRegs(&cfg, *profile);
       if (narrowed_const || restored_subreg || promoted_sf_gprs) {
         StripRegDeadAndUnusedNotesOnCfg(&cfg);
-        ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, *profile);
+        ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, *profile,
+                                                      /*strip_jump2_consumed_deaths=*/false);
       }
     }
     if (profile->optimize_level > 0) {
@@ -8957,8 +8960,14 @@ RtlControlFlowGraph InvertFinalScanInsnLinesToCfg(
         }
         sched_model::AttributeSched2PureReaderRegDeadNotes(&cfg, *profile);
       }
+      // Mirrors `toplev.c:3117` -> `toplev.c:3140-3142`: `jump2` strips
+      // move-consumed `REG_DEAD` notes (`jump.c:427-463`) strictly once after
+      // `sched2` completes.
+      StripJump2NoopMoveConsumedDeaths(&cfg, *profile);
       CanonicalizeCfgLivenessNoteOrder(&cfg, *profile, /*sched_note_order=*/true,
                                        /*reload_completed=*/true);
+    } else {
+      StripJump2NoopMoveConsumedDeaths(&cfg, *profile);
     }
   }
   CanonicalizeCfgLabels(&cfg);

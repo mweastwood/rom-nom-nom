@@ -5640,5 +5640,54 @@ TEST(SchedPostReloadProjectionTest,
         /*allow_moved_store_load_equiv_invalidation=*/true));
   }
 }
+
+TEST(SchedPostReloadProjectionTest,
+     PreservesPostReloadOrderSafetyExcludesCallerSaveSlotsFromMemEquivValid) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // `reload1.c:1906` (`save_call_clobbered_regs`, `caller-save.c:349, 411, 573-624`)
+  // inserts caller-save restores strictly after `local-alloc.c:559, 947, 1053`
+  // (`update_equiv_regs` / `validate_equiv_mem`), so caller-save restores never
+  // carry `REG_EQUIV`. Moving a caller-save restore (`sp + 24`) past a disjoint
+  // outgoing call-argument store (`sp + 0`, which triggers
+  // `PreReloadDistinctStackBasesConflict` in `validate_equiv_mem` while having
+  // no `sched2` memory dependence) flips `validate_equiv_mem` on the load,
+  // which MUST be allowed when offset 24 is in `caller_save_slot_offsets`
+  // (Positive) and rejected when offset 24 is an ordinary non-caller-save local
+  // stack slot (Negative).
+  const std::vector<Insn> base = {
+      MakeInsn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", 0),
+      MakeInsn("(set (mem:SI (reg:SI 29 sp)) (reg:SI 9 t1))", 1),
+      MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 1))) "
+               "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+               2),
+  };
+  const std::vector<int> cand_sink_restore = {1, 0, 2};
+
+  // Positive: offset 24 is a caller-save slot -> excluded from `mem_equiv_valid`.
+  PostReloadStackLayout cs_layout;
+  cs_layout.valid = true;
+  cs_layout.starting_frame_offset = 16;
+  cs_layout.frame_size = 48;
+  cs_layout.caller_save_slot_offsets = {24};
+  EXPECT_TRUE(PreservesPostReloadOrderSafety(
+      base, cand_sink_restore, /*prologue_end=*/0, /*epilogue_begin=*/3,
+      /*live_at_end_s2=*/{2, 9}, /*cfg_copy_pairs=*/{}, RegFacts{}, mm,
+      /*allow_pure_reader_reg_dead_transfer=*/false, cs_layout));
+
+  // Negative: offset 24 is NOT a caller-save slot -> `mem_equiv_valid` changes
+  // from false (store between load and `REG_DEAD`) to true (load after store),
+  // so `PreservesPostReloadOrderSafety` rejects the reorder.
+  PostReloadStackLayout non_cs_layout;
+  non_cs_layout.valid = true;
+  non_cs_layout.starting_frame_offset = 16;
+  non_cs_layout.frame_size = 48;
+  EXPECT_FALSE(PreservesPostReloadOrderSafety(
+      base, cand_sink_restore, /*prologue_end=*/0, /*epilogue_begin=*/3,
+      /*live_at_end_s2=*/{2, 9}, /*cfg_copy_pairs=*/{}, RegFacts{}, mm,
+      /*allow_pure_reader_reg_dead_transfer=*/false, non_cs_layout));
+}
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

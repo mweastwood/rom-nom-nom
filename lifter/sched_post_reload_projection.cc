@@ -5098,16 +5098,22 @@ HardRegLivenessSummary ComputeHardRegLivenessSummary(
       // stack-parameter loads before `local-alloc`; `local-alloc.c:1049-1055`
       // (`if (note == 0 && ... && validate_equiv_mem(...))`) never calls
       // `validate_equiv_mem` when `REG_EQUIV` is already present.
-      int64_t arg_off = 0;
+      int64_t slot_off = 0;
+      const bool has_stack_slot =
+          TryExtractPlainStackSlotOffset(pat.SetSrc().children[0], &slot_off);
       const bool is_incoming_arg_with_equiv =
-          stack_layout.valid &&
-          TryExtractPlainStackSlotOffset(pat.SetSrc().children[0], &arg_off) &&
-          arg_off >= stack_layout.frame_size &&
+          stack_layout.valid && has_stack_slot && slot_off >= stack_layout.frame_size &&
           std::any_of(seq[static_cast<size_t>(i)].pn.reg_notes.begin(),
                       seq[static_cast<size_t>(i)].pn.reg_notes.end(), [](const RtlRegNote& n) {
                         return n.kind == RtlMachineMode::kRegEquiv && n.datum.op == RtlOp::kMem;
                       });
-      if (target_reg >= 0 && target_reg < kMipsFirstPseudoRegister && !is_incoming_arg_with_equiv) {
+      // `reload1.c:1906` (`save_call_clobbered_regs`, `caller-save.c:349, 411, 573-624`)
+      // inserts caller-save restores strictly after `local-alloc.c:559, 947, 1053`
+      // (`update_equiv_regs` / `validate_equiv_mem`), so they never receive `REG_EQUIV`.
+      const bool is_caller_save_restore =
+          has_stack_slot && stack_layout.caller_save_slot_offsets.contains(slot_off);
+      if (target_reg >= 0 && target_reg < kMipsFirstPseudoRegister && !is_incoming_arg_with_equiv &&
+          !is_caller_save_restore) {
         out.mem_equiv_valid[orig_ids[static_cast<size_t>(i)]] =
             ValidateEquivMemForPostReloadGate(seq, orig_ids, i, target_reg, pat.SetSrc(), facts_s2,
                                               mm, stack_layout, excluded_prologue_orig_ids);
@@ -5115,7 +5121,11 @@ HardRegLivenessSummary ComputeHardRegLivenessSummary(
     } else if (pat.SetDest().op == RtlOp::kMem && !pat.SetDest().children.empty() &&
                pat.SetSrc().op == RtlOp::kReg) {
       const int target_reg = pat.SetSrc().RegNo();
-      if (target_reg >= 0 && target_reg < kMipsFirstPseudoRegister) {
+      int64_t store_off = 0;
+      const bool is_caller_save_store =
+          TryExtractPlainStackSlotOffset(pat.SetDest().children[0], &store_off) &&
+          stack_layout.caller_save_slot_offsets.contains(store_off);
+      if (target_reg >= 0 && target_reg < kMipsFirstPseudoRegister && !is_caller_save_store) {
         int init_idx = -1;
         for (int j = i - 1; j >= 0; --j) {
           if (is_call[static_cast<size_t>(j)]) {
@@ -7526,6 +7536,127 @@ bool DropsPerLiveRangeLocalFindFreeRegInterference(
   return false;
 }
 
+// Mirrors `local-alloc.c:540-602, 990-1055` (`validate_equiv_mem` and
+// `update_equiv_regs`): verifies that reordering `base_block` to `cand_seq`
+// preserves `mem_equiv_valid` for every `MEM` load/store except when restoring
+// a broken `REG_EQUIV` witness or re-exposing an invalidator displaced by `sched2`.
+bool PreservesMemEquivValidity(absl::Span<const Insn> base_block, absl::Span<const Insn> cand_seq,
+                               absl::Span<const int> cand_in_base,
+                               absl::Span<const int> pos_in_cand, int prologue_end,
+                               int epilogue_begin, const HardRegLivenessSummary& base_sum,
+                               const HardRegLivenessSummary& cand_sum,
+                               absl::Span<const InsnRegReadDefDeaths> insn_info,
+                               const RegFacts& facts_s2, const MachineModel& mm,
+                               const PostReloadStackLayout& stack_layout,
+                               const absl::btree_set<int>& excluded_prologue_orig_ids,
+                               bool allow_moved_store_load_equiv_invalidation) {
+  if (base_sum.mem_equiv_valid == cand_sum.mem_equiv_valid) {
+    return true;
+  }
+  for (const auto& [oid, bv] : base_sum.mem_equiv_valid) {
+    const auto cit = cand_sum.mem_equiv_valid.find(oid);
+    const bool cv = (cit != cand_sum.mem_equiv_valid.end()) && cit->second;
+    if (bv == cv) {
+      continue;
+    }
+    // `local-alloc.c:990-1000, 1049-1055`: if a `MEM` load (or the initializing
+    // insn of a dying `MEM` store) already carries a matching `REG_EQUIV` note
+    // from pre-`sched2` `update_equiv_regs`, transitioning `validate_equiv_mem`
+    // from `false` (broken by `sched2` reordering) back to `true` restores the
+    // exact pre-`sched2` equivalence condition.
+    if (!bv && cv) {
+      const Insn& base_insn = base_block[static_cast<size_t>(oid)];
+      const RtlExpr& pat = base_insn.pn.pattern;
+      if (pat.op == RtlOp::kSet && pat.children.size() == 2) {
+        if (pat.SetDest().op == RtlOp::kReg && pat.SetSrc().op == RtlOp::kMem &&
+            HasMatchingMemRegEquivNote(base_insn, pat.SetSrc(), stack_layout)) {
+          continue;
+        }
+        if (pat.SetDest().op == RtlOp::kMem && pat.SetSrc().op == RtlOp::kReg &&
+            !pat.SetSrc().IsArgPointerReg()) {
+          const int store_pos = pos_in_cand[static_cast<size_t>(oid)];
+          const int init_pos =
+              FindUniqueInitPosForStoreInSeq(cand_seq, store_pos, pat.SetSrc().RegNo(), mm);
+          if (init_pos >= 0 && HasMatchingMemRegEquivNote(cand_seq[static_cast<size_t>(init_pos)],
+                                                          pat.SetDest(), stack_layout)) {
+            continue;
+          }
+        }
+      }
+    }
+    // Symmetric `local-alloc.c:540-602, 990-1000` (`validate_equiv_mem`) case:
+    // when `sched2` moved a non-dying store `oid` `(set (mem M) (reg r))` AFTER
+    // `r`'s true death instruction `d < oid`, `validate_equiv_mem` on `base_block`
+    // stopped scanning at `d` and spuriously reported `bv = true`. Moving `oid`
+    // back ahead of `d` (`pos_in_cand[oid] < pos_in_cand[d]`) restores `cv = false`,
+    // matching the absence of a `REG_EQUIV (mem M)` note on `r`'s initializer.
+    if (bv && !cv) {
+      const Insn& base_insn = base_block[static_cast<size_t>(oid)];
+      const RtlExpr& pat = base_insn.pn.pattern;
+      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.SetDest().op == RtlOp::kMem &&
+          pat.SetSrc().op == RtlOp::kReg && !pat.SetSrc().IsArgPointerReg()) {
+        const int r = pat.SetSrc().RegNo();
+        const int store_pos = pos_in_cand[static_cast<size_t>(oid)];
+        const int init_pos = FindUniqueInitPosForStoreInSeq(cand_seq, store_pos, r, mm);
+        if (init_pos >= 0 && !HasMatchingMemRegEquivNote(cand_seq[static_cast<size_t>(init_pos)],
+                                                         pat.SetDest(), stack_layout)) {
+          if (!HasRegDeadNoteCovering(base_insn.pn.reg_notes, r, mm)) {
+            bool moved_ahead_of_death = false;
+            for (int d = oid - 1; d >= prologue_end; --d) {
+              if (insn_info[static_cast<size_t>(d)].deaths.contains(r) &&
+                  pos_in_cand[static_cast<size_t>(d)] > store_pos) {
+                moved_ahead_of_death = true;
+                break;
+              }
+              if (insn_info[static_cast<size_t>(d)].defs.contains(r)) {
+                break;
+              }
+            }
+            if (moved_ahead_of_death) {
+              continue;
+            }
+          }
+          // Symmetric `local-alloc.c:540-602, 990-1000` (`validate_equiv_mem`,
+          // `memref_used_between_p`, `update_equiv_regs`) store case: when
+          // `sched2` moved an address-base write/death, call, or overlapping
+          // `MEM` access out of `[init, store)`, `base_block` spuriously saw
+          // `bv = true`. Moving it back into `[init_pos, store_pos)` restores
+          // `cv = false`, matching the absence of `REG_EQUIV` on `init_pos`.
+          if (HasStoreEquivInvalidatorMovedIntoWindow(oid, init_pos, pat.SetDest(), prologue_end,
+                                                      epilogue_begin, base_block, cand_in_base,
+                                                      pos_in_cand, insn_info, facts_s2, mm,
+                                                      stack_layout, excluded_prologue_orig_ids)) {
+            continue;
+          }
+        }
+      }
+      // Symmetric `local-alloc.c:540-602, 1049-1055` (`validate_equiv_mem`,
+      // `update_equiv_regs`) load case: when `sched2` hoisted a `(REG_DEAD base_r)`
+      // insn `d` ahead of `oid` or hoisted `REG_DEAD dst_r` ahead of an invalidator
+      // `d` (base-reg write/death, non-const call, or aliasing `MEM` store),
+      // `validate_equiv_mem` on `base_block` missed `d` and spuriously reported
+      // `bv = true`. Restoring `d` into `[load_pos, cand_dst_death_pos)` restores
+      // `cv = false`, matching the absence of a `REG_EQUIV (mem ...)` note on `oid`.
+      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.SetDest().op == RtlOp::kReg &&
+          pat.SetSrc().op == RtlOp::kMem &&
+          !HasMatchingMemRegEquivNote(base_insn, pat.SetSrc(), stack_layout) &&
+          HasLoadEquivInvalidatorMovedIntoWindow(
+              oid, pat.SetSrc(), pat.SetDest().RegNo(), prologue_end, epilogue_begin, base_block,
+              cand_in_base, pos_in_cand, insn_info, facts_s2, mm, stack_layout,
+              excluded_prologue_orig_ids, allow_moved_store_load_equiv_invalidation)) {
+        continue;
+      }
+    }
+    return false;
+  }
+  for (const auto& [oid, cv] : cand_sum.mem_equiv_valid) {
+    if (!base_sum.mem_equiv_valid.contains(oid) && cv) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 bool PreservesPostReloadOrderSafety(absl::Span<const Insn> base_block,
@@ -7545,9 +7676,26 @@ bool PreservesPostReloadOrderSafety(absl::Span<const Insn> base_block,
   for (int pos = 0; pos < n; ++pos) {
     pos_in_cand[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])] = pos;
   }
-  for (int i = 0; i < prologue_end; ++i) {
-    if (pos_in_cand[static_cast<size_t>(i)] != i) {
-      return false;
+  // Preserve leading prologue prefix order (`0..prologue_end-1`): no non-prologue
+  // body instruction may move ahead of `prologue_end`, while genuine interleaved
+  // prologue instructions in `excluded_prologue_body_indices` (e.g. `< 4`-byte
+  // struct-arg shifts at `config/mips/mips.c:4976-4990` sunk past `sp -= tsize`
+  // by `sched2`) may be hoisted back ahead of `sp -= tsize`.
+  if (prologue_end > 0) {
+    int prev_pos = -1;
+    for (int i = 0; i < prologue_end; ++i) {
+      const int p = pos_in_cand[static_cast<size_t>(i)];
+      if (p <= prev_pos) {
+        return false;
+      }
+      prev_pos = p;
+    }
+    const int last_prol_pos = prev_pos;
+    for (int p = 0; p < last_prol_pos; ++p) {
+      const int orig = cand_in_base[static_cast<size_t>(p)];
+      if (orig >= prologue_end && !excluded_prologue_body_indices.contains(orig - prologue_end)) {
+        return false;
+      }
     }
   }
   for (int i = epilogue_begin; i < n; ++i) {
@@ -7563,17 +7711,37 @@ bool PreservesPostReloadOrderSafety(absl::Span<const Insn> base_block,
   //    enforces exact `pending_lists_length > 32` scheduling equivalence).
   const DepGraph base_graph =
       AnalyzeWithoutPendingListFlushCap(base_block, facts_s2, mm, Phase::kSched2);
+  absl::btree_set<int> sched1704_hoisted_insns;
   for (int cons = 0; cons < n; ++cons) {
     for (const Link& l : base_graph.log_links[static_cast<size_t>(cons)]) {
-      if (pos_in_cand[static_cast<size_t>(l.target)] >= pos_in_cand[static_cast<size_t>(cons)] &&
-          !IsPureSched1704CallArtifactEdge(base_block, base_graph, l.target, cons, mm)) {
-        return false;
+      if (pos_in_cand[static_cast<size_t>(l.target)] >= pos_in_cand[static_cast<size_t>(cons)]) {
+        if (!IsPureSched1704CallArtifactEdge(base_block, base_graph, l.target, cons, mm)) {
+          return false;
+        }
+        sched1704_hoisted_insns.insert(cons);
       }
     }
   }
 
   // 2. Preserve adjacent `hi`/`lo` (`64`/`65`) output-reload and stack/mtc1 reload
-  //    contiguity (`reload1.c:emit_reload_insns`).
+  //    contiguity (`reload1.c:6475-6493` `emit_reload_insns`). Sibling input reloads
+  //    feeding the same consumer may reorder contiguously in front of that consumer.
+  auto is_const_double_input_reload_for = [&](const Insn& r_insn, const Insn& c_insn) -> bool {
+    if (r_insn.kind != Insn::Kind::kInsn || c_insn.kind == Insn::Kind::kCall ||
+        !HasNoEquivOrEqualNotes(r_insn)) {
+      return false;
+    }
+    const RtlExpr& rp = r_insn.pn.pattern;
+    if (rp.op != RtlOp::kSet || rp.children.size() != 2 || rp.SetDest().op != RtlOp::kReg ||
+        rp.SetDest().flags.integrated || rp.SetSrc().op != RtlOp::kConstDouble) {
+      return false;
+    }
+    const int r = rp.SetDest().RegNo();
+    if (r < kMipsFpRegFirst || r > kMipsFpRegLast || !mm.CallUsed(r)) {
+      return false;
+    }
+    return InsnReadsHardRegSpan(c_insn, r, mm.HardRegNRegs(r, rp.SetDest().mode), mm);
+  };
   absl::btree_set<int> md_output_regs;
   for (int i = 0; i + 1 < n; ++i) {
     const RtlExpr& p2 = base_block[static_cast<size_t>(i + 1)].pn.pattern;
@@ -7594,7 +7762,23 @@ bool PreservesPostReloadOrderSafety(absl::Span<const Insn> base_block,
     if (IsAdjacentReloadContiguityPair(base_block[static_cast<size_t>(i)],
                                        base_block[static_cast<size_t>(i + 1)], mm, stack_layout) &&
         pos_in_cand[static_cast<size_t>(i + 1)] != pos_in_cand[static_cast<size_t>(i)] + 1) {
-      return false;
+      const bool second_is_output_spill =
+          (p2.op == RtlOp::kSet && p2.children.size() == 2 && p2.SetDest().op == RtlOp::kMem);
+      const int p_first = pos_in_cand[static_cast<size_t>(i)];
+      const int p_second = pos_in_cand[static_cast<size_t>(i + 1)];
+      if (second_is_output_spill || p_first >= p_second) {
+        return false;
+      }
+      for (int p = p_first + 1; p < p_second; ++p) {
+        const Insn& mid = base_block[static_cast<size_t>(cand_in_base[static_cast<size_t>(p)])];
+        const bool mid_is_sibling_input_reload =
+            IsAdjacentReloadContiguityPair(mid, base_block[static_cast<size_t>(i + 1)], mm,
+                                           stack_layout) ||
+            is_const_double_input_reload_for(mid, base_block[static_cast<size_t>(i + 1)]);
+        if (!mid_is_sibling_input_reload) {
+          return false;
+        }
+      }
     }
   }
 
@@ -7675,7 +7859,7 @@ bool PreservesPostReloadOrderSafety(absl::Span<const Insn> base_block,
   }
 
   // 4. Preserve hard-register live-at-entry, call crossings (`caller-save.c`), exact
-  //    `local-alloc.c:540-603, 990-1055` (`validate_equiv_mem`) status, and monotonic
+  //    `local-alloc.c:540-602, 990-1055` (`validate_equiv_mem`) status, and monotonic
   //    copy-tie / `hi`-`lo` allocation-order interferences (`global.c:962-985`,
   //    `local-alloc.c:1399, 2158-2181`).
   std::vector<int> base_ids(static_cast<size_t>(n));
@@ -7701,115 +7885,39 @@ bool PreservesPostReloadOrderSafety(absl::Span<const Insn> base_block,
     return false;
   }
   if (base_sum.call_crossing_regs != cand_sum.call_crossing_regs) {
-    return false;
+    for (int r : cand_sum.call_crossing_regs) {
+      if (!base_sum.call_crossing_regs.contains(r)) {
+        return false;
+      }
+    }
+    for (int r : base_sum.call_crossing_regs) {
+      if (cand_sum.call_crossing_regs.contains(r)) {
+        continue;
+      }
+      bool explained_by_1704_hoist = false;
+      if (!mm.CallUsed(r)) {
+        for (int u : sched1704_hoisted_insns) {
+          if (insn_info[static_cast<size_t>(u)].reads.contains(r)) {
+            explained_by_1704_hoist = true;
+            break;
+          }
+        }
+      }
+      if (!explained_by_1704_hoist) {
+        return false;
+      }
+    }
   }
   // When `allow_pure_reader_reg_dead_transfer` is true (Stage 0 discovery probe),
   // defer `mem_equiv_valid` verification until after the pure-reader `REG_DEAD`
   // transfers are applied (where `PreservesPostReloadOrderSafety(..., false)`
   // enforces strict `mem_equiv_valid` consistency on the transferred notes).
   if (!allow_pure_reader_reg_dead_transfer &&
-      base_sum.mem_equiv_valid != cand_sum.mem_equiv_valid) {
-    for (const auto& [oid, bv] : base_sum.mem_equiv_valid) {
-      const auto cit = cand_sum.mem_equiv_valid.find(oid);
-      const bool cv = (cit != cand_sum.mem_equiv_valid.end()) && cit->second;
-      if (bv == cv) {
-        continue;
-      }
-      // `local-alloc.c:990-1000, 1049-1055`: if a `MEM` load (or the initializing
-      // insn of a dying `MEM` store) already carries a matching `REG_EQUIV` note
-      // from pre-`sched2` `update_equiv_regs`, transitioning `validate_equiv_mem`
-      // from `false` (broken by `sched2` reordering) back to `true` restores the
-      // exact pre-`sched2` equivalence condition.
-      if (!bv && cv) {
-        const Insn& base_insn = base_block[static_cast<size_t>(oid)];
-        const RtlExpr& pat = base_insn.pn.pattern;
-        if (pat.op == RtlOp::kSet && pat.children.size() == 2) {
-          if (pat.SetDest().op == RtlOp::kReg && pat.SetSrc().op == RtlOp::kMem &&
-              HasMatchingMemRegEquivNote(base_insn, pat.SetSrc(), stack_layout)) {
-            continue;
-          }
-          if (pat.SetDest().op == RtlOp::kMem && pat.SetSrc().op == RtlOp::kReg &&
-              !pat.SetSrc().IsArgPointerReg()) {
-            const int store_pos = pos_in_cand[static_cast<size_t>(oid)];
-            const int init_pos =
-                FindUniqueInitPosForStoreInSeq(cand_seq, store_pos, pat.SetSrc().RegNo(), mm);
-            if (init_pos >= 0 && HasMatchingMemRegEquivNote(cand_seq[static_cast<size_t>(init_pos)],
-                                                            pat.SetDest(), stack_layout)) {
-              continue;
-            }
-          }
-        }
-      }
-      // Symmetric `local-alloc.c:540-603, 990-1000` (`validate_equiv_mem`) case:
-      // when `sched2` moved a non-dying store `oid` `(set (mem M) (reg r))` AFTER
-      // `r`'s true death instruction `d < oid`, `validate_equiv_mem` on `base_block`
-      // stopped scanning at `d` and spuriously reported `bv = true`. Moving `oid`
-      // back ahead of `d` (`pos_in_cand[oid] < pos_in_cand[d]`) restores `cv = false`,
-      // matching the absence of a `REG_EQUIV (mem M)` note on `r`'s initializer.
-      if (bv && !cv) {
-        const Insn& base_insn = base_block[static_cast<size_t>(oid)];
-        const RtlExpr& pat = base_insn.pn.pattern;
-        if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.SetDest().op == RtlOp::kMem &&
-            pat.SetSrc().op == RtlOp::kReg && !pat.SetSrc().IsArgPointerReg()) {
-          const int r = pat.SetSrc().RegNo();
-          const int store_pos = pos_in_cand[static_cast<size_t>(oid)];
-          const int init_pos = FindUniqueInitPosForStoreInSeq(cand_seq, store_pos, r, mm);
-          if (init_pos >= 0 && !HasMatchingMemRegEquivNote(cand_seq[static_cast<size_t>(init_pos)],
-                                                           pat.SetDest(), stack_layout)) {
-            if (!HasRegDeadNoteCovering(base_insn.pn.reg_notes, r, mm)) {
-              bool moved_ahead_of_death = false;
-              for (int d = oid - 1; d >= prologue_end; --d) {
-                if (insn_info[static_cast<size_t>(d)].deaths.contains(r) &&
-                    pos_in_cand[static_cast<size_t>(d)] > store_pos) {
-                  moved_ahead_of_death = true;
-                  break;
-                }
-                if (insn_info[static_cast<size_t>(d)].defs.contains(r)) {
-                  break;
-                }
-              }
-              if (moved_ahead_of_death) {
-                continue;
-              }
-            }
-            // Symmetric `local-alloc.c:540-603, 990-1000` (`validate_equiv_mem`,
-            // `memref_used_between_p`, `update_equiv_regs`) store case: when
-            // `sched2` moved an address-base write/death, call, or overlapping
-            // `MEM` access out of `[init, store)`, `base_block` spuriously saw
-            // `bv = true`. Moving it back into `[init_pos, store_pos)` restores
-            // `cv = false`, matching the absence of `REG_EQUIV` on `init_pos`.
-            if (HasStoreEquivInvalidatorMovedIntoWindow(oid, init_pos, pat.SetDest(), prologue_end,
-                                                        epilogue_begin, base_block, cand_in_base,
-                                                        pos_in_cand, insn_info, facts_s2, mm,
-                                                        stack_layout, excluded_prologue_orig_ids)) {
-              continue;
-            }
-          }
-        }
-        // Symmetric `local-alloc.c:540-603, 1049-1055` (`validate_equiv_mem`,
-        // `update_equiv_regs`) load case: when `sched2` hoisted a `(REG_DEAD base_r)`
-        // insn `d` ahead of `oid` or hoisted `REG_DEAD dst_r` ahead of an invalidator
-        // `d` (base-reg write/death, non-const call, or aliasing `MEM` store),
-        // `validate_equiv_mem` on `base_block` missed `d` and spuriously reported
-        // `bv = true`. Restoring `d` into `[load_pos, cand_dst_death_pos)` restores
-        // `cv = false`, matching the absence of a `REG_EQUIV (mem ...)` note on `oid`.
-        if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.SetDest().op == RtlOp::kReg &&
-            pat.SetSrc().op == RtlOp::kMem &&
-            !HasMatchingMemRegEquivNote(base_insn, pat.SetSrc(), stack_layout) &&
-            HasLoadEquivInvalidatorMovedIntoWindow(
-                oid, pat.SetSrc(), pat.SetDest().RegNo(), prologue_end, epilogue_begin, base_block,
-                cand_in_base, pos_in_cand, insn_info, facts_s2, mm, stack_layout,
-                excluded_prologue_orig_ids, allow_moved_store_load_equiv_invalidation)) {
-          continue;
-        }
-      }
-      return false;
-    }
-    for (const auto& [oid, cv] : cand_sum.mem_equiv_valid) {
-      if (!base_sum.mem_equiv_valid.contains(oid) && cv) {
-        return false;
-      }
-    }
+      !PreservesMemEquivValidity(base_block, cand_seq, cand_in_base, pos_in_cand, prologue_end,
+                                 epilogue_begin, base_sum, cand_sum, insn_info, facts_s2, mm,
+                                 stack_layout, excluded_prologue_orig_ids,
+                                 allow_moved_store_load_equiv_invalidation)) {
+    return false;
   }
   // Adding an interference between distinct hard registers `a != b` preserves coloring
   // validity; only dropping an interference `(a, b)` can trigger copy-tie coalescing

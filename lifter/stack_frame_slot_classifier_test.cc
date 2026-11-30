@@ -7,6 +7,7 @@
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
+#include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 #include "gtest/gtest.h"
 
@@ -281,6 +282,94 @@ TEST(StackFrameSlotClassifierTest, PreAlterRegPseudoAndFlaggedHardWebAndMipsOver
       ClassifyCallerSavePairsAcrossCfg(conflict_blocks, pre_opts);
   EXPECT_TRUE(conflicted.had_bound_conflict);
   EXPECT_TRUE(conflicted.hr_slot_bounds.empty());
+}
+
+TEST(StackFrameSlotClassifierTest, PostReloadFrameSlotsPartitionsZonesAndRejectsInvalidBuckets) {
+  // Positive: O32 frame (`$sp -= 88`) with exhausted callee-saved GPRs (`$s0..$s7`, `$30`)
+  // and FPRs (`$f20..$f30`), Zone-1 big-endian SI spill at `sp+20` (`bk=16, sz=4`),
+  // Zone-2 caller-saves (`$t0` @ `sp+24`, `$t1` @ `sp+28`) bracketing a call,
+  // Zone-3 big-endian SI spill at `sp+36` (`bk=32, sz=4`) and DF spill at `sp+40`,
+  // and block-0 prologue saves starting at `sp+48`.
+  RtlControlFlowGraph cfg;
+  cfg.sideband.outgoing_args_size = 16;
+  cfg.sideband.frame_size_bytes = 32;
+  cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+  cfg.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+
+  const std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+      {
+          MustParsePn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -88)))"),
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 16 s0))"),
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 31 ra))"),
+          // Zone-1 SI spill store & load at `sp+20` (`16 + (8 - 4)`).
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 2 v0))"),
+          // Zone-2 caller-saves (`$t0 @ 24`, `$t1 @ 28`) across call.
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 8 t0))"),
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 9 t1))"),
+          // Zone-3 SI spill store at `sp+36` and DF spill store at `sp+40`.
+          MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 3 v1))"),
+          MustParsePn("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DF 32 $f0))"),
+          MustParsePn("(call (mem:QI (symbol_ref:SI (\"callee\"))) (const_int 16))"),
+          MustParsePn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))"),
+          MustParsePn("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))"),
+          MustParsePn("(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))"),
+          MustParsePn("(set (reg:SI 11 t3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))"),
+          MustParsePn("(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))))"),
+      },
+  };
+
+  const PostReloadFrameSlotClassification cls =
+      ClassifyPostReloadFrameSlots(cfg, blocks, /*gp64=*/false, /*fp64=*/false);
+  EXPECT_EQ(cls.min_prologue_save_off, 48);
+  EXPECT_EQ(cls.caller_save_offsets, absl::btree_set<int64_t>({24, 28}));
+  EXPECT_EQ(cls.proven_reload_spill_offsets, absl::btree_set<int64_t>({20, 36, 40}));
+  EXPECT_EQ(cls.caller_save_classification.hr_slot_bounds.size(), 2u);
+
+  // Positive 2: Exhausted-bank big-endian `align == -1` spill slot (`sp+20`) that
+  // happens to reuse the same temporary reg (`$v0`) across a call is still classified
+  // as a Zone-1 spill slot (not caller-save) when `$v0` was neither read before the
+  // store nor live-in (`function.c:682-704`, `reload1.c:663`).
+  std::vector<std::vector<RtlPatternAndNotes>> same_reg_spill = blocks;
+  same_reg_spill[0][11] =
+      MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
+  const PostReloadFrameSlotClassification disambiguated =
+      ClassifyPostReloadFrameSlots(cfg, same_reg_spill, /*gp64=*/false, /*fp64=*/false);
+  EXPECT_EQ(disambiguated.caller_save_offsets, absl::btree_set<int64_t>({24, 28}));
+  EXPECT_EQ(disambiguated.proven_reload_spill_offsets, absl::btree_set<int64_t>({20, 36, 40}));
+
+  // Negative 1: When callee-saved GPRs and FPRs are NOT exhausted, Zone-1/Zone-3
+  // slots are NOT proven reload spill slots while Zone-2 caller-saves still match.
+  RtlControlFlowGraph non_exhausted_cfg = cfg;
+  non_exhausted_cfg.sideband.saved_gpr_regnos = {16, 31};
+  non_exhausted_cfg.sideband.saved_fpr_regnos = {};
+  const PostReloadFrameSlotClassification non_exhausted =
+      ClassifyPostReloadFrameSlots(non_exhausted_cfg, blocks, /*gp64=*/false, /*fp64=*/false);
+  EXPECT_EQ(non_exhausted.caller_save_offsets, absl::btree_set<int64_t>({24, 28}));
+  EXPECT_TRUE(non_exhausted.proven_reload_spill_offsets.empty());
+
+  // Negative 2: Address-escaped stack slot (`(plus sp 20)` outside `MEM`) invalidates
+  // the Zone-1 bucket `[16, 24)` while leaving Zone-2 and Zone-3 intact.
+  std::vector<std::vector<RtlPatternAndNotes>> escaped_blocks = blocks;
+  escaped_blocks[0].push_back(
+      MustParsePn("(set (reg:SI 4 a0) (plus:SI (reg:SI 29 sp) (const_int 20)))"));
+  const PostReloadFrameSlotClassification escaped =
+      ClassifyPostReloadFrameSlots(cfg, escaped_blocks, /*gp64=*/false, /*fp64=*/false);
+  EXPECT_EQ(escaped.caller_save_offsets, absl::btree_set<int64_t>({24, 28}));
+  EXPECT_EQ(escaped.proven_reload_spill_offsets, absl::btree_set<int64_t>({36, 40}));
+
+  // Negative 3: Non-monotonic caller-save layout (`$t1 @ 24`, `$t0 @ 28`) rejects caller-saves.
+  std::vector<std::vector<RtlPatternAndNotes>> non_mono_blocks = blocks;
+  non_mono_blocks[0][4] =
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 9 t1))");
+  non_mono_blocks[0][5] =
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 8 t0))");
+  non_mono_blocks[0][9] =
+      MustParsePn("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+  non_mono_blocks[0][10] =
+      MustParsePn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+  const PostReloadFrameSlotClassification non_mono =
+      ClassifyPostReloadFrameSlots(cfg, non_mono_blocks, /*gp64=*/false, /*fp64=*/false);
+  EXPECT_TRUE(non_mono.caller_save_offsets.empty());
 }
 
 }  // namespace

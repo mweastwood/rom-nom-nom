@@ -1071,7 +1071,8 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
   if (folded_multi_insn && !gp64) {
     StripNewlyFoldedEarlyclobberDiOutputReloadDeadNotes(is_newly_folded, cfg);
   }
-  NormalizePostReloadHardRegNotes(cfg, profile);
+  NormalizePostReloadHardRegNotes(cfg, profile,
+                                  /*strip_jump2_consumed_deaths=*/!folded_multi_insn);
   if (folded_multi_insn) {
     if (flags.opt_level > 0) {
       RestoreNoConflictExtendClobbers(cfg, gp64, fp64, flags.RunsSched2());
@@ -1087,8 +1088,13 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
       if (flags.RunsSched2()) {
         sched_model::AttributeSched2PureReaderRegDeadNotes(cfg, profile);
       }
+      // Mirrors `toplev.c:3117` -> `toplev.c:3140-3142`: run `jump2` death
+      // stripping (`jump.c:427-463`) strictly once after `sched2` attribution.
+      StripJump2NoopMoveConsumedDeaths(cfg, profile);
       CanonicalizeCfgLivenessNoteOrder(cfg, profile, /*sched_note_order=*/true,
                                        /*reload_completed=*/true);
+    } else {
+      StripJump2NoopMoveConsumedDeaths(cfg, profile);
     }
   }
 

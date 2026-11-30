@@ -44,7 +44,8 @@ void ReconstructMissingCallFusage(RtlControlFlowGraph* cfg, const CompilationPro
 //      `basic_block_live_at_start` empty and suppresses `REG_DEAD`/`REG_UNUSED`
 //      notes.
 void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
-                                                   const CompilationProfile& profile);
+                                                   const CompilationProfile& profile,
+                                                   bool strip_jump2_consumed_deaths = true);
 
 // Recomputes `cfg->sideband.basic_block_live_at_start` for a post-reload
 // (`cfg->pass > RtlPassKind::kGreg`, no pseudo-registers) CFG under `profile`
@@ -68,7 +69,14 @@ void ResolvePostReloadConstZeroRegDeadNotes(RtlControlFlowGraph* cfg);
 // unpacked post-reload CFG (e.g. after `InvertFillSimpleDelaySlots` folds
 // delay-slot-split multi-insn idioms at `-O1` where `sched2` does not run)
 // back to `.09.greg` / pre-`dbr_schedule` invariants.
-void NormalizePostReloadHardRegNotes(RtlControlFlowGraph* cfg, const CompilationProfile& profile);
+void NormalizePostReloadHardRegNotes(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                     bool strip_jump2_consumed_deaths = true);
+
+// Strips `REG_DEAD` notes consumed by subsequent same-run register-to-register
+// moves during `jump2` (`toplev.c:3140-3142`, `jump.c:427-463`). Must be called
+// strictly once per CFG after `sched2` pure-reader `REG_DEAD` attribution when
+// `strip_jump2_consumed_deaths = false` was passed earlier.
+void StripJump2NoopMoveConsumedDeaths(RtlControlFlowGraph* cfg, const CompilationProfile& profile);
 
 // Refreshes `update_equiv_regs`-synthesized `(expr_list:REG_EQUIV (mem ...) ...)`
 // notes on a post-reload CFG after final Stage 0 / Stage 1 `MEM` flag (`mem/u`,

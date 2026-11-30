@@ -14,23 +14,10 @@ namespace rom_nom_nom::lifter {
 // noop self-moves at the `jump2` boundary.
 void RestoreJump2DeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile& profile);
 
-// Restores non-block-end post-reload noop self-moves `(set r r)` (and shared
-// return-register moves) deleted by `sched2` (`sched.c:schedule_block` when
-// `reload_completed != 0` and `prev_nonnote_insn` precedes `basic_block_end[b]`).
-void RestoreSched2DeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile& profile);
-
-// Restores post-reload noop self-moves `(set r r)` deleted by `sched2` prior to
-// `schedule_block` (`sched.c:schedule_insns`), including multi-cycle entry
-// blocks and pre-call argument self-moves in non-entry blocks.
-void RestoreSched2PreScheduleDeletedNoopMoves(RtlControlFlowGraph* cfg,
-                                              const CompilationProfile& profile);
-
 // Read-only query returning the hard-register numbers of entry-block (`B0`)
-// incoming ABI parameter self-moves `(set (reg:M hr) (reg:M hr))` that
-// `RestoreJump2DeletedNoopMoves` / `RestoreSched2DeletedNoopMoves` /
-// `RestoreSched2PreScheduleDeletedNoopMoves` will restore for `cfg` under
-// `profile`. Used by Stage 1 and Stage 3 `sched1` projection so `reg_n_sets`
-// stays 100% aligned with Stage 4/5 `assign_parms` pseudo recovery.
+// incoming ABI parameter self-moves `(set (reg:M hr) (reg:M hr))` restored
+// for `cfg` under `profile`. Retained for Stage 1 until Phase 6 migrates Stage 1
+// off `:post_reload_noop_moves`.
 std::vector<int> PredictRestoredEntryArgSelfMoveRegs(const RtlControlFlowGraph& cfg,
                                                      const CompilationProfile& profile);
 

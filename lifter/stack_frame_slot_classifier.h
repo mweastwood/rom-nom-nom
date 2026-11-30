@@ -150,6 +150,22 @@ CallerSaveCfgClassification ClassifyCallerSavePairsAcrossCfg(
     const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
     const CallerSaveMatchOptions& options);
 
+// Deterministic post-reload MIPS stack-frame partition (`config/mips/mips.c:4587, 4891`,
+// `caller-save.c:249-340, 349-509, 646-770`, `reload1.c:663, 1446, 2352, 2384`,
+// `function.c:676-704`): separates block-0 prologue save area (`>= min_prologue_save_off`),
+// Zone-2 `caller-save` save-area offsets, and Zone-1/Zone-3 8-byte aligned big-endian
+// `alter_reg` reload spill-slot offsets (`off == bk + (8 - sz)`).
+struct PostReloadFrameSlotClassification {
+  int min_prologue_save_off = 0;
+  absl::btree_set<int64_t> caller_save_offsets;
+  absl::btree_set<int64_t> proven_reload_spill_offsets;
+  CallerSaveCfgClassification caller_save_classification;
+};
+
+PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks, bool gp64, bool fp64);
+
 }  // namespace rom_nom_nom::lifter
 
 #endif  // ROM_NOM_NOM_LIFTER_STACK_FRAME_SLOT_CLASSIFIER_H_

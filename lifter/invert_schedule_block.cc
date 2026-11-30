@@ -13,18 +13,18 @@
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
-#include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/types/span.h"
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 #include "lifter/mips_idiom_utils.h"
-#include "lifter/post_reload_noop_moves.h"
+#include "lifter/mips_reg_alloc_common.h"
+#include "lifter/post_reload_noop_move_model.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
 #include "lifter/sched_post_reload_projection.h"
+#include "lifter/stack_frame_slot_classifier.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -56,7 +56,7 @@ int HardRegSpanCount(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
 }
 
 void InsertRegSpan(int regno, RtlMachineMode mode, bool gp64, bool fp64,
-                   absl::flat_hash_set<int>* set) {
+                   absl::btree_set<int>* set) {
   if (regno < 0) {
     return;
   }
@@ -64,11 +64,6 @@ void InsertRegSpan(int regno, RtlMachineMode mode, bool gp64, bool fp64,
   for (int i = 0; i < count; ++i) {
     set->insert(regno + i);
   }
-}
-
-bool IsReturnInternalExpr(const RtlExpr& pat) {
-  return pat.op == RtlOp::kParallel && !pat.children.empty() &&
-         pat.children[0].op == RtlOp::kReturn;
 }
 
 bool ContainsUnknownOrMalformedOp(const RtlExpr& expr, size_t num_blocks,
@@ -217,7 +212,7 @@ bool ValidateScheduledCfg(const RtlControlFlowGraph& cfg) {
 }
 
 void CollectReadRegsFromExpr(const RtlExpr& expr, bool gp64, bool fp64,
-                             absl::flat_hash_set<int>* reads) {
+                             absl::btree_set<int>* reads) {
   if (expr.op == RtlOp::kReg) {
     InsertRegSpan(expr.RegNo(), expr.mode, gp64, fp64, reads);
     return;
@@ -232,8 +227,8 @@ void CollectReadRegsFromExpr(const RtlExpr& expr, bool gp64, bool fp64,
 }
 
 void CollectReadWriteAndMemFromDestination(const RtlExpr& dst, bool gp64, bool fp64,
-                                           absl::flat_hash_set<int>* reads,
-                                           absl::flat_hash_set<int>* writes, bool* writes_mem,
+                                           absl::btree_set<int>* reads,
+                                           absl::btree_set<int>* writes, bool* writes_mem,
                                            bool* has_side_effects) {
   const RtlExpr* cur = &dst;
   while (cur->op == RtlOp::kSubreg || cur->op == RtlOp::kStrictLowPart ||
@@ -263,7 +258,7 @@ void CollectReadWriteAndMemFromDestination(const RtlExpr& dst, bool gp64, bool f
   }
 }
 
-void AnalyzeSourceExpr(const RtlExpr& expr, bool gp64, bool fp64, absl::flat_hash_set<int>* reads,
+void AnalyzeSourceExpr(const RtlExpr& expr, bool gp64, bool fp64, absl::btree_set<int>* reads,
                        bool* reads_mem, bool* has_side_effects) {
   if (expr.op == RtlOp::kMem) {
     *reads_mem = true;
@@ -288,8 +283,8 @@ void AnalyzeSourceExpr(const RtlExpr& expr, bool gp64, bool fp64, absl::flat_has
 struct ParsedBlockInsn {
   RtlPatternAndNotes parsed;
   std::optional<RtlInsn> orig_rtl_insn;
-  absl::flat_hash_set<int> read_regs;
-  absl::flat_hash_set<int> write_regs;
+  absl::btree_set<int> read_regs;
+  absl::btree_set<int> write_regs;
   bool reads_mem = false;
   bool writes_mem = false;
   bool has_side_effects = false;
@@ -341,7 +336,7 @@ ParsedBlockInsn BuildParsedBlockInsn(RtlPatternAndNotes parsed, bool gp64, bool 
 bool FusageListReadsReg(absl::Span<const RtlExpr> call_fusage, int regno, bool gp64, bool fp64) {
   for (const RtlExpr& usage_elem : call_fusage) {
     if (usage_elem.op == RtlOp::kUse) {
-      absl::flat_hash_set<int> fusage_reads;
+      absl::btree_set<int> fusage_reads;
       CollectReadRegsFromExpr(usage_elem, gp64, fp64, &fusage_reads);
       if (fusage_reads.contains(regno)) {
         return true;
@@ -364,98 +359,6 @@ bool CallInsnReadsArgReg(const ParsedBlockInsn& call_insn, int regno, bool gp64,
   return false;
 }
 
-bool CallInsnSetsReturnReg(const ParsedBlockInsn& call_insn, int regno, bool gp64, bool fp64) {
-  absl::flat_hash_set<int> ret_regs;
-  auto collect_set_dest = [&](const RtlExpr& stmt) {
-    if (stmt.op == RtlOp::kSet && stmt.children.size() == 2) {
-      const RtlExpr* dst = &stmt.children[0];
-      while (dst->op == RtlOp::kSubreg && !dst->children.empty()) {
-        dst = &dst->children[0];
-      }
-      if (dst->op == RtlOp::kReg) {
-        InsertRegSpan(dst->RegNo(), dst->mode, gp64, fp64, &ret_regs);
-      }
-    }
-  };
-  const RtlExpr& pat = call_insn.parsed.pattern;
-  if (pat.op == RtlOp::kParallel) {
-    for (const RtlExpr& elem : pat.children) {
-      collect_set_dest(elem);
-    }
-  } else {
-    collect_set_dest(pat);
-  }
-  return ret_regs.contains(regno);
-}
-
-// Returns true if `insn` is a single-set non-volatile memory load into a scalar
-// integer or floating-point register `out_dest_regno` (not `$sp` or `$fp`).
-bool IsSchedulableLoadInsn(const ParsedBlockInsn& insn, int* out_dest_regno) {
-  if (insn.has_side_effects || insn.writes_mem || !insn.reads_mem) {
-    return false;
-  }
-  const RtlExpr& pat = insn.parsed.pattern;
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  if (dst.op != RtlOp::kReg) {
-    return false;
-  }
-  const int dst_regno = dst.RegNo();
-  if (dst_regno < 0 || dst_regno == kMipsSpRegno || dst_regno == kMipsFpRegno ||
-      (dst_regno >= kMipsHiRegno && dst_regno <= kMipsAccumRegno)) {
-    return false;
-  }
-  const RtlExpr* src = &pat.children[1];
-  if ((src->op == RtlOp::kSignExtend || src->op == RtlOp::kZeroExtend) &&
-      src->children.size() == 1) {
-    src = &src->children[0];
-  }
-  if (src->op != RtlOp::kMem || src->flags.volatil || src->children.size() != 1) {
-    return false;
-  }
-  *out_dest_regno = dst_regno;
-  return true;
-}
-
-bool IsDirectSymbolLoadInsn(const ParsedBlockInsn& insn) {
-  const RtlExpr& pat = insn.parsed.pattern;
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr* src = &pat.children[1];
-  if ((src->op == RtlOp::kSignExtend || src->op == RtlOp::kZeroExtend) &&
-      src->children.size() == 1) {
-    src = &src->children[0];
-  }
-  if (src->op != RtlOp::kMem || src->children.size() != 1) {
-    return false;
-  }
-  const RtlExpr& addr = src->children[0];
-  return addr.op == RtlOp::kSymbolRef || addr.op == RtlOp::kConst;
-}
-
-bool IsConstIntMoveInsn(const ParsedBlockInsn& insn) {
-  const RtlExpr& pat = insn.parsed.pattern;
-  return pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kReg &&
-         pat.children[1].op == RtlOp::kConstInt;
-}
-
-bool IsCalleeSavedMipsHardReg(int regno) {
-  return (regno >= kMipsFirstCalleeSavedGpr && regno <= kMipsLastCalleeSavedGpr) ||
-         regno == kMipsFpRegno || (regno >= kMipsFirstCalleeSavedFpr && regno <= kMipsLastFpr);
-}
-
-// Checks `mips.c:large_int(val)`: true when `(val & 0xffff0000) != 0`,
-// `(val & 0xffff0000) != 0xffff0000`, and `(val & 0x0000ffff) != 0`.
-bool IsMipsLargeInt(int64_t val) {
-  const uint32_t u32 = static_cast<uint32_t>(val);
-  const uint32_t high = u32 & 0xffff0000u;
-  const uint32_t low = u32 & 0x0000ffffu;
-  return high != 0u && high != 0xffff0000u && low != 0u;
-}
-
 bool HasRegDeadNoteFor(const ParsedBlockInsn& insn, int regno) {
   for (const RtlRegNote& note : insn.parsed.reg_notes) {
     if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kReg &&
@@ -466,145 +369,9 @@ bool HasRegDeadNoteFor(const ParsedBlockInsn& insn, int regno) {
   return false;
 }
 
-bool IsSingleCycleIntAluExpr(const RtlExpr& expr) {
-  switch (expr.op) {
-    case RtlOp::kReg: {
-      const int r = expr.RegNo();
-      // FPRs (`32..63`) and HI/LO (`64..66`) have multi-cycle `xfer`/`hilo`
-      // latencies in `mips.md`.
-      return r >= 0 && (r < kMipsFirstFpr || r > kMipsAccumRegno);
-    }
-    case RtlOp::kSubreg:
-      return !expr.children.empty() && IsSingleCycleIntAluExpr(expr.children[0]);
-    case RtlOp::kConstInt:
-      return !IsMipsLargeInt(expr.int_val);
-    case RtlOp::kSymbolRef:
-    case RtlOp::kLabelRef:
-    case RtlOp::kConst:
-    case RtlOp::kHigh:
-      return true;
-    case RtlOp::kLoSum:
-    case RtlOp::kPlus:
-    case RtlOp::kMinus:
-    case RtlOp::kAnd:
-    case RtlOp::kIor:
-    case RtlOp::kXor:
-    case RtlOp::kNot:
-    case RtlOp::kNeg:
-    case RtlOp::kAshift:
-    case RtlOp::kAshiftrt:
-    case RtlOp::kLshiftrt:
-    case RtlOp::kSignExtend:
-    case RtlOp::kZeroExtend:
-    case RtlOp::kTruncate:
-    case RtlOp::kEq:
-    case RtlOp::kNe:
-    case RtlOp::kLt:
-    case RtlOp::kLe:
-    case RtlOp::kGt:
-    case RtlOp::kGe:
-    case RtlOp::kLtu:
-    case RtlOp::kLeu:
-    case RtlOp::kGtu:
-    case RtlOp::kGeu: {
-      if (expr.mode == RtlMachineMode::kSf || expr.mode == RtlMachineMode::kDf ||
-          expr.mode == RtlMachineMode::kDi) {
-        return false;
-      }
-      for (const RtlExpr& child : expr.children) {
-        if (!IsSingleCycleIntAluExpr(child)) {
-          return false;
-        }
-      }
-      return true;
-    }
-    default:
-      return false;
-  }
-}
-
-// Returns true if `insn` is a single-set 1-cycle integer ALU or register-move
-// instruction writing `out_dest_regno` (not `$sp`).
-bool IsSingleCycleIntAluInsn(const ParsedBlockInsn& insn, int* out_dest_regno) {
-  if (insn.has_side_effects || insn.reads_mem || insn.writes_mem) {
-    return false;
-  }
-  const RtlExpr& pat = insn.parsed.pattern;
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  if (dst.op != RtlOp::kReg || dst.mode == RtlMachineMode::kDi || dst.mode == RtlMachineMode::kSf ||
-      dst.mode == RtlMachineMode::kDf) {
-    return false;
-  }
-  const int dst_regno = dst.RegNo();
-  if (dst_regno < 0 || dst_regno == kMipsSpRegno ||
-      (dst_regno >= kMipsFirstFpr && dst_regno <= kMipsAccumRegno)) {
-    return false;
-  }
-  if (!IsSingleCycleIntAluExpr(pat.children[1])) {
-    return false;
-  }
-  *out_dest_regno = dst_regno;
-  return true;
-}
-
-bool SetsAreDisjoint(const absl::flat_hash_set<int>& a, const absl::flat_hash_set<int>& b) {
+bool SetsAreDisjoint(const absl::btree_set<int>& a, const absl::btree_set<int>& b) {
   for (int x : a) {
     if (b.contains(x)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool IsRealConsumerInsn(const ParsedBlockInsn& insn) {
-  const RtlOp op = insn.parsed.pattern.op;
-  if (op == RtlOp::kUse || op == RtlOp::kClobber || op == RtlOp::kReturn ||
-      IsReturnInternalExpr(insn.parsed.pattern) || op == RtlOp::kNote || op == RtlOp::kCodeLabel ||
-      op == RtlOp::kBarrier || op == RtlOp::kSequence || op == RtlOp::kCall) {
-    return false;
-  }
-  if (op == RtlOp::kSet && !insn.parsed.pattern.children.empty() &&
-      insn.parsed.pattern.children[0].op == RtlOp::kPc) {
-    return false;
-  }
-  return true;
-}
-
-// Verifies that no instruction after `consumer_idx` in `insns` has a
-// `sched_analyze` dependence (`LOG_LINKS` edge) directly to `load_insn` or
-// `alu_insn` that would keep `INSN_REF_COUNT` nonzero when `insns[consumer_idx]`
-// is scheduled in reverse order.
-bool HasNoLaterDirectDependents(absl::Span<const ParsedBlockInsn> insns, size_t consumer_idx,
-                                const ParsedBlockInsn& load_insn, int load_regno,
-                                const ParsedBlockInsn& alu_insn, int alu_regno) {
-  const ParsedBlockInsn& consumer = insns[consumer_idx];
-  const bool load_redefined_at_consumer = consumer.write_regs.contains(load_regno);
-  const bool alu_redefined_at_consumer = consumer.write_regs.contains(alu_regno);
-
-  for (size_t k = consumer_idx + 1; k < insns.size(); ++k) {
-    const ParsedBlockInsn& later = insns[k];
-    if (later.writes_mem || later.has_side_effects) {
-      const RtlOp op = later.parsed.pattern.op;
-      const bool is_pc_set = op == RtlOp::kSet && !later.parsed.pattern.children.empty() &&
-                             later.parsed.pattern.children[0].op == RtlOp::kPc;
-      if (op != RtlOp::kUse && op != RtlOp::kReturn &&
-          !IsReturnInternalExpr(later.parsed.pattern) && !is_pc_set) {
-        return false;
-      }
-    }
-    if (!load_redefined_at_consumer && later.read_regs.contains(load_regno)) {
-      return false;
-    }
-    if (!alu_redefined_at_consumer && later.read_regs.contains(alu_regno)) {
-      return false;
-    }
-    if (!SetsAreDisjoint(later.write_regs, load_insn.read_regs) ||
-        !SetsAreDisjoint(later.write_regs, load_insn.write_regs) ||
-        !SetsAreDisjoint(later.write_regs, alu_insn.read_regs) ||
-        !SetsAreDisjoint(later.write_regs, alu_insn.write_regs)) {
       return false;
     }
   }
@@ -621,1515 +388,6 @@ bool IsCallExpr(const RtlExpr& pat) {
     }
   }
   return false;
-}
-
-bool IsSimpleRegMemStoreInsn(const ParsedBlockInsn& insn, int* out_src_regno) {
-  if (insn.has_side_effects || insn.reads_mem || !insn.writes_mem) {
-    return false;
-  }
-  const RtlExpr& pat = insn.parsed.pattern;
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  if (dst.op != RtlOp::kMem || dst.flags.volatil || dst.children.size() != 1 ||
-      src.op != RtlOp::kReg) {
-    return false;
-  }
-  *out_src_regno = src.RegNo();
-  return *out_src_regno >= 0;
-}
-
-bool IsMultiCycleFpAluInsn(const ParsedBlockInsn& insn, int* out_dst_regno) {
-  if (insn.has_side_effects || insn.reads_mem || insn.writes_mem) {
-    return false;
-  }
-  const RtlExpr& pat = insn.parsed.pattern;
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  if (dst.op != RtlOp::kReg ||
-      (dst.mode != RtlMachineMode::kSf && dst.mode != RtlMachineMode::kDf)) {
-    return false;
-  }
-  switch (src.op) {
-    case RtlOp::kPlus:
-    case RtlOp::kMinus:
-    case RtlOp::kMult:
-    case RtlOp::kDiv:
-    case RtlOp::kNeg:
-    case RtlOp::kAbs:
-    case RtlOp::kSqrt:
-      break;
-    default:
-      return false;
-  }
-  *out_dst_regno = dst.RegNo();
-  return *out_dst_regno >= 0;
-}
-
-// Reverses `schedule_block` hoisting/interleaving of multi-cycle FP arithmetic
-// producers and outgoing call-argument 1-cycle ALU setup instructions across
-// memory stores preceding a `CALL_INSN` (covering both R4000 full hoisting
-// ahead of all stores and R3000/-mips1 interleaving of FP producers with
-// independent stores).
-bool UnscheduleHoistedFpStoresAndCallArgs(std::vector<ParsedBlockInsn>* insns_ptr, bool gp64,
-                                          bool fp64) {
-  std::vector<ParsedBlockInsn>& insns = *insns_ptr;
-  bool any_modified = false;
-
-  for (size_t call_idx = 0; call_idx < insns.size(); ++call_idx) {
-    if (!IsCallExpr(insns[call_idx].parsed.pattern) || call_idx < 3) {
-      continue;
-    }
-
-    size_t trailing_store_start = call_idx;
-    while (trailing_store_start > 0) {
-      int store_src_reg = -1;
-      if (!IsSimpleRegMemStoreInsn(insns[trailing_store_start - 1], &store_src_reg)) {
-        break;
-      }
-      --trailing_store_start;
-    }
-    if (call_idx - trailing_store_start < 2) {
-      continue;
-    }
-
-    // Scan backward across the contiguous pre-call region of simple stores,
-    // multi-cycle FP producers, and 1-cycle integer ALU instructions.
-    size_t window_start = trailing_store_start;
-    while (window_start > 0) {
-      const ParsedBlockInsn& cand = insns[window_start - 1];
-      int reg = -1;
-      if (IsSimpleRegMemStoreInsn(cand, &reg) || IsMultiCycleFpAluInsn(cand, &reg) ||
-          IsSingleCycleIntAluInsn(cand, &reg)) {
-        --window_start;
-      } else {
-        break;
-      }
-    }
-    if (window_start == trailing_store_start) {
-      continue;
-    }
-
-    // Validate `[window_start .. call_idx - 1]`, advancing `window_start`
-    // past any unrelated earlier instructions until the window is self-contained.
-    bool window_valid = false;
-    std::vector<int> kind_in_window;  // 0 = store, 1 = fp_prod, 2 = int_alu
-    std::vector<int> fp_consumer_store;
-    while (window_start < trailing_store_start) {
-      const size_t win_len = call_idx - window_start;
-      kind_in_window.assign(win_len, -1);
-      fp_consumer_store.assign(win_len, -1);
-      bool ok = true;
-      int num_stores = 0;
-      int num_hoisted_fp_producers = 0;
-
-      for (size_t h = window_start; h < call_idx; ++h) {
-        const ParsedBlockInsn& cand = insns[h];
-        int store_src = -1;
-        int fp_dst = -1;
-        int alu_dst = -1;
-
-        if (IsSimpleRegMemStoreInsn(cand, &store_src)) {
-          kind_in_window[h - window_start] = 0;
-          ++num_stores;
-        } else if (IsMultiCycleFpAluInsn(cand, &fp_dst)) {
-          kind_in_window[h - window_start] = 1;
-          for (size_t k = window_start; k < call_idx; ++k) {
-            if (k != h && !SetsAreDisjoint(cand.read_regs, insns[k].write_regs)) {
-              ok = false;
-              break;
-            }
-          }
-          if (!ok) {
-            break;
-          }
-          int matched_store = -1;
-          for (size_t k = window_start; k < call_idx; ++k) {
-            if (k == h) {
-              continue;
-            }
-            if (insns[k].write_regs.contains(fp_dst)) {
-              ok = false;
-              break;
-            }
-            if (insns[k].read_regs.contains(fp_dst)) {
-              int k_store_src = -1;
-              if (k > h && matched_store == -1 && HasRegDeadNoteFor(insns[k], fp_dst) &&
-                  IsSimpleRegMemStoreInsn(insns[k], &k_store_src) && k_store_src == fp_dst) {
-                matched_store = static_cast<int>(k);
-              } else {
-                ok = false;
-                break;
-              }
-            }
-          }
-          if (!ok || matched_store == -1) {
-            ok = false;
-            break;
-          }
-          fp_consumer_store[h - window_start] = matched_store;
-          if (matched_store > static_cast<int>(h) + 1) {
-            ++num_hoisted_fp_producers;
-          }
-        } else if (IsSingleCycleIntAluInsn(cand, &alu_dst)) {
-          kind_in_window[h - window_start] = 2;
-          if (!CallInsnReadsArgReg(insns[call_idx], alu_dst, gp64, fp64)) {
-            ok = false;
-            break;
-          }
-          for (size_t k = window_start; k < call_idx; ++k) {
-            if (k == h) {
-              continue;
-            }
-            if (!SetsAreDisjoint(cand.read_regs, insns[k].write_regs) ||
-                insns[k].read_regs.contains(alu_dst) || insns[k].write_regs.contains(alu_dst)) {
-              ok = false;
-              break;
-            }
-          }
-          if (!ok) {
-            break;
-          }
-        } else {
-          ok = false;
-          break;
-        }
-      }
-
-      if (ok && num_stores >= 2 && num_hoisted_fp_producers > 0) {
-        // Verify that every store's address and value registers are not written
-        // anywhere in `[window_start .. call_idx - 1]` except by that store's
-        // matched `MultiCycleFpAluInsn` producer.
-        for (size_t s = window_start; s < call_idx && ok; ++s) {
-          if (kind_in_window[s - window_start] != 0) {
-            continue;
-          }
-          for (size_t k = window_start; k < call_idx; ++k) {
-            if (k == s) {
-              continue;
-            }
-            if (kind_in_window[k - window_start] == 1 &&
-                fp_consumer_store[k - window_start] == static_cast<int>(s)) {
-              // Address registers of `insns[s]` must still be disjoint from `insns[k].write_regs`.
-              int s_src = -1;
-              IsSimpleRegMemStoreInsn(insns[s], &s_src);
-              for (int r : insns[s].read_regs) {
-                if (r != s_src && insns[k].write_regs.contains(r)) {
-                  ok = false;
-                  break;
-                }
-              }
-              if (!ok) {
-                break;
-              }
-              continue;
-            }
-            if (!SetsAreDisjoint(insns[s].read_regs, insns[k].write_regs)) {
-              ok = false;
-              break;
-            }
-          }
-        }
-      } else {
-        ok = false;
-      }
-
-      if (ok) {
-        window_valid = true;
-        break;
-      }
-      ++window_start;
-    }
-
-    if (!window_valid) {
-      continue;
-    }
-
-    std::vector<size_t> new_order;
-    new_order.reserve(call_idx - window_start);
-    for (size_t s = window_start; s < call_idx; ++s) {
-      if (kind_in_window[s - window_start] != 0) {
-        continue;
-      }
-      for (size_t h = window_start; h < call_idx; ++h) {
-        if (kind_in_window[h - window_start] == 1 &&
-            fp_consumer_store[h - window_start] == static_cast<int>(s)) {
-          new_order.push_back(h);
-        }
-      }
-      new_order.push_back(s);
-    }
-    for (size_t h = window_start; h < call_idx; ++h) {
-      if (kind_in_window[h - window_start] == 2) {
-        new_order.push_back(h);
-      }
-    }
-
-    bool changed = false;
-    for (size_t i = 0; i < new_order.size(); ++i) {
-      if (new_order[i] != window_start + i) {
-        changed = true;
-        break;
-      }
-    }
-    if (!changed) {
-      continue;
-    }
-
-    std::vector<ParsedBlockInsn> reordered;
-    reordered.reserve(new_order.size());
-    for (size_t idx : new_order) {
-      reordered.push_back(std::move(insns[idx]));
-    }
-    for (size_t i = 0; i < reordered.size(); ++i) {
-      insns[window_start + i] = std::move(reordered[i]);
-    }
-    any_modified = true;
-  }
-
-  return any_modified;
-}
-
-// Reverses `schedule_block` sinking of a callee-saved multi-cycle FP ALU
-// instruction across an earlier `CALL_INSN` into the argument setup of a later
-// `CALL_INSN`. In GCC 2.7.2 (`sched.c:1704`), `sched_analyze_1` checks
-// `call_used_regs[i]` instead of `call_used_regs[regno + i]` (where `i = 0` has
-// `call_used_regs[0] == 1`), attaching a spurious `REG_DEP_ANTI` edge to
-// `last_function_call` whenever the instruction starts after `CALL_INSN #1`.
-bool UnscheduleCalleeSavedFpAluSunkAcrossCall(std::vector<ParsedBlockInsn>* insns_ptr, bool gp64,
-                                              bool fp64) {
-  std::vector<ParsedBlockInsn>& insns = *insns_ptr;
-  bool any_modified = false;
-
-  for (size_t idx = 1; idx + 2 < insns.size(); ++idx) {
-    const ParsedBlockInsn& cand = insns[idx];
-    int fp_dst = -1;
-    int alu_dst = -1;
-    if (!IsMultiCycleFpAluInsn(cand, &fp_dst) || cand.read_regs.empty() ||
-        cand.write_regs.empty() || !IsSingleCycleIntAluInsn(insns[idx + 1], &alu_dst)) {
-      continue;
-    }
-    bool all_callee_saved = true;
-    for (int r : cand.write_regs) {
-      if (!IsCalleeSavedMipsHardReg(r)) {
-        all_callee_saved = false;
-        break;
-      }
-    }
-    for (int r : cand.read_regs) {
-      if (!IsCalleeSavedMipsHardReg(r)) {
-        all_callee_saved = false;
-        break;
-      }
-    }
-    if (!all_callee_saved) {
-      continue;
-    }
-    if (!SetsAreDisjoint(cand.read_regs, insns[idx + 1].read_regs) ||
-        !SetsAreDisjoint(cand.read_regs, insns[idx + 1].write_regs) ||
-        !SetsAreDisjoint(cand.write_regs, insns[idx + 1].read_regs) ||
-        !SetsAreDisjoint(cand.write_regs, insns[idx + 1].write_regs)) {
-      continue;
-    }
-    if (!IsCallExpr(insns[idx + 2].parsed.pattern) ||
-        !CallInsnReadsArgReg(insns[idx + 2], alu_dst, gp64, fp64)) {
-      continue;
-    }
-
-    size_t earliest_valid_call = idx;
-    for (size_t back = idx; back > 0; --back) {
-      const ParsedBlockInsn& prev = insns[back - 1];
-      if (!SetsAreDisjoint(prev.read_regs, cand.write_regs) ||
-          !SetsAreDisjoint(prev.write_regs, cand.read_regs) ||
-          !SetsAreDisjoint(prev.write_regs, cand.write_regs)) {
-        break;
-      }
-      bool note_conflict = false;
-      for (const RtlRegNote& note : prev.parsed.reg_notes) {
-        if (note.datum.op == RtlOp::kReg && (cand.read_regs.contains(note.datum.RegNo()) ||
-                                             cand.write_regs.contains(note.datum.RegNo()))) {
-          note_conflict = true;
-          break;
-        }
-      }
-      if (note_conflict) {
-        break;
-      }
-      if (IsCallExpr(prev.parsed.pattern)) {
-        earliest_valid_call = back - 1;
-      }
-    }
-
-    if (earliest_valid_call < idx) {
-      ParsedBlockInsn hoisted = std::move(insns[idx]);
-      for (size_t m = idx; m > earliest_valid_call; --m) {
-        insns[m] = std::move(insns[m - 1]);
-      }
-      insns[earliest_valid_call] = std::move(hoisted);
-      any_modified = true;
-    }
-  }
-
-  return any_modified;
-}
-
-// Reverses `sched2` (`schedule_block`) latency-hiding sinks of `reload`-emitted
-// `=x` (`HI`/`LO`) output reloads `(set (reg:M gpr) (reg:M 64/65))` (and any
-// immediately adjacent dying stack spill store `(set (mem:M stack_slot) (reg:M gpr))`)
-// back immediately after the `mult` `PARALLEL` that defined `HI`/`LO`.
-bool UnscheduleDelayedHiLoReloads(std::vector<ParsedBlockInsn>* insns_ptr,
-                                  bool frame_pointer_needed) {
-  std::vector<ParsedBlockInsn>& insns = *insns_ptr;
-  bool any_modified = false;
-
-  auto extract_stack_mem_range = [&](const RtlExpr& mem, int* out_base, int64_t* out_off,
-                                     int64_t* out_sz) -> bool {
-    if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) {
-      return false;
-    }
-    int64_t sz = 0;
-    switch (mem.mode) {
-      case RtlMachineMode::kQi:
-        sz = 1;
-        break;
-      case RtlMachineMode::kHi:
-        sz = 2;
-        break;
-      case RtlMachineMode::kSi:
-      case RtlMachineMode::kSf:
-        sz = 4;
-        break;
-      case RtlMachineMode::kDi:
-      case RtlMachineMode::kDf:
-        sz = 8;
-        break;
-      default:
-        return false;
-    }
-    const RtlExpr& addr = mem.children[0];
-    int base = -1;
-    int64_t off = 0;
-    if (addr.op == RtlOp::kReg) {
-      base = addr.RegNo();
-    } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-               addr.children[0].op == RtlOp::kReg && addr.children[1].op == RtlOp::kConstInt) {
-      base = addr.children[0].RegNo();
-      off = addr.children[1].int_val;
-    } else {
-      return false;
-    }
-    const int stack_base = frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
-    if (base != kMipsSpRegno && base != stack_base) {
-      return false;
-    }
-    *out_base = base;
-    *out_off = off;
-    *out_sz = sz;
-    return true;
-  };
-
-  auto has_only_dead_note_for = [](const RtlPatternAndNotes& p, int regno) -> bool {
-    if (p.reg_notes.size() != 1) {
-      return false;
-    }
-    const RtlRegNote& n = p.reg_notes[0];
-    return n.kind == RtlMachineMode::kRegDead && n.datum.op == RtlOp::kReg &&
-           !n.datum.IsArgPointerReg() && n.datum.RegNo() == regno;
-  };
-
-  for (size_t i = 0; i + 2 < insns.size(); ++i) {
-    const RtlExpr& mul_pat = insns[i].parsed.pattern;
-    if (mul_pat.op != RtlOp::kParallel || mul_pat.children.size() < 2) {
-      continue;
-    }
-    const RtlExpr& elem0 = mul_pat.children[0];
-    if (elem0.op != RtlOp::kSet || elem0.children.size() != 2 ||
-        elem0.children[0].op != RtlOp::kReg || elem0.children[0].IsArgPointerReg()) {
-      continue;
-    }
-    const int md_reg = elem0.children[0].RegNo();
-    const RtlMachineMode md_mode = elem0.children[0].mode;
-    const RtlOp rhs_op = elem0.children[1].op;
-    const bool valid_mul =
-        (md_reg == 64 && md_mode == RtlMachineMode::kDi && rhs_op == RtlOp::kMult) ||
-        (md_reg == 65 && md_mode == RtlMachineMode::kSi && rhs_op == RtlOp::kMult) ||
-        (md_reg == 64 && md_mode == RtlMachineMode::kSi && rhs_op == RtlOp::kTruncate);
-    if (!valid_mul) {
-      continue;
-    }
-
-    for (size_t mv_idx = i + 1; mv_idx < insns.size(); ++mv_idx) {
-      const RtlExpr& mv_pat = insns[mv_idx].parsed.pattern;
-      if (mv_pat.op == RtlOp::kSet && mv_pat.children.size() == 2 &&
-          mv_pat.children[0].op == RtlOp::kReg && !mv_pat.children[0].IsArgPointerReg() &&
-          mv_pat.children[1].op == RtlOp::kReg && !mv_pat.children[1].IsArgPointerReg() &&
-          mv_pat.children[0].mode == mv_pat.children[1].mode) {
-        const int gpr = mv_pat.children[0].RegNo();
-        const int src_md = mv_pat.children[1].RegNo();
-        const RtlMachineMode mv_mode = mv_pat.children[0].mode;
-        const bool md_match =
-            (src_md == md_reg && mv_mode == md_mode) ||
-            (md_reg == 64 && md_mode == RtlMachineMode::kSi && rhs_op == RtlOp::kTruncate &&
-             src_md == 65 && mv_mode == RtlMachineMode::kSi);
-        if (md_match && gpr >= 1 && gpr < 32 && gpr != kMipsSpRegno &&
-            (!frame_pointer_needed || gpr != kMipsFpRegno) &&
-            has_only_dead_note_for(insns[mv_idx].parsed, src_md)) {
-          if (mv_idx == i + 1) {
-            break;
-          }
-          bool can_hoist_mv = true;
-          for (size_t k = i + 1; k < mv_idx; ++k) {
-            if (insns[k].has_side_effects ||
-                !SetsAreDisjoint(insns[k].read_regs, insns[mv_idx].write_regs) ||
-                !SetsAreDisjoint(insns[k].write_regs, insns[mv_idx].read_regs) ||
-                !SetsAreDisjoint(insns[k].write_regs, insns[mv_idx].write_regs)) {
-              can_hoist_mv = false;
-              break;
-            }
-            for (const RtlRegNote& note : insns[k].parsed.reg_notes) {
-              if (note.datum.op == RtlOp::kReg &&
-                  (insns[mv_idx].read_regs.contains(note.datum.RegNo()) ||
-                   insns[mv_idx].write_regs.contains(note.datum.RegNo()))) {
-                can_hoist_mv = false;
-                break;
-              }
-            }
-            if (!can_hoist_mv) {
-              break;
-            }
-          }
-          if (can_hoist_mv) {
-            bool hoist_adj_store = false;
-            int st_base = -1;
-            int64_t st_off = 0;
-            int64_t st_sz = 0;
-            if (mv_idx + 1 < insns.size()) {
-              const RtlExpr& st_pat = insns[mv_idx + 1].parsed.pattern;
-              if (st_pat.op == RtlOp::kSet && st_pat.children.size() == 2 &&
-                  st_pat.children[1].op == RtlOp::kReg && !st_pat.children[1].IsArgPointerReg() &&
-                  st_pat.children[1].RegNo() == gpr && st_pat.children[1].mode == mv_mode &&
-                  extract_stack_mem_range(st_pat.children[0], &st_base, &st_off, &st_sz) &&
-                  has_only_dead_note_for(insns[mv_idx + 1].parsed, gpr)) {
-                hoist_adj_store = true;
-                for (size_t k = i + 1; k < mv_idx && hoist_adj_store; ++k) {
-                  if (!SetsAreDisjoint(insns[k].write_regs, insns[mv_idx + 1].read_regs)) {
-                    hoist_adj_store = false;
-                    break;
-                  }
-                  if (insns[k].reads_mem || insns[k].writes_mem) {
-                    insns[k].parsed.pattern.Visit([&](const RtlExpr& n) {
-                      if (n.op == RtlOp::kMem) {
-                        int k_base = -1;
-                        int64_t k_off = 0;
-                        int64_t k_sz = 0;
-                        if (extract_stack_mem_range(n, &k_base, &k_off, &k_sz)) {
-                          if (k_base != st_base ||
-                              (k_off + k_sz > st_off && st_off + st_sz > k_off)) {
-                            hoist_adj_store = false;
-                          }
-                        } else if (insns[k].writes_mem || !n.flags.unchanging) {
-                          hoist_adj_store = false;
-                        }
-                      }
-                    });
-                  }
-                }
-              }
-            }
-            const size_t hoist_end = hoist_adj_store ? (mv_idx + 2) : (mv_idx + 1);
-            std::rotate(insns.begin() + static_cast<ptrdiff_t>(i + 1),
-                        insns.begin() + static_cast<ptrdiff_t>(mv_idx),
-                        insns.begin() + static_cast<ptrdiff_t>(hoist_end));
-            any_modified = true;
-          }
-          break;
-        }
-      }
-      if (insns[mv_idx].has_side_effects || insns[mv_idx].read_regs.contains(64) ||
-          insns[mv_idx].read_regs.contains(65) || insns[mv_idx].read_regs.contains(66) ||
-          insns[mv_idx].write_regs.contains(64) || insns[mv_idx].write_regs.contains(65) ||
-          insns[mv_idx].write_regs.contains(66)) {
-        break;
-      }
-    }
-  }
-
-  return any_modified;
-}
-
-// Reverses `sched2` hoisting of a 1-cycle callee-saved GPR ALU instruction
-// (e.g., a loop induction increment `addiu $s0, $s0, 1`) up across post-call
-// `caller-save` restore consumers to immediately follow the `caller-save` stack
-// restore loads after a `CALL_INSN`. In `caller-save.c:restore_referenced_regs`,
-// restores are emitted lazily immediately before the first post-call instruction
-// referencing each saved register; leaving a hoisted callee-saved ALU ahead of
-// all restore consumers causes `caller-save` on replay to emit its restores
-// after that ALU, shifting `INSN_LUID` tie-break order in `sched2`.
-bool UnschedulePostCallHoistedCalleeSavedAlu(std::vector<ParsedBlockInsn>* insns_ptr,
-                                             bool frame_pointer_needed) {
-  std::vector<ParsedBlockInsn>& insns = *insns_ptr;
-  bool any_modified = false;
-
-  auto is_stack_load_into_non_callee_saved = [&](const ParsedBlockInsn& insn,
-                                                 int* out_dst) -> bool {
-    int dst = -1;
-    if (!IsSchedulableLoadInsn(insn, &dst) || IsCalleeSavedMipsHardReg(dst) ||
-        dst == kMipsSpRegno || dst == kMipsFpRegno) {
-      return false;
-    }
-    const RtlExpr& mem = insn.parsed.pattern.children[1];
-    if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) {
-      return false;
-    }
-    const RtlExpr& addr = mem.children[0];
-    int base = -1;
-    int64_t off = 0;
-    if (addr.op == RtlOp::kReg) {
-      base = addr.RegNo();
-    } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-               addr.children[0].op == RtlOp::kReg && addr.children[1].op == RtlOp::kConstInt) {
-      base = addr.children[0].RegNo();
-      off = addr.children[1].int_val;
-    } else {
-      return false;
-    }
-    const int stack_base = frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
-    if ((base != kMipsSpRegno && base != stack_base) || off < 16) {
-      return false;
-    }
-    *out_dst = dst;
-    return true;
-  };
-
-  auto insn_mentions_reg_in_notes = [](const ParsedBlockInsn& insn,
-                                       const absl::flat_hash_set<int>& regs) -> bool {
-    for (const RtlRegNote& note : insn.parsed.reg_notes) {
-      if (note.datum.op == RtlOp::kReg && !note.datum.IsArgPointerReg() &&
-          regs.contains(note.datum.RegNo())) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  for (size_t call_idx = 0; call_idx + 3 < insns.size(); ++call_idx) {
-    if (!IsCallExpr(insns[call_idx].parsed.pattern)) {
-      continue;
-    }
-    absl::flat_hash_set<int> restored_regs;
-    size_t restore_end = call_idx + 1;
-    while (restore_end < insns.size()) {
-      int r_dst = -1;
-      if (!is_stack_load_into_non_callee_saved(insns[restore_end], &r_dst)) {
-        break;
-      }
-      for (int w : insns[restore_end].write_regs) {
-        restored_regs.insert(w);
-      }
-      ++restore_end;
-    }
-    if (restore_end == call_idx + 1 || restore_end + 1 >= insns.size()) {
-      continue;
-    }
-
-    int alu_dst = -1;
-    const ParsedBlockInsn& alu_insn = insns[restore_end];
-    if (!IsSingleCycleIntAluInsn(alu_insn, &alu_dst) || IsConstIntMoveInsn(alu_insn) ||
-        alu_insn.read_regs.empty()) {
-      continue;
-    }
-    bool all_callee_saved = true;
-    absl::flat_hash_set<int> alu_regs;
-    for (int r : alu_insn.read_regs) {
-      if (!IsCalleeSavedMipsHardReg(r) || (frame_pointer_needed && r == kMipsFpRegno)) {
-        all_callee_saved = false;
-        break;
-      }
-      alu_regs.insert(r);
-    }
-    for (int r : alu_insn.write_regs) {
-      if (!IsCalleeSavedMipsHardReg(r) || (frame_pointer_needed && r == kMipsFpRegno)) {
-        all_callee_saved = false;
-        break;
-      }
-      alu_regs.insert(r);
-    }
-    if (!all_callee_saved || insn_mentions_reg_in_notes(alu_insn, alu_regs)) {
-      continue;
-    }
-
-    // Check if `restore_end + 1` is an immediately adjacent single-use stack
-    // load (e.g., loop-bound input reload) hoisted to feed the same consumer.
-    int opt_load_dst = -1;
-    const bool has_opt_load =
-        (restore_end + 2 < insns.size()) &&
-        is_stack_load_into_non_callee_saved(insns[restore_end + 1], &opt_load_dst) &&
-        !restored_regs.contains(opt_load_dst) && !alu_regs.contains(opt_load_dst) &&
-        SetsAreDisjoint(insns[restore_end + 1].read_regs, alu_regs);
-
-    std::optional<size_t> first_dep;
-    bool can_sink_alu = true;
-    bool saw_restored_consumer = false;
-    for (size_t k = restore_end + 1; k < insns.size(); ++k) {
-      if (!SetsAreDisjoint(insns[k].read_regs, alu_regs) ||
-          !SetsAreDisjoint(insns[k].write_regs, alu_regs) ||
-          insn_mentions_reg_in_notes(insns[k], alu_regs)) {
-        first_dep = k;
-        break;
-      }
-      if (insns[k].has_side_effects || IsCallExpr(insns[k].parsed.pattern)) {
-        can_sink_alu = false;
-        break;
-      }
-      if (!SetsAreDisjoint(insns[k].read_regs, restored_regs)) {
-        saw_restored_consumer = true;
-      }
-    }
-    if (!can_sink_alu || !saw_restored_consumer || !first_dep.has_value() ||
-        !IsRealConsumerInsn(insns[*first_dep]) || !insns[*first_dep].read_regs.contains(alu_dst)) {
-      continue;
-    }
-
-    bool opt_load_dead_at_consumer = HasRegDeadNoteFor(insns[*first_dep], opt_load_dst) ||
-                                     insns[*first_dep].write_regs.contains(opt_load_dst);
-    if (!opt_load_dead_at_consumer && has_opt_load && opt_load_dst != 2 && opt_load_dst != 3 &&
-        *first_dep + 1 < insns.size()) {
-      bool read_before_call = false;
-      for (size_t k = 0; k < call_idx; ++k) {
-        if (insns[k].read_regs.contains(opt_load_dst)) {
-          read_before_call = true;
-          break;
-        }
-        if (insns[k].write_regs.contains(opt_load_dst)) {
-          break;
-        }
-      }
-      if (!read_before_call) {
-        opt_load_dead_at_consumer = true;
-      }
-    }
-
-    bool sink_pair_with_load = false;
-    if (has_opt_load && *first_dep > restore_end + 2 &&
-        insns[*first_dep].read_regs.contains(opt_load_dst) && opt_load_dead_at_consumer) {
-      absl::flat_hash_set<int> load_regs = insns[restore_end + 1].write_regs;
-      sink_pair_with_load = true;
-      for (size_t k = restore_end + 2; k < *first_dep; ++k) {
-        if (insns[k].writes_mem || !SetsAreDisjoint(insns[k].read_regs, load_regs) ||
-            !SetsAreDisjoint(insns[k].write_regs, load_regs) ||
-            !SetsAreDisjoint(insns[k].write_regs, insns[restore_end + 1].read_regs) ||
-            insn_mentions_reg_in_notes(insns[k], load_regs)) {
-          sink_pair_with_load = false;
-          break;
-        }
-      }
-      for (size_t k = *first_dep + 1; k < insns.size() && sink_pair_with_load; ++k) {
-        if (insns[k].write_regs.contains(opt_load_dst)) {
-          break;
-        }
-        if (insns[k].read_regs.contains(opt_load_dst)) {
-          sink_pair_with_load = false;
-          break;
-        }
-      }
-    }
-
-    if (sink_pair_with_load) {
-      std::rotate(insns.begin() + static_cast<ptrdiff_t>(restore_end),
-                  insns.begin() + static_cast<ptrdiff_t>(restore_end + 2),
-                  insns.begin() + static_cast<ptrdiff_t>(*first_dep));
-      any_modified = true;
-    } else if (*first_dep > restore_end + 1) {
-      size_t sink_target = *first_dep;
-      int prev_load_dst = -1;
-      if (sink_target > restore_end + 1 &&
-          is_stack_load_into_non_callee_saved(insns[sink_target - 1], &prev_load_dst) &&
-          insns[*first_dep].read_regs.contains(prev_load_dst)) {
-        --sink_target;
-      }
-      if (sink_target > restore_end + 1) {
-        std::rotate(insns.begin() + static_cast<ptrdiff_t>(restore_end),
-                    insns.begin() + static_cast<ptrdiff_t>(restore_end + 1),
-                    insns.begin() + static_cast<ptrdiff_t>(sink_target));
-        any_modified = true;
-      }
-    }
-  }
-
-  return any_modified;
-}
-
-// Reverses `sched2` sinking of `$sp`-based stack stores (`[sp + off]`,
-// `off >= 16`) away from their defining 1-cycle integer ALU instructions in a
-// pre-call argument-setup sequence (`call_arg_bytes > 16`) when `reload`
-// output-spilled at least one outgoing stack-argument expression to
-// `[sp + spill_off]` (`spill_off >= call_arg_bytes`) and inherited the reload
-// register for `[sp + arg_off]` (`16 <= arg_off < call_arg_bytes`,
-// `reload.c:find_equiv_reg` at `reload.c:5651`). Hoisting those sunk stack
-// stores back immediately after their defining ALU instructions restores the
-// pre-`sched2` (`kAlterReg.post_state`) instruction and `INSN_LUID` order.
-bool UnscheduleSunkPreCallStackStores(std::vector<ParsedBlockInsn>* insns_ptr,
-                                      bool frame_pointer_needed) {
-  std::vector<ParsedBlockInsn>& insns = *insns_ptr;
-  bool any_modified = false;
-
-  auto mode_byte_size = [](RtlMachineMode mode) -> int64_t {
-    switch (mode) {
-      case RtlMachineMode::kQi:
-        return 1;
-      case RtlMachineMode::kHi:
-        return 2;
-      case RtlMachineMode::kSi:
-      case RtlMachineMode::kSf:
-        return 4;
-      case RtlMachineMode::kDi:
-      case RtlMachineMode::kDf:
-      default:
-        return 8;
-    }
-  };
-
-  auto extract_call_arg_bytes = [](const RtlExpr& pat) -> int64_t {
-    const RtlExpr* call_node = nullptr;
-    if (pat.op == RtlOp::kCall) {
-      call_node = &pat;
-    } else if (pat.op == RtlOp::kSet && pat.children.size() == 2 &&
-               pat.children[1].op == RtlOp::kCall) {
-      call_node = &pat.children[1];
-    } else if (pat.op == RtlOp::kParallel && !pat.children.empty()) {
-      const RtlExpr& c0 = pat.children[0];
-      if (c0.op == RtlOp::kCall) {
-        call_node = &c0;
-      } else if (c0.op == RtlOp::kSet && c0.children.size() == 2 &&
-                 c0.children[1].op == RtlOp::kCall) {
-        call_node = &c0.children[1];
-      }
-    }
-    if (call_node != nullptr && call_node->children.size() >= 2 &&
-        call_node->children[1].op == RtlOp::kConstInt) {
-      return call_node->children[1].int_val;
-    }
-    return 0;
-  };
-
-  auto match_sp_addr = [](const RtlExpr& addr, int64_t* out_off) -> bool {
-    if (addr.op == RtlOp::kReg && addr.RegNo() == kMipsSpRegno) {
-      *out_off = 0;
-      return true;
-    }
-    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-        addr.children[0].op == RtlOp::kReg && addr.children[0].RegNo() == kMipsSpRegno &&
-        addr.children[1].op == RtlOp::kConstInt && addr.children[1].int_val >= 0) {
-      *out_off = addr.children[1].int_val;
-      return true;
-    }
-    return false;
-  };
-
-  auto match_sp_reg_store = [&](const ParsedBlockInsn& insn, int64_t* out_off, int64_t* out_size,
-                                int* out_src_reg) -> bool {
-    if (insn.has_side_effects || insn.reads_mem || !insn.writes_mem) {
-      return false;
-    }
-    const RtlExpr& pat = insn.parsed.pattern;
-    if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-      return false;
-    }
-    const RtlExpr& dst = pat.children[0];
-    const RtlExpr& src = pat.children[1];
-    if (dst.op != RtlOp::kMem || dst.flags.volatil || dst.children.size() != 1 ||
-        src.op != RtlOp::kReg || src.IsArgPointerReg() || dst.mode != src.mode) {
-      return false;
-    }
-    if (!match_sp_addr(dst.children[0], out_off)) {
-      return false;
-    }
-    *out_size = mode_byte_size(dst.mode);
-    *out_src_reg = src.RegNo();
-    return true;
-  };
-
-  auto insn_mentions_reg_in_notes = [](const ParsedBlockInsn& insn, int regno) -> bool {
-    for (const RtlRegNote& note : insn.parsed.reg_notes) {
-      if (note.datum.op == RtlOp::kReg && !note.datum.IsArgPointerReg() &&
-          note.datum.RegNo() == regno) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  struct StoreCand {
-    size_t idx = 0;
-    int64_t off = 0;
-    int64_t size = 4;
-  };
-
-  auto ranges_disjoint = [](int64_t a_off, int64_t a_sz, int64_t b_off, int64_t b_sz) -> bool {
-    return a_off + a_sz <= b_off || b_off + b_sz <= a_off;
-  };
-
-  auto extract_general_varying_ptr_base = [&](const RtlExpr& addr) -> int {
-    if (addr.op == RtlOp::kLoSum || addr.op == RtlOp::kSymbolRef || addr.op == RtlOp::kLabelRef ||
-        addr.op == RtlOp::kConst || addr.op == RtlOp::kConstInt) {
-      return -1;
-    }
-    const RtlExpr* base = &addr;
-    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-        addr.children[1].op == RtlOp::kConstInt) {
-      base = &addr.children[0];
-    }
-    if (base->op != RtlOp::kReg || base->IsArgPointerReg()) {
-      return -1;
-    }
-    const int breg = base->RegNo();
-    if (breg == kMipsSpRegno || breg == kMipsTemp2Regno ||
-        (breg == kMipsFpRegno && frame_pointer_needed)) {
-      return -1;
-    }
-    return (breg >= 1 && breg < kMipsFirstFpr) ? breg : -1;
-  };
-
-  auto find_last_prologue_save_idx = [&](size_t limit) -> std::optional<size_t> {
-    std::optional<size_t> last_prologue_save_idx;
-    bool saw_sp_decrement = false;
-    absl::flat_hash_set<int> written_so_far;
-    for (size_t i = 0; i < limit; ++i) {
-      const RtlExpr& pat = insns[i].parsed.pattern;
-      if (IsCallExpr(pat) || pat.op == RtlOp::kReturn ||
-          (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc)) {
-        break;
-      }
-      if (!saw_sp_decrement && pat.op == RtlOp::kSet && pat.children.size() == 2 &&
-          pat.children[0].op == RtlOp::kReg && pat.children[0].RegNo() == kMipsSpRegno &&
-          (pat.children[1].op == RtlOp::kMinus || pat.children[1].op == RtlOp::kPlus) &&
-          pat.children[1].children.size() == 2 && pat.children[1].children[0].op == RtlOp::kReg &&
-          pat.children[1].children[0].RegNo() == kMipsSpRegno) {
-        saw_sp_decrement = true;
-        written_so_far.insert(kMipsSpRegno);
-        continue;
-      }
-      if (saw_sp_decrement && insns[i].write_regs.contains(kMipsSpRegno)) {
-        break;
-      }
-      int64_t sv_off = 0;
-      int64_t sv_sz = 0;
-      int sv_reg = -1;
-      if (saw_sp_decrement && match_sp_reg_store(insns[i], &sv_off, &sv_sz, &sv_reg) &&
-          (sv_reg == kMipsRaRegno || IsCalleeSavedMipsHardReg(sv_reg)) &&
-          !written_so_far.contains(sv_reg)) {
-        last_prologue_save_idx = i;
-      }
-      for (int w : insns[i].write_regs) {
-        written_so_far.insert(w);
-      }
-    }
-    return last_prologue_save_idx;
-  };
-
-  auto compute_unchanging_ptr_regs_per_insn =
-      [&](size_t limit) -> std::vector<absl::flat_hash_set<int>> {
-    const std::optional<size_t> last_prologue_save_idx = find_last_prologue_save_idx(limit);
-
-    std::vector<absl::flat_hash_set<int>> per_insn(limit);
-    absl::flat_hash_set<int> cur_unchanging;
-    auto scan_read_expr = [&](auto& self, const RtlExpr& expr, bool before_prologue_save) -> void {
-      if (expr.op == RtlOp::kMem && !expr.children.empty()) {
-        const int breg = extract_general_varying_ptr_base(expr.children[0]);
-        if (!expr.flags.volatil && breg != -1 && (before_prologue_save || expr.flags.unchanging)) {
-          cur_unchanging.insert(breg);
-        }
-        self(self, expr.children[0], before_prologue_save);
-        return;
-      }
-      for (const RtlExpr& ch : expr.children) {
-        self(self, ch, before_prologue_save);
-      }
-    };
-    auto scan_stmt = [&](auto& self, const RtlExpr& stmt, bool before_prologue_save) -> void {
-      if (stmt.op == RtlOp::kSet && stmt.children.size() == 2) {
-        if (stmt.children[0].op == RtlOp::kMem && !stmt.children[0].children.empty()) {
-          const int w_breg = extract_general_varying_ptr_base(stmt.children[0].children[0]);
-          if (w_breg != -1) {
-            cur_unchanging.erase(w_breg);
-          }
-          scan_read_expr(scan_read_expr, stmt.children[0].children[0], before_prologue_save);
-        }
-        scan_read_expr(scan_read_expr, stmt.children[1], before_prologue_save);
-        return;
-      }
-      if (stmt.op == RtlOp::kParallel) {
-        for (const RtlExpr& elem : stmt.children) {
-          self(self, elem, before_prologue_save);
-        }
-        return;
-      }
-      if (stmt.op == RtlOp::kClobber) {
-        return;
-      }
-      scan_read_expr(scan_read_expr, stmt, before_prologue_save);
-    };
-
-    for (size_t i = 0; i < limit; ++i) {
-      const bool before_prologue_save =
-          last_prologue_save_idx.has_value() && i < *last_prologue_save_idx;
-      const RtlExpr& pat = insns[i].parsed.pattern;
-      scan_stmt(scan_stmt, pat, before_prologue_save);
-      per_insn[i] = cur_unchanging;
-
-      int preserved_dst = -1;
-      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kReg &&
-          !pat.children[0].IsArgPointerReg()) {
-        const int dst_reg = pat.children[0].RegNo();
-        const RtlExpr& rhs = pat.children[1];
-        int src_ptr_reg = -1;
-        if (rhs.op == RtlOp::kReg && !rhs.IsArgPointerReg()) {
-          src_ptr_reg = rhs.RegNo();
-        } else if (rhs.op == RtlOp::kPlus && rhs.children.size() == 2 &&
-                   rhs.children[0].op == RtlOp::kReg && !rhs.children[0].IsArgPointerReg() &&
-                   rhs.children[1].op == RtlOp::kConstInt) {
-          src_ptr_reg = rhs.children[0].RegNo();
-        }
-        if (dst_reg >= 1 && dst_reg < kMipsFirstFpr && cur_unchanging.contains(src_ptr_reg)) {
-          cur_unchanging.insert(dst_reg);
-          preserved_dst = dst_reg;
-        }
-      }
-      for (int w : insns[i].write_regs) {
-        if (w != preserved_dst) {
-          cur_unchanging.erase(w);
-        }
-      }
-      if (IsCallExpr(pat)) {
-        for (int r = 1; r < kMipsFirstFpr; ++r) {
-          if (!IsCalleeSavedMipsHardReg(r)) {
-            cur_unchanging.erase(r);
-          }
-        }
-      }
-    }
-    return per_insn;
-  };
-
-  auto all_read_mems_disjoint_from_stores = [&](auto& self, const RtlExpr& expr,
-                                                const absl::flat_hash_set<int>& unchanging_regs,
-                                                const std::vector<StoreCand>& stores) -> bool {
-    if (expr.op == RtlOp::kMem) {
-      if (expr.flags.volatil || expr.children.size() != 1) {
-        return false;
-      }
-      const int breg = extract_general_varying_ptr_base(expr.children[0]);
-      const bool is_unchanging_read =
-          expr.flags.unchanging || (breg != -1 && unchanging_regs.contains(breg));
-      if (!is_unchanging_read) {
-        int64_t r_off = 0;
-        if (!match_sp_addr(expr.children[0], &r_off)) {
-          return false;
-        }
-        const int64_t r_sz = mode_byte_size(expr.mode);
-        for (const StoreCand& st : stores) {
-          if (!ranges_disjoint(r_off, r_sz, st.off, st.size)) {
-            return false;
-          }
-        }
-      }
-      return self(self, expr.children[0], unchanging_regs, stores);
-    }
-    for (const RtlExpr& ch : expr.children) {
-      if (!self(self, ch, unchanging_regs, stores)) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  size_t seg_start = 0;
-  for (size_t idx = 0; idx < insns.size(); ++idx) {
-    if (!IsCallExpr(insns[idx].parsed.pattern)) {
-      continue;
-    }
-    const size_t call_idx = idx;
-    const int64_t call_arg_bytes = extract_call_arg_bytes(insns[call_idx].parsed.pattern);
-    if (call_arg_bytes <= 16) {
-      seg_start = call_idx + 1;
-      continue;
-    }
-
-    auto collect_hoistable_stores = [&](size_t d, std::vector<StoreCand>* out_stores,
-                                        bool* out_has_spill_plus_arg) -> bool {
-      out_stores->clear();
-      *out_has_spill_plus_arg = false;
-      int r = -1;
-      if (!IsSingleCycleIntAluInsn(insns[d], &r) || IsConstIntMoveInsn(insns[d]) || r < 1 ||
-          r >= kMipsFirstFpr || r == kMipsSpRegno || (frame_pointer_needed && r == kMipsFpRegno)) {
-        return false;
-      }
-
-      bool saw_spill_store = false;
-      bool saw_arg_store = false;
-      for (size_t k = d + 1; k < call_idx; ++k) {
-        int64_t st_off = 0;
-        int64_t st_sz = 0;
-        int st_reg = -1;
-        if (match_sp_reg_store(insns[k], &st_off, &st_sz, &st_reg) && st_reg == r) {
-          if (st_off < 16) {
-            return false;
-          }
-          if (st_off >= call_arg_bytes) {
-            saw_spill_store = true;
-          } else {
-            saw_arg_store = true;
-            if (saw_spill_store) {
-              *out_has_spill_plus_arg = true;
-            }
-          }
-          out_stores->push_back(StoreCand{k, st_off, st_sz});
-          continue;
-        }
-        if (insns[k].write_regs.contains(r)) {
-          break;
-        }
-        if (insns[k].read_regs.contains(r)) {
-          return false;
-        }
-      }
-
-      if (!saw_arg_store || out_stores->empty() ||
-          out_stores->back().idx <= d + out_stores->size()) {
-        return false;
-      }
-
-      const size_t last_st_idx = out_stores->back().idx;
-      size_t st_pos = 0;
-      for (size_t k = d + 1; k < last_st_idx; ++k) {
-        if (st_pos < out_stores->size() && (*out_stores)[st_pos].idx == k) {
-          ++st_pos;
-          continue;
-        }
-        if (insns[k].has_side_effects || insns[k].read_regs.contains(r) ||
-            insns[k].write_regs.contains(r) || insns[k].write_regs.contains(kMipsSpRegno) ||
-            insn_mentions_reg_in_notes(insns[k], r)) {
-          return false;
-        }
-        if (insns[k].writes_mem) {
-          int64_t k_off = 0;
-          int64_t k_sz = 0;
-          int k_reg = -1;
-          if (!match_sp_reg_store(insns[k], &k_off, &k_sz, &k_reg)) {
-            return false;
-          }
-          for (const StoreCand& st : *out_stores) {
-            if (!ranges_disjoint(k_off, k_sz, st.off, st.size)) {
-              return false;
-            }
-          }
-        }
-        if (insns[k].reads_mem) {
-          const std::vector<absl::flat_hash_set<int>> unchanging_per_insn =
-              compute_unchanging_ptr_regs_per_insn(call_idx);
-          if (!all_read_mems_disjoint_from_stores(all_read_mems_disjoint_from_stores,
-                                                  insns[k].parsed.pattern, unchanging_per_insn[k],
-                                                  *out_stores)) {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
-
-    bool segment_triggered = false;
-    for (size_t d = seg_start; d < call_idx; ++d) {
-      std::vector<StoreCand> stores;
-      bool has_spill_plus_arg = false;
-      if (collect_hoistable_stores(d, &stores, &has_spill_plus_arg) && has_spill_plus_arg) {
-        segment_triggered = true;
-        break;
-      }
-    }
-
-    if (segment_triggered) {
-      std::optional<size_t> max_hoisted_store_idx;
-      for (size_t d = seg_start; d < call_idx; ++d) {
-        std::vector<StoreCand> stores;
-        bool has_spill_plus_arg = false;
-        if (!collect_hoistable_stores(d, &stores, &has_spill_plus_arg)) {
-          continue;
-        }
-        for (size_t j = 0; j < stores.size(); ++j) {
-          const size_t dst_idx = d + 1 + j;
-          const size_t src_idx = stores[j].idx;
-          if (src_idx > dst_idx) {
-            std::rotate(insns.begin() + static_cast<ptrdiff_t>(dst_idx),
-                        insns.begin() + static_cast<ptrdiff_t>(src_idx),
-                        insns.begin() + static_cast<ptrdiff_t>(src_idx + 1));
-            any_modified = true;
-            max_hoisted_store_idx = max_hoisted_store_idx.has_value()
-                                        ? std::max(*max_hoisted_store_idx, dst_idx)
-                                        : dst_idx;
-          }
-        }
-        d += stores.size();
-      }
-
-      // In `sched.c:1740`, `sched_analyze_1` flushes `pending_read_insns` /
-      // `pending_write_insns` whenever a `MEM` write observes
-      // `pending_lists_length > 32`, setting `last_pending_memory_flush` so no
-      // subsequent `MEM` read (`sched.c:1930-1931`, even `RTX_UNCHANGING_P`
-      // `mem/u`) can hoist above that write. Conversely, `MEM` reads in
-      // `sched_analyze_2` (`sched.c:1935`) never trigger `flush_pending_lists`.
-      // When hoisting pre-call stack stores back above an intervening `MEM`
-      // read pushes `pending_lists_length > 32` at one of those stores, any
-      // prologue-hoisted `mem/u` loads (`l_idx < last_prologue_save_idx`) whose
-      // first consumer lies past `max_hoisted_store_idx` must have originated
-      // below those stores in `.09.greg`; sink them back before their consumers.
-      if (seg_start == 0 && max_hoisted_store_idx.has_value()) {
-        int pending_lists_len = 0;
-        bool overflowed_pending_lists = false;
-        auto count_expr_mems = [&](auto& self, const RtlExpr& e) -> int {
-          int cnt = (e.op == RtlOp::kMem) ? 1 : 0;
-          for (const RtlExpr& ch : e.children) {
-            cnt += self(self, ch);
-          }
-          return cnt;
-        };
-        for (size_t i = 0; i < call_idx; ++i) {
-          if (insns[i].writes_mem && pending_lists_len > 32) {
-            overflowed_pending_lists = true;
-            break;
-          }
-          pending_lists_len += count_expr_mems(count_expr_mems, insns[i].parsed.pattern);
-          for (const RtlRegNote& note : insns[i].parsed.reg_notes) {
-            if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kMem) {
-              ++pending_lists_len;
-            }
-          }
-        }
-
-        std::optional<size_t> last_prologue_save = find_last_prologue_save_idx(call_idx);
-        if (overflowed_pending_lists && last_prologue_save.has_value() &&
-            *last_prologue_save < *max_hoisted_store_idx) {
-          std::optional<size_t> last_arg_store_idx;
-          for (size_t k = seg_start; k < call_idx; ++k) {
-            int64_t st_off = 0;
-            int64_t st_sz = 0;
-            int st_reg = -1;
-            if (match_sp_reg_store(insns[k], &st_off, &st_sz, &st_reg) && st_off >= 16 &&
-                st_off < call_arg_bytes) {
-              last_arg_store_idx = k;
-            }
-          }
-          size_t pair_sink_pos = last_arg_store_idx.has_value() ? (*last_arg_store_idx + 1)
-                                                                : (*max_hoisted_store_idx + 1);
-
-          for (size_t l_idx = 0; l_idx < *last_prologue_save;) {
-            int load_dst = -1;
-            if (!IsSchedulableLoadInsn(insns[l_idx], &load_dst) || load_dst < 1 ||
-                load_dst >= kMipsFirstFpr || load_dst == kMipsSpRegno ||
-                (frame_pointer_needed && load_dst == kMipsFpRegno)) {
-              ++l_idx;
-              continue;
-            }
-            RtlExpr* load_rhs = &insns[l_idx].parsed.pattern.children[1];
-            if ((load_rhs->op == RtlOp::kSignExtend || load_rhs->op == RtlOp::kZeroExtend) &&
-                load_rhs->children.size() == 1) {
-              load_rhs = &load_rhs->children[0];
-            }
-            if (load_rhs->op != RtlOp::kMem || !load_rhs->flags.unchanging ||
-                load_rhs->flags.volatil || load_rhs->children.size() != 1) {
-              ++l_idx;
-              continue;
-            }
-            const int breg = extract_general_varying_ptr_base(load_rhs->children[0]);
-            if (breg == -1 || breg == load_dst) {
-              ++l_idx;
-              continue;
-            }
-
-            std::optional<size_t> consumer_idx;
-            bool blocked = false;
-            for (size_t k = l_idx + 1; k < call_idx; ++k) {
-              if (insns[k].read_regs.contains(load_dst)) {
-                consumer_idx = k;
-                break;
-              }
-              if (insns[k].has_side_effects || insns[k].write_regs.contains(load_dst) ||
-                  insns[k].write_regs.contains(breg) ||
-                  insn_mentions_reg_in_notes(insns[k], load_dst)) {
-                blocked = true;
-                break;
-              }
-              if (insns[k].writes_mem) {
-                int64_t k_off = 0;
-                int64_t k_sz = 0;
-                int k_reg = -1;
-                if (!match_sp_reg_store(insns[k], &k_off, &k_sz, &k_reg)) {
-                  blocked = true;
-                  break;
-                }
-              }
-            }
-            if (blocked || !consumer_idx.has_value() || *consumer_idx <= *max_hoisted_store_idx) {
-              ++l_idx;
-              continue;
-            }
-
-            bool sink_with_callee_saved_alu = false;
-            if (last_arg_store_idx.has_value() && *consumer_idx <= *last_arg_store_idx &&
-                pair_sink_pos <= call_idx) {
-              int alu_dst = -1;
-              if (IsCalleeSavedMipsHardReg(load_dst) &&
-                  IsSingleCycleIntAluInsn(insns[*consumer_idx], &alu_dst) && alu_dst == load_dst &&
-                  insns[*consumer_idx].read_regs.size() == 1 &&
-                  insns[*consumer_idx].write_regs.size() == 1) {
-                sink_with_callee_saved_alu = true;
-                for (size_t k = *consumer_idx + 1; k < pair_sink_pos; ++k) {
-                  if (insns[k].has_side_effects || insns[k].read_regs.contains(load_dst) ||
-                      insns[k].write_regs.contains(load_dst) ||
-                      insns[k].write_regs.contains(breg) ||
-                      insn_mentions_reg_in_notes(insns[k], load_dst)) {
-                    sink_with_callee_saved_alu = false;
-                    break;
-                  }
-                  if (insns[k].writes_mem) {
-                    int64_t k_off = 0;
-                    int64_t k_sz = 0;
-                    int k_reg = -1;
-                    if (!match_sp_reg_store(insns[k], &k_off, &k_sz, &k_reg)) {
-                      sink_with_callee_saved_alu = false;
-                      break;
-                    }
-                  }
-                }
-              }
-              if (!sink_with_callee_saved_alu) {
-                ++l_idx;
-                continue;
-              }
-            }
-
-            const size_t check_breg_from =
-                sink_with_callee_saved_alu ? pair_sink_pos : *consumer_idx;
-            bool breg_used_after_consumer = false;
-            for (size_t k = check_breg_from; k < call_idx; ++k) {
-              if (insns[k].read_regs.contains(breg) || insns[k].write_regs.contains(breg)) {
-                breg_used_after_consumer = true;
-                break;
-              }
-            }
-            if (!breg_used_after_consumer) {
-              for (size_t m = l_idx + 1; m < check_breg_from; ++m) {
-                if (!insns[m].read_regs.contains(breg)) {
-                  continue;
-                }
-                auto& m_notes = insns[m].parsed.reg_notes;
-                for (auto it = m_notes.begin(); it != m_notes.end(); ++it) {
-                  if (it->kind == RtlMachineMode::kRegDead && it->datum.op == RtlOp::kReg &&
-                      !it->datum.IsArgPointerReg() && it->datum.RegNo() == breg) {
-                    RtlRegNote moved_note = *it;
-                    m_notes.erase(it);
-                    if (!HasRegDeadNoteFor(insns[l_idx], breg)) {
-                      insns[l_idx].parsed.reg_notes.push_back(std::move(moved_note));
-                    }
-                    break;
-                  }
-                }
-              }
-            }
-
-            if (sink_with_callee_saved_alu) {
-              std::rotate(insns.begin() + static_cast<ptrdiff_t>(*consumer_idx),
-                          insns.begin() + static_cast<ptrdiff_t>(*consumer_idx + 1),
-                          insns.begin() + static_cast<ptrdiff_t>(pair_sink_pos));
-              if (last_arg_store_idx.has_value() && *last_arg_store_idx > *consumer_idx &&
-                  *last_arg_store_idx < pair_sink_pos) {
-                --(*last_arg_store_idx);
-              }
-              std::rotate(insns.begin() + static_cast<ptrdiff_t>(l_idx),
-                          insns.begin() + static_cast<ptrdiff_t>(l_idx + 1),
-                          insns.begin() + static_cast<ptrdiff_t>(pair_sink_pos - 1));
-              --(*last_prologue_save);
-              --(*max_hoisted_store_idx);
-              if (last_arg_store_idx.has_value() && *last_arg_store_idx > l_idx &&
-                  *last_arg_store_idx < pair_sink_pos - 1) {
-                --(*last_arg_store_idx);
-              }
-            } else {
-              std::rotate(insns.begin() + static_cast<ptrdiff_t>(l_idx),
-                          insns.begin() + static_cast<ptrdiff_t>(l_idx + 1),
-                          insns.begin() + static_cast<ptrdiff_t>(*consumer_idx));
-              --(*last_prologue_save);
-              --(*max_hoisted_store_idx);
-              if (last_arg_store_idx.has_value() && *last_arg_store_idx > l_idx &&
-                  *last_arg_store_idx < *consumer_idx) {
-                --(*last_arg_store_idx);
-              }
-              if (pair_sink_pos > l_idx && pair_sink_pos < *consumer_idx) {
-                --pair_sink_pos;
-              }
-            }
-            any_modified = true;
-          }
-        }
-      }
-    }
-
-    seg_start = call_idx + 1;
-  }
-
-  return any_modified;
-}
-
-void UnscheduleBlockInstructions(RtlBasicBlock* blk, bool gp64, bool fp64, bool is_sched2 = false,
-                                 bool frame_pointer_needed = false, bool runs_sched1 = false) {
-  const size_t n = blk->instructions.size();
-  if (n < 3) {
-    return;
-  }
-
-  std::vector<ParsedBlockInsn> insns;
-  insns.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    auto parsed_or = ParsePatternAndNotes(blk->instructions[i]);
-    if (!parsed_or.ok()) {
-      return;
-    }
-    std::optional<RtlInsn> orig_insn;
-    if (i < blk->rtl_insns.size()) {
-      orig_insn = blk->rtl_insns[i];
-    }
-    insns.push_back(BuildParsedBlockInsn(std::move(*parsed_or), gp64, fp64, std::move(orig_insn)));
-  }
-
-  bool modified = false;
-  if (is_sched2 && UnscheduleDelayedHiLoReloads(&insns, frame_pointer_needed)) {
-    modified = true;
-  }
-  if (is_sched2 && UnschedulePostCallHoistedCalleeSavedAlu(&insns, frame_pointer_needed)) {
-    modified = true;
-  }
-  if (is_sched2 && UnscheduleSunkPreCallStackStores(&insns, frame_pointer_needed)) {
-    modified = true;
-  }
-  if (UnscheduleHoistedFpStoresAndCallArgs(&insns, gp64, fp64)) {
-    modified = true;
-  }
-  if (UnscheduleCalleeSavedFpAluSunkAcrossCall(&insns, gp64, fp64)) {
-    modified = true;
-  }
-  for (size_t i = 0; i + 2 < insns.size(); ++i) {
-    int load_regno = -1;
-    int alu_regno = -1;
-    if (!IsSchedulableLoadInsn(insns[i], &load_regno) ||
-        !IsSingleCycleIntAluInsn(insns[i + 1], &alu_regno) || IsDirectSymbolLoadInsn(insns[i]) ||
-        IsConstIntMoveInsn(insns[i + 1])) {
-      continue;
-    }
-
-    // `insns[i]` (load) and `insns[i + 1]` (1-cycle ALU) must be completely
-    // register-disjoint so there is no data/anti/output dependence between them
-    // and no shared `REG_DEAD` note that would shift between them.
-    if (!SetsAreDisjoint(insns[i].read_regs, insns[i + 1].read_regs) ||
-        !SetsAreDisjoint(insns[i].read_regs, insns[i + 1].write_regs) ||
-        !SetsAreDisjoint(insns[i].write_regs, insns[i + 1].read_regs) ||
-        !SetsAreDisjoint(insns[i].write_regs, insns[i + 1].write_regs)) {
-      continue;
-    }
-
-    const ParsedBlockInsn& consumer = insns[i + 2];
-    if (!IsRealConsumerInsn(consumer)) {
-      continue;
-    }
-
-    bool should_swap = false;
-    // Case 1: `insns[i + 2]` directly consumes both `load_regno` and `alu_regno`.
-    if (consumer.read_regs.contains(load_regno) && consumer.read_regs.contains(alu_regno) &&
-        HasNoLaterDirectDependents(insns, i + 2, insns[i], load_regno, insns[i + 1], alu_regno)) {
-      should_swap = true;
-    } else if (i + 3 < insns.size()) {
-      // Case 2: `insns[i + 2]` is a 1-cycle ALU consumer of `load_regno`
-      // producing `mid_regno` (where `load_regno` dies or is overwritten at
-      // `insns[i + 2]`), and `insns[i + 3]` consumes both `mid_regno` and
-      // `alu_regno`.
-      int mid_regno = -1;
-      if (consumer.read_regs.contains(load_regno) && !consumer.read_regs.contains(alu_regno) &&
-          (consumer.write_regs.contains(load_regno) || HasRegDeadNoteFor(consumer, load_regno)) &&
-          IsSingleCycleIntAluInsn(consumer, &mid_regno) &&
-          SetsAreDisjoint(consumer.read_regs, insns[i + 1].write_regs) &&
-          SetsAreDisjoint(consumer.write_regs, insns[i + 1].read_regs) &&
-          SetsAreDisjoint(consumer.write_regs, insns[i + 1].write_regs) &&
-          IsRealConsumerInsn(insns[i + 3]) && insns[i + 3].read_regs.contains(mid_regno) &&
-          insns[i + 3].read_regs.contains(alu_regno) &&
-          HasNoLaterDirectDependents(insns, i + 3, insns[i], load_regno, insns[i + 1], alu_regno)) {
-        should_swap = true;
-      }
-    }
-
-    if (should_swap && is_sched2 && runs_sched1 && load_regno >= 2 && load_regno <= 25 &&
-        !insns[i].read_regs.contains(kMipsSpRegno) &&
-        !(frame_pointer_needed && insns[i].read_regs.contains(kMipsFpRegno)) &&
-        !consumer.write_regs.contains(load_regno)) {
-      auto gpr_alloc_ord = [](int hr) -> int {
-        static constexpr std::array<int, 16> kCallerSavedGprOrder = {
-            2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25};
-        for (size_t k = 0; k < kCallerSavedGprOrder.size(); ++k) {
-          if (kCallerSavedGprOrder[k] == hr) {
-            return static_cast<int>(k);
-          }
-        }
-        return 100;
-      };
-      const int load_ord = gpr_alloc_ord(load_regno);
-      for (const RtlRegNote& n : insns[i + 1].parsed.reg_notes) {
-        if (n.kind == RtlMachineMode::kRegDead && n.datum.op == RtlOp::kReg) {
-          const int dr = n.datum.RegNo();
-          if (dr >= 2 && dr <= 25 && !insns[i + 1].write_regs.contains(dr) &&
-              gpr_alloc_ord(dr) < load_ord) {
-            should_swap = false;
-            break;
-          }
-        }
-      }
-    }
-
-    if (should_swap) {
-      std::swap(insns[i], insns[i + 1]);
-      modified = true;
-      ++i;  // Advance past the swapped pair.
-    }
-  }
-
-  if (modified) {
-    bool all_have_orig_rtl = true;
-    for (size_t i = 0; i < insns.size(); ++i) {
-      blk->instructions[i] = FormatGccPrintRtlPatternAndNotes(
-          insns[i].parsed.pattern, insns[i].parsed.reg_notes, insns[i].parsed.bracketed_notes,
-          /*call_fusage=*/{});
-      if (!insns[i].orig_rtl_insn.has_value()) {
-        all_have_orig_rtl = false;
-      }
-    }
-    if (all_have_orig_rtl && blk->rtl_insns.size() == insns.size()) {
-      for (size_t i = 0; i < insns.size(); ++i) {
-        RtlInsn moved = std::move(*insns[i].orig_rtl_insn);
-        moved.canonical_pattern = blk->instructions[i];
-        blk->rtl_insns[i] = std::move(moved);
-      }
-    } else {
-      blk->SyncRtlInsnsFromInstructions();
-      for (size_t i = 0; i < blk->rtl_insns.size() && i < insns.size(); ++i) {
-        if (insns[i].parsed.has_explicit_call_fusage &&
-            !blk->rtl_insns[i].has_explicit_call_fusage) {
-          blk->rtl_insns[i].has_explicit_call_fusage = true;
-          blk->rtl_insns[i].call_fusage = insns[i].parsed.call_fusage;
-        }
-      }
-    }
-  }
 }
 
 bool IsPrologueSpDecrement(const RtlExpr& pat, int* out_tsize) {
@@ -2439,10 +697,6 @@ int64_t ScalarMemModeByteSize(RtlMachineMode mode) {
   }
 }
 
-bool ByteRangesDisjoint(int64_t off1, int64_t sz1, int64_t off2, int64_t sz2) {
-  return (off1 + sz1 <= off2) || (off2 + sz2 <= off1);
-}
-
 bool ExtractStackBaseDispMem(const RtlExpr& mem, int* out_base, int64_t* out_off,
                              int64_t* out_size) {
   if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) {
@@ -2471,174 +725,6 @@ bool ExtractStackBaseDispMem(const RtlExpr& mem, int* out_base, int64_t* out_off
   *out_off = off;
   *out_size = sz;
   return true;
-}
-
-bool ExprHasOverlappingStackRead(const RtlExpr& expr, bool in_dest, int target_base,
-                                 int64_t target_off, int64_t target_sz) {
-  if (expr.op == RtlOp::kSet && expr.children.size() == 2) {
-    const bool dest_is_mem = (expr.children[0].op == RtlOp::kMem);
-    if (dest_is_mem && !expr.children[0].children.empty()) {
-      if (ExprHasOverlappingStackRead(expr.children[0].children[0], false, target_base, target_off,
-                                      target_sz)) {
-        return true;
-      }
-    } else if (ExprHasOverlappingStackRead(expr.children[0], true, target_base, target_off,
-                                           target_sz)) {
-      return true;
-    }
-    return ExprHasOverlappingStackRead(expr.children[1], false, target_base, target_off, target_sz);
-  }
-  if (expr.op == RtlOp::kParallel) {
-    for (const RtlExpr& elem : expr.children) {
-      if (ExprHasOverlappingStackRead(elem, false, target_base, target_off, target_sz)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (!in_dest && expr.op == RtlOp::kMem) {
-    int base = -1;
-    int64_t off = 0;
-    int64_t sz = 0;
-    if (ExtractStackBaseDispMem(expr, &base, &off, &sz)) {
-      if (base == target_base && !ByteRangesDisjoint(off, sz, target_off, target_sz)) {
-        return true;
-      }
-    } else if (expr.flags.volatil) {
-      return true;
-    }
-  }
-  for (const RtlExpr& child : expr.children) {
-    if (ExprHasOverlappingStackRead(child, in_dest, target_base, target_off, target_sz)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// In `reload1.c`, when a dying pseudo spilled to stack slot `S` is written via
-// reload register `R` (`(set S R)`) and the final consumer `I_use` in the same
-// exit block inherits `R` directly instead of reloading `S`, `I_use` retains
-// `(expr_list:REG_DEAD S ...)` in `.09.greg` and `.10.sched2`. During `sched2`,
-// `sched_analyze_insn` (`sched.c:2095-2102`) passes every `REG_DEAD` datum to
-// `sched_analyze_2`, creating a true memory dependence `I_use -> (set S R)` that
-// prevents `schedule_select` from sinking the `memory`-unit store past `I_use`.
-void RestoreInheritedSpillSlotDeadNotes(RtlControlFlowGraph* cfg, bool gp64, bool fp64) {
-  std::vector<std::vector<ParsedBlockInsn>> block_insns(cfg->rpo_blocks.size());
-  for (size_t b_idx = 0; b_idx < cfg->rpo_blocks.size(); ++b_idx) {
-    const RtlBasicBlock& blk = cfg->rpo_blocks[b_idx];
-    block_insns[b_idx].reserve(blk.instructions.size());
-    for (const std::string& pat_str : blk.instructions) {
-      auto parsed = ParsePatternAndNotes(pat_str);
-      if (!parsed.ok()) {
-        return;
-      }
-      block_insns[b_idx].push_back(BuildParsedBlockInsn(std::move(*parsed), gp64, fp64));
-    }
-  }
-
-  // Per `global.c:find_reg` (`lines 1060-1210`) and `reload1.c:2352`
-  // (`alter_reg`), GCC allocates callee-saved registers before spilling a
-  // pseudo to a stack slot. A call-free function that uses no callee-saved
-  // GPRs (`$16..$23`) cannot have an `alter_reg` GPR spill slot (stack stores
-  // there are user locals/aggregates, not spilled pseudos).
-  bool has_any_call = false;
-  bool uses_callee_saved_gpr = false;
-  for (const auto& insns : block_insns) {
-    for (const ParsedBlockInsn& insn : insns) {
-      if (IsCallExpr(insn.parsed.pattern)) {
-        has_any_call = true;
-      }
-      for (int r : insn.write_regs) {
-        if (r >= 16 && r <= 23) {
-          uses_callee_saved_gpr = true;
-        }
-      }
-      for (int r : insn.read_regs) {
-        if (r >= 16 && r <= 23) {
-          uses_callee_saved_gpr = true;
-        }
-      }
-    }
-  }
-
-  for (size_t b_idx = 0; b_idx < cfg->rpo_blocks.size(); ++b_idx) {
-    RtlBasicBlock& blk = cfg->rpo_blocks[b_idx];
-    if (!blk.successors.empty()) {
-      continue;
-    }
-    auto& insns = block_insns[b_idx];
-    absl::flat_hash_set<int> defined_in_block;
-    for (size_t i = 0; i < insns.size(); ++i) {
-      const RtlExpr& pat = insns[i].parsed.pattern;
-      int base = -1;
-      int64_t off = 0;
-      int64_t sz = 0;
-      // `function.c:667-735` (`assign_stack_local`) + `reload1.c:2352`
-      // (`alter_reg`): compiler-allocated spill slots never carry
-      // `MEM_IN_STRUCT_P` (`mem/s`) or `MEM_VOLATILE_P` (`mem/v`).
-      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[1].op == RtlOp::kReg &&
-          !pat.children[0].flags.in_struct && !pat.children[0].flags.volatil &&
-          ExtractStackBaseDispMem(pat.children[0], &base, &off, &sz)) {
-        const int src_reg = pat.children[1].RegNo();
-        if (src_reg >= 1 && src_reg < kMipsHiRegno && src_reg != kMipsSpRegno &&
-            src_reg != kMipsFpRegno && src_reg != kMipsRaRegno &&
-            (src_reg >= kMipsFirstFpr || has_any_call || uses_callee_saved_gpr) &&
-            defined_in_block.contains(src_reg)) {
-          bool call_or_stack_read = false;
-          for (size_t k = i + 1; k < insns.size(); ++k) {
-            if (IsCallExpr(insns[k].parsed.pattern)) {
-              call_or_stack_read = true;
-              break;
-            }
-          }
-          for (size_t ob = 0; ob < block_insns.size() && !call_or_stack_read; ++ob) {
-            for (const ParsedBlockInsn& other : block_insns[ob]) {
-              if (ExprHasOverlappingStackRead(other.parsed.pattern, false, base, off, sz)) {
-                call_or_stack_read = true;
-                break;
-              }
-            }
-          }
-          if (!call_or_stack_read) {
-            for (size_t j = i + 1; j < insns.size(); ++j) {
-              const RtlExpr& jpat = insns[j].parsed.pattern;
-              if (jpat.op == RtlOp::kUse || IsJumpOrReturnExpr(jpat)) {
-                break;
-              }
-              if (insns[j].read_regs.contains(src_reg) && HasRegDeadNoteFor(insns[j], src_reg)) {
-                bool already_has_mem_dead = false;
-                for (const RtlRegNote& note : insns[j].parsed.reg_notes) {
-                  if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kMem) {
-                    already_has_mem_dead = true;
-                    break;
-                  }
-                }
-                if (!already_has_mem_dead) {
-                  insns[j].parsed.reg_notes.push_back(RtlRegNote{
-                      .kind = RtlMachineMode::kRegDead,
-                      .list_op = RtlOp::kExprList,
-                      .datum = pat.children[0],
-                  });
-                  blk.instructions[j] = insns[j].parsed.ToGccPrintRtlString();
-                  if (j < blk.rtl_insns.size()) {
-                    blk.rtl_insns[j].canonical_pattern = blk.instructions[j];
-                  }
-                }
-                break;
-              }
-              if (insns[j].write_regs.contains(src_reg) || insns[j].writes_mem) {
-                break;
-              }
-            }
-          }
-        }
-      }
-      for (int w : insns[i].write_regs) {
-        defined_in_block.insert(w);
-      }
-    }
-  }
 }
 
 void PreserveBlockLabelsAndBarriers(RtlControlFlowGraph* cfg) {
@@ -2875,697 +961,7 @@ void RecoverOutgoingArgsAndFrameSize(RtlControlFlowGraph* cfg, const ParsedCompi
       (found_sp_decrement && tsize > 0) ? std::max(0, frame_non_save_cap - effective_args_size) : 0;
 }
 
-bool IsMipsCallerSavableReg(int r) {
-  return (r >= 2 && r <= 15) || r == 24 || r == 25 || (r >= 32 && r <= 51);
-}
-
-bool HasStrictInsnOrderHazard(const ParsedBlockInsn& a, const ParsedBlockInsn& b, bool gp64,
-                              bool fp64) {
-  auto is_non_movable_op = [](RtlOp op) {
-    return op == RtlOp::kCodeLabel || op == RtlOp::kBarrier || op == RtlOp::kAddrVec ||
-           op == RtlOp::kAddrDiffVec || op == RtlOp::kNote || op == RtlOp::kUse ||
-           op == RtlOp::kClobber || op == RtlOp::kSequence || op == RtlOp::kAsmOperands ||
-           op == RtlOp::kUnspecVolatile;
-  };
-  if (a.has_side_effects || b.has_side_effects || is_non_movable_op(a.parsed.pattern.op) ||
-      is_non_movable_op(b.parsed.pattern.op) || IsCallExpr(a.parsed.pattern) ||
-      IsCallExpr(b.parsed.pattern) || IsJumpOrReturnExpr(a.parsed.pattern) ||
-      IsJumpOrReturnExpr(b.parsed.pattern)) {
-    return true;
-  }
-  if (!SetsAreDisjoint(a.write_regs, b.read_regs) || !SetsAreDisjoint(a.read_regs, b.write_regs) ||
-      !SetsAreDisjoint(a.write_regs, b.write_regs)) {
-    return true;
-  }
-
-  auto note_conflicts_with = [&](const ParsedBlockInsn& src, const ParsedBlockInsn& other) {
-    for (const RtlRegNote& note : src.parsed.reg_notes) {
-      if (note.datum.op == RtlOp::kReg && !note.datum.IsArgPointerReg()) {
-        absl::flat_hash_set<int> note_regs;
-        InsertRegSpan(note.datum.RegNo(), note.datum.mode, gp64, fp64, &note_regs);
-        if (!SetsAreDisjoint(note_regs, other.read_regs) ||
-            !SetsAreDisjoint(note_regs, other.write_regs)) {
-          return true;
-        }
-      } else if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kMem &&
-                 (other.writes_mem || other.reads_mem)) {
-        int nb = -1, ob = -1;
-        int64_t noff = 0, nsz = 0, ooff = 0, osz = 0;
-        const RtlExpr* other_mem =
-            (other.parsed.pattern.op == RtlOp::kSet && other.parsed.pattern.children.size() == 2)
-                ? (other.parsed.pattern.children[0].op == RtlOp::kMem
-                       ? &other.parsed.pattern.children[0]
-                       : (other.parsed.pattern.children[1].op == RtlOp::kMem
-                              ? &other.parsed.pattern.children[1]
-                              : nullptr))
-                : nullptr;
-        const bool non_conflicting_unchanging_read =
-            other_mem != nullptr && !other.writes_mem && other_mem->flags.unchanging &&
-            !other_mem->flags.volatil && !note.datum.flags.unchanging && !note.datum.flags.volatil;
-        if (!non_conflicting_unchanging_read &&
-            (other_mem == nullptr || !ExtractStackBaseDispMem(note.datum, &nb, &noff, &nsz) ||
-             !ExtractStackBaseDispMem(*other_mem, &ob, &ooff, &osz) || nb != ob ||
-             !ByteRangesDisjoint(noff, nsz, ooff, osz))) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  if (note_conflicts_with(a, b) || note_conflicts_with(b, a)) {
-    return true;
-  }
-
-  if ((a.writes_mem && (b.reads_mem || b.writes_mem)) ||
-      (b.writes_mem && (a.reads_mem || a.writes_mem))) {
-    auto extract_single_mem = [](const RtlExpr& pat, bool* is_store) -> const RtlExpr* {
-      if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-        return nullptr;
-      }
-      const bool d_mem = (pat.children[0].op == RtlOp::kMem);
-      const bool s_mem = (pat.children[1].op == RtlOp::kMem);
-      if (d_mem == s_mem) {
-        return nullptr;
-      }
-      *is_store = d_mem;
-      return d_mem ? &pat.children[0] : &pat.children[1];
-    };
-    bool a_store = false;
-    bool b_store = false;
-    const RtlExpr* ma = extract_single_mem(a.parsed.pattern, &a_store);
-    const RtlExpr* mb = extract_single_mem(b.parsed.pattern, &b_store);
-    if (ma != nullptr && mb != nullptr && !ma->flags.volatil && !mb->flags.volatil &&
-        a_store != b_store) {
-      const RtlExpr& store_mem = a_store ? *ma : *mb;
-      const RtlExpr& load_mem = a_store ? *mb : *ma;
-      int s_base = -1;
-      int64_t s_off = 0, s_sz = 0;
-      // GCC `sched.c` (`true_dependence` / `anti_dependence`): an unchanging
-      // `mem/u` read never conflicts with a non-unchanging stack-slot store.
-      if (load_mem.flags.unchanging && !store_mem.flags.unchanging &&
-          ExtractStackBaseDispMem(store_mem, &s_base, &s_off, &s_sz)) {
-        return false;
-      }
-    }
-    int ba = -1, bb = -1;
-    int64_t oa = 0, sa = 0, ob = 0, sb = 0;
-    if (ma == nullptr || mb == nullptr || !ExtractStackBaseDispMem(*ma, &ba, &oa, &sa) ||
-        !ExtractStackBaseDispMem(*mb, &bb, &ob, &sb) || ba != bb ||
-        !ByteRangesDisjoint(oa, sa, ob, sb)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void IdentifySched2CallerSaveAndSpillOffsets(
-    const RtlControlFlowGraph& cfg, const std::vector<std::vector<ParsedBlockInsn>>& block_insns,
-    bool gp64, bool fp64, int* out_min_prologue_save_off,
-    absl::flat_hash_set<int64_t>* caller_save_offsets,
-    absl::flat_hash_set<int64_t>* proven_reload_spill_offsets) {
-  const size_t n_blocks = block_insns.size();
-  int tsize = 0;
-  bool found_sp_dec = false;
-  size_t sp_dec_idx = 0;
-  for (size_t i = 0; i < block_insns[0].size(); ++i) {
-    if (IsPrologueSpDecrement(block_insns[0][i].parsed.pattern, &tsize) && tsize > 0) {
-      found_sp_dec = true;
-      sp_dec_idx = i;
-      break;
-    }
-  }
-
-  int min_prologue_save_off = tsize;
-  absl::flat_hash_set<int> prologue_save_indices;
-  absl::flat_hash_set<int> saved_gprs(cfg.sideband.saved_gpr_regnos.begin(),
-                                      cfg.sideband.saved_gpr_regnos.end());
-  absl::flat_hash_set<int> saved_fprs(cfg.sideband.saved_fpr_regnos.begin(),
-                                      cfg.sideband.saved_fpr_regnos.end());
-  if (found_sp_dec) {
-    absl::flat_hash_set<int> written_or_saved_regs;
-    for (size_t i = sp_dec_idx + 1; i < block_insns[0].size(); ++i) {
-      const RtlExpr& pat = block_insns[0][i].parsed.pattern;
-      if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat)) {
-        break;
-      }
-      int sbase = -1;
-      int64_t save_off = 0;
-      int64_t save_sz = 0;
-      if (pat.IsSet() && pat.SetSrc().IsReg() &&
-          ExtractStackBaseDispMem(pat.SetDest(), &sbase, &save_off, &save_sz) &&
-          sbase == kMipsSpRegno && save_off >= 0 && save_off < tsize) {
-        const int saved_reg = pat.SetSrc().RegNo();
-        const int nw = std::max(1, MipsHardRegNregs(saved_reg, pat.SetSrc().mode, gp64, fp64));
-        bool already_touched = false;
-        for (int w = 0; w < nw; ++w) {
-          if (written_or_saved_regs.contains(saved_reg + w)) {
-            already_touched = true;
-            break;
-          }
-        }
-        if (!already_touched && ((saved_reg >= 16 && saved_reg <= 23) || saved_reg == 30 ||
-                                 saved_reg == 31 || (saved_reg >= 52 && saved_reg <= 63))) {
-          prologue_save_indices.insert(static_cast<int>(i));
-          min_prologue_save_off = std::min(min_prologue_save_off, static_cast<int>(save_off));
-          for (int w = 0; w < nw; ++w) {
-            written_or_saved_regs.insert(saved_reg + w);
-            if (saved_reg + w < 32) {
-              saved_gprs.insert(saved_reg + w);
-            } else if (saved_reg + w < 64) {
-              saved_fprs.insert(saved_reg + w);
-            }
-          }
-        }
-      }
-      for (int w : block_insns[0][i].write_regs) {
-        written_or_saved_regs.insert(w);
-      }
-    }
-  } else if (cfg.sideband.frame_size_bytes > 0 || cfg.sideband.outgoing_args_size > 0) {
-    min_prologue_save_off = cfg.sideband.outgoing_args_size + cfg.sideband.frame_size_bytes;
-  }
-  *out_min_prologue_save_off = min_prologue_save_off;
-
-  bool all_saved_gprs_16_23 = true;
-  for (int r = 16; r <= 23; ++r) {
-    if (!saved_gprs.contains(r)) {
-      all_saved_gprs_16_23 = false;
-      break;
-    }
-  }
-  const bool all_saved_gprs_used =
-      all_saved_gprs_16_23 && (cfg.sideband.frame_pointer_needed || saved_gprs.contains(30));
-  bool all_saved_fprs_used = true;
-  for (int r = 52; r <= 62; r += 2) {
-    if (!saved_fprs.contains(r)) {
-      all_saved_fprs_used = false;
-      break;
-    }
-  }
-
-  if (cfg.sideband.frame_pointer_needed || (!found_sp_dec && cfg.sideband.frame_size_bytes <= 0) ||
-      min_prologue_save_off <= 0) {
-    return;
-  }
-
-  struct SpOffSummary {
-    int n_stores = 0;
-    int n_loads = 0;
-    int64_t sz = 0;
-    RtlMachineMode mode = RtlMachineMode::kNone;
-    bool all_reg_moves = true;
-    int uniform_reg = -2;
-    std::vector<std::pair<size_t, size_t>> store_locs;
-    std::vector<std::pair<size_t, size_t>> load_locs;
-  };
-  absl::flat_hash_map<int64_t, SpOffSummary> off_map;
-  absl::flat_hash_set<int64_t> invalidated_buckets;
-
-  auto scan_non_mem_sp = [&](const auto& self, const RtlExpr& e, bool inside_mem) -> void {
-    if (e.op == RtlOp::kMem) {
-      for (const RtlExpr& ch : e.children) {
-        self(self, ch, true);
-      }
-      return;
-    }
-    if (!inside_mem && e.op == RtlOp::kPlus && e.children.size() == 2 &&
-        e.children[0].op == RtlOp::kReg && e.children[0].RegNo() == kMipsSpRegno &&
-        e.children[1].op == RtlOp::kConstInt) {
-      const int64_t off = e.children[1].int_val;
-      if (off >= 0 && off < min_prologue_save_off) {
-        invalidated_buckets.insert((off / 8) * 8);
-      }
-    }
-    for (const RtlExpr& ch : e.children) {
-      self(self, ch, inside_mem);
-    }
-  };
-
-  for (size_t b = 0; b < n_blocks; ++b) {
-    for (size_t i = 0; i < block_insns[b].size(); ++i) {
-      if (b == 0 && ((found_sp_dec && i <= sp_dec_idx) ||
-                     prologue_save_indices.contains(static_cast<int>(i)))) {
-        continue;
-      }
-      const RtlExpr& pat = block_insns[b][i].parsed.pattern;
-      scan_non_mem_sp(scan_non_mem_sp, pat, false);
-      pat.Visit([&](const RtlExpr& n) {
-        if (n.op != RtlOp::kMem) {
-          return;
-        }
-        int base = -1;
-        int64_t off = 0, sz = 0;
-        if (!ExtractStackBaseDispMem(n, &base, &off, &sz)) {
-          if (n.children.size() == 1 &&
-              ((n.children[0].op == RtlOp::kReg && n.children[0].RegNo() == kMipsSpRegno) ||
-               (n.children[0].op == RtlOp::kPlus && n.children[0].children.size() == 2 &&
-                n.children[0].children[0].op == RtlOp::kReg &&
-                n.children[0].children[0].RegNo() == kMipsSpRegno))) {
-            for (int64_t bk = 0; bk < min_prologue_save_off; bk += 8) {
-              invalidated_buckets.insert(bk);
-            }
-          }
-          return;
-        }
-        if (base != kMipsSpRegno || off < 0 || off >= min_prologue_save_off) {
-          return;
-        }
-        const int64_t bk = (off / 8) * 8;
-        if (sz <= 0 || ((off + sz - 1) / 8) * 8 != bk) {
-          invalidated_buckets.insert(bk);
-          return;
-        }
-        const bool is_simple_store = pat.op == RtlOp::kSet && pat.children.size() == 2 &&
-                                     &pat.children[0] == &n && pat.children[1].op == RtlOp::kReg &&
-                                     !pat.children[1].flags.integrated;
-        const bool is_simple_load = pat.op == RtlOp::kSet && pat.children.size() == 2 &&
-                                    &pat.children[1] == &n && pat.children[0].op == RtlOp::kReg &&
-                                    !pat.children[0].flags.integrated;
-        SpOffSummary& sum = off_map[off];
-        if (sum.mode == RtlMachineMode::kNone) {
-          sum.mode = n.mode;
-          sum.sz = sz;
-        } else if (sum.mode != n.mode || sum.sz != sz) {
-          invalidated_buckets.insert(bk);
-        }
-        if (is_simple_store) {
-          ++sum.n_stores;
-          sum.store_locs.emplace_back(b, i);
-          const int r = pat.children[1].RegNo();
-          sum.uniform_reg = (sum.uniform_reg == -2) ? r : (sum.uniform_reg == r ? r : -1);
-        } else if (is_simple_load) {
-          ++sum.n_loads;
-          sum.load_locs.emplace_back(b, i);
-          const int r = pat.children[0].RegNo();
-          sum.uniform_reg = (sum.uniform_reg == -2) ? r : (sum.uniform_reg == r ? r : -1);
-        } else {
-          sum.all_reg_moves = false;
-          invalidated_buckets.insert(bk);
-        }
-      });
-    }
-  }
-
-  absl::flat_hash_map<int64_t, std::vector<int64_t>> bucket_offsets;
-  for (const auto& [off, _] : off_map) {
-    bucket_offsets[(off / 8) * 8].push_back(off);
-  }
-
-  absl::flat_hash_map<int64_t, bool> raw_valid_cs;
-  for (const auto& [off, sum] : off_map) {
-    const int64_t bk = (off / 8) * 8;
-    if (invalidated_buckets.contains(bk) || !sum.all_reg_moves || sum.n_stores < 1 ||
-        sum.n_loads < 1 || !IsMipsCallerSavableReg(sum.uniform_reg)) {
-      continue;
-    }
-    const int cs_r = sum.uniform_reg;
-    bool valid_cs = true;
-    for (const auto& [b, s_idx] : sum.store_locs) {
-      bool found_call = false;
-      for (size_t k = s_idx + 1; k < block_insns[b].size(); ++k) {
-        if (IsCallExpr(block_insns[b][k].parsed.pattern)) {
-          if (CallInsnReadsArgReg(block_insns[b][k], cs_r, gp64, fp64)) {
-            valid_cs = false;
-          }
-          found_call = true;
-          break;
-        }
-        if (block_insns[b][k].read_regs.contains(cs_r) ||
-            block_insns[b][k].write_regs.contains(cs_r)) {
-          valid_cs = false;
-          break;
-        }
-      }
-      if (!found_call) {
-        valid_cs = false;
-        break;
-      }
-      const bool bank_exhausted = (cs_r < 32) ? all_saved_gprs_used : all_saved_fprs_used;
-      if (bucket_offsets[bk].size() == 1 && bank_exhausted && (sum.sz != 4 || (off % 8) != 0)) {
-        bool read_before_save = false;
-        for (size_t prev = s_idx; prev > 0; --prev) {
-          const auto& pin = block_insns[b][prev - 1];
-          if (pin.read_regs.contains(cs_r) && !pin.write_regs.contains(cs_r)) {
-            read_before_save = true;
-            break;
-          }
-          if (pin.write_regs.contains(cs_r)) {
-            break;
-          }
-        }
-        if (!read_before_save) {
-          const auto lit = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
-          if (lit == cfg.sideband.basic_block_live_at_start.end() || !lit->second.contains(cs_r)) {
-            valid_cs = false;
-            break;
-          }
-        }
-      }
-    }
-    for (const auto& [b, l_idx] : sum.load_locs) {
-      if (!valid_cs) {
-        break;
-      }
-      bool found_call = false;
-      for (size_t prev = l_idx; prev > 0; --prev) {
-        const auto& pin = block_insns[b][prev - 1];
-        if (IsCallExpr(pin.parsed.pattern)) {
-          if (CallInsnSetsReturnReg(pin, cs_r, gp64, fp64)) {
-            valid_cs = false;
-          }
-          found_call = true;
-          break;
-        }
-        if (pin.read_regs.contains(cs_r) || pin.write_regs.contains(cs_r)) {
-          valid_cs = false;
-          break;
-        }
-      }
-      if (!found_call) {
-        valid_cs = false;
-      }
-    }
-    if (valid_cs) {
-      raw_valid_cs[off] = true;
-    }
-  }
-
-  const int64_t prologue_bucket = (min_prologue_save_off / 8) * 8;
-  int64_t min_caller_save_bucket = prologue_bucket;
-  int64_t max_caller_save_bucket = -1;
-  for (auto& [bk, offs] : bucket_offsets) {
-    if (invalidated_buckets.contains(bk) || offs.empty()) {
-      continue;
-    }
-    std::sort(offs.begin(), offs.end());
-    bool bucket_ok = true;
-    for (size_t idx = 0; idx < offs.size(); ++idx) {
-      if (!raw_valid_cs[offs[idx]]) {
-        bucket_ok = false;
-        break;
-      }
-      if (idx + 1 < offs.size() && offs[idx] + off_map.at(offs[idx]).sz > offs[idx + 1]) {
-        bucket_ok = false;
-        break;
-      }
-    }
-    if (bucket_ok) {
-      for (int64_t o : offs) {
-        caller_save_offsets->insert(o);
-      }
-      min_caller_save_bucket = std::min(min_caller_save_bucket, bk);
-      max_caller_save_bucket = std::max(max_caller_save_bucket, bk);
-    }
-  }
-
-  auto try_add_spill_bucket = [&](int64_t bk) -> bool {
-    if (invalidated_buckets.contains(bk)) {
-      return false;
-    }
-    const auto bit = bucket_offsets.find(bk);
-    if (bit == bucket_offsets.end()) {
-      return all_saved_gprs_used || all_saved_fprs_used || all_saved_gprs_16_23;
-    }
-    if (bit->second.size() != 1) {
-      return false;
-    }
-    const int64_t off = bit->second[0];
-    const SpOffSummary& sum = off_map.at(off);
-    if (!sum.all_reg_moves || sum.n_stores < 1 || sum.n_loads < 1 || off != bk + (8 - sum.sz)) {
-      return false;
-    }
-    const bool is_fp = (sum.mode == RtlMachineMode::kSf || sum.mode == RtlMachineMode::kDf);
-    const bool is_di_gpr = (!gp64 && sum.mode == RtlMachineMode::kDi);
-    if (is_fp ? !all_saved_fprs_used : (is_di_gpr ? !all_saved_gprs_16_23 : !all_saved_gprs_used)) {
-      return false;
-    }
-    proven_reload_spill_offsets->insert(off);
-    return true;
-  };
-
-  // Zone 1 (`reload1.c:658, 879, 2352`): pre-`setup_save_areas` `alter_reg`
-  // spill slots (`align = -1` -> 8-byte bucket, big-endian `bk + (8 - sz)`).
-  const int64_t min_spill_bucket =
-      ((std::max<int64_t>(0, cfg.sideband.outgoing_args_size) + 7) / 8) * 8;
-  for (int64_t bk = min_caller_save_bucket - 8; bk >= min_spill_bucket; bk -= 8) {
-    if (!try_add_spill_bucket(bk)) {
-      break;
-    }
-  }
-
-  // Zone 3 (`reload1.c:1446, 3499, 2352`): post-`setup_save_areas` reload-loop
-  // `spill_hard_reg` -> `alter_reg` spill slots allocated above the caller-save
-  // region and below the prologue register-save area.
-  if (max_caller_save_bucket >= 0) {
-    for (int64_t bk = max_caller_save_bucket + 8; bk < prologue_bucket; bk += 8) {
-      if (!try_add_spill_bucket(bk)) {
-        break;
-      }
-    }
-  }
-}
-
-bool StripEarlyclobberDiOutputReloadDeadNotesInBlock(
-    const RtlControlFlowGraph& cfg, size_t b, bool gp64, bool fp64,
-    const absl::flat_hash_set<int>& use_pinned_regs, std::vector<ParsedBlockInsn>* block_ptr) {
-  if (gp64) {
-    return false;
-  }
-  auto& insns = *block_ptr;
-  bool changed = false;
-  auto is_dead_after = [&](size_t s, int scr_hr) {
-    for (int w : {scr_hr, scr_hr + 1}) {
-      if (HasRegDeadNoteFor(insns[s], w) && !insns[s].write_regs.contains(w)) {
-        // Check actual post-`s` liveness below so we only strip when truly dead.
-      }
-      bool killed = false;
-      for (size_t k = s + 1; k < insns.size(); ++k) {
-        if (insns[k].read_regs.contains(w) ||
-            (IsCallExpr(insns[k].parsed.pattern) && CallInsnReadsArgReg(insns[k], w, gp64, fp64))) {
-          return false;
-        }
-        if (insns[k].write_regs.contains(w) ||
-            (IsCallExpr(insns[k].parsed.pattern) && IsMipsCallerSavableReg(w))) {
-          killed = true;
-          break;
-        }
-      }
-      if (!killed) {
-        for (size_t succ : cfg.rpo_blocks[b].successors) {
-          const auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(succ));
-          if (it != cfg.sideband.basic_block_live_at_start.end() && it->second.contains(w)) {
-            return false;
-          }
-        }
-        if (cfg.rpo_blocks[b].successors.empty() && (w == 2 || w == 3)) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-
-  for (size_t s = 1; s < insns.size(); ++s) {
-    const RtlExpr& mv = insns[s].parsed.pattern;
-    if (!mv.IsSet() || !mv.SetDest().IsHardReg() || mv.SetDest().mode != RtlMachineMode::kDi ||
-        !mv.SetSrc().IsHardReg() || mv.SetSrc().mode != RtlMachineMode::kDi) {
-      continue;
-    }
-    const int dst_hr = mv.SetDest().RegNo();
-    const int scr_hr = mv.SetSrc().RegNo();
-    if (dst_hr < 2 || dst_hr > 24 || scr_hr < 2 || scr_hr > 24 || dst_hr == scr_hr ||
-        use_pinned_regs.contains(scr_hr) || !is_dead_after(s, scr_hr)) {
-      continue;
-    }
-    const absl::flat_hash_set<int> scr_words = {scr_hr, scr_hr + 1};
-    const absl::flat_hash_set<int> dst_words = {dst_hr, dst_hr + 1};
-    for (size_t rev = s; rev > 0; --rev) {
-      const size_t p = rev - 1;
-      if (!SetsAreDisjoint(insns[p].write_regs, scr_words)) {
-        const RtlExpr& pp = insns[p].parsed.pattern;
-        if (pp.op == RtlOp::kParallel && pp.children.size() >= 2 && pp.children[0].IsSet() &&
-            pp.children[1].op == RtlOp::kClobber && pp.children[0].SetDest().IsHardReg() &&
-            pp.children[0].SetDest().mode == RtlMachineMode::kDi &&
-            pp.children[0].SetDest().RegNo() == scr_hr &&
-            SetsAreDisjoint(insns[p].read_regs, scr_words)) {
-          bool clobber_overlaps_dst = false;
-          for (size_t c = 1; c < pp.children.size(); ++c) {
-            if (pp.children[c].op == RtlOp::kClobber && !pp.children[c].children.empty() &&
-                pp.children[c].children[0].IsHardReg()) {
-              const int chr = pp.children[c].children[0].RegNo();
-              const int cnw = MipsHardRegNregs(chr, pp.children[c].children[0].mode, gp64, fp64);
-              if (std::max(dst_hr, chr) < std::min(dst_hr + 2, chr + cnw)) {
-                clobber_overlaps_dst = true;
-              }
-            }
-          }
-          const RtlExpr& rhs = pp.children[0].SetSrc();
-          const bool plus_imm_same_dst =
-              rhs.op == RtlOp::kPlus && rhs.children.size() == 2 && rhs.children[0].IsHardReg() &&
-              rhs.children[0].RegNo() == dst_hr && rhs.children[1].IsConstInt();
-          if (!clobber_overlaps_dst &&
-              ((rhs.op == RtlOp::kPlus && !plus_imm_same_dst) || rhs.op == RtlOp::kMinus ||
-               rhs.op == RtlOp::kAshift || rhs.op == RtlOp::kAshiftrt ||
-               rhs.op == RtlOp::kLshiftrt) &&
-              !SetsAreDisjoint(insns[p].read_regs, dst_words)) {
-            auto& notes = insns[s].parsed.reg_notes;
-            const size_t before = notes.size();
-            notes.erase(std::remove_if(notes.begin(), notes.end(),
-                                       [scr_hr](const RtlRegNote& rn) {
-                                         return rn.kind == RtlMachineMode::kRegDead &&
-                                                rn.datum.IsReg() && rn.datum.RegNo() == scr_hr;
-                                       }),
-                        notes.end());
-            if (notes.size() != before) {
-              changed = true;
-            }
-          }
-        }
-        break;
-      }
-      if (!SetsAreDisjoint(insns[p].read_regs, scr_words) || IsCallExpr(insns[p].parsed.pattern) ||
-          IsJumpOrReturnExpr(insns[p].parsed.pattern)) {
-        break;
-      }
-    }
-  }
-  return changed;
-}
-
-bool NormalizeSpillOutputReloadRegNotesInBlock(
-    const RtlControlFlowGraph& cfg, size_t b, bool gp64, bool fp64,
-    const absl::flat_hash_set<int64_t>& proven_reload_spill_offsets,
-    std::vector<ParsedBlockInsn>* block_ptr) {
-  if (proven_reload_spill_offsets.empty()) {
-    return false;
-  }
-  auto& insns = *block_ptr;
-  bool changed = false;
-  auto extract_sp_off = [](const RtlExpr& mem, int64_t* out_off) {
-    int base = -1;
-    int64_t sz = 0;
-    return ExtractStackBaseDispMem(mem, &base, out_off, &sz) && base == kMipsSpRegno;
-  };
-  for (size_t s = 1; s < insns.size(); ++s) {
-    const RtlExpr& spat = insns[s].parsed.pattern;
-    int64_t off = 0;
-    if (!spat.IsSet() || !spat.SetSrc().IsHardReg() || !extract_sp_off(spat.SetDest(), &off) ||
-        !proven_reload_spill_offsets.contains(off)) {
-      continue;
-    }
-    const int scr = spat.SetSrc().RegNo();
-    if (scr < 2 || scr > 63 || scr == 28 || scr == 29 ||
-        (cfg.sideband.frame_pointer_needed && scr == 30)) {
-      continue;
-    }
-    absl::flat_hash_set<int> scr_words;
-    InsertRegSpan(scr, spat.SetSrc().mode, gp64, fp64, &scr_words);
-
-    bool saw_read_between = false;
-    for (size_t prev = s; prev > 0; --prev) {
-      const size_t pi = prev - 1;
-      if (!SetsAreDisjoint(insns[pi].write_regs, scr_words)) {
-        const RtlExpr& pdef = insns[pi].parsed.pattern;
-        if (pdef.IsSet() && !pdef.SetSrc().IsReg() && !IsCallExpr(pdef) &&
-            !IsJumpOrReturnExpr(pdef)) {
-          {
-            auto& snotes = insns[s].parsed.reg_notes;
-            const size_t before = snotes.size();
-            snotes.erase(std::remove_if(snotes.begin(), snotes.end(),
-                                        [scr](const RtlRegNote& rn) {
-                                          return rn.kind == RtlMachineMode::kRegDead &&
-                                                 rn.datum.IsReg() && rn.datum.RegNo() == scr;
-                                        }),
-                         snotes.end());
-            if (snotes.size() != before) {
-              changed = true;
-            }
-          }
-          if (!saw_read_between && !SetsAreDisjoint(insns[pi].read_regs, scr_words) &&
-              !HasRegDeadNoteFor(insns[pi], scr)) {
-            bool dying_pseudo = false;
-            bool decided = false;
-            for (size_t rev_e = pi; rev_e > 0; --rev_e) {
-              const size_t ei = rev_e - 1;
-              const RtlExpr& epat = insns[ei].parsed.pattern;
-              int64_t moff = 0;
-              if (epat.IsSet() && epat.SetSrc().IsHardReg() && epat.SetSrc().RegNo() == scr &&
-                  extract_sp_off(epat.SetDest(), &moff) &&
-                  proven_reload_spill_offsets.contains(moff)) {
-                decided = true;
-                break;
-              }
-              if (!SetsAreDisjoint(insns[ei].write_regs, scr_words)) {
-                decided = true;
-                if (IsCallExpr(epat)) {
-                  bool sets_scr = false;
-                  auto chk = [&](const RtlExpr& st) {
-                    if (st.IsSet() && st.SetDest().IsHardReg() && st.SetDest().RegNo() == scr) {
-                      sets_scr = true;
-                    }
-                  };
-                  if (epat.op == RtlOp::kParallel) {
-                    for (const RtlExpr& ch : epat.children) chk(ch);
-                  } else {
-                    chk(epat);
-                  }
-                  dying_pseudo = sets_scr;
-                  break;
-                }
-                if (epat.IsSet()) {
-                  const RtlExpr& esrc = epat.SetSrc();
-                  const bool is_const_src = esrc.IsConstInt() || esrc.op == RtlOp::kConstDouble ||
-                                            esrc.op == RtlOp::kSymbolRef ||
-                                            esrc.op == RtlOp::kLabelRef ||
-                                            esrc.op == RtlOp::kConst || esrc.op == RtlOp::kHigh;
-                  const bool is_cross_bank_move =
-                      esrc.IsHardReg() && ((scr >= 32) != (esrc.RegNo() >= 32));
-                  if ((extract_sp_off(esrc, &moff) && proven_reload_spill_offsets.contains(moff)) ||
-                      is_const_src || is_cross_bank_move) {
-                    dying_pseudo = false;
-                    break;
-                  }
-                }
-                dying_pseudo = true;
-                break;
-              }
-            }
-            if (!decided) {
-              const auto lit = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
-              if (lit != cfg.sideband.basic_block_live_at_start.end() &&
-                  lit->second.contains(scr)) {
-                dying_pseudo = true;
-              } else if (b == 0 && cfg.rpo_blocks[0].predecessors.empty() &&
-                         ((scr >= 4 && scr <= 7) || (scr >= 44 && scr <= 47))) {
-                dying_pseudo = true;
-              }
-            }
-            if (dying_pseudo && !HasRegDeadNoteFor(insns[pi], scr)) {
-              insns[pi].parsed.reg_notes.insert(
-                  insns[pi].parsed.reg_notes.begin(),
-                  RtlRegNote{
-                      .kind = RtlMachineMode::kRegDead,
-                      .list_op = RtlOp::kExprList,
-                      .datum = RtlExpr::MakeReg(spat.SetSrc().mode, scr),
-                  });
-              changed = true;
-            }
-          }
-        }
-        break;
-      }
-      if (!SetsAreDisjoint(insns[pi].read_regs, scr_words)) {
-        saw_read_between = true;
-      }
-      if (IsCallExpr(insns[pi].parsed.pattern) || IsJumpOrReturnExpr(insns[pi].parsed.pattern)) {
-        break;
-      }
-    }
-  }
-  return changed;
-}
-
-int FirstReadRegPreorderIndex(const RtlExpr& root, const absl::flat_hash_set<int>& target_words) {
+int FirstReadRegPreorderIndex(const RtlExpr& root, const absl::btree_set<int>& target_words) {
   int counter = 0;
   int found = -1;
   auto walk = [&](const auto& self, const RtlExpr& e, bool in_dst) -> void {
@@ -3600,162 +996,12 @@ int FirstReadRegPreorderIndex(const RtlExpr& root, const absl::flat_hash_set<int
   return found;
 }
 
-bool CanonicalizeAdjacentSpillInputReloadPairs(
-    const RtlControlFlowGraph& cfg, size_t b, bool gp64, bool fp64,
-    const absl::flat_hash_set<int64_t>& proven_reload_spill_offsets,
-    const absl::flat_hash_set<int>& use_pinned_regs, std::vector<ParsedBlockInsn>* block_ptr) {
-  auto& insns = *block_ptr;
-  bool changed = false;
-  auto extract_spill_load = [&](size_t idx, int64_t* out_off, int* out_reg,
-                                RtlMachineMode* out_mode) {
-    const RtlExpr& pat = insns[idx].parsed.pattern;
-    int base = -1;
-    int64_t off = 0, sz = 0;
-    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || !insns[idx].parsed.reg_notes.empty() ||
-        !ExtractStackBaseDispMem(pat.SetSrc(), &base, &off, &sz) || base != kMipsSpRegno ||
-        !proven_reload_spill_offsets.contains(off)) {
-      return false;
-    }
-    const int r = pat.SetDest().RegNo();
-    if (r < 2 || r >= 64 || use_pinned_regs.contains(r)) {
-      return false;
-    }
-    *out_off = off;
-    *out_reg = r;
-    *out_mode = pat.SetDest().mode;
-    return true;
-  };
-  auto is_dead_after = [&](size_t cons_idx, const absl::flat_hash_set<int>& words) {
-    for (int w : words) {
-      if (insns[cons_idx].write_regs.contains(w) || HasRegDeadNoteFor(insns[cons_idx], w)) {
-        continue;
-      }
-      bool killed = false;
-      for (size_t k = cons_idx + 1; k < insns.size(); ++k) {
-        if (insns[k].read_regs.contains(w) ||
-            (IsCallExpr(insns[k].parsed.pattern) && CallInsnReadsArgReg(insns[k], w, gp64, fp64))) {
-          return false;
-        }
-        if (insns[k].write_regs.contains(w) ||
-            (IsCallExpr(insns[k].parsed.pattern) && IsMipsCallerSavableReg(w))) {
-          killed = true;
-          break;
-        }
-      }
-      if (!killed) {
-        for (size_t succ : cfg.rpo_blocks[b].successors) {
-          const auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(succ));
-          if (it != cfg.sideband.basic_block_live_at_start.end() && it->second.contains(w)) {
-            return false;
-          }
-        }
-        if (cfg.rpo_blocks[b].successors.empty() && (w == 2 || w == 3 || w == 32 || w == 33)) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-  auto extract_mtc1_load = [&](size_t idx, int* out_reg, RtlMachineMode* out_mode) {
-    const RtlExpr& pat = insns[idx].parsed.pattern;
-    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated ||
-        (pat.SetDest().mode != RtlMachineMode::kSf && pat.SetDest().mode != RtlMachineMode::kDf) ||
-        pat.SetDest().RegNo() < 32 || pat.SetDest().RegNo() >= 64 || !pat.SetSrc().IsHardReg() ||
-        pat.SetSrc().mode != pat.SetDest().mode || !insns[idx].parsed.reg_notes.empty() ||
-        use_pinned_regs.contains(pat.SetDest().RegNo())) {
-      return false;
-    }
-    const int src_r = pat.SetSrc().RegNo();
-    const bool is_callee_saved_src = (src_r >= 16 && src_r <= 23) || src_r == 30;
-    if (!is_callee_saved_src) {
-      return false;
-    }
-    *out_reg = pat.SetDest().RegNo();
-    *out_mode = pat.SetDest().mode;
-    return true;
-  };
-  auto extract_cd_load = [&](size_t idx, int* out_reg, RtlMachineMode* out_mode) {
-    const RtlExpr& pat = insns[idx].parsed.pattern;
-    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated ||
-        (pat.SetDest().mode != RtlMachineMode::kSf && pat.SetDest().mode != RtlMachineMode::kDf) ||
-        pat.SetDest().RegNo() < 32 || pat.SetDest().RegNo() >= 64 ||
-        pat.SetSrc().op != RtlOp::kConstDouble || !insns[idx].parsed.reg_notes.empty() ||
-        use_pinned_regs.contains(pat.SetDest().RegNo())) {
-      return false;
-    }
-    *out_reg = pat.SetDest().RegNo();
-    *out_mode = pat.SetDest().mode;
-    return true;
-  };
-  for (size_t i = 0; i + 2 < insns.size(); ++i) {
-    int64_t off0 = 0, off1 = 0;
-    int r0 = -1, r1 = -1;
-    RtlMachineMode m0 = RtlMachineMode::kNone, m1 = RtlMachineMode::kNone;
-    const bool both_spill = extract_spill_load(i, &off0, &r0, &m0) &&
-                            extract_spill_load(i + 1, &off1, &r1, &m1) && off0 != off1;
-    const bool both_mtc1 =
-        !both_spill && extract_mtc1_load(i, &r0, &m0) && extract_mtc1_load(i + 1, &r1, &m1);
-    const bool spill_then_cd = !both_spill && !both_mtc1 &&
-                               extract_spill_load(i, &off0, &r0, &m0) &&
-                               extract_cd_load(i + 1, &r1, &m1);
-    if (!both_spill && !both_mtc1 && !spill_then_cd) {
-      continue;
-    }
-    absl::flat_hash_set<int> w0, w1;
-    InsertRegSpan(r0, m0, gp64, fp64, &w0);
-    InsertRegSpan(r1, m1, gp64, fp64, &w1);
-    if (!SetsAreDisjoint(w0, w1)) {
-      continue;
-    }
-    const RtlExpr& cpat = insns[i + 2].parsed.pattern;
-    if (IsCallExpr(cpat) || IsJumpOrReturnExpr(cpat) || cpat.op == RtlOp::kUse ||
-        cpat.op == RtlOp::kClobber || SetsAreDisjoint(insns[i + 2].read_regs, w0) ||
-        SetsAreDisjoint(insns[i + 2].read_regs, w1) ||
-        HasStrictInsnOrderHazard(insns[i], insns[i + 1], gp64, fp64)) {
-      continue;
-    }
-    if (spill_then_cd) {
-      // `reload1.c:6239-6300` (`emit_reload_insns`): when a `const_double`
-      // input reload shares `cpat`'s output reload register (`op0`), it is
-      // emitted ahead of a non-output-sharing spill-slot input reload (`op1`).
-      if (!HasRegDeadNoteFor(insns[i + 2], r1) && !SetsAreDisjoint(insns[i + 2].write_regs, w1) &&
-          SetsAreDisjoint(insns[i + 2].write_regs, w0)) {
-        std::swap(insns[i], insns[i + 1]);
-        changed = true;
-      }
-      continue;
-    }
-    if (both_spill) {
-      if (!is_dead_after(i + 2, w0) || !is_dead_after(i + 2, w1)) {
-        continue;
-      }
-    } else {
-      // `reload1.c:6239-6300` (`emit_reload_insns`): adjacent cross-bank `mtc1`
-      // input reloads feeding `cpat` (even when one is inherited into a later
-      // insn) are emitted in left-to-right operand order (`ord0 < ord1`),
-      // unless `w0` is also the output reload register of `cpat`.
-      if (HasRegDeadNoteFor(insns[i + 2], r0) || HasRegDeadNoteFor(insns[i + 2], r1) ||
-          !SetsAreDisjoint(insns[i + 2].write_regs, w0)) {
-        continue;
-      }
-    }
-    const int ord0 = FirstReadRegPreorderIndex(cpat, w0);
-    const int ord1 = FirstReadRegPreorderIndex(cpat, w1);
-    if (ord0 > 0 && ord1 > 0 && ord1 < ord0) {
-      std::swap(insns[i], insns[i + 1]);
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-int FindMinProvenGprReloadSpillReg(
-    const std::vector<std::vector<ParsedBlockInsn>>& block_insns,
-    const absl::flat_hash_set<int64_t>& proven_reload_spill_offsets) {
+int FindMinProvenGprReloadSpillReg(const std::vector<std::vector<ParsedBlockInsn>>& block_insns,
+                                   const absl::btree_set<int64_t>& proven_reload_spill_offsets) {
   if (proven_reload_spill_offsets.empty()) {
     return -1;
   }
-  absl::flat_hash_set<int> gpr_spills;
+  absl::btree_set<int> gpr_spills;
   for (const auto& insns : block_insns) {
     for (const ParsedBlockInsn& insn : insns) {
       const RtlExpr& pat = insn.parsed.pattern;
@@ -3777,15 +1023,78 @@ int FindMinProvenGprReloadSpillReg(
   return *std::min_element(gpr_spills.begin(), gpr_spills.end());
 }
 
+// Builds an exact `n x n` GCC 2.7.2 `sched.c:1658-2273` (`sched_analyze`)
+// post-reload dependence matrix (`has_dep[a][b]` iff `a < b` and either `b`
+// directly depends on `a` in `sched_model::Analyze(..., Phase::kSched2)` or
+// `a`/`b` is a non-schedulable barrier/control instruction).
+std::vector<std::vector<bool>> BuildSched2HazardMatrix(const std::vector<ParsedBlockInsn>& insns,
+                                                       const sched_model::RegFacts& facts_s2,
+                                                       const sched_model::MachineModel& mm) {
+  const size_t n = insns.size();
+  std::vector<std::vector<bool>> has_dep(n, std::vector<bool>(n, false));
+  if (n <= 1) {
+    return has_dep;
+  }
+  auto is_barrier_op = [](const ParsedBlockInsn& insn) {
+    const RtlExpr& pat = insn.parsed.pattern;
+    const RtlOp op = pat.op;
+    return insn.has_side_effects || op == RtlOp::kCodeLabel || op == RtlOp::kBarrier ||
+           op == RtlOp::kAddrVec || op == RtlOp::kAddrDiffVec || op == RtlOp::kNote ||
+           op == RtlOp::kUse || op == RtlOp::kClobber || op == RtlOp::kSequence ||
+           op == RtlOp::kAsmOperands || op == RtlOp::kUnspecVolatile || IsCallExpr(pat) ||
+           IsJumpOrReturnExpr(pat);
+  };
+
+  std::vector<sched_model::Insn> model_block;
+  model_block.reserve(n);
+  std::vector<bool> barrier(n, false);
+  for (size_t i = 0; i < n; ++i) {
+    barrier[i] = is_barrier_op(insns[i]);
+    sched_model::Insn mi;
+    mi.pn = insns[i].parsed;
+    if (insns[i].orig_rtl_insn.has_value() && insns[i].orig_rtl_insn->has_explicit_call_fusage &&
+        !mi.pn.has_explicit_call_fusage) {
+      mi.pn.has_explicit_call_fusage = true;
+      mi.pn.call_fusage = insns[i].orig_rtl_insn->call_fusage;
+    }
+    mi.luid = static_cast<int>(i);
+    if (IsCallExpr(mi.pn.pattern)) {
+      mi.kind = sched_model::Insn::Kind::kCall;
+    } else if (IsJumpOrReturnExpr(mi.pn.pattern)) {
+      mi.kind = sched_model::Insn::Kind::kJump;
+    } else {
+      mi.kind = sched_model::Insn::Kind::kInsn;
+    }
+    model_block.push_back(std::move(mi));
+  }
+
+  const sched_model::DepGraph g =
+      sched_model::Analyze(model_block, facts_s2, mm, sched_model::Phase::kSched2);
+  for (size_t b = 0; b < n; ++b) {
+    for (const sched_model::Link& l : g.log_links[b]) {
+      if (l.target >= 0 && static_cast<size_t>(l.target) < b) {
+        has_dep[static_cast<size_t>(l.target)][b] = true;
+      }
+    }
+    for (size_t a = 0; a < b; ++a) {
+      if (barrier[a] || barrier[b]) {
+        has_dep[a][b] = true;
+      }
+    }
+  }
+  return has_dep;
+}
+
 // Restores pre-`sched2` ordering when `reload1.c` cross-bank `spill_regs[]`
 // round-robin witnesses that a `GR_REGS` spill-slot reload + consumer `[g1, g1+1]`
 // using `min_gpr_spill_reg` (`spill_regs[0]`) could not have been separated from
 // the next `GR_REGS` spill-slot load `g2` (`r2 > min_gpr_spill_reg`) by an
-// `FP_REGS` spill-register reload `[f, f+1]` (`reload1.c:3775, 4758-4860`).
+// `FP_REGS` spill-register reload `[f, f+1]` (`reload1.c:2229, 4758-4766`).
 bool RestoreCrossBankReloadSpillRoundRobinOrder(
     const RtlControlFlowGraph& cfg, size_t b, bool gp64, bool fp64, int min_gpr_spill_reg,
-    const absl::flat_hash_set<int64_t>& proven_reload_spill_offsets,
-    const absl::flat_hash_set<int>& use_pinned_regs, std::vector<ParsedBlockInsn>* block_ptr) {
+    const absl::btree_set<int64_t>& proven_reload_spill_offsets,
+    const absl::btree_set<int>& use_pinned_regs, const sched_model::RegFacts& facts_s2,
+    const sched_model::MachineModel& mm, std::vector<ParsedBlockInsn>* block_ptr) {
   if (min_gpr_spill_reg < 2 || proven_reload_spill_offsets.empty()) {
     return false;
   }
@@ -3807,7 +1116,7 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
     *out_mode = pat.SetDest().mode;
     return true;
   };
-  auto is_dead_after = [&](size_t cons_idx, const absl::flat_hash_set<int>& words) {
+  auto is_dead_after = [&](size_t cons_idx, const absl::btree_set<int>& words) {
     for (int w : words) {
       if (insns[cons_idx].write_regs.contains(w) || HasRegDeadNoteFor(insns[cons_idx], w)) {
         continue;
@@ -3819,7 +1128,7 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
           return false;
         }
         if (insns[k].write_regs.contains(w) ||
-            (IsCallExpr(insns[k].parsed.pattern) && IsMipsCallerSavableReg(w))) {
+            (IsCallExpr(insns[k].parsed.pattern) && IsMipsCallerSavableHardReg(w))) {
           killed = true;
           break;
         }
@@ -3868,11 +1177,12 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
         IsCallExpr(cpat) || IsJumpOrReturnExpr(cpat)) {
       return false;
     }
-    absl::flat_hash_set<int> fpr_words;
+    absl::btree_set<int> fpr_words;
     InsertRegSpan(fpr, fpat.SetDest().mode, gp64, fp64, &fpr_words);
     return !SetsAreDisjoint(insns[f + 1].read_regs, fpr_words) && is_dead_after(f + 1, fpr_words);
   };
 
+  std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
   bool any_changed = false;
   for (size_t g1 = 0; g1 + 4 < insns.size(); ++g1) {
     int r1 = -1;
@@ -3883,7 +1193,7 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
         (g1 > 0 && extract_gpr_spill_load(g1 - 1, &prev_r, &prev_m))) {
       continue;
     }
-    absl::flat_hash_set<int> r1_words;
+    absl::btree_set<int> r1_words;
     InsertRegSpan(r1, m1, gp64, fp64, &r1_words);
     const RtlExpr& g1_cpat = insns[g1 + 1].parsed.pattern;
     if (!g1_cpat.IsSet() || g1_cpat.SetSrc().IsReg() || IsCallExpr(g1_cpat) ||
@@ -3922,8 +1232,7 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
     }
     bool can_sink_g1 = true;
     for (size_t k = g1 + 2; k <= f_last + 1 && can_sink_g1; ++k) {
-      if (HasStrictInsnOrderHazard(insns[g1], insns[k], gp64, fp64) ||
-          HasStrictInsnOrderHazard(insns[g1 + 1], insns[k], gp64, fp64)) {
+      if (has_dep[g1][k] || has_dep[g1 + 1][k]) {
         can_sink_g1 = false;
       }
     }
@@ -3931,577 +1240,14 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
       std::rotate(insns.begin() + static_cast<ptrdiff_t>(g1),
                   insns.begin() + static_cast<ptrdiff_t>(g1 + 2),
                   insns.begin() + static_cast<ptrdiff_t>(f_last + 2));
+      has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
       any_changed = true;
     }
   }
   return any_changed;
 }
 
-template <typename DeadPred>
-bool RestoreCrossBankReloadOtherDeadNotesInBlock(const RtlControlFlowGraph& cfg, bool gp64,
-                                                 bool fp64,
-                                                 const absl::flat_hash_set<int>& use_pinned_regs,
-                                                 const DeadPred& is_dead_after_consumer,
-                                                 std::vector<ParsedBlockInsn>* block_ptr) {
-  auto& insns = *block_ptr;
-  bool changed = false;
-  for (size_t i = 0; i + 2 < insns.size(); ++i) {
-    const RtlExpr& pin = insns[i].parsed.pattern;
-    if (!pin.IsSet() || !pin.SetDest().IsHardReg() || pin.SetDest().flags.integrated ||
-        (pin.SetDest().mode != RtlMachineMode::kSf && pin.SetDest().mode != RtlMachineMode::kDf) ||
-        pin.SetDest().RegNo() < 32 || pin.SetDest().RegNo() > 63 || !pin.SetSrc().IsHardReg() ||
-        pin.SetSrc().flags.integrated || pin.SetSrc().mode != pin.SetDest().mode ||
-        pin.SetSrc().RegNo() < 2 || pin.SetSrc().RegNo() >= 32 ||
-        use_pinned_regs.contains(pin.SetDest().RegNo())) {
-      continue;
-    }
-    const int fpr = pin.SetDest().RegNo();
-    const int src_gpr = pin.SetSrc().RegNo();
-    if (!HasRegDeadNoteFor(insns[i], src_gpr)) {
-      continue;
-    }
-    absl::flat_hash_set<int> fpr_words, src_words;
-    InsertRegSpan(fpr, pin.SetDest().mode, gp64, fp64, &fpr_words);
-    InsertRegSpan(src_gpr, pin.SetSrc().mode, gp64, fp64, &src_words);
-
-    size_t fp_idx = insns.size();
-    bool src_touched = false;
-    for (size_t k = i + 1; k < insns.size(); ++k) {
-      if (!SetsAreDisjoint(insns[k].read_regs, fpr_words)) {
-        fp_idx = k;
-        break;
-      }
-      if (!SetsAreDisjoint(insns[k].write_regs, fpr_words) || IsCallExpr(insns[k].parsed.pattern) ||
-          IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-        break;
-      }
-      if (!SetsAreDisjoint(insns[k].read_regs, src_words) ||
-          !SetsAreDisjoint(insns[k].write_regs, src_words)) {
-        src_touched = true;
-      }
-    }
-    if (src_touched || fp_idx + 1 >= insns.size() ||
-        !SetsAreDisjoint(insns[fp_idx].read_regs, src_words) ||
-        !SetsAreDisjoint(insns[fp_idx].write_regs, src_words)) {
-      continue;
-    }
-    const RtlExpr& pfp = insns[fp_idx].parsed.pattern;
-    if (!pfp.IsSet() || !pfp.SetDest().IsHardReg() || pfp.SetDest().flags.integrated ||
-        pfp.SetDest().RegNo() != fpr || pfp.SetDest().mode != pin.SetDest().mode) {
-      continue;
-    }
-    const RtlOp rop = pfp.SetSrc().op;
-    if (rop == RtlOp::kReg || rop == RtlOp::kMem || rop == RtlOp::kConstDouble ||
-        rop == RtlOp::kCall || rop == RtlOp::kSubreg) {
-      continue;
-    }
-    const RtlExpr& pout = insns[fp_idx + 1].parsed.pattern;
-    const int dst_gpr = (pout.IsSet() && pout.SetDest().IsHardReg()) ? pout.SetDest().RegNo() : -1;
-    const bool valid_dst_gpr = (dst_gpr >= 2 && dst_gpr <= 25) ||
-                               (dst_gpr == kMipsFpRegno && !cfg.sideband.frame_pointer_needed);
-    if (!pout.IsSet() || !pout.SetDest().IsHardReg() || pout.SetDest().flags.integrated ||
-        !valid_dst_gpr || pout.SetDest().mode != pin.SetDest().mode || !pout.SetSrc().IsHardReg() ||
-        pout.SetSrc().RegNo() != fpr || HasRegDeadNoteFor(insns[fp_idx + 1], fpr) ||
-        !is_dead_after_consumer(fp_idx + 1, fpr_words)) {
-      continue;
-    }
-
-    auto& in_notes = insns[i].parsed.reg_notes;
-    in_notes.erase(std::remove_if(in_notes.begin(), in_notes.end(),
-                                  [src_gpr](const RtlRegNote& n) {
-                                    return n.kind == RtlMachineMode::kRegDead &&
-                                           n.datum.op == RtlOp::kReg && n.datum.RegNo() == src_gpr;
-                                  }),
-                   in_notes.end());
-    if (!HasRegDeadNoteFor(insns[fp_idx], src_gpr)) {
-      const int my_ord = FirstReadRegPreorderIndex(pfp, fpr_words);
-      auto eff_note_ord = [&](const RtlRegNote& ex) -> int {
-        if (ex.kind != RtlMachineMode::kRegDead || ex.datum.op != RtlOp::kReg ||
-            ex.datum.IsArgPointerReg()) {
-          return std::numeric_limits<int>::max();
-        }
-        absl::flat_hash_set<int> ex_words;
-        InsertRegSpan(ex.datum.RegNo(), ex.datum.mode, gp64, fp64, &ex_words);
-        const int direct = FirstReadRegPreorderIndex(pfp, ex_words);
-        if (direct > 0) {
-          return direct;
-        }
-        for (size_t m = 0; m < fp_idx; ++m) {
-          const RtlExpr& mpat = insns[m].parsed.pattern;
-          if (mpat.IsSet() && mpat.SetDest().IsHardReg() && mpat.SetSrc().IsHardReg() &&
-              mpat.SetSrc().RegNo() == ex.datum.RegNo()) {
-            absl::flat_hash_set<int> mf_words;
-            InsertRegSpan(mpat.SetDest().RegNo(), mpat.SetDest().mode, gp64, fp64, &mf_words);
-            const int mapped = FirstReadRegPreorderIndex(pfp, mf_words);
-            if (mapped > 0) {
-              return mapped;
-            }
-          }
-        }
-        return std::numeric_limits<int>::max();
-      };
-      auto& fp_notes = insns[fp_idx].parsed.reg_notes;
-      auto ins_it = std::find_if(fp_notes.begin(), fp_notes.end(),
-                                 [&](const RtlRegNote& ex) { return eff_note_ord(ex) > my_ord; });
-      fp_notes.insert(ins_it, RtlRegNote{
-                                  .kind = RtlMachineMode::kRegDead,
-                                  .list_op = RtlOp::kExprList,
-                                  .datum = pin.SetSrc(),
-                              });
-    }
-    changed = true;
-  }
-  return changed;
-}
-
-bool HoistSched2SunkMdOutputReloadsInBlock(
-    const RtlControlFlowGraph& cfg, bool gp64, bool fp64,
-    const absl::flat_hash_set<int>& use_pinned_regs,
-    const std::function<bool(size_t, const absl::flat_hash_set<int>&)>& is_dead_after_consumer,
-    std::vector<ParsedBlockInsn>* insns_ptr) {
-  auto& insns = *insns_ptr;
-  if (insns.size() < 3) {
-    return false;
-  }
-  auto expr_touches_md = [](const ParsedBlockInsn& insn) {
-    if (IsCallExpr(insn.parsed.pattern)) {
-      return false;
-    }
-    return insn.read_regs.contains(64) || insn.read_regs.contains(65) ||
-           insn.write_regs.contains(64) || insn.write_regs.contains(65);
-  };
-  struct MdOutCandidate {
-    size_t prod_idx = 0;
-    size_t mv_idx = 0;
-    bool single_use_input_elig = false;
-  };
-  std::vector<MdOutCandidate> cands;
-  absl::flat_hash_set<size_t> covered_md_insns;
-  for (size_t i = 0; i + 1 < insns.size(); ++i) {
-    const RtlExpr& p0 = insns[i].parsed.pattern;
-    if (p0.op != RtlOp::kParallel || p0.children.size() != 3 || !p0.children[0].IsSet() ||
-        p0.children[1].op != RtlOp::kClobber || p0.children[2].op != RtlOp::kClobber ||
-        !p0.children[0].SetDest().IsHardReg() ||
-        p0.children[0].SetDest().mode != RtlMachineMode::kSi) {
-      continue;
-    }
-    const int md_r = p0.children[0].SetDest().RegNo();
-    const RtlOp op0 = p0.children[0].SetSrc().op;
-    const bool is_expected_md_dest =
-        (md_r == 64 && op0 == RtlOp::kTruncate) || (md_r == 65 && op0 == RtlOp::kMult);
-    if (!is_expected_md_dest) {
-      continue;
-    }
-    size_t mv_idx = insns.size();
-    for (size_t k = i + 1; k < insns.size(); ++k) {
-      const RtlExpr& pk = insns[k].parsed.pattern;
-      if (pk.IsSet() && pk.SetDest().IsHardReg() && pk.SetDest().mode == RtlMachineMode::kSi &&
-          !pk.SetDest().flags.integrated && pk.SetSrc().IsHardReg() &&
-          pk.SetSrc().mode == RtlMachineMode::kSi && pk.SetSrc().RegNo() == md_r) {
-        mv_idx = k;
-        break;
-      }
-      if (IsCallExpr(pk) || IsJumpOrReturnExpr(pk) || expr_touches_md(insns[k])) {
-        break;
-      }
-    }
-    if (mv_idx >= insns.size() || !insns[mv_idx].parsed.reg_notes.empty()) {
-      continue;
-    }
-    const int gpr = insns[mv_idx].parsed.pattern.SetDest().RegNo();
-    const bool valid_gpr =
-        (gpr >= 2 && gpr <= 25) || (gpr == kMipsFpRegno && !cfg.sideband.frame_pointer_needed);
-    if (!valid_gpr || use_pinned_regs.contains(gpr) || !is_dead_after_consumer(mv_idx, {md_r})) {
-      continue;
-    }
-    bool single_use_elig = false;
-    size_t use_idx = insns.size();
-    for (size_t k = mv_idx + 1; k < insns.size(); ++k) {
-      if (insns[k].read_regs.contains(gpr)) {
-        use_idx = k;
-        break;
-      }
-      if (IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern) ||
-          insns[k].write_regs.contains(gpr) || expr_touches_md(insns[k])) {
-        break;
-      }
-    }
-    if (use_idx < insns.size() && insns[use_idx].parsed.pattern.IsSet() &&
-        !IsCallExpr(insns[use_idx].parsed.pattern) &&
-        !IsJumpOrReturnExpr(insns[use_idx].parsed.pattern) &&
-        is_dead_after_consumer(use_idx, {md_r})) {
-      const RtlExpr& up = insns[use_idx].parsed.pattern;
-      const bool overwrites_gpr = up.SetDest().IsHardReg() && up.SetDest().RegNo() == gpr &&
-                                  up.SetDest().mode == RtlMachineMode::kSi;
-      if (overwrites_gpr ||
-          (is_dead_after_consumer(use_idx, {gpr}) && HasRegDeadNoteFor(insns[use_idx], md_r))) {
-        const RtlOp uop = up.SetSrc().op;
-        const bool non_fp =
-            up.SetDest().mode != RtlMachineMode::kSf && up.SetDest().mode != RtlMachineMode::kDf &&
-            up.SetSrc().mode != RtlMachineMode::kSf && up.SetSrc().mode != RtlMachineMode::kDf;
-        single_use_elig = (uop == RtlOp::kFloat && up.SetDest().IsHardReg() &&
-                           up.SetDest().RegNo() >= 32 && up.SetDest().RegNo() <= 63) ||
-                          (uop == RtlOp::kReg && non_fp && up.SetDest().op == RtlOp::kMem &&
-                           up.SetSrc().IsHardReg() && up.SetSrc().RegNo() == gpr) ||
-                          (non_fp && up.SetDest().IsReg() && uop != RtlOp::kReg &&
-                           uop != RtlOp::kMem && uop != RtlOp::kDiv && uop != RtlOp::kUdiv &&
-                           uop != RtlOp::kMod && uop != RtlOp::kUmod && uop != RtlOp::kMult &&
-                           uop != RtlOp::kFloat && uop != RtlOp::kUnsignedFloat);
-      }
-    }
-    if (single_use_elig) {
-      covered_md_insns.insert(i);
-      covered_md_insns.insert(mv_idx);
-    }
-    cands.push_back(MdOutCandidate{
-        .prod_idx = i,
-        .mv_idx = mv_idx,
-        .single_use_input_elig = single_use_elig,
-    });
-  }
-  if (cands.empty()) {
-    return false;
-  }
-  bool other_md = false;
-  for (size_t i = 0; i < insns.size(); ++i) {
-    if (!covered_md_insns.contains(i) && expr_touches_md(insns[i])) {
-      other_md = true;
-      break;
-    }
-  }
-  bool changed = false;
-  for (const MdOutCandidate& c : cands) {
-    if (c.prod_idx + 1 >= c.mv_idx || (c.single_use_input_elig && !other_md)) {
-      continue;
-    }
-    bool can_hoist = true;
-    for (size_t m = c.prod_idx + 1; m < c.mv_idx && can_hoist; ++m) {
-      if (HasStrictInsnOrderHazard(insns[m], insns[c.mv_idx], gp64, fp64)) {
-        can_hoist = false;
-      }
-    }
-    if (can_hoist) {
-      std::rotate(insns.begin() + static_cast<ptrdiff_t>(c.prod_idx + 1),
-                  insns.begin() + static_cast<ptrdiff_t>(c.mv_idx),
-                  insns.begin() + static_cast<ptrdiff_t>(c.mv_idx + 1));
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-// Re-adjoins cross-bank `"=f"` FPR->GPR (`mfc1`) output reloads
-// `(set (reg:SF|DF dst_gpr) (reg:SF|DF fpr))` (carrying no `REG_DEAD fpr`,
-// emitted immediately after the producing FP arithmetic insn by
-// `reload1.c:5186-5249, 5641, 6239-6285` `choose_reload_regs` +
-// `emit_reload_insns`) when `sched2` interleaved independent instructions,
-// reload-inheriting pure FP readers, or block-0 prologue callee-save stores
-// (`toplev.c:3103`, `mips.c:expand_prologue`) into the FP latency shadow.
-// Re-adjoins `sched2`-sunk output-reload spill stores `(set [sp/fp+off] r)`
-// back immediately after their producing instruction (`reload1.c:6631`:
-// `emit_reload_insns`). If every intervening blocker in `(prod_idx, i)` is an
-// independent non-`/u` load with no hazard against `[prod_idx, k)`, hoist those
-// loads ahead of `prod_idx` (`sched.c:3144`) so `insns[i]` can re-adjoin
-// without requiring a speculative `/u` flag on the loads.
-template <typename MatchMoveFn, typename DeadAfterFn>
-bool ReadjoinSunkSpillStoresInBlock(const absl::flat_hash_set<int64_t>& proven_reload_spill_offsets,
-                                    const absl::flat_hash_set<int>& use_pinned_regs,
-                                    const MatchMoveFn& match_sp_off_reg_move,
-                                    const DeadAfterFn& is_dead_after_consumer, bool gp64, bool fp64,
-                                    std::vector<ParsedBlockInsn>* insns_ptr) {
-  if (proven_reload_spill_offsets.empty()) {
-    return false;
-  }
-  auto& insns = *insns_ptr;
-  bool modified = false;
-  for (size_t i = 2; i < insns.size(); ++i) {
-    int64_t off = 0;
-    int src_r = -1;
-    if (!match_sp_off_reg_move(insns[i], /*want_store=*/true, &off, &src_r) ||
-        !proven_reload_spill_offsets.contains(off) || src_r < 2 || src_r >= 64 ||
-        use_pinned_regs.contains(src_r)) {
-      continue;
-    }
-    bool has_dead_note = false;
-    for (const RtlRegNote& n : insns[i].parsed.reg_notes) {
-      if (n.kind == RtlMachineMode::kRegDead && n.datum.op == RtlOp::kReg &&
-          n.datum.RegNo() == src_r) {
-        has_dead_note = true;
-        break;
-      }
-    }
-    if (has_dead_note) {
-      continue;
-    }
-    const RtlMachineMode rel_mode = insns[i].parsed.pattern.SetSrc().mode;
-    absl::flat_hash_set<int> rel_words;
-    InsertRegSpan(src_r, rel_mode, gp64, fp64, &rel_words);
-    size_t prod_idx = insns.size();
-    bool valid_prod = true;
-    bool saw_read_between = false;
-    for (size_t rev = i; rev > 0; --rev) {
-      const size_t k = rev - 1;
-      if (!SetsAreDisjoint(insns[k].write_regs, rel_words)) {
-        prod_idx = k;
-        break;
-      }
-      if (!SetsAreDisjoint(insns[k].read_regs, rel_words)) {
-        saw_read_between = true;
-      }
-      if (IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-        valid_prod = false;
-        break;
-      }
-    }
-    if (!valid_prod || prod_idx >= insns.size() || prod_idx + 1 >= i) {
-      continue;
-    }
-    const RtlExpr& ppat = insns[prod_idx].parsed.pattern;
-    if (!ppat.IsSet() || ppat.SetSrc().IsReg() || IsCallExpr(ppat) || IsJumpOrReturnExpr(ppat)) {
-      continue;
-    }
-
-    bool can_hoist_store = true;
-    std::vector<size_t> hoistable_loads;
-    for (size_t k = prod_idx + 1; k < i && can_hoist_store; ++k) {
-      if (!HasStrictInsnOrderHazard(insns[k], insns[i], gp64, fp64)) {
-        continue;
-      }
-      const RtlExpr& kpat = insns[k].parsed.pattern;
-      if (!insns[k].reads_mem || insns[k].writes_mem || insns[k].has_side_effects ||
-          !kpat.IsSet() || !kpat.SetSrc().IsMem() || kpat.SetSrc().flags.unchanging) {
-        can_hoist_store = false;
-        break;
-      }
-      bool can_hoist_before_prod = true;
-      for (size_t j = prod_idx; j < k; ++j) {
-        if (HasStrictInsnOrderHazard(insns[j], insns[k], gp64, fp64)) {
-          can_hoist_before_prod = false;
-          break;
-        }
-      }
-      if (!can_hoist_before_prod) {
-        can_hoist_store = false;
-        break;
-      }
-      hoistable_loads.push_back(k);
-    }
-    if (can_hoist_store) {
-      size_t cur_prod = prod_idx;
-      for (size_t k : hoistable_loads) {
-        std::rotate(insns.begin() + static_cast<ptrdiff_t>(cur_prod),
-                    insns.begin() + static_cast<ptrdiff_t>(k),
-                    insns.begin() + static_cast<ptrdiff_t>(k + 1));
-        ++cur_prod;
-      }
-      std::rotate(insns.begin() + static_cast<ptrdiff_t>(cur_prod + 1),
-                  insns.begin() + static_cast<ptrdiff_t>(i),
-                  insns.begin() + static_cast<ptrdiff_t>(i + 1));
-      modified = true;
-      continue;
-    }
-
-    bool can_sink_prod = !saw_read_between && is_dead_after_consumer(i, rel_words) &&
-                         !insns[prod_idx].reads_mem && !insns[prod_idx].writes_mem;
-    for (size_t k = prod_idx + 1; k < i && can_sink_prod; ++k) {
-      if (HasStrictInsnOrderHazard(insns[prod_idx], insns[k], gp64, fp64)) {
-        can_sink_prod = false;
-      }
-    }
-    if (can_sink_prod) {
-      std::rotate(insns.begin() + static_cast<ptrdiff_t>(prod_idx),
-                  insns.begin() + static_cast<ptrdiff_t>(prod_idx + 1),
-                  insns.begin() + static_cast<ptrdiff_t>(i));
-      modified = true;
-    }
-  }
-  return modified;
-}
-
-template <typename DeadAfterFn>
-bool ReadjoinCrossBankFprOutputReloads(const absl::flat_hash_set<int>& use_pinned_regs,
-                                       const DeadAfterFn& is_dead_after_consumer,
-                                       int b0_min_prologue_save_off,
-                                       const absl::flat_hash_set<int64_t>& caller_save_offsets,
-                                       const absl::flat_hash_set<int64_t>& proven_reload_spill_offs,
-                                       bool gp64, bool fp64,
-                                       std::vector<ParsedBlockInsn>* insns_ptr) {
-  auto& insns = *insns_ptr;
-  bool modified = false;
-  for (size_t i = 2; i < insns.size(); ++i) {
-    const RtlExpr& mv = insns[i].parsed.pattern;
-    if (!mv.IsSet() || mv.children.size() != 2 || !mv.SetDest().IsHardReg() ||
-        mv.SetDest().flags.integrated || !mv.SetSrc().IsHardReg() ||
-        mv.SetSrc().mode != mv.SetDest().mode ||
-        (mv.SetDest().mode != RtlMachineMode::kSf && mv.SetDest().mode != RtlMachineMode::kDf)) {
-      continue;
-    }
-    const int dst_gpr = mv.SetDest().RegNo();
-    const int src_fpr = mv.SetSrc().RegNo();
-    if (dst_gpr < 2 || dst_gpr >= 32 || src_fpr < 32 || src_fpr >= 64) {
-      continue;
-    }
-    bool has_dead_or_equiv = false;
-    for (const RtlRegNote& n : insns[i].parsed.reg_notes) {
-      if (n.kind == RtlMachineMode::kRegEquiv || n.kind == RtlMachineMode::kRegEqual ||
-          (n.kind == RtlMachineMode::kRegDead && n.datum.op == RtlOp::kReg &&
-           n.datum.RegNo() == src_fpr)) {
-        has_dead_or_equiv = true;
-        break;
-      }
-    }
-    if (has_dead_or_equiv) {
-      continue;
-    }
-    absl::flat_hash_set<int> fpr_words;
-    InsertRegSpan(src_fpr, mv.SetSrc().mode, gp64, fp64, &fpr_words);
-    if (!is_dead_after_consumer(i, fpr_words)) {
-      continue;
-    }
-    absl::flat_hash_set<int> dst_words;
-    InsertRegSpan(dst_gpr, mv.SetDest().mode, gp64, fp64, &dst_words);
-    size_t prod_idx = insns.size();
-    bool valid_prod = true;
-    for (size_t rev = i; rev > 0; --rev) {
-      const size_t k = rev - 1;
-      if (!SetsAreDisjoint(insns[k].write_regs, fpr_words)) {
-        prod_idx = k;
-        break;
-      }
-      if (IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-        valid_prod = false;
-        break;
-      }
-      if (!SetsAreDisjoint(insns[k].read_regs, fpr_words)) {
-        const RtlExpr& kpat = insns[k].parsed.pattern;
-        const bool is_inherited_fp_reader =
-            kpat.IsSet() && kpat.children.size() == 2 && kpat.SetSrc().op != RtlOp::kReg &&
-            kpat.SetSrc().op != RtlOp::kMem && kpat.SetSrc().op != RtlOp::kConstDouble &&
-            !HasRegDeadNoteFor(insns[k], src_fpr);
-        if (!is_inherited_fp_reader) {
-          valid_prod = false;
-          break;
-        }
-      }
-    }
-    if (!valid_prod || prod_idx >= insns.size() || prod_idx + 1 >= i) {
-      continue;
-    }
-    const RtlExpr& ppat = insns[prod_idx].parsed.pattern;
-    if (!ppat.IsSet() || !ppat.SetDest().IsHardReg() || ppat.SetDest().flags.integrated ||
-        ppat.SetDest().RegNo() != src_fpr || ppat.SetDest().mode != mv.SetSrc().mode ||
-        ppat.SetSrc().IsReg() || ppat.SetSrc().op == RtlOp::kMem ||
-        ppat.SetSrc().op == RtlOp::kConstDouble || IsCallExpr(ppat) || IsJumpOrReturnExpr(ppat)) {
-      continue;
-    }
-    bool can_hoist_mv = true;
-    std::vector<std::pair<size_t, int64_t>> blocking_prologue_saves;
-    auto is_b0_prologue_gpr_save = [&](size_t idx, int* saved_r_out, int64_t* off_out) {
-      if (b0_min_prologue_save_off <= 0) {
-        return false;
-      }
-      const RtlExpr& kpat = insns[idx].parsed.pattern;
-      int kbase = -1;
-      int64_t koff = 0, ksz = 0;
-      if (!kpat.IsSet() || kpat.children.size() != 2 || !kpat.SetSrc().IsHardReg() ||
-          kpat.SetSrc().flags.integrated) {
-        return false;
-      }
-      const int saved_r = kpat.SetSrc().RegNo();
-      const bool is_callee_saved_or_ra =
-          (saved_r >= 16 && saved_r <= 23) || saved_r == 30 || saved_r == kMipsRaRegno;
-      if (!is_callee_saved_or_ra) {
-        return false;
-      }
-      if (!ExtractStackBaseDispMem(kpat.SetDest(), &kbase, &koff, &ksz) || kbase != kMipsSpRegno ||
-          koff < b0_min_prologue_save_off || caller_save_offsets.contains(koff) ||
-          proven_reload_spill_offs.contains(koff)) {
-        return false;
-      }
-      for (size_t m = 0; m < idx; ++m) {
-        if (insns[m].write_regs.contains(saved_r)) {
-          return false;
-        }
-      }
-      *saved_r_out = saved_r;
-      *off_out = koff;
-      return true;
-    };
-    for (size_t k = prod_idx + 1; k < i && can_hoist_mv; ++k) {
-      if (!HasStrictInsnOrderHazard(insns[k], insns[i], gp64, fp64)) {
-        continue;
-      }
-      int saved_r = -1;
-      int64_t koff = 0;
-      bool is_hoistable_prologue_save = false;
-      if (is_b0_prologue_gpr_save(k, &saved_r, &koff) && dst_words.contains(saved_r)) {
-        bool save_hazard = false;
-        for (size_t m = prod_idx; m < k && !save_hazard; ++m) {
-          if (HasStrictInsnOrderHazard(insns[m], insns[k], gp64, fp64)) {
-            save_hazard = true;
-          }
-        }
-        is_hoistable_prologue_save = !save_hazard;
-      }
-      if (is_hoistable_prologue_save) {
-        blocking_prologue_saves.emplace_back(k, koff);
-      } else {
-        can_hoist_mv = false;
-      }
-    }
-    if (can_hoist_mv) {
-      // Preserve `mips.c:expand_prologue` descending-offset GPR save order
-      // (e.g. `sw $ra` ahead of `sw $s2`, `sw $s1`, `sw $s0`) when hoisting a
-      // blocking prologue save ahead of `prod_idx`.
-      std::vector<size_t> prologue_saves_to_hoist;
-      if (!blocking_prologue_saves.empty()) {
-        int64_t min_hoisted_off = blocking_prologue_saves[0].second;
-        size_t max_hoisted_idx = blocking_prologue_saves[0].first;
-        for (const auto& [ps_idx, ps_off] : blocking_prologue_saves) {
-          min_hoisted_off = std::min(min_hoisted_off, ps_off);
-          max_hoisted_idx = std::max(max_hoisted_idx, ps_idx);
-        }
-        for (size_t m = prod_idx + 1; m <= max_hoisted_idx; ++m) {
-          int sr = -1;
-          int64_t moff = 0;
-          if (!is_b0_prologue_gpr_save(m, &sr, &moff)) {
-            continue;
-          }
-          const bool is_blocking =
-              std::any_of(blocking_prologue_saves.begin(), blocking_prologue_saves.end(),
-                          [&](const auto& p) { return p.first == m; });
-          if (is_blocking) {
-            prologue_saves_to_hoist.push_back(m);
-          } else if (moff > min_hoisted_off) {
-            bool m_hazard = false;
-            for (size_t j = prod_idx; j < m && !m_hazard; ++j) {
-              if (HasStrictInsnOrderHazard(insns[j], insns[m], gp64, fp64)) {
-                m_hazard = true;
-              }
-            }
-            if (!m_hazard) {
-              prologue_saves_to_hoist.push_back(m);
-            }
-          }
-        }
-      }
-      size_t cur_prod = prod_idx;
-      for (size_t ps_idx : prologue_saves_to_hoist) {
-        std::rotate(insns.begin() + static_cast<ptrdiff_t>(cur_prod),
-                    insns.begin() + static_cast<ptrdiff_t>(ps_idx),
-                    insns.begin() + static_cast<ptrdiff_t>(ps_idx + 1));
-        ++cur_prod;
-      }
-      std::rotate(insns.begin() + static_cast<ptrdiff_t>(cur_prod + 1),
-                  insns.begin() + static_cast<ptrdiff_t>(i),
-                  insns.begin() + static_cast<ptrdiff_t>(i + 1));
-      modified = true;
-    }
-  }
-  return modified;
-}
-
-// Mirrors `reload1.c:702, 2229, 4758-4767` (`allocate_reload_reg`): `reload`
+// Mirrors `reload1.c:702, 2229, 4758-4766` (`allocate_reload_reg`): `reload`
 // initializes `last_spill_reg = -1` and advances round-robin through
 // `spill_regs[]` (which orders tied call-used FP spill regs in ascending regno
 // order on MIPS). When `sched2` schedules two independent cross-bank FP reload
@@ -4509,8 +1255,9 @@ bool ReadjoinCrossBankFprOutputReloads(const absl::flat_hash_set<int>& use_pinne
 // `r2`) out of round-robin order (`r2 < r1`) before either spill reg has been
 // used earlier in the function, rotate `G2` ahead of `G1` when no strict order
 // hazard prevents it.
-bool RestoreRoundRobinFpReloadGroupOrder(bool gp64, bool fp64,
-                                         absl::flat_hash_set<int>* ever_used_fprs,
+bool RestoreRoundRobinFpReloadGroupOrder(const sched_model::RegFacts& facts_s2,
+                                         const sched_model::MachineModel& mm,
+                                         absl::btree_set<int>* ever_used_fprs,
                                          std::vector<ParsedBlockInsn>* insns_ptr) {
   auto& insns = *insns_ptr;
   auto match_cross_bank_fp_out_mv = [](const ParsedBlockInsn& insn, int* out_fpr) {
@@ -4609,7 +1356,8 @@ bool RestoreRoundRobinFpReloadGroupOrder(bool gp64, bool fp64,
       }
     }
   }
-  absl::flat_hash_set<int> used_before = *ever_used_fprs;
+  const std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
+  absl::btree_set<int> used_before = *ever_used_fprs;
   size_t scan_pos = 0;
   for (size_t gi = 0; gi + 1 < groups.size(); ++gi) {
     while (scan_pos < groups[gi].start) {
@@ -4632,7 +1380,7 @@ bool RestoreRoundRobinFpReloadGroupOrder(bool gp64, bool fp64,
     for (size_t a = g1.start; a < g2.start && !has_hazard; ++a) {
       bool conflicts_g2 = false;
       for (size_t b = g2.start; b < g2.end; ++b) {
-        if (HasStrictInsnOrderHazard(insns[a], insns[b], gp64, fp64)) {
+        if (has_dep[a][b]) {
           conflicts_g2 = true;
           break;
         }
@@ -4649,7 +1397,7 @@ bool RestoreRoundRobinFpReloadGroupOrder(bool gp64, bool fp64,
           is_any_prologue_gpr_save(insns[a], &saved_gpr) && saved_gpr == g2_out_gpr;
       bool can_hoist_save = is_g2_prologue_save;
       for (size_t m = g1.start; m < a && can_hoist_save; ++m) {
-        if (HasStrictInsnOrderHazard(insns[m], insns[a], gp64, fp64)) {
+        if (has_dep[m][a]) {
           can_hoist_save = false;
         }
       }
@@ -4689,11 +1437,11 @@ bool RestoreRoundRobinFpReloadGroupOrder(bool gp64, bool fp64,
 // in block `b` (`reload1.c:3445-3508` `spill_hard_reg`), via either a
 // `proven_reload_spill_offsets` FP load/store or a cross-bank `mtc1`/`mfc1`
 // reload in `insns`, excluding any FPR live-in or live-out of block `b`.
-absl::flat_hash_set<int> CollectBlockProvenFpSpillRegs(
+absl::btree_set<int> CollectBlockProvenFpSpillRegs(
     const RtlControlFlowGraph& cfg, size_t b, const std::vector<ParsedBlockInsn>& insns,
-    const absl::flat_hash_set<int64_t>& proven_reload_spill_offsets,
-    const absl::flat_hash_set<int>& use_pinned_regs, bool gp64, bool fp64) {
-  absl::flat_hash_set<int> live_boundary;
+    const absl::btree_set<int64_t>& proven_reload_spill_offsets,
+    const absl::btree_set<int>& use_pinned_regs, bool gp64, bool fp64) {
+  absl::btree_set<int> live_boundary;
   if (auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
       it != cfg.sideband.basic_block_live_at_start.end()) {
     live_boundary.insert(it->second.begin(), it->second.end());
@@ -4709,12 +1457,12 @@ absl::flat_hash_set<int> CollectBlockProvenFpSpillRegs(
     live_boundary.insert(33);
   }
   const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
-  absl::flat_hash_set<int> proven;
+  absl::btree_set<int> proven;
   auto maybe_add = [&](int r, RtlMachineMode mode) {
     if (r < 32 || r >= 64 || use_pinned_regs.contains(r)) {
       return;
     }
-    absl::flat_hash_set<int> words;
+    absl::btree_set<int> words;
     InsertRegSpan(r, mode, gp64, fp64, &words);
     if (SetsAreDisjoint(words, live_boundary)) {
       proven.insert(r);
@@ -4753,7 +1501,7 @@ absl::flat_hash_set<int> CollectBlockProvenFpSpillRegs(
   return proven;
 }
 
-// Mirrors `reload1.c:4758-4767` (`choose_reload_regs`: `i = (last_spill_reg + 1) % n_spills`):
+// Mirrors `reload1.c:4758-4766` (`choose_reload_regs`: `i = (last_spill_reg + 1) % n_spills`):
 // when a block uses exactly two proven `FP_REGS` spill registers `{r_a, r_b}`
 // and `sched2` reordered two independent single-spill-reg reload groups
 // `G1, G2` so that `G1.fpr == prev_fpr` and `G2.fpr != prev_fpr` (breaking strict
@@ -4763,21 +1511,23 @@ absl::flat_hash_set<int> CollectBlockProvenFpSpillRegs(
 template <typename VerifyFn>
 bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t b, bool gp64,
                                          bool fp64,
-                                         const absl::flat_hash_set<int64_t>& proven_spill_offsets,
+                                         const absl::btree_set<int64_t>& proven_spill_offsets,
+                                         const sched_model::RegFacts& facts_s2,
+                                         const sched_model::MachineModel& mm,
                                          const VerifyFn& verify_cand,
                                          std::vector<ParsedBlockInsn>* insns_ptr) {
   auto& insns = *insns_ptr;
   if (insns.size() < 4) {
     return false;
   }
-  absl::flat_hash_set<int> use_pinned_regs;
+  absl::btree_set<int> use_pinned_regs;
   for (const ParsedBlockInsn& insn : insns) {
     if (insn.parsed.pattern.op == RtlOp::kUse && insn.parsed.pattern.children.size() == 1 &&
         insn.parsed.pattern.children[0].IsHardReg()) {
       use_pinned_regs.insert(insn.parsed.pattern.children[0].RegNo());
     }
   }
-  const absl::flat_hash_set<int> fp_spills = CollectBlockProvenFpSpillRegs(
+  const absl::btree_set<int> fp_spills = CollectBlockProvenFpSpillRegs(
       cfg, b, insns, proven_spill_offsets, use_pinned_regs, gp64, fp64);
   if (fp_spills.size() != 2) {
     return false;
@@ -4829,7 +1579,7 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
     return -1;
   };
   auto touched_spill_regs = [&](const ParsedBlockInsn& insn) {
-    absl::flat_hash_set<int> s;
+    absl::btree_set<int> s;
     for (int r : fp_spills) {
       if (insn.read_regs.contains(r) || insn.write_regs.contains(r)) {
         s.insert(r);
@@ -4888,7 +1638,7 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
               // reload ahead of `op1`.
               int best_ord = -1;
               for (int r : used_regs) {
-                absl::flat_hash_set<int> rw;
+                absl::btree_set<int> rw;
                 InsertRegSpan(r, RtlMachineMode::kSf, gp64, fp64, &rw);
                 const int ord = FirstReadRegPreorderIndex(insns[cons_pos].parsed.pattern, rw);
                 if (ord >= 0 && (ord > best_ord || (ord == best_ord && r > last_alloc_r))) {
@@ -4935,7 +1685,7 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
       if (!t_regs.empty()) {
         size_t g_start = idx;
         size_t cur = idx + 1;
-        absl::flat_hash_set<int> used_regs = t_regs;
+        absl::btree_set<int> used_regs = t_regs;
         if (cur < insns.size()) {
           const int out_r = match_out_reload(insns[cur]);
           if (out_r >= 0 && used_regs.contains(out_r)) {
@@ -4955,11 +1705,12 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
       ++idx;
     }
 
+    const std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
     bool applied = false;
     int prev_fpr = -1;
     for (size_t gi = 0; gi < groups.size(); ++gi) {
       const ReloadGroup& g1 = groups[gi];
-      // `reload1.c:4758-4767, 5186-5258`: if a 2-reg group
+      // `reload1.c:4758-4766, 5186-5258`: if a 2-reg group
       // `[in0(r0), in1(r1), cons, inh_cons]` has `r0 == prev_fpr`, `r1 != prev_fpr`,
       // and `inh_cons` only reads `r1` (inheriting `r1`), un-swap to
       // `[in1(r1), inh_cons, in0(r0), cons]` when verified against exact `kSched2`.
@@ -4969,9 +1720,8 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
         const auto inh_regs = touched_spill_regs(insns[g1.start + 3]);
         if (r0 == prev_fpr && r1 >= 0 && r1 != prev_fpr && inh_regs.size() == 1 &&
             inh_regs.contains(r1) && !insns[g1.start + 3].write_regs.contains(r1) &&
-            !HasStrictInsnOrderHazard(insns[g1.start], insns[g1.start + 1], gp64, fp64) &&
-            !HasStrictInsnOrderHazard(insns[g1.start], insns[g1.start + 3], gp64, fp64) &&
-            !HasStrictInsnOrderHazard(insns[g1.start + 2], insns[g1.start + 3], gp64, fp64)) {
+            !has_dep[g1.start][g1.start + 1] && !has_dep[g1.start][g1.start + 3] &&
+            !has_dep[g1.start + 2][g1.start + 3]) {
           std::vector<ParsedBlockInsn> cand = insns;
           cand[g1.start] = insns[g1.start + 1];
           cand[g1.start + 1] = insns[g1.start + 3];
@@ -5007,8 +1757,7 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
         for (size_t k = g2.start; k > g1.end; --k) {
           const size_t pos = k - 1;
           for (size_t m = pos + 1; m < g2.end; ++m) {
-            if (in_move[m - g1.start] &&
-                HasStrictInsnOrderHazard(insns[pos], insns[m], gp64, fp64)) {
+            if (in_move[m - g1.start] && has_dep[pos][m]) {
               in_move[pos - g1.start] = true;
               break;
             }
@@ -5020,7 +1769,7 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
             continue;
           }
           for (size_t m = a + 1; m < g2.end; ++m) {
-            if (in_move[m - g1.start] && HasStrictInsnOrderHazard(insns[a], insns[m], gp64, fp64)) {
+            if (in_move[m - g1.start] && has_dep[a][m]) {
               legal = false;
               break;
             }
@@ -5055,964 +1804,6 @@ bool RestoreRoundRobinTwoRegFpSpillOrder(const RtlControlFlowGraph& cfg, size_t 
     }
   }
   return any_modified;
-}
-
-// Mirrors `reload1.c:emit_reload_insns` (`reload1.c:6631`) and `sched.c`
-// (`mips.md` `imul` latency): `reload` emits a `DI`-mode output reload
-// `(set (reg:DI gpr) (reg:DI 64 hi))` immediately after its producing
-// `mulsidi3` / `umulsidi3` `PARALLEL`, and `sched2` schedules independent
-// instructions into the multiply latency shadow between them. Re-adjoin the
-// output reload immediately after `mult:DI` when no intervening instruction
-// conflicts with `{64, 65, gpr, gpr + 1}` and the block proves an output reload
-// (either another `mult:DI` in the same block or a non-adjacent consumer).
-bool ReadjoinMdDiOutputReloads(const RtlControlFlowGraph& cfg, int min_prologue_save_off,
-                               const absl::flat_hash_set<int>& use_pinned_regs, bool gp64,
-                               bool fp64, std::vector<ParsedBlockInsn>* insns) {
-  auto is_di_mult_to_hi = [](const RtlExpr& pat) {
-    return pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet() &&
-           pat.children[0].SetDest().IsHardReg() &&
-           pat.children[0].SetDest().mode == RtlMachineMode::kDi &&
-           pat.children[0].SetDest().RegNo() == 64 && pat.children[0].SetSrc().op == RtlOp::kMult;
-  };
-  bool modified = false;
-  int di_mult_count = 0;
-  for (const ParsedBlockInsn& insn : *insns) {
-    if (is_di_mult_to_hi(insn.parsed.pattern)) {
-      ++di_mult_count;
-    }
-  }
-  if (di_mult_count > 0) {
-    const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
-    for (size_t s1_idx = 1; s1_idx < insns->size(); ++s1_idx) {
-      const RtlExpr& s1 = (*insns)[s1_idx].parsed.pattern;
-      if (!s1.IsSet() || !s1.SetDest().IsHardReg() || s1.SetDest().flags.integrated ||
-          s1.SetDest().mode != RtlMachineMode::kDi || !s1.SetSrc().IsHardReg() ||
-          s1.SetSrc().mode != RtlMachineMode::kDi || s1.SetSrc().RegNo() != 64 ||
-          !(*insns)[s1_idx].parsed.reg_notes.empty()) {
-        continue;
-      }
-      const int dst_gpr = s1.SetDest().RegNo();
-      if (dst_gpr < 2 || dst_gpr > 24 || (dst_gpr % 2) != 0 || use_pinned_regs.contains(dst_gpr) ||
-          use_pinned_regs.contains(dst_gpr + 1)) {
-        continue;
-      }
-      const absl::flat_hash_set<int> dst_words = {dst_gpr, dst_gpr + 1};
-      const bool non_adjacent_consumer = (s1_idx + 1 < insns->size()) &&
-                                         SetsAreDisjoint((*insns)[s1_idx + 1].read_regs, dst_words);
-      if (di_mult_count < 2 && !non_adjacent_consumer) {
-        continue;
-      }
-      const absl::flat_hash_set<int> pair_words = {64, 65, dst_gpr, dst_gpr + 1};
-      size_t m_idx = insns->size();
-      bool ok_scan = true;
-      for (size_t rev = s1_idx; rev > 0; --rev) {
-        const size_t k = rev - 1;
-        const RtlExpr& kpat = (*insns)[k].parsed.pattern;
-        if (is_di_mult_to_hi(kpat)) {
-          m_idx = k;
-          break;
-        }
-        if (!SetsAreDisjoint((*insns)[k].read_regs, pair_words) ||
-            !SetsAreDisjoint((*insns)[k].write_regs, pair_words) || IsCallExpr(kpat) ||
-            IsJumpOrReturnExpr(kpat) ||
-            HasStrictInsnOrderHazard((*insns)[k], (*insns)[s1_idx], gp64, fp64)) {
-          ok_scan = false;
-          break;
-        }
-      }
-      if (!ok_scan || m_idx >= insns->size()) {
-        continue;
-      }
-      size_t cur_s1 = s1_idx;
-      if (m_idx + 1 < s1_idx) {
-        std::rotate(insns->begin() + static_cast<ptrdiff_t>(m_idx + 1),
-                    insns->begin() + static_cast<ptrdiff_t>(s1_idx),
-                    insns->begin() + static_cast<ptrdiff_t>(s1_idx + 1));
-        cur_s1 = m_idx + 1;
-        modified = true;
-      }
-      // Also re-adjoin a `sched2`-sunk secondary spill store
-      // `(set (mem:DI [sp/fp+off]) (reg:DI dst_gpr))` back immediately after `s1`
-      // (`reload1.c:6631`: `emit_reload_insns` emits `s1` and `s2` back-to-back).
-      for (size_t s2_idx = cur_s1 + 2; s2_idx < insns->size(); ++s2_idx) {
-        const RtlExpr& s2 = (*insns)[s2_idx].parsed.pattern;
-        int sbase = -1;
-        int64_t soff = 0;
-        int64_t ssz = 0;
-        if (s2.IsSet() && s2.SetDest().IsMem() && !s2.SetDest().flags.volatil &&
-            !s2.SetDest().flags.in_struct && s2.SetDest().mode == RtlMachineMode::kDi &&
-            s2.SetSrc().IsHardReg() && s2.SetSrc().mode == RtlMachineMode::kDi &&
-            s2.SetSrc().RegNo() == dst_gpr && !HasRegDeadNoteFor((*insns)[s2_idx], dst_gpr) &&
-            ExtractStackBaseDispMem(s2.SetDest(), &sbase, &soff, &ssz) && sbase == expected_base &&
-            soff >= std::max<int64_t>(0, cfg.sideband.outgoing_args_size) &&
-            (min_prologue_save_off <= 0 || soff < min_prologue_save_off) && (soff % 8) == 0) {
-          // `schedule_block` (`sched.c:3144`) can place an independent non-`/u`
-          // load into the `mult:DI` latency gap; after `s1` re-adjoins to
-          // `m_idx + 1`, that load sits in `(cur_s1, s2_idx)` and blocks `s2`
-          // via anti-dependence. If every blocker in `(cur_s1, s2_idx)` is an
-          // independent non-`/u` load with no hazard against `[m_idx, k)`,
-          // hoist those loads ahead of `m_idx` (preserving their anti-dependence
-          // against `s2` without a speculative `/u` flag) and then re-adjoin `s2`.
-          bool can_hoist_s2 = true;
-          std::vector<size_t> hoistable_loads;
-          for (size_t k = cur_s1 + 1; k < s2_idx; ++k) {
-            const RtlExpr& kpat = (*insns)[k].parsed.pattern;
-            if (!SetsAreDisjoint((*insns)[k].write_regs, dst_words) || IsCallExpr(kpat) ||
-                IsJumpOrReturnExpr(kpat)) {
-              can_hoist_s2 = false;
-              break;
-            }
-            if (!HasStrictInsnOrderHazard((*insns)[k], (*insns)[s2_idx], gp64, fp64)) {
-              continue;
-            }
-            if (!(*insns)[k].reads_mem || (*insns)[k].writes_mem || (*insns)[k].has_side_effects ||
-                !kpat.IsSet() || !kpat.SetSrc().IsMem() || kpat.SetSrc().flags.unchanging) {
-              can_hoist_s2 = false;
-              break;
-            }
-            bool can_hoist_before_m = true;
-            for (size_t j = m_idx; j < k; ++j) {
-              if (HasStrictInsnOrderHazard((*insns)[j], (*insns)[k], gp64, fp64)) {
-                can_hoist_before_m = false;
-                break;
-              }
-            }
-            if (!can_hoist_before_m) {
-              can_hoist_s2 = false;
-              break;
-            }
-            hoistable_loads.push_back(k);
-          }
-          if (can_hoist_s2) {
-            for (size_t k : hoistable_loads) {
-              std::rotate(insns->begin() + static_cast<ptrdiff_t>(m_idx),
-                          insns->begin() + static_cast<ptrdiff_t>(k),
-                          insns->begin() + static_cast<ptrdiff_t>(k + 1));
-              ++m_idx;
-              ++cur_s1;
-            }
-            std::rotate(insns->begin() + static_cast<ptrdiff_t>(cur_s1 + 1),
-                        insns->begin() + static_cast<ptrdiff_t>(s2_idx),
-                        insns->begin() + static_cast<ptrdiff_t>(s2_idx + 1));
-            modified = true;
-          }
-          break;
-        }
-        if (!SetsAreDisjoint((*insns)[s2_idx].write_regs, dst_words) || IsCallExpr(s2) ||
-            IsJumpOrReturnExpr(s2)) {
-          break;
-        }
-      }
-    }
-  }
-  // Also re-adjoin `sched2`-sunk `mflo` (`=l` output reload)
-  // `(set (reg:SI dst_gpr) (reg:SI 65 lo))` back immediately after its
-  // producing `(parallel [(set (reg:SI 65 lo) (mult:SI ...)) ...])`
-  // (`reload1.c:6583`, `config/mips/mips.md:848-858` `mulsi3_internal`).
-  auto is_si_mult_to_lo = [](const RtlExpr& pat) {
-    return pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet() &&
-           pat.children[0].SetDest().IsHardReg() &&
-           pat.children[0].SetDest().mode == RtlMachineMode::kSi &&
-           pat.children[0].SetDest().RegNo() == 65 && pat.children[0].SetSrc().op == RtlOp::kMult;
-  };
-  for (size_t s1_idx = 2; s1_idx < insns->size(); ++s1_idx) {
-    const RtlExpr& s1 = (*insns)[s1_idx].parsed.pattern;
-    if (!s1.IsSet() || !s1.SetDest().IsHardReg() || s1.SetDest().flags.integrated ||
-        s1.SetDest().mode != RtlMachineMode::kSi || !s1.SetSrc().IsHardReg() ||
-        s1.SetSrc().mode != RtlMachineMode::kSi || s1.SetSrc().RegNo() != 65 ||
-        !(*insns)[s1_idx].parsed.reg_notes.empty()) {
-      continue;
-    }
-    const int dst_gpr = s1.SetDest().RegNo();
-    if (dst_gpr < 2 || dst_gpr > 25) {
-      continue;
-    }
-    // If a subsequent instruction before the next write/clobber of `65 lo`
-    // carries `(REG_DEAD (reg:SI 65 lo))`, the pseudo was allocated to `65 lo`
-    // (`LO_REG`) and this `mflo` is an input reload (`reload1.c:emit_reload_insns`)
-    // anchored before its consumer rather than a `sched2`-sunk output reload.
-    bool is_lo_input_reload = false;
-    for (size_t j = s1_idx + 1; j < insns->size(); ++j) {
-      for (const RtlRegNote& note : (*insns)[j].parsed.reg_notes) {
-        if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
-            note.datum.RegNo() == 65) {
-          is_lo_input_reload = true;
-          break;
-        }
-      }
-      if (is_lo_input_reload || (*insns)[j].write_regs.contains(65) ||
-          IsCallExpr((*insns)[j].parsed.pattern) ||
-          IsJumpOrReturnExpr((*insns)[j].parsed.pattern)) {
-        break;
-      }
-    }
-    if (is_lo_input_reload) {
-      continue;
-    }
-    const absl::flat_hash_set<int> words = {65, dst_gpr};
-    size_t m_idx = insns->size();
-    bool ok_scan = true;
-    for (size_t rev = s1_idx; rev > 0; --rev) {
-      const size_t k = rev - 1;
-      const RtlExpr& kpat = (*insns)[k].parsed.pattern;
-      if (is_si_mult_to_lo(kpat)) {
-        m_idx = k;
-        break;
-      }
-      if (!SetsAreDisjoint((*insns)[k].read_regs, words) ||
-          !SetsAreDisjoint((*insns)[k].write_regs, words) || IsCallExpr(kpat) ||
-          IsJumpOrReturnExpr(kpat) ||
-          HasStrictInsnOrderHazard((*insns)[k], (*insns)[s1_idx], gp64, fp64)) {
-        ok_scan = false;
-        break;
-      }
-    }
-    if (ok_scan && m_idx < insns->size() && m_idx + 1 < s1_idx) {
-      std::rotate(insns->begin() + static_cast<ptrdiff_t>(m_idx + 1),
-                  insns->begin() + static_cast<ptrdiff_t>(s1_idx),
-                  insns->begin() + static_cast<ptrdiff_t>(s1_idx + 1));
-      modified = true;
-    }
-  }
-  return modified;
-}
-
-void UnscheduleSched2ReloadsAndCallerSaves(RtlControlFlowGraph* cfg, bool gp64, bool fp64) {
-  if (cfg->rpo_blocks.empty()) {
-    return;
-  }
-  const size_t n_blocks = cfg->rpo_blocks.size();
-  std::vector<std::vector<ParsedBlockInsn>> block_insns(n_blocks);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    const RtlBasicBlock& blk = cfg->rpo_blocks[b];
-    block_insns[b].reserve(blk.instructions.size());
-    for (size_t i = 0; i < blk.instructions.size(); ++i) {
-      auto parsed = ParsePatternAndNotes(blk.instructions[i]);
-      if (!parsed.ok()) {
-        return;
-      }
-      std::optional<RtlInsn> orig_insn =
-          (i < blk.rtl_insns.size()) ? std::optional<RtlInsn>(blk.rtl_insns[i]) : std::nullopt;
-      block_insns[b].push_back(BuildParsedBlockInsn(std::move(*parsed), gp64, fp64, orig_insn));
-    }
-  }
-
-  int min_prologue_save_off = 0;
-  absl::flat_hash_set<int64_t> caller_save_offsets;
-  absl::flat_hash_set<int64_t> proven_reload_spill_offsets;
-  IdentifySched2CallerSaveAndSpillOffsets(*cfg, block_insns, gp64, fp64, &min_prologue_save_off,
-                                          &caller_save_offsets, &proven_reload_spill_offsets);
-  const int min_gpr_spill_reg =
-      FindMinProvenGprReloadSpillReg(block_insns, proven_reload_spill_offsets);
-
-  for (size_t b = 0; b < n_blocks; ++b) {
-    auto& insns = block_insns[b];
-    bool modified = false;
-
-    auto match_sp_off_reg_move = [](const ParsedBlockInsn& insn, bool want_store, int64_t* out_off,
-                                    int* out_reg) {
-      const RtlExpr& pat = insn.parsed.pattern;
-      if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-        return false;
-      }
-      const RtlExpr& mem_side = want_store ? pat.children[0] : pat.children[1];
-      const RtlExpr& reg_side = want_store ? pat.children[1] : pat.children[0];
-      int base = -1;
-      int64_t off = 0, sz = 0;
-      if (reg_side.op != RtlOp::kReg || reg_side.flags.integrated ||
-          !ExtractStackBaseDispMem(mem_side, &base, &off, &sz) || base != kMipsSpRegno) {
-        return false;
-      }
-      *out_off = off;
-      *out_reg = reg_side.RegNo();
-      return true;
-    };
-
-    // (a) Sink `caller-save` stores down immediately before their `CALL_INSN`.
-    if (!caller_save_offsets.empty()) {
-      size_t seg_start = 0;
-      for (size_t call_idx = 0; call_idx < insns.size(); ++call_idx) {
-        if (!IsCallExpr(insns[call_idx].parsed.pattern)) {
-          continue;
-        }
-        for (size_t rev = call_idx; rev > seg_start; --rev) {
-          const size_t idx = rev - 1;
-          int64_t off = 0;
-          int cs_r = -1;
-          if (!match_sp_off_reg_move(insns[idx], /*want_store=*/true, &off, &cs_r) ||
-              !caller_save_offsets.contains(off)) {
-            continue;
-          }
-          {
-            auto& notes = insns[idx].parsed.reg_notes;
-            const size_t before_n = notes.size();
-            notes.erase(std::remove_if(notes.begin(), notes.end(),
-                                       [&](const RtlRegNote& n) {
-                                         return n.kind == RtlMachineMode::kRegDead &&
-                                                n.datum.op == RtlOp::kReg &&
-                                                n.datum.RegNo() == cs_r;
-                                       }),
-                        notes.end());
-            if (notes.size() != before_n) {
-              modified = true;
-            }
-          }
-          size_t dst = idx;
-          while (dst + 1 < call_idx &&
-                 !HasStrictInsnOrderHazard(insns[dst], insns[dst + 1], gp64, fp64)) {
-            int64_t next_off = 0;
-            int next_r = -1;
-            if (match_sp_off_reg_move(insns[dst + 1], /*want_store=*/true, &next_off, &next_r) &&
-                caller_save_offsets.contains(next_off) && cs_r < next_r) {
-              break;
-            }
-            std::swap(insns[dst], insns[dst + 1]);
-            ++dst;
-            modified = true;
-          }
-        }
-        seg_start = call_idx + 1;
-      }
-
-      // (b1) Forward pass (`caller-save.c:559-646` `insert_restore` + `sched.c`):
-      // hoist each caller-save restore's non-memory first post-call user right
-      // after its restore in forward order so earlier restored chains (e.g.
-      // `lw $6; xor $6`, `lw $7; addu $7`) move ahead of later restores before
-      // dependent later users (`subu $8`, `xor $9`) are hoisted.
-      for (size_t i = 0; i < insns.size(); ++i) {
-        int64_t off = 0;
-        int cs_r = -1;
-        if (!match_sp_off_reg_move(insns[i], /*want_store=*/false, &off, &cs_r) ||
-            !caller_save_offsets.contains(off)) {
-          continue;
-        }
-        size_t first_stop = insns.size();
-        for (size_t k = i + 1; k < insns.size(); ++k) {
-          if (insns[k].read_regs.contains(cs_r) || insns[k].write_regs.contains(cs_r) ||
-              IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-            first_stop = k;
-            break;
-          }
-        }
-        if (first_stop <= i + 1 || first_stop >= insns.size() ||
-            IsCallExpr(insns[first_stop].parsed.pattern) ||
-            IsJumpOrReturnExpr(insns[first_stop].parsed.pattern) ||
-            insns[first_stop].parsed.pattern.op == RtlOp::kUse ||
-            insns[first_stop].parsed.pattern.op == RtlOp::kClobber || insns[first_stop].reads_mem ||
-            insns[first_stop].writes_mem) {
-          continue;
-        }
-        bool can_hoist_user = true;
-        for (size_t k = i + 1; k < first_stop; ++k) {
-          if (HasStrictInsnOrderHazard(insns[k], insns[first_stop], gp64, fp64)) {
-            can_hoist_user = false;
-            break;
-          }
-        }
-        if (can_hoist_user) {
-          std::rotate(insns.begin() + static_cast<ptrdiff_t>(i + 1),
-                      insns.begin() + static_cast<ptrdiff_t>(first_stop),
-                      insns.begin() + static_cast<ptrdiff_t>(first_stop + 1));
-          modified = true;
-        }
-      }
-
-      // (b2) Sink remaining `caller-save` restores down immediately before their
-      // first post-call user, iterating backwards so rotating an earlier restore
-      // down does not skip its immediate successor, and preserving ascending
-      // `0..63` `caller-save.c` register order when multiple restores share the
-      // same stopper.
-      for (size_t rev = insns.size(); rev > 0; --rev) {
-        const size_t i = rev - 1;
-        int64_t off = 0;
-        int cs_r = -1;
-        if (!match_sp_off_reg_move(insns[i], /*want_store=*/false, &off, &cs_r) ||
-            !caller_save_offsets.contains(off)) {
-          continue;
-        }
-        size_t first_stop = insns.size();
-        for (size_t k = i + 1; k < insns.size(); ++k) {
-          if (insns[k].read_regs.contains(cs_r) || insns[k].write_regs.contains(cs_r) ||
-              IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-            first_stop = k;
-            break;
-          }
-        }
-        size_t target = first_stop;
-        while (target > i + 1) {
-          int64_t prev_off = 0;
-          int prev_r = -1;
-          if (!match_sp_off_reg_move(insns[target - 1], /*want_store=*/false, &prev_off, &prev_r) ||
-              !caller_save_offsets.contains(prev_off) || prev_r <= cs_r) {
-            break;
-          }
-          bool prev_used_before_stop = false;
-          for (size_t m = target; m < first_stop; ++m) {
-            if (insns[m].read_regs.contains(prev_r) || insns[m].write_regs.contains(prev_r)) {
-              prev_used_before_stop = true;
-              break;
-            }
-          }
-          if (prev_used_before_stop) {
-            break;
-          }
-          --target;
-        }
-        if (target > i + 1) {
-          bool can_sink = true;
-          for (size_t k = i + 1; k < target; ++k) {
-            if (HasStrictInsnOrderHazard(insns[i], insns[k], gp64, fp64)) {
-              can_sink = false;
-              break;
-            }
-          }
-          if (can_sink) {
-            std::rotate(insns.begin() + static_cast<ptrdiff_t>(i),
-                        insns.begin() + static_cast<ptrdiff_t>(i + 1),
-                        insns.begin() + static_cast<ptrdiff_t>(target));
-            modified = true;
-          }
-        }
-      }
-    }
-
-    // (c) Re-adjoin separated single-use cross-bank `mtc1` reloads and proven
-    // `reload` stack-spill loads with their single consumer.
-    absl::flat_hash_set<int> use_pinned_regs;
-    for (const ParsedBlockInsn& insn : insns) {
-      if (insn.parsed.pattern.op == RtlOp::kUse && insn.parsed.pattern.children.size() == 1 &&
-          insn.parsed.pattern.children[0].op == RtlOp::kReg) {
-        InsertRegSpan(insn.parsed.pattern.children[0].RegNo(), insn.parsed.pattern.children[0].mode,
-                      gp64, fp64, &use_pinned_regs);
-      }
-    }
-
-    auto is_dead_after_consumer = [&](size_t cons_idx, const absl::flat_hash_set<int>& words) {
-      for (int w : words) {
-        if (insns[cons_idx].write_regs.contains(w) || HasRegDeadNoteFor(insns[cons_idx], w)) {
-          continue;
-        }
-        bool killed_in_blk = false;
-        for (size_t k = cons_idx + 1; k < insns.size(); ++k) {
-          if (insns[k].read_regs.contains(w) || (IsCallExpr(insns[k].parsed.pattern) &&
-                                                 CallInsnReadsArgReg(insns[k], w, gp64, fp64))) {
-            return false;
-          }
-          if (insns[k].write_regs.contains(w) ||
-              (IsCallExpr(insns[k].parsed.pattern) && IsMipsCallerSavableReg(w))) {
-            killed_in_blk = true;
-            break;
-          }
-        }
-        if (!killed_in_blk) {
-          for (size_t succ : cfg->rpo_blocks[b].successors) {
-            const auto lit = cfg->sideband.basic_block_live_at_start.find(static_cast<int>(succ));
-            if (lit != cfg->sideband.basic_block_live_at_start.end() && lit->second.contains(w)) {
-              return false;
-            }
-          }
-          if (cfg->rpo_blocks[b].successors.empty() && (w == 2 || w == 3 || w == 32 || w == 33)) {
-            return false;
-          }
-        }
-      }
-      return true;
-    };
-
-    const absl::flat_hash_set<int> block_proven_fp_spill_regs = CollectBlockProvenFpSpillRegs(
-        *cfg, b, insns, proven_reload_spill_offsets, use_pinned_regs, gp64, fp64);
-
-    auto match_single_use_input_reload = [&](size_t idx, bool* is_mtc1_out, bool* is_cd_out,
-                                             int* rel_reg_out, RtlMachineMode* rel_mode_out) {
-      *is_mtc1_out = false;
-      *is_cd_out = false;
-      *rel_reg_out = -1;
-      *rel_mode_out = RtlMachineMode::kNone;
-      const RtlExpr& pat = insns[idx].parsed.pattern;
-      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kReg &&
-          !pat.children[0].flags.integrated &&
-          (pat.children[0].mode == RtlMachineMode::kSf ||
-           pat.children[0].mode == RtlMachineMode::kDf) &&
-          pat.children[0].RegNo() >= 32 && pat.children[0].RegNo() < 64 &&
-          !use_pinned_regs.contains(pat.children[0].RegNo())) {
-        if (pat.children[1].op == RtlOp::kReg && pat.children[1].mode == pat.children[0].mode &&
-            pat.children[1].RegNo() >= 2 && pat.children[1].RegNo() < 32) {
-          *is_mtc1_out = true;
-          *rel_reg_out = pat.children[0].RegNo();
-          *rel_mode_out = pat.children[0].mode;
-          return true;
-        }
-        if (pat.children[1].op == RtlOp::kConstDouble &&
-            block_proven_fp_spill_regs.contains(pat.children[0].RegNo())) {
-          *is_cd_out = true;
-          *rel_reg_out = pat.children[0].RegNo();
-          *rel_mode_out = pat.children[0].mode;
-          return true;
-        }
-      }
-      int64_t off = 0;
-      int dst_r = -1;
-      if (match_sp_off_reg_move(insns[idx], /*want_store=*/false, &off, &dst_r) &&
-          proven_reload_spill_offsets.contains(off) && dst_r >= 2 && dst_r < 64 &&
-          !use_pinned_regs.contains(dst_r)) {
-        *rel_reg_out = dst_r;
-        *rel_mode_out = pat.children[0].mode;
-        return true;
-      }
-      return false;
-    };
-
-    for (size_t rev = insns.size(); rev > 0; --rev) {
-      const size_t i = rev - 1;
-      if (i + 2 >= insns.size()) {
-        continue;
-      }
-      bool is_mtc1_reload = false;
-      bool is_cd_reload = false;
-      int rel_reg = -1;
-      RtlMachineMode rel_mode = RtlMachineMode::kNone;
-      if (!match_single_use_input_reload(i, &is_mtc1_reload, &is_cd_reload, &rel_reg, &rel_mode)) {
-        continue;
-      }
-
-      absl::flat_hash_set<int> rel_words;
-      InsertRegSpan(rel_reg, rel_mode, gp64, fp64, &rel_words);
-
-      size_t cons_idx = insns.size();
-      bool valid_single_use = true;
-      for (size_t k = i + 1; k < insns.size(); ++k) {
-        const bool reads_rel = !SetsAreDisjoint(insns[k].read_regs, rel_words) ||
-                               (IsCallExpr(insns[k].parsed.pattern) &&
-                                CallInsnReadsArgReg(insns[k], rel_reg, gp64, fp64));
-        const bool writes_rel = !SetsAreDisjoint(insns[k].write_regs, rel_words);
-        if (reads_rel) {
-          cons_idx = k;
-          break;
-        }
-        if (writes_rel || IsCallExpr(insns[k].parsed.pattern) ||
-            IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-          valid_single_use = false;
-          break;
-        }
-      }
-      if (!valid_single_use || cons_idx <= i + 1 || cons_idx >= insns.size()) {
-        continue;
-      }
-      const RtlExpr& cpat = insns[cons_idx].parsed.pattern;
-      const bool cons_is_jump = IsJumpOrReturnExpr(cpat);
-      const bool dead_after_cons = is_dead_after_consumer(cons_idx, rel_words);
-      const int mtc1_src_r = is_mtc1_reload ? insns[i].parsed.pattern.children[1].RegNo() : -1;
-      const bool allow_inherited_mtc1_sink =
-          is_mtc1_reload && ((mtc1_src_r >= 16 && mtc1_src_r <= 23) || mtc1_src_r == 30) &&
-          !dead_after_cons && !HasRegDeadNoteFor(insns[cons_idx], rel_reg);
-      if (IsCallExpr(cpat) || (cons_is_jump && (is_mtc1_reload || is_cd_reload)) ||
-          cpat.op == RtlOp::kUse || cpat.op == RtlOp::kClobber ||
-          (!dead_after_cons && !allow_inherited_mtc1_sink)) {
-        continue;
-      }
-      if (is_cd_reload && HasRegDeadNoteFor(insns[cons_idx], rel_reg)) {
-        continue;
-      }
-      if ((is_mtc1_reload || is_cd_reload) && cpat.op == RtlOp::kSet && cpat.children.size() == 2 &&
-          cpat.children[1].op == RtlOp::kReg) {
-        continue;
-      }
-
-      bool can_hoist_cons = dead_after_cons && !cons_is_jump && !insns[cons_idx].reads_mem &&
-                            !insns[cons_idx].writes_mem;
-      for (size_t k = i + 1; k < cons_idx && can_hoist_cons; ++k) {
-        if (HasStrictInsnOrderHazard(insns[k], insns[cons_idx], gp64, fp64)) {
-          can_hoist_cons = false;
-        }
-      }
-      if (can_hoist_cons) {
-        std::rotate(insns.begin() + static_cast<ptrdiff_t>(i + 1),
-                    insns.begin() + static_cast<ptrdiff_t>(cons_idx),
-                    insns.begin() + static_cast<ptrdiff_t>(cons_idx + 1));
-        modified = true;
-        continue;
-      }
-
-      size_t sink_end = cons_idx;
-      const int rel_ord = FirstReadRegPreorderIndex(cpat, rel_words);
-      while (sink_end > i + 1) {
-        bool sib_mtc1 = false;
-        bool sib_cd = false;
-        int sib_reg = -1;
-        RtlMachineMode sib_mode = RtlMachineMode::kNone;
-        if (!match_single_use_input_reload(sink_end - 1, &sib_mtc1, &sib_cd, &sib_reg, &sib_mode)) {
-          break;
-        }
-        absl::flat_hash_set<int> sib_words;
-        InsertRegSpan(sib_reg, sib_mode, gp64, fp64, &sib_words);
-        bool touched_between = false;
-        for (size_t m = sink_end; m < cons_idx; ++m) {
-          if (!SetsAreDisjoint(insns[m].read_regs, sib_words) ||
-              !SetsAreDisjoint(insns[m].write_regs, sib_words)) {
-            touched_between = true;
-            break;
-          }
-        }
-        if (touched_between || SetsAreDisjoint(insns[cons_idx].read_regs, sib_words) ||
-            !is_dead_after_consumer(cons_idx, sib_words)) {
-          break;
-        }
-        const int sib_ord = FirstReadRegPreorderIndex(cpat, sib_words);
-        if (rel_ord > 0 && sib_ord > 0 && rel_ord > sib_ord &&
-            SetsAreDisjoint(insns[cons_idx].write_regs, rel_words)) {
-          break;
-        }
-        --sink_end;
-      }
-      if (sink_end <= i + 1) {
-        continue;
-      }
-
-      bool can_sink_rel = true;
-      for (size_t k = i + 1; k < sink_end && can_sink_rel; ++k) {
-        if (HasStrictInsnOrderHazard(insns[i], insns[k], gp64, fp64)) {
-          can_sink_rel = false;
-        }
-      }
-      if (can_sink_rel) {
-        std::rotate(insns.begin() + static_cast<ptrdiff_t>(i),
-                    insns.begin() + static_cast<ptrdiff_t>(i + 1),
-                    insns.begin() + static_cast<ptrdiff_t>(sink_end));
-        modified = true;
-      }
-    }
-
-    if (CanonicalizeAdjacentSpillInputReloadPairs(*cfg, b, gp64, fp64, proven_reload_spill_offsets,
-                                                  use_pinned_regs, &insns)) {
-      modified = true;
-    }
-    if (RestoreCrossBankReloadSpillRoundRobinOrder(*cfg, b, gp64, fp64, min_gpr_spill_reg,
-                                                   proven_reload_spill_offsets, use_pinned_regs,
-                                                   &insns)) {
-      modified = true;
-    }
-
-    if (NormalizeSpillOutputReloadRegNotesInBlock(*cfg, b, gp64, fp64, proven_reload_spill_offsets,
-                                                  &insns)) {
-      modified = true;
-    }
-
-    if (ReadjoinSunkSpillStoresInBlock(proven_reload_spill_offsets, use_pinned_regs,
-                                       match_sp_off_reg_move, is_dead_after_consumer, gp64, fp64,
-                                       &insns)) {
-      modified = true;
-    }
-
-    if (ReadjoinCrossBankFprOutputReloads(use_pinned_regs, is_dead_after_consumer,
-                                          (b == 0) ? min_prologue_save_off : 0, caller_save_offsets,
-                                          proven_reload_spill_offsets, gp64, fp64, &insns)) {
-      modified = true;
-    }
-
-    // Re-adjoin `mulsidi3` / `umulsidi3` secondary output reload + spill store
-    // pairs `(set gpr (reg:DI 64 hi)) ; (set [sp/fp+off] gpr)` back immediately
-    // after the producing `(parallel [(set (reg:DI 64 hi) (mult:DI ...)) ...])`
-    // when `sched2` scheduled independent instructions into the multiply latency
-    // shadow between `mult:DI` and `mflo`/`mfhi`.
-    for (size_t s1_idx = 2; s1_idx + 1 < insns.size(); ++s1_idx) {
-      const RtlExpr& s1 = insns[s1_idx].parsed.pattern;
-      const RtlExpr& s2 = insns[s1_idx + 1].parsed.pattern;
-      if (!s1.IsSet() || !s1.SetDest().IsHardReg() || s1.SetDest().mode != RtlMachineMode::kDi ||
-          !s1.SetSrc().IsHardReg() || s1.SetSrc().mode != RtlMachineMode::kDi ||
-          s1.SetSrc().RegNo() != 64 || !insns[s1_idx].parsed.reg_notes.empty()) {
-        continue;
-      }
-      const int sec_gpr = s1.SetDest().RegNo();
-      if (sec_gpr < 2 || sec_gpr > 24 || use_pinned_regs.contains(sec_gpr)) {
-        continue;
-      }
-      int sbase = -1;
-      int64_t soff = 0;
-      int64_t ssz = 0;
-      const int expected_base = cfg->sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
-      if (!s2.IsSet() || !s2.SetDest().IsMem() || s2.SetDest().flags.volatil ||
-          s2.SetDest().flags.in_struct || s2.SetDest().mode != RtlMachineMode::kDi ||
-          !s2.SetSrc().IsHardReg() || s2.SetSrc().mode != RtlMachineMode::kDi ||
-          s2.SetSrc().RegNo() != sec_gpr || HasRegDeadNoteFor(insns[s1_idx + 1], sec_gpr) ||
-          !ExtractStackBaseDispMem(s2.SetDest(), &sbase, &soff, &ssz) || sbase != expected_base ||
-          soff < std::max<int64_t>(0, cfg->sideband.outgoing_args_size) ||
-          (min_prologue_save_off > 0 && soff >= min_prologue_save_off) || (soff % 8) != 0) {
-        continue;
-      }
-      absl::flat_hash_set<int> pair_words = {64, 65, sec_gpr, sec_gpr + 1};
-      size_t m_idx = insns.size();
-      bool ok_scan = true;
-      for (size_t rev = s1_idx; rev > 0; --rev) {
-        const size_t k = rev - 1;
-        const RtlExpr& kpat = insns[k].parsed.pattern;
-        if (kpat.op == RtlOp::kParallel && !kpat.children.empty() && kpat.children[0].IsSet() &&
-            kpat.children[0].SetDest().IsHardReg() &&
-            kpat.children[0].SetDest().mode == RtlMachineMode::kDi &&
-            kpat.children[0].SetDest().RegNo() == 64 &&
-            kpat.children[0].SetSrc().op == RtlOp::kMult) {
-          m_idx = k;
-          break;
-        }
-        if (!SetsAreDisjoint(insns[k].read_regs, pair_words) ||
-            !SetsAreDisjoint(insns[k].write_regs, pair_words) || IsCallExpr(kpat) ||
-            IsJumpOrReturnExpr(kpat)) {
-          ok_scan = false;
-          break;
-        }
-      }
-      if (!ok_scan || m_idx >= insns.size() || m_idx + 1 >= s1_idx) {
-        continue;
-      }
-      bool can_hoist_pair = true;
-      for (size_t k = m_idx + 1; k < s1_idx && can_hoist_pair; ++k) {
-        if (HasStrictInsnOrderHazard(insns[k], insns[s1_idx], gp64, fp64) ||
-            HasStrictInsnOrderHazard(insns[k], insns[s1_idx + 1], gp64, fp64)) {
-          can_hoist_pair = false;
-        }
-      }
-      if (can_hoist_pair) {
-        std::rotate(insns.begin() + static_cast<ptrdiff_t>(m_idx + 1),
-                    insns.begin() + static_cast<ptrdiff_t>(s1_idx),
-                    insns.begin() + static_cast<ptrdiff_t>(s1_idx + 2));
-        modified = true;
-      }
-    }
-    if (ReadjoinMdDiOutputReloads(*cfg, (b == 0) ? min_prologue_save_off : 0, use_pinned_regs, gp64,
-                                  fp64, &insns)) {
-      modified = true;
-    }
-
-    // (c3) Re-adjoin `sched2`-separated single-use `"=f"` FPR->GPR output
-    // reload moves `(set (reg:SF/DF gpr) (reg:SF/DF fpr))` immediately after
-    // their FP arithmetic producer `(set (reg:SF/DF fpr) <fp_op>)`.
-    for (size_t i = 2; i < insns.size(); ++i) {
-      const RtlExpr& mpat = insns[i].parsed.pattern;
-      if (mpat.op != RtlOp::kSet || mpat.children.size() != 2 ||
-          mpat.children[0].op != RtlOp::kReg || mpat.children[1].op != RtlOp::kReg ||
-          mpat.children[0].flags.integrated || mpat.children[1].flags.integrated ||
-          mpat.children[0].mode != mpat.children[1].mode ||
-          (mpat.children[0].mode != RtlMachineMode::kSf &&
-           mpat.children[0].mode != RtlMachineMode::kDf)) {
-        continue;
-      }
-      const int gpr = mpat.children[0].RegNo();
-      const int fpr = mpat.children[1].RegNo();
-      const bool valid_gpr =
-          (gpr >= 2 && gpr <= 25) || (gpr == kMipsFpRegno && !cfg->sideband.frame_pointer_needed);
-      if (!valid_gpr || fpr < 32 || fpr > 63 || use_pinned_regs.contains(fpr) ||
-          HasRegDeadNoteFor(insns[i], fpr)) {
-        continue;
-      }
-      absl::flat_hash_set<int> fpr_words;
-      InsertRegSpan(fpr, mpat.children[1].mode, gp64, fp64, &fpr_words);
-      if (!is_dead_after_consumer(i, fpr_words)) {
-        continue;
-      }
-      for (size_t rev = i; rev > 0; --rev) {
-        const size_t k = rev - 1;
-        if (!SetsAreDisjoint(insns[k].write_regs, fpr_words)) {
-          const RtlExpr& ppat = insns[k].parsed.pattern;
-          if (k + 1 < i && ppat.op == RtlOp::kSet && ppat.children.size() == 2 &&
-              ppat.children[0].op == RtlOp::kReg && ppat.children[0].RegNo() == fpr &&
-              ppat.children[0].mode == mpat.children[1].mode &&
-              !ppat.children[0].flags.integrated && !insns[k].reads_mem && !insns[k].writes_mem) {
-            const RtlOp rop = ppat.children[1].op;
-            if (rop != RtlOp::kReg && rop != RtlOp::kMem && rop != RtlOp::kConstDouble &&
-                rop != RtlOp::kCall && rop != RtlOp::kSubreg) {
-              bool can_hoist = true;
-              for (size_t m = k + 1; m < i && can_hoist; ++m) {
-                if (HasStrictInsnOrderHazard(insns[m], insns[i], gp64, fp64)) {
-                  can_hoist = false;
-                }
-              }
-              if (can_hoist) {
-                std::rotate(insns.begin() + static_cast<ptrdiff_t>(k + 1),
-                            insns.begin() + static_cast<ptrdiff_t>(i),
-                            insns.begin() + static_cast<ptrdiff_t>(i + 1));
-                modified = true;
-              } else if (SetsAreDisjoint(insns[k].read_regs, fpr_words)) {
-                bool can_sink_prod = true;
-                for (size_t m = k + 1; m < i && can_sink_prod; ++m) {
-                  if (HasStrictInsnOrderHazard(insns[k], insns[m], gp64, fp64)) {
-                    can_sink_prod = false;
-                  }
-                }
-                if (can_sink_prod) {
-                  std::rotate(insns.begin() + static_cast<ptrdiff_t>(k),
-                              insns.begin() + static_cast<ptrdiff_t>(k + 1),
-                              insns.begin() + static_cast<ptrdiff_t>(i));
-                  modified = true;
-                }
-              }
-            }
-          }
-          break;
-        }
-        if (!SetsAreDisjoint(insns[k].read_regs, fpr_words) ||
-            IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-          break;
-        }
-      }
-    }
-
-    if (HoistSched2SunkMdOutputReloadsInBlock(*cfg, gp64, fp64, use_pinned_regs,
-                                              is_dead_after_consumer, &insns)) {
-      modified = true;
-    }
-
-    if (RestoreCrossBankReloadOtherDeadNotesInBlock(*cfg, gp64, fp64, use_pinned_regs,
-                                                    is_dead_after_consumer, &insns)) {
-      modified = true;
-    }
-
-    // Normalize `sched2`-rewritten `REG_DEAD (reg rel_reg)` notes on adjacent
-    // single-use `proven_reload_spill_offsets` consumers back to `.09.greg`'s
-    // `REG_DEAD (mem [sp+off])` (when the spill slot dies at `i + 1`) or no
-    // reload-scratch `REG_DEAD` note (when the spill slot remains live).
-    if (!proven_reload_spill_offsets.empty()) {
-      auto insn_accesses_sp_off = [](const RtlExpr& root, int64_t target_off, bool* reads_slot,
-                                     bool* writes_slot) {
-        auto walk = [&](const auto& self, const RtlExpr& e, bool in_dst) -> void {
-          if (e.op == RtlOp::kMem) {
-            int base = -1;
-            int64_t off = 0, sz = 0;
-            if (ExtractStackBaseDispMem(e, &base, &off, &sz) && base == kMipsSpRegno &&
-                off == target_off) {
-              if (in_dst) {
-                *writes_slot = true;
-              } else {
-                *reads_slot = true;
-              }
-            }
-            return;
-          }
-          for (size_t ci = 0; ci < e.children.size(); ++ci) {
-            self(self, e.children[ci], e.op == RtlOp::kSet ? (ci == 0) : in_dst);
-          }
-        };
-        walk(walk, root, false);
-      };
-      auto slot_dead_after = [&](size_t start_idx, int64_t target_off) {
-        for (size_t k = start_idx + 1; k < insns.size(); ++k) {
-          bool rd = false, wr = false;
-          insn_accesses_sp_off(insns[k].parsed.pattern, target_off, &rd, &wr);
-          if (rd) {
-            return false;
-          }
-          if (wr) {
-            return true;
-          }
-        }
-        std::vector<size_t> q(cfg->rpo_blocks[b].successors.begin(),
-                              cfg->rpo_blocks[b].successors.end());
-        std::vector<bool> vis(n_blocks, false);
-        for (size_t s : q) {
-          if (s < n_blocks) vis[s] = true;
-        }
-        for (size_t qi = 0; qi < q.size(); ++qi) {
-          const size_t sb = q[qi];
-          if (sb >= n_blocks) continue;
-          const auto& s_insns = (sb == b) ? insns : block_insns[sb];
-          bool killed = false;
-          for (const ParsedBlockInsn& si : s_insns) {
-            bool rd = false, wr = false;
-            insn_accesses_sp_off(si.parsed.pattern, target_off, &rd, &wr);
-            if (rd) {
-              return false;
-            }
-            if (wr) {
-              killed = true;
-              break;
-            }
-          }
-          if (!killed) {
-            for (size_t nx : cfg->rpo_blocks[sb].successors) {
-              if (nx < n_blocks && !vis[nx]) {
-                vis[nx] = true;
-                q.push_back(nx);
-              }
-            }
-          }
-        }
-        return true;
-      };
-      for (size_t i = 0; i + 1 < insns.size(); ++i) {
-        int64_t off = 0;
-        int rel_reg = -1;
-        if (!match_sp_off_reg_move(insns[i], /*want_store=*/false, &off, &rel_reg) ||
-            !proven_reload_spill_offsets.contains(off) || rel_reg < 2 || rel_reg >= 64 ||
-            use_pinned_regs.contains(rel_reg) || !insns[i].parsed.reg_notes.empty()) {
-          continue;
-        }
-        const RtlMachineMode rel_mode = insns[i].parsed.pattern.children[0].mode;
-        absl::flat_hash_set<int> rel_words;
-        InsertRegSpan(rel_reg, rel_mode, gp64, fp64, &rel_words);
-        const RtlExpr& cpat = insns[i + 1].parsed.pattern;
-        if (IsCallExpr(cpat) || IsJumpOrReturnExpr(cpat) || cpat.op == RtlOp::kUse ||
-            cpat.op == RtlOp::kClobber || SetsAreDisjoint(insns[i + 1].read_regs, rel_words) ||
-            !SetsAreDisjoint(insns[i + 1].write_regs, rel_words) ||
-            (cpat.IsSet() && cpat.SetSrc().op == RtlOp::kReg) ||
-            !is_dead_after_consumer(i + 1, rel_words)) {
-          continue;
-        }
-        bool c_rd = false, c_wr = false;
-        insn_accesses_sp_off(cpat, off, &c_rd, &c_wr);
-        const bool slot_dies = !c_wr && slot_dead_after(i + 1, off);
-        auto& notes = insns[i + 1].parsed.reg_notes;
-        for (size_t ni = 0; ni < notes.size(); ++ni) {
-          if (notes[ni].kind == RtlMachineMode::kRegDead && notes[ni].datum.op == RtlOp::kReg &&
-              notes[ni].datum.RegNo() == rel_reg) {
-            if (slot_dies) {
-              notes[ni].datum = insns[i].parsed.pattern.children[1];
-            } else {
-              notes.erase(notes.begin() + static_cast<ptrdiff_t>(ni));
-            }
-            modified = true;
-            break;
-          }
-        }
-      }
-    }
-
-    if (StripEarlyclobberDiOutputReloadDeadNotesInBlock(*cfg, b, gp64, fp64, use_pinned_regs,
-                                                        &insns)) {
-      modified = true;
-    }
-
-    if (NormalizeSpillOutputReloadRegNotesInBlock(*cfg, b, gp64, fp64, proven_reload_spill_offsets,
-                                                  &insns)) {
-      modified = true;
-    }
-
-    if (modified) {
-      RtlBasicBlock& blk = cfg->rpo_blocks[b];
-      bool all_have_orig_rtl = true;
-      for (size_t i = 0; i < insns.size(); ++i) {
-        blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
-            insns[i].parsed.pattern, insns[i].parsed.reg_notes, insns[i].parsed.bracketed_notes,
-            /*call_fusage=*/{});
-        if (!insns[i].orig_rtl_insn.has_value()) {
-          all_have_orig_rtl = false;
-        }
-      }
-      if (all_have_orig_rtl && blk.rtl_insns.size() == insns.size()) {
-        for (size_t i = 0; i < insns.size(); ++i) {
-          RtlInsn moved = std::move(*insns[i].orig_rtl_insn);
-          moved.canonical_pattern = blk.instructions[i];
-          blk.rtl_insns[i] = std::move(moved);
-        }
-      } else {
-        blk.SyncRtlInsnsFromInstructions();
-        for (size_t i = 0; i < blk.rtl_insns.size() && i < insns.size(); ++i) {
-          if (insns[i].parsed.has_explicit_call_fusage &&
-              !blk.rtl_insns[i].has_explicit_call_fusage) {
-            blk.rtl_insns[i].has_explicit_call_fusage = true;
-            blk.rtl_insns[i].call_fusage = insns[i].parsed.call_fusage;
-          }
-        }
-      }
-    }
-  }
 }
 
 // =============================================================================
@@ -6180,8 +1971,344 @@ std::string BuildSchedModelPatternKey(const sched_model::Insn& insn) {
   return key;
 }
 
-void UnscheduleSched1WithModel(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
-                               bool gp64, bool fp64) {
+// Matches instructions skipped by GCC 2.7.2 `sched.c:3191-3214` at the head of
+// block 0 when `reload_completed == 0`: an `INSN` whose pattern is `(set dst src)`
+// where stripping `subreg` / `sign_extend` / `zero_extend` / `sign_extract` /
+// `zero_extract` from `src` yields a hard register (`< FIRST_PSEUDO_REGISTER`).
+bool IsSched1Block0PrefixAbsorbable(const sched_model::Insn& insn) {
+  if (insn.kind != sched_model::Insn::Kind::kInsn || insn.pn.pattern.op != RtlOp::kSet ||
+      insn.pn.pattern.children.size() < 2) {
+    return false;
+  }
+  const RtlExpr* src = &insn.pn.pattern.SetSrc();
+  while ((src->op == RtlOp::kSubreg || src->op == RtlOp::kSignExtend ||
+          src->op == RtlOp::kZeroExtend || src->op == RtlOp::kSignExtract ||
+          src->op == RtlOp::kZeroExtract) &&
+         !src->children.empty()) {
+    src = &src->children[0];
+  }
+  return src->op == RtlOp::kReg && !src->IsArgPointerReg() &&
+         src->RegNo() < kMipsFirstPseudoRegister;
+}
+
+// Computes a deterministic canonical pre-`sched1` preference order directly from
+// `sched_model::Analyze(..., Phase::kSched1)` (`sched.c:1658-2273`),
+// `MachineModel::ResultReadyCost` (`sched.c:1382`, `config/mips/mips.md:153-307`),
+// `sched.c:3191-3214` (block-0 hard-reg-source prefix skip), and
+// `sched.c:3293-3325` / `flow.c:447-452` (tail pinning for `JUMP_INSN`/`CALL_INSN`/`USE`):
+//   1. Pin the trailing `sched.c:3293-3325` tail (`JUMP_INSN`, `CALL_INSN`, `(use ...)`,
+//      and `SCHED_GROUP_P` chain) in place so no live-out body insn moves past a jump.
+//   2. On block 0, prevent later `sched.c:3197-3214` hard-reg-source copies from moving
+//      to position 0 where GCC's block-0 head-skip loop would absorb them.
+//   3. Anchor every non-sink instruction to the earliest side-effect sink reachable via
+//      `kTrue` dependence edges (defaulting to `tail_start`), then run Kahn topo sort
+//      ordered by `(anchor_sink[u], mm.ResultReadyCost(u, Phase::kSched1), u)`.
+//   4. Re-adjoin split `large_int` `lui`/`ori` pairs (`config/mips/mips.md:3208-3221`).
+std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
+    absl::Span<const sched_model::Insn> block, size_t block_idx, const sched_model::RegFacts& facts,
+    const sched_model::MachineModel& mm, absl::Span<const sched_model::AdjacentPair> split_pairs) {
+  const int n = static_cast<int>(block.size());
+  if (n <= 1) {
+    return {};
+  }
+  const sched_model::DepGraph g =
+      sched_model::Analyze(block, facts, mm, sched_model::Phase::kSched1);
+
+  // Pin `sched.c:3293-3325` tail (`CALL_INSN`/`JUMP_INSN`/`USE` + `SCHED_GROUP_P`).
+  int tail_start = n;
+  {
+    int idx = n - 1;
+    while (idx >= 0) {
+      const sched_model::Insn& insn = block[static_cast<size_t>(idx)];
+      const bool is_tail_insn =
+          insn.kind == sched_model::Insn::Kind::kCall ||
+          insn.kind == sched_model::Insn::Kind::kJump ||
+          (insn.kind == sched_model::Insn::Kind::kInsn && insn.pn.pattern.op == RtlOp::kUse);
+      if (!is_tail_insn) {
+        break;
+      }
+      while (idx > 0 && g.sched_group_p[static_cast<size_t>(idx)]) {
+        --idx;
+      }
+      tail_start = idx;
+      --idx;
+    }
+  }
+
+  auto is_side_effect_sink = [](const sched_model::Insn& insn) -> bool {
+    if (insn.kind == sched_model::Insn::Kind::kCall ||
+        insn.kind == sched_model::Insn::Kind::kJump) {
+      return true;
+    }
+    bool sink = false;
+    auto check_stmt = [&](const RtlExpr& s) {
+      if (s.op == RtlOp::kUse || s.op == RtlOp::kReturn || s.op == RtlOp::kCall ||
+          s.op == RtlOp::kAsmInput || s.op == RtlOp::kAsmOperands ||
+          s.op == RtlOp::kUnspecVolatile) {
+        sink = true;
+      } else if (s.op == RtlOp::kSet && s.children.size() == 2 &&
+                 (s.SetDest().op == RtlOp::kMem || s.SetDest().op == RtlOp::kPc)) {
+        sink = true;
+      }
+    };
+    const RtlExpr& pat = insn.pn.pattern;
+    if (pat.op == RtlOp::kParallel) {
+      for (const RtlExpr& ch : pat.children) {
+        check_stmt(ch);
+      }
+    } else {
+      check_stmt(pat);
+    }
+    return sink;
+  };
+
+  std::vector<bool> is_sink(static_cast<size_t>(n), false);
+  std::vector<int> anchor_sink(static_cast<size_t>(n), tail_start);
+  std::vector<int> ready_cost(static_cast<size_t>(n), 1);
+  for (int i = 0; i < n; ++i) {
+    is_sink[static_cast<size_t>(i)] =
+        (i >= tail_start) || is_side_effect_sink(block[static_cast<size_t>(i)]);
+    if (is_sink[static_cast<size_t>(i)]) {
+      anchor_sink[static_cast<size_t>(i)] = i;
+    }
+    ready_cost[static_cast<size_t>(i)] =
+        mm.ResultReadyCost(block[static_cast<size_t>(i)].pn, sched_model::Phase::kSched1);
+  }
+  for (int cons = n - 1; cons >= 0; --cons) {
+    for (const sched_model::Link& l : g.log_links[static_cast<size_t>(cons)]) {
+      if (l.kind == sched_model::DepKind::kTrue && l.target >= 0 && l.target < cons &&
+          !is_sink[static_cast<size_t>(l.target)]) {
+        anchor_sink[static_cast<size_t>(l.target)] = std::min(
+            anchor_sink[static_cast<size_t>(l.target)], anchor_sink[static_cast<size_t>(cons)]);
+      }
+    }
+  }
+  // Anchor direct call return-value copies (`calls.c:2039, 2114`:
+  // `(set (reg dst) (reg valreg))` reading the hard return register explicitly
+  // set by the `CALL_INSN`) immediately to their producing `CALL_INSN` so they
+  // stay ahead of subsequent call argument setup without falsely anchoring
+  // unrelated `REG_EQUIV (mem (+ argp ...))` pseudos that depend on `argp` (`$0`).
+  auto call_explicitly_sets_reg = [&](const sched_model::Insn& call_insn, int regno) -> bool {
+    if (regno < 0 || regno >= kMipsFirstPseudoRegister) {
+      return false;
+    }
+    bool sets = false;
+    auto check_elem = [&](const RtlExpr& elem) {
+      if (elem.op == RtlOp::kSet && elem.children.size() == 2 && elem.SetDest().op == RtlOp::kReg) {
+        const int dr = elem.SetDest().RegNo();
+        const int dnr = std::max(1, mm.HardRegNRegs(dr, elem.SetDest().mode));
+        if (regno >= dr && regno < dr + dnr) {
+          sets = true;
+        }
+      }
+    };
+    const RtlExpr& cpat = call_insn.pn.pattern;
+    if (cpat.op == RtlOp::kParallel) {
+      for (const RtlExpr& ch : cpat.children) {
+        check_elem(ch);
+      }
+    } else {
+      check_elem(cpat);
+    }
+    return sets;
+  };
+  for (int u = 0; u < n; ++u) {
+    if (is_sink[static_cast<size_t>(u)]) {
+      continue;
+    }
+    const RtlExpr& upat = block[static_cast<size_t>(u)].pn.pattern;
+    if (upat.op != RtlOp::kSet || upat.children.size() != 2 || upat.SetDest().op != RtlOp::kReg ||
+        upat.SetSrc().op != RtlOp::kReg) {
+      continue;
+    }
+    const int src_reg = upat.SetSrc().RegNo();
+    if (src_reg < 0 || src_reg >= kMipsFirstPseudoRegister) {
+      continue;
+    }
+    for (const sched_model::Link& l : g.log_links[static_cast<size_t>(u)]) {
+      if (l.kind == sched_model::DepKind::kTrue && l.target >= 0 && l.target < u &&
+          block[static_cast<size_t>(l.target)].kind == sched_model::Insn::Kind::kCall &&
+          call_explicitly_sets_reg(block[static_cast<size_t>(l.target)], src_reg)) {
+        anchor_sink[static_cast<size_t>(u)] =
+            std::min(anchor_sink[static_cast<size_t>(u)], l.target);
+      }
+    }
+  }
+
+  std::vector<int> indeg(static_cast<size_t>(n), 0);
+  std::vector<std::vector<int>> succs(static_cast<size_t>(n));
+  std::vector<absl::btree_set<int>> pred_sets(static_cast<size_t>(n));
+  auto add_edge = [&](int u, int v) {
+    if (u >= 0 && v >= 0 && u < v && pred_sets[static_cast<size_t>(v)].insert(u).second) {
+      succs[static_cast<size_t>(u)].push_back(v);
+      ++indeg[static_cast<size_t>(v)];
+    }
+  };
+  for (int cons = 0; cons < n; ++cons) {
+    for (const sched_model::Link& l : g.log_links[static_cast<size_t>(cons)]) {
+      add_edge(l.target, cons);
+    }
+  }
+  if (tail_start < n) {
+    for (int u = 0; u < tail_start; ++u) {
+      add_edge(u, tail_start);
+    }
+    for (int k = tail_start; k + 1 < n; ++k) {
+      add_edge(k, k + 1);
+    }
+  }
+  // Preserve `REG_DEAD` reader order (`sched.c:3532-3611`) unless a multi-cycle
+  // FP ALU producer (`ready_cost > 1`) was hoisted ahead of a `MEM` store
+  // cluster (`sched.c:2385` `rank_for_schedule`).
+  {
+    std::vector<absl::btree_set<int>> reads(static_cast<size_t>(n));
+    std::vector<absl::btree_set<int>> writes(static_cast<size_t>(n));
+    auto add_reg_span = [&](int r, RtlMachineMode m, absl::btree_set<int>* out) {
+      if (r < 0) {
+        return;
+      }
+      if (r >= kMipsFirstPseudoRegister) {
+        out->insert(r);
+        return;
+      }
+      const int nr = std::max(1, mm.HardRegNRegs(r, m));
+      for (int w = 0; w < nr; ++w) {
+        out->insert(r + w);
+      }
+    };
+    for (int i = 0; i < n; ++i) {
+      auto walk = [&](const auto& self, const RtlExpr& e, bool in_dst) -> void {
+        if (e.op == RtlOp::kSet && e.children.size() == 2) {
+          if (e.SetDest().op == RtlOp::kMem) {
+            self(self, e.SetDest(), /*in_dst=*/false);
+          } else if (e.SetDest().op != RtlOp::kPc) {
+            self(self, e.SetDest(), /*in_dst=*/true);
+          }
+          self(self, e.SetSrc(), /*in_dst=*/false);
+          return;
+        }
+        if (e.op == RtlOp::kClobber && !e.children.empty()) {
+          self(self, e.children[0], /*in_dst=*/true);
+          return;
+        }
+        if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
+            !e.children[0].IsArgPointerReg()) {
+          add_reg_span(
+              e.children[0].RegNo(),
+              e.children[0].RegNo() < kMipsFirstPseudoRegister ? e.mode : e.children[0].mode,
+              in_dst ? &writes[static_cast<size_t>(i)] : &reads[static_cast<size_t>(i)]);
+          return;
+        }
+        if (e.op == RtlOp::kReg && !e.IsArgPointerReg()) {
+          add_reg_span(e.RegNo(), e.mode,
+                       in_dst ? &writes[static_cast<size_t>(i)] : &reads[static_cast<size_t>(i)]);
+          return;
+        }
+        for (const RtlExpr& ch : e.children) {
+          self(self, ch, in_dst);
+        }
+      };
+      walk(walk, block[static_cast<size_t>(i)].pn.pattern, /*in_dst=*/false);
+      for (const RtlExpr& fu : block[static_cast<size_t>(i)].pn.call_fusage) {
+        if (fu.op == RtlOp::kUse) {
+          walk(walk, fu, /*in_dst=*/false);
+        }
+      }
+    }
+    auto is_fp_alu_insn = [&](int idx) {
+      const sched_model::InsnType t =
+          mm.TypeOf(block[static_cast<size_t>(idx)].pn, sched_model::Phase::kSched1);
+      return ready_cost[static_cast<size_t>(idx)] > 1 &&
+             (t == sched_model::InsnType::kFadd || t == sched_model::InsnType::kFmul ||
+              t == sched_model::InsnType::kFmadd || t == sched_model::InsnType::kFdiv ||
+              t == sched_model::InsnType::kFabs || t == sched_model::InsnType::kFneg ||
+              t == sched_model::InsnType::kFcvt || t == sched_model::InsnType::kFsqrt);
+    };
+    for (int v = 1; v < n; ++v) {
+      const RtlExpr& vpat = block[static_cast<size_t>(v)].pn.pattern;
+      const bool v_is_store =
+          vpat.IsSet() && vpat.children.size() == 2 && vpat.SetDest().op == RtlOp::kMem;
+      for (const RtlRegNote& note : block[static_cast<size_t>(v)].pn.reg_notes) {
+        if (note.kind != RtlMachineMode::kRegDead || note.datum.op != RtlOp::kReg ||
+            note.datum.IsArgPointerReg()) {
+          continue;
+        }
+        absl::btree_set<int> span;
+        add_reg_span(note.datum.RegNo(), note.datum.mode, &span);
+        for (int u = v - 1; u >= 0; --u) {
+          if (!SetsAreDisjoint(writes[static_cast<size_t>(u)], span)) {
+            break;
+          }
+          if (!SetsAreDisjoint(reads[static_cast<size_t>(u)], span)) {
+            if (!(v_is_store && is_fp_alu_insn(u))) {
+              add_edge(u, v);
+            }
+          }
+        }
+      }
+    }
+  }
+  // On block 0, keep `sched.c:3197-3214` hard-reg-source copies behind the first
+  // non-absorbable instruction so GCC's head-skip loop does not absorb them.
+  if (block_idx == 0) {
+    int first_non_abs = -1;
+    for (int i = 0; i < n; ++i) {
+      if (!IsSched1Block0PrefixAbsorbable(block[static_cast<size_t>(i)])) {
+        first_non_abs = i;
+        break;
+      }
+    }
+    if (first_non_abs >= 0) {
+      for (int u = first_non_abs + 1; u < n; ++u) {
+        if (IsSched1Block0PrefixAbsorbable(block[static_cast<size_t>(u)])) {
+          add_edge(first_non_abs, u);
+        }
+      }
+    }
+  }
+
+  auto key_of = [&](int u) {
+    return std::tuple<int, int, int>(anchor_sink[static_cast<size_t>(u)],
+                                     ready_cost[static_cast<size_t>(u)], u);
+  };
+  absl::btree_set<std::tuple<int, int, int>> ready;
+  for (int i = 0; i < n; ++i) {
+    if (indeg[static_cast<size_t>(i)] == 0) {
+      ready.insert(key_of(i));
+    }
+  }
+  std::vector<int> order;
+  order.reserve(static_cast<size_t>(n));
+  while (!ready.empty()) {
+    const int u = std::get<2>(*ready.begin());
+    ready.erase(ready.begin());
+    order.push_back(u);
+    for (int v : succs[static_cast<size_t>(u)]) {
+      if (--indeg[static_cast<size_t>(v)] == 0) {
+        ready.insert(key_of(v));
+      }
+    }
+  }
+  if (static_cast<int>(order.size()) != n) {
+    order.resize(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      order[static_cast<size_t>(i)] = i;
+    }
+  }
+  for (const sched_model::AdjacentPair& p : split_pairs) {
+    auto it_second = std::find(order.begin(), order.end(), p.second);
+    if (it_second != order.end()) {
+      order.erase(it_second);
+      auto it_first = std::find(order.begin(), order.end(), p.first);
+      if (it_first != order.end()) {
+        order.insert(it_first + 1, p.second);
+      }
+    }
+  }
+  return order;
+}
+
+void UnscheduleSched1WithModel(RtlControlFlowGraph* cfg, const CompilationProfile& profile) {
   const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
   const sched_model::RegFacts facts =
       sched_model::RegFacts::FromCfg(*cfg, profile, sched_model::Phase::kSched1);
@@ -6208,64 +2335,1482 @@ void UnscheduleSched1WithModel(RtlControlFlowGraph* cfg, const CompilationProfil
 
     const std::vector<sched_model::AdjacentPair> split_pairs =
         FindSplitLargeIntAdjacentPairs(region.sched_block);
+    const std::vector<int> preferred_order =
+        BuildCanonicalPreSched1PreferenceOrder(region.sched_block, b, facts, mm, split_pairs);
 
-    // Compute a canonical pre-`sched1` `.06.combine`-like preference using
-    // `UnscheduleBlockInstructions` on a scratch copy of `blk`. `InvertBlockOrder`
-    // strictly enforces exact `Schedule(Q, kSched1) == P` verification, so this acts
-    // purely as a soft tie-breaking preference among valid `F_sched1` preimages.
-    std::vector<int> preferred_order;
-    {
-      RtlBasicBlock scratch = blk;
-      UnscheduleBlockInstructions(&scratch, gp64, fp64, /*is_post_reload=*/false,
-                                  cfg->sideband.frame_pointer_needed, /*runs_sched1=*/true);
-      const sched_model::ParsedSchedRegion scratch_region =
-          sched_model::ParseBlockForSchedModel(scratch, b, sched_model::Phase::kSched1);
-      if (scratch_region.valid && scratch_region.sched_block.size() == region.sched_block.size()) {
-        absl::btree_map<std::string, std::vector<int>> target_buckets;
-        for (size_t t = 0; t < region.sched_block.size(); ++t) {
-          target_buckets[BuildSchedModelPatternKey(region.sched_block[t])].push_back(
-              static_cast<int>(t));
+    auto violates_b0_prefix_skip = [&](absl::Span<const int> cand) -> bool {
+      // Never place a `sched.c:3197-3214` hard-reg-source copy at index 0 of
+      // block 0's scheduled region (unless index 0 already matched it), as GCC
+      // would absorb it into the unscheduled prefix on forward replay.
+      return b == 0 && !cand.empty() && cand[0] != 0 &&
+             !IsSched1Block0PrefixAbsorbable(region.sched_block[0]) &&
+             IsSched1Block0PrefixAbsorbable(region.sched_block[static_cast<size_t>(cand[0])]);
+    };
+
+    std::optional<std::vector<int>> inv =
+        sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
+                                      live_at_end, preferred_order, split_pairs);
+    if (inv.has_value() && violates_b0_prefix_skip(*inv) && !preferred_order.empty()) {
+      inv =
+          sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
+                                        live_at_end, /*preferred_order=*/{}, split_pairs);
+    }
+    if (inv.has_value() && violates_b0_prefix_skip(*inv) && !split_pairs.empty()) {
+      inv =
+          sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
+                                        live_at_end, /*preferred_order=*/{},
+                                        /*preferred_adjacent=*/{});
+    }
+    if (inv.has_value() && !violates_b0_prefix_skip(*inv)) {
+      ApplyReorderedSchedRegion(&blk, region, *inv);
+    }
+  }
+}
+
+void MoveOrderElemBefore(std::vector<int>* order, int elem, int anchor) {
+  if (elem == anchor) {
+    return;
+  }
+  auto it_elem = std::find(order->begin(), order->end(), elem);
+  if (it_elem == order->end()) {
+    return;
+  }
+  order->erase(it_elem);
+  auto it_anchor = std::find(order->begin(), order->end(), anchor);
+  if (it_anchor != order->end()) {
+    order->insert(it_anchor, elem);
+  }
+}
+
+void MoveOrderElemAfter(std::vector<int>* order, int elem, int anchor) {
+  if (elem == anchor) {
+    return;
+  }
+  auto it_elem = std::find(order->begin(), order->end(), elem);
+  if (it_elem == order->end()) {
+    return;
+  }
+  order->erase(it_elem);
+  auto it_anchor = std::find(order->begin(), order->end(), anchor);
+  if (it_anchor != order->end()) {
+    order->insert(it_anchor + 1, elem);
+  }
+}
+
+bool HasRegDeadCoveringSpan(const RtlPatternAndNotes& pn, int regno, RtlMachineMode mode,
+                            const sched_model::MachineModel& mm) {
+  const int nr = std::max(1, mm.HardRegNRegs(regno, mode));
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kReg &&
+        !note.datum.IsArgPointerReg()) {
+      const int dr = note.datum.RegNo();
+      if (dr >= 0 && dr < kMipsFirstPseudoRegister) {
+        const int dnr = std::max(1, mm.HardRegNRegs(dr, note.datum.mode));
+        if (dr < regno + nr && regno < dr + dnr) {
+          return true;
         }
-        absl::btree_map<std::string, size_t> cursor;
-        std::vector<int> mapped;
-        mapped.reserve(region.sched_block.size());
-        bool ok = true;
-        for (const sched_model::Insn& insn : scratch_region.sched_block) {
-          const std::string key = BuildSchedModelPatternKey(insn);
-          const auto it = target_buckets.find(key);
-          if (it == target_buckets.end()) {
-            ok = false;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasEquivOrEqualNote(const RtlPatternAndNotes& pn) {
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegEquiv || note.kind == RtlMachineMode::kRegEqual) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void CollectModelInsnReadWriteHardRegs(const sched_model::Insn& insn,
+                                       const sched_model::MachineModel& mm,
+                                       absl::btree_set<int>* reads, absl::btree_set<int>* writes) {
+  auto insert_span = [&](int r, RtlMachineMode m, absl::btree_set<int>* out) {
+    if (r < 0 || r >= kMipsFirstPseudoRegister) {
+      return;
+    }
+    const int nr = std::max(1, mm.HardRegNRegs(r, m));
+    for (int w = 0; w < nr; ++w) {
+      out->insert(r + w);
+    }
+  };
+  auto walk = [&](const auto& self, const RtlExpr& e, bool in_dst) -> void {
+    if (e.op == RtlOp::kSet && e.children.size() == 2) {
+      if (e.SetDest().op == RtlOp::kMem) {
+        self(self, e.SetDest(), /*in_dst=*/false);
+      } else if (e.SetDest().op != RtlOp::kPc) {
+        self(self, e.SetDest(), /*in_dst=*/true);
+      }
+      self(self, e.SetSrc(), /*in_dst=*/false);
+      return;
+    }
+    if (e.op == RtlOp::kClobber && !e.children.empty()) {
+      self(self, e.children[0], /*in_dst=*/true);
+      return;
+    }
+    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg) {
+      insert_span(e.children[0].RegNo(), e.mode, in_dst ? writes : reads);
+      return;
+    }
+    if (e.op == RtlOp::kReg && !e.IsArgPointerReg()) {
+      insert_span(e.RegNo(), e.mode, in_dst ? writes : reads);
+      return;
+    }
+    for (const RtlExpr& ch : e.children) {
+      self(self, ch, in_dst);
+    }
+  };
+  walk(walk, insn.pn.pattern, /*in_dst=*/false);
+  for (const RtlExpr& fu : insn.pn.call_fusage) {
+    if (fu.op == RtlOp::kUse) {
+      walk(walk, fu, /*in_dst=*/false);
+    }
+  }
+}
+
+struct PostReloadBlockSchedInfo {
+  int n = 0;
+  sched_model::PostReloadBodyBounds bounds;
+  sched_model::DepGraph dep_graph;
+  std::vector<std::vector<bool>> reach;
+  std::vector<absl::btree_set<int>> reads;
+  std::vector<absl::btree_set<int>> writes;
+  absl::btree_set<int> use_pinned_regs;
+  bool is_exit_block = false;
+  bool fp_needed = false;
+  absl::btree_set<int> live_at_end;
+};
+
+PostReloadBlockSchedInfo BuildPostReloadBlockSchedInfo(absl::Span<const sched_model::Insn> block,
+                                                       size_t block_idx,
+                                                       const sched_model::RegFacts& facts_s2,
+                                                       const sched_model::MachineModel& mm,
+                                                       const absl::btree_set<int>& live_at_end,
+                                                       bool is_exit_block, bool fp_needed) {
+  PostReloadBlockSchedInfo info;
+  info.n = static_cast<int>(block.size());
+  info.bounds = sched_model::FindPostReloadBodyBounds(block, block_idx);
+  info.dep_graph = sched_model::detail::AnalyzeWithoutPendingListFlushCap(
+      block, facts_s2, mm, sched_model::Phase::kSched2);
+  info.is_exit_block = is_exit_block;
+  info.fp_needed = fp_needed;
+  info.live_at_end = live_at_end;
+  info.reads.resize(static_cast<size_t>(info.n));
+  info.writes.resize(static_cast<size_t>(info.n));
+  for (int i = 0; i < info.n; ++i) {
+    CollectModelInsnReadWriteHardRegs(block[static_cast<size_t>(i)], mm,
+                                      &info.reads[static_cast<size_t>(i)],
+                                      &info.writes[static_cast<size_t>(i)]);
+    const RtlExpr& pat = block[static_cast<size_t>(i)].pn.pattern;
+    if (pat.op == RtlOp::kUse && pat.children.size() == 1 && pat.children[0].IsHardReg()) {
+      const int ur = pat.children[0].RegNo();
+      const int unr = std::max(1, mm.HardRegNRegs(ur, pat.children[0].mode));
+      for (int w = 0; w < unr; ++w) {
+        info.use_pinned_regs.insert(ur + w);
+      }
+    }
+  }
+  info.reach.assign(static_cast<size_t>(info.n),
+                    std::vector<bool>(static_cast<size_t>(info.n), false));
+  for (int v = 0; v < info.n; ++v) {
+    for (const sched_model::Link& l : info.dep_graph.log_links[static_cast<size_t>(v)]) {
+      if (l.target >= 0 && l.target < v) {
+        info.reach[static_cast<size_t>(l.target)][static_cast<size_t>(v)] = true;
+      }
+    }
+  }
+  if (info.n <= 512) {
+    for (int k = 0; k < info.n; ++k) {
+      for (int u = 0; u < k; ++u) {
+        if (!info.reach[static_cast<size_t>(u)][static_cast<size_t>(k)]) {
+          continue;
+        }
+        for (int v = k + 1; v < info.n; ++v) {
+          if (info.reach[static_cast<size_t>(k)][static_cast<size_t>(v)]) {
+            info.reach[static_cast<size_t>(u)][static_cast<size_t>(v)] = true;
+          }
+        }
+      }
+    }
+  }
+  return info;
+}
+
+bool IsHardRegSpanDeadAfter(const PostReloadBlockSchedInfo& info,
+                            absl::Span<const sched_model::Insn> block, int idx, int regno,
+                            RtlMachineMode mode, const sched_model::MachineModel& mm) {
+  const int nr = std::max(1, mm.HardRegNRegs(regno, mode));
+  for (int w = 0; w < nr; ++w) {
+    const int r = regno + w;
+    if (info.writes[static_cast<size_t>(idx)].contains(r) ||
+        HasRegDeadCoveringSpan(block[static_cast<size_t>(idx)].pn, r, RtlMachineMode::kSi, mm)) {
+      continue;
+    }
+    bool killed = false;
+    for (int k = idx + 1; k < info.n; ++k) {
+      if (info.reads[static_cast<size_t>(k)].contains(r)) {
+        return false;
+      }
+      if (info.writes[static_cast<size_t>(k)].contains(r) ||
+          (block[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kCall &&
+           mm.CallUsed(r))) {
+        killed = true;
+        break;
+      }
+    }
+    if (!killed) {
+      if (info.live_at_end.contains(r) ||
+          (info.is_exit_block && (r == 2 || r == 3 || r == 32 || r == 33))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Collects GCC 2.7.2 `reload1.c:6475-6493, 6583, 6631` (`emit_reload_insns`) and
+// `config/mips/mips.md:842, 959, 986, 1285, 1335` output/input reload soft
+// adjacency pairs and canonical pre-`sched2` preference moves for `block`.
+void CollectPostReloadReloadPreferences(
+    absl::Span<const sched_model::Insn> block, const PostReloadBlockSchedInfo& info,
+    const PostReloadFrameSlotClassification& frame_slots, const absl::btree_set<int>& hoisted_prol,
+    const sched_model::MachineModel& mm, bool include_sibling_swaps,
+    std::vector<int>* preferred_order, std::vector<sched_model::AdjacentPair>* preferred_adjacent) {
+  const int body_lo = info.bounds.prologue_end;
+  const int body_hi = info.bounds.epilogue_begin;
+  const int expected_base = info.fp_needed ? kMipsFpRegno : kMipsSpRegno;
+  absl::btree_set<int> used_in_adj_first;
+  absl::btree_set<int> used_in_adj_second;
+  auto add_adj = [&](int a, int b) {
+    if (a < 0 || b < 0 || a >= info.n || b >= info.n || a == b) {
+      return;
+    }
+    if (!used_in_adj_first.contains(a) && !used_in_adj_second.contains(b)) {
+      used_in_adj_first.insert(a);
+      used_in_adj_second.insert(b);
+      preferred_adjacent->push_back(sched_model::AdjacentPair{.first = a, .second = b});
+    }
+  };
+
+  // 1. MD (`hi`/`lo`) output reloads (`reload1.c:6490, 6583`, `mips.md:842, 959, 986, 1285, 1335`).
+  for (int i = body_lo; i < body_hi; ++i) {
+    const RtlExpr& p0 = block[static_cast<size_t>(i)].pn.pattern;
+    if (p0.op != RtlOp::kParallel || p0.children.empty() || !p0.children[0].IsSet() ||
+        !p0.children[0].SetDest().IsHardReg()) {
+      continue;
+    }
+    const int md_r = p0.children[0].SetDest().RegNo();
+    const RtlMachineMode md_mode = p0.children[0].SetDest().mode;
+    const RtlOp src_op = p0.children[0].SetSrc().op;
+    // 1a. 64-bit `mulsidi3_internal` / `umulsidi3_internal` + optional secondary DI spill store.
+    if (md_r == kMipsHiRegno && md_mode == RtlMachineMode::kDi && src_op == RtlOp::kMult) {
+      int s1 = -1;
+      for (int k = i + 1; k < body_hi; ++k) {
+        if (block[static_cast<size_t>(k)].kind != sched_model::Insn::Kind::kInsn) {
+          break;
+        }
+        const RtlExpr& kp = block[static_cast<size_t>(k)].pn.pattern;
+        if (kp.IsSet() && kp.SetDest().IsHardReg() && !kp.SetDest().flags.integrated &&
+            kp.SetDest().mode == RtlMachineMode::kDi && kp.SetSrc().IsHardReg() &&
+            kp.SetSrc().mode == RtlMachineMode::kDi && kp.SetSrc().RegNo() == kMipsHiRegno) {
+          s1 = k;
+          break;
+        }
+        if (info.writes[static_cast<size_t>(k)].contains(64) ||
+            info.writes[static_cast<size_t>(k)].contains(65)) {
+          break;
+        }
+      }
+      if (s1 > i) {
+        const int dst_gpr = block[static_cast<size_t>(s1)].pn.pattern.SetDest().RegNo();
+        int s2 = -1;
+        for (int k = s1 + 1; k < body_hi; ++k) {
+          if (block[static_cast<size_t>(k)].kind != sched_model::Insn::Kind::kInsn) {
             break;
           }
-          size_t& cur = cursor[key];
-          if (cur >= it->second.size()) {
-            ok = false;
+          const RtlExpr& kp = block[static_cast<size_t>(k)].pn.pattern;
+          int base = -1;
+          int64_t off = 0, sz = 0;
+          if (kp.IsSet() && kp.SetSrc().IsHardReg() && kp.SetSrc().mode == RtlMachineMode::kDi &&
+              kp.SetSrc().RegNo() == dst_gpr &&
+              !HasRegDeadCoveringSpan(block[static_cast<size_t>(k)].pn, dst_gpr,
+                                      RtlMachineMode::kDi, mm) &&
+              ExtractStackBaseDispMem(kp.SetDest(), &base, &off, &sz) && base == expected_base &&
+              !kp.SetDest().flags.in_struct &&
+              (frame_slots.min_prologue_save_off <= 0 || off < frame_slots.min_prologue_save_off) &&
+              !frame_slots.caller_save_offsets.contains(off)) {
+            s2 = k;
             break;
           }
-          mapped.push_back(it->second[cur++]);
+          if (info.writes[static_cast<size_t>(k)].contains(dst_gpr) ||
+              info.writes[static_cast<size_t>(k)].contains(dst_gpr + 1)) {
+            break;
+          }
         }
-        if (ok && mapped.size() == region.sched_block.size()) {
-          // Ensure split `large_int` `ori` immediately follows its `lui` in `preferred_order`.
-          for (const sched_model::AdjacentPair& p : split_pairs) {
-            auto it_second = std::find(mapped.begin(), mapped.end(), p.second);
-            if (it_second != mapped.end()) {
-              mapped.erase(it_second);
-              auto it_first = std::find(mapped.begin(), mapped.end(), p.first);
-              if (it_first != mapped.end()) {
-                mapped.insert(it_first + 1, p.second);
-              }
+        if (s2 > s1) {
+          // Hoist independent non-`/u` loads scheduled between `mult:DI` and `s1` ahead of
+          // `mult:DI` so `s2` can re-adjoin after `s1` without crossing an anti-dependent load.
+          for (int k = i + 1; k < s1; ++k) {
+            const RtlExpr& kp = block[static_cast<size_t>(k)].pn.pattern;
+            if (kp.IsSet() && kp.SetSrc().op == RtlOp::kMem && !kp.SetSrc().flags.unchanging &&
+                !info.reach[static_cast<size_t>(i)][static_cast<size_t>(k)]) {
+              MoveOrderElemBefore(preferred_order, k, i);
             }
           }
-          preferred_order = std::move(mapped);
+        }
+        add_adj(i, s1);
+        MoveOrderElemAfter(preferred_order, s1, i);
+        if (s2 > s1) {
+          add_adj(s1, s2);
+          MoveOrderElemAfter(preferred_order, s2, s1);
+        }
+      }
+      continue;
+    }
+    // 1b. 32-bit `mulsi3_internal` / `smulsi3_highpart` / `divmodsi4` / `udivmodsi4`.
+    const bool is_32_md =
+        md_mode == RtlMachineMode::kSi &&
+        ((md_r == 64 &&
+          (src_op == RtlOp::kTruncate || src_op == RtlOp::kMod || src_op == RtlOp::kUmod)) ||
+         (md_r == 65 &&
+          (src_op == RtlOp::kMult || src_op == RtlOp::kDiv || src_op == RtlOp::kUdiv)));
+    if (is_32_md) {
+      int mv = -1;
+      for (int k = i + 1; k < body_hi; ++k) {
+        if (block[static_cast<size_t>(k)].kind != sched_model::Insn::Kind::kInsn) {
+          break;
+        }
+        const RtlExpr& kp = block[static_cast<size_t>(k)].pn.pattern;
+        if (kp.IsSet() && kp.SetDest().IsHardReg() && !kp.SetDest().flags.integrated &&
+            kp.SetDest().mode == RtlMachineMode::kSi && kp.SetSrc().IsHardReg() &&
+            kp.SetSrc().mode == RtlMachineMode::kSi && kp.SetSrc().RegNo() == md_r) {
+          mv = k;
+          break;
+        }
+        if (info.writes[static_cast<size_t>(k)].contains(md_r)) {
+          break;
+        }
+      }
+      if (mv > i) {
+        const int dst_gpr = block[static_cast<size_t>(mv)].pn.pattern.SetDest().RegNo();
+        // If a later consumer of `dst_gpr` carries `(REG_DEAD md_r)`, `mv` is an input reload
+        // of an `md_r`-allocated pseudo rather than an output reload (`reload1.c:6481`).
+        bool consumer_kills_md = false;
+        for (int k = mv + 1; k < body_hi; ++k) {
+          if (info.reads[static_cast<size_t>(k)].contains(dst_gpr)) {
+            if (HasRegDeadCoveringSpan(block[static_cast<size_t>(k)].pn, md_r, RtlMachineMode::kSi,
+                                       mm)) {
+              consumer_kills_md = true;
+            }
+            break;
+          }
+          if (info.writes[static_cast<size_t>(k)].contains(dst_gpr)) {
+            break;
+          }
+        }
+        if (!consumer_kills_md) {
+          add_adj(i, mv);
+          MoveOrderElemAfter(preferred_order, mv, i);
+        }
+      }
+    }
+  }
+
+  // 2. Cross-bank FPR->GPR output reloads (`reload1.c:6490, 6583`).
+  for (int mv = body_lo + 1; mv < body_hi; ++mv) {
+    if (block[static_cast<size_t>(mv)].kind != sched_model::Insn::Kind::kInsn) {
+      continue;
+    }
+    const RtlExpr& mp = block[static_cast<size_t>(mv)].pn.pattern;
+    if (!mp.IsSet() || !mp.SetDest().IsHardReg() || mp.SetDest().flags.integrated ||
+        !mp.SetSrc().IsHardReg() || mp.SetSrc().flags.integrated ||
+        mp.SetDest().mode != mp.SetSrc().mode ||
+        (mp.SetDest().mode != RtlMachineMode::kSf && mp.SetDest().mode != RtlMachineMode::kDf)) {
+      continue;
+    }
+    const int dst_gpr = mp.SetDest().RegNo();
+    const int fpr = mp.SetSrc().RegNo();
+    const bool valid_dst_gpr =
+        (dst_gpr >= 2 && dst_gpr <= 25) || (dst_gpr == kMipsFpRegno && !info.fp_needed);
+    if (!valid_dst_gpr || fpr < kMipsFirstFpr || fpr >= kMipsFirstCalleeSavedFpr ||
+        HasRegDeadCoveringSpan(block[static_cast<size_t>(mv)].pn, fpr, mp.SetSrc().mode, mm) ||
+        !IsHardRegSpanDeadAfter(info, block, mv, fpr, mp.SetSrc().mode, mm)) {
+      continue;
+    }
+    int prod = -1;
+    for (int k = mv - 1; k >= body_lo; --k) {
+      if (block[static_cast<size_t>(k)].kind != sched_model::Insn::Kind::kInsn) {
+        break;
+      }
+      if (info.writes[static_cast<size_t>(k)].contains(fpr)) {
+        const RtlExpr& pp = block[static_cast<size_t>(k)].pn.pattern;
+        if (pp.IsSet() && pp.SetDest().IsHardReg() && !pp.SetDest().flags.integrated &&
+            pp.SetDest().RegNo() == fpr && pp.SetDest().mode == mp.SetSrc().mode &&
+            !pp.SetSrc().IsReg() && pp.SetSrc().op != RtlOp::kMem &&
+            pp.SetSrc().op != RtlOp::kConstDouble) {
+          prod = k;
+        }
+        break;
+      }
+    }
+    if (prod < 0 || prod + 1 == mv) {
+      continue;
+    }
+    add_adj(prod, mv);
+    bool mv_blocked_by_body = false;
+    for (int k = prod + 1; k < mv; ++k) {
+      if (!hoisted_prol.contains(k) &&
+          info.reach[static_cast<size_t>(k)][static_cast<size_t>(mv)]) {
+        mv_blocked_by_body = true;
+        break;
+      }
+    }
+    if (!mv_blocked_by_body) {
+      MoveOrderElemAfter(preferred_order, mv, prod);
+    } else {
+      bool prod_blocked_by_body = false;
+      for (int k = prod + 1; k < mv; ++k) {
+        if (!hoisted_prol.contains(k) &&
+            info.reach[static_cast<size_t>(prod)][static_cast<size_t>(k)]) {
+          prod_blocked_by_body = true;
+          break;
+        }
+      }
+      if (!prod_blocked_by_body) {
+        MoveOrderElemBefore(preferred_order, prod, mv);
+      }
+    }
+  }
+
+  // 3. Proven spill-slot output reload stores (`reload1.c:6490, 6583`).
+  for (int st = body_lo + 1; st < body_hi; ++st) {
+    if (block[static_cast<size_t>(st)].kind != sched_model::Insn::Kind::kInsn) {
+      continue;
+    }
+    const RtlExpr& sp = block[static_cast<size_t>(st)].pn.pattern;
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (!sp.IsSet() || !sp.SetSrc().IsHardReg() || sp.SetSrc().flags.integrated ||
+        sp.SetDest().flags.in_struct || !ExtractStackBaseDispMem(sp.SetDest(), &base, &off, &sz) ||
+        base != expected_base || !frame_slots.proven_reload_spill_offsets.contains(off) ||
+        frame_slots.caller_save_offsets.contains(off)) {
+      continue;
+    }
+    const int src_r = sp.SetSrc().RegNo();
+    if (src_r < 2 || src_r >= kMipsHiRegno || info.use_pinned_regs.contains(src_r)) {
+      continue;
+    }
+    int prod = -1;
+    for (int k = st - 1; k >= body_lo; --k) {
+      if (block[static_cast<size_t>(k)].kind != sched_model::Insn::Kind::kInsn) {
+        break;
+      }
+      if (info.writes[static_cast<size_t>(k)].contains(src_r)) {
+        const RtlExpr& pp = block[static_cast<size_t>(k)].pn.pattern;
+        if (pp.IsSet() && pp.SetDest().IsHardReg() && !pp.SetDest().flags.integrated &&
+            pp.SetDest().RegNo() == src_r && !pp.SetSrc().IsReg()) {
+          prod = k;
+        }
+        break;
+      }
+      if (info.reads[static_cast<size_t>(k)].contains(src_r)) {
+        break;
+      }
+    }
+    if (prod >= 0 && prod + 1 < st) {
+      add_adj(prod, st);
+      MoveOrderElemAfter(preferred_order, st, prod);
+    }
+  }
+
+  // 4. Input reloads feeding a unique consumer & operand-preorder canonicalization
+  //    (`reload1.c:6475-6482`).
+  struct InputReloadItem {
+    int idx = -1;
+    int reg = -1;
+    bool is_output_sharing_cd = false;
+    int preorder_ord = std::numeric_limits<int>::max();
+  };
+  absl::btree_map<int, std::vector<InputReloadItem>> input_groups;
+  for (int i = body_lo; i < body_hi; ++i) {
+    if (block[static_cast<size_t>(i)].kind != sched_model::Insn::Kind::kInsn ||
+        HasEquivOrEqualNote(block[static_cast<size_t>(i)].pn)) {
+      continue;
+    }
+    const RtlExpr& pat = block[static_cast<size_t>(i)].pn.pattern;
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated) {
+      continue;
+    }
+    const int rel_r = pat.SetDest().RegNo();
+    const RtlMachineMode rel_mode = pat.SetDest().mode;
+    if (rel_r < 2 || rel_r >= kMipsHiRegno) {
+      continue;
+    }
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    const bool is_sp_load = ExtractStackBaseDispMem(pat.SetSrc(), &base, &off, &sz) &&
+                            base == expected_base && !pat.SetSrc().flags.in_struct &&
+                            !pat.SetSrc().flags.unchanging;
+    const bool is_proven_spill_load = is_sp_load &&
+                                      frame_slots.proven_reload_spill_offsets.contains(off) &&
+                                      !frame_slots.caller_save_offsets.contains(off);
+    const bool is_plain_stack_reload =
+        is_sp_load && !is_proven_spill_load && mm.CallUsed(rel_r) &&
+        (frame_slots.min_prologue_save_off <= 0 || off < frame_slots.min_prologue_save_off) &&
+        !frame_slots.caller_save_offsets.contains(off);
+    const bool is_gpr_to_fpr_shape =
+        rel_r >= kMipsFirstFpr && rel_r < kMipsFirstCalleeSavedFpr &&
+        (rel_mode == RtlMachineMode::kSf || rel_mode == RtlMachineMode::kDf) &&
+        pat.SetSrc().IsHardReg() && pat.SetSrc().mode == rel_mode &&
+        ((pat.SetSrc().RegNo() >= 2 && pat.SetSrc().RegNo() <= 25) ||
+         pat.SetSrc().RegNo() == kMipsFpRegno) &&
+        !HasRegDeadCoveringSpan(block[static_cast<size_t>(i)].pn, pat.SetSrc().RegNo(),
+                                pat.SetSrc().mode, mm);
+    const bool is_cs_mtc1 =
+        is_gpr_to_fpr_shape && ((pat.SetSrc().RegNo() >= kMipsFirstCalleeSavedGpr &&
+                                 pat.SetSrc().RegNo() <= kMipsLastCalleeSavedGpr) ||
+                                pat.SetSrc().RegNo() == kMipsFpRegno);
+    const bool is_caller_mtc1 = is_gpr_to_fpr_shape && !is_cs_mtc1;
+    const bool is_cd_load = rel_r >= kMipsFirstFpr && rel_r < kMipsFirstCalleeSavedFpr &&
+                            (rel_mode == RtlMachineMode::kSf || rel_mode == RtlMachineMode::kDf) &&
+                            pat.SetSrc().op == RtlOp::kConstDouble;
+    if (!is_proven_spill_load && !is_plain_stack_reload && !is_cs_mtc1 && !is_caller_mtc1 &&
+        !is_cd_load) {
+      continue;
+    }
+
+    absl::btree_set<int> rel_words;
+    const int nr = std::max(1, mm.HardRegNRegs(rel_r, rel_mode));
+    for (int w = 0; w < nr; ++w) {
+      rel_words.insert(rel_r + w);
+    }
+    int cons = -1;
+    for (int k = i + 1; k < info.n; ++k) {
+      if (block[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kCall) {
+        break;
+      }
+      if (!SetsAreDisjoint(info.reads[static_cast<size_t>(k)], rel_words)) {
+        cons = k;
+        break;
+      }
+      if (!SetsAreDisjoint(info.writes[static_cast<size_t>(k)], rel_words) ||
+          block[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kJump) {
+        break;
+      }
+    }
+    if (cons < 0) {
+      continue;
+    }
+    const bool cons_is_jump =
+        (block[static_cast<size_t>(cons)].kind == sched_model::Insn::Kind::kJump);
+    if (cons >= body_hi && (!cons_is_jump || cons != body_hi)) {
+      continue;
+    }
+    const RtlExpr& cpat = block[static_cast<size_t>(cons)].pn.pattern;
+    if (cpat.op == RtlOp::kUse || cpat.op == RtlOp::kClobber) {
+      continue;
+    }
+    if (cons_is_jump && (is_cs_mtc1 || is_caller_mtc1 || is_cd_load)) {
+      continue;
+    }
+    const bool dead_after = IsHardRegSpanDeadAfter(info, block, cons, rel_r, rel_mode, mm);
+    const bool cons_has_dead =
+        HasRegDeadCoveringSpan(block[static_cast<size_t>(cons)].pn, rel_r, rel_mode, mm);
+    const bool cons_writes_rel =
+        !SetsAreDisjoint(info.writes[static_cast<size_t>(cons)], rel_words);
+    if (is_proven_spill_load && !dead_after) {
+      continue;
+    }
+    if (is_plain_stack_reload && (!dead_after || !cons_has_dead)) {
+      continue;
+    }
+    if (is_cs_mtc1 && !dead_after && (cons - i > 2)) {
+      continue;
+    }
+    if (is_caller_mtc1 && (cons <= i + 1 || (!dead_after && !cons_writes_rel))) {
+      continue;
+    }
+    if (is_cd_load && !cons_writes_rel && !dead_after) {
+      continue;
+    }
+    const int ord = FirstReadRegPreorderIndex(cpat, rel_words);
+    input_groups[cons].push_back(InputReloadItem{
+        .idx = i,
+        .reg = rel_r,
+        .is_output_sharing_cd = is_cd_load && cons_writes_rel,
+        .preorder_ord = (ord > 0) ? ord : std::numeric_limits<int>::max(),
+    });
+  }
+
+  for (auto& [cons, group] : input_groups) {
+    if (include_sibling_swaps && group.size() >= 2) {
+      std::stable_sort(group.begin(), group.end(),
+                       [](const InputReloadItem& a, const InputReloadItem& b) {
+                         if (a.is_output_sharing_cd != b.is_output_sharing_cd) {
+                           return a.is_output_sharing_cd;
+                         }
+                         if (a.preorder_ord != b.preorder_ord) {
+                           return a.preorder_ord < b.preorder_ord;
+                         }
+                         return a.idx < b.idx;
+                       });
+    }
+    std::vector<int> movable;
+    absl::btree_set<int> group_set;
+    for (const InputReloadItem& item : group) {
+      group_set.insert(item.idx);
+    }
+    for (const InputReloadItem& item : group) {
+      bool blocked = false;
+      for (int m = item.idx + 1; m < cons; ++m) {
+        if (!group_set.contains(m) &&
+            info.reach[static_cast<size_t>(item.idx)][static_cast<size_t>(m)]) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) {
+        movable.push_back(item.idx);
+      }
+    }
+    if (movable.empty()) {
+      continue;
+    }
+    for (size_t k = 0; k < movable.size(); ++k) {
+      MoveOrderElemBefore(preferred_order, movable[k], cons);
+      if (k + 1 < movable.size()) {
+        add_adj(movable[k], movable[k + 1]);
+      } else {
+        add_adj(movable[k], cons);
+      }
+    }
+  }
+}
+
+bool IsSched2NoopSelfMoveInsn(const sched_model::Insn& insn);
+
+enum class Sched2PrefRuleMask {
+  kAll,
+  kMidBlockNoops,
+  kPrologueSaves,
+  kCallerSaves,
+  kReloads,
+  kSchedHeuristics,
+};
+
+// Identifies `< 4`-byte by-value struct/union argument right-shifts emitted by
+// `mips_expand_prologue` (`config/mips/mips.c:2968-2978, 4976-4992`) before
+// `$sp` decrement that `sched2` interleaved after `$sp -= frame_size`. Because
+// these shifts do not touch `$sp`, `sched2` can legally sink them into the body
+// right before their `assign_parms` consumer (`ashift` + `REG_EQUIV (mem argp)`).
+// Every hoisted candidate is forward-verified by `InvertBlockOrder`.
+std::vector<std::pair<int, int>> CollectInterleavedPrologueStructShifts(
+    absl::Span<const sched_model::Insn> block, int body_hi, int* out_leading_shift_end) {
+  auto contains_argp_mem = [](const RtlExpr& expr) -> bool {
+    bool found = false;
+    expr.Visit([&](const RtlExpr& n) {
+      if (!found && n.IsArgPointerReg()) {
+        found = true;
+      }
+    });
+    return found;
+  };
+  auto is_strict_struct_shift = [](const sched_model::Insn& insn, int* out_reg,
+                                   int64_t* out_amt) -> bool {
+    if (insn.kind != sched_model::Insn::Kind::kInsn || !HasOnlyFlowLivenessNotes(insn.pn)) {
+      return false;
+    }
+    MipsPrologueArgSpec spec;
+    // `MatchPrologueStructArgShift` already rejects `/v` (`REG_USERVAR_P`),
+    // `/s`, `/i` (`mips.c:2973` emits bare `gen_rtx(REG, word_mode, r)`).
+    if (!MatchPrologueStructArgShift(insn.pn.pattern, out_reg, &spec)) {
+      return false;
+    }
+    *out_amt = insn.pn.pattern.SetSrc().children[1].int_val;
+    return true;
+  };
+  auto has_small_struct_consumer = [&](int shift_idx, int regno, int64_t shift_amt) -> bool {
+    for (int j = shift_idx + 1; j < body_hi; ++j) {
+      const sched_model::Insn& cand = block[static_cast<size_t>(j)];
+      if (cand.kind == sched_model::Insn::Kind::kCall ||
+          cand.kind == sched_model::Insn::Kind::kJump) {
+        break;
+      }
+      const RtlExpr& pat = cand.pn.pattern;
+      // Witness (`function.c:assign_parms`): matching `(set (reg:SI r)
+      // (ashift:SI (reg:SI r) (const_int shift_amt)))` with `REG_EQUIV (mem argp)`.
+      if (pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().RegNo() == regno &&
+          pat.SetSrc().op == RtlOp::kAshift && pat.SetSrc().children.size() == 2 &&
+          pat.SetSrc().children[0].IsHardReg() && pat.SetSrc().children[0].RegNo() == regno &&
+          pat.SetSrc().children[1].IsConstInt() && pat.SetSrc().children[1].int_val == shift_amt) {
+        for (const RtlRegNote& note : cand.pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegEquiv && contains_argp_mem(note.datum)) {
+            return true;
+          }
+        }
+      }
+      if (pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().RegNo() == regno) {
+        break;
+      }
+    }
+    return false;
+  };
+
+  int leading_end = 0;
+  int last_leading_reg = kMipsFirstArgGpr - 1;
+  while (leading_end < body_hi) {
+    int r = -1;
+    int64_t amt = 0;
+    if (is_strict_struct_shift(block[static_cast<size_t>(leading_end)], &r, &amt) &&
+        r > last_leading_reg) {
+      last_leading_reg = r;
+      ++leading_end;
+      continue;
+    }
+    break;
+  }
+  *out_leading_shift_end = leading_end;
+
+  absl::btree_set<int> touched_regs;
+  for (int i = 0; i < leading_end; ++i) {
+    block[static_cast<size_t>(i)].pn.pattern.Visit([&](const RtlExpr& n) {
+      if (n.IsHardReg()) {
+        touched_regs.insert(n.RegNo());
+      }
+    });
+  }
+
+  std::vector<std::pair<int, int>> interleaved;
+  for (int i = leading_end; i < body_hi; ++i) {
+    const sched_model::Insn& insn = block[static_cast<size_t>(i)];
+    if (insn.kind == sched_model::Insn::Kind::kCall ||
+        insn.kind == sched_model::Insn::Kind::kJump) {
+      break;
+    }
+    int r = -1;
+    int64_t amt = 0;
+    if (is_strict_struct_shift(insn, &r, &amt) && !touched_regs.contains(r) &&
+        r > last_leading_reg && has_small_struct_consumer(i, r, amt)) {
+      interleaved.emplace_back(r, i);
+      touched_regs.insert(r);
+      continue;
+    }
+    insn.pn.pattern.Visit([&](const RtlExpr& n) {
+      if (n.IsHardReg()) {
+        touched_regs.insert(n.RegNo());
+      }
+    });
+  }
+  std::sort(interleaved.begin(), interleaved.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  return interleaved;
+}
+
+// Builds the unified pre-`sched2` preference order and soft reload-contiguity
+// `AdjacentPair` list for block `b` from GCC 2.7.2 prologue/reload/caller-save/
+// scheduling semantics (`config/mips/mips.c:4587, 4891`, `reload1.c:6475-6493, 6583, 6631`,
+// `caller-save.c:410, 455-462, 568-615`, `sched.c:1704, 2385, 3191, 4803-4821`).
+void CollectPostReloadSched2Preferences(absl::Span<const sched_model::Insn> block, size_t block_idx,
+                                        const PostReloadBlockSchedInfo& info,
+                                        const PostReloadFrameSlotClassification& frame_slots,
+                                        const sched_model::MachineModel& mm, bool runs_sched1,
+                                        Sched2PrefRuleMask mask, bool include_sibling_swaps,
+                                        std::vector<int>* preferred_order,
+                                        std::vector<sched_model::AdjacentPair>* preferred_adjacent,
+                                        absl::btree_set<int>* out_excluded_prologue) {
+  preferred_order->resize(static_cast<size_t>(info.n));
+  for (int i = 0; i < info.n; ++i) {
+    (*preferred_order)[static_cast<size_t>(i)] = i;
+  }
+  preferred_adjacent->clear();
+  out_excluded_prologue->clear();
+
+  const int body_lo = info.bounds.prologue_end;
+  const int body_hi = info.bounds.epilogue_begin;
+  const bool want_prol =
+      (mask == Sched2PrefRuleMask::kAll || mask == Sched2PrefRuleMask::kPrologueSaves);
+  const bool want_cs =
+      (mask == Sched2PrefRuleMask::kAll || mask == Sched2PrefRuleMask::kCallerSaves);
+  const bool want_reloads =
+      (mask == Sched2PrefRuleMask::kAll || mask == Sched2PrefRuleMask::kReloads);
+  const bool want_heur =
+      (mask == Sched2PrefRuleMask::kAll || mask == Sched2PrefRuleMask::kSchedHeuristics);
+  const bool want_noops =
+      (mask == Sched2PrefRuleMask::kAll || mask == Sched2PrefRuleMask::kMidBlockNoops);
+
+  // Rule A: Block-0 interleaved prologue struct-arg shifts (`mips.c:4976-4992`),
+  // `sp -= frame_size`, GPR then FPR saves (`mips.c:4614-4720`), & `$fp = $sp`
+  // (`mips.c:4587, 4891`, `sched.c:3191`).
+  absl::btree_set<int> hoisted_prol;
+  if (block_idx == 0 && body_lo < body_hi) {
+    *out_excluded_prologue =
+        sched_model::FindInterleavedPrologueSaveBodyIndices(block, info.bounds, block_idx, mm);
+    if (want_prol) {
+      int leading_shift_end = 0;
+      const std::vector<std::pair<int, int>> interleaved_shifts =
+          CollectInterleavedPrologueStructShifts(block, body_hi, &leading_shift_end);
+      int shift_hoist_count = 0;
+      if (!interleaved_shifts.empty()) {
+        std::vector<int> shift_order;
+        shift_order.reserve(interleaved_shifts.size());
+        for (const auto& [_, idx] : interleaved_shifts) {
+          shift_order.push_back(idx);
+          hoisted_prol.insert(idx);
+          if (idx >= body_lo) {
+            out_excluded_prologue->insert(idx - body_lo);
+            ++shift_hoist_count;
+          }
+        }
+        for (int p : shift_order) {
+          auto it = std::find(preferred_order->begin(), preferred_order->end(), p);
+          if (it != preferred_order->end()) {
+            preferred_order->erase(it);
+          }
+        }
+        preferred_order->insert(preferred_order->begin() + leading_shift_end, shift_order.begin(),
+                                shift_order.end());
+      }
+
+      int sp_dec_idx = -1;
+      struct ProlSaveEntry {
+        bool is_fpr = false;
+        int64_t offset = 0;
+        int idx = -1;
+      };
+      std::vector<ProlSaveEntry> prol_saves;
+      for (int rel : *out_excluded_prologue) {
+        const int idx = body_lo + rel;
+        if (hoisted_prol.contains(idx)) {
+          continue;
+        }
+        int tsize = 0;
+        if (IsPrologueSpDecrement(block[static_cast<size_t>(idx)].pn.pattern, &tsize)) {
+          sp_dec_idx = idx;
+          hoisted_prol.insert(idx);
+          continue;
+        }
+        int base = -1;
+        int64_t off = 0, sz = 0;
+        const RtlExpr& pat = block[static_cast<size_t>(idx)].pn.pattern;
+        if (pat.IsSet() && ExtractStackBaseDispMem(pat.SetDest(), &base, &off, &sz)) {
+          const bool is_fpr = pat.SetSrc().IsHardReg() && pat.SetSrc().RegNo() >= 32;
+          prol_saves.push_back(ProlSaveEntry{.is_fpr = is_fpr, .offset = off, .idx = idx});
+          hoisted_prol.insert(idx);
+        }
+      }
+      // `mips.c:4614-4720`: GP register saves are emitted descending first,
+      // followed by FP register saves descending.
+      std::stable_sort(prol_saves.begin(), prol_saves.end(),
+                       [](const ProlSaveEntry& a, const ProlSaveEntry& b) {
+                         if (a.is_fpr != b.is_fpr) {
+                           return !a.is_fpr && b.is_fpr;
+                         }
+                         return a.offset > b.offset;
+                       });
+      std::vector<int> prol_order;
+      if (sp_dec_idx >= 0) {
+        prol_order.push_back(sp_dec_idx);
+      }
+      for (const ProlSaveEntry& entry : prol_saves) {
+        prol_order.push_back(entry.idx);
+      }
+      for (int i = body_lo; i < body_hi; ++i) {
+        if (IsPrologueFpSetup(block[static_cast<size_t>(i)].pn.pattern)) {
+          prol_order.push_back(i);
+          hoisted_prol.insert(i);
+        }
+      }
+      if (!prol_order.empty()) {
+        for (int p : prol_order) {
+          auto it = std::find(preferred_order->begin(), preferred_order->end(), p);
+          if (it != preferred_order->end()) {
+            preferred_order->erase(it);
+          }
+        }
+        preferred_order->insert(preferred_order->begin() + body_lo + shift_hoist_count,
+                                prol_order.begin(), prol_order.end());
+      }
+    }
+  }
+
+  // Rule F: Caller-save restore placement before first post-call consumer
+  // (`caller-save.c:411, 573-624`). Runs before `CollectPostReloadReloadPreferences`
+  // mirroring GCC `reload1.c:1906, 1938` (`save_call_clobbered_regs` before
+  // `reload_as_needed`) so restores precede the consumer's own input reloads.
+  struct CallerSaveRestoreItem {
+    int idx = -1;
+    int reg = -1;
+  };
+  absl::btree_map<int, std::vector<CallerSaveRestoreItem>> cs_groups;
+  if (want_cs && !frame_slots.caller_save_offsets.empty()) {
+    bool saw_call = false;
+    for (int r_idx = body_lo; r_idx < body_hi; ++r_idx) {
+      if (block[static_cast<size_t>(r_idx)].kind == sched_model::Insn::Kind::kCall) {
+        saw_call = true;
+        continue;
+      }
+      if (!saw_call || block[static_cast<size_t>(r_idx)].kind != sched_model::Insn::Kind::kInsn ||
+          HasEquivOrEqualNote(block[static_cast<size_t>(r_idx)].pn)) {
+        continue;
+      }
+      const RtlExpr& rpat = block[static_cast<size_t>(r_idx)].pn.pattern;
+      int base = -1;
+      int64_t off = 0, sz = 0;
+      if (!rpat.IsSet() || !rpat.SetDest().IsHardReg() || rpat.SetDest().flags.integrated ||
+          !ExtractStackBaseDispMem(rpat.SetSrc(), &base, &off, &sz) || base != kMipsSpRegno ||
+          !frame_slots.caller_save_offsets.contains(off)) {
+        continue;
+      }
+      const int r_reg = rpat.SetDest().RegNo();
+      if (r_reg < 2 || r_reg >= kMipsHiRegno || !mm.CallUsed(r_reg)) {
+        continue;
+      }
+      absl::btree_set<int> r_words;
+      const int nr = std::max(1, mm.HardRegNRegs(r_reg, rpat.SetDest().mode));
+      for (int w = 0; w < nr; ++w) {
+        r_words.insert(r_reg + w);
+      }
+      int first_user = -1;
+      for (int k = r_idx + 1; k < body_hi; ++k) {
+        if (block[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kCall ||
+            block[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kJump) {
+          break;
+        }
+        if (!SetsAreDisjoint(info.reads[static_cast<size_t>(k)], r_words)) {
+          first_user = k;
+          break;
+        }
+        if (!SetsAreDisjoint(info.writes[static_cast<size_t>(k)], r_words)) {
+          break;
+        }
+      }
+      if (first_user > r_idx) {
+        cs_groups[first_user].push_back(CallerSaveRestoreItem{.idx = r_idx, .reg = r_reg});
+      }
+    }
+    for (auto& [first_user, grp] : cs_groups) {
+      std::stable_sort(grp.begin(), grp.end(),
+                       [](const CallerSaveRestoreItem& a, const CallerSaveRestoreItem& b) {
+                         return (a.reg != b.reg) ? (a.reg < b.reg) : (a.idx < b.idx);
+                       });
+      absl::btree_set<int> grp_set;
+      for (const CallerSaveRestoreItem& item : grp) {
+        grp_set.insert(item.idx);
+      }
+      std::vector<CallerSaveRestoreItem> movable;
+      for (const CallerSaveRestoreItem& item : grp) {
+        bool blocked = false;
+        for (int k = item.idx + 1; k < first_user; ++k) {
+          if (!grp_set.contains(k) &&
+              info.reach[static_cast<size_t>(item.idx)][static_cast<size_t>(k)]) {
+            blocked = true;
+            break;
+          }
+        }
+        if (!blocked) {
+          movable.push_back(item);
+        }
+      }
+      grp = std::move(movable);
+      for (const CallerSaveRestoreItem& item : grp) {
+        MoveOrderElemBefore(preferred_order, item.idx, first_user);
+      }
+    }
+  }
+
+  // Rules B-E: Output/input reload contiguity & operand-preorder canonicalization.
+  if (want_reloads) {
+    CollectPostReloadReloadPreferences(block, info, frame_slots, hoisted_prol, mm,
+                                       include_sibling_swaps, preferred_order, preferred_adjacent);
+  }
+
+  // Chain Rule F caller-save restore `AdjacentPair`s (`caller-save.c:411, 573-624`,
+  // `reload1.c:1906, 1938`) into `first_user` (or its leading input reload when
+  // present) so `InvertBlockOrder` contracts `(restore, consumer)` into a supernode.
+  if (!cs_groups.empty()) {
+    absl::btree_map<int, int> first_adj_before;
+    absl::btree_set<int> used_first;
+    absl::btree_set<int> used_second;
+    for (const sched_model::AdjacentPair& ap : *preferred_adjacent) {
+      used_first.insert(ap.first);
+      used_second.insert(ap.second);
+      first_adj_before[ap.second] = ap.first;
+    }
+    auto find_chain_head = [&](int node) {
+      int cur = node;
+      absl::btree_set<int> visited;
+      while (true) {
+        const auto it = first_adj_before.find(cur);
+        if (it == first_adj_before.end() || visited.contains(it->second)) {
+          break;
+        }
+        visited.insert(cur);
+        cur = it->second;
+      }
+      return cur;
+    };
+    auto add_cs_adj = [&](int a, int b) {
+      if (a >= 0 && b >= 0 && a != b && !used_first.contains(a) && !used_second.contains(b)) {
+        used_first.insert(a);
+        used_second.insert(b);
+        preferred_adjacent->push_back(sched_model::AdjacentPair{.first = a, .second = b});
+      }
+    };
+    for (const auto& [first_user, grp] : cs_groups) {
+      if (grp.empty()) {
+        continue;
+      }
+      const int anchor = find_chain_head(first_user);
+      for (size_t k = 0; k < grp.size(); ++k) {
+        const int nxt = (k + 1 < grp.size()) ? grp[k + 1].idx : anchor;
+        add_cs_adj(grp[k].idx, nxt);
+      }
+    }
+  }
+
+  // Rule G1: `sched.c:1704` callee-saved FP ALU sunk across the first call.
+  if (want_heur) {
+    int first_call = -1;
+    for (int i = body_lo; i < body_hi; ++i) {
+      if (block[static_cast<size_t>(i)].kind == sched_model::Insn::Kind::kCall) {
+        first_call = i;
+        break;
+      }
+    }
+    if (first_call >= 0) {
+      for (int u = first_call + 1; u < body_hi; ++u) {
+        if (block[static_cast<size_t>(u)].kind != sched_model::Insn::Kind::kInsn) {
+          continue;
+        }
+        const sched_model::InsnType ut =
+            mm.TypeOf(block[static_cast<size_t>(u)].pn, sched_model::Phase::kSched2);
+        const bool is_fp_alu =
+            (ut == sched_model::InsnType::kFadd || ut == sched_model::InsnType::kFmul ||
+             ut == sched_model::InsnType::kFmadd || ut == sched_model::InsnType::kFdiv ||
+             ut == sched_model::InsnType::kFabs || ut == sched_model::InsnType::kFneg ||
+             ut == sched_model::InsnType::kFcvt || ut == sched_model::InsnType::kFsqrt);
+        const RtlExpr& upat = block[static_cast<size_t>(u)].pn.pattern;
+        if (!is_fp_alu || !upat.IsSet() || !upat.SetDest().IsHardReg() ||
+            upat.SetDest().RegNo() < kMipsFirstCalleeSavedFpr ||
+            upat.SetDest().RegNo() > kMipsLastFpr) {
+          continue;
+        }
+        bool blocked = false;
+        for (const sched_model::Link& l : info.dep_graph.log_links[static_cast<size_t>(u)]) {
+          if (l.target < first_call) {
+            continue;
+          }
+          if (!sched_model::detail::IsPureSched1704CallArtifactEdge(block, info.dep_graph, l.target,
+                                                                    u, mm)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (!blocked) {
+          MoveOrderElemBefore(preferred_order, u, first_call);
         }
       }
     }
 
-    const std::optional<std::vector<int>> inv =
-        sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
-                                      live_at_end, preferred_order, split_pairs);
-    if (inv.has_value()) {
-      ApplyReorderedSchedRegion(&blk, region, *inv);
+    // Rule G2 (`!runs_sched1`): `sched.c:2385` (`rank_for_schedule`) load + 1-cycle
+    // integer ALU pair feeding a shared downstream consumer.
+    if (!runs_sched1) {
+      auto is_direct_sym_load = [](const RtlExpr& pat) {
+        if (!pat.IsSet() || pat.SetSrc().op != RtlOp::kMem || pat.SetSrc().children.empty()) {
+          return false;
+        }
+        const RtlOp aop = pat.SetSrc().MemAddr().op;
+        return aop == RtlOp::kSymbolRef || aop == RtlOp::kLoSum || aop == RtlOp::kConst;
+      };
+      std::vector<bool> swapped(static_cast<size_t>(info.n), false);
+      for (int i = body_lo; i + 1 < body_hi; ++i) {
+        if (swapped[static_cast<size_t>(i)] || hoisted_prol.contains(i) ||
+            block[static_cast<size_t>(i)].kind != sched_model::Insn::Kind::kInsn) {
+          continue;
+        }
+        const RtlExpr& ipat = block[static_cast<size_t>(i)].pn.pattern;
+        if (!ipat.IsSet() || !ipat.SetDest().IsHardReg() ||
+            mm.TypeOf(block[static_cast<size_t>(i)].pn, sched_model::Phase::kSched2) !=
+                sched_model::InsnType::kLoad ||
+            is_direct_sym_load(ipat)) {
+          continue;
+        }
+        int sbase = -1;
+        int64_t soff = 0, ssz = 0;
+        if (ExtractStackBaseDispMem(ipat.SetSrc(), &sbase, &soff, &ssz) &&
+            (frame_slots.proven_reload_spill_offsets.contains(soff) ||
+             frame_slots.caller_save_offsets.contains(soff))) {
+          continue;
+        }
+        for (int j = i + 1; j < body_hi; ++j) {
+          if (info.reach[static_cast<size_t>(i)][static_cast<size_t>(j)]) {
+            break;
+          }
+          if (swapped[static_cast<size_t>(j)] || hoisted_prol.contains(j) ||
+              block[static_cast<size_t>(j)].kind != sched_model::Insn::Kind::kInsn) {
+            continue;
+          }
+          const RtlExpr& jpat = block[static_cast<size_t>(j)].pn.pattern;
+          const sched_model::InsnType jt =
+              mm.TypeOf(block[static_cast<size_t>(j)].pn, sched_model::Phase::kSched2);
+          const bool is_1cy_int_alu =
+              jpat.IsSet() && jpat.SetDest().IsHardReg() && jpat.SetSrc().op != RtlOp::kConstInt &&
+              !jpat.SetSrc().IsReg() &&
+              (jt == sched_model::InsnType::kArith || jt == sched_model::InsnType::kDarith ||
+               jt == sched_model::InsnType::kIcmp) &&
+              mm.ResultReadyCost(block[static_cast<size_t>(j)].pn, sched_model::Phase::kSched2) ==
+                  1;
+          if (!is_1cy_int_alu) {
+            continue;
+          }
+          // Require a shared non-`use` downstream consumer reached via `kTrue` edges.
+          bool has_shared_consumer = false;
+          for (int c = j + 1; c < body_hi; ++c) {
+            if (block[static_cast<size_t>(c)].pn.pattern.op == RtlOp::kUse) {
+              continue;
+            }
+            if (info.reach[static_cast<size_t>(i)][static_cast<size_t>(c)] &&
+                info.reach[static_cast<size_t>(j)][static_cast<size_t>(c)]) {
+              has_shared_consumer = true;
+              break;
+            }
+          }
+          if (has_shared_consumer) {
+            MoveOrderElemBefore(preferred_order, j, i);
+            swapped[static_cast<size_t>(i)] = true;
+            swapped[static_cast<size_t>(j)] = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Rule H: `sched.c:4803-4821` deletes every post-reload no-op self-move
+  // except `basic_block_end[b]` before `schedule_block`; any surviving no-op
+  // self-move scheduled mid-block must be restored to `n - 1`.
+  if (want_noops) {
+    for (int i = 0; i + 1 < info.n; ++i) {
+      if (IsSched2NoopSelfMoveInsn(block[static_cast<size_t>(i)])) {
+        MoveOrderElemAfter(preferred_order, i, preferred_order->back());
+      }
+    }
+  }
+}
+
+// True iff `cur_region` replays `target_region` bit-for-bit under
+// `Phase::kSched2` without any mid-block deleted no-op self-move
+// (`sched.c:3144-3939, 4803-4821`).
+bool BlockReplaysSched2Target(const sched_model::ParsedSchedRegion& cur_region,
+                              const sched_model::ParsedSchedRegion& target_region,
+                              const sched_model::RegFacts& facts_s2,
+                              const sched_model::MachineModel& mm,
+                              const absl::btree_set<int>& live_at_end) {
+  const int n = static_cast<int>(target_region.sched_block.size());
+  if (!cur_region.valid || static_cast<int>(cur_region.sched_block.size()) != n) {
+    return false;
+  }
+  for (int pos = 0; pos + 1 < n; ++pos) {
+    if (IsSched2NoopSelfMoveInsn(cur_region.sched_block[static_cast<size_t>(pos)])) {
+      return false;
+    }
+  }
+  const sched_model::DepGraph g =
+      sched_model::Analyze(cur_region.sched_block, facts_s2, mm, sched_model::Phase::kSched2);
+  const sched_model::ScheduleResult sr = sched_model::Schedule(
+      cur_region.sched_block, g, facts_s2, mm, sched_model::Phase::kSched2, live_at_end);
+  if (static_cast<int>(sr.order.size()) != n) {
+    return false;
+  }
+  for (int pos = 0; pos < n; ++pos) {
+    if (cur_region.sched_block[static_cast<size_t>(sr.order[static_cast<size_t>(pos)])]
+            .pn.pattern.ToGccPrintRtlString() !=
+        target_region.sched_block[static_cast<size_t>(pos)].pn.pattern.ToGccPrintRtlString()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Verifies that `blk` replays `target_region` under `Phase::kSched2` without a
+// mid-block deleted no-op self-move (`sched.c:3144-3939, 4803-4821`). When a
+// block is not a fixed point of `schedule_insns` (e.g. `sched.c:1704-1707` call
+// barrier or `sched.c:1740-1748` `pending_lists_length > 32` flush shift) and
+// soft preferences left it unchanged, computes a verified right-inverse via
+// `sched_model::InvertBlockOrder`.
+void RepairNonFixedPointSched2Block(
+    RtlBasicBlock* blk, const sched_model::ParsedSchedRegion& target_region, size_t block_idx,
+    const absl::btree_map<std::string, std::vector<int>>& target_buckets,
+    const sched_model::RegFacts& facts_s2, const sched_model::MachineModel& mm,
+    const absl::btree_set<int>& live_at_end) {
+  const int n = static_cast<int>(target_region.sched_block.size());
+  const sched_model::ParsedSchedRegion cur_region =
+      sched_model::ParseBlockForSchedModel(*blk, block_idx, sched_model::Phase::kSched2);
+  if (!cur_region.valid || static_cast<int>(cur_region.sched_block.size()) != n) {
+    return;
+  }
+  if (BlockReplaysSched2Target(cur_region, target_region, facts_s2, mm, live_at_end)) {
+    return;
+  }
+  const std::optional<std::vector<int>> inv_in_target = sched_model::InvertBlockOrder(
+      target_region.sched_block, facts_s2, mm, sched_model::Phase::kSched2, live_at_end);
+  if (!inv_in_target.has_value()) {
+    return;
+  }
+  absl::btree_map<std::string, size_t> bucket_cursor;
+  std::vector<int> target_to_cur(static_cast<size_t>(n), -1);
+  for (int ci = 0; ci < n; ++ci) {
+    const std::string key =
+        BuildSchedModelPatternKey(cur_region.sched_block[static_cast<size_t>(ci)]);
+    const auto it = target_buckets.find(key);
+    if (it == target_buckets.end()) {
+      return;
+    }
+    size_t& cur = bucket_cursor[key];
+    if (cur >= it->second.size()) {
+      return;
+    }
+    target_to_cur[static_cast<size_t>(it->second[cur++])] = ci;
+  }
+  std::vector<int> inv_in_cur(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    const int ci = target_to_cur[static_cast<size_t>((*inv_in_target)[static_cast<size_t>(pos)])];
+    if (ci < 0) {
+      return;
+    }
+    inv_in_cur[static_cast<size_t>(pos)] = ci;
+  }
+  ApplyReorderedSchedRegion(blk, cur_region, inv_in_cur);
+}
+
+// Unified `sched_model`-driven post-reload (`kSched2`) block unscheduler
+// (`sched.c:1658-2273, 2385-2429, 3144-3939, 4803-4821`). Every emitted block
+// order is strictly verified against exact `Schedule(Q, kSched2) == P` via
+// `sched_model::InvertBlockOrder` and `PreservesPostReloadOrderSafety`.
+void UnscheduleSched2WithModel(RtlControlFlowGraph* out, const RtlControlFlowGraph& scheduled_cfg,
+                               const CompilationProfile& profile, bool gp64, bool fp64,
+                               bool runs_sched1) {
+  if (out->rpo_blocks.size() != scheduled_cfg.rpo_blocks.size()) {
+    return;
+  }
+  const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
+  const sched_model::RegFacts facts_s2 =
+      sched_model::RegFacts::FromCfg(scheduled_cfg, profile, sched_model::Phase::kSched2);
+
+  RtlControlFlowGraph live_cfg = *out;
+  ReconstructRtlLiveness(
+      &live_cfg, profile,
+      {.reload_completed = true, .update_reg_notes = false, .preserve_phantom_pseudos = false});
+  const std::vector<int> restored_b0_args =
+      PredictSched2RestoredEntryArgSelfMoveRegs(*out, profile);
+  const sched_model::CfgSched1Context cfg_ctx =
+      sched_model::ComputeCfgSched1Context(*out, live_cfg, mm, restored_b0_args);
+
+  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(out->rpo_blocks.size());
+  for (size_t b = 0; b < out->rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& blk = out->rpo_blocks[b];
+    parsed_blocks[b].reserve(blk.instructions.size());
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+      if (!parsed.ok()) {
+        parsed_blocks[b].clear();
+        break;
+      }
+      if (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage &&
+          !parsed->has_explicit_call_fusage) {
+        parsed->has_explicit_call_fusage = true;
+        parsed->call_fusage = blk.rtl_insns[i].call_fusage;
+      }
+      parsed_blocks[b].push_back(std::move(*parsed));
+    }
+  }
+  const PostReloadFrameSlotClassification frame_slots =
+      ClassifyPostReloadFrameSlots(*out, parsed_blocks, gp64, fp64);
+
+  for (size_t b = 0; b < out->rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = out->rpo_blocks[b];
+    const sched_model::ParsedSchedRegion target_region = sched_model::ParseBlockForSchedModel(
+        scheduled_cfg.rpo_blocks[b], b, sched_model::Phase::kSched2);
+    if (!target_region.valid || target_region.sched_block.size() <= 1) {
+      continue;
+    }
+    const int n = static_cast<int>(target_region.sched_block.size());
+    const sched_model::PostReloadBodyBounds target_bounds =
+        sched_model::FindPostReloadBodyBounds(target_region.sched_block, b);
+    absl::btree_set<int> target_excluded_prologue =
+        sched_model::FindInterleavedPrologueSaveBodyIndices(target_region.sched_block,
+                                                            target_bounds, b, mm);
+    if (b == 0 && target_bounds.prologue_end < target_bounds.epilogue_begin) {
+      int unused_leading_end = 0;
+      for (const auto& [_, shift_idx] : CollectInterleavedPrologueStructShifts(
+               target_region.sched_block, target_bounds.epilogue_begin, &unused_leading_end)) {
+        if (shift_idx >= target_bounds.prologue_end) {
+          target_excluded_prologue.insert(shift_idx - target_bounds.prologue_end);
+        }
+      }
+    }
+    absl::btree_set<int> live_at_end;
+    for (int succ : blk.successors) {
+      if (const auto it = live_cfg.sideband.basic_block_live_at_start.find(succ);
+          it != live_cfg.sideband.basic_block_live_at_start.end()) {
+        live_at_end.insert(it->second.begin(), it->second.end());
+      }
+    }
+    absl::btree_map<std::string, std::vector<int>> target_buckets;
+    for (int t = 0; t < n; ++t) {
+      target_buckets[BuildSchedModelPatternKey(target_region.sched_block[static_cast<size_t>(t)])]
+          .push_back(t);
+    }
+
+    auto try_apply_mask = [&](Sched2PrefRuleMask mask, bool include_sibling_swaps,
+                              bool bypass_safety_for_illegal_noop = false) -> bool {
+      const sched_model::ParsedSchedRegion cur_region =
+          sched_model::ParseBlockForSchedModel(blk, b, sched_model::Phase::kSched2);
+      if (!cur_region.valid || cur_region.has_mid_block_loop_barrier ||
+          static_cast<int>(cur_region.sched_block.size()) != n) {
+        return false;
+      }
+      absl::btree_map<std::string, size_t> bucket_cursor;
+      std::vector<int> cur_to_target(static_cast<size_t>(n), -1);
+      std::vector<int> target_to_cur(static_cast<size_t>(n), -1);
+      for (int ci = 0; ci < n; ++ci) {
+        const std::string key =
+            BuildSchedModelPatternKey(cur_region.sched_block[static_cast<size_t>(ci)]);
+        const auto it = target_buckets.find(key);
+        if (it == target_buckets.end()) {
+          return false;
+        }
+        size_t& cur = bucket_cursor[key];
+        if (cur >= it->second.size()) {
+          return false;
+        }
+        const int t = it->second[cur++];
+        cur_to_target[static_cast<size_t>(ci)] = t;
+        target_to_cur[static_cast<size_t>(t)] = ci;
+      }
+
+      const PostReloadBlockSchedInfo info =
+          BuildPostReloadBlockSchedInfo(cur_region.sched_block, b, facts_s2, mm, live_at_end,
+                                        blk.successors.empty(), out->sideband.frame_pointer_needed);
+      std::vector<int> pref_in_cur;
+      std::vector<sched_model::AdjacentPair> adj_in_cur;
+      absl::btree_set<int> excluded_prologue;
+      CollectPostReloadSched2Preferences(cur_region.sched_block, b, info, frame_slots, mm,
+                                         runs_sched1, mask, include_sibling_swaps, &pref_in_cur,
+                                         &adj_in_cur, &excluded_prologue);
+      bool differs = !adj_in_cur.empty();
+      for (int i = 0; i < n && !differs; ++i) {
+        if (pref_in_cur[static_cast<size_t>(i)] != i) {
+          differs = true;
+        }
+      }
+      if (!differs) {
+        return false;
+      }
+      std::vector<int> pref_in_target(static_cast<size_t>(n));
+      for (int pos = 0; pos < n; ++pos) {
+        pref_in_target[static_cast<size_t>(pos)] =
+            cur_to_target[static_cast<size_t>(pref_in_cur[static_cast<size_t>(pos)])];
+      }
+      std::vector<sched_model::AdjacentPair> adj_in_target;
+      adj_in_target.reserve(adj_in_cur.size());
+      for (const sched_model::AdjacentPair& ap : adj_in_cur) {
+        adj_in_target.push_back(sched_model::AdjacentPair{
+            .first = cur_to_target[static_cast<size_t>(ap.first)],
+            .second = cur_to_target[static_cast<size_t>(ap.second)],
+        });
+      }
+      const std::optional<std::vector<int>> inv_in_target = sched_model::InvertBlockOrder(
+          target_region.sched_block, facts_s2, mm, sched_model::Phase::kSched2, live_at_end,
+          pref_in_target, adj_in_target);
+      if (!inv_in_target.has_value()) {
+        return false;
+      }
+      bool cur_differs_from_target = false;
+      bool inv_is_target_identity = true;
+      for (int pos = 0; pos < n; ++pos) {
+        if (cur_to_target[static_cast<size_t>(pos)] != pos) {
+          cur_differs_from_target = true;
+        }
+        if ((*inv_in_target)[static_cast<size_t>(pos)] != pos) {
+          inv_is_target_identity = false;
+        }
+      }
+      if (cur_differs_from_target && inv_is_target_identity) {
+        return false;
+      }
+      std::vector<int> inv_in_cur(static_cast<size_t>(n));
+      bool inv_differs = false;
+      for (int pos = 0; pos < n; ++pos) {
+        const int ci =
+            target_to_cur[static_cast<size_t>((*inv_in_target)[static_cast<size_t>(pos)])];
+        inv_in_cur[static_cast<size_t>(pos)] = ci;
+        if (ci != pos) {
+          inv_differs = true;
+        }
+      }
+      if (!inv_differs) {
+        return false;
+      }
+      if (!bypass_safety_for_illegal_noop) {
+        const bool safe = sched_model::PreservesPostReloadOrderSafety(
+            target_region.sched_block, *inv_in_target, target_bounds.prologue_end,
+            target_bounds.epilogue_begin, live_at_end, cfg_ctx.cfg_copy_pairs, facts_s2, mm,
+            /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
+            target_excluded_prologue);
+        if (!safe) {
+          return false;
+        }
+      }
+      ApplyReorderedSchedRegion(&blk, cur_region, inv_in_cur);
+      return true;
+    };
+
+    bool applied_verified_mask = false;
+    if (!target_region.has_mid_block_loop_barrier) {
+      // `sched.c:4803-4821`: a mid-block no-op self-move (`pos < n - 1`) would be
+      // deleted by post-reload `schedule_insns` before `schedule_block`, so restore
+      // it to `n - 1` first via `InvertBlockOrder` whenever present.
+      bool has_mid_block_noop = false;
+      for (int i = 0; i + 1 < n; ++i) {
+        if (IsSched2NoopSelfMoveInsn(target_region.sched_block[static_cast<size_t>(i)])) {
+          has_mid_block_noop = true;
+          break;
+        }
+      }
+      if (has_mid_block_noop) {
+        applied_verified_mask |=
+            try_apply_mask(Sched2PrefRuleMask::kMidBlockNoops, /*include_sibling_swaps=*/false,
+                           /*bypass_safety_for_illegal_noop=*/true);
+      }
+
+      if (try_apply_mask(Sched2PrefRuleMask::kAll, /*include_sibling_swaps=*/true)) {
+        applied_verified_mask = true;
+      } else if (try_apply_mask(Sched2PrefRuleMask::kAll, /*include_sibling_swaps=*/false)) {
+        applied_verified_mask = true;
+        try_apply_mask(Sched2PrefRuleMask::kReloads, /*include_sibling_swaps=*/true);
+      } else {
+        // Incremental per-rule fallback for large blocks where one preference collides
+        // with `PreservesPostReloadOrderSafety` so independent valid moves still commit.
+        applied_verified_mask |=
+            try_apply_mask(Sched2PrefRuleMask::kPrologueSaves, /*include_sibling_swaps=*/false);
+        applied_verified_mask |=
+            try_apply_mask(Sched2PrefRuleMask::kCallerSaves, /*include_sibling_swaps=*/false);
+        if (try_apply_mask(Sched2PrefRuleMask::kReloads, /*include_sibling_swaps=*/true)) {
+          applied_verified_mask = true;
+        } else {
+          applied_verified_mask |=
+              try_apply_mask(Sched2PrefRuleMask::kReloads, /*include_sibling_swaps=*/false);
+        }
+        applied_verified_mask |=
+            try_apply_mask(Sched2PrefRuleMask::kSchedHeuristics, /*include_sibling_swaps=*/false);
+      }
+    }
+    if (!applied_verified_mask) {
+      RepairNonFixedPointSched2Block(&blk, target_region, b, target_buckets, facts_s2, mm,
+                                     live_at_end);
     }
   }
 }
@@ -6287,6 +3832,7 @@ struct Stage3Sched1PreimageContext {
   const std::vector<int>& target_to_base;
   const std::vector<sched_model::AdjacentPair>& reload_adjacent;
   bool allow_moved_store_load_equiv_invalidation = false;
+  bool fp_needed = false;
 };
 
 bool LiftSched1ViewToPreferredTarget(const Stage3Sched1PreimageContext& ctx,
@@ -6615,8 +4161,553 @@ bool TryCommitAchievableSched1Candidate(const Stage3Sched1PreimageContext& ctx,
   return false;
 }
 
-// `REG_DEAD`) or was successfully reordered into `Im(F_sched1)`.
-bool IsSched2NoopSelfMoveInsn(const sched_model::Insn& insn);
+struct Stage3ResidualState {
+  int s1_diffs = std::numeric_limits<int>::max();
+  std::vector<int> to_base;
+  std::vector<sched_model::Insn> seq;
+  sched_model::Sched1ProjectionView view;
+  absl::btree_set<int> excluded;
+  std::vector<int> extra_pinned;
+};
+
+int CountSched1ViewOrderDiffs(const sched_model::Sched1ProjectionView& view,
+                              const sched_model::MachineModel& mm) {
+  const std::vector<int> ord = sched_model::ScheduleSched1ViewCoreOrder(view, mm);
+  if (ord.size() != view.core_insns.size()) {
+    return static_cast<int>(view.core_insns.size());
+  }
+  int diffs = 0;
+  for (int i = 0; i < static_cast<int>(ord.size()); ++i) {
+    if (ord[static_cast<size_t>(i)] != i) {
+      ++diffs;
+    }
+  }
+  return diffs;
+}
+
+// Refines a single candidate target preference `init_pref_in_target` through up
+// to 4 rounds of exact `kSched2` inversion (`InvertBlockOrder`), post-reload
+// safety (`PreservesPostReloadOrderSafety`), and `kSched1` achievability
+// (`sched.c:schedule_block`). Commits to `*out_blk` on first 3-gate hit, or
+// records the lowest-residual state in `*best_residual` when `record_best` is set.
+bool RefineStage3TargetPrefForBlock(const Stage3Sched1PreimageContext& ctx,
+                                    const std::vector<int>& init_pref_in_target,
+                                    bool hoist_displaced_b0_args, bool allow_relaxed,
+                                    bool record_best,
+                                    absl::btree_set<std::vector<int>>* active_tried_prefs,
+                                    Stage3ResidualState* best_residual, RtlBasicBlock* out_blk) {
+  const int n = ctx.n;
+  const int prologue_end = ctx.bounds.prologue_end;
+  const int epilogue_begin = ctx.bounds.epilogue_begin;
+  const int body_len = epilogue_begin - prologue_end;
+
+  std::vector<int> seed_to_base;
+  sched_model::Sched1ProjectionView seed_view;
+  absl::btree_set<int> seed_excluded;
+  std::vector<int> seed_extra_pinned;
+  std::vector<int> preferred_in_target = init_pref_in_target;
+  constexpr int kMaxSeedRefineRounds = 4;
+  for (int sround = 0; sround < kMaxSeedRefineRounds; ++sround) {
+    if (sround > 0 && !LiftSched1ViewToPreferredTarget(ctx, seed_to_base, seed_view, seed_excluded,
+                                                       seed_extra_pinned, &preferred_in_target)) {
+      break;
+    }
+    if (!active_tried_prefs->insert(preferred_in_target).second) {
+      break;
+    }
+    const std::optional<std::vector<int>> cand_in_target = sched_model::InvertBlockOrder(
+        ctx.target_region.sched_block, ctx.facts_s2, ctx.mm, sched_model::Phase::kSched2,
+        ctx.live_at_end_s2, preferred_in_target, ctx.reload_adjacent);
+    if (!cand_in_target.has_value()) {
+      break;
+    }
+    std::vector<int> cand_in_base(static_cast<size_t>(n));
+    bool differs_from_base = false;
+    for (int pos = 0; pos < n; ++pos) {
+      const int bi =
+          ctx.target_to_base[static_cast<size_t>((*cand_in_target)[static_cast<size_t>(pos)])];
+      cand_in_base[static_cast<size_t>(pos)] = bi;
+      if (bi != pos) {
+        differs_from_base = true;
+      }
+    }
+    if (!differs_from_base) {
+      break;
+    }
+    const bool strict_safety_ok = sched_model::PreservesPostReloadOrderSafety(
+        ctx.base_region.sched_block, cand_in_base, prologue_end, epilogue_begin, ctx.live_at_end_s2,
+        ctx.cfg_ctx.cfg_copy_pairs, ctx.facts_s2, ctx.mm,
+        /*allow_pure_reader_reg_dead_transfer=*/false, ctx.cfg_ctx.stack_layout,
+        ctx.proj_ctx.excluded_prologue_body_indices, ctx.allow_moved_store_load_equiv_invalidation);
+    if (!strict_safety_ok &&
+        (!allow_relaxed ||
+         !sched_model::PreservesPostReloadOrderSafety(
+             ctx.base_region.sched_block, cand_in_base, prologue_end, epilogue_begin,
+             ctx.live_at_end_s2, ctx.cfg_ctx.cfg_copy_pairs, ctx.facts_s2, ctx.mm,
+             /*allow_pure_reader_reg_dead_transfer=*/true, ctx.cfg_ctx.stack_layout,
+             ctx.proj_ctx.excluded_prologue_body_indices,
+             ctx.allow_moved_store_load_equiv_invalidation))) {
+      break;
+    }
+    std::vector<sched_model::Insn> cand_seq;
+    cand_seq.reserve(static_cast<size_t>(n));
+    for (int pos = 0; pos < n; ++pos) {
+      sched_model::Insn insn =
+          ctx.base_region.sched_block[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])];
+      insn.luid = pos;
+      cand_seq.push_back(std::move(insn));
+    }
+    std::vector<sched_model::Insn> cand_body;
+    cand_body.reserve(static_cast<size_t>(body_len));
+    for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
+      sched_model::Insn insn = cand_seq[static_cast<size_t>(pos)];
+      insn.luid = pos - prologue_end;
+      cand_body.push_back(std::move(insn));
+    }
+    sched_model::Sched1ProjectionContext cand_proj_ctx = ctx.proj_ctx;
+    cand_proj_ctx.excluded_prologue_body_indices =
+        sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, ctx.bounds, ctx.block_idx,
+                                                            ctx.mm);
+    sched_model::Sched1ProjectionView cand_view = sched_model::ProjectPostReloadBlockToSched1View(
+        cand_body, ctx.mm, ctx.live_at_end_s2, cand_proj_ctx);
+    const bool is_ach_cand =
+        cand_view.core_insns.size() > 1 &&
+        sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, ctx.mm,
+                                  sched_model::Phase::kSched1, cand_view.live_at_end_s1);
+    if (is_ach_cand && TryCommitAchievableSched1Candidate(ctx, cand_in_base, cand_seq,
+                                                          strict_safety_ok, out_blk)) {
+      return true;
+    }
+    seed_to_base = std::move(cand_in_base);
+    seed_excluded = std::move(cand_proj_ctx.excluded_prologue_body_indices);
+    seed_view = std::move(cand_view);
+    if (hoist_displaced_b0_args && ctx.block_idx == 0) {
+      seed_extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
+          cand_body, seed_view, seed_excluded, ctx.mm, ctx.fp_needed);
+    }
+    if (record_best && best_residual != nullptr && seed_view.core_insns.size() > 1) {
+      const int nd = CountSched1ViewOrderDiffs(seed_view, ctx.mm);
+      if (nd > 0 && nd < best_residual->s1_diffs) {
+        best_residual->s1_diffs = nd;
+        best_residual->to_base = seed_to_base;
+        best_residual->seq = std::move(cand_seq);
+        best_residual->view = seed_view;
+        best_residual->excluded = seed_excluded;
+        best_residual->extra_pinned = seed_extra_pinned;
+      }
+    }
+  }
+  return false;
+}
+
+// Explores `sched.c:1704` call-hoist candidates, equal-priority `kSched1`
+// tie-flip orders (`sched.c:2385-2429`), and sunk-consumer hoist descents for
+// `TrySelectSched1AchievablePreimageForBlock`.
+bool RunStage3TieFlipAndHoistSearch(
+    const Stage3Sched1PreimageContext& ctx, const std::vector<sched_model::Insn>& base_body,
+    const sched_model::Sched1ProjectionView& base_view, const std::vector<int>& cur_to_base,
+    const sched_model::Sched1ProjectionView& cur_view, const absl::btree_set<int>& cur_excluded,
+    bool hoist_displaced_b0_args, bool allow_relaxed,
+    absl::btree_set<std::vector<int>>* active_tried_prefs, RtlBasicBlock* out_blk) {
+  const int n = ctx.n;
+  const int prologue_end = ctx.bounds.prologue_end;
+  const int epilogue_begin = ctx.bounds.epilogue_begin;
+  const int body_len = epilogue_begin - prologue_end;
+
+  std::vector<int> extra_pinned;
+  if (hoist_displaced_b0_args && ctx.block_idx == 0) {
+    std::vector<sched_model::Insn> cur_body;
+    cur_body.reserve(static_cast<size_t>(body_len));
+    for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
+      sched_model::Insn insn =
+          ctx.base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
+      insn.luid = pos - prologue_end;
+      cur_body.push_back(std::move(insn));
+    }
+    extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
+        cur_body, cur_view, cur_excluded, ctx.mm, ctx.fp_needed);
+  }
+  std::vector<sched_model::Insn> cur_seq_for_edges;
+  cur_seq_for_edges.reserve(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    sched_model::Insn insn =
+        ctx.base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
+    insn.luid = pos;
+    cur_seq_for_edges.push_back(std::move(insn));
+  }
+
+  const int cur_s1_diffs = CountSched1ViewOrderDiffs(cur_view, ctx.mm);
+  Stage3ResidualState best_residual;
+
+  // (a) Hoist callee-saved insns sunk across a call (`sched.c:1704, 2223-2244`).
+  for (const std::vector<int>& hoist_in_cur : sched_model::CollectSched1704CallHoistCandidatePrefs(
+           cur_seq_for_edges, prologue_end, epilogue_begin, cur_view, ctx.facts_s2, ctx.mm)) {
+    std::vector<int> hoist_in_target(static_cast<size_t>(n));
+    for (int pos = 0; pos < n; ++pos) {
+      hoist_in_target[static_cast<size_t>(pos)] = ctx.base_to_target[static_cast<size_t>(
+          cur_to_base[static_cast<size_t>(hoist_in_cur[static_cast<size_t>(pos)])])];
+    }
+    if (RefineStage3TargetPrefForBlock(ctx, hoist_in_target, hoist_displaced_b0_args, allow_relaxed,
+                                       /*record_best=*/true, active_tried_prefs, &best_residual,
+                                       out_blk)) {
+      return true;
+    }
+  }
+
+  auto run_tie_flips_on_state =
+      [&](const std::vector<int>& st_to_base, const std::vector<sched_model::Insn>& st_seq,
+          const sched_model::Sched1ProjectionView& st_view, const absl::btree_set<int>& st_excluded,
+          const std::vector<int>& st_extra_pinned, int max_orders, bool record_best) -> bool {
+    const std::vector<std::pair<int, int>> core_s2_edges = sched_model::ExtractCoreSched2Edges(
+        st_seq, prologue_end, epilogue_begin, st_view, ctx.facts_s2, ctx.mm);
+    std::vector<int> st_to_target(static_cast<size_t>(n), -1);
+    for (int pos = 0; pos < n; ++pos) {
+      st_to_target[static_cast<size_t>(pos)] =
+          ctx.base_to_target[static_cast<size_t>(st_to_base[static_cast<size_t>(pos)])];
+    }
+    const std::vector<std::pair<int, int>> core_s2_replay_edges =
+        sched_model::ExtractCoreSched2ReplayEdges(
+            ctx.target_region.sched_block, st_to_target, prologue_end, epilogue_begin, st_view,
+            ctx.facts_s2, ctx.mm, ctx.live_at_end_s2,
+            /*preserve_reg_dead_reader_order=*/!allow_relaxed);
+    const std::vector<std::vector<int>> tie_flip_orders =
+        sched_model::CollectSched1TieFlipCoreOrders(st_view, ctx.mm, max_orders, core_s2_edges,
+                                                    core_s2_replay_edges);
+    for (const std::vector<int>& alt_s1_order : tie_flip_orders) {
+      std::vector<int> preferred_in_target;
+      if (!LiftSched1ViewToPreferredTarget(ctx, st_to_base, st_view, st_excluded, st_extra_pinned,
+                                           &preferred_in_target, alt_s1_order)) {
+        continue;
+      }
+      if (RefineStage3TargetPrefForBlock(ctx, preferred_in_target, hoist_displaced_b0_args,
+                                         allow_relaxed, record_best, active_tried_prefs,
+                                         &best_residual, out_blk)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (run_tie_flips_on_state(cur_to_base, cur_seq_for_edges, cur_view, cur_excluded, extra_pinned,
+                             /*max_orders=*/24, /*record_best=*/true)) {
+    return true;
+  }
+
+  bool cur_differs_from_base = false;
+  for (int pos = 0; pos < n; ++pos) {
+    if (cur_to_base[static_cast<size_t>(pos)] != pos) {
+      cur_differs_from_base = true;
+      break;
+    }
+  }
+  if (cur_differs_from_base) {
+    std::vector<int> id_to_base(static_cast<size_t>(n));
+    std::vector<sched_model::Insn> id_seq;
+    id_seq.reserve(static_cast<size_t>(n));
+    for (int pos = 0; pos < n; ++pos) {
+      id_to_base[static_cast<size_t>(pos)] = pos;
+      sched_model::Insn insn = ctx.base_region.sched_block[static_cast<size_t>(pos)];
+      insn.luid = pos;
+      id_seq.push_back(std::move(insn));
+    }
+    std::vector<int> base_extra_pinned;
+    if (hoist_displaced_b0_args && ctx.block_idx == 0) {
+      base_extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
+          base_body, base_view, ctx.proj_ctx.excluded_prologue_body_indices, ctx.mm, ctx.fp_needed);
+    }
+    if (run_tie_flips_on_state(id_to_base, id_seq, base_view,
+                               ctx.proj_ctx.excluded_prologue_body_indices, base_extra_pinned,
+                               /*max_orders=*/24, /*record_best=*/true)) {
+      return true;
+    }
+  }
+
+  auto run_sunk_consumer_hoists_on_state =
+      [&](const std::vector<int>& st_to_base, const sched_model::Sched1ProjectionView& st_view,
+          const absl::btree_set<int>& st_excluded, const std::vector<int>& st_extra_pinned,
+          int max_orders, bool record_best) -> bool {
+    const std::vector<std::vector<int>> hoist_orders =
+        sched_model::CollectSched1SunkConsumerHoistCoreOrders(st_view, ctx.mm, max_orders);
+    for (const std::vector<int>& alt_s1_order : hoist_orders) {
+      std::vector<int> preferred_in_target;
+      if (!LiftSched1ViewToPreferredTarget(ctx, st_to_base, st_view, st_excluded, st_extra_pinned,
+                                           &preferred_in_target, alt_s1_order)) {
+        continue;
+      }
+      if (RefineStage3TargetPrefForBlock(ctx, preferred_in_target, hoist_displaced_b0_args,
+                                         allow_relaxed, record_best, active_tried_prefs,
+                                         &best_residual, out_blk)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (best_residual.s1_diffs < cur_s1_diffs && !best_residual.to_base.empty()) {
+    for (int descent = 0; descent < 2; ++descent) {
+      const auto snap_h = best_residual;
+      if (run_sunk_consumer_hoists_on_state(snap_h.to_base, snap_h.view, snap_h.excluded,
+                                            snap_h.extra_pinned, /*max_orders=*/12,
+                                            /*record_best=*/true)) {
+        return true;
+      }
+      const auto snap_t = best_residual;
+      if (run_tie_flips_on_state(snap_t.to_base, snap_t.seq, snap_t.view, snap_t.excluded,
+                                 snap_t.extra_pinned, /*max_orders=*/12,
+                                 /*record_best=*/true)) {
+        return true;
+      }
+      if (best_residual.s1_diffs >= snap_h.s1_diffs) {
+        break;
+      }
+    }
+  } else if (cur_s1_diffs > 0) {
+    if (run_sunk_consumer_hoists_on_state(cur_to_base, cur_view, cur_excluded, extra_pinned,
+                                          /*max_orders=*/12, /*record_best=*/false)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Runs fixed-point Stage 3 (`kSched2`) -> Stage 6 (`kSched1`) preimage search
+// from `initial_seed` (or `base_view` when null), optionally continuing into
+// `RunStage3TieFlipAndHoistSearch`.
+bool RunStage3FixedPointSearch(const Stage3Sched1PreimageContext& ctx,
+                               const std::vector<sched_model::Insn>& base_body,
+                               const sched_model::Sched1ProjectionView& base_view,
+                               bool hoist_displaced_b0_args, bool run_tie_flips,
+                               const std::vector<int>* initial_seed, bool use_closest_s1,
+                               absl::btree_set<std::vector<int>>* shared_tried_prefs,
+                               RtlBasicBlock* out_blk) {
+  const int n = ctx.n;
+  const int prologue_end = ctx.bounds.prologue_end;
+  const int epilogue_begin = ctx.bounds.epilogue_begin;
+  const int body_len = epilogue_begin - prologue_end;
+  const bool allow_relaxed = (initial_seed != nullptr);
+  absl::btree_set<std::vector<int>> local_tried_prefs;
+  absl::btree_set<std::vector<int>>& active_tried_prefs =
+      allow_relaxed ? local_tried_prefs : *shared_tried_prefs;
+
+  std::vector<int> cur_to_base(static_cast<size_t>(n));
+  sched_model::Sched1ProjectionView cur_view = base_view;
+  absl::btree_set<int> cur_excluded = ctx.proj_ctx.excluded_prologue_body_indices;
+  if (initial_seed != nullptr && static_cast<int>(initial_seed->size()) == n) {
+    cur_to_base = *initial_seed;
+    std::vector<sched_model::Insn> seed_seq;
+    seed_seq.reserve(static_cast<size_t>(n));
+    for (int pos = 0; pos < n; ++pos) {
+      sched_model::Insn insn =
+          ctx.base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
+      insn.luid = pos;
+      seed_seq.push_back(std::move(insn));
+    }
+    std::vector<sched_model::Insn> seed_body;
+    seed_body.reserve(static_cast<size_t>(body_len));
+    for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
+      sched_model::Insn insn = seed_seq[static_cast<size_t>(pos)];
+      insn.luid = pos - prologue_end;
+      seed_body.push_back(std::move(insn));
+    }
+    sched_model::Sched1ProjectionContext seed_proj_ctx = ctx.proj_ctx;
+    seed_proj_ctx.excluded_prologue_body_indices =
+        sched_model::FindInterleavedPrologueSaveBodyIndices(seed_seq, ctx.bounds, ctx.block_idx,
+                                                            ctx.mm);
+    cur_excluded = seed_proj_ctx.excluded_prologue_body_indices;
+    cur_view = sched_model::ProjectPostReloadBlockToSched1View(seed_body, ctx.mm,
+                                                               ctx.live_at_end_s2, seed_proj_ctx);
+    if (cur_view.core_insns.size() <= 1) {
+      return false;
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      cur_to_base[static_cast<size_t>(i)] = i;
+    }
+  }
+
+  constexpr int kMaxFixedPointRounds = 4;
+  for (int round = 0; round < kMaxFixedPointRounds; ++round) {
+    std::vector<int> extra_pinned;
+    if (hoist_displaced_b0_args && ctx.block_idx == 0) {
+      std::vector<sched_model::Insn> cur_body;
+      cur_body.reserve(static_cast<size_t>(body_len));
+      for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
+        sched_model::Insn insn =
+            ctx.base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
+        insn.luid = pos - prologue_end;
+        cur_body.push_back(std::move(insn));
+      }
+      extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
+          cur_body, cur_view, cur_excluded, ctx.mm, ctx.fp_needed);
+      if (round == 0 && extra_pinned.empty()) {
+        return false;
+      }
+    }
+    std::vector<int> closest_s1;
+    if (use_closest_s1) {
+      closest_s1 = sched_model::ScheduleClosestSched1CoreOrder(cur_view, ctx.mm);
+    }
+    std::vector<int> preferred_in_target;
+    if (!LiftSched1ViewToPreferredTarget(ctx, cur_to_base, cur_view, cur_excluded, extra_pinned,
+                                         &preferred_in_target, closest_s1)) {
+      break;
+    }
+    if ((!run_tie_flips || allow_relaxed) &&
+        !active_tried_prefs.insert(preferred_in_target).second) {
+      break;
+    }
+    const std::optional<std::vector<int>> cand_in_target = sched_model::InvertBlockOrder(
+        ctx.target_region.sched_block, ctx.facts_s2, ctx.mm, sched_model::Phase::kSched2,
+        ctx.live_at_end_s2, preferred_in_target, ctx.reload_adjacent);
+    if (!cand_in_target.has_value()) {
+      break;
+    }
+    std::vector<int> cand_in_base(static_cast<size_t>(n));
+    bool differs_from_base = false;
+    for (int pos = 0; pos < n; ++pos) {
+      const int bi =
+          ctx.target_to_base[static_cast<size_t>((*cand_in_target)[static_cast<size_t>(pos)])];
+      cand_in_base[static_cast<size_t>(pos)] = bi;
+      if (bi != pos) {
+        differs_from_base = true;
+      }
+    }
+    if (!differs_from_base) {
+      break;
+    }
+    const bool strict_safety_ok = sched_model::PreservesPostReloadOrderSafety(
+        ctx.base_region.sched_block, cand_in_base, prologue_end, epilogue_begin, ctx.live_at_end_s2,
+        ctx.cfg_ctx.cfg_copy_pairs, ctx.facts_s2, ctx.mm,
+        /*allow_pure_reader_reg_dead_transfer=*/false, ctx.cfg_ctx.stack_layout,
+        ctx.proj_ctx.excluded_prologue_body_indices, ctx.allow_moved_store_load_equiv_invalidation);
+    if (!strict_safety_ok &&
+        (!allow_relaxed ||
+         !sched_model::PreservesPostReloadOrderSafety(
+             ctx.base_region.sched_block, cand_in_base, prologue_end, epilogue_begin,
+             ctx.live_at_end_s2, ctx.cfg_ctx.cfg_copy_pairs, ctx.facts_s2, ctx.mm,
+             /*allow_pure_reader_reg_dead_transfer=*/true, ctx.cfg_ctx.stack_layout,
+             ctx.proj_ctx.excluded_prologue_body_indices,
+             ctx.allow_moved_store_load_equiv_invalidation))) {
+      break;
+    }
+    std::vector<sched_model::Insn> cand_seq;
+    cand_seq.reserve(static_cast<size_t>(n));
+    for (int pos = 0; pos < n; ++pos) {
+      sched_model::Insn insn =
+          ctx.base_region.sched_block[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])];
+      insn.luid = pos;
+      cand_seq.push_back(std::move(insn));
+    }
+    std::vector<sched_model::Insn> cand_body;
+    cand_body.reserve(static_cast<size_t>(body_len));
+    for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
+      sched_model::Insn insn = cand_seq[static_cast<size_t>(pos)];
+      insn.luid = pos - prologue_end;
+      cand_body.push_back(std::move(insn));
+    }
+    sched_model::Sched1ProjectionContext cand_proj_ctx = ctx.proj_ctx;
+    cand_proj_ctx.excluded_prologue_body_indices =
+        sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, ctx.bounds, ctx.block_idx,
+                                                            ctx.mm);
+    sched_model::Sched1ProjectionView cand_view = sched_model::ProjectPostReloadBlockToSched1View(
+        cand_body, ctx.mm, ctx.live_at_end_s2, cand_proj_ctx);
+    if (cand_view.core_insns.size() <= 1) {
+      break;
+    }
+    const bool cand_ach =
+        sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, ctx.mm,
+                                  sched_model::Phase::kSched1, cand_view.live_at_end_s1);
+    if (cand_ach && TryCommitAchievableSched1Candidate(ctx, cand_in_base, cand_seq,
+                                                       strict_safety_ok, out_blk)) {
+      return true;
+    }
+    cur_to_base = std::move(cand_in_base);
+    cur_excluded = std::move(cand_proj_ctx.excluded_prologue_body_indices);
+    cur_view = std::move(cand_view);
+  }
+
+  if (!run_tie_flips) {
+    return false;
+  }
+  return RunStage3TieFlipAndHoistSearch(ctx, base_body, base_view, cur_to_base, cur_view,
+                                        cur_excluded, hoist_displaced_b0_args, allow_relaxed,
+                                        &active_tried_prefs, out_blk);
+}
+
+// Verifies an inverted-`REG_DEAD` seed (`sched.c:2872-2906, 3415-3611`) under
+// exact `kSched2` replay and `PreservesPostReloadOrderSafety`; commits directly
+// if `kSched1`-achievable or appends to `*verified_reg_dead_seeds` for refinement.
+bool TryInvertedRegDeadSeedForBlock(const Stage3Sched1PreimageContext& ctx,
+                                    const std::vector<int>& seed_in_base,
+                                    std::vector<std::vector<int>>* verified_reg_dead_seeds,
+                                    RtlBasicBlock* out_blk) {
+  const int n = ctx.n;
+  const int prologue_end = ctx.bounds.prologue_end;
+  const int epilogue_begin = ctx.bounds.epilogue_begin;
+  const int body_len = epilogue_begin - prologue_end;
+
+  std::vector<int> preferred_in_target(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    preferred_in_target[static_cast<size_t>(pos)] =
+        ctx.base_to_target[static_cast<size_t>(seed_in_base[static_cast<size_t>(pos)])];
+  }
+  const std::optional<std::vector<int>> cand_in_target = sched_model::InvertBlockOrder(
+      ctx.target_region.sched_block, ctx.facts_s2, ctx.mm, sched_model::Phase::kSched2,
+      ctx.live_at_end_s2, preferred_in_target, ctx.reload_adjacent);
+  if (!cand_in_target.has_value()) {
+    return false;
+  }
+  std::vector<int> cand_in_base(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    cand_in_base[static_cast<size_t>(pos)] =
+        ctx.target_to_base[static_cast<size_t>((*cand_in_target)[static_cast<size_t>(pos)])];
+  }
+  std::vector<sched_model::Insn> cand_seq;
+  cand_seq.reserve(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    sched_model::Insn insn =
+        ctx.base_region.sched_block[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])];
+    insn.luid = pos;
+    cand_seq.push_back(std::move(insn));
+  }
+  if (sched_model::BuildInvertedRegDeadSeedOrderInBase(cand_seq, prologue_end, epilogue_begin,
+                                                       ctx.facts_s2, ctx.mm)
+          .has_value()) {
+    return false;
+  }
+  if (!sched_model::PreservesPostReloadOrderSafety(
+          ctx.base_region.sched_block, cand_in_base, prologue_end, epilogue_begin,
+          ctx.live_at_end_s2, ctx.cfg_ctx.cfg_copy_pairs, ctx.facts_s2, ctx.mm,
+          /*allow_pure_reader_reg_dead_transfer=*/false, ctx.cfg_ctx.stack_layout,
+          ctx.proj_ctx.excluded_prologue_body_indices,
+          ctx.allow_moved_store_load_equiv_invalidation)) {
+    return false;
+  }
+  std::vector<sched_model::Insn> cand_body;
+  cand_body.reserve(static_cast<size_t>(body_len));
+  for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
+    sched_model::Insn insn = cand_seq[static_cast<size_t>(pos)];
+    insn.luid = pos - prologue_end;
+    cand_body.push_back(std::move(insn));
+  }
+  sched_model::Sched1ProjectionContext cand_proj_ctx = ctx.proj_ctx;
+  cand_proj_ctx.excluded_prologue_body_indices =
+      sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, ctx.bounds, ctx.block_idx,
+                                                          ctx.mm);
+  sched_model::Sched1ProjectionView cand_view = sched_model::ProjectPostReloadBlockToSched1View(
+      cand_body, ctx.mm, ctx.live_at_end_s2, cand_proj_ctx);
+  if (cand_view.core_insns.size() <= 1 ||
+      !sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, ctx.mm,
+                                 sched_model::Phase::kSched1, cand_view.live_at_end_s1)) {
+    if (std::find(verified_reg_dead_seeds->begin(), verified_reg_dead_seeds->end(), cand_in_base) ==
+        verified_reg_dead_seeds->end()) {
+      verified_reg_dead_seeds->push_back(std::move(cand_in_base));
+    }
+    return false;
+  }
+  ApplyReorderedSchedRegion(out_blk, ctx.base_region, cand_in_base);
+  return true;
+}
 
 bool TrySelectSched1AchievablePreimageForBlock(
     RtlBasicBlock* out_blk_ptr, const RtlBasicBlock& target_blk, size_t b,
@@ -6725,8 +4816,8 @@ bool TrySelectSched1AchievablePreimageForBlock(
     }
   }
 
-  // Build bijection between `base_region.sched_block` and `target_region.sched_block` by
-  // pattern + call_fusage (ignoring `REG_NOTES` added by `RestoreInheritedSpillSlotDeadNotes`).
+  // Build bijection between `base_region.sched_block` and `target_region.sched_block`
+  // by pattern + call_fusage.
   absl::btree_map<std::string, std::vector<int>> target_buckets;
   for (int t = 0; t < n; ++t) {
     target_buckets[BuildSchedModelPatternKey(target_region.sched_block[static_cast<size_t>(t)])]
@@ -6783,509 +4874,19 @@ bool TrySelectSched1AchievablePreimageForBlock(
       .target_to_base = target_to_base,
       .reload_adjacent = reload_adjacent,
       .allow_moved_store_load_equiv_invalidation = allow_moved_store_load_equiv_invalidation,
+      .fp_needed = fp_needed,
   };
 
-  auto lift_view_to_preferred_target =
-      [&](const std::vector<int>& cur_to_base, const sched_model::Sched1ProjectionView& view,
-          const absl::btree_set<int>& excluded_prologue,
-          absl::Span<const int> extra_pinned_body_indices, std::vector<int>* preferred_out,
-          absl::Span<const int> explicit_s1_order = {}) -> bool {
-    return LiftSched1ViewToPreferredTarget(stage3_ctx, cur_to_base, view, excluded_prologue,
-                                           extra_pinned_body_indices, preferred_out,
-                                           explicit_s1_order);
-  };
-
-  auto count_s1_diffs = [&](const sched_model::Sched1ProjectionView& v) -> int {
-    const std::vector<int> ord = sched_model::ScheduleSched1ViewCoreOrder(v, mm);
-    if (ord.size() != v.core_insns.size()) {
-      return static_cast<int>(v.core_insns.size());
-    }
-    int diffs = 0;
-    for (int i = 0; i < static_cast<int>(ord.size()); ++i) {
-      if (ord[static_cast<size_t>(i)] != i) {
-        ++diffs;
-      }
-    }
-    return diffs;
-  };
-
-  auto try_commit_achievable_cand = [&](const std::vector<int>& cand_in_base,
-                                        const std::vector<sched_model::Insn>& cand_seq,
-                                        bool cand_strict_safe) -> bool {
-    return TryCommitAchievableSched1Candidate(stage3_ctx, cand_in_base, cand_seq, cand_strict_safe,
-                                              &out_blk);
-  };
-
-  constexpr int kMaxFixedPointRounds = 4;
   absl::btree_set<std::vector<int>> tried_prefs;
-  auto run_fixed_point_search = [&](bool hoist_displaced_b0_args, bool run_tie_flips,
-                                    const std::vector<int>* initial_seed = nullptr,
-                                    bool use_closest_s1 = false) -> bool {
-    const bool allow_relaxed = (initial_seed != nullptr);
-    absl::btree_set<std::vector<int>> local_tried_prefs;
-    absl::btree_set<std::vector<int>>& active_tried_prefs =
-        allow_relaxed ? local_tried_prefs : tried_prefs;
-    std::vector<int> cur_to_base(static_cast<size_t>(n));
-    sched_model::Sched1ProjectionView cur_view = base_view;
-    absl::btree_set<int> cur_excluded = proj_ctx.excluded_prologue_body_indices;
-    if (initial_seed != nullptr && static_cast<int>(initial_seed->size()) == n) {
-      cur_to_base = *initial_seed;
-      std::vector<sched_model::Insn> seed_seq;
-      seed_seq.reserve(static_cast<size_t>(n));
-      for (int pos = 0; pos < n; ++pos) {
-        sched_model::Insn insn =
-            base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
-        insn.luid = pos;
-        seed_seq.push_back(std::move(insn));
-      }
-      std::vector<sched_model::Insn> seed_body;
-      seed_body.reserve(static_cast<size_t>(body_len));
-      for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
-        sched_model::Insn insn = seed_seq[static_cast<size_t>(pos)];
-        insn.luid = pos - prologue_end;
-        seed_body.push_back(std::move(insn));
-      }
-      sched_model::Sched1ProjectionContext seed_proj_ctx = proj_ctx;
-      seed_proj_ctx.excluded_prologue_body_indices =
-          sched_model::FindInterleavedPrologueSaveBodyIndices(seed_seq, bounds, b, mm);
-      cur_excluded = seed_proj_ctx.excluded_prologue_body_indices;
-      cur_view = sched_model::ProjectPostReloadBlockToSched1View(seed_body, mm, live_at_end_s2,
-                                                                 seed_proj_ctx);
-      if (cur_view.core_insns.size() <= 1) {
-        return false;
-      }
-    } else {
-      for (int i = 0; i < n; ++i) {
-        cur_to_base[static_cast<size_t>(i)] = i;
-      }
-    }
-
-    for (int round = 0; round < kMaxFixedPointRounds; ++round) {
-      std::vector<int> extra_pinned;
-      if (hoist_displaced_b0_args && b == 0) {
-        std::vector<sched_model::Insn> cur_body;
-        cur_body.reserve(static_cast<size_t>(body_len));
-        for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
-          sched_model::Insn insn =
-              base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
-          insn.luid = pos - prologue_end;
-          cur_body.push_back(std::move(insn));
-        }
-        extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
-            cur_body, cur_view, cur_excluded, mm, fp_needed);
-        if (round == 0 && extra_pinned.empty()) {
-          return false;
-        }
-      }
-      std::vector<int> closest_s1;
-      if (use_closest_s1) {
-        closest_s1 = sched_model::ScheduleClosestSched1CoreOrder(cur_view, mm);
-      }
-      std::vector<int> preferred_in_target;
-      if (!lift_view_to_preferred_target(cur_to_base, cur_view, cur_excluded, extra_pinned,
-                                         &preferred_in_target, closest_s1)) {
-        break;
-      }
-      if ((!run_tie_flips || allow_relaxed) &&
-          !active_tried_prefs.insert(preferred_in_target).second) {
-        break;
-      }
-      const std::optional<std::vector<int>> cand_in_target = sched_model::InvertBlockOrder(
-          target_region.sched_block, facts_s2, mm, sched_model::Phase::kSched2, live_at_end_s2,
-          preferred_in_target, reload_adjacent);
-      if (!cand_in_target.has_value()) {
-        break;
-      }
-      std::vector<int> cand_in_base(static_cast<size_t>(n));
-      bool differs_from_base = false;
-      for (int pos = 0; pos < n; ++pos) {
-        const int bi =
-            target_to_base[static_cast<size_t>((*cand_in_target)[static_cast<size_t>(pos)])];
-        cand_in_base[static_cast<size_t>(pos)] = bi;
-        if (bi != pos) {
-          differs_from_base = true;
-        }
-      }
-      if (!differs_from_base) {
-        break;
-      }
-      const bool strict_safety_ok = sched_model::PreservesPostReloadOrderSafety(
-          base_region.sched_block, cand_in_base, prologue_end, epilogue_begin, live_at_end_s2,
-          cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-          /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
-          proj_ctx.excluded_prologue_body_indices, allow_moved_store_load_equiv_invalidation);
-      if (!strict_safety_ok &&
-          (!allow_relaxed ||
-           !sched_model::PreservesPostReloadOrderSafety(
-               base_region.sched_block, cand_in_base, prologue_end, epilogue_begin, live_at_end_s2,
-               cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-               /*allow_pure_reader_reg_dead_transfer=*/true, cfg_ctx.stack_layout,
-               proj_ctx.excluded_prologue_body_indices,
-               allow_moved_store_load_equiv_invalidation))) {
-        break;
-      }
-      std::vector<sched_model::Insn> cand_seq;
-      cand_seq.reserve(static_cast<size_t>(n));
-      for (int pos = 0; pos < n; ++pos) {
-        sched_model::Insn insn =
-            base_region.sched_block[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])];
-        insn.luid = pos;
-        cand_seq.push_back(std::move(insn));
-      }
-      std::vector<sched_model::Insn> cand_body;
-      cand_body.reserve(static_cast<size_t>(body_len));
-      for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
-        sched_model::Insn insn = cand_seq[static_cast<size_t>(pos)];
-        insn.luid = pos - prologue_end;
-        cand_body.push_back(std::move(insn));
-      }
-      sched_model::Sched1ProjectionContext cand_proj_ctx = proj_ctx;
-      cand_proj_ctx.excluded_prologue_body_indices =
-          sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, bounds, b, mm);
-      sched_model::Sched1ProjectionView cand_view = sched_model::ProjectPostReloadBlockToSched1View(
-          cand_body, mm, live_at_end_s2, cand_proj_ctx);
-      if (cand_view.core_insns.size() <= 1) {
-        break;
-      }
-      const bool cand_ach =
-          sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, mm,
-                                    sched_model::Phase::kSched1, cand_view.live_at_end_s1);
-      if (cand_ach && try_commit_achievable_cand(cand_in_base, cand_seq, strict_safety_ok)) {
-        return true;
-      }
-      cur_to_base = std::move(cand_in_base);
-      cur_excluded = std::move(cand_proj_ctx.excluded_prologue_body_indices);
-      cur_view = std::move(cand_view);
-    }
-
-    if (!run_tie_flips) {
-      return false;
-    }
-
-    std::vector<int> extra_pinned;
-    if (hoist_displaced_b0_args && b == 0) {
-      std::vector<sched_model::Insn> cur_body;
-      cur_body.reserve(static_cast<size_t>(body_len));
-      for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
-        sched_model::Insn insn =
-            base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
-        insn.luid = pos - prologue_end;
-        cur_body.push_back(std::move(insn));
-      }
-      extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
-          cur_body, cur_view, cur_excluded, mm, fp_needed);
-    }
-    std::vector<sched_model::Insn> cur_seq_for_edges;
-    cur_seq_for_edges.reserve(static_cast<size_t>(n));
-    for (int pos = 0; pos < n; ++pos) {
-      sched_model::Insn insn =
-          base_region.sched_block[static_cast<size_t>(cur_to_base[static_cast<size_t>(pos)])];
-      insn.luid = pos;
-      cur_seq_for_edges.push_back(std::move(insn));
-    }
-
-    struct BestStage3Residual {
-      int s1_diffs = std::numeric_limits<int>::max();
-      std::vector<int> to_base;
-      std::vector<sched_model::Insn> seq;
-      sched_model::Sched1ProjectionView view;
-      absl::btree_set<int> excluded;
-      std::vector<int> extra_pinned;
-    };
-    const int cur_s1_diffs = count_s1_diffs(cur_view);
-    BestStage3Residual best_residual;
-
-    auto refine_from_target_pref = [&](const std::vector<int>& init_pref_in_target,
-                                       bool record_best) -> bool {
-      std::vector<int> seed_to_base;
-      sched_model::Sched1ProjectionView seed_view;
-      absl::btree_set<int> seed_excluded;
-      std::vector<int> seed_extra_pinned;
-      std::vector<int> preferred_in_target = init_pref_in_target;
-      constexpr int kMaxSeedRefineRounds = 4;
-      for (int sround = 0; sround < kMaxSeedRefineRounds; ++sround) {
-        if (sround > 0 && !lift_view_to_preferred_target(seed_to_base, seed_view, seed_excluded,
-                                                         seed_extra_pinned, &preferred_in_target)) {
-          break;
-        }
-        if (!active_tried_prefs.insert(preferred_in_target).second) {
-          break;
-        }
-        const std::optional<std::vector<int>> cand_in_target = sched_model::InvertBlockOrder(
-            target_region.sched_block, facts_s2, mm, sched_model::Phase::kSched2, live_at_end_s2,
-            preferred_in_target, reload_adjacent);
-        if (!cand_in_target.has_value()) {
-          break;
-        }
-        std::vector<int> cand_in_base(static_cast<size_t>(n));
-        bool differs_from_base = false;
-        for (int pos = 0; pos < n; ++pos) {
-          const int bi =
-              target_to_base[static_cast<size_t>((*cand_in_target)[static_cast<size_t>(pos)])];
-          cand_in_base[static_cast<size_t>(pos)] = bi;
-          if (bi != pos) {
-            differs_from_base = true;
-          }
-        }
-        if (!differs_from_base) {
-          break;
-        }
-        const bool strict_safety_ok = sched_model::PreservesPostReloadOrderSafety(
-            base_region.sched_block, cand_in_base, prologue_end, epilogue_begin, live_at_end_s2,
-            cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-            /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
-            proj_ctx.excluded_prologue_body_indices, allow_moved_store_load_equiv_invalidation);
-        if (!strict_safety_ok &&
-            (!allow_relaxed ||
-             !sched_model::PreservesPostReloadOrderSafety(
-                 base_region.sched_block, cand_in_base, prologue_end, epilogue_begin,
-                 live_at_end_s2, cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-                 /*allow_pure_reader_reg_dead_transfer=*/true, cfg_ctx.stack_layout,
-                 proj_ctx.excluded_prologue_body_indices,
-                 allow_moved_store_load_equiv_invalidation))) {
-          break;
-        }
-        std::vector<sched_model::Insn> cand_seq;
-        cand_seq.reserve(static_cast<size_t>(n));
-        for (int pos = 0; pos < n; ++pos) {
-          sched_model::Insn insn =
-              base_region.sched_block[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])];
-          insn.luid = pos;
-          cand_seq.push_back(std::move(insn));
-        }
-        std::vector<sched_model::Insn> cand_body;
-        cand_body.reserve(static_cast<size_t>(body_len));
-        for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
-          sched_model::Insn insn = cand_seq[static_cast<size_t>(pos)];
-          insn.luid = pos - prologue_end;
-          cand_body.push_back(std::move(insn));
-        }
-        sched_model::Sched1ProjectionContext cand_proj_ctx = proj_ctx;
-        cand_proj_ctx.excluded_prologue_body_indices =
-            sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, bounds, b, mm);
-        sched_model::Sched1ProjectionView cand_view =
-            sched_model::ProjectPostReloadBlockToSched1View(cand_body, mm, live_at_end_s2,
-                                                            cand_proj_ctx);
-        const bool is_ach_cand =
-            cand_view.core_insns.size() > 1 &&
-            sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, mm,
-                                      sched_model::Phase::kSched1, cand_view.live_at_end_s1);
-        if (is_ach_cand && try_commit_achievable_cand(cand_in_base, cand_seq, strict_safety_ok)) {
-          return true;
-        }
-        seed_to_base = std::move(cand_in_base);
-        seed_excluded = std::move(cand_proj_ctx.excluded_prologue_body_indices);
-        seed_view = std::move(cand_view);
-        if (hoist_displaced_b0_args && b == 0) {
-          seed_extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
-              cand_body, seed_view, seed_excluded, mm, fp_needed);
-        }
-        if (record_best && seed_view.core_insns.size() > 1) {
-          const int nd = count_s1_diffs(seed_view);
-          if (nd > 0 && nd < best_residual.s1_diffs) {
-            best_residual.s1_diffs = nd;
-            best_residual.to_base = seed_to_base;
-            best_residual.seq = std::move(cand_seq);
-            best_residual.view = seed_view;
-            best_residual.excluded = seed_excluded;
-            best_residual.extra_pinned = seed_extra_pinned;
-          }
-        }
-      }
-      return false;
-    };
-
-    // (a) Hoist callee-saved insns sunk across a call (`sched.c:1704, 2235`).
-    for (const std::vector<int>& hoist_in_cur :
-         sched_model::CollectSched1704CallHoistCandidatePrefs(
-             cur_seq_for_edges, prologue_end, epilogue_begin, cur_view, facts_s2, mm)) {
-      std::vector<int> hoist_in_target(static_cast<size_t>(n));
-      for (int pos = 0; pos < n; ++pos) {
-        hoist_in_target[static_cast<size_t>(pos)] = base_to_target[static_cast<size_t>(
-            cur_to_base[static_cast<size_t>(hoist_in_cur[static_cast<size_t>(pos)])])];
-      }
-      if (refine_from_target_pref(hoist_in_target, /*record_best=*/true)) {
-        return true;
-      }
-    }
-
-    auto run_tie_flips_on_state =
-        [&](const std::vector<int>& st_to_base, const std::vector<sched_model::Insn>& st_seq,
-            const sched_model::Sched1ProjectionView& st_view,
-            const absl::btree_set<int>& st_excluded, const std::vector<int>& st_extra_pinned,
-            int max_orders, bool record_best) -> bool {
-      const std::vector<std::pair<int, int>> core_s2_edges = sched_model::ExtractCoreSched2Edges(
-          st_seq, prologue_end, epilogue_begin, st_view, facts_s2, mm);
-      std::vector<int> st_to_target(static_cast<size_t>(n), -1);
-      for (int pos = 0; pos < n; ++pos) {
-        st_to_target[static_cast<size_t>(pos)] =
-            base_to_target[static_cast<size_t>(st_to_base[static_cast<size_t>(pos)])];
-      }
-      const std::vector<std::pair<int, int>> core_s2_replay_edges =
-          sched_model::ExtractCoreSched2ReplayEdges(
-              target_region.sched_block, st_to_target, prologue_end, epilogue_begin, st_view,
-              facts_s2, mm, live_at_end_s2,
-              /*preserve_reg_dead_reader_order=*/(initial_seed == nullptr));
-      const std::vector<std::vector<int>> tie_flip_orders =
-          sched_model::CollectSched1TieFlipCoreOrders(st_view, mm, max_orders, core_s2_edges,
-                                                      core_s2_replay_edges);
-      for (const std::vector<int>& alt_s1_order : tie_flip_orders) {
-        std::vector<int> preferred_in_target;
-        if (!lift_view_to_preferred_target(st_to_base, st_view, st_excluded, st_extra_pinned,
-                                           &preferred_in_target, alt_s1_order)) {
-          continue;
-        }
-        if (refine_from_target_pref(preferred_in_target, record_best)) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    if (run_tie_flips_on_state(cur_to_base, cur_seq_for_edges, cur_view, cur_excluded, extra_pinned,
-                               /*max_orders=*/24, /*record_best=*/true)) {
-      return true;
-    }
-
-    bool cur_differs_from_base = false;
-    for (int pos = 0; pos < n; ++pos) {
-      if (cur_to_base[static_cast<size_t>(pos)] != pos) {
-        cur_differs_from_base = true;
-        break;
-      }
-    }
-    if (cur_differs_from_base) {
-      std::vector<int> id_to_base(static_cast<size_t>(n));
-      std::vector<sched_model::Insn> id_seq;
-      id_seq.reserve(static_cast<size_t>(n));
-      for (int pos = 0; pos < n; ++pos) {
-        id_to_base[static_cast<size_t>(pos)] = pos;
-        sched_model::Insn insn = base_region.sched_block[static_cast<size_t>(pos)];
-        insn.luid = pos;
-        id_seq.push_back(std::move(insn));
-      }
-      std::vector<int> base_extra_pinned;
-      if (hoist_displaced_b0_args && b == 0) {
-        base_extra_pinned = sched_model::CollectDisplacedBlock0EntryArgCopyBodyIndices(
-            base_body, base_view, proj_ctx.excluded_prologue_body_indices, mm, fp_needed);
-      }
-      if (run_tie_flips_on_state(id_to_base, id_seq, base_view,
-                                 proj_ctx.excluded_prologue_body_indices, base_extra_pinned,
-                                 /*max_orders=*/24, /*record_best=*/true)) {
-        return true;
-      }
-    }
-
-    auto run_sunk_consumer_hoists_on_state =
-        [&](const std::vector<int>& st_to_base, const sched_model::Sched1ProjectionView& st_view,
-            const absl::btree_set<int>& st_excluded, const std::vector<int>& st_extra_pinned,
-            int max_orders, bool record_best) -> bool {
-      const std::vector<std::vector<int>> hoist_orders =
-          sched_model::CollectSched1SunkConsumerHoistCoreOrders(st_view, mm, max_orders);
-      for (const std::vector<int>& alt_s1_order : hoist_orders) {
-        std::vector<int> preferred_in_target;
-        if (!lift_view_to_preferred_target(st_to_base, st_view, st_excluded, st_extra_pinned,
-                                           &preferred_in_target, alt_s1_order)) {
-          continue;
-        }
-        if (refine_from_target_pref(preferred_in_target, record_best)) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    if (best_residual.s1_diffs < cur_s1_diffs && !best_residual.to_base.empty()) {
-      for (int descent = 0; descent < 2; ++descent) {
-        const auto snap_h = best_residual;
-        if (run_sunk_consumer_hoists_on_state(snap_h.to_base, snap_h.view, snap_h.excluded,
-                                              snap_h.extra_pinned, /*max_orders=*/12,
-                                              /*record_best=*/true)) {
-          return true;
-        }
-        const auto snap_t = best_residual;
-        if (run_tie_flips_on_state(snap_t.to_base, snap_t.seq, snap_t.view, snap_t.excluded,
-                                   snap_t.extra_pinned, /*max_orders=*/12,
-                                   /*record_best=*/true)) {
-          return true;
-        }
-        if (best_residual.s1_diffs >= snap_h.s1_diffs) {
-          break;
-        }
-      }
-    } else if (cur_s1_diffs > 0) {
-      if (run_sunk_consumer_hoists_on_state(cur_to_base, cur_view, cur_excluded, extra_pinned,
-                                            /*max_orders=*/12, /*record_best=*/false)) {
-        return true;
-      }
-    }
-    return false;
+  auto run_fp = [&](bool hoist_b0, bool tie_flips, const std::vector<int>* seed = nullptr,
+                    bool closest = false) {
+    return RunStage3FixedPointSearch(stage3_ctx, base_body, base_view, hoist_b0, tie_flips, seed,
+                                     closest, &tried_prefs, &out_blk);
   };
-
-  std::vector<std::vector<int>> verified_reg_dead_seeds;
-  auto record_verified_seed = [&](std::vector<int> cand_in_base) {
-    if (std::find(verified_reg_dead_seeds.begin(), verified_reg_dead_seeds.end(), cand_in_base) ==
-        verified_reg_dead_seeds.end()) {
-      verified_reg_dead_seeds.push_back(std::move(cand_in_base));
-    }
-  };
-  auto try_inverted_reg_dead_seed = [&](const std::vector<int>& seed_in_base) -> bool {
-    std::vector<int> preferred_in_target(static_cast<size_t>(n));
-    for (int pos = 0; pos < n; ++pos) {
-      preferred_in_target[static_cast<size_t>(pos)] =
-          base_to_target[static_cast<size_t>(seed_in_base[static_cast<size_t>(pos)])];
-    }
-    const std::optional<std::vector<int>> cand_in_target = sched_model::InvertBlockOrder(
-        target_region.sched_block, facts_s2, mm, sched_model::Phase::kSched2, live_at_end_s2,
-        preferred_in_target, reload_adjacent);
-    if (!cand_in_target.has_value()) {
-      return false;
-    }
-    std::vector<int> cand_in_base(static_cast<size_t>(n));
-    for (int pos = 0; pos < n; ++pos) {
-      cand_in_base[static_cast<size_t>(pos)] =
-          target_to_base[static_cast<size_t>((*cand_in_target)[static_cast<size_t>(pos)])];
-    }
-    std::vector<sched_model::Insn> cand_seq;
-    cand_seq.reserve(static_cast<size_t>(n));
-    for (int pos = 0; pos < n; ++pos) {
-      sched_model::Insn insn =
-          base_region.sched_block[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])];
-      insn.luid = pos;
-      cand_seq.push_back(std::move(insn));
-    }
-    if (sched_model::BuildInvertedRegDeadSeedOrderInBase(cand_seq, prologue_end, epilogue_begin,
-                                                         facts_s2, mm)
-            .has_value()) {
-      return false;
-    }
-    if (!sched_model::PreservesPostReloadOrderSafety(
-            base_region.sched_block, cand_in_base, prologue_end, epilogue_begin, live_at_end_s2,
-            cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-            /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
-            proj_ctx.excluded_prologue_body_indices, allow_moved_store_load_equiv_invalidation)) {
-      return false;
-    }
-    std::vector<sched_model::Insn> cand_body;
-    cand_body.reserve(static_cast<size_t>(body_len));
-    for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
-      sched_model::Insn insn = cand_seq[static_cast<size_t>(pos)];
-      insn.luid = pos - prologue_end;
-      cand_body.push_back(std::move(insn));
-    }
-    sched_model::Sched1ProjectionContext cand_proj_ctx = proj_ctx;
-    cand_proj_ctx.excluded_prologue_body_indices =
-        sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, bounds, b, mm);
-    sched_model::Sched1ProjectionView cand_view = sched_model::ProjectPostReloadBlockToSched1View(
-        cand_body, mm, live_at_end_s2, cand_proj_ctx);
-    if (cand_view.core_insns.size() <= 1 ||
-        !sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, mm,
-                                   sched_model::Phase::kSched1, cand_view.live_at_end_s1)) {
-      record_verified_seed(std::move(cand_in_base));
-      return false;
-    }
-    ApplyReorderedSchedRegion(&out_blk, base_region, cand_in_base);
-    return true;
+  auto refine_verified_seed = [&](const std::vector<int>& seed) {
+    return run_fp(false, false, &seed) || (b == 0 && run_fp(true, false, &seed)) ||
+           run_fp(false, false, &seed, true) || (b == 0 && run_fp(true, false, &seed, true)) ||
+           run_fp(false, true, &seed) || (b == 0 && run_fp(true, true, &seed));
   };
 
   bool has_displaced_integrated_b0_arg = false;
@@ -7301,24 +4902,12 @@ bool TrySelectSched1AchievablePreimageForBlock(
       }
     }
   }
-  auto refine_verified_seed = [&](const std::vector<int>& seed) -> bool {
-    return run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/false,
-                                  &seed) ||
-           (b == 0 && run_fixed_point_search(/*hoist_displaced_b0_args=*/true,
-                                             /*run_tie_flips=*/false, &seed)) ||
-           run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/false, &seed,
-                                  /*use_closest_s1=*/true) ||
-           (b == 0 && run_fixed_point_search(/*hoist_displaced_b0_args=*/true,
-                                             /*run_tie_flips=*/false, &seed,
-                                             /*use_closest_s1=*/true)) ||
-           run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/true,
-                                  &seed) ||
-           (b == 0 && run_fixed_point_search(/*hoist_displaced_b0_args=*/true,
-                                             /*run_tie_flips=*/true, &seed));
-  };
+
+  std::vector<std::vector<int>> verified_reg_dead_seeds;
   bool solved = false;
   if (inverted_reg_dead_seed.has_value()) {
-    solved = try_inverted_reg_dead_seed(*inverted_reg_dead_seed);
+    solved = TryInvertedRegDeadSeedForBlock(stage3_ctx, *inverted_reg_dead_seed,
+                                            &verified_reg_dead_seeds, &out_blk);
     for (const sched_model::InvertedRegDeadSeedMode alt_mode :
          {sched_model::InvertedRegDeadSeedMode::kPullBeforeDead,
           sched_model::InvertedRegDeadSeedMode::kDeferAfterReaders}) {
@@ -7329,43 +4918,27 @@ bool TrySelectSched1AchievablePreimageForBlock(
           sched_model::BuildInvertedRegDeadSeedOrderInBase(base_region.sched_block, prologue_end,
                                                            epilogue_begin, facts_s2, mm, alt_mode);
       if (alt_seed.has_value() && *alt_seed != *inverted_reg_dead_seed) {
-        solved = try_inverted_reg_dead_seed(*alt_seed);
+        solved = TryInvertedRegDeadSeedForBlock(stage3_ctx, *alt_seed, &verified_reg_dead_seeds,
+                                                &out_blk);
       }
     }
   }
-  if (!solved) {
+  auto run_b0_ordered = [&](bool tie_flips, bool closest) {
     if (has_displaced_integrated_b0_arg) {
-      solved = run_fixed_point_search(/*hoist_displaced_b0_args=*/true, /*run_tie_flips=*/false) ||
-               run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/false);
-    } else {
-      solved = run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/false) ||
-               (b == 0 &&
-                run_fixed_point_search(/*hoist_displaced_b0_args=*/true, /*run_tie_flips=*/false));
+      return run_fp(true, tie_flips, nullptr, closest) ||
+             run_fp(false, tie_flips, nullptr, closest);
     }
+    return run_fp(false, tie_flips, nullptr, closest) ||
+           (b == 0 && run_fp(true, tie_flips, nullptr, closest));
+  };
+  if (!solved) {
+    solved = run_b0_ordered(/*tie_flips=*/false, /*closest=*/false);
   }
   if (!solved) {
-    if (has_displaced_integrated_b0_arg) {
-      solved = run_fixed_point_search(/*hoist_displaced_b0_args=*/true, /*run_tie_flips=*/false,
-                                      /*initial_seed=*/nullptr, /*use_closest_s1=*/true) ||
-               run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/false,
-                                      /*initial_seed=*/nullptr, /*use_closest_s1=*/true);
-    } else {
-      solved = run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/false,
-                                      /*initial_seed=*/nullptr, /*use_closest_s1=*/true) ||
-               (b == 0 && run_fixed_point_search(/*hoist_displaced_b0_args=*/true,
-                                                 /*run_tie_flips=*/false, /*initial_seed=*/nullptr,
-                                                 /*use_closest_s1=*/true));
-    }
+    solved = run_b0_ordered(/*tie_flips=*/false, /*closest=*/true);
   }
   if (!solved) {
-    if (has_displaced_integrated_b0_arg) {
-      solved = run_fixed_point_search(/*hoist_displaced_b0_args=*/true, /*run_tie_flips=*/true) ||
-               run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/true);
-    } else {
-      solved = run_fixed_point_search(/*hoist_displaced_b0_args=*/false, /*run_tie_flips=*/true) ||
-               (b == 0 &&
-                run_fixed_point_search(/*hoist_displaced_b0_args=*/true, /*run_tie_flips=*/true));
-    }
+    solved = run_b0_ordered(/*tie_flips=*/true, /*closest=*/false);
   }
   // When strict search cannot solve a block whose `base_region` has
   // `sched2`-inverted pure-reader `REG_DEAD` notes (e.g. multiple registers or
@@ -7390,21 +4963,18 @@ bool TrySelectSched1AchievablePreimageForBlock(
   return solved;
 }
 
-// Stage 3 (`kSched2`) -> Stage 6 (`kSched1`) forward-verified preimage selector
-// (`step37_design.md` §2.3 Step 3). Strictly gated on:
-//   (a) exact `InvertBlockOrder(kSched2)` verification `Schedule(Q_cand, kSched2) == P`,
-//   (b) hard-reg/memory DAG and `REG_DEAD` safety for Stage 4 (`Pass04`/`Pass05`), AND
-//   (c) `IsAchievable(ProjectPostReloadBlockToSched1View(Q_cand), kSched1) == true`.
 // Mirrors `caller-save.c:410-411, 568-615` (`restore_referenced_regs`):
 // post-call caller-save restores are emitted immediately in front of the first
 // post-call instruction that references the restored hard register (in
-// ascending hard-register order when multiple restores share a consumer). When
-// Stage 3 commits a `kSched1`-achievable preimage (including from the
-// pre-unscheduled fallback), re-sinks any `sched2`-hoisted caller-save restore
+// ascending hard-register order when multiple restores share a consumer).
+// Re-sinks any `sched2`-hoisted caller-save restore
 // (`cfg_ctx.stack_layout.caller_save_slot_offsets`) immediately before its
-// first consumer iff the resulting block strictly passes
-// `PreservesPostReloadOrderSafety`, exact forward `kSched2` replay against
-// `target_blk`, and `IsAchievable(kSched1)`.
+// first consumer (and canonicalizes contiguous input reloads per
+// `reload1.c:6476-6482`) strictly gated on:
+//   (a) exact forward `sched_model::Schedule(..., Phase::kSched2)` replay
+//       against `target_blk`,
+//   (b) `PreservesPostReloadOrderSafety` (for caller-save re-sinking), AND
+//   (c) `IsAchievable(ProjectPostReloadBlockToSched1View(Q_cand), kSched1)`.
 void SinkCallerSaveRestoresIfVerified(RtlBasicBlock* out_blk, const RtlBasicBlock& target_blk,
                                       size_t b, const sched_model::MachineModel& mm,
                                       const sched_model::RegFacts& facts_s2,
@@ -7627,7 +5197,8 @@ void SinkCallerSaveRestoresIfVerified(RtlBasicBlock* out_blk, const RtlBasicBloc
   std::vector<sched_model::Insn> cur_seq = base_region.sched_block;
   bool changed = false;
 
-  auto try_candidate_order = [&](const std::vector<int>& cand_in_cur) -> bool {
+  auto try_candidate_order = [&](const std::vector<int>& cand_in_cur,
+                                 bool check_order_safety = true) -> bool {
     std::vector<int> cand_in_base(static_cast<size_t>(n));
     std::vector<sched_model::Insn> cand_seq;
     cand_seq.reserve(static_cast<size_t>(n));
@@ -7641,7 +5212,8 @@ void SinkCallerSaveRestoresIfVerified(RtlBasicBlock* out_blk, const RtlBasicBloc
 
     const absl::btree_set<int> cand_excl =
         sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, bounds, b, mm);
-    if (!sched_model::PreservesPostReloadOrderSafety(
+    if (check_order_safety &&
+        !sched_model::PreservesPostReloadOrderSafety(
             base_region.sched_block, cand_in_base, prologue_end, epilogue_begin, live_at_end_s2,
             cfg_ctx.cfg_copy_pairs, facts_s2, mm,
             /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout, cand_excl)) {
@@ -7803,11 +5375,11 @@ void SinkCallerSaveRestoresIfVerified(RtlBasicBlock* out_blk, const RtlBasicBloc
             insn_touches_reg_span(cur_seq[static_cast<size_t>(k)], rb, nrb)) {
           continue;
         }
-        absl::flat_hash_set<int> words_a;
+        absl::btree_set<int> words_a;
         for (int w = 0; w < nra; ++w) {
           words_a.insert(ra + w);
         }
-        absl::flat_hash_set<int> words_b;
+        absl::btree_set<int> words_b;
         for (int w = 0; w < nrb; ++w) {
           words_b.insert(rb + w);
         }
@@ -7822,50 +5394,7 @@ void SinkCallerSaveRestoresIfVerified(RtlBasicBlock* out_blk, const RtlBasicBloc
           // Swapping two independent input reloads in `u`'s contiguous prefix
           // preserves reload contiguity (`reload1.c:6481`), so verify exact
           // forward `kSched2` replay and `IsAchievable(kSched1)` directly.
-          std::vector<int> cand_in_base(static_cast<size_t>(n));
-          std::vector<sched_model::Insn> cand_seq;
-          cand_seq.reserve(static_cast<size_t>(n));
-          for (int pos = 0; pos < n; ++pos) {
-            cand_in_base[static_cast<size_t>(pos)] =
-                cur_in_base[static_cast<size_t>(swap_cand[static_cast<size_t>(pos)])];
-            sched_model::Insn insn =
-                cur_seq[static_cast<size_t>(swap_cand[static_cast<size_t>(pos)])];
-            insn.luid = pos;
-            cand_seq.push_back(std::move(insn));
-          }
-          const sched_model::DepGraph g_s2 =
-              sched_model::Analyze(cand_seq, facts_s2, mm, sched_model::Phase::kSched2);
-          const sched_model::ScheduleResult sr_s2 = sched_model::Schedule(
-              cand_seq, g_s2, facts_s2, mm, sched_model::Phase::kSched2, live_at_end_s2);
-          bool replay_ok = (static_cast<int>(sr_s2.order.size()) == n);
-          for (int pos = 0; pos < n && replay_ok; ++pos) {
-            if (insn_key(cand_seq[static_cast<size_t>(sr_s2.order[static_cast<size_t>(pos)])]) !=
-                target_keys[static_cast<size_t>(pos)]) {
-              replay_ok = false;
-            }
-          }
-          if (replay_ok) {
-            std::vector<sched_model::Insn> cand_body;
-            cand_body.reserve(static_cast<size_t>(body_len));
-            for (int pos = prologue_end; pos < epilogue_begin; ++pos) {
-              sched_model::Insn insn = cand_seq[static_cast<size_t>(pos)];
-              insn.luid = pos - prologue_end;
-              cand_body.push_back(std::move(insn));
-            }
-            sched_model::Sched1ProjectionContext cand_ctx = proj_ctx;
-            cand_ctx.excluded_prologue_body_indices =
-                sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, bounds, b, mm);
-            const sched_model::Sched1ProjectionView cand_view =
-                sched_model::ProjectPostReloadBlockToSched1View(cand_body, mm, live_at_end_s2,
-                                                                cand_ctx);
-            if (cand_view.core_insns.size() <= 1 ||
-                sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, mm,
-                                          sched_model::Phase::kSched1, cand_view.live_at_end_s1)) {
-              cur_in_base = std::move(cand_in_base);
-              cur_seq = std::move(cand_seq);
-              changed = true;
-            }
-          }
+          try_candidate_order(swap_cand, /*check_order_safety=*/false);
         }
       }
     }
@@ -7914,24 +5443,6 @@ void SinkPreScratchDeadChainsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
     return;
   }
 
-  auto is_match_scratch_parallel = [](const RtlExpr& pat) -> bool {
-    if (pat.op != RtlOp::kParallel) {
-      return false;
-    }
-    for (const RtlExpr& elem : pat.children) {
-      if (elem.op != RtlOp::kSet || elem.children.size() != 2) {
-        continue;
-      }
-      const RtlOp sop = elem.children[1].op;
-      if (sop == RtlOp::kFix || sop == RtlOp::kMult || sop == RtlOp::kDiv || sop == RtlOp::kMod ||
-          sop == RtlOp::kUdiv || sop == RtlOp::kUmod || sop == RtlOp::kTruncate ||
-          sop == RtlOp::kFfs) {
-        return true;
-      }
-    }
-    return false;
-  };
-
   struct ScratchSite {
     int insn_idx = -1;
     int scr_hr = -1;
@@ -7941,7 +5452,7 @@ void SinkPreScratchDeadChainsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
   for (int i = prologue_end; i < epilogue_begin; ++i) {
     const sched_model::Insn& insn = base_region.sched_block[static_cast<size_t>(i)];
     if (insn.kind != sched_model::Insn::Kind::kInsn ||
-        !is_match_scratch_parallel(insn.pn.pattern)) {
+        !IsMipsMatchScratchParallel(insn.pn.pattern)) {
       continue;
     }
     for (const RtlExpr& elem : insn.pn.pattern.children) {
@@ -8066,7 +5577,7 @@ void SinkPreScratchDeadChainsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
     for (int i = prologue_end; i < epilogue_begin; ++i) {
       const sched_model::Insn& insn = seq[static_cast<size_t>(i)];
       if (insn.kind != sched_model::Insn::Kind::kInsn ||
-          !is_match_scratch_parallel(insn.pn.pattern)) {
+          !IsMipsMatchScratchParallel(insn.pn.pattern)) {
         continue;
       }
       absl::btree_set<int> busy = live_before[static_cast<size_t>(i)];
@@ -8395,133 +5906,6 @@ bool IsSched2NoopSelfMoveInsn(const sched_model::Insn& insn) {
   return set != nullptr && RtxEqualForNoopMove(set->SetSrc(), set->SetDest());
 }
 
-// Monotonic `kSched2` right-inverse safeguard (`sched.c:schedule_block`): if
-// heuristic pre-unscheduling (`UnscheduleBlockInstructions` /
-// `UnscheduleSched2ReloadsAndCallerSaves`) broke exact forward `kSched2` replay
-// (e.g., by sinking `caller-save` restore loads past equal-priority ALU/const
-// loads and shifting `INSN_LUID` tie-break order, or moving a surviving
-// post-reload no-op self-move off `basic_block_end[b]`, `sched.c:4803-4818`)
-// and 3-gate `kSched1` selection did not replace the block, repair the block
-// via `InvertBlockOrder` using the heuristically unscheduled order as a soft
-// preference.
-void RepairSched2BlockReplayIfBroken(RtlBasicBlock* out_blk, const RtlBasicBlock& target_blk,
-                                     const RtlBasicBlock* pre_unsched_blk, size_t b,
-                                     const sched_model::MachineModel& mm,
-                                     const sched_model::RegFacts& facts_s2,
-                                     const RtlControlFlowGraph& live_cfg) {
-  const sched_model::ParsedSchedRegion out_region =
-      sched_model::ParseBlockForSchedModel(*out_blk, b, sched_model::Phase::kSched2);
-  const sched_model::ParsedSchedRegion target_region =
-      sched_model::ParseBlockForSchedModel(target_blk, b, sched_model::Phase::kSched2);
-  const int n = static_cast<int>(target_region.sched_block.size());
-  if (!out_region.valid || !target_region.valid || n <= 1 ||
-      static_cast<int>(out_region.sched_block.size()) != n) {
-    return;
-  }
-  absl::btree_set<int> live_at_end_s2;
-  for (int succ : out_blk->successors) {
-    if (const auto it = live_cfg.sideband.basic_block_live_at_start.find(succ);
-        it != live_cfg.sideband.basic_block_live_at_start.end()) {
-      live_at_end_s2.insert(it->second.begin(), it->second.end());
-    }
-  }
-  auto pat_key = [](const sched_model::Insn& insn) {
-    return insn.pn.pattern.ToGccPrintRtlString();
-  };
-  std::vector<std::string> target_pats;
-  target_pats.reserve(static_cast<size_t>(n));
-  for (const sched_model::Insn& insn : target_region.sched_block) {
-    target_pats.push_back(pat_key(insn));
-  }
-  auto replays_target = [&](const sched_model::ParsedSchedRegion& region) -> bool {
-    if (!region.valid || static_cast<int>(region.sched_block.size()) != n) {
-      return false;
-    }
-    // `sched.c:4803-4818`: post-reload `schedule_insns` deletes every no-op
-    // self-move before `schedule_block` except `basic_block_end[b]`.
-    for (int pos = 0; pos + 1 < n; ++pos) {
-      if (IsSched2NoopSelfMoveInsn(region.sched_block[static_cast<size_t>(pos)])) {
-        return false;
-      }
-    }
-    const sched_model::DepGraph g =
-        sched_model::Analyze(region.sched_block, facts_s2, mm, sched_model::Phase::kSched2);
-    const sched_model::ScheduleResult sr = sched_model::Schedule(
-        region.sched_block, g, facts_s2, mm, sched_model::Phase::kSched2, live_at_end_s2);
-    if (static_cast<int>(sr.order.size()) != n) {
-      return false;
-    }
-    for (int pos = 0; pos < n; ++pos) {
-      if (pat_key(region.sched_block[static_cast<size_t>(sr.order[static_cast<size_t>(pos)])]) !=
-          target_pats[static_cast<size_t>(pos)]) {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (replays_target(out_region)) {
-    return;
-  }
-  // Map `out_region` indices to `target_region` indices by pattern so restored
-  // `REG_DEAD` / `REG_UNUSED` notes on `*out_blk` are preserved verbatim when
-  // reordering.
-  std::vector<int> preferred_in_target;
-  std::vector<int> target_to_out(static_cast<size_t>(n), -1);
-  std::vector<bool> used_target(static_cast<size_t>(n), false);
-  bool bijective = true;
-  for (int oi = 0; oi < n; ++oi) {
-    const std::string key = pat_key(out_region.sched_block[static_cast<size_t>(oi)]);
-    int matched = -1;
-    for (int j = 0; j < n; ++j) {
-      if (!used_target[static_cast<size_t>(j)] && target_pats[static_cast<size_t>(j)] == key) {
-        used_target[static_cast<size_t>(j)] = true;
-        matched = j;
-        break;
-      }
-    }
-    if (matched < 0) {
-      bijective = false;
-      break;
-    }
-    preferred_in_target.push_back(matched);
-    target_to_out[static_cast<size_t>(matched)] = oi;
-  }
-  if (bijective) {
-    // Build a target-ordered block carrying `*out_blk`'s restored notes so
-    // `InvertBlockOrder` operates on the exact post-note-restoration insns.
-    RtlBasicBlock target_with_out_notes = *out_blk;
-    ApplyReorderedSchedRegion(&target_with_out_notes, out_region, target_to_out);
-    const sched_model::ParsedSchedRegion target_out_region =
-        sched_model::ParseBlockForSchedModel(target_with_out_notes, b, sched_model::Phase::kSched2);
-    if (target_out_region.valid && static_cast<int>(target_out_region.sched_block.size()) == n) {
-      for (int attempt = 0; attempt < 2; ++attempt) {
-        const absl::Span<const int> pref =
-            (attempt == 0) ? absl::Span<const int>(preferred_in_target) : absl::Span<const int>{};
-        const std::optional<std::vector<int>> inv =
-            sched_model::InvertBlockOrder(target_out_region.sched_block, facts_s2, mm,
-                                          sched_model::Phase::kSched2, live_at_end_s2, pref);
-        if (inv.has_value()) {
-          RtlBasicBlock repaired = target_with_out_notes;
-          ApplyReorderedSchedRegion(&repaired, target_out_region, *inv);
-          const sched_model::ParsedSchedRegion rep_region =
-              sched_model::ParseBlockForSchedModel(repaired, b, sched_model::Phase::kSched2);
-          if (replays_target(rep_region)) {
-            *out_blk = std::move(repaired);
-            return;
-          }
-        }
-      }
-    }
-  }
-  if (pre_unsched_blk != nullptr) {
-    const sched_model::ParsedSchedRegion pre_region =
-        sched_model::ParseBlockForSchedModel(*pre_unsched_blk, b, sched_model::Phase::kSched2);
-    if (replays_target(pre_region)) {
-      *out_blk = *pre_unsched_blk;
-    }
-  }
-}
-
 void SelectSched1AchievablePreimageForSched2(RtlControlFlowGraph* out,
                                              const RtlControlFlowGraph& scheduled_cfg,
                                              const CompilationProfile& profile,
@@ -8537,7 +5921,8 @@ void SelectSched1AchievablePreimageForSched2(RtlControlFlowGraph* out,
   ReconstructRtlLiveness(
       &live_cfg, profile,
       {.reload_completed = true, .update_reg_notes = false, .preserve_phantom_pseudos = false});
-  const std::vector<int> restored_b0_args = PredictRestoredEntryArgSelfMoveRegs(*out, profile);
+  const std::vector<int> restored_b0_args =
+      PredictSched2RestoredEntryArgSelfMoveRegs(*out, profile);
   const sched_model::CfgSched1Context cfg_ctx =
       sched_model::ComputeCfgSched1Context(*out, live_cfg, mm, restored_b0_args);
 
@@ -8553,10 +5938,26 @@ void SelectSched1AchievablePreimageForSched2(RtlControlFlowGraph* out,
                                          facts_s2, cfg_ctx, live_cfg);
       continue;
     }
-    // If heuristic pre-unscheduling (`UnscheduleBlockInstructions` /
-    // `UnscheduleSched2ReloadsAndCallerSaves`) locked an incompatible `reload_adjacent`
-    // or base ordering, retry strictly from the pre-unscheduled post-reload block
-    // (the exact Stage 0 domain) under all three gates.
+    // If `UnscheduleSched2WithModel` locked an incompatible `reload_adjacent`
+    // or base ordering for Stage 6 `kSched1` achievability, retry strictly from
+    // `pre_unsched_cfg` under all three gates.
+    auto fallback_replays_s2 = [&](const RtlBasicBlock& cand_blk) -> bool {
+      if (cand_blk.instructions != pre_unsched_cfg->rpo_blocks[b].instructions) {
+        return true;
+      }
+      const sched_model::ParsedSchedRegion cand_reg =
+          sched_model::ParseBlockForSchedModel(cand_blk, b, sched_model::Phase::kSched2);
+      const sched_model::ParsedSchedRegion target_reg = sched_model::ParseBlockForSchedModel(
+          scheduled_cfg.rpo_blocks[b], b, sched_model::Phase::kSched2);
+      absl::btree_set<int> live_end;
+      for (int succ : cand_blk.successors) {
+        if (const auto it = pre_live_cfg->sideband.basic_block_live_at_start.find(succ);
+            it != pre_live_cfg->sideband.basic_block_live_at_start.end()) {
+          live_end.insert(it->second.begin(), it->second.end());
+        }
+      }
+      return BlockReplaysSched2Target(cand_reg, target_reg, facts_s2, mm, live_end);
+    };
     bool solved_from_pre = false;
     if (pre_unsched_cfg != nullptr &&
         pre_unsched_cfg->rpo_blocks.size() == out->rpo_blocks.size() &&
@@ -8568,13 +5969,14 @@ void SelectSched1AchievablePreimageForSched2(RtlControlFlowGraph* out,
                                 .update_reg_notes = false,
                                 .preserve_phantom_pseudos = false});
         const std::vector<int> pre_b0_args =
-            PredictRestoredEntryArgSelfMoveRegs(*pre_unsched_cfg, profile);
+            PredictSched2RestoredEntryArgSelfMoveRegs(*pre_unsched_cfg, profile);
         pre_cfg_ctx =
             sched_model::ComputeCfgSched1Context(*pre_unsched_cfg, *pre_live_cfg, mm, pre_b0_args);
       }
       RtlBasicBlock fallback_blk = pre_unsched_cfg->rpo_blocks[b];
       if (TrySelectSched1AchievablePreimageForBlock(&fallback_blk, scheduled_cfg.rpo_blocks[b], b,
-                                                    mm, facts_s2, *pre_cfg_ctx, *pre_live_cfg)) {
+                                                    mm, facts_s2, *pre_cfg_ctx, *pre_live_cfg) &&
+          fallback_replays_s2(fallback_blk)) {
         SinkCallerSaveRestoresIfVerified(&fallback_blk, scheduled_cfg.rpo_blocks[b], b, mm,
                                          facts_s2, *pre_cfg_ctx, *pre_live_cfg);
         SinkPreScratchDeadChainsIfVerified(&fallback_blk, scheduled_cfg.rpo_blocks[b], b, mm,
@@ -8603,7 +6005,8 @@ void SelectSched1AchievablePreimageForSched2(RtlControlFlowGraph* out,
         RtlBasicBlock fallback_blk = pre_unsched_cfg->rpo_blocks[b];
         if (TrySelectSched1AchievablePreimageForBlock(
                 &fallback_blk, scheduled_cfg.rpo_blocks[b], b, mm, facts_s2, *pre_cfg_ctx,
-                *pre_live_cfg, /*allow_moved_store_load_equiv_invalidation=*/true)) {
+                *pre_live_cfg, /*allow_moved_store_load_equiv_invalidation=*/true) &&
+            fallback_replays_s2(fallback_blk)) {
           SinkCallerSaveRestoresIfVerified(&fallback_blk, scheduled_cfg.rpo_blocks[b], b, mm,
                                            facts_s2, *pre_cfg_ctx, *pre_live_cfg);
           SinkPreScratchDeadChainsIfVerified(&fallback_blk, scheduled_cfg.rpo_blocks[b], b, mm,
@@ -8614,20 +6017,8 @@ void SelectSched1AchievablePreimageForSched2(RtlControlFlowGraph* out,
       }
     }
     if (!solved_from_pre) {
-      const RtlBasicBlock* pre_blk = (pre_unsched_cfg != nullptr &&
-                                      pre_unsched_cfg->rpo_blocks.size() == out->rpo_blocks.size())
-                                         ? &pre_unsched_cfg->rpo_blocks[b]
-                                         : nullptr;
-      const std::vector<std::string> before_repair = out->rpo_blocks[b].instructions;
-      RepairSched2BlockReplayIfBroken(&out->rpo_blocks[b], scheduled_cfg.rpo_blocks[b], pre_blk, b,
-                                      mm, facts_s2, live_cfg);
-      if (out->rpo_blocks[b].instructions != before_repair &&
-          TrySelectSched1AchievablePreimageForBlock(&out->rpo_blocks[b],
-                                                    scheduled_cfg.rpo_blocks[b], b, mm, facts_s2,
-                                                    cfg_ctx, live_cfg)) {
-        SinkCallerSaveRestoresIfVerified(&out->rpo_blocks[b], scheduled_cfg.rpo_blocks[b], b, mm,
-                                         facts_s2, cfg_ctx, live_cfg);
-      }
+      SinkCallerSaveRestoresIfVerified(&out->rpo_blocks[b], scheduled_cfg.rpo_blocks[b], b, mm,
+                                       facts_s2, cfg_ctx, live_cfg);
       SinkPreScratchDeadChainsIfVerified(&out->rpo_blocks[b], scheduled_cfg.rpo_blocks[b], b, mm,
                                          facts_s2, cfg_ctx, live_cfg);
     }
@@ -8656,7 +6047,8 @@ void AlignEarlyReturnNoopMoveBlockForSched1(RtlControlFlowGraph* out,
   ReconstructRtlLiveness(
       &live_cfg, profile,
       {.reload_completed = true, .update_reg_notes = false, .preserve_phantom_pseudos = false});
-  const std::vector<int> restored_b0_args = PredictRestoredEntryArgSelfMoveRegs(*out, profile);
+  const std::vector<int> restored_b0_args =
+      PredictSched2RestoredEntryArgSelfMoveRegs(*out, profile);
   const sched_model::CfgSched1Context cfg_ctx =
       sched_model::ComputeCfgSched1Context(*out, live_cfg, mm, restored_b0_args);
 
@@ -8864,7 +6256,8 @@ void RestoreAndAlignCondExprNoopMoveForSched1(RtlControlFlowGraph* out,
   ReconstructRtlLiveness(
       &live_cfg, profile,
       {.reload_completed = true, .update_reg_notes = false, .preserve_phantom_pseudos = false});
-  const std::vector<int> restored_b0_args = PredictRestoredEntryArgSelfMoveRegs(*out, profile);
+  const std::vector<int> restored_b0_args =
+      PredictSched2RestoredEntryArgSelfMoveRegs(*out, profile);
   const sched_model::CfgSched1Context cfg_ctx =
       sched_model::ComputeCfgSched1Context(*out, live_cfg, mm, restored_b0_args);
 
@@ -9465,6 +6858,978 @@ void AlignRestoredNoConflictRetvalNoopsForSched1(RtlControlFlowGraph* out,
   }
 }
 
+// After `SelectSched1AchievablePreimageForSched2` re-adjoins reload groups,
+// restores `reload1.c:702, 2229, 4758-4766` round-robin spill-register
+// ordering (`RestoreCrossBankReloadSpillRoundRobinOrder`,
+// `RestoreRoundRobinFpReloadGroupOrder`, `RestoreRoundRobinTwoRegFpSpillOrder`)
+// strictly gated on exact forward `sched_model::Schedule(..., Phase::kSched2)`
+// verification against `scheduled_cfg`.
+// Canonicalizes adjacent sibling stack-spill input reloads feeding `insns[i + 2]`
+// into ascending operand preorder (`reload1.c:6478-6482` `emit_reload_insns`:
+// `for (j = 0; j < reload_n_operands; j++) emit_insns_before(input_reload_insns[j], ...)`),
+// verified per-swap against exact `kSched2` forward replay (`verify_cand`).
+template <typename VerifyFn>
+bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg, size_t block_idx,
+                                            bool gp64, bool fp64,
+                                            const absl::btree_set<int64_t>& proven_spill_offsets,
+                                            const sched_model::RegFacts& facts_s2,
+                                            const sched_model::MachineModel& mm,
+                                            const VerifyFn& verify_cand,
+                                            std::vector<ParsedBlockInsn>* insns_ptr) {
+  std::vector<ParsedBlockInsn>& insns = *insns_ptr;
+  if (insns.size() < 3 || proven_spill_offsets.empty()) {
+    return false;
+  }
+  const int expected_base = live_cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
+  absl::btree_set<int> live_at_end;
+  if (block_idx < live_cfg.rpo_blocks.size()) {
+    for (int succ : live_cfg.rpo_blocks[block_idx].successors) {
+      if (const auto it = live_cfg.sideband.basic_block_live_at_start.find(succ);
+          it != live_cfg.sideband.basic_block_live_at_start.end()) {
+        live_at_end.insert(it->second.begin(), it->second.end());
+      }
+    }
+  }
+  auto is_dead_after = [&](size_t cons_idx, const absl::btree_set<int>& regs) {
+    for (int r : regs) {
+      if (insns[cons_idx].write_regs.contains(r)) {
+        continue;
+      }
+      bool killed = false;
+      for (size_t k = cons_idx + 1; k < insns.size(); ++k) {
+        if (insns[k].read_regs.contains(r)) {
+          return false;
+        }
+        if (insns[k].write_regs.contains(r) ||
+            (IsCallExpr(insns[k].parsed.pattern) && mm.CallUsed(r))) {
+          killed = true;
+          break;
+        }
+      }
+      if (!killed && live_at_end.contains(r)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto extract_spill_load = [&](size_t idx, int64_t* out_off, int* out_reg,
+                                RtlMachineMode* out_mode) {
+    const RtlExpr& pat = insns[idx].parsed.pattern;
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated ||
+        !insns[idx].parsed.reg_notes.empty() ||
+        !ExtractStackBaseDispMem(pat.SetSrc(), &base, &off, &sz) || base != expected_base ||
+        pat.SetSrc().flags.in_struct || pat.SetSrc().flags.unchanging ||
+        !proven_spill_offsets.contains(off)) {
+      return false;
+    }
+    *out_off = off;
+    *out_reg = pat.SetDest().RegNo();
+    *out_mode = pat.SetDest().mode;
+    return true;
+  };
+
+  bool any_changed = false;
+  for (size_t i = 0; i + 2 < insns.size(); ++i) {
+    int64_t off0 = 0, off1 = 0;
+    int r0 = -1, r1 = -1;
+    RtlMachineMode m0 = RtlMachineMode::kNone, m1 = RtlMachineMode::kNone;
+    if (!extract_spill_load(i, &off0, &r0, &m0) || !extract_spill_load(i + 1, &off1, &r1, &m1) ||
+        off0 == off1) {
+      continue;
+    }
+    absl::btree_set<int> w0, w1;
+    InsertRegSpan(r0, m0, gp64, fp64, &w0);
+    InsertRegSpan(r1, m1, gp64, fp64, &w1);
+    if (!SetsAreDisjoint(w0, w1)) {
+      continue;
+    }
+    const RtlExpr& cpat = insns[i + 2].parsed.pattern;
+    if (IsCallExpr(cpat) || IsJumpOrReturnExpr(cpat) || cpat.op == RtlOp::kUse ||
+        cpat.op == RtlOp::kClobber || SetsAreDisjoint(insns[i + 2].read_regs, w0) ||
+        SetsAreDisjoint(insns[i + 2].read_regs, w1) || !is_dead_after(i + 2, w0) ||
+        !is_dead_after(i + 2, w1)) {
+      continue;
+    }
+    const int ord0 = FirstReadRegPreorderIndex(cpat, w0);
+    const int ord1 = FirstReadRegPreorderIndex(cpat, w1);
+    if (ord0 <= 0 || ord1 <= 0 || ord1 >= ord0) {
+      continue;
+    }
+    const std::vector<std::vector<bool>> hazard = BuildSched2HazardMatrix(insns, facts_s2, mm);
+    if (hazard[i][i + 1]) {
+      continue;
+    }
+    std::vector<ParsedBlockInsn> trial = insns;
+    std::swap(trial[i], trial[i + 1]);
+    if (verify_cand(trial)) {
+      insns = std::move(trial);
+      any_changed = true;
+    }
+  }
+  return any_changed;
+}
+
+void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
+                                   const RtlControlFlowGraph& scheduled_cfg,
+                                   const CompilationProfile& profile, bool gp64, bool fp64) {
+  const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
+  const sched_model::RegFacts facts_s2 =
+      sched_model::RegFacts::FromCfg(scheduled_cfg, profile, sched_model::Phase::kSched2);
+  RtlControlFlowGraph live_cfg = *out;
+  ReconstructRtlLiveness(
+      &live_cfg, profile,
+      {.reload_completed = true, .update_reg_notes = false, .preserve_phantom_pseudos = false});
+
+  std::vector<std::vector<ParsedBlockInsn>> all_parsed_blocks(out->rpo_blocks.size());
+  std::vector<std::vector<RtlPatternAndNotes>> all_parsed_pn(out->rpo_blocks.size());
+  std::vector<bool> block_parse_ok(out->rpo_blocks.size(), false);
+  for (size_t b = 0; b < out->rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& blk = out->rpo_blocks[b];
+    all_parsed_blocks[b].reserve(blk.instructions.size());
+    all_parsed_pn[b].reserve(blk.instructions.size());
+    bool ok = true;
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+      if (!parsed.ok()) {
+        ok = false;
+        break;
+      }
+      std::optional<RtlInsn> orig_insn =
+          (i < blk.rtl_insns.size()) ? std::optional<RtlInsn>(blk.rtl_insns[i]) : std::nullopt;
+      if (orig_insn.has_value() && orig_insn->has_explicit_call_fusage &&
+          !parsed->has_explicit_call_fusage) {
+        parsed->has_explicit_call_fusage = true;
+        parsed->call_fusage = orig_insn->call_fusage;
+      }
+      all_parsed_pn[b].push_back(*parsed);
+      all_parsed_blocks[b].push_back(
+          BuildParsedBlockInsn(std::move(*parsed), gp64, fp64, orig_insn));
+    }
+    block_parse_ok[b] = ok;
+  }
+  const PostReloadFrameSlotClassification frame_slots =
+      ClassifyPostReloadFrameSlots(*out, all_parsed_pn, gp64, fp64);
+  const int min_gpr_spill_reg =
+      FindMinProvenGprReloadSpillReg(all_parsed_blocks, frame_slots.proven_reload_spill_offsets);
+
+  absl::btree_set<int> ever_used_fprs;
+  for (size_t b = 0; b < out->rpo_blocks.size(); ++b) {
+    if (!block_parse_ok[b]) {
+      continue;
+    }
+    RtlBasicBlock& blk = out->rpo_blocks[b];
+    auto& parsed_insns = all_parsed_blocks[b];
+    const sched_model::ParsedSchedRegion tgt_reg = sched_model::ParseBlockForSchedModel(
+        scheduled_cfg.rpo_blocks[b], b, sched_model::Phase::kSched2);
+    if (!tgt_reg.valid) {
+      continue;
+    }
+    absl::btree_set<int> live_end;
+    for (size_t succ : live_cfg.rpo_blocks[b].successors) {
+      auto it = live_cfg.sideband.basic_block_live_at_start.find(succ);
+      if (it != live_cfg.sideband.basic_block_live_at_start.end()) {
+        live_end.insert(it->second.begin(), it->second.end());
+      }
+    }
+    auto build_and_verify_s2 = [&](const std::vector<ParsedBlockInsn>& cand_insns,
+                                   RtlBasicBlock* out_cand_blk) -> bool {
+      RtlBasicBlock cand_blk = blk;
+      cand_blk.instructions.clear();
+      cand_blk.rtl_insns.clear();
+      cand_blk.instructions.reserve(cand_insns.size());
+      cand_blk.rtl_insns.reserve(cand_insns.size());
+      for (const ParsedBlockInsn& pi : cand_insns) {
+        cand_blk.instructions.push_back(FormatGccPrintRtlPatternAndNotes(
+            pi.parsed.pattern, pi.parsed.reg_notes, pi.parsed.bracketed_notes,
+            /*call_fusage=*/{}));
+        if (pi.orig_rtl_insn.has_value()) {
+          cand_blk.rtl_insns.push_back(*pi.orig_rtl_insn);
+        }
+      }
+      if (cand_blk.rtl_insns.size() != cand_blk.instructions.size()) {
+        cand_blk.SyncRtlInsnsFromInstructions();
+      }
+      const sched_model::ParsedSchedRegion cand_reg =
+          sched_model::ParseBlockForSchedModel(cand_blk, b, sched_model::Phase::kSched2);
+      if (!cand_reg.valid || cand_reg.sched_block.size() != tgt_reg.sched_block.size()) {
+        return false;
+      }
+      const sched_model::DepGraph g_s2 =
+          sched_model::Analyze(cand_reg.sched_block, facts_s2, mm, sched_model::Phase::kSched2);
+      const sched_model::ScheduleResult sr = sched_model::Schedule(
+          cand_reg.sched_block, g_s2, facts_s2, mm, sched_model::Phase::kSched2, live_end);
+      if (sr.order.size() != tgt_reg.sched_block.size()) {
+        return false;
+      }
+      for (size_t pos = 0; pos < sr.order.size(); ++pos) {
+        const auto& a = cand_reg.sched_block[static_cast<size_t>(sr.order[pos])].pn.pattern;
+        const auto& t = tgt_reg.sched_block[pos].pn.pattern;
+        if (a.ToSexprString() != t.ToSexprString()) {
+          return false;
+        }
+      }
+      if (out_cand_blk != nullptr) {
+        *out_cand_blk = std::move(cand_blk);
+      }
+      return true;
+    };
+
+    absl::btree_set<int> use_pinned_regs;
+    for (const ParsedBlockInsn& insn : parsed_insns) {
+      if (insn.parsed.pattern.op == RtlOp::kUse && insn.parsed.pattern.children.size() == 1 &&
+          insn.parsed.pattern.children[0].IsHardReg()) {
+        InsertRegSpan(insn.parsed.pattern.children[0].RegNo(), insn.parsed.pattern.children[0].mode,
+                      gp64, fp64, &use_pinned_regs);
+      }
+    }
+    if (min_gpr_spill_reg >= 2) {
+      std::vector<ParsedBlockInsn> cross_work = parsed_insns;
+      if (RestoreCrossBankReloadSpillRoundRobinOrder(live_cfg, b, gp64, fp64, min_gpr_spill_reg,
+                                                     frame_slots.proven_reload_spill_offsets,
+                                                     use_pinned_regs, facts_s2, mm, &cross_work)) {
+        RtlBasicBlock cand_blk;
+        if (build_and_verify_s2(cross_work, &cand_blk)) {
+          blk = std::move(cand_blk);
+          parsed_insns = std::move(cross_work);
+        }
+      }
+    }
+    std::vector<ParsedBlockInsn> work_insns = parsed_insns;
+    if (RestoreRoundRobinFpReloadGroupOrder(facts_s2, mm, &ever_used_fprs, &work_insns)) {
+      RtlBasicBlock cand_blk;
+      if (build_and_verify_s2(work_insns, &cand_blk)) {
+        blk = std::move(cand_blk);
+        parsed_insns = std::move(work_insns);
+      }
+    }
+    if (RestoreRoundRobinTwoRegFpSpillOrder(
+            live_cfg, b, gp64, fp64, frame_slots.proven_reload_spill_offsets, facts_s2, mm,
+            [&](const std::vector<ParsedBlockInsn>& cand) {
+              return build_and_verify_s2(cand, nullptr);
+            },
+            &parsed_insns)) {
+      RtlBasicBlock cand_blk;
+      if (build_and_verify_s2(parsed_insns, &cand_blk)) {
+        blk = std::move(cand_blk);
+      }
+    }
+    if (RestoreAdjacentInputReloadOperandOrder(
+            live_cfg, b, gp64, fp64, frame_slots.proven_reload_spill_offsets, facts_s2, mm,
+            [&](const std::vector<ParsedBlockInsn>& cand) {
+              return build_and_verify_s2(cand, nullptr);
+            },
+            &parsed_insns)) {
+      RtlBasicBlock cand_blk;
+      if (build_and_verify_s2(parsed_insns, &cand_blk)) {
+        blk = std::move(cand_blk);
+      }
+    }
+  }
+}
+
+// Matches a prologue constant load into `regno` ending before `limit`
+// (`config/mips/mips.c:5029-5034`, `save_restore_insns` `config/mips/mips.c:4662, 4773`),
+// supporting both single `(set (reg regno) (const_int C))` and split `lui`+`ior`.
+bool FindPrologueConstLoadBefore(const std::vector<ParsedBlockInsn>& insns,
+                                 const std::vector<bool>& strip, size_t limit, int regno,
+                                 int* out_val, size_t* out_idx1, std::optional<size_t>* out_idx0) {
+  for (size_t rev = limit; rev > 0; --rev) {
+    const size_t j = rev - 1;
+    if (strip[j]) {
+      continue;
+    }
+    const ParsedBlockInsn& cand = insns[j];
+    if (HasOnlyFlowLivenessNotes(cand.parsed)) {
+      int64_t imm = 0;
+      if (MatchConstIntSetToReg(cand.parsed.pattern, regno, &imm) && imm > 0) {
+        *out_val = static_cast<int>(imm);
+        *out_idx1 = j;
+        *out_idx0 = std::nullopt;
+        return true;
+      }
+      int64_t lo = 0;
+      if (MatchRegIorConstInt(cand.parsed.pattern, regno, &lo)) {
+        for (size_t rev2 = j; rev2 > 0; --rev2) {
+          const size_t k = rev2 - 1;
+          if (strip[k]) {
+            continue;
+          }
+          int64_t hi = 0;
+          if (HasOnlyFlowLivenessNotes(insns[k].parsed) &&
+              MatchConstIntSetToReg(insns[k].parsed.pattern, regno, &hi)) {
+            const uint32_t hi_u32 = static_cast<uint32_t>(hi);
+            const uint32_t lo_u32 = static_cast<uint32_t>(lo);
+            if ((hi_u32 & 0x0000ffffu) == 0u && (lo_u32 & 0xffff0000u) == 0u) {
+              const int32_t combined = static_cast<int32_t>(hi_u32 | lo_u32);
+              if (combined > 0) {
+                *out_val = combined;
+                *out_idx1 = j;
+                *out_idx0 = k;
+                return true;
+              }
+            }
+          }
+          if (insns[k].read_regs.contains(regno) || insns[k].write_regs.contains(regno) ||
+              IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
+            break;
+          }
+        }
+        return false;
+      }
+    }
+    if (cand.read_regs.contains(regno) || cand.write_regs.contains(regno) ||
+        IsCallExpr(cand.parsed.pattern) || IsJumpOrReturnExpr(cand.parsed.pattern)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+struct PrologueSpDecrementInfo {
+  bool found = false;
+  bool large_reg12_defined = false;
+  size_t sp_dec_idx = 0;
+  int tsize = 0;
+};
+
+// Phase 1 (`config/mips/mips.c:5022-5042`): locates `$sp` decrement (`tsize > 0`),
+// supporting both small immediate frames and `> 32KB` `$12` (`MIPS_TEMP1_REGNUM`)
+// frame adjustments.
+PrologueSpDecrementInfo LocatePrologueSpDecrement(const std::vector<ParsedBlockInsn>& insns,
+                                                  std::vector<bool>* strip) {
+  const size_t n = insns.size();
+  PrologueSpDecrementInfo info{.sp_dec_idx = n};
+  for (size_t i = 0; i < n; ++i) {
+    const RtlExpr& pat = insns[i].parsed.pattern;
+    if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat)) {
+      break;
+    }
+    if (HasOnlyFlowLivenessNotes(insns[i].parsed)) {
+      int sp_dec = 0;
+      if (IsPrologueSpDecrement(pat, &sp_dec)) {
+        if (sp_dec > 0) {
+          info.found = true;
+          info.sp_dec_idx = i;
+          info.tsize = sp_dec;
+          (*strip)[i] = true;
+          break;
+        }
+        int reg12_val = 0;
+        size_t idx1 = 0;
+        std::optional<size_t> idx0;
+        if (FindPrologueConstLoadBefore(insns, *strip, i, kMipsTemp1Regno, &reg12_val, &idx1,
+                                        &idx0)) {
+          info.found = true;
+          info.large_reg12_defined = true;
+          info.sp_dec_idx = i;
+          info.tsize = reg12_val;
+          if (idx0.has_value()) {
+            (*strip)[*idx0] = true;
+          }
+          (*strip)[idx1] = true;
+          (*strip)[i] = true;
+          break;
+        }
+      }
+    }
+    if (insns[i].write_regs.contains(kMipsSpRegno)) {
+      break;
+    }
+  }
+  return info;
+}
+
+struct PrologueStructShiftInfo {
+  std::array<std::optional<MipsPrologueArgSpec>, 4> arg_shift_specs;
+  bool saw_any_shift = false;
+};
+
+// Phase 2 (`config/mips/mips.c:4976-4992`): locates `< 4`-byte by-value
+// struct/union right-shifts (`ASHIFTRT` by `24`, `16`, or `8` on `$4..$7`)
+// emitted before `$sp` adjustment (even when `tsize == 0`).
+PrologueStructShiftInfo LocatePrologueStructArgShifts(const std::vector<ParsedBlockInsn>& insns,
+                                                      size_t pre_sp_limit,
+                                                      std::vector<bool>* strip) {
+  PrologueStructShiftInfo info;
+  absl::btree_set<int> pre_reads;
+  absl::btree_set<int> pre_writes;
+  int last_shifted_reg = kMipsFirstArgGpr - 1;
+  for (size_t i = 0; i < pre_sp_limit; ++i) {
+    if ((*strip)[i]) {
+      continue;
+    }
+    const RtlExpr& pat = insns[i].parsed.pattern;
+    if (IsCallExpr(pat) || pat.op == RtlOp::kReturn ||
+        (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc)) {
+      break;
+    }
+    int shift_reg = -1;
+    MipsPrologueArgSpec spec;
+    if (HasOnlyFlowLivenessNotes(insns[i].parsed) &&
+        MatchPrologueStructArgShift(pat, &shift_reg, &spec) && shift_reg > last_shifted_reg &&
+        !pre_reads.contains(shift_reg) && !pre_writes.contains(shift_reg)) {
+      info.arg_shift_specs[static_cast<size_t>(shift_reg - kMipsFirstArgGpr)] = spec;
+      last_shifted_reg = shift_reg;
+      info.saw_any_shift = true;
+      (*strip)[i] = true;
+      continue;
+    }
+    for (int r : insns[i].read_regs) {
+      pre_reads.insert(r);
+    }
+    for (int r : insns[i].write_regs) {
+      pre_writes.insert(r);
+    }
+  }
+  return info;
+}
+
+struct PrologueVariadicStoreInfo {
+  bool saw_variadic_stores = false;
+  int variadic_start_reg = kMipsLastArgGpr + 1;
+};
+
+// Phase 3 (`config/mips/mips.c:4949, 5005-5020`): locates variadic (`...`) GP
+// argument home stores (`$start_reg .. $7` to `0..12($sp)`) emitted before
+// `$sp` adjustment (even when `tsize == 0`).
+PrologueVariadicStoreInfo LocatePrologueVariadicArgStores(const RtlControlFlowGraph& out,
+                                                          const std::vector<ParsedBlockInsn>& insns,
+                                                          const PrologueSpDecrementInfo& sp_info,
+                                                          std::vector<bool>* strip) {
+  PrologueVariadicStoreInfo info;
+  const size_t n = insns.size();
+  const size_t pre_sp_limit = sp_info.found ? sp_info.sp_dec_idx : n;
+
+  auto mode_byte_size = [](RtlMachineMode m) -> int {
+    switch (m) {
+      case RtlMachineMode::kQi:
+        return 1;
+      case RtlMachineMode::kHi:
+        return 2;
+      case RtlMachineMode::kDi:
+      case RtlMachineMode::kDf:
+        return 8;
+      default:
+        return 4;
+    }
+  };
+  auto extract_sp_disp = [](const RtlExpr& addr, int* out_disp) -> bool {
+    if (addr.op == RtlOp::kReg && addr.RegNo() == kMipsSpRegno) {
+      *out_disp = 0;
+      return true;
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+        addr.children[0].op == RtlOp::kReg && addr.children[0].RegNo() == kMipsSpRegno &&
+        addr.children[1].op == RtlOp::kConstInt) {
+      *out_disp = static_cast<int>(addr.children[1].int_val);
+      return true;
+    }
+    return false;
+  };
+
+  std::array<std::optional<size_t>, 4> store_idx;
+  absl::btree_set<int> pre_writes;
+  absl::btree_set<int> accessed_sp_bytes;
+  bool saw_aliasing_mem_barrier = false;
+  for (size_t i = 0; i < pre_sp_limit; ++i) {
+    if ((*strip)[i]) {
+      continue;
+    }
+    const RtlExpr& pat = insns[i].parsed.pattern;
+    if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat) || insns[i].write_regs.contains(kMipsSpRegno)) {
+      break;
+    }
+    int store_reg = -1;
+    if (!saw_aliasing_mem_barrier && HasOnlyFlowLivenessNotes(insns[i].parsed) &&
+        MatchPrologueVariadicArgStore(pat, &store_reg) && !pre_writes.contains(store_reg)) {
+      const RtlMachineMode store_mode = pat.children[0].mode;
+      const int word_bytes = (store_mode == RtlMachineMode::kDi) ? 8 : 4;
+      const int slot_offset = (store_reg - kMipsFirstArgGpr) * word_bytes;
+      bool slot_already_accessed = false;
+      for (int b = 0; b < word_bytes; ++b) {
+        if (accessed_sp_bytes.contains(slot_offset + b)) {
+          slot_already_accessed = true;
+          break;
+        }
+      }
+      const size_t slot = static_cast<size_t>(store_reg - kMipsFirstArgGpr);
+      if (!slot_already_accessed && !store_idx[slot].has_value()) {
+        store_idx[slot] = i;
+        for (int b = 0; b < word_bytes; ++b) {
+          accessed_sp_bytes.insert(slot_offset + b);
+        }
+        for (int r : insns[i].write_regs) {
+          pre_writes.insert(r);
+        }
+        continue;
+      }
+    }
+
+    pat.Visit([&](const RtlExpr& node) {
+      if (node.op != RtlOp::kMem || node.children.empty()) {
+        return;
+      }
+      if (node.flags.volatil) {
+        saw_aliasing_mem_barrier = true;
+        return;
+      }
+      int disp = 0;
+      if (extract_sp_disp(node.children[0], &disp)) {
+        const int sz = mode_byte_size(node.mode);
+        for (int b = 0; b < sz; ++b) {
+          accessed_sp_bytes.insert(disp + b);
+        }
+      }
+    });
+    if (insns[i].writes_mem) {
+      bool is_sp_const_store = false;
+      if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kMem &&
+          !pat.children[0].children.empty() && !pat.children[0].flags.volatil) {
+        int disp = 0;
+        is_sp_const_store = extract_sp_disp(pat.children[0].children[0], &disp);
+      }
+      if (!is_sp_const_store) {
+        saw_aliasing_mem_barrier = true;
+      }
+    }
+    for (int r : insns[i].write_regs) {
+      pre_writes.insert(r);
+    }
+  }
+
+  auto extract_reg_disp = [](const RtlExpr& addr, int* out_reg, int* out_disp) -> bool {
+    if (addr.op == RtlOp::kReg) {
+      *out_reg = addr.RegNo();
+      *out_disp = 0;
+      return true;
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+        addr.children[0].op == RtlOp::kReg && addr.children[1].op == RtlOp::kConstInt) {
+      *out_reg = addr.children[0].RegNo();
+      *out_disp = static_cast<int>(addr.children[1].int_val);
+      return true;
+    }
+    return false;
+  };
+
+  bool body_has_fp_setup = out.sideband.frame_pointer_needed;
+  if (sp_info.found && !body_has_fp_setup) {
+    for (size_t i = sp_info.sp_dec_idx + 1; i < n; ++i) {
+      if (IsPrologueFpSetup(insns[i].parsed.pattern)) {
+        body_has_fp_setup = true;
+        break;
+      }
+    }
+  }
+
+  // In `config/mips/mips.c:4949, 5005`, `variadic_start_reg` is the last named
+  // GP parameter, so `va_arg` accesses start strictly above caller-home slot
+  // `S = (cand_start - 4) * word_bytes`. A single store to slot `S` paired with
+  // a direct `MEM` read overlapping `S` comes from `assign_parms` alone.
+  auto count_and_check_caller_home_slot = [&](int cand_reg, int word_bytes, int* out_store_count,
+                                              bool* out_directly_read) {
+    const int slot_rel = (cand_reg - kMipsFirstArgGpr) * word_bytes;
+    int store_count = 0;
+    bool directly_read = false;
+
+    auto overlaps_caller_home = [&](int base_reg, int disp, int access_bytes,
+                                    bool after_sp_dec) -> bool {
+      int caller_base = 0;
+      if (!after_sp_dec) {
+        if (base_reg != kMipsSpRegno) {
+          return false;
+        }
+        caller_base = slot_rel;
+      } else {
+        if (base_reg != kMipsSpRegno && (!body_has_fp_setup || base_reg != kMipsFpRegno)) {
+          return false;
+        }
+        caller_base = sp_info.tsize + slot_rel;
+      }
+      return disp < caller_base + word_bytes && disp + access_bytes > caller_base;
+    };
+
+    auto scan_reads = [&](auto& self, const RtlExpr& expr, bool after_sp_dec) -> void {
+      if (directly_read) {
+        return;
+      }
+      if (expr.op == RtlOp::kSet && expr.children.size() == 2 &&
+          expr.children[0].op == RtlOp::kMem) {
+        if (!expr.children[0].children.empty()) {
+          self(self, expr.children[0].children[0], after_sp_dec);
+        }
+        self(self, expr.children[1], after_sp_dec);
+        return;
+      }
+      if (expr.op == RtlOp::kMem && !expr.children.empty()) {
+        int breg = -1;
+        int disp = 0;
+        if (extract_reg_disp(expr.children[0], &breg, &disp) &&
+            overlaps_caller_home(breg, disp, mode_byte_size(expr.mode), after_sp_dec)) {
+          directly_read = true;
+          return;
+        }
+      }
+      for (const RtlExpr& child : expr.children) {
+        self(self, child, after_sp_dec);
+      }
+    };
+
+    auto scan_stores = [&](const RtlExpr& pat, bool after_sp_dec) {
+      auto check_set = [&](const RtlExpr& s) {
+        if (s.op == RtlOp::kSet && s.children.size() == 2 && s.children[0].op == RtlOp::kMem &&
+            !s.children[0].children.empty()) {
+          int breg = -1;
+          int disp = 0;
+          if (extract_reg_disp(s.children[0].children[0], &breg, &disp) &&
+              overlaps_caller_home(breg, disp, mode_byte_size(s.children[0].mode), after_sp_dec)) {
+            ++store_count;
+          }
+        }
+      };
+      if (pat.op == RtlOp::kParallel) {
+        for (const RtlExpr& elem : pat.children) {
+          check_set(elem);
+        }
+      } else {
+        check_set(pat);
+      }
+    };
+
+    for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
+      if (b == 0) {
+        for (size_t i = 0; i < n; ++i) {
+          if (sp_info.found && i == sp_info.sp_dec_idx) {
+            continue;
+          }
+          const bool after_sp_dec = sp_info.found && i > sp_info.sp_dec_idx;
+          scan_stores(insns[i].parsed.pattern, after_sp_dec);
+          scan_reads(scan_reads, insns[i].parsed.pattern, after_sp_dec);
+        }
+      } else {
+        for (const std::string& text : out.rpo_blocks[b].instructions) {
+          if (directly_read) {
+            break;
+          }
+          const auto parsed = ParsePatternAndNotes(text);
+          if (parsed.ok()) {
+            scan_reads(scan_reads, parsed->pattern, sp_info.found);
+          }
+        }
+      }
+    }
+    *out_store_count = store_count;
+    *out_directly_read = directly_read;
+  };
+
+  for (int cand_start = kMipsFirstArgGpr; cand_start <= kMipsLastArgGpr; ++cand_start) {
+    bool contiguous_to_end = true;
+    for (int r = cand_start; r <= kMipsLastArgGpr; ++r) {
+      if (!store_idx[static_cast<size_t>(r - kMipsFirstArgGpr)].has_value()) {
+        contiguous_to_end = false;
+        break;
+      }
+    }
+    if (contiguous_to_end) {
+      const size_t first_idx = *store_idx[static_cast<size_t>(cand_start - kMipsFirstArgGpr)];
+      const RtlMachineMode first_mode = insns[first_idx].parsed.pattern.children[0].mode;
+      const int first_word_bytes = (first_mode == RtlMachineMode::kDi) ? 8 : 4;
+      int slot_stores = 0;
+      bool slot_directly_read = false;
+      count_and_check_caller_home_slot(cand_start, first_word_bytes, &slot_stores,
+                                       &slot_directly_read);
+      if (slot_stores < 2 && slot_directly_read) {
+        continue;
+      }
+      info.saw_variadic_stores = true;
+      info.variadic_start_reg = cand_start;
+      for (int r = cand_start; r <= kMipsLastArgGpr; ++r) {
+        const size_t idx = *store_idx[static_cast<size_t>(r - kMipsFirstArgGpr)];
+        (*strip)[idx] = true;
+      }
+      break;
+    }
+  }
+  return info;
+}
+
+struct PrologueSaveStripInfo {
+  std::vector<int> saved_gprs;
+  std::vector<int> saved_fprs;
+  int min_save_offset = 0;
+  bool saw_save_store = false;
+};
+
+// Phase 4 (`config/mips/mips.c:4587, 4639-4667, 4750-4778, 5044-5052`):
+// locates post-`$sp` `$13` (`MIPS_TEMP2_REGNUM`) large-frame base setup,
+// callee-saved GPR/FPR save stores, and `$30` (`$fp`) frame-pointer setup.
+PrologueSaveStripInfo LocatePrologueCalleeSavesAndFpSetup(const std::vector<ParsedBlockInsn>& insns,
+                                                          const PrologueSpDecrementInfo& sp_info,
+                                                          bool gp64, bool fp64,
+                                                          RtlControlFlowGraph* out,
+                                                          std::vector<bool>* strip) {
+  PrologueSaveStripInfo info{
+      .saved_gprs = out->sideband.saved_gpr_regnos,
+      .saved_fprs = out->sideband.saved_fpr_regnos,
+      .min_save_offset = sp_info.tsize,
+  };
+  if (!sp_info.found) {
+    return info;
+  }
+  const size_t n = insns.size();
+  absl::btree_set<int> body_writes;
+  for (size_t i = 0; i < sp_info.sp_dec_idx; ++i) {
+    if (!(*strip)[i]) {
+      for (int r : insns[i].write_regs) {
+        body_writes.insert(r);
+      }
+    }
+  }
+
+  absl::btree_set<int> stripped_saves;
+  bool has_active_base13_offset = false;
+  int active_base13_offset = 0;
+  bool reg12_clobbered = body_writes.contains(kMipsTemp1Regno);
+
+  for (size_t i = sp_info.sp_dec_idx + 1; i < n; ++i) {
+    if ((*strip)[i]) {
+      continue;
+    }
+    const RtlExpr& pat = insns[i].parsed.pattern;
+    if (IsCallExpr(pat) || pat.op == RtlOp::kReturn ||
+        (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc)) {
+      break;
+    }
+
+    if (HasOnlyFlowLivenessNotes(insns[i].parsed)) {
+      // `$13 = $12 + $sp` (`config/mips/mips.c:4639-4646, 4750-4757`).
+      if (sp_info.large_reg12_defined && !reg12_clobbered &&
+          MatchPrologueRegPlusSp(pat, kMipsTemp2Regno, kMipsTemp1Regno)) {
+        has_active_base13_offset = true;
+        active_base13_offset = sp_info.tsize;
+        (*strip)[i] = true;
+        continue;
+      }
+      // `$13 = C; $13 = $13 + $sp` (`config/mips/mips.c:4658-4667, 4769-4778`).
+      if (MatchPrologueRegPlusSp(pat, kMipsTemp2Regno, kMipsTemp2Regno)) {
+        int reg13_val = 0;
+        size_t idx1 = 0;
+        std::optional<size_t> idx0;
+        if (FindPrologueConstLoadBefore(insns, *strip, i, kMipsTemp2Regno, &reg13_val, &idx1,
+                                        &idx0)) {
+          has_active_base13_offset = true;
+          active_base13_offset = reg13_val;
+          if (idx0.has_value()) {
+            (*strip)[*idx0] = true;
+          }
+          (*strip)[idx1] = true;
+          (*strip)[i] = true;
+          continue;
+        }
+      }
+
+      int saved_reg = -1;
+      int save_offset = 0;
+      if (MatchPrologueSaveStoreWithBase(pat, has_active_base13_offset, active_base13_offset,
+                                         sp_info.tsize, &saved_reg, &save_offset) &&
+          !stripped_saves.contains(saved_reg) && !body_writes.contains(saved_reg)) {
+        const RtlMachineMode src_mode = pat.children[1].mode;
+        const bool second_half_clobbered = MipsHardRegNregs(saved_reg, src_mode, gp64, fp64) == 2 &&
+                                           body_writes.contains(saved_reg + 1);
+        if (!second_half_clobbered) {
+          stripped_saves.insert(saved_reg);
+          info.saw_save_store = true;
+          info.min_save_offset = std::min(info.min_save_offset, save_offset);
+          if (saved_reg == kMipsRaRegno) {
+            out->sideband.is_leaf_function = false;
+          }
+          if (saved_reg >= kMipsFirstCalleeSavedFpr && saved_reg <= kMipsLastFpr) {
+            if (std::find(info.saved_fprs.begin(), info.saved_fprs.end(), saved_reg) ==
+                info.saved_fprs.end()) {
+              info.saved_fprs.push_back(saved_reg);
+            }
+          } else {
+            if (std::find(info.saved_gprs.begin(), info.saved_gprs.end(), saved_reg) ==
+                info.saved_gprs.end()) {
+              info.saved_gprs.push_back(saved_reg);
+            }
+          }
+          (*strip)[i] = true;
+          continue;
+        }
+      }
+
+      if (IsPrologueFpSetup(pat) && !body_writes.contains(kMipsFpRegno)) {
+        out->sideband.frame_pointer_needed = true;
+        (*strip)[i] = true;
+        continue;
+      }
+    }
+
+    if (insns[i].write_regs.contains(kMipsSpRegno)) {
+      break;
+    }
+    if (insns[i].write_regs.contains(kMipsTemp1Regno)) {
+      reg12_clobbered = true;
+    }
+    if (insns[i].write_regs.contains(kMipsTemp2Regno)) {
+      has_active_base13_offset = false;
+    }
+    for (int r : insns[i].write_regs) {
+      body_writes.insert(r);
+    }
+  }
+  return info;
+}
+
+// Phase 5 (`function.c:5516-5538`, `sched.c:4803-4821`): commits recovered
+// prologue sideband metadata (`prologue_args`, `is_variadic`, `saved_*_regnos`),
+// transfers any `REG_DEAD` notes from stripped prologue instructions back to
+// preceding kept body readers, strips prologue instructions from entry block 0,
+// and restores pre-schedule deleted noop self-moves.
+void StripPrologueAndFinalizeEntryBlock(
+    const CompilationProfile& profile, const ParsedCompilerFlags& flags, RtlPassKind input_pass,
+    bool gp64, bool fp64, bool had_synced_rtl_insns, const PrologueSpDecrementInfo& sp_info,
+    const PrologueStructShiftInfo& shift_info, const PrologueVariadicStoreInfo& variadic_info,
+    PrologueSaveStripInfo save_info, const std::vector<bool>& strip,
+    std::vector<ParsedBlockInsn>* insns_ptr, RtlControlFlowGraph* out) {
+  auto restore_pre_sched_noops = [&]() {
+    if (flags.opt_level > 0 && flags.RunsSched2() &&
+        (input_pass == RtlPassKind::kSched2 || input_pass == RtlPassKind::kGreg)) {
+      RestoreSched2PreScheduleDeletedNoopMoves(out, profile);
+      if (flags.RunsSched1()) {
+        AlignRestoredNoConflictRetvalNoopsForSched1(out, profile);
+      }
+    }
+  };
+
+  const bool any_stripped = std::any_of(strip.begin(), strip.end(), [](bool s) { return s; });
+  if (!any_stripped) {
+    restore_pre_sched_noops();
+    return;
+  }
+
+  if (shift_info.saw_any_shift || variadic_info.saw_variadic_stores) {
+    const int hidden_slots = out->sideband.returns_aggregate_in_memory ? 1 : 0;
+    size_t target_len = out->sideband.prologue_args.size();
+    for (int slot = 0; slot < 4; ++slot) {
+      if (shift_info.arg_shift_specs[static_cast<size_t>(slot)].has_value() &&
+          slot >= hidden_slots) {
+        target_len = std::max(target_len, static_cast<size_t>(slot - hidden_slots + 1));
+      }
+    }
+    if (variadic_info.saw_variadic_stores) {
+      out->sideband.is_variadic = true;
+      const int var_user_slots =
+          std::max(0, (variadic_info.variadic_start_reg - kMipsFirstArgGpr + 1) - hidden_slots);
+      target_len = static_cast<size_t>(var_user_slots);
+    }
+    const MipsPrologueArgSpec default_word_spec{
+        .kind = MipsPrologueArgKind::kGeneralWord,
+        .byte_size = 4,
+        .align_bits = 32,
+        .gcc_mode = 0,
+    };
+    if (out->sideband.prologue_args.size() < target_len) {
+      out->sideband.prologue_args.resize(target_len, default_word_spec);
+    } else if (variadic_info.saw_variadic_stores &&
+               out->sideband.prologue_args.size() > target_len) {
+      out->sideband.prologue_args.resize(target_len);
+    }
+    for (int slot = hidden_slots; slot < 4; ++slot) {
+      const size_t user_idx = static_cast<size_t>(slot - hidden_slots);
+      if (shift_info.arg_shift_specs[static_cast<size_t>(slot)].has_value() &&
+          user_idx < out->sideband.prologue_args.size()) {
+        out->sideband.prologue_args[user_idx] =
+            *shift_info.arg_shift_specs[static_cast<size_t>(slot)];
+      }
+    }
+  }
+
+  if (sp_info.found) {
+    std::sort(save_info.saved_gprs.begin(), save_info.saved_gprs.end());
+    std::sort(save_info.saved_fprs.begin(), save_info.saved_fprs.end());
+    out->sideband.saved_gpr_regnos = std::move(save_info.saved_gprs);
+    out->sideband.saved_fpr_regnos = std::move(save_info.saved_fprs);
+  }
+
+  std::vector<ParsedBlockInsn>& insns = *insns_ptr;
+  const size_t n = insns.size();
+  std::vector<bool> mutated_notes(n, false);
+  for (size_t p = 0; p < n; ++p) {
+    if (!strip[p]) {
+      continue;
+    }
+    for (const RtlRegNote& note : insns[p].parsed.reg_notes) {
+      if (note.kind != RtlMachineMode::kRegDead || note.datum.op != RtlOp::kReg) {
+        continue;
+      }
+      const int dead_reg = note.datum.RegNo();
+      if (dead_reg <= 0 || dead_reg == kMipsSpRegno || dead_reg == kMipsFpRegno ||
+          dead_reg == kMipsRaRegno || dead_reg == kMipsTemp1Regno || dead_reg == kMipsTemp2Regno) {
+        continue;
+      }
+      for (size_t rev = p; rev > 0; --rev) {
+        const size_t k = rev - 1;
+        if (strip[k]) {
+          if (insns[k].write_regs.contains(dead_reg)) {
+            break;
+          }
+          continue;
+        }
+        if (insns[k].read_regs.contains(dead_reg) && !insns[k].write_regs.contains(dead_reg)) {
+          if (!HasRegDeadNoteFor(insns[k], dead_reg)) {
+            insns[k].parsed.reg_notes.push_back(note);
+            mutated_notes[k] = true;
+          }
+          break;
+        }
+        if (insns[k].write_regs.contains(dead_reg) || IsCallExpr(insns[k].parsed.pattern)) {
+          break;
+        }
+      }
+    }
+  }
+
+  RtlBasicBlock& entry = out->rpo_blocks[0];
+  std::vector<std::string> kept_insns;
+  std::vector<RtlInsn> kept_rtl_insns;
+  kept_insns.reserve(n);
+  if (had_synced_rtl_insns) {
+    kept_rtl_insns.reserve(n);
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (strip[i]) {
+      continue;
+    }
+    if (mutated_notes[i] && flags.RunsSched1()) {
+      CanonicalizeInsnLivenessNoteOrder(&insns[i].parsed, /*sched_note_order=*/true, gp64, fp64,
+                                        /*reload_completed=*/true);
+    }
+    std::string pat_str =
+        mutated_notes[i]
+            ? FormatGccPrintRtlPatternAndNotes(insns[i].parsed.pattern, insns[i].parsed.reg_notes,
+                                               insns[i].parsed.bracketed_notes, /*call_fusage=*/{})
+            : entry.instructions[i];
+    if (had_synced_rtl_insns) {
+      RtlInsn moved = std::move(*insns[i].orig_rtl_insn);
+      moved.canonical_pattern = pat_str;
+      kept_rtl_insns.push_back(std::move(moved));
+    }
+    kept_insns.push_back(std::move(pat_str));
+  }
+
+  entry.instructions = std::move(kept_insns);
+  if (had_synced_rtl_insns) {
+    entry.rtl_insns = std::move(kept_rtl_insns);
+  } else {
+    entry.SyncRtlInsnsFromInstructions();
+  }
+  restore_pre_sched_noops();
+}
+
 }  // namespace
 
 RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph& scheduled_cfg) {
@@ -9517,158 +7882,15 @@ RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph& scheduled_cfg
                                                                        : true;
   if (ran_sched) {
     if (scheduled_cfg.pass == RtlPassKind::kSched) {
-      UnscheduleSched1WithModel(&out, profile, gp64, fp64);
-    } else {
-      std::optional<RtlControlFlowGraph> pre_unsched_cfg;
-      if (scheduled_cfg.pass == RtlPassKind::kSched2) {
-        RestoreInheritedSpillSlotDeadNotes(&out, gp64, fp64);
-        pre_unsched_cfg = out;
+      UnscheduleSched1WithModel(&out, profile);
+    } else if (scheduled_cfg.pass == RtlPassKind::kSched2) {
+      const RtlControlFlowGraph pre_unsched_cfg = out;
+      UnscheduleSched2WithModel(&out, scheduled_cfg, profile, gp64, fp64, flags.RunsSched1());
+      RestoreNoConflictExtendClobbers(&out, gp64, fp64);
+      if (flags.RunsSched1()) {
+        SelectSched1AchievablePreimageForSched2(&out, scheduled_cfg, profile, &pre_unsched_cfg);
       }
-
-      for (RtlBasicBlock& blk : out.rpo_blocks) {
-        UnscheduleBlockInstructions(&blk, gp64, fp64, scheduled_cfg.pass == RtlPassKind::kSched2,
-                                    out.sideband.frame_pointer_needed, flags.RunsSched1());
-      }
-
-      if (scheduled_cfg.pass == RtlPassKind::kSched2) {
-        UnscheduleSched2ReloadsAndCallerSaves(&out, gp64, fp64);
-        RestoreNoConflictExtendClobbers(&out, gp64, fp64);
-        if (flags.RunsSched1()) {
-          SelectSched1AchievablePreimageForSched2(
-              &out, scheduled_cfg, profile,
-              pre_unsched_cfg.has_value() ? &*pre_unsched_cfg : nullptr);
-        }
-        // After `SelectSched1AchievablePreimageForSched2` re-adjoins reload
-        // groups, restore `reload1.c:702, 2229, 4758-4767` round-robin FP spill
-        // register ordering (`r2 < r1`) when verified against exact `kSched2`
-        // forward replay.
-        {
-          const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
-          const sched_model::RegFacts facts_s2 =
-              sched_model::RegFacts::FromCfg(scheduled_cfg, profile, sched_model::Phase::kSched2);
-          RtlControlFlowGraph live_cfg = out;
-          ReconstructRtlLiveness(&live_cfg, profile,
-                                 {.reload_completed = true,
-                                  .update_reg_notes = false,
-                                  .preserve_phantom_pseudos = false});
-          absl::flat_hash_set<int> ever_used_fprs;
-          std::vector<std::vector<ParsedBlockInsn>> all_parsed_blocks(out.rpo_blocks.size());
-          std::vector<bool> block_parse_ok(out.rpo_blocks.size(), false);
-          for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
-            const RtlBasicBlock& blk = out.rpo_blocks[b];
-            all_parsed_blocks[b].reserve(blk.instructions.size());
-            bool ok = true;
-            for (size_t i = 0; i < blk.instructions.size(); ++i) {
-              auto parsed = ParsePatternAndNotes(blk.instructions[i]);
-              if (!parsed.ok()) {
-                ok = false;
-                break;
-              }
-              std::optional<RtlInsn> orig_insn = (i < blk.rtl_insns.size())
-                                                     ? std::optional<RtlInsn>(blk.rtl_insns[i])
-                                                     : std::nullopt;
-              all_parsed_blocks[b].push_back(
-                  BuildParsedBlockInsn(std::move(*parsed), gp64, fp64, orig_insn));
-            }
-            block_parse_ok[b] = ok;
-          }
-          int rr_min_prologue_save_off = 0;
-          absl::flat_hash_set<int64_t> rr_caller_save_offsets;
-          absl::flat_hash_set<int64_t> rr_proven_spill_offsets;
-          IdentifySched2CallerSaveAndSpillOffsets(
-              out, all_parsed_blocks, gp64, fp64, &rr_min_prologue_save_off,
-              &rr_caller_save_offsets, &rr_proven_spill_offsets);
-          for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
-            if (!block_parse_ok[b]) {
-              continue;
-            }
-            RtlBasicBlock& blk = out.rpo_blocks[b];
-            auto& parsed_insns = all_parsed_blocks[b];
-            const sched_model::ParsedSchedRegion tgt_reg = sched_model::ParseBlockForSchedModel(
-                scheduled_cfg.rpo_blocks[b], b, sched_model::Phase::kSched2);
-            if (!tgt_reg.valid) {
-              continue;
-            }
-            absl::btree_set<int> live_end;
-            for (size_t succ : live_cfg.rpo_blocks[b].successors) {
-              auto it = live_cfg.sideband.basic_block_live_at_start.find(succ);
-              if (it != live_cfg.sideband.basic_block_live_at_start.end()) {
-                live_end.insert(it->second.begin(), it->second.end());
-              }
-            }
-            auto build_and_verify_s2 = [&](const std::vector<ParsedBlockInsn>& cand_insns,
-                                           RtlBasicBlock* out_cand_blk) -> bool {
-              RtlBasicBlock cand_blk = blk;
-              cand_blk.instructions.clear();
-              cand_blk.rtl_insns.clear();
-              cand_blk.instructions.reserve(cand_insns.size());
-              cand_blk.rtl_insns.reserve(cand_insns.size());
-              for (const ParsedBlockInsn& pi : cand_insns) {
-                cand_blk.instructions.push_back(FormatGccPrintRtlPatternAndNotes(
-                    pi.parsed.pattern, pi.parsed.reg_notes, pi.parsed.bracketed_notes,
-                    /*call_fusage=*/{}));
-                if (pi.orig_rtl_insn.has_value()) {
-                  cand_blk.rtl_insns.push_back(*pi.orig_rtl_insn);
-                }
-              }
-              if (cand_blk.rtl_insns.size() != cand_blk.instructions.size()) {
-                cand_blk.SyncRtlInsnsFromInstructions();
-              }
-              const sched_model::ParsedSchedRegion cand_reg =
-                  sched_model::ParseBlockForSchedModel(cand_blk, b, sched_model::Phase::kSched2);
-              if (!cand_reg.valid || cand_reg.sched_block.size() != tgt_reg.sched_block.size()) {
-                return false;
-              }
-              const sched_model::DepGraph g_s2 = sched_model::Analyze(
-                  cand_reg.sched_block, facts_s2, mm, sched_model::Phase::kSched2);
-              const sched_model::ScheduleResult sr = sched_model::Schedule(
-                  cand_reg.sched_block, g_s2, facts_s2, mm, sched_model::Phase::kSched2, live_end);
-              if (sr.order.size() != tgt_reg.sched_block.size()) {
-                return false;
-              }
-              for (size_t pos = 0; pos < sr.order.size(); ++pos) {
-                const auto& a = cand_reg.sched_block[static_cast<size_t>(sr.order[pos])].pn.pattern;
-                const auto& t = tgt_reg.sched_block[pos].pn.pattern;
-                if (a.ToSexprString() != t.ToSexprString()) {
-                  return false;
-                }
-              }
-              if (out_cand_blk != nullptr) {
-                *out_cand_blk = std::move(cand_blk);
-              }
-              return true;
-            };
-            std::vector<ParsedBlockInsn> work_insns = parsed_insns;
-            if (RestoreRoundRobinFpReloadGroupOrder(gp64, fp64, &ever_used_fprs, &work_insns)) {
-              RtlBasicBlock cand_blk;
-              if (build_and_verify_s2(work_insns, &cand_blk)) {
-                blk = std::move(cand_blk);
-                parsed_insns = std::move(work_insns);
-              }
-            }
-            if (RestoreRoundRobinTwoRegFpSpillOrder(
-                    live_cfg, b, gp64, fp64, rr_proven_spill_offsets,
-                    [&](const std::vector<ParsedBlockInsn>& cand) {
-                      return build_and_verify_s2(cand, nullptr);
-                    },
-                    &parsed_insns)) {
-              RtlBasicBlock cand_blk;
-              if (build_and_verify_s2(parsed_insns, &cand_blk)) {
-                blk = std::move(cand_blk);
-              }
-            }
-            if (!flags.RunsSched1()) {
-              const RtlBasicBlock* pre_blk =
-                  (pre_unsched_cfg.has_value() &&
-                   pre_unsched_cfg->rpo_blocks.size() == out.rpo_blocks.size())
-                      ? &pre_unsched_cfg->rpo_blocks[b]
-                      : nullptr;
-              RepairSched2BlockReplayIfBroken(&blk, scheduled_cfg.rpo_blocks[b], pre_blk, b, mm,
-                                              facts_s2, live_cfg);
-            }
-          }
-        }
-      }
+      RunVerifiedRoundRobinPostPass(&out, scheduled_cfg, profile, gp64, fp64);
     }
   }
   if (scheduled_cfg.pass == RtlPassKind::kSched2) {
@@ -9693,6 +7915,9 @@ RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsns(const RtlControlFlowGra
   return InvertThreadPrologueAndEpilogueInsns(scheduled_cfg, default_profile);
 }
 
+// Mirrors `function.c:5516-5611` (`thread_prologue_and_epilogue_insns`) and
+// `config/mips/mips.c:4587, 4891-5063` (`save_restore_insns` /
+// `mips_expand_prologue`).
 RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsns(const RtlControlFlowGraph& scheduled_cfg,
                                                          const CompilationProfile& profile) {
   if (!ValidateScheduledCfg(scheduled_cfg)) {
@@ -9733,668 +7958,37 @@ RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsns(const RtlControlFlowGra
   }
 
   std::vector<bool> strip(n, false);
+  const PrologueSpDecrementInfo sp_info = LocatePrologueSpDecrement(insns, &strip);
+  const size_t pre_sp_limit = sp_info.found ? sp_info.sp_dec_idx : n;
+  const PrologueStructShiftInfo shift_info =
+      LocatePrologueStructArgShifts(insns, pre_sp_limit, &strip);
+  const PrologueVariadicStoreInfo variadic_info =
+      LocatePrologueVariadicArgStores(out, insns, sp_info, &strip);
+  PrologueSaveStripInfo save_info =
+      LocatePrologueCalleeSavesAndFpSetup(insns, sp_info, gp64, fp64, &out, &strip);
 
-  // Helper matching a constant load into `regno` ending at `end_idx` (`< limit`),
-  // supporting both single `(set (reg regno) (const_int C))` and split `lui`+`ior`.
-  auto find_const_load_before = [&](size_t limit, int regno, int* out_val, size_t* out_idx1,
-                                    std::optional<size_t>* out_idx0) -> bool {
-    for (size_t rev = limit; rev > 0; --rev) {
-      const size_t j = rev - 1;
-      if (strip[j]) {
-        continue;
-      }
-      const ParsedBlockInsn& cand = insns[j];
-      if (HasOnlyFlowLivenessNotes(cand.parsed)) {
-        int64_t imm = 0;
-        if (MatchConstIntSetToReg(cand.parsed.pattern, regno, &imm) && imm > 0) {
-          *out_val = static_cast<int>(imm);
-          *out_idx1 = j;
-          *out_idx0 = std::nullopt;
-          return true;
-        }
-        int64_t lo = 0;
-        if (MatchRegIorConstInt(cand.parsed.pattern, regno, &lo)) {
-          for (size_t rev2 = j; rev2 > 0; --rev2) {
-            const size_t k = rev2 - 1;
-            if (strip[k]) {
-              continue;
-            }
-            int64_t hi = 0;
-            if (HasOnlyFlowLivenessNotes(insns[k].parsed) &&
-                MatchConstIntSetToReg(insns[k].parsed.pattern, regno, &hi)) {
-              const uint32_t hi_u32 = static_cast<uint32_t>(hi);
-              const uint32_t lo_u32 = static_cast<uint32_t>(lo);
-              if ((hi_u32 & 0x0000ffffu) == 0u && (lo_u32 & 0xffff0000u) == 0u) {
-                const int32_t combined = static_cast<int32_t>(hi_u32 | lo_u32);
-                if (combined > 0) {
-                  *out_val = combined;
-                  *out_idx1 = j;
-                  *out_idx0 = k;
-                  return true;
-                }
-              }
-            }
-            if (insns[k].read_regs.contains(regno) || insns[k].write_regs.contains(regno) ||
-                IsCallExpr(insns[k].parsed.pattern) ||
-                IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
-              break;
-            }
-          }
-          return false;
-        }
-      }
-      if (cand.read_regs.contains(regno) || cand.write_regs.contains(regno) ||
-          IsCallExpr(cand.parsed.pattern) || IsJumpOrReturnExpr(cand.parsed.pattern)) {
-        return false;
-      }
-    }
-    return false;
-  };
-
-  // 1. Locate `$sp` decrement (`tsize > 0`), supporting both small immediate
-  //    frames and `> 32KB` `$12` (`kMipsTemp1Regno`) frame adjustments.
-  bool found_sp_decrement = false;
-  bool large_reg12_defined = false;
-  size_t sp_dec_idx = n;
-  int tsize = 0;
-  for (size_t i = 0; i < n; ++i) {
-    const RtlExpr& pat = insns[i].parsed.pattern;
-    if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat)) {
-      break;
-    }
-    if (HasOnlyFlowLivenessNotes(insns[i].parsed)) {
-      int sp_dec = 0;
-      if (IsPrologueSpDecrement(pat, &sp_dec)) {
-        if (sp_dec > 0) {
-          found_sp_decrement = true;
-          sp_dec_idx = i;
-          tsize = sp_dec;
-          strip[i] = true;
-          break;
-        }
-        int reg12_val = 0;
-        size_t idx1 = 0;
-        std::optional<size_t> idx0;
-        if (find_const_load_before(i, kMipsTemp1Regno, &reg12_val, &idx1, &idx0)) {
-          found_sp_decrement = true;
-          large_reg12_defined = true;
-          sp_dec_idx = i;
-          tsize = reg12_val;
-          if (idx0.has_value()) {
-            strip[*idx0] = true;
-          }
-          strip[idx1] = true;
-          strip[i] = true;
-          break;
-        }
-      }
-    }
-    if (insns[i].write_regs.contains(kMipsSpRegno)) {
-      break;
-    }
-  }
-
-  // 2. Locate `< 4`-byte by-value struct/union right-shifts (`ASHIFTRT` by
-  //    `24`, `16`, or `8` on `$4..$7`) emitted before `$sp` adjustment (even
-  //    when `tsize == 0`).
-  const size_t pre_sp_limit = found_sp_decrement ? sp_dec_idx : n;
-  std::array<std::optional<MipsPrologueArgSpec>, 4> arg_shift_specs;
-  bool saw_any_shift = false;
-  {
-    absl::flat_hash_set<int> pre_reads;
-    absl::flat_hash_set<int> pre_writes;
-    int last_shifted_reg = kMipsFirstArgGpr - 1;
-    for (size_t i = 0; i < pre_sp_limit; ++i) {
-      if (strip[i]) {
-        continue;
-      }
-      const RtlExpr& pat = insns[i].parsed.pattern;
-      if (IsCallExpr(pat) || pat.op == RtlOp::kReturn ||
-          (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc)) {
-        break;
-      }
-      int shift_reg = -1;
-      MipsPrologueArgSpec spec;
-      if (HasOnlyFlowLivenessNotes(insns[i].parsed) &&
-          MatchPrologueStructArgShift(pat, &shift_reg, &spec) && shift_reg > last_shifted_reg &&
-          !pre_reads.contains(shift_reg) && !pre_writes.contains(shift_reg)) {
-        arg_shift_specs[static_cast<size_t>(shift_reg - kMipsFirstArgGpr)] = spec;
-        last_shifted_reg = shift_reg;
-        saw_any_shift = true;
-        strip[i] = true;
-        continue;
-      }
-      for (int r : insns[i].read_regs) {
-        pre_reads.insert(r);
-      }
-      for (int r : insns[i].write_regs) {
-        pre_writes.insert(r);
-      }
-    }
-  }
-
-  // 3. Locate variadic (`...`) GP argument home stores (`$start_reg .. $7` to
-  //    `0..12($sp)`) emitted before `$sp` adjustment (even when `tsize == 0`).
-  bool saw_variadic_stores = false;
-  int variadic_start_reg = kMipsLastArgGpr + 1;
-  {
-    auto mode_byte_size = [](RtlMachineMode m) -> int {
-      switch (m) {
-        case RtlMachineMode::kQi:
-          return 1;
-        case RtlMachineMode::kHi:
-          return 2;
-        case RtlMachineMode::kDi:
-        case RtlMachineMode::kDf:
-          return 8;
-        default:
-          return 4;
-      }
-    };
-    auto extract_sp_disp = [](const RtlExpr& addr, int* out_disp) -> bool {
-      if (addr.op == RtlOp::kReg && addr.RegNo() == kMipsSpRegno) {
-        *out_disp = 0;
-        return true;
-      }
-      if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-          addr.children[0].op == RtlOp::kReg && addr.children[0].RegNo() == kMipsSpRegno &&
-          addr.children[1].op == RtlOp::kConstInt) {
-        *out_disp = static_cast<int>(addr.children[1].int_val);
-        return true;
-      }
-      return false;
-    };
-
-    std::array<std::optional<size_t>, 4> store_idx;
-    absl::flat_hash_set<int> pre_writes;
-    absl::flat_hash_set<int> accessed_sp_bytes;
-    bool saw_aliasing_mem_barrier = false;
-    for (size_t i = 0; i < pre_sp_limit; ++i) {
-      if (strip[i]) {
-        continue;
-      }
-      const RtlExpr& pat = insns[i].parsed.pattern;
-      if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat) ||
-          insns[i].write_regs.contains(kMipsSpRegno)) {
-        break;
-      }
-      int store_reg = -1;
-      if (!saw_aliasing_mem_barrier && HasOnlyFlowLivenessNotes(insns[i].parsed) &&
-          MatchPrologueVariadicArgStore(pat, &store_reg) && !pre_writes.contains(store_reg)) {
-        const RtlMachineMode store_mode = pat.children[0].mode;
-        const int word_bytes = (store_mode == RtlMachineMode::kDi) ? 8 : 4;
-        const int slot_offset = (store_reg - kMipsFirstArgGpr) * word_bytes;
-        bool slot_already_accessed = false;
-        for (int b = 0; b < word_bytes; ++b) {
-          if (accessed_sp_bytes.contains(slot_offset + b)) {
-            slot_already_accessed = true;
-            break;
-          }
-        }
-        const size_t slot = static_cast<size_t>(store_reg - kMipsFirstArgGpr);
-        if (!slot_already_accessed && !store_idx[slot].has_value()) {
-          store_idx[slot] = i;
-          for (int b = 0; b < word_bytes; ++b) {
-            accessed_sp_bytes.insert(slot_offset + b);
-          }
-          for (int r : insns[i].write_regs) {
-            pre_writes.insert(r);
-          }
-          continue;
-        }
-      }
-
-      pat.Visit([&](const RtlExpr& node) {
-        if (node.op != RtlOp::kMem || node.children.empty()) {
-          return;
-        }
-        if (node.flags.volatil) {
-          saw_aliasing_mem_barrier = true;
-          return;
-        }
-        int disp = 0;
-        if (extract_sp_disp(node.children[0], &disp)) {
-          const int sz = mode_byte_size(node.mode);
-          for (int b = 0; b < sz; ++b) {
-            accessed_sp_bytes.insert(disp + b);
-          }
-        }
-      });
-      if (insns[i].writes_mem) {
-        bool is_sp_const_store = false;
-        if (pat.op == RtlOp::kSet && pat.children.size() == 2 &&
-            pat.children[0].op == RtlOp::kMem && !pat.children[0].children.empty() &&
-            !pat.children[0].flags.volatil) {
-          int disp = 0;
-          is_sp_const_store = extract_sp_disp(pat.children[0].children[0], &disp);
-        }
-        if (!is_sp_const_store) {
-          saw_aliasing_mem_barrier = true;
-        }
-      }
-      for (int r : insns[i].write_regs) {
-        pre_writes.insert(r);
-      }
-    }
-
-    // In `mips_expand_prologue` (`mips.c:4949, 5005`), `variadic_start_reg` is
-    // the last named GP register parameter, so `__builtin_next_arg` / `va_arg`
-    // accesses start strictly above caller-home slot `S = (cand_start - 4) * word_bytes`.
-    // The function body can only read caller-home slot `S` directly if the named
-    // parameter's address was taken (`assign_parms`), which emits its own store
-    // to caller-home slot `S` in addition to `mips_expand_prologue`'s store
-    // (`total_slot_stores[slot] >= 2`). Thus a single store to slot `S` paired
-    // with a direct `MEM` read overlapping caller-home slot `S` comes from
-    // `assign_parms` alone rather than `mips_expand_prologue`.
-    auto extract_reg_disp = [](const RtlExpr& addr, int* out_reg, int* out_disp) -> bool {
-      if (addr.op == RtlOp::kReg) {
-        *out_reg = addr.RegNo();
-        *out_disp = 0;
-        return true;
-      }
-      if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-          addr.children[0].op == RtlOp::kReg && addr.children[1].op == RtlOp::kConstInt) {
-        *out_reg = addr.children[0].RegNo();
-        *out_disp = static_cast<int>(addr.children[1].int_val);
-        return true;
-      }
-      return false;
-    };
-
-    bool body_has_fp_setup = out.sideband.frame_pointer_needed;
-    if (found_sp_decrement && !body_has_fp_setup) {
-      for (size_t i = sp_dec_idx + 1; i < n; ++i) {
-        if (IsPrologueFpSetup(insns[i].parsed.pattern)) {
-          body_has_fp_setup = true;
-          break;
-        }
-      }
-    }
-
-    auto count_and_check_caller_home_slot = [&](int cand_reg, int word_bytes, int* out_store_count,
-                                                bool* out_directly_read) {
-      const int slot_rel = (cand_reg - kMipsFirstArgGpr) * word_bytes;
-      int store_count = 0;
-      bool directly_read = false;
-
-      auto overlaps_caller_home = [&](int base_reg, int disp, int access_bytes,
-                                      bool after_sp_dec) -> bool {
-        int caller_base = 0;
-        if (!after_sp_dec) {
-          if (base_reg != kMipsSpRegno) {
-            return false;
-          }
-          caller_base = slot_rel;
-        } else {
-          if (base_reg != kMipsSpRegno && (!body_has_fp_setup || base_reg != kMipsFpRegno)) {
-            return false;
-          }
-          caller_base = tsize + slot_rel;
-        }
-        return disp < caller_base + word_bytes && disp + access_bytes > caller_base;
-      };
-
-      auto scan_reads = [&](auto& self, const RtlExpr& expr, bool after_sp_dec) -> void {
-        if (directly_read) {
-          return;
-        }
-        if (expr.op == RtlOp::kSet && expr.children.size() == 2 &&
-            expr.children[0].op == RtlOp::kMem) {
-          if (!expr.children[0].children.empty()) {
-            self(self, expr.children[0].children[0], after_sp_dec);
-          }
-          self(self, expr.children[1], after_sp_dec);
-          return;
-        }
-        if (expr.op == RtlOp::kMem && !expr.children.empty()) {
-          int breg = -1;
-          int disp = 0;
-          if (extract_reg_disp(expr.children[0], &breg, &disp) &&
-              overlaps_caller_home(breg, disp, mode_byte_size(expr.mode), after_sp_dec)) {
-            directly_read = true;
-            return;
-          }
-        }
-        for (const RtlExpr& child : expr.children) {
-          self(self, child, after_sp_dec);
-        }
-      };
-
-      auto scan_stores = [&](const RtlExpr& pat, bool after_sp_dec) {
-        auto check_set = [&](const RtlExpr& s) {
-          if (s.op == RtlOp::kSet && s.children.size() == 2 && s.children[0].op == RtlOp::kMem &&
-              !s.children[0].children.empty()) {
-            int breg = -1;
-            int disp = 0;
-            if (extract_reg_disp(s.children[0].children[0], &breg, &disp) &&
-                overlaps_caller_home(breg, disp, mode_byte_size(s.children[0].mode),
-                                     after_sp_dec)) {
-              ++store_count;
-            }
-          }
-        };
-        if (pat.op == RtlOp::kParallel) {
-          for (const RtlExpr& elem : pat.children) {
-            check_set(elem);
-          }
-        } else {
-          check_set(pat);
-        }
-      };
-
-      for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
-        if (b == 0) {
-          for (size_t i = 0; i < n; ++i) {
-            if (found_sp_decrement && i == sp_dec_idx) {
-              continue;
-            }
-            const bool after_sp_dec = found_sp_decrement && i > sp_dec_idx;
-            scan_stores(insns[i].parsed.pattern, after_sp_dec);
-            scan_reads(scan_reads, insns[i].parsed.pattern, after_sp_dec);
-          }
-        } else {
-          for (const std::string& text : out.rpo_blocks[b].instructions) {
-            if (directly_read) {
-              break;
-            }
-            const auto parsed = ParsePatternAndNotes(text);
-            if (parsed.ok()) {
-              scan_reads(scan_reads, parsed->pattern, found_sp_decrement);
-            }
-          }
-        }
-      }
-      *out_store_count = store_count;
-      *out_directly_read = directly_read;
-    };
-
-    for (int cand_start = kMipsFirstArgGpr; cand_start <= kMipsLastArgGpr; ++cand_start) {
-      bool contiguous_to_end = true;
-      for (int r = cand_start; r <= kMipsLastArgGpr; ++r) {
-        if (!store_idx[static_cast<size_t>(r - kMipsFirstArgGpr)].has_value()) {
-          contiguous_to_end = false;
-          break;
-        }
-      }
-      if (contiguous_to_end) {
-        const size_t first_idx = *store_idx[static_cast<size_t>(cand_start - kMipsFirstArgGpr)];
-        const RtlMachineMode first_mode = insns[first_idx].parsed.pattern.children[0].mode;
-        const int first_word_bytes = (first_mode == RtlMachineMode::kDi) ? 8 : 4;
-        int slot_stores = 0;
-        bool slot_directly_read = false;
-        count_and_check_caller_home_slot(cand_start, first_word_bytes, &slot_stores,
-                                         &slot_directly_read);
-        if (slot_stores < 2 && slot_directly_read) {
-          continue;
-        }
-        saw_variadic_stores = true;
-        variadic_start_reg = cand_start;
-        for (int r = cand_start; r <= kMipsLastArgGpr; ++r) {
-          const size_t idx = *store_idx[static_cast<size_t>(r - kMipsFirstArgGpr)];
-          strip[idx] = true;
-        }
-        break;
-      }
-    }
-  }
-
-  // 4. Locate post-`$sp` `$13` (`kMipsTemp2Regno`) large-frame base setup,
-  //    callee-saved GPR/FPR save stores, and `$30` (`$fp`) frame-pointer setup.
-  std::vector<int> saved_gprs = out.sideband.saved_gpr_regnos;
-  std::vector<int> saved_fprs = out.sideband.saved_fpr_regnos;
-  int min_save_offset = tsize;
-  bool saw_save_store = false;
-
-  if (found_sp_decrement) {
-    absl::flat_hash_set<int> body_writes;
-    for (size_t i = 0; i < sp_dec_idx; ++i) {
-      if (!strip[i]) {
-        for (int r : insns[i].write_regs) {
-          body_writes.insert(r);
-        }
-      }
-    }
-
-    absl::flat_hash_set<int> stripped_saves;
-    bool has_active_base13_offset = false;
-    int active_base13_offset = 0;
-    bool reg12_clobbered = body_writes.contains(kMipsTemp1Regno);
-
-    for (size_t i = sp_dec_idx + 1; i < n; ++i) {
-      if (strip[i]) {
-        continue;
-      }
-      const RtlExpr& pat = insns[i].parsed.pattern;
-      if (IsCallExpr(pat) || pat.op == RtlOp::kReturn ||
-          (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc)) {
-        break;
-      }
-
-      if (HasOnlyFlowLivenessNotes(insns[i].parsed)) {
-        // `$13 = $12 + $sp` (`mips.c:4639, 4750`).
-        if (large_reg12_defined && !reg12_clobbered &&
-            MatchPrologueRegPlusSp(pat, kMipsTemp2Regno, kMipsTemp1Regno)) {
-          has_active_base13_offset = true;
-          active_base13_offset = tsize;
-          strip[i] = true;
-          continue;
-        }
-        // `$13 = C; $13 = $13 + $sp` (`mips.c:4658, 4769`).
-        if (MatchPrologueRegPlusSp(pat, kMipsTemp2Regno, kMipsTemp2Regno)) {
-          int reg13_val = 0;
-          size_t idx1 = 0;
-          std::optional<size_t> idx0;
-          if (find_const_load_before(i, kMipsTemp2Regno, &reg13_val, &idx1, &idx0)) {
-            has_active_base13_offset = true;
-            active_base13_offset = reg13_val;
-            if (idx0.has_value()) {
-              strip[*idx0] = true;
-            }
-            strip[idx1] = true;
-            strip[i] = true;
-            continue;
-          }
-        }
-
-        int saved_reg = -1;
-        int save_offset = 0;
-        if (MatchPrologueSaveStoreWithBase(pat, has_active_base13_offset, active_base13_offset,
-                                           tsize, &saved_reg, &save_offset) &&
-            !stripped_saves.contains(saved_reg) && !body_writes.contains(saved_reg)) {
-          const RtlMachineMode src_mode = pat.children[1].mode;
-          const bool second_half_clobbered =
-              MipsHardRegNregs(saved_reg, src_mode, gp64, fp64) == 2 &&
-              body_writes.contains(saved_reg + 1);
-          if (!second_half_clobbered) {
-            stripped_saves.insert(saved_reg);
-            saw_save_store = true;
-            min_save_offset = std::min(min_save_offset, save_offset);
-            if (saved_reg == kMipsRaRegno) {
-              out.sideband.is_leaf_function = false;
-            }
-            if (saved_reg >= kMipsFirstCalleeSavedFpr && saved_reg <= kMipsLastFpr) {
-              if (std::find(saved_fprs.begin(), saved_fprs.end(), saved_reg) == saved_fprs.end()) {
-                saved_fprs.push_back(saved_reg);
-              }
-            } else {
-              if (std::find(saved_gprs.begin(), saved_gprs.end(), saved_reg) == saved_gprs.end()) {
-                saved_gprs.push_back(saved_reg);
-              }
-            }
-            strip[i] = true;
-            continue;
-          }
-        }
-
-        if (IsPrologueFpSetup(pat) && !body_writes.contains(kMipsFpRegno)) {
-          out.sideband.frame_pointer_needed = true;
-          strip[i] = true;
-          continue;
-        }
-      }
-
-      if (insns[i].write_regs.contains(kMipsSpRegno)) {
-        break;
-      }
-      if (insns[i].write_regs.contains(kMipsTemp1Regno)) {
-        reg12_clobbered = true;
-      }
-      if (insns[i].write_regs.contains(kMipsTemp2Regno)) {
-        has_active_base13_offset = false;
-      }
-      for (int r : insns[i].write_regs) {
-        body_writes.insert(r);
-      }
-    }
-  }
-
-  RecoverOutgoingArgsAndFrameSize(&out, flags, gp64, found_sp_decrement, tsize, saw_save_store,
-                                  min_save_offset, strip);
-
-  bool any_stripped = false;
-  for (bool s : strip) {
-    if (s) {
-      any_stripped = true;
-      break;
-    }
-  }
-  if (!any_stripped) {
-    if (flags.opt_level > 0 && flags.RunsSched2() &&
-        (scheduled_cfg.pass == RtlPassKind::kSched2 || scheduled_cfg.pass == RtlPassKind::kGreg)) {
-      RestoreSched2PreScheduleDeletedNoopMoves(&out, profile);
-      if (flags.RunsSched1()) {
-        AlignRestoredNoConflictRetvalNoopsForSched1(&out, profile);
-      }
-    }
-    return out;
-  }
-
-  // Populate `sideband.is_variadic` and `sideband.prologue_args` from recovered
-  // `< 4`-byte struct shifts and variadic GP argument home stores.
-  if (saw_any_shift || saw_variadic_stores) {
-    const int hidden_slots = out.sideband.returns_aggregate_in_memory ? 1 : 0;
-    size_t target_len = out.sideband.prologue_args.size();
-    for (int slot = 0; slot < 4; ++slot) {
-      if (arg_shift_specs[static_cast<size_t>(slot)].has_value() && slot >= hidden_slots) {
-        target_len = std::max(target_len, static_cast<size_t>(slot - hidden_slots + 1));
-      }
-    }
-    if (saw_variadic_stores) {
-      out.sideband.is_variadic = true;
-      const int var_user_slots =
-          std::max(0, (variadic_start_reg - kMipsFirstArgGpr + 1) - hidden_slots);
-      target_len = static_cast<size_t>(var_user_slots);
-    }
-    const MipsPrologueArgSpec default_word_spec{
-        .kind = MipsPrologueArgKind::kGeneralWord,
-        .byte_size = 4,
-        .align_bits = 32,
-        .gcc_mode = 0,
-    };
-    if (out.sideband.prologue_args.size() < target_len) {
-      out.sideband.prologue_args.resize(target_len, default_word_spec);
-    } else if (saw_variadic_stores && out.sideband.prologue_args.size() > target_len) {
-      out.sideband.prologue_args.resize(target_len);
-    }
-    for (int slot = hidden_slots; slot < 4; ++slot) {
-      const size_t user_idx = static_cast<size_t>(slot - hidden_slots);
-      if (arg_shift_specs[static_cast<size_t>(slot)].has_value() &&
-          user_idx < out.sideband.prologue_args.size()) {
-        out.sideband.prologue_args[user_idx] = *arg_shift_specs[static_cast<size_t>(slot)];
-      }
-    }
-  }
-
-  if (found_sp_decrement) {
-    std::sort(saved_gprs.begin(), saved_gprs.end());
-    std::sort(saved_fprs.begin(), saved_fprs.end());
-    out.sideband.saved_gpr_regnos = std::move(saved_gprs);
-    out.sideband.saved_fpr_regnos = std::move(saved_fprs);
-  }
-
-  // If a body instruction hoisted ahead of a stripped prologue instruction
-  // carried its last register use on the stripped prologue instruction (e.g.
-  // from Stage 0 hard-register liveness), transfer that `REG_DEAD` note back to
-  // the last preceding kept reader.
-  std::vector<bool> mutated_notes(n, false);
-  for (size_t p = 0; p < n; ++p) {
-    if (!strip[p]) {
-      continue;
-    }
-    for (const RtlRegNote& note : insns[p].parsed.reg_notes) {
-      if (note.kind != RtlMachineMode::kRegDead || note.datum.op != RtlOp::kReg) {
-        continue;
-      }
-      const int dead_reg = note.datum.RegNo();
-      if (dead_reg <= 0 || dead_reg == kMipsSpRegno || dead_reg == kMipsFpRegno ||
-          dead_reg == kMipsRaRegno || dead_reg == kMipsTemp1Regno || dead_reg == kMipsTemp2Regno) {
-        continue;
-      }
-      for (size_t rev = p; rev > 0; --rev) {
-        const size_t k = rev - 1;
-        if (strip[k]) {
-          if (insns[k].write_regs.contains(dead_reg)) {
-            break;
-          }
-          continue;
-        }
-        if (insns[k].read_regs.contains(dead_reg) && !insns[k].write_regs.contains(dead_reg)) {
-          if (!HasRegDeadNoteFor(insns[k], dead_reg)) {
-            insns[k].parsed.reg_notes.push_back(note);
-            mutated_notes[k] = true;
-          }
-          break;
-        }
-        if (insns[k].write_regs.contains(dead_reg) || IsCallExpr(insns[k].parsed.pattern)) {
-          break;
-        }
-      }
-    }
-  }
-
-  std::vector<std::string> kept_insns;
-  std::vector<RtlInsn> kept_rtl_insns;
-  kept_insns.reserve(n);
-  if (had_synced_rtl_insns) {
-    kept_rtl_insns.reserve(n);
-  }
-  for (size_t i = 0; i < n; ++i) {
-    if (strip[i]) {
-      continue;
-    }
-    if (mutated_notes[i] && flags.RunsSched1()) {
-      CanonicalizeInsnLivenessNoteOrder(&insns[i].parsed, /*sched_note_order=*/true, gp64, fp64,
-                                        /*reload_completed=*/true);
-    }
-    std::string pat_str =
-        mutated_notes[i]
-            ? FormatGccPrintRtlPatternAndNotes(insns[i].parsed.pattern, insns[i].parsed.reg_notes,
-                                               insns[i].parsed.bracketed_notes, /*call_fusage=*/{})
-            : entry.instructions[i];
-    if (had_synced_rtl_insns) {
-      RtlInsn moved = std::move(*insns[i].orig_rtl_insn);
-      moved.canonical_pattern = pat_str;
-      kept_rtl_insns.push_back(std::move(moved));
-    }
-    kept_insns.push_back(std::move(pat_str));
-  }
-
-  entry.instructions = std::move(kept_insns);
-  if (had_synced_rtl_insns) {
-    entry.rtl_insns = std::move(kept_rtl_insns);
-  } else {
-    entry.SyncRtlInsnsFromInstructions();
-  }
-
-  if (flags.opt_level > 0 && flags.RunsSched2() &&
-      (scheduled_cfg.pass == RtlPassKind::kSched2 || scheduled_cfg.pass == RtlPassKind::kGreg)) {
-    RestoreSched2PreScheduleDeletedNoopMoves(&out, profile);
-    if (flags.RunsSched1()) {
-      AlignRestoredNoConflictRetvalNoopsForSched1(&out, profile);
-    }
-  }
-
+  RecoverOutgoingArgsAndFrameSize(&out, flags, gp64, sp_info.found, sp_info.tsize,
+                                  save_info.saw_save_store, save_info.min_save_offset, strip);
+  StripPrologueAndFinalizeEntryBlock(profile, flags, scheduled_cfg.pass, gp64, fp64,
+                                     had_synced_rtl_insns, sp_info, shift_info, variadic_info,
+                                     std::move(save_info), strip, &insns, &out);
   return out;
+}
+
+void RestoreSched2DeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile& profile) {
+  post_reload_noop_model::RestoreDeletedNoopMoves(
+      cfg, profile, post_reload_noop_model::DeletionStage::kSched2PostSchedule);
+}
+
+void RestoreSched2PreScheduleDeletedNoopMoves(RtlControlFlowGraph* cfg,
+                                              const CompilationProfile& profile) {
+  post_reload_noop_model::RestoreDeletedNoopMoves(
+      cfg, profile, post_reload_noop_model::DeletionStage::kSched2PreSchedule);
+}
+
+std::vector<int> PredictSched2RestoredEntryArgSelfMoveRegs(const RtlControlFlowGraph& cfg,
+                                                           const CompilationProfile& profile) {
+  return post_reload_noop_model::PredictRestoredEntryArgSelfMoveRegs(cfg, profile);
 }
 
 }  // namespace rom_nom_nom::lifter
