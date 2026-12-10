@@ -1007,5 +1007,103 @@ TEST(MipsRegAllocCommonTest, CollectMipsMatchScratchSpecsEarlyclobberAndChildInd
   }
 }
 
+TEST(MipsRegAllocCommonTest, CallFixedRegSetMatchesInitCallerSaveAcrossModes) {
+  // Positive (`-mfp32`, `caller_saves = true`): mirrors `caller-save.c:110-204`
+  // — odd caller-saved FPRs (`33, 35, ..., 51`) and `HI`/`LO`/`HILO`/`FPSW`
+  // (`64..67`) are call-fixed, while even caller-saved FPRs (`32, 34, ..., 50`)
+  // and caller-saved GPRs (`2..15, 24, 25`) remain savable.
+  MipsTargetConfig fp32_csave;
+  fp32_csave.float_64bit = false;
+  fp32_csave.caller_saves = true;
+  const HardRegSet cf32 = CallFixedRegSet(fp32_csave);
+  for (int r = 33; r <= 51; r += 2) {
+    EXPECT_TRUE(cf32.TestBit(r)) << "odd -mfp32 FPR " << r;
+  }
+  for (int r = 32; r <= 50; r += 2) {
+    EXPECT_FALSE(cf32.TestBit(r)) << "even -mfp32 FPR " << r;
+  }
+  for (int r = 64; r <= 67; ++r) {
+    EXPECT_TRUE(cf32.TestBit(r)) << "MD/FPSW reg " << r;
+  }
+  EXPECT_FALSE(cf32.TestBit(2));
+  EXPECT_FALSE(cf32.TestBit(8));
+
+  // Negative (`caller_saves = false`): `init_caller_save()` does not run
+  // (`toplev.c:2030-2031`), so `call_fixed_reg_set == fixed_reg_set`.
+  MipsTargetConfig fp32_no_csave = fp32_csave;
+  fp32_no_csave.caller_saves = false;
+  EXPECT_EQ(CallFixedRegSet(fp32_no_csave), FixedRegSet(fp32_no_csave));
+
+  // Negative (`-mfp64`, `caller_saves = true`): odd FPRs are directly savable
+  // under `-mfp64`, while `HI`/`LO`/`HILO`/`FPSW` remain call-fixed.
+  MipsTargetConfig fp64_csave = fp32_csave;
+  fp64_csave.float_64bit = true;
+  const HardRegSet cf64 = CallFixedRegSet(fp64_csave);
+  for (int r = 33; r <= 51; r += 2) {
+    EXPECT_FALSE(cf64.TestBit(r)) << "odd -mfp64 FPR " << r;
+  }
+  for (int r = 64; r <= 67; ++r) {
+    EXPECT_TRUE(cf64.TestBit(r)) << "MD/FPSW reg " << r;
+  }
+}
+
+TEST(MipsRegAllocCommonTest, MatchDupOperandsNotDoubleCountedInReadCounts) {
+  const MipsTargetConfig cfg32 =
+      ExtractMipsTargetConfig(ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2"}}));
+
+  // Positive 1 (`regclass.c:839-908`, `config/mips/mips.md:1285-1369`):
+  // `divmodsi4` / `udivmodsi4` repeat `(match_dup 1)` and `(match_dup 2)` in
+  // the second `SET`, so `r72` and `r73` are each read ONCE (`total_read_count
+  // == 1`), preserving `CLASS_LIKELY_SPILLED_P` single-MD detection when `r72`
+  // came from a single-MD output (`mulsi3_internal`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 6 a2))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 74) (div:SI (reg:SI 72) (reg:SI 73))) "
+        "(set (reg:SI 75) (mod:SI (reg:SI 72) (reg:SI 73))) "
+        "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+    const MipsCfgRegAllocSummary sum = AnalyzeCfgForMipsRegAlloc(cfg, cfg, cfg32);
+    ASSERT_TRUE(sum.pseudo_summaries.contains(72));
+    ASSERT_TRUE(sum.pseudo_summaries.contains(73));
+    EXPECT_EQ(sum.pseudo_summaries.at(72).total_read_count, 1);
+    EXPECT_EQ(sum.pseudo_summaries.at(73).total_read_count, 1);
+  }
+
+  // Positive 2 (`config/mips/mips.md:1082-1151`): `madsi` uses `(match_dup 0)`
+  // for the accumulator `r76`, so `r76` is not counted as an extra read.
+  {
+    absl::btree_set<int> used, defs, mem_addr;
+    absl::btree_map<int, int> read_counts;
+    CollectInsnElementUsesAndDefs(
+        MustParsePattern(
+            "(parallel[ (set (reg:SI 76) (plus:SI (mult:SI (reg:SI 72) (reg:SI 73)) (reg:SI 76))) "
+            "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )"),
+        &used, &defs, &read_counts, &mem_addr);
+    EXPECT_EQ(read_counts[72], 1);
+    EXPECT_EQ(read_counts[73], 1);
+    EXPECT_EQ(read_counts[76], 0);
+    EXPECT_TRUE(defs.contains(76));
+  }
+
+  // Negative: a multi-`SET` `PARALLEL` that is NOT `divmod`/`udivmod` (distinct
+  // operators reading `r72` in both arms) counts both reads (`read_counts[72] == 2`).
+  {
+    absl::btree_set<int> used, defs, mem_addr;
+    absl::btree_map<int, int> read_counts;
+    CollectInsnElementUsesAndDefs(
+        MustParsePattern("(parallel[ (set (reg:SI 74) (plus:SI (reg:SI 72) (reg:SI 73))) "
+                         "(set (reg:SI 75) (minus:SI (reg:SI 72) (reg:SI 73))) ] )"),
+        &used, &defs, &read_counts, &mem_addr);
+    EXPECT_EQ(read_counts[72], 2);
+    EXPECT_EQ(read_counts[73], 2);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

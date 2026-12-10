@@ -132,7 +132,6 @@ extern rtx_def* recog_operand[];
 extern const int insn_n_operands[];
 extern int (*const insn_operand_predicate[][10])();
 void allocate_for_life_analysis();
-void regclass_init();
 void regclass(rtx_def* f, int nregs);
 int reg_preferred_class(int regno);
 int reg_alternate_class(int regno);
@@ -3778,6 +3777,38 @@ void SetHardRegBit(GccHardRegSet set, int regno) {
   }
 }
 
+// Mirrors `reorg.c:2512-2541` (`mark_target_live_regs`) after
+// `reload1.c:2309-2326` (`alter_reg`): project every live renumbered pseudo
+// register `i` in `basic_block_live_at_start[b]` onto its allocated hard
+// register span `[hr, hr + HARD_REGNO_NREGS(hr, mode))`
+// (`config/mips/mips.h:1255-1258`) while leaving pseudo bit `i` untouched.
+void ProjectRenumberedPseudosIntoBasicBlockLiveAtStart() {
+  if (basic_block_live_at_start == nullptr || reg_renumber == nullptr || regno_reg_rtx == nullptr ||
+      regset_size <= 0 || n_basic_blocks <= 0 || max_regno <= kFirstPseudoRegister) {
+    return;
+  }
+  for (int b = 0; b < n_basic_blocks; ++b) {
+    auto* words = reinterpret_cast<uint32_t*>(basic_block_live_at_start[b]);
+    if (words == nullptr) {
+      continue;
+    }
+    for (int i = kFirstPseudoRegister; i < max_regno && (i / 32) < regset_size; ++i) {
+      if ((words[i / 32] & (uint32_t{1} << (i % 32))) == 0u) {
+        continue;
+      }
+      if (reg_renumber[i] >= 0 && reg_renumber[i] < kFirstPseudoRegister &&
+          regno_reg_rtx[i] != nullptr && regno_reg_rtx[i]->code == kReg) {
+        const int hr = reg_renumber[i];
+        const int nregs = MipsHardRegnoNregs(hr, static_cast<int>(regno_reg_rtx[i]->mode));
+        const int limit = std::min(hr + nregs, kFirstPseudoRegister);
+        for (int j = hr; j < limit && (j / 32) < regset_size; ++j) {
+          words[j / 32] |= (uint32_t{1} << (j % 32));
+        }
+      }
+    }
+  }
+}
+
 // Initializes all `global.c` static tables read by `reload(..., /*global=*/1, ...)`
 // (`retry_global_alloc`, `find_reg`, `mark_elimination`) using heap-allocated
 // buffers so `RunReload(first, 1)` never dereferences dangling `alloca` frames
@@ -4294,7 +4325,8 @@ void FunctionHooks::RunCombineInstructions(Rtx first, int nregs) {
   // 1782-1791`, preserve `flow_analysis`'s exact multi-word `reg_n_sets`
   // across the harness-only `reg_scan` call when `flow_analysis` has run.
   std::vector<short> saved_reg_n_sets;
-  if (has_existing_log_links && reg_n_sets != nullptr && prev_max_reg > 0) {
+  if ((has_existing_log_links || reg_n_deaths != nullptr) && reg_n_sets != nullptr &&
+      prev_max_reg > 0) {
     saved_reg_n_sets.assign(reg_n_sets, reg_n_sets + prev_max_reg);
   }
   restore_reg_data(head);
@@ -4331,7 +4363,6 @@ void FunctionHooks::ExecuteCombinePassGranular(Rtx first, int nregs) {
     return;
   }
   const int prev_max_reg = max_reg_num();
-  const SavedFlowState saved_flow = CaptureExistingFlowState(head);
   bool has_existing_log_links = false;
   for (Rtx insn = head; insn != nullptr; insn = insn->fld[2].rtx) {
     if ((insn->code == kInsn || insn->code == kJumpInsn || insn->code == kCallInsn) &&
@@ -4344,7 +4375,8 @@ void FunctionHooks::ExecuteCombinePassGranular(Rtx first, int nregs) {
   // 1782-1791`, preserve `flow_analysis`'s exact multi-word `reg_n_sets`
   // across the harness-only `reg_scan` call when `flow_analysis` has run.
   std::vector<short> saved_reg_n_sets;
-  if (has_existing_log_links && reg_n_sets != nullptr && prev_max_reg > 0) {
+  if ((has_existing_log_links || reg_n_deaths != nullptr) && reg_n_sets != nullptr &&
+      prev_max_reg > 0) {
     saved_reg_n_sets.assign(reg_n_sets, reg_n_sets + prev_max_reg);
   }
   restore_reg_data(head);
@@ -4357,6 +4389,7 @@ void FunctionHooks::ExecuteCombinePassGranular(Rtx first, int nregs) {
                 static_cast<size_t>(restore_count) * sizeof(short));
   }
   if (!has_existing_log_links) {
+    const SavedFlowState saved_flow = CaptureExistingFlowState(head);
     StripFlowGeneratedNotes(head);
     flow_analysis(head, num_regs, nullptr);
     RestoreExistingFlowState(saved_flow);
@@ -4423,6 +4456,11 @@ void FunctionHooks::ExecuteCombinePassGranular(Rtx first, int nregs) {
   }
 
   nonzero_sign_valid = 1;
+  // Mirror `combine.c:548-563`: maintain `this_basic_block` so
+  // `distribute_links` (`combine.c:11041-11044`), `distribute_notes`
+  // (`combine.c:10844-10845`), and `try_combine` (`combine.c:1970-1972`,
+  // `2141-2143`) never walk across basic-block boundaries.
+  this_basic_block = -1;
   label_tick = 1;
   last_call_cuid = 0;
   mem_last_set = 0;
@@ -4430,6 +4468,10 @@ void FunctionHooks::ExecuteCombinePassGranular(Rtx first, int nregs) {
 
   for (Rtx insn = head, next = nullptr; insn != nullptr; insn = next ? next : insn->fld[2].rtx) {
     next = nullptr;
+    if (this_basic_block + 1 < n_basic_blocks && basic_block_head != nullptr &&
+        basic_block_head[this_basic_block + 1] == insn) {
+      ++this_basic_block;
+    }
     if (insn->code == kCodeLabel) {
       ++label_tick;
     } else if (insn->code == kInsn || insn->code == kCallInsn || insn->code == kJumpInsn) {
@@ -4460,11 +4502,14 @@ void FunctionHooks::ExecuteCombinePassGranular(Rtx first, int nregs) {
         }
       }
 
-      record_dead_and_set_regs(insn);
+      if (insn->code != kNote) {
+        record_dead_and_set_regs(insn);
+      }
     retry:;
     }
   }
 
+  nonzero_sign_valid = 0;
   in_combine_pass_ = false;
 }
 
@@ -5862,9 +5907,13 @@ void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize
 
   // Re-initialize target-flag-dependent `word_mode`/`ptr_mode`, register modes,
   // optabs, expmed costs, direct load/store tables, and caller-save templates
-  // (`toplev.c:compile_file`) whenever the active target/ABI configuration
-  // changes, keeping all four GCC obstacks pointed at `permanent_obstack` and
-  // preserving active `emit-rtl.c` sequence/UID state and `reload_completed`.
+  // (`toplev.c:2021, 2030-2031`, `compile_file`), keeping all four GCC obstacks
+  // pointed at `permanent_obstack` and preserving active `emit-rtl.c`
+  // sequence/UID state and `reload_completed`. Because `init_regs()` ->
+  // `init_reg_sets_1()` (`regclass.c:376-393`) unconditionally resets
+  // `call_fixed_regs` and `call_fixed_reg_set` back to `fixed_regs`,
+  // `init_caller_save()` (`caller-save.c:98-209`) must also run on backend
+  // cache hits whenever `flag_caller_saves != 0`.
   word_mode = (target_flags & 0x2000) != 0 ? kDiMode : kSiMode;
   ptr_mode = (target_flags & 0x0002) != 0 ? kDiMode : kSiMode;
   init_regs();
@@ -5872,10 +5921,9 @@ void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize
   static std::tuple<int, int, int, int, int> cached_backend_key{};
   const auto cur_backend_key =
       std::make_tuple(target_flags, mips_isa, mips_cpu, optimize > 0 ? 1 : 0, flag_caller_saves);
-  if (add_optab != nullptr && (!has_cached_backend_init || cur_backend_key != cached_backend_key)) {
-    has_cached_backend_init = true;
-    cached_backend_key = cur_backend_key;
-
+  const bool need_backend_reinit =
+      !has_cached_backend_init || cur_backend_key != cached_backend_key;
+  if (add_optab != nullptr && (need_backend_reinit || flag_caller_saves != 0)) {
     GccObstack* const saved_current_obstack = current_obstack;
     GccObstack* const saved_saveable_obstack = saveable_obstack;
     GccObstack* const saved_rtl_obstack = rtl_obstack;
@@ -5890,49 +5938,56 @@ void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize
     save_emit_status(saved_emit_status);
     reload_completed = 0;
 
-    const int code_for_nothing = add_optab->handlers[kVoidMode].insn_code;
-    for (GccOptab* tab :
-         {add_optab,        sub_optab,        smul_optab, smul_highpart_optab, umul_highpart_optab,
-          smul_widen_optab, umul_widen_optab, sdiv_optab, sdivmod_optab,       udiv_optab,
-          udivmod_optab,    smod_optab,       umod_optab, flodiv_optab,        ftrunc_optab,
-          and_optab,        ior_optab,        xor_optab,  ashl_optab,          lshr_optab,
-          ashr_optab,       rotl_optab,       rotr_optab, smin_optab,          smax_optab,
-          umin_optab,       umax_optab,       mov_optab,  movstrict_optab,     neg_optab,
-          abs_optab,        one_cmpl_optab,   ffs_optab,  sqrt_optab,          sin_optab,
-          cos_optab,        cmp_optab,        ucmp_optab, tst_optab,           strlen_optab}) {
-      if (tab != nullptr) {
-        for (int m = 0; m < kNumMachineModes; ++m) {
-          tab->handlers[m].insn_code = code_for_nothing;
+    if (need_backend_reinit) {
+      has_cached_backend_init = true;
+      cached_backend_key = cur_backend_key;
+
+      const int code_for_nothing = add_optab->handlers[kVoidMode].insn_code;
+      for (GccOptab* tab :
+           {add_optab,           sub_optab,        smul_optab,       smul_highpart_optab,
+            umul_highpart_optab, smul_widen_optab, umul_widen_optab, sdiv_optab,
+            sdivmod_optab,       udiv_optab,       udivmod_optab,    smod_optab,
+            umod_optab,          flodiv_optab,     ftrunc_optab,     and_optab,
+            ior_optab,           xor_optab,        ashl_optab,       lshr_optab,
+            ashr_optab,          rotl_optab,       rotr_optab,       smin_optab,
+            smax_optab,          umin_optab,       umax_optab,       mov_optab,
+            movstrict_optab,     neg_optab,        abs_optab,        one_cmpl_optab,
+            ffs_optab,           sqrt_optab,       sin_optab,        cos_optab,
+            cmp_optab,           ucmp_optab,       tst_optab,        strlen_optab}) {
+        if (tab != nullptr) {
+          for (int m = 0; m < kNumMachineModes; ++m) {
+            tab->handlers[m].insn_code = code_for_nothing;
+          }
         }
       }
-    }
-    for (int m1 = 0; m1 < kNumMachineModes; ++m1) {
-      movstr_optab[m1] = code_for_nothing;
-      reload_in_optab[m1] = code_for_nothing;
-      reload_out_optab[m1] = code_for_nothing;
-      movcc_gen_code[m1] = code_for_nothing;
-      for (int m2 = 0; m2 < kNumMachineModes; ++m2) {
-        for (int u = 0; u < 2; ++u) {
-          extendtab[m1][m2][u] = code_for_nothing;
-          fixtab[m1][m2][u] = code_for_nothing;
-          fixtrunctab[m1][m2][u] = code_for_nothing;
-          floattab[m1][m2][u] = code_for_nothing;
+      for (int m1 = 0; m1 < kNumMachineModes; ++m1) {
+        movstr_optab[m1] = code_for_nothing;
+        reload_in_optab[m1] = code_for_nothing;
+        reload_out_optab[m1] = code_for_nothing;
+        movcc_gen_code[m1] = code_for_nothing;
+        for (int m2 = 0; m2 < kNumMachineModes; ++m2) {
+          for (int u = 0; u < 2; ++u) {
+            extendtab[m1][m2][u] = code_for_nothing;
+            fixtab[m1][m2][u] = code_for_nothing;
+            fixtrunctab[m1][m2][u] = code_for_nothing;
+            floattab[m1][m2][u] = code_for_nothing;
+          }
         }
       }
-    }
-    for (int c = 0; c < kNumRtxCode; ++c) {
-      setcc_gen_code[c] = code_for_nothing;
-      bcc_gen_fctn[c] = nullptr;
-    }
-    init_all_optabs();
-    for (int m1 = 0; m1 < kNumMachineModes; ++m1) {
-      for (int m2 = 0; m2 < kNumMachineModes; ++m2) {
-        fixtrunctab[m1][m2][1] = fixtrunctab[m1][m2][0];
+      for (int c = 0; c < kNumRtxCode; ++c) {
+        setcc_gen_code[c] = code_for_nothing;
+        bcc_gen_fctn[c] = nullptr;
       }
+      init_all_optabs();
+      for (int m1 = 0; m1 < kNumMachineModes; ++m1) {
+        for (int m2 = 0; m2 < kNumMachineModes; ++m2) {
+          fixtrunctab[m1][m2][1] = fixtrunctab[m1][m2][0];
+        }
+      }
+      init_mov_optab();
+      init_expmed();
+      init_expr_once();
     }
-    init_mov_optab();
-    init_expmed();
-    init_expr_once();
     if (flag_caller_saves != 0) {
       init_caller_save();
     }
@@ -7478,6 +7533,7 @@ SubfunctionBoundarySnapshot FunctionHooks::ExecuteSubfunctionBoundary(
         for (int regno : regnos) {
           RunAlterReg(regno, -1);
         }
+        ProjectRenumberedPseudosIntoBasicBlockLiveAtStart();
       }
       snap.post_state = ctx_->DematerializeToCfg(ctx_->GetInsns(), RtlPassKind::kGreg);
       break;

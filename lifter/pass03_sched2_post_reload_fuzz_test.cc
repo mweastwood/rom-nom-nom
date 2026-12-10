@@ -840,18 +840,38 @@ size_t FindHeadInsertionIndex(const RtlBasicBlock& blk) {
 }
 
 // Finds a safe tail insertion index in `blk` (strictly before trailing
-// terminators / return-value `(use ...)` / `REG_LIBCALL` spans).
+// terminators / return-value `(use ...)` / `REG_LIBCALL` spans / trailing notes
+// so real instructions are never split across `NOTE_INSN_LOOP_BEG`/`END`, which
+// triggers GCC 2.7.2's `sched.c:3118-3137` `reemit_notes` linked-list cycle bug
+// when a post-note insn is scheduled ahead of a pre-note insn).
 std::optional<size_t> FindSafeTailInsertionIndex(const RtlBasicBlock& blk) {
   const size_t head = FindHeadInsertionIndex(blk);
+  size_t tail_end = blk.instructions.size();
+  while (tail_end > head) {
+    auto parsed = ParsePatternAndNotes(blk.instructions[tail_end - 1]);
+    if (!parsed.ok() || IsCodeLabelOrNote(parsed->pattern)) {
+      --tail_end;
+      continue;
+    }
+    break;
+  }
   int libcall_depth = 0;
   std::optional<size_t> best;
-  for (size_t i = head; i < blk.instructions.size(); ++i) {
+  for (size_t i = head; i < tail_end; ++i) {
     auto parsed = ParsePatternAndNotes(blk.instructions[i]);
     if (!parsed.ok()) {
       continue;
     }
+    auto is_loop_boundary_note = [](const RtlExpr& pat) {
+      if (pat.op != RtlOp::kNote) return false;
+      for (const auto& item : pat.generic_items) {
+        if (item.text == "NOTE_INSN_LOOP_BEG" || item.text == "NOTE_INSN_LOOP_END") return true;
+      }
+      return pat.str_val == "NOTE_INSN_LOOP_BEG" || pat.str_val == "NOTE_INSN_LOOP_END";
+    };
     if (libcall_depth == 0 &&
-        (IsBlockJumpOrTerminator(parsed->pattern) || IsReturnValueUseInsn(parsed->pattern))) {
+        (IsBlockJumpOrTerminator(parsed->pattern) || IsReturnValueUseInsn(parsed->pattern) ||
+         (i > head && is_loop_boundary_note(parsed->pattern)))) {
       return i;
     }
     if (libcall_depth == 0) {
@@ -1994,6 +2014,29 @@ TEST(Pass03Sched2PostReloadFuzzCoverageTest, ExercisesAllSeedPoolsProfilesAndMut
     EXPECT_TRUE(hooks.ValidateMaterializedInsnsRecognizable(&bad_insn))
         << "Mutation family " << MutationFamilyName(static_cast<MutationFamily>(f))
         << " emitted unrecognized RTL: " << bad_insn;
+  }
+
+  // Regression (`sched.c:2264-2268, 3025-3061, 3118-3137, 3223`):
+  // `FindSafeTailInsertionIndex` must insert BEFORE trailing loop notes so
+  // `reemit_notes` cannot cycle `PREV_INSN`, and before a terminator on a
+  // normal note-free block.
+  {
+    RtlBasicBlock loop_tail_blk;
+    loop_tail_blk.AddPatternOnly("(set (reg:SI 8 t0) (const_int 1))");
+    loop_tail_blk.AddPatternOnly("(note NOTE_INSN_LOOP_BEG)");
+    loop_tail_blk.AddPatternOnly("(note NOTE_INSN_LOOP_CONT)");
+    EXPECT_EQ(FindSafeTailInsertionIndex(loop_tail_blk), 1u);
+
+    RtlBasicBlock interior_note_blk;
+    interior_note_blk.AddPatternOnly("(set (reg:SI 8 t0) (const_int 1))");
+    interior_note_blk.AddPatternOnly("(note NOTE_INSN_LOOP_END)");
+    interior_note_blk.AddPatternOnly("(set (pc) (label_ref L0))");
+    EXPECT_EQ(FindSafeTailInsertionIndex(interior_note_blk), 1u);
+
+    RtlBasicBlock plain_blk;
+    plain_blk.AddPatternOnly("(set (reg:SI 8 t0) (const_int 1))");
+    plain_blk.AddPatternOnly("(set (pc) (label_ref L0))");
+    EXPECT_EQ(FindSafeTailInsertionIndex(plain_blk), 1u);
   }
 }
 

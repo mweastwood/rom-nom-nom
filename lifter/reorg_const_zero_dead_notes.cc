@@ -984,10 +984,28 @@ void ResolveSingleInsnConstZeroDeadNotes(
   // Invert `reorg.c:2282-2306` (`update_reg_dead_notes`): any excess
   // `(REG_DEAD (const_int 0))` notes were moved onto `trial` from an
   // intervening instruction `j > i` between `trial` and `delayed_insn`.
+  // Never cross past a `CALL_INSN` or control-transfer instruction into
+  // subsequent instructions beyond `delayed_insn`.
   size_t excess = (num_const_zero > candidates.size()) ? (num_const_zero - candidates.size()) : 0;
   for (size_t j = i + 1; excess > 0 && j + 1 < block_sums->size(); ++j) {
     InsnSummary& jsum = (*block_sums)[j];
-    if (!jsum.valid || jsum.is_sequence) {
+    if (!jsum.valid) {
+      continue;
+    }
+    if (jsum.is_sequence) {
+      if (jsum.is_call_seq) {
+        break;
+      }
+      if (!jsum.top_pn.pattern.children.empty()) {
+        const RtlExpr& head_wrap = jsum.top_pn.pattern.children[0];
+        if (head_wrap.op == RtlOp::kJumpInsn) {
+          break;
+        }
+        auto head_pn = RtlPatternAndNotes::FromSequenceSubInsn(head_wrap);
+        if (head_pn.ok() && IsControlTransferPattern(head_pn->pattern)) {
+          break;
+        }
+      }
       continue;
     }
     const bool is_use_insn = (jsum.top_pn.pattern.op == RtlOp::kUse);
@@ -1015,6 +1033,9 @@ void ResolveSingleInsnConstZeroDeadNotes(
       } else {
         ++r;
       }
+    }
+    if (jsum.single.is_call || IsControlTransferPattern(jsum.top_pn.pattern)) {
+      break;
     }
   }
 
@@ -1091,7 +1112,11 @@ void UpgradeResolvedSpillSlotDeadNotes(RtlControlFlowGraph* cfg, const Compilati
     }
   }
   const PostReloadFrameSlotClassification frame_slots =
-      ClassifyPostReloadFrameSlots(*cfg, parsed_blocks, post_df.gp64, post_df.fp64);
+      ClassifyPostReloadFrameSlots(*cfg, parsed_blocks, post_df.gp64, post_df.fp64,
+                                   PostReloadFrameSlotOptions{
+                                       .allow_write_only_inherited_output_reloads =
+                                           (ParseProfileForConstZero(profile).opt_level > 0),
+                                   });
   if (frame_slots.proven_reload_spill_offsets.empty()) {
     return;
   }

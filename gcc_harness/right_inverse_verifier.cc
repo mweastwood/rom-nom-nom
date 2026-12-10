@@ -1853,15 +1853,12 @@ RightInverseResult RightInverseVerifier::VerifyAlterRegRightInverse(
 RightInverseResult RightInverseVerifier::VerifyReloadRightInverse(
     const RtlControlFlowGraph& reload_cfg_x) const {
   const CompilationProfile profile = hooks_->ActiveCompilationProfile();
-  absl::flat_hash_map<int, int> pre_renumber;
   return VerifyRtlPassRightInverse(
       reload_cfg_x,
-      [this, &profile, &pre_renumber](const RtlControlFlowGraph& x) {
-        RtlControlFlowGraph lifted_y = inverses_->InvertReload(x, profile);
-        pre_renumber = lifted_y.sideband.reg_renumber;
-        return lifted_y;
+      [this, &profile](const RtlControlFlowGraph& x) {
+        return inverses_->InvertReload(x, profile);
       },
-      [&profile, &pre_renumber](GccContext* ctx, FunctionHooks* hooks) {
+      [&profile](GccContext* ctx, FunctionHooks* hooks) {
         // Preserve `regno_pointer_flag` across harness-only `restore_reg_data`
         // calls inside `RunReload`: in real GCC (`toplev.c:3075-3084`), `reload`
         // never invokes `restore_reg_data` or mutates `regno_pointer_flag`.
@@ -1874,11 +1871,16 @@ RightInverseResult RightInverseVerifier::VerifyReloadRightInverse(
         Rtx head = ctx->GetInsns();
         if (head != nullptr) {
           hooks->RunReload(head, /*global=*/profile.optimize_level > 0 ? 1 : 0);
-          for (const auto& [regno, hard_reg] : pre_renumber) {
-            if (regno >= kMipsFirstPseudoRegister && hard_reg >= 0 && regno < max_regno &&
-                reg_renumber != nullptr && reg_renumber[regno] >= 0 && regno_reg_rtx != nullptr &&
-                regno_reg_rtx[regno] != nullptr && regno_reg_rtx[regno]->code == kReg) {
-              regno_reg_rtx[regno]->fld[0].rtint = regno;
+          // Match `SubfunctionId::kReload` (`gcc_harness/function_hooks.cc:7464-7471`):
+          // restore pseudo register numbers on all post-reload allocated pseudos
+          // (including initially unallocated pseudos reassigned by
+          // `delete_output_reload` at `reload1.c:6970-6974` via `alter_reg`).
+          if (reg_renumber != nullptr && regno_reg_rtx != nullptr) {
+            for (int regno = kMipsFirstPseudoRegister; regno < max_regno; ++regno) {
+              if (reg_renumber[regno] >= 0 && regno_reg_rtx[regno] != nullptr &&
+                  regno_reg_rtx[regno]->code == kReg) {
+                regno_reg_rtx[regno]->fld[0].rtint = regno;
+              }
             }
           }
         }

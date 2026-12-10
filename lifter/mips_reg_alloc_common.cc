@@ -324,6 +324,32 @@ HardRegSet CallUsedRegSet(const MipsTargetConfig& cfg) {
   return s;
 }
 
+HardRegSet CallFixedRegSet(const MipsTargetConfig& cfg) {
+  // Mirrors `regclass.c:376-393` (`init_reg_sets_1`: initializes
+  // `call_fixed_regs` from `fixed_regs`) followed by `toplev.c:2030-2031` ->
+  // `caller-save.c:98-209` (`init_caller_save`). When `flag_caller_saves` is
+  // active:
+  //   - Odd `-mfp32` caller-saved FPRs (`33, 35, ..., 51`) fail
+  //     `choose_hard_reg_mode(r, 1)` (`HARD_REGNO_MODE_OK == 0`,
+  //     `caller-save.c:116-121`).
+  //   - `HI`/`LO`/`HILO` (`64..66`) have no direct register<->memory `movsi`/
+  //     `movdi` constraint in `config/mips/mips.md` (`caller-save.c:186-203`).
+  // (`FPSW = 67` is already set in `FixedRegSet(cfg)`.)
+  HardRegSet s = FixedRegSet(cfg);
+  if (!cfg.caller_saves) {
+    return s;
+  }
+  if (!cfg.soft_float && !cfg.float_64bit) {
+    for (int r = 33; r <= 51; r += 2) {
+      s.SetBit(r);
+    }
+  }
+  s.SetBit(kHiRegnum);
+  s.SetBit(kLoRegnum);
+  s.SetBit(kHiloRegnum);
+  return s;
+}
+
 HardRegSet EliminableRegSet() {
   HardRegSet s;
   s.SetBit(kArgPointerRegnum);
@@ -592,6 +618,21 @@ void CollectInsnElementUsesAndDefs(const RtlExpr& elem, absl::btree_set<int>* us
       CollectUsedPseudoRegsInExpr(dst, false, used_pseudos, read_counts, mem_addr_pseudos);
     }
 
+    // Mirrors `regclass.c:839-908` + `config/mips/mips.md:1082-1151`
+    // (`madsi`/`maddi`/`maddi_64bit`/`umaddi`/`umaddi_64bit`): operand 0 has
+    // constraint `"+l"`/`"+x"`/`"+a"` and its RHS accumulator is `(match_dup 0)`,
+    // which `regclass()` skips when summing `0..noperands-1` operand costs.
+    if (elem.op == RtlOp::kSet && elem.children.size() == 2 && dst.op == RtlOp::kReg &&
+        !dst.IsArgPointerReg() && dst.RegNo() >= kFirstPseudoRegister &&
+        elem.children[1].op == RtlOp::kPlus && elem.children[1].children.size() == 2 &&
+        elem.children[1].children[0].op == RtlOp::kMult && elem.children[1].children[1] == dst) {
+      CollectUsedPseudoRegsInExpr(elem.children[1].children[0], false, used_pseudos, read_counts,
+                                  mem_addr_pseudos);
+      CollectUsedPseudoRegsInExpr(elem.children[1].children[1], false, used_pseudos,
+                                  /*read_counts=*/nullptr, mem_addr_pseudos);
+      return;
+    }
+
     for (size_t i = 1; i < elem.children.size(); ++i) {
       CollectUsedPseudoRegsInExpr(elem.children[i], false, used_pseudos, read_counts,
                                   mem_addr_pseudos);
@@ -600,9 +641,30 @@ void CollectInsnElementUsesAndDefs(const RtlExpr& elem, absl::btree_set<int>* us
   }
 
   if (elem.op == RtlOp::kParallel) {
+    // Mirrors `regclass.c:839-908` + `config/mips/mips.md:1285-1369`
+    // (`divmodsi4`/`divmoddi4`/`udivmodsi4`/`udivmoddi4`): the second `SET`'s
+    // `(mod/umod (match_dup 1) (match_dup 2))` duplicates operands 1 and 2 of
+    // the sibling `(div/udiv op1 op2)` `SET` and must not double-count
+    // `read_counts`.
+    const RtlExpr* div_src = nullptr;
     for (const RtlExpr& sub : elem.children) {
-      CollectInsnElementUsesAndDefs(sub, used_pseudos, defined_pseudos, read_counts,
-                                    mem_addr_pseudos);
+      if (sub.op == RtlOp::kSet && sub.children.size() == 2 &&
+          (sub.children[1].op == RtlOp::kDiv || sub.children[1].op == RtlOp::kUdiv) &&
+          sub.children[1].children.size() == 2) {
+        div_src = &sub.children[1];
+        break;
+      }
+    }
+    for (const RtlExpr& sub : elem.children) {
+      const bool is_dup_mod_set =
+          div_src != nullptr && sub.op == RtlOp::kSet && sub.children.size() == 2 &&
+          sub.children[1].children.size() == 2 && sub.children[1].mode == div_src->mode &&
+          ((div_src->op == RtlOp::kDiv && sub.children[1].op == RtlOp::kMod) ||
+           (div_src->op == RtlOp::kUdiv && sub.children[1].op == RtlOp::kUmod)) &&
+          sub.children[1].children[0] == div_src->children[0] &&
+          sub.children[1].children[1] == div_src->children[1];
+      CollectInsnElementUsesAndDefs(sub, used_pseudos, defined_pseudos,
+                                    is_dup_mod_set ? nullptr : read_counts, mem_addr_pseudos);
     }
     return;
   }
@@ -2284,10 +2346,21 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
       CollectInsnElementUsesAndDefs(parsed->pattern, &insn_used_pseudos, &insn_defined_pseudos,
                                     &insn_read_counts, &insn_mem_addr_pseudos);
 
+      // Mirrors `regclass.c:736-743`: `USE`, `CLOBBER`, `ASM_INPUT`, `ADDR_VEC`,
+      // and `ADDR_DIFF_VEC` patterns are skipped by `regclass()`, leaving pseudos
+      // referenced solely by them with zero costs across all register classes.
+      const bool counted_by_regclass =
+          parsed->pattern.op != RtlOp::kUse && parsed->pattern.op != RtlOp::kClobber &&
+          parsed->pattern.op != RtlOp::kAsmInput && parsed->pattern.op != RtlOp::kAddrVec &&
+          parsed->pattern.op != RtlOp::kAddrDiffVec;
+
       for (int regno : insn_used_pseudos) {
         PseudoLivenessSummary& summary = res.pseudo_summaries[regno];
         summary.blocks_referenced.insert(b);
         summary.total_read_count += insn_read_counts[regno];
+        if (counted_by_regclass) {
+          summary.has_regclass_insn_ref = true;
+        }
         if (insn_mem_addr_pseudos.contains(regno)) {
           summary.used_in_mem_address = true;
         }
@@ -2300,6 +2373,9 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
         PseudoLivenessSummary& summary = res.pseudo_summaries[regno];
         summary.blocks_referenced.insert(b);
         summary.has_set_in_block = true;
+        if (counted_by_regclass) {
+          summary.has_regclass_insn_ref = true;
+        }
         ++summary.def_count_in_block;
         ++summary.total_def_count;
         summary.def_insn_idx = i;

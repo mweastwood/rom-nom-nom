@@ -795,5 +795,640 @@ TEST(PostReloadNoopMoveModelTest, PreScheduleCallReturnNoopMoveIsIdempotentForNo
   }
 }
 
+TEST(PostReloadNoopMoveModelTest, LargeFramePrologueSetupIsSkippedForMutatedEntryArgSelfMove) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto build_cfg = [](bool mutate_a0_in_loop, bool include_large_frame_prologue) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = include_large_frame_prologue ? 36064 : 0;
+    cfg.sideband.saved_fpr_regnos =
+        include_large_frame_prologue ? std::vector<int>{52} : std::vector<int>{};
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}},
+        {1, {4, 5, 29, 31, 44, 45}},
+        {2, {29, 31, 44, 45}},
+    };
+    if (!include_large_frame_prologue) {
+      cfg.sideband.basic_block_live_at_start[1].insert(12);
+    }
+    cfg.rpo_blocks.resize(3);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    if (include_large_frame_prologue) {
+      b0.AddPatternOnly("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36064)))");
+      b0.AddPatternOnly("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))");
+      b0.AddPatternOnly(
+          "(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp))) "
+          "(expr_list:REG_DEAD (reg:SI 12 t4) (nil))");
+      b0.AddPatternOnly(
+          "(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -48))) (reg:DF 52 $f20)) "
+          "(expr_list:REG_DEAD (reg:SI 13 t5) (nil))");
+    } else {
+      // Non-prologue user `ori $12, $0, 36064` without `subu $sp, $sp, $12`,
+      // live into `B1`.
+      b0.AddPatternOnly("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36064)))");
+    }
+    b0.AddPatternOnly("(set (reg:DF 44 $f12) (mem/u:DF (reg:SI 4 a0)))");
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0, 1};
+    b1.successors = {1, 2};
+    b1.AddPatternOnly("(set (reg:DF 32 $f0) (mem:DF (reg:SI 4 a0)))");
+    b1.AddPatternOnly(
+        "(set (reg:DF 44 $f12) (plus:DF (reg:DF 44 $f12) (reg:DF 32 $f0))) "
+        "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))");
+    if (mutate_a0_in_loop) {
+      b1.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 8)))");
+    }
+    b1.AddPatternOnly(include_large_frame_prologue
+                          ? "(set (reg:SI 2 v0) (lt:SI (reg:SI 3 v1) (reg:SI 5 a1)))"
+                          : "(set (reg:SI 2 v0) (lt:SI (reg:SI 12 t4) (reg:SI 5 a1)))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 2 v0) (const_int 0)) (label_ref L1) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.predecessors = {1};
+    b2.AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (reg:DF 44 $f12)) (expr_list:REG_DEAD (reg:DF 44 $f12) (nil))");
+    b2.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    return cfg;
+  };
+
+  // Positive (`config/mips/mips.c:4614-4821, 5022-5053`): with a large-frame
+  // `ori $12; subu $sp, $sp, $12; addu $13, $12, $sp; s.d $f20, -48($13)`
+  // prologue and loop-mutated `$a0`, `$a0` is predicted and its self-move is
+  // inserted strictly AFTER the prologue save (index 4), not before `$12`.
+  {
+    RtlControlFlowGraph pos =
+        build_cfg(/*mutate_a0_in_loop=*/true, /*include_large_frame_prologue=*/true);
+    const std::vector<int> predicted = PredictRestoredEntryArgSelfMoveRegs(pos, o2_prof);
+    EXPECT_NE(std::find(predicted.begin(), predicted.end(), 4), predicted.end());
+    RestoreDeletedNoopMoves(&pos, o2_prof, DeletionStage::kSched2PreSchedule);
+    ASSERT_GE(pos.rpo_blocks[0].instructions.size(), 6u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[4],
+              "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))")
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: when `$a0` is NOT mutated in the loop, no `$a0` self-move is
+  // predicted or inserted.
+  {
+    RtlControlFlowGraph neg_unmutated =
+        build_cfg(/*mutate_a0_in_loop=*/false, /*include_large_frame_prologue=*/true);
+    const std::vector<int> predicted = PredictRestoredEntryArgSelfMoveRegs(neg_unmutated, o2_prof);
+    EXPECT_EQ(std::find(predicted.begin(), predicted.end(), 4), predicted.end());
+    const size_t before_n = neg_unmutated.rpo_blocks[0].instructions.size();
+    RestoreDeletedNoopMoves(&neg_unmutated, o2_prof, DeletionStage::kSched2PreSchedule);
+    EXPECT_EQ(neg_unmutated.rpo_blocks[0].instructions.size(), before_n);
+  }
+
+  // Negative 2: a user `(set $12 (ior $0 36064))` WITHOUT a matching
+  // `subu $sp, $sp, $12` is NOT treated as a large-frame prologue, so the
+  // restored `$a0` self-move goes at index 0 (ahead of the user `$12` insn).
+  {
+    RtlControlFlowGraph neg_user_t4 =
+        build_cfg(/*mutate_a0_in_loop=*/true, /*include_large_frame_prologue=*/false);
+    RestoreDeletedNoopMoves(&neg_user_t4, o2_prof, DeletionStage::kSched2PreSchedule);
+    ASSERT_GE(neg_user_t4.rpo_blocks[0].instructions.size(), 3u) << neg_user_t4.FormatSummary();
+    EXPECT_EQ(neg_user_t4.rpo_blocks[0].instructions[0],
+              "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))")
+        << neg_user_t4.FormatSummary();
+  }
+}
+
+TEST(PostReloadNoopMoveModelTest,
+     BodyStackStoresAndMutatedCalleeSavedStoresAreNotClassifiedAsPrologue) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto build_small_frame_cfg = [](bool use_minus_sp, const std::string& store_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 8, 16, 29, 31}},
+        {1, {4, 5, 29, 31}},
+        {2, {29, 31}},
+    };
+    cfg.rpo_blocks.resize(3);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly(use_minus_sp
+                          ? "(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (const_int 32)))"
+                          : "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))");
+    b0.AddPatternOnly(store_insn);
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (mem/u:SI (reg:SI 4 a0)))");
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0, 1};
+    b1.successors = {1, 2};
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (mem:SI (reg:SI 4 a0)))");
+    b1.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 4)))");
+    b1.AddPatternOnly("(set (reg:SI 2 v0) (lt:SI (reg:SI 3 v1) (reg:SI 5 a1)))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 2 v0) (const_int 0)) (label_ref L1) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.predecessors = {1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    return cfg;
+  };
+
+  // Positive (`config/mips/mips.c:5037-5041`, `mips.md:602-621`): small-frame
+  // `(minus sp +32)` followed by a genuine callee-saved store `(mem [sp+24]) = $s0`
+  // classifies both insns as prologue, inserting the restored `$a0` self-move at index 2.
+  {
+    RtlControlFlowGraph cfg = build_small_frame_cfg(
+        /*use_minus_sp=*/true,
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0))");
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 4u) << cfg.FormatSummary();
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[2],
+              "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))")
+        << cfg.FormatSummary();
+  }
+
+  // Negative 1: post-`sp`-dec body stack store of caller-saved `$a0` (`4`) or `$t0` (`8`)
+  // is NOT a callee-saved prologue save; `FindEntryBodyInsertPos` must NOT skip past it
+  // (restored `$a0` self-move is inserted at index 1, immediately after `sp -= 32`).
+  for (const std::string& body_store : {
+           std::string("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 4 a0))"),
+           std::string("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 8 t0))"),
+           std::string("(set (mem/v:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0))"),
+       }) {
+    RtlControlFlowGraph cfg = build_small_frame_cfg(/*use_minus_sp=*/false, body_store);
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 4u) << cfg.FormatSummary();
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1],
+              "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))")
+        << "Failed for body store: " << body_store << "\n"
+        << cfg.FormatSummary();
+  }
+
+  // Negative 2: a callee-saved `$s0` store AFTER a `PARALLEL` clobber of `$s0`
+  // is a body store (not prologue), so the restored `$a0` self-move lands at index 1.
+  {
+    RtlControlFlowGraph cfg = build_small_frame_cfg(
+        /*use_minus_sp=*/false,
+        "(parallel[ (set (reg:SI 3 v1) (const_int 1)) (clobber (reg:SI 16 s0)) ] )");
+    cfg.rpo_blocks[0].instructions.insert(
+        cfg.rpo_blocks[0].instructions.begin() + 2,
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0))");
+    cfg.rpo_blocks[0].rtl_insns.clear();
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 5u) << cfg.FormatSummary();
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1],
+              "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))")
+        << cfg.FormatSummary();
+  }
+}
+
+TEST(PostReloadNoopMoveModelTest,
+     SingleBlockFirstInsnMatchScratchRestoresArgSelfMoveDespitePostDeathWrite) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-G", "0", "-mips2"}};
+
+  auto build_cfg = [](bool write_a0_before_death) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 5, 6, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly(
+        "(parallel[ (set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+        "(clobber (reg:SI 2 v0)) (clobber (reg:SI 3 v1)) "
+        "(clobber (reg:SI 8 t0)) (clobber (reg:SI 9 t1)) "
+        "(use (const_int 10)) (use (const_int 2)) (use (const_int 0)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) "
+        "(expr_list:REG_UNUSED (reg:SI 2 v0) (expr_list:REG_UNUSED (reg:SI 3 v1) "
+        "(expr_list:REG_UNUSED (reg:SI 8 t0) (expr_list:REG_UNUSED (reg:SI 9 t1) (nil))))))");
+    if (write_a0_before_death) {
+      b0.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 8)))");
+    }
+    b0.AddPatternOnly(
+        "(set (reg:SI 2 v0) (zero_extend:SI (mem:QI (reg:SI 4 a0)))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    // Unrelated write to `$a0` AFTER `$a0`'s entry web already died (`written_in_b0 == true`,
+    // `written_in_web == false`).
+    b0.AddPatternOnly(
+        "(set (reg:SI 4 a0) (zero_extend:SI (mem:QI (reg:SI 6 a2)))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    return cfg;
+  };
+
+  // Positive (`local-alloc.c:1412-1417`): post-death reuse of `$a0` sets
+  // `written_in_b0` while leaving `written_in_web == false`, so
+  // `PlanArgSelfMoveRestores` still restores `(set $a0 $a0)` before the
+  // first-insn `movstrsi_internal`.
+  {
+    RtlControlFlowGraph pos = build_cfg(/*write_a0_before_death=*/false);
+    RestoreDeletedNoopMoves(&pos, o2_prof, DeletionStage::kSched2PreSchedule);
+    ASSERT_GE(pos.rpo_blocks[0].instructions.size(), 6u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0],
+              "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))")
+        << pos.FormatSummary();
+  }
+
+  // Negative: when `$a0` IS mutated inside its own entry web (`written_in_web
+  // == true`), the unmodified first-insn `match_scratch` path must NOT trigger.
+  {
+    RtlControlFlowGraph neg = build_cfg(/*write_a0_before_death=*/true);
+    RestoreDeletedNoopMoves(&neg, o2_prof, DeletionStage::kSched2PreSchedule);
+    EXPECT_EQ(neg.rpo_blocks[0].instructions.size(), 6u) << neg.FormatSummary();
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0],
+              "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))")
+        << neg.FormatSummary();
+  }
+}
+
+TEST(PostReloadNoopMoveModelTest,
+     RestoreNoConflictZeroExtendPreservesSubwordSrcModePositiveAndNegative) {
+  // Mirrors `optabs.c:2429-2526`: when a `NO_CONFLICT` `zero_extend:DI` block
+  // reads a `QImode` (or `HImode`) source register, `RestoreNoConflictSignExtendNoopMoves`
+  // must preserve `src_mode` on the restored `(REG_EQUAL (zero_extend:DI (reg:QI r)))`
+  // note (positive), whereas an unsupported `SFmode` `REG_NO_CONFLICT` datum
+  // must NOT synthesize a bogus extend `REG_RETVAL` noop move (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto run_case = [&](const std::string& nc_reg, const std::string& lo_src) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start = {{0, {10, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(clobber (reg:DI 6 a2)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly("(set (subreg:SI (reg:DI 6 a2) 1) " + lo_src +
+                      ") (expr_list:REG_NO_CONFLICT " + nc_reg + " (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 6 a2) 0) (const_int 0)) "
+        "(expr_list:REG_NO_CONFLICT " +
+        nc_reg + " (nil))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 6 a2))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    return cfg.FormatSummary();
+  };
+
+  const std::string pos = run_case("(reg:QI 7 a3)", "(zero_extend:SI (reg:QI 7 a3))");
+  EXPECT_NE(pos.find("(expr_list:REG_EQUAL (zero_extend:DI (reg:QI 7 a3))"), std::string::npos)
+      << pos;
+
+  const std::string neg = run_case("(reg:SF 32 $f0)", "(reg:SI 7 a3)");
+  EXPECT_EQ(neg.find("REG_RETVAL"), std::string::npos) << neg;
+}
+
+TEST(PostReloadNoopMoveModelTest,
+     RestoreNoConflictSignExtendDoesNotStealLaterSameDestLibcallPositiveAndNegative) {
+  // Mirrors `optabs.c:2485-2525` (`emit_no_conflict_block`): when multiple
+  // `(clobber (reg:DI dh)) (REG_LIBCALL)` blocks target the same `dh`, an
+  // earlier disjoint block must stop at the next `(clobber (reg:DI dh))` or
+  // non-self-overlapping subreg write and never steal a later self-overlapping
+  // block's writes or emit duplicate `REG_RETVAL` self-moves (positive), while
+  // a single self-overlapping block still restores its one `REG_RETVAL` (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  auto count_sub = [](const std::string& s, const std::string& needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = s.find(needle, pos)) != std::string::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+  auto run_case = [&](bool include_preceding_disjoint) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start = {{0, {8, 9, 10, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    if (include_preceding_disjoint) {
+      b0.AddPatternOnly("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))");
+      b0.AddPatternOnly(
+          "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 8 t0)) "
+          "(expr_list:REG_NO_CONFLICT (reg:SI 8 t0) (nil))");
+      b0.AddPatternOnly(
+          "(set (subreg:SI (reg:DI 2 v0) 0) (ashiftrt:SI (reg:SI 8 t0) (const_int 31))) "
+          "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_NO_CONFLICT (reg:SI 8 t0) (nil)))");
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:DI 10 t2) (plus:DI (reg:DI 10 t2) (reg:DI 2 v0))) "
+          "(clobber (reg:SI 4 a0)) ] ) "
+          "(expr_list:REG_DEAD (reg:DI 2 v0) (expr_list:REG_UNUSED (reg:SI 4 a0) (nil)))");
+      b0.AddPatternOnly(
+          "(set (reg:SI 2 v0) (reg:SI 9 t1)) (expr_list:REG_DEAD (reg:SI 9 t1) (nil))");
+    }
+    b0.AddPatternOnly("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 2 v0) 0) (ashiftrt:SI (reg:SI 2 v0) (const_int 31))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil)))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 10 t2) (reg:DI 2 v0))) "
+        "(clobber (reg:SI 4 a0)) ] ) "
+        "(expr_list:REG_DEAD (reg:DI 10 t2) (expr_list:REG_UNUSED (reg:SI 4 a0) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    RestoreDeletedNoopMoves(&cfg, o1_prof, DeletionStage::kJump2);
+    return cfg.FormatSummary();
+  };
+
+  const std::string pos = run_case(/*include_preceding_disjoint=*/true);
+  EXPECT_EQ(count_sub(pos, "REG_RETVAL"), 1u) << pos;
+  EXPECT_EQ(count_sub(pos, "(set (reg:DI 2 v0) (reg:DI 2 v0))"), 1u) << pos;
+
+  const std::string neg = run_case(/*include_preceding_disjoint=*/false);
+  EXPECT_EQ(count_sub(neg, "REG_RETVAL"), 1u) << neg;
+  EXPECT_EQ(count_sub(neg, "(set (reg:DI 2 v0) (reg:DI 2 v0))"), 1u) << neg;
+}
+
+TEST(PostReloadNoopMoveModelTest, CallerSavedEntryArgSelfMoveRestorePositiveAndNegative) {
+  // Mirrors `function.c:3803-3835`, `caller-save.c:261-340, 349-509`, and
+  // `sched.c:4803-4821`: a live-in B0 ABI argument `$6 a2` saved to `[sp+24]`
+  // before a call without prior redefinition and restored to `$6 a2` after the
+  // call restores `(set (reg:SI 6 a2) (reg:SI 6 a2)) (REG_DEAD (reg:SI 6 a2))`
+  // under `kSched2PreSchedule` (positive), while a spill-slot `REG_DEAD (mem)`
+  // note, `-fno-caller-saves`, or prior redefinition suppresses it (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const CompilationProfile no_cs_prof{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips1", "-fno-caller-saves"}};
+
+  auto run_case = [&](const CompilationProfile& prof, bool with_mem_dead_note,
+                      bool redef_before_save) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 6, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    if (redef_before_save) {
+      b0.AddPatternOnly("(set (reg:SI 6 a2) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem/u:SI (reg:SI 6 a2)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 6 a2))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly(
+        with_mem_dead_note
+            ? "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (mem:SI (reg:SI 6 a2)))) "
+              "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (nil))"
+            : "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (mem:SI (reg:SI 6 a2)))) "
+              "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    RestoreDeletedNoopMoves(&cfg, prof, DeletionStage::kSched2PreSchedule);
+    return cfg.rpo_blocks[0].instructions.front();
+  };
+
+  // Positive: live-in caller-saved `$6 a2` restores entry self-move at `B0[0]`.
+  EXPECT_EQ(run_case(o2_prof, /*with_mem_dead_note=*/false, /*redef_before_save=*/false),
+            "(set (reg:SI 6 a2) (reg:SI 6 a2)) (expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+  // Negative 1: spill slot with `(REG_DEAD (mem [sp+24]))` does NOT restore.
+  EXPECT_EQ(run_case(o2_prof, /*with_mem_dead_note=*/true, /*redef_before_save=*/false)
+                .find("(set (reg:SI 6 a2) (reg:SI 6 a2))"),
+            std::string::npos);
+  // Negative 2: `-fno-caller-saves` does NOT restore.
+  EXPECT_EQ(run_case(no_cs_prof, /*with_mem_dead_note=*/false, /*redef_before_save=*/false)
+                .find("(set (reg:SI 6 a2) (reg:SI 6 a2))"),
+            std::string::npos);
+  // Negative 3: `$6 a2` redefined before the save does NOT restore.
+  EXPECT_EQ(run_case(o2_prof, /*with_mem_dead_note=*/false, /*redef_before_save=*/true)
+                .find("(set (reg:SI 6 a2) (reg:SI 6 a2))"),
+            std::string::npos);
+
+  // Negative 4: cross-block `(REG_DEAD (mem:SI [sp+24]))` in `B1` (not `B0`)
+  // still identifies `[sp+24]` as a spill slot and suppresses self-move restore.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 6, 29, 31}}, {1, {2, 29, 31}}};
+    cfg.rpo_blocks.resize(2);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem/u:SI (reg:SI 6 a2)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 6 a2))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (mem:SI (reg:SI 6 a2)))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) "
+        "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))) "
+        "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (nil))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions.front().find("(set (reg:SI 6 a2) (reg:SI 6 a2))"),
+              std::string::npos)
+        << cfg.FormatSummary();
+  }
+}
+
+TEST(PostReloadNoopMoveModelTest, RestorePreScheduleCallReturnNoopMoveForHigherBankCopyChain) {
+  // Mirrors `calls.c:2031-2039, 2114`, `config/mips/mips.h:1881-1884, 1915-1917`,
+  // `local-alloc.c:1266-1300, 1798-1835, 2145-2195`, and `sched.c:4803-4821`:
+  // a post-call dying-input direct-register RMW chain on `$v0`/`$f0`
+  // (optionally preceded by a non-killing pure read) that ends in a dying copy
+  // to a MIPS outgoing ABI call-arg register (`$a0-$a3` / `$f12,$f14`) feeding
+  // a downstream `CALL_INSN` must restore the deleted
+  // `(set (reg:M ret_hr) (reg:M ret_hr)) (REG_DEAD ret_hr)` self-move before
+  // the first use (idempotently), and must NOT restore for non-call-arg copy
+  // targets, missing downstream `CALL_INSN`, interfering `dst_hr` when
+  // single-use, `MEM` RHS RMWs, or missing `REG_DEAD`.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto make_use_expr = [](RtlMachineMode mode, int regno) {
+    RtlExpr u;
+    u.op = RtlOp::kUse;
+    u.children.push_back(RtlExpr::MakeReg(mode, regno));
+    return u;
+  };
+
+  auto run_gpr_case = [&](const std::string& copy_dst_expr, bool include_pure_read,
+                          const std::string& rmw_insn, bool read_a0_between_k_and_k2,
+                          bool include_downstream_call, int fusage_arg_reg,
+                          bool run_twice) -> std::vector<std::string> {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    if (include_pure_read) {
+      b0.AddPatternOnly("(set (reg:SI 8 t0) (and:SI (reg:SI 2 v0) (const_int 4095)))");
+    }
+    b0.AddPatternOnly(rmw_insn);
+    if (read_a0_between_k_and_k2) {
+      b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    }
+    b0.AddPatternOnly("(set " + copy_dst_expr +
+                      " (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    size_t sink_call_idx = 0;
+    if (include_downstream_call) {
+      sink_call_idx = b0.instructions.size();
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"sink\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    }
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    if (include_downstream_call && fusage_arg_reg >= 0) {
+      b0.rtl_insns[sink_call_idx].has_explicit_call_fusage = true;
+      b0.rtl_insns[sink_call_idx].call_fusage.push_back(
+          make_use_expr(RtlMachineMode::kSi, fusage_arg_reg));
+    }
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    if (run_twice) {
+      RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    }
+    return cfg.rpo_blocks[0].instructions;
+  };
+
+  const std::string dying_add_rmw =
+      "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+      "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))";
+
+  // Positive 1 (GPR `$v0` -> pure read -> dying RMW -> `$a0` -> downstream call
+  // with `$a0` in `call_fusage`), plus idempotence on repeated invocation.
+  const std::vector<std::string> pos_gpr =
+      run_gpr_case("(reg:SI 4 a0)", /*include_pure_read=*/true, dying_add_rmw,
+                   /*read_a0_between_k_and_k2=*/false, /*include_downstream_call=*/true,
+                   /*fusage_arg_reg=*/4, /*run_twice=*/true);
+  ASSERT_EQ(pos_gpr.size(), 7u);
+  EXPECT_EQ(pos_gpr[1],
+            "(set (reg:SI 2 v0) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+
+  // Negative 1a: non-call-arg GPR copy destination (`$s0 = 16`).
+  const std::vector<std::string> neg_non_arg_gpr =
+      run_gpr_case("(reg:SI 16 s0)", /*include_pure_read=*/true, dying_add_rmw,
+                   /*read_a0_between_k_and_k2=*/false, /*include_downstream_call=*/true,
+                   /*fusage_arg_reg=*/4, /*run_twice=*/false);
+  EXPECT_EQ(neg_non_arg_gpr.size(), 6u);
+
+  // Negative 2: `$a0` copy with NO downstream `CALL_INSN`, and downstream
+  // `CALL_INSN` whose `call_fusage` does not use `$a0`.
+  const std::vector<std::string> neg_no_call =
+      run_gpr_case("(reg:SI 4 a0)", /*include_pure_read=*/true, dying_add_rmw,
+                   /*read_a0_between_k_and_k2=*/false, /*include_downstream_call=*/false,
+                   /*fusage_arg_reg=*/-1, /*run_twice=*/false);
+  EXPECT_EQ(neg_no_call.size(), 5u);
+  const std::vector<std::string> neg_wrong_fusage =
+      run_gpr_case("(reg:SI 4 a0)", /*include_pure_read=*/true, dying_add_rmw,
+                   /*read_a0_between_k_and_k2=*/false, /*include_downstream_call=*/true,
+                   /*fusage_arg_reg=*/5, /*run_twice=*/false);
+  EXPECT_EQ(neg_wrong_fusage.size(), 6u);
+
+  // Negative 3: single-use `$v0` (`!saw_non_killing_other_read`) where `$a0`
+  // is live/read between `k` and `k2` interferes with `dst_hr = $a0`.
+  const std::vector<std::string> neg_interfering_a0 =
+      run_gpr_case("(reg:SI 4 a0)", /*include_pure_read=*/false, dying_add_rmw,
+                   /*read_a0_between_k_and_k2=*/true, /*include_downstream_call=*/true,
+                   /*fusage_arg_reg=*/4, /*run_twice=*/false);
+  EXPECT_EQ(neg_interfering_a0.size(), 6u);
+
+  // Negative 4: `MEM` RHS on RMW (`(set (reg:SI 2 v0) (mem:SI (reg:SI 2 v0)))`).
+  const std::vector<std::string> neg_mem_rhs =
+      run_gpr_case("(reg:SI 4 a0)", /*include_pure_read=*/true,
+                   "(set (reg:SI 2 v0) (mem:SI (reg:SI 2 v0))) "
+                   "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                   /*read_a0_between_k_and_k2=*/false, /*include_downstream_call=*/true,
+                   /*fusage_arg_reg=*/4, /*run_twice=*/false);
+  EXPECT_EQ(neg_mem_rhs.size(), 6u);
+
+  // Negative 5: RMW lacks `(REG_DEAD (reg:SI 2 v0))`.
+  const std::vector<std::string> neg_no_dead =
+      run_gpr_case("(reg:SI 4 a0)", /*include_pure_read=*/true,
+                   "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))",
+                   /*read_a0_between_k_and_k2=*/false, /*include_downstream_call=*/true,
+                   /*fusage_arg_reg=*/4, /*run_twice=*/false);
+  EXPECT_EQ(neg_no_dead.size(), 6u);
+
+  // Positive 2 & Negative 1b (FPR `$f0` -> dying RMW -> `$f12` feeding
+  // downstream `CALL_INSN` vs non-call-arg `$f2`).
+  auto run_fpr_case = [&](const std::string& copy_dst_expr) -> std::vector<std::string> {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.basic_block_live_at_start = {{0, {46, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SF 32 $f0) (call (mem:SI (symbol_ref:SI (\"fcallee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly(
+        "(set (reg:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 46 $f14))) "
+        "(expr_list:REG_DEAD (reg:SF 32 $f0) (nil))");
+    b0.AddPatternOnly("(set " + copy_dst_expr +
+                      " (reg:SF 32 $f0)) (expr_list:REG_DEAD (reg:SF 32 $f0) (nil))");
+    const size_t sink_call_idx = b0.instructions.size();
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SF 32 $f0) (call (mem:SI (symbol_ref:SI (\"fsink\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b0.SyncRtlInsnsFromInstructions();
+    b0.rtl_insns[sink_call_idx].has_explicit_call_fusage = true;
+    b0.rtl_insns[sink_call_idx].call_fusage.push_back(make_use_expr(RtlMachineMode::kSf, 44));
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    return cfg.rpo_blocks[0].instructions;
+  };
+  const std::vector<std::string> pos_fpr = run_fpr_case("(reg:SF 44 $f12)");
+  ASSERT_EQ(pos_fpr.size(), 6u);
+  EXPECT_EQ(pos_fpr[1],
+            "(set (reg:SF 32 $f0) (reg:SF 32 $f0)) (expr_list:REG_DEAD (reg:SF 32 $f0) (nil))");
+  const std::vector<std::string> neg_non_arg_fpr = run_fpr_case("(reg:SF 34 $f2)");
+  EXPECT_EQ(neg_non_arg_fpr.size(), 5u);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::post_reload_noop_model

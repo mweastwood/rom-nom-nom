@@ -1,5 +1,6 @@
 #include "lifter/invert_block_alloc.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -59,7 +60,9 @@ RtlExpr* MutableUnwrapInsnContainer(RtlExpr* expr) {
 bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, const MipsTargetConfig& mips_cfg,
                                   const HardRegSet& fixed_regs,
                                   absl::btree_map<int, int>* restored_scratch_set_counts,
-                                  absl::btree_map<int, int>* restored_scratch_death_counts) {
+                                  absl::btree_map<int, int>* restored_scratch_death_counts,
+                                  int* block_scratches, int* total_scratches_seen,
+                                  int* last_restored_scratch_ordinal) {
   if (parsed->pattern.op == RtlOp::kCallInsn) {
     return false;
   }
@@ -83,6 +86,12 @@ bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, const MipsTargetCo
 
   std::vector<RestoredScratchClobber> restored_scratches;
   for (RtlExpr& elem : inner->children) {
+    if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+        elem.children[0].op == RtlOp::kScratch) {
+      ++(*block_scratches);
+      ++(*total_scratches_seen);
+      continue;
+    }
     if (elem.op == RtlOp::kClobber && elem.children.size() == 1 && elem.children[0].IsReg() &&
         !elem.children[0].IsArgPointerReg()) {
       const int regno = elem.children[0].RegNo();
@@ -102,6 +111,9 @@ bool RestoreScratchClobbersInInsn(RtlPatternAndNotes* parsed, const MipsTargetCo
             .consumed_in_notes = false,
         });
         elem.children[0] = RtlExpr::MakeScratch(mode);
+        ++(*block_scratches);
+        ++(*total_scratches_seen);
+        *last_restored_scratch_ordinal = *total_scratches_seen;
       }
     }
   }
@@ -251,9 +263,13 @@ absl::StatusOr<RtlControlFlowGraph> InvertBlockAlloc(const RtlControlFlowGraph& 
 
   absl::btree_map<int, int> restored_scratch_set_counts;
   absl::btree_map<int, int> restored_scratch_death_counts;
+  int max_scratch_in_block = 0;
+  int total_scratches_seen = 0;
+  int last_restored_scratch_ordinal = 0;
 
   for (size_t b = 0; b < num_blocks; ++b) {
     RtlBasicBlock& blk = out.rpo_blocks[b];
+    int block_scratches = 0;
     for (size_t succ : blk.successors) {
       if (succ >= num_blocks) {
         return absl::InvalidArgumentError(absl::StrCat("InvertBlockAlloc: block ", b,
@@ -295,14 +311,16 @@ absl::StatusOr<RtlControlFlowGraph> InvertBlockAlloc(const RtlControlFlowGraph& 
         }
       }
 
-      if (flags.opt_level > 0 && RestoreScratchClobbersInInsn(&(*parsed), mips_cfg, fixed_regs,
-                                                              &restored_scratch_set_counts,
-                                                              &restored_scratch_death_counts)) {
+      if (flags.opt_level > 0 && RestoreScratchClobbersInInsn(
+                                     &(*parsed), mips_cfg, fixed_regs, &restored_scratch_set_counts,
+                                     &restored_scratch_death_counts, &block_scratches,
+                                     &total_scratches_seen, &last_restored_scratch_ordinal)) {
         pat_str = FormatGccPrintRtlPatternAndNotes(parsed->pattern, parsed->reg_notes,
                                                    parsed->bracketed_notes, /*call_fusage=*/{});
         modified_block = true;
       }
     }
+    max_scratch_in_block = std::max(max_scratch_in_block, block_scratches);
     if (modified_block) {
       const std::vector<RtlInsn> prev_rtl = blk.rtl_insns;
       blk.SyncRtlInsnsFromInstructions();
@@ -316,6 +334,16 @@ absl::StatusOr<RtlControlFlowGraph> InvertBlockAlloc(const RtlControlFlowGraph& 
   }
 
   if (flags.opt_level > 0) {
+    // `flow.c:1216, 1694-1695` (`propagate_block`) + `local-alloc.c:413, 424,
+    // 1399`: `local_alloc` sets `scratch_list_length = (max_regno -
+    // FIRST_PSEUDO_REGISTER) + max_scratch` and only allocates a `SCRATCH`
+    // while `scratches_allocated++ < scratch_list_length`. Ensure `max_regno`
+    // is large enough for the last allocated scratch restored across blocks.
+    if (last_restored_scratch_ordinal > 0) {
+      const int min_max_regno = kMipsFirstPseudoRegister +
+                                std::max(0, last_restored_scratch_ordinal - max_scratch_in_block);
+      out.sideband.max_regno = std::max(out.sideband.max_regno, min_max_regno);
+    }
     // `flow.c:2046-2047` (`mark_set_1`) and `local-alloc.c:1396-1401`
     // (`block_alloc` / `alloc_qty_for_scratch`): pre-`local_alloc`
     // `(clobber (scratch:M))` operands are not hard-register `SET`/`CLOBBER`s

@@ -1,6 +1,9 @@
 """Unit tests for `tools/gcc_pass_coverage.py` gcov JSON parsing & diffing."""
 
 import json
+from pathlib import Path
+import stat
+import tempfile
 import unittest
 
 from tools import gcc_pass_coverage as cov
@@ -126,13 +129,121 @@ class GccPassCoverageTest(unittest.TestCase):
     self.assertEqual(diff.replay_only_branches, 1)
 
     md = cov.render_markdown_report(
-        [diff], "python3 tools/gcc_pass_coverage.py", corpus_case_count=4382, num_workers=2
+        [diff],
+        "python3 tools/gcc_pass_coverage.py",
+        corpus_case_count=4627,
+        num_workers=2,
+        base_case_count=661,
+        profile_count=7,
     )
+    self.assertIn(
+        "- **Shared Corpus Size**: 4,627 cases "
+        "(661 base C functions × 7 compiler/assembler flag profiles)",
+        md,
+    )
+    self.assertNotIn("626 base C functions", md)
     self.assertIn("`config/mips/mips.c`", md)
     self.assertIn("`fn_a` (`config/mips/mips.c:10-15`)", md)
     self.assertIn("`fn_b` (`config/mips/mips.c:20-25`)", md)
     self.assertIn("Top Forward-Only Functions", md)
     self.assertIn("Top Replay-Only Functions", md)
+
+    md_no_breakdown = cov.render_markdown_report(
+        [diff], "python3 tools/gcc_pass_coverage.py", corpus_case_count=123, num_workers=2
+    )
+    self.assertIn("- **Shared Corpus Size**: 123 cases\n", md_no_breakdown)
+    self.assertNotIn("626", md_no_breakdown)
+
+  def test_parse_corpus_metadata_valid_and_invalid(self):
+    parsed = cov.parse_corpus_metadata(
+        '{"base_cases": 661, "profiles": 7, "total_cases": 4627}\n'
+    )
+    self.assertEqual(parsed, cov.CorpusMetadata(base_cases=661, profiles=7, total_cases=4627))
+
+    zeros = cov.parse_corpus_metadata('{"base_cases": 0, "profiles": 0, "total_cases": 0}')
+    self.assertEqual(zeros, cov.CorpusMetadata(base_cases=0, profiles=0, total_cases=0))
+
+    invalid_payloads = [
+        "",
+        "not json",
+        "[]",
+        '{"base_cases": 10, "profiles": 7}',
+        '{"base_cases": -1, "profiles": 7, "total_cases": 7}',
+        '{"base_cases": true, "profiles": 7, "total_cases": 7}',
+        '{"base_cases": "10", "profiles": 7, "total_cases": 70}',
+    ]
+    for payload in invalid_payloads:
+      with self.subTest(payload=payload):
+        with self.assertRaises(ValueError):
+          cov.parse_corpus_metadata(payload)
+
+  def test_query_corpus_metadata_uses_and_deletes_throwaway_gcov_prefix(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      record_file = tmp_path / "recorded_env.json"
+      fake_runner = tmp_path / "fake_runner.py"
+      fake_runner.write_text(
+          "#!/usr/bin/env python3\n"
+          "import json, os, sys\n"
+          "from pathlib import Path\n"
+          "gcov_prefix = os.environ.get('GCOV_PREFIX', '')\n"
+          "Path(gcov_prefix, 'dummy.gcda').write_text('gcda', encoding='utf-8')\n"
+          f"Path({str(record_file)!r}).write_text(json.dumps({{\n"
+          "    'argv': sys.argv[1:],\n"
+          "    'gcov_prefix': gcov_prefix,\n"
+          "    'gcov_prefix_strip': os.environ.get('GCOV_PREFIX_STRIP', ''),\n"
+          "}), encoding='utf-8')\n"
+          "print('{\"base_cases\": 650, \"profiles\": 7, \"total_cases\": 4550}')\n",
+          encoding="utf-8",
+      )
+      fake_runner.chmod(fake_runner.stat().st_mode | stat.S_IXUSR)
+
+      metadata = cov.query_corpus_metadata(tmp_path, fake_runner)
+      self.assertEqual(
+          metadata, cov.CorpusMetadata(base_cases=650, profiles=7, total_cases=4550)
+      )
+
+      recorded = json.loads(record_file.read_text(encoding="utf-8"))
+      self.assertEqual(recorded["argv"], ["--mode=metadata"])
+      self.assertEqual(recorded["gcov_prefix_strip"], "0")
+      self.assertTrue(recorded["gcov_prefix"])
+      # Throwaway GCOV_PREFIX directory must be deleted immediately on exit.
+      self.assertFalse(Path(recorded["gcov_prefix"]).exists())
+
+  def test_query_corpus_metadata_error_handling_cleans_up_gcov_prefix(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      prefix_record = tmp_path / "fail_prefix.txt"
+      failing_runner = tmp_path / "failing_runner.py"
+      failing_runner.write_text(
+          "#!/usr/bin/env python3\n"
+          "import os, sys\n"
+          "from pathlib import Path\n"
+          "gcov_prefix = os.environ.get('GCOV_PREFIX', '')\n"
+          f"Path({str(prefix_record)!r}).write_text(gcov_prefix, encoding='utf-8')\n"
+          "Path(gcov_prefix, 'stray.gcda').write_text('gcda', encoding='utf-8')\n"
+          "sys.stderr.write('boom metadata error\\n')\n"
+          "sys.exit(3)\n",
+          encoding="utf-8",
+      )
+      failing_runner.chmod(failing_runner.stat().st_mode | stat.S_IXUSR)
+
+      with self.assertRaisesRegex(RuntimeError, "exit 3.*boom metadata error"):
+        cov.query_corpus_metadata(tmp_path, failing_runner)
+
+      recorded_prefix = prefix_record.read_text(encoding="utf-8")
+      self.assertTrue(recorded_prefix)
+      self.assertFalse(Path(recorded_prefix).exists())
+
+      bad_json_runner = tmp_path / "bad_json_runner.py"
+      bad_json_runner.write_text(
+          "#!/usr/bin/env python3\n"
+          "print('not-json')\n",
+          encoding="utf-8",
+      )
+      bad_json_runner.chmod(bad_json_runner.stat().st_mode | stat.S_IXUSR)
+      with self.assertRaises(ValueError):
+        cov.query_corpus_metadata(tmp_path, bad_json_runner)
 
   def test_format_line_ranges_edge_cases(self):
     self.assertEqual(cov.format_line_ranges([]), "—")

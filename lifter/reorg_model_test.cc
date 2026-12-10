@@ -1400,5 +1400,379 @@ TEST(ReorgModelTest, RecoverStage0TargetStealInStructFlagsCoversI1I2AndTryMergeG
   EXPECT_FALSE(slot_is_in_struct(unspec_vol_cfg.rpo_blocks[0].instructions[0]));
 }
 
+TEST(ReorgModelTest, ExcessConstZeroDeadNoteScanStopsAtCallAndJumpSequenceBarriers) {
+  // Mirrors `reorg.c:2282-2306` (`update_reg_dead_notes`): `B0[0]` carries an
+  // excess `(REG_DEAD (const_int 0))` while `$s0` (`16`) remains live into the
+  // later consumer `B0[2]`. When an intervening `CALL_INSN` (plain or
+  // `SEQUENCE`) or `jump_insn` `SEQUENCE` sits at `B0[1]`, the excess-note scan
+  // must stop at `B0[1]` and must NOT attach `REG_DEAD (reg:SI 16 s0)` onto
+  // `B0[2]`. By contrast, when `B0[1]` is a plain non-control-transfer ALU
+  // instruction, the scan reaches `B0[2]` and restores `REG_DEAD (reg:SI 16 s0)`.
+  auto run_with_mid_insn = [](const std::string& mid_insn, bool mid_is_call) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+    RtlBasicBlock b0 =
+        MakeConstZeroTestBlock(0, false,
+                               {
+                                   "(set (reg:SI 17 s1) (plus:SI (reg:SI 16 s0) (const_int 1))) "
+                                   "(expr_list:REG_DEAD (const_int 0) (nil))",
+                                   mid_insn,
+                                   "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))",
+                                   "(use (reg/i:SI 2 v0))",
+                                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                               },
+                               {});
+    if (mid_is_call) {
+      b0.rtl_insns[1].has_explicit_call_fusage = true;
+      b0.rtl_insns[1].call_fusage = {};
+    }
+    cfg.rpo_blocks = {std::move(b0)};
+    ResolvePostReloadConstZeroRegDeadNotes(&cfg);
+    return cfg;
+  };
+
+  // Positive 1: intervening plain `CALL_INSN` stops excess-note scan before `B0[2]`.
+  {
+    const RtlControlFlowGraph cfg = run_with_mid_insn(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"helper\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        /*mid_is_call=*/true);
+    EXPECT_FALSE(
+        TopLevelInsnHasRegNote(cfg.rpo_blocks[0].instructions[2], RtlMachineMode::kRegDead, 16))
+        << cfg.FormatSummary();
+  }
+
+  // Positive 2: intervening `call_insn` `SEQUENCE` stops excess-note scan before `B0[2]`.
+  {
+    const RtlControlFlowGraph cfg = run_with_mid_insn(
+        "(sequence [(call_insn (parallel[ (call (mem:SI (symbol_ref:SI (\"helper\"))) "
+        "(const_int 16)) (clobber (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg:SI 8 t0) (const_int 1)))])",
+        /*mid_is_call=*/true);
+    EXPECT_FALSE(
+        TopLevelInsnHasRegNote(cfg.rpo_blocks[0].instructions[2], RtlMachineMode::kRegDead, 16))
+        << cfg.FormatSummary();
+  }
+
+  // Positive 3: intervening `jump_insn` `SEQUENCE` stops excess-note scan before `B0[2]`.
+  {
+    const RtlControlFlowGraph cfg = run_with_mid_insn(
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L0) (pc)))) (insn (set (reg:SI 8 t0) (const_int 1)))])",
+        /*mid_is_call=*/false);
+    EXPECT_FALSE(
+        TopLevelInsnHasRegNote(cfg.rpo_blocks[0].instructions[2], RtlMachineMode::kRegDead, 16))
+        << cfg.FormatSummary();
+  }
+
+  // Negative (control): plain non-control-transfer ALU instruction at `B0[1]`
+  // allows the excess-note scan to restore `REG_DEAD (reg:SI 16 s0)` onto `B0[2]`.
+  {
+    const RtlControlFlowGraph cfg =
+        run_with_mid_insn("(set (reg:SI 8 t0) (const_int 1))", /*mid_is_call=*/false);
+    EXPECT_TRUE(
+        TopLevelInsnHasRegNote(cfg.rpo_blocks[0].instructions[2], RtlMachineMode::kRegDead, 16))
+        << cfg.FormatSummary();
+  }
+}
+
+TEST(ReorgModelTest, NopInsnEligibleAndCallSequenceRareDestinationWalksPastCall) {
+  // Part 1 (`config/mips/mips.md:79-82, 125-138, 6441-6447`): `(const_int 0)`
+  // (`nop`) has `dslot=no, length=1` and is eligible for normal delay slots
+  // (and `kAnnulFalse` on MIPS2+ branches), but rejected for `kAnnulTrue`,
+  // `kAnnulFalse` on `-mips1`, and `-mabicalls` calls.
+  const CompilationProfile mips1_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const CompilationProfile mips2_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile mips2_abi{.optimize_level = 2,
+                                     .c_flags = {"-O2", "-mips2", "-mabicalls"}};
+  auto nop_pat = ParsePatternAndNotes("(const_int 0)");
+  ASSERT_TRUE(nop_pat.ok());
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(
+      nop_pat->pattern, MakeMipsDelaySlotOptions(mips1_o2, MipsDelaySlotKind::kBranch)));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(
+      nop_pat->pattern, MakeMipsDelaySlotOptions(mips2_o2, MipsDelaySlotKind::kBranch,
+                                                 MipsDelaySlotAnnulMode::kAnnulFalse)));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(
+      nop_pat->pattern, MakeMipsDelaySlotOptions(mips1_o2, MipsDelaySlotKind::kBranch,
+                                                 MipsDelaySlotAnnulMode::kAnnulFalse)));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(
+      nop_pat->pattern, MakeMipsDelaySlotOptions(mips2_o2, MipsDelaySlotKind::kBranch,
+                                                 MipsDelaySlotAnnulMode::kAnnulTrue)));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(
+      nop_pat->pattern, MakeMipsDelaySlotOptions(mips2_abi, MipsDelaySlotKind::kCall)));
+
+  // Part 2 (`reorg.c:914, 923, 1295-1318`): `emit_delay_sequence` links the
+  // last sub-insn of a `CALL_INSN` `SEQUENCE` to `NEXT_INSN(seq_insn)`, so
+  // `rare_destination` walks past the call sequence in the unlabeled
+  // fallthrough block `B1`. When followed by a labeled block `B2`,
+  // `rare_fallthrough == 0` (leaving an `EQ` branch at score `0`); when
+  // followed directly by bare `(return)`, `rare_fallthrough == 1` (`1 - 0 = 1`).
+  auto make_call_seq_cfg = [](bool fallthrough_returns_directly) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))"},
+            {2, 1}),
+        MakeConstZeroTestBlock(
+            1, false,
+            fallthrough_returns_directly
+                ? std::vector<std::string>{
+                      "(sequence [(call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI "
+                      "(symbol_ref:SI (\"helper\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
+                      "(insn (set (reg:SI 4 a0) (const_int 1)))])",
+                      "(return)",
+                  }
+                : std::vector<std::string>{
+                      "(sequence [(call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI "
+                      "(symbol_ref:SI (\"helper\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
+                      "(insn (set (reg:SI 4 a0) (const_int 1)))])",
+                  },
+            fallthrough_returns_directly ? std::vector<size_t>{} : std::vector<size_t>{2}),
+        MakeConstZeroTestBlock(2, true, {"(set (reg:SI 2 v0) (const_int 1))", "(return)"}, {}),
+    };
+    return cfg;
+  };
+  auto eq_jump = ParsePatternAndNotes(
+      "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+  ASSERT_TRUE(eq_jump.ok());
+  EXPECT_EQ(MostlyTrueJumpScore(make_call_seq_cfg(/*fallthrough_returns_directly=*/false), 0,
+                                eq_jump->pattern, 2),
+            0);
+  EXPECT_EQ(MostlyTrueJumpScore(make_call_seq_cfg(/*fallthrough_returns_directly=*/true), 0,
+                                eq_jump->pattern, 2),
+            1);
+}
+
+TEST(ReorgModelTest, RecoverStage0TargetStealInStructFlagsDetectsGp32SplitDiBitwisePair) {
+  // Mirrors `reorg.c:3300, 3380` (`try_split`) + `config/mips/mips.md:1781,
+  // 1824, 1876, 1934, 1979, 3050, 3789, 3862, 4015, 4087, 4241, 4313, 453,
+  // 519, 679, 743`: on GP32, a conditional branch block (single- or multi-insn
+  // without a competing backward simple candidate) whose delay slot executes
+  // sub-insn #0 of a `DI`/`DF` `define_split` paired with sub-insn #1 at
+  // `target_b[0]` (or inside `target_b[0]`'s non-annulled, non-`/s` `SEQUENCE`
+  // delay slot) recovers `insn/s` even when `ft_b` also defines the slot reg.
+  // Mismatched ops or unrelated reg+`const_int` pairs MUST NOT recover `insn/s`.
+  auto make_cfg = [](const std::vector<std::string>& b0_prefix, const std::string& slot_insn,
+                     const std::string& target_first_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    std::vector<std::string> b0_insns = b0_prefix;
+    b0_insns.push_back(
+        "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L0) (pc)))) (insn " +
+        slot_insn + ")])");
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(0, false, std::move(b0_insns), {2, 1}),
+        MakeConstZeroTestBlock(1, false,
+                               {"(set (reg:SI 16 s0) (const_int 0))",
+                                "(set (reg:SI 17 s1) (const_int 0))", "(set (pc) (label_ref L1))"},
+                               {3}),
+        MakeConstZeroTestBlock(2, true, {target_first_insn}, {3}),
+        MakeConstZeroTestBlock(3, true,
+                               {"(set (reg/i:DI 2 v0) (reg:DI 16 s0))", "(use (reg/i:DI 2 v0))",
+                                "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                               {}),
+    };
+    return cfg;
+  };
+  using RegMask = unsigned __int128;
+  const std::vector<RegMask> hi_live_in = {
+      (RegMask{1} << 4) | (RegMask{1} << 5) | (RegMask{1} << 18) | (RegMask{1} << 19) |
+          (RegMask{1} << 20) | (RegMask{1} << 21),
+      (RegMask{1} << 29),
+      (RegMask{1} << 16) | (RegMask{1} << 19) | (RegMask{1} << 21),
+      (RegMask{1} << 16) | (RegMask{1} << 17),
+  };
+  const std::vector<RegMask> lo_live_in = {
+      (RegMask{1} << 4) | (RegMask{1} << 5) | (RegMask{1} << 18) | (RegMask{1} << 19) |
+          (RegMask{1} << 20) | (RegMask{1} << 21),
+      (RegMask{1} << 29),
+      (RegMask{1} << 17) | (RegMask{1} << 18) | (RegMask{1} << 20),
+      (RegMask{1} << 16) | (RegMask{1} << 17),
+  };
+  const std::vector<RegMask> exit_live(4, 0);
+
+  // Positive: multi-insn block `b` (ineligible load before branch) + `nordi3`.
+  {
+    RtlControlFlowGraph pos =
+        make_cfg({"(set (reg:SI 4 a0) (mem:SI (reg:SI 5 a1)))"},
+                 "(set (reg:SI 16 s0) (not:SI (ior:SI (reg:SI 18 s2) (reg:SI 20 s4))))",
+                 "(set (reg:SI 17 s1) (not:SI (ior:SI (reg:SI 19 s3) (reg:SI 21 s5))))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &pos, hi_live_in, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_EQ(marked, (std::vector<size_t>{0}));
+    EXPECT_NE(pos.rpo_blocks[0].instructions.back().find("(insn/s "), std::string::npos)
+        << pos.rpo_blocks[0].instructions.back();
+  }
+  // Positive: low-word-first sibling GP32 split (`lshrdi3_internal2`, `mips.md:4241`).
+  {
+    RtlControlFlowGraph pos_lo =
+        make_cfg({}, "(set (reg:SI 17 s1) (lshiftrt:SI (reg:SI 18 s2) (const_int 4)))",
+                 "(set (reg:SI 16 s0) (const_int 0))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &pos_lo, lo_live_in, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_EQ(marked, (std::vector<size_t>{0}));
+    EXPECT_NE(pos_lo.rpo_blocks[0].instructions.back().find("(insn/s "), std::string::npos)
+        << pos_lo.rpo_blocks[0].instructions.back();
+  }
+  // Positive: `movdi_internal` (`mips.md:3050`) with sub-insn #1 inside
+  // `target_b[0]`'s non-annulled, non-`/s` jump `SEQUENCE` delay slot.
+  {
+    RtlControlFlowGraph pos_seq = make_cfg({}, "(set (reg:SI 16 s0) (reg:SI 18 s2))",
+                                           "(sequence [(jump_insn (set (pc) (label_ref L1))) "
+                                           "(insn (set (reg:SI 17 s1) (reg:SI 19 s3)))])");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &pos_seq, hi_live_in, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_EQ(marked, (std::vector<size_t>{0}));
+    EXPECT_NE(pos_seq.rpo_blocks[0].instructions.back().find("(insn/s "), std::string::npos)
+        << pos_seq.rpo_blocks[0].instructions.back();
+  }
+  // Positive: low-word-first 4-insn `adddi3_internal_1` (`mips.md:453`).
+  {
+    RtlControlFlowGraph pos_add =
+        make_cfg({}, "(set (reg:SI 17 s1) (plus:SI (reg:SI 19 s3) (reg:SI 21 s5)))",
+                 "(set (reg:SI 8 t0) (ltu:SI (reg:SI 17 s1) (reg:SI 21 s5)))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &pos_add, lo_live_in, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_EQ(marked, (std::vector<size_t>{0}));
+  }
+  // Negative: mismatched bitwise op (`xor` vs `and`).
+  {
+    RtlControlFlowGraph neg_op =
+        make_cfg({}, "(set (reg:SI 16 s0) (xor:SI (reg:SI 18 s2) (reg:SI 20 s4)))",
+                 "(set (reg:SI 17 s1) (and:SI (reg:SI 19 s3) (reg:SI 21 s5)))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &neg_op, hi_live_in, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_TRUE(marked.empty());
+  }
+  // Negative: unrelated reg + `const_int` bitwise pair (`mips.md:1781-1990`
+  // GP32 `define_split`s require `register_operand` / `GP_REG_P`).
+  {
+    RtlControlFlowGraph neg_imm =
+        make_cfg({}, "(set (reg:SI 16 s0) (xor:SI (reg:SI 18 s2) (const_int 1)))",
+                 "(set (reg:SI 17 s1) (xor:SI (reg:SI 19 s3) (const_int 2)))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &neg_imm, hi_live_in, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_TRUE(marked.empty());
+  }
+}
+
+TEST(ReorgModelTest, PatternsConflictForReorgUnchangingMemoryPositiveAndNegative) {
+  // Mirrors `reorg.c:313-324, 541, 620-626, 712-732` (`mark_referenced_resources`,
+  // `mark_set_resources`, `resource_conflicts_p`): `MEM/u` (`RTX_UNCHANGING_P`)
+  // tracks `unch_memory` independently from non-`/u` `memory`, so a non-`/u`
+  // store does not conflict with a `MEM/u` load unless another resource hazard
+  // (shared register, volatility, or `/u` store) exists.
+  const RtlExpr unch_load = MustParse("(set (reg:SI 8 t0) (mem/u:SI (reg:SI 4 a0)))");
+  const RtlExpr unch_load2 = MustParse("(set (reg:SI 10 t2) (mem/u:SI (reg:SI 5 a1)))");
+  const RtlExpr plain_load = MustParse("(set (reg:SI 8 t0) (mem:SI (reg:SI 4 a0)))");
+  const RtlExpr vol_unch_load = MustParse("(set (reg:SI 8 t0) (mem/u/v:SI (reg:SI 4 a0)))");
+  const RtlExpr plain_store =
+      MustParse("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 9 t1))");
+  const RtlExpr unch_store =
+      MustParse("(set (mem/u:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 9 t1))");
+  const RtlExpr reg_hazard_store =
+      MustParse("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 8 t0))");
+
+  // Positive: `MEM/u` load vs non-`/u` store (both orders) and disjoint `MEM/u` loads.
+  EXPECT_FALSE(PatternsConflictForReorg(unch_load, plain_store));
+  EXPECT_FALSE(PatternsConflictForReorg(plain_store, unch_load));
+  EXPECT_FALSE(PatternsConflictForReorg(unch_load, unch_load2));
+
+  // Negative: plain load vs plain store, `MEM/u` load vs `MEM/u` store,
+  // volatile `MEM/u/v` load vs plain store, and register hazard (`$t0`).
+  EXPECT_TRUE(PatternsConflictForReorg(plain_load, plain_store));
+  EXPECT_TRUE(PatternsConflictForReorg(plain_store, plain_load));
+  EXPECT_TRUE(PatternsConflictForReorg(unch_load, unch_store));
+  EXPECT_TRUE(PatternsConflictForReorg(vol_unch_load, plain_store));
+  EXPECT_TRUE(PatternsConflictForReorg(unch_load, reg_hazard_store));
+}
+
+TEST(ReorgModelTest, RecoverStage0TargetStealInStructDiamondSelfRmwPositiveAndNegative) {
+  // Mirrors `reorg.c:3508-3586, 3989-4035` (`fill_eager_delay_slots` /
+  // `relax_delay_slots`): in a `b -> ft_b -> target_b` (`target_b == b + 2`)
+  // diamond where `b`'s non-annulled conditional delay slot is a self-RMW on
+  // `hr`, `ft_b` overwrites `hr` with a distinct pattern without reading it,
+  // and `b`'s prior def of `hr` was a same-bank reg copy, `slot` was stolen
+  // from `target_b` and must receive `in_struct = 1` (`/s`) (positive). Reading
+  // `hr` in `ft_b` (negative 1), a non-copy prior def of `hr` in `b` (negative
+  // 2), or an identical pattern in `ft_b` (negative 3) must NOT mark `/s`.
+  using RegMask = unsigned __int128;
+  auto make_cfg = [](const std::string& prior_def, const std::string& ft_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {prior_def, "(set (reg:SI 5 a1) (mem:SI (reg:SI 17 s1)))",
+             "(sequence[ "
+             "(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) "
+             "(label_ref L2) (pc)))) "
+             "(insn (set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (const_int 1)))) ] )"},
+            {2, 1}),
+        MakeConstZeroTestBlock(1, false, {ft_insn}, {2}),
+        MakeConstZeroTestBlock(2, true,
+                               {"(set (reg/i:SI 2 v0) (reg:SI 17 s1))", "(use (reg/i:SI 2 v0))",
+                                "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                               {}),
+    };
+    return cfg;
+  };
+  const std::vector<RegMask> live_in_no_ft_read = {
+      (RegMask{1} << 4) | (RegMask{1} << 5) | (RegMask{1} << 16),
+      (RegMask{1} << 16),
+      (RegMask{1} << 17),
+  };
+  const std::vector<RegMask> live_in_ft_reads = {
+      (RegMask{1} << 4) | (RegMask{1} << 5) | (RegMask{1} << 16),
+      (RegMask{1} << 16) | (RegMask{1} << 17),
+      (RegMask{1} << 17),
+  };
+  const std::vector<RegMask> exit_live(3, 0);
+
+  // Positive: same-bank copy prior def + `ft_b` overwrites `$s1` with distinct
+  // pattern without reading `$s1`.
+  {
+    RtlControlFlowGraph pos =
+        make_cfg("(set (reg:SI 17 s1) (reg:SI 16 s0))",
+                 "(set (reg:SI 17 s1) (plus:SI (reg:SI 16 s0) (const_int 4)))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &pos, live_in_no_ft_read, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_EQ(marked, (std::vector<size_t>{0}));
+    EXPECT_NE(pos.rpo_blocks[0].instructions.back().find("(insn/s "), std::string::npos)
+        << pos.rpo_blocks[0].instructions.back();
+  }
+  // Negative 1: `ft_b` reads `$s1` before overwriting it.
+  {
+    RtlControlFlowGraph neg_read =
+        make_cfg("(set (reg:SI 17 s1) (reg:SI 16 s0))",
+                 "(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (const_int 4)))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &neg_read, live_in_ft_reads, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_TRUE(marked.empty());
+  }
+  // Negative 2: prior def of `$s1` in `b` is a memory load, not a same-bank copy.
+  {
+    RtlControlFlowGraph neg_non_copy =
+        make_cfg("(set (reg:SI 17 s1) (mem:SI (reg:SI 4 a0)))",
+                 "(set (reg:SI 17 s1) (plus:SI (reg:SI 16 s0) (const_int 4)))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &neg_non_copy, live_in_no_ft_read, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_TRUE(marked.empty());
+  }
+  // Negative 3: `ft_b` overwrites `$s1` with the identical pattern as the slot.
+  {
+    RtlControlFlowGraph neg_same_pat =
+        make_cfg("(set (reg:SI 17 s1) (reg:SI 16 s0))",
+                 "(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (const_int 1)))");
+    const std::vector<size_t> marked = RecoverStage0TargetStealInStructFlags(
+        &neg_same_pat, live_in_ft_reads, exit_live, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_TRUE(marked.empty());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

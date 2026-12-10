@@ -1251,7 +1251,8 @@ bool ApplyMutationM55(RtlControlFlowGraph* cfg, const CompilationProfile& profil
   bool did_loop_note = false;
   if ((*rng)() % 2 == 0) {
     for (RtlBasicBlock& blk : cfg->rpo_blocks) {
-      std::optional<size_t> beg_idx;
+      size_t beg_idx = 0;
+      bool has_beg = false;
       for (size_t i = 0; i < blk.instructions.size(); ++i) {
         auto lk = ParseRtlLoopNoteKind(blk.instructions[i]);
         if (!lk.has_value()) {
@@ -1259,14 +1260,15 @@ bool ApplyMutationM55(RtlControlFlowGraph* cfg, const CompilationProfile& profil
         }
         if (*lk == RtlLoopNoteKind::kLoopBeg) {
           beg_idx = i;
-        } else if (*lk == RtlLoopNoteKind::kLoopEnd && beg_idx.has_value()) {
+          has_beg = true;
+        } else if (*lk == RtlLoopNoteKind::kLoopEnd && has_beg) {
           blk.instructions.erase(blk.instructions.begin() + static_cast<ptrdiff_t>(i));
-          blk.instructions.erase(blk.instructions.begin() + static_cast<ptrdiff_t>(*beg_idx));
+          blk.instructions.erase(blk.instructions.begin() + static_cast<ptrdiff_t>(beg_idx));
           blk.SyncRtlInsnsFromInstructions();
           did_loop_note = true;
           break;
         } else {
-          beg_idx.reset();
+          has_beg = false;
         }
       }
       if (did_loop_note) {

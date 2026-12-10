@@ -152,6 +152,7 @@ struct Insn {
   Kind kind = Kind::kInsn;
   bool is_const_call = false;
   bool setjmp_follows = false;                      // `NOTE_INSN_SETJMP` immediately after call
+  bool created_by_sched1_split = false;             // Fresh `try_split` insn (`sched.c:4825-4845`)
   std::vector<RtlLoopNoteKind> leading_loop_notes;  // Mid-block `LOOP_BEG`/`LOOP_END` barriers
   std::vector<PrefixFlowLink> prefix_flow_links;    // `flow.c:2076-2092` links to skipped prefix
 };
@@ -256,6 +257,19 @@ std::optional<std::vector<int>> InvertBlockOrder(
     absl::Span<const int> preferred_order = {},
     absl::Span<const AdjacentPair> preferred_adjacent = {});
 
+// True iff `insn` matches the block-0 head-skip loop of GCC 2.7.2
+// `sched.c:3191-3214` when `reload_completed == 0` (a `(set dst src)` whose
+// stripped `src` is a hard register).
+bool IsSched1Block0PrefixAbsorbable(const Insn& insn);
+
+// Computes a deterministic canonical pre-`sched1` preference order from
+// `Analyze(..., Phase::kSched1)` (`sched.c:1658-2273`), `ResultReadyCost`
+// (`sched.c:1382`, `config/mips/mips.md:153-307`), block-0 prefix skip
+// (`sched.c:3191-3214`), and tail pinning (`sched.c:3293-3325`).
+std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
+    absl::Span<const Insn> block, size_t block_idx, const RegFacts& facts, const MachineModel& mm,
+    absl::Span<const AdjacentPair> split_pairs = {});
+
 // True iff there exists a valid pre-schedule permutation `Q` whose forward
 // `Analyze(Q)` + `Schedule(Q)` reproduces `block` (`0..n-1`) bit-for-bit.
 bool IsAchievable(absl::Span<const Insn> block, const RegFacts& facts, const MachineModel& mm,
@@ -306,6 +320,7 @@ inline constexpr int kMipsCalleeSavedFprFirst = 52;
 inline constexpr int kMipsFpRegLast = 63;
 inline constexpr int kMipsMdRegFirst = 64;
 inline constexpr int kMipsMdRegLast = 66;
+inline constexpr int kMipsStatusRegno = 67;
 
 // Mirrors `GET_MODE_SIZE` (`machmode.def`) for MIPS scheduling modes.
 int ModeByteSize(RtlMachineMode mode);
@@ -348,13 +363,32 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
 bool IsPureSched1704CallArtifactEdge(absl::Span<const Insn> block, const DepGraph& graph,
                                      int call_idx, int insn_idx, const MachineModel& mm);
 
+// Computes the closest `Phase::kSched1` forward schedule to `block`'s order by
+// greedily enforcing conflict-free `RunForcedReplay` LUID constraints via
+// `SolveSupernodeKahn` before running `Schedule`.
+std::vector<int> ScheduleClosestSched1Order(absl::Span<const Insn> block, const RegFacts& facts,
+                                            const MachineModel& mm,
+                                            const absl::btree_set<int>& live_at_end);
+
 // Mirrors `optabs.c:2507-2523` (`emit_no_conflict_block`) + `sched.c:4803-4818`:
 // expands unpaired `REG_LIBCALL` `DImode` blocks with their deleted `REG_RETVAL`
 // self-move before `kSched1` scheduling.
 bool TryExpandUnpairedNoConflictRetvalForSched1(absl::Span<const Insn> block, const RegFacts& facts,
                                                 std::vector<Insn>* expanded_out,
                                                 RegFacts* expanded_facts_out,
-                                                std::vector<int>* expanded_to_orig_out = nullptr);
+                                                std::vector<int>* expanded_to_orig_out = nullptr,
+                                                bool include_disjoint_extends = false);
+
+// Mirrors `final.c:1548-1550` + `sched.c:2373-2704`: given a post-`sched2`
+// block where `is_invisible_clobber[i]` marks newly spliced invisible
+// `(clobber (reg:DI dh)) (REG_LIBCALL)` markers, checks `IsAchievable`; if not
+// achievable, runs visible-order-preserving forced replay to place the
+// invisible clobbers into `sched2`'s exact unblock / stall-fill slots without
+// reordering any visible instruction, returning the verified achievable
+// permutation (or `std::nullopt` if already achievable or unimproved).
+std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
+    absl::Span<const Insn> block, absl::Span<const uint8_t> is_invisible_clobber,
+    const RegFacts& facts, const MachineModel& mm, const absl::btree_set<int>& live_at_end);
 
 }  // namespace detail
 

@@ -1200,6 +1200,164 @@ TEST_P(InvertUpdateEquivRegsRoundTripTest, StandaloneAndFreshStage0To5AcrossAll4
                                  << fresh_res.diff_detail;
 }
 
+TEST_F(InvertUpdateEquivRegsTest, ConstDoubleEquivTinyVsNonTiny) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2"}};
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+
+  // Positive: non-tiny `CONST_DOUBLE` (`0.5f`) is NOT in `const_tiny_rtx[0..2]`
+  // (`emit-rtl.c:3339-3360`, `rtlanal.c:963-964`, `local-alloc.c:1079-1082`),
+  // so `InvertUpdateEquivRegs` must NOT fold it into a `mult:SF` consumer and
+  // must pass `VerifyUpdateEquivRegsRightInverse`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SF 72) (mem:SF (reg:SI 4 a0)))");
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SF 73) (const_double:SF (const_int 0) 0 1071644672))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SF 74) (mult:SF (reg:SF 72) (reg:SF 73)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SF 32 $f0) (reg:SF 74))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SF 32 $f0))");
+
+    ctx->BeginFunction("const_double_nontiny_fwd");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot flow = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kPropagateBlock, pre, {}, o2_prof.optimize_level, o2_prof.c_flags);
+    const SubfunctionBoundarySnapshot equiv =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state, {},
+                                          o2_prof.optimize_level, o2_prof.c_flags);
+
+    const absl::StatusOr<RtlControlFlowGraph> lifted =
+        InvertUpdateEquivRegs(equiv.post_state, o2_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_EQ(lifted->rpo_blocks[0].instructions[2].find("const_double"), std::string::npos)
+        << lifted->FormatSummary();
+
+    ctx->BeginFunction("const_double_nontiny_verify");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Negative (tiny `0.0f` = `const_tiny_rtx[0]`): `update_equiv_regs` IS
+  // allowed to handle `const_tiny_rtx` constants, and `InvertUpdateEquivRegs`
+  // round-trips cleanly.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SF 72) (const_double:SF (cc0) 0 0))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (mem:SF (reg:SI 4 a0)) (reg:SF 72))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SF 32 $f0) (const_double:SF (cc0) 0 0))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SF 32 $f0))");
+
+    ctx->BeginFunction("const_double_tiny_fwd");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot flow = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kPropagateBlock, pre, {}, o2_prof.optimize_level, o2_prof.c_flags);
+    const SubfunctionBoundarySnapshot equiv =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state, {},
+                                          o2_prof.optimize_level, o2_prof.c_flags);
+
+    ctx->BeginFunction("const_double_tiny_verify");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
+TEST_F(InvertUpdateEquivRegsTest, ReverseOptimizeRegCopy2SkipsCopy1OnRestoredClosingCopy) {
+  // Mirrors `local-alloc.c:874-936, 1004-1016` (`optimize_reg_copy_2` vs
+  // `optimize_reg_copy_1`): when `ReverseOptimizeRegCopy2` restores the opening
+  // and closing `(set dst src)` copies of a `copy_2` window, `ReverseOptimizeRegCopy1`
+  // must NOT mutate the restored closing copy's `REG_DEAD` note or forward
+  // `update_equiv_regs` will fail to re-apply `optimize_reg_copy_2`.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  UpdateEquivRegsOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+
+  // Positive: construct a 2-copy window that triggers `optimize_reg_copy_2` in
+  // real GCC 2.7.2 (`r72 <- r77`, `r73 <- r72 + r74`, `r77 <- r72 (REG_DEAD r72)`,
+  // `r75 <- r77 + r76 (REG_DEAD r77)`), run `kPropagateBlock` + `kUpdateEquivRegs`,
+  // and verify `InvertUpdateEquivRegs` restores the exact round-trip inverse.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 77) (mem:SI (reg:SI 4 a0)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (mem:SI (reg:SI 5 a1)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 76) (mem:SI (reg:SI 6 a2)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 77))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (reg:SI 74)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 77) (reg:SI 72))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 77) (reg:SI 76)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 75)))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    ctx->BeginFunction("reg_copy_2_fwd");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot flow = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kPropagateBlock, pre, {}, o2_prof.optimize_level, o2_prof.c_flags);
+    const SubfunctionBoundarySnapshot equiv =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state, {},
+                                          o2_prof.optimize_level, o2_prof.c_flags);
+
+    // Confirm GCC 2.7.2 actually fired `optimize_reg_copy_2` (collapsed both copies to no-ops).
+    int noop_copy_count = 0;
+    for (const std::string& insn : equiv.post_state.rpo_blocks[0].instructions) {
+      if (insn.find("(set (reg:SI 77) (reg:SI 77))") != std::string::npos) {
+        ++noop_copy_count;
+      }
+    }
+    ASSERT_EQ(noop_copy_count, 2) << equiv.post_state.FormatSummary();
+
+    ctx->BeginFunction("reg_copy_2_verify");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Negative: an ordinary single-copy `optimize_reg_copy_1` sequence (no
+  // `copy_2` no-op pair) is still reversed by `ReverseOptimizeRegCopy1` and
+  // passes `VerifyUpdateEquivRegsRightInverse`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched;
+    pre.rpo_blocks.resize(1);
+    pre.rpo_blocks[0].id = 0;
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (mem:SI (reg:SI 4 a0)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 72))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 72) (const_int 5)))");
+    pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 74)))");
+    pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    ctx->BeginFunction("reg_copy_1_neg_fwd");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot flow = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kPropagateBlock, pre, {}, o2_prof.optimize_level, o2_prof.c_flags);
+    const SubfunctionBoundarySnapshot equiv =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state, {},
+                                          o2_prof.optimize_level, o2_prof.c_flags);
+
+    ctx->BeginFunction("reg_copy_1_neg_verify");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertUpdateEquivRegsRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

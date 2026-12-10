@@ -795,6 +795,102 @@ $L2:
                                   << suffix_res.actual_summary;
 }
 
+TEST_F(Pass01DbrScheduleTest,
+       TwoPassFallthroughStealFromTargetStolenUncondJumpAndUseReturnRightInverse) {
+  const CompilationProfile mips2_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_real_two_pass_dbr = [&](const RtlControlFlowGraph& jump2_cfg) {
+    ResetUnfilledSlotsObstack(&ctx_, &hooks_);
+    hooks_.ApplyCompilationProfile(mips2_o2);
+    ctx_.MaterializeFromCfg(jump2_cfg);
+    hooks_.RunDbrSchedule();
+    return ctx_.DematerializeToCfg(nullptr, RtlPassKind::kDbr);
+  };
+
+  // 1. Two-pass fallthrough steal from pass-1 target-stolen uncond jump
+  //    (`reorg.c:1090, 1710-1765, 3633-3742, 4332`): pass 1 steals `t0 = 11` from
+  //    `B3` into `B1`'s unconditional jump; pass 2 steals it from `B1` into `B0`'s
+  //    conditional branch (annulled because `B2` reads `t0`). `InvertPass01DbrSchedule`
+  //    unwinds both passes via `HasSimpleUncondTargetStealSequence` and passes
+  //    full 2-pass replay.
+  {
+    RtlControlFlowGraph jump2_cfg;
+    jump2_cfg.pass = RtlPassKind::kJump2;
+    jump2_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (reg:SI 8 t0) (mem:SI (reg:SI 4 a0)))",
+                   "(set (pc) (if_then_else (eq:SI (reg:SI 8 t0) (const_int 0)) "
+                   "(label_ref L0) (pc)))"},
+                  {2, 1}),
+        MakeBlock(1, false, {"(set (pc) (label_ref L1))"}, {3}),
+        MakeBlock(2, true,
+                  {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 3)))",
+                   "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+        MakeBlock(3, true,
+                  {"(set (reg:SI 8 t0) (const_int 11))",
+                   "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 2)))",
+                   "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    jump2_cfg.rpo_blocks[1].has_trailing_barrier = true;
+    jump2_cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 29, 31}},
+        {1, {29, 31}},
+        {2, {8, 29, 31}},
+        {3, {29, 31}},
+    };
+    for (auto& blk : jump2_cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    const RtlControlFlowGraph two_pass = run_real_two_pass_dbr(jump2_cfg);
+    hooks_.ApplyCompilationProfile(mips2_o2);
+    const RightInverseResult res = verifier_.VerifyDbrStageRightInverse(two_pass);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nexpected:\n"
+                             << res.expected_summary << "\nactual:\n"
+                             << res.actual_summary;
+  }
+
+  // 2. Shared `(use v0); (return)` epilogue with target-stolen `insn/s` branch
+  //    (`reorg.c:1678, 3423-3427, 3884-3899`): `InvertPass01DbrSchedule` emits
+  //    the two-block `tramp_blk + hop_blk` pre-image so 2-pass `dbr_schedule`
+  //    threads back to `L_ret` before `(use v0)` without splitting the exit block.
+  {
+    RtlControlFlowGraph dbr_cfg;
+    dbr_cfg.pass = RtlPassKind::kDbr;
+    dbr_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) "
+                   "(const_int 0)) (label_ref L0) (pc)))) "
+                   "(insn (set (reg/i:SI 2 v0) (reg:SI 5 a1)))])"},
+                  {3, 1}),
+        MakeBlock(1, false,
+                  {"(set (reg:SI 10 t2) (mem:SI (reg:SI 4 a0)))",
+                   "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 10 t2) "
+                   "(const_int 0)) (label_ref L1) (pc)))) "
+                   "(insn/s (set (reg:SI 10 t2) (plus:SI (reg:SI 10 t2) (const_int 7))) "
+                   "(expr_list:REG_UNUSED (reg:SI 10 t2) (nil)))])"},
+                  {4, 2}),
+        MakeBlock(2, false,
+                  {"(sequence [(jump_insn (set (pc) (label_ref L1))) "
+                   "(insn (set (reg:SI 10 t2) (const_int 9)) "
+                   "(expr_list:REG_UNUSED (reg:SI 10 t2) (nil)))])"},
+                  {4}),
+        MakeBlock(3, true, {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 1)))"}, {4}),
+        MakeBlock(4, true,
+                  {"(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    for (auto& blk : dbr_cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    hooks_.ApplyCompilationProfile(mips2_o2);
+    const RightInverseResult res = verifier_.VerifyDbrStageRightInverse(dbr_cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nexpected:\n"
+                             << res.expected_summary << "\nactual:\n"
+                             << res.actual_summary;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, Pass01DbrScheduleRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

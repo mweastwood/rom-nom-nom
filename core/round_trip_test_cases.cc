@@ -10713,6 +10713,2730 @@ s32 CfgVariadicSwitchDispatch(s32 mode_count, const u8* ops, ...) {
 }
 )",
 },
+      {
+    .test_name = "LargeFrameBufferWithCalls",
+    .function_name = "LargeFrameBufferWithCalls",
+    .original_c = R"(
+extern s32 TransformLargeBuffer(s32* buf, s32 len, f64 scale);
+
+f64 LargeFrameBufferWithCalls(const s32* src, s32 count, f64 scale, f64 bias) {
+    s32 buf[9000];
+    s32 i;
+    s32 sum = 0;
+    f64 acc = bias;
+    if (count > 9000) {
+        count = 9000;
+    }
+    for (i = 0; i < count; i++) {
+        buf[i] = src[i] + i;
+    }
+    buf[0] ^= count;
+    buf[8999] = count * 3 + 7;
+    sum = TransformLargeBuffer(buf, count, scale);
+    acc += (f64)(buf[0] + buf[8999]) * scale;
+    sum += TransformLargeBuffer(buf, 9000, acc);
+    return acc + (f64)(sum + buf[4500]);
+}
+)",
+},
+      {
+    .test_name = "LargeFrameLeafFpOnly",
+    .function_name = "LargeFrameLeafFpOnly",
+    .original_c = R"(
+f64 LargeFrameLeafFpOnly(const f64* in, s32 n) {
+    f64 buf[4500];
+    f64 a0 = in[0];
+    f64 a1 = in[1];
+    f64 a2 = in[2];
+    f64 a3 = in[3];
+    f64 a4 = in[4];
+    f64 a5 = in[5];
+    f64 a6 = in[6];
+    f64 a7 = in[7];
+    f64 a8 = in[8];
+    f64 a9 = in[9];
+    f64 a10 = in[10];
+    f64 a11 = in[11];
+    s32 i;
+    if (n > 4500) {
+        n = 4500;
+    }
+    for (i = 0; i < n; i++) {
+        f64 v = in[i];
+        buf[i] = v * a0 + a1;
+        a2 = a2 + v * 0.25;
+        a3 = a3 - v * 0.125;
+        a4 = a4 + v * a5;
+        a6 = a6 - v * a7;
+        a8 = a8 + v * a9;
+        a10 = a10 + v * a11;
+    }
+    buf[4499] = a0 + a1 + a11;
+    return buf[0] + buf[4499] + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11;
+}
+)",
+},
+      {
+    .test_name = "AllocaDynamicArrayWithCalls",
+    .function_name = "AllocaDynamicArrayWithCalls",
+    .original_c = R"(
+extern f64 ScoreDynamicArray(const s32* arr, s32 len, f64 bias);
+
+f64 AllocaDynamicArrayWithCalls(const s32* src, s32 n, f64 scale, f64 bias) {
+    s32* dyn = (s32*)__builtin_alloca((u32)(n * 4));
+    s32 i;
+    s32 checksum = 0;
+    f64 total = bias;
+    for (i = 0; i < n; i++) {
+        s32 v = src[i] * 3 + i;
+        dyn[i] = v;
+        checksum ^= v;
+    }
+    for (i = 0; i < 3; i++) {
+        total += ScoreDynamicArray(dyn, n, total) * scale;
+        dyn[0] += checksum + i;
+    }
+    return total + (f64)checksum;
+}
+)",
+},
+      {
+    .test_name = "AllocaWithFixedBufAndStackArgs",
+    .function_name = "AllocaWithFixedBufAndStackArgs",
+    .original_c = R"(
+extern s32 CombineFixedAndDyn(s32* fixed_buf, u8* dyn_buf, s32 a, s32 b, s32 c, s32 d);
+
+s32 AllocaWithFixedBufAndStackArgs(const s32* in, s32 count, s32 dyn_bytes,
+                                   s32 seed, f64 weight) {
+    s32 fixed_buf[32];
+    u8* dyn_buf = (u8*)__builtin_alloca((u32)dyn_bytes);
+    s32 i;
+    s32 acc = seed;
+    for (i = 0; i < 32; i++) {
+        fixed_buf[i] = in[i] ^ seed;
+    }
+    for (i = 0; i < dyn_bytes; i++) {
+        dyn_buf[i] = (u8)((in[i & 31] + i) & 0xff);
+    }
+    acc += CombineFixedAndDyn(fixed_buf, dyn_buf, count, dyn_bytes, fixed_buf[31],
+                              (s32)(weight * 4.0));
+    acc += CombineFixedAndDyn(fixed_buf, dyn_buf, acc, seed, (s32)dyn_buf[0], fixed_buf[0]);
+    return acc + (s32)(weight * (f64)fixed_buf[15]);
+}
+)",
+},
+      {
+    .test_name = "LargeStructPointerOffsetReload",
+    .function_name = "LargeStructPointerOffsetReload",
+    .original_c = R"(
+struct LargeTailRecord {
+    u8 pad[33000];
+    s32 tail_i;
+    f32 tail_f;
+    f64 tail_d;
+};
+
+f64 LargeStructPointerOffsetReload(struct LargeTailRecord* dst,
+                                   const struct LargeTailRecord* src,
+                                   s32 delta, f32 scale, s32 extra_i, f64 extra_d) {
+    struct LargeTailRecord local_rec;
+    s32 head_byte = (s32)src->pad[0] + (s32)src->pad[32999];
+    s32 iv = src->tail_i + delta + head_byte + extra_i;
+    f32 fv = src->tail_f * scale + 1.5f;
+    f64 dv = src->tail_d + extra_d + (f64)iv * 0.25 + (f64)fv;
+    local_rec.pad[0] = (u8)(iv & 0xff);
+    local_rec.pad[32999] = (u8)((iv >> 8) & 0xff);
+    local_rec.tail_i = iv ^ 0x55aa;
+    local_rec.tail_f = fv * 0.5f;
+    local_rec.tail_d = dv + 2.0;
+    dst->pad[0] = local_rec.pad[0];
+    dst->pad[32999] = local_rec.pad[32999];
+    dst->tail_i = local_rec.tail_i + 1;
+    dst->tail_f = local_rec.tail_f + scale;
+    dst->tail_d = local_rec.tail_d + (f64)local_rec.tail_i;
+    return dst->tail_d + (f64)dst->tail_i;
+}
+)",
+},
+      {
+    .test_name = "BlockMoveUnalignedOddByteSizes",
+    .function_name = "BlockMoveUnalignedOddByteSizes",
+    .original_c = R"(
+struct Unaligned11 {
+    u8 b[11];
+};
+struct Unaligned19 {
+    u8 b[19];
+};
+
+s32 BlockMoveUnalignedOddByteSizes(struct Unaligned11* dst11,
+                                   const struct Unaligned11* src11,
+                                   struct Unaligned19* dst19,
+                                   const struct Unaligned19* src19) {
+    *dst11 = *src11;
+    *dst19 = *src19;
+    return (s32)dst11->b[0] + (s32)dst11->b[10] + (s32)dst19->b[0] + (s32)dst19->b[18];
+}
+)",
+},
+      {
+    .test_name = "BlockMoveHalfwordAlignedTail",
+    .function_name = "BlockMoveHalfwordAlignedTail",
+    .original_c = R"(
+struct Half10 {
+    s16 h[5];
+};
+struct Half18 {
+    s16 h[9];
+};
+
+s32 BlockMoveHalfwordAlignedTail(struct Half10* dst10, const struct Half10* src10,
+                                 struct Half18* dst18, const struct Half18* src18) {
+    *dst10 = *src10;
+    *dst18 = *src18;
+    return (s32)dst10->h[0] + (s32)dst10->h[4] + (s32)dst18->h[0] + (s32)dst18->h[8];
+}
+)",
+},
+      {
+    .test_name = "BlockMoveGlobalToGlobalConstAddr",
+    .function_name = "BlockMoveGlobalToGlobalConstAddr",
+    .original_c = R"(
+struct GlobalBlock20 {
+    s32 w[5];
+};
+struct GlobalBlock40 {
+    s32 w[10];
+};
+struct GlobalUnaligned12 {
+    u8 b[12];
+};
+
+extern struct GlobalBlock20 g_blk20_src;
+extern struct GlobalBlock20 g_blk20_dst;
+extern struct GlobalBlock40 g_blk40_src;
+extern struct GlobalBlock40 g_blk40_dst;
+extern struct GlobalUnaligned12 g_ublk12_src;
+extern struct GlobalUnaligned12 g_ublk12_dst;
+
+s32 BlockMoveGlobalToGlobalConstAddr(s32 mode) {
+    if (mode == 0) {
+        g_blk20_dst = g_blk20_src;
+        return g_blk20_dst.w[4];
+    } else if (mode == 1) {
+        g_blk40_dst = g_blk40_src;
+        return g_blk40_dst.w[9];
+    }
+    g_ublk12_dst = g_ublk12_src;
+    return (s32)g_ublk12_dst.b[11];
+}
+)",
+},
+      {
+    .test_name = "BlockMoveBeforeReturnAndBranch",
+    .function_name = "BlockMoveBeforeReturnAndBranch",
+    .original_c = R"(
+struct Aligned16 {
+    s32 w[4];
+};
+struct Unaligned12 {
+    u8 b[12];
+};
+
+void BlockMoveBeforeReturnAndBranch(struct Aligned16* dst16,
+                                    const struct Aligned16* src16,
+                                    struct Unaligned12* dst12,
+                                    const struct Unaligned12* src12,
+                                    s32 sel) {
+    if (sel > 0) {
+        *dst12 = *src12;
+        return;
+    } else if (sel < 0) {
+        *dst16 = *src16;
+        return;
+    }
+    *dst16 = *src16;
+}
+)",
+},
+      {
+    .test_name = "BlockMoveHighRegPressureSingleScratch",
+    .function_name = "BlockMoveHighRegPressureSingleScratch",
+    .original_c = R"(
+struct Byte17 {
+    u8 b[17];
+};
+struct Word20 {
+    s32 w[5];
+};
+extern s32 TouchScratch(s32 a, s32 b);
+
+s32 BlockMoveHighRegPressureSingleScratch(struct Byte17* d17, const struct Byte17* s17,
+                                          struct Word20* d20, const struct Word20* s20,
+                                          const s32* in) {
+    s32 r0 = in[0];
+    s32 r1 = in[1];
+    s32 r2 = in[2];
+    s32 r3 = in[3];
+    s32 r4 = in[4];
+    s32 r5 = in[5];
+    s32 r6 = in[6];
+    s32 r7 = in[7];
+    s32 r8 = in[8];
+    s32 r9 = in[9];
+    s32 r10 = in[10];
+    s32 r11 = in[11];
+    *d17 = *s17;
+    r0 += r1 ^ r2;
+    r3 += r4 ^ r5;
+    *d20 = *s20;
+    r6 += TouchScratch(r0 + r3, r7 + r8);
+    return r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 +
+           (s32)d17->b[16] + d20->w[4];
+}
+)",
+},
+      {
+    .test_name = "ReloadSpilledBasePointersNonZeroOffsets",
+    .function_name = "ReloadSpilledBasePointersNonZeroOffsets",
+    .original_c = R"(
+extern s32 StepPtrs(s32 a, s32 b);
+
+s32 ReloadSpilledBasePointersNonZeroOffsets(s32** table, s32 n) {
+    s32* p0 = table[0];
+    s32* p1 = table[1];
+    s32* p2 = table[2];
+    s32* p3 = table[3];
+    s32* p4 = table[4];
+    s32* p5 = table[5];
+    s32* p6 = table[6];
+    s32* p7 = table[7];
+    s32* p8 = table[8];
+    s32* p9 = table[9];
+    s32* p10 = table[10];
+    s32* p11 = table[11];
+    s32* p12 = table[12];
+    s32* p13 = table[13];
+    s32 acc = StepPtrs(p0[1], p1[2]);
+    acc += p0[3] + p1[4] + p2[5] + p3[6] + p4[7] + p5[8] + p6[9];
+    acc += StepPtrs(acc, n);
+    acc += p7[2] + p8[3] + p9[4] + p10[5] + p11[6] + p12[7] + p13[8];
+    p0[2] = acc ^ p13[1];
+    p1[3] = acc + p12[2];
+    p2[4] = acc - p11[3];
+    p3[5] = acc ^ p10[4];
+    p4[6] = acc + p9[5];
+    p5[7] = acc - p8[6];
+    p6[8] = acc ^ p7[7];
+    return acc + p0[5] + p7[9] + p13[3];
+}
+)",
+},
+      {
+    .test_name = "ReloadSecondaryCrossClassHiLoFprGpr",
+    .function_name = "ReloadSecondaryCrossClassHiLoFprGpr",
+    .original_c = R"(
+union Bits64 {
+    f64 d;
+    s64 q;
+    u32 w[2];
+};
+union Bits32 {
+    f32 f;
+    s32 i;
+};
+extern f64 MixCrossClass(f64 x, s32 k);
+
+f64 ReloadSecondaryCrossClassHiLoFprGpr(const s32* ia, const f64* da, s32 n) {
+    s32 a0 = ia[0], a1 = ia[1], a2 = ia[2], a3 = ia[3];
+    s32 a4 = ia[4], a5 = ia[5], a6 = ia[6], a7 = ia[7];
+    s32 a8 = ia[8], a9 = ia[9], a10 = ia[10], a11 = ia[11];
+    f64 f0 = da[0], f1 = da[1], f2 = da[2], f3 = da[3];
+    f64 f4 = da[4], f5 = da[5], f6 = da[6], f7 = da[7];
+    s32 p0 = a0 * a1;
+    s32 q0 = a2 / (a3 | 1);
+    s32 r0 = a2 % (a3 | 1);
+    s32 p1 = a4 * a5;
+    s32 q1 = a6 / (a7 | 1);
+    s32 r1 = a6 % (a7 | 1);
+    s32 p2 = a8 * a9;
+    s32 q2 = a10 / (a11 | 1);
+    union Bits64 u0, u1;
+    union Bits32 v0;
+    u0.d = f0 * f1 + (f64)p0 + (f64)q0;
+    u0.q += ((s64)p1 << 32) | (u32)r0;
+    u1.d = MixCrossClass(u0.d + f2 + f3 + f4 + f5 + f6 + f7, p2 + q1 + r1 + q2);
+    v0.f = (f32)(u1.d + f0 - f1);
+    u1.w[0] ^= (u32)(v0.i + p0 + p1 + p2 + q0 + q1 + q2 + r0 + r1 + a0 + a5 + a11 + n);
+    return u1.d + u0.d + f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7;
+}
+)",
+},
+      {
+    .test_name = "ReloadSubwordAndDiModeSubregSpillStress",
+    .function_name = "ReloadSubwordAndDiModeSubregSpillStress",
+    .original_c = R"(
+extern s32 FoldSubword(s32 a, s32 b, s32 c);
+
+s64 ReloadSubwordAndDiModeSubregSpillStress(const s8* sb, const u8* ub,
+                                            const s16* sh, const u16* uh,
+                                            const s64* qa, s32 n) {
+    s8 b0 = sb[0], b1 = sb[1], b2 = sb[2];
+    u8 u0 = ub[0], u1 = ub[1], u2 = ub[2];
+    s16 h0 = sh[0], h1 = sh[1], h2 = sh[2];
+    u16 w0 = uh[0], w1 = uh[1], w2 = uh[2];
+    s64 q0 = qa[0], q1 = qa[1], q2 = qa[2], q3 = qa[3];
+    s32 t = FoldSubword((s32)b0 + (s32)u0, (s32)h0 + (s32)w0, (s32)(q0 >> 32));
+    s32 lo = (s32)(q0 & 0xffffffffLL) ^ (s32)(q1 & 0xffffffffLL);
+    s32 hi = (s32)(q2 >> 32) + (s32)(q3 >> 32);
+    s8 nb = (s8)(t + b1 + b2);
+    u8 nu = (u8)(lo ^ u1 ^ u2);
+    s16 nh = (s16)(hi + h1 - h2);
+    u16 nw = (u16)(t ^ w1 ^ w2);
+    s32 t2 = FoldSubword((s32)nb + (s32)nu, (s32)nh + (s32)nw, n);
+    q0 += ((s64)t2 << 16) ^ (s64)(s32)b0 ^ (s64)(u32)u0;
+    q1 -= ((s64)(s32)h0 << 8) + (s64)(u32)w0;
+    q2 ^= (s64)b1 + (s64)u1 + (s64)h1 + (s64)w1;
+    q3 += (s64)b2 + (s64)u2 + (s64)h2 + (s64)w2 + (s64)nb + (s64)nu + (s64)nh + (s64)nw;
+    return q0 + q1 + q2 + q3;
+}
+)",
+},
+      {
+    .test_name = "CallerSaveEndOfBlockJumpRestore",
+    .function_name = "CallerSaveEndOfBlockJumpRestore",
+    .original_c = R"(
+extern s32 PingSide(s32 x);
+
+f64 CallerSaveEndOfBlockJumpRestore(const s32* ia, const f64* da,
+                                    s32 n, s32 cond, s32 cond2) {
+    s32 v0 = ia[0], v1 = ia[1], v2 = ia[2], v3 = ia[3];
+    s32 v4 = ia[4], v5 = ia[5], v6 = ia[6], v7 = ia[7];
+    s32 v8 = ia[8], v9 = ia[9], v10 = ia[10], v11 = ia[11];
+    f64 d0 = da[0], d1 = da[1], d2 = da[2], d3 = da[3];
+    f64 d4 = da[4], d5 = da[5], d6 = da[6], d7 = da[7];
+    f64 d8 = da[8], d9 = da[9];
+    s32 i, res = 0;
+    for (i = 0; i < n; i++) {
+        v0 += i; v1 ^= i; v2 += i + 1; v3 ^= i + 2;
+        v4 += i + 3; v5 ^= i + 4; v6 += i + 5; v7 ^= i + 6;
+        v8 += i + 7; v9 ^= i + 8; v10 += i + 9; v11 ^= i + 10;
+        d0 += 1.0; d1 += 2.0; d2 += 3.0; d3 += 4.0; d4 += 5.0;
+        d5 += 6.0; d6 += 7.0; d7 += 8.0; d8 += 9.0; d9 += 10.0;
+    }
+    if (cond > 0) {
+        res = PingSide(cond);
+        if (cond2 > 0) {
+            res += 7;
+        } else {
+            res -= 3;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        v0 ^= i; v1 += i; v2 ^= i; v3 += i;
+        v4 ^= i; v5 += i; v6 ^= i; v7 += i;
+        v8 ^= i; v9 += i; v10 ^= i; v11 += i;
+        d0 += 0.5; d1 += 0.5; d2 += 0.5; d3 += 0.5; d4 += 0.5;
+        d5 += 0.5; d6 += 0.5; d7 += 0.5; d8 += 0.5; d9 += 0.5;
+    }
+    return (f64)(res + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11) +
+           d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + d8 + d9;
+}
+)",
+},
+      {
+    .test_name = "CallerSaveDiModeSubregUpdateAcrossCalls",
+    .function_name = "CallerSaveDiModeSubregUpdateAcrossCalls",
+    .original_c = R"(
+union U64Pair {
+    u64 q;
+    u32 w[2];
+};
+extern u32 NextWord(u32 seed);
+
+u64 CallerSaveDiModeSubregUpdateAcrossCalls(const u64* in, s32 n, u32 seed) {
+    union U64Pair q0, q1, q2, q3, q4, q5;
+    s32 i;
+    u32 w0;
+    q0.q = in[0]; q1.q = in[1]; q2.q = in[2];
+    q3.q = in[3]; q4.q = in[4]; q5.q = in[5];
+    for (i = 0; i < n; i++) {
+        q0.w[1] ^= seed + (u32)i; q0.w[0] += (u32)i;
+        q1.w[0] += seed ^ (u32)i; q1.w[1] ^= (u32)i;
+        q2.w[1] ^= seed + (u32)i; q2.w[0] += (u32)i;
+        q3.w[0] += seed ^ (u32)i; q3.w[1] ^= (u32)i;
+        q4.w[1] ^= seed + (u32)i; q4.w[0] += (u32)i;
+        q5.w[0] += seed ^ (u32)i; q5.w[1] ^= (u32)i;
+    }
+    w0 = NextWord(seed);
+    q0.w[1] = w0;
+    q3.w[0] = w0 ^ 1;
+    q4.w[1] = w0 + 2;
+    q5.w[0] = w0 ^ 3;
+    for (i = 0; i < n; i++) {
+        q0.w[1] += (u32)i; q1.w[0] ^= (u32)i;
+        q2.w[1] += (u32)i; q3.w[0] ^= (u32)i;
+        q4.w[1] += (u32)i; q5.w[0] ^= (u32)i;
+    }
+    return q0.q + q1.q + q2.q + q3.q + q4.q + q5.q;
+}
+)",
+},
+      {
+    .test_name = "CallerSaveLargeFrameRegEquivAddress",
+    .function_name = "CallerSaveLargeFrameRegEquivAddress",
+    .original_c = R"(
+extern s32 ProbeLarge(u8* buf, s32 x);
+
+s32 CallerSaveLargeFrameRegEquivAddress(const s32* in, s32 n, s32 idx) {
+    u8 big[33000];
+    s32 v0 = in[0], v1 = in[1], v2 = in[2], v3 = in[3];
+    s32 v4 = in[4], v5 = in[5], v6 = in[6], v7 = in[7];
+    s32 v8 = in[8], v9 = in[9], v10 = in[10], v11 = in[11];
+    s32 v12 = in[12], v13 = in[13];
+    s32 sp0 = in[14], sp1 = in[15];
+    s32 i, r;
+    big[0] = (u8)sp0;
+    big[32999] = (u8)sp1;
+    for (i = 0; i < n; i++) {
+        v0 += i; v1 ^= i; v2 += i; v3 ^= i;
+        v4 += i; v5 ^= i; v6 += i; v7 ^= i;
+        v8 += i; v9 ^= i; v10 += i; v11 ^= i;
+        v12 += i; v13 ^= i;
+    }
+    r = ProbeLarge(big, sp0 + idx);
+    r += sp0 ^ sp1;
+    for (i = 0; i < n; i++) {
+        v0 ^= i; v1 += i; v2 ^= i; v3 += i;
+        v4 ^= i; v5 += i; v6 ^= i; v7 += i;
+        v8 ^= i; v9 += i; v10 ^= i; v11 += i;
+        v12 ^= i; v13 += i;
+    }
+    return r + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 +
+           (s32)big[0] + (s32)big[32999];
+}
+)",
+},
+      {
+    .test_name = "LocalAllocRegCopy2LeafTransform",
+    .function_name = "LocalAllocRegCopy2LeafTransform",
+    .original_c = R"(
+union Copy2Word64 {
+    u64 q;
+    u32 w[2];
+};
+
+u64 LocalAllocRegCopy2LeafTransform(u64 x, u32 k, s32 n) {
+    s32 i;
+    for (i = 0; i < n; i++) {
+        union Copy2Word64 u;
+        u.q = x;
+        u.w[1] = k + (u32)i;
+        x = u.q;
+        k ^= (u32)(x >> 32);
+    }
+    return x;
+}
+)",
+},
+      {
+    .test_name = "LocalAllocRegCopy2CallCrossing",
+    .function_name = "LocalAllocRegCopy2CallCrossing",
+    .original_c = R"(
+union Copy2CallWord64 {
+    u64 q;
+    u32 w[2];
+};
+extern u32 StepCopy2(u32 a);
+
+u64 LocalAllocRegCopy2CallCrossing(u64 x, u32 k, s32 n) {
+    s32 i;
+    x ^= (u64)StepCopy2(k);
+    for (i = 0; i < n; i++) {
+        union Copy2CallWord64 u;
+        u.q = x;
+        u.w[1] = StepCopy2(k + (u32)i);
+        x = u.q;
+        k ^= (u32)(x >> 32);
+    }
+    return x;
+}
+)",
+},
+      {
+    .test_name = "LocalAllocCrossBlockSingleUseEquivDelete",
+    .function_name = "LocalAllocCrossBlockSingleUseEquivDelete",
+    .original_c = R"(
+extern s32 SinkOne(s32 x);
+extern f64 SinkDouble(f64 d);
+
+s32 LocalAllocCrossBlockSingleUseEquivDelete(s32 a0, s32 a1, s32 a2, s32 a3,
+                                             s32 p4, s32 p5, s32 p6, f64 p7) {
+    s32 acc = a0 + a1 + a2 + a3;
+    s32 big_const = 0x12345678;
+    if (acc > 0) {
+        acc += SinkOne(p4);
+    } else {
+        acc -= SinkOne(p5);
+    }
+    if (a0 & 1) {
+        acc ^= p6;
+        acc += (s32)SinkDouble(p7);
+    } else {
+        acc += big_const;
+    }
+    return acc;
+}
+)",
+},
+      {
+    .test_name = "LocalAllocSingleBlockMultiWordInterlock",
+    .function_name = "LocalAllocSingleBlockMultiWordInterlock",
+    .original_c = R"(
+s64 LocalAllocSingleBlockMultiWordInterlock(const s64* qa, const f64* da,
+                                            const s32* ia, s32 shift) {
+    s64 q0 = qa[0], q1 = qa[1], q2 = qa[2];
+    f64 d0 = da[0], d1 = da[1], d2 = da[2];
+    s32 i0 = ia[0], i1 = ia[1], i2 = ia[2], i3 = ia[3];
+    s64 s0 = (q0 << (shift & 15)) + (q1 >> 3);
+    s64 s1 = (q1 - q2) ^ (((s64)i0 << 32) | (u32)i1);
+    s64 s2 = (s0 + s1) * (s64)(i2 | 1);
+    f64 f0 = (d0 * d1 + d2) - (f64)i3;
+    f64 f1 = (f0 + d0) * (d1 - d2);
+    return (s2 ^ (q0 + q2)) + (s64)f1;
+}
+)",
+},
+      {
+    .test_name = "LocalAllocCopy1HardRegAndLiveLengthFloor",
+    .function_name = "LocalAllocCopy1HardRegAndLiveLengthFloor",
+    .original_c = R"(
+extern s32 SinkFourArgs(s32 a, s32 b, s32 c, s32 d);
+
+s32 LocalAllocCopy1HardRegAndLiveLengthFloor(const s32* p, s32 k, s32 m) {
+    s32 x = p[0] * k + 3;
+    s32 y = p[1] ^ k;
+    s32 z = p[2] + m;
+    s32 r0 = SinkFourArgs(x, x + 1, x ^ 7, y);
+    s32 r1 = SinkFourArgs(z, z - 3, z ^ 11, y + r0);
+    return r0 + r1 + y;
+}
+)",
+},
+      {
+    .test_name = "ReorgChainedCondBranchesSharedTarget",
+    .function_name = "ReorgChainedCondBranchesSharedTarget",
+    .original_c = R"(
+extern void ReorgPingVoid(void);
+extern s32 ReorgSideCalc(s32 a, s32 b);
+
+s32 ReorgChainedCondBranchesSharedTarget(s32 a, s32 b, s32 c, s32 d, s32* out) {
+    s32 s0 = ReorgSideCalc(a, b);
+    s32 s1 = ReorgSideCalc(c, d);
+    if (a == 0) {
+        goto shared_merge;
+    }
+    if (b == 0) {
+        s0 += 13;
+        *out = s0;
+        goto alt_exit;
+    }
+    if (c < 0) {
+        goto shared_merge;
+    }
+    if (d > 0) {
+        ReorgPingVoid();
+        goto shared_merge;
+    }
+    s1 ^= 0x35;
+    goto alt_exit;
+
+shared_merge:
+    s0 = s0 + s1 + 7;
+    s1 = (s1 << 2) ^ a;
+    *out = s0;
+alt_exit:
+    return s0 + s1;
+}
+)",
+},
+      {
+    .test_name = "ReorgPostCallDelaySlotSplitAndFill",
+    .function_name = "ReorgPostCallDelaySlotSplitAndFill",
+    .original_c = R"(
+extern void ReorgBarrierVoid(void);
+extern s32 ReorgStepVal(s32 v);
+
+s64 ReorgPostCallDelaySlotSplitAndFill(s64 q0, s64 q1, s32 k, s32 flag) {
+    s64 acc = q0;
+    s32 extra = k;
+    if (flag != 0) {
+        ReorgBarrierVoid();
+        acc = (~q0) ^ q1;
+    } else {
+        ReorgBarrierVoid();
+        acc = (q0 + q1) - (s64)extra;
+    }
+    if (k > 3) {
+        extra = ReorgStepVal(extra);
+        ReorgBarrierVoid();
+        acc = acc + (q0 & q1);
+        extra = extra + 19;
+    }
+    return acc + (s64)extra;
+}
+)",
+},
+      {
+    .test_name = "ReorgDiamondStealFallthroughAndMerge",
+    .function_name = "ReorgDiamondStealFallthroughAndMerge",
+    .original_c = R"(
+s32 ReorgDiamondStealFallthroughAndMerge(s32 a, s32 b, s32 c, s32* dst) {
+    s32 res = a + b;
+    s32 tag = c;
+    if (a > 0) {
+        res = res * 3 + 5;
+        tag = tag + 11;
+    } else if (b > 0) {
+        res = res * 3 + 5;
+        tag = tag + 17;
+    } else {
+        res = (res ^ 0x1f) + 5;
+        tag = tag + 11;
+    }
+    if (c == 0) {
+        dst[0] = res;
+        return res + 1;
+    }
+    if (c == 1) {
+        dst[0] = res;
+        return res + 2;
+    }
+    dst[0] = res;
+    return res + tag;
+}
+)",
+},
+      {
+    .test_name = "ReorgMultiArmRedundantAndThreadFill",
+    .function_name = "ReorgMultiArmRedundantAndThreadFill",
+    .original_c = R"(
+s32 ReorgMultiArmRedundantAndThreadFill(const s32* arr, s32 n, s32 mode, s32 base) {
+    s32 i = 0;
+    s32 acc = base + 1;
+    s32 aux = 0;
+    while (i < n) {
+        s32 v = arr[i];
+        if (mode == 0) {
+            acc = base + 1;
+            aux = v + 3;
+        } else if (mode == 1) {
+            if (v > 0) {
+                aux = v * 5;
+                acc += aux;
+            } else {
+                aux = v - 7;
+                acc ^= aux;
+            }
+        } else if (mode == 2) {
+            aux = v + 3;
+            acc -= aux;
+        } else {
+            acc = base + 1;
+            aux = v ^ 9;
+        }
+        acc += aux;
+        i++;
+    }
+    return acc + aux;
+}
+)",
+},
+      {
+    .test_name = "ReorgRelaxDelaySlotsBranchesAndSkips",
+    .function_name = "ReorgRelaxDelaySlotsBranchesAndSkips",
+    .original_c = R"(
+extern s32 ReorgCheckExternal(s32 x);
+
+s32 ReorgRelaxDelaySlotsBranchesAndSkips(s32 a, s32 b, s32 c, s32* out0, s32* out1) {
+    s32 best = a;
+    if (b > best) {
+        best = b;
+    }
+    if (c > best) {
+        *out0 = c;
+    }
+    if (a < 0) {
+        if (b < 0) {
+            if (c < 0) {
+                return best;
+            }
+            return a + b;
+        }
+        return ReorgCheckExternal(best);
+    }
+    if (b == 0) {
+        *out1 = best + 1;
+        return 0;
+    }
+    if (c == 0) {
+        return best ^ 0x5a;
+    }
+    *out1 = best;
+    return best + c;
+}
+)",
+},
+      {
+    .test_name = "SchedDiModeArithShiftNegNotSplits",
+    .function_name = "SchedDiModeArithShiftNegNotSplits",
+    .original_c = R"(
+s64 SchedDiModeArithShiftNegNotSplits(s64 a, s64 b, u64 c, u64 d, s32 sh) {
+    s64 s0 = a + b;
+    s64 s1 = a - b;
+    s64 s2 = s0 + 17LL;
+    s64 n0 = -s1;
+    s64 c0 = ~s2;
+    s64 nor0 = ~(s0 | s1);
+    u64 u0 = (c + d) & (~d);
+    u64 u1 = (c ^ d) | (c - d);
+    u64 sh0 = (u0 << (sh & 7)) ^ (u1 >> ((sh + 3) & 7));
+    s64 comb = (n0 + c0) ^ nor0;
+    return comb + (s64)(sh0 + u0) - (s64)u1;
+}
+)",
+},
+      {
+    .test_name = "SchedDiModeCompareBranchSelectBitwise",
+    .function_name = "SchedDiModeCompareBranchSelectBitwise",
+    .original_c = R"(
+u64 SchedDiModeCompareBranchSelectBitwise(s64 a, s64 b, u64 x, u64 y, s32 rot) {
+    u32 r = (u32)(rot & 31) + 1U;
+    u64 rot_x = (x << r) | (x >> (64U - r));
+    u64 rot_y = (y << 13) | (y >> 51);
+    u64 mix = ~(rot_x | rot_y) ^ (x & y);
+    s64 sel;
+    if (a < b) {
+        sel = (a ^ b) + (s64)mix;
+    } else if (a == b) {
+        sel = (~a) + (s64)rot_x;
+    } else {
+        sel = (a - b) | (s64)rot_y;
+    }
+    if (x >= y) {
+        mix = (mix + (u64)sel) ^ (~x);
+    } else {
+        mix = (mix - (u64)sel) & (y | 0x10001ULL);
+    }
+    return mix ^ (u64)sel;
+}
+)",
+},
+      {
+    .test_name = "SchedDfModeLoadStoreDivSqrtIntMix",
+    .function_name = "SchedDfModeLoadStoreDivSqrtIntMix",
+    .original_c = R"(
+extern f64 sqrt(f64 x);
+
+union DfRawBits {
+    f64 d;
+    u64 q;
+};
+
+f64 SchedDfModeLoadStoreDivSqrtIntMix(f64* out_d, const f64* in_d,
+                                      s32* out_i, const s32* in_i, s32 k) {
+    f64 d0 = in_d[0];
+    f64 d1 = in_d[1];
+    f64 d2 = in_d[2];
+    f64 d3 = in_d[3];
+    s32 i0 = in_i[0];
+    s32 i1 = in_i[1] | 1;
+    s32 i2 = in_i[2];
+    s32 i3 = in_i[3] | 1;
+    f64 sq0 = sqrt(d0 * d0 + d1 * d1 + 1.0);
+    s32 q0 = i0 / i1;
+    s32 r0 = i0 % i1;
+    f64 dv0 = (d2 + d3) / (sq0 + 0.5);
+    s32 p0 = (i2 * k) + (q0 * i3);
+    s32 q1 = (i2 + r0) / i3;
+    f64 dv1 = (d0 - d2) / (d1 * d1 + 2.0);
+    f64 sq1 = sqrt(d2 * d2 + d3 * d3 + 4.0);
+    union DfRawBits tmp;
+    tmp.d = dv0 + dv1;
+    out_d[0] = sq0 + dv0;
+    out_d[1] = sq1 - dv1;
+    out_d[2] = tmp.d;
+    out_i[0] = p0 + q1;
+    out_i[1] = r0 ^ q0;
+    return out_d[0] + out_d[1] + tmp.d + (f64)(p0 - q1);
+}
+)",
+},
+      {
+    .test_name = "SchedMixedDfSfDiSiConversionsPressure",
+    .function_name = "SchedMixedDfSfDiSiConversionsPressure",
+    .original_c = R"(
+f64 SchedMixedDfSfDiSiConversionsPressure(const f64* da, const f32* fa,
+                                          const s64* qa, const s32* ia,
+                                          f32* out_f, s64* out_q, s32* out_i) {
+    f64 d0 = da[0], d1 = da[1], d2 = da[2], d3 = da[3];
+    f32 f0 = fa[0], f1 = fa[1], f2 = fa[2], f3 = fa[3];
+    s64 q0 = qa[0], q1 = qa[1];
+    s32 i0 = ia[0], i1 = ia[1], i2 = ia[2], i3 = ia[3];
+    f32 tf0 = (f32)(d0 + d1) + f0;
+    f32 tf1 = (f32)(d2 - d3) * f1;
+    f64 ed0 = (f64)f2 + (f64)f3 + (f64)i0;
+    f64 ed1 = (f64)tf0 * (f64)tf1 - (f64)i1;
+    s32 fi0 = (s32)(d0 * 2.5 + ed0);
+    s32 fi1 = (s32)(tf0 * 3.0f - f2);
+    s64 nq0 = (q0 + (s64)fi0) ^ ((s64)i2 << 16);
+    s64 nq1 = (q1 - (s64)fi1) + (s64)(s32)ed1;
+    f32 sf_sum = (f32)i3 + tf0 + tf1 + (f32)ed0;
+    out_f[0] = tf0;
+    out_f[1] = sf_sum;
+    out_q[0] = nq0;
+    out_q[1] = nq1;
+    out_i[0] = fi0 + (s32)nq0;
+    out_i[1] = fi1 ^ (s32)(nq1 >> 32);
+    return ed0 + ed1 + (f64)sf_sum + (f64)(s32)(nq0 + nq1);
+}
+)",
+},
+      {
+    .test_name = "SchedPendingListsFlushVolatileAlias",
+    .function_name = "SchedPendingListsFlushVolatileAlias",
+    .original_c = R"(
+struct SchedIoBlock {
+    s32 a;
+    s32 b;
+    s32 c;
+    s32 d;
+};
+
+extern s32 g_sched_alias0;
+extern s32 g_sched_alias1;
+static s32 s_sched_local0 = 7;
+static s32 s_sched_local1 = 13;
+
+u32 SchedPendingListsFlushVolatileAlias(volatile u32* mmio, s32* buf,
+                                        struct SchedIoBlock* blk, s32 seed) {
+    u32 v0, v1, v2, v3, v4, v5;
+    s32 t0, t1, t2, t3;
+    buf[0] = seed + 1;
+    v0 = mmio[0];
+    blk->a = (s32)v0 + buf[1];
+    g_sched_alias0 = blk->a ^ 3;
+    mmio[1] = (u32)g_sched_alias0;
+    buf[2] = buf[0] + s_sched_local0;
+    s_sched_local1 = buf[2] + blk->b;
+    v1 = mmio[2];
+    buf[3] = (s32)v1 + g_sched_alias1;
+    blk->b = buf[3] - buf[1];
+    g_sched_alias1 = blk->b + 5;
+    mmio[3] = (u32)blk->b;
+    buf[4] = buf[2] ^ buf[3];
+    s_sched_local0 = buf[4] + blk->c;
+    v2 = mmio[0];
+    blk->c = (s32)v2 + buf[5];
+    buf[5] = blk->c + g_sched_alias0;
+    mmio[1] = (u32)buf[5];
+    buf[6] = buf[4] + s_sched_local1;
+    blk->d = buf[6] ^ blk->a;
+    v3 = mmio[2];
+    g_sched_alias0 = (s32)v3 + blk->d;
+    buf[7] = g_sched_alias0 - buf[6];
+    mmio[3] = (u32)buf[7];
+    s_sched_local1 = buf[7] + buf[0];
+    blk->a = s_sched_local1 ^ buf[2];
+    v4 = mmio[0];
+    buf[8] = (s32)v4 + blk->a;
+    g_sched_alias1 = buf[8] + buf[3];
+    mmio[1] = (u32)g_sched_alias1;
+    blk->b = buf[8] ^ buf[4];
+    buf[9] = blk->b + s_sched_local0;
+    v5 = mmio[2];
+    blk->c = (s32)v5 + buf[9];
+    buf[10] = blk->c + blk->d;
+    mmio[3] = (u32)buf[10];
+    t0 = buf[0] + buf[5] + buf[10];
+    t1 = blk->a + blk->b + blk->c + blk->d;
+    t2 = g_sched_alias0 + g_sched_alias1;
+    t3 = s_sched_local0 + s_sched_local1;
+    buf[11] = t0 + t1;
+    mmio[0] = (u32)(t2 ^ t3);
+    return v0 + v1 + v2 + v3 + v4 + v5 + (u32)(t0 + t1 + t2 + t3);
+}
+)",
+},
+      {
+    .test_name = "FinalOutputAddrConstExpressions",
+    .function_name = "FinalOutputAddrConstExpressions",
+    .original_c = R"(
+struct AddrConstRecord {
+    u8 head[16];
+    s32 mid[8];
+    s32 tail;
+    s32 extra[4];
+};
+
+extern s32 g_addr_arr[32];
+extern struct AddrConstRecord g_addr_rec;
+extern s32 InspectConstPtrs(const s32* p0, const char* p1, const s32* p2);
+
+static const s32* const kAddrConstPtrTable[4] = {
+    &g_addr_arr[0],
+    &g_addr_arr[17],
+    &g_addr_rec.mid[3],
+    &g_addr_rec.tail
+};
+
+s32 FinalOutputAddrConstExpressions(s32 idx, s32 delta) {
+    static const s32 kLocalOffsets[4] = {3, 7, 11, 19};
+    const s32* p_arr = &g_addr_arr[17];
+    const char* p_tail = (const char*)&g_addr_rec.tail + 4;
+    const s32* p_tab = kAddrConstPtrTable[idx & 3];
+    s32 res = InspectConstPtrs(p_arr, p_tail, p_tab);
+    return res + p_arr[0] + p_tab[0] + (s32)(u8)p_tail[0] + kLocalOffsets[idx & 3] + delta;
+}
+)",
+},
+      {
+    .test_name = "FinalFunctionPointerDispatchTable",
+    .function_name = "FinalFunctionPointerDispatchTable",
+    .original_c = R"(
+typedef s32 (*DispatchOpFn)(s32 a, s32 b);
+
+extern s32 DispatchOpAdd(s32 a, s32 b);
+extern s32 DispatchOpSub(s32 a, s32 b);
+extern s32 DispatchOpXor(s32 a, s32 b);
+extern s32 DispatchOpMix(s32 a, s32 b);
+extern s32 g_dispatch_bias[8];
+
+struct DispatchEntry {
+    DispatchOpFn fn;
+    const s32* bias_ptr;
+};
+
+static const DispatchOpFn kDirectOps[4] = {
+    DispatchOpAdd,
+    DispatchOpSub,
+    DispatchOpXor,
+    DispatchOpMix
+};
+
+static const struct DispatchEntry kRichOps[4] = {
+    {DispatchOpAdd, &g_dispatch_bias[1]},
+    {DispatchOpSub, &g_dispatch_bias[3]},
+    {DispatchOpXor, &g_dispatch_bias[5]},
+    {DispatchOpMix, &g_dispatch_bias[7]}
+};
+
+s32 FinalFunctionPointerDispatchTable(s32 sel, s32 x, s32 y) {
+    s32 i = sel & 3;
+    DispatchOpFn f0 = kDirectOps[i];
+    const struct DispatchEntry* ent = &kRichOps[(sel >> 2) & 3];
+    s32 r0 = f0(x, y);
+    s32 r1 = ent->fn(r0, *ent->bias_ptr);
+    return r0 + r1;
+}
+)",
+},
+      {
+    .test_name = "FinalShortenBranchesSparseSwitchLongSpan",
+    .function_name = "FinalShortenBranchesSparseSwitchLongSpan",
+    .original_c = R"(
+s32 FinalShortenBranchesSparseSwitchLongSpan(s32 code, s32 flag,
+                                             volatile s32* out, const s32* in) {
+    s32 acc = 0;
+    switch (code) {
+        case -12: acc = in[0] + 11; break;
+        case -11: acc = in[1] * 3; break;
+        case -10: acc = in[2] - 7; break;
+        case -9:  acc = in[3] ^ 0x55; break;
+        case -8:  acc = in[4] + in[0]; break;
+        case -7:  acc = in[5] - in[1]; break;
+        case -6:  acc = in[6] ^ in[2]; break;
+        case -5:  acc = in[7] + 29; break;
+        case 100: acc = in[0] * 7 + 1; break;
+        case 200: acc = in[1] * 9 - 2; break;
+        default:  acc = code ^ 0x13; break;
+    }
+    if (flag != 0) {
+        s32 x0 = in[0] + acc;
+        s32 x1 = in[1] ^ x0;
+        s32 x2 = in[2] + x1;
+        s32 x3 = in[3] - x2;
+        out[0] = x0 * 3 + 1;
+        out[1] = x1 * 5 + 2;
+        out[2] = x2 * 7 + 3;
+        out[3] = x3 * 9 + 4;
+        out[4] = (x0 + x1) ^ 0x111;
+        out[5] = (x1 + x2) ^ 0x222;
+        out[6] = (x2 + x3) ^ 0x333;
+        out[7] = (x3 + x0) ^ 0x444;
+        out[8] = (x0 - x2) + in[4];
+        out[9] = (x1 - x3) + in[5];
+        out[10] = (x2 - x0) + in[6];
+        out[11] = (x3 - x1) + in[7];
+        out[12] = (x0 ^ in[4]) + 13;
+        out[13] = (x1 ^ in[5]) + 17;
+        out[14] = (x2 ^ in[6]) + 19;
+        out[15] = (x3 ^ in[7]) + 23;
+        out[16] = (x0 + in[7]) * 3;
+        out[17] = (x1 + in[6]) * 5;
+        out[18] = (x2 + in[5]) * 7;
+        out[19] = (x3 + in[4]) * 9;
+        out[20] = out[0] + out[1];
+        out[21] = out[2] + out[3];
+        out[22] = out[4] + out[5];
+        out[23] = out[6] + out[7];
+        acc = (x0 + x1 + x2 + x3) ^ out[23];
+    }
+    return acc + out[0];
+}
+)",
+},
+      {
+    .test_name = "Jump2FourWayCrossJumpSharedTails",
+    .function_name = "Jump2FourWayCrossJumpSharedTails",
+    .original_c = R"(
+struct CrossJumpResult {
+    s32 tag;
+    s32 code;
+    f64 score;
+};
+
+extern f64 EvalCrossTail(s32 code, f64 x);
+
+f64 Jump2FourWayCrossJumpSharedTails(s32 arm, s32 x, f64 scale,
+                                     struct CrossJumpResult* out) {
+    s32 code;
+    f64 v;
+    if (arm == 0) {
+        code = x + 1;
+        v = EvalCrossTail(code, scale * 1.5);
+        out->tag = 10;
+        out->code = code;
+        out->score = v + scale;
+        return out->score * 2.0;
+    } else if (arm == 1) {
+        code = x * 3;
+        v = EvalCrossTail(code, scale * 1.5);
+        out->tag = 10;
+        out->code = code;
+        out->score = v + scale;
+        return out->score * 2.0;
+    } else if (arm == 2) {
+        code = x ^ 0x2a;
+        v = EvalCrossTail(code, scale * 1.5);
+        out->tag = 10;
+        out->code = code;
+        out->score = v + scale;
+        return out->score * 2.0;
+    } else {
+        code = x - 7;
+        v = EvalCrossTail(code, scale * 1.5);
+        out->tag = 10;
+        out->code = code;
+        out->score = v + scale;
+        return out->score * 2.0;
+    }
+}
+)",
+},
+      // Checkpoint F3 Held-Out Blind Generalization Suite (28 functions across 7 categories)
+      // Category 1: Large Frames, alloca, & Deep Stack Addressing
+      {
+    .test_name = "BlindF3LargeFrameCallChainWithFpState",
+    .function_name = "BlindF3LargeFrameCallChainWithFpState",
+    .original_c = R"(
+extern s32 BlindF3FoldSlice(s32* slice, s32 len, f64 weight);
+extern f64 BlindF3RefineMetric(s32 tag, f64 prev, f64 scale);
+
+f64 BlindF3LargeFrameCallChainWithFpState(const s32* src, s32 count,
+                                          f64 scale, f64 bias, s32 tag) {
+    s32 work[9216];
+    f64 stats[4];
+    s32 i;
+    s32 running_sum = tag;
+    s32 fold_a;
+    s32 fold_b;
+    f64 weighted = bias;
+    f64 peak = scale;
+    if (count < 1) {
+        count = 1;
+    } else if (count > 9216) {
+        count = 9216;
+    }
+    for (i = 0; i < count; i++) {
+        s32 v = src[i & 63] * 3 + (i ^ tag);
+        work[i] = v;
+        running_sum += (v >> 2);
+        if ((i & 15) == 0) {
+            f64 sample = (f64)v * 0.0625;
+            weighted += sample * scale;
+            if (sample > peak) {
+                peak = sample;
+            }
+        }
+    }
+    work[0] ^= running_sum;
+    work[4608] = running_sum + count * 5;
+    work[9215] = (tag << 4) - count;
+    stats[0] = weighted;
+    stats[1] = peak;
+    fold_a = BlindF3FoldSlice(work, count, weighted);
+    peak = BlindF3RefineMetric(tag + fold_a, peak, scale);
+    stats[2] = peak + (f64)work[4608] * 0.5;
+    fold_b = BlindF3FoldSlice(&work[4608], 4608, stats[2]);
+    stats[3] = (f64)(fold_a + fold_b + work[0] + work[9215]) * scale;
+    return stats[0] + stats[1] + stats[2] + stats[3] + (f64)running_sum;
+}
+)",
+},
+      {
+    .test_name = "BlindF3AllocaBranchWithFixedStructAndStackArgs",
+    .function_name = "BlindF3AllocaBranchWithFixedStructAndStackArgs",
+    .original_c = R"(
+struct BlindF3ScratchMeta {
+    s32 tag;
+    s32 count;
+    u16 checksum;
+    s16 delta;
+    f64 factor;
+};
+
+extern s32 BlindF3CommitScratch(struct BlindF3ScratchMeta* meta,
+                                const s32* fixed_ring,
+                                const s32* dyn_buf,
+                                s32 dyn_count,
+                                s32 mode,
+                                f64 weight,
+                                f64 bias);
+
+s32 BlindF3AllocaBranchWithFixedStructAndStackArgs(const s32* src, s32 raw_len,
+                                                   s32 mode, f64 weight, f64 bias) {
+    struct BlindF3ScratchMeta meta;
+    s32 fixed_ring[24];
+    s32* active_dyn;
+    s32 alloc_n = (raw_len & 63) + 8;
+    s32 i;
+    s32 total = 0;
+    meta.tag = mode ^ 0x2b;
+    meta.count = alloc_n;
+    meta.checksum = 0u;
+    meta.delta = (s16)(raw_len & 255);
+    meta.factor = weight * 1.5 + bias;
+    for (i = 0; i < 24; i++) {
+        fixed_ring[i] = src[i & 15] + i * 7 - mode;
+        meta.checksum = (u16)(meta.checksum + (u16)(fixed_ring[i] & 0xff));
+    }
+    if ((mode & 1) != 0) {
+        active_dyn = (s32*)__builtin_alloca((u32)(alloc_n * 4));
+        for (i = 0; i < alloc_n; i++) {
+            s32 val = src[i & 15] * 5 + fixed_ring[i % 24];
+            active_dyn[i] = val ^ meta.tag;
+            total += val;
+        }
+    } else {
+        u8* byte_tmp = (u8*)__builtin_alloca((u32)(alloc_n * 2));
+        active_dyn = fixed_ring;
+        for (i = 0; i < alloc_n * 2; i++) {
+            byte_tmp[i] = (u8)((src[i & 15] + i * 3) & 0xff);
+            fixed_ring[i % 24] ^= (s32)byte_tmp[i];
+            total += (s32)byte_tmp[i];
+        }
+        alloc_n = 24;
+    }
+    total += BlindF3CommitScratch(&meta, fixed_ring, active_dyn, alloc_n,
+                                  mode, weight, bias);
+    meta.delta = (s16)(meta.delta + (total & 63));
+    total += BlindF3CommitScratch(&meta, fixed_ring, active_dyn, alloc_n,
+                                  mode ^ 2, meta.factor, bias * 0.5);
+    return total + (s32)meta.checksum + (s32)meta.delta + fixed_ring[23];
+}
+)",
+},
+      {
+    .test_name = "BlindF3LargeOffsetStructArithmeticAndFp",
+    .function_name = "BlindF3LargeOffsetStructArithmeticAndFp",
+    .original_c = R"(
+struct BlindF3PagedTable {
+    u8 header_bytes[16400];
+    s16 cells[8200];
+    s16 tail_val;
+    u8 tail_flags;
+    u8 tail_pad;
+    s32 tail_count;
+    f32 gain;
+    f64 energy;
+};
+
+f64 BlindF3LargeOffsetStructArithmeticAndFp(struct BlindF3PagedTable* dst,
+                                            const struct BlindF3PagedTable* src,
+                                            s32 step, f32 scale, f64 bias) {
+    const u8* hdr_p = src->header_bytes + (step & 255);
+    s16* dst_cell = dst->cells + (step & 127);
+    const s16* src_cell = src->cells + (step & 127);
+    s32 i;
+    s32 acc_i = (s32)src->tail_val + src->tail_count;
+    f32 local_gain = src->gain * scale;
+    f64 total_energy = src->energy + bias;
+    for (i = 0; i < 8; i++) {
+        s16 c = (s16)(src_cell[i] + (s16)hdr_p[i * 4]);
+        dst_cell[i] = (s16)(c - (s16)(i * 3));
+        dst->header_bytes[(step + i) & 255] = (u8)((hdr_p[i] ^ src->tail_flags) + i);
+        acc_i += (s32)c;
+    }
+    dst->cells[4096] = (s16)(src->cells[4096] + (s16)(acc_i & 0x7ff));
+    if ((src->tail_flags & 4u) != 0u) {
+        local_gain = local_gain * 1.25f + (f32)src->tail_val * 0.5f;
+        total_energy += (f64)local_gain * 2.0;
+    } else {
+        local_gain = local_gain - 0.75f;
+        total_energy -= (f64)acc_i * 0.125;
+    }
+    dst->tail_val = (s16)(src->tail_val + (s16)(acc_i & 255));
+    dst->tail_flags = (u8)((src->tail_flags ^ 0x15u) | 1u);
+    dst->tail_count = src->tail_count + acc_i;
+    dst->gain = local_gain;
+    dst->energy = total_energy + (f64)dst->cells[4096];
+    return dst->energy + (f64)dst->gain + (f64)dst->tail_val;
+}
+)",
+},
+      {
+    .test_name = "BlindF3LargeFrameLeafAccumulators",
+    .function_name = "BlindF3LargeFrameLeafAccumulators",
+    .original_c = R"(
+f64 BlindF3LargeFrameLeafAccumulators(const f64* in_d, const s32* in_i, s32 n) {
+    s32 ring[8400];
+    f64 a0 = in_d[0];
+    f64 a1 = in_d[1];
+    f64 a2 = in_d[2];
+    f64 a3 = in_d[3];
+    f64 a4 = in_d[4];
+    f64 a5 = in_d[5];
+    f64 a6 = in_d[6];
+    f64 a7 = in_d[7];
+    f64 a8 = in_d[8];
+    f64 a9 = in_d[9];
+    s32 i;
+    s32 span = n;
+    if (span < 1) {
+        span = 1;
+    } else if (span > 8400) {
+        span = 8400;
+    }
+    for (i = 0; i < span; i++) {
+        s32 v = in_i[i & 31] + (i * 5);
+        f64 d = in_d[i & 15];
+        ring[i] = v ^ (i << 1);
+        if ((v & 1) != 0) {
+            a0 += d * a1;
+            a2 -= d * 0.5;
+            a4 += d * a5;
+            a6 -= d * 0.25;
+            a8 += d * a9;
+        } else {
+            a1 -= d * 0.125;
+            a3 += d * a2;
+            a5 -= d * a4;
+            a7 += d * a6;
+            a9 -= d * 0.75;
+        }
+    }
+    ring[0] += ring[span - 1];
+    ring[4200] = ring[0] ^ span;
+    ring[8399] = ring[4200] + (s32)a0;
+    return (a0 + a1 + a2 + a3 + a4) - (a5 + a6 + a7 + a8 + a9) +
+           (f64)(ring[0] + ring[4200] + ring[8399]);
+}
+)",
+},
+      // Category 2: Struct Block Copies, Bitfields, & Unions
+      {
+    .test_name = "BlindF3OddStructCopyBitfieldEarlyExit",
+    .function_name = "BlindF3OddStructCopyBitfieldEarlyExit",
+    .original_c = R"(
+struct BlindF3Blob11 {
+    u8 b[11];
+};
+struct BlindF3Blob19 {
+    u8 b[19];
+};
+struct BlindF3Blob27 {
+    u8 b[27];
+};
+struct BlindF3CtrlBits {
+    u32 opcode : 4;
+    s32 trim : 10;
+    u32 channel : 5;
+    u32 enabled : 1;
+    s32 offset : 12;
+};
+
+s32 BlindF3OddStructCopyBitfieldEarlyExit(struct BlindF3Blob11* dst11,
+                                          const struct BlindF3Blob11* src11,
+                                          struct BlindF3Blob19* dst19,
+                                          const struct BlindF3Blob19* src19,
+                                          struct BlindF3Blob27* dst27,
+                                          const struct BlindF3Blob27* src27,
+                                          struct BlindF3CtrlBits* ctrl) {
+    s32 sum;
+    *dst11 = *src11;
+    sum = (s32)dst11->b[0] + (s32)dst11->b[10] + ctrl->trim;
+    if (ctrl->enabled == 0u) {
+        ctrl->trim = (s32)(ctrl->trim + 5);
+        ctrl->opcode = (u32)((ctrl->opcode + 1u) & 15u);
+        return sum - ctrl->offset;
+    }
+    *dst19 = *src19;
+    ctrl->channel = (u32)((ctrl->channel + dst19->b[9]) & 31u);
+    sum += (s32)dst19->b[0] + (s32)dst19->b[18];
+    if (ctrl->trim + ctrl->offset < 0) {
+        ctrl->offset = (s32)(ctrl->offset + 16);
+        return sum ^ (s32)ctrl->channel;
+    }
+    *dst27 = *src27;
+    ctrl->opcode = (u32)((ctrl->opcode ^ dst27->b[13]) & 15u);
+    ctrl->trim = (s32)(ctrl->trim - (s32)(dst27->b[26] & 31u));
+    return sum + (s32)dst27->b[0] + (s32)dst27->b[26] + ctrl->offset + (s32)ctrl->opcode;
+}
+)",
+},
+      {
+    .test_name = "BlindF3HalfwordStructCopyGlobalAndCall",
+    .function_name = "BlindF3HalfwordStructCopyGlobalAndCall",
+    .original_c = R"(
+struct BlindF3Half14 {
+    s16 v[7];
+};
+struct BlindF3Half22 {
+    s16 v[11];
+};
+
+extern struct BlindF3Half14 g_blind_f3_h14_src;
+extern struct BlindF3Half14 g_blind_f3_h14_dst;
+extern struct BlindF3Half22 g_blind_f3_h22_src;
+extern struct BlindF3Half22 g_blind_f3_h22_dst;
+extern s32 BlindF3AuditHalfBlocks(const struct BlindF3Half14* a,
+                                  const struct BlindF3Half22* b,
+                                  s32 tag);
+
+s32 BlindF3HalfwordStructCopyGlobalAndCall(const struct BlindF3Half14* in14,
+                                           struct BlindF3Half22* out22,
+                                           s32 mode) {
+    struct BlindF3Half14 local14;
+    struct BlindF3Half22 local22;
+    s32 score;
+    g_blind_f3_h22_dst = g_blind_f3_h22_src;
+    local14 = *in14;
+    local14.v[3] = (s16)(local14.v[3] + (s16)(mode & 63));
+    g_blind_f3_h14_dst = local14;
+    local22 = g_blind_f3_h22_dst;
+    local22.v[0] = (s16)(local22.v[0] ^ local14.v[0]);
+    local22.v[10] = (s16)(local22.v[10] + local14.v[6]);
+    *out22 = local22;
+    score = BlindF3AuditHalfBlocks(&g_blind_f3_h14_dst, out22, mode);
+    if (score < 0) {
+        g_blind_f3_h14_dst = g_blind_f3_h14_src;
+        score += (s32)g_blind_f3_h14_dst.v[6];
+    } else {
+        g_blind_f3_h22_dst = local22;
+        score += (s32)g_blind_f3_h22_dst.v[5];
+    }
+    return score + (s32)out22->v[0] + (s32)out22->v[10];
+}
+)",
+},
+      {
+    .test_name = "BlindF3TaggedUnionEndianPunLoop",
+    .function_name = "BlindF3TaggedUnionEndianPunLoop",
+    .original_c = R"(
+union BlindF3Raw64 {
+    f64 d;
+    s64 q;
+    u32 w[2];
+    f32 f[2];
+};
+
+struct BlindF3TaggedAtom {
+    u32 tag;
+    u32 flags;
+    union BlindF3Raw64 payload;
+};
+
+s64 BlindF3TaggedUnionEndianPunLoop(const struct BlindF3TaggedAtom* in_atoms,
+                                    struct BlindF3TaggedAtom* out_atoms,
+                                    s32 count, f64 bias) {
+    s32 i;
+    s32 limit = count;
+    s64 q_acc = 0LL;
+    f64 d_acc = bias;
+    if (limit < 0) {
+        limit = 0;
+    } else if (limit > 32) {
+        limit = 32;
+    }
+    for (i = 0; i < limit; i++) {
+        struct BlindF3TaggedAtom cur = in_atoms[i];
+        u32 kind = cur.tag & 3u;
+        if (kind == 0u) {
+            u32 hi = cur.payload.w[0];
+            u32 lo = cur.payload.w[1];
+            cur.payload.w[0] = hi ^ 0x80000000u;
+            cur.payload.d = cur.payload.d * 0.5 + d_acc;
+            d_acc += cur.payload.d;
+            q_acc += (s64)(lo & 0xffffu);
+        } else if (kind == 1u) {
+            u32 hi = cur.payload.w[0];
+            u32 lo = cur.payload.w[1];
+            cur.payload.q = (cur.payload.q << 3) ^ ((s64)hi - (s64)lo);
+            q_acc += cur.payload.q;
+        } else if (kind == 2u) {
+            f32 f0 = cur.payload.f[0];
+            u32 bits1 = cur.payload.w[1];
+            cur.payload.f[0] = f0 * 1.25f + (f32)i;
+            cur.payload.w[1] = (bits1 & 0x7fffffffu) ^ 0x00100000u;
+            d_acc += (f64)cur.payload.f[0];
+            q_acc ^= (s64)cur.payload.w[0];
+        } else {
+            u32 tmp = cur.payload.w[0];
+            cur.payload.w[0] = cur.payload.w[1];
+            cur.payload.w[1] = tmp;
+            cur.flags ^= 0x55u;
+            q_acc -= (s64)tmp;
+        }
+        out_atoms[i] = cur;
+    }
+    return q_acc + (s64)(s32)d_acc;
+}
+)",
+},
+      {
+    .test_name = "BlindF3StructArrayCopyDiamondSwitch",
+    .function_name = "BlindF3StructArrayCopyDiamondSwitch",
+    .original_c = R"(
+struct BlindF3TileSlot {
+    s32 id;
+    s16 gx;
+    s16 gy;
+    u8 kind;
+    u8 tier;
+    s16 bonus;
+    f32 score;
+    s32 link;
+};
+
+s32 BlindF3StructArrayCopyDiamondSwitch(const struct BlindF3TileSlot* src,
+                                        struct BlindF3TileSlot* dst,
+                                        s32 n, f32 mult) {
+    s32 i;
+    s32 count = n;
+    s32 checksum = 0;
+    if (count < 0) {
+        count = 0;
+    } else if (count > 32) {
+        count = 32;
+    }
+    for (i = 0; i < count; i++) {
+        struct BlindF3TileSlot slot = src[i];
+        if (slot.tier > 2u) {
+            if (slot.gx < slot.gy) {
+                slot.bonus = (s16)(slot.bonus + 12);
+                slot.score = slot.score * mult + 1.5f;
+            } else {
+                slot.bonus = (s16)(slot.bonus - 4);
+                slot.score = slot.score + 0.5f;
+            }
+        } else {
+            if ((slot.id & 1) != 0) {
+                slot.gx = (s16)(slot.gx + 2);
+            } else {
+                slot.gy = (s16)(slot.gy - 2);
+            }
+        }
+        switch (slot.kind & 7u) {
+            case 0:
+                slot.link = slot.id + (s32)slot.bonus;
+                break;
+            case 1:
+                slot.score = slot.score * 2.0f;
+                slot.link ^= 0x11;
+                break;
+            case 2:
+                slot.gx = (s16)(slot.gx + slot.gy);
+                slot.tier = (u8)(slot.tier + 1u);
+                break;
+            case 3:
+                slot.bonus = (s16)(-slot.bonus);
+                break;
+            case 4:
+                if (i > 0) {
+                    slot = dst[i - 1];
+                    slot.id += i;
+                }
+                break;
+            default:
+                slot.link = (s32)slot.score + slot.gx;
+                break;
+        }
+        dst[i] = slot;
+        checksum += slot.id ^ slot.link ^ (s32)slot.bonus;
+    }
+    return checksum;
+}
+)",
+},
+      // Category 3: High Register Pressure, Multi-Class Spills, & Caller-Save Across Calls
+      {
+    .test_name = "BlindF3ManyLivePointersSpillsAndEarlyExits",
+    .function_name = "BlindF3ManyLivePointersSpillsAndEarlyExits",
+    .original_c = R"(
+extern s32 BlindF3CombinePair(s32 a, s32 b);
+
+s32 BlindF3ManyLivePointersSpillsAndEarlyExits(s32** ptrs, s32 idx_seed,
+                                               s32 threshold, s32 flags) {
+    s32* p0 = ptrs[0];
+    s32* p1 = ptrs[1];
+    s32* p2 = ptrs[2];
+    s32* p3 = ptrs[3];
+    s32* p4 = ptrs[4];
+    s32* p5 = ptrs[5];
+    s32* p6 = ptrs[6];
+    s32* p7 = ptrs[7];
+    s32* p8 = ptrs[8];
+    s32* p9 = ptrs[9];
+    s32* p10 = ptrs[10];
+    s32* p11 = ptrs[11];
+    s32 i0 = idx_seed & 7;
+    s32 i1 = (idx_seed + 1) & 7;
+    s32 i2 = (idx_seed + 2) & 7;
+    s32 i3 = (idx_seed + 3) & 7;
+    s32 r0 = BlindF3CombinePair(p0[i0], p1[i1]);
+    s32 acc;
+    s32 r1;
+    s32 r2;
+    if (r0 < threshold) {
+        p2[1] = r0 + p11[i3];
+        p3[2] = r0 ^ p10[i2];
+        return r0 + p2[1] + p3[2] + p9[i0];
+    }
+    acc = r0 + p2[i0] + p3[i1] + p4[i2] + p5[i3];
+    r1 = BlindF3CombinePair(acc, p6[i2] ^ p7[i3]);
+    if ((flags & 1) != 0 && r1 == 0) {
+        p4[3] = acc + p8[i1];
+        p9[2] = acc - p7[i0];
+        return acc ^ p4[3] ^ p9[2] ^ p11[i2];
+    }
+    r2 = BlindF3CombinePair(p8[i0] + r1, p9[i1] - r0);
+    p0[2] = r2 + p11[i0];
+    p5[4] = r1 ^ p10[i1];
+    p7[3] = acc + r2;
+    p10[1] = p6[i0] + r0;
+    p11[2] = p1[i3] ^ r2;
+    return acc + r0 + r1 + r2 + p0[2] + p5[4] + p7[3] + p10[1] + p11[2];
+}
+)",
+},
+      {
+    .test_name = "BlindF3MixedTypesAcrossNestedIndirectCalls",
+    .function_name = "BlindF3MixedTypesAcrossNestedIndirectCalls",
+    .original_c = R"(
+typedef f64 (*BlindF3MixFn)(s64 q, f64 d, f32 f, s32 k);
+
+struct BlindF3CallbackSet {
+    BlindF3MixFn step_a;
+    BlindF3MixFn step_b;
+    s32 bias;
+};
+
+extern s64 BlindF3Preprocess64(s64 v, s32 tag);
+extern s32 BlindF3FinalizeMix(f64 d, s64 q, u16 u, s8 b);
+
+f64 BlindF3MixedTypesAcrossNestedIndirectCalls(const struct BlindF3CallbackSet* cb,
+                                               s64 q0, s64 q1, f64 d0, f64 d1,
+                                               f32 f0, f32 f1, u16 u0, u16 u1,
+                                               s8 c0, s8 c1) {
+    s64 pre = BlindF3Preprocess64(q0 ^ q1, (s32)u0 + (s32)c0);
+    f64 m0 = d0 + d1;
+    f64 m1 = d0 - d1;
+    f32 s0 = f0 * 1.5f + f1;
+    u16 ku = (u16)(u0 + u1);
+    s8 kc = (s8)(c0 - c1);
+    s32 fin;
+    if (cb->step_a != 0) {
+        m0 = cb->step_a(pre, m0, s0, cb->bias + (s32)kc);
+    }
+    q1 = pre + (q1 >> 2);
+    s0 = s0 * f1 - (f32)kc;
+    if (cb->step_b != 0 && m0 > 0.0) {
+        m1 = cb->step_b(q1, m1 + m0, s0, (s32)ku);
+    } else {
+        m1 = m1 * 0.5 + (f64)s0;
+    }
+    fin = BlindF3FinalizeMix(m0 + m1, q0 + q1, ku, kc);
+    return m0 + m1 + (f64)fin + (f64)s0 + (f64)(s32)(q1 & 0xffffLL) + (f64)ku + (f64)kc;
+}
+)",
+},
+      {
+    .test_name = "BlindF3VariadicAndNineArgStackCallChain",
+    .function_name = "BlindF3VariadicAndNineArgStackCallChain",
+    .original_c = R"(
+extern f64 BlindF3NineArgReducer(s32 a0, f64 a1, s64 a2, s32 a3,
+                                 f64 a4, s32 a5, s64 a6, u16 a7, s32 a8);
+
+s32 BlindF3VariadicAndNineArgStackCallChain(s32 count, const u8* kinds, s32 seed, ...) {
+    char* ap = (char*)__builtin_next_arg(seed);
+    s32 i;
+    s32 limit = count;
+    s32 i_acc = seed;
+    s64 q_acc = (s64)seed * 3LL;
+    f64 d_acc = 1.25;
+    u16 tag_u = (u16)(seed & 0xfff);
+    f64 r0;
+    f64 r1;
+    if (limit < 0) {
+        limit = 0;
+    } else if (limit > 16) {
+        limit = 16;
+    }
+    for (i = 0; i < limit; i++) {
+        u8 k = kinds[i];
+        if (k == 0u) {
+            s32 iv;
+            ap = (char*)(((s32)ap + 3) & -4);
+            iv = *(s32*)(void*)ap;
+            ap += 4;
+            i_acc += iv;
+            tag_u = (u16)(tag_u ^ (u16)(iv & 0xff));
+        } else if (k == 1u) {
+            f64 dv;
+            ap = (char*)(((s32)ap + 7) & -8);
+            dv = *(f64*)(void*)ap;
+            ap += 8;
+            d_acc += dv * 0.75;
+        } else {
+            s64 qv;
+            ap = (char*)(((s32)ap + 7) & -8);
+            qv = *(s64*)(void*)ap;
+            ap += 8;
+            q_acc += qv;
+        }
+    }
+    r0 = BlindF3NineArgReducer(i_acc, d_acc, q_acc, limit, d_acc * 2.0,
+                               seed ^ i_acc, q_acc - 7LL, tag_u, i_acc + 9);
+    if (r0 > 0.0) {
+        r1 = BlindF3NineArgReducer(i_acc + 1, r0, q_acc ^ 0x55LL, seed,
+                                   d_acc - r0, limit + 3, q_acc + (s64)i_acc,
+                                   (u16)(tag_u + 5u), -seed);
+    } else {
+        r1 = r0 * 0.5 + d_acc;
+    }
+    return i_acc + (s32)r0 + (s32)r1 + (s32)(q_acc ^ (q_acc >> 32)) + (s32)tag_u;
+}
+)",
+},
+      {
+    .test_name = "BlindF3HeavyDivModSqrtAndSpilledSubwords",
+    .function_name = "BlindF3HeavyDivModSqrtAndSpilledSubwords",
+    .original_c = R"(
+extern f64 sqrt(f64 x);
+extern s32 BlindF3CheckStep(s32 q, f64 mag);
+
+f64 BlindF3HeavyDivModSqrtAndSpilledSubwords(const s32* ia, const u32* ua,
+                                             const f64* da, u8* out_b,
+                                             s16* out_h, s32 seed) {
+    u8 b0 = (u8)(ua[0] & 0xffu);
+    u8 b1 = (u8)(ua[1] & 0xffu);
+    u8 b2 = (u8)(ua[2] & 0xffu);
+    u8 b3 = (u8)(ua[3] & 0xffu);
+    s16 h0 = (s16)ia[0];
+    s16 h1 = (s16)ia[1];
+    s16 h2 = (s16)ia[2];
+    s16 h3 = (s16)ia[3];
+    u16 u0 = (u16)(ua[0] >> 8);
+    u16 u1 = (u16)(ua[1] >> 8);
+    s32 d0 = ia[4] | 1;
+    s32 d1 = ia[5] | 1;
+    u32 ud0 = ua[4] | 1u;
+    u32 ud1 = ua[5] | 1u;
+    s32 q0 = ia[0] / d0;
+    s32 r0 = ia[0] % d0;
+    s32 q1 = (ia[1] * seed) / d1;
+    s32 r1 = (ia[1] + r0) % d1;
+    u32 uq0 = ua[2] / ud0;
+    u32 ur0 = ua[2] % ud0;
+    u32 uq1 = (ua[3] + ur0) / ud1;
+    f64 mag0 = sqrt(da[0] * da[0] + da[1] * da[1] + 1.0);
+    f64 rat0 = (da[2] + da[3]) / (mag0 + 0.25);
+    s32 chk0 = BlindF3CheckStep(q0 + q1 + (s32)uq0, mag0);
+    f64 mag1 = sqrt(da[2] * da[2] + da[3] * da[3] + 2.0);
+    f64 rat1 = (da[0] - da[1]) / (mag1 + 0.5);
+    s32 chk1 = BlindF3CheckStep(r0 ^ r1 ^ (s32)uq1 ^ chk0, rat0 + rat1);
+    b0 = (u8)(b0 + (u8)(q0 & 0xff));
+    b1 = (u8)(b1 ^ (u8)(ur0 & 0xffu));
+    b2 = (u8)(b2 + (u8)(chk0 & 0xff));
+    b3 = (u8)(b3 ^ (u8)(chk1 & 0xff));
+    h0 = (s16)(h0 + (s16)r0 + (s16)u0);
+    h1 = (s16)(h1 - (s16)r1 + (s16)u1);
+    h2 = (s16)(h2 + (s16)(chk0 & 0x3ff));
+    h3 = (s16)(h3 ^ (s16)(chk1 & 0x3ff));
+    out_b[0] = b0;
+    out_b[1] = b1;
+    out_b[2] = b2;
+    out_b[3] = b3;
+    out_h[0] = h0;
+    out_h[1] = h1;
+    out_h[2] = h2;
+    out_h[3] = h3;
+    return mag0 + mag1 + rat0 - rat1 +
+           (f64)((s32)b0 + (s32)b1 + (s32)b2 + (s32)b3 + h0 + h1 + h2 + h3 + chk1);
+}
+)",
+},
+      // Category 4: 64-Bit (s64/u64) & Floating-Point (f32/f64) Arithmetic/Conversion Chains
+      {
+    .test_name = "BlindF3Int64ShiftRotateNegCompareBranch",
+    .function_name = "BlindF3Int64ShiftRotateNegCompareBranch",
+    .original_c = R"(
+s64 BlindF3Int64ShiftRotateNegCompareBranch(s64 a, s64 b, u64 x, u64 y,
+                                            s32 sh0, s32 sh1) {
+    u32 r0 = (u32)(sh0 & 31) + 1u;
+    u32 r1 = (u32)(sh1 & 31) + 1u;
+    s64 s_const = (a << 5) ^ (b >> 37);
+    u64 u_const = (x << 41) | (y >> 11);
+    u64 rot_x = (x << r0) | (x >> (64u - r0));
+    u64 rot_y = (y >> r1) | (y << (64u - r1));
+    s64 neg_a = -a;
+    s64 not_b = ~b;
+    u64 var_u = (rot_x << (sh1 & 15)) ^ (rot_y >> (sh0 & 15));
+    s64 res;
+    if (a < b) {
+        if (x > y) {
+            res = (s_const + neg_a) ^ (s64)var_u;
+        } else {
+            res = (s_const - not_b) + (s64)u_const;
+        }
+    } else if (a == b) {
+        res = (~s_const) + (s64)(rot_x ^ (~y));
+    } else if (a >= -b) {
+        if (x <= (y ^ 0x100000001ULL)) {
+            res = (neg_a ^ not_b) + (s64)(var_u >> 7);
+        } else {
+            res = (a - b) - (s64)rot_y;
+        }
+    } else {
+        res = (s_const >> (sh0 & 7)) + (s64)(x != 0ULL ? (rot_x + y) : ~u_const);
+    }
+    return res ^ (s64)(u_const & ~rot_y);
+}
+)",
+},
+      {
+    .test_name = "BlindF3Int64MulCarryAndNarrowExtendLoop",
+    .function_name = "BlindF3Int64MulCarryAndNarrowExtendLoop",
+    .original_c = R"(
+s64 BlindF3Int64MulCarryAndNarrowExtendLoop(const s32* i32s, const u32* u32s,
+                                            const s16* i16s, const u16* u16s,
+                                            const s8* i8s, const u8* u8s,
+                                            s64* out, s32 count) {
+    s32 i;
+    s32 n = count;
+    s64 acc = 0x0000000100000007LL;
+    s64 prev = -19LL;
+    if (n < 0) {
+        n = 0;
+    } else if (n > 32) {
+        n = 32;
+    }
+    for (i = 0; i < n; i++) {
+        s64 ext_i32 = (s64)i32s[i];
+        u64 ext_u32 = (u64)u32s[i];
+        s64 ext_i16 = (s64)i16s[i];
+        s64 ext_u16 = (s64)u16s[i];
+        s64 ext_i8 = (s64)i8s[i];
+        u64 ext_u8 = (u64)u8s[i];
+        s64 prod = (ext_i32 * (ext_i16 | 1LL)) + (ext_u16 * 37LL);
+        s64 c0 = acc + prod + 0x7fffffffLL;
+        s64 c1 = c0 - (s64)(ext_u32 << 1) + (ext_i8 * (s64)(ext_u8 + 3ULL));
+        acc = (c1 ^ prev) + (prod >> 3);
+        prev = c0 - c1;
+        out[i] = acc;
+    }
+    return acc + prev;
+}
+)",
+},
+      {
+    .test_name = "BlindF3DenseFpConversionAndComparePipeline",
+    .function_name = "BlindF3DenseFpConversionAndComparePipeline",
+    .original_c = R"(
+f64 BlindF3DenseFpConversionAndComparePipeline(s32 si, u32 ui, f32 xf, f64 xd,
+                                               f32* out_f, f64* out_d,
+                                               s32* out_i, u32* out_u) {
+    f32 from_si = (f32)si;
+    f64 from_ui = (f64)ui;
+    f32 neg_f = -xf;
+    f64 neg_d = -xd;
+    f32 abs_f = xf < 0.0f ? -xf : xf;
+    f64 abs_d = xd < 0.0 ? -xd : xd;
+    f64 promoted = (f64)(from_si + abs_f) + from_ui * 0.001;
+    f32 narrowed = (f32)(abs_d + neg_d * 0.25) + neg_f;
+    s32 trunc_from_d;
+    s32 trunc_from_f;
+    u32 ut_from_d;
+    u32 ut_from_f;
+    f64 score = promoted;
+    if (abs_f == from_si) {
+        score += 1.5;
+    } else if (abs_f < from_si) {
+        score -= (f64)narrowed;
+    } else {
+        score += (f64)(abs_f - from_si);
+    }
+    if (promoted <= abs_d) {
+        narrowed = narrowed * 0.5f + 2.0f;
+    } else if (promoted >= from_ui) {
+        narrowed = narrowed - 1.25f;
+    }
+    if (xd != 0.0) {
+        score += (abs_d + 1.0) * 0.5;
+    }
+    trunc_from_d = (s32)score;
+    trunc_from_f = (s32)narrowed;
+    ut_from_d = (u32)(abs_d + 4.0);
+    ut_from_f = (u32)(abs_f + 2.0f);
+    out_f[0] = narrowed;
+    out_f[1] = (f32)ut_from_d;
+    out_d[0] = score;
+    out_d[1] = (f64)trunc_from_f;
+    out_i[0] = trunc_from_d ^ trunc_from_f;
+    out_u[0] = ut_from_d + ut_from_f;
+    return score + (f64)narrowed + (f64)out_i[0];
+}
+)",
+},
+      {
+    .test_name = "BlindF3MixedF64S64DotDivClampLoop",
+    .function_name = "BlindF3MixedF64S64DotDivClampLoop",
+    .original_c = R"(
+f64 BlindF3MixedF64S64DotDivClampLoop(const f64* mat_a, const f64* vec_x,
+                                     const s64* weights, const s32* divs,
+                                     f64* out_v, s64* out_q, s32 rows) {
+    s32 r;
+    s32 c;
+    s32 nr = rows;
+    f64 total_d = 0.0;
+    s64 total_q = 0LL;
+    if (nr < 0) {
+        nr = 0;
+    } else if (nr > 8) {
+        nr = 8;
+    }
+    for (r = 0; r < nr; r++) {
+        f64 row_d = 0.0;
+        s64 row_q = 0LL;
+        const f64* row_ptr = &mat_a[r * 4];
+        for (c = 0; c < 4; c++) {
+            s32 d = divs[c] | 1;
+            s32 w_lo = (s32)(weights[c] & 0x7fffffffLL);
+            s32 quot = w_lo / d;
+            s32 rem = w_lo % d;
+            row_d += row_ptr[c] * vec_x[c] + (f64)rem * 0.125;
+            row_q += (weights[c] * (s64)(r + 1)) + (s64)(quot * (c + 2));
+        }
+        if (row_d > 1000.0) {
+            row_d = 1000.0;
+        } else if (row_d < -1000.0) {
+            row_d = -1000.0;
+        }
+        if (row_q > 500000LL) {
+            row_q = 500000LL;
+        } else if (row_q < -500000LL) {
+            row_q = -500000LL;
+        }
+        out_v[r] = row_d;
+        out_q[r] = row_q;
+        total_d += row_d;
+        total_q += row_q;
+    }
+    return total_d + (f64)(s32)(total_q ^ (total_q >> 32));
+}
+)",
+},
+      // Category 5: Control Flow, Switches, Jump Tables, & Shared Tails
+      {
+    .test_name = "BlindF3DenseSwitchLoopFallthroughSharedTails",
+    .function_name = "BlindF3DenseSwitchLoopFallthroughSharedTails",
+    .original_c = R"(
+extern s32 BlindF3EmitOpResult(s32 op, s32 val, f32 weight);
+
+s32 BlindF3DenseSwitchLoopFallthroughSharedTails(const u8* ops, const s32* vals,
+                                                 s32* out_buf, s32 count,
+                                                 f32 base_w) {
+    s32 i = 0;
+    s32 limit = count;
+    s32 acc = 11;
+    f32 w = base_w;
+    f64 energy = 0.5;
+    if (limit > 32) {
+        limit = 32;
+    }
+    while (i < limit) {
+        s32 op = (s32)ops[i];
+        s32 v = vals[i];
+        s32 emitted;
+        switch (op) {
+            case 0:
+                acc += v + 3;
+                out_buf[i] = acc;
+                break;
+            case 1:
+                acc ^= (v << 1);
+            case 2:
+                w = w + 0.25f;
+                acc += v - 5;
+                out_buf[i] = acc;
+                break;
+            case 3:
+                if (v == 0) {
+                    i++;
+                    continue;
+                }
+                acc -= v;
+                out_buf[i] = acc;
+                break;
+            case 4:
+                emitted = BlindF3EmitOpResult(op, acc + v, w * 1.5f);
+                out_buf[i] = emitted ^ 0x1f;
+                energy += (f64)w * 0.5;
+                acc = emitted + (s32)energy;
+                break;
+            case 5:
+                w = w * 0.75f + 1.0f;
+            case 6:
+                acc = (acc * 3) + v;
+                out_buf[i] = acc;
+                break;
+            case 7:
+                emitted = BlindF3EmitOpResult(op, acc + v, w * 1.5f);
+                out_buf[i] = emitted ^ 0x1f;
+                energy += (f64)w * 0.5;
+                acc = emitted + (s32)energy;
+                break;
+            case 8:
+                if (acc > 4096) {
+                    out_buf[i] = acc;
+                    break;
+                }
+                acc = (acc + v) ^ 0x33;
+                out_buf[i] = acc;
+                break;
+            case 9:
+                emitted = BlindF3EmitOpResult(op, acc + v, w * 1.5f);
+                out_buf[i] = emitted ^ 0x1f;
+                energy += (f64)w * 0.5;
+                acc = emitted + (s32)energy;
+                break;
+            default:
+                acc += op ^ v;
+                out_buf[i] = acc;
+                break;
+        }
+        if (op == 8 && acc > 4096) {
+            break;
+        }
+        i++;
+    }
+    return acc + (s32)(w * 8.0f) + (s32)energy;
+}
+)",
+},
+      {
+    .test_name = "BlindF3SparseNegativeSwitchLongBlocks",
+    .function_name = "BlindF3SparseNegativeSwitchLongBlocks",
+    .original_c = R"(
+s32 BlindF3SparseNegativeSwitchLongBlocks(s32 code, s32 mode,
+                                          volatile s32* trace, const s32* in) {
+    s32 acc = 0;
+    switch (code) {
+        case -24: acc = in[0] + 17; break;
+        case -23: acc = in[1] * 3 - 5; break;
+        case -22: acc = in[2] ^ 0x41; break;
+        case -21: acc = in[3] + in[0]; break;
+        case -20: acc = in[4] - in[1]; break;
+        case -19: acc = (in[5] << 2) ^ in[2]; break;
+        case -18: acc = in[6] + in[7] + 9; break;
+        case -17: acc = in[7] * 5 - in[3]; break;
+        case 0:   acc = in[0] ^ in[4]; break;
+        case 32:  acc = in[1] * 7 + 13; break;
+        case 128: acc = in[2] * 9 - 21; break;
+        case 512: acc = in[3] * 11 + 33; break;
+        default:  acc = (code ^ 0x29) + in[0]; break;
+    }
+    if (mode == 1) {
+        s32 a0 = in[0] + acc;
+        s32 a1 = in[1] ^ a0;
+        s32 a2 = in[2] + a1;
+        s32 a3 = in[3] - a2;
+        trace[0] = a0 * 3 + 1;
+        trace[1] = a1 * 5 + 2;
+        trace[2] = a2 * 7 + 3;
+        trace[3] = a3 * 9 + 4;
+        trace[4] = (a0 + a2) ^ 0x105;
+        trace[5] = (a1 + a3) ^ 0x206;
+        trace[6] = (a0 - a1) + in[4];
+        trace[7] = (a2 - a3) + in[5];
+        trace[8] = (a0 ^ in[6]) + 19;
+        trace[9] = (a1 ^ in[7]) + 23;
+        trace[10] = (a2 + in[4]) * 3;
+        trace[11] = (a3 + in[5]) * 5;
+        trace[12] = trace[0] + trace[1];
+        trace[13] = trace[2] + trace[3];
+        acc = (a0 + a1 + a2 + a3) ^ trace[13];
+    } else if (mode == 2) {
+        s32 b0 = in[4] - acc;
+        s32 b1 = in[5] + b0;
+        s32 b2 = in[6] ^ b1;
+        s32 b3 = in[7] + b2;
+        trace[0] = b0 * 5 - 1;
+        trace[1] = b1 * 3 + 7;
+        trace[2] = b2 ^ 0x307;
+        trace[3] = b3 + in[0];
+        trace[4] = (b0 + b1) - in[1];
+        trace[5] = (b2 + b3) ^ in[2];
+        trace[6] = (b0 ^ b3) + 41;
+        trace[7] = (b1 ^ b2) + 43;
+        trace[8] = trace[4] + trace[5];
+        trace[9] = trace[6] - trace[7];
+        acc = (b0 ^ b1 ^ b2 ^ b3) + trace[9];
+    } else if (mode < 0) {
+        trace[0] = acc ^ 0x77;
+        trace[1] = acc + in[0] + in[7];
+        acc = trace[0] - trace[1];
+    } else {
+        trace[0] = acc + 1;
+        acc = acc * 3 + trace[0];
+    }
+    return acc + trace[0];
+}
+)",
+},
+      {
+    .test_name = "BlindF3NestedDiamondsShortCircuitMultiReturn",
+    .function_name = "BlindF3NestedDiamondsShortCircuitMultiReturn",
+    .original_c = R"(
+extern s32 BlindF3ProbeGate(s32 x, s32 y);
+
+s32 BlindF3NestedDiamondsShortCircuitMultiReturn(s32 a, s32 b, s32 c, s32 d,
+                                                 s32* out, const s32* in) {
+    s32 acc = a + b;
+    s32 tag = c ^ d;
+    if (a > 0 && b > 0 && in[0] != 0) {
+        out[0] = acc + in[0];
+        if (c > d) {
+            acc = acc * 3 + in[1];
+            tag += 17;
+        } else {
+            acc = acc * 5 - in[2];
+            tag -= 11;
+        }
+        if ((tag & 3) == 0) {
+            out[1] = acc;
+            return acc + tag;
+        }
+    } else {
+        out[0] = acc - in[1];
+        if (c < 0 || d < 0 || in[2] == 0) {
+            acc ^= 0x5a;
+            out[1] = acc + d;
+            if (a + c < 0) {
+                return BlindF3ProbeGate(acc, out[1]);
+            }
+        } else {
+            acc += in[2] + in[3];
+        }
+    }
+    if ((a == 0 || b == 0) && c != d) {
+        out[2] = acc ^ tag;
+        return out[2] + in[3];
+    }
+    if (d > 10 && acc > 0) {
+        out[2] = acc + tag + 7;
+        return out[2] * 2;
+    }
+    out[2] = acc - tag;
+    return out[0] + out[2] + BlindF3ProbeGate(tag, d);
+}
+)",
+},
+      {
+    .test_name = "BlindF3StateMachineGotoRetrySharedCleanup",
+    .function_name = "BlindF3StateMachineGotoRetrySharedCleanup",
+    .original_c = R"(
+extern s32 BlindF3StageAcquire(s32 channel, s32 flags);
+extern s32 BlindF3StageTransfer(s32 handle, s32* buf, s32 len);
+extern void BlindF3StageRelease(s32 handle, s32 code);
+extern s32 BlindF3StageLogError(s32 state, s32 err);
+
+s32 BlindF3StateMachineGotoRetrySharedCleanup(s32 channel, s32* buf, s32 len,
+                                              s32 flags, s32* out_status) {
+    s32 state = 0;
+    s32 handle = -1;
+    s32 retries = 0;
+    s32 total = 0;
+    s32 err_code = 0;
+    while (state < 3) {
+retry_step:
+        if (state == 0) {
+            handle = BlindF3StageAcquire(channel, flags);
+            if (handle < 0) {
+                err_code = handle;
+                retries++;
+                if (retries < 4) {
+                    flags ^= 1;
+                    goto retry_step;
+                }
+                goto fail_cleanup;
+            }
+            state = 1;
+        } else if (state == 1) {
+            s32 n = BlindF3StageTransfer(handle, buf, len);
+            if (n < 0) {
+                err_code = n;
+                retries++;
+                if (retries < 4) {
+                    len = (len > 4) ? (len - 4) : 4;
+                    goto retry_step;
+                }
+                goto fail_cleanup;
+            }
+            total += n;
+            state = (n < len) ? 1 : 2;
+            if (retries >= 3) {
+                state = 2;
+            }
+            retries++;
+        } else {
+            if (buf[0] == 0) {
+                err_code = -99;
+                goto fail_cleanup;
+            }
+            total += buf[0];
+            state = 3;
+        }
+    }
+    err_code = 0;
+    goto done_cleanup;
+
+fail_cleanup:
+    total = BlindF3StageLogError(state, err_code);
+done_cleanup:
+    if (handle >= 0) {
+        BlindF3StageRelease(handle, err_code);
+    }
+    *out_status = err_code;
+    return total;
+}
+)",
+},
+      // Category 6: Memory Aliasing, volatile MMIO, & Address Constants
+      {
+    .test_name = "BlindF3VolatileMmioPollCopyWithTimeout",
+    .function_name = "BlindF3VolatileMmioPollCopyWithTimeout",
+    .original_c = R"(
+struct BlindF3DmaRegs {
+    volatile u32 ctrl;
+    volatile u32 status;
+    volatile u32 addr;
+    volatile u32 len;
+    volatile u32 ack;
+};
+
+s32 BlindF3VolatileMmioPollCopyWithTimeout(struct BlindF3DmaRegs* regs,
+                                           u32* dst, const u32* src,
+                                           s32 word_count, s32 max_spins) {
+    s32 spins = 0;
+    s32 i;
+    s32 n = word_count;
+    u32 csum = 0u;
+    if (max_spins < 1) {
+        max_spins = 1;
+    } else if (max_spins > 64) {
+        max_spins = 64;
+    }
+    if (n < 0) {
+        n = 0;
+    } else if (n > 32) {
+        n = 32;
+    }
+    while ((regs->status & 0x00000003u) != 0u) {
+        spins++;
+        if (spins >= max_spins) {
+            regs->ack = 0x80000001u;
+            return -1;
+        }
+    }
+    regs->ctrl = 0x00000010u;
+    for (i = 0; i < n; i++) {
+        u32 w = src[i];
+        dst[i] = w ^ 0xa5a50001u;
+        csum = (csum + w) ^ (regs->status & 0xffu);
+        if ((i & 3) == 3) {
+            regs->addr = (u32)(i * 4);
+            regs->len = (u32)((n - i) * 4);
+        }
+    }
+    regs->ctrl = 0x00000001u;
+    spins = 0;
+    while ((regs->status & 0x00000001u) != 0u) {
+        spins++;
+        if (spins >= max_spins) {
+            regs->ack = 0x80000002u;
+            return -2;
+        }
+    }
+    regs->ack = 0x000000ffu;
+    return (s32)((csum & 0x7fffffffu) + (u32)(n * 4));
+}
+)",
+},
+      {
+    .test_name = "BlindF3LongStraightLineVolatileChecksum",
+    .function_name = "BlindF3LongStraightLineVolatileChecksum",
+    .original_c = R"(
+extern s32 g_blind_f3_io_a;
+extern s32 g_blind_f3_io_b;
+static s32 s_blind_f3_io_acc = 19;
+
+u32 BlindF3LongStraightLineVolatileChecksum(volatile u32* mmio, s32* buf,
+                                            u16* half_buf, s32 seed) {
+    u32 sum = (u32)seed;
+    u32 m0, m1, m2, m3, m4, m5, m6;
+    buf[0] = seed + 3;
+    m0 = mmio[0];
+    sum ^= m0;
+    half_buf[0] = (u16)(m0 & 0xffffu);
+    g_blind_f3_io_a = buf[0] + (s32)half_buf[0];
+    mmio[1] = (u32)g_blind_f3_io_a;
+    buf[1] = buf[0] ^ s_blind_f3_io_acc;
+    m1 = mmio[2];
+    sum += m1;
+    half_buf[1] = (u16)(buf[1] + (s32)m1);
+    g_blind_f3_io_b = (s32)half_buf[1] - g_blind_f3_io_a;
+    mmio[3] = (u32)g_blind_f3_io_b;
+    buf[2] = buf[1] + g_blind_f3_io_b;
+    s_blind_f3_io_acc = buf[2] ^ 0x33;
+    m2 = mmio[0];
+    sum ^= (m2 << 1);
+    half_buf[2] = (u16)(m2 >> 16);
+    buf[3] = (s32)half_buf[2] + buf[2];
+    mmio[1] = (u32)buf[3];
+    g_blind_f3_io_a = buf[3] + s_blind_f3_io_acc;
+    m3 = mmio[2];
+    sum += m3;
+    half_buf[3] = (u16)(g_blind_f3_io_a & 0xffff);
+    buf[4] = (s32)m3 ^ g_blind_f3_io_b;
+    mmio[3] = (u32)buf[4];
+    buf[5] = buf[4] + (s32)half_buf[3];
+    s_blind_f3_io_acc = buf[5] - buf[0];
+    m4 = mmio[0];
+    sum ^= m4;
+    half_buf[4] = (u16)(buf[5] ^ (s32)m4);
+    g_blind_f3_io_b = (s32)half_buf[4] + g_blind_f3_io_a;
+    mmio[1] = (u32)g_blind_f3_io_b;
+    buf[6] = g_blind_f3_io_b + buf[3];
+    m5 = mmio[2];
+    sum += m5;
+    half_buf[5] = (u16)((m5 + (u32)buf[6]) & 0xffffu);
+    buf[7] = (s32)half_buf[5] ^ s_blind_f3_io_acc;
+    mmio[3] = (u32)buf[7];
+    m6 = mmio[0];
+    sum ^= m6;
+    buf[8] = buf[7] + g_blind_f3_io_a + g_blind_f3_io_b + s_blind_f3_io_acc;
+    mmio[1] = sum ^ (u32)buf[8];
+    return sum + (u32)buf[8] + (u32)half_buf[5];
+}
+)",
+},
+      {
+    .test_name = "BlindF3AddressConstExpressionsAndDispatch",
+    .function_name = "BlindF3AddressConstExpressionsAndDispatch",
+    .original_c = R"(
+struct BlindF3NodeRec {
+    u8 head[12];
+    s32 slots[6];
+    s32 payload[8];
+    s32 footer;
+};
+
+typedef s32 (*BlindF3DispatchFn)(s32 x, s32 y);
+
+extern s32 g_blind_f3_tbl[32];
+extern struct BlindF3NodeRec g_blind_f3_node;
+extern s32 BlindF3OpAlpha(s32 x, s32 y);
+extern s32 BlindF3OpBeta(s32 x, s32 y);
+extern s32 BlindF3OpGamma(s32 x, s32 y);
+extern s32 BlindF3OpDelta(s32 x, s32 y);
+extern s32 BlindF3InspectAddrs(const s32* p0, const char* p1, const s32* p2);
+
+struct BlindF3DispatchSlot {
+    BlindF3DispatchFn fn;
+    const s32* target_ptr;
+};
+
+static const s32* const kBlindF3AddrTable[4] = {
+    &g_blind_f3_tbl[13],
+    &g_blind_f3_node.slots[2],
+    &g_blind_f3_node.payload[1],
+    &g_blind_f3_node.footer
+};
+
+static const struct BlindF3DispatchSlot kBlindF3DispatchTable[4] = {
+    {BlindF3OpAlpha, &g_blind_f3_tbl[5]},
+    {BlindF3OpBeta, &g_blind_f3_tbl[13]},
+    {BlindF3OpGamma, &g_blind_f3_node.slots[4]},
+    {BlindF3OpDelta, &g_blind_f3_node.payload[3]}
+};
+
+s32 BlindF3AddressConstExpressionsAndDispatch(s32 sel, s32 val) {
+    static const s16 kLocalWeights[8] = {5, -3, 11, 7, -9, 13, 17, -1};
+    const s32* p_tbl = &g_blind_f3_tbl[13];
+    const char* p_pay = (const char*)&g_blind_f3_node.payload + 4;
+    const s32* p_addr = kBlindF3AddrTable[sel & 3];
+    const struct BlindF3DispatchSlot* slot = &kBlindF3DispatchTable[(sel >> 2) & 3];
+    s32 r0 = BlindF3InspectAddrs(p_tbl, p_pay, p_addr);
+    s32 r1 = slot->fn(r0 + val, *slot->target_ptr);
+    return r0 + r1 + p_tbl[0] + p_addr[0] + (s32)(u8)p_pay[0] + (s32)kLocalWeights[sel & 7];
+}
+)",
+},
+      {
+    .test_name = "BlindF3MultiPointerAliasStoreReloadCalls",
+    .function_name = "BlindF3MultiPointerAliasStoreReloadCalls",
+    .original_c = R"(
+extern s32 BlindF3AliasSync(s32 a, f32 b);
+
+f32 BlindF3MultiPointerAliasStoreReloadCalls(s32* pi, s16* ph, u8* pb,
+                                             f32* pf, s32 seed) {
+    s16 h0;
+    u8 b0;
+    s32 i0;
+    f32 f0;
+    s32 sync0;
+    s32 sync1;
+    pi[0] = seed + 0x1020304;
+    h0 = ph[0];
+    ph[1] = (s16)(h0 + (s16)(seed & 255));
+    b0 = pb[2];
+    pb[3] = (u8)((b0 ^ 0x5au) + 1u);
+    i0 = pi[0];
+    pf[0] = (f32)(i0 & 1023) * 0.25f + 1.5f;
+    sync0 = BlindF3AliasSync(pi[0] + (s32)ph[1], pf[0]);
+    ph[0] = (s16)(ph[0] ^ (s16)(sync0 & 0xfff));
+    pb[0] = (u8)(pb[0] + pb[3]);
+    f0 = pf[0] + (f32)pi[1];
+    pi[1] = sync0 + (s32)ph[0] + (s32)pb[0];
+    sync1 = BlindF3AliasSync(pi[1], f0);
+    pf[1] = f0 * 0.5f + (f32)(sync1 & 255);
+    return pf[0] + pf[1] + (f32)(pi[0] & 255) + (f32)ph[1] + (f32)pb[2];
+}
+)",
+},
+      // Category 7: Realistic N64-Style Mixed Kernels
+      {
+    .test_name = "BlindF3VertexTransformClipKernel",
+    .function_name = "BlindF3VertexTransformClipKernel",
+    .original_c = R"(
+struct BlindF3RawVert {
+    s16 x;
+    s16 y;
+    s16 z;
+    u16 flags;
+};
+
+struct BlindF3ScreenVert {
+    s16 sx;
+    s16 sy;
+    s16 sz;
+    u8 clip_code;
+    u8 visible;
+    f32 inv_w;
+};
+
+s32 BlindF3VertexTransformClipKernel(const struct BlindF3RawVert* src,
+                                     struct BlindF3ScreenVert* dst,
+                                     const f32* mat, s32 count,
+                                     f32 vp_scale_x, f32 vp_scale_y) {
+    s32 i;
+    s32 n = count;
+    s32 visible_count = 0;
+    u32 union_clip = 0u;
+    if (n < 0) {
+        n = 0;
+    } else if (n > 64) {
+        n = 64;
+    }
+    for (i = 0; i < n; i++) {
+        f32 vx = (f32)src[i].x;
+        f32 vy = (f32)src[i].y;
+        f32 vz = (f32)src[i].z;
+        f32 cx = vx * mat[0] + vy * mat[4] + vz * mat[8] + mat[12];
+        f32 cy = vx * mat[1] + vy * mat[5] + vz * mat[9] + mat[13];
+        f32 cz = vx * mat[2] + vy * mat[6] + vz * mat[10] + mat[14];
+        f32 cw = vx * mat[3] + vy * mat[7] + vz * mat[11] + mat[15];
+        u8 code = 0u;
+        if (cx < -cw) { code |= 1u; }
+        if (cx > cw) { code |= 2u; }
+        if (cy < -cw) { code |= 4u; }
+        if (cy > cw) { code |= 8u; }
+        if (cz < 0.0f) { code |= 16u; }
+        if (cz > cw) { code |= 32u; }
+        union_clip |= (u32)code;
+        dst[i].clip_code = code;
+        if (cw <= 0.001f || (code & 0x3fu) != 0u) {
+            dst[i].sx = 0;
+            dst[i].sy = 0;
+            dst[i].sz = 0;
+            dst[i].visible = 0u;
+            dst[i].inv_w = 0.0f;
+        } else {
+            f32 inv_w = 1.0f / cw;
+            s32 px = (s32)(cx * inv_w * vp_scale_x);
+            s32 py = (s32)(cy * inv_w * vp_scale_y);
+            s32 pz = (s32)(cz * inv_w * 1024.0f);
+            if (px < -2048) { px = -2048; } else if (px > 2047) { px = 2047; }
+            if (py < -2048) { py = -2048; } else if (py > 2047) { py = 2047; }
+            if (pz < 0) { pz = 0; } else if (pz > 4095) { pz = 4095; }
+            dst[i].sx = (s16)px;
+            dst[i].sy = (s16)py;
+            dst[i].sz = (s16)pz;
+            dst[i].visible = 1u;
+            dst[i].inv_w = inv_w;
+            visible_count++;
+        }
+    }
+    return (visible_count << 8) | (s32)(union_clip & 0xffu);
+}
+)",
+},
+      {
+    .test_name = "BlindF3BitstreamPacketParserKernel",
+    .function_name = "BlindF3BitstreamPacketParserKernel",
+    .original_c = R"(
+struct BlindF3PacketOut {
+    u16 msg_type;
+    u16 seq_id;
+    u32 payload_len;
+    u32 arg0;
+    u32 arg1;
+    u32 checksum;
+    s32 status;
+};
+
+s32 BlindF3BitstreamPacketParserKernel(const u8* buf, s32 len,
+                                       struct BlindF3PacketOut* out) {
+    const u8* cur = buf;
+    const u8* end;
+    u32 hdr_word;
+    u32 csum = 2166136261u;
+    s32 records = 0;
+    out->arg0 = 0u;
+    out->arg1 = 0u;
+    out->status = 0;
+    if (len < 8) {
+        out->status = -1;
+        return 0;
+    }
+    if (len > 256) {
+        len = 256;
+    }
+    end = buf + len;
+    hdr_word = ((u32)cur[0] << 24) | ((u32)cur[1] << 16) |
+               ((u32)cur[2] << 8) | (u32)cur[3];
+    out->msg_type = (u16)((hdr_word >> 20) & 0xfffu);
+    out->seq_id = (u16)((hdr_word >> 8) & 0xfffu);
+    out->payload_len = ((u32)cur[4] << 24) | ((u32)cur[5] << 16) |
+                       ((u32)cur[6] << 8) | (u32)cur[7];
+    cur += 8;
+    while (cur + 2 <= end) {
+        u16 tag = (u16)(((u32)cur[0] << 8) | (u32)cur[1]);
+        u32 op = ((u32)tag >> 12) & 0xfu;
+        u32 sub = (u32)tag & 0x0fffu;
+        cur += 2;
+        csum = (csum ^ (u32)tag) * 16777619u;
+        switch (op) {
+            case 0:
+                out->arg0 += sub;
+                break;
+            case 1:
+                if (cur + 2 > end) {
+                    out->status = -2;
+                    goto parse_done;
+                }
+                out->arg0 ^= ((u32)cur[0] << 8) | (u32)cur[1];
+                cur += 2;
+                break;
+            case 2:
+                if (cur + 4 > end) {
+                    out->status = -3;
+                    goto parse_done;
+                }
+                out->arg1 += ((u32)cur[0] << 24) | ((u32)cur[1] << 16) |
+                             ((u32)cur[2] << 8) | (u32)cur[3];
+                cur += 4;
+                break;
+            case 3:
+                out->arg1 = (out->arg1 << 3) | (sub & 7u);
+                break;
+            case 4:
+                if (cur < end) {
+                    csum ^= (u32)(*cur++);
+                }
+                break;
+            default:
+                out->arg0 += op;
+                out->arg1 ^= sub;
+                break;
+        }
+        records++;
+    }
+parse_done:
+    out->checksum = csum;
+    return records;
+}
+)",
+},
+      {
+    .test_name = "BlindF3AudioRingBufferFilterKernel",
+    .function_name = "BlindF3AudioRingBufferFilterKernel",
+    .original_c = R"(
+extern s32 BlindF3NotifyAudioUnderrun(s32 channel, s32 avail, s32 needed);
+
+s32 BlindF3AudioRingBufferFilterKernel(const s16* ring, s32 ring_mask,
+                                       s32 read_pos, const s16* taps,
+                                       s16* out_pcm, s32 out_len,
+                                       volatile u32* ai_status, s32 channel) {
+    s32 safe_mask = ring_mask & 255;
+    s32 mod_len = safe_mask + 1;
+    s32 pos = read_pos & safe_mask;
+    s32 n = out_len;
+    s32 i;
+    s32 t;
+    s32 prev_out = 0;
+    s32 peak = 0;
+    u32 st = *ai_status;
+    if (n < 0) {
+        n = 0;
+    } else if (n > 64) {
+        n = 64;
+    }
+    if ((st & 0x80000000u) == 0u && (s32)(st & 0xffffu) < n) {
+        s32 adj = BlindF3NotifyAudioUnderrun(channel, (s32)(st & 0xffffu), n);
+        prev_out = adj & 1023;
+    }
+    for (i = 0; i < n; i++) {
+        s64 mac = 0LL;
+        s32 sample;
+        s32 abs_s;
+        for (t = 0; t < 6; t++) {
+            s32 idx = (pos - t) & safe_mask;
+            mac += (s64)ring[idx] * (s64)taps[t];
+        }
+        sample = (s32)(mac >> 14) + ((prev_out * 3) >> 3);
+        if (sample > 32767) {
+            sample = 32767;
+        } else if (sample < -32768) {
+            sample = -32768;
+        }
+        out_pcm[i] = (s16)sample;
+        prev_out = sample;
+        abs_s = sample < 0 ? -sample : sample;
+        if (abs_s > peak) {
+            peak = abs_s;
+        }
+        pos = (pos + 1) % mod_len;
+        if ((i & 15) == 15 && (*ai_status & 0x40000000u) != 0u) {
+            peak += BlindF3NotifyAudioUnderrun(channel, i, n);
+        }
+    }
+    return peak;
+}
+)",
+},
+      {
+    .test_name = "BlindF3EntityTableUpdateSwapKernel",
+    .function_name = "BlindF3EntityTableUpdateSwapKernel",
+    .original_c = R"(
+typedef s32 (*BlindF3EntityTickFn)(s32 id, f32 pos_y, s32 health);
+
+struct BlindF3Entity {
+    u32 active : 1;
+    u32 kind : 3;
+    u32 grounded : 1;
+    s32 health : 11;
+    u32 timer : 16;
+    s32 id;
+    f32 px;
+    f32 py;
+    f32 vx;
+    f32 vy;
+    f64 energy;
+    BlindF3EntityTickFn on_tick;
+};
+
+s32 BlindF3EntityTableUpdateSwapKernel(struct BlindF3Entity* entities,
+                                       s32 count, f32 dt, f32 gravity,
+                                       s32* out_count) {
+    s32 i = 0;
+    s32 total_score = 0;
+    if (count < 0) {
+        count = 0;
+    } else if (count > 32) {
+        count = 32;
+    }
+    while (i < count) {
+        struct BlindF3Entity* e = &entities[i];
+        s32 tick_delta = 0;
+        if (e->active == 0u) {
+            entities[i] = entities[count - 1];
+            count--;
+            continue;
+        }
+        if (e->on_tick != 0) {
+            tick_delta = e->on_tick(e->id, e->py, (s32)e->health);
+        }
+        e->vy -= gravity * dt;
+        e->px += e->vx * dt;
+        e->py += e->vy * dt;
+        e->energy += (f64)(e->vx * e->vx + e->vy * e->vy) * 0.5;
+        if (e->py < 0.0f) {
+            e->py = 0.0f;
+            e->vy = -e->vy * 0.5f;
+            e->grounded = 1u;
+        } else {
+            e->grounded = 0u;
+        }
+        if (e->timer > 0u) {
+            e->timer = (u32)(e->timer - 1u);
+        }
+        e->health = (s32)(e->health + tick_delta);
+        if (e->health <= 0 || e->timer == 0u) {
+            entities[i] = entities[count - 1];
+            count--;
+        } else {
+            total_score += (s32)e->health + (s32)e->kind + (s32)e->energy;
+            i++;
+        }
+    }
+    *out_count = count;
+    return total_score;
+}
+)",
+},
   };
   return *k_cases;
 }

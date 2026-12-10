@@ -105,9 +105,18 @@ O0PrologueInfo AnalyzeStage0O0PrologueAndTopSpills(
         const12_val = static_cast<int>(pat.SetSrc().int_val);
         has_const12 = true;
       } else if (pat.SetSrc().op == RtlOp::kIor && pat.SetSrc().children.size() == 2 &&
-                 pat.SetSrc().children[0].IsHardReg() && pat.SetSrc().children[0].RegNo() == 12 &&
-                 pat.SetSrc().children[1].op == RtlOp::kConstInt && has_const12) {
-        const12_val |= static_cast<int>(pat.SetSrc().children[1].int_val);
+                 pat.SetSrc().children[0].IsHardReg() &&
+                 pat.SetSrc().children[1].op == RtlOp::kConstInt) {
+        if (!pat.SetSrc().children[0].IsArgPointerReg() && pat.SetSrc().children[0].RegNo() == 0 &&
+            pat.SetSrc().children[1].int_val >= 32768 &&
+            pat.SetSrc().children[1].int_val <= 65535) {
+          // `tc-mips.c:2141-2177` (`load_register`): `li $12, 32768..65535`
+          // assembles to `ori $12, $0, uimm16`.
+          const12_val = static_cast<int>(pat.SetSrc().children[1].int_val);
+          has_const12 = true;
+        } else if (pat.SetSrc().children[0].RegNo() == 12 && has_const12) {
+          const12_val |= static_cast<int>(pat.SetSrc().children[1].int_val);
+        }
       }
       continue;
     }
@@ -148,11 +157,21 @@ O0PrologueInfo AnalyzeStage0O0PrologueAndTopSpills(
           continue;
         }
         if (pat.SetSrc().op == RtlOp::kIor && pat.SetSrc().children.size() == 2 &&
-            pat.SetSrc().children[0].IsHardReg() && pat.SetSrc().children[0].RegNo() == 13 &&
-            pat.SetSrc().children[1].op == RtlOp::kConstInt && has_const13) {
-          const13_val |= static_cast<int>(pat.SetSrc().children[1].int_val);
-          info.prologue_end = i + 1;
-          continue;
+            pat.SetSrc().children[0].IsHardReg() &&
+            pat.SetSrc().children[1].op == RtlOp::kConstInt) {
+          if (!pat.SetSrc().children[0].IsArgPointerReg() &&
+              pat.SetSrc().children[0].RegNo() == 0 && pat.SetSrc().children[1].int_val >= 32768 &&
+              pat.SetSrc().children[1].int_val <= 65535) {
+            const13_val = static_cast<int>(pat.SetSrc().children[1].int_val);
+            has_const13 = true;
+            info.prologue_end = i + 1;
+            continue;
+          }
+          if (pat.SetSrc().children[0].RegNo() == 13 && has_const13) {
+            const13_val |= static_cast<int>(pat.SetSrc().children[1].int_val);
+            info.prologue_end = i + 1;
+            continue;
+          }
         }
         if (pat.SetSrc().op == RtlOp::kPlus && pat.SetSrc().children.size() == 2) {
           const RtlExpr& a = pat.SetSrc().children[0];
@@ -347,7 +366,11 @@ O0PrologueInfo AnalyzeStage0O0PrologueAndTopSpills(
 }
 
 void ReconstructO0NoConflictAndMixedDiSubregs(
-    size_t prologue_end, std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
+    size_t prologue_end, bool gp64, bool fp64,
+    std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
+  if (gp64) {
+    return;
+  }
   auto expr_mentions_hard_pair = [](const RtlExpr& expr, int hr) {
     bool found = false;
     expr.Visit([&](const RtlExpr& n) {
@@ -426,23 +449,170 @@ void ReconstructO0NoConflictAndMixedDiSubregs(
         break;
       }
       if (end_idx >= blk.size()) {
+        // Per `optabs.c:2485-2525` (`emit_no_conflict_block`) and `optabs.c`
+        // (`expand_mult` 32-bit `muldi3` using `operand_subword`): a
+        // `sign_extend:DI` or `zero_extend:DI` pair into `(hr, hr + 1)` may be
+        // consumed solely via `SI` subword reads across distinct instructions
+        // (rather than a single explicit `(reg:DI hr)` operand).
+        const RtlExpr& p_hi = (p0.SetDest().RegNo() == hr) ? p0 : p1;
+        const RtlExpr& p_lo = (p0.SetDest().RegNo() == hr + 1) ? p0 : p1;
+        const bool is_zero_ext = p_hi.SetSrc().IsConstInt() && p_hi.SetSrc().int_val == 0;
+        bool is_sign_ext =
+            p_hi.SetSrc().op == RtlOp::kAshiftrt && p_hi.SetSrc().children.size() == 2 &&
+            p_hi.SetSrc().children[1].IsConstInt() && p_hi.SetSrc().children[1].int_val == 31;
+        if (!is_sign_ext && i > start_i && p_hi.SetSrc().IsHardReg() && p_lo.SetSrc().IsHardReg() &&
+            p_hi.SetSrc().mode == RtlMachineMode::kSi &&
+            p_lo.SetSrc().mode == RtlMachineMode::kSi) {
+          const RtlExpr& prev_pat = blk[i - 1].pattern;
+          is_sign_ext = prev_pat.IsSet() && prev_pat.SetDest().IsHardReg() &&
+                        prev_pat.SetDest().mode == RtlMachineMode::kSi &&
+                        prev_pat.SetDest().RegNo() == p_hi.SetSrc().RegNo() &&
+                        prev_pat.SetSrc().op == RtlOp::kAshiftrt &&
+                        prev_pat.SetSrc().children.size() == 2 &&
+                        prev_pat.SetSrc().children[0].IsHardReg() &&
+                        prev_pat.SetSrc().children[0].mode == RtlMachineMode::kSi &&
+                        prev_pat.SetSrc().children[0].RegNo() == p_lo.SetSrc().RegNo() &&
+                        prev_pat.SetSrc().children[1].IsConstInt() &&
+                        prev_pat.SetSrc().children[1].int_val == 31;
+        }
+        if (is_zero_ext || is_sign_ext) {
+          size_t first_w0 = blk.size();
+          size_t first_w1 = blk.size();
+          size_t last_read = i + 1;
+          bool bad_subword = false;
+          for (size_t j = i + 2; j < blk.size(); ++j) {
+            const RtlExpr& jpat = blk[j].pattern;
+            if (IsCallPattern(jpat) || IsControlTransferPattern(jpat)) {
+              break;
+            }
+            if (jpat.op == RtlOp::kUse) {
+              continue;
+            }
+            bool j_read_pair = false;
+            bool j_writes_pair = false;
+            auto scan_reads = [&](const RtlExpr& sub) {
+              sub.Visit([&](const RtlExpr& n) {
+                if (!n.IsHardReg()) {
+                  return;
+                }
+                const int r = n.RegNo();
+                const int nw =
+                    (n.mode == RtlMachineMode::kDi || n.mode == RtlMachineMode::kDf) ? 2 : 1;
+                if (r + nw <= hr || r > hr + 1) {
+                  return;
+                }
+                if (n.mode == RtlMachineMode::kSi && !n.flags.integrated) {
+                  if (r == hr) {
+                    first_w0 = std::min(first_w0, j);
+                  } else {
+                    first_w1 = std::min(first_w1, j);
+                  }
+                  j_read_pair = true;
+                } else {
+                  bad_subword = true;
+                }
+              });
+            };
+            auto check_el = [&](const RtlExpr& elem) {
+              if (elem.IsSet()) {
+                scan_reads(elem.SetSrc());
+                if (!elem.SetDest().IsHardReg()) {
+                  scan_reads(elem.SetDest());
+                } else {
+                  const int r = elem.SetDest().RegNo();
+                  const int nw = (elem.SetDest().mode == RtlMachineMode::kDi ||
+                                  elem.SetDest().mode == RtlMachineMode::kDf)
+                                     ? 2
+                                     : 1;
+                  if (r < hr + 2 && hr < r + nw) {
+                    j_writes_pair = true;
+                  }
+                }
+              } else if (elem.op == RtlOp::kClobber && !elem.children.empty() &&
+                         elem.children[0].IsHardReg()) {
+                const int r = elem.children[0].RegNo();
+                const int nw = (elem.children[0].mode == RtlMachineMode::kDi ||
+                                elem.children[0].mode == RtlMachineMode::kDf)
+                                   ? 2
+                                   : 1;
+                if (r < hr + 2 && hr < r + nw) {
+                  j_writes_pair = true;
+                }
+              } else {
+                scan_reads(elem);
+              }
+            };
+            if (jpat.op == RtlOp::kParallel) {
+              for (const RtlExpr& elem : jpat.children) {
+                check_el(elem);
+              }
+            } else {
+              check_el(jpat);
+            }
+            if (bad_subword) {
+              break;
+            }
+            if (j_read_pair) {
+              last_read = j;
+            }
+            if (j_writes_pair) {
+              break;
+            }
+          }
+          if (!bad_subword && first_w0 < blk.size() && first_w1 < blk.size() &&
+              first_w0 != first_w1 && last_read > i + 1) {
+            end_idx = last_read;
+          }
+        }
+      }
+      if (end_idx >= blk.size()) {
         continue;
       }
-      // If `end_idx` itself overwrites `(reg:DI hr)` (e.g. a `plus:DI` /
-      // `minus:DI` / `ashift:DI` RMW), the old `no_conflict` value is dead
-      // after `end_idx` regardless of subsequent uses of `hr`.
-      const RtlExpr& end_pat = blk[end_idx].pattern;
-      const RtlExpr* end_set = end_pat.IsSet() ? &end_pat
-                               : (end_pat.op == RtlOp::kParallel && !end_pat.children.empty() &&
-                                  end_pat.children[0].IsSet())
-                                   ? &end_pat.children[0]
-                                   : nullptr;
-      const bool end_overwrites_di = end_set != nullptr && end_set->SetDest().IsHardReg() &&
-                                     end_set->SetDest().RegNo() == hr &&
-                                     end_set->SetDest().mode == RtlMachineMode::kDi;
+      // Any word of `{hr, hr + 1}` overwritten or clobbered by `end_idx` itself
+      // (whether full `DImode` or a single `SImode` subword, e.g. `mult:SI`
+      // overwriting its last-read subword operand) is already dead after
+      // `end_idx` regardless of subsequent uses of the new value.
       bool used_after = false;
-      bool killed_lo = end_overwrites_di;
-      bool killed_hi = end_overwrites_di;
+      bool killed_lo = false;
+      bool killed_hi = false;
+      auto kill_elem = [&](const RtlExpr& elem) {
+        const RtlExpr* dst = nullptr;
+        if (elem.IsSet()) {
+          dst = &elem.SetDest();
+        } else if (elem.op == RtlOp::kClobber && !elem.children.empty()) {
+          dst = &elem.children[0];
+        }
+        if (dst == nullptr) {
+          return;
+        }
+        if (dst->op == RtlOp::kSubreg && !dst->children.empty() && dst->children[0].IsHardReg()) {
+          const int r = dst->children[0].RegNo() + std::max(0, static_cast<int>(dst->int_val));
+          const int nw = std::max(1, MipsHardRegNregs(r, dst->mode, gp64, fp64));
+          if (r <= hr && hr < r + nw) {
+            killed_lo = true;
+          }
+          if (r <= hr + 1 && hr + 1 < r + nw) {
+            killed_hi = true;
+          }
+        } else if (dst->IsHardReg()) {
+          const int r = dst->RegNo();
+          const int nw = std::max(1, MipsHardRegNregs(r, dst->mode, gp64, fp64));
+          if (r <= hr && hr < r + nw) {
+            killed_lo = true;
+          }
+          if (r <= hr + 1 && hr + 1 < r + nw) {
+            killed_hi = true;
+          }
+        }
+      };
+      const RtlExpr& end_pat = blk[end_idx].pattern;
+      if (end_pat.op == RtlOp::kParallel) {
+        for (const RtlExpr& elem : end_pat.children) {
+          kill_elem(elem);
+        }
+      } else {
+        kill_elem(end_pat);
+      }
       for (size_t j = end_idx + 1; j < blk.size() && !(killed_lo && killed_hi); ++j) {
         const RtlExpr& jpat = blk[j].pattern;
         if (IsCallPattern(jpat)) {
@@ -452,8 +622,7 @@ void ReconstructO0NoConflictAndMixedDiSubregs(
                 return;
               }
               const int r = n.RegNo();
-              const int nw =
-                  (n.mode == RtlMachineMode::kDi || n.mode == RtlMachineMode::kDf) ? 2 : 1;
+              const int nw = std::max(1, MipsHardRegNregs(r, n.mode, gp64, fp64));
               if (!killed_lo && r <= hr && hr < r + nw) {
                 used_after = true;
               }
@@ -470,7 +639,7 @@ void ReconstructO0NoConflictAndMixedDiSubregs(
               return;
             }
             const int r = n.RegNo();
-            const int nw = (n.mode == RtlMachineMode::kDi || n.mode == RtlMachineMode::kDf) ? 2 : 1;
+            const int nw = std::max(1, MipsHardRegNregs(r, n.mode, gp64, fp64));
             if (!killed_lo && r <= hr && hr < r + nw) {
               used_after = true;
             }
@@ -487,25 +656,6 @@ void ReconstructO0NoConflictAndMixedDiSubregs(
             }
           } else if (elem.op != RtlOp::kClobber) {
             check_reads(elem);
-          }
-        };
-        auto kill_elem = [&](const RtlExpr& elem) {
-          const RtlExpr* dst = nullptr;
-          if (elem.IsSet()) {
-            dst = &elem.SetDest();
-          } else if (elem.op == RtlOp::kClobber && !elem.children.empty()) {
-            dst = &elem.children[0];
-          }
-          if (dst != nullptr && dst->IsHardReg()) {
-            const int r = dst->RegNo();
-            const int nw =
-                (dst->mode == RtlMachineMode::kDi || dst->mode == RtlMachineMode::kDf) ? 2 : 1;
-            if (r <= hr && hr < r + nw) {
-              killed_lo = true;
-            }
-            if (r <= hr + 1 && hr + 1 < r + nw) {
-              killed_hi = true;
-            }
           }
         };
         if (jpat.op == RtlOp::kParallel) {
@@ -540,139 +690,394 @@ void ReconstructO0NoConflictAndMixedDiSubregs(
       RtlPatternAndNotes clob;
       clob.pattern = RtlExpr::MakeClobber(MakeGccHardReg(RtlMachineMode::kDi, hr));
       blk.insert(blk.begin() + static_cast<ptrdiff_t>(clob_pos), std::move(clob));
-      i = end_idx + 2;
+      // Advance past the inserted 4-insn `[i, i + 3]` no-conflict block without
+      // skipping sibling `emit_no_conflict_block` (`optabs.c:2485-2525`)
+      // sequences between `i + 2` and a multi-operand `DImode` consumer.
+      i = i + 3;
     }
   }
 }
 
-void StepBackwardHardRegLivenessOnInsn(const RtlPatternAndNotes& pn, bool gp64, bool fp64,
-                                       uint64_t* live) {
-  const RtlExpr& pat = pn.pattern;
-  if (pat.op == RtlOp::kNote || pat.op == RtlOp::kCodeLabel || pat.op == RtlOp::kBarrier ||
-      pat.op == RtlOp::kAddrVec || pat.op == RtlOp::kAddrDiffVec) {
+// Reconstructs the trailing `(set (reg:DI hr) (reg:DI hr))` self-move emitted
+// by 32-bit `expand_binop` for `DImode` multiplication (`optabs.c:1030-1154`,
+// specifically `optabs.c:1146`: `emit_move_insn (product, product)`) and
+// subsequently dropped by `final_scan_insn` (`final.c:1800-1806`).
+void ReconstructO0Muldi3TrailingSelfMoves(
+    size_t prologue_end, bool gp64, std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
+  if (gp64 || all_blocks == nullptr) {
     return;
   }
-  auto reg_mask = [&](int r, RtlMachineMode m) -> uint64_t {
-    if (r < 0 || r >= 64) {
-      return 0;
-    }
-    const int nw = std::max(1, MipsHardRegNregs(r, m, gp64, fp64));
-    uint64_t mask = 0;
-    for (int w = 0; w < nw && r + w < 64; ++w) {
-      mask |= (uint64_t{1} << (r + w));
-    }
-    return mask;
-  };
-  if (IsCallPattern(pat)) {
-    for (int h = 0; h < 64; ++h) {
-      if (IsMipsO0CallUsedHardReg(h)) {
-        *live &= ~(uint64_t{1} << h);
+  for (size_t b = 0; b < all_blocks->size(); ++b) {
+    auto& blk = (*all_blocks)[b];
+    const size_t start_i = (b == 0) ? prologue_end : 0;
+    for (size_t i = start_i; i + 2 < blk.size(); ++i) {
+      const RtlExpr& mpat = blk[i].pattern;
+      if (mpat.op != RtlOp::kParallel || mpat.children.empty() || !mpat.children[0].IsSet() ||
+          !mpat.children[0].SetDest().IsHardReg() || mpat.children[0].SetDest().RegNo() != 64 ||
+          mpat.children[0].SetDest().mode != RtlMachineMode::kDi ||
+          mpat.children[0].SetSrc().op != RtlOp::kMult ||
+          mpat.children[0].SetSrc().mode != RtlMachineMode::kDi ||
+          mpat.children[0].SetSrc().children.size() != 2) {
+        continue;
+      }
+      // `umulsidi3_internal` (`config/mips/mips.md:1014-1023`, `!TARGET_64BIT`)
+      // is unconditionally enabled on 32-bit MIPS, so `optabs.c:1059-1069`
+      // always selects `umul_widen_optab` (`zero_extend:DI`) for `muldi3` and
+      // never emits `optabs.c:1146` after signed `mulsidi3_internal`.
+      const RtlOp op0 = mpat.children[0].SetSrc().children[0].op;
+      const RtlOp op1 = mpat.children[0].SetSrc().children[1].op;
+      if (op0 != RtlOp::kZeroExtend || op1 != RtlOp::kZeroExtend) {
+        continue;
+      }
+      const RtlExpr& mv = blk[i + 1].pattern;
+      if (!mv.IsSet() || !mv.SetDest().IsHardReg() || mv.SetDest().flags.integrated ||
+          mv.SetDest().mode != RtlMachineMode::kDi || !mv.SetSrc().IsHardReg() ||
+          mv.SetSrc().RegNo() != 64 || mv.SetSrc().mode != RtlMachineMode::kDi) {
+        continue;
+      }
+      const int hr = mv.SetDest().RegNo();
+      if (hr < 2 || hr > 24 || (hr % 2) != 0) {
+        continue;
+      }
+      size_t last_hi_add = i + 1;
+      for (size_t j = i + 2; j < blk.size(); ++j) {
+        const RtlExpr& jpat = blk[j].pattern;
+        if (IsCallPattern(jpat) || IsControlTransferPattern(jpat)) {
+          break;
+        }
+        if (jpat.op == RtlOp::kUse) {
+          continue;
+        }
+        const bool is_hi_add =
+            jpat.IsSet() && jpat.SetDest().IsHardReg() && jpat.SetDest().RegNo() == hr &&
+            jpat.SetDest().mode == RtlMachineMode::kSi && !jpat.SetDest().flags.integrated &&
+            jpat.SetSrc().op == RtlOp::kPlus && jpat.SetSrc().mode == RtlMachineMode::kSi &&
+            jpat.SetSrc().children.size() == 2 && !jpat.SetSrc().ContainsReg(hr + 1) &&
+            ((jpat.SetSrc().children[0].IsHardReg() && jpat.SetSrc().children[0].RegNo() == hr &&
+              jpat.SetSrc().children[0].mode == RtlMachineMode::kSi) ||
+             (jpat.SetSrc().children[1].IsHardReg() && jpat.SetSrc().children[1].RegNo() == hr &&
+              jpat.SetSrc().children[1].mode == RtlMachineMode::kSi));
+        if (is_hi_add) {
+          last_hi_add = j;
+          continue;
+        }
+        if (jpat.ContainsReg(hr) || jpat.ContainsReg(hr + 1)) {
+          break;
+        }
+      }
+      if (last_hi_add <= i + 1) {
+        continue;
+      }
+      const bool already_has_self_mv =
+          last_hi_add + 1 < blk.size() && blk[last_hi_add + 1].pattern.IsSet() &&
+          blk[last_hi_add + 1].pattern.SetDest().IsHardReg() &&
+          blk[last_hi_add + 1].pattern.SetSrc().IsHardReg() &&
+          blk[last_hi_add + 1].pattern.SetDest().RegNo() == hr &&
+          blk[last_hi_add + 1].pattern.SetSrc().RegNo() == hr &&
+          blk[last_hi_add + 1].pattern.SetDest().mode == RtlMachineMode::kDi &&
+          blk[last_hi_add + 1].pattern.SetSrc().mode == RtlMachineMode::kDi;
+      if (!already_has_self_mv) {
+        RtlPatternAndNotes self_mv;
+        self_mv.pattern = RtlExpr::MakeSet(MakeGccHardReg(RtlMachineMode::kDi, hr),
+                                           MakeGccHardReg(RtlMachineMode::kDi, hr));
+        blk.insert(blk.begin() + static_cast<ptrdiff_t>(last_hi_add + 1), std::move(self_mv));
+        i = last_hi_add + 1;
       }
     }
-    for (const RtlExpr& fu : pn.call_fusage) {
-      fu.Visit([&](const RtlExpr& n) {
-        if (n.IsHardReg()) {
-          *live |= reg_mask(n.RegNo(), n.mode);
-        }
-      });
-    }
-    auto mark_call_target_reads = [&](const RtlExpr& e) {
-      e.Visit([&](const RtlExpr& n) {
-        if (n.op == RtlOp::kCall && !n.children.empty()) {
-          n.children[0].Visit([&](const RtlExpr& sub) {
-            if (sub.IsHardReg()) {
-              *live |= reg_mask(sub.RegNo(), sub.mode);
-            }
-          });
-        }
-      });
-    };
-    mark_call_target_reads(pat);
-    return;
   }
+}
 
-  uint64_t defs = 0;
-  uint64_t uses = 0;
-  auto collect_reads = [&](const auto& self, const RtlExpr& e) -> void {
-    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].IsHardReg()) {
-      const int r = e.children[0].RegNo();
-      const int w = std::max(0, static_cast<int>(e.int_val));
-      uses |= reg_mask(r + w, e.mode);
-      return;
-    }
-    if (e.IsHardReg()) {
-      uses |= reg_mask(e.RegNo(), e.mode);
-      return;
-    }
-    for (const RtlExpr& ch : e.children) {
-      self(self, ch);
+bool MatchUnobservableO0DiShiftClobber(const RtlExpr& pat, int* out_scr, int* out_dst,
+                                       int* out_src) {
+  if (pat.op != RtlOp::kParallel || pat.children.size() != 2 || !pat.children[0].IsSet() ||
+      pat.children[1].op != RtlOp::kClobber || pat.children[1].children.size() != 1 ||
+      !pat.children[1].children[0].IsHardReg() ||
+      pat.children[1].children[0].mode != RtlMachineMode::kSi) {
+    return false;
+  }
+  const RtlExpr& dst = pat.children[0].SetDest();
+  const RtlExpr& src = pat.children[0].SetSrc();
+  if (!dst.IsHardReg() || dst.mode != RtlMachineMode::kDi ||
+      (src.op != RtlOp::kAshift && src.op != RtlOp::kAshiftrt && src.op != RtlOp::kLshiftrt) ||
+      src.mode != RtlMachineMode::kDi || src.children.size() != 2 || !src.children[0].IsHardReg() ||
+      src.children[0].mode != RtlMachineMode::kDi || !src.children[1].IsConstInt() ||
+      (src.children[1].int_val & 32) == 0) {
+    return false;
+  }
+  *out_scr = pat.children[1].children[0].RegNo();
+  *out_dst = dst.RegNo();
+  *out_src = src.children[0].RegNo();
+  return true;
+}
+
+uint64_t CollectO0WrittenHardRegMask(const RtlExpr& pat, bool gp64, bool fp64) {
+  uint64_t mask = 0;
+  auto mark_range = [&](int r, RtlMachineMode m) {
+    const int nw = std::max(1, MipsHardRegNregs(r, m, gp64, fp64));
+    for (int w = 0; w < nw && r + w < 64; ++w) {
+      if (r + w >= 0) {
+        mask |= (uint64_t{1} << (r + w));
+      }
     }
   };
-  auto handle_one = [&](const RtlExpr& elem) {
-    if (elem.IsSet()) {
-      const RtlExpr& dst = elem.SetDest();
-      if (dst.op == RtlOp::kSubreg && !dst.children.empty() && dst.children[0].IsHardReg()) {
-        const int r = dst.children[0].RegNo();
-        const int w = std::max(0, static_cast<int>(dst.int_val));
-        defs |= reg_mask(r + w, dst.mode);
-      } else if (dst.IsHardReg()) {
-        defs |= reg_mask(dst.RegNo(), dst.mode);
-      } else {
-        collect_reads(collect_reads, dst);
-      }
-      collect_reads(collect_reads, elem.SetSrc());
-    } else if (elem.op == RtlOp::kClobber && !elem.children.empty()) {
-      if (elem.children[0].IsHardReg()) {
-        defs |= reg_mask(elem.children[0].RegNo(), elem.children[0].mode);
-      } else {
-        collect_reads(collect_reads, elem.children[0]);
-      }
-    } else {
-      collect_reads(collect_reads, elem);
+  auto handle_el = [&](const RtlExpr& el) {
+    const RtlExpr* dst = el.IsSet()                                           ? &el.SetDest()
+                         : (el.op == RtlOp::kClobber && !el.children.empty()) ? &el.children[0]
+                                                                              : nullptr;
+    if (dst == nullptr) return;
+    if (dst->op == RtlOp::kSubreg && !dst->children.empty() && dst->children[0].IsHardReg()) {
+      mark_range(dst->children[0].RegNo() + std::max(0, static_cast<int>(dst->int_val)), dst->mode);
+    } else if (dst->IsHardReg()) {
+      mark_range(dst->RegNo(), dst->mode);
     }
   };
   if (pat.op == RtlOp::kParallel) {
-    for (const RtlExpr& ch : pat.children) {
-      handle_one(ch);
-    }
+    for (const RtlExpr& el : pat.children) handle_el(el);
   } else {
-    handle_one(pat);
+    handle_el(pat);
   }
-  *live = (*live & ~defs) | uses;
+  return mask;
+}
+
+int PickFirstFreeO0CallerSavedGpr(uint64_t forbidden) {
+  static constexpr int kCallerSavedGprs[] = {
+      2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25,
+  };
+  for (int cand : kCallerSavedGprs) {
+    if ((forbidden & (uint64_t{1} << cand)) == 0) {
+      return cand;
+    }
+  }
+  return -1;
+}
+
+// Per `stupid.c:468-483` (`stupid_mark_refs`), a standalone `(clobber (reg:DI hr))`
+// at insn `k` sets `where_born = INSN_SUID(k) - 1`, making `{hr, hr + 1}` live
+// at `INSN_SUID(k - 1)`. If `k - 1` is an `ashldi3_internal2` /
+// `lshrdi3_internal2` / `ashrdi3_internal2` (`(INTVAL(op2) & 32) != 0`, whose
+// `match_operand:SI` clobber is never emitted in assembly, `config/mips/mips.md:
+// 3756-3770, 3983-3996, 4208-4222`), re-pick its clobber away from `{hr, hr + 1}`.
+void FixO0ShiftClobberCollisionWithNoConflict(
+    const RtlControlFlowGraph& cfg, size_t prologue_end, bool gp64, bool fp64,
+    std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
+  if (gp64 || all_blocks == nullptr || all_blocks->empty()) {
+    return;
+  }
+  const std::vector<uint64_t> live_out =
+      ComputeO0HardRegLiveInOut(cfg, *all_blocks, gp64, fp64).second;
+  for (size_t b = 0; b < all_blocks->size(); ++b) {
+    auto& blk = (*all_blocks)[b];
+    const size_t start_i = (b == 0) ? prologue_end : 0;
+    for (size_t k = start_i + 1; k < blk.size(); ++k) {
+      const RtlExpr& kpat = blk[k].pattern;
+      if (kpat.op != RtlOp::kClobber || kpat.children.size() != 1 ||
+          !kpat.children[0].IsHardReg() || kpat.children[0].mode != RtlMachineMode::kDi) {
+        continue;
+      }
+      const int clob_hr = kpat.children[0].RegNo();
+      int scr = -1, dst_hr = -1, src_hr = -1;
+      if (!MatchUnobservableO0DiShiftClobber(blk[k - 1].pattern, &scr, &dst_hr, &src_hr) ||
+          (scr != clob_hr && scr != clob_hr + 1)) {
+        continue;
+      }
+      uint64_t forbidden = live_out[b];
+      for (size_t j = blk.size(); j-- > k;) {
+        StepO0BackwardHardRegLivenessOnInsn(blk[j], gp64, fp64, &forbidden);
+      }
+      for (int r : {dst_hr, dst_hr + 1, src_hr, src_hr + 1, clob_hr, clob_hr + 1}) {
+        if (r >= 0 && r < 64) forbidden |= (uint64_t{1} << r);
+      }
+      if (int cand = PickFirstFreeO0CallerSavedGpr(forbidden); cand >= 0) {
+        blk[k - 1].pattern.children[1].children[0] = MakeGccHardReg(RtlMachineMode::kSi, cand);
+      }
+    }
+  }
+}
+
+// Per `final.c:1933, 2095-2107` (`alter_subreg`) and `config/mips/mips.md:
+// 3756-3770, 3983-3996, 4208-4222` (`ashldi3_internal2`/`ashrdi3_internal2`/
+// `lshrdi3_internal2`): when a computed `DImode` def `(reg:DI hr)` is later
+// consumed by a single `SImode` subword read `(subreg:SI (reg:DI hr) w)`, both
+// words `{hr, hr + 1}` were live across any intervening instruction during
+// `stupid_life_analysis` (`stupid.c:468-483`). Re-pick any intervening
+// unobservable shift scratch clobber away from `{hr, hr + 1}`.
+void FixO0ShiftClobberCollisionWithLiveDiSubword(
+    const RtlControlFlowGraph& cfg, size_t prologue_end, bool gp64, bool fp64,
+    std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
+  if (gp64 || all_blocks == nullptr || all_blocks->empty()) {
+    return;
+  }
+  const std::vector<uint64_t> live_out =
+      ComputeO0HardRegLiveInOut(cfg, *all_blocks, gp64, fp64).second;
+  for (size_t b = 0; b < all_blocks->size(); ++b) {
+    auto& blk = (*all_blocks)[b];
+    const size_t start_i = (b == 0) ? prologue_end : 0;
+    for (size_t i = start_i; i + 2 < blk.size(); ++i) {
+      const RtlExpr* set0 =
+          blk[i].pattern.IsSet() ? &blk[i].pattern
+          : (blk[i].pattern.op == RtlOp::kParallel && !blk[i].pattern.children.empty() &&
+             blk[i].pattern.children[0].IsSet())
+              ? &blk[i].pattern.children[0]
+              : nullptr;
+      if (set0 == nullptr || IsCallPattern(blk[i].pattern) || !set0->SetDest().IsHardReg() ||
+          set0->SetDest().mode != RtlMachineMode::kDi || set0->SetDest().flags.integrated ||
+          set0->SetSrc().IsMem()) {
+        continue;
+      }
+      const int hr = set0->SetDest().RegNo();
+      if (hr < 2 || hr > 24 || (hr % 2) != 0) {
+        continue;
+      }
+      std::vector<size_t> colliding_shifts;
+      size_t consumer_j = blk.size();
+      for (size_t j = i + 1; j < blk.size(); ++j) {
+        const RtlExpr& jpat = blk[j].pattern;
+        if (IsCallPattern(jpat) || IsControlTransferPattern(jpat)) break;
+        if (jpat.op == RtlOp::kUse) continue;
+        int scr = -1, sh_dst = -1, sh_src = -1;
+        if (MatchUnobservableO0DiShiftClobber(jpat, &scr, &sh_dst, &sh_src) &&
+            (scr == hr || scr == hr + 1) && sh_dst != hr && sh_dst + 1 != hr && sh_dst != hr + 1 &&
+            sh_src != hr && sh_src + 1 != hr && sh_src != hr + 1) {
+          colliding_shifts.push_back(j);
+          continue;
+        }
+        bool read_w0 = false, read_w1 = false, bad = false;
+        auto scan_reads = [&](const RtlExpr& sub) {
+          sub.Visit([&](const RtlExpr& n) {
+            if (!n.IsHardReg()) return;
+            const int r = n.RegNo();
+            const int nw = std::max(1, MipsHardRegNregs(r, n.mode, gp64, fp64));
+            if (r + nw <= hr || r > hr + 1) return;
+            if (n.mode == RtlMachineMode::kSi && !n.flags.integrated) {
+              if (r == hr) read_w0 = true;
+              if (r == hr + 1) read_w1 = true;
+            } else {
+              bad = true;
+            }
+          });
+        };
+        auto check_el = [&](const RtlExpr& el) {
+          if (el.IsSet()) {
+            scan_reads(el.SetSrc());
+            if (!el.SetDest().IsHardReg()) scan_reads(el.SetDest());
+          } else if (el.op != RtlOp::kClobber) {
+            scan_reads(el);
+          }
+        };
+        if (jpat.op == RtlOp::kParallel) {
+          for (const RtlExpr& el : jpat.children) check_el(el);
+        } else {
+          check_el(jpat);
+        }
+        if (bad) break;
+        if (read_w0 || read_w1) {
+          if (read_w0 != read_w1) consumer_j = j;
+          break;
+        }
+        const uint64_t pair_mask = (uint64_t{1} << hr) | (uint64_t{1} << (hr + 1));
+        if ((CollectO0WrittenHardRegMask(jpat, gp64, fp64) & pair_mask) != 0) break;
+      }
+      if (consumer_j >= blk.size() || colliding_shifts.empty()) {
+        continue;
+      }
+      uint64_t live_after_cons = live_out[b];
+      for (size_t k = blk.size(); k-- > consumer_j + 1;) {
+        StepO0BackwardHardRegLivenessOnInsn(blk[k], gp64, fp64, &live_after_cons);
+      }
+      const uint64_t overwritten = CollectO0WrittenHardRegMask(blk[consumer_j].pattern, gp64, fp64);
+      const uint64_t pair_mask = (uint64_t{1} << hr) | (uint64_t{1} << (hr + 1));
+      if ((live_after_cons & (pair_mask & ~overwritten)) != 0) {
+        continue;
+      }
+      for (size_t sj : colliding_shifts) {
+        int scr = -1, sh_dst = -1, sh_src = -1;
+        if (!MatchUnobservableO0DiShiftClobber(blk[sj].pattern, &scr, &sh_dst, &sh_src)) continue;
+        uint64_t forbidden = live_out[b];
+        for (size_t k = blk.size(); k-- > sj + 1;) {
+          StepO0BackwardHardRegLivenessOnInsn(blk[k], gp64, fp64, &forbidden);
+        }
+        forbidden |= pair_mask;
+        for (int r : {sh_dst, sh_dst + 1, sh_src, sh_src + 1}) {
+          if (r >= 0 && r < 64) forbidden |= (uint64_t{1} << r);
+        }
+        if (int cand = PickFirstFreeO0CallerSavedGpr(forbidden); cand >= 0) {
+          blk[sj].pattern.children[1].children[0] = MakeGccHardReg(RtlMachineMode::kSi, cand);
+        }
+      }
+    }
+  }
+}
+
+// Re-picks unobservable 32-bit `ashldi3_internal2` / `ashrdi3_internal2` /
+// `lshrdi3_internal2` (`(INTVAL(op2) & 32) != 0`, `config/mips/mips.md:
+// 3756-3770, 3983-3996, 4208-4222`) scratch clobbers away from `obey_regdecls`
+// scope-extended hard registers reconstructed by
+// `ReconstructO0ObeyRegdeclsScopeUses` (`stupid.c:468-483`).
+void FixO0ShiftClobberCollisionWithScopeUses(
+    const RtlControlFlowGraph& cfg, size_t prologue_end, bool gp64, bool fp64,
+    std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
+  if (gp64 || all_blocks == nullptr || all_blocks->empty()) {
+    return;
+  }
+  uint64_t scope_use_mask = 0;
+  for (const auto& blk : *all_blocks) {
+    for (const RtlPatternAndNotes& pn : blk) {
+      if (pn.pattern.op == RtlOp::kUse && pn.pattern.children.size() == 1 &&
+          pn.pattern.children[0].IsHardReg() && !pn.pattern.children[0].flags.integrated) {
+        const int r = pn.pattern.children[0].RegNo();
+        const int nw = std::max(1, MipsHardRegNregs(r, pn.pattern.children[0].mode, gp64, fp64));
+        for (int w = 0; w < nw && r + w < 64; ++w) {
+          if (r + w >= 0) scope_use_mask |= (uint64_t{1} << (r + w));
+        }
+      }
+    }
+  }
+  if (scope_use_mask == 0) {
+    return;
+  }
+  for (int pass = 0; pass < 4; ++pass) {
+    bool changed = false;
+    const std::vector<uint64_t> live_out =
+        ComputeO0HardRegLiveInOut(cfg, *all_blocks, gp64, fp64).second;
+    for (size_t b = 0; b < all_blocks->size(); ++b) {
+      auto& blk = (*all_blocks)[b];
+      const size_t start_i = (b == 0) ? prologue_end : 0;
+      uint64_t live_after = live_out[b];
+      for (size_t i = blk.size(); i-- > start_i;) {
+        int scr = -1, dst_hr = -1, src_hr = -1;
+        if (MatchUnobservableO0DiShiftClobber(blk[i].pattern, &scr, &dst_hr, &src_hr) && scr >= 0 &&
+            scr < 64 && (scope_use_mask & (uint64_t{1} << scr)) != 0 &&
+            (live_after & (uint64_t{1} << scr)) != 0) {
+          uint64_t forbidden = live_after;
+          for (int r : {dst_hr, dst_hr + 1, src_hr, src_hr + 1}) {
+            if (r >= 0 && r < 64) forbidden |= (uint64_t{1} << r);
+          }
+          if (i > start_i) {
+            forbidden |= CollectO0WrittenHardRegMask(blk[i - 1].pattern, gp64, fp64);
+          }
+          if (i + 1 < blk.size() && blk[i + 1].pattern.op == RtlOp::kClobber &&
+              blk[i + 1].pattern.children.size() == 1 &&
+              blk[i + 1].pattern.children[0].IsHardReg()) {
+            forbidden |= CollectO0WrittenHardRegMask(blk[i + 1].pattern, gp64, fp64);
+          }
+          if (int cand = PickFirstFreeO0CallerSavedGpr(forbidden); cand >= 0) {
+            blk[i].pattern.children[1].children[0] = MakeGccHardReg(RtlMachineMode::kSi, cand);
+            changed = true;
+          }
+        }
+        StepO0BackwardHardRegLivenessOnInsn(blk[i], gp64, fp64, &live_after);
+      }
+    }
+    if (!changed) break;
+  }
 }
 
 void ReconstructO0TablejumpIndexSelfMoves(
     const RtlControlFlowGraph& cfg, size_t prologue_end, bool gp64, bool fp64,
     std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
   const size_t n_blocks = all_blocks->size();
-  std::vector<uint64_t> live_in(n_blocks, 0);
-  std::vector<uint64_t> live_out(n_blocks, 0);
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (size_t b = n_blocks; b-- > 0;) {
-      uint64_t out_b = 0;
-      for (size_t succ : cfg.rpo_blocks[b].successors) {
-        if (succ < n_blocks) {
-          out_b |= live_in[succ];
-        }
-      }
-      for (size_t succ : cfg.rpo_blocks[b].addr_vec_targets) {
-        if (succ < n_blocks) {
-          out_b |= live_in[succ];
-        }
-      }
-      uint64_t cur = out_b;
-      for (size_t i = (*all_blocks)[b].size(); i-- > 0;) {
-        StepBackwardHardRegLivenessOnInsn((*all_blocks)[b][i], gp64, fp64, &cur);
-      }
-      if (out_b != live_out[b] || cur != live_in[b]) {
-        live_out[b] = out_b;
-        live_in[b] = cur;
-        changed = true;
-      }
-    }
-  }
+  const std::vector<uint64_t> live_out =
+      ComputeO0HardRegLiveInOut(cfg, *all_blocks, gp64, fp64).second;
 
   for (size_t b = 0; b < n_blocks; ++b) {
     auto& blk = (*all_blocks)[b];
@@ -710,7 +1115,7 @@ void ReconstructO0TablejumpIndexSelfMoves(
       }
       uint64_t live_after_i = live_out[b];
       for (size_t j = blk.size(); j-- > i + 1;) {
-        StepBackwardHardRegLivenessOnInsn(blk[j], gp64, fp64, &live_after_i);
+        StepO0BackwardHardRegLivenessOnInsn(blk[j], gp64, fp64, &live_after_i);
       }
       if ((live_after_i & (uint64_t{1} << hr_idx)) != 0) {
         break;
@@ -1208,13 +1613,18 @@ void ReconstructO0FinalScanDeletions(RtlControlFlowGraph* cfg, const Compilation
 
   const O0PrologueInfo pinfo = AnalyzeStage0O0PrologueAndTopSpills(*cfg, all_blocks, gp64, fp64);
 
-  ReconstructO0NoConflictAndMixedDiSubregs(pinfo.prologue_end, &all_blocks);
+  ReconstructO0NoConflictAndMixedDiSubregs(pinfo.prologue_end, gp64, fp64, &all_blocks);
+  ReconstructO0Muldi3TrailingSelfMoves(pinfo.prologue_end, gp64, &all_blocks);
+  FixO0ShiftClobberCollisionWithNoConflict(*cfg, pinfo.prologue_end, gp64, fp64, &all_blocks);
+  FixO0ShiftClobberCollisionWithLiveDiSubword(*cfg, pinfo.prologue_end, gp64, fp64, &all_blocks);
   ReconstructO0SubwordTruncatingSubregs(pinfo.prologue_end, gp64, fp64, &all_blocks);
   ReconstructO0TablejumpIndexSelfMoves(*cfg, pinfo.prologue_end, gp64, fp64, &all_blocks);
   ReconstructO0PrecomputedCallArgSelfMoves(pinfo.prologue_end, gp64, fp64, &all_blocks);
   ReconstructO0CallReturnSelfMoves(pinfo, gp64, fp64, &all_blocks);
   ReconstructO0ObeyRegdeclsScopeUses(*cfg, pinfo, gp64, fp64, &all_blocks);
+  FixO0ShiftClobberCollisionWithScopeUses(*cfg, pinfo.prologue_end, gp64, fp64, &all_blocks);
   WrapO0SingleBlockDiSubregs(pinfo.prologue_end, &all_blocks);
+  WrapO0MultiBlockDiSubregs(*cfg, pinfo.prologue_end, gp64, fp64, &all_blocks);
 
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
     RtlBasicBlock& blk = cfg->rpo_blocks[b];

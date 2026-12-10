@@ -509,6 +509,65 @@ TEST_F(InvertBlockAllocTest, RestoredMatchScratchClobberSubtractsHardRegSetAndDe
   }
 }
 
+TEST_F(InvertBlockAllocTest, ScratchListLengthRaisesMaxRegnoForMultiBlockRestoredScratches) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-G", "0", "-mips2"}};
+  auto make_multi_movstr_cfg = [](bool trailing_unallocated_pair) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 76;
+    cfg.rpo_blocks.resize(4);
+    for (size_t b = 0; b < 4; ++b) {
+      auto& blk = cfg.rpo_blocks[b];
+      blk.id = static_cast<uint32_t>(b);
+      if (b + 1 < 4) {
+        blk.successors = {b + 1};
+      }
+      if (b > 0) {
+        blk.predecessors = {b - 1};
+        blk.has_label = true;
+      }
+      if (b == 3 && trailing_unallocated_pair) {
+        blk.instructions = {
+            "(parallel[ (set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+            "(clobber (reg:SI 2 v0)) (clobber (reg:SI 3 v1)) "
+            "(clobber (scratch:SI)) (clobber (scratch:SI)) "
+            "(use (const_int 12)) (use (const_int 1)) (use (const_int 0)) ] )",
+        };
+      } else {
+        blk.instructions = {
+            "(parallel[ (set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+            "(clobber (reg:SI 2 v0)) (clobber (reg:SI 3 v1)) "
+            "(clobber (reg:SI 8 t0)) (clobber (reg:SI 9 t1)) "
+            "(use (const_int 12)) (use (const_int 1)) (use (const_int 0)) ] )",
+        };
+      }
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    return cfg;
+  };
+
+  // Positive (`config/mips/mips.h:1179` `FIRST_PSEUDO_REGISTER == 68`,
+  // `flow.c:1216, 1694-1695`, `local-alloc.c:413, 424, 1399`):
+  // 16 restored scratches across 4 blocks (`max_scratch = 4`) require
+  // `scratch_list_length >= 16` -> `max_regno >= 68 + (16 - 4) = 80`.
+  {
+    const auto lifted =
+        InvertBlockAlloc(make_multi_movstr_cfg(/*trailing_unallocated_pair=*/false), o2_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_EQ(lifted->sideband.max_regno, 80);
+  }
+
+  // Negative: when the 4th block's last two scratches are already unallocated
+  // `(scratch:SI)`, `last_restored_scratch_ordinal == 14`, so `max_regno` must
+  // stop at `68 + (14 - 4) = 78` rather than over-raising to 80.
+  {
+    const auto lifted =
+        InvertBlockAlloc(make_multi_movstr_cfg(/*trailing_unallocated_pair=*/true), o2_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_EQ(lifted->sideband.max_regno, 78);
+  }
+}
+
 // =============================================================================
 // 4,172-Case Parameterized Round-Trip Verification Suite (Standalone + Fresh)
 // =============================================================================

@@ -25,6 +25,7 @@
 #include "lifter/sched_model.h"
 #include "lifter/sched_post_reload_projection.h"
 #include "lifter/sched_stage0_attribution.h"
+#include "lifter/stack_frame_slot_classifier.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -664,15 +665,29 @@ void StripNewlyFoldedEarlyclobberDiOutputReloadDeadNotes(
   }
 }
 
-void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
-                               std::optional<size_t> unpacked_epilogue_delay_idx) {
+bool RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                               std::optional<size_t> unpacked_epilogue_delay_idx,
+                               absl::btree_set<size_t>* touched_blocks) {
   const ParsedCompilerFlags flags = ParseCompilationProfileFlags(profile);
   if (flags.opt_level <= 0 || cfg->rpo_blocks.empty()) {
-    return;
+    return false;
   }
   bool gp64 = false;
   bool fp64 = false;
   DetectMipsRegisterWidthFlags(*cfg, &profile, &gp64, &fp64);
+
+  auto restore_no_conflict_and_record = [&]() {
+    std::vector<std::vector<std::string>> before(cfg->rpo_blocks.size());
+    for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+      before[b] = cfg->rpo_blocks[b].instructions;
+    }
+    RestoreNoConflictExtendClobbers(cfg, gp64, fp64, flags.RunsSched2(), &profile);
+    for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+      if (cfg->rpo_blocks[b].instructions != before[b]) {
+        touched_blocks->insert(b);
+      }
+    }
+  };
 
   std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(cfg->rpo_blocks.size());
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
@@ -680,7 +695,7 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
     for (size_t i = 0; i < cfg->rpo_blocks[b].instructions.size(); ++i) {
       auto parsed = ParsePatternAndNotes(cfg->rpo_blocks[b].instructions[i]);
       if (!parsed.ok()) {
-        return;
+        return false;
       }
       if (i < cfg->rpo_blocks[b].rtl_insns.size() &&
           cfg->rpo_blocks[b].rtl_insns[i].has_explicit_call_fusage &&
@@ -705,19 +720,78 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
     if (TryRecombineAdjacentSplitMovstrsiInBlock(&parsed_blocks[b],
                                                  /*mark_newly_folded_sentinel=*/true, gp64)) {
       recombined_split_movstrsi = true;
+      touched_blocks->insert(b);
     }
   }
 
   bool folded_multi_insn = false;
+  bool folded_bare_si_multi_insn = false;
+  // Mirrors `reorg.c:2283-2306` (`update_reg_dead_notes`): when `reorg` splits
+  // a trailing `DImode` op defining `(reg/i:DI r)` and moves its final piece
+  // past `(use (reg/i:DI r))` into `(return)`'s delay slot, `update_reg_dead_notes`
+  // steals `REG_DEAD (reg/i:DI r)` from the `use` onto that delay-slot piece
+  // (where `emit_delay_sequence` zeros it to `(const_int 0)`). Record such `use`
+  // sites before folding so `REG_DEAD (reg/i:DI r)` can be restored once the
+  // split op is recombined ahead of the `use`.
+  std::vector<absl::btree_set<int>> stolen_return_use_di_regs(parsed_blocks.size());
   absl::btree_set<int> compare_di_pairs;
   absl::btree_set<int> existing_di_regs;
   bool has_di_witness = false;
   if (!gp64) {
     for (size_t b = 0; b < parsed_blocks.size(); ++b) {
-      if (TryFoldGp32DiMultiInsnIdiomsInBlock(*cfg, b, /*mark_newly_folded_sentinel=*/true,
-                                              &parsed_blocks[b])) {
-        folded_multi_insn = true;
+      for (size_t u = 1; u < parsed_blocks[b].size(); ++u) {
+        const RtlPatternAndNotes& use_pn = parsed_blocks[b][u];
+        if (use_pn.pattern.op != RtlOp::kUse || use_pn.pattern.children.size() != 1 ||
+            !use_pn.pattern.children[0].IsHardReg() ||
+            !use_pn.pattern.children[0].flags.integrated ||
+            use_pn.pattern.children[0].mode != RtlMachineMode::kDi || !use_pn.reg_notes.empty()) {
+          continue;
+        }
+        const RtlPatternAndNotes& prev_pn = parsed_blocks[b][u - 1];
+        const bool prev_has_zero_dead = std::any_of(
+            prev_pn.reg_notes.begin(), prev_pn.reg_notes.end(), [](const RtlRegNote& n) {
+              return n.kind == RtlMachineMode::kRegDead && n.datum.IsConstInt() &&
+                     n.datum.int_val == 0;
+            });
+        if (prev_has_zero_dead) {
+          stolen_return_use_di_regs[b].insert(use_pn.pattern.children[0].RegNo());
+        }
       }
+    }
+    // Run to fixed point (at most 2 passes): folding a split `adddi3`/`subdi3`
+    // in a later block kills its enclosing `DI` register on entry to that block,
+    // clearing stale `basic_block_live_at_start` entries that could otherwise
+    // keep an earlier block's `adddi3` carry scratch (`match_scratch`) live.
+    for (int pass = 0; pass < 2; ++pass) {
+      bool pass_folded = false;
+      for (size_t b = 0; b < parsed_blocks.size(); ++b) {
+        bool folded_bare_si = false;
+        if (TryFoldGp32DiMultiInsnIdiomsInBlock(
+                *cfg, b, /*mark_newly_folded_sentinel=*/true, &parsed_blocks[b],
+                /*compute_live_in_when_sideband_empty=*/false,
+                /*require_explicit_di_subreg=*/false, &folded_bare_si)) {
+          pass_folded = true;
+          folded_multi_insn = true;
+          touched_blocks->insert(b);
+          if (folded_bare_si) {
+            folded_bare_si_multi_insn = true;
+          }
+        }
+      }
+      if (!pass_folded || pass == 1) {
+        break;
+      }
+      RtlControlFlowGraph tmp_cfg = *cfg;
+      for (size_t b = 0; b < parsed_blocks.size(); ++b) {
+        tmp_cfg.rpo_blocks[b].instructions.clear();
+        for (const RtlPatternAndNotes& pn : parsed_blocks[b]) {
+          tmp_cfg.rpo_blocks[b].instructions.push_back(pn.ToGccPrintRtlString());
+        }
+        tmp_cfg.rpo_blocks[b].SyncRtlInsnsFromInstructions();
+      }
+      RecomputePostReloadLiveAtStart(&tmp_cfg, profile);
+      cfg->sideband.basic_block_live_at_start =
+          std::move(tmp_cfg.sideband.basic_block_live_at_start);
     }
     CollectCompareDiamondDiPairs(parsed_blocks, &compare_di_pairs);
     bool has_any_di = false;
@@ -735,6 +809,8 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
   for (size_t b = 0; b < parsed_blocks.size(); ++b) {
     if (TryFoldMovstrsiBlockMovesInBlock(*cfg, b, movstrsi_opts, &parsed_blocks[b])) {
       folded_multi_insn = true;
+      folded_bare_si_multi_insn = true;
+      touched_blocks->insert(b);
     }
   }
   if (has_di_witness) {
@@ -743,14 +819,23 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
         .allow_noncontiguous_reg_move = true,
         .mark_newly_folded_sentinel = true,
     };
-    if (TryFoldGp32DiWitnessedIdioms(*cfg, frame_size, compare_di_pairs, existing_di_regs,
-                                     witnessed_opts, &parsed_blocks)) {
-      folded_multi_insn = true;
+    std::vector<size_t> before_sizes(parsed_blocks.size(), 0);
+    for (size_t b = 0; b < parsed_blocks.size(); ++b) {
+      before_sizes[b] = parsed_blocks[b].size();
     }
-  }
-
-  if (!recombined_split_movstrsi && !folded_multi_insn && !has_unpacked_epilogue_delay) {
-    return;
+    std::vector<bool> witnessed_bare_si;
+    if (TryFoldGp32DiWitnessedIdioms(*cfg, frame_size, compare_di_pairs, existing_di_regs,
+                                     witnessed_opts, &parsed_blocks, &witnessed_bare_si)) {
+      folded_multi_insn = true;
+      for (size_t b = 0; b < parsed_blocks.size(); ++b) {
+        if (parsed_blocks[b].size() != before_sizes[b]) {
+          touched_blocks->insert(b);
+        }
+        if (b < witnessed_bare_si.size() && witnessed_bare_si[b]) {
+          folded_bare_si_multi_insn = true;
+        }
+      }
+    }
   }
 
   bool has_remaining_sequence = false;
@@ -761,6 +846,16 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
         break;
       }
     }
+  }
+
+  if (!recombined_split_movstrsi && !folded_multi_insn && !has_unpacked_epilogue_delay) {
+    if (!has_remaining_sequence && !gp64 && flags.opt_level > 0) {
+      restore_no_conflict_and_record();
+      if (flags.RunsSched2() && !touched_blocks->empty()) {
+        RealignNoConflictClobbersForSched2(cfg, gp64, fp64, &profile, touched_blocks);
+      }
+    }
+    return false;
   }
 
   std::vector<std::vector<bool>> is_newly_folded(cfg->rpo_blocks.size());
@@ -794,7 +889,7 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
 
   if (has_remaining_sequence) {
     RecomputePostReloadLiveAtStart(cfg, profile);
-    return;
+    return false;
   }
 
   const auto saved_max_regno = cfg->sideband.max_regno;
@@ -810,10 +905,13 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
     StripNewlyFoldedEarlyclobberDiOutputReloadDeadNotes(is_newly_folded, cfg);
   }
   NormalizePostReloadHardRegNotes(cfg, profile,
-                                  /*strip_jump2_consumed_deaths=*/!folded_multi_insn);
-  if (folded_multi_insn) {
+                                  /*strip_jump2_consumed_deaths=*/!folded_bare_si_multi_insn);
+  if (folded_bare_si_multi_insn) {
     if (flags.opt_level > 0) {
-      RestoreNoConflictExtendClobbers(cfg, gp64, fp64, flags.RunsSched2(), &profile);
+      restore_no_conflict_and_record();
+      if (flags.RunsSched2() && !gp64 && !touched_blocks->empty()) {
+        RealignNoConflictClobbersForSched2(cfg, gp64, fp64, &profile, touched_blocks);
+      }
     }
     SynthesizePostReloadMemRegEquivNotes(cfg, profile);
     // `toplev.c:3028-3034, 3105-3118`, `sched.c:2779-3018, 3415-3611`:
@@ -825,6 +923,9 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
     if (flags.RunsSched1()) {
       if (flags.RunsSched2()) {
         sched_model::AttributeSched2PureReaderRegDeadNotes(cfg, profile);
+        // Re-synthesize `REG_EQUIV (MEM)` notes now that `AttributeSched2PureReaderRegDeadNotes`
+        // has restored RMW `REG_DEAD` notes (`StepHasExplicitRmwDead`, `local-alloc.c:990-1000`).
+        SynthesizePostReloadMemRegEquivNotes(cfg, profile);
       }
       // Mirrors `toplev.c:3117` -> `toplev.c:3140-3142`: run `jump2` death
       // stripping (`jump.c:427-463`) strictly once after `sched2` attribution.
@@ -836,7 +937,7 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
     }
   }
 
-  if (!folded_multi_insn) {
+  if (!folded_bare_si_multi_insn) {
     for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
       if (cfg->rpo_blocks[b].instructions.size() != preserved_insns[b].size()) {
         continue;
@@ -844,6 +945,35 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
       bool restored_any = false;
       for (size_t i = 0; i < preserved_insns[b].size(); ++i) {
         if (!is_newly_folded[b][i] && cfg->rpo_blocks[b].instructions[i] != preserved_insns[b][i]) {
+          // Mirrors `reorg.c:3668-3780` + `reload1.c:1918, 2362-2371`: when
+          // `InvertRelaxDelaySlots` un-threads a branch target and merges a
+          // spill-load block with its consumer block, `NormalizePostReloadHardRegNotes`
+          // upgrades `(REG_DEAD (reg:M r))` on the consumer to
+          // `(REG_DEAD (mem:M [sp+off]))`. Keep that pure spill-note upgrade.
+          bool keep_spill_mem_dead_upgrade = false;
+          auto old_pn = ParsePatternAndNotes(preserved_insns[b][i]);
+          auto new_pn = ParsePatternAndNotes(cfg->rpo_blocks[b].instructions[i]);
+          if (old_pn.ok() && new_pn.ok() && old_pn->pattern == new_pn->pattern &&
+              old_pn->reg_notes.size() == new_pn->reg_notes.size()) {
+            bool all_match_or_spill_upgrade = true;
+            int upgrades = 0;
+            for (size_t ni = 0; ni < old_pn->reg_notes.size(); ++ni) {
+              const RtlRegNote& on = old_pn->reg_notes[ni];
+              const RtlRegNote& nn = new_pn->reg_notes[ni];
+              if (on.kind == nn.kind && on.list_op == nn.list_op && on.datum == nn.datum) continue;
+              if (on.kind == RtlMachineMode::kRegDead && nn.kind == RtlMachineMode::kRegDead &&
+                  on.datum.IsHardReg() && nn.datum.IsMem() && !nn.datum.children.empty() &&
+                  (ExtractStackBaseOffset(nn.datum.children[0], 29).has_value() ||
+                   ExtractStackBaseOffset(nn.datum.children[0], 30).has_value())) {
+                ++upgrades;
+                continue;
+              }
+              all_match_or_spill_upgrade = false;
+              break;
+            }
+            keep_spill_mem_dead_upgrade = (all_match_or_spill_upgrade && upgrades > 0);
+          }
+          if (keep_spill_mem_dead_upgrade) continue;
           cfg->rpo_blocks[b].instructions[i] = std::move(preserved_insns[b][i]);
           restored_any = true;
         }
@@ -861,6 +991,43 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
       }
     }
   }
+  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+    if (stolen_return_use_di_regs[b].empty() ||
+        cfg->rpo_blocks[b].instructions.size() != is_newly_folded[b].size()) {
+      continue;
+    }
+    bool updated_use = false;
+    for (size_t i = 1; i < cfg->rpo_blocks[b].instructions.size(); ++i) {
+      if (!is_newly_folded[b][i - 1]) continue;
+      auto use_pn = ParsePatternAndNotes(cfg->rpo_blocks[b].instructions[i]);
+      if (!use_pn.ok() || use_pn->pattern.op != RtlOp::kUse ||
+          use_pn->pattern.children.size() != 1 || !use_pn->pattern.children[0].IsHardReg() ||
+          !use_pn->pattern.children[0].flags.integrated ||
+          use_pn->pattern.children[0].mode != RtlMachineMode::kDi || !use_pn->reg_notes.empty() ||
+          !stolen_return_use_di_regs[b].contains(use_pn->pattern.children[0].RegNo())) {
+        continue;
+      }
+      use_pn->reg_notes.push_back(RtlRegNote{
+          .kind = RtlMachineMode::kRegDead,
+          .list_op = RtlOp::kExprList,
+          .datum = use_pn->pattern.children[0],
+      });
+      cfg->rpo_blocks[b].instructions[i] = FormatGccPrintRtlPatternAndNotes(
+          use_pn->pattern, use_pn->reg_notes, use_pn->bracketed_notes, /*call_fusage=*/{});
+      updated_use = true;
+    }
+    if (updated_use) {
+      cfg->rpo_blocks[b].SyncRtlInsnsFromInstructions();
+    }
+  }
+  if (flags.opt_level > 0 && !gp64) {
+    if (!folded_bare_si_multi_insn) {
+      restore_no_conflict_and_record();
+    }
+    if (flags.RunsSched2() && !touched_blocks->empty()) {
+      RealignNoConflictClobbersForSched2(cfg, gp64, fp64, &profile, touched_blocks);
+    }
+  }
 
   cfg->sideband.max_regno = saved_max_regno;
   cfg->sideband.reg_n_refs = saved_n_refs;
@@ -868,6 +1035,7 @@ void RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
   cfg->sideband.reg_n_deaths = saved_n_deaths;
   cfg->sideband.reg_live_length = saved_live_length;
   cfg->sideband.reg_n_calls_crossed = saved_calls_crossed;
+  return folded_bare_si_multi_insn;
 }
 
 struct PreservedFallthroughZeroDead {
@@ -1043,6 +1211,52 @@ size_t ComputeO1CallDelaySlotUnpackPos(const std::vector<std::string>& new_insns
   return slot_insert_pos;
 }
 
+// Mirrors `reorg.c:2602-2646, 2704-2705, 3375-3377`: pin an unpacked `REG_UNUSED`
+// delay-slot def (hard reg or `SUBREG`, full `DI`/`DF` span excluded from
+// `basic_block_live_at_start[b]`) before `first_active` so `update_block`'s
+// `(use (insn slot))` clears it in Loop 1 instead of marking it live in Loop 2.
+std::optional<size_t> FindPreFirstActiveUnusedSlotPos(
+    const RtlControlFlowGraph& out, size_t b, const std::vector<std::string>& new_insns,
+    size_t slot_insert_pos, const RtlPatternAndNotes& slot_pat, const RtlExpr& head_pat,
+    const MipsDelaySlotOptions& delay_opts, bool gp64, bool fp64) {
+  if (b == 0 || !slot_pat.pattern.IsSet()) return std::nullopt;
+  const RtlExpr& dst = slot_pat.pattern.SetDest();
+  const int dst_r = (dst.IsHardReg() && !dst.IsArgPointerReg())
+                        ? dst.RegNo()
+                        : ((dst.IsSubreg() && dst.children.size() == 1 &&
+                            dst.children[0].IsHardReg() && !dst.children[0].IsArgPointerReg())
+                               ? dst.children[0].RegNo() + static_cast<int>(dst.int_val)
+                               : -1);
+  if (dst_r <= 0) return std::nullopt;
+  const auto live_it = out.sideband.basic_block_live_at_start.find(static_cast<int>(b));
+  if (live_it == out.sideband.basic_block_live_at_start.end()) return std::nullopt;
+  for (int r = dst_r, end = dst_r + MipsHardRegNregs(dst_r, dst.mode, gp64, fp64); r < end; ++r) {
+    if (live_it->second.contains(r) ||
+        std::none_of(slot_pat.reg_notes.begin(), slot_pat.reg_notes.end(),
+                     [&](const RtlRegNote& n) {
+                       return n.kind == RtlMachineMode::kRegUnused && n.datum.IsHardReg() &&
+                              !n.datum.IsArgPointerReg() && r >= n.datum.RegNo() &&
+                              r < n.datum.RegNo() +
+                                      MipsHardRegNregs(n.datum.RegNo(), n.datum.mode, gp64, fp64);
+                     })) {
+      return std::nullopt;
+    }
+  }
+  size_t first_active = 0;
+  for (; first_active < slot_insert_pos; ++first_active) {
+    auto pn = ParsePatternAndNotes(new_insns[first_active]);
+    if (!pn.ok() || (pn->pattern.op != RtlOp::kNote && pn->pattern.op != RtlOp::kUse &&
+                     pn->pattern.op != RtlOp::kClobber)) {
+      break;
+    }
+  }
+  return (first_active < slot_insert_pos &&
+          CanBackwardSimpleDelayScanPickSlotAt(new_insns, first_active, new_insns.size(), slot_pat,
+                                               head_pat, delay_opts))
+             ? std::optional<size_t>(first_active)
+             : std::nullopt;
+}
+
 // Computes the initial unpack position for `slot_pat` ahead of `head_pat`
 // (`reorg.c:2901-2955`): skips trailing `USE`/`CLOBBER` markers (`reorg.c:2917-2918`),
 // preserves `jump.c:1978` cross-jump ordering and branch condition-chain
@@ -1054,7 +1268,8 @@ size_t ComputeSimpleDelaySlotUnpackPos(const RtlControlFlowGraph& out, size_t b,
                                        const std::vector<std::string>& new_insns,
                                        const CompilationProfile& profile,
                                        const ParsedCompilerFlags& flags,
-                                       const sched_model::MachineModel& mm, bool gp64, bool fp64) {
+                                       const sched_model::MachineModel& mm, bool gp64, bool fp64,
+                                       bool* out_pin_before_first_active = nullptr) {
   const bool runs_sched2 = flags.RunsSched2();
   size_t slot_insert_pos = new_insns.size();
   while (slot_insert_pos > 0) {
@@ -1072,6 +1287,19 @@ size_t ComputeSimpleDelaySlotUnpackPos(const RtlControlFlowGraph& out, size_t b,
                                MipsDelaySlotAnnulMode::kNormal, gp64, fp64);
   if (!IsEligibleForMipsDelaySlot(slot_pat.pattern, delay_opts)) {
     return orig_insert_pos;
+  }
+
+  // `reorg.c:2602-2646, 2704-2705`: applies to ANY delay-slot bearer
+  // (conditional/unconditional/tablejump or call).
+  if ((head_sub.op == RtlOp::kJumpInsn || head_sub.op == RtlOp::kCallInsn) && slot_insert_pos > 0 &&
+      !ExprHasMem(slot_pat.pattern) &&
+      !PatternsConflictWithDelayBearer(slot_pat.pattern, head_pat.pattern)) {
+    if (auto pin_pos = FindPreFirstActiveUnusedSlotPos(out, b, new_insns, slot_insert_pos, slot_pat,
+                                                       head_pat.pattern, delay_opts, gp64, fp64);
+        pin_pos.has_value()) {
+      if (out_pin_before_first_active != nullptr) *out_pin_before_first_active = true;
+      return *pin_pos;
+    }
   }
 
   // `jump.c:1978` (`find_cross_jump`): if a simple unconditional jump's
@@ -1112,6 +1340,7 @@ struct UnpackedDelaySlotSite {
   size_t head_idx = 0;
   size_t orig_block_size = 0;
   bool head_is_call = false;
+  bool pin_before_first_active = false;
 };
 
 // Per `reorg.c:2901-2955` (`fill_simple_delay_slots`), `mips.md:453-480`
@@ -1131,15 +1360,24 @@ void HoistDelaySlotSplitDiAddSubInsns(RtlControlFlowGraph* cfg,
     return;
   }
   auto plain_si_gpr = [](const RtlExpr& e, int* out_reg) -> bool {
-    if (!e.IsHardReg() || e.mode != RtlMachineMode::kSi) {
-      return false;
+    if (e.IsHardReg() && e.mode == RtlMachineMode::kSi) {
+      const int r = e.RegNo();
+      if (r < 2 || r > 25) {
+        return false;
+      }
+      *out_reg = r;
+      return true;
     }
-    const int r = e.RegNo();
-    if (r < 2 || r > 25) {
-      return false;
+    if (e.op == RtlOp::kSubreg && e.mode == RtlMachineMode::kSi && e.children.size() == 1 &&
+        e.children[0].IsHardReg() && e.children[0].mode == RtlMachineMode::kDi &&
+        (e.int_val == 0 || e.int_val == 1)) {
+      const int base = e.children[0].RegNo();
+      if (base >= 2 && base <= 24 && (base % 2) == 0) {
+        *out_reg = base + static_cast<int>(e.int_val);
+        return true;
+      }
     }
-    *out_reg = r;
-    return true;
+    return false;
   };
   auto is_even_pair = [](int hi) { return hi >= 2 && hi <= 24 && (hi % 2) == 0; };
 
@@ -1540,6 +1778,182 @@ int FindCallerSaveRestoreRequiringReadjoin(const std::vector<sched_model::Insn>&
   return -1;
 }
 
+// Mirrors `caller-save.c:498-504` (`save_call_clobbered_regs` end-of-block
+// restores emitted immediately before a trailing `JUMP_INSN`) +
+// `reorg.c:2901-2955` (`fill_simple_delay_slots`):
+// if post-call `slot_s` is a non-restore `kInsn` that does not read any
+// end-of-block caller-save restore and does not feed `sched_block[epilogue_begin]`
+// (`kJump`), and sits after one or more end-of-block caller-save restores whose
+// earliest index is `first_eob_cs`, return `first_eob_cs` iff rotating `slot_s`
+// ahead of `first_eob_cs` fails to replay `sched_block` under `kSched2` (proving
+// `reorg`, not `sched2`, moved `slot_s` past the end-of-block restores).
+int FindEndOfBlockCallerSaveRestoreRequiringHoist(const std::vector<sched_model::Insn>& sched_block,
+                                                  int slot_s,
+                                                  const sched_model::PostReloadBodyBounds& bounds,
+                                                  const sched_model::CfgSched1Context& cfg_ctx,
+                                                  const sched_model::RegFacts& facts_s2,
+                                                  const sched_model::MachineModel& mm,
+                                                  const absl::btree_set<int>& live_at_end_s2) {
+  const int n = static_cast<int>(sched_block.size());
+  const int jump_s = bounds.epilogue_begin - 1;
+  if (cfg_ctx.stack_layout.caller_save_slot_offsets.empty() || jump_s <= slot_s || jump_s >= n ||
+      sched_block[static_cast<size_t>(jump_s)].kind != sched_model::Insn::Kind::kJump ||
+      sched_block[static_cast<size_t>(slot_s)].kind != sched_model::Insn::Kind::kInsn) {
+    return -1;
+  }
+  if (ExtractCallerSaveRestoreReg(sched_block[static_cast<size_t>(slot_s)], cfg_ctx, mm) >= 0) {
+    return -1;
+  }
+  auto pat_overlaps_hard_reg = [&](const RtlExpr& pat, int r, RtlMachineMode mode) {
+    const int r_end = r + std::max(1, mm.HardRegNRegs(r, mode));
+    bool hit = false;
+    pat.Visit([&](const RtlExpr& e) {
+      if (!hit && e.IsHardReg()) {
+        const int er = e.RegNo();
+        if (er < r_end && r < er + std::max(1, mm.HardRegNRegs(er, e.mode))) hit = true;
+      }
+    });
+    return hit;
+  };
+  // Do not hoist a reload that feeds the trailing `JUMP_INSN` itself.
+  const RtlExpr& slot_pat = sched_block[static_cast<size_t>(slot_s)].pn.pattern;
+  if (slot_pat.IsSet() && slot_pat.SetDest().IsHardReg() &&
+      pat_overlaps_hard_reg(sched_block[static_cast<size_t>(jump_s)].pn.pattern,
+                            slot_pat.SetDest().RegNo(), slot_pat.SetDest().mode)) {
+    return -1;
+  }
+  int first_eob_cs = -1;
+  for (int k = slot_s - 1; k >= bounds.prologue_end; --k) {
+    const sched_model::Insn& ki = sched_block[static_cast<size_t>(k)];
+    if (ki.kind == sched_model::Insn::Kind::kCall || ki.kind == sched_model::Insn::Kind::kJump) {
+      break;
+    }
+    const int cs_r = ExtractCallerSaveRestoreReg(ki, cfg_ctx, mm);
+    if (cs_r < 0) continue;
+    const RtlMachineMode cs_mode = ki.pn.pattern.SetDest().mode;
+    bool touched_in_block = false;
+    for (int m = k + 1; m < jump_s; ++m) {
+      if (pat_overlaps_hard_reg(sched_block[static_cast<size_t>(m)].pn.pattern, cs_r, cs_mode)) {
+        touched_in_block = true;
+        break;
+      }
+    }
+    if (!touched_in_block) first_eob_cs = k;
+  }
+  if (first_eob_cs < 0) {
+    return -1;
+  }
+  if (!CheckSched2ReplaysSeq(MakeRotatedSchedSeq(sched_block, first_eob_cs, slot_s, slot_s + 1),
+                             sched_block, facts_s2, mm, live_at_end_s2)) {
+    return first_eob_cs;
+  }
+  return -1;
+}
+
+// Mirrors `reload1.c:2928-2934` (`eliminate_regs` `case SUBREG`),
+// `sched.c:2385-2429` (`rank_for_schedule`), and `reorg.c:2800`: when two
+// synthetic `(use (mem:M [stack_base+off]))` markers `u1 < u2 < slot_s` have
+// inverted preceding wide spill stores `st2 < st1` where `st2` reads the hard
+// reg set by a constant-init delay-slot `slot_s` (with no intervening call or
+// read/write touching `[slot_r, slot_r + slot_nr)` in `(st2, slot_s)`),
+// leaving `slot_s` after `u1` prevents `sched2` from scheduling `u2` before
+// `u1` in reverse without inverting `u2` ahead of `u1` in `.09.greg`. Require
+// hoisting `slot_s` to `<= u1`.
+int FindInvertedSpillStoreSubregUseSlotHoist(const std::vector<sched_model::Insn>& sched_block,
+                                             int slot_s,
+                                             const sched_model::PostReloadBodyBounds& bounds,
+                                             int stack_base, const sched_model::MachineModel& mm) {
+  if (slot_s <= bounds.prologue_end || slot_s >= bounds.epilogue_begin) return -1;
+  const sched_model::Insn& si = sched_block[static_cast<size_t>(slot_s)];
+  if (si.kind != sched_model::Insn::Kind::kInsn || !si.pn.pattern.IsSet() ||
+      !si.pn.pattern.SetDest().IsHardReg() || si.pn.pattern.SetDest().flags.integrated ||
+      si.pn.pattern.SetDest().flags.volatil || !si.pn.pattern.SetSrc().IsConstInt()) {
+    return -1;
+  }
+  const int slot_r = si.pn.pattern.SetDest().RegNo();
+  const int slot_nr = std::max(1, mm.HardRegNRegs(slot_r, si.pn.pattern.SetDest().mode));
+  auto sp_mem = [&](const RtlExpr& m, int64_t* off, int64_t* sz) -> bool {
+    if (!m.IsMem() || m.flags.volatil || m.children.size() != 1) return false;
+    const std::optional<int64_t> o = ExtractStackBaseOffset(m.children[0], stack_base);
+    const int64_t s = StackSlotModeByteSize(m.mode);
+    if (!o.has_value() || s <= 0) return false;
+    *off = *o;
+    *sz = s;
+    return true;
+  };
+  auto expr_touches_slot_span = [&](const RtlExpr& root) -> bool {
+    auto walk = [&](const auto& self, const RtlExpr& e) -> bool {
+      if (e.IsSubreg() && !e.children.empty() && e.children[0].IsHardReg()) {
+        const int r = e.children[0].RegNo() + static_cast<int>(e.int_val);
+        const int nr = std::max(1, mm.HardRegNRegs(r, e.mode));
+        return r < slot_r + slot_nr && slot_r < r + nr;
+      }
+      if (e.IsHardReg()) {
+        const int r = e.RegNo();
+        const int nr = std::max(1, mm.HardRegNRegs(r, e.mode));
+        return r < slot_r + slot_nr && slot_r < r + nr;
+      }
+      return std::any_of(e.children.begin(), e.children.end(),
+                         [&](const RtlExpr& ch) { return self(self, ch); });
+    };
+    return walk(walk, root);
+  };
+  struct UseRec {
+    int use_idx = -1, st = -1;
+    bool st_reads_slot = false;
+  };
+  std::vector<UseRec> uses;
+  for (int k = bounds.prologue_end; k < slot_s; ++k) {
+    const sched_model::Insn& ki = sched_block[static_cast<size_t>(k)];
+    if (ki.kind == sched_model::Insn::Kind::kCall) {
+      uses.clear();
+      continue;
+    }
+    int64_t uoff = 0, usz = 0;
+    if (ki.kind != sched_model::Insn::Kind::kInsn || ki.pn.pattern.op != RtlOp::kUse ||
+        ki.pn.pattern.children.size() != 1 || !ki.pn.reg_notes.empty() ||
+        !sp_mem(ki.pn.pattern.children[0], &uoff, &usz)) {
+      continue;
+    }
+    UseRec rec{.use_idx = k};
+    for (int s = k - 1; s >= bounds.prologue_end; --s) {
+      const sched_model::Insn& si_prev = sched_block[static_cast<size_t>(s)];
+      if (si_prev.kind == sched_model::Insn::Kind::kCall) break;
+      const RtlExpr& p = si_prev.pn.pattern;
+      int64_t so = 0, ss = 0;
+      if (p.IsSet() && sp_mem(p.SetDest(), &so, &ss) && so == uoff && ss == usz) {
+        rec.st = s;
+        if (p.SetSrc().IsHardReg()) {
+          const int sr = p.SetSrc().RegNo();
+          const int snr = std::max(1, mm.HardRegNRegs(sr, p.SetSrc().mode));
+          rec.st_reads_slot = (sr < slot_r + slot_nr && slot_r < sr + snr);
+        }
+        break;
+      }
+    }
+    if (rec.st >= 0) uses.push_back(rec);
+  }
+  for (size_t a = 0; a < uses.size(); ++a) {
+    for (size_t b = a + 1; b < uses.size(); ++b) {
+      if (uses[b].st >= uses[a].st || !uses[b].st_reads_slot || uses[a].use_idx >= slot_s) {
+        continue;
+      }
+      bool blocked = false;
+      for (int m = uses[b].st + 1; m < slot_s; ++m) {
+        const sched_model::Insn& mi = sched_block[static_cast<size_t>(m)];
+        if (mi.kind == sched_model::Insn::Kind::kCall || expr_touches_slot_span(mi.pn.pattern)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) {
+        return uses[a].use_idx;
+      }
+    }
+  }
+  return -1;
+}
+
 struct ReorgDeadTransfer {
   size_t slot_note_idx = 0;
   int target_sched_idx = -1;
@@ -1547,16 +1961,84 @@ struct ReorgDeadTransfer {
   RtlRegNote note;
 };
 
+// Mirrors `rtlanal.c:670-721, 780-821` (`reg_overlap_mentioned_p` /
+// `refers_to_regno_p`) for hard-register span `[regno, regno + nregs)`.
+bool ExprMentionsHardRegSpan(const RtlExpr& expr, int regno, int nregs,
+                             const sched_model::MachineModel& mm) {
+  if (expr.op == RtlOp::kClobber) {
+    return false;
+  }
+  if (expr.op == RtlOp::kSubreg && !expr.children.empty() && expr.children[0].IsHardReg() &&
+      !expr.children[0].IsArgPointerReg()) {
+    const int base_r = expr.children[0].RegNo();
+    const int base_nr = std::max(1, mm.HardRegNRegs(base_r, expr.children[0].mode));
+    const int sub_r = (base_nr > 1) ? (base_r + static_cast<int>(expr.int_val)) : base_r;
+    const int sub_nr = std::max(1, mm.HardRegNRegs(sub_r, expr.mode));
+    return sub_r < regno + nregs && regno < sub_r + sub_nr;
+  }
+  if (expr.IsHardReg() && !expr.IsArgPointerReg()) {
+    const int r = expr.RegNo();
+    const int r_nr = std::max(1, mm.HardRegNRegs(r, expr.mode));
+    return r < regno + nregs && regno < r + r_nr;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (ExprMentionsHardRegSpan(ch, regno, nregs, mm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true iff `body` references any hard register overlapping
+// `[regno, regno + nregs)`, mirroring `rtlanal.c:332-383` (`reg_referenced_p`)
+// / `reorg.c:2298` (excluding `CLOBBER` and pure full-reg `SET_DEST` writes).
+bool PatternOverlapsHardRegSpan(const RtlExpr& body, int regno, int nregs,
+                                const sched_model::MachineModel& mm) {
+  if (body.op == RtlOp::kClobber) {
+    return false;
+  }
+  if (body.IsSet() && body.children.size() == 2) {
+    if (ExprMentionsHardRegSpan(body.SetSrc(), regno, nregs, mm)) {
+      return true;
+    }
+    const RtlExpr& dst = body.SetDest();
+    if (dst.op == RtlOp::kCc0 || dst.op == RtlOp::kPc || dst.IsReg()) {
+      return false;
+    }
+    if (dst.op == RtlOp::kSubreg && !dst.children.empty() && dst.children[0].IsReg()) {
+      if (dst.children[0].IsHardReg() && !dst.children[0].IsArgPointerReg()) {
+        const int base_r = dst.children[0].RegNo();
+        if (std::max(1, mm.HardRegNRegs(base_r, dst.children[0].mode)) ==
+            std::max(1, mm.HardRegNRegs(base_r, dst.mode))) {
+          return false;
+        }
+      }
+    }
+    return ExprMentionsHardRegSpan(dst, regno, nregs, mm);
+  }
+  if (body.op == RtlOp::kParallel || body.op == RtlOp::kUnspec ||
+      body.op == RtlOp::kUnspecVolatile) {
+    for (const RtlExpr& ch : body.children) {
+      if (PatternOverlapsHardRegSpan(ch, regno, nregs, mm)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (body.op == RtlOp::kCall || body.op == RtlOp::kUse || body.op == RtlOp::kAsmOperands) {
+    return ExprMentionsHardRegSpan(body, regno, nregs, mm);
+  }
+  return false;
+}
+
 // Inverse of `reorg.c:2283-2306` (`update_reg_dead_notes`): when moving
 // `slot_pn` back before `[cand_s .. slot_s - 1]`, restores each `REG_DEAD r`
 // onto the last intervening pure reader `p` in `[cand_s .. slot_s - 1]`.
-void BuildReorgDeadTransfersForCandidate(const sched_model::ParsedSchedRegion& region,
-                                         const UnpackedDelaySlotSite& site, int slot_s, int cand_s,
-                                         const RtlPatternAndNotes& slot_pn,
-                                         std::vector<sched_model::Insn>* trial_base,
-                                         RtlPatternAndNotes* trial_slot_pn,
-                                         std::vector<std::string>* trial_without_slot,
-                                         std::vector<ReorgDeadTransfer>* trial_transfers) {
+void BuildReorgDeadTransfersForCandidate(
+    const sched_model::ParsedSchedRegion& region, const UnpackedDelaySlotSite& site, int slot_s,
+    int cand_s, const RtlPatternAndNotes& slot_pn, const sched_model::MachineModel& mm,
+    std::vector<sched_model::Insn>* trial_base, RtlPatternAndNotes* trial_slot_pn,
+    std::vector<std::string>* trial_without_slot, std::vector<ReorgDeadTransfer>* trial_transfers) {
   if (cand_s >= slot_s) {
     return;
   }
@@ -1569,6 +2051,7 @@ void BuildReorgDeadTransfersForCandidate(const sched_model::ParsedSchedRegion& r
     if (dead_r < 0 || dead_r >= kMipsFirstPseudoRegister) {
       continue;
     }
+    const int dead_nregs = std::max(1, mm.HardRegNRegs(dead_r, note.datum.mode));
     int last_reader_s = -1;
     for (int k = cand_s; k < slot_s; ++k) {
       const sched_model::Insn& k_insn = region.sched_block[static_cast<size_t>(k)];
@@ -1576,7 +2059,7 @@ void BuildReorgDeadTransfersForCandidate(const sched_model::ParsedSchedRegion& r
           k_insn.pn.pattern.op == RtlOp::kClobber || k_insn.pn.pattern.op == RtlOp::kNote) {
         continue;
       }
-      if (k_insn.pn.pattern.ContainsReg(dead_r)) {
+      if (PatternOverlapsHardRegSpan(k_insn.pn.pattern, dead_r, dead_nregs, mm)) {
         last_reader_s = k;
       }
     }
@@ -1696,23 +2179,6 @@ void ApplySelectedDelaySlotPosition(RtlBasicBlock* blk, const UnpackedDelaySlotS
   }
 }
 
-bool IsSpPrologueRegSaveExpr(const RtlExpr& pat) {
-  if (!pat.IsSet() || !pat.SetDest().IsMem() || pat.SetDest().children.size() != 1 ||
-      !pat.SetSrc().IsHardReg()) {
-    return false;
-  }
-  const int sr = pat.SetSrc().RegNo();
-  const bool is_saved =
-      (sr == 31) || (sr >= 16 && sr <= 23) || (sr == 30) || (sr >= 52 && sr <= 63);
-  if (!is_saved) {
-    return false;
-  }
-  const RtlExpr& addr = pat.SetDest().children[0];
-  return (addr.IsHardReg() && addr.RegNo() == 29) ||
-         (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
-          addr.children[0].RegNo() == 29 && addr.children[1].IsConstInt());
-}
-
 // Verifies that permuting `trial_base` by `cand_in_base` preserves every
 // `Phase::kSched2` dependence edge (`sched.c:1658-2273` `LOG_LINKS`).
 bool PreservesSched2DepOrder(absl::Span<const sched_model::Insn> trial_base,
@@ -1744,166 +2210,11 @@ bool PreservesSched2DepOrder(absl::Span<const sched_model::Insn> trial_base,
   return true;
 }
 
-bool IsPrologueSpDecrementExpr(const RtlExpr& pat) {
-  return pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().RegNo() == 29 &&
-         pat.SetSrc().op == RtlOp::kPlus && pat.SetSrc().children.size() == 2 &&
-         pat.SetSrc().children[0].IsHardReg() && pat.SetSrc().children[0].RegNo() == 29 &&
-         pat.SetSrc().children[1].IsConstInt() && pat.SetSrc().children[1].IntVal() < 0;
-}
-
-bool IsPrologueFpSetupExpr(const RtlExpr& pat) {
-  return pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().RegNo() == 30 &&
-         pat.SetSrc().IsHardReg() && pat.SetSrc().RegNo() == 29;
-}
-
 bool IsZeroFrameLeafReturnInternalPattern(const RtlExpr& pat) {
   return pat.op == RtlOp::kParallel && pat.children.size() == 2 &&
          pat.children[0].op == RtlOp::kReturn && pat.children[1].op == RtlOp::kUse &&
          pat.children[1].children.size() == 1 && pat.children[1].children[0].IsHardReg() &&
          pat.children[1].children[0].RegNo() == 31;
-}
-
-// Mirrors `toplev.c:3103` (`thread_prologue_and_epilogue_insns`) and
-// `config/mips/mips.c:4614-4821` (`save_restore_insns` / `mips_expand_prologue`):
-// on block 0, GCC emits all prologue saves immediately after `sp -= N` (GP saves
-// descending by SP offset, then FP saves descending) ahead of all body insns.
-// Rejects false-positive `IsAchievable(kSched2)` results that only replay `seq`
-// by leaving an interleaved prologue save inside the body before `sched2`.
-bool IsSched2AchievableWithCanonicalPrologue(absl::Span<const sched_model::Insn> seq,
-                                             size_t block_idx,
-                                             const sched_model::RegFacts& facts_s2,
-                                             const sched_model::MachineModel& mm,
-                                             const absl::btree_set<int>& live_at_end_s2) {
-  if (block_idx != 0) {
-    return sched_model::IsAchievable(seq, facts_s2, mm, sched_model::Phase::kSched2,
-                                     live_at_end_s2);
-  }
-  const int n = static_cast<int>(seq.size());
-  const sched_model::PostReloadBodyBounds bounds =
-      sched_model::FindPostReloadBodyBounds(seq, /*block_idx=*/0);
-  const absl::btree_set<int> interleaved =
-      sched_model::FindInterleavedPrologueSaveBodyIndices(seq, bounds, /*block_idx=*/0, mm);
-  if (interleaved.empty()) {
-    return sched_model::IsAchievable(seq, facts_s2, mm, sched_model::Phase::kSched2,
-                                     live_at_end_s2);
-  }
-
-  struct ProlSaveEntry {
-    bool is_fpr = false;
-    int64_t offset = 0;
-    int idx = -1;
-  };
-  int sp_dec_leading = -1;
-  int sp_dec_interleaved = -1;
-  std::vector<ProlSaveEntry> prol_saves;
-  absl::btree_set<int> hoisted_prol;
-  for (int i = 0; i < bounds.prologue_end; ++i) {
-    const RtlExpr& pat = seq[static_cast<size_t>(i)].pn.pattern;
-    if (IsPrologueSpDecrementExpr(pat)) {
-      sp_dec_leading = i;
-      continue;
-    }
-    int saved_reg = -1;
-    int64_t off = 0;
-    if (sp_dec_leading >= 0 && IsSpPrologueRegSaveExpr(pat) &&
-        IsPrologueStackRegSave(pat, &saved_reg, &off)) {
-      prol_saves.push_back(ProlSaveEntry{.is_fpr = saved_reg >= 32, .offset = off, .idx = i});
-      hoisted_prol.insert(i);
-    }
-  }
-  for (int rel : interleaved) {
-    const int idx = bounds.prologue_end + rel;
-    if (idx < 0 || idx >= n) {
-      continue;
-    }
-    const RtlExpr& pat = seq[static_cast<size_t>(idx)].pn.pattern;
-    if (IsPrologueSpDecrementExpr(pat)) {
-      sp_dec_interleaved = idx;
-      hoisted_prol.insert(idx);
-      continue;
-    }
-    int saved_reg = -1;
-    int64_t off = 0;
-    if (IsPrologueStackRegSave(pat, &saved_reg, &off)) {
-      prol_saves.push_back(ProlSaveEntry{.is_fpr = saved_reg >= 32, .offset = off, .idx = idx});
-      hoisted_prol.insert(idx);
-    }
-  }
-  if (hoisted_prol.empty()) {
-    return sched_model::IsAchievable(seq, facts_s2, mm, sched_model::Phase::kSched2,
-                                     live_at_end_s2);
-  }
-
-  std::stable_sort(prol_saves.begin(), prol_saves.end(),
-                   [](const ProlSaveEntry& a, const ProlSaveEntry& b) {
-                     if (a.is_fpr != b.is_fpr) {
-                       return !a.is_fpr && b.is_fpr;
-                     }
-                     return a.offset > b.offset;
-                   });
-  std::vector<int> prol_order;
-  if (sp_dec_interleaved >= 0) {
-    prol_order.push_back(sp_dec_interleaved);
-  }
-  for (const ProlSaveEntry& entry : prol_saves) {
-    prol_order.push_back(entry.idx);
-  }
-  for (int i = bounds.prologue_end; i < bounds.epilogue_begin; ++i) {
-    if (IsPrologueFpSetupExpr(seq[static_cast<size_t>(i)].pn.pattern)) {
-      prol_order.push_back(i);
-      hoisted_prol.insert(i);
-    }
-  }
-
-  auto check_hoisted_order = [&](absl::Span<const int> prol_seq) -> bool {
-    std::vector<int> preferred_order;
-    preferred_order.reserve(static_cast<size_t>(n));
-    const int insert_pos = (sp_dec_leading >= 0) ? (sp_dec_leading + 1) : bounds.prologue_end;
-    for (int i = 0; i < insert_pos; ++i) {
-      if (!hoisted_prol.contains(i)) {
-        preferred_order.push_back(i);
-      }
-    }
-    preferred_order.insert(preferred_order.end(), prol_seq.begin(), prol_seq.end());
-    for (int i = insert_pos; i < n; ++i) {
-      if (!hoisted_prol.contains(i)) {
-        preferred_order.push_back(i);
-      }
-    }
-    const std::optional<std::vector<int>> pre = sched_model::InvertBlockOrder(
-        seq, facts_s2, mm, sched_model::Phase::kSched2, live_at_end_s2, preferred_order);
-    if (!pre.has_value()) {
-      return false;
-    }
-    bool saw_non_prol_body = false;
-    for (int idx : *pre) {
-      if (hoisted_prol.contains(idx)) {
-        if (saw_non_prol_body) {
-          return false;
-        }
-      } else if (idx >= bounds.prologue_end && idx < bounds.epilogue_begin) {
-        saw_non_prol_body = true;
-      }
-    }
-    return true;
-  };
-
-  if (check_hoisted_order(prol_order)) {
-    return true;
-  }
-  // If equal-priority prologue saves (e.g. multiple FP saves) tied in observed
-  // order, re-probe with all prologue saves still strictly hoisted ahead of all
-  // body insns in their observed order.
-  std::vector<int> observed_prol_order;
-  if (sp_dec_interleaved >= 0) {
-    observed_prol_order.push_back(sp_dec_interleaved);
-  }
-  for (int i = 0; i < bounds.epilogue_begin; ++i) {
-    if (hoisted_prol.contains(i) && i != sp_dec_interleaved) {
-      observed_prol_order.push_back(i);
-    }
-  }
-  return observed_prol_order != prol_order && check_hoisted_order(observed_prol_order);
 }
 
 // Checks `Phase::kSched2` achievability of `seq`, accounting on block 0 for
@@ -1969,15 +2280,19 @@ bool IsSched2AchievableWithPredictedB0ArgCopies(absl::Span<const sched_model::In
     used_after_call.Or(u);
   }
 
-  // Locate `sw $ra, off($sp)` and per-callee-saved-reg prologue stack saves
+  // Locate `sw $ra, off($sp|$13)` and per-callee-saved-reg prologue stack saves
   // (`config/mips/mips.c:4614-4821`) before `first_call_s`.
+  const sched_model::PostReloadBodyBounds prol_bounds =
+      sched_model::FindPostReloadBodyBounds(seq, /*block_idx=*/0);
+  const sched_model::Block0ProloguePlan prol_plan =
+      sched_model::AnalyzeBlock0ProloguePlan(seq, prol_bounds, mm);
   int ra_save_s = -1;
   absl::btree_map<int, int> callee_save_s;
-  for (int i = 0; i < first_call_s; ++i) {
-    const RtlExpr& pat = seq[static_cast<size_t>(i)].pn.pattern;
-    if (!IsSpPrologueRegSaveExpr(pat)) {
+  for (int i : prol_plan.canonical_save_order) {
+    if (i < 0 || i >= first_call_s) {
       continue;
     }
+    const RtlExpr& pat = seq[static_cast<size_t>(i)].pn.pattern;
     const int sr = pat.SetSrc().RegNo();
     const int span = std::max(1, mm.HardRegNRegs(sr, pat.SetSrc().mode));
     if (sr == 31) {
@@ -2187,8 +2502,8 @@ bool IsSched2AchievableWithPredictedB0ArgCopies(absl::Span<const sched_model::In
         const PredictedCopy& c = active_copies[idx];
         sched_model::Insn mv;
         mv.kind = sched_model::Insn::Kind::kInsn;
-        mv.pn.pattern = RtlExpr::MakeSet(RtlExpr::MakeReg(c.mode, c.arg_reg),
-                                         RtlExpr::MakeReg(c.mode, c.saved_reg));
+        mv.pn.pattern = RtlExpr::MakeSet(MakeGccHardReg(c.mode, c.arg_reg),
+                                         MakeGccHardReg(c.mode, c.saved_reg));
         aug.insert(aug.begin() + static_cast<ptrdiff_t>(insert_positions[idx]), std::move(mv));
       }
       for (int i = 0; i < static_cast<int>(aug.size()); ++i) {
@@ -2252,6 +2567,352 @@ bool IsSched2AchievableWithPredictedB0ArgCopies(absl::Span<const sched_model::In
   return check_with_copies(copies);
 }
 
+// Mirrors `optabs.c:2487-2523`, `final.c:1548-1550`, and `sched.c:2373-2704`:
+// evaluates `kSched2` achievability while allowing invisible `(clobber (reg:DI))
+// (REG_LIBCALL)` and `(clobber/use (mem ...))` markers (which `RealignNoConflictClobbersForSched2`
+// aligns immediately afterward) to move into their `sched2`-achievable slots so
+// delay-slot positioning and clobber alignment do not mutually deadlock.
+std::vector<sched_model::Insn> BuildPermutedSchedSeq(absl::Span<const sched_model::Insn> base,
+                                                     absl::Span<const int> perm) {
+  std::vector<sched_model::Insn> out;
+  out.reserve(perm.size());
+  for (size_t pos = 0; pos < perm.size(); ++pos) {
+    sched_model::Insn insn = base[static_cast<size_t>(perm[pos])];
+    insn.luid = static_cast<int>(pos);
+    out.push_back(std::move(insn));
+  }
+  return out;
+}
+
+std::vector<int> BuildMoveSlotPerm(int n, int slot_s, int cand_s) {
+  std::vector<int> perm;
+  perm.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    if (i != slot_s) perm.push_back(i);
+  }
+  perm.insert(perm.begin() + cand_s, slot_s);
+  return perm;
+}
+
+size_t ComputeDelaySlotCandBlkPos(const sched_model::ParsedSchedRegion& region, int slot_s,
+                                  int head_s, int cand_s, size_t orig_head_blk) {
+  if (cand_s < slot_s) return region.sched_orig_indices[static_cast<size_t>(cand_s)];
+  if (cand_s < head_s - 1) return region.sched_orig_indices[static_cast<size_t>(cand_s + 1)] - 1;
+  return orig_head_blk;
+}
+
+enum class Sched2AchieveKind {
+  kUnachievable = 0,
+  kDirect = 1,
+  kViaInvisibleClobberAlign = 2,
+};
+
+Sched2AchieveKind CheckSched2AchievableWithInvisibleClobberFallback(
+    absl::Span<const sched_model::Insn> seq, size_t block_idx,
+    const sched_model::RegFacts& facts_s2, const sched_model::MachineModel& mm,
+    const absl::btree_set<int>& live_at_end_s2, bool gp64, bool fp64,
+    std::vector<sched_model::Insn>* aligned_out = nullptr) {
+  if (IsSched2AchievableWithPredictedB0ArgCopies(seq, block_idx, facts_s2, mm, live_at_end_s2, gp64,
+                                                 fp64)) {
+    return Sched2AchieveKind::kDirect;
+  }
+  if (gp64 || seq.size() <= 1) return Sched2AchieveKind::kUnachievable;
+  std::vector<uint8_t> is_invisible(seq.size(), 0);
+  bool any_invisible = false;
+  for (size_t s = 0; s < seq.size(); ++s) {
+    const RtlPatternAndNotes& pn = seq[s].pn;
+    if (pn.pattern.children.size() != 1) continue;
+    const RtlExpr& c0 = pn.pattern.children[0];
+    const bool is_reg_libcall =
+        pn.pattern.op == RtlOp::kClobber && c0.IsHardReg() && c0.mode == RtlMachineMode::kDi &&
+        std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(),
+                    [](const RtlRegNote& n) { return n.kind == RtlMachineMode::kRegLibcall; });
+    const bool is_mem_invis =
+        c0.IsMem() && (pn.pattern.op == RtlOp::kClobber ||
+                       (pn.pattern.op == RtlOp::kUse && pn.reg_notes.empty()));
+    if (is_reg_libcall || is_mem_invis) {
+      is_invisible[s] = 1;
+      any_invisible = true;
+    }
+  }
+  if (!any_invisible) return Sched2AchieveKind::kUnachievable;
+  const std::optional<std::vector<int>> perm =
+      sched_model::detail::AlignInvisibleNoConflictClobbersForSched2(seq, is_invisible, facts_s2,
+                                                                     mm, live_at_end_s2);
+  if (!perm.has_value() || perm->size() != seq.size()) return Sched2AchieveKind::kUnachievable;
+  if (aligned_out != nullptr) *aligned_out = BuildPermutedSchedSeq(seq, *perm);
+  return Sched2AchieveKind::kViaInvisibleClobberAlign;
+}
+
+absl::btree_set<int> CollectBlockLiveAtEnd(const RtlControlFlowGraph& cfg,
+                                           const RtlBasicBlock& blk) {
+  absl::btree_set<int> live;
+  for (size_t succ : blk.successors) {
+    if (const auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(succ));
+        it != cfg.sideband.basic_block_live_at_start.end()) {
+      live.insert(it->second.begin(), it->second.end());
+    }
+  }
+  return live;
+}
+
+int ComputeDelaySlotSearchBegin(absl::Span<const sched_model::Insn> sched_block,
+                                const sched_model::PostReloadBodyBounds& bounds, size_t block_idx,
+                                bool runs_sched2, const sched_model::MachineModel& mm) {
+  int search_begin = bounds.prologue_end;
+  if (runs_sched2 && block_idx == 0) {
+    const auto plan = sched_model::AnalyzeBlock0ProloguePlan(sched_block, bounds, mm);
+    while (search_begin > 0 && plan.save_or_base_indices.contains(search_begin - 1)) --search_begin;
+  }
+  return search_begin;
+}
+
+MipsDelaySlotOptions MakeDelaySlotOptionsForSite(const CompilationProfile& profile,
+                                                 const UnpackedDelaySlotSite& site,
+                                                 const RtlExpr& head_pat, bool gp64, bool fp64) {
+  const MipsDelaySlotKind kind =
+      site.head_is_call
+          ? MipsDelaySlotKind::kCall
+          : (IsCondJumpExpr(head_pat) ? MipsDelaySlotKind::kBranch : MipsDelaySlotKind::kJump);
+  return MakeMipsDelaySlotOptions(profile, kind, MipsDelaySlotAnnulMode::kNormal, gp64, fp64);
+}
+
+int EvaluateDelaySlotSched1Gate(const std::vector<sched_model::Insn>& cand_sched, size_t block_idx,
+                                const sched_model::Sched1ProjectionContext& base_proj_ctx,
+                                const sched_model::CfgSched1Context& cfg_ctx,
+                                const sched_model::RegFacts& facts_s2,
+                                const sched_model::MachineModel& mm,
+                                const absl::btree_set<int>& live_at_end_s2, bool allow_tier2,
+                                bool allow_pure_reader_reg_dead_transfer, int* tier2_checks,
+                                int max_tier2_checks) {
+  const sched_model::PostReloadBodyBounds cb =
+      sched_model::FindPostReloadBodyBounds(cand_sched, block_idx);
+  std::vector<sched_model::Insn> cand_body;
+  cand_body.reserve(static_cast<size_t>(std::max(0, cb.epilogue_begin - cb.prologue_end)));
+  for (int pos = cb.prologue_end; pos < cb.epilogue_begin; ++pos) {
+    sched_model::Insn insn = cand_sched[static_cast<size_t>(pos)];
+    insn.luid = pos - cb.prologue_end;
+    cand_body.push_back(std::move(insn));
+  }
+  sched_model::Sched1ProjectionContext cand_ctx = base_proj_ctx;
+  cand_ctx.excluded_prologue_body_indices =
+      sched_model::FindInterleavedPrologueSaveBodyIndices(cand_sched, cb, block_idx, mm);
+  const sched_model::Sched1ProjectionView cand_view =
+      sched_model::ProjectPostReloadBlockToSched1View(cand_body, mm, live_at_end_s2, cand_ctx);
+  const bool has_inverted_dead = sched_model::HasInvertedPureReaderRegDeadInBody(
+      cand_sched, cb.prologue_end, cb.epilogue_begin, mm);
+  if (!has_inverted_dead &&
+      (cand_view.core_insns.size() <= 1 ||
+       sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, mm,
+                                 sched_model::Phase::kSched1, cand_view.live_at_end_s1))) {
+    return 1;
+  }
+  if (allow_tier2 && *tier2_checks < max_tier2_checks) {
+    ++(*tier2_checks);
+    if (sched_model::HasSched1AchievablePreimageForSched2Block(
+            cand_sched, block_idx, cb, cand_view, cand_ctx, cfg_ctx, facts_s2, mm, live_at_end_s2,
+            allow_pure_reader_reg_dead_transfer)) {
+      return 2;
+    }
+  }
+  return 0;
+}
+
+// Mirrors `reorg.c:2901-2955` + `sched.c:2223-2261, 2373-2704`: jointly
+// searches Gate-1+2-valid per-segment delay-slot preimages when a single block
+// has >= 2 disjoint delay-slot sites that mutually deadlock single-site probing.
+bool TryResolveMultiSiteBlockDelaySlotPositions(
+    RtlControlFlowGraph* cfg, size_t block_idx, std::vector<UnpackedDelaySlotSite> blk_sites,
+    const CompilationProfile& profile, const ParsedCompilerFlags& flags,
+    const sched_model::MachineModel& mm, const sched_model::RegFacts& facts_s2,
+    const sched_model::CfgSched1Context& cfg_ctx, bool zero_frame_leaf, bool gp64, bool fp64) {
+  if (!flags.RunsSched2() || blk_sites.size() < 2 || block_idx >= cfg->rpo_blocks.size()) {
+    return false;
+  }
+  RtlBasicBlock& blk = cfg->rpo_blocks[block_idx];
+  std::sort(blk_sites.begin(), blk_sites.end(),
+            [](const auto& a, const auto& b) { return a.head_idx < b.head_idx; });
+  for (const auto& s : blk_sites) {
+    if (s.pin_before_first_active || blk.instructions.size() != s.orig_block_size ||
+        s.slot_idx >= s.head_idx || s.head_idx >= blk.instructions.size()) {
+      return false;
+    }
+  }
+  const auto region =
+      sched_model::ParseBlockForSchedModel(blk, block_idx, sched_model::Phase::kSched2);
+  if (!region.valid || region.has_mid_block_loop_barrier || region.sched_block.size() <= 2) {
+    return false;
+  }
+  const int n = static_cast<int>(region.sched_block.size());
+  const bool strip_ret = zero_frame_leaf && blk.successors.empty() &&
+                         region.sched_block.back().pn.reg_notes.empty() &&
+                         IsZeroFrameLeafReturnInternalPattern(region.sched_block.back().pn.pattern);
+  auto eval_span = [strip_ret](absl::Span<const sched_model::Insn> seq) {
+    return (strip_ret && seq.size() > 1) ? seq.subspan(0, seq.size() - 1) : seq;
+  };
+  const absl::btree_set<int> live_at_end_s2 = CollectBlockLiveAtEnd(*cfg, blk);
+  const Sched2AchieveKind base_s2_kind = CheckSched2AchievableWithInvisibleClobberFallback(
+      eval_span(region.sched_block), block_idx, facts_s2, mm, live_at_end_s2, gp64, fp64);
+  if (base_s2_kind == Sched2AchieveKind::kDirect) {
+    return false;
+  }
+  const bool allow_aligned_fallback = (base_s2_kind == Sched2AchieveKind::kUnachievable);
+  const auto bounds = sched_model::FindPostReloadBodyBounds(region.sched_block, block_idx);
+  const int search_begin =
+      ComputeDelaySlotSearchBegin(region.sched_block, bounds, block_idx, true, mm);
+
+  struct SiteCand {
+    int cand_s = -1;
+    size_t cand_blk_pos = 0;
+    std::vector<ReorgDeadTransfer> transfers;
+    std::vector<std::pair<int, RtlPatternAndNotes>> note_overrides;
+  };
+  struct SiteInfo {
+    UnpackedDelaySlotSite site;
+    int slot_s = -1, head_s = -1;
+    std::vector<SiteCand> cands;
+  };
+  std::vector<SiteInfo> infos;
+  for (const auto& site : blk_sites) {
+    int slot_s = -1, head_s = -1;
+    for (int i = 0; i < n; ++i) {
+      if (region.sched_orig_indices[static_cast<size_t>(i)] == site.slot_idx) slot_s = i;
+      if (region.sched_orig_indices[static_cast<size_t>(i)] == site.head_idx) head_s = i;
+    }
+    if (slot_s < search_begin || head_s <= slot_s || slot_s >= bounds.epilogue_begin) continue;
+    if (!infos.empty() && slot_s <= infos.back().head_s) return false;
+    infos.push_back({site, slot_s, head_s, {}});
+  }
+  if (infos.size() < 2) return false;
+  const size_t max_per_site =
+      (infos.size() == 2) ? 8 : (infos.size() == 3 ? 5 : (infos.size() == 4 ? 3 : 2));
+
+  for (size_t si = 0; si < infos.size(); ++si) {
+    SiteInfo& info = infos[si];
+    const int seg_begin = (si == 0) ? search_begin : (infos[si - 1].head_s + 1);
+    const int cand_limit = std::min(info.head_s, bounds.epilogue_begin);
+    info.cands.push_back({info.slot_s, info.site.slot_idx, {}, {}});
+    std::vector<int> pos_list;
+    for (int c = seg_begin; c < cand_limit; ++c) {
+      if (c != info.slot_s) pos_list.push_back(c);
+    }
+    std::sort(pos_list.begin(), pos_list.end(), [s = info.slot_s](int a, int b) {
+      return (std::abs(a - s) != std::abs(b - s)) ? (std::abs(a - s) < std::abs(b - s)) : (a < b);
+    });
+    std::vector<std::string> without_slot = blk.instructions;
+    without_slot.erase(without_slot.begin() + static_cast<ptrdiff_t>(info.site.slot_idx));
+    const size_t orig_head_blk = info.site.head_idx - 1;
+    const auto& slot_pn = region.sched_block[static_cast<size_t>(info.slot_s)].pn;
+    const auto& head_pat = region.sched_block[static_cast<size_t>(info.head_s)].pn.pattern;
+    const auto delay_opts = MakeDelaySlotOptionsForSite(profile, info.site, head_pat, gp64, fp64);
+    for (int cand_s : pos_list) {
+      if (info.cands.size() >= max_per_site) break;
+      const size_t cand_blk_pos =
+          ComputeDelaySlotCandBlkPos(region, info.slot_s, info.head_s, cand_s, orig_head_blk);
+      const std::vector<int> perm = BuildMoveSlotPerm(n, info.slot_s, cand_s);
+      // Prefer restoring `reorg.c:2283-2306` `REG_DEAD` transfers (`tp == 1`)
+      // before leaving an inverted `REG_DEAD` (`tp == 0`).
+      for (int tp : {1, 0}) {
+        auto trial_base = region.sched_block;
+        auto trial_slot_pn = slot_pn;
+        auto trial_without = without_slot;
+        std::vector<ReorgDeadTransfer> transfers;
+        if (tp == 1) {
+          BuildReorgDeadTransfersForCandidate(region, info.site, info.slot_s, cand_s, slot_pn, mm,
+                                              &trial_base, &trial_slot_pn, &trial_without,
+                                              &transfers);
+          if (transfers.empty()) continue;
+        }
+        if (!CanBackwardSimpleDelayScanPickSlotAt(trial_without, cand_blk_pos, orig_head_blk,
+                                                  trial_slot_pn, head_pat, delay_opts, true) ||
+            !PreservesSched2DepOrder(trial_base, perm, facts_s2, mm)) {
+          continue;
+        }
+        SiteCand sc{cand_s, cand_blk_pos, std::move(transfers), {}};
+        for (int k = seg_begin; tp == 1 && k < cand_limit; ++k) {
+          if (trial_base[static_cast<size_t>(k)].pn.reg_notes.size() !=
+              region.sched_block[static_cast<size_t>(k)].pn.reg_notes.size()) {
+            sc.note_overrides.emplace_back(k, trial_base[static_cast<size_t>(k)].pn);
+          }
+        }
+        info.cands.push_back(std::move(sc));
+        break;
+      }
+    }
+  }
+
+  std::vector<std::pair<int, std::vector<size_t>>> combos;
+  std::vector<size_t> cur(infos.size(), 0);
+  auto enumerate = [&](const auto& self, size_t idx, int cost) -> void {
+    if (combos.size() >= 128) return;
+    if (idx == infos.size()) {
+      if (cost > 0) combos.emplace_back(cost, cur);
+      return;
+    }
+    for (size_t ci = 0; ci < infos[idx].cands.size(); ++ci) {
+      cur[idx] = ci;
+      self(self, idx + 1, cost + std::abs(infos[idx].cands[ci].cand_s - infos[idx].slot_s));
+    }
+  };
+  enumerate(enumerate, 0, 0);
+  std::stable_sort(combos.begin(), combos.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (combos.size() > 64) combos.resize(64);
+
+  const auto proj_ctx = sched_model::BuildSched1ProjectionContextForBlock(block_idx, cfg_ctx);
+  std::optional<std::vector<size_t>> best;
+  int best_tier = 7, tier2_checks = 0;
+  for (const auto& [cost, choice] : combos) {
+    auto trial_base = region.sched_block;
+    std::vector<int> perm(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) perm[static_cast<size_t>(i)] = i;
+    for (size_t si = 0; si < infos.size(); ++si) {
+      const SiteCand& sc = infos[si].cands[choice[si]];
+      for (const auto& [k, pn] : sc.note_overrides) trial_base[static_cast<size_t>(k)].pn = pn;
+      const int s = infos[si].slot_s, c = sc.cand_s;
+      if (c < s) std::rotate(perm.begin() + c, perm.begin() + s, perm.begin() + s + 1);
+      if (c > s) std::rotate(perm.begin() + s, perm.begin() + s + 1, perm.begin() + c + 1);
+    }
+    if (!PreservesSched2DepOrder(trial_base, perm, facts_s2, mm)) continue;
+    const auto cand_sched = BuildPermutedSchedSeq(trial_base, perm);
+    std::vector<sched_model::Insn> aligned_cand;
+    const Sched2AchieveKind cand_s2_kind = CheckSched2AchievableWithInvisibleClobberFallback(
+        eval_span(cand_sched), block_idx, facts_s2, mm, live_at_end_s2, gp64, fp64, &aligned_cand);
+    if (cand_s2_kind == Sched2AchieveKind::kUnachievable) {
+      continue;
+    }
+    if (cand_s2_kind == Sched2AchieveKind::kViaInvisibleClobberAlign &&
+        (!allow_aligned_fallback || best_tier <= 3)) {
+      continue;
+    }
+    const int tier_offset = (cand_s2_kind == Sched2AchieveKind::kDirect) ? 0 : 3;
+    int tier = tier_offset + 1;
+    if (flags.RunsSched1()) {
+      const int s1 = EvaluateDelaySlotSched1Gate(
+          aligned_cand.empty() ? cand_sched : aligned_cand, block_idx, proj_ctx, cfg_ctx, facts_s2,
+          mm, live_at_end_s2, /*allow_tier2=*/best_tier > tier_offset + 2,
+          /*allow_pure_reader_reg_dead_transfer=*/false, &tier2_checks, 6);
+      tier = tier_offset + ((s1 > 0) ? s1 : 3);
+    }
+    if (tier < best_tier) {
+      best = choice;
+      best_tier = tier;
+      if (best_tier == 1) break;
+    }
+  }
+  if (!best.has_value()) return false;
+  bool moved_any = false;
+  for (size_t rev = infos.size(); rev > 0; --rev) {
+    const size_t si = rev - 1;
+    const SiteCand& sc = infos[si].cands[(*best)[si]];
+    if (sc.cand_s != infos[si].slot_s) {
+      ApplySelectedDelaySlotPosition(&blk, infos[si].site, sc.cand_blk_pos, sc.transfers);
+      moved_any = true;
+    }
+  }
+  return moved_any;
+}
+
 // Forward-verified Stage 1 delay-slot preimage selector for `RunsSched1() || RunsSched2()`:
 // when the unpacked position of a `(sequence [head, slot])` leaves its block
 // outside `Im(F_sched2)` (when `RunsSched2`) or `Im(F_sched1)` (when `RunsSched1`),
@@ -2267,15 +2928,16 @@ bool IsSched2AchievableWithPredictedB0ArgCopies(absl::Span<const sched_model::In
 //       zero-frame leaf `return_internal` insertion),
 //   (4) `Pass06` `sched1` achievability (`IsAchievable(kSched1)` or
 //       `HasSched1AchievablePreimageForSched2Block` when `RunsSched1`).
-void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
+bool SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
                                              absl::Span<const UnpackedDelaySlotSite> sites,
                                              const CompilationProfile& profile,
                                              const ParsedCompilerFlags& flags,
                                              const sched_model::MachineModel& mm, bool gp64,
                                              bool fp64) {
   if (sites.empty()) {
-    return;
+    return false;
   }
+  bool moved_any = false;
   const sched_model::RegFacts facts_s2 =
       sched_model::RegFacts::FromCfg(*cfg, profile, sched_model::Phase::kSched2);
   const std::vector<int> restored_b0_args =
@@ -2285,9 +2947,14 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
   const bool zero_frame_leaf =
       (cfg->sideband.frame_size_bytes == 0 && !cfg->sideband.frame_pointer_needed &&
        cfg->sideband.outgoing_args_size == 0);
+  std::optional<size_t> cached_base_bidx;
+  std::vector<std::string> cached_base_insns;
+  Sched2AchieveKind cached_base_s2_kind = Sched2AchieveKind::kUnachievable;
+  bool cached_base_s1_ok = false;
+  bool cached_base_aligned_ok = false;
 
   for (const UnpackedDelaySlotSite& site : sites) {
-    if (site.block_idx >= cfg->rpo_blocks.size()) {
+    if (site.block_idx >= cfg->rpo_blocks.size() || site.pin_before_first_active) {
       continue;
     }
     RtlBasicBlock& blk = cfg->rpo_blocks[site.block_idx];
@@ -2323,15 +2990,10 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
     const sched_model::PostReloadBodyBounds bounds =
         sched_model::FindPostReloadBodyBounds(region.sched_block, site.block_idx);
     // On block 0 with `sched2` (`toplev.c:3103`, `sched.c:2779-3018`), body
-    // instructions may interleave ahead of trailing prologue saves after `sp -= N`.
-    int search_begin = bounds.prologue_end;
-    if (flags.RunsSched2() && site.block_idx == 0) {
-      while (search_begin > 0 &&
-             IsSpPrologueRegSaveExpr(
-                 region.sched_block[static_cast<size_t>(search_begin - 1)].pn.pattern)) {
-        --search_begin;
-      }
-    }
+    // instructions may interleave ahead of trailing prologue saves and large-frame
+    // `$13` base setup after `sp -= N`.
+    const int search_begin = ComputeDelaySlotSearchBegin(region.sched_block, bounds, site.block_idx,
+                                                         flags.RunsSched2(), mm);
     // For return delay slots, `(use (reg/i ...))` return-value markers sit at
     // `[bounds.epilogue_begin, head_s)` (`reorg.c:2917-2918` skips `USE` insns).
     bool head_after_return_uses = (head_s > bounds.epilogue_begin);
@@ -2341,11 +3003,8 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
       }
     }
     if (slot_s < search_begin || slot_s >= bounds.epilogue_begin ||
-        (head_s > bounds.epilogue_begin && !head_after_return_uses)) {
-      continue;
-    }
-    const int body_len = bounds.epilogue_begin - bounds.prologue_end;
-    if (bounds.epilogue_begin - search_begin <= 1) {
+        (head_s > bounds.epilogue_begin && !head_after_return_uses) ||
+        bounds.epilogue_begin - search_begin <= 1) {
       continue;
     }
 
@@ -2360,14 +3019,9 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
       return (strip_jump2_trailing_return && seq.size() > 1) ? seq.subspan(0, seq.size() - 1) : seq;
     };
 
-    absl::btree_set<int> live_at_end_s2;
-    for (size_t succ : blk.successors) {
-      if (const auto it = cfg->sideband.basic_block_live_at_start.find(static_cast<int>(succ));
-          it != cfg->sideband.basic_block_live_at_start.end()) {
-        live_at_end_s2.insert(it->second.begin(), it->second.end());
-      }
-    }
+    const absl::btree_set<int> live_at_end_s2 = CollectBlockLiveAtEnd(*cfg, blk);
 
+    const int body_len = bounds.epilogue_begin - bounds.prologue_end;
     std::vector<sched_model::Insn> base_body;
     base_body.reserve(static_cast<size_t>(std::max(0, body_len)));
     for (int i = bounds.prologue_end; i < bounds.epilogue_begin; ++i) {
@@ -2381,29 +3035,71 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
         region.sched_block, bounds, site.block_idx, mm);
     const sched_model::Sched1ProjectionView base_view =
         sched_model::ProjectPostReloadBlockToSched1View(base_body, mm, live_at_end_s2, proj_ctx);
-    const bool base_s2_ach =
-        !flags.RunsSched2() || IsSched2AchievableWithPredictedB0ArgCopies(
-                                   sched2_eval_span(region.sched_block), site.block_idx, facts_s2,
-                                   mm, live_at_end_s2, gp64, fp64);
-    const bool base_s1_direct =
-        !flags.RunsSched1() || base_view.core_insns.size() <= 1 ||
-        sched_model::IsAchievable(base_view.core_insns, base_view.facts_s1, mm,
-                                  sched_model::Phase::kSched1, base_view.live_at_end_s1);
+    const bool cache_hit = cached_base_bidx.has_value() && *cached_base_bidx == site.block_idx &&
+                           cached_base_insns == blk.instructions;
+    std::vector<sched_model::Insn> aligned_base_sched;
+    Sched2AchieveKind base_s2_kind = Sched2AchieveKind::kDirect;
+    if (cache_hit) {
+      base_s2_kind = cached_base_s2_kind;
+    } else if (flags.RunsSched2()) {
+      base_s2_kind = CheckSched2AchievableWithInvisibleClobberFallback(
+          sched2_eval_span(region.sched_block), site.block_idx, facts_s2, mm, live_at_end_s2, gp64,
+          fp64, &aligned_base_sched);
+    }
+    const bool base_s2_direct = (base_s2_kind == Sched2AchieveKind::kDirect);
+    const bool base_s2_ach = (base_s2_kind != Sched2AchieveKind::kUnachievable);
     const int cs_restore_s =
         (flags.RunsSched2() && base_s2_ach)
             ? FindCallerSaveRestoreRequiringReadjoin(region.sched_block, slot_s, bounds, cfg_ctx,
                                                      facts_s2, mm, live_at_end_s2)
             : -1;
     const bool base_needs_cs_readjoin = (cs_restore_s >= 0);
+    const int eob_cs_s =
+        (flags.RunsSched2() && !base_needs_cs_readjoin)
+            ? FindEndOfBlockCallerSaveRestoreRequiringHoist(region.sched_block, slot_s, bounds,
+                                                            cfg_ctx, facts_s2, mm, live_at_end_s2)
+            : -1;
+    const bool base_needs_eob_cs_hoist = (eob_cs_s >= 0);
+    const int stack_base = cfg_ctx.stack_layout.frame_pointer_needed ? 30 : 29;
+    const int use_hoist_s =
+        (flags.RunsSched2() && !base_needs_cs_readjoin && !base_needs_eob_cs_hoist)
+            ? FindInvertedSpillStoreSubregUseSlotHoist(region.sched_block, slot_s, bounds,
+                                                       stack_base, mm)
+            : -1;
+    const bool base_needs_use_hoist = (use_hoist_s >= 0);
 
-    const bool base_ok =
-        !base_needs_cs_readjoin && base_s2_ach &&
-        (!flags.RunsSched1() || base_s1_direct ||
-         (flags.RunsSched2() &&
-          sched_model::HasSched1AchievablePreimageForSched2Block(
-              region.sched_block, site.block_idx, bounds, base_view, proj_ctx, cfg_ctx, facts_s2,
-              mm, live_at_end_s2, /*allow_pure_reader_reg_dead_transfer=*/false)));
-    if (base_ok) {
+    bool base_s1_ok = cache_hit && cached_base_s1_ok;
+    bool base_aligned_ok = cache_hit && cached_base_aligned_ok;
+    if (!cache_hit && !base_needs_cs_readjoin && !base_needs_eob_cs_hoist &&
+        !base_needs_use_hoist && base_s2_ach) {
+      if (base_s2_direct) {
+        const bool base_s1_direct =
+            !flags.RunsSched1() || base_view.core_insns.size() <= 1 ||
+            sched_model::IsAchievable(base_view.core_insns, base_view.facts_s1, mm,
+                                      sched_model::Phase::kSched1, base_view.live_at_end_s1);
+        base_s1_ok =
+            !flags.RunsSched1() || base_s1_direct ||
+            (flags.RunsSched2() && sched_model::HasSched1AchievablePreimageForSched2Block(
+                                       region.sched_block, site.block_idx, bounds, base_view,
+                                       proj_ctx, cfg_ctx, facts_s2, mm, live_at_end_s2,
+                                       /*allow_pure_reader_reg_dead_transfer=*/false));
+      } else {
+        int base_aligned_t2 = 0;
+        base_aligned_ok =
+            !flags.RunsSched1() ||
+            EvaluateDelaySlotSched1Gate(aligned_base_sched, site.block_idx, proj_ctx, cfg_ctx,
+                                        facts_s2, mm, live_at_end_s2, /*allow_tier2=*/true,
+                                        /*allow_pure_reader_reg_dead_transfer=*/false,
+                                        &base_aligned_t2, 1) > 0;
+      }
+      cached_base_bidx = site.block_idx;
+      cached_base_insns = blk.instructions;
+      cached_base_s2_kind = base_s2_kind;
+      cached_base_s1_ok = base_s1_ok;
+      cached_base_aligned_ok = base_aligned_ok;
+    }
+    if (!base_needs_cs_readjoin && !base_needs_eob_cs_hoist && !base_needs_use_hoist &&
+        base_s2_direct && base_s1_ok) {
       continue;
     }
 
@@ -2412,12 +3108,8 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
     const size_t orig_head_blk = site.head_idx - 1;
     const RtlPatternAndNotes& slot_pn = region.sched_block[static_cast<size_t>(slot_s)].pn;
     const RtlExpr& head_pat = region.sched_block[static_cast<size_t>(head_s)].pn.pattern;
-    const MipsDelaySlotKind slot_kind =
-        site.head_is_call
-            ? MipsDelaySlotKind::kCall
-            : (IsCondJumpExpr(head_pat) ? MipsDelaySlotKind::kBranch : MipsDelaySlotKind::kJump);
     const MipsDelaySlotOptions delay_opts =
-        MakeMipsDelaySlotOptions(profile, slot_kind, MipsDelaySlotAnnulMode::kNormal, gp64, fp64);
+        MakeDelaySlotOptionsForSite(profile, site, head_pat, gp64, fp64);
 
     // `reorg.c:2704-2705, 2739, 2745-2747`: when `slot_s < head_s - 1` on a
     // conditional branch in `block > 0` and an earlier insn before `slot_s`
@@ -2455,28 +3147,25 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
       return (da != db) ? (da < db) : (a < b);
     });
 
-    std::optional<size_t> chosen_blk_pos;
-    std::vector<ReorgDeadTransfer> chosen_transfers;
-    std::optional<size_t> tier2_blk_pos;
-    std::vector<ReorgDeadTransfer> tier2_transfers;
-    std::optional<size_t> tier3_blk_pos;
-    std::vector<ReorgDeadTransfer> tier3_transfers;
+    struct SelectedDelaySlotCand {
+      int tier = 7;  // 1..3: direct kSched2; 4..6: invisible-clobber-aligned fallback.
+      size_t blk_pos = 0;
+      std::vector<ReorgDeadTransfer> transfers;
+      bool strict_safe = false;
+    };
+    SelectedDelaySlotCand best_cand;
     int tier2_checks = 0;
-    constexpr int kMaxTier2Checks = 6;
+    constexpr int kMaxTier2Checks = 24;
     for (int cand_s : candidates) {
-      size_t cand_blk_pos = orig_head_blk;
-      if (cand_s < slot_s) {
-        cand_blk_pos = region.sched_orig_indices[static_cast<size_t>(cand_s)];
-      } else if (cand_s < head_s - 1) {
-        cand_blk_pos = region.sched_orig_indices[static_cast<size_t>(cand_s + 1)] - 1;
-      }
+      const size_t cand_blk_pos =
+          ComputeDelaySlotCandBlkPos(region, slot_s, head_s, cand_s, orig_head_blk);
 
       // Under `RunsSched2`, `sched.c:3532-3610` (`if (reload_completed == 0)`)
       // never recomputes `REG_DEAD` notes, so a pure reader moved earlier by
       // `sched2` retains its `REG_DEAD` notes even ahead of another reader
       // (`reorg.c:2922-2924` checks only resource conflicts). Probe keeping
-      // `slot_pn`'s `REG_DEAD` notes untouched first, then fall back to
-      // `reorg.c:2283-2306` `REG_DEAD` transfer.
+      // `slot_pn`'s `REG_DEAD` notes untouched first, then `reorg.c:2283-2306`
+      // `REG_DEAD` transfer.
       bool found_exact = false;
       for (int transfer_pass = 0; transfer_pass < 2 && !found_exact; ++transfer_pass) {
         std::vector<sched_model::Insn> trial_base = region.sched_block;
@@ -2485,16 +3174,16 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
         std::vector<ReorgDeadTransfer> trial_transfers;
         const bool try_transfer = (transfer_pass == 1);
         if (try_transfer) {
-          BuildReorgDeadTransfersForCandidate(region, site, slot_s, cand_s, slot_pn, &trial_base,
-                                              &trial_slot_pn, &trial_without_slot,
+          BuildReorgDeadTransfersForCandidate(region, site, slot_s, cand_s, slot_pn, mm,
+                                              &trial_base, &trial_slot_pn, &trial_without_slot,
                                               &trial_transfers);
           if (trial_transfers.empty()) {
             break;
           }
         } else if (!flags.RunsSched2()) {
           // Without `sched2`, `REG_DEAD` notes must always lie on the last reader.
-          BuildReorgDeadTransfersForCandidate(region, site, slot_s, cand_s, slot_pn, &trial_base,
-                                              &trial_slot_pn, &trial_without_slot,
+          BuildReorgDeadTransfersForCandidate(region, site, slot_s, cand_s, slot_pn, mm,
+                                              &trial_base, &trial_slot_pn, &trial_without_slot,
                                               &trial_transfers);
           transfer_pass = 1;  // Skip second pass.
         }
@@ -2507,14 +3196,7 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
           continue;
         }
 
-        std::vector<int> cand_in_base;
-        cand_in_base.reserve(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) {
-          if (i != slot_s) {
-            cand_in_base.push_back(i);
-          }
-        }
-        cand_in_base.insert(cand_in_base.begin() + cand_s, slot_s);
+        const std::vector<int> cand_in_base = BuildMoveSlotPerm(n, slot_s, cand_s);
 
         // Gate 2: post-reload DAG order safety. When `!RunsSched2()`, `cand_sched`
         // is already pre-`sched2` so full `PreservesPostReloadOrderSafety` applies.
@@ -2536,7 +3218,8 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
               !PreservesSched2DepOrder(trial_base, cand_in_base, facts_s2, mm)) {
             continue;
           }
-          if (base_s2_ach && !base_needs_cs_readjoin) {
+          if (base_s2_direct && !base_needs_cs_readjoin && !base_needs_eob_cs_hoist &&
+              !base_needs_use_hoist) {
             // When `base` is already in `Im(F_sched2)`, only relax
             // `PreservesPostReloadOrderSafety` on block 0 when `cand_s` crosses
             // prologue saves (where `toplev.c:3103` re-interleaves them), and
@@ -2602,20 +3285,24 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
           }
         }
 
-        std::vector<sched_model::Insn> cand_sched;
-        cand_sched.reserve(static_cast<size_t>(n));
-        for (int pos = 0; pos < n; ++pos) {
-          sched_model::Insn insn =
-              trial_base[static_cast<size_t>(cand_in_base[static_cast<size_t>(pos)])];
-          insn.luid = pos;
-          cand_sched.push_back(std::move(insn));
-        }
+        const std::vector<sched_model::Insn> cand_sched =
+            BuildPermutedSchedSeq(trial_base, cand_in_base);
 
-        // Gate 3: `Pass03` `sched2` achievability.
-        if (flags.RunsSched2() && !IsSched2AchievableWithPredictedB0ArgCopies(
-                                      sched2_eval_span(cand_sched), site.block_idx, facts_s2, mm,
-                                      live_at_end_s2, gp64, fp64)) {
-          continue;
+        // Gate 3: `Pass03` `sched2` achievability (strictly preferring direct
+        // `kSched2` achievability over invisible-clobber-aligned fallback).
+        std::vector<sched_model::Insn> aligned_cand_sched;
+        Sched2AchieveKind cand_s2_kind = Sched2AchieveKind::kDirect;
+        if (flags.RunsSched2()) {
+          cand_s2_kind = CheckSched2AchievableWithInvisibleClobberFallback(
+              sched2_eval_span(cand_sched), site.block_idx, facts_s2, mm, live_at_end_s2, gp64,
+              fp64, &aligned_cand_sched);
+          if (cand_s2_kind == Sched2AchieveKind::kUnachievable) {
+            continue;
+          }
+          if (cand_s2_kind == Sched2AchieveKind::kViaInvisibleClobberAlign &&
+              (base_aligned_ok || best_cand.tier <= 3)) {
+            continue;
+          }
         }
         if (base_needs_cs_readjoin) {
           if (cand_s <= cs_restore_s) {
@@ -2634,52 +3321,61 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
           }
         }
 
-        if (!flags.RunsSched1()) {
-          chosen_blk_pos = cand_blk_pos;
-          chosen_transfers = std::move(trial_transfers);
-          found_exact = true;
-          break;
+        if (base_needs_eob_cs_hoist && cand_s > eob_cs_s) {
+          continue;
+        }
+        if (base_needs_use_hoist && cand_s > use_hoist_s) {
+          continue;
         }
 
-        if ((!base_s2_ach || base_needs_cs_readjoin) && !tier3_blk_pos.has_value()) {
-          tier3_blk_pos = cand_blk_pos;
-          tier3_transfers = trial_transfers;
+        const int tier_offset = (cand_s2_kind == Sched2AchieveKind::kDirect) ? 0 : 3;
+        int cand_tier = tier_offset + 1;
+        if (flags.RunsSched1()) {
+          // Gate 4: `Pass06` `sched1` achievability (evaluating the same
+          // `sched2_eval_span` that Gate 3 validated, stripping any `jump2`-emitted
+          // trailing `return_internal` on zero-frame leaf functions).
+          std::vector<sched_model::Insn> gate4_sched;
+          const std::vector<sched_model::Insn>* gate4_ptr = &cand_sched;
+          if (!aligned_cand_sched.empty()) {
+            gate4_ptr = &aligned_cand_sched;
+          } else if (strip_jump2_trailing_return && cand_sched.size() > 1) {
+            const auto span = sched2_eval_span(cand_sched);
+            gate4_sched.assign(span.begin(), span.end());
+            gate4_ptr = &gate4_sched;
+          }
+          const int tier2_rank = tier_offset + 2;
+          const bool allow_tier2 =
+              flags.RunsSched2() &&
+              (best_cand.tier > tier2_rank ||
+               (best_cand.tier == tier2_rank && try_transfer && strict_post_reload_safe &&
+                !best_cand.strict_safe && best_cand.blk_pos == cand_blk_pos));
+          const int s1_tier = EvaluateDelaySlotSched1Gate(
+              *gate4_ptr, site.block_idx, proj_ctx, cfg_ctx, facts_s2, mm, live_at_end_s2,
+              allow_tier2,
+              /*allow_pure_reader_reg_dead_transfer=*/!strict_post_reload_safe, &tier2_checks,
+              kMaxTier2Checks);
+          if (s1_tier == 1 || s1_tier == 2) {
+            cand_tier = tier_offset + s1_tier;
+          } else if (((tier_offset == 0 && !base_s2_direct) || (tier_offset == 3 && !base_s2_ach) ||
+                      base_needs_cs_readjoin || base_needs_eob_cs_hoist || base_needs_use_hoist)) {
+            cand_tier = tier_offset + 3;
+          } else {
+            continue;
+          }
         }
-
-        // Gate 4: `Pass06` `sched1` achievability (recomputing `cand_bounds` in
-        // case `cand_s` moved a body insn ahead of trailing block-0 prologue saves).
-        const sched_model::PostReloadBodyBounds cand_bounds =
-            sched_model::FindPostReloadBodyBounds(cand_sched, site.block_idx);
-        const int cand_body_len = cand_bounds.epilogue_begin - cand_bounds.prologue_end;
-        std::vector<sched_model::Insn> cand_body;
-        cand_body.reserve(static_cast<size_t>(std::max(0, cand_body_len)));
-        for (int pos = cand_bounds.prologue_end; pos < cand_bounds.epilogue_begin; ++pos) {
-          sched_model::Insn insn = cand_sched[static_cast<size_t>(pos)];
-          insn.luid = pos - cand_bounds.prologue_end;
-          cand_body.push_back(std::move(insn));
-        }
-        sched_model::Sched1ProjectionContext cand_ctx = proj_ctx;
-        cand_ctx.excluded_prologue_body_indices =
-            sched_model::FindInterleavedPrologueSaveBodyIndices(cand_sched, cand_bounds,
-                                                                site.block_idx, mm);
-        const sched_model::Sched1ProjectionView cand_view =
-            sched_model::ProjectPostReloadBlockToSched1View(cand_body, mm, live_at_end_s2,
-                                                            cand_ctx);
-        if (cand_view.core_insns.size() <= 1 ||
-            sched_model::IsAchievable(cand_view.core_insns, cand_view.facts_s1, mm,
-                                      sched_model::Phase::kSched1, cand_view.live_at_end_s1)) {
-          chosen_blk_pos = cand_blk_pos;
-          chosen_transfers = std::move(trial_transfers);
-          found_exact = true;
-          break;
-        }
-        if (flags.RunsSched2() && !tier2_blk_pos.has_value() && tier2_checks < kMaxTier2Checks) {
-          ++tier2_checks;
-          if (sched_model::HasSched1AchievablePreimageForSched2Block(
-                  cand_sched, site.block_idx, cand_bounds, cand_view, cand_ctx, cfg_ctx, facts_s2,
-                  mm, live_at_end_s2)) {
-            tier2_blk_pos = cand_blk_pos;
-            tier2_transfers = std::move(trial_transfers);
+        const bool improves_tier2_safety =
+            (cand_tier == best_cand.tier && (cand_tier == 2 || cand_tier == 5) &&
+             strict_post_reload_safe && !best_cand.strict_safe);
+        if (cand_tier < best_cand.tier || improves_tier2_safety) {
+          best_cand = SelectedDelaySlotCand{
+              .tier = cand_tier,
+              .blk_pos = cand_blk_pos,
+              .transfers = std::move(trial_transfers),
+              .strict_safe = strict_post_reload_safe,
+          };
+          if (best_cand.tier == 1) {
+            found_exact = true;
+            break;
           }
         }
       }
@@ -2688,17 +3384,29 @@ void SelectSchedAchievableDelaySlotPositions(RtlControlFlowGraph* cfg,
       }
     }
 
-    if (!chosen_blk_pos.has_value() && tier2_blk_pos.has_value()) {
-      chosen_blk_pos = tier2_blk_pos;
-      chosen_transfers = std::move(tier2_transfers);
-    } else if (!chosen_blk_pos.has_value() && tier3_blk_pos.has_value()) {
-      chosen_blk_pos = tier3_blk_pos;
-      chosen_transfers = std::move(tier3_transfers);
-    }
-    if (chosen_blk_pos.has_value()) {
-      ApplySelectedDelaySlotPosition(&blk, site, *chosen_blk_pos, chosen_transfers);
+    if (best_cand.tier < 7) {
+      ApplySelectedDelaySlotPosition(&blk, site, best_cand.blk_pos, best_cand.transfers);
+      moved_any = true;
     }
   }
+
+  if (flags.RunsSched2()) {
+    absl::btree_map<size_t, std::vector<UnpackedDelaySlotSite>> sites_by_block;
+    for (const UnpackedDelaySlotSite& site : sites) {
+      if (site.block_idx < cfg->rpo_blocks.size() && !site.pin_before_first_active) {
+        sites_by_block[site.block_idx].push_back(site);
+      }
+    }
+    for (auto& [bidx, blk_sites] : sites_by_block) {
+      if (blk_sites.size() >= 2) {
+        moved_any = TryResolveMultiSiteBlockDelaySlotPositions(
+                        cfg, bidx, std::move(blk_sites), profile, flags, mm, facts_s2, cfg_ctx,
+                        zero_frame_leaf, gp64, fp64) ||
+                    moved_any;
+      }
+    }
+  }
+  return moved_any;
 }
 
 // Inverse of `reorg.c:2998-3081` (`fill_simple_delay_slots` forward-scan
@@ -2801,6 +3509,43 @@ std::optional<ForwardSplitCallAction> TryMatchForwardSplitCallDelaySlot(
             .insn_str = FormatGccPrintRtlPatternAndNotes(
                 slot_pat.pattern, slot_pat.reg_notes, slot_pat.bracketed_notes, /*call_fusage=*/{}),
             .replace_target = false,
+        };
+      }
+      // Case 1b: `config/mips/mips.md:1781-1790` (`one_cmpldi2` `not:DI` split
+      // across a `CALL_INSN` delay slot by `reorg.c:3057-3081` `try_split`).
+      auto extract_di_not_half = [](const RtlExpr& pat, int word, RtlExpr* out_dst,
+                                    RtlExpr* out_src) -> bool {
+        if (!pat.IsSet() || !pat.SetDest().IsSubreg() ||
+            pat.SetDest().mode != RtlMachineMode::kSi || pat.SetDest().int_val != word ||
+            pat.SetDest().children.size() != 1 || !pat.SetDest().children[0].IsHardReg() ||
+            pat.SetDest().children[0].mode != RtlMachineMode::kDi ||
+            pat.SetSrc().op != RtlOp::kNot || pat.SetSrc().mode != RtlMachineMode::kSi ||
+            pat.SetSrc().children.size() != 1 || !pat.SetSrc().children[0].IsSubreg() ||
+            pat.SetSrc().children[0].mode != RtlMachineMode::kSi ||
+            pat.SetSrc().children[0].int_val != word ||
+            pat.SetSrc().children[0].children.size() != 1 ||
+            !pat.SetSrc().children[0].children[0].IsHardReg() ||
+            pat.SetSrc().children[0].children[0].mode != RtlMachineMode::kDi) {
+          return false;
+        }
+        *out_dst = pat.SetDest().children[0];
+        *out_src = pat.SetSrc().children[0].children[0];
+        return out_dst->RegNo() >= 2 && out_dst->RegNo() < 32 && out_src->RegNo() >= 2 &&
+               out_src->RegNo() < 32;
+      };
+      RtlExpr not_d0, not_s0, not_d1, not_s1;
+      if (!gp64 && extract_di_not_half(slot_pat.pattern, 0, &not_d0, &not_s0) &&
+          extract_di_not_half(ppat, 1, &not_d1, &not_s1) && not_d0.RegNo() == not_d1.RegNo() &&
+          not_s0.RegNo() == not_s1.RegNo()) {
+        RtlPatternAndNotes merged = *post_pn;
+        merged.pattern =
+            RtlExpr::MakeSet(not_d0, RtlExpr::MakeUnary(RtlOp::kNot, RtlMachineMode::kDi, not_s0));
+        return ForwardSplitCallAction{
+            .target_orig_idx = j,
+            .insn_str = FormatGccPrintRtlPatternAndNotes(merged.pattern, merged.reg_notes,
+                                                         merged.bracketed_notes,
+                                                         /*call_fusage=*/{}),
+            .replace_target = true,
         };
       }
       // Case 2: `config/mips/mips.md:3208-3221` (`movsi` `large_int` `lui` + `ori` split).
@@ -3049,18 +3794,42 @@ void InvertSimpleJumpTargetStolenDelaySlots(RtlControlFlowGraph* cfg,
   }
 }
 
-// Mirrors `reload1.c:6475-6485` (`emit_reload_insns`) + `reorg.c:2901-2955`:
-// at `-O1` (where neither `sched1` nor `sched2` runs), re-adjoins a conditional
-// jump's stack-slot input reload `(set (reg r) (mem [sp/fp+off]))` immediately
-// ahead of the jump when `reorg.c`'s backward scan uniquely re-selects the
-// unpacked delay-slot insn from before the reload.
-void ReorderO1JumpInputReloads(RtlControlFlowGraph* cfg,
-                               absl::Span<const UnpackedDelaySlotSite> sites,
-                               const CompilationProfile& profile, bool gp64, bool fp64) {
+// Mirrors `reload1.c:6475-6494` (`emit_reload_insns`) + `reorg.c:2901-2955`
+// (`fill_simple_delay_slots`): at `-O1` (no `sched1`/`sched2`), re-positions
+// unpacked conditional-branch delay slots for (1) jump input reloads immediately
+// ahead of the jump and (2) output-reload spill stores hoisted back after their
+// defining insn when `reorg.c`'s backward scan re-selects the slot from there.
+void ReorderO1JumpDelaySlots(RtlControlFlowGraph* cfg,
+                             absl::Span<const UnpackedDelaySlotSite> sites,
+                             const CompilationProfile& profile, bool gp64, bool fp64) {
+  if (cfg == nullptr || sites.empty()) return;
   const MipsDelaySlotOptions branch_opts = MakeMipsDelaySlotOptions(
       profile, MipsDelaySlotKind::kBranch, MipsDelaySlotAnnulMode::kNormal, gp64, fp64);
+  std::optional<PostReloadFrameSlotClassification> fs;
+  auto ensure_frame_slots = [&]() -> const PostReloadFrameSlotClassification& {
+    if (!fs.has_value()) {
+      std::vector<std::vector<RtlPatternAndNotes>> parsed(cfg->rpo_blocks.size());
+      for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+        for (const std::string& s : cfg->rpo_blocks[b].instructions) {
+          if (auto pn = ParsePatternAndNotes(s); pn.ok()) parsed[b].push_back(std::move(*pn));
+        }
+      }
+      fs = ClassifyPostReloadFrameSlots(*cfg, parsed, gp64, fp64);
+    }
+    return *fs;
+  };
+  auto is_proven_spill_mem = [&](const RtlExpr& m) {
+    if (!m.IsMem() || m.flags.volatil || m.flags.in_struct || m.children.size() != 1) return false;
+    const auto off = ExtractStackBaseOffset(m.children[0], 29);
+    const int sz = StackSlotModeByteSize(m.mode);
+    const auto& c = ensure_frame_slots();
+    return off.has_value() && sz > 0 && !c.caller_save_offsets.contains(*off) &&
+           ResolveProvenBigEndianSpillOffset(*off, sz, c.proven_reload_spill_offsets, gp64)
+               .has_value();
+  };
   for (const UnpackedDelaySlotSite& site : sites) {
-    if (site.head_is_call || site.block_idx >= cfg->rpo_blocks.size()) {
+    if (site.head_is_call || site.pin_before_first_active ||
+        site.block_idx >= cfg->rpo_blocks.size()) {
       continue;
     }
     RtlBasicBlock& blk = cfg->rpo_blocks[site.block_idx];
@@ -3068,66 +3837,413 @@ void ReorderO1JumpInputReloads(RtlControlFlowGraph* cfg,
         site.slot_idx + 1 != site.head_idx || site.head_idx >= blk.instructions.size()) {
       continue;
     }
-    auto prev_pn = ParsePatternAndNotes(blk.instructions[site.slot_idx - 1]);
     auto slot_pn = ParsePatternAndNotes(blk.instructions[site.slot_idx]);
     auto head_pn = ParsePatternAndNotes(blk.instructions[site.head_idx]);
-    if (!prev_pn.ok() || !slot_pn.ok() || !head_pn.ok() || !IsCondJumpExpr(head_pn->pattern)) {
-      continue;
-    }
-    const RtlExpr& ppat = prev_pn->pattern;
-    if (!ppat.IsSet() || !ppat.SetDest().IsHardReg() || ppat.SetDest().flags.integrated ||
-        !ppat.SetSrc().IsMem() || ppat.SetSrc().flags.volatil || ppat.SetSrc().flags.in_struct ||
-        ppat.SetSrc().children.empty()) {
-      continue;
-    }
-    bool prev_has_equiv = false;
-    for (const RtlRegNote& n : prev_pn->reg_notes) {
-      if (n.kind == RtlMachineMode::kRegEquiv || n.kind == RtlMachineMode::kRegEqual) {
-        prev_has_equiv = true;
-        break;
-      }
-    }
-    if (prev_has_equiv) {
-      continue;
-    }
-    const RtlExpr& paddr = ppat.SetSrc().children[0];
-    const bool prev_is_stack_load =
-        (paddr.IsHardReg() && (paddr.RegNo() == 29 || paddr.RegNo() == 30)) ||
-        (paddr.op == RtlOp::kPlus && paddr.children.size() == 2 && paddr.children[0].IsHardReg() &&
-         (paddr.children[0].RegNo() == 29 || paddr.children[0].RegNo() == 30) &&
-         paddr.children[1].IsConstInt());
-    const int reload_r = ppat.SetDest().RegNo();
-    if (!prev_is_stack_load || reload_r < 2 || reload_r >= 64 ||
-        !head_pn->pattern.ContainsReg(reload_r)) {
-      continue;
-    }
-    bool reload_live_out = false;
-    for (size_t succ : blk.successors) {
-      if (const auto lit = cfg->sideband.basic_block_live_at_start.find(static_cast<int>(succ));
-          lit != cfg->sideband.basic_block_live_at_start.end() && lit->second.contains(reload_r)) {
-        reload_live_out = true;
-        break;
-      }
-    }
-    if (reload_live_out) {
+    if (!slot_pn.ok() || !head_pn.ok() || !IsCondJumpExpr(head_pn->pattern) ||
+        !slot_pn->pattern.IsSet()) {
       continue;
     }
     const RtlExpr& spat = slot_pn->pattern;
-    if (!spat.IsSet() || !spat.SetDest().IsHardReg() || spat.SetDest().RegNo() == reload_r ||
-        spat.SetDest().RegNo() == 29 || spat.SetDest().RegNo() == 30 ||
-        spat.ContainsReg(reload_r) || (!spat.SetSrc().IsConstInt() && !spat.SetSrc().IsHardReg())) {
-      continue;
+    size_t target_idx = site.slot_idx;
+    bool is_output_spill_store_reloc = false;
+    if (spat.SetDest().IsHardReg() && (spat.SetSrc().IsConstInt() || spat.SetSrc().IsHardReg())) {
+      auto prev_pn = ParsePatternAndNotes(blk.instructions[site.slot_idx - 1]);
+      if (prev_pn.ok() && prev_pn->pattern.IsSet() && prev_pn->pattern.SetDest().IsHardReg() &&
+          !prev_pn->pattern.SetDest().flags.integrated && prev_pn->pattern.SetSrc().IsMem() &&
+          !prev_pn->pattern.SetSrc().flags.volatil && !prev_pn->pattern.SetSrc().flags.in_struct &&
+          !prev_pn->pattern.SetSrc().children.empty() &&
+          std::none_of(
+              prev_pn->reg_notes.begin(), prev_pn->reg_notes.end(), [](const RtlRegNote& n) {
+                return n.kind == RtlMachineMode::kRegEquiv || n.kind == RtlMachineMode::kRegEqual;
+              })) {
+        const RtlExpr& paddr = prev_pn->pattern.SetSrc().children[0];
+        const bool prev_is_stack_load = ExtractStackBaseOffset(paddr, 29).has_value() ||
+                                        ExtractStackBaseOffset(paddr, 30).has_value();
+        const int reload_r = prev_pn->pattern.SetDest().RegNo();
+        const bool live_out =
+            std::any_of(blk.successors.begin(), blk.successors.end(), [&](size_t s) {
+              const auto lit = cfg->sideband.basic_block_live_at_start.find(static_cast<int>(s));
+              return lit != cfg->sideband.basic_block_live_at_start.end() &&
+                     lit->second.contains(reload_r);
+            });
+        if (prev_is_stack_load && reload_r >= 2 && reload_r < 64 && !live_out &&
+            head_pn->pattern.ContainsReg(reload_r) && spat.SetDest().RegNo() != reload_r &&
+            spat.SetDest().RegNo() != 29 && spat.SetDest().RegNo() != 30 &&
+            !spat.ContainsReg(reload_r)) {
+          target_idx = site.slot_idx - 1;
+        }
+      }
+    } else if (!cfg->sideband.frame_pointer_needed && site.slot_idx >= 2 &&
+               slot_pn->reg_notes.empty() && is_proven_spill_mem(spat.SetDest()) &&
+               ((spat.SetSrc().IsHardReg() && !spat.SetSrc().flags.integrated) ||
+                (spat.SetSrc().IsSubreg() && spat.SetSrc().int_val == 0 &&
+                 spat.SetSrc().children.size() == 1 && spat.SetSrc().children[0].IsHardReg() &&
+                 !spat.SetSrc().children[0].flags.integrated))) {
+      const RtlExpr& src_reg = spat.SetSrc().IsSubreg() ? spat.SetSrc().children[0] : spat.SetSrc();
+      const int src_r = src_reg.RegNo();
+      const int src_nr = std::max(1, MipsHardRegNregs(src_r, src_reg.mode, gp64, fp64));
+      const int64_t dst_off = *ExtractStackBaseOffset(spat.SetDest().children[0], 29);
+      const int64_t dst_sz = StackSlotModeByteSize(spat.SetDest().mode);
+      auto spans_overlap = [](int r1, int nr1, int r2, int nr2) {
+        return r1 < r2 + nr2 && r2 < r1 + nr1;
+      };
+      auto pattern_touches_dst_slot = [&](const RtlExpr& pat) {
+        bool hit = false;
+        pat.Visit([&](const RtlExpr& n) {
+          if (hit || !n.IsMem() || n.children.size() != 1) return;
+          if (const auto mo = ExtractStackBaseOffset(n.children[0], 29); mo.has_value()) {
+            const int64_t msz = StackSlotModeByteSize(n.mode);
+            if (msz > 0 && *mo < dst_off + dst_sz && dst_off < *mo + msz) hit = true;
+          }
+        });
+        return hit;
+      };
+      for (size_t k = site.slot_idx; k-- > 0;) {
+        auto kp = ParsePatternAndNotes(blk.instructions[k]);
+        if (!kp.ok() || IsCallPattern(kp->pattern)) break;
+        bool matched_prod = false;
+        bool writes_src = false;
+        size_t matched_arm_idx = 0;
+        const bool is_par = kp->pattern.IsParallel();
+        const size_t n_arms = is_par ? kp->pattern.children.size() : 1;
+        for (size_t ai = 0; ai < n_arms; ++ai) {
+          const RtlExpr& el = is_par ? kp->pattern.children[ai] : kp->pattern;
+          if (el.IsSet()) {
+            const RtlExpr& ed = el.SetDest().IsSubreg() && !el.SetDest().children.empty()
+                                    ? el.SetDest().children[0]
+                                    : el.SetDest();
+            if (ed.IsHardReg() && !ed.flags.integrated) {
+              const int dr = ed.RegNo();
+              const int dnr = std::max(1, MipsHardRegNregs(dr, ed.mode, gp64, fp64));
+              if (spans_overlap(dr, dnr, src_r, src_nr)) {
+                writes_src = true;
+                if (dr == src_r && dnr == src_nr && !el.SetSrc().IsReg() &&
+                    !is_proven_spill_mem(el.SetSrc())) {
+                  matched_prod = true;
+                  matched_arm_idx = ai;
+                }
+              }
+            }
+          } else if (el.op == RtlOp::kClobber && !el.children.empty() &&
+                     el.children[0].IsHardReg()) {
+            const int cr = el.children[0].RegNo();
+            const int cnr = std::max(1, MipsHardRegNregs(cr, el.children[0].mode, gp64, fp64));
+            if (spans_overlap(cr, cnr, src_r, src_nr)) writes_src = true;
+          }
+        }
+        if (matched_prod) {
+          // Verify `src_r` is not live-out of `blk` nor read by `head_pn`: a
+          // note-free store of a dying hard reg into a proven spill slot is
+          // guaranteed to be a `reload`-emitted output-reload store rather than
+          // a later user copy (`reload1.c:6475-6494`, `flow.c:2506-2515`).
+          auto succ_uses_src = [&](size_t s) {
+            const auto lit = cfg->sideband.basic_block_live_at_start.find(static_cast<int>(s));
+            if (lit == cfg->sideband.basic_block_live_at_start.end()) return false;
+            for (int r = src_r; r < src_r + src_nr; ++r) {
+              if (lit->second.contains(r)) return true;
+            }
+            return false;
+          };
+          bool src_live_out = false;
+          for (int r = src_r; r < src_r + src_nr; ++r) {
+            if (head_pn->pattern.ContainsReg(r)) src_live_out = true;
+          }
+          if (!src_live_out) {
+            src_live_out =
+                std::any_of(blk.successors.begin(), blk.successors.end(), succ_uses_src) ||
+                std::any_of(blk.addr_vec_targets.begin(), blk.addr_vec_targets.end(),
+                            succ_uses_src);
+          }
+          if (src_live_out) break;
+          target_idx = k + 1;
+          // Mirrors `reload1.c:6475-6494` (`emit_reload_insns`): for multi-`SET`
+          // `PARALLEL`s (e.g., `divmodsi4`/`udivmodsi4`), keep output-reload
+          // stores in ascending `PARALLEL` operand order after sibling stores.
+          if (is_par && matched_arm_idx > 0) {
+            absl::btree_set<int> earlier_arm_regs;
+            for (size_t ai = 0; ai < matched_arm_idx; ++ai) {
+              const RtlExpr& el = kp->pattern.children[ai];
+              if (el.IsSet() && el.SetDest().IsHardReg() && !el.SetDest().flags.integrated) {
+                earlier_arm_regs.insert(el.SetDest().RegNo());
+              }
+            }
+            while (target_idx < site.slot_idx) {
+              auto sp = ParsePatternAndNotes(blk.instructions[target_idx]);
+              if (!sp.ok() || !sp->reg_notes.empty() || !sp->pattern.IsSet() ||
+                  !is_proven_spill_mem(sp->pattern.SetDest()) ||
+                  !sp->pattern.SetSrc().IsHardReg() ||
+                  !earlier_arm_regs.contains(sp->pattern.SetSrc().RegNo())) {
+                break;
+              }
+              ++target_idx;
+            }
+          }
+          is_output_spill_store_reloc = true;
+          break;
+        }
+        if (writes_src || pattern_touches_dst_slot(kp->pattern)) break;
+      }
     }
+    if (target_idx >= site.slot_idx) continue;
     std::vector<std::string> without_slot = blk.instructions;
     without_slot.erase(without_slot.begin() + static_cast<ptrdiff_t>(site.slot_idx));
-    if (!CanBackwardSimpleDelayScanPickSlotAt(without_slot, site.slot_idx - 1, site.head_idx - 1,
-                                              *slot_pn, head_pn->pattern, branch_opts,
-                                              /*allow_update_reg_dead_notes=*/false)) {
+    bool can_pick = CanBackwardSimpleDelayScanPickSlotAt(
+        without_slot, target_idx, site.head_idx - 1, *slot_pn, head_pn->pattern, branch_opts,
+        /*allow_update_reg_dead_notes=*/false);
+    // Mirrors `reorg.c:316-319, 620-626, 715-716`: at `-O1`, assembly erases
+    // `MEM_UNCHANGING_P` (`/u`) on read-only non-stack loads, which do not
+    // conflict with a non-`/u` output-reload spill store in `resource_conflicts_p`.
+    if (!can_pick && is_output_spill_store_reloc) {
+      std::vector<std::string> unch_loads = without_slot;
+      bool marked_any = false;
+      for (size_t j = target_idx; j + 1 < site.head_idx; ++j) {
+        auto jp = ParsePatternAndNotes(unch_loads[j]);
+        if (!jp.ok() || !jp->pattern.IsSet() || !jp->pattern.SetDest().IsReg()) continue;
+        RtlExpr* src = &jp->pattern.children[1];
+        if ((src->op == RtlOp::kZeroExtend || src->op == RtlOp::kSignExtend) &&
+            src->children.size() == 1) {
+          src = &src->children[0];
+        }
+        if (src->IsMem() && !src->flags.volatil && !src->flags.unchanging &&
+            src->children.size() == 1 &&
+            !ExtractStackBaseOffset(src->children[0], 29).has_value() &&
+            !ExtractStackBaseOffset(src->children[0], 30).has_value()) {
+          src->flags.unchanging = true;
+          unch_loads[j] =
+              FormatGccPrintRtlPatternAndNotes(jp->pattern, jp->reg_notes, jp->bracketed_notes);
+          marked_any = true;
+        }
+      }
+      if (marked_any) {
+        can_pick = CanBackwardSimpleDelayScanPickSlotAt(unch_loads, target_idx, site.head_idx - 1,
+                                                        *slot_pn, head_pn->pattern, branch_opts,
+                                                        /*allow_update_reg_dead_notes=*/false);
+        if (can_pick) {
+          // `reorg.c:2922-2924` could only hoist `slot_pn` past these loads
+          // because they carried `MEM_UNCHANGING_P` (`/u`) before assembly;
+          // persist those proven `/u` flags so forward `reorg` reproduces the
+          // exact delay-slot fill.
+          for (size_t j = target_idx; j + 1 < site.head_idx; ++j) {
+            if (unch_loads[j] != without_slot[j]) {
+              blk.instructions[j] = unch_loads[j];
+            }
+          }
+          blk.SyncRtlInsnsFromInstructions();
+        }
+      }
+    }
+    if (!can_pick) {
       continue;
     }
-    std::swap(blk.instructions[site.slot_idx - 1], blk.instructions[site.slot_idx]);
+    auto move_back = [&](auto& vec) {
+      std::rotate(vec.begin() + static_cast<ptrdiff_t>(target_idx),
+                  vec.begin() + static_cast<ptrdiff_t>(site.slot_idx),
+                  vec.begin() + static_cast<ptrdiff_t>(site.slot_idx + 1));
+    };
+    move_back(blk.instructions);
+    if (blk.rtl_insns.size() == blk.instructions.size()) move_back(blk.rtl_insns);
+  }
+}
+
+// Inverse of `reorg.c:2998-3081` (`fill_simple_delay_slots` forward-scan
+// stealing for a `CALL_INSN`): when an unpacked `CALL_INSN` delay slot `slot`
+// carries more `(REG_DEAD (const_int 0))` notes than registers read by `slot`
+// that can die at `slot_idx` (because a pure-read register of `slot` is still
+// read later in the same block), and `slot` touches only callee-saved
+// non-memory registers and commutes past `head` and the intervening
+// instructions, sink `slot` past those later readers so
+// `ResolvePostReloadConstZeroRegDeadNotes` restores every `REG_DEAD` note on
+// `slot` rather than shifting it onto an earlier reader.
+void SinkForwardStolenCallDelaySlotsForDeadNotes(RtlControlFlowGraph* cfg,
+                                                 std::vector<UnpackedDelaySlotSite>* sites,
+                                                 const CompilationProfile& profile,
+                                                 const sched_model::MachineModel& mm, bool gp64,
+                                                 bool fp64) {
+  if (cfg == nullptr || sites == nullptr || sites->empty()) {
+    return;
+  }
+  const MipsDelaySlotOptions call_opts = MakeMipsDelaySlotOptions(
+      profile, MipsDelaySlotKind::kCall, MipsDelaySlotAnnulMode::kNormal, gp64, fp64);
+  auto is_fixed = [&](int r) {
+    return r <= 0 || r == 28 || r == 29 || (r == 30 && cfg->sideband.frame_pointer_needed);
+  };
+
+  for (size_t si = 0; si < sites->size(); ++si) {
+    const UnpackedDelaySlotSite site = (*sites)[si];
+    if (!site.head_is_call || site.block_idx >= cfg->rpo_blocks.size()) {
+      continue;
+    }
+    RtlBasicBlock& blk = cfg->rpo_blocks[site.block_idx];
+    if (site.slot_idx >= site.head_idx || site.head_idx >= blk.instructions.size()) {
+      continue;
+    }
+    auto slot_pn = ParsePatternAndNotes(blk.instructions[site.slot_idx]);
+    auto head_pn = ParsePatternAndNotes(blk.instructions[site.head_idx]);
+    if (!slot_pn.ok() || !head_pn.ok()) {
+      continue;
+    }
+    size_t num_zero = 0;
+    for (const RtlRegNote& n : slot_pn->reg_notes) {
+      if (n.kind == RtlMachineMode::kRegDead && n.datum.IsConstInt() && n.datum.int_val == 0) {
+        ++num_zero;
+      }
+    }
+    if (num_zero == 0 || !ExprTouchesOnlyCalleeSavedNonMemRegs(slot_pn->pattern, mm, gp64, fp64)) {
+      continue;
+    }
+
+    RtlBasicBlock prefix_blk;
+    prefix_blk.instructions.reserve(site.head_idx);
+    for (size_t k = 0; k < site.head_idx; ++k) {
+      if (k != site.slot_idx) {
+        prefix_blk.instructions.push_back(blk.instructions[k]);
+      }
+    }
+    if (HasBackwardSimpleDelaySlotCandidateBefore(prefix_blk, prefix_blk.instructions.size(),
+                                                  head_pn->pattern, call_opts)) {
+      continue;
+    }
+
+    MipsHardRegSet slot_defs;
+    MipsHardRegSet slot_uses;
+    CollectHardRegDefsAndUses(slot_pn->pattern, gp64, fp64, &slot_defs, &slot_uses);
+    absl::btree_set<int> non_fixed_uses;
+    absl::btree_set<int> pure_read_uses;
+    for (int r = 1; r < kMipsFirstPseudoRegister; ++r) {
+      if (slot_uses.Test(r) && !is_fixed(r)) {
+        non_fixed_uses.insert(r);
+        if (!slot_defs.Test(r)) {
+          pure_read_uses.insert(r);
+        }
+      }
+    }
+    if (pure_read_uses.empty()) {
+      continue;
+    }
+
+    absl::btree_set<int> still_read_later;
+    absl::btree_set<int> redefined_before_read;
+    for (size_t j = site.head_idx + 1; j < blk.instructions.size(); ++j) {
+      auto jp = ParsePatternAndNotes(blk.instructions[j]);
+      if (!jp.ok() || jp->pattern.op == RtlOp::kNote || jp->pattern.op == RtlOp::kClobber) {
+        continue;
+      }
+      MipsHardRegSet jdefs;
+      MipsHardRegSet juses;
+      CollectHardRegDefsAndUses(jp->pattern, gp64, fp64, &jdefs, &juses);
+      for (int r : pure_read_uses) {
+        if (!redefined_before_read.contains(r) && juses.Test(r)) {
+          still_read_later.insert(r);
+        }
+        if (jdefs.Test(r)) {
+          redefined_before_read.insert(r);
+        }
+      }
+    }
+    if (still_read_later.empty() || num_zero <= non_fixed_uses.size() - still_read_later.size()) {
+      continue;
+    }
+
+    std::optional<size_t> last_needed_reader;
+    std::vector<RtlExpr> fwd_seen;
+    bool earlier_fwd_steal = false;
+    for (size_t j = site.head_idx + 1; j < blk.instructions.size(); ++j) {
+      auto jp = ParsePatternAndNotes(blk.instructions[j]);
+      if (!jp.ok()) {
+        break;
+      }
+      const RtlExpr& jpat = jp->pattern;
+      if (jpat.op == RtlOp::kNote || jpat.op == RtlOp::kUse || jpat.op == RtlOp::kClobber) {
+        continue;
+      }
+      if (IsAnyJumpOrReturnTopExpr(jpat) || jpat.op == RtlOp::kSequence) {
+        break;
+      }
+      const bool j_is_call = IsCallPattern(jpat);
+      if (!j_is_call && PatternsConflictForReorg(slot_pn->pattern, jpat)) {
+        break;
+      }
+      if (!j_is_call) {
+        MipsHardRegSet jdefs;
+        MipsHardRegSet juses;
+        CollectHardRegDefsAndUses(jpat, gp64, fp64, &jdefs, &juses);
+        for (int r : still_read_later) {
+          if (juses.Test(r)) {
+            last_needed_reader = j;
+            break;
+          }
+        }
+        if (ExprTouchesOnlyCalleeSavedNonMemRegs(jpat, mm, gp64, fp64) &&
+            IsEligibleForMipsDelaySlot(jpat, call_opts)) {
+          bool blocked = false;
+          for (const RtlExpr& prev_e : fwd_seen) {
+            if (PatternsConflictForReorg(prev_e, jpat)) {
+              blocked = true;
+              break;
+            }
+          }
+          if (!blocked) {
+            earlier_fwd_steal = true;
+            break;
+          }
+        }
+      }
+      fwd_seen.push_back(jpat);
+    }
+    if (earlier_fwd_steal || !last_needed_reader.has_value()) {
+      continue;
+    }
+
+    size_t insert_after = *last_needed_reader + 1;
+    for (const UnpackedDelaySlotSite& other : *sites) {
+      if (other.block_idx == site.block_idx && other.slot_idx <= *last_needed_reader &&
+          *last_needed_reader < other.head_idx && other.head_idx + 1 > insert_after) {
+        insert_after = other.head_idx + 1;
+      }
+    }
+    bool commute_ok = (insert_after <= blk.instructions.size());
+    for (size_t j = *last_needed_reader + 1; commute_ok && j < insert_after; ++j) {
+      auto jp = ParsePatternAndNotes(blk.instructions[j]);
+      if (!jp.ok() || IsAnyJumpOrReturnTopExpr(jp->pattern) ||
+          (!IsCallPattern(jp->pattern) &&
+           PatternsConflictForReorg(slot_pn->pattern, jp->pattern))) {
+        commute_ok = false;
+      }
+    }
+    if (!commute_ok || insert_after <= site.head_idx + 1) {
+      continue;
+    }
+
+    const size_t old_pos = site.slot_idx;
+    const size_t new_pos = insert_after - 1;
+    std::string moved_str = std::move(blk.instructions[old_pos]);
+    blk.instructions.erase(blk.instructions.begin() + static_cast<ptrdiff_t>(old_pos));
+    blk.instructions.insert(blk.instructions.begin() + static_cast<ptrdiff_t>(new_pos),
+                            std::move(moved_str));
     if (blk.rtl_insns.size() == blk.instructions.size()) {
-      std::swap(blk.rtl_insns[site.slot_idx - 1], blk.rtl_insns[site.slot_idx]);
+      RtlInsn moved_rtl = std::move(blk.rtl_insns[old_pos]);
+      blk.rtl_insns.erase(blk.rtl_insns.begin() + static_cast<ptrdiff_t>(old_pos));
+      blk.rtl_insns.insert(blk.rtl_insns.begin() + static_cast<ptrdiff_t>(new_pos),
+                           std::move(moved_rtl));
+    }
+    for (size_t oi = 0; oi < sites->size(); ++oi) {
+      UnpackedDelaySlotSite& other = (*sites)[oi];
+      if (other.block_idx != site.block_idx) {
+        continue;
+      }
+      if (oi == si) {
+        other.slot_idx = new_pos;
+        if (other.head_idx > old_pos && other.head_idx <= new_pos) {
+          --other.head_idx;
+        }
+        continue;
+      }
+      if (other.slot_idx > old_pos && other.slot_idx <= new_pos) {
+        --other.slot_idx;
+      }
+      if (other.head_idx > old_pos && other.head_idx <= new_pos) {
+        --other.head_idx;
+      }
     }
   }
 }
@@ -3148,7 +4264,25 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
 
   RtlControlFlowGraph out = dbr_simple_cfg_x;
   out.pass = RtlPassKind::kJump2;
+  // `core/rtl_sexpr_utils.cc:967-1073` + `flow.c:627-640`: restore implicit
+  // unreferenced `CODE_LABEL`s omitted on non-`kRtl` canonical CFGs before
+  // unpacking so `SynchronizeCanonicalLabels` and `InjectCfg` preserve empty,
+  // straight-line split, and unreachable post-barrier labeled blocks.
+  RestoreImplicitUnreferencedBlockLabels(&out,
+                                         /*include_unreachable_blocks=*/RunsDbrSchedule(profile));
   InvertSimpleJumpTargetStolenDelaySlots(&out, profile, gp64, fp64);
+  absl::btree_set<size_t> touched_blocks;
+  if (out.rpo_blocks.size() == dbr_simple_cfg_x.rpo_blocks.size()) {
+    for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
+      if (out.rpo_blocks[b].instructions != dbr_simple_cfg_x.rpo_blocks[b].instructions) {
+        touched_blocks.insert(b);
+      }
+    }
+  } else {
+    for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
+      touched_blocks.insert(b);
+    }
+  }
   std::vector<UnpackedDelaySlotSite> unpacked_sites;
 
   for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
@@ -3233,6 +4367,13 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
             InsertBlockAt(&out, b + 1, std::move(ft_blk));
             out.rpo_blocks[b + 2].has_label = true;
             out.rpo_blocks[b].successors = {b + 2, b + 1};
+            absl::btree_set<size_t> shifted_touched;
+            for (size_t tb : touched_blocks) {
+              shifted_touched.insert(tb > b ? tb + 1 : tb);
+            }
+            shifted_touched.insert(b);
+            shifted_touched.insert(b + 1);
+            touched_blocks = std::move(shifted_touched);
             inserted_optimize_skip_block = true;
             break;
           }
@@ -3240,6 +4381,8 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
               b + 1 < out.rpo_blocks.size()) {
             PrependInsnToBlockAfterLeadingLoopNotes(&out.rpo_blocks[b + 1],
                                                     slot_pat->ToGccPrintRtlString());
+            touched_blocks.insert(b);
+            touched_blocks.insert(b + 1);
             continue;
           }
         }
@@ -3259,13 +4402,17 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
             push_orig_fusage(i);
           }
           pending_fwd_splits[fwd_act->target_orig_idx].push_back(std::move(*fwd_act));
+          touched_blocks.insert(b);
           continue;
         }
       }
 
-      const size_t slot_insert_pos =
-          ComputeSimpleDelaySlotUnpackPos(out, b, is_last_insn, head_sub, *head_pat, *slot_pat,
-                                          new_insns, profile, flags, mm, gp64, fp64);
+      touched_blocks.insert(b);
+
+      bool pin_before_first_active = false;
+      const size_t slot_insert_pos = ComputeSimpleDelaySlotUnpackPos(
+          out, b, is_last_insn, head_sub, *head_pat, *slot_pat, new_insns, profile, flags, mm, gp64,
+          fp64, &pin_before_first_active);
       for (UnpackedDelaySlotSite& prev_site : block_sites) {
         if (prev_site.slot_idx >= slot_insert_pos) {
           ++prev_site.slot_idx;
@@ -3296,6 +4443,7 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
             .head_idx = head_insert_pos,
             .orig_block_size = 0,
             .head_is_call = (head_sub.op == RtlOp::kCallInsn),
+            .pin_before_first_active = pin_before_first_active,
         });
       }
     }
@@ -3322,18 +4470,14 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
   if (out.sideband.epilogue_delay_pattern.has_value() &&
       !out.sideband.epilogue_delay_pattern->empty() && !out.rpo_blocks.empty()) {
     auto ep_pn = ParsePatternAndNotes(*out.sideband.epilogue_delay_pattern);
+    // Exact GCC 2.7.2 `ELIGIBLE_FOR_EPILOGUE_DELAY` (`config/mips/mips.h:2047-2050`,
+    // `mips.md:79-82, 130-133`, `mips.c:4328-4363`, `mips.h:1203-1210, 1327-1328`):
+    // `get_attr_dslot == DSLOT_NO && get_attr_length == 1 && !epilogue_reg_mentioned_p`.
+    const MipsDelaySlotOptions ep_opts = MakeMipsDelaySlotOptions(
+        profile, MipsDelaySlotKind::kJump, MipsDelaySlotAnnulMode::kNormal, gp64, fp64);
     bool eligible_epilogue_delay =
-        ep_pn.ok() && ep_pn->pattern.op != RtlOp::kSequence && ep_pn->pattern.op != RtlOp::kNote &&
-        ep_pn->pattern.op != RtlOp::kUse && ep_pn->pattern.op != RtlOp::kClobber &&
-        !IsAnyJumpOrReturnTopExpr(ep_pn->pattern) && !IsCallPattern(ep_pn->pattern);
+        ep_pn.ok() && IsEligibleForMipsDelaySlot(ep_pn->pattern, ep_opts);
     if (eligible_epilogue_delay) {
-      if (ep_pn->pattern.IsSet() && ep_pn->pattern.SetSrc().op == RtlOp::kMem) {
-        eligible_epilogue_delay = false;
-      }
-      const absl::btree_set<int> saved_gprs(out.sideband.saved_gpr_regnos.begin(),
-                                            out.sideband.saved_gpr_regnos.end());
-      const absl::btree_set<int> saved_fprs(out.sideband.saved_fpr_regnos.begin(),
-                                            out.sideband.saved_fpr_regnos.end());
       ep_pn->pattern.Visit([&](const RtlExpr& n) {
         if (!eligible_epilogue_delay || !n.IsHardReg() || n.IsArgPointerReg()) {
           return;
@@ -3341,8 +4485,10 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
         const int r = n.RegNo();
         const int span = std::max(1, MipsHardRegNregs(r, n.mode, gp64, fp64));
         for (int w = r; w < r + span && w < kMipsFirstPseudoRegister; ++w) {
-          if (w == 29 || w == 31 || (w == 30 && out.sideband.frame_pointer_needed) ||
-              saved_gprs.contains(w) || saved_fprs.contains(w)) {
+          const bool is_callee_saved = (w >= 16 && w <= 23) || w == 30 || (w >= 52 && w <= 63);
+          const bool is_large_frame_temp =
+              (w == 12 || w == 13) && out.sideband.frame_size_bytes >= 32768;
+          if (w == 29 || is_callee_saved || is_large_frame_temp) {
             eligible_epilogue_delay = false;
             return;
           }
@@ -3388,6 +4534,7 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
       }
       out.sideband.epilogue_delay_pattern.reset();
       unpacked_epilogue_delay_idx = insert_pos;
+      touched_blocks.insert(exit_block_idx);
     }
   }
 
@@ -3399,6 +4546,9 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
     const std::vector<RtlInsn> prev_rtl = out.rpo_blocks[b].rtl_insns;
     const bool folded_di_subreg =
         !gp64 && TryFoldAdjacentDiSubregCopyPairInBlock(&out.rpo_blocks[b].instructions);
+    if (folded_di_subreg) {
+      touched_blocks.insert(b);
+    }
     out.rpo_blocks[b].SyncRtlInsnsFromInstructions();
     if (!folded_di_subreg) {
       for (size_t k = 0; k < prev_rtl.size() && k < out.rpo_blocks[b].rtl_insns.size(); ++k) {
@@ -3432,11 +4582,91 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
       CollectFallthroughRelaxedZeroDeadInsns(out);
   RecomputePostReloadLiveAtStart(&out, profile);
   HoistDelaySlotSplitDiAddSubInsns(&out, &unpacked_sites, profile, flags, gp64, fp64);
-  RecombineReorgSplitIdioms(&out, profile, unpacked_epilogue_delay_idx);
+  std::vector<std::pair<RtlExpr, RtlExpr>> saved_site_patterns(unpacked_sites.size());
+  std::vector<bool> has_saved_site_patterns(unpacked_sites.size(), false);
+  for (size_t si = 0; si < unpacked_sites.size(); ++si) {
+    const UnpackedDelaySlotSite& site = unpacked_sites[si];
+    if (site.block_idx < out.rpo_blocks.size() &&
+        out.rpo_blocks[site.block_idx].instructions.size() == site.orig_block_size &&
+        site.slot_idx < site.head_idx && site.head_idx < site.orig_block_size) {
+      auto sp = ParsePatternAndNotes(out.rpo_blocks[site.block_idx].instructions[site.slot_idx]);
+      auto hp = ParsePatternAndNotes(out.rpo_blocks[site.block_idx].instructions[site.head_idx]);
+      if (sp.ok() && hp.ok()) {
+        saved_site_patterns[si] = {std::move(sp->pattern), std::move(hp->pattern)};
+        has_saved_site_patterns[si] = true;
+      }
+    }
+  }
+  const bool recombined_bare_si =
+      RecombineReorgSplitIdioms(&out, profile, unpacked_epilogue_delay_idx, &touched_blocks);
+  // `RecombineReorgSplitIdioms` may fold multi-insn idioms or splice invisible
+  // `REG_LIBCALL` `(clobber (reg:DI ...))` markers anywhere in a block (before,
+  // after, or both sides of an unpacked delay-slot site, including balanced
+  // `delta == 0` edits). Remap each site against `saved_site_patterns` in order:
+  // unchanged indices, uniform `delta`-shifted indices, or a unique gap-preserving
+  // match; invalidate (`orig_block_size = 0`) if no unique match exists.
+  for (size_t si = 0; si < unpacked_sites.size(); ++si) {
+    if (!has_saved_site_patterns[si]) continue;
+    UnpackedDelaySlotSite& site = unpacked_sites[si];
+    const auto& blk_insns = out.rpo_blocks[site.block_idx].instructions;
+    auto matches_pair = [&](size_t s_idx, size_t h_idx) -> bool {
+      if (s_idx >= h_idx || h_idx >= blk_insns.size()) return false;
+      auto sp = ParsePatternAndNotes(blk_insns[s_idx]);
+      auto hp = ParsePatternAndNotes(blk_insns[h_idx]);
+      return sp.ok() && hp.ok() && sp->pattern == saved_site_patterns[si].first &&
+             hp->pattern == saved_site_patterns[si].second;
+    };
+    if (matches_pair(site.slot_idx, site.head_idx)) {
+      site.orig_block_size = blk_insns.size();
+      continue;
+    }
+    const ptrdiff_t delta =
+        static_cast<ptrdiff_t>(blk_insns.size()) - static_cast<ptrdiff_t>(site.orig_block_size);
+    const ptrdiff_t new_slot = static_cast<ptrdiff_t>(site.slot_idx) + delta;
+    const ptrdiff_t new_head = static_cast<ptrdiff_t>(site.head_idx) + delta;
+    if (new_slot >= 0 && new_head > new_slot &&
+        matches_pair(static_cast<size_t>(new_slot), static_cast<size_t>(new_head))) {
+      site.slot_idx = static_cast<size_t>(new_slot);
+      site.head_idx = static_cast<size_t>(new_head);
+      site.orig_block_size = blk_insns.size();
+      continue;
+    }
+    const size_t gap = site.head_idx - site.slot_idx;
+    size_t match_count = 0;
+    size_t unique_ns = 0;
+    for (size_t ns = 0; ns + gap < blk_insns.size(); ++ns) {
+      if (matches_pair(ns, ns + gap)) {
+        unique_ns = ns;
+        if (++match_count > 1) break;
+      }
+    }
+    if (match_count == 1) {
+      site.slot_idx = unique_ns;
+      site.head_idx = unique_ns + gap;
+      site.orig_block_size = blk_insns.size();
+    } else {
+      site.orig_block_size = 0;
+    }
+  }
+  SinkForwardStolenCallDelaySlotsForDeadNotes(&out, &unpacked_sites, profile, mm, gp64, fp64);
   ResolvePostReloadConstZeroRegDeadNotes(&out, profile);
   RestoreFallthroughRelaxedZeroDeadInsns(&out, preserved_ft_zero_dead);
   if (flags.RunsSched1() || flags.RunsSched2()) {
-    SelectSchedAchievableDelaySlotPositions(&out, unpacked_sites, profile, flags, mm, gp64, fp64);
+    const bool moved_delay_slot = SelectSchedAchievableDelaySlotPositions(
+        &out, unpacked_sites, profile, flags, mm, gp64, fp64);
+    if (flags.RunsSched2() && !gp64 && !touched_blocks.empty()) {
+      // Mirrors `optabs.c:2487-2523`, `final.c:1548-1550`, `sched.c:2373-2704`:
+      // align invisible `CLOBBER`/`USE` markers on blocks touched by Stage 1
+      // after delay-slot positioning, matching the exact Gate-3 alignment contract.
+      RealignNoConflictClobbersForSched2(&out, gp64, fp64, &profile, &touched_blocks);
+    }
+    if (recombined_bare_si && moved_delay_slot) {
+      // `RecombineReorgSplitIdioms` ran `SynthesizePostReloadMemRegEquivNotes`
+      // after unpacking `SEQUENCE`s but before `SelectSchedAchievableDelaySlotPositions`
+      // repositioned delay slots and transferred `REG_DEAD` onto stores. Re-synthesize
+      // now against the finalized post-delay-slot order (`local-alloc.c:990-1000`).
+      SynthesizePostReloadMemRegEquivNotes(&out, profile);
+    }
     if (flags.RunsSched1()) {
       // Re-canonicalize `REG_DEAD`/`REG_UNUSED` order after resolving delay-slot
       // `(const_int 0)` datums when `sched1` (`sched.c:2779-3018, 3573`) produced
@@ -3445,7 +4675,7 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
                                        /*reload_completed=*/true);
     }
   } else if (flags.opt_level > 0) {
-    ReorderO1JumpInputReloads(&out, unpacked_sites, profile, gp64, fp64);
+    ReorderO1JumpDelaySlots(&out, unpacked_sites, profile, gp64, fp64);
   }
 
   const auto final_preds = BuildPredecessors(out);

@@ -117,6 +117,12 @@ void InitLocalPseudoClassesAndTargets(
         (m_it != pseudo_modes.end()) ? m_it->second : RegModeInfo{RtlMachineMode::kSi, ""};
     if (IsFpCcMode(pmode)) {
       (*pref_class)[p] = MipsRegClass::kStRegs;
+    } else if (!pseudo_summaries.at(p).has_regclass_insn_ref) {
+      const int nwords = PseudoRegnoSize(pmode, mips_cfg);
+      (*pref_class)[p] = (nwords <= 1)
+                             ? MipsRegClass::kStRegs
+                             : (nwords <= 2 ? MipsRegClass::kMdRegs : MipsRegClass::kFpRegs);
+      (*alt_class)[p] = MipsRegClass::kNoRegs;
     } else if (auto fc_it = float_pseudo_reg_classes.find(p);
                fc_it != float_pseudo_reg_classes.end()) {
       (*pref_class)[p] = fc_it->second.pref_class;
@@ -728,8 +734,12 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     if (born_idx < 0 || born_idx > dead_idx) {
       return -1;
     }
-    HardRegSet used =
-        (accept_call_clobbered || m.qtys[q].calls_crossed == 0) ? m.fixed_regs : m.call_used_regs;
+    // Mirrors `local-alloc.c:2101-2106` (`find_free_reg`): `accept_call_clobbered`
+    // uses `call_fixed_reg_set`, non-call-crossing uses `fixed_reg_set`, otherwise
+    // `call_used_reg_set`.
+    HardRegSet used = accept_call_clobbered
+                          ? m.call_fixed_regs
+                          : (m.qtys[q].calls_crossed == 0 ? m.fixed_regs : m.call_used_regs);
     const int hi_idx = std::min(dead_idx, static_cast<int>(regs_live_at.size()));
     for (int ins = born_idx; ins < hi_idx; ++ins) {
       used.Ior(regs_live_at[ins]);
@@ -1000,6 +1010,7 @@ std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
   };
   st.model.mips_cfg = mips_cfg;
   st.model.fixed_regs = FixedRegSet(mips_cfg);
+  st.model.call_fixed_regs = CallFixedRegSet(mips_cfg);
   st.model.call_used_regs = call_used;
   st.model.eligible_pseudos = std::move(eligible_pseudos);
   st.model.reg_offset.assign(max_regno, 0);

@@ -161,33 +161,327 @@ bool BlockLiveInContains(const RtlControlFlowGraph& cfg, size_t b, int regno) {
   return it != cfg.sideband.basic_block_live_at_start.end() && it->second.contains(regno);
 }
 
-bool IsPrologueSetupInsn(const RtlExpr& pat) {
-  int saved_reg = -1;
-  int64_t sp_off = 0;
-  if (IsPrologueStackRegSave(pat, &saved_reg, &sp_off)) {
-    return true;
-  }
-  if (!pat.IsSet() || !pat.SetDest().IsHardReg()) {
+bool IsCalleeSavedPrologueReg(int regno) {
+  return (regno >= 16 && regno <= 23) || regno == 30 || regno == 31 || (regno >= 52 && regno <= 63);
+}
+
+bool MatchTempConstLoadOrIorLo(const RtlExpr& pat, int temp_regno, bool* is_ior_lo,
+                               int64_t* out_val) {
+  if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != temp_regno ||
+      pat.SetDest().flags.integrated) {
     return false;
   }
-  const int dst = pat.SetDest().RegNo();
   const RtlExpr& src = pat.SetSrc();
-  if (dst == 29 && src.op == RtlOp::kPlus && src.children.size() == 2 &&
-      src.children[0].IsHardReg() && src.children[0].RegNo() == 29 &&
-      src.children[1].IsConstInt() && src.children[1].int_val < 0) {
+  if (src.IsConstInt()) {
+    *is_ior_lo = false;
+    *out_val = src.int_val;
     return true;
   }
-  return dst == 30 && src.IsHardReg() && src.RegNo() == 29;
+  if ((src.op == RtlOp::kIor || src.op == RtlOp::kPlus) && src.mode == RtlMachineMode::kSi &&
+      src.children.size() == 2 && src.children[0].IsHardReg() &&
+      !src.children[0].IsArgPointerReg() && src.children[0].RegNo() == 0 &&
+      src.children[1].IsConstInt()) {
+    *is_ior_lo = false;
+    *out_val = src.children[1].int_val;
+    return true;
+  }
+  if (src.op == RtlOp::kIor && src.children.size() == 2 && src.children[0].IsHardReg() &&
+      src.children[0].RegNo() == temp_regno && src.children[1].IsConstInt() &&
+      src.children[1].int_val > 0 && src.children[1].int_val <= 0xffff) {
+    *is_ior_lo = true;
+    *out_val = src.children[1].int_val;
+    return true;
+  }
+  return false;
+}
+
+bool IsLargePrologueSpDecrement(const RtlExpr& pat) {
+  return pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().RegNo() == 29 &&
+         pat.SetSrc().op == RtlOp::kMinus && pat.SetSrc().children.size() == 2 &&
+         pat.SetSrc().children[0].IsHardReg() && pat.SetSrc().children[0].RegNo() == 29 &&
+         pat.SetSrc().children[1].IsHardReg() && pat.SetSrc().children[1].RegNo() == 12;
+}
+
+bool IsLargePrologueT5BaseAdd(const RtlExpr& pat, bool has_t4, bool has_t5_const,
+                              bool* used_t5_const) {
+  if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != 13 ||
+      pat.SetSrc().op != RtlOp::kPlus || pat.SetSrc().children.size() != 2 ||
+      !pat.SetSrc().children[0].IsHardReg() || !pat.SetSrc().children[1].IsHardReg()) {
+    return false;
+  }
+  const int r0 = pat.SetSrc().children[0].RegNo();
+  const int r1 = pat.SetSrc().children[1].RegNo();
+  if (has_t4 && ((r0 == 12 && r1 == 29) || (r0 == 29 && r1 == 12))) {
+    *used_t5_const = false;
+    return true;
+  }
+  if (has_t5_const && ((r0 == 13 && r1 == 29) || (r0 == 29 && r1 == 13))) {
+    *used_t5_const = true;
+    return true;
+  }
+  return false;
+}
+
+bool IsPrologueT5CalleeSaveStore(const RtlExpr& pat, int* out_saved_reg) {
+  if (!pat.IsSet() || pat.SetDest().op != RtlOp::kMem || pat.SetDest().children.empty() ||
+      pat.SetDest().flags.volatil || !pat.SetSrc().IsHardReg() ||
+      !IsCalleeSavedPrologueReg(pat.SetSrc().RegNo())) {
+    return false;
+  }
+  const RtlExpr& addr = pat.SetDest().children[0];
+  if (addr.IsHardReg() && addr.RegNo() == 13) {
+    *out_saved_reg = pat.SetSrc().RegNo();
+    return true;
+  }
+  if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+      addr.children[0].RegNo() == 13 && addr.children[1].IsConstInt()) {
+    *out_saved_reg = pat.SetSrc().RegNo();
+    return true;
+  }
+  return false;
+}
+
+int PrologueHardRegSpan(RtlMachineMode mode) {
+  return (mode == RtlMachineMode::kDf || mode == RtlMachineMode::kDi) ? 2 : 1;
+}
+
+void CollectPatternHardRegWrites(const RtlExpr& pat, absl::btree_set<int>* out_written) {
+  auto record_dst = [&](const RtlExpr& raw_dst) {
+    const RtlExpr* dst = &raw_dst;
+    while ((dst->op == RtlOp::kSubreg || dst->op == RtlOp::kStrictLowPart ||
+            dst->op == RtlOp::kZeroExtract || dst->op == RtlOp::kSignExtract) &&
+           !dst->children.empty()) {
+      dst = &dst->children[0];
+    }
+    if (!dst->IsHardReg()) {
+      return;
+    }
+    const int base = dst->RegNo();
+    const int span = PrologueHardRegSpan(dst->mode);
+    for (int k = 0; k < span && base + k < kFirstPseudoRegister; ++k) {
+      out_written->insert(base + k);
+    }
+  };
+  auto visit_elem = [&](const RtlExpr& elem) {
+    if (elem.IsSet()) {
+      record_dst(elem.SetDest());
+    } else if (elem.op == RtlOp::kClobber && !elem.children.empty()) {
+      record_dst(elem.children[0]);
+    }
+  };
+  if (pat.op == RtlOp::kParallel) {
+    for (const RtlExpr& ch : pat.children) {
+      visit_elem(ch);
+    }
+  } else {
+    visit_elem(pat);
+  }
+}
+
+bool IsSmallPrologueSpDecrement(const RtlExpr& pat) {
+  // Mirrors `config/mips/mips.c:5037-5041` and `config/mips/mips.md:602-621`:
+  // small-frame SP decrements appear as `(plus sp -N)` or `(minus sp +N)`.
+  if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != 29) {
+    return false;
+  }
+  const RtlExpr& src = pat.SetSrc();
+  if (src.children.size() != 2 || !src.children[0].IsHardReg() || src.children[0].RegNo() != 29 ||
+      !src.children[1].IsConstInt()) {
+    return false;
+  }
+  return (src.op == RtlOp::kPlus && src.children[1].int_val < 0) ||
+         (src.op == RtlOp::kMinus && src.children[1].int_val > 0);
+}
+
+// Identifies both contiguous and `sched2`-interleaved MIPS prologue instructions
+// in block 0 (`config/mips/mips.c:4614-4821, 5022-5053`: small `sp -= imm` or
+// large `$12 = tsize; sp -= $12`, `$13` save-base setup, callee-saved stores,
+// and `$fp = $sp`). `$12` / `$13` setup insns are committed only when actually
+// consumed by `sp -= $12` or a `$13`-based callee-saved store, and body stores
+// or writes to non-callee-saved / already-mutated / already-saved registers are
+// never misclassified as prologue.
+absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
+    const std::vector<RtlPatternAndNotes>& b0_parsed) {
+  absl::btree_set<size_t> prologue_indices;
+  absl::btree_set<int> body_writes;
+  absl::btree_set<int> saved_regs;
+  bool saw_sp_dec = false;
+  bool saw_fp_setup = false;
+  bool is_large_frame = false;
+  bool has_t4 = false;
+  int64_t t4_val = 0;
+  std::vector<size_t> pending_t4;
+  bool has_t5_const = false;
+  int64_t t5_val = 0;
+  std::vector<size_t> pending_t5_const;
+  bool has_t5_base = false;
+  std::vector<size_t> pending_t5_setup;
+
+  auto can_record_prologue_save = [&](const RtlExpr& pat, int saved_reg) -> bool {
+    if (!IsCalleeSavedPrologueReg(saved_reg) || !pat.IsSet() || pat.SetDest().flags.volatil) {
+      return false;
+    }
+    const int span = PrologueHardRegSpan(pat.SetSrc().mode);
+    for (int k = 0; k < span; ++k) {
+      if (body_writes.contains(saved_reg + k) || saved_regs.contains(saved_reg + k)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto mark_prologue_save = [&](const RtlExpr& pat, int saved_reg) {
+    const int span = PrologueHardRegSpan(pat.SetSrc().mode);
+    for (int k = 0; k < span; ++k) {
+      saved_regs.insert(saved_reg + k);
+    }
+  };
+
+  for (size_t i = 0; i < b0_parsed.size(); ++i) {
+    const RtlExpr& pat = b0_parsed[i].pattern;
+    if (pat.op == RtlOp::kNote) {
+      continue;
+    }
+    if (IsAnyJumpOrReturnTopExpr(pat) || IsCallPattern(pat)) {
+      break;
+    }
+    if (!saw_sp_dec) {
+      if (IsSmallPrologueSpDecrement(pat)) {
+        saw_sp_dec = true;
+        prologue_indices.insert(i);
+        continue;
+      }
+      if (has_t4 && IsLargePrologueSpDecrement(pat)) {
+        saw_sp_dec = true;
+        is_large_frame = true;
+        for (size_t idx : pending_t4) {
+          prologue_indices.insert(idx);
+        }
+        pending_t4.clear();
+        prologue_indices.insert(i);
+        continue;
+      }
+      bool is_ior_lo = false;
+      int64_t imm = 0;
+      if (MatchTempConstLoadOrIorLo(pat, /*temp_regno=*/12, &is_ior_lo, &imm)) {
+        if (!is_ior_lo && imm >= 32768) {
+          has_t4 = true;
+          t4_val = imm;
+          pending_t4 = {i};
+        } else if (is_ior_lo && has_t4 && pending_t4.size() == 1 &&
+                   (static_cast<uint32_t>(t4_val) & 0xffffu) == 0u) {
+          t4_val = static_cast<int32_t>(static_cast<uint32_t>(t4_val) | static_cast<uint32_t>(imm));
+          pending_t4.push_back(i);
+        } else {
+          has_t4 = false;
+          pending_t4.clear();
+          body_writes.insert(12);
+        }
+        continue;
+      }
+      absl::btree_set<int> insn_writes;
+      CollectPatternHardRegWrites(pat, &insn_writes);
+      if (insn_writes.contains(12)) {
+        has_t4 = false;
+        pending_t4.clear();
+      }
+      body_writes.insert(insn_writes.begin(), insn_writes.end());
+      continue;
+    }
+
+    int saved_reg = -1;
+    int64_t sp_off = 0;
+    if (IsPrologueStackRegSave(pat, &saved_reg, &sp_off) &&
+        can_record_prologue_save(pat, saved_reg)) {
+      mark_prologue_save(pat, saved_reg);
+      prologue_indices.insert(i);
+      continue;
+    }
+    if (!saw_fp_setup && !body_writes.contains(30) && pat.IsSet() && pat.SetDest().IsHardReg() &&
+        pat.SetDest().RegNo() == 30 && pat.SetSrc().IsHardReg() && pat.SetSrc().RegNo() == 29) {
+      saw_fp_setup = true;
+      prologue_indices.insert(i);
+      continue;
+    }
+    if (is_large_frame) {
+      bool is_ior_lo = false;
+      int64_t imm = 0;
+      if (MatchTempConstLoadOrIorLo(pat, /*temp_regno=*/13, &is_ior_lo, &imm)) {
+        if (!is_ior_lo && imm >= 32768) {
+          has_t5_const = true;
+          t5_val = imm;
+          has_t5_base = false;
+          pending_t5_setup.clear();
+          pending_t5_const = {i};
+        } else if (is_ior_lo && has_t5_const && pending_t5_const.size() == 1 &&
+                   (static_cast<uint32_t>(t5_val) & 0xffffu) == 0u) {
+          t5_val = static_cast<int32_t>(static_cast<uint32_t>(t5_val) | static_cast<uint32_t>(imm));
+          pending_t5_const.push_back(i);
+        } else {
+          has_t5_const = false;
+          has_t5_base = false;
+          pending_t5_const.clear();
+          pending_t5_setup.clear();
+          body_writes.insert(13);
+        }
+        continue;
+      }
+      bool used_t5_const = false;
+      if (IsLargePrologueT5BaseAdd(pat, has_t4, has_t5_const, &used_t5_const)) {
+        has_t5_base = true;
+        pending_t5_setup.clear();
+        if (used_t5_const) {
+          pending_t5_setup = pending_t5_const;
+          pending_t5_const.clear();
+          has_t5_const = false;
+        }
+        pending_t5_setup.push_back(i);
+        continue;
+      }
+      int t5_saved_reg = -1;
+      if (has_t5_base && IsPrologueT5CalleeSaveStore(pat, &t5_saved_reg) &&
+          can_record_prologue_save(pat, t5_saved_reg)) {
+        for (size_t idx : pending_t5_setup) {
+          prologue_indices.insert(idx);
+        }
+        pending_t5_setup.clear();
+        mark_prologue_save(pat, t5_saved_reg);
+        prologue_indices.insert(i);
+        continue;
+      }
+    }
+    absl::btree_set<int> insn_writes;
+    CollectPatternHardRegWrites(pat, &insn_writes);
+    if (insn_writes.contains(29)) {
+      break;
+    }
+    if (insn_writes.contains(12)) {
+      has_t4 = false;
+    }
+    if (insn_writes.contains(13)) {
+      has_t5_const = false;
+      has_t5_base = false;
+      pending_t5_const.clear();
+      pending_t5_setup.clear();
+    }
+    body_writes.insert(insn_writes.begin(), insn_writes.end());
+  }
+  return prologue_indices;
 }
 
 std::optional<size_t> FindEntryBodyInsertPos(const RtlBasicBlock& b0) {
-  size_t insert_pos = 0;
-  for (size_t i = 0; i < b0.instructions.size(); ++i) {
-    auto parsed = ParsePatternAndNotes(b0.instructions[i]);
-    if (!parsed.ok()) {
+  std::vector<RtlPatternAndNotes> parsed;
+  parsed.reserve(b0.instructions.size());
+  for (const std::string& insn : b0.instructions) {
+    auto p = ParsePatternAndNotes(insn);
+    if (!p.ok()) {
       return std::nullopt;
     }
-    if (parsed->pattern.op == RtlOp::kNote || IsPrologueSetupInsn(parsed->pattern)) {
+    parsed.push_back(std::move(*p));
+  }
+  const absl::btree_set<size_t> prologue_indices = CollectBlock0PrologueInsnIndices(parsed);
+  size_t insert_pos = 0;
+  for (size_t i = 0; i < parsed.size(); ++i) {
+    if (parsed[i].pattern.op == RtlOp::kNote || prologue_indices.contains(i)) {
       insert_pos = i + 1;
       continue;
     }
@@ -2230,16 +2524,24 @@ bool VerifySched1MutatedArgSafeUnderLocalAlloc(const ParsedCfgContext& ctx,
   RtlControlFlowGraph base_probe = cfg;
   LiftEntryArgWebToPseudo(ctx, info, b0_pos, /*b0_needs_new_preheader=*/false, p_arg, &base_probe);
 
+  const absl::btree_set<size_t> b0_prologue_indices =
+      ctx.parsed.empty() ? absl::btree_set<size_t>{}
+                         : CollectBlock0PrologueInsnIndices(ctx.parsed[0]);
+
   for (size_t b = 0; b < n; ++b) {
     if (!info.live_web[b]) {
       continue;
     }
-    const size_t start_shift = (b == 0) ? 1 : 0;
     // Collect block-local single-block hard-reg writes in `arg_hr`'s class
-    // during `W_arg`'s live prefix in block `b`.
+    // during `W_arg`'s live prefix in block `b`. Skip block-0 prologue setup
+    // insns (`toplev.c:3103`, `config/mips/mips.c:4614-4821`), which do not
+    // exist during `local_alloc` (`toplev.c:3057`).
     bool cur_live = true;
     absl::btree_set<int> checked_local_hrs;
     for (size_t i = 0; i < ctx.parsed[b].size() && cur_live; ++i) {
+      if (b == 0 && b0_prologue_indices.contains(i)) {
+        continue;
+      }
       const RtlPatternAndNotes& pn = ctx.parsed[b][i];
       const InsnHardRegSummary& s = ctx.sums[b][i];
       const int integrated_dst = (pn.pattern.IsSet() && pn.pattern.SetDest().IsHardReg() &&
@@ -2272,10 +2574,14 @@ bool VerifySched1MutatedArgSafeUnderLocalAlloc(const ParsedCfgContext& ctx,
         const int p_loc = kProbePseudoBase + 1;
         RtlControlFlowGraph loc_probe = base_probe;
         for (size_t k = 0; k < ctx.parsed[b].size(); ++k) {
-          auto kp = ParsePatternAndNotes(loc_probe.rpo_blocks[b].instructions[k + start_shift]);
+          if (b == 0 && b0_prologue_indices.contains(k)) {
+            continue;
+          }
+          const size_t probe_idx = (b == 0 && k >= b0_pos) ? (k + 1) : k;
+          auto kp = ParsePatternAndNotes(loc_probe.rpo_blocks[b].instructions[probe_idx]);
           if (kp.ok()) {
             RewriteHardRegInInsn(&*kp, hr, p_loc, /*skip_integrated=*/true);
-            ReplaceBlockInsnString(&loc_probe.rpo_blocks[b], k + start_shift, *kp);
+            ReplaceBlockInsnString(&loc_probe.rpo_blocks[b], probe_idx, *kp);
           }
         }
         loc_probe.rpo_blocks[b].SyncRtlInsnsFromInstructions();
@@ -2318,6 +2624,145 @@ struct ArgSelfMoveRestorePlan {
   std::vector<RestoredB0Arg> b0_restored_args;
   std::vector<std::tuple<size_t, int, RtlMachineMode>> preheader_restored_args;
 };
+
+// Mirrors `function.c:3803-3835` (`assign_parms`), `caller-save.c:261-340,
+// 349-509, 646-770`, and `sched.c:4803-4821`: when an incoming register
+// argument in `B0` is caller-saved to a stack slot before the first `CALL_INSN`
+// without prior redefinition and restored into the same hard register after the
+// call (with no `REG_DEAD (mem ...)` spill-slot note), `assign_parms` emitted a
+// leading `(set (reg:M arg_hr) (reg:M arg_hr)) (REG_DEAD (reg:M arg_hr))` copy
+// that post-reload `sched2`/`jump2` deleted.
+bool VerifyCallerSavedEntryArgSelfMove(const ParsedCfgContext& ctx, const EntryArgWebInfo& info,
+                                       size_t b0_pos) {
+  if (!ctx.flags.flag_caller_saves || info.written_in_web || !info.crosses_call) {
+    return false;
+  }
+  const int arg_bytes = ModeByteSize({info.arg_mode, ""});
+  if (arg_bytes <= 0) return false;
+  const int base_reg = ctx.cfg->sideband.frame_pointer_needed ? 30 : 29;
+  auto extract_base_mem = [&](const RtlExpr& mem, int64_t* out_off, int64_t* out_bytes) -> bool {
+    if (mem.op != RtlOp::kMem || mem.children.size() != 1 || mem.flags.volatil ||
+        mem.flags.in_struct || mem.flags.unchanging) {
+      return false;
+    }
+    const int bytes = ModeByteSize({mem.mode, mem.raw_mode});
+    if (bytes <= 0) return false;
+    const RtlExpr& addr = mem.children[0];
+    if (addr.IsHardReg() && !addr.IsArgPointerReg() && addr.RegNo() == base_reg) {
+      *out_off = 0;
+      *out_bytes = bytes;
+      return true;
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+        !addr.children[0].IsArgPointerReg() && addr.children[0].RegNo() == base_reg &&
+        addr.children[1].IsConstInt() && addr.children[1].int_val >= 0) {
+      *out_off = addr.children[1].int_val;
+      *out_bytes = bytes;
+      return true;
+    }
+    return false;
+  };
+  auto has_any_reg_note_kind = [](const RtlPatternAndNotes& pn, bool reject_dead) {
+    return std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& n) {
+      return n.kind == RtlMachineMode::kRegEquiv || n.kind == RtlMachineMode::kRegEqual ||
+             (reject_dead && n.kind == RtlMachineMode::kRegDead);
+    });
+  };
+  auto has_arg_span_reg_dead = [&](const RtlPatternAndNotes& pn) {
+    for (int w = 0; w < info.span; ++w) {
+      if (HasRegDeadForRegno(pn, info.arg_hr + w)) return true;
+    }
+    return false;
+  };
+  const auto& b0 = ctx.parsed[0];
+  const auto& s0 = ctx.sums[0];
+  std::optional<int64_t> save_off;
+  size_t save_idx = b0.size();
+  size_t call_idx = b0.size();
+  for (size_t i = b0_pos; i < b0.size(); ++i) {
+    if (s0[i].is_call) {
+      call_idx = i;
+      break;
+    }
+    if (HardRegSetIntersectsSpan(s0[i].written_regs, info.arg_hr, info.span) ||
+        has_arg_span_reg_dead(b0[i])) {
+      return false;
+    }
+    const RtlExpr& pat = b0[i].pattern;
+    int64_t off = 0, mbytes = 0;
+    if (pat.IsSet() && pat.SetSrc().IsHardReg() && !pat.SetSrc().flags.integrated &&
+        pat.SetSrc().RegNo() == info.arg_hr && pat.SetSrc().mode == info.arg_mode &&
+        pat.SetDest().mode == info.arg_mode && extract_base_mem(pat.SetDest(), &off, &mbytes) &&
+        !has_any_reg_note_kind(b0[i], true)) {
+      save_off = off;
+      save_idx = i;
+    }
+  }
+  if (!save_off.has_value() || call_idx >= b0.size()) return false;
+  auto overlaps_save_slot = [&](int64_t moff, int64_t mbytes) {
+    return moff < *save_off + arg_bytes && *save_off < moff + mbytes;
+  };
+  auto insn_writes_overlapping_save_slot = [&](const RtlExpr& pat) {
+    auto check_set = [&](const RtlExpr& elem) {
+      int64_t moff = 0, mbytes = 0;
+      return elem.IsSet() && extract_base_mem(elem.SetDest(), &moff, &mbytes) &&
+             overlaps_save_slot(moff, mbytes);
+    };
+    if (pat.op == RtlOp::kParallel) {
+      return std::any_of(pat.children.begin(), pat.children.end(), check_set);
+    }
+    return check_set(pat);
+  };
+  // Reject spill slots carrying `(REG_DEAD (mem ...))` overlapping the save slot
+  // in any block of the CFG.
+  for (size_t b = 0; b < ctx.parsed.size(); ++b) {
+    const size_t start_i = (b == 0) ? b0_pos : 0;
+    for (size_t i = start_i; i < ctx.parsed[b].size(); ++i) {
+      for (const RtlRegNote& n : ctx.parsed[b][i].reg_notes) {
+        int64_t doff = 0, dbytes = 0;
+        if (n.kind == RtlMachineMode::kRegDead && extract_base_mem(n.datum, &doff, &dbytes) &&
+            overlaps_save_slot(doff, dbytes)) {
+          return false;
+        }
+      }
+    }
+  }
+  for (size_t i = save_idx + 1; i < call_idx; ++i) {
+    if (insn_writes_overlapping_save_slot(b0[i].pattern)) return false;
+  }
+  for (size_t j = call_idx + 1; j < b0.size(); ++j) {
+    if (s0[j].is_call) continue;
+    const RtlExpr& pat = b0[j].pattern;
+    int64_t off = 0, mbytes = 0;
+    if (pat.IsSet() && pat.SetDest().IsHardReg() && !pat.SetDest().flags.integrated &&
+        pat.SetDest().RegNo() == info.arg_hr && pat.SetDest().mode == info.arg_mode &&
+        pat.SetSrc().mode == info.arg_mode && extract_base_mem(pat.SetSrc(), &off, &mbytes) &&
+        off == *save_off && !has_any_reg_note_kind(b0[j], false)) {
+      for (size_t k = j + 1; k < b0.size(); ++k) {
+        if (HardRegSetIntersectsSpan(s0[k].read_regs, info.arg_hr, info.span)) return true;
+        if (s0[k].is_call || HardRegSetIntersectsSpan(s0[k].written_regs, info.arg_hr, info.span)) {
+          return false;
+        }
+      }
+      auto succ_live_in = [&](size_t succ) {
+        for (int w = 0; w < info.span; ++w) {
+          if (BlockLiveInContains(*ctx.cfg, succ, info.arg_hr + w)) return true;
+        }
+        return false;
+      };
+      for (size_t succ : ctx.cfg->rpo_blocks[0].successors) {
+        if (succ_live_in(succ)) return true;
+      }
+      for (size_t succ : ctx.cfg->rpo_blocks[0].addr_vec_targets) {
+        if (succ_live_in(succ)) return true;
+      }
+      return false;
+    }
+    if (HardRegSetIntersectsSpan(s0[j].written_regs, info.arg_hr, info.span)) return false;
+    if (insn_writes_overlapping_save_slot(pat)) return false;
+  }
+  return false;
+}
 
 ArgSelfMoveRestorePlan PlanArgSelfMoveRestores(const ParsedCfgContext& ctx,
                                                bool check_sched2_multi_cycle) {
@@ -2382,8 +2827,21 @@ ArgSelfMoveRestorePlan PlanArgSelfMoveRestores(const ParsedCfgContext& ctx,
       if (VerifySingleBlockMutatedArgSelfMove(ctx, *info, plan.b0_pos)) {
         MarkHardRegSpan(info->arg_hr, info->arg_mode, ctx.mips_cfg, &consumed_arg_words);
         plan.b0_restored_args.push_back({info->arg_hr, info->arg_mode, /*attach_reg_dead=*/true});
+        continue;
       }
-      continue;
+      if (!plan.b0_needs_new_preheader &&
+          VerifyCallerSavedEntryArgSelfMove(ctx, *info, plan.b0_pos)) {
+        MarkHardRegSpan(info->arg_hr, info->arg_mode, ctx.mips_cfg, &consumed_arg_words);
+        plan.b0_restored_args.push_back({info->arg_hr, info->arg_mode, /*attach_reg_dead=*/true});
+        continue;
+      }
+      // A write to `arg_hr` after the entry argument web has already died
+      // sets `written_in_b0` while leaving `written_in_web` false; still check
+      // whether a first-insn `match_scratch` `PARALLEL` needs the entry copy
+      // (`local-alloc.c:1412-1417`).
+      if (info->written_in_web || info->crosses_call || info->live_in_other) {
+        continue;
+      }
     }
     if (info->crosses_call) {
       continue;
@@ -2714,6 +3172,23 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg,
   }
 }
 
+bool ExprHasDirectNonMemHardRegRead(const RtlExpr& expr, int hr, int span,
+                                    const MipsTargetConfig& mips_cfg) {
+  if (expr.op == RtlOp::kMem) {
+    return false;
+  }
+  if (expr.IsHardReg()) {
+    const int nr = std::max(1, HardRegnoNregs(expr.RegNo(), {expr.mode, ""}, mips_cfg));
+    return expr.RegNo() < hr + span && hr < expr.RegNo() + nr;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (ExprHasDirectNonMemHardRegRead(ch, hr, span, mips_cfg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
                                            const CompilationProfile& profile) {
   const ParsedCfgContext ctx = BuildParsedCfgContext(*cfg, profile);
@@ -2729,36 +3204,43 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
     if (m < 2) {
       continue;
     }
-    std::vector<std::pair<size_t, RtlMachineMode>> insertions;
+    struct CallRetNoopInsert {
+      size_t pos = 0;
+      int hr = 2;
+      RtlMachineMode mode = RtlMachineMode::kSi;
+    };
+    std::vector<CallRetNoopInsert> insertions;
     for (size_t call_i = 0; call_i + 1 < m; ++call_i) {
       if (!ctx.sums[b][call_i].is_call) {
         continue;
       }
       const RtlExpr* call_set = SingleSet(ctx.parsed[b][call_i]);
-      if (call_set == nullptr || !call_set->SetDest().IsHardReg() ||
-          call_set->SetDest().RegNo() != 2 ||
-          (call_set->SetDest().mode != RtlMachineMode::kSi &&
-           call_set->SetDest().mode != RtlMachineMode::kDi)) {
+      if (call_set == nullptr || !call_set->SetDest().IsHardReg()) {
         continue;
       }
+      const int ret_hr = call_set->SetDest().RegNo();
       const RtlMachineMode ret_mode = call_set->SetDest().mode;
-      const RtlExpr& next_pat = ctx.parsed[b][call_i + 1].pattern;
-      if (next_pat.IsSet() && next_pat.children.size() == 2 && next_pat.SetDest().IsHardReg() &&
-          !next_pat.SetDest().flags.integrated && next_pat.SetSrc().IsHardReg() &&
-          next_pat.SetDest().RegNo() == 2 && next_pat.SetSrc().RegNo() == 2 &&
-          next_pat.SetDest().mode == ret_mode && next_pat.SetSrc().mode == ret_mode) {
+      const bool valid_gpr_ret =
+          (ret_hr == 2 && (ret_mode == RtlMachineMode::kSi || ret_mode == RtlMachineMode::kDi));
+      const bool valid_fpr_ret =
+          (ret_hr == 32 && (ret_mode == RtlMachineMode::kSf || ret_mode == RtlMachineMode::kDf));
+      if (!valid_gpr_ret && !valid_fpr_ret) {
         continue;
       }
-      const int ret_span = std::max(1, HardRegnoNregs(2, {ret_mode, ""}, ctx.mips_cfg));
+      const int ret_span = std::max(1, HardRegnoNregs(ret_hr, {ret_mode, ""}, ctx.mips_cfg));
 
       bool matched = false;
+      bool matched_higher_copy_chain = false;
+      bool saw_non_killing_other_read = false;
+      bool already_has_self_move = false;
       std::optional<size_t> first_use_idx;
       for (size_t k = call_i + 1; k < m; ++k) {
         if (ctx.sums[b][k].is_call || IsAnyJumpOrReturnTopExpr(ctx.parsed[b][k].pattern)) {
           break;
         }
-        const bool reads_ret = HardRegSetIntersectsSpan(ctx.sums[b][k].read_regs, 2, ret_span);
-        const bool writes_ret = HardRegSetIntersectsSpan(ctx.sums[b][k].written_regs, 2, ret_span);
+        const bool reads_ret = HardRegSetIntersectsSpan(ctx.sums[b][k].read_regs, ret_hr, ret_span);
+        const bool writes_ret =
+            HardRegSetIntersectsSpan(ctx.sums[b][k].written_regs, ret_hr, ret_span);
         if (!reads_ret && !writes_ret) {
           continue;
         }
@@ -2766,14 +3248,19 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
           break;
         }
         const RtlExpr* ks = SingleSet(ctx.parsed[b][k]);
-        if (ks == nullptr || !ks->SetDest().IsHardReg()) {
+        if (ks != nullptr && ks->SetDest().IsHardReg() && !ks->SetDest().flags.integrated &&
+            ks->SetSrc().IsHardReg() && ks->SetDest().RegNo() == ret_hr &&
+            ks->SetSrc().RegNo() == ret_hr && ks->SetDest().mode == ret_mode &&
+            ks->SetSrc().mode == ret_mode) {
+          already_has_self_move = true;
           break;
         }
-        const bool has_dead_v0 = HasRegDeadForRegno(ctx.parsed[b][k], 2);
+        const bool has_dead_ret = HasRegDeadForRegno(ctx.parsed[b][k], ret_hr);
 
-        if (ks->SetDest().RegNo() == 2 && ks->SetDest().mode == ret_mode) {
+        if (ks != nullptr && ks->SetDest().IsHardReg() && ks->SetDest().RegNo() == ret_hr &&
+            ks->SetDest().mode == ret_mode) {
           if (ks->SetDest().flags.integrated) {
-            if (has_dead_v0) {
+            if (ret_hr == 2 && !saw_non_killing_other_read && has_dead_ret) {
               if (!first_use_idx.has_value()) {
                 first_use_idx = k;
               }
@@ -2781,16 +3268,145 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
             }
             break;
           }
-          if (!has_dead_v0) {
+          if (!has_dead_ret) {
             if (!first_use_idx.has_value()) {
               first_use_idx = k;
             }
             continue;
           }
+          // Mirrors `calls.c:2031-2039, 2114` (`emit_move_insn`/`copy_to_reg`),
+          // `config/mips/mips.h:1881-1884, 1915-1917` (`FUNCTION_ARG_REGNO_P`),
+          // `local-alloc.c:1266-1300, 1798-1835, 2145-2195`
+          // (`combine_regs`/`qty_phys_copy_sugg`/`find_free_reg`), and
+          // `sched.c:4803-4821`: when a post-call dying-input direct-register
+          // RMW chain on `ret_hr` (`$v0`/`$f0`) copies `ret_hr` into a MIPS
+          // outgoing ABI call-arg register `dst_hr` (`$a0-$a3` / `$f12,$f14`)
+          // feeding a downstream `CALL_INSN`, `local_alloc` prefers
+          // `qty_phys_copy_sugg = dst_hr` over `qty_phys_sugg = ret_hr` unless
+          // the deleted `(set ret_hr ret_hr) (REG_DEAD ret_hr)` self-move
+          // supplies `qty_phys_copy_sugg = ret_hr`.
+          bool has_higher_bank_copy_sugg = false;
+          if (!ks->SetSrc().IsMem() &&
+              ExprHasDirectNonMemHardRegRead(ks->SetSrc(), ret_hr, ret_span, ctx.mips_cfg)) {
+            for (size_t k2 = k + 1; k2 < m; ++k2) {
+              if (ctx.sums[b][k2].is_call || IsAnyJumpOrReturnTopExpr(ctx.parsed[b][k2].pattern)) {
+                break;
+              }
+              const bool k2_reads =
+                  HardRegSetIntersectsSpan(ctx.sums[b][k2].read_regs, ret_hr, ret_span);
+              const bool k2_writes =
+                  HardRegSetIntersectsSpan(ctx.sums[b][k2].written_regs, ret_hr, ret_span);
+              if (!k2_reads && !k2_writes) {
+                continue;
+              }
+              if (!k2_reads && k2_writes) {
+                break;
+              }
+              const RtlExpr* k2s = SingleSet(ctx.parsed[b][k2]);
+              if (k2s != nullptr && k2s->SetDest().IsHardReg() &&
+                  !k2s->SetDest().flags.integrated && k2s->SetDest().mode == ret_mode &&
+                  k2s->SetSrc().IsHardReg() && k2s->SetSrc().RegNo() == ret_hr &&
+                  k2s->SetSrc().mode == ret_mode && HasRegDeadForRegno(ctx.parsed[b][k2], ret_hr)) {
+                const int dst_hr = k2s->SetDest().RegNo();
+                const bool valid_abi_arg_dst = (ret_hr == 2)
+                                                   ? (dst_hr >= 4 && dst_hr <= 7 &&
+                                                      (ret_mode != RtlMachineMode::kDi ||
+                                                       ctx.mips_cfg.gp_64bit || (dst_hr % 2) == 0))
+                                                   : (dst_hr == 44 || dst_hr == 46);
+                bool feeds_downstream_call = false;
+                if (valid_abi_arg_dst) {
+                  for (size_t c_idx = k2 + 1; c_idx < m; ++c_idx) {
+                    if (IsAnyJumpOrReturnTopExpr(ctx.parsed[b][c_idx].pattern)) {
+                      break;
+                    }
+                    if (ctx.sums[b][c_idx].is_call) {
+                      const bool parsed_has_fusage = ctx.parsed[b][c_idx].has_explicit_call_fusage;
+                      const bool rtl_has_fusage = !parsed_has_fusage &&
+                                                  c_idx < blk.rtl_insns.size() &&
+                                                  blk.rtl_insns[c_idx].has_explicit_call_fusage;
+                      if (parsed_has_fusage || rtl_has_fusage) {
+                        const auto& fusage = parsed_has_fusage ? ctx.parsed[b][c_idx].call_fusage
+                                                               : blk.rtl_insns[c_idx].call_fusage;
+                        HardRegSet fusage_reads;
+                        for (const RtlExpr& item : fusage) {
+                          if (item.op == RtlOp::kUse && !item.children.empty() &&
+                              item.children[0].IsHardReg()) {
+                            MarkHardRegSpan(item.children[0].RegNo(), item.children[0].mode,
+                                            ctx.mips_cfg, &fusage_reads);
+                          }
+                        }
+                        feeds_downstream_call = true;
+                        for (int w = 0; w < ret_span; ++w) {
+                          if (!fusage_reads.TestBit(dst_hr + w)) {
+                            feeds_downstream_call = false;
+                            break;
+                          }
+                        }
+                      } else {
+                        feeds_downstream_call = true;
+                      }
+                      break;
+                    }
+                    if (HardRegSetIntersectsSpan(ctx.sums[b][c_idx].written_regs, dst_hr,
+                                                 ret_span)) {
+                      break;
+                    }
+                  }
+                }
+                bool dst_non_interfering = true;
+                if (feeds_downstream_call && !saw_non_killing_other_read) {
+                  if (HardRegSetIntersectsSpan(ctx.sums[b][k].written_regs, dst_hr, ret_span) ||
+                      (HardRegSetIntersectsSpan(ctx.sums[b][k].read_regs, dst_hr, ret_span) &&
+                       !RegDeadCoversHardRegSpan(ctx.parsed[b][k], dst_hr, ret_span,
+                                                 ctx.mips_cfg))) {
+                    dst_non_interfering = false;
+                  }
+                  for (size_t j = k + 1; j < k2 && dst_non_interfering; ++j) {
+                    if (HardRegSetIntersectsSpan(ctx.sums[b][j].written_regs, dst_hr, ret_span) ||
+                        HardRegSetIntersectsSpan(ctx.sums[b][j].read_regs, dst_hr, ret_span)) {
+                      dst_non_interfering = false;
+                    }
+                  }
+                }
+                if (valid_abi_arg_dst && feeds_downstream_call && dst_non_interfering) {
+                  has_higher_bank_copy_sugg = true;
+                }
+                break;
+              }
+              if (k2_writes) {
+                if (k2s == nullptr || !k2s->SetDest().IsHardReg() ||
+                    k2s->SetDest().RegNo() != ret_hr || k2s->SetDest().mode != ret_mode ||
+                    k2s->SetDest().flags.integrated || k2s->SetSrc().IsMem() ||
+                    !ExprHasDirectNonMemHardRegRead(k2s->SetSrc(), ret_hr, ret_span,
+                                                    ctx.mips_cfg)) {
+                  break;
+                }
+                continue;
+              }
+              if (HasRegDeadForRegno(ctx.parsed[b][k2], ret_hr)) {
+                break;
+              }
+            }
+          }
+          if (has_higher_bank_copy_sugg) {
+            if (!first_use_idx.has_value()) {
+              first_use_idx = k;
+            }
+            matched_higher_copy_chain = true;
+          }
           break;
         }
 
-        if (ret_mode == RtlMachineMode::kDi && has_dead_v0 && !first_use_idx.has_value() &&
+        if (!writes_ret && !has_dead_ret) {
+          if (!first_use_idx.has_value()) {
+            first_use_idx = k;
+          }
+          saw_non_killing_other_read = true;
+          continue;
+        }
+
+        if (ret_hr == 2 && ret_mode == RtlMachineMode::kDi && has_dead_ret &&
+            !first_use_idx.has_value() && ks != nullptr && ks->SetDest().IsHardReg() &&
             ctx.parsed[b][k].pattern.op == RtlOp::kParallel &&
             ks->SetDest().mode == RtlMachineMode::kDi && !ks->SetDest().flags.integrated &&
             ks->SetDest().RegNo() != 2 && k + 1 < m) {
@@ -2818,7 +3434,16 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
         break;
       }
 
-      if (matched) {
+      if (already_has_self_move) {
+        continue;
+      }
+      if (matched_higher_copy_chain && first_use_idx.has_value()) {
+        insertions.push_back(CallRetNoopInsert{
+            .pos = *first_use_idx,
+            .hr = ret_hr,
+            .mode = ret_mode,
+        });
+      } else if (matched) {
         size_t insert_pos = call_i + 1;
         if (first_use_idx.has_value() && *first_use_idx > call_i + 1) {
           const HardRegSet first_use_reads = ctx.sums[b][*first_use_idx].read_regs;
@@ -2835,7 +3460,11 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
             }
           }
         }
-        insertions.emplace_back(insert_pos, ret_mode);
+        insertions.push_back(CallRetNoopInsert{
+            .pos = insert_pos,
+            .hr = ret_hr,
+            .mode = ret_mode,
+        });
       }
     }
     if (insertions.empty()) {
@@ -2850,8 +3479,8 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
     new_rtl_insns.reserve(m + insertions.size());
     size_t ins_cur = 0;
     for (size_t i = 0; i < m; ++i) {
-      while (ins_cur < insertions.size() && insertions[ins_cur].first == i) {
-        std::string mv_s = MakeNoopSelfMoveInsn(2, insertions[ins_cur].second);
+      while (ins_cur < insertions.size() && insertions[ins_cur].pos == i) {
+        std::string mv_s = MakeNoopSelfMoveInsn(insertions[ins_cur].hr, insertions[ins_cur].mode);
         RtlInsn rinsn;
         rinsn.canonical_pattern = mv_s;
         rinsn.is_synthetic_rtl_expansion = true;
@@ -2888,6 +3517,7 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
       size_t retval_insert_pos = 0;
       int dh = -1;
       int src_reg = -1;
+      RtlMachineMode src_mode = RtlMachineMode::kSi;
       bool need_entry_copy = false;
       bool is_zero_extend = false;
     };
@@ -2912,6 +3542,7 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
       }
 
       int src_reg = -1;
+      RtlMachineMode src_mode = RtlMachineMode::kSi;
       std::optional<size_t> word1_idx;
       std::optional<size_t> word0_idx;
       bool is_zero_extend = false;
@@ -2923,6 +3554,16 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
           already_has_retval = true;
           break;
         }
+        // Per `optabs.c:2485-2525` (`emit_no_conflict_block`), a later
+        // `(clobber (reg:DI dh))` begins a distinct block for `dh`; stop so
+        // an earlier clobber never steals a later block's `REG_NO_CONFLICT`
+        // subword writes and emits duplicate `REG_RETVAL` self-moves.
+        if (kpn.pattern.op == RtlOp::kClobber && kpn.pattern.children.size() == 1 &&
+            kpn.pattern.children[0].IsHardReg() &&
+            kpn.pattern.children[0].mode == RtlMachineMode::kDi &&
+            kpn.pattern.children[0].RegNo() == dh) {
+          break;
+        }
         if (kpn.pattern.IsSet() && kpn.pattern.SetDest().op == RtlOp::kSubreg &&
             kpn.pattern.SetDest().mode == RtlMachineMode::kSi &&
             !kpn.pattern.SetDest().children.empty() &&
@@ -2930,20 +3571,38 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
             kpn.pattern.SetDest().children[0].mode == RtlMachineMode::kDi &&
             kpn.pattern.SetDest().children[0].RegNo() == dh) {
           int nc_reg = -1;
+          RtlMachineMode nc_mode = RtlMachineMode::kSi;
           for (const RtlRegNote& n : kpn.reg_notes) {
             if (n.kind == RtlMachineMode::kRegNoConflict && n.datum.IsHardReg() &&
-                n.datum.mode == RtlMachineMode::kSi) {
+                (n.datum.mode == RtlMachineMode::kSi || n.datum.mode == RtlMachineMode::kQi ||
+                 n.datum.mode == RtlMachineMode::kHi)) {
               nc_reg = n.datum.RegNo();
+              nc_mode = n.datum.mode;
               break;
             }
           }
+          if (nc_reg < 0 || (dh != nc_reg && dh + 1 != nc_reg)) {
+            break;
+          }
           if (nc_reg >= 0 && (dh == nc_reg || dh + 1 == nc_reg)) {
-            if (kpn.pattern.SetDest().int_val == 1 && kpn.pattern.SetSrc().IsHardReg() &&
-                kpn.pattern.SetSrc().mode == RtlMachineMode::kSi &&
-                kpn.pattern.SetSrc().RegNo() == nc_reg && !word1_idx.has_value()) {
+            const bool is_si_word1_copy = nc_mode == RtlMachineMode::kSi &&
+                                          kpn.pattern.SetSrc().IsHardReg() &&
+                                          kpn.pattern.SetSrc().mode == RtlMachineMode::kSi &&
+                                          kpn.pattern.SetSrc().RegNo() == nc_reg;
+            const bool is_subword_word1_zext = nc_mode != RtlMachineMode::kSi &&
+                                               kpn.pattern.SetSrc().op == RtlOp::kZeroExtend &&
+                                               kpn.pattern.SetSrc().mode == RtlMachineMode::kSi &&
+                                               kpn.pattern.SetSrc().children.size() == 1 &&
+                                               kpn.pattern.SetSrc().children[0].IsHardReg() &&
+                                               kpn.pattern.SetSrc().children[0].mode == nc_mode &&
+                                               kpn.pattern.SetSrc().children[0].RegNo() == nc_reg;
+            if (kpn.pattern.SetDest().int_val == 1 && (is_si_word1_copy || is_subword_word1_zext) &&
+                !word1_idx.has_value()) {
               word1_idx = k;
               src_reg = nc_reg;
+              src_mode = nc_mode;
             } else if (kpn.pattern.SetDest().int_val == 0 && !word0_idx.has_value() &&
+                       nc_mode == RtlMachineMode::kSi &&
                        kpn.pattern.SetSrc().op == RtlOp::kAshiftrt &&
                        kpn.pattern.SetSrc().children.size() == 2 &&
                        kpn.pattern.SetSrc().children[0].IsHardReg() &&
@@ -2953,11 +3612,13 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
                        kpn.pattern.SetSrc().children[1].int_val == 31) {
               word0_idx = k;
               src_reg = nc_reg;
+              src_mode = nc_mode;
               is_zero_extend = false;
             } else if (kpn.pattern.SetDest().int_val == 0 && !word0_idx.has_value() &&
                        kpn.pattern.SetSrc().IsConstInt() && kpn.pattern.SetSrc().int_val == 0) {
               word0_idx = k;
               src_reg = nc_reg;
+              src_mode = nc_mode;
               is_zero_extend = true;
             }
           }
@@ -3003,6 +3664,7 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
           .retval_insert_pos = last_ext + 1,
           .dh = dh,
           .src_reg = src_reg,
+          .src_mode = src_mode,
           .need_entry_copy = need_entry_copy,
           .is_zero_extend = is_zero_extend,
       });
@@ -3028,7 +3690,7 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
       RtlExpr ext_expr;
       ext_expr.op = r.is_zero_extend ? RtlOp::kZeroExtend : RtlOp::kSignExtend;
       ext_expr.mode = RtlMachineMode::kDi;
-      ext_expr.children.push_back(MakeGccHardReg(RtlMachineMode::kSi, r.src_reg));
+      ext_expr.children.push_back(MakeGccHardReg(r.src_mode, r.src_reg));
       retval_mv.reg_notes.push_back(RtlRegNote{
           .kind = RtlMachineMode::kRegEqual,
           .list_op = RtlOp::kExprList,

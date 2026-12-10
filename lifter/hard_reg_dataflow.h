@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "absl/container/btree_set.h"
@@ -129,14 +130,15 @@ void AnalyzeHardRegPatternAst(const RtlExpr& pat, bool gp64, bool fp64, HardRegE
 HardRegElemSummary SummarizeHardRegSingleElem(const RtlPatternAndNotes& pn, bool force_call,
                                               bool gp64, bool fp64, bool is_unoptimized,
                                               const absl::btree_set<std::string>& jt_table_labels,
-                                              HardRegMask* pending_arg_defs);
+                                              HardRegMask* pending_arg_defs,
+                                              HardRegMask* pending_di_pair_even = nullptr);
 
 bool MarkExitReachingReturnSetsInExpr(RtlExpr* pat, HardRegMask needed_ret, bool gp64, bool fp64);
 
 bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& esum,
                               HardRegMask live_after, HardRegMask fixed_mask, bool gp64, bool fp64,
                               bool in_delay_slot = false, HardRegMask call_arg_need_after = 0,
-                              bool force_reverse_clobbers = false);
+                              bool force_reverse_clobbers = false, bool runs_sched2 = true);
 
 HardRegDataflowResult RunHardRegDataflow(const RtlControlFlowGraph& cfg,
                                          const CompilationProfile* profile,
@@ -166,6 +168,14 @@ bool IsAnyDefinedHardRegLiveAtBlockEntry(const RtlControlFlowGraph& cfg, const R
 // Computes post-reload hard-register live-in sets per RPO block purely from
 // `cfg`'s instructions, control-flow edges, and frame/epilogue metadata.
 std::vector<std::vector<int>> ComputePostReloadHardRegLiveIn(const RtlControlFlowGraph& cfg);
+
+// Computes per-instruction `(head_or_single_suppressed_uses, slot_suppressed_uses)`
+// hard-register bitmasks for B0 prologue saves of callee-saved registers and `$31`
+// (`$ra`). Because GCC 2.7.2 computes `basic_block_live_at_start[0]` in
+// `flow_analysis` (`toplev.c:2983`) BEFORE `thread_prologue_and_epilogue_insns`
+// (`toplev.c:3103`), prologue saves never mark saved registers live at B0 entry.
+std::vector<std::pair<HardRegMask, HardRegMask>> ComputeB0PrologueSaveSuppressedUses(
+    const RtlControlFlowGraph& cfg, bool gp64, bool fp64);
 
 }  // namespace rom_nom_nom::lifter
 

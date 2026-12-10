@@ -23,7 +23,15 @@ namespace rom_nom_nom::lifter {
 //      notes.
 void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
                                                    const CompilationProfile& profile,
-                                                   bool strip_jump2_consumed_deaths = true);
+                                                   bool strip_jump2_consumed_deaths = true,
+                                                   bool rewrite_at_fix_clobbers = true);
+
+// Rewrites any deferred Stage-0 `(clobber (reg:SI 1 at))` placeholders inside
+// `fix_trunc*` `PARALLEL`s using `local-alloc.c:2158-2182` (`find_free_reg`)
+// after `RestoreStage0DbrNoConflictExtendClobbers` has restored `(clobber
+// (reg:DI dh)) (REG_LIBCALL)` / `REG_NO_CONFLICT` blocks (`local-alloc.c:
+// 1317-1352, 1855-1881`).
+void RewriteStage0AtFixScratchClobbers(RtlControlFlowGraph* cfg, const CompilationProfile& profile);
 
 // Normalizes post-reload hard-register `REG_DEAD` / `REG_UNUSED` notes on an
 // unpacked post-reload CFG (e.g. after `InvertFillSimpleDelaySlots` folds

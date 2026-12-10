@@ -23,6 +23,12 @@ RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eag
                                               const CompilationProfile& profile);
 RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eager_cfg_x);
 
+// Returns true when `cfg` contains a simple unconditional-jump `SEQUENCE`
+// whose slot carries `INSN_FROM_TARGET_P` (`in_struct == true`), e.g. a pass-1
+// eager target steal exposed by unwinding pass-2 `steal_delay_list_from_fallthrough`
+// (`reorg.c:1090, 1710-1765, 3633-3742, 4332`).
+bool HasSimpleUncondTargetStealSequence(const RtlControlFlowGraph& cfg);
+
 }  // namespace rom_nom_nom::lifter
 
 namespace rom_nom_nom {

@@ -42,6 +42,11 @@ struct PostReloadStackLayout {
   // when unknown / no callee-saved registers are saved on the stack. Reload
   // spill slots sit strictly below this boundary.
   int64_t callee_saved_area_offset = -1;
+  // Callee-saved hard registers saved by the block-0 prologue
+  // (`config/mips/mips.c:4614-4821`), used to verify register-class saturation
+  // (`local-alloc.c:2158-2182`, `global.c:345-360`) for cross-block reload
+  // spill slots above an address-escaped local stack aggregate.
+  absl::btree_set<int> saved_callee_saved_regs;
   // Non-call-used hard registers live across a `CALL_INSN` in at least one
   // block of the CFG (`global.c:927`, `local-alloc.c:2106`: excluded from
   // `call_used_reg_set` copy-tie coalescing).
@@ -142,6 +147,15 @@ struct Sched1ProjectionView {
   // from `post_reload_block` index to the consuming `core_insns` index they
   // must immediately precede (`reload1.c:emit_reload_insns`).
   absl::btree_map<int, int> input_reload_before_core;
+  // Body-relative indices of `caller-save.c:411, 573-624` (`insert_restore`)
+  // loads emitted by `save_call_clobbered_regs` (`reload1.c:1906`) ahead of
+  // `reload1.c:2928-2934` `(use (mem ...))` and `reload1.c:5641-6160` reloads.
+  absl::btree_set<int> caller_save_restore_body_indices;
+  // True when `FoldSpilledDiNoConflictBlocksForSched1View` folded a
+  // `sched2`-displaced subword producer (`optabs.c:2485-2526`,
+  // `reload1.c:6490, 6583`) that is not yet adjacent to its spilled `DImode`
+  // subword output-reload store in `post_reload_block`.
+  bool has_displaced_di_subreg_output_reload = false;
   RegFacts facts_s1;
   absl::btree_set<int> live_at_end_s1;
 };
@@ -179,13 +193,60 @@ PostReloadBodyBounds FindPostReloadBodyBounds(absl::Span<const Insn> sched_block
 // Returns body-relative indices (`i - bounds.prologue_end`) within
 // `[bounds.prologue_end, bounds.epilogue_begin)` of block-0 prologue
 // callee-save stores (`$ra`, `$s0-$s7`, `$fp`, `$f20-$f30` saved to `$sp+off`
-// before first body write or call) and `$fp <- $sp` setup that post-reload
+// or large-frame `$13+off` before first body write or call), large-frame
+// `$12`/`$13` setup, `$sp` decrement, and `$fp <- $sp` setup that post-reload
 // `sched2` interleaved past leading body instructions (`toplev.c:3103`,
-// `function.c:5516`, `config/mips/mips.c:expand_prologue`).
+// `function.c:5516`, `config/mips/mips.c:4587-4822, 5022-5053`).
 absl::btree_set<int> FindInterleavedPrologueSaveBodyIndices(absl::Span<const Insn> sched_block,
                                                             const PostReloadBodyBounds& bounds,
                                                             size_t block_idx,
                                                             const MachineModel& mm);
+
+// Canonical MIPS block-0 prologue structure (`config/mips/mips.c:4587-4822`,
+// `4976-5053`) extracted from a post-reload `sched_block`. Covers both small
+// (`tsize <= 32767`, `$sp`-based) and large (`tsize > 32767`, `$12`/`$13`-based)
+// frames, including `sched2`-interleaved prologue instructions.
+struct Block0ProloguePlan {
+  // Block-0 indices of all prologue insns from `$12` const load / `sp -= ...`
+  // onward (excludes leading struct-arg shifts and variadic arg home stores).
+  absl::btree_set<int> prologue_indices;
+  // Block-0 indices of callee-saved register save stores (`$sp`/`$13`-based)
+  // and large-frame `$13` base-setup insns (`mips.c:4614-4822`).
+  absl::btree_set<int> save_or_base_indices;
+  // Index in `sched_block` where `canonical_order` should be inserted (right
+  // after leading struct-arg shifts and variadic arg home stores).
+  int insert_pos = 0;
+  // Canonical pre-`sched2` order of `prologue_indices` (`$12` const load ->
+  // `sp -= ...` -> `$13` setup & GP saves descending by effective `$sp` offset
+  // -> optional `$13` setup & FP saves descending -> `$fp = $sp`).
+  std::vector<int> canonical_order;
+  // Subset of `canonical_order` containing only the callee-saved register save
+  // stores in canonical descending GP-then-FP order (`mips.c:4679, 4790`).
+  std::vector<int> canonical_save_order;
+  // Recovered frame size (`> 0` if `sp -= ...` found), or `0` if none.
+  int64_t frame_size = 0;
+  // Lowest effective `$sp` offset of any callee-saved prologue store, or `-1`.
+  int64_t callee_saved_area_offset = -1;
+  // Callee-saved hard registers saved by the prologue (`mips.c:4614-4821`).
+  absl::btree_set<int> saved_callee_saved_regs;
+};
+
+// Analyzes block 0's leading and `sched2`-interleaved prologue instructions
+// (`config/mips/mips.c:4587-4822, 4976-5053`) for canonical pre-`sched2`
+// hoisting, frame-layout recovery, and achievability verification.
+Block0ProloguePlan AnalyzeBlock0ProloguePlan(absl::Span<const Insn> sched_block,
+                                             const PostReloadBodyBounds& bounds,
+                                             const MachineModel& mm);
+
+// Verifies `Phase::kSched2` achievability of `seq` on `block_idx`, enforcing
+// on block 0 (`toplev.c:3103`, `config/mips/mips.c:4614-4822, 5022-5053`) that
+// all leading and interleaved prologue instructions precede all non-prologue
+// body instructions before `sched2`, and (when `require_canonical_save_order`)
+// that callee-saved stores appear in canonical descending GP-then-FP order.
+bool IsSched2AchievableWithCanonicalPrologue(absl::Span<const Insn> seq, size_t block_idx,
+                                             const RegFacts& facts_s2, const MachineModel& mm,
+                                             const absl::btree_set<int>& live_at_end_s2,
+                                             bool require_canonical_save_order = true);
 
 // True iff `(first_insn, second_insn)` is an adjacent `reload1.c:emit_reload_insns`
 // `hi`/`lo` (`64`/`65`) output-reload pair: `second_insn` reads `hi`/`lo` into a
@@ -230,13 +291,14 @@ struct CfgSched1Context {
   std::vector<absl::btree_map<int64_t, int>> block_spill_store_counts;
   absl::btree_map<int64_t, int> cfg_spill_store_counts;
   std::vector<absl::btree_set<int64_t>> block_spill_load_offsets;
+  std::vector<absl::btree_set<int64_t>> block_spill_live_out_offsets;
   absl::btree_map<int64_t, int> cfg_spill_load_block_counts;
 };
 
-CfgSched1Context ComputeCfgSched1Context(const RtlControlFlowGraph& cfg,
-                                         const RtlControlFlowGraph& live_cfg,
-                                         const MachineModel& mm,
-                                         absl::Span<const int> extra_b0_defs = {});
+CfgSched1Context ComputeCfgSched1Context(
+    const RtlControlFlowGraph& cfg, const RtlControlFlowGraph& live_cfg, const MachineModel& mm,
+    absl::Span<const int> extra_b0_defs = {},
+    const PostReloadStackLayout* stripped_prologue_layout = nullptr);
 
 Sched1ProjectionContext BuildSched1ProjectionContextForBlock(size_t block_idx,
                                                              const CfgSched1Context& ctx);
@@ -346,6 +408,13 @@ std::vector<std::vector<int>> CollectSched1704CallHoistCandidatePrefs(
     absl::Span<const Insn> cur_seq, int prologue_end, int epilogue_begin,
     const Sched1ProjectionView& cur_view, const RegFacts& facts_s2, const MachineModel& mm);
 
+// Returns true iff any pure-reader body insn in `[prologue_end, epilogue_begin)`
+// carries `(REG_DEAD r)` for a hard register `r` that is still read by a later
+// body insn before `r` is redefined (`sched.c:3532-3610`: impossible in a direct
+// `kSched1` output where `reload_completed == 0` recomputes `REG_DEAD`).
+bool HasInvertedPureReaderRegDeadInBody(absl::Span<const Insn> block, int prologue_end,
+                                        int epilogue_begin, const MachineModel& mm);
+
 // Returns true iff post-reload `cand_sched` (already verified to lie in
 // `Im(F_sched2)`) either directly projects to a `kSched1`-achievable block or
 // admits a `kSched2`-verified, `PreservesPostReloadOrderSafety`-safe preimage
@@ -356,7 +425,7 @@ bool HasSched1AchievablePreimageForSched2Block(
     const Sched1ProjectionView& cand_view, const Sched1ProjectionContext& proj_ctx,
     const CfgSched1Context& cfg_ctx, const RegFacts& facts_s2, const MachineModel& mm,
     const absl::btree_set<int>& live_at_end_s2, bool allow_pure_reader_reg_dead_transfer = true,
-    bool allow_tie_flips = true);
+    bool allow_tie_flips = true, bool require_united_output_spill_stores = false);
 
 // Internal post-reload projection primitives shared solely with
 // `sched_stage0_attribution` (`reload1.c:emit_reload_insns`,
@@ -442,6 +511,9 @@ bool HasStoreEquivInvalidatorMovedIntoWindow(
 bool IsCrossClassFprToGprCopyReloadInheritedRead(absl::Span<const Insn> block,
                                                  absl::Span<const int> order_in_block, int copy_pos,
                                                  int read_pos, int r, const MachineModel& mm);
+bool IsSpillStoreCopyReloadInheritedRead(absl::Span<const Insn> block,
+                                         absl::Span<const int> order_in_block, int store_pos,
+                                         int copy_pos, int r, const MachineModel& mm);
 
 struct Stage0MemEquivAddition {
   int target_sched_idx = -1;
@@ -463,7 +535,8 @@ std::vector<std::vector<int>> FindStage0Sched2PreimageCandidates(
     const absl::btree_set<int>& live_at_end_s2, absl::Span<const AdjacentPair> reload_adjacent,
     bool allow_pure_reader_reg_dead_transfer = true, bool allow_tie_flips = true,
     absl::Span<const int> initial_seed_in_base = {},
-    bool allow_moved_store_load_equiv_invalidation = false);
+    bool allow_moved_store_load_equiv_invalidation = false,
+    bool require_united_output_spill_stores = false);
 
 }  // namespace detail
 

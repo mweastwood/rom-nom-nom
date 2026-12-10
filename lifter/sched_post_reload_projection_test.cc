@@ -1655,7 +1655,7 @@ TEST(SchedPostReloadProjectionTest,
   const std::string s3 = FormatPatternAndNotes(mem_view.core_insns[3].pn.pattern, {});
   // Positive: incoming arg (`$sp + 48`) -> `argp + 16`; frame local (`$sp + 20`) -> `$fp + 20`.
   EXPECT_NE(s0.find("(plus:SI (reg:SI 0 argp) (const_int 16))"), std::string::npos) << s0;
-  EXPECT_NE(s1.find("(plus:SI (reg:SI 30 fp) (const_int 20))"), std::string::npos) << s1;
+  EXPECT_NE(s1.find("(plus:SI (reg:SI 30 $fp) (const_int 20))"), std::string::npos) << s1;
   // Negative: outgoing arg (`$sp + 8` < `starting_frame_offset`) stays `$sp + 8`;
   // non-stack `$a0` load is untouched.
   EXPECT_NE(s2.find("(plus:SI (reg:SI 29 sp) (const_int 8))"), std::string::npos) << s2;
@@ -5689,5 +5689,4509 @@ TEST(SchedPostReloadProjectionTest,
       /*live_at_end_s2=*/{2, 9}, /*cfg_copy_pairs=*/{}, RegFacts{}, mm,
       /*allow_pure_reader_reg_dead_transfer=*/false, non_cs_layout));
 }
+
+TEST(SchedPostReloadProjectionTest,
+     LargeFramePrologueEpilogueBoundsPlanAndContextPositiveAndNegative) {
+  // Mirrors `config/mips/mips.c:4587-4822, 5022-5053, 5335-5369`: large frames
+  // (`tsize > 32767`) load `tsize` into `$12` (`$t4`), adjust `$sp` via `$12`,
+  // form `$13 = $12 + $sp` (`$t5`), and save/restore callee-saved regs via `$13`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // Positive 1: contiguous large-frame prologue + epilogue bounds, canonical
+  // save order (`sw $31` before `sw $16`), and `ComputeCfgSched1Context` frame
+  // size & callee-saved area offset recovery.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36040)))",
+        "(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))",
+        "(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp)))",
+        "(set (mem:SI (plus:SI (reg:SI 13 t5) (const_int -24))) (reg:SI 16 s0))",
+        "(set (mem:SI (plus:SI (reg:SI 13 t5) (const_int -20))) (reg:SI 31 ra))",
+        "(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -8))) (reg:DF 54 $f22))",
+        "(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -16))) (reg:DF 52 $f20))",
+        "(set (reg/i:SI 2 v0) (const_int 1))",
+        "(use (reg/i:SI 2 v0))",
+        "(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36040)))",
+        "(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp)))",
+        "(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 13 t5) (const_int -20))))",
+        "(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 13 t5) (const_int -24))))",
+        "(set (reg:DF 54 $f22) (mem:DF (plus:SI (reg:SI 13 t5) (const_int -8))))",
+        "(set (reg:DF 52 $f20) (mem:DF (plus:SI (reg:SI 13 t5) (const_int -16))))",
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (reg:SI 12 t4)))",
+        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    cfg.sideband.basic_block_live_at_start[0] = {4, 16, 29, 31, 52, 53, 54, 55};
+
+    const ParsedSchedRegion region = ParseBlockForSchedModel(cfg.rpo_blocks[0], 0, Phase::kSched2);
+    ASSERT_TRUE(region.valid);
+    const PostReloadBodyBounds bounds = FindPostReloadBodyBounds(region.sched_block, 0);
+    EXPECT_EQ(bounds.prologue_end, 7);
+    EXPECT_EQ(bounds.epilogue_begin, 9);
+
+    const Block0ProloguePlan plan = AnalyzeBlock0ProloguePlan(region.sched_block, bounds, mm);
+    EXPECT_EQ(plan.frame_size, 36040);
+    EXPECT_EQ(plan.callee_saved_area_offset, 36016);
+    EXPECT_EQ(plan.canonical_save_order, (std::vector<int>{4, 3, 5, 6}));
+    EXPECT_EQ(plan.canonical_order, (std::vector<int>{0, 1, 2, 4, 3, 5, 6}));
+
+    const CfgSched1Context ctx = ComputeCfgSched1Context(cfg, cfg, mm);
+    EXPECT_EQ(ctx.stack_layout.frame_size, 36040);
+    EXPECT_EQ(ctx.stack_layout.callee_saved_area_offset, 36016);
+  }
+
+  // Positive 2: `sched2`-interleaved large-frame prologue (`li $12`, body load,
+  // `subu $sp`, `addu $13`, interleaved `s.d` saves) excludes all interleaved
+  // prologue insns and orders saves descending.
+  {
+    const std::vector<Insn> blk = {
+        MakeInsn("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36064)))", 0),
+        MakeInsn("(set (reg:DF 44 $f12) (mem/s/u:DF (plus:SI (reg:SI 4 a0) (const_int 16))))", 1),
+        MakeInsn("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))", 2),
+        MakeInsn("(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp)))", 3),
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -40))) (reg:DF 54 $f22))", 4),
+        MakeInsn("(set (reg:DF 54 $f22) (mem/s/u:DF (plus:SI (reg:SI 4 a0) (const_int 48))))", 5),
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -8))) (reg:DF 62 $f30))", 6),
+        MakeInsn("(set (reg:DF 62 $f30) (mem/s/u:DF (plus:SI (reg:SI 4 a0) (const_int 40))))", 7),
+        MakeInsn("(use (reg:DF 62 $f30))", 8),
+    };
+    const PostReloadBodyBounds bounds = FindPostReloadBodyBounds(blk, 0);
+    EXPECT_EQ(bounds.prologue_end, 1);
+    const absl::btree_set<int> excl = FindInterleavedPrologueSaveBodyIndices(blk, bounds, 0, mm);
+    EXPECT_EQ(excl, (absl::btree_set<int>{1, 2, 3, 5}));
+    const Block0ProloguePlan plan = AnalyzeBlock0ProloguePlan(blk, bounds, mm);
+    EXPECT_EQ(plan.frame_size, 36064);
+    EXPECT_EQ(plan.callee_saved_area_offset, 36024);
+    EXPECT_EQ(plan.canonical_order, (std::vector<int>{0, 2, 3, 6, 4}));
+  }
+
+  // Positive 3: `tsize >= 65536` split by `sched2` (`lui $12, 65536`, body
+  // insn, `ori $12, $12, 4464`, `subu $sp, $sp, $12`), plus epilogue
+  // `move $sp, $fp` scheduled ahead of `lui`/`ori` `$12, 70000`.
+  {
+    const std::vector<Insn> blk = {
+        MakeInsn("(set (reg:SI 12 t4) (const_int 65536))", 0),
+        MakeInsn("(set (reg:DF 44 $f12) (mem/s/u:DF (plus:SI (reg:SI 4 a0) (const_int 16))))", 1),
+        MakeInsn("(set (reg:SI 12 t4) (ior:SI (reg:SI 12 t4) (const_int 4464)))", 2),
+        MakeInsn("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))", 3),
+        MakeInsn("(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp)))", 4),
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -40))) (reg:DF 54 $f22))", 5),
+        MakeInsn("(set (reg/i:SI 2 v0) (const_int 1))", 6),
+        MakeInsn("(use (reg/i:SI 2 v0))", 7),
+        MakeInsn("(set (reg:SI 29 sp) (reg:SI 30 $fp))", 8),
+        MakeInsn("(set (reg:SI 12 t4) (const_int 65536))", 9),
+        MakeInsn("(set (reg:SI 12 t4) (ior:SI (reg:SI 12 t4) (const_int 4464)))", 10),
+        MakeInsn("(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp)))", 11),
+        MakeInsn("(set (reg:DF 54 $f22) (mem:DF (plus:SI (reg:SI 13 t5) (const_int -40))))", 12),
+        MakeInsn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (reg:SI 12 t4)))", 13),
+        MakeInsn("(parallel[ (return) (use (reg:SI 31 ra)) ] )", 14),
+    };
+    const PostReloadBodyBounds bounds = FindPostReloadBodyBounds(blk, 0);
+    EXPECT_EQ(bounds.prologue_end, 1);
+    EXPECT_EQ(bounds.epilogue_begin, 8);
+    const absl::btree_set<int> excl = FindInterleavedPrologueSaveBodyIndices(blk, bounds, 0, mm);
+    EXPECT_EQ(excl, (absl::btree_set<int>{1, 2, 3, 4}));
+    const Block0ProloguePlan plan = AnalyzeBlock0ProloguePlan(blk, bounds, mm);
+    EXPECT_EQ(plan.frame_size, 70000);
+    EXPECT_EQ(plan.callee_saved_area_offset, 69960);
+    EXPECT_EQ(plan.canonical_order, (std::vector<int>{0, 2, 3, 4, 5}));
+  }
+
+  // Negative: ordinary body `$12 = 40000` without `subu $sp, $sp, $12` or
+  // `addu $sp, $sp, $12` is NOT stripped by `FindPostReloadBodyBounds`.
+  {
+    const std::vector<Insn> blk = {
+        MakeInsn("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 40000)))", 0),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 12 t4)))", 1),
+        MakeInsn("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 40000)))", 2),
+        MakeInsn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 32)))", 3),
+        MakeInsn("(use (reg/i:SI 2 v0))", 4),
+        MakeInsn("(parallel[ (return) (use (reg:SI 31 ra)) ] )", 5),
+    };
+    const PostReloadBodyBounds bounds = FindPostReloadBodyBounds(blk, 0);
+    EXPECT_EQ(bounds.prologue_end, 0);
+    EXPECT_EQ(bounds.epilogue_begin, 3);
+    const Block0ProloguePlan plan = AnalyzeBlock0ProloguePlan(blk, bounds, mm);
+    EXPECT_TRUE(plan.prologue_indices.empty());
+    EXPECT_EQ(plan.frame_size, 0);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     IsSched2AchievableWithCanonicalPrologueLargeFrameSaveOrderAndUnchangingGate) {
+  // Mirrors `toplev.c:3103` + `config/mips/mips.c:4614-4821, 5022-5053`:
+  // 1. With `require_canonical_save_order = true`, large-frame B0 with
+  //    `sw $16, -24($13); move $16, $0; sw $31, -20($13)` is achievable from
+  //    canonical `sw $31` before `sw $16` (Positive), whereas moving
+  //    `move $16, $0` after the saves makes `sw $16` before `sw $31`
+  //    unachievable from canonical order (Negative).
+  // 2. With `require_canonical_save_order = false`, an interleaved body load
+  //    `l.d $f12, 16($4)` ahead of `subu $sp; addu $13; s.d $f22, -40($13)` is
+  //    rejected without `/u` (aliasing `$13` store blocks hoisting prologue
+  //    ahead of load) and accepted with `/u`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  RegFacts facts_s2;
+  facts_s2.max_reg_num = 72;
+
+  auto make_gp_save_seq = [](bool move_between_saves) {
+    std::vector<Insn> seq;
+    int luid = 0;
+    seq.push_back(
+        MakeInsn("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36040)))", luid++));
+    seq.push_back(
+        MakeInsn("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))", luid++));
+    seq.push_back(
+        MakeInsn("(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp))) "
+                 "(expr_list:REG_DEAD (reg:SI 12 t4) (nil))",
+                 luid++));
+    seq.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 13 t5) (const_int -24))) (reg:SI 16 s0))", luid++));
+    if (move_between_saves) {
+      seq.push_back(MakeInsn("(set (reg:SI 16 s0) (const_int 0))", luid++));
+    }
+    seq.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 13 t5) (const_int -20))) (reg:SI 31 ra))", luid++));
+    seq.push_back(MakeInsn(
+        "(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -8))) (reg:DF 54 $f22))", luid++));
+    seq.push_back(
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -16))) "
+                 "(reg:DF 52 $f20)) (expr_list:REG_DEAD (reg:SI 13 t5) (nil))",
+                 luid++));
+    seq.push_back(MakeInsn(
+        "(set (reg:DF 52 $f20) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 36056))))", luid++));
+    seq.push_back(MakeInsn("(set (reg:SI 2 v0) (lt:SI (reg:SI 5 a1) (const_int 9001)))", luid++));
+    if (!move_between_saves) {
+      seq.push_back(MakeInsn("(set (reg:SI 16 s0) (const_int 0))", luid++));
+    }
+    seq.push_back(MakeInsn(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 2 v0) (const_int 0)) (label_ref L2) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+        luid++));
+    seq.back().kind = Insn::Kind::kJump;
+    return seq;
+  };
+  const absl::btree_set<int> live_end = {4, 5, 16, 29, 52, 53};
+  EXPECT_TRUE(IsSched2AchievableWithCanonicalPrologue(make_gp_save_seq(/*move_between_saves=*/true),
+                                                      0, facts_s2, mm, live_end,
+                                                      /*require_canonical_save_order=*/true));
+  EXPECT_FALSE(IsSched2AchievableWithCanonicalPrologue(
+      make_gp_save_seq(/*move_between_saves=*/false), 0, facts_s2, mm, live_end,
+      /*require_canonical_save_order=*/true));
+
+  auto make_interleaved_load_seq = [](bool load_unchanging) {
+    const std::string mem_str = load_unchanging
+                                    ? "(mem/s/u:DF (plus:SI (reg:SI 4 a0) (const_int 16)))"
+                                    : "(mem:DF (plus:SI (reg:SI 4 a0) (const_int 16)))";
+    std::vector<Insn> seq = {
+        MakeInsn("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36064)))", 0),
+        MakeInsn("(set (reg:DF 44 $f12) " + mem_str + ")", 1),
+        MakeInsn("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))", 2),
+        MakeInsn("(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp))) "
+                 "(expr_list:REG_DEAD (reg:SI 12 t4) (nil))",
+                 3),
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -40))) (reg:DF 54 $f22)) "
+                 "(expr_list:REG_DEAD (reg:SI 13 t5) (nil))",
+                 4),
+        MakeInsn("(set (reg:DF 54 $f22) (mem/s/u:DF (plus:SI (reg:SI 4 a0) (const_int 48))))", 5),
+    };
+    return seq;
+  };
+  EXPECT_FALSE(
+      IsSched2AchievableWithCanonicalPrologue(make_interleaved_load_seq(/*load_unchanging=*/false),
+                                              0, facts_s2, mm, {4, 29, 44, 45, 54, 55},
+                                              /*require_canonical_save_order=*/false));
+  EXPECT_TRUE(IsSched2AchievableWithCanonicalPrologue(
+      make_interleaved_load_seq(/*load_unchanging=*/true), 0, facts_s2, mm, {4, 29, 44, 45, 54, 55},
+      /*require_canonical_save_order=*/false));
+}
+
+TEST(SchedPostReloadProjectionTest, ProjectPostReloadBlockToSched1ViewSkipsStackPointerInRegNSets) {
+  const CompilationProfile mips1_o2{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips1", "-mcpu=r3000", "-Wa,-O2"},
+  };
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+
+  // Dynamic `alloca` (`sp -= t0`) sets `$sp` (`29`) once alongside a normal
+  // single-set allocatable GPR `$t0` (`8`, lifted to a pseudo `>= 68`).
+  // Per `flow.c:1977-1982, 2008-2009` (`mark_set_1`), `$sp`/`$fp`/`argp` never
+  // increment `reg_n_sets`, so `sched.c:2489-2490` (`birthing_insn_p`) must NOT
+  // see `reg_n_sets[29] == 1`.
+  const std::vector<Insn> body = {
+      MakeInsn("(set (reg:SI 8 t0) (and:SI (reg:SI 4 a0) (const_int -8))) "
+               "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+               0),
+      MakeInsn("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 8 t0))) "
+               "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+               1),
+      MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 29 sp) (const_int 16)))", 2),
+      MakeInsn("(use (reg/i:SI 2 v0))", 3),
+  };
+  Sched1ProjectionContext ctx;
+  ctx.is_entry_block = true;
+  const Sched1ProjectionView view = ProjectPostReloadBlockToSched1View(body, mm, {29}, ctx);
+  ASSERT_EQ(view.core_insns.size(), 4u);
+
+  // Positive: `$sp` (`29`) is omitted from `facts_s1.reg_n_sets` (`0`, not `1`).
+  EXPECT_FALSE(view.facts_s1.reg_n_sets.contains(29));
+  EXPECT_FALSE(view.facts_s1.reg_n_sets.contains(30));
+
+  // Negative contrast: the normal single-set GPR `$t0` (`8`, or lifted pseudo)
+  // DOES record `reg_n_sets == 1`.
+  const int dst_t0 = view.core_insns[0].pn.pattern.SetDest().RegNo();
+  ASSERT_TRUE(view.facts_s1.reg_n_sets.contains(dst_t0));
+  EXPECT_EQ(view.facts_s1.reg_n_sets.at(dst_t0), 1);
+}
+
+TEST(SchedPostReloadProjectionTest,
+     FoldReloadSpillsUnderStackEscapeRespectsMinOffsetAlignmentAndBankSaturation) {
+  const CompilationProfile mips1_o2{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips1", "-mcpu=r3000", "-Wa,-O2"},
+  };
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+
+  auto build_cfg = [](bool saturate_callee_saved_fprs, int64_t spill_offset) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 36080;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.saved_fpr_regnos = saturate_callee_saved_fprs
+                                        ? std::vector<int>{52, 54, 56, 58, 60, 62}
+                                        : std::vector<int>{52, 54, 56, 58, 60};
+    cfg.rpo_blocks.resize(3);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 12 t4) (ior:SI (reg:SI 0 $0) (const_int 36080)))");
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp))) "
+        "(expr_list:REG_DEAD (reg:SI 12 t4) (nil))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -48))) (reg:DF 52 $f20))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -40))) (reg:DF 54 $f22))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -32))) (reg:DF 56 $f24))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -24))) (reg:DF 58 $f26))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -16))) (reg:DF 60 $f28))");
+    if (saturate_callee_saved_fprs) {
+      b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 13 t5) (const_int -8))) (reg:DF 62 $f30))");
+    }
+    b0.AddPatternOnly("(set (reg:DF 36 $f4) (mem/s/u:DF (plus:SI (reg:SI 4 a0) (const_int 56))))");
+    b0.AddPatternOnly(absl::StrCat("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", spill_offset,
+                                   "))) (reg:DF 36 $f4))"));
+    b0.AddPatternOnly("(set (reg:DF 44 $f12) (mem/u:DF (reg:SI 4 a0)))");
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    // Stack address escape (`$6 = $sp`, `has_stack_addr_escape == true`).
+    b1.AddPatternOnly("(set (reg:SI 6 a2) (reg:SI 29 sp))");
+    b1.AddPatternOnly("(set (mem:DF (reg:SI 6 a2)) (reg:DF 44 $f12))");
+    b1.AddPatternOnly(absl::StrCat(
+        "(set (reg:DF 36 $f4) (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", spill_offset, "))))"));
+    b1.AddPatternOnly(
+        "(set (reg:DF 44 $f12) (plus:DF (reg:DF 44 $f12) (reg:DF 36 $f4))) "
+        "(expr_list:REG_DEAD (reg:DF 36 $f4) (nil))");
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.predecessors = {1};
+    // Uneliminated `$fp`-based `REG_EQUIV` note (`reload1.c:3375-3385`) even
+    // though `frame_pointer_needed == false`: advances `min_valid_reload_spill_offset`
+    // past `[35992, 36000)`.
+    b2.AddPatternOnly(
+        "(set (reg:DF 34 $f2) (plus:DF (reg:DF 44 $f12) (reg:DF 44 $f12))) "
+        "(expr_list:REG_EQUIV (mem:DF (plus:SI (reg:SI 30 $fp) (const_int 35992))) (nil))");
+    b2.AddPatternOnly(
+        "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 35992))) (reg:DF 34 $f2)) "
+        "(expr_list:REG_DEAD (reg:DF 34 $f2) (nil))");
+    b2.AddPatternOnly(absl::StrCat(
+        "(set (reg:DF 36 $f4) (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", spill_offset, "))))"));
+    b2.AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 36 $f4))) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:DF 36 $f4) (nil)))");
+    b2.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    for (auto& blk : cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    return cfg;
+  };
+
+  auto project_b0 = [&](const RtlControlFlowGraph& cfg) {
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, mips1_o2,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context cfg_ctx = ComputeCfgSched1Context(cfg, live_cfg, mm);
+    std::vector<Insn> b0_insns;
+    b0_insns.reserve(cfg.rpo_blocks[0].instructions.size());
+    for (size_t i = 0; i < cfg.rpo_blocks[0].instructions.size(); ++i) {
+      b0_insns.push_back(MakeInsn(cfg.rpo_blocks[0].instructions[i], static_cast<int>(i)));
+    }
+    const PostReloadBodyBounds bounds = FindPostReloadBodyBounds(b0_insns, 0);
+    std::vector<Insn> body;
+    for (int i = bounds.prologue_end; i < bounds.epilogue_begin; ++i) {
+      Insn insn = b0_insns[static_cast<size_t>(i)];
+      insn.luid = i - bounds.prologue_end;
+      body.push_back(std::move(insn));
+    }
+    const Sched1ProjectionContext proj_ctx = BuildSched1ProjectionContextForBlock(0, cfg_ctx);
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, {44, 45}, proj_ctx);
+    return std::make_pair(cfg_ctx, view);
+  };
+
+  // Positive: `36000($sp)` is strictly above `$fp`-note-derived
+  // `min_valid_reload_spill_offset == 36000`, below `callee_saved_area_offset == 36032`,
+  // 8-byte aligned, and all 6 callee-saved FPRs are saved -> spill store folds out of B0.
+  {
+    const auto [cfg_ctx, view] =
+        project_b0(build_cfg(/*saturate_callee_saved_fprs=*/true, /*spill_offset=*/36000));
+    EXPECT_TRUE(cfg_ctx.has_stack_addr_escape);
+    EXPECT_EQ(cfg_ctx.stack_layout.min_valid_reload_spill_offset, 36000);
+    EXPECT_EQ(view.core_insns.size(), 2u);
+  }
+
+  // Negative 1: when callee-saved FPRs are NOT saturated (`$f30` unsaved),
+  // `FoldReloadSpillsForSched1View` must NOT fold `36000($sp)` under stack escape.
+  {
+    const auto [cfg_ctx, view] =
+        project_b0(build_cfg(/*saturate_callee_saved_fprs=*/false, /*spill_offset=*/36000));
+    EXPECT_TRUE(cfg_ctx.has_stack_addr_escape);
+    EXPECT_EQ(view.core_insns.size(), 3u);
+  }
+
+  // Negative 2: offset `35984($sp)` is below `min_valid_reload_spill_offset == 36000`
+  // (derived from the uneliminated `$fp`-based `REG_EQUIV` note), so it must NOT fold
+  // even when all 6 callee-saved FPRs are saved.
+  {
+    const auto [cfg_ctx, view] =
+        project_b0(build_cfg(/*saturate_callee_saved_fprs=*/true, /*spill_offset=*/35984));
+    EXPECT_EQ(cfg_ctx.stack_layout.min_valid_reload_spill_offset, 36000);
+    EXPECT_EQ(view.core_insns.size(), 3u);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ValidateEquivMemForPostReloadGateIgnoresReloadSpillAndCallerSaveStores) {
+  const CompilationProfile mips1_o2{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips1", "-mcpu=r3000", "-Wa,-O2"},
+  };
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+  RegFacts facts_s2;
+  facts_s2.max_reg_num = kMipsFirstPseudoRegister;
+  PostReloadStackLayout layout;
+  layout.valid = true;
+  layout.frame_size = 36080;
+
+  auto run_gate = [&](bool include_reload_dead_mem_note, bool mark_as_caller_save) {
+    PostReloadStackLayout cur_layout = layout;
+    if (mark_as_caller_save) {
+      cur_layout.caller_save_slot_offsets.insert(36024);
+    }
+    const std::string consumer =
+        include_reload_dead_mem_note
+            ? "(set (reg:DF 50 $f18) (minus:DF (reg:DF 50 $f18) (reg:DF 36 $f4))) "
+              "(expr_list:REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 36024))) (nil))"
+            : "(set (reg:DF 50 $f18) (minus:DF (reg:DF 50 $f18) (reg:DF 36 $f4))) "
+              "(expr_list:REG_DEAD (reg:DF 36 $f4) (nil))";
+    const std::vector<Insn> seq = {
+        MakeInsn("(set (reg:DF 32 $f0) (mem:DF (reg:SI 4 a0)))", 0),
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 36024))) (reg:DF 36 $f4))", 1),
+        MakeInsn("(set (reg:DF 36 $f4) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 36024))))", 2),
+        MakeInsn(consumer, 3),
+        MakeInsn("(set (reg:DF 32 $f0) (mult:DF (reg:DF 32 $f0) (reg:DF 60 $f28))) "
+                 "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))",
+                 4),
+    };
+    const std::vector<int> ids = {0, 1, 2, 3, 4};
+    return detail::ValidateEquivMemForPostReloadGate(seq, ids, /*start_idx=*/0, /*target_reg=*/32,
+                                                     seq[0].pn.pattern.SetSrc(), facts_s2, mm,
+                                                     cur_layout, /*excluded_prologue_orig_ids=*/{});
+  };
+
+  // Positive 1 (`reload1.c:2296`): store to an `alter_reg`-spilled stack slot
+  // proven by `(REG_DEAD (mem [sp+36024]))` did not exist during
+  // `local-alloc.c:540-603` (`validate_equiv_mem`), so it does not invalidate
+  // `(mem:DF (reg:SI 4 a0))`.
+  EXPECT_TRUE(run_gate(/*include_reload_dead_mem_note=*/true, /*mark_as_caller_save=*/false));
+
+  // Positive 2 (`reload1.c:1906`): store to a proven caller-save stack slot
+  // likewise does not invalidate `(mem:DF (reg:SI 4 a0))`.
+  EXPECT_TRUE(run_gate(/*include_reload_dead_mem_note=*/false, /*mark_as_caller_save=*/true));
+
+  // Negative: a normal user stack store (neither `(REG_DEAD (mem ...))` nor
+  // caller-save) conservatively aliases `(mem:DF (reg:SI 4 a0))` under
+  // `true_dependence`, so `ValidateEquivMemForPostReloadGate` returns `false`.
+  EXPECT_FALSE(run_gate(/*include_reload_dead_mem_note=*/false, /*mark_as_caller_save=*/false));
+}
+
+TEST(SchedPostReloadProjectionTest, SpillStoreCopyReloadInheritedReadSafetyAndSeedOrder) {
+  // Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
+  // `find_equiv_reg`): sinking a hoisted reload-inherited input copy
+  // `(set (reg:SI 8 t0) (reg:SI 4 a0))` after `(set (mem:SI [sp+20]) (reg:SI 4 a0)) (REG_DEAD a0)`
+  // satisfies `IsSpillStoreCopyReloadInheritedRead`, passes
+  // `PreservesPostReloadOrderSafety` (exempting the dropped spurious `(4, 8)`
+  // copy-pair interference), and is not treated as an inverted `REG_DEAD` by
+  // `BuildInvertedRegDeadSeedOrderInBase`. A callee-saved destination (`$s0`)
+  // or a missing non-`USE` consumer fails the predicate and is rejected.
+  const CompilationProfile o2_prof{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
+  };
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  RegFacts facts_s2;
+  facts_s2.max_reg_num = kMipsFirstPseudoRegister;
+  PostReloadStackLayout layout;
+  layout.valid = true;
+  layout.frame_size = 48;
+  layout.stack_slot_load_offsets.insert(20);
+
+  auto make_block = [](const std::string& copy_dst, bool include_consumer) {
+    std::vector<Insn> blk;
+    blk.push_back(MakeInsn("(set " + copy_dst + " (reg:SI 4 a0))", 0));
+    blk.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 4 a0)) "
+                 "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                 1));
+    if (include_consumer) {
+      blk.push_back(MakeInsn("(set (reg:SI 2 v0) (mem:SI " + copy_dst + "))", 2));
+      blk.push_back(MakeInsn("(use (reg/i:SI 2 v0))", 3));
+    } else {
+      blk.push_back(MakeInsn("(use " + copy_dst + ")", 2));
+    }
+    return blk;
+  };
+
+  // Positive: call-used `$t0` (8) with a non-`USE` consumer.
+  {
+    const std::vector<Insn> base = make_block("(reg:SI 8 t0)", /*include_consumer=*/true);
+    const std::vector<int> cand = {1, 0, 2, 3};
+    EXPECT_TRUE(detail::IsSpillStoreCopyReloadInheritedRead(base, cand, /*store_pos=*/0,
+                                                            /*copy_pos=*/1, /*r=*/4, mm));
+    EXPECT_TRUE(PreservesPostReloadOrderSafety(
+        base, cand, /*prologue_end=*/0, /*epilogue_begin=*/4, /*live_at_end_s2=*/{},
+        /*cfg_copy_pairs=*/{{4, 8}}, facts_s2, mm, /*allow_pure_reader_reg_dead_transfer=*/false,
+        layout));
+    std::vector<Insn> sunk = {base[1], base[0], base[2], base[3]};
+    for (int i = 0; i < 4; ++i) sunk[static_cast<size_t>(i)].luid = i;
+    EXPECT_FALSE(BuildInvertedRegDeadSeedOrderInBase(sunk, 0, 4, facts_s2, mm).has_value());
+  }
+
+  // Negative 1: callee-saved `$s0` (16) is not a call-used reload scratch.
+  {
+    const std::vector<Insn> base = make_block("(reg:SI 16 s0)", /*include_consumer=*/true);
+    const std::vector<int> cand = {1, 0, 2, 3};
+    EXPECT_FALSE(detail::IsSpillStoreCopyReloadInheritedRead(base, cand, /*store_pos=*/0,
+                                                             /*copy_pos=*/1, /*r=*/4, mm));
+    EXPECT_FALSE(PreservesPostReloadOrderSafety(
+        base, cand, /*prologue_end=*/0, /*epilogue_begin=*/4, /*live_at_end_s2=*/{},
+        /*cfg_copy_pairs=*/{{4, 16}}, facts_s2, mm, /*allow_pure_reader_reg_dead_transfer=*/false,
+        layout));
+  }
+
+  // Negative 2: copy whose only follower is `(use ...)` (no real consumer).
+  {
+    const std::vector<Insn> base = make_block("(reg:SI 8 t0)", /*include_consumer=*/false);
+    const std::vector<int> cand = {1, 0, 2};
+    EXPECT_FALSE(detail::IsSpillStoreCopyReloadInheritedRead(base, cand, /*store_pos=*/0,
+                                                             /*copy_pos=*/1, /*r=*/4, mm));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, FoldReloadSpillsForSched1ViewFoldsInheritedEntryArgCopy) {
+  // Mirrors `reload1.c:5276-5356, 5733-5751`: in block 0, a single-use
+  // reload-inherited copy `(set (reg:SI 8 t0) (reg:SI 4 a0))` after a direct
+  // entry-arg spill store `(set (mem:SI [sp+20]) (reg:SI 4 a0)) (REG_DEAD a0)`
+  // folds into its consumer in `ProjectPostReloadBlockToSched1View` when `$t0`
+  // dies there, and stays a core insn when `$t0` remains live after the consumer.
+  const CompilationProfile o2_prof{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
+  };
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  auto project = [&](bool keep_t0_live) {
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    ctx.has_cfg_context = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 48;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.stack_slot_load_offsets.insert(20);
+    ctx.stack_layout.stack_slot_store_offsets.insert(20);
+    std::vector<Insn> body;
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 4 a0)) "
+                 "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                 0));
+    body.push_back(MakeInsn("(set (reg:SI 16 s0) (const_int 1))", 1));
+    body.push_back(MakeInsn("(set (reg:SI 8 t0) (reg:SI 4 a0))", 2));
+    body.push_back(MakeInsn(
+        "(parallel[ (set (mem:BLK (reg:SI 8 t0)) (mem:BLK (reg:SI 5 a1))) "
+        "(clobber (reg:SI 3 v1)) (clobber (reg:SI 4 a0)) (clobber (reg:SI 6 a2)) "
+        "(clobber (reg:SI 9 t1)) (use (const_int 17)) (use (const_int 1)) (use (const_int 0)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+        3));
+    if (keep_t0_live) {
+      body.push_back(MakeInsn("(set (reg/i:SI 2 v0) (mem:SI (reg:SI 8 t0)))", 4));
+    } else {
+      body.push_back(
+          MakeInsn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))", 4));
+      body.push_back(
+          MakeInsn("(set (reg/i:SI 2 v0) (mem:SI (reg:SI 8 t0))) "
+                   "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (nil))",
+                   5));
+    }
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 16}, ctx);
+  };
+  {
+    const Sched1ProjectionView view = project(/*keep_t0_live=*/false);
+    ASSERT_FALSE(view.core_to_orig_index.empty());
+    // Orig index 2 (`move t0, a0`) is folded as spill overhead, not a core insn.
+    EXPECT_EQ(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 2),
+              view.core_to_orig_index.end());
+  }
+  {
+    const Sched1ProjectionView view = project(/*keep_t0_live=*/true);
+    ASSERT_FALSE(view.core_to_orig_index.empty());
+    // `$t0` is still live after orig index 3, so orig index 2 remains a core insn.
+    EXPECT_NE(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 2),
+              view.core_to_orig_index.end());
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, FoldsStorelessMemDeadRegEquivInputReloadIntoConsumer) {
+  // Mirrors `reload1.c:1968-1988, 2221, 5641`: an unmodified incoming stack-arg
+  // `reg_equiv_mem` load into a call-used scratch register (`$t4 = [sp+184]`)
+  // with no spill store folds out of `core_to_orig_index` when its consumer
+  // carries exact `(REG_DEAD (mem:SI (+ sp 184)))` (positive), and remains a
+  // core `sched1` load without that exact `REG_DEAD (mem)` note (negative).
+  const CompilationProfile mips1_o2{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"},
+  };
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+  auto project = [&](bool has_exact_mem_dead) {
+    Sched1ProjectionContext ctx;
+    ctx.has_cfg_context = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 160;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    std::vector<Insn> body;
+    body.push_back(
+        MakeInsn("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                 0));
+    body.push_back(
+        MakeInsn("(set (reg:SI 10 t2) (reg:SI 2 v0)) "
+                 "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                 1));
+    body.push_back(
+        MakeInsn("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 184))))", 2));
+    body.push_back(MakeInsn(
+        has_exact_mem_dead
+            ? "(set (pc) (if_then_else (le:SI (reg:SI 12 t4) (const_int 0)) (label_ref L2) (pc))) "
+              "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 184))) (nil))"
+            : "(set (pc) (if_then_else (le:SI (reg:SI 12 t4) (const_int 0)) (label_ref L2) (pc))) "
+              "(expr_list:REG_DEAD (reg:SI 12 t4) (nil))",
+        3));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{10}, ctx);
+  };
+  {
+    const Sched1ProjectionView view = project(/*has_exact_mem_dead=*/true);
+    EXPECT_EQ(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 2),
+              view.core_to_orig_index.end());
+  }
+  {
+    const Sched1ProjectionView view = project(/*has_exact_mem_dead=*/false);
+    EXPECT_NE(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 2),
+              view.core_to_orig_index.end());
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     NarrowedBigEndianSubregSpillValidationFoldingAndContiguityPositiveAndNegative) {
+  // Mirrors `reload1.c:2352-2358, 2928-2970`:
+  // 1. `ComputeMinValidReloadSpillOffset` (via `ComputeCfgSched1Context`) accepts
+  //    `(mem:SI (+ sp 28))` + narrowed big-endian `(mem:QI (+ sp 31))` in the
+  //    same 8-byte bucket (positive), while invalidating misaligned `(mem:QI 29)`
+  //    or mixed integral/float `(mem:SF 28)` in the same bucket (negative).
+  // 2. `FoldReloadSpillsForSched1View` folds both a narrowed `QI` subreg spill
+  //    load and its `(use (mem:SI (+ sp 28)))` into a distinct-slot byte store
+  //    consumer (even across an intervening unrelated `(use ...)`), while
+  //    refusing misaligned sub-offsets or stores back to the same slot.
+  // 3. `IsAdjacentReloadContiguityPair` pairs `(use (mem:SI 28))` ahead of
+  //    `lbu 31($sp)` and `lbu 31($sp)` ahead of `sb 16($sp)` (positive), and
+  //    rejects misaligned `lbu 29($sp)` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  auto compute_min_spill = [&](const std::string& second_mem_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (reg:SI 12 t4) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 4 a0))");
+    b0.AddPatternOnly(second_mem_insn);
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 12 t4))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks = {std::move(b0)};
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return ComputeCfgSched1Context(cfg, cfg, mm).stack_layout.min_valid_reload_spill_offset;
+  };
+  // Positive: valid big-endian `QI` at `31` inside `SI` bucket `[24..32)`.
+  EXPECT_EQ(
+      compute_min_spill("(set (reg:QI 14 t6) (mem:QI (plus:SI (reg:SI 29 sp) (const_int 31))))"),
+      24);
+  // Negative 1: misaligned `QI` at `29` hard-invalidates bucket `[24..32)`.
+  EXPECT_GE(
+      compute_min_spill("(set (reg:QI 14 t6) (mem:QI (plus:SI (reg:SI 29 sp) (const_int 29))))"),
+      32);
+  // Negative 2: mixed integral `SI` + float `SF` at `28` (union) hard-invalidates `[24..32)`.
+  EXPECT_GE(
+      compute_min_spill("(set (reg:SF 32 $f0) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 28))))"),
+      32);
+
+  // Folding + `IsAdjacentReloadContiguityPair` positive & negative checks.
+  auto project_subreg = [&](int sub_off, int store_off) {
+    Sched1ProjectionContext ctx;
+    ctx.has_cfg_context = true;
+    ctx.has_stack_addr_escape = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 40;
+    ctx.stack_layout.saved_callee_saved_regs = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    ctx.stack_layout.stack_slot_store_offsets.insert(28);
+    ctx.stack_layout.stack_slot_load_offsets.insert(28);
+    ctx.other_block_spill_load_offsets.insert(28);
+
+    std::vector<Insn> body;
+    body.push_back(MakeInsn("(set (reg:SI 13 t5) (mem/u:SI (reg:SI 4 a0)))", 0));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 13 t5))", 1));
+    body.push_back(MakeInsn("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))", 2));
+    body.push_back(MakeInsn("(set (reg:QI 14 t6) (mem:QI (plus:SI (reg:SI 29 sp) (const_int " +
+                                std::to_string(sub_off) + "))))",
+                            3));
+    // Intervening unrelated `(use ...)` must NOT terminate forward consumer scan.
+    body.push_back(MakeInsn("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))", 4));
+    body.push_back(MakeInsn("(set (mem:QI (plus:SI (reg:SI 29 sp) (const_int " +
+                                std::to_string(store_off) + "))) (reg:QI 14 t6))",
+                            5));
+    body.push_back(MakeInsn("(set (reg/i:SI 2 v0) (const_int 0))", 6));
+    body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", 7));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx);
+  };
+  {
+    const Sched1ProjectionView pos = project_subreg(/*sub_off=*/31, /*store_off=*/16);
+    EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), 2),
+              pos.core_to_orig_index.end());
+    EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), 3),
+              pos.core_to_orig_index.end());
+    EXPECT_TRUE(pos.input_reload_before_core.contains(2));
+    EXPECT_TRUE(pos.input_reload_before_core.contains(3));
+    EXPECT_EQ(pos.input_reload_before_core.at(2), pos.input_reload_before_core.at(3));
+  }
+  {
+    const Sched1ProjectionView neg = project_subreg(/*sub_off=*/29, /*store_off=*/16);
+    EXPECT_NE(std::find(neg.core_to_orig_index.begin(), neg.core_to_orig_index.end(), 3),
+              neg.core_to_orig_index.end());
+  }
+
+  PostReloadStackLayout layout;
+  layout.valid = true;
+  layout.frame_size = 64;
+  layout.starting_frame_offset = 16;
+  layout.min_valid_reload_spill_offset = 24;
+  layout.has_stack_slot_access_info = true;
+  layout.stack_slot_store_offsets.insert(28);
+  layout.stack_slot_load_offsets.insert(28);
+  const Insn use28 = MakeInsn("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))", 0);
+  const Insn lbu31 =
+      MakeInsn("(set (reg:QI 14 t6) (mem:QI (plus:SI (reg:SI 29 sp) (const_int 31))))", 1);
+  const Insn lbu29 =
+      MakeInsn("(set (reg:QI 14 t6) (mem:QI (plus:SI (reg:SI 29 sp) (const_int 29))))", 1);
+  const Insn sb16 =
+      MakeInsn("(set (mem:QI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:QI 14 t6))", 2);
+  EXPECT_TRUE(IsAdjacentReloadContiguityPair(use28, lbu31, mm, layout));
+  EXPECT_TRUE(IsAdjacentReloadContiguityPair(lbu31, sb16, mm, layout));
+  EXPECT_FALSE(IsAdjacentReloadContiguityPair(use28, lbu29, mm, layout));
+  EXPECT_FALSE(IsAdjacentReloadContiguityPair(lbu29, sb16, mm, layout));
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ValidateEquivMemAndCollectAdditionsSkipReloadInputLoadAndSubstituteSpilledBase) {
+  // Mirrors `local-alloc.c:540-665, 990-1000` + `reload1.c:1980-1988, 2352-2358`:
+  // when a reload input load `(set t0 (mem [sp+20]))` sits between a split-RMW
+  // init `(set v0 (minus s0 v0)) (REG_DEAD v0)` and its store `(set (mem (+ t0 16)) v0)`,
+  // `ValidateEquivMemForPostReloadGate`, `MemrefUsedBetweenForPostReloadGate`,
+  // and `CollectSched2ObstructedMemRegEquivAdditions` must ignore the reload-only
+  // load and emit `REG_EQUIV (mem (+ (mem (+ sp 20)) 16))` (positive). When the
+  // intervening load comes from a non-spill local slot `[sp+16]` (not big-endian
+  // `alter_reg` aligned), it MUST still invalidate the store equivalence (negative).
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+
+  auto run_case = [&](int64_t slot_off) {
+    PostReloadStackLayout layout;
+    layout.valid = true;
+    layout.frame_pointer_needed = false;
+    layout.starting_frame_offset = 16;
+    layout.frame_size = 64;
+    layout.min_valid_reload_spill_offset = 16;
+    layout.callee_saved_area_offset = 48;
+    layout.has_stack_slot_access_info = true;
+    layout.stack_slot_store_offsets.insert(slot_off);
+    layout.stack_slot_load_offsets.insert(slot_off);
+
+    const std::string slot_mem =
+        "(mem:SI (plus:SI (reg:SI 29 sp) (const_int " + std::to_string(slot_off) + ")))";
+    // `base_block` has `sched2`-hoisted reload before the unsplit self-RMW.
+    const std::vector<Insn> base_block = {
+        MakeInsn("(set " + slot_mem + " (reg:SI 4 a0))", 0),
+        MakeInsn("(set (reg:SI 8 t0) " + slot_mem + ")", 1),
+        MakeInsn("(set (reg:SI 2 v0) (minus:SI (reg:SI 16 s0) (reg:SI 2 v0)))", 2),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 8 t0) (const_int 16))) (reg:SI 2 v0)) "
+                 "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                 3),
+        MakeInsn("(set (reg/i:SI 2 v0) (const_int 0))", 4),
+        MakeInsn("(use (reg/i:SI 2 v0))", 5),
+    };
+    // `cand_seq` unschedules reload `[1]` back between split-RMW `[2]` and store `[3]`.
+    std::vector<Insn> cand_seq = {
+        base_block[0],
+        MakeInsn("(set (reg:SI 2 v0) (minus:SI (reg:SI 16 s0) (reg:SI 2 v0))) "
+                 "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                 2),
+        base_block[1],
+        base_block[3],
+        base_block[4],
+        base_block[5],
+    };
+    const std::vector<int> cand_in_base = {0, 2, 1, 3, 4, 5};
+    RegFacts facts;
+    facts.frame_pointer_needed = false;
+    return detail::CollectSched2ObstructedMemRegEquivAdditions(
+        base_block, cand_seq, cand_in_base, /*prologue_end=*/0, /*epilogue_begin=*/6,
+        /*live_at_end_s2=*/{2}, facts, mm, layout, /*excluded_prologue_body_indices=*/{},
+        /*split_rmw_orig_ids=*/{2});
+  };
+
+  const auto pos = run_case(/*slot_off=*/20);
+  ASSERT_EQ(pos.size(), 1u);
+  EXPECT_EQ(pos[0].target_sched_idx, 2);
+  EXPECT_EQ(pos[0].note.datum.ToGccPrintRtlString(),
+            "(mem:SI (plus:SI (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (const_int 16)))");
+
+  const auto neg = run_case(/*slot_off=*/16);
+  EXPECT_TRUE(neg.empty());
+}
+
+TEST(SchedPostReloadProjectionTest,
+     FoldParallelOutputSpillAndInPlaceSubregSpillLoadPositiveAndNegative) {
+  // Mirrors `reload1.c:1968-1992, 6490, 6583` + `optabs.c:2485-2526` +
+  // `config/mips/mips.md:1285-1369`: folding an output-reload spill store from
+  // a multi-`SET` `PARALLEL` `divmodsi4` binds ONLY `(prod_idx, spilled_reg)`
+  // to the spill pseudo (leaving the quotient SET as a distinct pseudo), and an
+  // in-place `(set (subreg:SI (reg:DI r) 1) (mem:SI (+ sp off)))` load from
+  // that folded slot rewrites its `MEM` source to the spill pseudo (positive).
+  // Adding `REG_EQUIV` to the `subreg` load or targeting an unfolded stack slot
+  // leaves the `MEM` source unrewritten (negative).
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+
+  auto project_case = [&](int64_t subreg_load_off, bool add_equiv_note) {
+    Sched1ProjectionContext ctx;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+
+    std::vector<Insn> body;
+    body.push_back(MakeInsn(
+        "(parallel[ (set (reg:SI 22 s6) (div:SI (reg:SI 22 s6) (reg:SI 2 v0))) "
+        "(set (reg:SI 9 t1) (mod:SI (reg:SI 22 s6) (reg:SI 2 v0))) "
+        "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )",
+        0));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 9 t1)) "
+                 "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))",
+                 1));
+    body.push_back(MakeInsn("(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))", 2));
+    std::string subreg_load =
+        "(set (subreg:SI (reg:DI 10 t2) 1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int " +
+        std::to_string(subreg_load_off) + "))))";
+    if (add_equiv_note) {
+      subreg_load += " (expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int " +
+                     std::to_string(subreg_load_off) + "))) (nil))";
+    }
+    body.push_back(MakeInsn(subreg_load, 3));
+    body.push_back(MakeInsn("(set (subreg:SI (reg:DI 10 t2) 0) (const_int 0))", 4));
+    body.push_back(MakeInsn("(set (reg:SI 12 t4) (plus:SI (reg:SI 22 s6) (const_int 1)))", 5));
+    // Regular intra-block reload from `[sp+28]` proves `[sp+28]` is an
+    // intra-block reload spill slot alongside the in-place `SUBREG` load `[3]`.
+    body.push_back(
+        MakeInsn("(set (reg:SI 11 t3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))", 6));
+    body.push_back(
+        MakeInsn("(set (reg:SI 12 t4) (plus:SI (reg:SI 12 t4) (reg:SI 11 t3))) "
+                 "(expr_list:REG_DEAD (reg:SI 11 t3) "
+                 "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (nil)))",
+                 7));
+    body.push_back(MakeInsn("(set (reg/i:DI 2 v0) (reg:DI 10 t2))", 8));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", 9));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 3, 12}, ctx);
+  };
+
+  // Positive: spill store `1` is folded, `divmodsi4` defines two distinct
+  // pseudos `(quot, rem)`, `subreg` load `3` reads `rem`, and `addiu` `5` reads
+  // `quot` (distinct from `rem`).
+  {
+    const Sched1ProjectionView pos = project_case(/*subreg_load_off=*/28, /*add_equiv_note=*/false);
+    EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), 1),
+              pos.core_to_orig_index.end());
+    int div_core = -1;
+    int subreg_core = -1;
+    int add_core = -1;
+    for (size_t i = 0; i < pos.core_to_orig_index.size(); ++i) {
+      if (pos.core_to_orig_index[i] == 0) div_core = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 3) subreg_core = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 5) add_core = static_cast<int>(i);
+    }
+    ASSERT_GE(div_core, 0);
+    ASSERT_GE(subreg_core, 0);
+    ASSERT_GE(add_core, 0);
+    const RtlExpr& div_pat = pos.core_insns[static_cast<size_t>(div_core)].pn.pattern;
+    ASSERT_TRUE(div_pat.IsParallel());
+    ASSERT_GE(div_pat.children.size(), 2u);
+    const int quot_reg = div_pat.children[0].SetDest().RegNo();
+    const int rem_reg = div_pat.children[1].SetDest().RegNo();
+    EXPECT_NE(quot_reg, rem_reg);
+    EXPECT_GE(rem_reg, kMipsFirstPseudoRegister);
+
+    const RtlExpr& sub_src = pos.core_insns[static_cast<size_t>(subreg_core)].pn.pattern.SetSrc();
+    ASSERT_EQ(sub_src.op, RtlOp::kReg);
+    EXPECT_EQ(sub_src.RegNo(), rem_reg);
+
+    const RtlExpr& add_pat = pos.core_insns[static_cast<size_t>(add_core)].pn.pattern;
+    EXPECT_EQ(add_pat.SetSrc().children[0].RegNo(), quot_reg);
+  }
+
+  // Negative 1: `REG_EQUIV` on the `subreg` load suppresses in-place spill
+  // pseudo rewrite.
+  {
+    const Sched1ProjectionView neg_equiv =
+        project_case(/*subreg_load_off=*/28, /*add_equiv_note=*/true);
+    int subreg_core = -1;
+    for (size_t i = 0; i < neg_equiv.core_to_orig_index.size(); ++i) {
+      if (neg_equiv.core_to_orig_index[i] == 3) subreg_core = static_cast<int>(i);
+    }
+    ASSERT_GE(subreg_core, 0);
+    EXPECT_EQ(neg_equiv.core_insns[static_cast<size_t>(subreg_core)].pn.pattern.SetSrc().op,
+              RtlOp::kMem);
+  }
+
+  // Negative 2: reading an unfolded stack slot `[sp+36]` stays a `MEM` load.
+  {
+    const Sched1ProjectionView neg_slot =
+        project_case(/*subreg_load_off=*/36, /*add_equiv_note=*/false);
+    int subreg_core = -1;
+    for (size_t i = 0; i < neg_slot.core_to_orig_index.size(); ++i) {
+      if (neg_slot.core_to_orig_index[i] == 3) subreg_core = static_cast<int>(i);
+    }
+    ASSERT_GE(subreg_core, 0);
+    EXPECT_EQ(neg_slot.core_insns[static_cast<size_t>(subreg_core)].pn.pattern.SetSrc().op,
+              RtlOp::kMem);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     PreservesPostReloadOrderSafetySkipsStrictReloadOnlySubregSpillSlots) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  const RegFacts empty_facts;
+  PostReloadStackLayout layout;
+  layout.valid = true;
+  layout.frame_pointer_needed = false;
+  layout.frame_size = 96;
+  layout.starting_frame_offset = 16;
+
+  auto run_safety = [&](bool include_reload_subreg_use, bool add_reg_equiv_on_slot48) {
+    std::vector<Insn> blk;
+    int luid = 0;
+    if (include_reload_subreg_use) {
+      blk.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 48))))", luid++));
+    }
+    blk.push_back(
+        MakeInsn("(set (reg:SI 8 t0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+                 "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                 luid++));
+    const int idx_other = luid;
+    blk.push_back(MakeInsn("(set (mem:SI (reg:SI 29 sp)) (reg:SI 9 t1))", luid++));
+    const int idx_store = luid;
+    std::string st =
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 8 t0)) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))";
+    blk.push_back(MakeInsn(st, luid++));
+    if (add_reg_equiv_on_slot48) {
+      blk.push_back(
+          MakeInsn("(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48)))) "
+                   "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (nil))",
+                   luid++));
+    }
+    blk.push_back(MakeInsn(
+        "(set (reg/i:SI 2 v0) (reg:SI 9 t1)) (expr_list:REG_DEAD (reg:SI 9 t1) (nil))", luid++));
+    blk.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+
+    // Reorder `idx_store` right after the `ashiftrt` def (ahead of `idx_other`).
+    std::vector<int> cand;
+    for (int i = 0; i < luid; ++i) cand.push_back(i);
+    cand[static_cast<size_t>(idx_other)] = idx_store;
+    cand[static_cast<size_t>(idx_store)] = idx_other;
+    return PreservesPostReloadOrderSafety(blk, cand, /*prologue_end=*/0, /*epilogue_begin=*/luid,
+                                          /*live_at_end_s2=*/{},
+                                          /*cfg_copy_pairs=*/{}, empty_facts, mm,
+                                          /*allow_pure_reader_reg_dead_transfer=*/false, layout);
+  };
+
+  // Positive: `(use (mem:DI [sp+48]))` proves `[sp+48..55]` is a strict
+  // reload-only subreg spill slot (`reload1.c:2910-2934`), so moving its
+  // subword spill store back across an unknown load does not trip `4d_mem_equiv`.
+  EXPECT_TRUE(run_safety(/*include_reload_subreg_use=*/true, /*add_reg_equiv_on_slot48=*/false));
+  // Negative 1: without a reload-only marker, moving the store across an
+  // unknown `MEM` load flips `mem_equiv_valid` (`bv=0 -> cv=1`) and is rejected.
+  EXPECT_FALSE(run_safety(/*include_reload_subreg_use=*/false, /*add_reg_equiv_on_slot48=*/false));
+  // Negative 2: when `[sp+48]` carries a `REG_EQUIV` note, it is NOT treated as
+  // a strict reload-only slot even if a `(use (mem:DI [sp+48]))` is present.
+  EXPECT_FALSE(run_safety(/*include_reload_subreg_use=*/true, /*add_reg_equiv_on_slot48=*/true));
+}
+
+TEST(SchedPostReloadProjectionTest,
+     NoConflictSubregScopeAndInPlaceSubregOnlyOutputSpillPositiveAndNegative) {
+  // Mirrors `optabs.c:2485-2525` + `reload1.c:6486-6490`:
+  // 1. `active_no_conflict_di` commits on its own `last_subreg_ci` even without
+  //    a trailing `REG_RETVAL` self-copy, keeping back-to-back `DImode`
+  //    `emit_no_conflict_block`s cleanly scoped to distinct pseudos (positive),
+  //    while NOT merging an unrelated later `(set (reg:DI 10 t2) ...)` into the
+  //    first `emit_no_conflict_block`'s pseudo (negative).
+  // 2. An output-reload spill store `[sp+28]` read SOLELY by an in-place
+  //    `SUBREG` spill load `(set (subreg:SI (reg:DI 10 t2) 1) (mem:SI [sp+28]))`
+  //    (with NO separate regular reload) is folded out of `core_insns` and its
+  //    `SUBREG` load reads the producer's pseudo (positive); adding `REG_EQUIV`
+  //    to the `SUBREG` load keeps both the store and the `MEM` load (negative).
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+
+  auto project_case = [&](bool add_equiv_on_subreg_load) {
+    Sched1ProjectionContext ctx;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+
+    std::vector<Insn> body;
+    body.push_back(MakeInsn("(set (reg:SI 11 t3) (zero_extend:SI (mem/u:HI (reg:SI 4 a0))))", 0));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 11 t3)) "
+                 "(expr_list:REG_DEAD (reg:SI 11 t3) (nil))",
+                 1));
+    // Clobber `$t3` before the `SUBREG` load so `[sp+28]` is a proven spill slot.
+    body.push_back(MakeInsn("(set (reg:SI 11 t3) (plus:SI (reg:SI 6 a2) (const_int 1)))", 2));
+    // First `emit_no_conflict_block` on `$t2` with NO `REG_RETVAL` self-copy.
+    body.push_back(MakeInsn("(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))", 3));
+    std::string sub_load =
+        "(set (subreg:SI (reg:DI 10 t2) 1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))";
+    if (add_equiv_on_subreg_load) {
+      sub_load += " (expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (nil))";
+    }
+    body.push_back(MakeInsn(sub_load, 4));
+    body.push_back(MakeInsn("(set (subreg:SI (reg:DI 10 t2) 0) (const_int 0))", 5));
+    // Second `emit_no_conflict_block` immediately after, on `$t4` with NO `REG_RETVAL`.
+    body.push_back(MakeInsn("(clobber (reg:DI 12 t4)) (insn_list:REG_LIBCALL (nil))", 6));
+    body.push_back(MakeInsn("(set (subreg:SI (reg:DI 12 t4) 1) (reg:SI 11 t3))", 7));
+    body.push_back(MakeInsn("(set (subreg:SI (reg:DI 12 t4) 0) (const_int 0))", 8));
+    // Later consumer reads `$t2` + `$t4` and writes `$v0`, proving `$t2` committed at `5`.
+    body.push_back(
+        MakeInsn("(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 10 t2) (reg:DI 12 t4))) "
+                 "(clobber (reg:SI 8 t0)) ] ) "
+                 "(expr_list:REG_DEAD (reg:DI 10 t2) (expr_list:REG_DEAD (reg:DI 12 t4) (nil)))",
+                 9));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", 10));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 3}, ctx);
+  };
+
+  // Positive: spill store `1` folded out despite having NO regular reload,
+  // `subreg` load `4` reads `t3`'s pseudo, and both `emit_no_conflict_block`s
+  // commit cleanly as distinct pseudos feeding `plus:DI` `9`.
+  {
+    const Sched1ProjectionView pos = project_case(/*add_equiv_on_subreg_load=*/false);
+    EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), 1),
+              pos.core_to_orig_index.end());
+    int prod_ci = -1, sub4_ci = -1, clob3_ci = -1, clob6_ci = -1, add9_ci = -1;
+    for (size_t i = 0; i < pos.core_to_orig_index.size(); ++i) {
+      if (pos.core_to_orig_index[i] == 0) prod_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 4) sub4_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 3) clob3_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 6) clob6_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 9) add9_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(prod_ci, 0);
+    ASSERT_GE(sub4_ci, 0);
+    ASSERT_GE(clob3_ci, 0);
+    ASSERT_GE(clob6_ci, 0);
+    ASSERT_GE(add9_ci, 0);
+    const int prod_reg = pos.core_insns[static_cast<size_t>(prod_ci)].pn.pattern.SetDest().RegNo();
+    const RtlExpr& sub4_src = pos.core_insns[static_cast<size_t>(sub4_ci)].pn.pattern.SetSrc();
+    ASSERT_EQ(sub4_src.op, RtlOp::kReg);
+    EXPECT_EQ(sub4_src.RegNo(), prod_reg);
+    const int nc_t2 = pos.core_insns[static_cast<size_t>(clob3_ci)].pn.pattern.children[0].RegNo();
+    const int nc_t4 = pos.core_insns[static_cast<size_t>(clob6_ci)].pn.pattern.children[0].RegNo();
+    EXPECT_NE(nc_t2, nc_t4);
+    const RtlExpr& add_src =
+        pos.core_insns[static_cast<size_t>(add9_ci)].pn.pattern.children[0].SetSrc();
+    EXPECT_EQ(add_src.children[0].RegNo(), nc_t2);
+    EXPECT_EQ(add_src.children[1].RegNo(), nc_t4);
+  }
+
+  // Negative: `REG_EQUIV` on the `subreg` load keeps store `1` in `core_insns`
+  // and keeps `subreg` load `4`'s RHS as a `MEM`.
+  {
+    const Sched1ProjectionView neg = project_case(/*add_equiv_on_subreg_load=*/true);
+    EXPECT_NE(std::find(neg.core_to_orig_index.begin(), neg.core_to_orig_index.end(), 1),
+              neg.core_to_orig_index.end());
+    int sub4_ci = -1;
+    for (size_t i = 0; i < neg.core_to_orig_index.size(); ++i) {
+      if (neg.core_to_orig_index[i] == 4) sub4_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(sub4_ci, 0);
+    EXPECT_EQ(neg.core_insns[static_cast<size_t>(sub4_ci)].pn.pattern.SetSrc().op, RtlOp::kMem);
+  }
+
+  // Deferred-commit `active_no_conflict_di` subcase (`overlaps_input == true`,
+  // no `REG_RETVAL` self-copy): `[2]` and `[3]` both read the pre-clobber
+  // `$t2` input pseudo `P_in` while writing `(subreg:SI (reg:DI P_nc) 1/0)`,
+  // and `[3]` commits `cur_pseudo[10] = P_nc` so `[4]` reads `P_nc != P_in`.
+  {
+    std::vector<Insn> body;
+    body.push_back(MakeInsn("(set (reg:DI 10 t2) (mem/u:DI (reg:SI 4 a0)))", 0));
+    body.push_back(MakeInsn("(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))", 1));
+    body.push_back(
+        MakeInsn("(set (subreg:SI (reg:DI 10 t2) 1) (plus:SI (reg:SI 10 t2) (const_int 1)))", 2));
+    body.push_back(
+        MakeInsn("(set (subreg:SI (reg:DI 10 t2) 0) (xor:SI (reg:SI 10 t2) (const_int 7)))", 3));
+    body.push_back(MakeInsn(
+        "(set (reg/i:DI 2 v0) (reg:DI 10 t2)) (expr_list:REG_DEAD (reg:DI 10 t2) (nil))", 4));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", 5));
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 3});
+    ASSERT_EQ(view.core_insns.size(), 6u);
+    const int p_in = view.core_insns[0].pn.pattern.SetDest().RegNo();
+    const int p_nc = view.core_insns[1].pn.pattern.children[0].RegNo();
+    EXPECT_GE(p_in, kMipsFirstPseudoRegister);
+    EXPECT_GE(p_nc, kMipsFirstPseudoRegister);
+    EXPECT_NE(p_in, p_nc);
+    // Both subword writes target `P_nc` while reading `P_in`.
+    EXPECT_EQ(view.core_insns[2].pn.pattern.SetDest().children[0].RegNo(), p_nc);
+    EXPECT_EQ(view.core_insns[2].pn.pattern.SetSrc().children[0].RegNo(), p_in);
+    EXPECT_EQ(view.core_insns[3].pn.pattern.SetDest().children[0].RegNo(), p_nc);
+    EXPECT_EQ(view.core_insns[3].pn.pattern.SetSrc().children[0].RegNo(), p_in);
+    // Consumer after `last_subreg_ci` reads committed `P_nc`.
+    EXPECT_EQ(view.core_insns[4].pn.pattern.SetSrc().RegNo(), p_nc);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     FoldSpilledDiNoConflictBlockAndMultiCallCallerSavePositiveAndNegative) {
+  // Mirrors `optabs.c:2485-2525` + `reload1.c:2928-2970` +
+  // `caller-save.c:455-467, 536-541`:
+  // 1. A spilled `!gp64` `DImode` `emit_no_conflict_block` on `[sp+32]` with
+  //    `(clobber (mem:DI [sp+32])) (REG_LIBCALL)`, `(use (mem:DI [sp+32]))`,
+  //    two `SImode` subword stores, and a post-block `ld/sd` self-copy folds
+  //    into `(clobber (reg:DI P))` + `(set (subreg:SI (reg:DI P) 1/0) ...)`
+  //    under `!gp64` (positive), and does NOT fold under `-mgp64` (negative).
+  // 2. A caller-saved `DImode` reg `$t6` saved/restored across TWO calls with
+  //    an intervening restore from the same slot `[sp+40]` stays ONE pseudo
+  //    across both calls (positive), while an unrelated redefinition of `$t6`
+  //    between calls breaks the span into a fresh pseudo (negative).
+  CompilationProfile o2_prof;
+  o2_prof.optimize_level = 2;
+  o2_prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const MachineModel mm32 = MachineModel::FromProfile(o2_prof);
+  CompilationProfile gp64_prof;
+  gp64_prof.optimize_level = 2;
+  gp64_prof.c_flags = {"-O2", "-mips3", "-mgp64"};
+  const MachineModel mm64 = MachineModel::FromProfile(gp64_prof);
+
+  auto project_spilled_nc = [&](const MachineModel& mm) {
+    Sched1ProjectionContext ctx;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+
+    std::vector<Insn> body;
+    body.push_back(MakeInsn(
+        "(clobber (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32)))) (insn_list:REG_LIBCALL (nil))",
+        0));
+    body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", 1));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 4 a0))", 2));
+    body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", 3));
+    body.push_back(
+        MakeInsn("(set (reg:SI 8 t0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+                 "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                 4));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 8 t0)) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                 5));
+    // Post-block self-copy without `REG_RETVAL` followed by direct consumer of `$t2`.
+    body.push_back(
+        MakeInsn("(set (reg:DI 10 t2) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", 6));
+    body.push_back(
+        MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DI 10 t2))", 7));
+    body.push_back(
+        MakeInsn("(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 10 t2) (reg:DI 16 s0))) "
+                 "(clobber (reg:SI 9 t1)) ] ) (expr_list:REG_DEAD (reg:DI 10 t2) "
+                 "(expr_list:REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))) (nil)))",
+                 8));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", 9));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 3}, ctx);
+  };
+
+  // Positive (`!gp64`): `(use ...)` [1,3], `sw` [5], and self-copy `sd` [7]
+  // are folded; `(clobber (reg:DI P))` + two `(subreg:SI (reg:DI P))` insns +
+  // self-copy [6] `(set P P) (REG_RETVAL)` feed `plus:DI` [8].
+  {
+    const Sched1ProjectionView pos = project_spilled_nc(mm32);
+    EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), 1),
+              pos.core_to_orig_index.end());
+    EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), 7),
+              pos.core_to_orig_index.end());
+    int clob_ci = -1, sc_ci = -1, add_ci = -1;
+    for (size_t i = 0; i < pos.core_to_orig_index.size(); ++i) {
+      if (pos.core_to_orig_index[i] == 0) clob_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 6) sc_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 8) add_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(clob_ci, 0);
+    ASSERT_GE(sc_ci, 0);
+    ASSERT_GE(add_ci, 0);
+    const RtlExpr& clob_arg = pos.core_insns[static_cast<size_t>(clob_ci)].pn.pattern.children[0];
+    ASSERT_EQ(clob_arg.op, RtlOp::kReg);
+    EXPECT_GE(clob_arg.RegNo(), kMipsFirstPseudoRegister);
+    const RtlExpr& sc_pat = pos.core_insns[static_cast<size_t>(sc_ci)].pn.pattern;
+    ASSERT_TRUE(sc_pat.IsSet());
+    EXPECT_EQ(sc_pat.SetDest().RegNo(), clob_arg.RegNo());
+    EXPECT_EQ(sc_pat.SetSrc().RegNo(), clob_arg.RegNo());
+    const RtlExpr& add_lhs =
+        pos.core_insns[static_cast<size_t>(add_ci)].pn.pattern.children[0].SetSrc().children[0];
+    EXPECT_EQ(add_lhs.RegNo(), clob_arg.RegNo());
+  }
+  // Negative (`-mgp64`): `FoldSpilledDiNoConflictBlocksForSched1View` skips
+  // `!gp64`-only folding, keeping `(clobber (mem:DI ...))` untouched.
+  {
+    const Sched1ProjectionView neg = project_spilled_nc(mm64);
+    int clob_ci = -1;
+    for (size_t i = 0; i < neg.core_to_orig_index.size(); ++i) {
+      if (neg.core_to_orig_index[i] == 0) clob_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(clob_ci, 0);
+    EXPECT_EQ(neg.core_insns[static_cast<size_t>(clob_ci)].pn.pattern.children[0].op, RtlOp::kMem);
+  }
+
+  // Multi-call caller-save positive & negative (`caller-save.c:455-467, 536-541`).
+  auto project_multi_call = [&](bool clobber_t6_between_calls) {
+    Sched1ProjectionContext ctx;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+
+    std::vector<Insn> body;
+    body.push_back(MakeInsn("(set (reg:DI 14 t6) (mem/u:DI (reg:SI 4 a0)))", 0));
+    body.push_back(
+        MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DI 14 t6))", 1));
+    body.push_back(MakeInsn(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"fn1\"))) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        2, Insn::Kind::kCall));
+    body.push_back(
+        MakeInsn("(set (reg:DI 14 t6) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))))", 3));
+    if (clobber_t6_between_calls) {
+      body.push_back(MakeInsn("(set (reg:DI 14 t6) (mem/u:DI (reg:SI 16 s0)))", 4));
+    } else {
+      body.push_back(
+          MakeInsn("(parallel[ (set (reg:DI 14 t6) (plus:DI (reg:DI 14 t6) (reg:DI 16 s0))) "
+                   "(clobber (reg:SI 8 t0)) ] )",
+                   4));
+    }
+    body.push_back(
+        MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DI 14 t6))", 5));
+    body.push_back(MakeInsn(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"fn2\"))) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        6, Insn::Kind::kCall));
+    body.push_back(
+        MakeInsn("(set (reg:DI 14 t6) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))))", 7));
+    body.push_back(MakeInsn(
+        "(set (reg/i:DI 2 v0) (reg:DI 14 t6)) (expr_list:REG_DEAD (reg:DI 14 t6) (nil))", 8));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", 9));
+    return ProjectPostReloadBlockToSched1View(body, mm32, /*live_at_end_s2=*/{2, 3}, ctx);
+  };
+
+  // Positive: both caller-save pairs `[1,3]` and `[5,7]` fold out and `$t6`
+  // keeps ONE multi-set pseudo from `[0]` through `[4]` to `[8]`.
+  {
+    const Sched1ProjectionView pos = project_multi_call(/*clobber_t6_between_calls=*/false);
+    for (int cs_idx : {1, 3, 5, 7}) {
+      EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), cs_idx),
+                pos.core_to_orig_index.end());
+    }
+    int def0_ci = -1, ret8_ci = -1;
+    for (size_t i = 0; i < pos.core_to_orig_index.size(); ++i) {
+      if (pos.core_to_orig_index[i] == 0) def0_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 8) ret8_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(def0_ci, 0);
+    ASSERT_GE(ret8_ci, 0);
+    EXPECT_EQ(pos.core_insns[static_cast<size_t>(def0_ci)].pn.pattern.SetDest().RegNo(),
+              pos.core_insns[static_cast<size_t>(ret8_ci)].pn.pattern.SetSrc().RegNo());
+  }
+  // Negative: an unrelated full redefinition of `$t6` between calls starts a
+  // fresh pseudo distinct from `[0]`.
+  {
+    const Sched1ProjectionView neg = project_multi_call(/*clobber_t6_between_calls=*/true);
+    int def0_ci = -1, ret8_ci = -1;
+    for (size_t i = 0; i < neg.core_to_orig_index.size(); ++i) {
+      if (neg.core_to_orig_index[i] == 0) def0_ci = static_cast<int>(i);
+      if (neg.core_to_orig_index[i] == 8) ret8_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(def0_ci, 0);
+    ASSERT_GE(ret8_ci, 0);
+    EXPECT_NE(neg.core_insns[static_cast<size_t>(def0_ci)].pn.pattern.SetDest().RegNo(),
+              neg.core_insns[static_cast<size_t>(ret8_ci)].pn.pattern.SetSrc().RegNo());
+  }
+
+  // True clean-across-two-calls caller-save (`caller-save.c:455-467, 536-541`):
+  // `save [1] -> call1 [2] -> restore [3] -> read-only use of $t6 [4] -> call2 [5] ->
+  // restore [6] -> use [7]` with NO second save. Positive folds `[1, 3, 6]` and keeps
+  // `[0]/[4]/[7]` on one pseudo; negative where `[4]` clobbers `$t6` without re-saving
+  // prevents `[6]` from folding as a clean multi-call caller-save restore.
+  auto project_clean_two_calls = [&](bool clobber_t6_no_resave) {
+    Sched1ProjectionContext ctx;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    // Place `[sp+40]` outside the reload-spill range so `[1, 3, 6]` can ONLY
+    // fold via the `caller-save.c:455-467, 536-541` path (not reload fallback).
+    ctx.stack_layout.min_valid_reload_spill_offset = 48;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+
+    std::vector<Insn> body;
+    body.push_back(MakeInsn("(set (reg:DI 14 t6) (mem/u:DI (reg:SI 4 a0)))", 0));
+    body.push_back(
+        MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DI 14 t6))", 1));
+    body.push_back(MakeInsn(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"fn1\"))) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        2, Insn::Kind::kCall));
+    body.push_back(
+        MakeInsn("(set (reg:DI 14 t6) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))))", 3));
+    if (clobber_t6_no_resave) {
+      body.push_back(MakeInsn("(set (reg:DI 14 t6) (mem/u:DI (reg:SI 16 s0)))", 4));
+    } else {
+      body.push_back(
+          MakeInsn("(parallel[ (set (reg:DI 18 s2) (plus:DI (reg:DI 14 t6) (reg:DI 16 s0))) "
+                   "(clobber (reg:SI 8 t0)) ] )",
+                   4));
+    }
+    body.push_back(MakeInsn(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"fn2\"))) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        5, Insn::Kind::kCall));
+    body.push_back(
+        MakeInsn("(set (reg:DI 14 t6) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))))", 6));
+    body.push_back(MakeInsn(
+        "(set (reg/i:DI 2 v0) (reg:DI 14 t6)) (expr_list:REG_DEAD (reg:DI 14 t6) (nil))", 7));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", 8));
+    return ProjectPostReloadBlockToSched1View(body, mm32, /*live_at_end_s2=*/{2, 3}, ctx);
+  };
+  {
+    const Sched1ProjectionView pos = project_clean_two_calls(/*clobber_t6_no_resave=*/false);
+    for (int cs_idx : {1, 3, 6}) {
+      EXPECT_EQ(std::find(pos.core_to_orig_index.begin(), pos.core_to_orig_index.end(), cs_idx),
+                pos.core_to_orig_index.end());
+    }
+    int def0_ci = -1, use4_ci = -1, ret7_ci = -1;
+    for (size_t i = 0; i < pos.core_to_orig_index.size(); ++i) {
+      if (pos.core_to_orig_index[i] == 0) def0_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 4) use4_ci = static_cast<int>(i);
+      if (pos.core_to_orig_index[i] == 7) ret7_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(def0_ci, 0);
+    ASSERT_GE(use4_ci, 0);
+    ASSERT_GE(ret7_ci, 0);
+    const int p0 = pos.core_insns[static_cast<size_t>(def0_ci)].pn.pattern.SetDest().RegNo();
+    const int p4 = pos.core_insns[static_cast<size_t>(use4_ci)]
+                       .pn.pattern.children[0]
+                       .SetSrc()
+                       .children[0]
+                       .RegNo();
+    const int p7 = pos.core_insns[static_cast<size_t>(ret7_ci)].pn.pattern.SetSrc().RegNo();
+    EXPECT_EQ(p0, p4);
+    EXPECT_EQ(p0, p7);
+  }
+  {
+    const Sched1ProjectionView neg = project_clean_two_calls(/*clobber_t6_no_resave=*/true);
+    // `[4]` clobbered `$t6` without re-saving, so `[6]` is NOT folded as a
+    // clean second caller-save restore.
+    EXPECT_NE(std::find(neg.core_to_orig_index.begin(), neg.core_to_orig_index.end(), 6),
+              neg.core_to_orig_index.end());
+  }
+
+  // Late `(use (mem:DI [sp+32]))` and intervening slot overwrite guard in
+  // `FoldSpilledDiNoConflictBlocksForSched1View`: after both subword stores
+  // complete, a later `(use (mem:DI [sp+32]))` is NOT swept into `use_indices`,
+  // and an intervening store to `[sp+32]` prevents a later `ld/sd` from folding
+  // into the earlier `emit_no_conflict_block`'s self-copy.
+  {
+    Sched1ProjectionContext ctx;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+
+    std::vector<Insn> body;
+    body.push_back(MakeInsn(
+        "(clobber (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32)))) (insn_list:REG_LIBCALL (nil))",
+        0));
+    body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", 1));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 4 a0))", 2));
+    body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", 3));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 5 a1))", 4));
+    // Unrelated late `(use (mem:DI [sp+32]))` AFTER both subword stores [2, 4].
+    body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", 5));
+    // Intervening overwrite of `[sp+32]` before a later `ld/sd`.
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 6 a2))", 6));
+    body.push_back(
+        MakeInsn("(set (reg:DI 10 t2) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", 7));
+    body.push_back(
+        MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DI 10 t2))", 8));
+    body.push_back(MakeInsn("(set (reg/i:DI 2 v0) (reg:DI 10 t2))", 9));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", 10));
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm32, /*live_at_end_s2=*/{2, 3}, ctx);
+    // `[1, 3]` folded, `[5]` (late `use`) preserved, `[7, 8]` NOT folded as self-copy.
+    EXPECT_EQ(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 1),
+              view.core_to_orig_index.end());
+    EXPECT_EQ(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 3),
+              view.core_to_orig_index.end());
+    EXPECT_NE(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 5),
+              view.core_to_orig_index.end());
+    int ld7_ci = -1;
+    for (size_t i = 0; i < view.core_to_orig_index.size(); ++i) {
+      if (view.core_to_orig_index[i] == 7) ld7_ci = static_cast<int>(i);
+    }
+    ASSERT_GE(ld7_ci, 0);
+    EXPECT_EQ(view.core_insns[static_cast<size_t>(ld7_ci)].pn.pattern.SetSrc().op, RtlOp::kMem);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, PostCallArgEquivRematPositiveAndNegative) {
+  // Mirrors `function.c:3803-3835` (`assign_parms`) + `combine.c:924-930`
+  // (`can_combine_p`) + `reload1.c:2365-2380` (`reg_equiv_memory_loc`) +
+  // `flow.c:2506-2515`: in block 0 after a `CALL_INSN`, a plain scalar incoming
+  // stack-arg load `(set (reg:SI 6 a2) (mem:SI (+ sp 80)))` (`arg_off = 16`)
+  // with no `REG_EQUIV`, no write/address-escape on `[sp+80]`, and pre-reload
+  // `flow` lifetime evidence (`REG_DEAD a2` on its consumer) rewrites its RHS
+  // to a pre-call live-in pseudo (positive), whereas before any call, with an
+  // address escape on `[sp+80]`, or without `REG_DEAD`/live-out/spill evidence
+  // (a `REG_DEAD`-less reload load), it stays a `MEM` load (negatives).
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+
+  auto project_arg_remat = [&](bool include_call, bool escape_arg_slot, bool attach_reg_dead) {
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+
+    std::vector<Insn> body;
+    int luid = 0;
+    if (escape_arg_slot) {
+      body.push_back(
+          MakeInsn("(set (reg:SI 8 t0) (plus:SI (reg:SI 29 sp) (const_int 80)))", luid++));
+    }
+    if (include_call) {
+      body.push_back(MakeInsn(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"fn\"))) (const_int 16))) "
+          "(clobber (reg:SI 31 ra)) ] )",
+          luid++, Insn::Kind::kCall));
+    }
+    body.push_back(
+        MakeInsn("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))))", luid++));
+    body.push_back(MakeInsn(attach_reg_dead
+                                ? "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 6 a2))) "
+                                  "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))"
+                                : "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 6 a2)))",
+                            luid++));
+    body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx);
+  };
+  // Positive: post-call incoming stack-arg load `[sp+80]` (`arg_off=16`) without
+  // writes/escapes and with `REG_DEAD a2` rewrites its RHS to a live-in pseudo.
+  {
+    const Sched1ProjectionView pos =
+        project_arg_remat(/*include_call=*/true, /*escape_arg_slot=*/false,
+                          /*attach_reg_dead=*/true);
+    ASSERT_GE(pos.core_insns.size(), 2u);
+    EXPECT_EQ(pos.core_insns[1].pn.pattern.SetSrc().op, RtlOp::kReg);
+    EXPECT_GE(pos.core_insns[1].pn.pattern.SetSrc().RegNo(), kMipsFirstPseudoRegister);
+  }
+  // Negative 1: without a preceding call, `[sp+80]` stays a `MEM` load.
+  {
+    const Sched1ProjectionView neg_nocall =
+        project_arg_remat(/*include_call=*/false, /*escape_arg_slot=*/false,
+                          /*attach_reg_dead=*/true);
+    ASSERT_GE(neg_nocall.core_insns.size(), 1u);
+    EXPECT_EQ(neg_nocall.core_insns[0].pn.pattern.SetSrc().op, RtlOp::kMem);
+  }
+  // Negative 2: when `[sp+80]`'s address escapes, it stays a `MEM` load.
+  {
+    const Sched1ProjectionView neg_esc =
+        project_arg_remat(/*include_call=*/true, /*escape_arg_slot=*/true,
+                          /*attach_reg_dead=*/true);
+    ASSERT_GE(neg_esc.core_insns.size(), 3u);
+    EXPECT_EQ(neg_esc.core_insns[2].pn.pattern.SetSrc().op, RtlOp::kMem);
+  }
+  // Negative 3: without `REG_DEAD`/live-out/spill evidence on `$a2`, `[sp+80]`
+  // is not rewritten to a pre-reload pseudo move.
+  {
+    const Sched1ProjectionView neg_nodead =
+        project_arg_remat(/*include_call=*/true, /*escape_arg_slot=*/false,
+                          /*attach_reg_dead=*/false);
+    ASSERT_GE(neg_nodead.core_insns.size(), 2u);
+    EXPECT_EQ(neg_nodead.core_insns[1].pn.pattern.SetSrc().op, RtlOp::kMem);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     CombineRegsRmwSubregCallGuardAndAbiPinnedArgRematPositiveAndNegative) {
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+  auto make_ctx = []() {
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 48;
+    ctx.allow_general_combine_regs_split = true;
+    return ctx;
+  };
+
+  // Part 1 (`flow.c:2596-2603`): when `$t2` is live-out (`live_at_end_s2`
+  // contains `10`), a later paradoxical single-reg `SUBREG` write
+  // `(subreg:SI (reg:QI 10 t2) 0)` counts as a full redefinition terminating the
+  // local live range of `$t2` and allowing the earlier `combine_regs` RMW split
+  // (positive), whereas a multi-word partial `SUBREG` write
+  // `(subreg:SI (reg:DI 10 t2) 1)` does not and blocks the split (negative).
+  auto project_subreg_redef = [&](bool paradoxical_subreg) {
+    const Sched1ProjectionContext ctx = make_ctx();
+    std::vector<Insn> body = {
+        MakeInsn("(set (reg:SI 12 t4) (plus:SI (reg:SI 5 a1) (const_int 5)))", 0),
+        MakeInsn("(set (reg:SI 10 t2) (plus:SI (reg:SI 4 a0) (const_int 1)))", 1),
+        MakeInsn("(set (reg:SI 10 t2) (xor:SI (reg:SI 10 t2) (const_int 3)))", 2),
+        MakeInsn("(set (reg/i:SI 2 v0) (reg:SI 10 t2)) "
+                 "(expr_list:REG_DEAD (reg:SI 10 t2) (nil))",
+                 3),
+        MakeInsn(paradoxical_subreg ? "(set (subreg:SI (reg:QI 10 t2) 0) (const_int 9))"
+                                    : "(set (subreg:SI (reg:DI 10 t2) 1) (const_int 9))",
+                 4),
+        MakeInsn("(use (reg/i:SI 2 v0))", 5),
+    };
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 10, 11}, ctx);
+  };
+  {
+    const Sched1ProjectionView pos = project_subreg_redef(/*paradoxical_subreg=*/true);
+    ASSERT_GE(pos.core_insns.size(), 3u);
+    const int p0 = pos.core_insns[1].pn.pattern.SetDest().RegNo();
+    const int p1 = pos.core_insns[2].pn.pattern.SetDest().RegNo();
+    EXPECT_GE(p0, kMipsFirstPseudoRegister);
+    EXPECT_GE(p1, kMipsFirstPseudoRegister);
+    EXPECT_NE(p0, p1);
+  }
+  {
+    const Sched1ProjectionView neg = project_subreg_redef(/*paradoxical_subreg=*/false);
+    ASSERT_GE(neg.core_insns.size(), 3u);
+    const int p0 = neg.core_insns[1].pn.pattern.SetDest().RegNo();
+    const int p1 = neg.core_insns[2].pn.pattern.SetDest().RegNo();
+    EXPECT_GE(p0, kMipsFirstPseudoRegister);
+    EXPECT_EQ(p0, p1);
+  }
+
+  // Part 2 (`local-alloc.c:1266-1300, 1765-1885`, `reload1.c:5641-6155`):
+  // an RMW `$t0 = xor($t0, $t4) (REG_DEAD $t4)` splits `$t0` when `$t4` is a
+  // normal dying local pseudo (positive), but must NOT split `$t0` when `$t4`
+  // is a folded spill-input reload scratch register (negative).
+  auto project_spill_reload_operand = [&](bool spill_t4) {
+    const Sched1ProjectionContext ctx = make_ctx();
+    std::vector<Insn> body;
+    int luid = 0;
+    body.push_back(MakeInsn("(set (reg:SI 12 t4) (plus:SI (reg:SI 5 a1) (const_int 5)))", luid++));
+    if (spill_t4) {
+      body.push_back(MakeInsn(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 12 t4))", luid++));
+      body.push_back(MakeInsn("(set (reg:SI 12 t4) (const_int 99))", luid++));
+      body.push_back(MakeInsn(
+          "(set (reg:SI 13 t5) (reg:SI 12 t4)) (expr_list:REG_DEAD (reg:SI 12 t4) (nil))", luid++));
+    }
+    body.push_back(MakeInsn("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))", luid++));
+    body.push_back(MakeInsn(
+        "(clobber (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56)))) (insn_list:REG_LIBCALL (nil))",
+        luid++));
+    if (spill_t4) {
+      body.push_back(MakeInsn(
+          "(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", luid++));
+    }
+    body.push_back(
+        MakeInsn("(set (reg:SI 8 t0) (xor:SI (reg:SI 12 t4) (reg:SI 8 t0))) "
+                 "(expr_list:REG_DEAD (reg:SI 12 t4) (nil))",
+                 luid++));
+    body.push_back(
+        MakeInsn("(set (reg/i:SI 2 v0) (reg:SI 8 t0)) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                 luid++));
+    body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx);
+  };
+  {
+    // Positive: when `$t4` (operand 0) is a folded spill-input reload, it is
+    // skipped so `$t0` (operand 1) still splits.
+    const Sched1ProjectionView pos = project_spill_reload_operand(/*spill_t4=*/true);
+    int def0_reg = -1;
+    int xor_reg = -1;
+    for (const Insn& ins : pos.core_insns) {
+      if (ins.pn.pattern.op != RtlOp::kSet) continue;
+      if (ins.pn.pattern.SetSrc().op == RtlOp::kPlus &&
+          ins.pn.pattern.SetSrc().children[0].RegNo() == 4) {
+        def0_reg = ins.pn.pattern.SetDest().RegNo();
+      }
+      if (ins.pn.pattern.SetSrc().op == RtlOp::kXor) xor_reg = ins.pn.pattern.SetDest().RegNo();
+    }
+    ASSERT_GE(def0_reg, kMipsFirstPseudoRegister);
+    EXPECT_NE(def0_reg, xor_reg);
+  }
+  {
+    // Negative: when `$t4` (operand 0) is a normal dying local pseudo (not a
+    // spill reload), `combine_regs` stops on operand 0 and `$t0` does not split.
+    const Sched1ProjectionView neg = project_spill_reload_operand(/*spill_t4=*/false);
+    int def0_reg = -1;
+    int xor_reg = -1;
+    for (const Insn& ins : neg.core_insns) {
+      if (ins.pn.pattern.op != RtlOp::kSet) continue;
+      if (ins.pn.pattern.SetSrc().op == RtlOp::kPlus &&
+          ins.pn.pattern.SetSrc().children[0].RegNo() == 4) {
+        def0_reg = ins.pn.pattern.SetDest().RegNo();
+      }
+      if (ins.pn.pattern.SetSrc().op == RtlOp::kXor) xor_reg = ins.pn.pattern.SetDest().RegNo();
+    }
+    ASSERT_GE(def0_reg, kMipsFirstPseudoRegister);
+    EXPECT_EQ(def0_reg, xor_reg);
+  }
+
+  // Part 3 (`function.c:3803-3835`, `combine.c:924-930`, `calls.c:1843-1900`,
+  // `reload1.c:1968-1992`): post-call incoming stack-arg load `[sp+80]` into
+  // `$a2` feeding a subsequent call's `call_fusage` `(use (reg:SI 6 a2))`
+  // (`abi_pinned_defs`) rewrites to a live-in pseudo even without `REG_DEAD`
+  // (positive), whereas without `call_fusage` or `REG_DEAD` it stays `MEM`
+  // (negative).
+  auto project_abi_pinned_arg_remat = [&](bool with_call_fusage) {
+    const Sched1ProjectionContext ctx = make_ctx();
+    std::vector<Insn> body = {
+        MakeInsn("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"f1\"))) (const_int "
+                 "16))) "
+                 "(clobber (reg:SI 31 ra)) ] )",
+                 0, Insn::Kind::kCall),
+        MakeInsn("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))))", 1),
+        MakeInsn("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"f2\"))) (const_int "
+                 "16))) "
+                 "(clobber (reg:SI 31 ra)) ] )",
+                 2, Insn::Kind::kCall,
+                 with_call_fusage ? std::vector<std::string_view>{"(use (reg:SI 6 a2))"}
+                                  : std::vector<std::string_view>{}),
+        MakeInsn("(use (reg/i:SI 2 v0))", 3),
+    };
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx);
+  };
+  {
+    const Sched1ProjectionView pos = project_abi_pinned_arg_remat(/*with_call_fusage=*/true);
+    ASSERT_GE(pos.core_insns.size(), 2u);
+    EXPECT_EQ(pos.core_insns[1].pn.pattern.SetSrc().op, RtlOp::kReg);
+    EXPECT_GE(pos.core_insns[1].pn.pattern.SetSrc().RegNo(), kMipsFirstPseudoRegister);
+  }
+  {
+    const Sched1ProjectionView neg = project_abi_pinned_arg_remat(/*with_call_fusage=*/false);
+    ASSERT_GE(neg.core_insns.size(), 2u);
+    EXPECT_EQ(neg.core_insns[1].pn.pattern.SetSrc().op, RtlOp::kMem);
+  }
+
+  // Part 4 (`local-alloc.c:2103-2106, 2205-2215`, `caller-save.c:455-467`,
+  // `sched.c:1732`): `IsGeneralCombineRegsRmwSplitCandidate`'s `mm.CallUsed(r)`
+  // guard blocks splitting an RMW on a call-used register `$t2` (`10`) whose
+  // live range crosses a `CALL_INSN` via caller-save save/restore (positive:
+  // guard blocks split, `p0 == p1`), whereas without an intervening `CALL_INSN`
+  // the block-local RMW splits cleanly into distinct pseudos (negative:
+  // `p0 != p1`).
+  auto project_call_crossing_rmw = [&](bool with_call_crossing) {
+    Sched1ProjectionContext ctx = make_ctx();
+    ctx.stack_layout.caller_save_slot_offsets = {32};
+    std::vector<Insn> body;
+    body.push_back(MakeInsn("(set (reg:SI 10 t2) (plus:SI (reg:SI 4 a0) (const_int 1)))", 0));
+    if (with_call_crossing) {
+      body.push_back(
+          MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 10 t2))", 1));
+      body.push_back(
+          MakeInsn("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"f1\"))) "
+                   "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                   2, Insn::Kind::kCall));
+      body.push_back(
+          MakeInsn("(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))))", 3));
+    }
+    const int rmw_luid = static_cast<int>(body.size());
+    body.push_back(
+        MakeInsn("(set (reg:SI 10 t2) (xor:SI (reg:SI 10 t2) (const_int 3)))", rmw_luid));
+    body.push_back(
+        MakeInsn("(set (reg/i:SI 2 v0) (reg:SI 10 t2)) "
+                 "(expr_list:REG_DEAD (reg:SI 10 t2) (nil))",
+                 rmw_luid + 1));
+    body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", rmw_luid + 2));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx);
+  };
+  {
+    const Sched1ProjectionView blocked = project_call_crossing_rmw(/*with_call_crossing=*/true);
+    ASSERT_GE(blocked.core_insns.size(), 3u);
+    const int p0 = blocked.core_insns[0].pn.pattern.SetDest().RegNo();
+    const int p1 = blocked.core_insns[2].pn.pattern.SetDest().RegNo();
+    EXPECT_GE(p0, kMipsFirstPseudoRegister);
+    EXPECT_EQ(p0, p1);
+  }
+  {
+    const Sched1ProjectionView split = project_call_crossing_rmw(/*with_call_crossing=*/false);
+    ASSERT_GE(split.core_insns.size(), 2u);
+    const int p0 = split.core_insns[0].pn.pattern.SetDest().RegNo();
+    const int p1 = split.core_insns[1].pn.pattern.SetDest().RegNo();
+    EXPECT_GE(p0, kMipsFirstPseudoRegister);
+    EXPECT_GE(p1, kMipsFirstPseudoRegister);
+    EXPECT_NE(p0, p1);
+  }
+}
+
+// Mirrors `optabs.c:2485-2526` (`emit_no_conflict_block`) + `reload1.c:2928-2934,
+// 6506-6620`: verifies `Sched1ProjectionView::has_displaced_di_subreg_output_reload`
+// flags a spilled `DImode` subword producer (`sra $t0, $t0, 31`) that post-reload
+// `sched2` hoisted away from its adjacent `sw $t0, [sp+56]` output reload
+// (positive), and clears the flag once the producer is reunited immediately
+// before its output reload store (negative).
+TEST(SchedPostReloadProjectionTest, DisplacedDiSubregOutputReloadFlagPositiveAndNegative) {
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000"};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+  auto make_ctx = []() {
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_size = 96;
+    ctx.stack_layout.min_valid_reload_spill_offset = 24;
+    ctx.stack_layout.callee_saved_area_offset = 80;
+    return ctx;
+  };
+  auto project = [&](bool displaced_high_word) {
+    const Sched1ProjectionContext ctx = make_ctx();
+    std::vector<Insn> body;
+    int luid = 0;
+    body.push_back(MakeInsn("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))", luid++));
+    body.push_back(
+        MakeInsn("(clobber (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56)))) "
+                 "(insn_list:REG_LIBCALL (nil))",
+                 luid++));
+    body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))))", luid++));
+    body.push_back(
+        MakeInsn("(set (reg:SI 11 t3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))))", luid++));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 11 t3))", luid++));
+    if (displaced_high_word) {
+      // `sched2` hoisted `sra $t0, $t0, 31` ahead of an unrelated ALU insn before `sw $t0,
+      // 56($sp)`.
+      body.push_back(
+          MakeInsn("(set (reg:SI 8 t0) (ashiftrt:SI (reg:SI 8 t0) (const_int 31))) "
+                   "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                   luid++));
+      body.push_back(
+          MakeInsn("(set (reg:SI 12 t4) (plus:SI (reg:SI 5 a1) (const_int 7)))", luid++));
+      body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))))", luid++));
+      body.push_back(
+          MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 8 t0))", luid++));
+    } else {
+      // Reunited: `sra $t0, $t0, 31` sits immediately before `sw $t0, 56($sp)`.
+      body.push_back(
+          MakeInsn("(set (reg:SI 12 t4) (plus:SI (reg:SI 5 a1) (const_int 7)))", luid++));
+      body.push_back(MakeInsn("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))))", luid++));
+      body.push_back(
+          MakeInsn("(set (reg:SI 8 t0) (ashiftrt:SI (reg:SI 8 t0) (const_int 31))) "
+                   "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                   luid++));
+      body.push_back(
+          MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 8 t0))", luid++));
+    }
+    body.push_back(
+        MakeInsn("(set (reg:DI 10 t2) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))))", luid++));
+    body.push_back(
+        MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:DI 10 t2))", luid++));
+    body.push_back(
+        MakeInsn("(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 10 t2) (reg:DI 6 a2))) "
+                 "(clobber (reg:SI 13 t5)) ] ) "
+                 "(expr_list:REG_DEAD (reg:DI 6 a2) "
+                 "(expr_list:REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))) "
+                 "(expr_list:REG_UNUSED (reg:SI 13 t5) (nil))))",
+                 luid++));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", luid++));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 3}, ctx);
+  };
+
+  const Sched1ProjectionView displaced = project(/*displaced_high_word=*/true);
+  EXPECT_TRUE(displaced.has_displaced_di_subreg_output_reload);
+
+  const Sched1ProjectionView reunited = project(/*displaced_high_word=*/false);
+  EXPECT_FALSE(reunited.has_displaced_di_subreg_output_reload);
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ComputeCfgSched1ContextTracksFcr31WholeFunctionRegNSetsPositiveAndNegative) {
+  // Mirrors `config/mips/mips.h:1231-1239` (`FPSW_REGNUM = 67`) + `flow.c:2065`
+  // + `sched.c:2469-2501`: whole-function `reg_n_sets` for unrenamed hard
+  // `$fcr31` (`kMipsStatusRegno`) counts sets across all blocks so multi-def
+  // `$fcr31` has `reg_n_sets == 2` (`!birthing_insn_p`), while single-def
+  // `$fcr31` stays at `1`.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  auto run_case = [&](bool two_fp_compares) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:CC_FP 67 $fcr31) (lt:CC_FP (reg:DF 44 $f12) (reg:DF 46 $f14)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:CC_FP (reg:CC_FP 67 $fcr31) (const_int 0)) "
+        "(label_ref L1) (pc))) (expr_list:REG_DEAD (reg:CC_FP 67 $fcr31) (nil))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    if (two_fp_compares) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:CC_FP 67 $fcr31) (gt:CC_FP (reg:DF 44 $f12) (reg:DF 46 $f14)))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (pc) (if_then_else (ne:CC_FP (reg:CC_FP 67 $fcr31) (const_int 0)) "
+          "(label_ref L1) (pc))) (expr_list:REG_DEAD (reg:CC_FP 67 $fcr31) (nil))");
+    }
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    RtlControlFlowGraph live = cfg;
+    ReconstructRtlLiveness(&live, o2_prof, {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context ctx = ComputeCfgSched1Context(cfg, live, mm);
+    const ParsedSchedRegion r0 = ParseBlockForSchedModel(cfg.rpo_blocks[0], 0, Phase::kSched2);
+    const Sched1ProjectionContext p0 = BuildSched1ProjectionContextForBlock(0, ctx);
+    const Sched1ProjectionView v0 =
+        ProjectPostReloadBlockToSched1View(r0.sched_block, mm, /*live_at_end_s2=*/{}, p0);
+    return std::make_pair(ctx.cfg_unrenamed_hard_defs.at(detail::kMipsStatusRegno),
+                          v0.facts_s1.reg_n_sets.at(detail::kMipsStatusRegno));
+  };
+
+  const auto [pos_ctx_sets, pos_s1_sets] = run_case(/*two_fp_compares=*/true);
+  EXPECT_EQ(pos_ctx_sets, 2);
+  EXPECT_EQ(pos_s1_sets, 2);
+
+  const auto [neg_ctx_sets, neg_s1_sets] = run_case(/*two_fp_compares=*/false);
+  EXPECT_EQ(neg_ctx_sets, 1);
+  EXPECT_EQ(neg_s1_sets, 1);
+}
+
+TEST(SchedPostReloadProjectionTest,
+     FindUniqueInitPosForStoreInSeqMatchesSingleSetParallelPositiveAndNegative) {
+  // Mirrors `local-alloc.c:966, 978-982, 990-1027` (`single_set (insn)`):
+  // a single-set `PARALLEL` (e.g. `adddi3_internal_1` with `(clobber (reg:SI ...))`)
+  // initializes the stored register (positive), whereas a multi-`SET` `PARALLEL`
+  // or a non-dying RMW initializer returns `-1` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  {
+    std::vector<Insn> seq;
+    seq.push_back(
+        MakeInsn("(parallel[ (set (reg:DI 4 a0) (plus:DI (reg:DI 8 t0) (reg:DI 2 v0))) "
+                 "(clobber (reg:SI 2 v0)) ] ) "
+                 "(expr_list:REG_DEAD (reg:DI 8 t0) (expr_list:REG_DEAD (reg:DI 2 v0) "
+                 "(expr_list:REG_UNUSED (reg:SI 2 v0) (nil))))",
+                 0));
+    seq.push_back(MakeInsn("(set (mem:DI (reg:SI 19 s3)) (reg:DI 4 a0))", 1));
+    EXPECT_EQ(detail::FindUniqueInitPosForStoreInSeq(seq, /*store_pos=*/1, /*target_reg=*/4, mm),
+              0);
+  }
+  {
+    std::vector<Insn> multi_set;
+    multi_set.push_back(
+        MakeInsn("(parallel[ (set (reg:SI 4 a0) (div:SI (reg:SI 8 t0) (reg:SI 9 t1))) "
+                 "(set (reg:SI 5 a1) (mod:SI (reg:SI 8 t0) (reg:SI 9 t1))) ] )",
+                 0));
+    multi_set.push_back(MakeInsn("(set (mem:SI (reg:SI 19 s3)) (reg:SI 4 a0))", 1));
+    EXPECT_EQ(
+        detail::FindUniqueInitPosForStoreInSeq(multi_set, /*store_pos=*/1, /*target_reg=*/4, mm),
+        -1);
+  }
+  {
+    std::vector<Insn> rmw_seq;
+    rmw_seq.push_back(
+        MakeInsn("(parallel[ (set (reg:DI 4 a0) (plus:DI (reg:DI 4 a0) (reg:DI 2 v0))) "
+                 "(clobber (reg:SI 2 v0)) ] )",
+                 0));
+    rmw_seq.push_back(MakeInsn("(set (mem:DI (reg:SI 19 s3)) (reg:DI 4 a0))", 1));
+    EXPECT_EQ(
+        detail::FindUniqueInitPosForStoreInSeq(rmw_seq, /*store_pos=*/1, /*target_reg=*/4, mm), -1);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ProjectPostReloadBlockTracksMultiWordHardRegLivenessSpansPositiveAndNegative) {
+  // Mirrors `config/mips/mips.h:1255-1258` (`HARD_REGNO_NREGS`) +
+  // `local-alloc.c:2243-2270` (`post_mark_life`): under `-mgp32`, a live
+  // `(reg:DI 2 v0)` occupies both `$2 v0` and `$3 v1`, so `$3 v1` is NOT free
+  // across a local `$8 t0` load and `$8 t0` is renamed to a fresh single-set
+  // pseudo (positive). When `$2 v0` is only `SImode`, `$3 v1` IS free across
+  // `$8 t0` and `HasLocalLowerAllocOrderFreeRegConflict` keeps `$8 t0` unrenamed
+  // on physical register `8` (negative).
+  const CompilationProfile mips1_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_prof);
+
+  auto project = [&](bool v0_is_di) {
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    std::vector<Insn> body;
+    int luid = 0;
+    if (v0_is_di) {
+      body.push_back(MakeInsn("(set (reg:DI 2 v0) (mem/u:DI (reg:SI 6 a2)))", luid++));
+    } else {
+      body.push_back(MakeInsn("(set (reg:SI 2 v0) (mem/u:SI (reg:SI 6 a2)))", luid++));
+    }
+    body.push_back(
+        MakeInsn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32)))) "
+                 "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (nil))",
+                 luid++));
+    body.push_back(
+        MakeInsn("(set (mem:SI (reg:SI 8 t0)) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))", luid++));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 8 t0) (const_int 4))) (plus:SI (reg:SI 6 a2) "
+                 "(reg:SI 7 a3))) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 4 a0) "
+                 "(expr_list:REG_DEAD (reg:SI 5 a1) (expr_list:REG_DEAD (reg:SI 6 a2) "
+                 "(expr_list:REG_DEAD (reg:SI 7 a3) (nil))))))",
+                 luid++));
+    if (v0_is_di) {
+      body.push_back(MakeInsn("(set (reg/i:DI 2 v0) (reg:DI 2 v0))", luid++));
+      body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", luid++));
+    } else {
+      body.push_back(MakeInsn("(set (reg/i:SI 2 v0) (reg:SI 2 v0))", luid++));
+      body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+    }
+    const absl::btree_set<int> live_end =
+        v0_is_di ? absl::btree_set<int>{2, 3} : absl::btree_set<int>{2};
+    return ProjectPostReloadBlockToSched1View(body, mm, live_end, ctx);
+  };
+
+  const Sched1ProjectionView pos = project(/*v0_is_di=*/true);
+  ASSERT_GE(pos.core_insns.size(), 2u);
+  const int pos_dst = pos.core_insns[1].pn.pattern.SetDest().RegNo();
+  EXPECT_GE(pos_dst, 68);
+  EXPECT_EQ(pos.facts_s1.reg_n_sets.at(pos_dst), 1);
+
+  const Sched1ProjectionView neg = project(/*v0_is_di=*/false);
+  ASSERT_GE(neg.core_insns.size(), 2u);
+  EXPECT_EQ(neg.core_insns[1].pn.pattern.SetDest().RegNo(), 8);
+}
+
+TEST(SchedPostReloadProjectionTest, RegEquivFrameLocalUneliminationUsesDollarFpSpelling) {
+  // Mirrors `config/mips/mips.h:3146` (`DEBUG_REGISTER_NAMES[30] == "$fp"`):
+  // `CollectSched2ObstructedMemRegEquivAdditions` un-eliminates frame-local
+  // `$sp + off` `REG_EQUIV` addresses to `(reg:SI 30 $fp)` (positive), while
+  // outgoing-arg slots below `starting_frame_offset` remain `$sp`-anchored
+  // (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  auto run_case = [&](int64_t slot_off) {
+    PostReloadStackLayout layout;
+    layout.valid = true;
+    layout.frame_size = 64;
+    layout.starting_frame_offset = 16;
+    layout.frame_pointer_needed = false;
+    const std::string store_insn =
+        absl::StrCat("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int ", slot_off,
+                     "))) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    const std::vector<Insn> base_block = {
+        MakeInsn("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))", 0),
+        MakeInsn("(set (mem:SI (reg:SI 5 a1)) (reg:SI 6 a2))", 1),
+        MakeInsn(store_insn, 2),
+        MakeInsn("(set (reg/i:SI 2 v0) (const_int 0))", 3),
+        MakeInsn("(use (reg/i:SI 2 v0))", 4),
+    };
+    const std::vector<Insn> cand_seq = {
+        base_block[0], base_block[2], base_block[1], base_block[3], base_block[4],
+    };
+    const std::vector<int> cand_in_base = {0, 2, 1, 3, 4};
+    RegFacts facts;
+    return detail::CollectSched2ObstructedMemRegEquivAdditions(
+        base_block, cand_seq, cand_in_base, /*prologue_end=*/0, /*epilogue_begin=*/5,
+        /*live_at_end_s2=*/{2}, facts, mm, layout, /*excluded_prologue_body_indices=*/{});
+  };
+
+  const auto pos = run_case(/*slot_off=*/24);
+  ASSERT_FALSE(pos.empty());
+  const std::string pos_s = pos[0].note.datum.ToGccPrintRtlString();
+  EXPECT_NE(pos_s.find("(reg:SI 30 $fp)"), std::string::npos) << pos_s;
+  EXPECT_EQ(pos_s.find("(reg:SI 30 fp)"), std::string::npos) << pos_s;
+
+  const auto neg = run_case(/*slot_off=*/8);
+  ASSERT_FALSE(neg.empty());
+  const std::string neg_s = neg[0].note.datum.ToGccPrintRtlString();
+  EXPECT_NE(neg_s.find("(reg:SI 29 sp)"), std::string::npos) << neg_s;
+  EXPECT_EQ(neg_s.find("$fp"), std::string::npos) << neg_s;
+}
+
+TEST(SchedPostReloadProjectionTest,
+     FoldIncomingArgSpillLoadsExcludeReloadCopyPairsAndAllowConstIntSiblings) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // 1. `FoldReloadSpillsForSched1View` (`reload1.c:2309-2400, 5641-6155`):
+  //    in a non-entry block, folds an incoming stack-arg load (`offset >= frame_size`)
+  //    feeding a cross-block local spill store AND lifts a direct dying cross-block
+  //    spill copy `(set [sp+36] a3) (REG_DEAD a3)` into a core pseudo copy,
+  //    whereas a local-slot load (`offset < frame_size`) is NOT folded.
+  auto project_non_entry = [&](int load_off) {
+    Sched1ProjectionContext ctx;
+    ctx.has_cfg_context = true;
+    ctx.is_entry_block = false;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 104;
+    ctx.stack_layout.starting_frame_offset = 0;
+    ctx.stack_layout.min_valid_reload_spill_offset = 12;
+    ctx.stack_layout.callee_saved_area_offset = 64;
+    ctx.stack_layout.saved_callee_saved_regs = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    ctx.other_block_spill_load_offsets = {28, 36};
+    const std::vector<Insn> blk = {
+        MakeInsn(absl::StrCat("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int ",
+                              load_off, "))))"),
+                 0),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 16 s0))", 1),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 7 a3)) "
+                 "(expr_list:REG_DEAD (reg:SI 7 a3) (nil))",
+                 2),
+    };
+    return ProjectPostReloadBlockToSched1View(blk, mm, /*live_at_end_s2=*/{}, ctx);
+  };
+  const Sched1ProjectionView pos_view = project_non_entry(/*load_off=*/128);
+  ASSERT_EQ(pos_view.core_insns.size(), 2u);
+  EXPECT_GE(pos_view.core_insns[0].pn.pattern.SetDest().RegNo(), kMipsFirstPseudoRegister);
+  EXPECT_GE(pos_view.core_insns[1].pn.pattern.SetDest().RegNo(), kMipsFirstPseudoRegister);
+  const Sched1ProjectionView neg_view = project_non_entry(/*load_off=*/48);
+  EXPECT_EQ(neg_view.core_insns.size(), 3u);
+
+  // 2. `ComputeCfgSched1Context` (`reload1.c:5227-5238, 6102-6130, 6155-6493`):
+  //    excludes earlyclobber `DImode` output-reload copy `(set v0 s4)` and
+  //    clobber-forced reload-override input copy `(set s6 a2)` from
+  //    `cfg_copy_pairs`, while recording ordinary same-bank `(set s2 v0)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:DI 22 s6) (reg:DI 6 a2))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:DI 20 s4) (lshiftrt:DI (reg:DI 22 s6) (reg:SI 2 v0))) "
+        "(clobber (reg:SI 6 a2)) ] ) (expr_list:REG_UNUSED (reg:SI 6 a2) (nil))");
+    b0.AddPatternOnly("(set (reg:DI 2 v0) (reg:DI 20 s4))");
+    b0.AddPatternOnly(
+        "(set (reg:DI 18 s2) (reg:DI 2 v0)) (expr_list:REG_DEAD (reg:DI 2 v0) (nil))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 18 s2))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context cctx = ComputeCfgSched1Context(cfg, live_cfg, mm);
+    EXPECT_FALSE(cctx.cfg_copy_pairs.contains({6, 22}));
+    EXPECT_FALSE(cctx.cfg_copy_pairs.contains({2, 20}));
+    EXPECT_TRUE(cctx.cfg_copy_pairs.contains({2, 18}));
+  }
+
+  // 2b. Negative (`reload1.c:5227-5238, 6102-6130`): an ordinary live user copy
+  //     `(set s0 a0); (set a0 (plus s0 1)); (set v0 (plus s0 a0))` (where `s0`
+  //     survives past the `a0`-defining consumer) AND a cross-block live-out
+  //     copy `(set s1 a1); (set a1 (plus s1 1))` (with `s1` live into B1) MUST
+  //     keep `{4, 16}` and `{5, 17}` in `cfg_copy_pairs`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 16 s0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (reg:SI 5 a1))");
+    b0.AddPatternOnly("(set (reg:SI 5 a1) (plus:SI (reg:SI 17 s1) (const_int 1)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 17 s1)))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context cctx = ComputeCfgSched1Context(cfg, live_cfg, mm);
+    EXPECT_TRUE(cctx.cfg_copy_pairs.contains({4, 16}));
+    EXPECT_TRUE(cctx.cfg_copy_pairs.contains({5, 17}));
+  }
+
+  // 3. `PreservesPostReloadOrderSafety`: allows an unnoted GPR `const_int`
+  //    input reload (`(set s0 (const_int 1))`) between a sibling stack input
+  //    reload and their shared consumer (positive), while rejecting an
+  //    unrelated `const_int` load not read by the consumer (negative).
+  {
+    PostReloadStackLayout layout;
+    layout.valid = true;
+    layout.frame_size = 64;
+    layout.starting_frame_offset = 0;
+    layout.stack_slot_store_offsets = {16};
+    layout.stack_slot_load_offsets = {16};
+    RegFacts facts;
+    facts.max_reg_num = kMipsFirstPseudoRegister;
+
+    const std::vector<Insn> pos_blk = {
+        MakeInsn("(set (reg:DI 16 s0) (const_int 1))", 0),
+        MakeInsn("(set (reg:DI 4 a0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))))", 1),
+        MakeInsn("(set (reg/i:DI 2 v0) (ior:DI (reg:DI 4 a0) (reg:DI 16 s0))) "
+                 "(expr_list:REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (nil))",
+                 2),
+        MakeInsn("(use (reg/i:DI 2 v0))", 3),
+    };
+    EXPECT_TRUE(PreservesPostReloadOrderSafety(
+        pos_blk, {1, 0, 2, 3}, /*prologue_end=*/0, /*epilogue_begin=*/4, /*live_at_end_s2=*/{},
+        /*cfg_copy_pairs=*/{}, facts, mm, /*allow_pure_reader_reg_dead_transfer=*/false, layout));
+
+    const std::vector<Insn> neg_blk = {
+        MakeInsn("(set (reg:SI 10 t2) (const_int 1))", 0),
+        MakeInsn("(set (reg:DI 4 a0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))))", 1),
+        MakeInsn("(set (reg/i:DI 2 v0) (ior:DI (reg:DI 4 a0) (reg:DI 16 s0))) "
+                 "(expr_list:REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (nil))",
+                 2),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 10 t2)))", 3),
+        MakeInsn("(use (reg/i:DI 2 v0))", 4),
+    };
+    EXPECT_FALSE(PreservesPostReloadOrderSafety(
+        neg_blk, {1, 0, 2, 3, 4}, /*prologue_end=*/0, /*epilogue_begin=*/5, /*live_at_end_s2=*/{},
+        /*cfg_copy_pairs=*/{}, facts, mm, /*allow_pure_reader_reg_dead_transfer=*/false, layout));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, ProjectPostReloadBlockToSched1ViewSeedsPreservedLiveInAbiRegs) {
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+
+  // Positive 1 (`caller-save.c:410-462`, `sched.c:1696-1701, 1867-1872, 2224-2232`):
+  // incoming ABI reg `$a2` (6) read before and after `CALL_INSN` while saved/restored
+  // across the call is seeded as a live-in pseudo with `reg_n_calls_crossed == 1`,
+  // removing fake `CALL_INSN -> read` (`kTrue`) and `read -> ABI arg SET` (`kAnti`)
+  // edges while leaving the subsequent `DF` ABI argument setup `(set (reg:DF 6) ...)`
+  // pinned as physical hard reg 6.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(set (reg:DF 58 $f26) (mem/u:DF (reg:SI 6 a2)))", 0),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 6 a2))", 1),
+        MakeInsn("(parallel [(set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI (\"foo\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra))])",
+                 2, Insn::Kind::kCall, {}),
+        MakeInsn("(set (reg:DF 56 $f24) (reg:DF 32 $f0)) "
+                 "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))",
+                 3),
+        MakeInsn("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", 4),
+        MakeInsn("(set (reg:DF 52 $f20) (mem:DF (plus:SI (reg:SI 6 a2) (const_int 16)))) "
+                 "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
+                 5),
+        MakeInsn("(set (reg:DF 6 a2) (reg:DF 56 $f24))", 6),
+        MakeInsn("(parallel [(set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"bar\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra))])",
+                 7, Insn::Kind::kCall, {"(use (reg:DF 6 a2))"}),
+        MakeInsn("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 58 $f26) (reg:DF 52 $f20)))", 8),
+        MakeInsn("(use (reg/i:DF 32 $f0))", 9),
+    };
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{}, ctx);
+    // Caller-save store (1) and restore (4) are excluded -> 8 core insns.
+    ASSERT_EQ(view.core_insns.size(), 8u);
+    const int pre_call_reg = view.core_insns[0].pn.pattern.SetSrc().children[0].RegNo();
+    const int post_call_reg =
+        view.core_insns[3].pn.pattern.SetSrc().children[0].children[0].RegNo();
+    EXPECT_GE(pre_call_reg, kMipsFirstPseudoRegister);
+    EXPECT_EQ(pre_call_reg, post_call_reg);
+    ASSERT_TRUE(view.facts_s1.reg_n_calls_crossed.contains(pre_call_reg));
+    EXPECT_EQ(view.facts_s1.reg_n_calls_crossed.at(pre_call_reg), 1);
+    EXPECT_EQ(view.core_insns[4].pn.pattern.SetDest().RegNo(), 6);
+
+    const DepGraph g = Analyze(view.core_insns, view.facts_s1, mm, Phase::kSched1);
+    for (const Link& l : g.log_links[3]) {
+      if (l.target == 1) {
+        EXPECT_NE(l.kind, DepKind::kTrue);
+      }
+    }
+    for (const Link& l : g.log_links[4]) {
+      EXPECT_NE(l.target, 3);
+    }
+  }
+
+  // Positive 2 (multi-word `DF` incoming ABI reg `$f12` on `-mfp32`, read only AFTER
+  // the call and live-out into a successor `{44, 45}`): seeded as a live-in pseudo
+  // preserved across the call without creating a spurious ghost pseudo for odd
+  // half-reg `45`.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 44 $f12))", 0),
+        MakeInsn("(parallel [(set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI (\"foo\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra))])",
+                 1, Insn::Kind::kCall, {}),
+        MakeInsn("(set (reg:DF 44 $f12) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))", 2),
+        MakeInsn("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 44 $f12)))", 3),
+        MakeInsn("(use (reg/i:DF 32 $f0))", 4),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{44, 45}, {});
+    ASSERT_EQ(view.core_insns.size(), 3u);
+    const int f12_pseudo = view.core_insns[1].pn.pattern.SetSrc().children[1].RegNo();
+    EXPECT_GE(f12_pseudo, kMipsFirstPseudoRegister);
+    ASSERT_TRUE(view.facts_s1.reg_n_calls_crossed.contains(f12_pseudo));
+    EXPECT_EQ(view.facts_s1.reg_n_calls_crossed.at(f12_pseudo), 1);
+    // Odd half-reg `45` must NOT get a spurious ghost live-in pseudo even when
+    // `{44, 45}` is in `live_at_end_s2`.
+    EXPECT_TRUE(view.live_at_end_s1.contains(f12_pseudo));
+    EXPECT_EQ(view.live_at_end_s1.count(f12_pseudo + 1), 0u);
+    EXPECT_FALSE(view.facts_s1.reg_n_sets.contains(f12_pseudo + 1));
+  }
+
+  // Negative 1: incoming ABI reg `$a0` (4) NOT preserved across any call remains
+  // physical hard reg 4.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(set (reg:SI 16 s0) (mem/u:SI (reg:SI 4 a0))) "
+                 "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                 0),
+        MakeInsn("(parallel [(set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"foo\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra))])",
+                 1, Insn::Kind::kCall, {}),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 16 s0)))", 2),
+        MakeInsn("(use (reg/i:SI 2 v0))", 3),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{}, {});
+    ASSERT_EQ(view.core_insns.size(), 4u);
+    EXPECT_EQ(view.core_insns[0].pn.pattern.SetSrc().children[0].RegNo(), 4);
+  }
+
+  // Negative 2: call-used ABI reg `$v0` (2) DEFINED by an earlier call before its
+  // save/restore range is NOT live-in and must NOT be seeded as a live-in pseudo.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(parallel [(set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"f1\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra))])",
+                 0, Insn::Kind::kCall, {}),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 2 v0))", 1),
+        MakeInsn("(parallel [(set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"f2\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra))])",
+                 2, Insn::Kind::kCall, {}),
+        MakeInsn("(set (reg:SI 16 s0) (reg:SI 2 v0))", 3),
+        MakeInsn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", 4),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 2 v0)))", 5),
+        MakeInsn("(use (reg/i:SI 2 v0))", 6),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{}, {});
+    ASSERT_EQ(view.core_insns.size(), 5u);
+    EXPECT_EQ(view.core_insns[3].pn.pattern.SetSrc().children[1].RegNo(), 2);
+  }
+
+  // Negative 3: block 0 with a surviving leading entry-parameter copy reading `$a2` (6)
+  // keeps `$a2` as a hard-reg source on the copy so `PinLeadingEntryParamCopiesForSched1View`
+  // pins it cleanly.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(set (reg:SI 16 s0) (reg:SI 6 a2))", 0),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 6 a2))", 1),
+        MakeInsn("(parallel [(set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"foo\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra))])",
+                 2, Insn::Kind::kCall, {}),
+        MakeInsn("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", 3),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 6 a2)))", 4),
+        MakeInsn("(use (reg/i:SI 2 v0))", 5),
+    };
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{}, ctx);
+    EXPECT_EQ(view.pinned_prefix_orig_indices, (std::vector<int>{0}));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ProjectPostReloadBlockToSched1ViewRestoresMatchScratchClobbers) {
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+
+  // Positive 1 (`local-alloc.c:1396-1402, 1549-1564`, `reload1.c:6257-6276`,
+  // `sched.c:1681`, `config/mips/mips.md:848-853, 1285-1344`):
+  // `mulsi3_internal`, `divmodsi4`, and `udivmodsi4` post-reload MD hard-reg
+  // clobbers (`lo=65`, `hi=64`, `accum=66`) are restored to `(clobber (scratch:SI))`,
+  // eliminating spurious `kOutput` serialization between independent `div` and `udiv`
+  // instructions and spurious `reg_n_sets` on MD hard regs.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(parallel [(set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                 "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum))])",
+                 0),
+        MakeInsn("(set (reg:SI 8 t0) (reg:SI 65 lo))", 1),
+        MakeInsn("(parallel [(set (reg:SI 16 s0) (div:SI (reg:SI 8 t0) (reg:SI 6 a2))) "
+                 "(set (reg:SI 9 t1) (mod:SI (reg:SI 8 t0) (reg:SI 6 a2))) "
+                 "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum))])",
+                 2),
+        MakeInsn("(parallel [(set (reg:SI 17 s1) (udiv:SI (reg:SI 7 a3) (reg:SI 6 a2))) "
+                 "(set (reg:SI 10 t2) (umod:SI (reg:SI 7 a3) (reg:SI 6 a2))) "
+                 "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum))])",
+                 3),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))", 4),
+        MakeInsn("(use (reg/i:SI 2 v0))", 5),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{}, {});
+    // `mflo` (1) folds into `mulsi3_internal` (0) -> 5 core insns.
+    ASSERT_EQ(view.core_insns.size(), 5u);
+    for (size_t ci : {size_t{0}, size_t{1}, size_t{2}}) {
+      const RtlExpr& pat = view.core_insns[ci].pn.pattern;
+      ASSERT_EQ(pat.op, RtlOp::kParallel);
+      int scratch_count = 0;
+      for (const RtlExpr& ch : pat.children) {
+        if (ch.op == RtlOp::kClobber) {
+          ASSERT_EQ(ch.children.size(), 1u);
+          EXPECT_EQ(ch.children[0].op, RtlOp::kScratch);
+          EXPECT_EQ(ch.children[0].mode, RtlMachineMode::kSi);
+          ++scratch_count;
+        }
+      }
+      EXPECT_GE(scratch_count, 2);
+    }
+    EXPECT_FALSE(view.facts_s1.reg_n_sets.contains(64));
+    EXPECT_FALSE(view.facts_s1.reg_n_sets.contains(65));
+    EXPECT_FALSE(view.facts_s1.reg_n_sets.contains(66));
+
+    const DepGraph g = Analyze(view.core_insns, view.facts_s1, mm, Phase::kSched1);
+    // `udivmodsi4` (core[2]) is independent of `divmodsi4` (core[1]) and `mulsi3` (core[0]).
+    for (const Link& l : g.log_links[2]) {
+      EXPECT_NE(l.target, 0);
+      EXPECT_NE(l.target, 1);
+    }
+  }
+
+  // Positive 2: `fix_truncdfsi2` GPR/FPR `match_scratch` clobbers (`mips.md:2485-2489`)
+  // and `-mgp64` `divmoddi4` `DImode` MD `match_scratch` clobbers (`mips.md:1310-1319`)
+  // restore to matching-mode `(scratch:M)` while preserving input-read SSA renaming.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(set (reg:DF 34 $f2) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))", 0),
+        MakeInsn("(parallel [(set (reg/i:SI 2 v0) (fix:SI (reg:DF 34 $f2))) "
+                 "(clobber (reg:SI 3 v1)) (clobber (reg:DF 34 $f2))])",
+                 1),
+        MakeInsn("(use (reg/i:SI 2 v0))", 2),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{}, {});
+    ASSERT_EQ(view.core_insns.size(), 3u);
+    const int f2_pseudo = view.core_insns[0].pn.pattern.SetDest().RegNo();
+    EXPECT_GE(f2_pseudo, kMipsFirstPseudoRegister);
+    const RtlExpr& fix_pat = view.core_insns[1].pn.pattern;
+    ASSERT_EQ(fix_pat.op, RtlOp::kParallel);
+    ASSERT_EQ(fix_pat.children.size(), 3u);
+    // Input operand inside `(fix:SI ...)` still reads `f2_pseudo`.
+    EXPECT_EQ(fix_pat.children[0].SetSrc().children[0].RegNo(), f2_pseudo);
+    EXPECT_EQ(fix_pat.children[1].children[0].op, RtlOp::kScratch);
+    EXPECT_EQ(fix_pat.children[1].children[0].mode, RtlMachineMode::kSi);
+    EXPECT_EQ(fix_pat.children[2].children[0].op, RtlOp::kScratch);
+    EXPECT_EQ(fix_pat.children[2].children[0].mode, RtlMachineMode::kDf);
+  }
+  {
+    const CompilationProfile mips3_o2{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips3", "-mgp64", "-mfp64"}};
+    const MachineModel mm64 = MachineModel::FromProfile(mips3_o2);
+    const std::vector<Insn> body = {
+        MakeInsn("(parallel [(set (reg/i:DI 2 v0) (div:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+                 "(set (reg:DI 8 t0) (mod:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+                 "(clobber (reg:DI 65 lo)) (clobber (reg:DI 64 hi)) (clobber (reg:DI 66 accum))])",
+                 0),
+        MakeInsn("(use (reg/i:DI 2 v0))", 1),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm64, /*live_at_end_s2=*/{}, {});
+    ASSERT_EQ(view.core_insns.size(), 2u);
+    const RtlExpr& pat = view.core_insns[0].pn.pattern;
+    for (size_t k = 2; k < 5; ++k) {
+      EXPECT_EQ(pat.children[k].children[0].op, RtlOp::kScratch);
+      EXPECT_EQ(pat.children[k].children[0].mode, RtlMachineMode::kDi);
+    }
+  }
+
+  // Negative: non-`match_scratch` `PARALLEL` `adddi3` (`mips.md` `match_operand`,
+  // not `match_scratch`) must NOT replace its `(clobber (reg:SI ...))` with `SCRATCH`.
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(parallel [(set (reg/i:DI 2 v0) (plus:DI (reg:DI 4 a0) (reg:DI 6 a2))) "
+                 "(clobber (reg:SI 8 t0))])",
+                 0),
+        MakeInsn("(use (reg/i:DI 2 v0))", 1),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{}, {});
+    ASSERT_EQ(view.core_insns.size(), 2u);
+    const RtlExpr& pat = view.core_insns[0].pn.pattern;
+    ASSERT_EQ(pat.op, RtlOp::kParallel);
+    ASSERT_EQ(pat.children.size(), 2u);
+    EXPECT_EQ(pat.children[1].children[0].op, RtlOp::kReg);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     MovstrsiBlkBytesGuardAndRematCalleeSavedFprMultiBlockLoopFolding) {
+  const CompilationProfile mips2_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  const MachineModel mm2 = MachineModel::FromProfile(mips2_o2);
+  const MachineModel mm1 = MachineModel::FromProfile(mips1_o2);
+
+  // Part 1 (`config/mips/mips.md:3587-3594`, `function.c:667-708`):
+  // `movstrsi_internal` writing `(mem:BLK (+ sp 16))` with `(use (const_int 20))`
+  // advances `min_valid_reload_spill_offset` past `[16, 36)` to `40`, preventing
+  // local struct slot `[sp+24]` from folding as a spill even when
+  // `!has_stack_addr_escape` (positive), while genuine spill slot `[sp+40]`
+  // at/above `min_valid_reload_spill_offset` still folds (negative/contrast).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -104)))");
+    for (int r = 16; r <= 23; ++r) {
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int " +
+                        std::to_string(64 + 4 * (r - 16)) + "))) (reg:SI " + std::to_string(r) +
+                        "))");
+    }
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96))) (reg:SI 30 $fp))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 100))) (reg:SI 31 ra))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (mem:BLK (plus:SI (reg:SI 29 sp) (const_int 16))) "
+        "(mem:BLK (reg:SI 4 a0))) (use (const_int 20)) (use (const_int 4)) "
+        "(clobber (reg:SI 8 t0)) (clobber (reg:SI 9 t1)) ] )");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 5 a1))");
+    b0.AddPatternOnly("(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly("(set (reg:SI 11 t3) (plus:SI (reg:SI 5 a1) (const_int 7)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 11 t3))");
+    b0.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 10 t2) (reg:SI 12 t4))) "
+        "(expr_list:REG_DEAD (reg:SI 10 t2) "
+        "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, mips2_o2,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context cfg_ctx = ComputeCfgSched1Context(cfg, live_cfg, mm2);
+    EXPECT_GE(cfg_ctx.stack_layout.min_valid_reload_spill_offset, 40);
+    const Sched1ProjectionContext pctx = BuildSched1ProjectionContextForBlock(0, cfg_ctx);
+    const ParsedSchedRegion region = ParseBlockForSchedModel(cfg.rpo_blocks[0], 0, Phase::kSched2);
+    const PostReloadBodyBounds bounds = FindPostReloadBodyBounds(region.sched_block, 0);
+    std::vector<Insn> body(region.sched_block.begin() + bounds.prologue_end,
+                           region.sched_block.begin() + bounds.epilogue_begin);
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm2, /*live_at_end_s2=*/{}, pctx);
+    // `[sp+24]` store (body idx 1) and load (body idx 2) remain in `core_insns`;
+    // `[sp+40]` spill store (body idx 4) and reload (body idx 5) fold out.
+    EXPECT_NE(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 1),
+              view.core_to_orig_index.end());
+    EXPECT_NE(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 2),
+              view.core_to_orig_index.end());
+    EXPECT_EQ(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 4),
+              view.core_to_orig_index.end());
+    EXPECT_EQ(std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 5),
+              view.core_to_orig_index.end());
+  }
+
+  // Part 2 (`reload1.c:657-663, 2204-2240, 2769-2782`): prologue-saved `$f30 (62)`
+  // rematerializing >= 2 note-less `const_double` loads inside a 2-block
+  // reducible natural loop folds out of `core_insns` (positive), whereas a single
+  // `const_double` load does not fold (negative).
+  auto run_remat_loop = [&](bool two_defs) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_size_bytes = 16;
+    cfg.sideband.saved_fpr_regnos = {62};
+    cfg.rpo_blocks.resize(4);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -16)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 8))) (reg:DF 62 $f30))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DF 48 $f16) (reg:DF 44 $f12))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0, 2};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:DF 62 $f30) (const_double:DF (cc0) 0 1071644672))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:DF 34 $f2) (mult:DF (reg:DF 44 $f12) (reg:DF 62 $f30)))");
+    if (two_defs) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:DF 62 $f30) (const_double:DF (cc0) 0 1070596096))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:DF 36 $f4) (mult:DF (reg:DF 44 $f12) (reg:DF 62 $f30)))");
+    } else {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:DF 36 $f4) (mult:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))");
+    }
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:DF 48 $f16) (plus:DF (reg:DF 48 $f16) (reg:DF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:DF 34 $f2) (nil))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:DF 48 $f16) (plus:DF (reg:DF 48 $f16) (reg:DF 36 $f4))) "
+        "(expr_list:REG_DEAD (reg:DF 36 $f4) (nil))");
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].successors = {1, 3};
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))");
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (pc) (if_then_else (gt:SI (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].predecessors = {2};
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg/i:DF 32 $f0) (reg:DF 48 $f16))");
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (reg:DF 62 $f30) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 8))))");
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, mips1_o2,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context cfg_ctx = ComputeCfgSched1Context(cfg, live_cfg, mm1);
+    EXPECT_TRUE(cfg_ctx.block_has_self_loop_preheader[1]);
+    EXPECT_TRUE(cfg_ctx.block_has_self_loop_preheader[2]);
+    const Sched1ProjectionContext pctx = BuildSched1ProjectionContextForBlock(1, cfg_ctx);
+    const ParsedSchedRegion region = ParseBlockForSchedModel(cfg.rpo_blocks[1], 1, Phase::kSched2);
+    return ProjectPostReloadBlockToSched1View(region.sched_block, mm1, {4, 44, 45, 46, 47, 48, 49},
+                                              pctx);
+  };
+
+  const Sched1ProjectionView pos_view = run_remat_loop(/*two_defs=*/true);
+  EXPECT_EQ(std::find(pos_view.core_to_orig_index.begin(), pos_view.core_to_orig_index.end(), 0),
+            pos_view.core_to_orig_index.end());
+
+  const Sched1ProjectionView neg_view = run_remat_loop(/*two_defs=*/false);
+  EXPECT_NE(std::find(neg_view.core_to_orig_index.begin(), neg_view.core_to_orig_index.end(), 0),
+            neg_view.core_to_orig_index.end());
+
+  // Part 3 (`-mfp64` odd FPR independence): under `-mfp64`, `$f20 (52)` still
+  // folds as a rematerialized callee-saved FP spill reg even when independent
+  // 64-bit `$f21 (53)` is live-out and defined/used in the loop block.
+  {
+    const CompilationProfile fp64_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips3", "-mfp64"}};
+    const MachineModel mm_fp64 = MachineModel::FromProfile(fp64_o2);
+    Sched1ProjectionContext pctx;
+    pctx.has_cfg_context = true;
+    pctx.has_self_loop_preheader = true;
+    pctx.stack_layout.valid = true;
+    pctx.stack_layout.frame_size = 32;
+    pctx.stack_layout.saved_callee_saved_regs = {52, 53};
+    std::vector<Insn> body = {
+        MakeInsn("(set (reg:DF 52 $f20) (const_double:DF (cc0) 0 1071644672))", 0),
+        MakeInsn("(set (reg:DF 53 $f21) (mult:DF (reg:DF 53 $f21) (reg:DF 52 $f20)))", 1),
+        MakeInsn("(set (reg:DF 52 $f20) (const_double:DF (cc0) 0 1070596096))", 2),
+        MakeInsn("(set (reg:DF 53 $f21) (plus:DF (reg:DF 53 $f21) (reg:DF 52 $f20)))", 3),
+        MakeInsn(
+            "(set (pc) (if_then_else (gt:SI (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))", 4,
+            Insn::Kind::kJump),
+    };
+    const Sched1ProjectionView fp64_view =
+        ProjectPostReloadBlockToSched1View(body, mm_fp64, /*live_at_end_s2=*/{4, 53}, pctx);
+    EXPECT_EQ(
+        std::find(fp64_view.core_to_orig_index.begin(), fp64_view.core_to_orig_index.end(), 0),
+        fp64_view.core_to_orig_index.end());
+    EXPECT_EQ(
+        std::find(fp64_view.core_to_orig_index.begin(), fp64_view.core_to_orig_index.end(), 2),
+        fp64_view.core_to_orig_index.end());
+  }
+
+  // Part 4 (switch-entered irreducible loop / non-hoistable `tablejump`
+  // preheader): `B0` dispatching via `addr_vec_targets = {1, 2}` into loop
+  // blocks `B1`/`B2` (and a non-hoistable `tablejump` preheader with
+  // `!addr_vec_targets.empty()`) must leave `block_has_self_loop_preheader` false.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(4);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].addr_vec_targets = {1, 2};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (pc) (reg:SI 4 a0)) (use (label_ref L1)) ] )");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0, 2};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 1)))");
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0, 1};
+    cfg.rpo_blocks[2].successors = {1, 3};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (pc) (if_then_else (gt:SI (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].predecessors = {2};
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    const CfgSched1Context sw_ctx = ComputeCfgSched1Context(cfg, cfg, mm1);
+    EXPECT_FALSE(sw_ctx.block_has_self_loop_preheader[1]);
+    EXPECT_FALSE(sw_ctx.block_has_self_loop_preheader[2]);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, MatchScratchClobberExcludedFromCfgHardRegDefCounts) {
+  // Mirrors `config/mips/mips.md:3587-3601` (`movstrsi_internal`
+  // `(clobber (match_scratch:SI ...))`) + `sched.c:2489-2490`
+  // (`birthing_insn_p`): post-reload `match_scratch` clobber operands were
+  // `(scratch:SI)` before `reload` and must NOT inflate `other_block_total_defs`
+  // for hard regs explicitly set in another block (positive), whereas a real
+  // explicit `(set (reg ...))` in another block MUST still count (negative).
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2);
+
+  auto run_cfg = [&](std::string_view b1_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 16 s0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].AddPatternOnly(std::string(b1_insn));
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2, {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context cfg_ctx = ComputeCfgSched1Context(cfg, live_cfg, mm);
+    return BuildSched1ProjectionContextForBlock(0, cfg_ctx);
+  };
+
+  // Positive: `movstrsi_internal` `match_scratch` clobber of `$a1 (5)` in B1
+  // must NOT inflate B0's `other_block_total_defs[5]`.
+  const Sched1ProjectionContext pos_ctx = run_cfg(
+      "(parallel[ (set (mem:BLK (reg:SI 16 s0)) (mem:BLK (symbol_ref:SI (\"src\")))) "
+      "(clobber (reg:SI 2 v0)) (clobber (reg:SI 3 v1)) (clobber (reg:SI 5 a1)) "
+      "(clobber (reg:SI 7 a3)) (use (const_int 14)) (use (const_int 2)) (use (const_int 0)) ] )");
+  EXPECT_FALSE(pos_ctx.other_block_total_defs.contains(5));
+
+  // Negative: an explicit `(set (reg:SI 5 a1) ...)` in B1 MUST count in B0's
+  // `other_block_total_defs[5]`.
+  const Sched1ProjectionContext neg_ctx = run_cfg("(set (reg:SI 5 a1) (const_int 1))");
+  ASSERT_TRUE(neg_ctx.other_block_total_defs.contains(5));
+  EXPECT_GE(neg_ctx.other_block_total_defs.at(5), 1);
+}
+
+TEST(SchedPostReloadProjectionTest, Block0EntryArgSpillStoreFoldsEvenWhenArgReachesBlockEnd) {
+  // Mirrors `reload1.c:2309-2400`: a block-0 entry-arg spill store
+  // `(set (mem [sp+20]) a3)` folds in place to `(set P_slot a3)` without
+  // clobbering `a3`, so it must fold even when `a3` reaches block end
+  // (positive). By contrast, a spill store of a locally produced hard register
+  // whose value still reaches block end must NOT fold (negative).
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2);
+
+  Sched1ProjectionContext pctx;
+  pctx.has_cfg_context = true;
+  pctx.is_entry_block = true;
+  pctx.stack_layout.valid = true;
+  pctx.stack_layout.frame_size = 72;
+  pctx.stack_layout.starting_frame_offset = 16;
+  pctx.other_block_spill_load_offsets.insert(20);
+
+  // Positive: entry-arg spill store `(set (mem [sp+20]) a3)` with `a3 (7)`
+  // still live-out folds in place into a pseudo copy `(set P a3)`.
+  {
+    std::vector<Insn> body = {
+        MakeInsn("(set (reg:SI 16 s0) (reg:SI 4 a0))", 0),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 7 a3))", 1),
+        MakeInsn("(set (pc) (if_then_else (ge:SI (reg:SI 16 s0) (const_int 0)) (label_ref L1) "
+                 "(pc)))",
+                 2, Insn::Kind::kJump),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{7, 16}, pctx);
+    const bool pinned_as_entry_arg_copy =
+        std::find(view.pinned_prefix_orig_indices.begin(), view.pinned_prefix_orig_indices.end(),
+                  1) != view.pinned_prefix_orig_indices.end();
+    bool found_raw_mem_store = false;
+    for (const Insn& insn : view.core_insns) {
+      if (insn.pn.pattern.IsSet() && insn.pn.pattern.SetDest().IsMem()) {
+        found_raw_mem_store = true;
+      }
+    }
+    EXPECT_TRUE(pinned_as_entry_arg_copy);
+    EXPECT_FALSE(found_raw_mem_store);
+  }
+
+  // Negative: locally produced `$t0 (8)` stored to `[sp+20]` while `$t0` is
+  // also live-out must NOT fold away the spill store.
+  {
+    std::vector<Insn> body = {
+        MakeInsn("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))", 0),
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 8 t0))", 1),
+        MakeInsn("(set (pc) (if_then_else (ge:SI (reg:SI 8 t0) (const_int 0)) (label_ref L1) "
+                 "(pc)))",
+                 2, Insn::Kind::kJump),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{8}, pctx);
+    bool found_raw_mem_store = false;
+    for (const Insn& insn : view.core_insns) {
+      if (insn.pn.pattern.IsSet() && insn.pn.pattern.SetDest().IsMem()) {
+        found_raw_mem_store = true;
+      }
+    }
+    EXPECT_TRUE(found_raw_mem_store);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, Block0CrossBlockIncomingStackArgEquivLoadFoldsAsLiveOut) {
+  // Mirrors `reload1.c:1968-1990, 5641` + `function.c:3608, 3803-3844` +
+  // `config/mips/mips.h:1002, 1820-1821, 1886`: on block 0 without stack-address
+  // escape, a single-use call-used input reload of an unmodified incoming stack
+  // argument (`off >= frame_size + REG_PARM_STACK_SPACE`) also loaded in another
+  // block folds into its consumer as a live-out pseudo (no `REG_DEAD`)
+  // (positive), whereas local-frame slots, stored/escaping slots, explicit
+  // `REG_EQUIV` slots, or `-mgp64` offsets inside the 32-byte reg-parm area
+  // must NOT fold (negative).
+  const CompilationProfile o2_gp32{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm32 = MachineModel::FromProfile(o2_gp32);
+  const CompilationProfile o2_gp64{.optimize_level = 2, .c_flags = {"-O2", "-mips3", "-mgp64"}};
+  const MachineModel mm64 = MachineModel::FromProfile(o2_gp64);
+
+  auto run_case = [&](const MachineModel& mm, int64_t slot_off, bool has_other_store,
+                      bool has_stack_addr_escape, std::string_view extra_body_insn = "") {
+    Sched1ProjectionContext pctx;
+    pctx.has_cfg_context = true;
+    pctx.is_entry_block = true;
+    pctx.has_stack_addr_escape = has_stack_addr_escape;
+    pctx.stack_layout.valid = true;
+    pctx.stack_layout.frame_size = 72;
+    pctx.stack_layout.starting_frame_offset = 16;
+    pctx.other_block_spill_load_offsets.insert(slot_off);
+    if (has_other_store) {
+      pctx.other_block_spill_store_counts[slot_off] = 1;
+    }
+    std::vector<Insn> body = {
+        MakeInsn(absl::StrCat("(set (reg:SI 13 t5) (mem:SI (plus:SI (reg:SI 29 sp) (const_int ",
+                              slot_off, "))))"),
+                 0),
+        MakeInsn("(set (reg:SI 5 a1) (mem:SI (reg:SI 13 t5)))", 1),
+    };
+    int next_idx = 2;
+    if (!extra_body_insn.empty()) {
+      body.push_back(MakeInsn(extra_body_insn, next_idx++));
+    }
+    body.push_back(
+        MakeInsn("(set (pc) (if_then_else (ge:SI (reg:SI 5 a1) (const_int 0)) "
+                 "(label_ref L1) (pc)))",
+                 next_idx, Insn::Kind::kJump));
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{5}, pctx);
+  };
+  auto is_orig0_folded = [](const Sched1ProjectionView& view) {
+    return std::find(view.core_to_orig_index.begin(), view.core_to_orig_index.end(), 0) ==
+           view.core_to_orig_index.end();
+  };
+
+  // Positive: incoming stack arg at `sp+96` (`>= 72+16`) with other-block load
+  // and no stores folds `orig 0` into consumer `orig 1` with live-out pseudo.
+  const Sched1ProjectionView pos_view =
+      run_case(mm32, /*slot_off=*/96, /*has_other_store=*/false, /*has_stack_addr_escape=*/false);
+  EXPECT_TRUE(is_orig0_folded(pos_view));
+  ASSERT_TRUE(pos_view.input_reload_before_core.contains(0));
+  const int cons_core_idx = pos_view.input_reload_before_core.at(0);
+  ASSERT_GE(cons_core_idx, 0);
+  ASSERT_LT(cons_core_idx, static_cast<int>(pos_view.core_insns.size()));
+  const Insn& cons_insn = pos_view.core_insns[static_cast<size_t>(cons_core_idx)];
+  ASSERT_TRUE(cons_insn.pn.pattern.IsSet() && cons_insn.pn.pattern.SetSrc().IsMem() &&
+              !cons_insn.pn.pattern.SetSrc().children.empty() &&
+              cons_insn.pn.pattern.SetSrc().children[0].IsPseudoReg());
+  const int arg_pseudo = cons_insn.pn.pattern.SetSrc().children[0].RegNo();
+  EXPECT_TRUE(pos_view.live_at_end_s1.contains(arg_pseudo));
+  EXPECT_FALSE(detail::HasRegDeadNoteCovering(cons_insn.pn.reg_notes, arg_pseudo, mm32));
+
+  // Negative 1: local-frame slot `sp+24` (`< 72+16`) without stores must NOT fold.
+  EXPECT_FALSE(is_orig0_folded(
+      run_case(mm32, /*slot_off=*/24, /*has_other_store=*/false, /*has_stack_addr_escape=*/false)));
+
+  // Negative 2: other-block store to `sp+96` must NOT fold.
+  EXPECT_FALSE(is_orig0_folded(
+      run_case(mm32, /*slot_off=*/96, /*has_other_store=*/true, /*has_stack_addr_escape=*/false)));
+
+  // Negative 3: stack-address escape (`function.c:3608`) must NOT fold.
+  EXPECT_FALSE(is_orig0_folded(
+      run_case(mm32, /*slot_off=*/96, /*has_other_store=*/false, /*has_stack_addr_escape=*/true)));
+
+  // Negative 4: same-block non-register store and overlapping subword store
+  // (`(set (mem:SI (+ sp 96)) (const_int 0))` and `HImode` at `sp+98`) must NOT fold.
+  EXPECT_FALSE(is_orig0_folded(
+      run_case(mm32, /*slot_off=*/96, /*has_other_store=*/false, /*has_stack_addr_escape=*/false,
+               "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96))) (const_int 0))")));
+  EXPECT_FALSE(is_orig0_folded(
+      run_case(mm32, /*slot_off=*/96, /*has_other_store=*/false, /*has_stack_addr_escape=*/false,
+               "(set (mem:HI (plus:SI (reg:SI 29 sp) (const_int 98))) (const_int 0))")));
+
+  // Negative 5: same-block explicit `REG_EQUIV` note matching `sp+96` must NOT fold.
+  EXPECT_FALSE(is_orig0_folded(
+      run_case(mm32, /*slot_off=*/96, /*has_other_store=*/false, /*has_stack_addr_escape=*/false,
+               "(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96)))) "
+               "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96))) (nil))")));
+
+  // Contrast 6 (`-mips3 -mgp64`): `REG_PARM_STACK_SPACE` is 32 bytes, so
+  // `sp + 72 + 16 = 88` must NOT fold while `sp + 72 + 32 = 104` DOES fold.
+  EXPECT_FALSE(is_orig0_folded(
+      run_case(mm64, /*slot_off=*/88, /*has_other_store=*/false, /*has_stack_addr_escape=*/false)));
+  EXPECT_TRUE(is_orig0_folded(run_case(mm64, /*slot_off=*/104, /*has_other_store=*/false,
+                                       /*has_stack_addr_escape=*/false)));
+}
+
+TEST(SchedPostReloadProjectionTest,
+     EntryBlockPostCallReturnRmwSplitRequiresGeneralCombineNotIncomingAbiArg) {
+  // Mirrors `function.c:3158` (`assign_parms`), `calls.c:2031-2039, 2114`, and
+  // `local-alloc.c:1266-1300, 1851-1886`: in block 0, an incoming ABI argument
+  // RMW (`$a0`) splits as an entry parameter without `general_combine_regs`,
+  // whereas a post-call return-register RMW (`$v0`) must NOT silently split as
+  // an incoming ABI argument when `allow_general_combine_regs_split` is false,
+  // and MUST split and record `implicit_combine_regs_split_orig_indices` when
+  // `allow_general_combine_regs_split` is true (unless an intervening call or
+  // return-mode mismatch invalidates the post-call birth).
+  const MachineModel mm = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}});
+  auto has_split = [](const Sched1ProjectionView& view, int orig_idx) {
+    return std::find(view.implicit_combine_regs_split_orig_indices.begin(),
+                     view.implicit_combine_regs_split_orig_indices.end(),
+                     orig_idx) != view.implicit_combine_regs_split_orig_indices.end();
+  };
+  auto run_case = [&](bool allow_general_combine, bool intervening_call, bool call_returns_di,
+                      const std::string& intervening_v0_def = "") {
+    Sched1ProjectionContext ctx;
+    ctx.has_cfg_context = true;
+    ctx.is_entry_block = true;
+    ctx.allow_general_combine_regs_split = allow_general_combine;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 48;
+    ctx.stack_layout.starting_frame_offset = 16;
+    std::vector<Insn> body;
+    int idx = 0;
+    body.push_back(MakeInsn("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 1)))", idx++));
+    body.push_back(MakeInsn(
+        call_returns_di ? "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"f\"))) "
+                          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )"
+                        : "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"f\"))) "
+                          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+        idx++, Insn::Kind::kCall));
+    if (intervening_call) {
+      body.push_back(
+          MakeInsn("(parallel[ (call (mem:SI (symbol_ref:SI (\"g\"))) "
+                   "(const_int 16)) (clobber (reg:SI 31 ra)) ] )",
+                   idx++, Insn::Kind::kCall));
+    }
+    if (!intervening_v0_def.empty()) {
+      body.push_back(MakeInsn(intervening_v0_def, idx++));
+    }
+    const int rmw_orig = idx;
+    body.push_back(MakeInsn("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))", idx++));
+    body.push_back(MakeInsn("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))", idx++));
+    body.push_back(MakeInsn(
+        "(set (reg:SI 4 a0) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))", idx++));
+    body.push_back(MakeInsn("(set (reg/i:SI 2 v0) (reg:SI 4 a0))", idx++));
+    body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", idx++));
+    return std::pair<Sched1ProjectionView, int>{
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx), rmw_orig};
+  };
+
+  // Contrast 1: `allow_general_combine_regs_split = false`: incoming `$a0` RMW
+  // splits to a pseudo (`assign_parms`), while post-call `$v0` RMW stays hard
+  // reg `$v0` and is NOT recorded as an implicit `combine_regs` split.
+  {
+    const auto [view, rmw_orig] =
+        run_case(/*allow_general_combine=*/false, /*intervening_call=*/false,
+                 /*call_returns_di=*/false);
+    ASSERT_GT(static_cast<int>(view.core_insns.size()), rmw_orig);
+    EXPECT_GE(view.core_insns[0].pn.pattern.SetDest().RegNo(), kMipsFirstPseudoRegister);
+    EXPECT_FALSE(has_split(view, 0));
+    EXPECT_EQ(view.core_insns[rmw_orig].pn.pattern.SetDest().RegNo(), 2);
+    EXPECT_FALSE(has_split(view, rmw_orig));
+  }
+
+  // Positive: `allow_general_combine_regs_split = true`: post-call `$v0` RMW
+  // splits into a fresh pseudo and is recorded in
+  // `implicit_combine_regs_split_orig_indices`.
+  {
+    const auto [view, rmw_orig] =
+        run_case(/*allow_general_combine=*/true, /*intervening_call=*/false,
+                 /*call_returns_di=*/false);
+    ASSERT_GT(static_cast<int>(view.core_insns.size()), rmw_orig);
+    EXPECT_GE(view.core_insns[rmw_orig].pn.pattern.SetDest().RegNo(), kMipsFirstPseudoRegister);
+    EXPECT_TRUE(has_split(view, rmw_orig));
+  }
+
+  // Negative 1: intervening `CALL_INSN` invalidates the post-call birth.
+  {
+    const auto [view, rmw_orig] =
+        run_case(/*allow_general_combine=*/true, /*intervening_call=*/true,
+                 /*call_returns_di=*/false);
+    EXPECT_FALSE(has_split(view, rmw_orig));
+  }
+
+  // Negative 2: mismatched call return mode (`DI` call -> `SI` RMW) suppresses split.
+  {
+    const auto [view, rmw_orig] =
+        run_case(/*allow_general_combine=*/true, /*intervening_call=*/false,
+                 /*call_returns_di=*/true);
+    EXPECT_FALSE(has_split(view, rmw_orig));
+  }
+
+  // Negative 3: intervening unrenamed full or partial redefinition of `$v0`
+  // between `call f()` and the `$v0` RMW invalidates the stale call birth.
+  {
+    const auto [view_subreg_redef, rmw_orig_subreg] =
+        run_case(/*allow_general_combine=*/true, /*intervening_call=*/false,
+                 /*call_returns_di=*/false, "(set (subreg:QI (reg:SI 2 v0) 0) (const_int 5))");
+    EXPECT_FALSE(has_split(view_subreg_redef, rmw_orig_subreg));
+
+    const auto [view_redef, rmw_orig_redef] =
+        run_case(/*allow_general_combine=*/true, /*intervening_call=*/false,
+                 /*call_returns_di=*/false, "(set (reg/i:SI 2 v0) (const_int 7))");
+    EXPECT_FALSE(has_split(view_redef, rmw_orig_redef));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     SpillLoadMultiConsumerInheritanceInPlaceLiveOutAndCfgLoopLiveness) {
+  // Mirrors `reload1.c:1968-1992, 3965-3971, 5186-5257`:
+  // 1) `ComputeCfgSpillSlotLiveOutOffsets` propagates `SUBREG`-targeted spill
+  //    loads across loop back-edges into `block_spill_live_out_offsets` (and
+  //    excludes non-reloaded stack slots).
+  // 2) `FoldReloadSpillLoadsForSched1View` folds multi-consumer inherited spill
+  //    loads up to overwrite (negative contrast: stops when overwritten), and
+  //    rewrites live-out spill-slot loads into `kMove` copies (`Kind::kInPlace`).
+  // 3) Multi-word hard-reg overwrites (`$f24:DF`) kill both `$f24` and `$f25`
+  //    for live-out deadness checks.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // Part 1: backward CFG spill-slot liveness with `SUBREG` load in a self-loop.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 5 a1))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0, 1};
+    cfg.rpo_blocks[1].successors = {1};
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (subreg:SI (reg:DI 2 v0) 0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 6 a2) (plus:SI (reg:SI 6 a2) (const_int -1)))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (pc) (if_then_else (gt:SI (reg:SI 6 a2) (const_int 0)) (label_ref L1) (pc)))");
+
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context ctx = ComputeCfgSched1Context(cfg, live_cfg, mm);
+    ASSERT_EQ(ctx.block_spill_live_out_offsets.size(), 2u);
+    EXPECT_TRUE(ctx.block_spill_live_out_offsets[0].contains(24));
+    EXPECT_TRUE(ctx.block_spill_live_out_offsets[1].contains(24));
+    // Negative: slot 28 is never loaded anywhere, so not live-out.
+    EXPECT_FALSE(ctx.block_spill_live_out_offsets[0].contains(28));
+    EXPECT_FALSE(ctx.block_spill_live_out_offsets[1].contains(28));
+  }
+
+  // Part 2: multi-consumer reload inheritance + overwrite contrast + live-out in-place copy.
+  {
+    auto build_proj_ctx = [&]() {
+      Sched1ProjectionContext pctx;
+      pctx.has_cfg_context = true;
+      pctx.stack_layout.valid = true;
+      pctx.stack_layout.frame_pointer_needed = false;
+      pctx.stack_layout.starting_frame_offset = 16;
+      pctx.stack_layout.callee_saved_area_offset = 48;
+      pctx.stack_layout.frame_size = 64;
+      pctx.stack_layout.has_stack_slot_access_info = true;
+      pctx.stack_layout.stack_slot_store_offsets = {24, 32};
+      pctx.stack_layout.stack_slot_load_offsets = {24, 32};
+      pctx.other_block_spill_store_counts = {{24, 1}, {32, 1}};
+      pctx.other_block_spill_load_offsets = {24, 32};
+      return pctx;
+    };
+
+    // Positive: spill load `$v0 = [sp+24]` inherited by two consecutive consumers.
+    RtlBasicBlock inh_blk;
+    inh_blk.id = 0;
+    inh_blk.AddPatternOnly("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    inh_blk.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (const_int 1)))");
+    inh_blk.AddPatternOnly(
+        "(set (reg:SI 9 t1) (plus:SI (reg:SI 2 v0) (const_int 2))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    const ParsedSchedRegion inh_reg = ParseBlockForSchedModel(inh_blk, 0, Phase::kSched2);
+    ASSERT_TRUE(inh_reg.valid);
+    const Sched1ProjectionView inh_view = ProjectPostReloadBlockToSched1View(
+        inh_reg.sched_block, mm, /*live_at_end_s2=*/{8, 9}, build_proj_ctx());
+    EXPECT_EQ(inh_view.core_insns.size(), 2u);
+
+    // Negative contrast: intervening overwrite of `$v0` stops inheritance before consumer 2.
+    RtlBasicBlock clob_blk;
+    clob_blk.id = 0;
+    clob_blk.AddPatternOnly("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    clob_blk.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (const_int 1)))");
+    clob_blk.AddPatternOnly("(set (reg:SI 2 v0) (const_int 99))");
+    clob_blk.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 2 v0) (const_int 2)))");
+    const ParsedSchedRegion clob_reg = ParseBlockForSchedModel(clob_blk, 0, Phase::kSched2);
+    ASSERT_TRUE(clob_reg.valid);
+    const Sched1ProjectionView clob_view = ProjectPostReloadBlockToSched1View(
+        clob_reg.sched_block, mm, /*live_at_end_s2=*/{8, 9}, build_proj_ctx());
+    EXPECT_EQ(clob_view.core_insns.size(), 3u);
+    EXPECT_EQ(clob_view.core_insns[1].pn.pattern.SetSrc().IntVal(), 99);
+
+    // Positive live-out in-place copy: `$s0 = [sp+32]` reaching `live_at_end_s2 = {16}`
+    // stays in `core_insns` rewritten as a reg-to-reg copy (no `kMem` RHS).
+    RtlBasicBlock lo_blk;
+    lo_blk.id = 0;
+    lo_blk.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))))");
+    lo_blk.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    const ParsedSchedRegion lo_reg = ParseBlockForSchedModel(lo_blk, 0, Phase::kSched2);
+    ASSERT_TRUE(lo_reg.valid);
+    const Sched1ProjectionView lo_view = ProjectPostReloadBlockToSched1View(
+        lo_reg.sched_block, mm, /*live_at_end_s2=*/{8, 16}, build_proj_ctx());
+    ASSERT_EQ(lo_view.core_insns.size(), 2u);
+    EXPECT_EQ(lo_view.core_insns[0].pn.pattern.SetSrc().op, RtlOp::kReg);
+  }
+
+  // Part 3: multi-word `DF` overwrite `$f24 = $f0` kills both `$f24` and `$f25`
+  // so an earlier output reload `$a2 = $f24` sees `$f24:DF` as dead before exit.
+  {
+    RtlBasicBlock df_blk;
+    df_blk.id = 0;
+    df_blk.AddPatternOnly("(set (reg:DF 56 $f24) (plus:DF (reg:DF 56 $f24) (reg:DF 58 $f26)))");
+    df_blk.AddPatternOnly("(set (reg:DF 6 a2) (reg:DF 56 $f24))");
+    df_blk.AddPatternOnly(
+        "(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI (\"fn\"))) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    df_blk.AddPatternOnly(
+        "(set (reg:DF 56 $f24) (reg:DF 32 $f0)) (expr_list:REG_DEAD (reg:DF 32 $f0) (nil))");
+    const ParsedSchedRegion df_reg = ParseBlockForSchedModel(df_blk, 0, Phase::kSched2);
+    ASSERT_TRUE(df_reg.valid);
+    const Sched1ProjectionView df_view =
+        ProjectPostReloadBlockToSched1View(df_reg.sched_block, mm, /*live_at_end_s2=*/{56, 57});
+    EXPECT_EQ(df_view.core_insns.size(), 3u);
+    ASSERT_TRUE(df_view.output_reload_after_core.contains(1));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ComputeCfgSched1ContextMultiInsnCalleeSavedRmwUnitesGlobalWebs) {
+  // Mirrors `flow.c:2065, 2337, 2505-2534`, `global.c:362-425`, and
+  // `sched.c:2489-2490`: a callee-saved register (`$f22`) live-in to `B2` that
+  // dies via `(REG_DEAD)` into a temporary (`$f2`) and is subsequently
+  // redefined in-place from that temporary in the same machine mode (`SFmode`)
+  // unites the incoming and outgoing global webs in `ComputeCfgSched1Context`.
+  // Contrasts: mode mismatch (`DF` dying, `SF` defined), an unrelated
+  // redefinition not fed from the dying `$f22`, a call-used register (`$f2`),
+  // and an indirect call through dying callee-saved `s0` whose return value
+  // `v0` is moved into `s0` must NOT unite the webs.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  auto run_case = [&](int tracked_reg, bool mode_mismatch, bool data_dependent,
+                      bool include_call_in_b1) {
+    const std::string reg_name = tracked_reg == 54 ? "$f22" : "$f2";
+    const std::string tmp_name = tracked_reg == 54 ? "$f2" : "$f4";
+    const int tmp_no = tracked_reg == 54 ? 34 : 36;
+    const std::string in_mode = mode_mismatch ? "DF" : "SF";
+    const std::string reg_in =
+        "(reg:" + in_mode + " " + std::to_string(tracked_reg) + " " + reg_name + ")";
+    const std::string reg_out = "(reg:SF " + std::to_string(tracked_reg) + " " + reg_name + ")";
+    const std::string tmp_in =
+        "(reg:" + in_mode + " " + std::to_string(tmp_no) + " " + tmp_name + ")";
+
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(4);
+
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set " + reg_in + " (mem:" + in_mode + " (reg:SI 4 a0)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SF 52 $f20) (mem:SF (reg:SI 5 a1)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    if (include_call_in_b1) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(parallel[ (set (reg:SF 32 $f0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    } else {
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SF 32 $f0) (mem:SF (reg:SI 6 a2)))");
+    }
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].successors = {3};
+    if (mode_mismatch) {
+      cfg.rpo_blocks[2].AddPatternOnly("(set " + tmp_in + " (plus:DF " + reg_in + " " + reg_in +
+                                       ")) (expr_list:REG_DEAD " + reg_in + " (nil))");
+      cfg.rpo_blocks[2].AddPatternOnly("(set " + reg_out + " (float_truncate:SF " + tmp_in +
+                                       ")) (expr_list:REG_DEAD " + tmp_in + " (nil))");
+    } else if (data_dependent) {
+      cfg.rpo_blocks[2].AddPatternOnly("(set " + tmp_in + " (plus:SF " + reg_in +
+                                       " (reg:SF 32 $f0))) (expr_list:REG_DEAD " + reg_in +
+                                       " (expr_list:REG_DEAD (reg:SF 32 $f0) (nil)))");
+      cfg.rpo_blocks[2].AddPatternOnly("(set " + reg_out + " (mult:SF " + tmp_in +
+                                       " (reg:SF 52 $f20))) (expr_list:REG_DEAD " + tmp_in +
+                                       " (nil))");
+    } else {
+      cfg.rpo_blocks[2].AddPatternOnly("(set " + tmp_in + " (plus:SF " + reg_in +
+                                       " (reg:SF 32 $f0))) (expr_list:REG_DEAD " + reg_in +
+                                       " (expr_list:REG_DEAD (reg:SF 32 $f0) (nil)))");
+      cfg.rpo_blocks[2].AddPatternOnly("(set " + reg_out +
+                                       " (mult:SF (reg:SF 52 $f20) (reg:SF 52 $f20)))");
+    }
+
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].predecessors = {2};
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg/i:SF 32 $f0) " + reg_out +
+                                     ") (expr_list:REG_DEAD " + reg_out + " (nil))");
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    return ComputeCfgSched1Context(cfg, live_cfg, mm);
+  };
+
+  // Positive: callee-saved `$f22` (`54`) same-mode data-dependent multi-insn RMW unites webs.
+  {
+    const CfgSched1Context ctx = run_case(/*tracked_reg=*/54, /*mode_mismatch=*/false,
+                                          /*data_dependent=*/true, /*include_call_in_b1=*/true);
+    EXPECT_TRUE(ctx.block_entry_exit_same_web_regs[2].contains(54));
+    EXPECT_EQ(ctx.block_exit_web_other_defs[0].at({54, RtlMachineMode::kSf}), 1);
+    EXPECT_EQ(ctx.block_exit_web_other_defs[2].at({54, RtlMachineMode::kSf}), 1);
+  }
+
+  // Negative 1: mode mismatch (`DF` dying, `SF` redefined) does NOT unite webs.
+  {
+    const CfgSched1Context ctx = run_case(/*tracked_reg=*/54, /*mode_mismatch=*/true,
+                                          /*data_dependent=*/true, /*include_call_in_b1=*/true);
+    EXPECT_FALSE(ctx.block_entry_exit_same_web_regs[2].contains(54));
+    EXPECT_FALSE(ctx.block_exit_web_other_defs[2].contains({54, RtlMachineMode::kSf}));
+  }
+
+  // Negative 2: unrelated redefinition not fed from dying `$f22` does NOT unite webs.
+  {
+    const CfgSched1Context ctx = run_case(/*tracked_reg=*/54, /*mode_mismatch=*/false,
+                                          /*data_dependent=*/false, /*include_call_in_b1=*/true);
+    EXPECT_FALSE(ctx.block_entry_exit_same_web_regs[2].contains(54));
+    EXPECT_FALSE(ctx.block_exit_web_other_defs[0].contains({54, RtlMachineMode::kSf}));
+    EXPECT_FALSE(ctx.block_exit_web_other_defs[2].contains({54, RtlMachineMode::kSf}));
+  }
+
+  // Negative 3: call-used FPR `$f2` (`34`) does NOT unite webs via callee-saved tracking.
+  {
+    const CfgSched1Context ctx = run_case(/*tracked_reg=*/34, /*mode_mismatch=*/false,
+                                          /*data_dependent=*/true, /*include_call_in_b1=*/false);
+    EXPECT_FALSE(ctx.block_entry_exit_same_web_regs[2].contains(34));
+  }
+
+  // Negative 4: indirect call through dying callee-saved `s0` (`16`) whose
+  // return value `v0` is moved into `s0` must NOT leak taint across the
+  // `CALL_INSN` or unite the incoming and outgoing `s0` webs.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(4);
+
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (reg:SI 4 a0)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 4 a0) (const_int 7))");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (reg:SI 16 s0)) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] ) (expr_list:REG_DEAD (reg:SI 16 s0) (nil))");
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:SI 16 s0) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].predecessors = {2};
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (reg:SI 16 s0)) (expr_list:REG_DEAD (reg:SI 16 s0) (nil))");
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context ctx = ComputeCfgSched1Context(cfg, live_cfg, mm);
+    EXPECT_FALSE(ctx.block_entry_exit_same_web_regs[2].contains(16));
+    EXPECT_FALSE(ctx.block_exit_web_other_defs[0].contains({16, RtlMachineMode::kSi}));
+    EXPECT_FALSE(ctx.block_exit_web_other_defs[2].contains({16, RtlMachineMode::kSi}));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ComputeCfgSched1ContextSkipsLiveOutCalleeSavedIntermediateInMultiInsnRmw) {
+  // Mirrors `flow.c:2065, 2337, 2505-2534`, `global.c:362-425`, and
+  // `sched.c:2489-2490`: when incoming callee-saved `s1` (`17`) dies into a
+  // callee-saved variable `s3` (`19`) that is live-out to `B3` (a distinct
+  // cross-block variable, not a block-local expression temporary), a later
+  // definition of `s1` computed from `s3` must NOT unite `B0`'s `s1` web with
+  // `B2`'s `s1` web (positive). Conversely, when `s3` is NOT live-out to `B3`
+  // (used solely as a dead intra-block intermediate feeding `s1`), the
+  // incoming and outgoing `s1` webs still unite (negative / contrast).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  auto run_case = [&](bool intermediate_live_out) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(4);
+
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 17 s1) (mem:SI (reg:SI 4 a0)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 19 s3) (mem:SI (reg:SI 5 a1)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (reg:SI 6 a2)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(parallel[ (set (reg:SI 19 s3) (div:SI (reg:SI 19 s3) (reg:SI 17 s1))) "
+        "(set (reg:SI 21 s5) (mod:SI (reg:SI 19 s3) (reg:SI 17 s1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 17 s1) (expr_list:REG_UNUSED (reg:SI 21 s5) (nil)))");
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 19 s3) (reg:SI 16 s0)))" +
+        std::string(intermediate_live_out ? "" : " (expr_list:REG_DEAD (reg:SI 19 s3) (nil))"));
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:SI 17 s1) (plus:SI (reg:SI 2 v0) (reg:SI 16 s0))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 16 s0) (nil)))");
+
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].predecessors = {2};
+    if (intermediate_live_out) {
+      cfg.rpo_blocks[3].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 17 s1) (reg:SI 19 s3))) "
+          "(expr_list:REG_DEAD (reg:SI 17 s1) (expr_list:REG_DEAD (reg:SI 19 s3) (nil)))");
+    } else {
+      cfg.rpo_blocks[3].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (reg:SI 17 s1)) (expr_list:REG_DEAD (reg:SI 17 s1) (nil))");
+    }
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    return ComputeCfgSched1Context(cfg, live_cfg, mm);
+  };
+
+  // Positive: live-out `s3` (`19`) is an escaping variable, so `s1` (`17`) webs stay disjoint.
+  {
+    const CfgSched1Context ctx = run_case(/*intermediate_live_out=*/true);
+    EXPECT_FALSE(ctx.block_entry_exit_same_web_regs[2].contains(17));
+    EXPECT_FALSE(ctx.block_exit_web_other_defs[0].contains({17, RtlMachineMode::kSi}));
+    EXPECT_FALSE(ctx.block_exit_web_other_defs[2].contains({17, RtlMachineMode::kSi}));
+  }
+
+  // Contrast: dead intra-block `s3` (`19`, not live-out) still propagates RMW taint and unites
+  // `s1`.
+  {
+    const CfgSched1Context ctx = run_case(/*intermediate_live_out=*/false);
+    EXPECT_TRUE(ctx.block_entry_exit_same_web_regs[2].contains(17));
+    EXPECT_EQ(ctx.block_exit_web_other_defs[0].at({17, RtlMachineMode::kSi}), 1);
+    EXPECT_EQ(ctx.block_exit_web_other_defs[2].at({17, RtlMachineMode::kSi}), 1);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ProjectPostReloadBlockToSched1ViewRenamesLiveInAbiRegOverwrittenByAbiSetup) {
+  // Mirrors `local-alloc.c:2135-2217` and `flow.c:2035-2049`: in a non-entry
+  // block, a live-in read of an ABI arg register (`a2`, including multi-word
+  // `DFmode` `a2..a3`) overwritten by a subsequent `abi_pinned_defs` call-arg
+  // setup before any intervening call or non-ABI def must be renamed to a fresh
+  // pseudo (positive), avoiding bogus WAR edges and `reg_n_sets` pollution.
+  // Conversely, in B0 (`is_entry_block=true`), when passed straight to a call
+  // without an `abi_pinned_defs` overwrite, or when overwritten by a non-ABI
+  // def first, it stays hard reg `a2` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  auto run_case = [&](bool is_entry, bool overwrite_via_abi_setup, bool intervening_non_abi_def) {
+    std::vector<Insn> body;
+    int luid = 0;
+    body.push_back(MakeInsn("(set (reg:SI 16 s0) (plus:SI (reg:SI 6 a2) (const_int 1)))", luid++));
+    if (intervening_non_abi_def) {
+      body.push_back(
+          MakeInsn("(set (reg:SI 6 a2) (plus:SI (reg:SI 16 s0) (const_int 2)))", luid++));
+    }
+    if (overwrite_via_abi_setup) {
+      body.push_back(MakeInsn("(set (reg:SI 6 a2) (const_int 9))", luid++));
+    }
+    Insn call = MakeInsn(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+        luid++);
+    call.kind = Insn::Kind::kCall;
+    call.pn.call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 6)),
+    };
+    body.push_back(std::move(call));
+    body.push_back(
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 16 s0)))", luid++));
+    body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = is_entry;
+    return ProjectPostReloadBlockToSched1View(body, mm, {2}, ctx);
+  };
+
+  // Positive: non-entry live-in `a2` overwritten by `abi_pinned_defs` `a2 = 9`
+  // renames the live-in read in core[0] to a fresh pseudo (`>= 68`) while
+  // keeping core[1]'s call-arg setup on hard reg `6 a2`.
+  {
+    const Sched1ProjectionView view = run_case(/*is_entry=*/false, /*overwrite_via_abi_setup=*/true,
+                                               /*intervening_non_abi_def=*/false);
+    ASSERT_GE(view.core_insns.size(), 2u);
+    const RtlExpr& read_reg = view.core_insns[0].pn.pattern.SetSrc().children[0];
+    EXPECT_GE(read_reg.RegNo(), kMipsFirstPseudoRegister);
+    EXPECT_EQ(view.core_insns[1].pn.pattern.SetDest().RegNo(), 6);
+  }
+
+  // Negative 1: in B0 (`is_entry_block = true`), `a2` is an incoming argument
+  // hard reg and must NOT be renamed to a pseudo.
+  {
+    const Sched1ProjectionView view = run_case(/*is_entry=*/true, /*overwrite_via_abi_setup=*/true,
+                                               /*intervening_non_abi_def=*/false);
+    ASSERT_GE(view.core_insns.size(), 2u);
+    EXPECT_EQ(view.core_insns[0].pn.pattern.SetSrc().children[0].RegNo(), 6);
+  }
+
+  // Negative 2: without a subsequent `abi_pinned_defs` overwrite before the
+  // call, live-in `a2` stays hard reg `6`.
+  {
+    const Sched1ProjectionView view =
+        run_case(/*is_entry=*/false, /*overwrite_via_abi_setup=*/false,
+                 /*intervening_non_abi_def=*/false);
+    ASSERT_GE(view.core_insns.size(), 2u);
+    EXPECT_EQ(view.core_insns[0].pn.pattern.SetSrc().children[0].RegNo(), 6);
+  }
+
+  // Negative 3: an intervening non-ABI def of `a2` stops the scan before the
+  // call-arg setup, so the earlier live-in read of `a2` stays hard reg `6`.
+  {
+    const Sched1ProjectionView view = run_case(/*is_entry=*/false, /*overwrite_via_abi_setup=*/true,
+                                               /*intervening_non_abi_def=*/true);
+    ASSERT_GE(view.core_insns.size(), 3u);
+    EXPECT_EQ(view.core_insns[0].pn.pattern.SetSrc().children[0].RegNo(), 6);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, ComputeCfgSched1ContextSeedsStackLayoutFromStrippedPrologue) {
+  // Mirrors `config/mips/mips.c:4465-4650`: after
+  // `InvertThreadPrologueAndEpilogueInsns` strips B0's `sp -= frame_size` and
+  // callee-save stores, passing `stripped_prologue_layout` into
+  // `ComputeCfgSched1Context` seeds `stack_layout` (positive), while omitting
+  // it leaves an unstripped CFG's layout untouched and an explicit B0 prologue
+  // takes precedence over `stripped_prologue_layout` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  PostReloadStackLayout stripped;
+  stripped.frame_size = 64;
+  stripped.callee_saved_area_offset = 40;
+  stripped.saved_callee_saved_regs = {16, 17, 31, 52, 53};
+
+  auto run_case = [&](bool include_b0_prologue, const PostReloadStackLayout* seed) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    if (include_b0_prologue) {
+      b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -80)))");
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 31 ra))");
+    }
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    return ComputeCfgSched1Context(cfg, cfg, mm, /*extra_b0_defs=*/{}, seed);
+  };
+
+  // Positive: stripped prologue with explicit `stripped_prologue_layout` seeds
+  // `frame_size = 64`, `callee_saved_area_offset = 40`, and saved regs.
+  const CfgSched1Context seeded = run_case(/*include_b0_prologue=*/false, &stripped);
+  EXPECT_EQ(seeded.stack_layout.frame_size, 64);
+  EXPECT_EQ(seeded.stack_layout.callee_saved_area_offset, 40);
+  EXPECT_TRUE(seeded.stack_layout.saved_callee_saved_regs.contains(16));
+  EXPECT_TRUE(seeded.stack_layout.saved_callee_saved_regs.contains(31));
+  EXPECT_TRUE(seeded.stack_layout.saved_callee_saved_regs.contains(52));
+
+  // Negative 1: without `stripped_prologue_layout`, `frame_size` stays 0.
+  const CfgSched1Context unseeded = run_case(/*include_b0_prologue=*/false, nullptr);
+  EXPECT_EQ(unseeded.stack_layout.frame_size, 0);
+  EXPECT_LT(unseeded.stack_layout.callee_saved_area_offset, 0);
+
+  // Negative 2: explicit B0 prologue keeps `frame_size = 80` and
+  // `callee_saved_area_offset = 76` rather than being clobbered by `stripped`.
+  const CfgSched1Context explicit_pro = run_case(/*include_b0_prologue=*/true, &stripped);
+  EXPECT_EQ(explicit_pro.stack_layout.frame_size, 80);
+  EXPECT_EQ(explicit_pro.stack_layout.callee_saved_area_offset, 76);
+  EXPECT_EQ(explicit_pro.stack_layout.saved_callee_saved_regs, (absl::btree_set<int>{31}));
+}
+
+TEST(SchedPostReloadProjectionTest, HasInvertedPureReaderRegDeadInBodyPositiveAndNegative) {
+  // Mirrors `sched.c:3532-3610`: `HasInvertedPureReaderRegDeadInBody` detects a
+  // pure reader carrying `(REG_DEAD r)` before a later reader of `r` without an
+  // intervening def of `r` (positive), while returning false when `r` is
+  // redefined between them or when the first insn itself defines `r` (RMW).
+  const CompilationProfile mips1_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_prof);
+
+  // Positive: pure reader `v0 = s1 + 1 (REG_DEAD s1)` before `v1 = s1 + 4`.
+  {
+    std::vector<Insn> blk = {
+        MakeInsn("(set (reg:SI 2 v0) (plus:SI (reg:SI 17 s1) (const_int 1))) "
+                 "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))",
+                 0),
+        MakeInsn("(set (reg:SI 3 v1) (plus:SI (reg:SI 17 s1) (const_int 4)))", 1),
+        MakeInsn("(use (reg/i:SI 2 v0))", 2),
+    };
+    EXPECT_TRUE(HasInvertedPureReaderRegDeadInBody(blk, 0, 3, mm));
+  }
+
+  // Negative 1: intervening write to `s1` starts a fresh live range.
+  {
+    std::vector<Insn> blk = {
+        MakeInsn("(set (reg:SI 2 v0) (plus:SI (reg:SI 17 s1) (const_int 1))) "
+                 "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))",
+                 0),
+        MakeInsn("(set (reg:SI 17 s1) (const_int 7))", 1),
+        MakeInsn("(set (reg:SI 3 v1) (plus:SI (reg:SI 17 s1) (const_int 4)))", 2),
+        MakeInsn("(use (reg/i:SI 2 v0))", 3),
+    };
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk, 0, 4, mm));
+  }
+
+  // Negative 2: RMW insn `s1 = s1 + 1 (REG_DEAD s1)` defines `s1`, not a pure reader.
+  {
+    std::vector<Insn> blk = {
+        MakeInsn("(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (const_int 1))) "
+                 "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))",
+                 0),
+        MakeInsn("(set (reg:SI 3 v1) (plus:SI (reg:SI 17 s1) (const_int 4)))", 1),
+        MakeInsn("(use (reg/i:SI 3 v1))", 2),
+    };
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk, 0, 3, mm));
+  }
+
+  // Positive 2 (multi-word partial redef): `(REG_DEAD (reg:DI 16 s0))` covers
+  // `{s0, s1}`; redefining only word 0 (`s0`) leaves word 1 (`s1`) active, so
+  // a later read of `s1` is still detected as inverted.
+  {
+    std::vector<Insn> blk = {
+        MakeInsn("(set (mem:DI (reg:SI 4 a0)) (reg:DI 16 s0)) "
+                 "(expr_list:REG_DEAD (reg:DI 16 s0) (nil))",
+                 0),
+        MakeInsn("(set (reg:SI 16 s0) (const_int 7))", 1),
+        MakeInsn("(set (reg:SI 3 v1) (plus:SI (reg:SI 17 s1) (const_int 4)))", 2),
+        MakeInsn("(use (reg/i:SI 3 v1))", 3),
+    };
+    EXPECT_TRUE(HasInvertedPureReaderRegDeadInBody(blk, 0, 4, mm));
+  }
+
+  // Negative 3 (multi-word full redef): redefining both words `(reg:DI 16 s0)`
+  // clears the entire `remaining_mask`, so a later read of `s1` is not inverted.
+  {
+    std::vector<Insn> blk = {
+        MakeInsn("(set (mem:DI (reg:SI 4 a0)) (reg:DI 16 s0)) "
+                 "(expr_list:REG_DEAD (reg:DI 16 s0) (nil))",
+                 0),
+        MakeInsn("(set (reg:DI 16 s0) (const_int 7))", 1),
+        MakeInsn("(set (reg:SI 3 v1) (plus:SI (reg:SI 17 s1) (const_int 4)))", 2),
+        MakeInsn("(use (reg/i:SI 3 v1))", 3),
+    };
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk, 0, 4, mm));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     LocalLowerAllocOrderFreeRegConflictSkipsSunkLibcallClobberPositiveAndNegative) {
+  // Mirrors `optabs.c:2487-2493, 2520-2523` + `sched.c:2385-2429`: when `sched2`
+  // sinks `(clobber (reg:DI 2 v0)) (REG_LIBCALL)` past a local `t0` (`8`)
+  // lifetime with no intervening touch of `{v0, v1}`, `t0` has no lower free
+  // conflict (`v0/v1` were occupied by the pre-`sched2` `REG_LIBCALL` clobber,
+  // `a0..a3` are live) and is renamed to a fresh pseudo (positive). An
+  // intervening read/write of `v0/v1`, reading dying `v0` at `orig_ci`, or
+  // omitting `REG_LIBCALL` blocks the exemption so `t0` stays on physical reg
+  // `8` (negatives).
+  const CompilationProfile mips1_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_prof);
+
+  auto project = [&](bool has_libcall_note, bool touch_v0_between, bool orig_ci_reads_dying_v0) {
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    std::vector<Insn> body;
+    int luid = 0;
+    body.push_back(MakeInsn(
+        orig_ci_reads_dying_v0
+            ? "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 2 v0) (const_int 32)))) "
+              "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))"
+            : "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32)))) "
+              "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (nil))",
+        luid++));
+    body.push_back(
+        MakeInsn("(set (mem:SI (reg:SI 8 t0)) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))", luid++));
+    body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 8 t0) (const_int 4))) (plus:SI (reg:SI 6 a2) "
+                 "(reg:SI 7 a3))) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 4 a0) "
+                 "(expr_list:REG_DEAD (reg:SI 5 a1) (expr_list:REG_DEAD (reg:SI 6 a2) "
+                 "(expr_list:REG_DEAD (reg:SI 7 a3) (nil))))))",
+                 luid++));
+    if (touch_v0_between) {
+      body.push_back(MakeInsn("(set (reg:SI 3 v1) (const_int 5))", luid++));
+    }
+    body.push_back(MakeInsn(has_libcall_note
+                                ? "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"
+                                : "(clobber (reg:DI 2 v0))",
+                            luid++));
+    body.push_back(MakeInsn("(set (subreg:SI (reg:DI 2 v0) 0) (const_int 0))", luid++));
+    body.push_back(MakeInsn("(set (subreg:SI (reg:DI 2 v0) 1) (const_int 1))", luid++));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", luid++));
+    return ProjectPostReloadBlockToSched1View(body, mm, {2, 3}, ctx);
+  };
+
+  // Positive: sunk `REG_LIBCALL` clobber on `(reg:DI 2 v0)` with untouched
+  // `[2, 3]` allows `t0` (`8`) to rename to a fresh pseudo.
+  {
+    const Sched1ProjectionView pos = project(/*has_libcall_note=*/true, /*touch_v0_between=*/false,
+                                             /*orig_ci_reads_dying_v0=*/false);
+    ASSERT_GE(pos.core_insns.size(), 1u);
+    EXPECT_GE(pos.core_insns[0].pn.pattern.SetDest().RegNo(), kMipsFirstPseudoRegister);
+  }
+
+  // Negative 1: intervening write to `v1` (`3`) prevents `sunk_libcall_clobber_mask`
+  // from exempting `{2, 3}`, so `t0` stays on physical reg `8`.
+  {
+    const Sched1ProjectionView neg_touch =
+        project(/*has_libcall_note=*/true, /*touch_v0_between=*/true,
+                /*orig_ci_reads_dying_v0=*/false);
+    ASSERT_GE(neg_touch.core_insns.size(), 1u);
+    EXPECT_EQ(neg_touch.core_insns[0].pn.pattern.SetDest().RegNo(), 8);
+  }
+
+  // Negative 2: plain `(clobber (reg:DI 2 v0))` without `REG_LIBCALL` does not
+  // exempt `{2, 3}`, so `t0` stays on physical reg `8`.
+  {
+    const Sched1ProjectionView neg_note =
+        project(/*has_libcall_note=*/false, /*touch_v0_between=*/false,
+                /*orig_ci_reads_dying_v0=*/false);
+    ASSERT_GE(neg_note.core_insns.size(), 1u);
+    EXPECT_EQ(neg_note.core_insns[0].pn.pattern.SetDest().RegNo(), 8);
+  }
+
+  // Negative 3: `orig_ci` itself reads dying `v0`, so the later `REG_LIBCALL`
+  // clobber on `(reg:DI 2 v0)` cannot have hoisted ahead of `orig_ci`; `t0`
+  // stays on physical reg `8`.
+  {
+    const Sched1ProjectionView neg_orig_read =
+        project(/*has_libcall_note=*/true, /*touch_v0_between=*/false,
+                /*orig_ci_reads_dying_v0=*/true);
+    ASSERT_GE(neg_orig_read.core_insns.size(), 1u);
+    EXPECT_EQ(neg_orig_read.core_insns[0].pn.pattern.SetDest().RegNo(), 8);
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ChainedMdOutputReloadSpillStoreAnchoredAndDisplacedSpillRejected) {
+  // Mirrors `reload1.c:6347-6400, 6489-6493`: a chained
+  // `mult -> mflo s3 -> sw s3, [sp+24]` intra-block output-reload spill store
+  // is anchored in `output_reload_after_core` onto the owning `mult` core insn
+  // (positive), back-to-back `mflo s2; mfhi s3; sw s2, [sp+24]; sw s3, [sp+32]`
+  // skips non-core `sw s2` to anchor `sw s3` onto `mfhi s3` (positive 2),
+  // whereas an intervening non-`mflo` def of `s3` breaks the chain (negative).
+  // Furthermore, `HasSched1AchievablePreimageForSched2Block` with
+  // `require_united_output_spill_stores = true` rejects a preimage that leaves
+  // the stack spill store separated from `mult` by an aliasing load when no
+  // `sched2` preimage can reunite them, while `false` still accepts.
+  const CompilationProfile mips1_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_prof);
+
+  auto make_ctx = []() {
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = false;
+    ctx.has_cfg_context = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.has_stack_slot_access_info = true;
+    ctx.stack_layout.stack_slot_load_offsets.insert(24);
+    ctx.stack_layout.stack_slot_store_offsets.insert(24);
+    ctx.stack_layout.stack_slot_load_offsets.insert(32);
+    ctx.stack_layout.stack_slot_store_offsets.insert(32);
+    ctx.other_block_spill_load_offsets.insert(24);
+    return ctx;
+  };
+
+  // Part 1: chained `output_reload_after_core` anchoring (positive + back-to-back + negative).
+  {
+    std::vector<Insn> pos_body;
+    int luid = 0;
+    pos_body.push_back(
+        MakeInsn("(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 16 s0) (reg:SI 17 s1))) "
+                 "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )",
+                 luid++));
+    pos_body.push_back(MakeInsn("(set (reg:SI 19 s3) (reg:SI 65 lo))", luid++));
+    pos_body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 19 s3)) "
+                 "(expr_list:REG_DEAD (reg:SI 19 s3) (nil))",
+                 luid++));
+    pos_body.push_back(MakeInsn("(set (reg:SI 8 t0) (mem:SI (reg:SI 4 a0)))", luid++));
+    pos_body.push_back(
+        MakeInsn("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", luid++));
+    pos_body.push_back(
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1))) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 9 t1) (nil)))",
+                 luid++));
+    pos_body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+
+    const Sched1ProjectionView pos_view =
+        ProjectPostReloadBlockToSched1View(pos_body, mm, {2}, make_ctx());
+    ASSERT_TRUE(pos_view.output_reload_after_core.contains(1));
+    ASSERT_TRUE(pos_view.output_reload_after_core.contains(2));
+    EXPECT_EQ(pos_view.output_reload_after_core.at(1), 0);
+    EXPECT_EQ(pos_view.output_reload_after_core.at(2), 0);
+  }
+  {
+    // Back-to-back output reloads: `mflo s2; mfhi s3; sw s2, [sp+24]; sw s3, [sp+32]`.
+    // `s3` (`19`) is live at end so `sw s3, [sp+32]` enters the spill-store
+    // anchoring pass and must skip non-core `sw s2, [sp+24]` to anchor on `mfhi s3`.
+    std::vector<Insn> b2b_body;
+    int luid = 0;
+    b2b_body.push_back(
+        MakeInsn("(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 16 s0) (reg:SI 17 s1))) "
+                 "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )",
+                 luid++));
+    b2b_body.push_back(MakeInsn("(set (reg:SI 18 s2) (reg:SI 65 lo))", luid++));
+    b2b_body.push_back(MakeInsn("(set (reg:SI 19 s3) (reg:SI 64 hi))", luid++));
+    b2b_body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 18 s2)) "
+                 "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))",
+                 luid++));
+    b2b_body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 19 s3))", luid++));
+    b2b_body.push_back(
+        MakeInsn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24)))) "
+                 "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (nil))",
+                 luid++));
+    b2b_body.push_back(
+        MakeInsn("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))))", luid++));
+    b2b_body.push_back(
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1))) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 9 t1) (nil)))",
+                 luid++));
+    b2b_body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+
+    const Sched1ProjectionView b2b_view =
+        ProjectPostReloadBlockToSched1View(b2b_body, mm, {2, 19}, make_ctx());
+    ASSERT_TRUE(b2b_view.output_reload_after_core.contains(1));
+    ASSERT_TRUE(b2b_view.output_reload_after_core.contains(3));
+    ASSERT_TRUE(b2b_view.output_reload_after_core.contains(4));
+    EXPECT_EQ(b2b_view.output_reload_after_core.at(1), 0);
+    EXPECT_EQ(b2b_view.output_reload_after_core.at(3), 0);
+    EXPECT_EQ(b2b_view.output_reload_after_core.at(4), 1);
+  }
+  {
+    // Negative: intervening `s3 = a1 + 1` owns `sw s3, [sp+24]`, not `mult`.
+    std::vector<Insn> neg_body;
+    int luid = 0;
+    neg_body.push_back(
+        MakeInsn("(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 16 s0) (reg:SI 17 s1))) "
+                 "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )",
+                 luid++));
+    neg_body.push_back(MakeInsn("(set (reg:SI 19 s3) (reg:SI 65 lo))", luid++));
+    neg_body.push_back(
+        MakeInsn("(set (reg:SI 19 s3) (plus:SI (reg:SI 5 a1) (const_int 1)))", luid++));
+    neg_body.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 19 s3)) "
+                 "(expr_list:REG_DEAD (reg:SI 19 s3) (nil))",
+                 luid++));
+    neg_body.push_back(
+        MakeInsn("(set (reg/i:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", luid++));
+    neg_body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+
+    const Sched1ProjectionView neg_view =
+        ProjectPostReloadBlockToSched1View(neg_body, mm, {2}, make_ctx());
+    ASSERT_TRUE(neg_view.output_reload_after_core.contains(3));
+    EXPECT_NE(neg_view.output_reload_after_core.at(3), 0);
+  }
+
+  // Part 2: `require_united_output_spill_stores` rejects a displaced `$sp`
+  // output-reload spill store blocked behind an aliasing (non-`/u`) load, while
+  // accepting once `/u` is set so `sched2` can reunite it with its producer.
+  auto run_preimage = [&](bool load_has_unchanging, bool require_united) {
+    std::vector<Insn> blk;
+    int luid = 0;
+    blk.push_back(MakeInsn("(set (reg:SI 19 s3) (mem/u:SI (reg:SI 17 s1)))", luid++));
+    blk.push_back(MakeInsn(load_has_unchanging ? "(set (reg:SI 8 t0) (mem/u:SI (reg:SI 4 a0)))"
+                                               : "(set (reg:SI 8 t0) (mem:SI (reg:SI 4 a0)))",
+                           luid++));
+    blk.push_back(
+        MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 19 s3)) "
+                 "(expr_list:REG_DEAD (reg:SI 19 s3) (nil))",
+                 luid++));
+    blk.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+
+    const Sched1ProjectionContext ctx = make_ctx();
+    CfgSched1Context cfg_ctx;
+    cfg_ctx.stack_layout = ctx.stack_layout;
+    RegFacts facts_s2;
+    const PostReloadBodyBounds bounds{
+        .prologue_end = 0,
+        .epilogue_begin = static_cast<int>(blk.size()),
+    };
+    const absl::btree_set<int> live_end = {2, 8};
+    const Sched1ProjectionView base_view =
+        ProjectPostReloadBlockToSched1View(blk, mm, live_end, ctx);
+    return HasSched1AchievablePreimageForSched2Block(
+        blk, /*block_idx=*/1, bounds, base_view, ctx, cfg_ctx, facts_s2, mm, live_end,
+        /*allow_pure_reader_reg_dead_transfer=*/false, /*allow_tie_flips=*/false,
+        /*require_united_output_spill_stores=*/require_united);
+  };
+
+  EXPECT_FALSE(run_preimage(/*load_has_unchanging=*/false, /*require_united=*/true));
+  EXPECT_TRUE(run_preimage(/*load_has_unchanging=*/false, /*require_united=*/false));
+  EXPECT_TRUE(run_preimage(/*load_has_unchanging=*/true, /*require_united=*/true));
+}
+
+TEST(SchedPostReloadProjectionTest,
+     ClobberKillsDeadRangeEarlyclobberDiRestoresDeadAndInvertedSeedPreimage) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // Part 1 (`flow.c:1917-1945` `mark_set_1` + `optabs.c:2487-2523`): a
+  // `(clobber (reg:DI 2 v0))` kills a prior dead `v0` live range before a
+  // subsequent `(subreg:SI (reg:DI 2 v0) 1)` partial write (false = no
+  // inversion); omitting the `CLOBBER` exposes the partial write as reading
+  // dead `v0` (true = inverted).
+  {
+    auto run_clobber_case = [&](bool include_di_clobber) {
+      std::vector<Insn> blk;
+      int luid = 0;
+      blk.push_back(
+          MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 8))) (reg:SI 2 v0)) "
+                   "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                   luid++));
+      if (include_di_clobber) {
+        blk.push_back(MakeInsn("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))", luid++));
+      }
+      blk.push_back(
+          MakeInsn("(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 4 a0)) "
+                   "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                   luid++));
+      blk.push_back(MakeInsn("(set (subreg:SI (reg:DI 2 v0) 0) (const_int 0))", luid++));
+      blk.push_back(MakeInsn("(use (reg/i:DI 2 v0))", luid++));
+      return HasInvertedPureReaderRegDeadInBody(blk, 0, static_cast<int>(blk.size()), mm);
+    };
+    EXPECT_FALSE(run_clobber_case(/*include_di_clobber=*/true));
+    EXPECT_TRUE(run_clobber_case(/*include_di_clobber=*/false));
+  }
+
+  // Part 2 (`jump.c:427-463` + `reload1.c:6347-6400, 6489-6493`): when an
+  // earlyclobber `adddi3` writes reload pair `$t4` and reads exact `(reg:DI 8 t0)`
+  // with `REG_EQUIV` before `(set $t0 $t4)`, Stage 1 restores the `jump2`-stripped
+  // `(REG_DEAD (reg:DI 8 t0))` so input `$t0` and output `$t0` split into distinct
+  // SSA pseudos (positive). Without `REG_EQUIV`, when `SetSrc()` only reads one
+  // word `(reg:SI 9 t1)` of the pair (e.g. `ashldi3` shift count), or when a
+  // `REG_DEAD` already covers a word of `$t0/$t1`, no `(REG_DEAD (reg:DI 8 t0))`
+  // is injected (negative contrasts).
+  {
+    auto run_ec_case = [&](bool has_reg_equiv, bool partial_word_read_only,
+                           bool existing_hi_word_dead) {
+      std::vector<Insn> blk;
+      int luid = 0;
+      blk.push_back(
+          MakeInsn("(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", luid++));
+      std::string add_notes = "(expr_list:REG_UNUSED (reg:SI 2 v0) (nil))";
+      if (existing_hi_word_dead) {
+        add_notes = "(expr_list:REG_DEAD (reg:SI 9 t1) " + add_notes + ")";
+      }
+      if (has_reg_equiv) {
+        add_notes = "(expr_list:REG_EQUIV (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))) " +
+                    add_notes + ")";
+      }
+      const std::string rhs = partial_word_read_only ? "(ashift:DI (reg:DI 16 s0) (reg:SI 9 t1))"
+                                                     : "(plus:DI (reg:DI 16 s0) (reg:DI 8 t0))";
+      blk.push_back(MakeInsn(
+          "(parallel[ (set (reg:DI 12 t4) " + rhs + ") (clobber (reg:SI 2 v0)) ] ) " + add_notes,
+          luid++));
+      blk.push_back(
+          MakeInsn("(set (reg:DI 8 t0) (reg:DI 12 t4)) "
+                   "(expr_list:REG_DEAD (reg:DI 12 t4) (nil))",
+                   luid++));
+      blk.push_back(
+          MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DI 8 t0)) "
+                   "(expr_list:REG_DEAD (reg:DI 8 t0) (nil))",
+                   luid++));
+      blk.push_back(MakeInsn("(use (reg/i:DI 16 s0))", luid++));
+      Sched1ProjectionContext ctx;
+      ctx.stack_layout.frame_size = 64;
+      ctx.stack_layout.frame_pointer_needed = false;
+      const absl::btree_set<int> live_end = {16, 17};
+      return ProjectPostReloadBlockToSched1View(blk, mm, live_end, ctx);
+    };
+    const Sched1ProjectionView pos_view = run_ec_case(
+        /*has_reg_equiv=*/true, /*partial_word_read_only=*/false, /*existing_hi_word_dead=*/false);
+    ASSERT_GE(pos_view.core_insns.size(), 2u);
+    const RtlExpr& pos_add = pos_view.core_insns[1].pn.pattern.children[0];
+    ASSERT_EQ(pos_add.op, RtlOp::kSet);
+    const int pos_dst = pos_add.SetDest().RegNo();
+    const int pos_rhs_t0 = pos_add.SetSrc().children[1].RegNo();
+    EXPECT_NE(pos_dst, pos_rhs_t0) << pos_view.core_insns[1].pn.ToGccPrintRtlString();
+
+    const Sched1ProjectionView neg_no_equiv = run_ec_case(
+        /*has_reg_equiv=*/false, /*partial_word_read_only=*/false, /*existing_hi_word_dead=*/false);
+    ASSERT_GE(neg_no_equiv.core_insns.size(), 2u);
+    const RtlExpr& neg_add = neg_no_equiv.core_insns[1].pn.pattern.children[0];
+    ASSERT_EQ(neg_add.op, RtlOp::kSet);
+    EXPECT_EQ(neg_add.SetDest().RegNo(), neg_add.SetSrc().children[1].RegNo())
+        << neg_no_equiv.core_insns[1].pn.ToGccPrintRtlString();
+
+    // Negative contrast 2: `SetSrc()` reads only `(reg:SI 9 t1)` (not exact
+    // `(reg:DI 8 t0)`), so no bogus `(REG_DEAD (reg:DI ...))` is injected.
+    const Sched1ProjectionView neg_partial = run_ec_case(
+        /*has_reg_equiv=*/true, /*partial_word_read_only=*/true, /*existing_hi_word_dead=*/false);
+    ASSERT_GE(neg_partial.core_insns.size(), 2u);
+    EXPECT_EQ(neg_partial.core_insns[1].pn.ToGccPrintRtlString().find("REG_DEAD"),
+              std::string::npos)
+        << neg_partial.core_insns[1].pn.ToGccPrintRtlString();
+
+    // Negative contrast 3: an existing `(REG_DEAD (reg:SI 9 t1))` on the
+    // second word blocks injecting a conflicting `(REG_DEAD (reg:DI ...))`.
+    const Sched1ProjectionView neg_existing_word = run_ec_case(
+        /*has_reg_equiv=*/true, /*partial_word_read_only=*/false, /*existing_hi_word_dead=*/true);
+    ASSERT_GE(neg_existing_word.core_insns.size(), 2u);
+    EXPECT_EQ(neg_existing_word.core_insns[1].pn.ToGccPrintRtlString().find("REG_DEAD (reg:DI"),
+              std::string::npos)
+        << neg_existing_word.core_insns[1].pn.ToGccPrintRtlString();
+  }
+
+  // Part 3 (`sched.c:3532, 3613, 3764`): when `cand_sched` already carries
+  // a Stage-0-restored inverted pure-reader `(REG_DEAD s5)` and
+  // `allow_pure_reader_reg_dead_transfer == false`,
+  // `HasSched1AchievablePreimageForSched2Block` seeds via
+  // `BuildInvertedRegDeadSeedOrderInBase` to un-invert the pure readers
+  // (positive), while rejecting when a true dependency prevents un-inverting
+  // the pure readers (negative contrast).
+  {
+    auto run_inv_seed = [&](bool block_uninversion) {
+      std::vector<Insn> blk;
+      int luid = 0;
+      blk.push_back(
+          MakeInsn("(set (reg:SI 4 a0) (neg:SI (reg:SI 21 s5))) "
+                   "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 20))) "
+                   "(expr_list:REG_DEAD (reg:SI 21 s5) (nil)))",
+                   luid++));
+      blk.push_back(
+          MakeInsn(block_uninversion
+                       ? "(set (mem:SI (plus:SI (reg:SI 4 a0) (const_int 24))) (reg:SI 21 s5))"
+                       : "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 21 s5))",
+                   luid++));
+      blk.push_back(
+          MakeInsn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 4 a0)) "
+                   "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                   luid++));
+      blk.push_back(MakeInsn("(use (reg/i:SI 2 v0))", luid++));
+      Sched1ProjectionContext ctx;
+      ctx.stack_layout.frame_size = 48;
+      ctx.stack_layout.frame_pointer_needed = false;
+      CfgSched1Context cfg_ctx;
+      cfg_ctx.stack_layout = ctx.stack_layout;
+      RegFacts facts_s2;
+      const PostReloadBodyBounds bounds{
+          .prologue_end = 0,
+          .epilogue_begin = static_cast<int>(blk.size()),
+      };
+      const absl::btree_set<int> live_end = {2};
+      const Sched1ProjectionView base_view =
+          ProjectPostReloadBlockToSched1View(blk, mm, live_end, ctx);
+      return HasSched1AchievablePreimageForSched2Block(
+          blk, /*block_idx=*/1, bounds, base_view, ctx, cfg_ctx, facts_s2, mm, live_end,
+          /*allow_pure_reader_reg_dead_transfer=*/false, /*allow_tie_flips=*/false);
+    };
+    EXPECT_TRUE(run_inv_seed(/*block_uninversion=*/false));
+    EXPECT_FALSE(run_inv_seed(/*block_uninversion=*/true));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest,
+     FoldLoopInvariantIntConstMultiWordClobberAndInheritedArgCopyReloads) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // Part 1 (`reload1.c:517-523, 566-573, 1918-1927`, `config/mips/mips.h:2387-2390`):
+  // rematerialized loop-invariant integer `const_int` reload in a self-loop
+  // block folds into its consumer when `has_self_loop_preheader == true` and
+  // the consumer carries no `REG_DEAD` covering the reload reg (positive);
+  // disabled when `!has_self_loop_preheader` or consumer carries `REG_DEAD`
+  // (negative contrasts).
+  auto run_int_const_case = [&](bool has_preheader, bool consumer_has_dead) {
+    const std::string cons_str =
+        consumer_has_dead ? "(set (reg:SI 12 t4) (plus:SI (reg:SI 12 t4) (reg:SI 16 s0))) "
+                            "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))"
+                          : "(set (reg:SI 12 t4) (plus:SI (reg:SI 12 t4) (reg:SI 16 s0)))";
+    const std::vector<Insn> body = {
+        MakeInsn("(set (reg:SI 16 s0) (const_int 2147483647))", 0),
+        MakeInsn(cons_str, 1),
+        MakeInsn("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))", 2),
+        MakeInsn("(set (reg:SI 12 t4) (xor:SI (reg:SI 12 t4) (reg:SI 16 s0)))", 3),
+    };
+    Sched1ProjectionContext ctx;
+    ctx.has_cfg_context = true;
+    ctx.has_self_loop_preheader = has_preheader;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.has_stack_slot_access_info = true;
+    ctx.stack_layout.stack_slot_load_offsets = {24};
+    ctx.stack_layout.stack_slot_store_offsets = {24};
+    ctx.other_block_spill_store_counts[24] = 1;
+    return ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{12}, ctx);
+  };
+  {
+    const Sched1ProjectionView pos =
+        run_int_const_case(/*has_preheader=*/true, /*consumer_has_dead=*/false);
+    EXPECT_TRUE(pos.input_reload_before_core.contains(0));
+    const Sched1ProjectionView neg_no_pre =
+        run_int_const_case(/*has_preheader=*/false, /*consumer_has_dead=*/false);
+    EXPECT_FALSE(neg_no_pre.input_reload_before_core.contains(0));
+    const Sched1ProjectionView neg_dead =
+        run_int_const_case(/*has_preheader=*/true, /*consumer_has_dead=*/true);
+    EXPECT_FALSE(neg_dead.input_reload_before_core.contains(0));
+  }
+
+  // Part 2 (`reload1.c:5641-6155` inherited same-bank reg-to-reg input copy):
+  // an output-spilled producer followed by a reg-to-reg copy moved ahead of the
+  // spill store folds into `input_reload_before_core` when `rel_r` dies at a
+  // normal exact-mode consumer without `REG_DEAD rel_r` (positive), and stays
+  // unfolded when the consumer carries `(REG_DEAD rel_r)`, is a `kUse`, reads
+  // `rel_r` in a mismatched mode, or has an intervening spill-overhead redef
+  // of `src_r` or `rel_r` (negative contrasts).
+  enum class InheritedCopyCase {
+    kPositive,
+    kConsumerHasDead,
+    kConsumerIsUse,
+    kConsumerModeMismatch,
+    kSpillOverheadRedefsSrc,
+    kSpillOverheadRedefsRel,
+  };
+  auto run_inherited_copy_case = [&](InheritedCopyCase mode_case) {
+    std::vector<Insn> body;
+    int id = 0;
+    body.push_back(MakeInsn("(set (reg:DI 18 s2) (xor:DI (reg:DI 4 a0) (reg:DI 6 a2)))", id++));
+    if (mode_case == InheritedCopyCase::kSpillOverheadRedefsSrc) {
+      body.push_back(
+          MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DI 18 s2))", id++));
+      body.push_back(
+          MakeInsn("(set (reg:DI 18 s2) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", id++));
+    }
+    const int copy_idx = id;
+    body.push_back(MakeInsn("(set (reg:DI 2 v0) (reg:DI 18 s2))", id++));
+    if (mode_case != InheritedCopyCase::kSpillOverheadRedefsSrc) {
+      body.push_back(
+          MakeInsn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DI 18 s2))", id++));
+    }
+    if (mode_case == InheritedCopyCase::kSpillOverheadRedefsRel) {
+      body.push_back(
+          MakeInsn("(set (reg:DI 2 v0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 32))))", id++));
+    }
+    if (mode_case == InheritedCopyCase::kConsumerHasDead) {
+      body.push_back(
+          MakeInsn("(set (reg:DI 8 t0) (ior:DI (reg:DI 8 t0) (reg:DI 2 v0))) "
+                   "(expr_list:REG_DEAD (reg:DI 2 v0) (nil))",
+                   id++));
+    } else if (mode_case == InheritedCopyCase::kConsumerIsUse) {
+      body.push_back(MakeInsn("(use (reg:DI 2 v0))", id++));
+    } else if (mode_case == InheritedCopyCase::kConsumerModeMismatch) {
+      body.push_back(MakeInsn("(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (const_int 1)))", id++));
+    } else {
+      body.push_back(MakeInsn("(set (reg:DI 8 t0) (ior:DI (reg:DI 8 t0) (reg:DI 2 v0)))", id++));
+    }
+    if (mode_case == InheritedCopyCase::kSpillOverheadRedefsSrc) {
+      body.push_back(MakeInsn("(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 18 s2)))", id++));
+    }
+    body.push_back(MakeInsn("(set (reg/i:DI 2 v0) (reg:DI 8 t0))", id++));
+    body.push_back(MakeInsn("(use (reg/i:DI 2 v0))", id++));
+
+    Sched1ProjectionContext ctx;
+    ctx.has_cfg_context = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.has_stack_slot_access_info = true;
+    ctx.stack_layout.stack_slot_load_offsets = {24, 32};
+    ctx.stack_layout.stack_slot_store_offsets = {24, 32};
+    ctx.other_block_spill_load_offsets = {24};
+    ctx.other_block_spill_store_counts[32] = 1;
+    return std::make_pair(
+        copy_idx, ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2, 3}, ctx));
+  };
+  {
+    const auto [pos_idx, pos] = run_inherited_copy_case(InheritedCopyCase::kPositive);
+    EXPECT_TRUE(pos.input_reload_before_core.contains(pos_idx));
+    const auto [dead_idx, neg_dead] = run_inherited_copy_case(InheritedCopyCase::kConsumerHasDead);
+    EXPECT_FALSE(neg_dead.input_reload_before_core.contains(dead_idx));
+    const auto [use_idx, neg_use] = run_inherited_copy_case(InheritedCopyCase::kConsumerIsUse);
+    EXPECT_FALSE(neg_use.input_reload_before_core.contains(use_idx));
+    const auto [mm_idx, neg_mm] = run_inherited_copy_case(InheritedCopyCase::kConsumerModeMismatch);
+    EXPECT_FALSE(neg_mm.input_reload_before_core.contains(mm_idx));
+    const auto [rsrc_idx, neg_rsrc] =
+        run_inherited_copy_case(InheritedCopyCase::kSpillOverheadRedefsSrc);
+    EXPECT_FALSE(neg_rsrc.input_reload_before_core.contains(rsrc_idx));
+    const auto [rrel_idx, neg_rrel] =
+        run_inherited_copy_case(InheritedCopyCase::kSpillOverheadRedefsRel);
+    EXPECT_FALSE(neg_rrel.input_reload_before_core.contains(rrel_idx));
+  }
+
+  // Part 3 (multi-word `spill_clobbered_hard_regs` + full-span closure & exact
+  // mode read checks in `FoldSpilledConstDoubleReloadsForSched1View`):
+  // - Positive: a folded `DImode` loop-invariant reload into `(reg:DI 16 s0)`
+  //   that dies cleanly across both words clobbers BOTH `s0 (16)` and `s1 (17)`,
+  //   so a subsequent def of `s1 (17)` receives a fresh SSA pseudo distinct
+  //   from an earlier `s1` def, while unrelated `s2 (18)` stays bound.
+  // - Negative 1: a partial-word def of `s0 (16)` leaving word `1` (`s1 = 17`)
+  //   live into a later read MUST NOT fold insn `2`.
+  // - Negative 2: a bare subword read `(reg:SI 17 s1)` or mode-mismatched read
+  //   `(reg:SI 16 s0)` of a `DImode` reload MUST NOT fold insn `2`.
+  auto make_di_loop_ctx = [&]() {
+    Sched1ProjectionContext ctx;
+    ctx.has_cfg_context = true;
+    ctx.has_self_loop_preheader = true;
+    ctx.stack_layout.valid = true;
+    ctx.stack_layout.frame_size = 64;
+    ctx.stack_layout.starting_frame_offset = 16;
+    ctx.stack_layout.frame_pointer_needed = false;
+    ctx.stack_layout.has_stack_slot_access_info = true;
+    ctx.stack_layout.stack_slot_load_offsets = {24};
+    ctx.stack_layout.stack_slot_store_offsets = {24};
+    ctx.other_block_spill_store_counts[24] = 1;
+    return ctx;
+  };
+  {
+    const std::vector<Insn> body = {
+        MakeInsn("(set (reg:SI 17 s1) (plus:SI (reg:SI 4 a0) (const_int 1)))", 0),
+        MakeInsn("(set (reg:SI 18 s2) (plus:SI (reg:SI 5 a1) (const_int 2)))", 1),
+        MakeInsn("(set (reg:DI 16 s0) (const_int 2147483647))", 2),
+        MakeInsn("(set (reg:DI 8 t0) (xor:DI (reg:DI 8 t0) (reg:DI 16 s0)))", 3),
+        MakeInsn("(set (reg:SI 17 s1) (plus:SI (reg:SI 5 a1) (const_int 9)))", 4),
+        MakeInsn("(set (reg:SI 9 t1) (plus:SI (reg:SI 17 s1) (reg:SI 18 s2)))", 5),
+        MakeInsn("(set (reg:DI 16 s0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 24))))", 6),
+        MakeInsn("(set (reg:DI 8 t0) (xor:DI (reg:DI 8 t0) (reg:DI 16 s0)))", 7),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))", 8),
+        MakeInsn("(use (reg/i:SI 2 v0))", 9),
+    };
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, make_di_loop_ctx());
+    ASSERT_TRUE(view.input_reload_before_core.contains(2));
+    int s1_first_pseudo = -1, s1_second_pseudo = -1, s2_pseudo = -1, plus_ci = -1;
+    for (size_t ci = 0; ci < view.core_to_orig_index.size(); ++ci) {
+      if (view.core_to_orig_index[ci] == 0) {
+        s1_first_pseudo = view.core_insns[ci].pn.pattern.SetDest().RegNo();
+      }
+      if (view.core_to_orig_index[ci] == 1) {
+        s2_pseudo = view.core_insns[ci].pn.pattern.SetDest().RegNo();
+      }
+      if (view.core_to_orig_index[ci] == 4) {
+        s1_second_pseudo = view.core_insns[ci].pn.pattern.SetDest().RegNo();
+      }
+      if (view.core_to_orig_index[ci] == 5) plus_ci = static_cast<int>(ci);
+    }
+    ASSERT_GE(s1_first_pseudo, kMipsFirstPseudoRegister);
+    ASSERT_GE(s1_second_pseudo, kMipsFirstPseudoRegister);
+    ASSERT_GE(s2_pseudo, kMipsFirstPseudoRegister);
+    ASSERT_GE(plus_ci, 0);
+    EXPECT_NE(s1_second_pseudo, s1_first_pseudo);
+    const RtlExpr& plus_src = view.core_insns[static_cast<size_t>(plus_ci)].pn.pattern.SetSrc();
+    EXPECT_EQ(plus_src.children[0].RegNo(), s1_second_pseudo);
+    EXPECT_EQ(plus_src.children[1].RegNo(), s2_pseudo);
+  }
+  {
+    const std::vector<Insn> neg_partial_live_body = {
+        MakeInsn("(set (reg:SI 17 s1) (plus:SI (reg:SI 4 a0) (const_int 1)))", 0),
+        MakeInsn("(set (reg:SI 18 s2) (plus:SI (reg:SI 5 a1) (const_int 2)))", 1),
+        MakeInsn("(set (reg:DI 16 s0) (const_int 2147483647))", 2),
+        MakeInsn("(set (reg:SI 16 s0) (plus:SI (subreg:SI (reg:DI 16 s0) 0) (const_int 5)))", 3),
+        MakeInsn("(set (reg:SI 9 t1) (plus:SI (reg:SI 17 s1) (reg:SI 18 s2)))", 4),
+        MakeInsn("(set (reg:DI 16 s0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 24))))", 5),
+        MakeInsn("(set (reg:DI 8 t0) (xor:DI (reg:DI 8 t0) (reg:DI 16 s0)))", 6),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))", 7),
+        MakeInsn("(use (reg/i:SI 2 v0))", 8),
+    };
+    const Sched1ProjectionView neg_partial_view = ProjectPostReloadBlockToSched1View(
+        neg_partial_live_body, mm, /*live_at_end_s2=*/{2}, make_di_loop_ctx());
+    EXPECT_FALSE(neg_partial_view.input_reload_before_core.contains(2));
+
+    const std::vector<Insn> neg_bare_subword_body = {
+        MakeInsn("(set (reg:DI 16 s0) (const_int 2147483647))", 0),
+        MakeInsn("(set (reg:SI 9 t1) (plus:SI (reg:SI 17 s1) (const_int 5)))", 1),
+        MakeInsn("(set (reg:DI 16 s0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 24))))", 2),
+        MakeInsn("(set (reg:DI 8 t0) (xor:DI (reg:DI 8 t0) (reg:DI 16 s0)))", 3),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))", 4),
+        MakeInsn("(use (reg/i:SI 2 v0))", 5),
+    };
+    const Sched1ProjectionView neg_bare_view = ProjectPostReloadBlockToSched1View(
+        neg_bare_subword_body, mm, /*live_at_end_s2=*/{2}, make_di_loop_ctx());
+    EXPECT_FALSE(neg_bare_view.input_reload_before_core.contains(0));
+
+    const std::vector<Insn> neg_mode_mismatch_body = {
+        MakeInsn("(set (reg:DI 16 s0) (const_int 2147483647))", 0),
+        MakeInsn("(set (reg:SI 9 t1) (plus:SI (reg:SI 16 s0) (const_int 5)))", 1),
+        MakeInsn("(set (reg:DI 16 s0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 24))))", 2),
+        MakeInsn("(set (reg:DI 8 t0) (xor:DI (reg:DI 8 t0) (reg:DI 16 s0)))", 3),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))", 4),
+        MakeInsn("(use (reg/i:SI 2 v0))", 5),
+    };
+    const Sched1ProjectionView neg_mm_view = ProjectPostReloadBlockToSched1View(
+        neg_mode_mismatch_body, mm, /*live_at_end_s2=*/{2}, make_di_loop_ctx());
+    EXPECT_FALSE(neg_mm_view.input_reload_before_core.contains(0));
+  }
+}
+
+TEST(SchedPostReloadProjectionTest, IncomingCalleeSavedRmwDoesNotPropagateThroughMemLoad) {
+  // Mirrors `flow.c` + `global.c:362-425` + `sched.c:2489-2490`:
+  // `UpdateIncomingCalleeSavedRmwDepState` stops multi-insn callee-saved RMW
+  // taint at a `MEM` load (`v0 = s2 + a1 (REG_DEAD s2); v1 = *v0; s2 = v1 + a2`
+  // loads a pointee rather than updating pointer `s2`), so B0's `s2` web is NOT
+  // falsely united with B1's outgoing `s2` web. By contrast, a direct 2-insn
+  // pointer chase (`v0 = s2 + 4 (REG_DEAD s2); s2 = *v0`) and pure arithmetic
+  // multi-insn RMW (`v0 = s2 + a1 (REG_DEAD s2); s2 = v0 + a2`) still unite.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  enum class RmwKind { kPointeeLoadThenAdd, kDirectPointerChase, kPureArith };
+  auto has_b0_s2_other_def = [&](RmwKind kind) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(3);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 18 s2) (plus:SI (reg:SI 4 a0) (const_int 4)))");
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    if (kind == RmwKind::kPointeeLoadThenAdd) {
+      b1.AddPatternOnly(
+          "(set (reg:SI 2 v0) (plus:SI (reg:SI 18 s2) (reg:SI 5 a1))) "
+          "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 3 v1) (mem:SI (reg:SI 2 v0))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 18 s2) (plus:SI (reg:SI 3 v1) (reg:SI 6 a2))) "
+          "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))");
+    } else if (kind == RmwKind::kDirectPointerChase) {
+      b1.AddPatternOnly(
+          "(set (reg:SI 2 v0) (plus:SI (reg:SI 18 s2) (const_int 4))) "
+          "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 18 s2) (mem:SI (reg:SI 2 v0))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    } else {
+      b1.AddPatternOnly(
+          "(set (reg:SI 2 v0) (plus:SI (reg:SI 18 s2) (reg:SI 5 a1))) "
+          "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 18 s2) (plus:SI (reg:SI 2 v0) (reg:SI 6 a2))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    }
+
+    RtlBasicBlock& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.predecessors = {1};
+    b2.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (reg:SI 18 s2)) (expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    for (RtlBasicBlock& blk : cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(&live_cfg, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    const CfgSched1Context cfg_ctx = ComputeCfgSched1Context(cfg, live_cfg, mm);
+    if (cfg_ctx.block_exit_web_other_defs.empty()) return false;
+    const auto& b0_map = cfg_ctx.block_exit_web_other_defs[0];
+    const auto mit = b0_map.find({18, RtlMachineMode::kSi});
+    return mit != b0_map.end() && mit->second > 0;
+  };
+
+  EXPECT_FALSE(has_b0_s2_other_def(RmwKind::kPointeeLoadThenAdd));
+  EXPECT_TRUE(has_b0_s2_other_def(RmwKind::kDirectPointerChase));
+  EXPECT_TRUE(has_b0_s2_other_def(RmwKind::kPureArith));
+}
+
+TEST(SchedPostReloadProjectionTest,
+     WholeRegisterSubregDestFullDefAndLowerAllocConflictPositiveAndNegative) {
+  // Mirrors `flow.c:2596-2603` (`mark_used_regs`), `regs.h:29-30` (`REG_SIZE`),
+  // and `local-alloc.c:1765, 1855, 2135-2217` (`combine_regs` / `find_free_reg`):
+  // 1. A paradoxical whole-register `SUBREG` dest `(set (subreg:SI (reg:QI t0) 0) ...)`
+  //    after a `CALL_INSN` is a pure full def (not a read/partial def), so it
+  //    receives a fresh post-call pseudo with `reg_n_calls_crossed == 0`
+  //    (positive). A narrowing multi-word `(set (subreg:SI (reg:DI t0) 0) ...)`
+  //    remains a partial def + read crossing the call (negative).
+  // 2. When a paradoxical whole-register `SUBREG` dest writes call-used `$v1`
+  //    reading live-in `$v1` while lower-alloc-order `$v0` dies at that insn
+  //    and stays free across `$v1`'s local lifetime, `HasLocalLowerAllocOrderFreeRegConflict`
+  //    keeps `(reg:HI 3 v1)` unrenamed (positive). Keeping `$v0` live across
+  //    `$v1`'s use removes the free lower-alloc-order conflict and renames
+  //    `(reg:HI 3 v1)` to a fresh pseudo (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // Part 1: whole-register paradoxical subreg vs narrowing multi-word subreg across a call.
+  {
+    const std::vector<Insn> pos_body = {
+        MakeInsn("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                 0, Insn::Kind::kCall, {"(use (reg:SI 4 a0))"}),
+        MakeInsn("(set (subreg:SI (reg:QI 8 t0) 0) (plus:SI (reg:SI 2 v0) (const_int 1)))", 1),
+        MakeInsn("(set (reg:SI 8 t0) (zero_extend:SI (reg:QI 8 t0))) "
+                 "(expr_list:REG_DEAD (reg:QI 8 t0) (nil))",
+                 2),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 5))) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                 3),
+        MakeInsn("(use (reg/i:SI 2 v0))", 4),
+    };
+    const Sched1ProjectionView pos =
+        ProjectPostReloadBlockToSched1View(pos_body, mm, /*live_at_end_s2=*/{2});
+    int def_ci = -1;
+    for (size_t ci = 0; ci < pos.core_to_orig_index.size(); ++ci) {
+      if (pos.core_to_orig_index[ci] == 1) def_ci = static_cast<int>(ci);
+    }
+    ASSERT_GE(def_ci, 0);
+    const RtlExpr& dst = pos.core_insns[static_cast<size_t>(def_ci)].pn.pattern.SetDest();
+    ASSERT_EQ(dst.op, RtlOp::kSubreg);
+    ASSERT_EQ(dst.children.size(), 1u);
+    const int p_qi = dst.children[0].RegNo();
+    ASSERT_GE(p_qi, kMipsFirstPseudoRegister);
+    const auto cit = pos.facts_s1.reg_n_calls_crossed.find(p_qi);
+    EXPECT_TRUE(cit == pos.facts_s1.reg_n_calls_crossed.end() || cit->second == 0);
+  }
+  {
+    const std::vector<Insn> neg_body = {
+        MakeInsn("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                 "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                 0, Insn::Kind::kCall, {"(use (reg:SI 4 a0))"}),
+        MakeInsn("(set (subreg:SI (reg:DI 8 t0) 0) (plus:SI (reg:SI 2 v0) (const_int 1)))", 1),
+        MakeInsn("(set (mem:DI (reg:SI 16 s0)) (reg:DI 8 t0)) "
+                 "(expr_list:REG_DEAD (reg:DI 8 t0) (nil))",
+                 2),
+        MakeInsn("(set (reg/i:SI 2 v0) (const_int 0))", 3),
+        MakeInsn("(use (reg/i:SI 2 v0))", 4),
+    };
+    const Sched1ProjectionView neg =
+        ProjectPostReloadBlockToSched1View(neg_body, mm, /*live_at_end_s2=*/{2});
+    int def_ci = -1;
+    for (size_t ci = 0; ci < neg.core_to_orig_index.size(); ++ci) {
+      if (neg.core_to_orig_index[ci] == 1) def_ci = static_cast<int>(ci);
+    }
+    ASSERT_GE(def_ci, 0);
+    const RtlExpr& dst = neg.core_insns[static_cast<size_t>(def_ci)].pn.pattern.SetDest();
+    ASSERT_EQ(dst.op, RtlOp::kSubreg);
+    ASSERT_EQ(dst.children.size(), 1u);
+    const int p_di = dst.children[0].RegNo();
+    ASSERT_GE(p_di, kMipsFirstPseudoRegister);
+    const auto cit = neg.facts_s1.reg_n_calls_crossed.find(p_di);
+    ASSERT_NE(cit, neg.facts_s1.reg_n_calls_crossed.end());
+    EXPECT_GT(cit->second, 0);
+  }
+
+  // Part 2 (live-in pseudo `$v1`, both non-entry and entry-block uninitialized
+  // return reg): `HasLocalLowerAllocOrderFreeRegConflict` keeps `(reg:HI 3 v1)`
+  // unrenamed when `$v0` is free across its lifetime (even on `is_entry_block`,
+  // since `$v1` is not an incoming ABI argument hard reg), and renames it when
+  // `$v0` stays live across its lifetime.
+  auto run_v1_case = [&](bool v0_free_across_v1, bool is_entry_block) {
+    std::vector<Insn> body = {
+        MakeInsn("(set (subreg:SI (reg:HI 3 v1) 0) (and:SI (reg:SI 3 v1) (const_int 65535))) "
+                 "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                 0),
+        MakeInsn("(set (reg:SI 8 t0) (zero_extend:SI (reg:HI 3 v1))) "
+                 "(expr_list:REG_DEAD (reg:HI 3 v1) (nil))",
+                 1),
+        MakeInsn(v0_free_across_v1 ? "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 4 a0))) "
+                                     "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))"
+                                   : "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 2 v0))) "
+                                     "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                 2),
+        MakeInsn("(use (reg/i:SI 2 v0))", 3),
+    };
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = is_entry_block;
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx);
+    int def_ci = -1;
+    for (size_t ci = 0; ci < view.core_to_orig_index.size(); ++ci) {
+      if (view.core_to_orig_index[ci] == 0) def_ci = static_cast<int>(ci);
+    }
+    EXPECT_GE(def_ci, 0);
+    if (def_ci < 0) return -1;
+    return view.core_insns[static_cast<size_t>(def_ci)].pn.pattern.SetDest().children[0].RegNo();
+  };
+  EXPECT_EQ(run_v1_case(/*v0_free_across_v1=*/true, /*is_entry_block=*/false), 3);
+  EXPECT_EQ(run_v1_case(/*v0_free_across_v1=*/true, /*is_entry_block=*/true), 3);
+  EXPECT_GE(run_v1_case(/*v0_free_across_v1=*/false, /*is_entry_block=*/false),
+            kMipsFirstPseudoRegister);
+
+  // Part 3 (entry physical hard-reg `qty_phys_sugg` vs non-entry live-in pseudo):
+  // on block 0 (`is_entry_block = true`), `(reg:SI 4 a0)` is a physical entry
+  // hard reg that records `$a0` in `qty_phys_sugg` (`local-alloc.c:1798-1818`),
+  // so free `$v0`/`$v1` do NOT conflict and `(reg:QI 4 a0)` renames to a pseudo;
+  // on a non-entry block (`is_entry_block = false`), `$a0` is a live-in pseudo
+  // (`reg_qty < 0`), so free `$v0` conflicts and `(reg:QI 4 a0)` stays unrenamed.
+  auto run_a0_phys_sugg_case = [&](bool is_entry_block) {
+    std::vector<Insn> body = {
+        MakeInsn("(set (subreg:SI (reg:QI 4 a0) 0) (and:SI (reg:SI 4 a0) (const_int 255))) "
+                 "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                 0),
+        MakeInsn("(set (reg:SI 8 t0) (zero_extend:SI (reg:QI 4 a0))) "
+                 "(expr_list:REG_DEAD (reg:QI 4 a0) (nil))",
+                 1),
+        MakeInsn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 7))) "
+                 "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                 2),
+        MakeInsn("(use (reg/i:SI 2 v0))", 3),
+    };
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = is_entry_block;
+    const Sched1ProjectionView view =
+        ProjectPostReloadBlockToSched1View(body, mm, /*live_at_end_s2=*/{2}, ctx);
+    int def_ci = -1;
+    for (size_t ci = 0; ci < view.core_to_orig_index.size(); ++ci) {
+      if (view.core_to_orig_index[ci] == 0) def_ci = static_cast<int>(ci);
+    }
+    EXPECT_GE(def_ci, 0);
+    if (def_ci < 0) return -1;
+    return view.core_insns[static_cast<size_t>(def_ci)].pn.pattern.SetDest().children[0].RegNo();
+  };
+  EXPECT_GE(run_a0_phys_sugg_case(/*is_entry_block=*/true), kMipsFirstPseudoRegister);
+  EXPECT_EQ(run_a0_phys_sugg_case(/*is_entry_block=*/false), 4);
+
+  // Part 4 (`ComputeCoreHardRegLiveAfterMasks`): a later paradoxical whole-reg
+  // `SUBREG` def of `$v0` kills `$v0` without falsely marking it live before the
+  // def (so `$v0` is free across insn 0 and blocks renaming `(reg:HI 3 v1)`),
+  // whereas a narrowing multi-word `(subreg:SI (reg:DI 2 v0) 0)` partial def
+  // preserves `$v0` live backward across insn 0 (allowing `(reg:HI 3 v1)` rename).
+  auto run_later_v0_subreg_liveness_case = [&](bool paradoxical_v0_def) {
+    std::vector<Insn> body = {
+        MakeInsn("(set (subreg:SI (reg:HI 3 v1) 0) (and:SI (reg:SI 3 v1) (const_int 65535))) "
+                 "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                 0),
+        MakeInsn("(set (reg:SI 8 t0) (zero_extend:SI (reg:HI 3 v1))) "
+                 "(expr_list:REG_DEAD (reg:HI 3 v1) (nil))",
+                 1),
+        MakeInsn(paradoxical_v0_def
+                     ? "(set (subreg:SI (reg:QI 2 v0) 0) (plus:SI (reg:SI 8 t0) (const_int 3))) "
+                       "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))"
+                     : "(set (subreg:SI (reg:DI 2 v0) 0) (plus:SI (reg:SI 8 t0) (const_int 3))) "
+                       "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                 2),
+        MakeInsn(paradoxical_v0_def ? "(set (reg/i:SI 2 v0) (zero_extend:SI (reg:QI 2 v0))) "
+                                      "(expr_list:REG_DEAD (reg:QI 2 v0) (nil))"
+                                    : "(set (mem:DI (reg:SI 4 a0)) (reg:DI 2 v0)) "
+                                      "(expr_list:REG_DEAD (reg:DI 2 v0) (nil))",
+                 3),
+    };
+    if (paradoxical_v0_def) {
+      body.push_back(MakeInsn("(use (reg/i:SI 2 v0))", 4));
+    }
+    Sched1ProjectionContext ctx;
+    ctx.is_entry_block = false;
+    const Sched1ProjectionView view = ProjectPostReloadBlockToSched1View(
+        body, mm,
+        /*live_at_end_s2=*/paradoxical_v0_def ? absl::btree_set<int>{2} : absl::btree_set<int>{},
+        ctx);
+    int def_ci = -1;
+    for (size_t ci = 0; ci < view.core_to_orig_index.size(); ++ci) {
+      if (view.core_to_orig_index[ci] == 0) def_ci = static_cast<int>(ci);
+    }
+    EXPECT_GE(def_ci, 0);
+    if (def_ci < 0) return -1;
+    return view.core_insns[static_cast<size_t>(def_ci)].pn.pattern.SetDest().children[0].RegNo();
+  };
+  EXPECT_EQ(run_later_v0_subreg_liveness_case(/*paradoxical_v0_def=*/true), 3);
+  EXPECT_GE(run_later_v0_subreg_liveness_case(/*paradoxical_v0_def=*/false),
+            kMipsFirstPseudoRegister);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

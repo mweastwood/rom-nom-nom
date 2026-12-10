@@ -31,6 +31,14 @@ absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph&
                                                       const CompilationProfile& profile);
 absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph& greg_cfg);
 
+namespace detail {
+// Alpha-renames hard-register-allocated pseudos into strict RPO birth order
+// while preserving Pass-1 unallocated spilled pseudos and Pass-2
+// `spill_hard_reg` (`reload1.c:3463-3508`) ascending monotonicity.
+bool CanonicalizeAllocatedPseudoBirthOrder(const CompilationProfile& profile,
+                                           RtlControlFlowGraph* cfg);
+}  // namespace detail
+
 }  // namespace rom_nom_nom::lifter
 
 #endif  // ROM_NOM_NOM_LIFTER_INVERT_GLOBAL_ALLOC_H_

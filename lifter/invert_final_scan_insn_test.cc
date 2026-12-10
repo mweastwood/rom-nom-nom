@@ -1902,23 +1902,46 @@ TEST_F(InvertFinalScanInsnTest,
         absl::StrContains(s, "(set (subreg:SI (reg:DI 18 s2) 0) (ashiftrt:SI (reg:SI 2 v0)"))
         << s;
 
-    // Negative: `lo = ashiftrt(src, 16); hi = ashiftrt(src, 31)` (`extendhisi2 -> extendsidi2`)
-    // is not a plain reg-to-reg `lo = src` copy and must not wrap `18 s2` into `subreg:SI`.
-    RtlControlFlowGraph neg_hi;
-    neg_hi.pass = RtlPassKind::kSched2;
-    neg_hi.rpo_blocks.resize(1);
-    neg_hi.rpo_blocks[0].id = 0;
-    neg_hi.rpo_blocks[0].instructions = {
+    // Positive (`extendhisi2 -> extendsidi2` combined by `combine.c` inside an
+    // `optabs.c:2485-2526` `emit_no_conflict_block`): `lo = ashiftrt(src, 16);
+    // hi = ashiftrt(src, 31)` with preceding `src = ashift(src, 16)` DOES emit
+    // `(clobber (reg:DI 4 a0))` + `(subreg:SI (reg:DI 4 a0) 1/0)` in GCC 2.7.2.
+    RtlControlFlowGraph pos_hi;
+    pos_hi.pass = RtlPassKind::kSched2;
+    pos_hi.rpo_blocks.resize(1);
+    pos_hi.rpo_blocks[0].id = 0;
+    pos_hi.rpo_blocks[0].instructions = {
         "(set (reg:SI 6 a2) (ashift:SI (reg:SI 6 a2) (const_int 16)))",
         "(set (reg:SI 5 a1) (ashiftrt:SI (reg:SI 6 a2) (const_int 16)))",
         "(set (reg:SI 4 a0) (ashiftrt:SI (reg:SI 6 a2) (const_int 31))) "
         "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
         "(use (reg/i:DI 4 a0))",
     };
-    neg_hi.rpo_blocks[0].SyncRtlInsnsFromInstructions();
-    RestoreNoConflictExtendClobbers(&neg_hi, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true);
-    EXPECT_FALSE(absl::StrContains(neg_hi.FormatSummary(), "(subreg:SI (reg:DI 4 a0)"))
-        << neg_hi.FormatSummary();
+    pos_hi.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&pos_hi, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true);
+    const std::string pos_hi_s = pos_hi.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos_hi_s, "(clobber (reg:DI 4 a0))")) << pos_hi_s;
+    EXPECT_TRUE(absl::StrContains(pos_hi_s, "(set (subreg:SI (reg:DI 4 a0) 1) (ashiftrt:SI"))
+        << pos_hi_s;
+    EXPECT_TRUE(absl::StrContains(pos_hi_s, "(set (subreg:SI (reg:DI 4 a0) 0) (ashiftrt:SI"))
+        << pos_hi_s;
+
+    // Negative: `lo = plus(src, 1); hi = ashiftrt(src, 31)` is not a plain copy
+    // or sign-preserving narrow shift and must not wrap `4 a0` into `subreg:SI`.
+    RtlControlFlowGraph neg_alu;
+    neg_alu.pass = RtlPassKind::kSched2;
+    neg_alu.rpo_blocks.resize(1);
+    neg_alu.rpo_blocks[0].id = 0;
+    neg_alu.rpo_blocks[0].instructions = {
+        "(set (reg:SI 5 a1) (plus:SI (reg:SI 6 a2) (const_int 1)))",
+        "(set (reg:SI 4 a0) (ashiftrt:SI (reg:SI 6 a2) (const_int 31))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
+        "(use (reg/i:DI 4 a0))",
+    };
+    neg_alu.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&neg_alu, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true);
+    EXPECT_FALSE(absl::StrContains(neg_alu.FormatSummary(), "(subreg:SI (reg:DI 4 a0)"))
+        << neg_alu.FormatSummary();
   }
   {
     auto build_muldi3_cfg = [](bool last_writes_hi) {
@@ -2124,6 +2147,863 @@ TEST_F(InvertFinalScanInsnTest, OverlapExtendsidi2WrapsPriorDefAndForbidsPartner
   }
 }
 
+TEST_F(InvertFinalScanInsnTest, InvertUnalignedBlockMoveHalfwordTailAndMips1SingleChunkNop) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-G", "0", "-mips2"}};
+  const CompilationProfile mips1_prof{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-G", "0", "-mips1", "-funsigned-char"}};
+  const RtlSidebandState sb;
+
+  // Positive 1 (`config/mips/mips.c:2540-2639`): `lwl/lwr` + halfword `lh`/`sh`
+  // tail folds into `movstrsi_internal` with `bytes = 6`, `align = 2`.
+  {
+    const std::vector<std::string> lines = {
+        "lwl\t$2,0($5)", "lwr\t$2,3($5)", "lh\t$3,4($5)",
+        "swl\t$2,0($4)", "swr\t$2,3($4)", "sh\t$3,4($4)",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+    const std::string s = cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(s, "(mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))")) << s;
+    EXPECT_TRUE(absl::StrContains(s, "(use (const_int 6)) (use (const_int 2)) (use (const_int 0))"))
+        << s;
+  }
+
+  // Positive 2 (`config/mips/mips.c:2674-2677`): `-mips1` single-chunk `lwl/lwr`
+  // with load-delay `nop` before `swl/swr` folds into `movstrsi_internal` (`bytes = 4`).
+  {
+    const std::vector<std::string> lines = {
+        "lwl\t$2,0($5)", "lwr\t$2,3($5)", "nop", "swl\t$2,0($4)", "swr\t$2,3($4)",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &mips1_prof);
+    const std::string s = cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(s, "(use (const_int 4)) (use (const_int 1)) (use (const_int 0))"))
+        << s;
+    EXPECT_FALSE(absl::StrContains(s, "(const_int 0) (nil)")) << s;
+  }
+
+  // Negative: non-contiguous halfword offset (`6($5)`/`6($4)` after 4B `lwl/lwr`)
+  // must NOT fold into a 6B `align = 2` `movstrsi_internal`.
+  {
+    const std::vector<std::string> lines = {
+        "lwl\t$2,0($5)", "lwr\t$2,3($5)", "lh\t$3,6($5)",
+        "swl\t$2,0($4)", "swr\t$2,3($4)", "sh\t$3,6($4)",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+    const std::string s = cfg.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(s, "(use (const_int 6)) (use (const_int 2))")) << s;
+  }
+
+  // Negative (`config/mips/mips.c:2659-2664`): `load_nop` is emitted strictly
+  // when `num == 1`, so `lwl/lwr; nop; lh; swl/swr; sh` (`num == 2`) must NOT
+  // fold under `-mips1`.
+  {
+    const std::vector<std::string> lines = {
+        "lwl\t$2,0($5)", "lwr\t$2,3($5)", "nop",          "lh\t$3,4($5)",
+        "swl\t$2,0($4)", "swr\t$2,3($4)", "sh\t$3,4($4)",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &mips1_prof);
+    const std::string s = cfg.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(s, "(use (const_int 6)) (use (const_int 2))")) << s;
+  }
+}
+
+TEST_F(InvertFinalScanInsnTest,
+       RestoresLiveDiPairSubregsAcrossCallerSavesAndSingleBlockWithoutWrappingSavesOrNonDi) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-g"}};
+
+  // Positive (`final.c:1928-1946, 2094-2120` + `caller-save.c:645-760`):
+  // `$s6:$s7` and caller-saved `$t0:$t1` are defined as `DImode` in B0, updated
+  // via `SImode` ALU in B1/B2/B3 (with `$t0/$t1` saved/restored around `jal` in
+  // B2), and read as `DImode` in B4. Cross-block live `SImode` ALU accesses
+  // restore `(subreg:SI (reg:DI 22 s6) 1)` and `(subreg:SI (reg:DI 8 t0) 0)`
+  // while caller-save `sw`/`lw $8..$9` stay bare `SImode` hard registers.
+  {
+    RtlSidebandState sb;
+    sb.frame_size_bytes = 64;
+    sb.outgoing_args_size = 16;
+    sb.saved_gpr_regnos = {31};
+    sb.is_leaf_function = false;
+    const std::vector<std::string> lines = {
+        "lw\t$22,0($4)",
+        "lw\t$23,4($4)",
+        "lw\t$8,8($4)",
+        "lw\t$9,12($4)",
+        "blez\t$5,$L2",
+        "$L1:",
+        "xor\t$23,$23,$6",
+        "addu\t$8,$8,$6",
+        "addiu\t$5,$5,-1",
+        "bgtz\t$5,$L1",
+        "$L2:",
+        "sw\t$8,32($29)",
+        "sw\t$9,36($29)",
+        ".set\tnoreorder",
+        "jal\tcallee",
+        "move\t$4,$6",
+        ".set\treorder",
+        "move\t$23,$2",
+        "lw\t$8,32($29)",
+        "lw\t$9,36($29)",
+        "blez\t$6,$L4",
+        "$L3:",
+        "xor\t$8,$8,$6",
+        "addiu\t$6,$6,-1",
+        "bgtz\t$6,$L3",
+        "$L4:",
+        "addu\t$3,$23,$9",
+        "sltu\t$4,$3,$9",
+        "addu\t$2,$22,$8",
+        "addu\t$2,$2,$4",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+    const std::string s = cfg.FormatSummary();
+    ASSERT_FALSE(s.empty());
+    EXPECT_TRUE(absl::StrContains(s,
+                                  "(set (subreg:SI (reg:DI 22 s6) 1) (xor:SI (subreg:SI "
+                                  "(reg:DI 22 s6) 1)"))
+        << s;
+    EXPECT_TRUE(absl::StrContains(s,
+                                  "(set (subreg:SI (reg:DI 8 t0) 0) (plus:SI (subreg:SI "
+                                  "(reg:DI 8 t0) 0)"))
+        << s;
+    EXPECT_TRUE(absl::StrContains(s, "(set (subreg:SI (reg:DI 22 s6) 1) (reg:SI 2 v0))")) << s;
+    EXPECT_TRUE(absl::StrContains(s,
+                                  "(set (subreg:SI (reg:DI 8 t0) 0) (xor:SI (subreg:SI "
+                                  "(reg:DI 8 t0) 0)"))
+        << s;
+    // Caller-save store/restore instructions must remain bare `SImode` regs.
+    EXPECT_TRUE(absl::StrContains(s,
+                                  "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) "
+                                  "(reg:SI 8 t0))"))
+        << s;
+    EXPECT_TRUE(absl::StrContains(s,
+                                  "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) "
+                                  "(const_int 32))))"))
+        << s;
+  }
+
+  // Positive 2 (`RestoreDiSubwordAccessesInBlock` single-block `DImode` pair):
+  // when `$s6:$s7` is defined as `(reg:DI 22 s6)` and consumed as `DImode` in
+  // the same block, its intervening `SImode` low-word update wraps in
+  // `(subreg:SI (reg:DI 22 s6) 1)`.
+  {
+    RtlSidebandState sb;
+    const std::vector<std::string> lines = {
+        "lw\t$22,0($4)",   "lw\t$23,4($4)",  "lw\t$8,8($4)",    "lw\t$9,12($4)",  "xor\t$23,$23,$6",
+        "addu\t$3,$23,$9", "sltu\t$4,$3,$9", "addu\t$2,$22,$8", "addu\t$2,$2,$4",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+    const std::string s = cfg.FormatSummary();
+    ASSERT_FALSE(s.empty());
+    EXPECT_TRUE(absl::StrContains(s, "(subreg:SI (reg:DI 22 s6) 1)")) << s;
+  }
+
+  // Negative 1: independent `SImode` loads (non-adjacent offsets, not a
+  // `DImode` pair definition) keep bare `SImode` registers even when followed
+  // by `xor $23,$23,$6` and a later `SImode` consumer.
+  {
+    RtlSidebandState sb;
+    const std::vector<std::string> lines = {
+        "lw\t$22,0($4)",
+        "lw\t$23,16($4)",
+        "xor\t$23,$23,$6",
+        "addu\t$2,$22,$23",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+    const std::string s = cfg.FormatSummary();
+    ASSERT_FALSE(s.empty());
+    EXPECT_FALSE(absl::StrContains(s, "(subreg:SI (reg:DI 22 s6) 1)")) << s;
+  }
+
+  // Negative 2 (two-call `cs_restored` isolation in `StepDiPairBwd`): Call 2
+  // caller-saves a `DImode` `$8:$9` pair that is defined right after Call 1,
+  // while Call 1 caller-saves `$8` only as a plain `SImode` value whose `DImode`
+  // pair from B0 is dead after Call 1. Resetting `cs_restored[8]` at Call 2's
+  // store prevents Call 2's `DImode` liveness from bleeding across Call 1 into
+  // B1's `xor $8, $8, $6`.
+  {
+    RtlSidebandState sb;
+    sb.frame_size_bytes = 64;
+    sb.outgoing_args_size = 16;
+    sb.saved_gpr_regnos = {31};
+    sb.is_leaf_function = false;
+    const std::vector<std::string> lines = {
+        "lw\t$22,0($4)",
+        "lw\t$23,4($4)",
+        "lw\t$8,8($4)",
+        "lw\t$9,12($4)",
+        "blez\t$5,$L2",
+        "$L1:",
+        "xor\t$8,$8,$6",
+        "addiu\t$5,$5,-1",
+        "bgtz\t$5,$L1",
+        "$L2:",
+        "sw\t$8,24($29)",
+        ".set\tnoreorder",
+        "jal\tcallee",
+        "move\t$4,$6",
+        ".set\treorder",
+        "lw\t$8,24($29)",
+        "addu\t$7,$8,$2",
+        "lw\t$8,8($7)",
+        "lw\t$9,12($7)",
+        "sw\t$8,32($29)",
+        "sw\t$9,36($29)",
+        ".set\tnoreorder",
+        "jal\tcallee",
+        "move\t$4,$6",
+        ".set\treorder",
+        "lw\t$8,32($29)",
+        "lw\t$9,36($29)",
+        "blez\t$6,$L4",
+        "$L3:",
+        "xor\t$8,$8,$6",
+        "addiu\t$6,$6,-1",
+        "bgtz\t$6,$L3",
+        "$L4:",
+        "addu\t$3,$23,$9",
+        "sltu\t$4,$3,$9",
+        "addu\t$2,$22,$8",
+        "addu\t$2,$2,$4",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+    ASSERT_GE(cfg.rpo_blocks.size(), 4u) << cfg.FormatSummary();
+    // B1 (`$L1:` loop before Call 1) must stay bare `(reg:SI 8 t0)`, while
+    // B3 (`$L3:` loop after Call 2) still restores `(subreg:SI (reg:DI 8 t0) 0)`.
+    auto join_blk = [&](size_t idx) {
+      std::string out;
+      for (const std::string& ins : cfg.rpo_blocks[idx].instructions) {
+        absl::StrAppend(&out, ins, "\n");
+      }
+      return out;
+    };
+    const std::string b1_str = join_blk(1);
+    const std::string b3_str = join_blk(3);
+    EXPECT_FALSE(absl::StrContains(b1_str, "(subreg:SI (reg:DI 8 t0) 0)")) << b1_str;
+    EXPECT_TRUE(absl::StrContains(b3_str, "(subreg:SI (reg:DI 8 t0) 0)")) << b3_str;
+  }
+}
+
+TEST_F(InvertFinalScanInsnTest, NarrowsExclusiveSubwordZeroExtendLoadsPositiveAndNegative) {
+  // Mirrors `config/mips/mips.md:3364, 3416` (`movqi_internal2`) and
+  // `config/mips/mips.c:1024-1029`: an `lbu` whose destination is read
+  // exclusively in `QImode` (`sb`) before being killed narrows to
+  // `(set (reg:QI r) (mem:QI ...))` (positive), whereas an `lbu` also read in
+  // `SImode` (`addu`) stays `(zero_extend:SI (mem:QI ...))` (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  RtlSidebandState sb;
+  sb.frame_size_bytes = 32;
+  sb.outgoing_args_size = 16;
+  sb.frame_pointer_needed = false;
+
+  // Positive: `$14` loaded by `lbu`, read solely by `sb`, then overwritten.
+  {
+    const std::vector<std::string> lines = {
+        "lbu\t$14,23($29)",
+        "sb\t$14,16($29)",
+        "li\t$14,0",
+        "move\t$2,$14",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o1_prof);
+    ASSERT_FALSE(cfg.rpo_blocks.empty());
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[0], "(set (reg:QI 14 t6) (mem:QI"))
+        << cfg.FormatSummary();
+  }
+
+  // Negative: `$14` loaded by `lbu` and read in `SImode` by `addu`.
+  {
+    const std::vector<std::string> lines = {
+        "lbu\t$14,23($29)",
+        "sb\t$14,16($29)",
+        "addu\t$2,$4,$14",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o1_prof);
+    ASSERT_FALSE(cfg.rpo_blocks.empty());
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[0], "(zero_extend:SI (mem:QI"))
+        << cfg.FormatSummary();
+  }
+}
+
+TEST_F(InvertFinalScanInsnTest, NarrowsSubwordSpillReloadZeroExtendLoadsPositiveAndNegative) {
+  // Mirrors `reload1.c:2309-2420`, `combine.c:5682-5900`, and
+  // `config/mips/mips.md:3364-3426`: an inherent `QI` spill slot stored at
+  // big-endian `sp + 24 + 7 = sp+31` and reloaded via `lbu` into a sole
+  // low-8-bit consumer chain (`addiu` -> `sll 24`) narrows to
+  // `(set (reg:QI r) (mem:QI (+ sp 31)))` with `(subreg:SI (reg:QI r) 0)` on
+  // the consumer (positive). When the consumer demands full 32 bits (`addu`
+  // into `$2`), or when the slot was never stored as a `QI` spill, `lbu` stays
+  // `(zero_extend:SI (mem:QI ...))` (negatives).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  RtlSidebandState sb;
+  sb.frame_size_bytes = 32;
+  sb.outgoing_args_size = 16;
+  sb.frame_pointer_needed = false;
+
+  // Positive: `sb` to `sp+31` + `lbu` feeding `addiu` -> `sll 24`.
+  {
+    const std::vector<std::string> lines = {
+        "sb\t$8,31($29)", "lbu\t$9,31($29)", "addiu\t$9,$9,1", "sll\t$9,$9,24", "sra\t$2,$9,24",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o1_prof);
+    ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[1], "(set (reg:QI 9 t1) (mem:QI"))
+        << cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[2], "(subreg:SI (reg:QI 9 t1) 0)"))
+        << cfg.FormatSummary();
+  }
+
+  // Negative 1: full 32-bit consumer `addu $2, $9, $4` keeps `zero_extend:SI`.
+  {
+    const std::vector<std::string> lines = {
+        "sb\t$8,31($29)",
+        "lbu\t$9,31($29)",
+        "addu\t$2,$9,$4",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o1_prof);
+    ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 2u);
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[1], "(zero_extend:SI (mem:QI"))
+        << cfg.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(cfg.rpo_blocks[0].instructions[2], "(subreg:SI (reg:QI"))
+        << cfg.FormatSummary();
+  }
+
+  // Negative 2: unstored slot (`sp+31` never stored by `sb`) keeps `zero_extend:SI`.
+  {
+    const std::vector<std::string> lines = {
+        "lbu\t$9,31($29)",
+        "addiu\t$9,$9,1",
+        "sll\t$9,$9,24",
+        "sra\t$2,$9,24",
+    };
+    const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o1_prof);
+    ASSERT_FALSE(cfg.rpo_blocks.empty());
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[0], "(zero_extend:SI (mem:QI"))
+        << cfg.FormatSummary();
+  }
+}
+
+TEST_F(InvertFinalScanInsnTest,
+       RestoreLiveDiPairSubregMultiCallCallerSaveRestorePositiveAndNegative) {
+  // Mirrors `caller-save.c:455-467` + `final.c:1928-1946`: a caller-saved
+  // `DImode` pair `($8,$9)` saved once before call #1 and restored after BOTH
+  // call #1 and call #2 without a second save stays live backward across call
+  // #2 so an `SImode` read of `$9` before call #2 is wrapped in
+  // `(subreg:SI (reg:DI 8 t0) 1)` (positive). When only one word (`$9`, not
+  // `$8`) is restored after call #2, call #2 kills the pair backward so `$9`
+  // before call #2 stays bare `(reg:SI 9 t1)` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-g"}};
+  RtlSidebandState sb;
+  sb.frame_size_bytes = 64;
+  sb.outgoing_args_size = 16;
+  sb.frame_pointer_needed = false;
+  sb.saved_gpr_regnos = {31};
+  sb.is_leaf_function = false;
+
+  auto run_case = [&](bool restore_both_after_call2) {
+    std::vector<std::string> lines = {
+        "lw\t$8,0($4)",
+        "lw\t$9,4($4)",
+        "sw\t$8,24($29)",
+        "sw\t$9,28($29)",
+        ".set\tnoreorder",
+        "jal\tcallee1",
+        "nop",
+        ".set\treorder",
+        "lw\t$8,24($29)",
+        "lw\t$9,28($29)",
+        "move\t$4,$9",
+        ".set\tnoreorder",
+        "jal\tcallee2",
+        "nop",
+        ".set\treorder",
+    };
+    if (restore_both_after_call2) {
+      lines.push_back("lw\t$8,24($29)");
+    }
+    lines.push_back("lw\t$9,28($29)");
+    lines.push_back("addu\t$3,$23,$9");
+    lines.push_back("sltu\t$4,$3,$9");
+    lines.push_back("addu\t$2,$22,$8");
+    lines.push_back("addu\t$2,$2,$4");
+    return InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+  };
+
+  const RtlControlFlowGraph pos = run_case(/*restore_both_after_call2=*/true);
+  const std::string pos_s = pos.FormatSummary();
+  EXPECT_TRUE(absl::StrContains(pos_s, "(set (reg:SI 4 a0) (subreg:SI (reg:DI 8 t0) 1))")) << pos_s;
+
+  const RtlControlFlowGraph neg = run_case(/*restore_both_after_call2=*/false);
+  const std::string neg_s = neg.FormatSummary();
+  EXPECT_FALSE(absl::StrContains(neg_s, "(set (reg:SI 4 a0) (subreg:SI (reg:DI 8 t0) 1))"))
+      << neg_s;
+}
+
+TEST_F(InvertFinalScanInsnTest,
+       UpgradeDivModAllocatesFreeGprAndSiCmpDelaySlotKeepsBareDestPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  // 1. `config/mips/mips.md:1285-1369` + `local-alloc.c:1240-1300, 1798-1864,
+  //    2101-2182`: at `-O2`, `div` allocates the lowest free allocatable GPR
+  //    (starting at `$2 v0`, skipping `$2 v0` to `$3 v1` when `$2 v0` is live
+  //    across the `divmodsi4`, never fixed `$1 at`) for the unused `operands[3]`
+  //    remainder arm; `rem` ties its unused `operands[0]` quotient arm to a dying
+  //    input (`lhs`, then `rhs`) before falling back to `find_free_reg`.
+  auto run_divmod = [&](const std::string& op_insn, bool v0_live_across) {
+    RtlSidebandState sb;
+    sb.frame_size_bytes = 0;
+    sb.is_leaf_function = true;
+    std::vector<std::string> lines = {
+        "addu\t$2,$4,1",
+        op_insn,
+    };
+    if (v0_live_across) {
+      lines.push_back("addu\t$2,$2,$7");
+    } else {
+      lines.push_back("move\t$2,$7");
+    }
+    return InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+  };
+  const std::string dm_free_s =
+      run_divmod("div\t$7,$5,$6", /*v0_live_across=*/false).FormatSummary();
+  EXPECT_TRUE(absl::StrContains(dm_free_s, "(set (reg:SI 2 v0) (mod:SI")) << dm_free_s;
+  EXPECT_TRUE(absl::StrContains(dm_free_s, "REG_UNUSED (reg:SI 2 v0)")) << dm_free_s;
+  EXPECT_FALSE(absl::StrContains(dm_free_s, "(reg:SI 1 at)")) << dm_free_s;
+
+  const std::string dm_busy_s =
+      run_divmod("div\t$7,$5,$6", /*v0_live_across=*/true).FormatSummary();
+  EXPECT_TRUE(absl::StrContains(dm_busy_s, "(set (reg:SI 3 v1) (mod:SI")) << dm_busy_s;
+  EXPECT_TRUE(absl::StrContains(dm_busy_s, "REG_UNUSED (reg:SI 3 v1)")) << dm_busy_s;
+  EXPECT_FALSE(absl::StrContains(dm_busy_s, "(reg/i:SI 3 v1)")) << dm_busy_s;
+  EXPECT_FALSE(absl::StrContains(dm_busy_s, "2 v0) (mod:SI")) << dm_busy_s;
+  EXPECT_FALSE(absl::StrContains(dm_busy_s, "(reg:SI 1 at)")) << dm_busy_s;
+
+  const std::string rem_dying_s =
+      run_divmod("rem\t$7,$5,$6", /*v0_live_across=*/false).FormatSummary();
+  EXPECT_TRUE(absl::StrContains(rem_dying_s, "(set (reg:SI 5 a1) (div:SI")) << rem_dying_s;
+  EXPECT_TRUE(absl::StrContains(rem_dying_s, "REG_UNUSED (reg:SI 5 a1)")) << rem_dying_s;
+  EXPECT_FALSE(absl::StrContains(rem_dying_s, "(reg:SI 1 at)")) << rem_dying_s;
+
+  // ABI guard (`mips.c:compute_frame_size`): on a leaf function with zero saved
+  // callee-saved GPRs, when caller-saved `2..15` are all busy across `div`,
+  // unsaved `$16 s0..$23 s7` must be skipped in favor of caller-saved `$24 t8`.
+  {
+    RtlSidebandState sb_leaf;
+    sb_leaf.frame_size_bytes = 0;
+    sb_leaf.is_leaf_function = true;
+    const std::vector<std::string> busy_lines = {
+        "li\t$2,2",        "li\t$3,3",        "li\t$8,8",        "li\t$9,9",
+        "li\t$10,10",      "li\t$11,11",      "li\t$12,12",      "li\t$13,13",
+        "li\t$14,14",      "li\t$15,15",      "div\t$7,$5,$6",   "addu\t$2,$2,$3",
+        "addu\t$2,$2,$4",  "addu\t$2,$2,$5",  "addu\t$2,$2,$6",  "addu\t$2,$2,$7",
+        "addu\t$2,$2,$8",  "addu\t$2,$2,$9",  "addu\t$2,$2,$10", "addu\t$2,$2,$11",
+        "addu\t$2,$2,$12", "addu\t$2,$2,$13", "addu\t$2,$2,$14", "addu\t$2,$2,$15",
+    };
+    const std::string busy_s =
+        InvertFinalScanInsnLinesToCfg(busy_lines, sb_leaf, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_TRUE(absl::StrContains(busy_s, "(set (reg:SI 24 t8) (mod:SI")) << busy_s;
+    EXPECT_TRUE(absl::StrContains(busy_s, "REG_UNUSED (reg:SI 24 t8)")) << busy_s;
+    EXPECT_FALSE(absl::StrContains(busy_s, "16 s0")) << busy_s;
+  }
+
+  // 2. `optabs.c:emit_cmp_insn` / `expmed.c:emit_store_flag` + `mips.md:4520-5050`:
+  //    `sltu` in a delay-slot `SEQUENCE` keeps a bare `(reg:SI 4 a0)` dest even
+  //    when `$a0:$a1` is live as a `DImode` pair, while still wrapping live
+  //    `DImode`-pair sources in `(subreg:SI (reg:DI ...) 1)`.
+  RtlSidebandState sb2;
+  sb2.frame_size_bytes = 0;
+  sb2.is_leaf_function = true;
+  const std::vector<std::string> cmp_lines = {
+      "xor\t$4,$6,$4", "xor\t$5,$7,$5", ".set\tnoreorder", "bne\t$6,$8,$L2", "sltu\t$4,$7,$9",
+      ".set\treorder", "move\t$2,$4",   ".set\tnoreorder", "j\t$31",         "nop",
+      ".set\treorder", "$L2:",          "xor\t$2,$4,$6",   "xor\t$3,$5,$7",
+  };
+  const std::string cmp_s =
+      InvertFinalScanInsnLinesToCfg(cmp_lines, sb2, {}, {}, &o2_prof).FormatSummary();
+  EXPECT_TRUE(absl::StrContains(cmp_s, "(set (reg:SI 4 a0) (ltu:SI")) << cmp_s;
+  EXPECT_FALSE(absl::StrContains(cmp_s, "(set (subreg:SI (reg:DI 4 a0) 0) (ltu:SI")) << cmp_s;
+}
+
+TEST_F(InvertFinalScanInsnTest,
+       RestoreAlterSubregMixedSiAndDiLowWordAluOperandsPositiveAndNegative) {
+  // Mirrors `final.c:1928-1946, 2095-2107` (`alter_subreg`):
+  // 1. Positive: a binary `SImode` ALU op mixing a plain `SImode` operand (`$s1`)
+  //    with a `DImode` low-word operand (`$t1` from `(reg:DI 8 t0)`) wraps only
+  //    the `DImode` low word in `(subreg:SI (reg:DI 8 t0) 1)`, even when `(reg:DI 8 t0)`
+  //    is still read as `DImode` afterward (or when the insn overwrites `hi_r`).
+  // 2. Negative: when `hi_r` (`$t0`) is subsequently read as a bare non-`DImode`
+  //    register, the low-word operand must NOT be wrapped in `(subreg:SI (reg:DI 8 t0) 1)`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  RtlSidebandState sb;
+  sb.frame_size_bytes = 0;
+  sb.is_leaf_function = true;
+
+  const std::vector<std::string> pos_lines = {
+      "ld\t$8,0($4)",  "ld\t$2,8($4)",   "addu\t$17,$17,$9", "sd\t$8,0($5)",
+      "sw\t$17,0($6)", "addu\t$2,$9,$3", "j\t$31",           "nop",
+  };
+  const std::string pos_s =
+      InvertFinalScanInsnLinesToCfg(pos_lines, sb, {}, {}, &o2_prof).FormatSummary();
+  EXPECT_TRUE(absl::StrContains(
+      pos_s, "(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (subreg:SI (reg:DI 8 t0) 1)))"))
+      << pos_s;
+  EXPECT_TRUE(absl::StrContains(
+      pos_s,
+      "(set (reg/i:SI 2 v0) (plus:SI (subreg:SI (reg:DI 8 t0) 1) (subreg:SI (reg:DI 2 v0) 1)))"))
+      << pos_s;
+
+  const std::vector<std::string> neg_lines = {
+      "ld\t$8,0($4)", "addu\t$17,$17,$9", "addu\t$2,$8,$6", "sw\t$17,0($5)", "j\t$31", "nop",
+  };
+  const std::string neg_s =
+      InvertFinalScanInsnLinesToCfg(neg_lines, sb, {}, {}, &o2_prof).FormatSummary();
+  EXPECT_TRUE(
+      absl::StrContains(neg_s, "(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (reg:SI 9 t1)))"))
+      << neg_s;
+  EXPECT_FALSE(absl::StrContains(neg_s, "(subreg:SI (reg:DI 8 t0) 1)")) << neg_s;
+}
+
+TEST_F(InvertFinalScanInsnTest,
+       NarrowDuplicateSubwordLoadAndFallthroughVolatileBarrierAttribution) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips1"}};
+  const CompilationProfile o1_no_dbr_prof{.optimize_level = 1,
+                                          .c_flags = {"-O1", "-mips1", "-fno-delayed-branch"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const CompilationProfile o2_mips2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  RtlSidebandState sb;
+  sb.frame_size_bytes = 0;
+  sb.is_leaf_function = true;
+
+  // Part 1 (`reorg.c:2010, 2018-2038, 2050-2120, 3349-3361, 3675-3730`;
+  // `mips.md:3364, 3416`):
+  // an unfilled branch followed by an `own_fallthrough` or `own_target` block
+  // starting with an identical unclobbered non-self-clobbering `lbu` narrows
+  // the duplicate load under `RunsDbrSchedule` (positives); `-fno-delayed-branch`,
+  // self-clobbering `lbu $8, 0($8)`, or an intervening store stays
+  // `zero_extend:SI` (negatives).
+  {
+    const std::vector<std::string> pos_lines = {
+        "lbu\t$8,0($4)", "beq\t$5,$0,$L2", "lbu\t$8,0($4)", "addu\t$2,$8,$6", "$L2:", "j\t$31",
+    };
+    const RtlControlFlowGraph pos = InvertFinalScanInsnLinesToCfg(pos_lines, sb, {}, {}, &o1_prof);
+    ASSERT_GE(pos.rpo_blocks.size(), 2u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions[0], "(set (reg:QI 8 t0) (mem:QI"))
+        << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg_no_dbr =
+        InvertFinalScanInsnLinesToCfg(pos_lines, sb, {}, {}, &o1_no_dbr_prof);
+    ASSERT_GE(neg_no_dbr.rpo_blocks.size(), 2u) << neg_no_dbr.FormatSummary();
+    EXPECT_TRUE(
+        absl::StrContains(neg_no_dbr.rpo_blocks[1].instructions[0], "(zero_extend:SI (mem:QI"))
+        << neg_no_dbr.FormatSummary();
+  }
+  {
+    // Negative (`reorg.c:2018-2038`): self-clobbering `lbu $8, 0($8)` must NOT
+    // be narrowed as redundant.
+    const std::vector<std::string> self_clobber_lines = {
+        "lbu\t$8,0($8)", "beq\t$5,$0,$L2", "lbu\t$8,0($8)", "addu\t$2,$8,$6", "$L2:", "j\t$31",
+    };
+    const RtlControlFlowGraph neg_self =
+        InvertFinalScanInsnLinesToCfg(self_clobber_lines, sb, {}, {}, &o1_prof);
+    ASSERT_GE(neg_self.rpo_blocks.size(), 2u) << neg_self.FormatSummary();
+    EXPECT_TRUE(
+        absl::StrContains(neg_self.rpo_blocks[1].instructions[0], "(zero_extend:SI (mem:QI"))
+        << neg_self.FormatSummary();
+  }
+  {
+    // Positive (`reorg.c:3694, 3726`): `own_target` conditional branch narrows
+    // duplicate `lbu` at `target_b`.
+    const std::vector<std::string> own_target_lines = {
+        "lbu\t$8,0($4)", "beq\t$5,$0,$L2", "addu\t$2,$8,$6", "j\t$31",
+        "$L2:",          "lbu\t$8,0($4)",  "addu\t$2,$8,$7", "j\t$31",
+    };
+    const RtlControlFlowGraph pos_tgt =
+        InvertFinalScanInsnLinesToCfg(own_target_lines, sb, {}, {}, &o1_prof);
+    ASSERT_GE(pos_tgt.rpo_blocks.size(), 3u) << pos_tgt.FormatSummary();
+    EXPECT_TRUE(
+        absl::StrContains(pos_tgt.rpo_blocks[2].instructions[0], "(set (reg:QI 8 t0) (mem:QI"))
+        << pos_tgt.FormatSummary();
+  }
+  {
+    const std::vector<std::string> neg_lines = {
+        "lbu\t$8,0($4)",  "sw\t$6,0($5)", "beq\t$5,$0,$L2", "lbu\t$8,0($4)",
+        "addu\t$2,$8,$6", "$L2:",         "j\t$31",
+    };
+    const RtlControlFlowGraph neg = InvertFinalScanInsnLinesToCfg(neg_lines, sb, {}, {}, &o1_prof);
+    ASSERT_GE(neg.rpo_blocks.size(), 2u) << neg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg.rpo_blocks[1].instructions[0], "(zero_extend:SI (mem:QI"))
+        << neg.FormatSummary();
+  }
+
+  // Part 2 (`reorg.c:631-640, 715-718, 3316-3460, 3675-3730`):
+  // an unfilled conditional branch or unconditional jump whose `own_fallthrough`
+  // or `own_target` starts with a unique non-stack `MEM` ahead of a
+  // non-conflicting eligible register `SET` marks that `MEM` volatile (`mem/v:`)
+  // (positives); stack-frame `MEM`s or `-mips1` opposite-live defs do NOT
+  // receive `mem/v:` (negatives).
+  {
+    const std::vector<std::string> pos_lines = {
+        "beq\t$4,$0,$L2", "lw\t$8,0($5)", "li\t$9,7",    "addu\t$2,$8,$9",
+        "j\t$31",         "$L2:",         "move\t$2,$0", "j\t$31",
+    };
+    const RtlControlFlowGraph pos = InvertFinalScanInsnLinesToCfg(pos_lines, sb, {}, {}, &o2_prof);
+    ASSERT_GE(pos.rpo_blocks.size(), 2u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions[0], "(mem/v:SI"))
+        << pos.FormatSummary();
+  }
+  {
+    // Positive (`reorg.c:3694, 3726`): conditional branch `own_target` with
+    // `$9` live at `ft_b` marks `target_b`'s `MEM` volatile under `-mips2`
+    // (`eligible_for_annul_false`), but NOT under `-mips1`.
+    const std::vector<std::string> own_target_cond_lines = {
+        "beq\t$4,$0,$L2", "move\t$2,$9", "j\t$31",         "$L2:",
+        "lw\t$8,0($5)",   "li\t$9,7",    "addu\t$2,$8,$9", "j\t$31",
+    };
+    const RtlControlFlowGraph pos_mips2 =
+        InvertFinalScanInsnLinesToCfg(own_target_cond_lines, sb, {}, {}, &o2_mips2_prof);
+    ASSERT_GE(pos_mips2.rpo_blocks.size(), 3u) << pos_mips2.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos_mips2.rpo_blocks[2].instructions[0], "(mem/v:SI"))
+        << pos_mips2.FormatSummary();
+
+    const RtlControlFlowGraph neg_mips1 =
+        InvertFinalScanInsnLinesToCfg(own_target_cond_lines, sb, {}, {}, &o2_prof);
+    EXPECT_FALSE(absl::StrContains(neg_mips1.FormatSummary(), "mem/v:"))
+        << neg_mips1.FormatSummary();
+  }
+  {
+    // Positive (`reorg.c:3675-3698`): unfilled unconditional jump `own_target`
+    // (`condition == const_true_rtx`) marks `target_b`'s unique non-stack `MEM`
+    // volatile without needing an `opposite_needed` check.
+    const std::vector<std::string> own_target_uncond_lines = {
+        "j\t$L2", "nop",          "$L3:",     "move\t$2,$0",    "j\t$31",
+        "$L2:",   "lw\t$8,0($5)", "li\t$9,7", "addu\t$2,$8,$9", "j\t$31",
+    };
+    const RtlControlFlowGraph pos_uncond =
+        InvertFinalScanInsnLinesToCfg(own_target_uncond_lines, sb, {}, {}, &o2_prof);
+    EXPECT_TRUE(absl::StrContains(pos_uncond.FormatSummary(), "(mem/v:SI"))
+        << pos_uncond.FormatSummary();
+  }
+  {
+    const std::vector<std::string> neg_stack_lines = {
+        "beq\t$4,$0,$L2", "lw\t$8,16($29)", "li\t$9,7",    "addu\t$2,$8,$9",
+        "j\t$31",         "$L2:",           "move\t$2,$0", "j\t$31",
+    };
+    const RtlControlFlowGraph neg_stack =
+        InvertFinalScanInsnLinesToCfg(neg_stack_lines, sb, {}, {}, &o2_prof);
+    EXPECT_FALSE(absl::StrContains(neg_stack.FormatSummary(), "mem/v:"))
+        << neg_stack.FormatSummary();
+  }
+  {
+    const std::vector<std::string> neg_live_lines = {
+        "beq\t$4,$0,$L2", "lw\t$8,0($5)", "li\t$9,7",    "addu\t$2,$8,$9",
+        "j\t$31",         "$L2:",         "move\t$2,$9", "j\t$31",
+    };
+    const RtlControlFlowGraph neg_live =
+        InvertFinalScanInsnLinesToCfg(neg_live_lines, sb, {}, {}, &o2_prof);
+    EXPECT_FALSE(absl::StrContains(neg_live.FormatSummary(), "mem/v:")) << neg_live.FormatSummary();
+  }
+}
+
+TEST(InvertFinalScanInsnUnitTest, AttributeBackwardScanVolatileBarrierMemsPositiveAndNegative) {
+  // Mirrors `reorg.c:320, 625, 712-718, 2901-2955` + `jump.c:1978, 2371-2534` +
+  // `config/mips/mips.md:79-82, 130-133`:
+  // Case 1 (head-conflicting `SEQUENCE` with `$sp` alias copy): when
+  // `sw $5,0($4)` is the unique non-stack `MEM` skipped between an earlier
+  // eligible non-memory candidate `addu $2,$6,$7` and a branch `bne $25,$0`
+  // whose slot `addiu $25,$25,7` conflicts with the branch head, `sw $5,0($4)`
+  // must be attributed `mem/v` (positive), while adding a second non-stack `MEM`
+  // or removing the blocked candidate suppresses `/v` (negatives).
+  const CompilationProfile o1_mips2_prof{.optimize_level = 1,
+                                         .c_flags = {"-O1", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile o1_mips1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips1"}};
+  RtlSidebandState sb;
+  sb.is_leaf_function = true;
+  sb.frame_size_bytes = 0;
+  {
+    const std::vector<std::string> pos_head_conflict = {
+        "addu\t$2,$6,$7",  "sw\t$5,0($4)",     "move\t$24,$29", "lw\t$25,0($24)", ".set\tnoreorder",
+        "bne\t$25,$0,$L2", "addiu\t$25,$25,7", ".set\treorder", "li\t$25,9",      "$L2:",
+        "j\t$31",
+    };
+    const RtlControlFlowGraph pos =
+        InvertFinalScanInsnLinesToCfg(pos_head_conflict, sb, {}, {}, &o1_mips2_prof);
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(set (mem/v:SI (reg:SI 4 a0))"))
+        << pos.FormatSummary();
+  }
+  {
+    const std::vector<std::string> neg_two_mems = {
+        "addu\t$2,$6,$7",
+        "sw\t$5,0($4)",
+        "sw\t$5,4($4)",
+        "move\t$24,$29",
+        "lw\t$25,0($24)",
+        ".set\tnoreorder",
+        "bne\t$25,$0,$L2",
+        "addiu\t$25,$25,7",
+        ".set\treorder",
+        "li\t$25,9",
+        "$L2:",
+        "j\t$31",
+    };
+    const RtlControlFlowGraph neg =
+        InvertFinalScanInsnLinesToCfg(neg_two_mems, sb, {}, {}, &o1_mips2_prof);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "mem/v:")) << neg.FormatSummary();
+  }
+  {
+    const std::vector<std::string> neg_no_candidate = {
+        "sw\t$5,0($4)",    "move\t$24,$29",   "lw\t$25,0($24)",
+        ".set\tnoreorder", "bne\t$25,$0,$L2", "addiu\t$25,$25,7",
+        ".set\treorder",   "li\t$25,9",       "$L2:",
+        "j\t$31",
+    };
+    const RtlControlFlowGraph neg =
+        InvertFinalScanInsnLinesToCfg(neg_no_candidate, sb, {}, {}, &o1_mips2_prof);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "mem/v:")) << neg.FormatSummary();
+  }
+
+  // Case 2 (cross-jumped unconditional jump `SEQUENCE` whose delay slot matches
+  // the trailing insn of `target_b - 1`): under `-mips1`, `lw` is ineligible for
+  // delay slots (`mips.md:130-133`), so the unique non-stack `lw` blocking an
+  // earlier eligible `xor` gets `mem/v` with any `REG_EQUIV (mem ...)` stripped
+  // (positive), whereas a non-matching `target_b - 1` tail does not (negative).
+  auto make_xjump_lines = [](bool matching_tail) {
+    return std::vector<std::string>{
+        "beq\t$4,$0,$L3", "xor\t$8,$6,$7",
+        "lw\t$2,0($5)",   ".set\tnoreorder",
+        "j\t$L4",         "addu\t$2,$2,$8",
+        ".set\treorder",  "$L3:",
+        "lw\t$2,4($5)",   matching_tail ? "addu\t$2,$2,$8" : "subu\t$2,$2,$8",
+        "$L4:",           "j\t$31",
+    };
+  };
+  {
+    const RtlControlFlowGraph pos = InvertFinalScanInsnLinesToCfg(
+        make_xjump_lines(/*matching_tail=*/true), sb, {}, {}, &o1_mips1_prof);
+    ASSERT_GE(pos.rpo_blocks.size(), 2u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions[1], "(mem/v:SI (reg:SI 5 a1))"))
+        << pos.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(pos.rpo_blocks[1].instructions[1], "REG_EQUIV"))
+        << pos.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg = InvertFinalScanInsnLinesToCfg(
+        make_xjump_lines(/*matching_tail=*/false), sb, {}, {}, &o1_mips1_prof);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "mem/v:")) << neg.FormatSummary();
+  }
+  // Case 2 negative (`toplev.c:3140` `jump2` before `toplev.c:3167` `reorg`):
+  // an intervening matching eligible insn (or matching ineligible stack load)
+  // between the non-stack `MEM` and `j $L4` refutes Case 2 cross-jump and must
+  // NOT mark the `MEM` volatile.
+  {
+    const std::vector<std::string> neg_matching_intervening_eligible = {
+        "beq\t$4,$0,$L3", "xor\t$8,$6,$7",  "lw\t$2,0($5)",  "addiu\t$9,$9,1", ".set\tnoreorder",
+        "j\t$L4",         "addu\t$2,$2,$8", ".set\treorder", "$L3:",           "lw\t$2,4($5)",
+        "addiu\t$9,$9,1", "addu\t$2,$2,$8", "$L4:",          "j\t$31",
+    };
+    const RtlControlFlowGraph neg = InvertFinalScanInsnLinesToCfg(neg_matching_intervening_eligible,
+                                                                  sb, {}, {}, &o1_mips1_prof);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "mem/v:")) << neg.FormatSummary();
+  }
+  {
+    const std::vector<std::string> neg_matching_intervening_stack_load = {
+        "beq\t$4,$0,$L3", "xor\t$8,$6,$7",  "lw\t$2,0($5)",  "lw\t$9,0($29)", ".set\tnoreorder",
+        "j\t$L4",         "addu\t$2,$2,$8", ".set\treorder", "$L3:",          "lw\t$2,4($5)",
+        "lw\t$9,0($29)",  "addu\t$2,$2,$8", "$L4:",          "j\t$31",
+    };
+    const RtlControlFlowGraph neg = InvertFinalScanInsnLinesToCfg(
+        neg_matching_intervening_stack_load, sb, {}, {}, &o1_mips1_prof);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "mem/v:")) << neg.FormatSummary();
+  }
+
+  // Case 3 (unfilled `JUMP_INSN` / `(return)` backward scan, `reorg.c:2901-2955`):
+  // positive: unfilled `bne $25,$0,$L2` and unfilled `j $31` whose backward
+  // scan skips a unique non-stack `MEM` to an eligible non-memory candidate
+  // mark that `MEM` `/v`; negative: a closer eligible insn wasn't blocked so
+  // the earlier `MEM` stays non-volatile.
+  {
+    const std::vector<std::string> pos_unfilled_branch = {
+        "addu\t$2,$6,$7", "lw\t$25,0($4)", "bne\t$25,$0,$L2", "li\t$2,1", "$L2:", "j\t$31",
+    };
+    const RtlControlFlowGraph pos =
+        InvertFinalScanInsnLinesToCfg(pos_unfilled_branch, sb, {}, {}, &o1_mips2_prof);
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(mem/v:SI (reg:SI 4 a0))"))
+        << pos.FormatSummary();
+  }
+  {
+    const std::vector<std::string> neg_unfilled_branch_closer_eligible = {
+        "addu\t$2,$6,$7", "lw\t$25,0($4)", "addiu\t$8,$8,1", "bne\t$25,$0,$L2",
+        "li\t$2,1",       "$L2:",          "j\t$31",
+    };
+    const RtlControlFlowGraph neg = InvertFinalScanInsnLinesToCfg(
+        neg_unfilled_branch_closer_eligible, sb, {}, {}, &o1_mips2_prof);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "mem/v:")) << neg.FormatSummary();
+  }
+  {
+    const std::vector<std::string> pos_unfilled_return = {
+        "addu\t$2,$6,$7",
+        "lw\t$8,0($4)",
+        "j\t$31",
+    };
+    const RtlControlFlowGraph pos =
+        InvertFinalScanInsnLinesToCfg(pos_unfilled_return, sb, {}, {}, &o1_mips1_prof);
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(mem/v:SI (reg:SI 4 a0))"))
+        << pos.FormatSummary();
+  }
+
+  // Case 4 (unfilled mid-block `CALL_INSN`, `config/mips/mips.md:135-138`):
+  // positive under `!abicalls` (both direct call under `-mips1` and indirect
+  // register call under `-mips2`); negative under `-mabicalls` and when a
+  // closer eligible insn wasn't blocked.
+  {
+    RtlSidebandState non_leaf_sb;
+    non_leaf_sb.is_leaf_function = false;
+    non_leaf_sb.frame_size_bytes = 24;
+    const CompilationProfile abicalls_prof{
+        .optimize_level = 1, .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-mabicalls"}};
+    const std::vector<std::string> call_lines = {
+        "addu\t$4,$6,$7",
+        "lw\t$25,0($5)",
+        "jal\t$31,$25",
+        "addu\t$2,$2,$0",
+    };
+    const RtlControlFlowGraph pos =
+        InvertFinalScanInsnLinesToCfg(call_lines, non_leaf_sb, {}, {}, &o1_mips2_prof);
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(mem/v:SI (reg:SI 5 a1))"))
+        << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg_abi =
+        InvertFinalScanInsnLinesToCfg(call_lines, non_leaf_sb, {}, {}, &abicalls_prof);
+    EXPECT_FALSE(absl::StrContains(neg_abi.FormatSummary(), "mem/v:")) << neg_abi.FormatSummary();
+
+    const std::vector<std::string> neg_closer_call_lines = {
+        "addu\t$4,$6,$7", "lw\t$25,0($5)", "addiu\t$8,$8,1", "jal\t$31,$25", "addu\t$2,$2,$0",
+    };
+    const RtlControlFlowGraph neg_closer =
+        InvertFinalScanInsnLinesToCfg(neg_closer_call_lines, non_leaf_sb, {}, {}, &o1_mips2_prof);
+    EXPECT_FALSE(absl::StrContains(neg_closer.FormatSummary(), "mem/v:"))
+        << neg_closer.FormatSummary();
+  }
+
+  // Case 5 (multi-`MEM` `$sp`-alias pattern): when `move $24,$29` aliases `$sp`
+  // and a folded `movstrsi` copies from non-stack `0($4)` into `$sp`-alias
+  // `0($24)`, `MarkFirstNonStackMemVolatile` must mark ONLY `(mem/v:BLK (reg:SI 4 a0))`
+  // volatile and keep the `$sp`-alias destination `(mem:BLK (reg:SI 24 t8))` non-volatile.
+  {
+    const std::vector<std::string> multi_mem_sp_alias = {
+        "addu\t$2,$6,$7", "move\t$24,$29",  "lwl\t$8,0($4)", "lwr\t$8,3($4)",
+        "swl\t$8,0($24)", "swr\t$8,3($24)", "j\t$31",
+    };
+    const RtlControlFlowGraph pos =
+        InvertFinalScanInsnLinesToCfg(multi_mem_sp_alias, sb, {}, {}, &o1_mips2_prof);
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(mem:BLK (reg:SI 24 t8))"))
+        << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(mem/v:BLK (reg:SI 4 a0))"))
+        << pos.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(pos.FormatSummary(), "(mem/v:BLK (reg:SI 24 t8))"))
+        << pos.FormatSummary();
+  }
+}
+
 class InvertFinalScanInsnRoundTripTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {
@@ -2174,6 +3054,557 @@ TEST_P(InvertFinalScanInsnRoundTripTest, RoundTrip2480Cases) {
                              << res.expected_summary;
   }
   EXPECT_TRUE(found_snapshot) << "Missing kFinalScanInsn snapshot for " << tc.test_name;
+}
+
+TEST(InvertFinalScanInsnUnitTest, RecoversExplicitConstZeroNopDelaySlotPositiveAndNegative) {
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile o0_mips2{.optimize_level = 0,
+                                    .c_flags = {"-O0", "-mips2", "-mcpu=r4000"}};
+  RtlSidebandState sideband;
+  sideband.is_leaf_function = true;
+  sideband.frame_pointer_needed = true;
+
+  // Positive: under `-O2`, an unfilled `bne` followed by an unblocked
+  // own-fallthrough `li $2, 9000` (with `$2` dead at `$L2` and no earlier
+  // matching `li $2, 9000`) recovers `(sequence [(jump_insn ...) (insn (const_int 0))])`.
+  const std::vector<std::string> pos_lines = {
+      "slt\t$3,$2,9001", "bne\t$3,$0,$L2", "li\t$2,0x00002328", "sw\t$2,8($30)", "$L2:",
+      "sw\t$0,4($30)",   "j\t$31",
+  };
+  const RtlControlFlowGraph pos =
+      InvertFinalScanInsnLinesToCfg(pos_lines, sideband, {}, {}, &o2_mips2);
+  ASSERT_GE(pos.rpo_blocks.size(), 3u) << pos.FormatSummary();
+  EXPECT_NE(pos.rpo_blocks[0].instructions.back().find("(insn (const_int 0))"), std::string::npos)
+      << pos.FormatSummary();
+
+  // Negative 1: under `-O0` (`!RunsDbrSchedule`), `bne` is NOT wrapped.
+  const RtlControlFlowGraph neg_o0 =
+      InvertFinalScanInsnLinesToCfg(pos_lines, sideband, {}, {}, &o0_mips2);
+  ASSERT_GE(neg_o0.rpo_blocks.size(), 3u) << neg_o0.FormatSummary();
+  EXPECT_EQ(neg_o0.rpo_blocks[0].instructions.back().find("(insn (const_int 0))"),
+            std::string::npos)
+      << neg_o0.FormatSummary();
+
+  // Negative 2 (`reorg.c:2064-2135, 3865`): when an earlier non-annulled
+  // `SEQUENCE` in the same label-free run already executes `li $10, 27`, the
+  // unfilled `bne` was cleared by `relax_delay_slots` rather than a `nop`.
+  const std::vector<std::string> redundant_lines = {
+      ".set\tnoreorder",
+      "beq\t$2,$0,$L3",
+      "li\t$10,0x0000001b",
+      ".set\treorder",
+      "lh\t$2,0($16)",
+      "bne\t$17,$2,$L2",
+      "li\t$10,0x0000001b",
+      "addu\t$10,$10,3",
+      "$L2:",
+      "li\t$10,0x0000001b",
+      "$L3:",
+      "addu\t$10,$10,3",
+      "j\t$31",
+  };
+  const RtlControlFlowGraph neg_red =
+      InvertFinalScanInsnLinesToCfg(redundant_lines, sideband, {}, {}, &o2_mips2);
+  ASSERT_GE(neg_red.rpo_blocks.size(), 3u) << neg_red.FormatSummary();
+  EXPECT_EQ(neg_red.rpo_blocks[1].instructions.back().find("(insn (const_int 0))"),
+            std::string::npos)
+      << neg_red.FormatSummary();
+
+  // Negative 3 (`stmt.c:547-560, reorg.c:2901-2955`): an unlabeled block `B1`
+  // or a block with an intervening `CALL_INSN` before the unfilled branch
+  // cannot pull an `emit_nop()` `(const_int 0)` into its delay slot.
+  const std::vector<std::string> call_barrier_lines = {
+      "jal\t__callee_0", "move\t$4,$2", "bltz\t$4,$L2",  "li\t$2,0x0000001b",
+      "sw\t$2,8($30)",   "$L2:",        "sw\t$0,4($30)", "j\t$31",
+  };
+  const RtlControlFlowGraph neg_call =
+      InvertFinalScanInsnLinesToCfg(call_barrier_lines, sideband, {}, {}, &o2_mips2);
+  ASSERT_GE(neg_call.rpo_blocks.size(), 3u) << neg_call.FormatSummary();
+  EXPECT_EQ(neg_call.rpo_blocks[0].instructions.back().find("(insn (const_int 0))"),
+            std::string::npos)
+      << neg_call.FormatSummary();
+}
+
+TEST(InvertFinalScanInsnUnitTest,
+     NopSlotRecoveryAsymmetricRedundancyUncondJumpAndOppositeLoop2Kill) {
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  RtlSidebandState sideband;
+  sideband.is_leaf_function = true;
+  sideband.frame_pointer_needed = true;
+
+  // 1. Asymmetric `insn_sets_resource_p` (`reorg.c:2040-2136`): a WAR read
+  //    `addu $17,$16,$4` does NOT stop `redundant_insn` from seeing earlier
+  //    `li $16, 27` (so NO `nop` slot), whereas `addu $16,$16,$4` SETS `$16`
+  //    and DOES stop it (so `(insn (const_int 0))` IS recovered).
+  {
+    const std::vector<std::string> war_lines = {
+        "li\t$16,27", "addu\t$17,$16,$4", "bne\t$17,$0,$L2", "li\t$16,27", "sw\t$16,8($30)",
+        "$L2:",       "sw\t$0,4($30)",    "j\t$31",
+    };
+    const RtlControlFlowGraph war_cfg =
+        InvertFinalScanInsnLinesToCfg(war_lines, sideband, {}, {}, &o2_mips2);
+    ASSERT_GE(war_cfg.rpo_blocks.size(), 3u) << war_cfg.FormatSummary();
+    EXPECT_EQ(war_cfg.rpo_blocks[0].instructions.back().find("(insn (const_int 0))"),
+              std::string::npos)
+        << war_cfg.FormatSummary();
+
+    const std::vector<std::string> clobber_lines = {
+        "li\t$16,27",
+        "addu\t$16,$16,$4",
+        "addu\t$17,$16,$4",
+        "bne\t$17,$0,$L2",
+        "li\t$16,27",
+        "sw\t$16,8($30)",
+        "$L2:",
+        "sw\t$0,4($30)",
+        "j\t$31",
+    };
+    const RtlControlFlowGraph clobber_cfg =
+        InvertFinalScanInsnLinesToCfg(clobber_lines, sideband, {}, {}, &o2_mips2);
+    ASSERT_GE(clobber_cfg.rpo_blocks.size(), 3u) << clobber_cfg.FormatSummary();
+    EXPECT_NE(clobber_cfg.rpo_blocks[0].instructions.back().find("(insn (const_int 0))"),
+              std::string::npos)
+        << clobber_cfg.FormatSummary();
+  }
+
+  // 2. Unfilled unconditional jump (`b_allows_nop_slot` widened to uncond jumps):
+  //    `B0 = [j $L2]` owning `$L2` with unblocked `li $2, 9000` recovers `(insn (const_int 0))`.
+  {
+    const std::vector<std::string> uncond_lines = {
+        "j\t$L2", "$L3:",        "sw\t$0,4($30)", "j\t$31",
+        "$L2:",   "li\t$2,9000", "sw\t$2,8($30)", "j\t$31",
+    };
+    const RtlControlFlowGraph uncond_cfg =
+        InvertFinalScanInsnLinesToCfg(uncond_lines, sideband, {}, {}, &o2_mips2);
+    ASSERT_GE(uncond_cfg.rpo_blocks.size(), 3u) << uncond_cfg.FormatSummary();
+    EXPECT_NE(uncond_cfg.rpo_blocks[0].instructions.back().find("(insn (const_int 0))"),
+              std::string::npos)
+        << uncond_cfg.FormatSummary();
+  }
+
+  // 3. `reorg.c:2681-2748` Loop-2 overwrite-before-use kill at unlabeled `opp_b`:
+  //    under `-mips1`, `B0` defines `$8` and branches on `$8` (`B1` is unlabeled
+  //    `opp_b`, so `pending_dead` on `$8` is not flushed before Loop 2). When
+  //    `B1` overwrites `$8` first (`li $8, 2`), Loop 2 kills `$8` so `$L2`'s
+  //    `lw $2, 0($5)` before `li $8, 5` gets `/v` (pos). When `B1` reads `$8`
+  //    first (`addu $8, $8, 2`), `$8` stays live so no `/v` (neg).
+  {
+    const std::vector<std::string> kill_lines = {
+        "addu\t$8,$4,$6", "beq\t$8,$0,$L2", "li\t$8,2", "sw\t$8,0($30)", "j\t$31",
+        "$L2:",           "lw\t$2,0($5)",   "li\t$8,5", "sw\t$8,4($30)", "j\t$31",
+    };
+    const RtlControlFlowGraph pos =
+        InvertFinalScanInsnLinesToCfg(kill_lines, sideband, {}, {}, &o2_mips1);
+    EXPECT_NE(pos.FormatSummary().find("(mem/v:SI (reg:SI 5 a1))"), std::string::npos)
+        << pos.FormatSummary();
+
+    const std::vector<std::string> read_lines = {
+        "addu\t$8,$4,$6", "beq\t$8,$0,$L2", "addu\t$8,$8,2", "sw\t$8,0($30)", "j\t$31",
+        "$L2:",           "lw\t$2,0($5)",   "li\t$8,5",      "sw\t$8,4($30)", "j\t$31",
+    };
+    const RtlControlFlowGraph neg =
+        InvertFinalScanInsnLinesToCfg(read_lines, sideband, {}, {}, &o2_mips1);
+    EXPECT_EQ(neg.FormatSummary().find("(mem/v:SI (reg:SI 5 a1))"), std::string::npos)
+        << neg.FormatSummary();
+  }
+}
+
+TEST(InvertFinalScanInsnUnitTest, HardReg30AlterSubregSpellingUsesDollarFp) {
+  // Mirrors `config/mips/mips.h:3146` (`DEBUG_REGISTER_NAMES[30] == "$fp"`):
+  // hard reg 30 restored through `RewriteAlterSubregReadsInExpr` / Stage 0
+  // prints as `(reg:SI 30 $fp)` (positive), never bare `(reg:SI 30 fp)`, while
+  // non-30 GPRs retain standard symbolic names (negative).
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  RtlSidebandState sideband;
+  sideband.is_leaf_function = true;
+  sideband.frame_pointer_needed = false;
+  const std::vector<std::string> lines = {
+      "addu\t$30,$4,$5", "sb\t$30,0($6)", "addu\t$2,$30,$4", "j\t$31", "nop",
+  };
+  const RtlControlFlowGraph cfg = InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &o2_mips2);
+  const std::string summary = cfg.FormatSummary();
+  EXPECT_NE(summary.find("(subreg:QI (reg:SI 30 $fp) 0)"), std::string::npos) << summary;
+  EXPECT_EQ(summary.find("(reg:SI 30 fp)"), std::string::npos) << summary;
+  EXPECT_NE(summary.find("(reg/i:SI 2 v0)"), std::string::npos) << summary;
+}
+
+TEST(InvertFinalScanInsnUnitTest, NarrowSubwordSpillReloadZeroExtendLoadsMultiUseAndRmwDest) {
+  // Mirrors `reload.c:830-838` + `reload1.c:2944-2956, 6490`: a `lbu` reload
+  // from a stored `QI` spill slot whose in-place RMW (`addu $8, $8, $4`) stores
+  // back to the same spill slot and whose downstream consumers only observe
+  // low 8 bits narrows to `(set (reg:QI 8 t0) (mem:QI ...))` and wraps both
+  // RMW dest and src in `(subreg:SI (reg:QI 8 t0) 0)` (positive). When a
+  // downstream consumer observes full 32-bit width (`addu $2, $8, $5` returned
+  // directly), the `zero_extend:SI` load stays unnarrowed (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000"}};
+  auto run_case = [&](bool full_width_consumer) {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    sideband.frame_pointer_needed = false;
+    sideband.frame_size_bytes = 32;
+    sideband.outgoing_args_size = 16;
+    std::vector<std::string> lines = {
+        "sb\t$8,23($29)",
+        "lbu\t$8,23($29)",
+        "addu\t$8,$8,$4",
+        "sb\t$8,23($29)",
+    };
+    if (full_width_consumer) {
+      lines.push_back("addu\t$2,$8,$5");
+    } else {
+      lines.push_back("sb\t$8,0($6)");
+      lines.push_back("addu\t$2,$4,$5");
+    }
+    return InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &o1_prof);
+  };
+
+  // Positive: low-only multi-use web narrows the `lbu` reload and wraps RMW dest+src.
+  {
+    const RtlControlFlowGraph pos = run_case(/*full_width_consumer=*/false);
+    const std::string sum = pos.FormatSummary();
+    EXPECT_NE(sum.find("(set (reg:QI 8 t0) (mem:QI"), std::string::npos) << sum;
+    EXPECT_NE(sum.find("(set (subreg:SI (reg:QI 8 t0) 0) (plus:SI (subreg:SI (reg:QI 8 t0) 0) "
+                       "(reg:SI 4 a0)))"),
+              std::string::npos)
+        << sum;
+  }
+
+  // Negative: full-32-bit return consumer keeps `(zero_extend:SI (mem:QI ...))`.
+  {
+    const RtlControlFlowGraph neg = run_case(/*full_width_consumer=*/true);
+    const std::string sum = neg.FormatSummary();
+    EXPECT_NE(sum.find("(zero_extend:SI (mem:QI"), std::string::npos) << sum;
+    EXPECT_EQ(sum.find("(set (subreg:SI (reg:QI 8 t0) 0)"), std::string::npos) << sum;
+  }
+
+  // Positive (multi-use non-overwriting `depth == 0` web): BOTH `andi $9, $8, 63`
+  // and `andi $10, $8, 15` before `li $8, 0` receive `(subreg:SI (reg:QI 8 t0) 0)`
+  // with NO bare `(reg:SI 8 t0)` read left behind.
+  {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    sideband.frame_pointer_needed = false;
+    sideband.frame_size_bytes = 32;
+    sideband.outgoing_args_size = 16;
+    const std::vector<std::string> lines = {
+        "sb\t$8,23($29)",  "lbu\t$8,23($29)", "andi\t$9,$8,63",
+        "andi\t$10,$8,15", "li\t$8,0",        "addu\t$2,$9,$10",
+    };
+    const RtlControlFlowGraph multi =
+        InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &o1_prof);
+    ASSERT_FALSE(multi.rpo_blocks.empty()) << multi.FormatSummary();
+    const auto& insns = multi.rpo_blocks[0].instructions;
+    ASSERT_GE(insns.size(), 5u) << multi.FormatSummary();
+    EXPECT_NE(insns[1].find("(set (reg:QI 8 t0) (mem:QI"), std::string::npos)
+        << multi.FormatSummary();
+    EXPECT_NE(insns[2].find("(and:SI (subreg:SI (reg:QI 8 t0) 0) (const_int 63))"),
+              std::string::npos)
+        << multi.FormatSummary();
+    EXPECT_NE(insns[3].find("(and:SI (subreg:SI (reg:QI 8 t0) 0) (const_int 15))"),
+              std::string::npos)
+        << multi.FormatSummary();
+    EXPECT_EQ(insns[2].find("(reg:SI 8 t0)"), std::string::npos) << multi.FormatSummary();
+    EXPECT_EQ(insns[3].find("(reg:SI 8 t0)"), std::string::npos) << multi.FormatSummary();
+  }
+
+  // Positive (narrower QI store of a narrowed HI load): `lhu $8, 22($sp)` +
+  // `andi $9, $8, 255` + `sb $8, 0($6)` keeps `(subreg:QI (reg:HI 8 t0) 0)` on
+  // the `mem:QI` store rather than emitting mismatched `(set (mem:QI) (reg:HI))`.
+  {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    sideband.frame_pointer_needed = false;
+    sideband.frame_size_bytes = 32;
+    sideband.outgoing_args_size = 16;
+    const std::vector<std::string> lines = {
+        "sh\t$8,22($29)", "lhu\t$8,22($29)", "andi\t$9,$8,255",
+        "sb\t$8,0($6)",   "li\t$8,0",        "addu\t$2,$9,$4",
+    };
+    const RtlControlFlowGraph hi_qi =
+        InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &o1_prof);
+    const std::string sum = hi_qi.FormatSummary();
+    EXPECT_NE(sum.find("(set (reg:HI 8 t0) (mem:HI"), std::string::npos) << sum;
+    EXPECT_NE(sum.find("(and:SI (subreg:SI (reg:HI 8 t0) 0) (const_int 255))"), std::string::npos)
+        << sum;
+    EXPECT_EQ(sum.find("(set (mem:QI (reg:SI 6 a2)) (reg:HI 8 t0))"), std::string::npos) << sum;
+    EXPECT_TRUE(absl::StrContains(sum, "(set (mem:QI (reg:SI 6 a2)) (reg:QI 8 t0))") ||
+                absl::StrContains(sum, "(set (mem:QI (reg:SI 6 a2)) (subreg:QI (reg:HI 8 t0) 0))"))
+        << sum;
+  }
+}
+
+TEST_F(InvertFinalScanInsnTest,
+       NarrowCopy1BlockedSubwordCopiesRestoresAlterSubregThroughLowBitRmw) {
+  // Mirrors `final.c:1928-1946` (`alter_subreg`) + `local-alloc.c:714-755, 1076`
+  // (`optimize_reg_copy_1`): under `-O2` (`flag_expensive_optimizations`), a
+  // surviving `move $2, $3` where `$3` dies later in the same block and all
+  // reachable downstream uses of `$2` (through low-bit-preserving `addiu`) only
+  // observe `HImode` is narrowed to `(set (reg:HI 2 v0) (subreg:HI (reg:SI 3 v1) 0))`
+  // (positive). Under `-O1`, or when a downstream op observes high bits (`sra`),
+  // it stays `(set (reg:SI 2 v0) (reg:SI 3 v1))` (negatives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [](const CompilationProfile& prof, std::string_view rmw_op) {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    sideband.frame_pointer_needed = false;
+    sideband.frame_size_bytes = 0;
+    const std::vector<std::string> lines = {
+        "lh\t$3,8($4)", "move\t$2,$3",       "slti\t$5,$3,11", "bne\t$5,$0,$L1",
+        "nop",          std::string(rmw_op), "b\t$L2",         "nop",
+        "$L1:",         "li\t$2,0",          "$L2:",           "sh\t$2,8($4)",
+        "li\t$2,0",
+    };
+    return InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &prof).FormatSummary();
+  };
+
+  // Positive: `-O2` with low-bit-preserving `addiu $2,$2,-5` feeding `sh $2,8($4)`.
+  const std::string pos = run_case(o2_prof, "addiu\t$2,$2,-5");
+  EXPECT_NE(pos.find("(set (reg:HI 2 v0) (subreg:HI (reg:SI 3 v1) 0))"), std::string::npos) << pos;
+
+  // Negative 1: `-O1` (`!flag_expensive_optimizations`) keeps `SImode` move.
+  const std::string neg_o1 = run_case(o1_prof, "addiu\t$2,$2,-5");
+  EXPECT_NE(neg_o1.find("(set (reg:SI 2 v0) (reg:SI 3 v1))"), std::string::npos) << neg_o1;
+
+  // Negative 2: arithmetic right shift `sra` observes high bits, blocking narrowing.
+  const std::string neg_sra = run_case(o2_prof, "sra\t$2,$2,1");
+  EXPECT_NE(neg_sra.find("(set (reg:SI 2 v0) (reg:SI 3 v1))"), std::string::npos) << neg_sra;
+
+  // Positive 2: a pure non-`/i` overwrite `li $8, 0; sw $8, 0($6)` after `sh $8`
+  // terminates `$8`'s narrow lifetime cleanly without scanning past the overwrite.
+  {
+    RtlSidebandState sb;
+    sb.is_leaf_function = true;
+    const std::vector<std::string> lines = {
+        "lh\t$3,8($4)", "move\t$8,$3",  "slti\t$5,$3,11", "sh\t$8,8($4)",
+        "li\t$8,0",     "sw\t$8,0($6)", "li\t$2,0",
+    };
+    const std::string s =
+        InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_NE(s.find("(set (reg:HI 8 t0) (subreg:HI (reg:SI 3 v1) 0))"), std::string::npos) << s;
+  }
+
+  // Negative 3: a dead `move $2, $3` immediately overwritten by `li $2, 0` ahead
+  // of `sh $2` has no reachable narrow read and must stay `SImode`.
+  {
+    RtlSidebandState sb;
+    sb.is_leaf_function = true;
+    const std::vector<std::string> lines = {
+        "lh\t$3,8($4)", "move\t$2,$3", "slti\t$5,$3,11", "li\t$2,0", "sh\t$2,8($4)", "li\t$2,0",
+    };
+    const std::string s =
+        InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_NE(s.find("(set (reg:SI 2 v0) (reg:SI 3 v1))"), std::string::npos) << s;
+  }
+
+  // Negative 4: single-block function where `$v0` (`$2`) remains live at exit
+  // must NOT narrow `move $2, $3`.
+  {
+    RtlSidebandState sb;
+    sb.is_leaf_function = true;
+    const std::vector<std::string> lines = {
+        "lh\t$3,8($4)", "move\t$2,$3", "slti\t$5,$3,11", "sh\t$2,8($4)", "addiu\t$2,$2,1",
+    };
+    const std::string s =
+        InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_NE(s.find("(set (reg:SI 2 v0) (reg:SI 3 v1))"), std::string::npos) << s;
+  }
+
+  // Positive 3 (`final.c:1928-1946` `alter_subreg`): low-bit-preserving `SImode`
+  // RMW `addiu $2, $2, -5` along a narrowed `HImode` web wraps both dest and
+  // read in paradoxical `(subreg:SI (reg:HI 2 v0) 0)` and propagates `HImode`
+  // to the downstream `sh $2, 8($4)` store; `-O1` and high-bit-observing `sra`
+  // stay `SImode` (negatives).
+  EXPECT_NE(pos.find("(set (subreg:SI (reg:HI 2 v0) 0) "
+                     "(plus:SI (subreg:SI (reg:HI 2 v0) 0) (const_int -5)))"),
+            std::string::npos)
+      << pos;
+  EXPECT_NE(pos.find("(set (mem:HI (plus:SI (reg:SI 4 a0) (const_int 8))) (reg:HI 2 v0))"),
+            std::string::npos)
+      << pos;
+  EXPECT_EQ(neg_o1.find("(subreg:SI (reg:HI 2 v0) 0)"), std::string::npos) << neg_o1;
+  EXPECT_EQ(neg_sra.find("(subreg:SI (reg:HI 2 v0) 0)"), std::string::npos) << neg_sra;
+
+  // Positive 4: `PARALLEL` low-bit-preserving RMW (`mult $2,$6; mflo $2`) in a
+  // copy-dominated block is wrapped inside the `PARALLEL`'s `SET` element.
+  {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    const std::vector<std::string> lines = {
+        "lh\t$3,8($4)", "move\t$2,$3", "slti\t$5,$3,11", "bne\t$5,$0,$L1",
+        "nop",          "mult\t$2,$6", "mflo\t$2",       "b\t$L2",
+        "nop",          "$L1:",        "li\t$2,0",       "$L2:",
+        "sh\t$2,8($4)", "li\t$2,0",
+    };
+    const std::string s =
+        InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_NE(s.find("(set (subreg:SI (reg:HI 2 v0) 0) "
+                     "(mult:SI (subreg:SI (reg:HI 2 v0) 0) (reg:SI 6 a2)))"),
+              std::string::npos)
+        << s;
+  }
+
+  // Negative 5 (killing visited predecessor): `B1` is visited from `B0` but
+  // overwrites `$2` (`li $2, 0`, so `!exits_live[B1]`) before joining `B2` at
+  // `B3`; `B3`'s `addiu $2,$2,-5` is NOT exclusively dominated by `B0`'s copy
+  // and must NOT be wrapped in `(subreg:SI (reg:HI 2 v0) 0)`.
+  {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    const std::vector<std::string> lines = {
+        "lh\t$3,8($4)", "move\t$2,$3",    "slti\t$5,$3,11", "bne\t$5,$0,$L1",
+        "nop",          "li\t$2,0",       "b\t$L2",         "nop",
+        "$L1:",         "addiu\t$6,$6,1", "$L2:",           "addiu\t$2,$2,-5",
+        "sh\t$2,8($4)", "li\t$2,0",
+    };
+    const std::string s =
+        InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_EQ(s.find("(set (subreg:SI (reg:HI 2 v0) 0) "
+                     "(plus:SI (subreg:SI (reg:HI 2 v0) 0) (const_int -5)))"),
+              std::string::npos)
+        << s;
+  }
+
+  // Negative 6 (2-hop external entry): external block `B2` (`li $2, 7`) joins
+  // `B1`'s narrowed copy at `B3` (`exits_live[B3] == true`), which then flows
+  // into `B4`'s `addiu $2,$2,-5`; backward dominance check must catch `B2` and
+  // leave `B4`'s `addiu` unwrapped.
+  {
+    RtlSidebandState sideband;
+    sideband.is_leaf_function = true;
+    const std::vector<std::string> lines = {
+        "beq\t$5,$0,$L1",
+        "nop",
+        "lh\t$3,8($4)",
+        "move\t$2,$3",
+        "slti\t$6,$3,11",
+        "b\t$L2",
+        "nop",
+        "$L1:",
+        "li\t$2,7",
+        "$L2:",
+        "beq\t$7,$0,$L3",
+        "nop",
+        "addiu\t$2,$2,-5",
+        "sh\t$2,8($4)",
+        "$L3:",
+        "li\t$2,0",
+    };
+    const std::string s =
+        InvertFinalScanInsnLinesToCfg(lines, sideband, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_EQ(s.find("(set (subreg:SI (reg:HI 2 v0) 0) "
+                     "(plus:SI (subreg:SI (reg:HI 2 v0) 0) (const_int -5)))"),
+              std::string::npos)
+        << s;
+  }
+}
+
+TEST_F(InvertFinalScanInsnTest,
+       Stage0RerunsLivenessAfterPreEquivUnchangingMemAttributionPositiveAndNegative) {
+  // Mirrors `toplev.c:3025-3055`, `flow.c:2506-2515`, `sched.c:828-839`, and
+  // `local-alloc.c:1266-1300`: when `AttributeStage0PreEquivMemAliasAndVolatileFlags`
+  // recovers `mem/u` (`RTX_UNCHANGING_P`) on a prologue-hoisted pointer load
+  // feeding a post-call callee-saved RMW (`l.s $f20, 0($4); sw $31, 20($sp);
+  // jal Helper; mul.s $f20, $f20, $f0`), Stage 0 must re-run hard-reg liveness
+  // / RMW dead-note attribution so the RMW receives `(REG_DEAD (reg:SF 52 $f20))`
+  // (positive). When `l.s $f20, 0($4)` follows all prologue saves (non-`/u`,
+  // negative), the load stays plain `mem:SF` and the post-call RMW does NOT
+  // receive `(REG_DEAD (reg:SF 52 $f20))`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](bool hoist_load_before_save) {
+    RtlSidebandState sb;
+    sb.is_leaf_function = false;
+    sb.frame_size_bytes = 32;
+    sb.outgoing_args_size = 16;
+    sb.saved_gpr_regnos = {31};
+    sb.saved_fpr_regnos = {52};
+    std::vector<std::string> lines = {
+        "subu\t$sp,$sp,32",
+        "s.d\t$f20,24($sp)",
+    };
+    if (hoist_load_before_save) {
+      lines.push_back("l.s\t$f20,0($4)");
+    }
+    lines.push_back("sw\t$31,20($sp)");
+    if (!hoist_load_before_save) {
+      lines.push_back("l.s\t$f20,0($4)");
+    }
+    lines.push_back("jal\tHelper");
+    lines.push_back("mul.s\t$f20,$f20,$f0");
+    lines.push_back("add.s\t$f0,$f20,$f0");
+    lines.push_back("lw\t$31,20($sp)");
+    lines.push_back("l.d\t$f20,24($sp)");
+    return InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof);
+  };
+
+  const RtlControlFlowGraph pos = run_case(/*hoist_load_before_save=*/true);
+  const std::string pos_s = pos.FormatSummary();
+  EXPECT_NE(pos_s.find("(set (reg:SF 52 $f20) (mem/u:SF (reg:SI 4 a0)))"), std::string::npos)
+      << pos_s;
+  EXPECT_NE(pos_s.find("(set (reg:SF 52 $f20) (mult:SF (reg:SF 52 $f20) (reg:SF 32 $f0))) "
+                       "(expr_list:REG_DEAD (reg:SF 52 $f20)"),
+            std::string::npos)
+      << pos_s;
+
+  const RtlControlFlowGraph neg = run_case(/*hoist_load_before_save=*/false);
+  const std::string neg_s = neg.FormatSummary();
+  EXPECT_EQ(neg_s.find("(mem/u:SF (reg:SI 4 a0))"), std::string::npos) << neg_s;
+  EXPECT_EQ(neg_s.find("(set (reg:SF 52 $f20) (mult:SF (reg:SF 52 $f20) (reg:SF 32 $f0))) "
+                       "(expr_list:REG_DEAD (reg:SF 52 $f20)"),
+            std::string::npos)
+      << neg_s;
+}
+
+TEST_F(InvertFinalScanInsnTest, RestoreAlterSubregGp32DiLowWordImmediateAluPositiveAndNegative) {
+  // Mirrors `final.c:1928-1946, 2095-2107`: under GP32, when `s4:DI` (`$20/$21`)
+  // reaches an immediate ALU op on word 1 (`andi $2, $21, 65535`) and high word
+  // `$20` is never read as a bare non-`DImode` register afterwards, Stage 0
+  // restores `(subreg:SI (reg:DI 20 s4) 1)` (positive). When `$20` IS read as a
+  // bare `SImode` register afterwards (negative 1) or under GP64 (negative 2),
+  // `$21` must remain a bare `SImode` register.
+  const CompilationProfile gp32_o2{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile gp64_o2{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips3", "-mgp64", "-mfp64"}};
+  auto run_case = [&](const CompilationProfile& prof, bool read_hi_as_si) {
+    RtlSidebandState sb;
+    sb.is_leaf_function = true;
+    sb.frame_size_bytes = 16;
+    sb.saved_gpr_regnos = {20, 21};
+    std::vector<std::string> lines = {
+        "subu\t$sp,$sp,16", "sw\t$20,0($sp)",  "sw\t$21,4($sp)",   "addu\t$21,$7,$9",
+        "sltu\t$3,$21,$9",  "addu\t$20,$6,$8", "addu\t$20,$20,$3", "andi\t$2,$21,0xffff",
+    };
+    if (read_hi_as_si) {
+      lines.push_back("addu\t$2,$2,$20");
+    }
+    lines.push_back("lw\t$20,0($sp)");
+    lines.push_back("lw\t$21,4($sp)");
+    lines.push_back("addu\t$sp,$sp,16");
+    return InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &prof).FormatSummary();
+  };
+
+  const std::string pos = run_case(gp32_o2, /*read_hi_as_si=*/false);
+  EXPECT_NE(pos.find("(and:SI (subreg:SI (reg:DI 20 s4) 1) (const_int 65535))"), std::string::npos)
+      << pos;
+
+  const std::string neg_hi_read = run_case(gp32_o2, /*read_hi_as_si=*/true);
+  EXPECT_EQ(neg_hi_read.find("(and:SI (subreg:SI (reg:DI 20 s4) 1) (const_int 65535))"),
+            std::string::npos)
+      << neg_hi_read;
+
+  const std::string neg_gp64 = run_case(gp64_o2, /*read_hi_as_si=*/false);
+  EXPECT_EQ(neg_gp64.find("(and:SI (subreg:SI (reg:DI 20 s4) 1) (const_int 65535))"),
+            std::string::npos)
+      << neg_gp64;
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, InvertFinalScanInsnRoundTripTest,

@@ -53,6 +53,21 @@ int StackSlotHardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64);
 // `caller-save.c:456`): `$2..$15`, `$24..$25`, and `$f0..$f19` (`32..51`).
 bool IsMipsCallerSavableHardReg(int hr);
 
+// Mirrors `global.c:917-988` (`find_reg`), `local-alloc.c:2158-2182`
+// (`find_free_reg`), `reload1.c:3681-3712` (`order_regs_for_reload`), and
+// `config/mips/mips.h:1255-1273` (`HARD_REGNO_NREGS`, `HARD_REGNO_MODE_OK`):
+// returns true when at least one callee-saved register in `mode`'s primary
+// MIPS register bank (`$s0..$s7` for GPR modes with even pairs for `!gp64`
+// `DImode`; `$f20..$f30` even pairs for FP modes) has all of its word bits
+// clear in `used_hard_regs_mask`.
+bool HasUnusedMipsCalleeSavedRegForMode(RtlMachineMode mode, bool gp64, bool fp64,
+                                        uint64_t used_hard_regs_mask);
+
+// Mirrors GCC 2.7.2 `calls.c:855-888` (`returns_twice`): returns true when
+// `pat` calls a `setjmp`/`vfork`-family function (`global.c:388` leaves
+// call-crossing pseudos unallocated even when callee-saved regs are unused).
+bool IsMipsReturnsTwiceCallPattern(const RtlExpr& pat);
+
 // Extracts the constant byte offset `off` from `base_reg` or
 // `(plus base_reg (const_int off))` (`base_reg` must not be `argp`).
 std::optional<int64_t> ExtractStackBaseOffset(const RtlExpr& addr, int base_regno);
@@ -67,6 +82,19 @@ std::optional<int64_t> ExtractMipsStackSlotOffset(const RtlExpr& addr, bool fram
 // Rounds `offset` down to the nearest `kMipsSpillSlotBucketBytes` (8-byte)
 // boundary relative to `frame_base` (`reload1.c:663`, `function.c:679-699`).
 int64_t AlignDownToSpillBucket(int64_t offset, int64_t frame_base);
+
+// Mirrors GCC 2.7.2 `reload1.c:2959-2969` (`eliminate_regs` `case SUBREG` on
+// `BYTES_BIG_ENDIAN` MIPS): returns true iff a narrowed integral access of
+// `sub_sz` bytes at `sub_off` lies at a valid big-endian `SUBREG` offset inside
+// a `wide_sz`-byte spill slot starting at `wide_off`.
+bool IsValidBigEndianReloadSubregOffset(int64_t wide_off, int64_t wide_sz, int64_t sub_off,
+                                        int64_t sub_sz, bool gp64);
+
+// Mirrors `reload1.c:2352-2358, 2941-2970`: resolves `(off, sz)` directly if
+// `off` is in `proven_spill_offsets`, or otherwise to its containing 8-byte
+// big-endian `alter_reg` wide spill slot in `proven_spill_offsets`.
+std::optional<int64_t> ResolveProvenBigEndianSpillOffset(
+    int64_t off, int64_t sz, const absl::btree_set<int64_t>& proven_spill_offsets, bool gp64);
 
 // Mirrors GCC 2.7.2 `MIPS_STACK_ALIGN(LOC)` (`config/mips/mips.h:2061`).
 int AlignMipsStackBytes(int bytes);
@@ -179,6 +207,10 @@ struct PostReloadFrameSlotOptions {
   // Optional explicit outgoing-args floor (`>= 0` overrides sideband/call scan
   // when computing `min_spill_bucket`).
   int64_t min_outgoing_args_override = -1;
+  // Mirrors `reload1.c:5092, 5746`: reload inheritance (`choose_reload_regs` /
+  // `find_equiv_reg`) is disabled at `-O0`, so write-only inherited output
+  // reload spill slots can only occur when `optimize > 0`.
+  bool allow_write_only_inherited_output_reloads = true;
 };
 
 // Deterministic post-reload MIPS stack-frame partition (`config/mips/mips.c:4587, 4891`,
@@ -205,8 +237,8 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
 
 // Returns true iff `pat` stores to a `$sp + off` slot that is neither a block-0
 // prologue callee-saved save (`slots.prologue_save_offsets`) nor a big-endian
-// 8-byte-bucket read-back spill candidate (`slots.read_back_sp_offsets`,
-// `reload1.c:2352`, `function.c:682-704`).
+// 8-byte-bucket spill candidate (`slots.read_back_sp_offsets` or
+// `slots.proven_reload_spill_offsets`, `reload1.c:2352`, `function.c:682-704`).
 bool IsNonPrologueNonSpillSpStore(const RtlExpr& pat,
                                   const PostReloadFrameSlotClassification& slots);
 

@@ -318,27 +318,39 @@ TEST_P(RtlLivenessRoundTripTest, RoundTrip4172Cases) {
       << "Flow RTL mismatch on " << tc.test_name << ": " << cmp_flow.mismatch_detail;
   if (profile.optimize_level == 0) {
     EXPECT_TRUE(rebuilt_flow.sideband.basic_block_live_at_start.empty()) << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_refs, expected_flow.sideband.reg_n_refs)
+        << "Flow reg_n_refs mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_sets, expected_flow.sideband.reg_n_sets)
+        << "Flow reg_n_sets mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_deaths, expected_flow.sideband.reg_n_deaths)
+        << "Flow reg_n_deaths mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_live_length, expected_flow.sideband.reg_live_length)
+        << "Flow reg_live_length mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_calls_crossed, expected_flow.sideband.reg_n_calls_crossed)
+        << "Flow reg_n_calls_crossed mismatch on " << tc.test_name;
   } else {
     // Materialize `rebuilt_flow` (already in canonical RPO block order) and run
-    // GCC's real `flow_analysis` so `basic_block_live_at_start` is keyed by the
-    // exact same RPO block indices (including switch `addr_vec` cases).
+    // GCC's real `flow_analysis` so `basic_block_live_at_start` and all flow
+    // stats (`reg_n_refs`, `reg_n_sets`, `reg_n_deaths`, `reg_live_length`,
+    // `reg_n_calls_crossed`) match verbatim GCC `flow.c:1021-1034` (including
+    // `EXIT_IGNORE_STACK` / `FRAME_POINTER_REQUIRED`).
     gcc_harness::Rtx flow_head = ctx->MaterializeFromCfg(rebuilt_flow);
     hooks->RunFlowAnalysis(flow_head, 0);
     const RtlControlFlowGraph gcc_rpo_flow = ctx->DematerializeToCfg(flow_head, RtlPassKind::kFlow);
     EXPECT_EQ(rebuilt_flow.sideband.basic_block_live_at_start,
               gcc_rpo_flow.sideband.basic_block_live_at_start)
         << "Flow live_at_start mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_refs, gcc_rpo_flow.sideband.reg_n_refs)
+        << "Flow reg_n_refs mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_sets, gcc_rpo_flow.sideband.reg_n_sets)
+        << "Flow reg_n_sets mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_deaths, gcc_rpo_flow.sideband.reg_n_deaths)
+        << "Flow reg_n_deaths mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_live_length, gcc_rpo_flow.sideband.reg_live_length)
+        << "Flow reg_live_length mismatch on " << tc.test_name;
+    EXPECT_EQ(rebuilt_flow.sideband.reg_n_calls_crossed, gcc_rpo_flow.sideband.reg_n_calls_crossed)
+        << "Flow reg_n_calls_crossed mismatch on " << tc.test_name;
   }
-  EXPECT_EQ(rebuilt_flow.sideband.reg_n_refs, expected_flow.sideband.reg_n_refs)
-      << "Flow reg_n_refs mismatch on " << tc.test_name;
-  EXPECT_EQ(rebuilt_flow.sideband.reg_n_sets, expected_flow.sideband.reg_n_sets)
-      << "Flow reg_n_sets mismatch on " << tc.test_name;
-  EXPECT_EQ(rebuilt_flow.sideband.reg_n_deaths, expected_flow.sideband.reg_n_deaths)
-      << "Flow reg_n_deaths mismatch on " << tc.test_name;
-  EXPECT_EQ(rebuilt_flow.sideband.reg_live_length, expected_flow.sideband.reg_live_length)
-      << "Flow reg_live_length mismatch on " << tc.test_name;
-  EXPECT_EQ(rebuilt_flow.sideband.reg_n_calls_crossed, expected_flow.sideband.reg_n_calls_crossed)
-      << "Flow reg_n_calls_crossed mismatch on " << tc.test_name;
 
   // 2. Post-reload `.10.sched2` liveness preservation & reconstruction with
   // `update_reg_notes = false`.
@@ -667,6 +679,49 @@ TEST(RtlLivenessTest, PostReloadSingleWordSubregPreservesInnerModeInRegDead) {
   EXPECT_TRUE(saw_di_a2_dead) << cfg.rpo_blocks[0].instructions[3];
 }
 
+TEST(RtlLivenessTest, PostReloadNarrowedSubregReadDoesNotEmitSpuriousSiblingWordRegDead) {
+  // Post-reload `MarkSet1` narrows `(set (subreg:SI (reg:DI 8 t0) 1) ...)` to
+  // kill only word 1 (`$9 t1`), leaving `$8 t0` live and `$9 t1` dead going
+  // backward into the preceding word-0 RMW `(ior:SI (subreg:SI (reg:DI 8 t0) 0) ...)`.
+  // `MarkUsedRegs` must NOT emit a spurious `(REG_DEAD (reg:SI 9 t1))` for the
+  // unread sibling word `$9 t1` on the word-0 `ior:SI` insn.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kSched2;
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].AddPatternOnly("(clobber (reg:DI 8 t0)) (insn_list:REG_LIBCALL (nil))");
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (subreg:SI (reg:DI 8 t0) 0) (ashift:SI (subreg:SI (reg:DI 18 s2) 0) (const_int 13)))");
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 2 v0) (lshiftrt:SI (subreg:SI (reg:DI 18 s2) 1) (const_int 19)))");
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (subreg:SI (reg:DI 8 t0) 0) (ior:SI (subreg:SI (reg:DI 8 t0) 0) (reg:SI 2 v0)))");
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (subreg:SI (reg:DI 8 t0) 1) (ashift:SI (subreg:SI (reg:DI 18 s2) 1) (const_int 13)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+  cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:DI 2 v0))");
+
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  ReconstructRtlLiveness(&cfg, prof, {.reload_completed = true, .update_reg_notes = true});
+
+  auto ior_parsed = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[3]);
+  ASSERT_TRUE(ior_parsed.ok());
+  bool saw_v0_dead = false;
+  bool saw_t1_dead = false;
+  for (const RtlRegNote& n : ior_parsed->reg_notes) {
+    if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg()) {
+      if (n.datum.RegNo() == 2) {
+        saw_v0_dead = true;
+      }
+      if (n.datum.RegNo() == 9) {
+        saw_t1_dead = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_v0_dead) << cfg.rpo_blocks[0].instructions[3];
+  EXPECT_FALSE(saw_t1_dead) << cfg.rpo_blocks[0].instructions[3];
+}
+
 TEST(RtlLivenessTest, PreservePhantomPseudosRetainsNegativeLiveLengthAndSkipsZero) {
   // Mirrors `global.c:388` (`reg_live_length[i] != -1`): phantom pseudos
   // marked with `reg_live_length == -1` must keep `-1` across
@@ -899,6 +954,554 @@ TEST(RtlLivenessTest, EpilogueDelayPatternIsScopedStrictlyToPostReorgDbrPass) {
       &dbr_opt_out, prof,
       {.reload_completed = true, .include_epilogue_delay_slot = false, .update_reg_notes = false});
   EXPECT_FALSE(dbr_opt_out.sideband.basic_block_live_at_start[0].contains(6));
+}
+
+TEST(RtlLivenessTest, ExitIgnoreStackOmitsSpLiveAtExitPreReloadForAllocaAndNoOmitFp) {
+  // Mirrors `flow.c:1021-1030, 2636-2641` with MIPS `config/mips/mips.h:1302, 2095`
+  // (`EXIT_IGNORE_STACK == 1`, `FRAME_POINTER_REQUIRED == current_function_calls_alloca`):
+  // pre-reload, `$sp` (`29`) is live at function exit ONLY when
+  // `!FRAME_POINTER_REQUIRED && flag_omit_frame_pointer`.
+  auto make_two_block_cfg = [](bool with_alloca) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 80) (reg:SI 4 a0))");
+    if (with_alloca) {
+      cfg.rpo_blocks[0].AddPatternOnly(
+          "(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 80)))");
+    }
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 80))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    return cfg;
+  };
+
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile no_omit_fp_prof{.optimize_level = 2,
+                                           .c_flags = {"-O2", "-mips2", "-fno-omit-frame-pointer"}};
+
+  // Negative case: normal `-O2` without alloca marks `$sp` (`29`) live at exit block entry.
+  RtlControlFlowGraph normal_cfg = make_two_block_cfg(/*with_alloca=*/false);
+  ReconstructRtlLiveness(&normal_cfg, o2_prof,
+                         {.reload_completed = false, .update_reg_notes = false});
+  EXPECT_TRUE(normal_cfg.sideband.basic_block_live_at_start.at(1).contains(29));
+  EXPECT_TRUE(normal_cfg.sideband.basic_block_live_at_start.at(1).contains(30));
+
+  // Positive case 1: dynamic `alloca` (`FRAME_POINTER_REQUIRED`) omits `$sp` at exit block entry,
+  // while `$sp` remains live in block 0 where the dynamic adjustment reads `$sp`.
+  RtlControlFlowGraph alloca_cfg = make_two_block_cfg(/*with_alloca=*/true);
+  ReconstructRtlLiveness(&alloca_cfg, o2_prof,
+                         {.reload_completed = false, .update_reg_notes = false});
+  EXPECT_FALSE(alloca_cfg.sideband.basic_block_live_at_start.at(1).contains(29));
+  EXPECT_TRUE(alloca_cfg.sideband.basic_block_live_at_start.at(1).contains(30));
+  EXPECT_TRUE(alloca_cfg.sideband.basic_block_live_at_start.at(0).contains(29));
+
+  // Positive case 2: `-fno-omit-frame-pointer` (`!flag_omit_frame_pointer`) omits `$sp` pre-reload.
+  RtlControlFlowGraph keep_fp_cfg = make_two_block_cfg(/*with_alloca=*/false);
+  ReconstructRtlLiveness(&keep_fp_cfg, no_omit_fp_prof,
+                         {.reload_completed = false, .update_reg_notes = false});
+  EXPECT_FALSE(keep_fp_cfg.sideband.basic_block_live_at_start.at(1).contains(29));
+
+  // Post-reload (`reload_completed == true`): `$sp` remains exit-live even with `alloca`.
+  RtlControlFlowGraph post_reload_cfg = make_two_block_cfg(/*with_alloca=*/true);
+  post_reload_cfg.pass = RtlPassKind::kSched2;
+  post_reload_cfg.sideband.frame_pointer_needed = true;
+  ReconstructRtlLiveness(&post_reload_cfg, o2_prof,
+                         {.reload_completed = true, .update_reg_notes = false});
+  EXPECT_TRUE(post_reload_cfg.sideband.basic_block_live_at_start.at(1).contains(29));
+}
+
+// Mirrors `optabs.c:2485-2526` (`emit_no_conflict_block`),
+// `flow.c:2063-2067, 2501`, and `sched.c:4803-4821`: verifies
+// `RestoreDeletedNoConflictRetvalRefCounts` restores `+2 * running_loop_depth`
+// `reg_n_refs` for `-O1+` pseudos whose `(set p p)` `REG_RETVAL` self-move was
+// deleted by `sched2` (positive, including loop-depth scaling), and skips `-O0`,
+// pseudos retaining their `(set p p)` self-move, and non-`REG_LIBCALL` or
+// non-`SUBREG` blocks (negative).
+TEST(RtlLivenessTest, RestoreDeletedNoConflictRetvalRefCountsPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile o0_prof{.optimize_level = 0,
+                                   .c_flags = {"-O0", "-mips2", "-mcpu=r4000"}};
+
+  auto make_cfg = [](bool with_libcall_note, bool with_subreg_set, bool with_self_move,
+                     bool inside_loop) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    if (inside_loop) {
+      b0.AddPatternOnly("(note NOTE_INSN_LOOP_BEG)");
+    }
+    b0.AddPatternOnly(with_libcall_note ? "(clobber (reg:DI 100)) (insn_list:REG_LIBCALL (nil))"
+                                        : "(clobber (reg:DI 100))");
+    if (with_subreg_set) {
+      b0.AddPatternOnly("(set (subreg:SI (reg:DI 100) 1) (reg:SI 4 a0))");
+      b0.AddPatternOnly("(set (subreg:SI (reg:DI 100) 0) (const_int 0))");
+    } else {
+      b0.AddPatternOnly("(set (reg:DI 100) (const_int 0))");
+    }
+    if (with_self_move) {
+      b0.AddPatternOnly("(set (reg:DI 100) (reg:DI 100))");
+    }
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 100))");
+    if (inside_loop) {
+      b0.AddPatternOnly("(note NOTE_INSN_LOOP_END)");
+    }
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+    return cfg;
+  };
+
+  // Positive 1: `-O2` block with deleted `(set (reg:DI 100) (reg:DI 100))` gains `+2` refs.
+  {
+    RtlControlFlowGraph cfg = make_cfg(/*with_libcall_note=*/true, /*with_subreg_set=*/true,
+                                       /*with_self_move=*/false, /*inside_loop=*/false);
+    ReconstructRtlLiveness(&cfg, o2_prof, {.reload_completed = false, .update_reg_notes = false});
+    const int before = cfg.sideband.reg_n_refs.at(100);
+    RestoreDeletedNoConflictRetvalRefCounts(&cfg, o2_prof);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(100), before + 2);
+  }
+  // Positive 2: inside one `NOTE_INSN_LOOP_BEG..LOOP_END` (`running_loop_depth = 2`), gains `+4`
+  // refs.
+  {
+    RtlControlFlowGraph cfg = make_cfg(/*with_libcall_note=*/true, /*with_subreg_set=*/true,
+                                       /*with_self_move=*/false, /*inside_loop=*/true);
+    ReconstructRtlLiveness(&cfg, o2_prof, {.reload_completed = false, .update_reg_notes = false});
+    const int before = cfg.sideband.reg_n_refs.at(100);
+    RestoreDeletedNoConflictRetvalRefCounts(&cfg, o2_prof);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(100), before + 4);
+  }
+  // Negative 1: when `(set (reg:DI 100) (reg:DI 100))` is already present, refs stay unchanged.
+  {
+    RtlControlFlowGraph cfg = make_cfg(/*with_libcall_note=*/true, /*with_subreg_set=*/true,
+                                       /*with_self_move=*/true, /*inside_loop=*/false);
+    ReconstructRtlLiveness(&cfg, o2_prof, {.reload_completed = false, .update_reg_notes = false});
+    const int before = cfg.sideband.reg_n_refs.at(100);
+    RestoreDeletedNoConflictRetvalRefCounts(&cfg, o2_prof);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(100), before);
+  }
+  // Negative 2: without `REG_LIBCALL` note, refs stay unchanged.
+  {
+    RtlControlFlowGraph no_libcall = make_cfg(/*with_libcall_note=*/false, /*with_subreg_set=*/true,
+                                              /*with_self_move=*/false, /*inside_loop=*/false);
+    ReconstructRtlLiveness(&no_libcall, o2_prof,
+                           {.reload_completed = false, .update_reg_notes = false});
+    const int before = no_libcall.sideband.reg_n_refs.at(100);
+    RestoreDeletedNoConflictRetvalRefCounts(&no_libcall, o2_prof);
+    EXPECT_EQ(no_libcall.sideband.reg_n_refs.at(100), before);
+  }
+  // Negative 3: `-O0` never runs `sched2`, so refs stay unchanged.
+  {
+    RtlControlFlowGraph cfg_o0 = make_cfg(/*with_libcall_note=*/true, /*with_subreg_set=*/true,
+                                          /*with_self_move=*/false, /*inside_loop=*/false);
+    ReconstructRtlLiveness(&cfg_o0, o0_prof,
+                           {.reload_completed = false, .update_reg_notes = false});
+    const int before = cfg_o0.sideband.reg_n_refs.at(100);
+    RestoreDeletedNoConflictRetvalRefCounts(&cfg_o0, o0_prof);
+    EXPECT_EQ(cfg_o0.sideband.reg_n_refs.at(100), before);
+  }
+  // Negative 4: non-`SUBREG` `REG_LIBCALL` block (whole-reg set), refs stay unchanged.
+  {
+    RtlControlFlowGraph non_subreg = make_cfg(/*with_libcall_note=*/true, /*with_subreg_set=*/false,
+                                              /*with_self_move=*/false, /*inside_loop=*/false);
+    ReconstructRtlLiveness(&non_subreg, o2_prof,
+                           {.reload_completed = false, .update_reg_notes = false});
+    const int before = non_subreg.sideband.reg_n_refs.at(100);
+    RestoreDeletedNoConflictRetvalRefCounts(&non_subreg, o2_prof);
+    EXPECT_EQ(non_subreg.sideband.reg_n_refs.at(100), before);
+  }
+}
+
+// Mirrors `flow.c:957-996, 1478-1518, 1705-1796` (`propagate_block`,
+// `insn_dead_p`) and `rtlanal.c:1429-1486` (`volatile_refs_p`): when
+// `model_dead_insn_elimination` is enabled pre-reload, dead stores transitively
+// killed by a following `CALL_INSN` (and dead no-op self-moves without
+// `REG_EQUAL`) are excluded from `reg_n_sets`, while `volatile` memory loads
+// are preserved (positive). With `model_dead_insn_elimination = false`, all
+// syntactic sets remain counted (negative).
+TEST(RtlLivenessTest, ModelDeadInsnEliminationTransitiveChainAndSideEffectPreservation) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto build_cfg = []() {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    // Transitive dead-store chain feeding `$v0` right before a call clobbering `$v0`.
+    b0.AddPatternOnly("(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg:SI 81) (xor:SI (reg:SI 80) (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 81))");
+    // Dead volatile load must NOT be eliminated (`rtlanal.c:1429-1486`).
+    b0.AddPatternOnly("(set (reg:SI 82) (mem/v:SI (reg:SI 4 a0)))");
+    // No-op self-move without `REG_EQUAL` is deleted (`flow.c:957-996`).
+    b0.AddPatternOnly("(set (reg:SI 83) (reg:SI 83))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"ext_f\"))) (const_int 16))) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+    return cfg;
+  };
+
+  // Positive: `model_dead_insn_elimination = true` transitively eliminates
+  // `r80`, `r81`, and the bare no-op self-move `r83`, while retaining `r82`
+  // (`mem/v`).
+  {
+    RtlControlFlowGraph cfg = build_cfg();
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .model_dead_insn_elimination = true});
+    EXPECT_FALSE(cfg.sideband.reg_n_sets.contains(80));
+    EXPECT_FALSE(cfg.sideband.reg_n_sets.contains(81));
+    EXPECT_FALSE(cfg.sideband.reg_n_sets.contains(83));
+    ASSERT_TRUE(cfg.sideband.reg_n_sets.contains(82));
+    EXPECT_EQ(cfg.sideband.reg_n_sets.at(82), 1);
+  }
+
+  // Negative: `model_dead_insn_elimination = false` counts all syntactic sets.
+  {
+    RtlControlFlowGraph cfg = build_cfg();
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .model_dead_insn_elimination = false});
+    ASSERT_TRUE(cfg.sideband.reg_n_sets.contains(80));
+    EXPECT_EQ(cfg.sideband.reg_n_sets.at(80), 1);
+    ASSERT_TRUE(cfg.sideband.reg_n_sets.contains(81));
+    EXPECT_EQ(cfg.sideband.reg_n_sets.at(81), 1);
+    ASSERT_TRUE(cfg.sideband.reg_n_sets.contains(82));
+    EXPECT_EQ(cfg.sideband.reg_n_sets.at(82), 1);
+  }
+}
+
+// Mirrors `flow.c:434-472, 1385, 2067, 2501` (`basic_block_loop_depth`):
+// when `infer_natural_loop_depth_if_no_notes = true` and a CFG lacks
+// `NOTE_INSN_LOOP_BEG`/`NOTE_INSN_LOOP_END` notes, natural loops (grouped by
+// dominator back-edge header, including tablejump `addr_vec_targets`) weight
+// `reg_n_refs` linearly by `1 + enclosing_loops` (positives). With the flag
+// disabled, explicit loop notes present, or an acyclic diamond, depths remain
+// unchanged (negatives).
+TEST(RtlLivenessTest, InferNaturalLoopDepthsIfNoLoopNotesPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto build_nested_loop_cfg = [](bool add_explicit_loop_note) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+
+    // B0 (depth 1): preheader
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 80) (const_int 2)))");
+
+    // B1 (depth 2): outer header
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0, 5};
+    b1.successors = {2};
+    if (add_explicit_loop_note) {
+      b1.AddLoopNote(RtlLoopNoteKind::kLoopBeg);
+    }
+    b1.AddPatternOnly("(set (reg:SI 81) (plus:SI (reg:SI 4 a0) (const_int 3)))");
+    b1.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 81) (const_int 4)))");
+
+    // B2 (depth 3): inner header shared by TWO latches (B3 and B4) -> +1 only.
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1, 3, 4};
+    b2.successors = {3};
+    b2.AddPatternOnly("(set (reg:SI 82) (plus:SI (reg:SI 4 a0) (const_int 5)))");
+    b2.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 82) (const_int 6)))");
+
+    // B3 (depth 3): inner latch 1 -> {B2, B4}
+    RtlBasicBlock b3;
+    b3.id = 3;
+    b3.predecessors = {2};
+    b3.successors = {2, 4};
+    b3.AddPatternOnly(
+        "(set (pc) (if_then_else (lt:SI (reg:SI 4 a0) (const_int 10)) (label_ref L2) (pc)))");
+
+    // B4 (depth 3): inner latch 2 -> {B2, B5}
+    RtlBasicBlock b4;
+    b4.id = 4;
+    b4.predecessors = {3};
+    b4.successors = {2, 5};
+    b4.AddPatternOnly(
+        "(set (pc) (if_then_else (lt:SI (reg:SI 4 a0) (const_int 20)) (label_ref L2) (pc)))");
+
+    // B5 (depth 2): outer latch -> {B1, B6}
+    RtlBasicBlock b5;
+    b5.id = 5;
+    b5.predecessors = {4};
+    b5.successors = {1, 6};
+    b5.AddPatternOnly(
+        "(set (pc) (if_then_else (lt:SI (reg:SI 4 a0) (const_int 30)) (label_ref L1) (pc)))");
+    if (add_explicit_loop_note) {
+      b5.AddLoopNote(RtlLoopNoteKind::kLoopEnd);
+    }
+
+    // B6 (depth 1): exit
+    RtlBasicBlock b6;
+    b6.id = 6;
+    b6.predecessors = {5};
+    b6.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+    b6.AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3),
+                      std::move(b4), std::move(b5), std::move(b6)};
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive 1: nested loops without loop notes; multi-latch B3/B4 sharing
+  // header B2 contribute a single +1 depth (`B0=1 -> 2, B1=2 -> 4, B2=3 -> 6`).
+  {
+    RtlControlFlowGraph cfg = build_nested_loop_cfg(/*add_explicit_loop_note=*/false);
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .infer_natural_loop_depth_if_no_notes = true});
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(80), 2);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(81), 4);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(82), 6);
+  }
+
+  // Negative 1: flag disabled keeps all blocks at depth 1.
+  {
+    RtlControlFlowGraph cfg = build_nested_loop_cfg(/*add_explicit_loop_note=*/false);
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .infer_natural_loop_depth_if_no_notes = false});
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(80), 2);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(81), 2);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(82), 2);
+  }
+
+  // Negative 2: explicit loop notes suppress CFG inference (`B2` stays at
+  // note-derived depth 2 -> 4 refs instead of inferred depth 3 -> 6 refs).
+  {
+    RtlControlFlowGraph cfg = build_nested_loop_cfg(/*add_explicit_loop_note=*/true);
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .infer_natural_loop_depth_if_no_notes = true});
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(80), 2);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(81), 4);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(82), 4);
+  }
+
+  // Positive 2: tablejump `addr_vec_targets` back-edge `B2 -> B1` forms a
+  // natural loop weighting `B1` at depth 2 (`4` refs).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 80) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg:SI 4 a0) (reg:SI 80))");
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0, 2};
+    b1.successors = {2};
+    b1.AddPatternOnly("(set (reg:SI 81) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b1.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 81) (const_int 1)))");
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.predecessors = {1};
+    b2.addr_vec_targets = {1, 3};
+    b2.AddPatternOnly("(parallel[ (set (pc) (reg:SI 4 a0)) (use (label_ref L0)) ] )");
+    RtlBasicBlock b3;
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {2};
+    b3.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+    b3.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .infer_natural_loop_depth_if_no_notes = true});
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(80), 2);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(81), 4);
+  }
+
+  // Negative 3: acyclic diamond `B0 -> {B1, B2} -> B3` stays at depth 1.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1, 2};
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {3};
+    b1.AddPatternOnly("(set (reg:SI 81) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b1.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 81) (const_int 1)))");
+    b1.AddPatternOnly("(set (pc) (label_ref L3))");
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    b2.AddPatternOnly("(set (reg:SI 4 a0) (const_int 7))");
+    RtlBasicBlock b3;
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+    b3.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .infer_natural_loop_depth_if_no_notes = true});
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(81), 2);
+  }
+}
+
+TEST(RtlLivenessTest, ComputeNaturalLoopBlockDepthsNestedTablejumpAndAcyclic) {
+  // Positive 1: nested natural loop `B0 -> B1 -> B2 -> B2` (inner) and `B2 -> B1` (outer),
+  // plus exit `B1 -> B3` (`flow.c:434-472`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(4);
+    for (size_t i = 0; i < 4; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[1].successors = {2, 3};
+    cfg.rpo_blocks[2].successors = {2, 1};
+    const std::vector<int> depths = ComputeNaturalLoopBlockDepths(cfg);
+    ASSERT_EQ(depths.size(), 4u);
+    EXPECT_EQ(depths[0], 1);
+    EXPECT_EQ(depths[1], 2);
+    EXPECT_EQ(depths[2], 3);
+    EXPECT_EQ(depths[3], 1);
+  }
+  // Positive 2: back-edge carried via `addr_vec_targets` (`B1 -> B1` tablejump).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(3);
+    for (size_t i = 0; i < 3; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[1].addr_vec_targets = {1, 2};
+    const std::vector<int> depths = ComputeNaturalLoopBlockDepths(cfg);
+    ASSERT_EQ(depths.size(), 3u);
+    EXPECT_EQ(depths[0], 1);
+    EXPECT_EQ(depths[1], 2);
+    EXPECT_EQ(depths[2], 1);
+  }
+  // Negative: acyclic diamond stays depth 1 across all blocks.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(4);
+    for (size_t i = 0; i < 4; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {1, 2};
+    cfg.rpo_blocks[1].successors = {3};
+    cfg.rpo_blocks[2].successors = {3};
+    EXPECT_EQ(ComputeNaturalLoopBlockDepths(cfg), (std::vector<int>{1, 1, 1, 1}));
+  }
+}
+
+TEST(RtlLivenessTest, PostReloadB0PrologueSavesSuppressedAndFramePointerLiveWhenNeeded) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto make_prologue_cfg = [](bool fp_needed, bool include_non_prologue_s1_store) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 48;
+    cfg.sideband.frame_pointer_needed = fp_needed;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    // Prologue stack adjustment + callee-saved stores (`$ra`, `$fp`, `$s0`, `$f20`).
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -48)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 30 $fp))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 52 $f20))");
+    if (include_non_prologue_s1_store) {
+      // Non-stack store of `$s1` is NOT a prologue save and must mark `$17` live-in.
+      b0.AddPatternOnly("(set (mem:SI (reg:SI 4 a0)) (reg:SI 17 s1))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"helper\"))) (const_int 0)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return cfg;
+  };
+
+  // Positive 1: `reload_completed = true`, `!frame_pointer_needed`: prologue saves
+  // of `$ra (31)`, `$fp (30)`, `$s0 (16)`, and `$f20..$f21 (52..53)` are suppressed
+  // from `basic_block_live_at_start[0]`, while entry argument `$a0 (4)` stays live.
+  {
+    RtlControlFlowGraph cfg = make_prologue_cfg(/*fp_needed=*/false, false);
+    ReconstructRtlLiveness(&cfg, o2_prof, {.reload_completed = true, .update_reg_notes = false});
+    const auto& live0 = cfg.sideband.basic_block_live_at_start.at(0);
+    EXPECT_TRUE(live0.contains(4));
+    EXPECT_FALSE(live0.contains(16));
+    EXPECT_FALSE(live0.contains(30));
+    EXPECT_FALSE(live0.contains(31));
+    EXPECT_FALSE(live0.contains(52));
+    EXPECT_FALSE(live0.contains(53));
+  }
+
+  // Positive 2: `reload_completed = true`, `frame_pointer_needed = true`: `$fp (30)`
+  // stays live at B0 entry (`reload1.c:1946-1950`), while `$ra`/`$s0`/`$f20` stay suppressed.
+  {
+    RtlControlFlowGraph cfg = make_prologue_cfg(/*fp_needed=*/true, false);
+    ReconstructRtlLiveness(&cfg, o2_prof, {.reload_completed = true, .update_reg_notes = false});
+    const auto& live0 = cfg.sideband.basic_block_live_at_start.at(0);
+    EXPECT_TRUE(live0.contains(30));
+    EXPECT_FALSE(live0.contains(16));
+    EXPECT_FALSE(live0.contains(31));
+    EXPECT_FALSE(live0.contains(52));
+  }
+
+  // Negative 1: `reload_completed = false`: pre-reload liveness does NOT suppress
+  // B0 stores (`$s0` and `$ra` remain live-in).
+  {
+    RtlControlFlowGraph cfg = make_prologue_cfg(/*fp_needed=*/false, false);
+    cfg.pass = RtlPassKind::kFlow;
+    ReconstructRtlLiveness(&cfg, o2_prof, {.reload_completed = false, .update_reg_notes = false});
+    const auto& live0 = cfg.sideband.basic_block_live_at_start.at(0);
+    EXPECT_TRUE(live0.contains(16));
+    EXPECT_TRUE(live0.contains(31));
+  }
+
+  // Negative 2: non-prologue store to `(mem (reg 4 a0))` still marks `$s1 (17)` live-in.
+  {
+    RtlControlFlowGraph cfg = make_prologue_cfg(/*fp_needed=*/false, true);
+    ReconstructRtlLiveness(&cfg, o2_prof, {.reload_completed = true, .update_reg_notes = false});
+    const auto& live0 = cfg.sideband.basic_block_live_at_start.at(0);
+    EXPECT_TRUE(live0.contains(17));
+    EXPECT_FALSE(live0.contains(16));
+  }
 }
 
 }  // namespace
