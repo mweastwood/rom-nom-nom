@@ -51,6 +51,7 @@ struct LocalBlockQty {
 struct LocalBlockAllocModel {
   MipsTargetConfig mips_cfg;
   HardRegSet fixed_regs;
+  HardRegSet call_fixed_regs;
   HardRegSet call_used_regs;
   std::vector<HardRegSet> base_regs_live_at;
   std::vector<LocalBlockQty> qtys;

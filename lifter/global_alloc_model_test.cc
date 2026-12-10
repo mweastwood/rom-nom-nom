@@ -253,7 +253,13 @@ TEST_F(GlobalAllocModelDifferentialTest, StratifiedCorpusParityAgainstLiveGccGlo
   ASSERT_FALSE(all_cases.empty());
 
   constexpr size_t kTargetSamples = 64;
-  const size_t stride = std::max<size_t>(1, all_cases.size() / kTargetSamples);
+  const size_t num_profiles = GetRoundTripCompilerFlagProfiles().size();
+  size_t stride = std::max<size_t>(1, all_cases.size() / kTargetSamples);
+  // Keep `stride` non-divisible by `num_profiles` so stratified sampling does
+  // not land exclusively on `-O0` (`idx % num_profiles == 0`).
+  if (num_profiles > 1 && stride % num_profiles == 0) {
+    ++stride;
+  }
 
   size_t cases_checked = 0;
   size_t allocnos_checked = 0;
@@ -382,6 +388,443 @@ TEST_F(GlobalAllocModelDifferentialTest, ParsedCfgCacheAndScoreOnlySimulationMat
     EXPECT_GT(pri_bad + sec_bad, 0);
   }
   EXPECT_TRUE(found);
+}
+
+TEST(GlobalAllocModelUnitTest, AcceptCallClobberedExcludesOddMfp32FprsViaCallFixedRegSet) {
+  auto build_model = [](bool float_64bit, RtlMachineMode mode) {
+    MipsTargetConfig cfg;
+    cfg.float_64bit = float_64bit;
+    cfg.caller_saves = true;
+
+    GlobalAllocModel m;
+    m.mips_cfg = cfg;
+    m.max_regno = 73;
+    m.max_allocno = 1;
+    m.num_blocks = 2;
+    m.reg_allocno.assign(73, -1);
+    m.reg_allocno[72] = 0;
+    m.local_reg_renumber.assign(73, -1);
+    m.pseudo_modes.assign(73, {mode, ""});
+    m.allocno_reg = {72};
+    m.allocno_size = {PseudoRegnoSize({mode, ""}, cfg)};
+    m.allocno_calls_crossed = {1};
+    // `4 * 1 < 20`: `CALLER_SAVE_PROFITABLE` holds (`global.c:1085`).
+    m.allocno_n_refs = {20};
+    m.allocno_live_length = {10};
+    m.allocno_single_block = {-1};
+    m.pref_class = {MipsRegClass::kFpRegs};
+    m.alt_class = {MipsRegClass::kNoRegs};
+    m.target_reg_renumber.assign(73, -1);
+    m.target_hr = {-1};
+    m.fixed_regs = FixedRegSet(cfg);
+    m.call_fixed_regs = CallFixedRegSet(cfg);
+    m.call_used_regs = CallUsedRegSet(cfg);
+    m.no_global_alloc_regs = EliminableRegSet();
+    m.bad_spill_regs = m.fixed_regs;
+    m.base_regs_used_so_far = m.call_used_regs;
+    m.reg_n_refs.assign(73, 0);
+    m.reg_n_refs[72] = 20;
+    m.base_local_reg_n_refs.assign(kFirstPseudoRegister, 0);
+    m.base_local_reg_live_length.assign(kFirstPseudoRegister, 0);
+    // Block all callee-saved FPRs (`$f20..$f31` = `52..63`) so `find_reg` must
+    // attempt the `accept_call_clobbered = true` fallback (`global.c:922-923`).
+    HardRegSet conflicts;
+    for (int r = 52; r <= 63; ++r) {
+      conflicts.SetBit(r);
+    }
+    m.base_hard_reg_conflicts = {conflicts};
+    m.base_hard_reg_preferences.assign(1, {});
+    m.base_hard_reg_copy_preferences.assign(1, {});
+    m.base_hard_reg_full_preferences.assign(1, {});
+    m.allocno_md_clobber_blocks.assign(1, {});
+    m.block_md_pseudos.assign(2, {});
+    m.block_hard_md_needs.assign(2, {});
+    m.conflicts.assign(1, 0);
+    m.sym_conflict_neighbors.assign(1, {});
+    HardRegSet mode_ok;
+    for (int r = 0; r < kFirstPseudoRegister; ++r) {
+      if (HardRegnoModeOk(r, {mode, ""}, cfg)) {
+        mode_ok.SetBit(r);
+      }
+    }
+    m.allocno_mode_ok = {mode_ok};
+    m.allocno_uniform_nregs_1 = {mode == RtlMachineMode::kSf || float_64bit ? uint8_t{1}
+                                                                            : uint8_t{0}};
+    return m;
+  };
+
+  // Positive (`-mfp32`, `DFmode`): every caller-saved FP pair (`32..51`)
+  // includes an odd FPR marked in `call_fixed_regs`, so `find_reg` must spill
+  // (`-1`) instead of illegally assigning `$f0/$f1` (`32`).
+  const GlobalAllocModel fp32_df = build_model(/*float_64bit=*/false, RtlMachineMode::kDf);
+  const SimResult res_fp32_df = SimulateGlobalAlloc(fp32_df, {0}, /*simulate_reload_spills=*/false);
+  EXPECT_EQ(res_fp32_df.allocno_hr[0], -1);
+
+  // Negative 1 (`-mfp32`, `SFmode`): single-register even FPR `$f0` (`32`) is
+  // NOT in `call_fixed_regs`, so `accept_call_clobbered` allocates `32`.
+  const GlobalAllocModel fp32_sf = build_model(/*float_64bit=*/false, RtlMachineMode::kSf);
+  const SimResult res_fp32_sf = SimulateGlobalAlloc(fp32_sf, {0}, /*simulate_reload_spills=*/false);
+  EXPECT_EQ(res_fp32_sf.allocno_hr[0], 32);
+
+  // Negative 2 (`-mfp64`, `DFmode`): single 64-bit FPR `$f0` (`32`) is savable,
+  // so `accept_call_clobbered` allocates `32`.
+  const GlobalAllocModel fp64_df = build_model(/*float_64bit=*/true, RtlMachineMode::kDf);
+  const SimResult res_fp64_df = SimulateGlobalAlloc(fp64_df, {0}, /*simulate_reload_spills=*/false);
+  EXPECT_EQ(res_fp64_df.allocno_hr[0], 32);
+}
+
+TEST(GlobalAllocModelUnitTest, UseOnlyPseudoGetsZeroCostClassAndAllocaReservesFramePointer) {
+  // Mirrors `regclass.c:736-743, 931-975` (`USE`-only pseudos never record
+  // instruction operand costs and select the first zero-cost class `ST_REGS`,
+  // which spills `SImode`) and `global.c:283-288, 312-325` +
+  // `config/mips/mips.h:1302, 2095` (`FRAME_POINTER_REQUIRED ==
+  // current_function_calls_alloca` reserves `$fp` = `30` in
+  // `no_global_alloc_regs` even under `-fomit-frame-pointer`).
+  const CompilationProfile prof{
+      .optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-fomit-frame-pointer"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(prof));
+
+  auto build = [&](bool with_alloca) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 82;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.reg_n_refs[80] = 2;
+    cfg.sideband.reg_live_length[80] = 2;
+    cfg.sideband.reg_n_refs[81] = 2;
+    cfg.sideband.reg_live_length[81] = 2;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    if (with_alloca) {
+      b0.AddPatternOnly("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 4 a0)))");
+    }
+    b0.AddPatternOnly("(use (reg:SI 80))");
+    b0.AddPatternOnly("(set (reg:SI 81) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 81))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(
+        &live_cfg, prof,
+        {.reload_completed = false, .update_reg_notes = false, .include_call_reg_notes = true});
+    const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, live_cfg, mips_cfg);
+    EXPECT_FALSE(summary.pseudo_summaries.at(80).has_regclass_insn_ref);
+    EXPECT_TRUE(summary.pseudo_summaries.at(81).has_regclass_insn_ref);
+    return BuildGlobalAllocModel(cfg, live_cfg, RtlControlFlowGraph{}, mips_cfg,
+                                 summary.pseudo_summaries, summary.pseudo_modes,
+                                 summary.float_pseudo_reg_classes, summary.scratch_hard_regs);
+  };
+
+  // Positive: `with_alloca = true` reserves `$fp` (`30`), gives `USE`-only
+  // `r80` `kStRegs` (spilling `-1`), and gives real-insn `r81` `kGrRegs`.
+  const GlobalAllocModel alloca_m = build(/*with_alloca=*/true);
+  EXPECT_TRUE(alloca_m.no_global_alloc_regs.TestBit(30));
+  ASSERT_GE(alloca_m.reg_allocno[80], 0);
+  ASSERT_GE(alloca_m.reg_allocno[81], 0);
+  EXPECT_EQ(alloca_m.pref_class[alloca_m.reg_allocno[80]], MipsRegClass::kStRegs);
+  EXPECT_EQ(alloca_m.pref_class[alloca_m.reg_allocno[81]], MipsRegClass::kGrRegs);
+  const SimResult alloca_sim = SimulateGlobalAlloc(alloca_m, SortAllocnoOrder(alloca_m),
+                                                   /*simulate_reload_spills=*/false);
+  EXPECT_EQ(alloca_sim.allocno_hr[alloca_m.reg_allocno[80]], -1);
+  EXPECT_GE(alloca_sim.allocno_hr[alloca_m.reg_allocno[81]], 2);
+
+  // Negative: without dynamic stack allocation under `-fomit-frame-pointer`,
+  // `$fp` (`30`) is NOT reserved in `no_global_alloc_regs`.
+  const GlobalAllocModel no_alloca_m = build(/*with_alloca=*/false);
+  EXPECT_FALSE(no_alloca_m.no_global_alloc_regs.TestBit(30));
+}
+
+TEST(GlobalAllocModelTest, UnreachablePostBarrierBlockSkippedInGlobalConflicts) {
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-G0", "-mips2"};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(prof));
+
+  auto build = [&](bool b1_reachable) -> GlobalAllocModel {
+    RtlControlFlowGraph cfg;
+    cfg.sideband.max_regno = 82;
+    cfg.sideband.frame_pointer_needed = false;
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    if (b1_reachable) {
+      b0.AddPatternOnly(
+          "(set (pc) (if_then_else (ne:SI (reg:SI 5 a1) (const_int 0)) (label_ref L0) (pc)))");
+      b0.successors = {1, 2};
+    } else {
+      b0.AddPatternOnly("(set (pc) (label_ref L1))");
+      b0.successors = {2};
+    }
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.AddPatternOnly("(set (reg:SI 2 v0) (const_int 99))");
+    b1.AddPatternOnly(
+        "(set (mem:SI (symbol_ref:SI (\"g_sink\"))) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b1.successors = {2};
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 80) (const_int 2))) "
+        "(expr_list:REG_DEAD (reg:SI 80) (nil))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(
+        &live_cfg, prof,
+        {.reload_completed = false, .update_reg_notes = false, .include_call_reg_notes = true});
+    cfg.sideband.basic_block_live_at_start = live_cfg.sideband.basic_block_live_at_start;
+    cfg.sideband.reg_n_refs = live_cfg.sideband.reg_n_refs;
+    cfg.sideband.reg_live_length = live_cfg.sideband.reg_live_length;
+    const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, live_cfg, mips_cfg);
+    return BuildGlobalAllocModel(cfg, live_cfg, RtlControlFlowGraph{}, mips_cfg,
+                                 summary.pseudo_summaries, summary.pseudo_modes,
+                                 summary.float_pseudo_reg_classes, summary.scratch_hard_regs);
+  };
+
+  // Positive: unreachable `B1` (post-barrier dead block skipped by
+  // `flow.c:425-645` `find_basic_blocks`) does NOT conflict `2 v0` with `r80`.
+  const GlobalAllocModel unreach_m = build(/*b1_reachable=*/false);
+  ASSERT_GE(unreach_m.reg_allocno[80], 0);
+  EXPECT_FALSE(unreach_m.base_hard_reg_conflicts[unreach_m.reg_allocno[80]].TestBit(2));
+
+  // Negative: once `B1` is reachable from `B0`, its `2 v0` store conflicts with
+  // live-across `r80`, forcing `r80` off `2 v0`.
+  const GlobalAllocModel reach_m = build(/*b1_reachable=*/true);
+  ASSERT_GE(reach_m.reg_allocno[80], 0);
+  EXPECT_TRUE(reach_m.base_hard_reg_conflicts[reach_m.reg_allocno[80]].TestBit(2));
+}
+
+TEST(GlobalAllocModelTest, SwitchTablejumpRegLabelAndUnreachableRegsEverLive) {
+  CompilationProfile prof;
+  prof.optimize_level = 2;
+  prof.c_flags = {"-O2", "-G0", "-mips2"};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(prof));
+
+  auto build = [&](bool b2_reachable) -> GlobalAllocModel {
+    RtlControlFlowGraph cfg;
+    cfg.sideband.max_regno = 82;
+    cfg.sideband.frame_pointer_needed = false;
+
+    // `B0` ends with a tablejump whose canonical label is `L0` (non-block
+    // sentinel in `SynchronizeCanonicalLabels`), while `B1` is `L1` and `B2`
+    // is `L2`. `B0` carries `(REG_LABEL (label_ref L0))` referring to the jump
+    // table itself — it must NOT falsely mark unreachable `B2` reachable.
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 81) (label_ref:SI L0)) (expr_list:REG_LABEL (label_ref L0) (nil))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (pc) (reg:SI 81)) (use (label_ref L0)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 81) (nil))");
+    b0.addr_vec_targets = b2_reachable ? std::vector<size_t>{1, 2} : std::vector<size_t>{1};
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 80) (const_int 2))) "
+        "(expr_list:REG_DEAD (reg:SI 80) (nil))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.AddPatternOnly("(set (reg:SI 16 s0) (const_int 7))");
+    b2.AddPatternOnly(
+        "(set (reg:SI 2 v0) (reg:SI 16 s0)) (expr_list:REG_DEAD (reg:SI 16 s0) (nil))");
+    b2.AddPatternOnly(
+        "(set (mem:SI (symbol_ref:SI (\"g_sink\"))) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b2.successors = {1};
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    RtlControlFlowGraph live_cfg = cfg;
+    ReconstructRtlLiveness(
+        &live_cfg, prof,
+        {.reload_completed = false, .update_reg_notes = false, .include_call_reg_notes = true});
+    cfg.sideband.basic_block_live_at_start = live_cfg.sideband.basic_block_live_at_start;
+    cfg.sideband.reg_n_refs = live_cfg.sideband.reg_n_refs;
+    cfg.sideband.reg_live_length = live_cfg.sideband.reg_live_length;
+    const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, live_cfg, mips_cfg);
+    return BuildGlobalAllocModel(cfg, live_cfg, RtlControlFlowGraph{}, mips_cfg,
+                                 summary.pseudo_summaries, summary.pseudo_modes,
+                                 summary.float_pseudo_reg_classes, summary.scratch_hard_regs);
+  };
+
+  // Positive: switch tablejump `REG_LABEL (label_ref L0)` maps to sentinel
+  // (NOT `B1`/`B2`), so unreachable `B2` neither conflicts `2 v0` with `r80`
+  // nor pollutes `regs_ever_live` / `base_regs_used_so_far` with `16 s0`.
+  const GlobalAllocModel unreach_m = build(/*b2_reachable=*/false);
+  ASSERT_GE(unreach_m.reg_allocno[80], 0);
+  EXPECT_FALSE(unreach_m.base_hard_reg_conflicts[unreach_m.reg_allocno[80]].TestBit(2));
+  EXPECT_FALSE(unreach_m.base_regs_used_so_far.TestBit(16));
+  EXPECT_FALSE(unreach_m.bad_spill_regs.TestBit(16));
+
+  // Negative: when `B2` IS a reachable switch target, `16 s0` enters
+  // `regs_ever_live` / `base_regs_used_so_far` and `2 v0` conflicts with `r80`.
+  const GlobalAllocModel reach_m = build(/*b2_reachable=*/true);
+  ASSERT_GE(reach_m.reg_allocno[80], 0);
+  EXPECT_TRUE(reach_m.base_hard_reg_conflicts[reach_m.reg_allocno[80]].TestBit(2));
+  EXPECT_TRUE(reach_m.base_regs_used_so_far.TestBit(16));
+  EXPECT_TRUE(reach_m.bad_spill_regs.TestBit(16));
+}
+
+TEST(GlobalAllocModelUnitTest, ExpandPreferencesUsesOutInsnsRegDeadNotes) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(o2_prof));
+
+  auto build = [&](bool out_has_reg_dead) -> GlobalAllocModel {
+    RtlControlFlowGraph out_cfg;
+    out_cfg.pass = RtlPassKind::kLreg;
+    out_cfg.sideband.max_regno = 74;
+    out_cfg.sideband.reg_n_refs[72] = 2;
+    out_cfg.sideband.reg_n_refs[73] = 2;
+    out_cfg.sideband.reg_live_length[72] = 4;
+    out_cfg.sideband.reg_live_length[73] = 4;
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly(out_has_reg_dead
+                          ? "(set (reg:SI 73) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))"
+                          : "(set (reg:SI 73) (reg:SI 72))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73)) (expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    out_cfg.rpo_blocks = {std::move(b0)};
+
+    // `liveness_cfg` intentionally omits `REG_DEAD (reg:SI 72)` on insn 1 to
+    // verify `FinalizeEliminableAndExpandPreferences` reads `pblk.out_insns`
+    // (`global.c:781-824`), not `pblk.live_insns`.
+    RtlControlFlowGraph live_cfg = out_cfg;
+    live_cfg.rpo_blocks[0].instructions[1] = "(set (reg:SI 73) (reg:SI 72))";
+    live_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(out_cfg, live_cfg, mips_cfg);
+    return BuildGlobalAllocModel(out_cfg, live_cfg, RtlControlFlowGraph{}, mips_cfg,
+                                 summary.pseudo_summaries, summary.pseudo_modes,
+                                 summary.float_pseudo_reg_classes, summary.scratch_hard_regs);
+  };
+
+  // Positive: `REG_DEAD (reg:SI 72)` on `out_insns[1]` links `r72` and `r73`
+  // via `expand_preferences`, propagating `4 a0` copy-preference to `r73` and
+  // `2 v0` copy-preference to `r72`.
+  const GlobalAllocModel pos = build(/*out_has_reg_dead=*/true);
+  ASSERT_GE(pos.reg_allocno[72], 0);
+  ASSERT_GE(pos.reg_allocno[73], 0);
+  EXPECT_TRUE(pos.base_hard_reg_preferences[pos.reg_allocno[73]].TestBit(4));
+  EXPECT_TRUE(pos.base_hard_reg_preferences[pos.reg_allocno[72]].TestBit(2));
+
+  // Negative: without `REG_DEAD (reg:SI 72)` on `out_insns[1]`, `r72` and `r73`
+  // conflict and `expand_preferences` MUST NOT cross-propagate preferences.
+  const GlobalAllocModel neg = build(/*out_has_reg_dead=*/false);
+  ASSERT_GE(neg.reg_allocno[72], 0);
+  ASSERT_GE(neg.reg_allocno[73], 0);
+  EXPECT_FALSE(neg.base_hard_reg_preferences[neg.reg_allocno[73]].TestBit(4));
+  EXPECT_FALSE(neg.base_hard_reg_preferences[neg.reg_allocno[72]].TestBit(2));
+}
+
+TEST(GlobalAllocModelUnitTest, GrReloadSpillOrderUsesAllocnoNRefsOverStaleRegNRefs) {
+  auto build_model = [](int r72_allocno_refs, int r73_allocno_refs) {
+    MipsTargetConfig cfg;
+    GlobalAllocModel m;
+    m.mips_cfg = cfg;
+    m.max_regno = 75;
+    m.max_allocno = 3;
+    m.num_blocks = 1;
+    m.reg_allocno.assign(75, -1);
+    m.reg_allocno[72] = 0;
+    m.reg_allocno[73] = 1;
+    m.reg_allocno[74] = 2;
+    m.local_reg_renumber.assign(75, -1);
+    m.pseudo_modes.assign(75, {RtlMachineMode::kSi, ""});
+    m.allocno_reg = {72, 73, 74};
+    m.allocno_size = {1, 1, 1};
+    m.allocno_calls_crossed = {0, 0, 0};
+    m.allocno_n_refs = {r72_allocno_refs, r73_allocno_refs, 5};
+    // Intentionally set `m.reg_n_refs` opposite to `allocno_n_refs` to verify
+    // `SimulateGlobalReloadMdAndGrSpills` consults updated `allocno_n_refs`.
+    m.reg_n_refs.assign(75, 0);
+    m.reg_n_refs[72] = 100;
+    m.reg_n_refs[73] = 1;
+    m.reg_n_refs[74] = 5;
+    m.allocno_live_length = {10, 10, 10};
+    m.allocno_single_block = {0, 0, 0};
+    m.pref_class = {MipsRegClass::kGrRegs, MipsRegClass::kGrRegs, MipsRegClass::kHiReg};
+    m.alt_class = {MipsRegClass::kNoRegs, MipsRegClass::kNoRegs, MipsRegClass::kNoRegs};
+    m.target_reg_renumber.assign(75, -1);
+    m.target_hr = {-1, -1, -1};
+    m.fixed_regs = FixedRegSet(cfg);
+    m.call_fixed_regs = CallFixedRegSet(cfg);
+    m.call_used_regs = CallUsedRegSet(cfg);
+    m.no_global_alloc_regs = EliminableRegSet();
+    // Leave only GPRs `$2 v0` and `$3 v1` available as reload spill candidates
+    // so the 2 allocnos occupy `$2` and `$3` and `r74` in `$hi` (`64`) forces
+    // 1 `GR_REGS` reload spill selecting the lower `allocno_n_refs` register.
+    m.bad_spill_regs = m.fixed_regs;
+    HardRegSet gr_block;
+    for (int r = 4; r < 32; ++r) {
+      m.bad_spill_regs.SetBit(r);
+      gr_block.SetBit(r);
+    }
+    m.base_regs_used_so_far = m.call_used_regs;
+    m.base_local_reg_n_refs.assign(kFirstPseudoRegister, 0);
+    m.base_local_reg_live_length.assign(kFirstPseudoRegister, 0);
+    m.base_hard_reg_conflicts = {gr_block, gr_block, {}};
+    m.base_hard_reg_preferences.assign(3, {});
+    m.base_hard_reg_copy_preferences.assign(3, {});
+    m.base_hard_reg_full_preferences.assign(3, {});
+    m.allocno_md_clobber_blocks.assign(3, {});
+    m.block_md_pseudos.assign(1, {});
+    m.block_hard_md_needs.assign(1, {});
+    m.conflicts.assign(9, 0);
+    m.conflicts[0 * 3 + 1] = 1;
+    m.conflicts[1 * 3 + 0] = 1;
+    m.sym_conflict_neighbors = {{1}, {0}, {}};
+    HardRegSet mode_ok;
+    for (int r = 0; r < kFirstPseudoRegister; ++r) {
+      if (HardRegnoModeOk(r, {RtlMachineMode::kSi, ""}, cfg)) mode_ok.SetBit(r);
+    }
+    m.allocno_mode_ok = {mode_ok, mode_ok, mode_ok};
+    m.allocno_uniform_nregs_1 = {1, 1, 1};
+    m.has_any_md_activity = true;
+    m.non_move_read_pseudo_groups = {{74}};
+    return m;
+  };
+
+  // Positive: `r72` (`$2 v0`, `allocno_n_refs = 2 < 20`) is spilled despite
+  // stale `reg_n_refs[72] = 100`, while `r73` keeps `$3 v1`.
+  {
+    const GlobalAllocModel m = build_model(/*r72_allocno_refs=*/2, /*r73_allocno_refs=*/20);
+    const SimResult res = SimulateGlobalAlloc(m, {0, 1, 2}, /*simulate_reload_spills=*/true);
+    EXPECT_EQ(res.allocno_hr[0], -1);
+    EXPECT_EQ(res.allocno_hr[1], 3);
+  }
+  // Negative: swapping `allocno_n_refs` (`20 > 2`) spills `r73` (`$3 v1`)
+  // instead and preserves `r72` in `$2 v0`.
+  {
+    const GlobalAllocModel m = build_model(/*r72_allocno_refs=*/20, /*r73_allocno_refs=*/2);
+    const SimResult res = SimulateGlobalAlloc(m, {0, 1, 2}, /*simulate_reload_spills=*/true);
+    EXPECT_EQ(res.allocno_hr[0], 2);
+    EXPECT_EQ(res.allocno_hr[1], -1);
+  }
 }
 
 }  // namespace

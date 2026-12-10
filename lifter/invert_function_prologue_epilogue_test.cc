@@ -471,6 +471,67 @@ TEST(InvertFunctionPrologueEpilogueTest, ExtractFunctionPrologueEpilogueStreamTe
   }
 }
 
+TEST(InvertFunctionPrologueEpilogueTest, LargeFrameLeafFpOnlyT5SaveRestorePositiveAndNegative) {
+  // Positive (`config/mips/mips.c:4746-4765`): large-frame leaf function with
+  // `mask == 0 && fmask != 0` sets up `$t5` (`$13 = $12 + $sp`) immediately
+  // before FPR-only saves/restores. Verify both direct prologue/epilogue
+  // inversion and stream extraction.
+  {
+    const std::string asm_text =
+        "\t.frame\t$sp,36064,$31\t\t# vars= 36048, regs= 0/2, args= 0, extra= 0\n"
+        "\t.mask\t0x00000000,0\n"
+        "\t.fmask\t0x00f00000,-4\n"
+        "\tli\t$12,36064\n"
+        "\tsubu\t$sp,$sp,$12\n"
+        "\taddu\t$13,$12,$sp\n"
+        "\ts.d\t$f22,-8($13)\n"
+        "\ts.d\t$f20,-16($13)\n"
+        "\tli\t$12,36064\n"
+        "\taddu\t$13,$12,$sp\n"
+        "\tl.d\t$f22,-8($13)\n"
+        "\tl.d\t$f20,-16($13)\n"
+        "\taddu\t$sp,$sp,$12\n"
+        "\tj\t$31\n";
+    const PrologueEpilogueFrameSpec spec = InvertFunctionPrologueEpilogue(asm_text);
+    EXPECT_EQ(spec.var_size, 36048);
+    EXPECT_EQ(spec.saved_gpr_mask, 0u);
+    EXPECT_EQ(spec.saved_fpr_mask, 0x00f00000u);
+  }
+  {
+    std::vector<std::string> asm_lines = {
+        "li $12,36064",      "subu $29,$29,$12",    "addu $13,$12,$29", "s.d $f22,-8($13)",
+        "s.d $f20,-16($13)", "add.d $f0,$f20,$f22", "li $12,36064",     "addu $13,$12,$29",
+        "l.d $f22,-8($13)",  "l.d $f20,-16($13)",   "addu $29,$29,$12", "jr $31",
+    };
+    RtlSidebandState sb;
+    ExtractFunctionPrologueEpilogue(&asm_lines, &sb);
+    EXPECT_TRUE(sb.saved_gpr_regnos.empty());
+    EXPECT_EQ(sb.saved_fpr_regnos, (std::vector<int>{52, 53, 54, 55}));
+    EXPECT_EQ(sb.outgoing_args_size, 0);
+    EXPECT_EQ(sb.frame_size_bytes, 36048);
+    EXPECT_FALSE(sb.frame_pointer_needed);
+    ASSERT_EQ(asm_lines.size(), 6u);
+    EXPECT_EQ(asm_lines.back(), "add.d $f0,$f20,$f22");
+  }
+
+  // Negative: dangling `addu $13,$12,$sp` with zero GPR and zero FPR saves
+  // (`mask == 0 && fmask == 0`) must be rejected by `InvertFunctionPrologueEpilogue`.
+  {
+    const std::string bad_asm =
+        "\t.frame\t$sp,36064,$31\t\t# vars= 36064, regs= 0/0, args= 0, extra= 0\n"
+        "\t.mask\t0x00000000,0\n"
+        "\t.fmask\t0x00000000,0\n"
+        "\tli\t$12,36064\n"
+        "\tsubu\t$sp,$sp,$12\n"
+        "\taddu\t$13,$12,$sp\n"
+        "\tli\t$12,36064\n"
+        "\taddu\t$sp,$sp,$12\n"
+        "\tj\t$31\n";
+    const PrologueEpilogueFrameSpec spec = InvertFunctionPrologueEpilogue(bad_asm);
+    EXPECT_LT(spec.var_size, 0);
+  }
+}
+
 class InvertFunctionPrologueEpilogueRoundTripCorpusTest
     : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:

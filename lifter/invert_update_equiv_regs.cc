@@ -603,11 +603,8 @@ bool StoreInvalidatesEquivMem(const RtlExpr& raw_pattern, const absl::btree_set<
         }
       }
     }
-    if (d->op == RtlOp::kMem &&
-        sched_model::TrueDependence(*d, equiv_mem, alias_facts, sched_model::Phase::kSched1)) {
-      return true;
-    }
-    return false;
+    return d->op == RtlOp::kMem &&
+           sched_model::TrueDependence(*d, equiv_mem, alias_facts, sched_model::Phase::kSched1);
   };
 
   if ((pattern.op == RtlOp::kSet || pattern.op == RtlOp::kClobber) && !pattern.children.empty()) {
@@ -924,6 +921,32 @@ bool IsEquivMemInvariantAlongCfgPath(size_t b_use, size_t use_insn_idx,
 // Verifies `mips.md` `validate_replace_rtx` operand legality (`local-alloc.c:1104-1105`,
 // `config/mips/mips.h:1456` `INDEX_REG_CLASS NO_REGS`, `config/mips/mips.md:3294-3505`)
 // and `pointer_regnos` compatibility for replacing `node` back with `(reg regno)`.
+// Returns true iff `node` is one of GCC's canonical pointer-shared
+// `const_tiny_rtx[0..2]` FP singletons (`0.0`, `1.0`, `2.0` with
+// `CONST_DOUBLE_MEM == cc0_rtx`; `emit-rtl.c:3339-3360`). Per
+// `rtlanal.c:933, 963-964`, `rtx_equal_p` returns 0 for `CONST_DOUBLE` unless
+// `x == y` (pointer identity), so `local-alloc.c:1079-1082` can only match
+// `rtx_equal_p(XEXP(note, 0), SET_SRC(set))` on independently parsed
+// `SET_SRC` / `REG_EQUAL` trees for canonical `const_tiny_rtx` singletons.
+bool IsConstTinyDouble(const RtlExpr& node) {
+  if (node.op != RtlOp::kConstDouble) {
+    return false;
+  }
+  if (node.mode != RtlMachineMode::kSf && node.mode != RtlMachineMode::kDf) {
+    return false;
+  }
+  if (node.children.empty() || node.children[0].op != RtlOp::kCc0) {
+    return false;
+  }
+  if (node.extra_ints.size() != 2 || node.extra_ints[0] != 0) {
+    return false;
+  }
+  // IEEE-754 little-endian host high words for 0.0, 1.0, and 2.0 (`dconst0`,
+  // `dconst1`, `dconst2` at `emit-rtl.c:3339-3359`).
+  return node.extra_ints[1] == 0 || node.extra_ints[1] == 1072693248 ||
+         node.extra_ints[1] == 1073741824;
+}
+
 bool IsLegalMipsEquivReplacement(RtlOp parent_op, size_t child_idx, const RtlExpr* parent_node,
                                  const RtlExpr& node, bool inside_mem_addr, bool is_ptr) {
   if (!inside_mem_addr && node.op == RtlOp::kMem) {
@@ -966,6 +989,9 @@ bool IsLegalMipsEquivReplacement(RtlOp parent_op, size_t child_idx, const RtlExp
     if (is_ptr && node.op == RtlOp::kConstDouble) {
       return false;
     }
+    if (node.op == RtlOp::kConstDouble && !IsConstTinyDouble(node)) {
+      return false;
+    }
     // MIPS `mov*` stores from immediate only accept zero
     // (`config/mips/mips.md:3296, 3455-3456, 3504-3505`).
     if (!inside_mem_addr && parent_op == RtlOp::kSet && child_idx == 1 && parent_node != nullptr &&
@@ -974,9 +1000,7 @@ bool IsLegalMipsEquivReplacement(RtlOp parent_op, size_t child_idx, const RtlExp
         return node.int_val == 0;
       }
       if (node.op == RtlOp::kConstDouble) {
-        return !node.extra_ints.empty() &&
-               std::all_of(node.extra_ints.begin(), node.extra_ints.end(),
-                           [](int64_t w) { return w == 0; });
+        return node.extra_ints[0] == 0 && node.extra_ints[1] == 0;
       }
       return false;
     }
@@ -1085,7 +1109,7 @@ bool ShiftLabelRefsByOne(RtlExpr* expr) {
     if (tok->size() < 2 || (*tok)[0] != 'L') {
       return false;
     }
-    const std::string_view suffix = std::string_view(*tok).substr(1);
+    const std::string_view suffix = std::string_view{*tok}.substr(1);
     int old_idx = -1;
     for (char ch : suffix) {
       if (ch < '0' || ch > '9') {
@@ -1545,7 +1569,8 @@ void ReverseOptimizeRegCopy2(RtlControlFlowGraph* out,
                              std::vector<std::vector<RtlPatternAndNotes>>* block_asts,
                              const std::vector<std::vector<int>>& loop_depths,
                              const absl::btree_map<int, int>& ast_reg_occurrences,
-                             int max_seen_regno) {
+                             int max_seen_regno,
+                             absl::btree_set<std::pair<size_t, size_t>>* restored_copy2_insns) {
   std::vector<int> candidate_dregnos;
   for (const auto& [regno, n_sets] : out->sideband.reg_n_sets) {
     if (regno < kMipsFirstPseudoRegister || n_sets < 1 || ast_reg_occurrences.contains(regno)) {
@@ -1726,6 +1751,10 @@ void ReverseOptimizeRegCopy2(RtlControlFlowGraph* out,
         out->sideband.reg_live_length[chosen_dregno] = static_cast<int>(pp - ii);
       }
       out->sideband.max_regno = std::max(out->sideband.max_regno, chosen_dregno + 1);
+      if (restored_copy2_insns != nullptr) {
+        restored_copy2_insns->insert({b, ii});
+        restored_copy2_insns->insert({b, pp});
+      }
       ii = pp;
     }
   }
@@ -2380,7 +2409,8 @@ void ReverseOptimizeRegCopy1(
     const std::vector<std::vector<int>>& loop_depths,
     const absl::btree_set<int>& pseudos_with_equiv_note,
     const absl::btree_map<int, std::vector<StrippedMemEquiv>>& stripped_mem_equivs,
-    const sched_model::RegFacts& alias_facts, const CompilationProfile& profile, bool runs_sched1) {
+    const sched_model::RegFacts& alias_facts, const CompilationProfile& profile, bool runs_sched1,
+    const absl::btree_set<std::pair<size_t, size_t>>& restored_copy2_insns) {
   Sched1AchievabilityState sched1_state;
   for (size_t b = 0; b < block_asts->size(); ++b) {
     auto& asts = (*block_asts)[b];
@@ -2391,6 +2421,13 @@ void ReverseOptimizeRegCopy1(
     // Scan in reverse order so chained `optimize_reg_copy_1` propagations undo
     // in exact reverse execution order.
     for (size_t ii = asts.size() - 1; ii-- > 0;) {
+      // Mirrors `local-alloc.c:711, 874-936, 1004-1016`: once
+      // `optimize_reg_copy_2` turns the opening and closing copies of a span
+      // into self-copies `(set src src)`, `optimize_reg_copy_1` never runs on
+      // them, so Pass 3b must not strip `REG_DEAD` off restored `copy_2` ends.
+      if (restored_copy2_insns.contains({b, ii})) {
+        continue;
+      }
       const RtlExpr* copy_set = FindSingleSet(asts[ii].pattern);
       if (copy_set == nullptr) {
         continue;
@@ -2771,8 +2808,10 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
   }
 
   // Pass 3a: Reverse `optimize_reg_copy_2` self-copy pairs (`local-alloc.c:874-936`).
+  absl::btree_set<std::pair<size_t, size_t>> restored_copy2_insns;
   if (flags.flag_expensive_optimizations) {
-    ReverseOptimizeRegCopy2(&out, &block_asts, loop_depths, ast_reg_occurrences, max_seen_regno);
+    ReverseOptimizeRegCopy2(&out, &block_asts, loop_depths, ast_reg_occurrences, max_seen_regno,
+                            &restored_copy2_insns);
   }
 
   // Pass 3b: Reverse `optimize_reg_copy_1` propagations (`local-alloc.c:700-857`).
@@ -2781,7 +2820,7 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
         BuildAliasRegFacts(out, block_asts, ast_def_counts);
     ReverseOptimizeRegCopy1(&out, &block_asts, loop_depths, regnos_to_halve_live_length,
                             stripped_mem_equivs, post_strip_alias_facts, profile,
-                            flags.RunsSched1());
+                            flags.RunsSched1(), restored_copy2_insns);
   }
 
   // Pass 4: Halve `sideband.reg_live_length` entries doubled at `local-alloc.c:1058-1064`.

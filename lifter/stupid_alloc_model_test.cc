@@ -166,5 +166,367 @@ TEST(StupidAllocModelTest, SolveO0ScopesOnModelRecoversObeyRegdeclsScopeAndRejec
   EXPECT_FALSE(conflict_solved.scope_kinds.contains(72));
 }
 
+TEST(StupidAllocModelTest, WrapO0SingleBlockDiSubregsHandlesRmwAndNoConflictPositiveAndNegative) {
+  // Positive 1 (`final.c:1933`): RMW `DImode` arithmetic def `(plus:DI v0 v0 a2)`
+  // followed by single-block `SI` subword reads of `$v0` and `$v1` wraps both
+  // subword reads in `(subreg:SI (reg:DI 2 v0) 0/1)`.
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(parallel[ (set (reg:DI 2 v0) (plus:DI (reg:DI 2 v0) (reg:DI 6 a2))) "
+                    "(clobber (reg:SI 8 t0)) ] )"),
+        MustParsePn("(parallel[ (set (reg:DI 64 hi) (mult:DI (zero_extend:DI (reg:SI 3 v1)) "
+                    "(zero_extend:DI (reg:SI 5 a1)))) (clobber (reg:SI 66 accum)) ] )"),
+        MustParsePn("(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 2 v0) (reg:SI 5 a1))) "
+                    "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )"),
+    }};
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &blocks);
+    EXPECT_NE(blocks[0][1].ToGccPrintRtlString().find("(subreg:SI (reg:DI 2 v0) 1)"),
+              std::string::npos)
+        << blocks[0][1].ToGccPrintRtlString();
+    EXPECT_NE(blocks[0][2].ToGccPrintRtlString().find("(subreg:SI (reg:DI 2 v0) 0)"),
+              std::string::npos)
+        << blocks[0][2].ToGccPrintRtlString();
+  }
+
+  // Positive 2 (`optabs.c:2485-2525`): `no_conflict` trailing self-move
+  // `(set (reg:DI 10 t2) (reg:DI 10 t2))` preceded by `(clobber (reg:DI 10 t2))`
+  // wraps subsequent `SI` subword reads of `$t2`/`$t3`.
+  auto build_self_move_block = [](bool with_clobber) {
+    std::vector<RtlPatternAndNotes> blk;
+    if (with_clobber) {
+      blk.push_back(MustParsePn("(clobber (reg:DI 10 t2))"));
+    }
+    blk.push_back(MustParsePn("(set (subreg:SI (reg:DI 10 t2) 1) (reg:SI 4 a0))"));
+    blk.push_back(MustParsePn("(set (subreg:SI (reg:DI 10 t2) 0) (const_int 0))"));
+    blk.push_back(MustParsePn("(set (reg:DI 10 t2) (reg:DI 10 t2))"));
+    blk.push_back(
+        MustParsePn("(parallel[ (set (reg:DI 64 hi) (mult:DI (zero_extend:DI (reg:SI 11 t3)) "
+                    "(zero_extend:DI (reg:SI 5 a1)))) (clobber (reg:SI 66 accum)) ] )"));
+    blk.push_back(
+        MustParsePn("(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 10 t2) "
+                    "(reg:SI 5 a1))) (clobber (reg:SI 64 hi)) "
+                    "(clobber (reg:SI 66 accum)) ] )"));
+    return std::vector<std::vector<RtlPatternAndNotes>>{std::move(blk)};
+  };
+  {
+    auto pos = build_self_move_block(/*with_clobber=*/true);
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &pos);
+    EXPECT_NE(pos[0][4].ToGccPrintRtlString().find("(subreg:SI (reg:DI 10 t2) 1)"),
+              std::string::npos)
+        << pos[0][4].ToGccPrintRtlString();
+    EXPECT_NE(pos[0][5].ToGccPrintRtlString().find("(subreg:SI (reg:DI 10 t2) 0)"),
+              std::string::npos)
+        << pos[0][5].ToGccPrintRtlString();
+  }
+
+  // Negative contrast: bare `(set (reg:DI 10 t2) (reg:DI 10 t2))` without a
+  // preceding `(clobber (reg:DI 10 t2))` must NOT wrap subsequent `SI` reads.
+  {
+    auto neg = build_self_move_block(/*with_clobber=*/false);
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &neg);
+    EXPECT_EQ(neg[0][3].ToGccPrintRtlString().find("subreg:SI"), std::string::npos)
+        << neg[0][3].ToGccPrintRtlString();
+    EXPECT_EQ(neg[0][4].ToGccPrintRtlString().find("subreg:SI"), std::string::npos)
+        << neg[0][4].ToGccPrintRtlString();
+  }
+
+  // Positive 3 / Negative 2 (`optabs.c:1146`): `DI` def -> `SI` subword write ->
+  // trailing `(set (reg:DI 4 a0) (reg:DI 4 a0))` wraps the `SI` subword write
+  // when followed by a genuine `(reg:DI 4 a0)` read, but rejects wrapping when
+  // an unkilled narrow subword (`QI`/`HI`) read follows the self-move.
+  auto build_muldi3_self_move_writes = [](bool narrow_qi_read_after) {
+    return std::vector<std::vector<RtlPatternAndNotes>>{{
+        MustParsePn("(set (reg:DI 4 a0) (reg:DI 64 hi))"),
+        MustParsePn("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (reg:SI 9 t1)))"),
+        MustParsePn("(set (reg:DI 4 a0) (reg:DI 4 a0))"),
+        MustParsePn(narrow_qi_read_after
+                        ? "(set (mem:QI (reg:SI 30 $fp)) (reg:QI 4 a0))"
+                        : "(parallel[ (set (reg:DI 2 v0) (plus:DI (reg:DI 2 v0) (reg:DI 4 a0))) "
+                          "(clobber (reg:SI 6 a2)) ] )"),
+    }};
+  };
+  {
+    auto pos = build_muldi3_self_move_writes(/*narrow_qi_read_after=*/false);
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &pos);
+    EXPECT_NE(pos[0][1].ToGccPrintRtlString().find("(subreg:SI (reg:DI 4 a0) 0)"),
+              std::string::npos)
+        << pos[0][1].ToGccPrintRtlString();
+  }
+  {
+    auto neg = build_muldi3_self_move_writes(/*narrow_qi_read_after=*/true);
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &neg);
+    EXPECT_EQ(neg[0][1].ToGccPrintRtlString().find("subreg:SI"), std::string::npos)
+        << neg[0][1].ToGccPrintRtlString();
+  }
+}
+
+TEST(StupidAllocModelTest, WrapO0SingleBlockDiSubregsSingleWordReadPositiveAndNegative) {
+  // Mirrors `final.c:1933, 2095-2107` (`alter_subreg`): a single-block computed
+  // `(reg:DI 4 a0)` def whose sole consumer reads word 1 `(reg:SI 5 a1)` wraps
+  // `(reg:SI 5 a1)` in `(subreg:SI (reg:DI 4 a0) 1)` when all non-overwritten
+  // words of `{4, 5}` are explicitly killed in the block (positive 1: explicit
+  // overwrites; positive 2: call clobber on caller-saved `a0`/`a1`).
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(parallel[ (set (reg:DI 4 a0) (ashiftrt:DI (reg:DI 6 a2) (const_int 32))) "
+                    "(clobber (reg:SI 8 t0)) ] )"),
+        MustParsePn("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))"),
+        MustParsePn("(set (reg:SI 4 a0) (const_int 0))"),
+        MustParsePn("(set (reg:SI 5 a1) (const_int 0))"),
+    }};
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &blocks);
+    EXPECT_NE(blocks[0][1].ToGccPrintRtlString().find("(subreg:SI (reg:DI 4 a0) 1)"),
+              std::string::npos)
+        << blocks[0][1].ToGccPrintRtlString();
+  }
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(parallel[ (set (reg:DI 4 a0) (ashiftrt:DI (reg:DI 6 a2) (const_int 32))) "
+                    "(clobber (reg:SI 8 t0)) ] )"),
+        MustParsePn("(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (reg:SI 5 a1)))"),
+        MustParsePn("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                    "(const_int 16))) (clobber (reg:SI 31 ra)) ] )"),
+    }};
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &blocks);
+    EXPECT_NE(blocks[0][1].ToGccPrintRtlString().find("(subreg:SI (reg:DI 4 a0) 1)"),
+              std::string::npos)
+        << blocks[0][1].ToGccPrintRtlString();
+  }
+
+  // Negative 1: word 0 (`4 a0`) is NOT explicitly killed before block exit, so
+  // the single-word read of `5 a1` must NOT be wrapped.
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(parallel[ (set (reg:DI 4 a0) (ashiftrt:DI (reg:DI 6 a2) (const_int 32))) "
+                    "(clobber (reg:SI 8 t0)) ] )"),
+        MustParsePn("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))"),
+        MustParsePn("(set (reg:SI 5 a1) (const_int 0))"),
+    }};
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &blocks);
+    EXPECT_EQ(blocks[0][1].ToGccPrintRtlString().find("subreg:SI"), std::string::npos)
+        << blocks[0][1].ToGccPrintRtlString();
+  }
+
+  // Negative 2: a subsequent `CALL_INSN` reading word 0 (`4 a0`) via
+  // `call_fusage` proves `4 a0` is still live across the `5 a1` consumer, so
+  // Case C must NOT wrap `5 a1`.
+  {
+    RtlPatternAndNotes call_pn = MustParsePn(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    call_pn.has_explicit_call_fusage = true;
+    call_pn.call_fusage = {RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4))};
+    std::vector<std::vector<RtlPatternAndNotes>> fusage_blocks = {{
+        MustParsePn("(parallel[ (set (reg:DI 4 a0) (ashiftrt:DI (reg:DI 6 a2) (const_int 32))) "
+                    "(clobber (reg:SI 8 t0)) ] )"),
+        MustParsePn("(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (reg:SI 5 a1)))"),
+        std::move(call_pn),
+    }};
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &fusage_blocks);
+    EXPECT_EQ(fusage_blocks[0][1].ToGccPrintRtlString().find("subreg:SI"), std::string::npos)
+        << fusage_blocks[0][1].ToGccPrintRtlString();
+  }
+}
+
+TEST(StupidAllocModelTest, O0ReturnTailDiSubregWrapAndStolenHrB0LocalPromotion) {
+  // Part 1: `-O0` `expand_return` tail (`(use (reg/i ...))` + jump to
+  // `return_label`) kills non-return caller-saved words (positive), whereas a
+  // normal jump without a return `USE` leaves unkilled word 0 live (negative).
+  auto build_tail_blocks = [](bool with_return_use) {
+    std::vector<RtlPatternAndNotes> b0 = {
+        MustParsePn("(parallel[ (set (reg:DI 4 a0) (ashiftrt:DI (reg:DI 6 a2) (const_int 32))) "
+                    "(clobber (reg:SI 8 t0)) ] )"),
+        MustParsePn("(set (reg/i:SI 2 v0) (reg:SI 5 a1))"),
+    };
+    if (with_return_use) {
+      b0.push_back(MustParsePn("(use (reg/i:SI 2 v0))"));
+    }
+    b0.push_back(MustParsePn("(set (pc) (label_ref L1))"));
+    return std::vector<std::vector<RtlPatternAndNotes>>{std::move(b0)};
+  };
+  {
+    auto pos = build_tail_blocks(/*with_return_use=*/true);
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &pos);
+    EXPECT_NE(pos[0][1].ToGccPrintRtlString().find("(subreg:SI (reg:DI 4 a0) 1)"),
+              std::string::npos)
+        << pos[0][1].ToGccPrintRtlString();
+  }
+  {
+    auto neg = build_tail_blocks(/*with_return_use=*/false);
+    WrapO0SingleBlockDiSubregs(/*prologue_end=*/0, &neg);
+    EXPECT_EQ(neg[0][1].ToGccPrintRtlString().find("subreg:SI"), std::string::npos)
+        << neg[0][1].ToGccPrintRtlString();
+  }
+
+  // Part 2: `SolveO0ScopesOnModel` promotes a later-born pseudo `p72` even when
+  // `sim[72] == 16` already matches, because earlier disjoint `p73` (expecting
+  // `hr = 17`) stole `$16 s0` ahead of `p72`'s birth (`stupid.c:243-405`,
+  // `stmt.c:3498-3499`) -> promotes `p72` to `kB0Local` (positive), and emits
+  // no spurious promotion when both disjoint pseudos expect `16` (negative).
+  auto build_model = [](bool p73_expects_s1) {
+    TrialO0Model m;
+    m.blocks.resize(1);
+    m.orig_idx.resize(1);
+    const std::string call_str =
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )";
+    m.blocks[0] = {
+        MustParsePn("(set (reg:SI 73) (const_int 2))"),
+        MustParsePn(call_str),
+        MustParsePn("(set (mem:SI (symbol_ref:SI (\"g1\"))) (reg:SI 73))"),
+        MustParsePn("(set (reg:SI 72) (const_int 1))"),
+        MustParsePn(call_str),
+        MustParsePn("(set (mem:SI (symbol_ref:SI (\"g0\"))) (reg:SI 72))"),
+    };
+    for (size_t i = 0; i < m.blocks[0].size(); ++i) m.orig_idx[0].push_back(i);
+    m.reg_renumber = {{72, 16}, {73, p73_expects_s1 ? 17 : 16}};
+    m.pseudo_modes = {{72, RtlMachineMode::kSi}, {73, RtlMachineMode::kSi}};
+    return m;
+  };
+  {
+    const ScopeSolveResult pos =
+        SolveO0ScopesOnModel(/*gp64=*/false, /*fp64=*/false, build_model(true));
+    EXPECT_TRUE(pos.matched);
+    ASSERT_TRUE(pos.scope_kinds.contains(72));
+    EXPECT_EQ(pos.scope_kinds.at(72), O0ScopeKind::kB0Local);
+  }
+  {
+    const ScopeSolveResult neg =
+        SolveO0ScopesOnModel(/*gp64=*/false, /*fp64=*/false, build_model(false));
+    EXPECT_TRUE(neg.matched);
+    EXPECT_TRUE(neg.scope_kinds.empty());
+  }
+}
+
+TEST(StupidAllocModelTest, WrapO0MultiBlockDiSubregsPositiveAndNegative) {
+  // Mirrors `final.c:1933, 2095-2107` (`alter_subreg`) across multi-block
+  // 32-bit `DImode` comparison regions: B0 computes `(reg:DI 2 v0)` and reads
+  // word 0 `(reg:SI 2 v0)`, dominated fallthrough B1 reads word 1 `(reg:SI 3 v1)`,
+  // and join exit B2 kills `{2, 3}` (positive). When `gp64 == true` (negative 1)
+  // or when a word escapes live into join block B2 (negative 2), no wrapping occurs.
+  auto build_case = [](bool live_escape_to_join) {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[2].id = 2;
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePn("(parallel[ (set (reg:DI 2 v0) (neg:DI (reg:DI 8 t0))) "
+                        "(clobber (reg:SI 6 a2)) ] )"),
+            MustParsePn("(set (reg:SI 6 a2) (mem:SI (reg:SI 30 $fp)))"),
+            MustParsePn("(set (pc) (if_then_else (ne:SI (reg:SI 2 v0) (reg:SI 6 a2)) "
+                        "(label_ref L2) (pc)))"),
+        },
+        {
+            MustParsePn("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4))))"),
+            MustParsePn("(set (pc) (if_then_else (ne:SI (reg:SI 3 v1) (reg:SI 6 a2)) "
+                        "(label_ref L2) (pc)))"),
+        },
+        {
+            MustParsePn(live_escape_to_join ? "(set (reg/i:SI 2 v0) (reg:SI 3 v1))"
+                                            : "(set (reg/i:SI 2 v0) (const_int 0))"),
+            MustParsePn("(use (reg/i:SI 2 v0))"),
+        },
+    };
+    return std::make_pair(std::move(cfg), std::move(blocks));
+  };
+  {
+    auto [cfg, blocks] = build_case(/*live_escape_to_join=*/false);
+    WrapO0MultiBlockDiSubregs(cfg, /*prologue_end=*/0, /*gp64=*/false, /*fp64=*/false, &blocks);
+    EXPECT_NE(blocks[0][2].ToGccPrintRtlString().find("(subreg:SI (reg:DI 2 v0) 0)"),
+              std::string::npos)
+        << blocks[0][2].ToGccPrintRtlString();
+    EXPECT_NE(blocks[1][1].ToGccPrintRtlString().find("(subreg:SI (reg:DI 2 v0) 1)"),
+              std::string::npos)
+        << blocks[1][1].ToGccPrintRtlString();
+  }
+  {
+    auto [cfg, blocks] = build_case(/*live_escape_to_join=*/false);
+    WrapO0MultiBlockDiSubregs(cfg, /*prologue_end=*/0, /*gp64=*/true, /*fp64=*/false, &blocks);
+    EXPECT_EQ(blocks[0][2].ToGccPrintRtlString().find("subreg:SI"), std::string::npos);
+    EXPECT_EQ(blocks[1][1].ToGccPrintRtlString().find("subreg:SI"), std::string::npos);
+  }
+  {
+    auto [cfg, blocks] = build_case(/*live_escape_to_join=*/true);
+    WrapO0MultiBlockDiSubregs(cfg, /*prologue_end=*/0, /*gp64=*/false, /*fp64=*/false, &blocks);
+    EXPECT_EQ(blocks[0][2].ToGccPrintRtlString().find("subreg:SI"), std::string::npos);
+    EXPECT_EQ(blocks[1][1].ToGccPrintRtlString().find("subreg:SI"), std::string::npos);
+  }
+  {
+    // Negative 3: `B0` has an implicit function-entry edge, so a backedge from
+    // `B1` (defining `(reg:DI 4 a0)`) to `B0` must NOT treat `B0` as exclusively
+    // single-predecessor dominated by `B1` or wrap `B0`'s subword reads.
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2};
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].successors = {0};
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].successors = {1};
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePn("(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (reg:SI 5 a1)) "
+                        "(label_ref L2) (pc)))"),
+        },
+        {
+            MustParsePn("(parallel[ (set (reg:DI 4 a0) (neg:DI (reg:DI 8 t0))) "
+                        "(clobber (reg:SI 6 a2)) ] )"),
+        },
+        {
+            MustParsePn("(set (reg/i:SI 2 v0) (const_int 0))"),
+            MustParsePn("(use (reg/i:SI 2 v0))"),
+        },
+    };
+    WrapO0MultiBlockDiSubregs(cfg, /*prologue_end=*/0, /*gp64=*/false, /*fp64=*/false, &blocks);
+    EXPECT_EQ(blocks[0][0].ToGccPrintRtlString().find("subreg:SI"), std::string::npos)
+        << blocks[0][0].ToGccPrintRtlString();
+  }
+}
+
+TEST(StupidAllocModelTest, ReconstructsDeletedDeadSrcSelfMovePositiveAndNegative) {
+  // Mirrors `final.c:1800-1806`, `config/mips/mips.c:941-942` (`mips_move_1word`),
+  // and `stupid.c:479`: when `v0` is born >1 insn before an `ior:SI` where it
+  // dies, yet the `ior:SI` writes `v1` instead of reusing `v0`, reconstructing
+  // `(set (reg:SI 2 v0) (reg:SI 2 v0))` before `ior:SI` restores the exact
+  // `stupid.c` allocation (positive). When `ior:SI` already reuses `v0`, no
+  // self-move is inserted (negative).
+  auto run_case = [](int ior_dst_hr) {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    O0PrologueInfo pinfo;
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(set (reg:SI 2 v0) (mem:SI (reg:SI 30 $fp)))"),
+        MustParsePn("(set (reg:SI 3 v1) (zero_extend:SI (mem:QI (reg:SI 2 v0))))"),
+        MustParsePn("(set (reg:SI 2 v0) (ashift:SI (reg:SI 3 v1) (const_int 8)))"),
+        MustParsePn("(set (reg:SI 4 a0) (mem:SI (reg:SI 30 $fp)))"),
+        MustParsePn("(set (reg:SI 3 v1) (plus:SI (reg:SI 4 a0) (const_int 1)))"),
+        MustParsePn("(set (reg:SI 4 a0) (zero_extend:SI (mem:QI (reg:SI 3 v1))))"),
+        MustParsePn(ior_dst_hr == 3 ? "(set (reg:SI 3 v1) (ior:SI (reg:SI 2 v0) (reg:SI 4 a0)))"
+                                    : "(set (reg:SI 2 v0) (ior:SI (reg:SI 2 v0) (reg:SI 4 a0)))"),
+        MustParsePn(ior_dst_hr == 3 ? "(set (mem:HI (plus:SI (reg:SI 30 $fp) (const_int 20))) "
+                                      "(subreg:HI (reg:SI 3 v1) 0))"
+                                    : "(set (mem:HI (plus:SI (reg:SI 30 $fp) (const_int 20))) "
+                                      "(subreg:HI (reg:SI 2 v0) 0))"),
+        MustParsePn("(set (reg:SI 2 v0) (const_int 0))"),
+    }};
+    ReconstructO0ObeyRegdeclsScopeUses(cfg, pinfo, /*gp64=*/false, /*fp64=*/false, &blocks);
+    return blocks[0];
+  };
+  {
+    const auto pos = run_case(/*ior_dst_hr=*/3);
+    ASSERT_EQ(pos.size(), 10u);
+    EXPECT_EQ(pos[6].ToGccPrintRtlString(), "(set (reg:SI 2 v0) (reg:SI 2 v0))");
+  }
+  {
+    const auto neg = run_case(/*ior_dst_hr=*/2);
+    EXPECT_EQ(neg.size(), 9u);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

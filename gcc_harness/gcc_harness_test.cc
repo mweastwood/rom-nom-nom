@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,6 +16,10 @@
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gcc_harness/toy_subfunction_inverses.h"
 #include "gtest/gtest.h"
+
+extern "C" {
+extern char call_fixed_regs[];
+}  // extern "C"
 
 namespace rom_nom_nom::gcc_harness {
 namespace {
@@ -3518,6 +3523,74 @@ double df_arg_multiword_nsets(int a, int b, double x) {
   EXPECT_EQ(sched_cfg.sideband.reg_n_sets.at(7), flow_a3_n_sets);
 }
 
+TEST(GccHarnessTest, CombineWithoutLogLinksPreservesMultiWordHardRegNSetsAcrossRegScan) {
+  // Regression test for `toplev.c:2983-3034`, `flow.c:2035-2049`, and
+  // `regclass.c:1713, 1782-1791`: when `flow_analysis` has already run
+  // (`reg_n_deaths != nullptr`) and no `LOG_LINKS` are attached on the
+  // materialized insn stream (`!has_existing_log_links`), `RunCombineInstructions`
+  // and `ExecuteCombinePassGranular` must preserve `flow_analysis`'s exact
+  // multi-word hard-reg `reg_n_sets` across `reg_scan` before
+  // `CaptureExistingFlowState` snapshots `reg_n_sets`. Specifically, when `$a3`
+  // (reg 7) is written BOTH as the high/second word of `(reg:DF 6 a2)` and by
+  // an explicit `(set (reg:SI 7 a3) ...)`, `reg_scan` otherwise clobbers
+  // `reg_n_sets[7]` down to `1 (> 0)` and `RestoreExistingFlowState` overwrites
+  // `flow_analysis`'s exact count.
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  const std::vector<std::string> flags = {"-O2", "-mips2", "-mcpu=r4000", "-G", "0"};
+  const FunctionCompilationTrace trace = hooks.TraceForwardCompilation(
+      R"(
+extern int ext_mixed_df(int a, int b, double d);
+extern int ext_mixed_si4(int a, int b, int c, int d);
+int mixed_df_and_si_a3_nsets(int a, int b, double d, int c) {
+  int r1 = ext_mixed_df(a, b, d);
+  int r2 = ext_mixed_si4(r1, b, c, a ^ b);
+  return r1 + r2;
+}
+)",
+      "mixed_df_and_si_a3_nsets", flags, "preserve_nsets_without_log_links");
+  ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kFlow));
+  ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kCombine));
+  ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kSched));
+
+  const RtlControlFlowGraph& flow_cfg = trace.pass_snapshots.at(RtlPassKind::kFlow);
+  const RtlControlFlowGraph& combine_cfg = trace.pass_snapshots.at(RtlPassKind::kCombine);
+  ASSERT_TRUE(flow_cfg.sideband.reg_n_sets.contains(7));
+  const int flow_a3_n_sets = flow_cfg.sideband.reg_n_sets.at(7);
+  ASSERT_GE(flow_a3_n_sets, 2);
+
+  auto clear_log_links = [](Rtx head) {
+    for (Rtx insn = head; insn != nullptr; insn = insn->fld[2].rtx) {
+      if (insn->code == kInsn || insn->code == kJumpInsn || insn->code == kCallInsn) {
+        insn->fld[5].rtx = nullptr;
+      }
+    }
+  };
+
+  // 1. `RunCombineInstructions` with `!has_existing_log_links && reg_n_deaths != nullptr`.
+  ctx.BeginFunction("replay_run_combine_no_log_links");
+  hooks.ApplyCompilationProfile({.optimize_level = 2, .c_flags = flags});
+  Rtx head = ctx.MaterializeFromCfg(flow_cfg);
+  ASSERT_NE(head, nullptr);
+  clear_log_links(head);
+  hooks.RunCombineInstructions(head, flow_cfg.sideband.max_regno);
+  const RtlControlFlowGraph replayed_run =
+      ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kCombine);
+  ASSERT_TRUE(replayed_run.sideband.reg_n_sets.contains(7));
+  EXPECT_EQ(replayed_run.sideband.reg_n_sets.at(7), flow_a3_n_sets);
+  EXPECT_EQ(combine_cfg.sideband.reg_n_sets.at(7), flow_a3_n_sets);
+
+  // 2. `ExecuteCombinePassGranular` (via `SubfunctionId::kTryCombine` on
+  //    materialized `flow_cfg`, where `!has_existing_log_links && reg_n_deaths != nullptr`).
+  ctx.BeginFunction("replay_granular_combine_no_log_links");
+  hooks.ApplyCompilationProfile({.optimize_level = 2, .c_flags = flags});
+  const SubfunctionBoundarySnapshot granular_snap =
+      hooks.ExecuteSubfunctionBoundary(SubfunctionId::kTryCombine, flow_cfg, {},
+                                       /*optimize_level=*/2, flags);
+  ASSERT_TRUE(granular_snap.post_state.sideband.reg_n_sets.contains(7));
+  EXPECT_EQ(granular_snap.post_state.sideband.reg_n_sets.at(7), flow_a3_n_sets);
+}
+
 TEST(GccHarnessTest, PreimageOverloadsVerifyValidAndRejectEmptyOrCorruptedPreimages) {
   GccContext ctx;
   FunctionHooks hooks(&ctx);
@@ -3647,6 +3720,637 @@ int preimage_probe(int a, int b) {
       EXPECT_FALSE(
           verifier.VerifyUpdateEquivRegsRightInverse(snap.post_state, corrupt_cfg(snap.pre_state))
               .matches);
+    }
+  }
+}
+
+TEST(GccHarnessTest, ApplyCompilerFlagsPreservesCallerSaveStateAcrossCacheHits) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  const CompilationProfile o2_mips2 = {
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
+  };
+  const CompilationProfile o2_no_csave = {
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-fno-caller-saves", "-mips2", "-mcpu=r4000", "-Wa,-g"},
+  };
+  const CompilationProfile o2_mips3 = {
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips3"},
+  };
+
+  auto expect_o2_mips2_call_fixed = [](const char* label) {
+    for (int r = 33; r <= 51; r += 2) {
+      EXPECT_NE(call_fixed_regs[r], 0) << label << " odd -mfp32 FPR " << r;
+    }
+    for (int r = 64; r <= 67; ++r) {
+      EXPECT_NE(call_fixed_regs[r], 0) << label << " MD/FPSW reg " << r;
+    }
+    EXPECT_EQ(call_fixed_regs[2], 0) << label << " savable $v0";
+    EXPECT_EQ(call_fixed_regs[32], 0) << label << " savable $f0";
+  };
+
+  // Start from `-fno-caller-saves` so the first `-O2 -mips2` call below is
+  // guaranteed to be a backend-init cache miss.
+  hooks.ApplyCompilationProfile(o2_no_csave);
+  EXPECT_EQ(call_fixed_regs[33], 0);
+  EXPECT_EQ(call_fixed_regs[64], 0);
+
+  // Positive: cache miss followed by consecutive cache hit with identical flags
+  // must both retain `init_caller_save()`'s `call_fixed_regs` entries
+  // (`toplev.c:2021, 2030-2031`, `regclass.c:376-393`, `caller-save.c:110-204`).
+  hooks.ApplyCompilationProfile(o2_mips2);
+  expect_o2_mips2_call_fixed("miss");
+  hooks.ApplyCompilationProfile(o2_mips2);
+  expect_o2_mips2_call_fixed("hit");
+
+  // Trace-compile a 10-double + 12-GPR caller-save reproducer twice in a row
+  // so call #2 exercises the cache-hit path inside `TraceForwardCompilation`
+  // without aborting in `caller-save.c:665` (`insert_save_restore`).
+  RoundTripTestCase tc;
+  tc.test_name = "CallerSaveCacheHitRepro_O2_WaG";
+  tc.function_name = "CallerSaveCacheHitRepro";
+  tc.options.c_flags = o2_mips2.c_flags;
+  tc.original_c = R"(
+extern s32 PingSide(s32 x);
+
+f64 CallerSaveCacheHitRepro(const s32* ia, const f64* da,
+                            s32 n, s32 cond, s32 cond2) {
+    s32 v0 = ia[0], v1 = ia[1], v2 = ia[2], v3 = ia[3];
+    s32 v4 = ia[4], v5 = ia[5], v6 = ia[6], v7 = ia[7];
+    s32 v8 = ia[8], v9 = ia[9], v10 = ia[10], v11 = ia[11];
+    f64 d0 = da[0], d1 = da[1], d2 = da[2], d3 = da[3];
+    f64 d4 = da[4], d5 = da[5], d6 = da[6], d7 = da[7];
+    f64 d8 = da[8], d9 = da[9];
+    s32 i, res = 0;
+    for (i = 0; i < n; i++) {
+        v0 += i; v1 ^= i; v2 += i + 1; v3 ^= i + 2;
+        v4 += i + 3; v5 ^= i + 4; v6 += i + 5; v7 ^= i + 6;
+        v8 += i + 7; v9 ^= i + 8; v10 += i + 9; v11 += i + 10;
+        d0 += 1.0; d1 += 2.0; d2 += 3.0; d3 += 4.0; d4 += 5.0;
+        d5 += 6.0; d6 += 7.0; d7 += 8.0; d8 += 9.0; d9 += 10.0;
+    }
+    if (cond > 0) {
+        res = PingSide(cond);
+        if (cond2 > 0) {
+            res += 7;
+        } else {
+            res -= 3;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        v0 ^= i; v1 += i; v2 ^= i; v3 += i;
+        v4 ^= i; v5 += i; v6 ^= i; v7 += i;
+        v8 ^= i; v9 += i; v10 ^= i; v11 += i;
+        d0 += 0.5; d1 += 0.5; d2 += 0.5; d3 += 0.5; d4 += 0.5;
+        d5 += 0.5; d6 += 0.5; d7 += 0.5; d8 += 0.5; d9 += 0.5;
+    }
+    return (f64)(res + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11) +
+           d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7 + d8 + d9;
+}
+)";
+  hooks.ApplyCompilationProfile(o2_no_csave);
+  hooks.ApplyCompilationProfile(o2_mips2);
+  const FunctionCompilationTrace trace1 = hooks.TraceForwardCompilation(tc);
+  ASSERT_FALSE(trace1.final_machine_words.empty());
+  hooks.ApplyCompilationProfile(o2_mips2);
+  const FunctionCompilationTrace trace2 = hooks.TraceForwardCompilation(tc);
+  EXPECT_EQ(trace2.final_machine_words, trace1.final_machine_words);
+  EXPECT_EQ(trace2.pass_snapshots.at(RtlPassKind::kGreg).sideband.reg_renumber,
+            trace1.pass_snapshots.at(RtlPassKind::kGreg).sideband.reg_renumber);
+
+  // Negative: toggling `-fno-caller-saves` must clear odd-FPR and MD marks, and
+  // toggling back to `-O2 -mips2` must restore them on both miss and hit.
+  hooks.ApplyCompilationProfile(o2_no_csave);
+  EXPECT_EQ(call_fixed_regs[33], 0);
+  EXPECT_EQ(call_fixed_regs[64], 0);
+  hooks.ApplyCompilationProfile(o2_mips2);
+  expect_o2_mips2_call_fixed("restore_miss");
+  hooks.ApplyCompilationProfile(o2_mips2);
+  expect_o2_mips2_call_fixed("restore_hit");
+
+  // ISA switch (`-mips3` `-mfp64` <-> `-mips2` `-mfp32`): under `-mfp64`, odd
+  // FPRs are directly savable (`call_fixed_regs[33] == 0`), while `HI`/`LO`/
+  // `HILO`/`FPSW` stay call-fixed; returning to `-mips2` restores `-mfp32` on
+  // both miss and hit.
+  hooks.ApplyCompilationProfile(o2_mips3);
+  EXPECT_EQ(call_fixed_regs[33], 0);
+  for (int r = 64; r <= 67; ++r) {
+    EXPECT_NE(call_fixed_regs[r], 0) << "mips3 MD/FPSW reg " << r;
+  }
+  hooks.ApplyCompilationProfile(o2_mips2);
+  expect_o2_mips2_call_fixed("isa_return_miss");
+  hooks.ApplyCompilationProfile(o2_mips2);
+  expect_o2_mips2_call_fixed("isa_return_hit");
+}
+
+TEST(GccHarnessTest, ClobberRegSharesRegUnusedPointerWithoutReversingScratchOrder) {
+  // Mirrors `local-alloc.c:1553-1557` (`PUT_CODE(qty_scratch_rtx[q], REG)`),
+  // `reload1.c:3509-3531` (`spill_hard_reg`), `reload1.c:6257-6261`
+  // (`emit_reload_insns`), and `rtlanal.c:1218` (`find_reg_note` pointer
+  // identity): deserialized `(clobber (reg:M hr))` operands must share the
+  // exact `rtx` pointer with their `REG_UNUSED` note while remaining separate
+  // from `set_dest_regs` so `reverse_scratch_order` is preserved.
+
+  // Positive 1: direct pointer identity for both `PARALLEL` `(clobber (reg:SI 3 v1))`
+  // and standalone `(clobber (reg:SI 3 v1))`.
+  {
+    GccContext ctx;
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    RtlBasicBlock bb0;
+    bb0.id = 0;
+    bb0.AddPatternOnly(
+        "(parallel[ (set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+        "(clobber (reg:SI 3 v1)) (use (const_int 17)) (use (const_int 1)) (use (const_int 0)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 3 v1) (nil))");
+    bb0.AddPatternOnly("(clobber (reg:SI 3 v1)) (expr_list:REG_UNUSED (reg:SI 3 v1) (nil))");
+    cfg.rpo_blocks.push_back(std::move(bb0));
+
+    Rtx head = ctx.MaterializeFromCfg(cfg);
+    ASSERT_NE(head, nullptr);
+    int matched_parallel = 0;
+    int matched_standalone = 0;
+    for (Rtx insn = head; insn != nullptr; insn = insn->fld[2].rtx) {
+      if (insn->code != kInsn || insn->fld[3].rtx == nullptr || insn->fld[6].rtx == nullptr) {
+        continue;
+      }
+      Rtx pat = insn->fld[3].rtx;
+      Rtx note = insn->fld[6].rtx;
+      ASSERT_EQ(note->code, kExprList);
+      ASSERT_EQ(note->mode, kRegUnused);
+      if (pat->code == kParallel) {
+        Rtx clob = pat->fld[0].rtvec->elem[1].rtx;
+        ASSERT_EQ(clob->code, kClobber);
+        EXPECT_EQ(clob->fld[0].rtx, note->fld[0].rtx);
+        ++matched_parallel;
+      } else if (pat->code == kClobber) {
+        EXPECT_EQ(pat->fld[0].rtx, note->fld[0].rtx);
+        ++matched_standalone;
+      }
+    }
+    EXPECT_EQ(matched_parallel, 1);
+    EXPECT_EQ(matched_standalone, 1);
+  }
+
+  // Negative (`reverse_scratch_order` preservation): in a `kLreg` `PARALLEL`
+  // with pseudo `SET_DEST` `(reg:SI 80)`, hard-reg `(clobber (reg:SI 2 v0))`,
+  // and TWO `(clobber (scratch:SI))`, `(clobber (reg:SI 2 v0))` shares its
+  // `REG_UNUSED` pointer without triggering `reverse_scratch_order = true`, so
+  // the two `(scratch:SI)` `REG_UNUSED` notes stay in forward order.
+  {
+    GccContext ctx;
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 82;
+    RtlBasicBlock bb0;
+    bb0.id = 0;
+    bb0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 80) (ffs:SI (reg:SI 72))) "
+        "(clobber (reg:SI 2 v0)) (clobber (scratch:SI)) (clobber (scratch:SI)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 2 v0) (expr_list:REG_UNUSED (scratch:SI) "
+        "(expr_list:REG_UNUSED (scratch:SI) (nil))))");
+    cfg.rpo_blocks.push_back(std::move(bb0));
+
+    Rtx head = ctx.MaterializeFromCfg(cfg);
+    ASSERT_NE(head, nullptr);
+    bool checked = false;
+    for (Rtx insn = head; insn != nullptr; insn = insn->fld[2].rtx) {
+      if (insn->code != kInsn || insn->fld[3].rtx == nullptr ||
+          insn->fld[3].rtx->code != kParallel) {
+        continue;
+      }
+      Rtx pat = insn->fld[3].rtx;
+      Rtx clob_v0 = pat->fld[0].rtvec->elem[1].rtx->fld[0].rtx;
+      Rtx clob_s0 = pat->fld[0].rtvec->elem[2].rtx->fld[0].rtx;
+      Rtx clob_s1 = pat->fld[0].rtvec->elem[3].rtx->fld[0].rtx;
+      ASSERT_NE(clob_s0, clob_s1);
+      std::vector<Rtx> unused_data;
+      for (Rtx note = insn->fld[6].rtx; note != nullptr; note = note->fld[1].rtx) {
+        if (note->code == kExprList && note->mode == kRegUnused) {
+          unused_data.push_back(note->fld[0].rtx);
+        }
+      }
+      ASSERT_EQ(unused_data.size(), 3u);
+      EXPECT_EQ(unused_data[0], clob_v0);
+      EXPECT_EQ(unused_data[1], clob_s0);
+      EXPECT_EQ(unused_data[2], clob_s1);
+      checked = true;
+    }
+    EXPECT_TRUE(checked);
+  }
+
+  // Positive 2 (live-GCC `spill_hard_reg` end-to-end): replay `RunGlobalAlloc`
+  // on a deserialized `.08.lreg` CFG where `local_alloc` assigns a hard reg
+  // to a `movstrsi_internal` `match_scratch` and `reload1.c:3509-3531`
+  // (`spill_hard_reg`) evicts it; verify `.09.greg` rewrites the `REG_UNUSED`
+  // note to the new reload register (zero stale `REG_UNUSED`) and matches the
+  // traced `.09.greg` snapshot identically.
+  {
+    GccContext ctx;
+    FunctionHooks hooks(&ctx);
+    const std::vector<std::string> flags = {"-O1", "-mips2", "-mcpu=r4000", "-G", "0"};
+    const FunctionCompilationTrace trace = hooks.TraceForwardCompilation(
+        R"(
+typedef struct {
+  unsigned char b[17];
+} Bytes17;
+
+extern int ext_pressure_call(int x);
+
+int evicted_local_scratch_repro(Bytes17* dst, const Bytes17* src,
+                                const int* p, int k) {
+  int a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+  int a4 = p[4], a5 = p[5], a6 = p[6], a7 = p[7];
+  int a8 = p[8], a9 = p[9], a10 = p[10], a11 = p[11];
+  int r;
+  *dst = *src;
+  r = ext_pressure_call(k + a0 + a1);
+  return r + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 +
+         dst->b[0] + dst->b[16];
+}
+)",
+        "evicted_local_scratch_repro", flags, "clobber_reg_unused_spill_hard_reg");
+    ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kLreg));
+    ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kGreg));
+
+    const RtlControlFlowGraph& lreg_cfg = trace.pass_snapshots.at(RtlPassKind::kLreg);
+    const RtlControlFlowGraph& traced_greg = trace.pass_snapshots.at(RtlPassKind::kGreg);
+
+    // Confirm the traced `.08.lreg` -> `.09.greg` actually evicted a
+    // `local_alloc` hard-reg scratch on `movstrsi_internal`.
+    auto find_movstr_insn = [](const RtlControlFlowGraph& cfg) -> std::string {
+      for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
+        for (const std::string& insn : blk.instructions) {
+          if (absl::StrContains(insn, "(mem:BLK")) {
+            return insn;
+          }
+        }
+      }
+      return "";
+    };
+    const std::string lreg_movstr = find_movstr_insn(lreg_cfg);
+    const std::string traced_greg_movstr = find_movstr_insn(traced_greg);
+    ASSERT_FALSE(lreg_movstr.empty());
+    ASSERT_FALSE(traced_greg_movstr.empty());
+    ASSERT_NE(lreg_movstr, traced_greg_movstr)
+        << "Expected `spill_hard_reg` to evict a local-alloc scratch on `movstrsi_internal`";
+
+    hooks.ApplyCompilationProfile({.optimize_level = 1, .c_flags = flags});
+    Rtx head = ctx.MaterializeFromCfg(lreg_cfg);
+    ASSERT_NE(head, nullptr);
+    hooks.RunGlobalAlloc(head);
+    const RtlControlFlowGraph replayed_greg =
+        ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kGreg);
+
+    const auto cmp = traced_greg.CompareAgainst(replayed_greg);
+    EXPECT_TRUE(cmp.MatchesExactly()) << cmp.mismatch_detail;
+    EXPECT_EQ(find_movstr_insn(replayed_greg), traced_greg_movstr);
+  }
+}
+
+TEST(GccHarnessTest,
+     VerifyReloadRightInverseMatchesSubfunctionKReloadOnDeleteOutputReloadUnallocatedPseudo) {
+  // Mirrors `reload1.c:6929-6974` (`delete_output_reload`) and
+  // `gcc_harness/function_hooks.cc:7464-7471` (`SubfunctionId::kReload`):
+  // when an initially unallocated single-block pseudo (`reg_renumber[72] == -1`)
+  // has its stack store deleted by `delete_output_reload`, GCC sets
+  // `reg_renumber[72] = reload_reg` and calls `alter_reg(72, -1)`, mutating
+  // `REGNO(regno_reg_rtx[72])` in place. Both `SubfunctionId::kReload` and
+  // `VerifyReloadRightInverse` must restore pseudo regno `72` for all
+  // post-reload allocated pseudos so the exact pre-reload CFG is a valid right
+  // inverse (positive), while a corrupted pre-reload CFG is rejected (negative).
+  class FixedPreimageProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit FixedPreimageProvider(RtlControlFlowGraph preimage) : preimage_(std::move(preimage)) {}
+    RtlControlFlowGraph InvertReload(const RtlControlFlowGraph& /*x*/) const override {
+      return preimage_;
+    }
+
+   private:
+    RtlControlFlowGraph preimage_;
+  };
+
+  const std::vector<std::string> flags = {"-O2", "-mips2", "-mcpu=r4000", "-G", "0"};
+  RtlControlFlowGraph pre_reload;
+  pre_reload.pass = RtlPassKind::kGreg;
+  pre_reload.sideband.max_regno = 73;
+  pre_reload.sideband.reg_n_refs[72] = 2;
+  pre_reload.sideband.reg_n_sets[72] = 1;
+  pre_reload.sideband.reg_live_length[72] = 2;
+  pre_reload.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+  pre_reload.rpo_blocks.resize(1);
+  pre_reload.rpo_blocks[0].id = 0;
+  pre_reload.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (const_int 1)))");
+  pre_reload.rpo_blocks[0].AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 72))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 72) (nil)))");
+  pre_reload.rpo_blocks[0].AddPatternOnly(
+      "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+  pre_reload.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  ctx.BeginFunction("delete_output_reload_unalloc_parity");
+  hooks.ApplyCompilationProfile({.optimize_level = 2, .c_flags = flags});
+  regclass_init();
+  const SubfunctionBoundarySnapshot reload_snap =
+      hooks.ExecuteSubfunctionBoundary(SubfunctionId::kReload, pre_reload, {},
+                                       /*optimize_level=*/2, flags);
+  ASSERT_TRUE(reload_snap.post_state.sideband.reg_renumber.contains(72))
+      << "Expected delete_output_reload (reload1.c:6972) to assign a hard reg to unallocated r72";
+  ASSERT_EQ(reload_snap.post_state.BlockCount(), 1u);
+  bool found_pseudo_dead_note = false;
+  for (const std::string& insn : reload_snap.post_state.rpo_blocks[0].instructions) {
+    if (insn.find("REG_DEAD (reg:SI 72)") != std::string::npos) {
+      found_pseudo_dead_note = true;
+    }
+  }
+  ASSERT_TRUE(found_pseudo_dead_note) << reload_snap.post_state.FormatSummary();
+
+  // Positive: exact ground-truth pre-reload CFG (with `72` absent from
+  // `reg_renumber`) satisfies `VerifyReloadRightInverse`.
+  {
+    ctx.BeginFunction("delete_output_reload_verify_pos");
+    hooks.ApplyCompilationProfile({.optimize_level = 2, .c_flags = flags});
+    regclass_init();
+    const FixedPreimageProvider pos_provider(pre_reload);
+    const RightInverseVerifier verifier(&ctx, &hooks, &pos_provider);
+    const RightInverseResult res = verifier.VerifyReloadRightInverse(reload_snap.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Negative: a corrupted pre-reload CFG fails `VerifyReloadRightInverse`.
+  {
+    RtlControlFlowGraph bad_pre = pre_reload;
+    bad_pre.rpo_blocks[0].instructions[0] =
+        "(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (const_int 2)))";
+    bad_pre.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    ctx.BeginFunction("delete_output_reload_verify_neg");
+    hooks.ApplyCompilationProfile({.optimize_level = 2, .c_flags = flags});
+    regclass_init();
+    const FixedPreimageProvider neg_provider(bad_pre);
+    const RightInverseVerifier verifier(&ctx, &hooks, &neg_provider);
+    const RightInverseResult res = verifier.VerifyReloadRightInverse(reload_snap.post_state);
+    EXPECT_FALSE(res.matches);
+  }
+}
+
+TEST(GccHarnessTest, ExecuteCombinePassGranularTracksThisBasicBlockAndPreservesCrossBlockLoops) {
+  // Regression test for `combine.c:548-563, 648, 661, 11041-11044`:
+  // `ExecuteCombinePassGranular` must initialize and advance `this_basic_block`
+  // so `distribute_links` stops at `basic_block_head[this_basic_block + 1]`
+  // instead of leaking cross-basic-block `LOG_LINKS` from a pre-loop `i = 0`
+  // initialization into loop-body uses of `i`, which previously miscompiled
+  // loop-body branches into dead code and aborted `local-alloc.c:2093`.
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  constexpr std::string_view kLoopSrc = R"(
+extern int ext_poll_hook(int ch, int idx, int lim);
+int loop_combine_bb_boundary_probe(const short* in, short* out, int lim,
+                                   volatile unsigned int* status, int ch) {
+  int i;
+  int acc = 0;
+  unsigned int st = *status;
+  if (lim < 0) lim = 0;
+  if (lim > 64) lim = 64;
+  if ((st & 0x80000000u) == 0u && (int)(st & 0xffffu) < lim) {
+    acc = ext_poll_hook(ch, (int)(st & 0xffffu), lim);
+  }
+  for (i = 0; i < lim; i++) {
+    int v = in[i] + acc;
+    out[i] = (short)v;
+    acc = v ^ 3;
+    if ((i & 15) == 15 && (*status & 0x40000000u) != 0u) {
+      acc += ext_poll_hook(ch, i, lim);
+    }
+  }
+  return acc;
+}
+)";
+
+  for (const std::string& opt_flag : {std::string("-O1"), std::string("-O2")}) {
+    const std::vector<std::string> flags = {opt_flag, "-mips2", "-mcpu=r4000", "-G", "0"};
+    const FunctionCompilationTrace trace = hooks.TraceForwardCompilation(
+        kLoopSrc, "loop_combine_bb_boundary_probe", flags, "combine_bb_boundary_probe_" + opt_flag);
+    ASSERT_FALSE(trace.stage0_input.machine_words.empty()) << opt_flag;
+    ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kCombine)) << opt_flag;
+    ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kLreg)) << opt_flag;
+
+    // Positive: both external calls (`ext_poll_hook`) must survive combine and
+    // final assembly — neither the pre-loop call nor the in-loop `(i & 15) == 15`
+    // call may be folded away by illegal cross-BB `LOG_LINKS`.
+    int combine_call_count = 0;
+    for (const auto& bb : trace.pass_snapshots.at(RtlPassKind::kCombine).rpo_blocks) {
+      for (const std::string& insn : bb.instructions) {
+        if (insn.find("ext_poll_hook") != std::string::npos) {
+          ++combine_call_count;
+        }
+      }
+    }
+    EXPECT_EQ(combine_call_count, 2)
+        << "Expected both ext_poll_hook calls to survive combine at " << opt_flag;
+  }
+
+  // Negative/contrast: legitimate same-basic-block constant combination still
+  // fires in `ExecuteCombinePassGranular` (tracking `this_basic_block` does not
+  // inhibit intra-block `LOG_LINKS` combination).
+  constexpr std::string_view kIntraBlockSrc = R"(
+int intra_block_combine_probe(int x) {
+  int y = x & 0xff;
+  return (y << 16) >> 16;
+}
+)";
+  const std::vector<std::string> o2_flags = {"-O2", "-mips2", "-mcpu=r4000", "-G", "0"};
+  const FunctionCompilationTrace intra_trace = hooks.TraceForwardCompilation(
+      kIntraBlockSrc, "intra_block_combine_probe", o2_flags, "intra_block_combine_probe");
+  ASSERT_TRUE(intra_trace.pass_snapshots.contains(RtlPassKind::kCombine));
+  const RtlControlFlowGraph& intra_combine = intra_trace.pass_snapshots.at(RtlPassKind::kCombine);
+  bool saw_shift = false;
+  for (const auto& bb : intra_combine.rpo_blocks) {
+    for (const std::string& insn : bb.instructions) {
+      if (insn.find("ashift") != std::string::npos || insn.find("ashiftrt") != std::string::npos) {
+        saw_shift = true;
+      }
+    }
+  }
+  EXPECT_FALSE(saw_shift) << "Expected same-BB `(x & 0xff) << 16 >> 16` shifts to fold in combine";
+}
+
+TEST(GccHarnessTest, AlterRegProjectsMultiWordLivePseudosIntoBasicBlockLiveAtStart) {
+  // Regression test for `reorg.c:2512-2541` (`mark_target_live_regs`) +
+  // `reload1.c:2309-2326` (`alter_reg`) + `config/mips/mips.h:1255-1258`
+  // (`HARD_REGNO_NREGS`): `SubfunctionId::kAlterReg` must project every live
+  // renumbered pseudo in `basic_block_live_at_start[b]` onto its full hard
+  // register span `[hr, hr + HARD_REGNO_NREGS(hr, mode))` while leaving the
+  // original pseudo bit intact, so `reorg` preserves both words of `DI`/`DF`
+  // pairs across `-O2 -mips1` delay-slot filling and single-word `SI` pseudos
+  // mark only `hr` (not `hr + 1`).
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  const std::vector<std::string> flags = {"-O2", "-mips1", "-G", "0"};
+
+  // 1. Direct `kAlterReg` boundary check (positive multi-word `DI`/`DF` +
+  //    negative single-word `SI` contrast).
+  {
+    RtlControlFlowGraph pre_cfg;
+    pre_cfg.pass = RtlPassKind::kGreg;
+    pre_cfg.rpo_blocks.resize(2);
+    pre_cfg.rpo_blocks[0].id = 0;
+    pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DI 72) (reg:DI 4 a0))");
+    pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DF 73) (reg:DF 44 $f12))");
+    pre_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (reg:SI 6 a2))");
+    pre_cfg.rpo_blocks[0].successors = {1};
+    pre_cfg.rpo_blocks[1].id = 1;
+    pre_cfg.rpo_blocks[1].has_label = true;
+    pre_cfg.rpo_blocks[1].predecessors = {0};
+    pre_cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 72))");
+    pre_cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:DF 32 $f0) (reg:DF 73))");
+    pre_cfg.rpo_blocks[1].AddPatternOnly("(use (reg:SI 74))");
+    pre_cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:DI 2 v0))");
+    pre_cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    pre_cfg.sideband.max_regno = 75;
+    pre_cfg.sideband.reg_renumber = {{72, 16}, {73, 52}, {74, 18}};
+    pre_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31, 44, 45};
+    pre_cfg.sideband.basic_block_live_at_start[1] = {29, 31, 72, 73, 74};
+
+    ctx.BeginFunction("alter_reg_multiword_live_probe");
+    const SubfunctionBoundarySnapshot snap =
+        hooks.ExecuteSubfunctionBoundary(SubfunctionId::kAlterReg, pre_cfg, {}, 2, flags);
+    ASSERT_TRUE(snap.post_state.sideband.basic_block_live_at_start.contains(1))
+        << snap.post_state.FormatSummary();
+    const auto& live1 = snap.post_state.sideband.basic_block_live_at_start.at(1);
+    // Original pseudo bits remain untouched.
+    EXPECT_TRUE(live1.contains(72));
+    EXPECT_TRUE(live1.contains(73));
+    EXPECT_TRUE(live1.contains(74));
+    // Positive: `DI` pseudo `72 -> $s0 (16)` sets both `16` and `17`;
+    // `DF` pseudo `73 -> $f20 (52)` sets both `52` and `53`.
+    EXPECT_TRUE(live1.contains(16));
+    EXPECT_TRUE(live1.contains(17));
+    EXPECT_TRUE(live1.contains(52));
+    EXPECT_TRUE(live1.contains(53));
+    // Negative contrast: single-word `SI` pseudo `74 -> $s2 (18)` sets only
+    // `18`, not `19`.
+    EXPECT_TRUE(live1.contains(18));
+    EXPECT_FALSE(live1.contains(19));
+  }
+
+  // 2. End-to-end `-O2 -mips1` forward trace across `kAlterReg ->
+  //    kFillEagerDelaySlots` on a `DI` + `DF` loop: verify every live `DI`/`DF`
+  //    pseudo renumbered to an even hard reg `hr` preserves BOTH `hr` and
+  //    `hr + 1` in `kGreg.sideband.basic_block_live_at_start` and that `reorg`
+  //    never clobbers a live odd word of a `DI` pair in a delay slot.
+  constexpr std::string_view kDiDfLoopSrc = R"(
+extern int sink_step(int x);
+long long di_df_loop_live_probe(const long long* xs, const double* ds, int n, double* out_d) {
+  long long acc = 0;
+  double dacc = 0.0;
+  int i;
+  for (i = 0; i < n; i++) {
+    long long v = xs[i];
+    if ((int)v & 1) {
+      acc += v;
+      dacc += ds[i];
+    } else {
+      acc ^= v;
+      if (sink_step(i) != 0) {
+        acc += 3;
+      }
+    }
+  }
+  *out_d = dacc;
+  return acc;
+}
+)";
+  const FunctionCompilationTrace trace = hooks.TraceForwardCompilation(
+      kDiDfLoopSrc, "di_df_loop_live_probe", flags, "alter_reg_di_df_loop_live_probe");
+  ASSERT_FALSE(trace.stage0_input.machine_words.empty());
+  ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kGreg));
+  ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kDbr));
+
+  const RtlControlFlowGraph* pre_alter_reg = nullptr;
+  const RtlControlFlowGraph* post_eager = nullptr;
+  for (const SubfunctionBoundarySnapshot& snap : trace.subfunction_snapshots) {
+    if (snap.subfunction_id == SubfunctionId::kAlterReg) {
+      pre_alter_reg = &snap.pre_state;
+    } else if (snap.subfunction_id == SubfunctionId::kFillEagerDelaySlots) {
+      post_eager = &snap.post_state;
+    }
+  }
+  ASSERT_NE(pre_alter_reg, nullptr);
+  ASSERT_NE(post_eager, nullptr);
+
+  // Collect `DI` and `DF` pseudo register numbers from pre-`kAlterReg` RTL.
+  std::map<int, RtlMachineMode> multiword_pseudos;
+  for (const RtlBasicBlock& blk : pre_alter_reg->rpo_blocks) {
+    for (const std::string& raw : blk.instructions) {
+      auto pn = ParsePatternAndNotes(raw);
+      if (!pn.ok()) continue;
+      pn->pattern.Visit([&](const RtlExpr& n) {
+        if (n.IsPseudoReg() && (n.mode == RtlMachineMode::kDi || n.mode == RtlMachineMode::kDf)) {
+          multiword_pseudos[n.RegNo()] = n.mode;
+        }
+      });
+    }
+  }
+  ASSERT_FALSE(multiword_pseudos.empty());
+
+  const RtlControlFlowGraph& k_greg = trace.pass_snapshots.at(RtlPassKind::kGreg);
+  int verified_di_pairs = 0;
+  int verified_df_pairs = 0;
+  for (const auto& [bb_idx, pre_live] : pre_alter_reg->sideband.basic_block_live_at_start) {
+    ASSERT_TRUE(k_greg.sideband.basic_block_live_at_start.contains(bb_idx));
+    const auto& post_live = k_greg.sideband.basic_block_live_at_start.at(bb_idx);
+    for (int pseudo : pre_live) {
+      auto mit = multiword_pseudos.find(pseudo);
+      auto rit = pre_alter_reg->sideband.reg_renumber.find(pseudo);
+      if (mit == multiword_pseudos.end() || rit == pre_alter_reg->sideband.reg_renumber.end() ||
+          rit->second < 0) {
+        continue;
+      }
+      const int hr = rit->second;
+      EXPECT_TRUE(post_live.contains(hr)) << "bb=" << bb_idx << " pseudo=" << pseudo;
+      EXPECT_TRUE(post_live.contains(hr + 1)) << "bb=" << bb_idx << " pseudo=" << pseudo;
+      if (mit->second == RtlMachineMode::kDi) {
+        ++verified_di_pairs;
+      } else {
+        ++verified_df_pairs;
+      }
+    }
+  }
+  EXPECT_GT(verified_di_pairs, 0);
+  EXPECT_GT(verified_df_pairs, 0);
+
+  // Verify `kFillEagerDelaySlots` never steals/places an `insn/s` delay slot
+  // that clobbers the live odd word of a `DI` pair on a non-annulled branch
+  // whose opposite target has that odd word live at block start.
+  for (size_t b = 0; b < post_eager->rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& blk = post_eager->rpo_blocks[b];
+    if (blk.instructions.empty() || blk.successors.size() != 2) continue;
+    auto pn = ParsePatternAndNotes(blk.instructions.back());
+    if (!pn.ok() || pn->pattern.op != RtlOp::kSequence || pn->pattern.children.size() != 2) {
+      continue;
+    }
+    const RtlExpr& head_wrap = pn->pattern.children[0];
+    const RtlExpr& slot_wrap = pn->pattern.children[1];
+    if (head_wrap.op != RtlOp::kJumpInsn || head_wrap.flags.unchanging ||
+        slot_wrap.op != RtlOp::kInsn || !slot_wrap.flags.in_struct) {
+      continue;
+    }
+    auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot_wrap);
+    if (!slot_pn.ok() || !slot_pn->pattern.IsSet() || !slot_pn->pattern.SetDest().IsHardReg()) {
+      continue;
+    }
+    const int written_r = slot_pn->pattern.SetDest().RegNo();
+    const size_t opp_b = (blk.successors[0] == b + 1) ? blk.successors[0] : blk.successors[1];
+    auto lit = post_eager->sideband.basic_block_live_at_start.find(static_cast<int>(opp_b));
+    if (lit != post_eager->sideband.basic_block_live_at_start.end()) {
+      EXPECT_FALSE(lit->second.contains(written_r))
+          << "Non-annulled stolen slot in bb " << b << " clobbers live reg " << written_r
+          << " at opposite successor " << opp_b;
     }
   }
 }

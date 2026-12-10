@@ -1,6 +1,8 @@
 #ifndef LIFTER_RTL_LIVENESS_H_
 #define LIFTER_RTL_LIVENESS_H_
 
+#include <vector>
+
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 
@@ -68,6 +70,20 @@ struct RtlLivenessOptions {
   // conflict modeling). Leave `false` (default) for serialized RTL outputs, as
   // `GccContext` omits `REG_NOTES` on `CALL_INSN` strings.
   bool include_call_reg_notes = false;
+
+  // When `true` (at `profile.optimize_level > 0` and `reload_completed == false`),
+  // models `flow.c:950-1018, 1478-1595, 1705-1796` (`insn_dead_p` + no-op
+  // self-move deletion) so dead-store chains neither keep their source operands
+  // live nor contribute to `reg_n_sets` / `reg_live_length`.
+  bool model_dead_insn_elimination = false;
+
+  // When `true` (at `profile.optimize_level > 0`), and `cfg` carries no
+  // `NOTE_INSN_LOOP_BEG`/`NOTE_INSN_LOOP_END` notes (e.g. a CFG freshly lifted
+  // from post-`final` machine code where loop notes were discarded), infers
+  // `flow.c:434-472, 1385, 2067, 2501` `basic_block_loop_depth` (`1 +` count of
+  // enclosing natural loops defined by dominator back-edges) so `reg_n_refs`
+  // reflects natural loop nesting. No-op when explicit loop notes are present.
+  bool infer_natural_loop_depth_if_no_notes = false;
 };
 
 // Reconstructs GCC 2.7.2 dataflow liveness and `RtlSidebandState` flow
@@ -80,6 +96,15 @@ struct RtlLivenessOptions {
 // `profile`.
 void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                             const RtlLivenessOptions& options = {});
+
+// Restores `flow.c:2063-2067, 2501` (`mark_set_1`, `mark_used_regs`)
+// `reg_n_refs` counts for `optabs.c:2485-2526` (`emit_no_conflict_block`)
+// pseudos whose trailing no-op `(set (reg:M P) (reg:M P)) (REG_RETVAL)`
+// self-move was deleted post-reload (`sched.c:4803-4821` / `final.c`), while
+// leaving pseudos that retain their self-move (e.g. spilled slots or ground-
+// truth pre-`sched2` RTL) untouched.
+void RestoreDeletedNoConflictRetvalRefCounts(RtlControlFlowGraph* cfg,
+                                             const CompilationProfile& profile);
 
 // Reorders liveness notes (`REG_DEAD` and `REG_UNUSED`) on `*pn` into either
 // `sched.c:attach_deaths_insn` order (`sched_note_order == true`, `sched.c:2779-3018`)
@@ -97,6 +122,11 @@ void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, bool sched_note_
                                       bool reload_completed = false);
 void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                                       bool sched_note_order, bool reload_completed = false);
+
+// Computes `flow.c:434-472, 1385, 2067, 2501` natural-loop block depths
+// (`1 +` count of enclosing natural loops defined by dominator back-edges over
+// reachable blocks, including tablejump `addr_vec_targets`).
+std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg);
 
 }  // namespace rom_nom_nom::lifter
 

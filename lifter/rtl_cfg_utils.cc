@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -123,6 +124,35 @@ void RewriteJumpTargetLabelRef(RtlExpr* expr, std::string_view new_label_tok) {
       node = RtlExpr::MakeSymbolicLabelRef(std::string(new_label_tok), node.mode);
     }
   });
+}
+
+void RestoreImplicitUnreferencedBlockLabels(RtlControlFlowGraph* cfg,
+                                            bool include_unreachable_blocks) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty() ||
+      std::any_of(cfg->rpo_blocks.begin(), cfg->rpo_blocks.end(),
+                  [](const RtlBasicBlock& blk) { return blk.has_label; })) {
+    return;
+  }
+  const auto preds = BuildPredecessors(*cfg);
+  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = cfg->rpo_blocks[b];
+    if (blk.instructions.empty()) {
+      blk.has_label = true;
+    } else if (b == 0) {
+      continue;
+    } else if (include_unreachable_blocks && preds[b].empty()) {
+      blk.has_label =
+          std::any_of(blk.instructions.begin(), blk.instructions.end(), [](const std::string& s) {
+            auto pn = ParsePatternAndNotes(s);
+            return !pn.ok() || pn->pattern.op != RtlOp::kNote;
+          });
+    } else if (const RtlBasicBlock& prev = cfg->rpo_blocks[b - 1]; !prev.has_trailing_barrier) {
+      auto last = prev.instructions.empty()
+                      ? absl::StatusOr<RtlPatternAndNotes>(absl::InvalidArgumentError(""))
+                      : ParsePatternAndNotes(prev.instructions.back());
+      if (!last.ok() || !IsAnyJumpOrReturnTopExpr(last->pattern)) blk.has_label = true;
+    }
+  }
 }
 
 void SynchronizeCanonicalLabels(RtlControlFlowGraph* cfg,
@@ -508,11 +538,19 @@ bool IsMipsO32CallArgReg(int regno) {
 
 bool SubtreeReferencesHardReg(const RtlExpr& node, int regno) {
   if (node.IsSubreg() && !node.children.empty() && node.children[0].IsReg()) {
-    return node.children[0].RegNo() + static_cast<int>(node.int_val) == regno;
+    if (!node.children[0].IsHardReg()) {
+      return node.children[0].RegNo() == regno;
+    }
+    const int r = node.children[0].RegNo() + static_cast<int>(node.int_val);
+    const int n = (node.mode == RtlMachineMode::kDi || node.mode == RtlMachineMode::kDf) ? 2 : 1;
+    return regno >= r && regno < r + n;
   }
   if (node.IsReg()) {
     const int r = node.RegNo();
-    const int n = (node.mode == RtlMachineMode::kDi || node.mode == RtlMachineMode::kDf) ? 2 : 1;
+    const int n =
+        (node.IsHardReg() && (node.mode == RtlMachineMode::kDi || node.mode == RtlMachineMode::kDf))
+            ? 2
+            : 1;
     return regno >= r && regno < r + n;
   }
   for (const RtlExpr& child : node.children) {
@@ -579,14 +617,14 @@ bool ExpressionsConflict(const RtlExpr& a, const RtlExpr& b) {
   std::vector<int> a_defs;
   CollectDefinedRegs(a, &a_defs);
   for (int r : a_defs) {
-    if (b.ContainsReg(r)) {
+    if (SubtreeReferencesHardReg(b, r)) {
       return true;
     }
   }
   std::vector<int> b_defs;
   CollectDefinedRegs(b, &b_defs);
   for (int r : b_defs) {
-    if (a.ContainsReg(r)) {
+    if (SubtreeReferencesHardReg(a, r)) {
       return true;
     }
   }
@@ -622,6 +660,109 @@ bool HasRegDeadForRegno(const RtlPatternAndNotes& parsed, int regno) {
     }
   }
   return false;
+}
+
+std::optional<size_t> FindPostClobberDiSubregConsumerIndex(const RtlBasicBlock& blk,
+                                                           const RtlExpr& slot_pat) {
+  if (!slot_pat.IsSet() || ExprHasMem(slot_pat)) {
+    return std::nullopt;
+  }
+  const RtlExpr& dst = slot_pat.SetDest();
+  if (!dst.IsSubreg() || dst.mode != RtlMachineMode::kSi || dst.children.empty() ||
+      !dst.children[0].IsReg() || dst.children[0].mode != RtlMachineMode::kDi) {
+    return std::nullopt;
+  }
+  const int di_base = dst.children[0].RegNo();
+  const int word_idx = static_cast<int>(dst.int_val);
+  if (di_base < 0 || (word_idx != 0 && word_idx != 1)) {
+    return std::nullopt;
+  }
+  const int target_word = di_base + word_idx;
+
+  std::vector<int> src_regs;
+  slot_pat.SetSrc().Visit([&src_regs](const RtlExpr& node) {
+    if (node.IsReg() && !node.IsArgPointerReg() && node.RegNo() >= 0) {
+      const int r = node.RegNo();
+      const int n = (node.mode == RtlMachineMode::kDi || node.mode == RtlMachineMode::kDf) ? 2 : 1;
+      for (int k = 0; k < n; ++k) {
+        src_regs.push_back(r + k);
+      }
+    }
+  });
+
+  bool seen_clobber = false;
+  for (size_t i = 0; i < blk.instructions.size(); ++i) {
+    auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+    if (!parsed.ok()) {
+      return std::nullopt;
+    }
+    const RtlExpr& pat = parsed->pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse) {
+      continue;
+    }
+    if (pat.op == RtlOp::kClobber) {
+      if (!seen_clobber && !pat.children.empty() && pat.children[0].IsReg() &&
+          pat.children[0].mode == RtlMachineMode::kDi && pat.children[0].RegNo() == di_base) {
+        seen_clobber = true;
+        continue;
+      }
+      std::vector<int> clob_defs;
+      CollectDefinedRegs(pat, &clob_defs);
+      for (int dr : clob_defs) {
+        if (dr == target_word ||
+            std::find(src_regs.begin(), src_regs.end(), dr) != src_regs.end()) {
+          return std::nullopt;
+        }
+      }
+      continue;
+    }
+
+    auto check_insn = [&](const RtlExpr& insn_pat, bool* reads_target, bool* conflicts) {
+      if (ExprReferencesRegInSrcOrMem(insn_pat, target_word)) {
+        *reads_target = true;
+      }
+      std::vector<int> defs;
+      CollectDefinedRegs(insn_pat, &defs);
+      for (int dr : defs) {
+        if (dr == target_word ||
+            std::find(src_regs.begin(), src_regs.end(), dr) != src_regs.end()) {
+          *conflicts = true;
+        }
+      }
+      // `reorg.c:1805, 3317` (`stop_search_p`): both `try_merge_delay_insns`
+      // and `fill_slots_from_thread` terminate on any `CALL_INSN` (which also
+      // implicitly clobbers call-used hard regs even when `src_regs.empty()`)
+      // or `JUMP_INSN`.
+      if (ContainsCallInExpr(insn_pat) || IsAnyJumpOrReturnTopExpr(insn_pat)) {
+        *conflicts = true;
+      }
+    };
+
+    bool reads_target = false;
+    bool conflicts = false;
+    if (pat.op == RtlOp::kSequence) {
+      // A `SEQUENCE` is a `stop_search_p` boundary (`reorg.c:1805, 3317`): it
+      // may be the consumer itself (`seen_clobber && reads_target`), but a
+      // non-consumer `SEQUENCE` must terminate the scan.
+      conflicts = true;
+      for (const RtlExpr& sub : pat.children) {
+        auto sp = RtlPatternAndNotes::FromSequenceSubInsn(sub);
+        if (sp.ok()) {
+          check_insn(sp->pattern, &reads_target, &conflicts);
+        }
+      }
+    } else {
+      check_insn(pat, &reads_target, &conflicts);
+    }
+
+    if (seen_clobber && reads_target) {
+      return i;
+    }
+    if (reads_target || conflicts) {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace rom_nom_nom::lifter

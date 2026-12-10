@@ -273,5 +273,178 @@ TEST(RtlCfgUtilsTest, RegisterConflictAndPrologueHelpers) {
   EXPECT_FALSE(HasRegDeadForRegno(*dead_pn, 5));
 }
 
+TEST(RtlCfgUtilsTest, FindPostClobberDiSubregConsumerIndexPositiveAndNegative) {
+  const RtlExpr zero_hi = MustParse("(set (subreg:SI (reg:DI 2 v0) 0) (const_int 0))");
+  const RtlExpr reg_hi = MustParse("(set (subreg:SI (reg:DI 2 v0) 0) (reg:SI 6 a2))");
+
+  // Positive 1: post-clobber subreg word-0 consumer after unrelated insns and
+  // word-1 initialization.
+  {
+    RtlBasicBlock blk;
+    blk.instructions = {
+        "(set (reg:SF 32 $f0) (mem:SF (reg:SI 29 sp)))",
+        "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))",
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 4 a0))",
+        "(set (subreg:SI (reg:DI 10 t2) 0) "
+        "(xor:SI (subreg:SI (reg:DI 10 t2) 0) (subreg:SI (reg:DI 2 v0) 0)))",
+    };
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(blk, zero_hi), 3u);
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(blk, reg_hi), 3u);
+  }
+
+  // Positive 2: whole-DI consumer inside a `SEQUENCE` sub-insn.
+  {
+    RtlBasicBlock blk;
+    blk.instructions = {
+        "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))",
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 7 a3))",
+        "(sequence [(jump_insn (set (pc) (label_ref L0))) "
+        "(insn (set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 2 v0))))])",
+    };
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(blk, zero_hi), 2u);
+  }
+
+  // Negative 1: word-0 is already initialized after `(clobber (reg:DI 2 v0))`.
+  {
+    RtlBasicBlock blk;
+    blk.instructions = {
+        "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))",
+        "(set (subreg:SI (reg:DI 2 v0) 0) (const_int 0))",
+        "(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 2 v0)))",
+    };
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(blk, zero_hi), std::nullopt);
+  }
+
+  // Negative 2: no preceding `(clobber (reg:DI 2 v0))` OR source register
+  // clobbered before the consumer.
+  {
+    RtlBasicBlock no_clobber;
+    no_clobber.instructions = {
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 4 a0))",
+        "(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 2 v0)))",
+    };
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(no_clobber, zero_hi), std::nullopt);
+
+    RtlBasicBlock clobbered_src;
+    clobbered_src.instructions = {
+        "(set (reg:SI 6 a2) (const_int 7))",
+        "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))",
+        "(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 2 v0)))",
+    };
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(clobbered_src, reg_hi), std::nullopt);
+  }
+
+  // Negative 3 (`reorg.c:1805, 3317` `stop_search_p`): a void `CALL_INSN` or
+  // non-consumer `SEQUENCE` terminates the scan even for a constant RHS
+  // (`src_regs.empty()`).
+  {
+    RtlBasicBlock void_call_blk;
+    void_call_blk.instructions = {
+        "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))",
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 4 a0))",
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"ext_void_fn\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        "(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 2 v0)))",
+    };
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(void_call_blk, zero_hi), std::nullopt);
+
+    RtlBasicBlock non_consumer_seq_blk;
+    non_consumer_seq_blk.instructions = {
+        "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))",
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 4 a0))",
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) "
+        "(label_ref L0) (pc)))) (insn (set (reg:SI 8 t0) (const_int 1)))])",
+        "(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 2 v0)))",
+    };
+    EXPECT_EQ(FindPostClobberDiSubregConsumerIndex(non_consumer_seq_blk, zero_hi), std::nullopt);
+  }
+}
+
+TEST(RtlCfgUtilsTest, RestoreImplicitUnreferencedBlockLabelsPositiveAndNegative) {
+  // Positive: unlabeled canonical CFG (`BuildCanonicalCfgFromRtlDump`, non-`kRtl`)
+  // restores `has_label` on unreachable post-barrier non-note blocks (`B1`),
+  // straight-line split blocks (`B2`), and empty trailing blocks (`B4`), while
+  // leaving a `NOTE`-only unreachable post-barrier block (`B3`) unlabeled.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kDbr;
+  cfg.rpo_blocks = {
+      MakeBlock(0, false, {"(set (pc) (label_ref L2))"}, {4}),
+      MakeBlock(1, false, {"(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (const_int 7)))"}, {2}),
+      MakeBlock(2, false, {"(use (reg/v:SI 2 v0))"}, {4}),
+      MakeBlock(3, false, {"(note NOTE_INSN_LOOP_END)"}, {4}),
+      MakeBlock(4, false, {}, {}),
+  };
+  cfg.rpo_blocks[0].has_trailing_barrier = true;
+  cfg.rpo_blocks[2].has_trailing_barrier = true;
+  RestoreImplicitUnreferencedBlockLabels(&cfg, /*include_unreachable_blocks=*/true);
+  EXPECT_FALSE(cfg.rpo_blocks[0].has_label);
+  EXPECT_TRUE(cfg.rpo_blocks[1].has_label);
+  EXPECT_TRUE(cfg.rpo_blocks[2].has_label);
+  EXPECT_FALSE(cfg.rpo_blocks[3].has_label);
+  EXPECT_TRUE(cfg.rpo_blocks[4].has_label);
+
+  // Negative 1: `include_unreachable_blocks = false` leaves post-barrier `B1` unlabeled.
+  RtlControlFlowGraph no_unreach = cfg;
+  for (auto& blk : no_unreach.rpo_blocks) blk.has_label = false;
+  RestoreImplicitUnreferencedBlockLabels(&no_unreach, /*include_unreachable_blocks=*/false);
+  EXPECT_FALSE(no_unreach.rpo_blocks[1].has_label);
+  EXPECT_TRUE(no_unreach.rpo_blocks[2].has_label);
+  EXPECT_TRUE(no_unreach.rpo_blocks[4].has_label);
+
+  // Negative 2: fallthrough after a conditional branch does NOT get a spurious label,
+  // and a CFG that already carries explicit `has_label` flags is left untouched.
+  RtlControlFlowGraph cond_ft;
+  cond_ft.pass = RtlPassKind::kDbr;
+  cond_ft.rpo_blocks = {
+      MakeBlock(0, false,
+                {"(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) "
+                 "(pc)))"},
+                {2, 1}),
+      MakeBlock(1, false, {"(set (reg:SI 2 v0) (const_int 1))"}, {2}),
+      MakeBlock(2, false, {"(use (reg/i:SI 2 v0))"}, {}),
+  };
+  RestoreImplicitUnreferencedBlockLabels(&cond_ft, /*include_unreachable_blocks=*/true);
+  EXPECT_FALSE(cond_ft.rpo_blocks[1].has_label);
+  EXPECT_TRUE(cond_ft.rpo_blocks[2].has_label);
+
+  RtlControlFlowGraph explicit_lbl = cfg;
+  for (auto& blk : explicit_lbl.rpo_blocks) blk.has_label = false;
+  explicit_lbl.rpo_blocks[4].has_label = true;
+  RestoreImplicitUnreferencedBlockLabels(&explicit_lbl, /*include_unreachable_blocks=*/true);
+  EXPECT_FALSE(explicit_lbl.rpo_blocks[1].has_label);
+  EXPECT_FALSE(explicit_lbl.rpo_blocks[2].has_label);
+}
+
+TEST(RtlCfgUtilsTest, ExpressionsConflictAndSubtreeReferencesHardRegSubregWords) {
+  const auto parse = [](std::string_view s) {
+    auto pn = ParsePatternAndNotes(s);
+    EXPECT_TRUE(pn.ok()) << s;
+    return pn->pattern;
+  };
+  const RtlExpr set_w0 = parse("(set (subreg:SI (reg:DI 6 a2) 0) (const_int 0))");
+  const RtlExpr set_w1 = parse("(set (subreg:SI (reg:DI 6 a2) 1) (reg:SI 2 v0))");
+  const RtlExpr set_r7 = parse("(set (reg:SI 7 a3) (const_int 1))");
+  const RtlExpr set_r6 = parse("(set (reg:SI 6 a2) (const_int 1))");
+  const RtlExpr set_di = parse("(set (reg:DI 6 a2) (const_int 0))");
+  const RtlExpr set_w0_alt = parse("(set (subreg:SI (reg:DI 6 a2) 0) (reg:SI 3 v1))");
+
+  // Positive: distinct 32-bit subreg words of `(reg:DI 6 a2)` (`6` vs `7`) do
+  // not reference each other or conflict.
+  EXPECT_TRUE(SubtreeReferencesHardReg(set_w0, 6));
+  EXPECT_FALSE(SubtreeReferencesHardReg(set_w0, 7));
+  EXPECT_FALSE(SubtreeReferencesHardReg(set_w1, 6));
+  EXPECT_TRUE(SubtreeReferencesHardReg(set_w1, 7));
+  EXPECT_FALSE(ExpressionsConflict(set_w0, set_w1));
+  EXPECT_FALSE(ExpressionsConflict(set_w0, set_r7));
+
+  // Negative: same word (`6`), full `DI` (`6..7`), or overlapping `SI` word
+  // conflict accurately.
+  EXPECT_TRUE(ExpressionsConflict(set_w0, set_w0_alt));
+  EXPECT_TRUE(ExpressionsConflict(set_w0, set_r6));
+  EXPECT_TRUE(ExpressionsConflict(set_w0, set_di));
+  EXPECT_TRUE(ExpressionsConflict(set_w1, set_r7));
+  EXPECT_TRUE(ExpressionsConflict(set_w1, set_di));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

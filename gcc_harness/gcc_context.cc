@@ -61,7 +61,6 @@ void expand_function_end(char* filename, int line, int end_bindings);
 void instantiate_virtual_regs(void* fndecl, rtx_def* insns);
 void restore_reg_data(rtx_def* first);
 void reg_scan(rtx_def* f, int nregs, int repeat);
-void regclass_init();
 int compute_frame_size(int size);
 void set_last_insn(rtx_def* insn);
 void start_sequence();
@@ -2265,25 +2264,35 @@ Rtx GccContext::BuildInsnFromContainerOrPattern(std::string_view item_text, bool
     insn->fld[6].rtx = ParseRtx(notes_str);
     if (pat != nullptr && insn->fld[6].rtx != nullptr) {
       std::vector<Rtx> clobber_scratches;
+      std::vector<Rtx> clobber_regs;
       std::vector<Rtx> set_dest_regs;
-      if (pat->code == kClobber && pat->fld[0].rtx != nullptr &&
-          pat->fld[0].rtx->code == kScratch) {
-        clobber_scratches.push_back(pat->fld[0].rtx);
-      } else if (pat->code == kSet && pat->fld[0].rtx != nullptr && pat->fld[0].rtx->code == kReg) {
-        set_dest_regs.push_back(pat->fld[0].rtx);
-      } else if (pat->code == kParallel && pat->fld[0].rtvec != nullptr) {
-        for (int i = 0; i < pat->fld[0].rtvec->num_elem; ++i) {
-          Rtx elem = pat->fld[0].rtvec->elem[i].rtx;
-          if (elem != nullptr && elem->code == kClobber && elem->fld[0].rtx != nullptr &&
-              elem->fld[0].rtx->code == kScratch) {
-            clobber_scratches.push_back(elem->fld[0].rtx);
-          } else if (elem != nullptr && elem->code == kSet && elem->fld[0].rtx != nullptr &&
-                     elem->fld[0].rtx->code == kReg) {
-            set_dest_regs.push_back(elem->fld[0].rtx);
-          }
+      auto record_pat_elem = [&](Rtx elem) {
+        if (elem == nullptr || elem->fld[0].rtx == nullptr) {
+          return;
         }
+        if (elem->code == kClobber && elem->fld[0].rtx->code == kScratch) {
+          clobber_scratches.push_back(elem->fld[0].rtx);
+        } else if (elem->code == kClobber && elem->fld[0].rtx->code == kReg) {
+          // Mirrors `local-alloc.c:1553-1557` (`PUT_CODE(qty_scratch_rtx[q], REG)`
+          // in place): `(clobber (reg:M hr))` shares the `rtx` pointer with its
+          // `REG_UNUSED` note so `reload1.c:3526` (`spill_hard_reg`) and
+          // `reload1.c:6258` (`find_reg_note` pointer equality `rtlanal.c:1218`)
+          // update `REG_UNUSED` when the scratch hard reg is evicted. Kept
+          // separate from `set_dest_regs` so `reverse_scratch_order` below is
+          // unaffected.
+          clobber_regs.push_back(elem->fld[0].rtx);
+        } else if (elem->code == kSet && elem->fld[0].rtx->code == kReg) {
+          set_dest_regs.push_back(elem->fld[0].rtx);
+        }
+      };
+      if (pat->code == kParallel && pat->fld[0].rtvec != nullptr) {
+        for (int i = 0; i < pat->fld[0].rtvec->num_elem; ++i) {
+          record_pat_elem(pat->fld[0].rtvec->elem[i].rtx);
+        }
+      } else {
+        record_pat_elem(pat);
       }
-      if (!clobber_scratches.empty() || !set_dest_regs.empty()) {
+      if (!clobber_scratches.empty() || !set_dest_regs.empty() || !clobber_regs.empty()) {
         bool reverse_scratch_order = false;
         if (clobber_scratches.size() >= 2 &&
             (active_pass_ == RtlPassKind::kCombine || active_pass_ == RtlPassKind::kSched ||
@@ -2312,11 +2321,22 @@ Rtx GccContext::BuildInsnFromContainerOrPattern(std::string_view item_text, bool
                 }
               }
             } else if (note->fld[0].rtx->code == kReg) {
+              bool matched = false;
               for (Rtx dst_reg : set_dest_regs) {
                 if (dst_reg->fld[0].rtint == note->fld[0].rtx->fld[0].rtint &&
                     dst_reg->mode == note->fld[0].rtx->mode) {
                   note->fld[0].rtx = dst_reg;
+                  matched = true;
                   break;
+                }
+              }
+              if (!matched) {
+                for (Rtx clob_reg : clobber_regs) {
+                  if (clob_reg->fld[0].rtint == note->fld[0].rtx->fld[0].rtint &&
+                      clob_reg->mode == note->fld[0].rtx->mode) {
+                    note->fld[0].rtx = clob_reg;
+                    break;
+                  }
                 }
               }
             }

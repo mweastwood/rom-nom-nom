@@ -42,6 +42,17 @@ RtlControlFlowGraph InvertPass01DbrSchedule(const RtlControlFlowGraph& dbr_cfg_x
     if (cfg.rpo_blocks.empty()) {
       return {};
     }
+    // `reorg.c:1090, 1710-1765, 3633-3742, 4332`: if pass 2's
+    // `steal_delay_list_from_fallthrough` uncovered an `INSN_FROM_TARGET_P`
+    // unconditional-jump `SEQUENCE` that pass 1's `fill_eager_delay_slots` had
+    // stolen from its target, unwind that pass-1 eager steal before
+    // `InvertFillSimpleDelaySlots` unpacks non-eager `SEQUENCE`s.
+    if (pass == 0 && HasSimpleUncondTargetStealSequence(cfg)) {
+      cfg = InvertFillEagerDelaySlots(cfg, profile);
+      if (cfg.rpo_blocks.empty()) {
+        return {};
+      }
+    }
     cfg = InvertFillSimpleDelaySlots(cfg, profile);
     if (cfg.rpo_blocks.empty()) {
       return {};

@@ -436,12 +436,29 @@ bool ParseSaveRestoreInsns(const std::vector<ParsedInsn>& insns, bool is_restore
     ++(*idx);
   }
 
-  if (out->used_large_base_t5 && out->gpr_regnos.empty()) {
-    return false;
-  }
-
   // Optional FPR save/restore instructions (`l.d`/`ldc1`/`l.s`/`lwc1` or
-  // `s.d`/`sdc1`/`s.s`/`swc1`).
+  // `s.d`/`sdc1`/`s.s`/`swc1`). Per `config/mips/mips.c:4739-4788`, when
+  // `mask == 0 && fmask != 0` (or `gp_offset < 32768 <= fp_offset`),
+  // `save_restore_insns` sets up `$t5` (`$13`) immediately before the FPR
+  // saves/restores.
+  if (!out->used_large_base_t5 && *idx < insns.size()) {
+    int64_t t5_imm = 0;
+    if (t4_tsize.has_value() && IsAdduRegRegSp(insns[*idx], kRegT5, kRegT4)) {
+      expected_base_reg = kRegT5;
+      base_offset = *t4_tsize;
+      out->used_large_base_t5 = true;
+      ++(*idx);
+    } else if (*idx + 1 < insns.size() && IsLoadImmediate(insns[*idx], kRegT5, &t5_imm) &&
+               IsAdduRegRegSp(insns[*idx + 1], kRegT5, kRegT5)) {
+      if (t5_imm < 32768) {
+        return false;
+      }
+      expected_base_reg = kRegT5;
+      base_offset = t5_imm;
+      out->used_large_base_t5 = true;
+      *idx += 2;
+    }
+  }
   auto is_fpr_double_mnem = [&](std::string_view mnem) {
     return is_restore ? (mnem == "l.d" || mnem == "ldc1") : (mnem == "s.d" || mnem == "sdc1");
   };
@@ -475,7 +492,7 @@ bool ParseSaveRestoreInsns(const std::vector<ParsedInsn>& insns, bool is_restore
     ++(*idx);
   }
 
-  return true;
+  return !(out->used_large_base_t5 && out->gpr_regnos.empty() && out->fpr_mask == 0);
 }
 
 }  // namespace

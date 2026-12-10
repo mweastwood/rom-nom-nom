@@ -142,10 +142,12 @@ int PseudoRegnoSize(const RegModeInfo& info, const MipsTargetConfig& cfg);
 bool HardRegnoModeOk(int regno, const RegModeInfo& info, const MipsTargetConfig& cfg);
 
 // Mirrors `FIXED_REGISTERS` (`config/mips/mips.h:1186-1193`),
-// `CALL_USED_REGISTERS` (`config/mips/mips.h:1203-1210`), and
+// `CALL_USED_REGISTERS` (`config/mips/mips.h:1203-1210`),
+// `call_fixed_reg_set` (`regclass.c:376-393`, `caller-save.c:98-209`), and
 // `ELIMINABLE_REGS` (`config/mips/mips.h:1734-1737`).
 HardRegSet FixedRegSet(const MipsTargetConfig& cfg);
 HardRegSet CallUsedRegSet(const MipsTargetConfig& cfg);
+HardRegSet CallFixedRegSet(const MipsTargetConfig& cfg);
 HardRegSet EliminableRegSet();
 
 // Mirrors GCC `floor_log2` (`toplev.c`) and `global.c:589-610`
@@ -207,6 +209,10 @@ struct PseudoLivenessSummary {
   bool alive_after_redef = false;
   bool defined_by_di_mult = false;
   bool used_in_mem_address = false;
+  // True iff this pseudo appears in at least one insn scanned by
+  // `regclass.c:736-743` (excluding standalone `USE`, `CLOBBER`, `ASM_INPUT`,
+  // `ADDR_VEC`, and `ADDR_DIFF_VEC` patterns).
+  bool has_regclass_insn_ref = false;
   MipsRegClass single_reg_md_class = MipsRegClass::kNoRegs;
   int def_count_in_block = 0;
   int total_def_count = 0;

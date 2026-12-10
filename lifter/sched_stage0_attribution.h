@@ -1,6 +1,8 @@
 #ifndef ROM_NOM_NOM_LIFTER_SCHED_STAGE0_ATTRIBUTION_H_
 #define ROM_NOM_NOM_LIFTER_SCHED_STAGE0_ATTRIBUTION_H_
 
+#include <functional>
+
 #include "core/rtl_cfg.h"
 #include "lifter/hard_reg_dataflow.h"
 
@@ -58,6 +60,13 @@ bool AttributeSched2ErasedMemAliasFlags(RtlControlFlowGraph* cfg,
 void AttributeSched2PureReaderRegDeadNotes(RtlControlFlowGraph* cfg,
                                            const CompilationProfile& profile);
 
+// Runs `AttributeSched2PureReaderRegDeadNotes` with speculative RMW-chain
+// fallback, retries `AttributeSched2ErasedMemAliasFlags`, rolls back unsolved
+// fallback blocks, and runs a final non-speculative pass if any solved.
+void AttributeSched2PureReaderWithAliasRetry(RtlControlFlowGraph* cfg,
+                                             const CompilationProfile& profile,
+                                             const std::function<void()>& on_alias_update = {});
+
 // Recovers `combine.c:10831-10846` (`distribute_notes`) `(use (reg:M r))`
 // death-marker insns emitted at natural loop-header `CODE_LABEL`s when an
 // earlier register died without a carrier insn, placing the `USE` using
@@ -84,6 +93,15 @@ void StripStage0Jump2NoopMoveConsumedDeaths(RtlControlFlowGraph* cfg,
 void SynthesizeStage0PostReloadMemRegEquivNotes(RtlControlFlowGraph* cfg,
                                                 const HardRegDataflowResult& df,
                                                 const CompilationProfile& profile);
+
+// Recovers `final.c:1548-1550`-erased `reload1.c:2910-2970` (`eliminate_regs` `case
+// SUBREG`) `(use (mem:M (+ sp wide_off)))` insns emitted when a narrowed
+// big-endian `SUBREG` accesses a wider 8-byte `alter_reg` spill slot under
+// `!frame_pointer_needed`. Under `-fschedule-insns2`, places each `(use ...)`
+// at its forward-verified `.10.sched2` slot (preserving `sched.c:1740-1748`
+// `pending_lists_length > 32` flush boundaries and `Stage 4` exactness).
+void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
+                                               const CompilationProfile& profile);
 
 // Pure-forward `global_alloc_model` (`SimulateGlobalAlloc` H0-vs-H1) shared-
 // return witness query for Stage 0 CFGs (unpacks `SEQUENCE` delay slots and

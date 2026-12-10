@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,6 +72,16 @@ void RewriteJumpTargetLabelRef(RtlExpr* expr, std::string_view new_label_tok);
 // instructions, delay-slot sequences, and tablejumps (`addr_vec` labels).
 void SynchronizeCanonicalLabels(RtlControlFlowGraph* cfg,
                                 const CanonicalLabelSyncOptions& options = {});
+
+// Restores `has_label = true` on blocks that structurally required an
+// unreferenced `CODE_LABEL` in `BuildCanonicalCfgFromRtlDump`
+// (`core/rtl_sexpr_utils.cc:967-1073`, which clears `has_label` on non-`kRtl`
+// passes): empty blocks, blocks preceded by a non-jump/non-barrier fallthrough
+// block, and (when `include_unreachable_blocks` is true, mirroring
+// `flow.c:627-640`) unreachable post-barrier blocks. No-op when `cfg` already
+// carries explicit `has_label` flags.
+void RestoreImplicitUnreferencedBlockLabels(RtlControlFlowGraph* cfg,
+                                            bool include_unreachable_blocks = true);
 
 // Builds the per-block predecessor adjacency list from `successors` and
 // deduplicated `addr_vec_targets`.
@@ -178,6 +189,17 @@ bool IsPrologueStackRegSave(const RtlExpr& expr, int* out_saved_reg, int64_t* ou
 // Mirrors `rtlanal.c:1229` (`find_regno_note(insn, REG_DEAD, regno)`): returns
 // true if `parsed.reg_notes` contains a `REG_DEAD` note for `regno`.
 bool HasRegDeadForRegno(const RtlPatternAndNotes& parsed, int regno);
+
+// Given a non-memory `(set (subreg:SI (reg:DI dh) w) rhs)` (`w` in {0, 1}),
+// returns the index in `blk` of the first instruction after `(clobber (reg:DI dh))`
+// that reads word `dh + w` (directly or inside a `SEQUENCE`) without any
+// intervening write/read of `dh + w`, modification of `rhs`'s source registers,
+// or `stop_search_p` boundary (`CALL_INSN`, `JUMP_INSN`, or non-consumer
+// `SEQUENCE`). Mirrors `optabs.c:2429-2526` (`2485-2525`,
+// `emit_no_conflict_block`) + `reorg.c:1805, 1817-1854, 3310-3385` skipping
+// `CLOBBER`.
+std::optional<size_t> FindPostClobberDiSubregConsumerIndex(const RtlBasicBlock& blk,
+                                                           const RtlExpr& slot_pat);
 
 }  // namespace rom_nom_nom::lifter
 

@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/types/span.h"
 #include "core/rtl_cfg.h"
@@ -27,17 +28,6 @@ const RtlExpr* GetSeqOrCondJumpIfThenElse(const RtlExpr& expr) {
     return GetCondJumpIfThenElse(expr.children[0].children[0]);
   }
   return GetCondJumpIfThenElse(expr);
-}
-
-bool ExprHasVolatileOrAsm(const RtlExpr& expr) {
-  bool found = false;
-  expr.Visit([&found](const RtlExpr& n) {
-    if (n.flags.volatil || n.op == RtlOp::kAsmInput || n.op == RtlOp::kAsmOperands ||
-        n.op == RtlOp::kUnspecVolatile) {
-      found = true;
-    }
-  });
-  return found;
 }
 
 std::vector<MipsHardRegSet> ComputeBlockHardRegLiveAfter(
@@ -360,12 +350,11 @@ RtlExpr MakeMovstrsiAddr(int base_reg, int64_t base_off) {
                              RtlExpr::MakeConstInt(base_off));
 }
 
-RtlExpr MakeMovstrsiParallel(int dst_base, int64_t dst_base_off, int src_base, int64_t src_base_off,
-                             const int temps[4], int64_t total_bytes, int align, int split_kind) {
+RtlExpr MakeMovstrsiParallelWithAddrs(RtlExpr dst_addr, RtlExpr src_addr, const int temps[4],
+                                      int64_t total_bytes, int align, int split_kind) {
   return RtlExpr::MakeParallel({
-      RtlExpr::MakeSet(
-          RtlExpr::MakeMem(RtlMachineMode::kBlk, MakeMovstrsiAddr(dst_base, dst_base_off)),
-          RtlExpr::MakeMem(RtlMachineMode::kBlk, MakeMovstrsiAddr(src_base, src_base_off))),
+      RtlExpr::MakeSet(RtlExpr::MakeMem(RtlMachineMode::kBlk, std::move(dst_addr)),
+                       RtlExpr::MakeMem(RtlMachineMode::kBlk, std::move(src_addr))),
       RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, temps[0])),
       RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, temps[1])),
       RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, temps[2])),
@@ -374,6 +363,13 @@ RtlExpr MakeMovstrsiParallel(int dst_base, int64_t dst_base_off, int src_base, i
       RtlExpr::MakeUse(RtlExpr::MakeConstInt(align)),
       RtlExpr::MakeUse(RtlExpr::MakeConstInt(split_kind)),
   });
+}
+
+RtlExpr MakeMovstrsiParallel(int dst_base, int64_t dst_base_off, int src_base, int64_t src_base_off,
+                             const int temps[4], int64_t total_bytes, int align, int split_kind) {
+  return MakeMovstrsiParallelWithAddrs(MakeMovstrsiAddr(dst_base, dst_base_off),
+                                       MakeMovstrsiAddr(src_base, src_base_off), temps, total_bytes,
+                                       align, split_kind);
 }
 
 bool IsUnfilledUncondJumpOrReturn(const RtlExpr& pat) {
@@ -393,6 +389,17 @@ bool IsNarrowSignExtendShiftTemp(const std::vector<RtlPatternAndNotes>& insns, s
   if ((k_lo != 16 && k_lo != 24) || (s0 != dst_hi && live_after_pair.Test(s0))) {
     return false;
   }
+  auto is_plain_or_subword_si_gpr = [](const RtlExpr& e) {
+    int r = -1;
+    if (IsPlainSiGpr(e, &r)) {
+      return true;
+    }
+    return e.op == RtlOp::kSubreg && e.mode == RtlMachineMode::kSi && e.children.size() == 1 &&
+           e.int_val == 0 && e.children[0].IsHardReg() && !e.children[0].flags.integrated &&
+           (e.children[0].mode == RtlMachineMode::kQi ||
+            e.children[0].mode == RtlMachineMode::kHi) &&
+           e.children[0].RegNo() >= 1 && e.children[0].RegNo() <= 30;
+  };
   for (size_t rev = idx; rev > 0; --rev) {
     const RtlExpr& prev = insns[rev - 1].pattern;
     if (prev.op == RtlOp::kNote) {
@@ -409,11 +416,328 @@ bool IsNarrowSignExtendShiftTemp(const std::vector<RtlPatternAndNotes>& insns, s
         return false;
       }
       int dst = -1;
-      int shift_src = -1;
       return IsPlainSiGpr(prev.SetDest(), &dst) && dst == s0 &&
              prev.SetSrc().op == RtlOp::kAshift && prev.SetSrc().children.size() == 2 &&
-             IsPlainSiGpr(prev.SetSrc().children[0], &shift_src) &&
+             is_plain_or_subword_si_gpr(prev.SetSrc().children[0]) &&
              prev.SetSrc().children[1].IsConstInt() && prev.SetSrc().children[1].int_val == k_lo;
+    }
+  }
+  return false;
+}
+
+bool IsGp32CallerSavedGpr(int r) {
+  return (r >= 2 && r <= 15) || r == 24 || r == 25;
+}
+
+// Mirrors `config/mips/mips.c:4679-4695` (`save_restore_insns` in
+// `function_epilogue`): callee-saved GP restores emitted by the epilogue are
+// never read by subsequent instructions in the exit block. Returns true if
+// `hi_reg` or `hi_reg + 1` is read before being redefined in
+// `insns[start_idx .. end)`.
+bool IsGp32PairReadLaterInBlock(absl::Span<const RtlPatternAndNotes> insns, size_t start_idx,
+                                int hi_reg) {
+  if (hi_reg < 0 || hi_reg + 1 >= 32) {
+    return false;
+  }
+  bool hi_live = true;
+  bool lo_live = true;
+  for (size_t k = start_idx; k < insns.size() && (hi_live || lo_live); ++k) {
+    const RtlExpr& pat = insns[k].pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kBarrier || pat.op == RtlOp::kCodeLabel) {
+      continue;
+    }
+    auto check_one = [&](const RtlExpr& e) -> bool {
+      MipsHardRegSet defs, uses;
+      CollectHardRegDefsAndUses(e, /*gp64=*/false, /*fp64=*/false, &defs, &uses);
+      if ((hi_live && uses.Test(hi_reg)) || (lo_live && uses.Test(hi_reg + 1))) {
+        return true;
+      }
+      if (defs.Test(hi_reg)) hi_live = false;
+      if (defs.Test(hi_reg + 1)) lo_live = false;
+      return false;
+    };
+    if (pat.op == RtlOp::kSequence && pat.children.size() >= 2) {
+      if (!pat.children[0].children.empty() && check_one(pat.children[0].children[0])) {
+        return true;
+      }
+      if (!pat.children[1].children.empty() && check_one(pat.children[1].children[0])) {
+        return true;
+      }
+    } else if (check_one(pat)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsGp32EpilogueCalleeRestoreLoad(bool is_exit_blk, int base_reg, int hi_reg, int64_t off0,
+                                     int frame_size, absl::Span<const RtlPatternAndNotes> insns,
+                                     size_t after_idx) {
+  return is_exit_blk && base_reg == 29 && IsSavedGprOrRaRegno(hi_reg) && off0 >= 0 &&
+         off0 + 4 < frame_size && !IsGp32PairReadLaterInBlock(insns, after_idx, hi_reg);
+}
+
+bool ExtractGp32FrameMemOffset(const RtlExpr& mem, int* base_out, int64_t* off_out) {
+  if (!mem.IsMem() || mem.children.size() != 1 || mem.flags.volatil || mem.flags.in_struct) {
+    return false;
+  }
+  const RtlExpr& addr = mem.children[0];
+  if (addr.op == RtlOp::kReg && (addr.RegNo() == 29 || addr.RegNo() == 30)) {
+    *base_out = addr.RegNo();
+    *off_out = 0;
+    return true;
+  }
+  if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].op == RtlOp::kReg &&
+      (addr.children[0].RegNo() == 29 || addr.children[0].RegNo() == 30) &&
+      addr.children[1].IsConstInt()) {
+    *base_out = addr.children[0].RegNo();
+    *off_out = addr.children[1].int_val;
+    return true;
+  }
+  return false;
+}
+
+// Identifies O32 (`!gp64`) `caller-save.c:283, 687` single-word frame save
+// slot pairs `(base, off0)` / `(base, off0 + 4)` (`MOVE_MAX / UNITS_PER_WORD
+// == 1`) that must not be coalesced into `(mem:DI ...)`.
+absl::btree_set<std::pair<int, int64_t>> CollectGp32CallerSavePairSlots(
+    const std::vector<std::vector<RtlPatternAndNotes>>& blocks, int frame_size) {
+  struct SlotInfo {
+    int reg = -1;  // -1: unseen, -2: invalidated, >=0: exclusive caller-saved GPR.
+    bool has_save_before_call = false;
+    bool has_restore = false;
+  };
+  absl::btree_map<std::pair<int, int64_t>, SlotInfo> slots;
+  auto invalidate_mem = [&](const RtlExpr& mem) {
+    int base = -1;
+    int64_t off = 0;
+    if (!ExtractGp32FrameMemOffset(mem, &base, &off)) {
+      return;
+    }
+    slots[{base, off}].reg = -2;
+    if (mem.mode == RtlMachineMode::kDi || mem.mode == RtlMachineMode::kDf) {
+      slots[{base, off + 4}].reg = -2;
+    }
+  };
+  auto observe_insn = [&](const RtlExpr& pat, bool has_call_after,
+                          const MipsHardRegSet& defs_before_call) {
+    if (pat.IsSet() && pat.children.size() == 2) {
+      int r = -1;
+      int base = -1;
+      int64_t off = 0;
+      if (pat.SetDest().IsMem() && pat.SetDest().mode == RtlMachineMode::kSi &&
+          ExtractGp32FrameMemOffset(pat.SetDest(), &base, &off) && IsPlainSiGpr(pat.SetSrc(), &r)) {
+        SlotInfo& info = slots[{base, off}];
+        if (!IsGp32CallerSavedGpr(r) || (info.reg >= 0 && info.reg != r)) {
+          info.reg = -2;
+        } else if (info.reg != -2) {
+          info.reg = r;
+          if (has_call_after && !defs_before_call.Test(r)) {
+            info.has_save_before_call = true;
+          }
+        }
+        return;
+      }
+      if (IsPlainSiGpr(pat.SetDest(), &r) && pat.SetSrc().IsMem() &&
+          pat.SetSrc().mode == RtlMachineMode::kSi &&
+          ExtractGp32FrameMemOffset(pat.SetSrc(), &base, &off)) {
+        SlotInfo& info = slots[{base, off}];
+        if (!IsGp32CallerSavedGpr(r) || (info.reg >= 0 && info.reg != r)) {
+          info.reg = -2;
+        } else if (info.reg != -2) {
+          info.reg = r;
+          info.has_restore = true;
+        }
+        return;
+      }
+    }
+    pat.Visit([&](const RtlExpr& n) {
+      if (n.IsMem()) {
+        invalidate_mem(n);
+      }
+    });
+  };
+
+  for (const auto& insns : blocks) {
+    const size_t n = insns.size();
+    std::vector<bool> call_after(n, false);
+    std::vector<MipsHardRegSet> defs_to_call(n);
+    bool seen_call = false;
+    MipsHardRegSet defs_since_call;
+    for (size_t i = n; i > 0; --i) {
+      const size_t idx = i - 1;
+      const RtlExpr& pat = insns[idx].pattern;
+      const bool is_call_here = pat.op == RtlOp::kCallInsn || ContainsCallInExpr(pat);
+      if (is_call_here) {
+        seen_call = true;
+        defs_since_call = MipsHardRegSet{};
+        call_after[idx] = true;
+        defs_to_call[idx] = MipsHardRegSet{};
+      } else {
+        call_after[idx] = seen_call;
+        defs_to_call[idx] = defs_since_call;
+        if (seen_call) {
+          MipsHardRegSet d, u;
+          CollectHardRegDefsAndUses(pat, /*gp64=*/false, /*fp64=*/false, &d, &u);
+          defs_since_call.Or(d);
+        }
+      }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const RtlExpr& pat = insns[i].pattern;
+      if (pat.op == RtlOp::kSequence && pat.children.size() >= 2) {
+        const bool seq_is_call =
+            pat.children[0].op == RtlOp::kCallInsn || ContainsCallInExpr(pat.children[0]);
+        if (!pat.children[0].children.empty()) {
+          observe_insn(pat.children[0].children[0], call_after[i], defs_to_call[i]);
+        }
+        if (!pat.children[1].children.empty()) {
+          observe_insn(pat.children[1].children[0], seq_is_call || call_after[i],
+                       seq_is_call ? MipsHardRegSet{} : defs_to_call[i]);
+        }
+      } else {
+        observe_insn(pat, call_after[i], defs_to_call[i]);
+      }
+    }
+  }
+
+  absl::btree_set<std::pair<int, int64_t>> out;
+  for (const auto& [key, info0] : slots) {
+    const auto [base, off0] = key;
+    if ((off0 % 8) != 0 || off0 < 0 || (frame_size > 0 && off0 + 8 > frame_size)) {
+      continue;
+    }
+    if (info0.reg < 0 || !IsValidGp32DiPair(info0.reg) || !IsGp32CallerSavedGpr(info0.reg) ||
+        !IsGp32CallerSavedGpr(info0.reg + 1) || !info0.has_save_before_call || !info0.has_restore) {
+      continue;
+    }
+    const auto it1 = slots.find({base, off0 + 4});
+    if (it1 == slots.end()) {
+      continue;
+    }
+    const SlotInfo& info1 = it1->second;
+    if (info1.reg == info0.reg + 1 && info1.has_save_before_call && info1.has_restore) {
+      out.insert({base, off0});
+    }
+  }
+  return out;
+}
+
+// Mirrors `config/mips/mips.md:407-480, 482-540, 641-704, 1763-1990,
+// 3789-3802, 3862-3893, 4015-4028, 4087-4118, 4241-4254, 4313-4344`
+// (`define_split`s triggered by `reorg.c:3057-3081` `try_split`): accepts either
+// bare `(reg:SI r)` or big-endian `(subreg:SI (reg:DI r_even) 0/1)`.
+bool ExtractGp32SiWordGpr(const RtlExpr& expr, int* out_reg, RtlFlags* out_flags = nullptr) {
+  if (IsPlainSiGpr(expr, out_reg)) {
+    // Bare `SImode` `REG_USERVAR_P` (`flags.volatil`) is a 32-bit user
+    // variable, never a `final.c`-erased `DImode` half (`subreg:SI (reg:DI)`).
+    if (expr.flags.volatil) {
+      return false;
+    }
+    if (out_flags != nullptr) *out_flags = expr.flags;
+    return true;
+  }
+  if (expr.IsSubreg() && expr.mode == RtlMachineMode::kSi && expr.children.size() == 1 &&
+      (expr.int_val == 0 || expr.int_val == 1) && expr.children[0].IsHardReg() &&
+      expr.children[0].mode == RtlMachineMode::kDi && IsValidGp32DiPair(expr.children[0].RegNo())) {
+    *out_reg = expr.children[0].RegNo() + static_cast<int>(expr.int_val);
+    if (out_flags != nullptr) *out_flags = expr.children[0].flags;
+    return true;
+  }
+  return false;
+}
+
+bool HasRealRegNotes(const RtlPatternAndNotes& pn) {
+  return std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(),
+                     [](const RtlRegNote& n) { return n.kind != RtlMachineMode::kVoid; });
+}
+
+bool IsExplicitDiSubreg(const RtlExpr& n) {
+  return n.IsSubreg() && n.mode == RtlMachineMode::kSi && n.children.size() == 1 &&
+         (n.int_val == 0 || n.int_val == 1) && n.children[0].IsHardReg() &&
+         n.children[0].mode == RtlMachineMode::kDi;
+}
+
+bool HasAnyExplicitDiSubregInRange(const std::vector<RtlPatternAndNotes>& insns, size_t start,
+                                   size_t count) {
+  bool found = false;
+  for (size_t k = 0; k < count && start + k < insns.size() && !found; ++k) {
+    insns[start + k].pattern.Visit([&found](const RtlExpr& n) {
+      if (IsExplicitDiSubreg(n)) {
+        found = true;
+      }
+    });
+  }
+  return found;
+}
+
+// Mirrors `emit-rtl.c:2006-2078` (`try_split` -> `make_insn_raw`) and
+// `reorg.c:3057-3081`: post-reload `define_split` expansions emit explicit
+// `(subreg:SI (reg:DI ...) 0/1)` word accesses with `REG_NOTES == NULL`.
+// Reject spans carrying `REG_NOTES` (pre-reload `optabs.c` expansions or
+// delay-slot insns bearing `REG_DEAD (const_int 0)`).
+bool HasExplicitDiSubregInRange(const std::vector<RtlPatternAndNotes>& insns, size_t start,
+                                size_t count) {
+  for (size_t k = 0; k < count && start + k < insns.size(); ++k) {
+    if (HasRealRegNotes(insns[start + k])) {
+      return false;
+    }
+  }
+  return HasAnyExplicitDiSubregInRange(insns, start, count);
+}
+
+bool HasReorgZeroedDeadNote(const RtlPatternAndNotes& pn) {
+  return std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [](const RtlRegNote& n) {
+    return n.kind == RtlMachineMode::kRegDead && n.datum.IsConstInt() && n.datum.int_val == 0;
+  });
+}
+
+// Mirrors `emit-rtl.c:2006-2078` + `reorg.c:2283-2306`: `reorg.c:try_split`
+// creates split pieces with `REG_NOTES == NULL`, so a `(REG_DEAD (const_int 0))`
+// note proves the instruction already existed with `REG_DEAD` BEFORE `reorg.c`.
+bool HasReorgZeroedDeadNoteInRange(const std::vector<RtlPatternAndNotes>& insns, size_t start,
+                                   size_t count) {
+  for (size_t k = 0; k < count && start + k < insns.size(); ++k) {
+    if (HasReorgZeroedDeadNote(insns[start + k])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `optabs.c:746-855` (`expand_binop` double-word constant rotate):
+// detects when the 4-insn prefix matching `ashldi3_internal3` /
+// `lshrdi3_internal3` is actually the first 4 insns of a 6-insn `rotldi3` /
+// `rotrdi3` whose second half follows with `tmp2 = opp_op(other_src, 32 - k);
+// other_dst = ior(other_dst, tmp2)`.
+bool HasTrailingDiRotatePartner(const std::vector<RtlPatternAndNotes>& insns, size_t start_idx,
+                                int other_dst, int other_src, RtlOp opp_op, int64_t opp_shift) {
+  int tmp2 = -1;
+  for (size_t j = start_idx; j < insns.size(); ++j) {
+    const RtlExpr& p = insns[j].pattern;
+    if (IsBarrierForFolding(p)) {
+      return false;
+    }
+    int d = -1, s0 = -1, s1 = -1;
+    if (tmp2 < 0 && p.IsSet() && ExtractGp32SiWordGpr(p.SetDest(), &d) && p.SetSrc().op == opp_op &&
+        p.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p.SetSrc().children[0], &s0) &&
+        s0 == other_src && p.SetSrc().children[1].IsConstInt() &&
+        p.SetSrc().children[1].int_val == opp_shift && d != other_dst) {
+      tmp2 = d;
+      continue;
+    }
+    if (tmp2 >= 0 && p.IsSet() && ExtractGp32SiWordGpr(p.SetDest(), &d) && d == other_dst &&
+        p.SetSrc().op == RtlOp::kIor && p.SetSrc().children.size() == 2 &&
+        ExtractGp32SiWordGpr(p.SetSrc().children[0], &s0) &&
+        ExtractGp32SiWordGpr(p.SetSrc().children[1], &s1) &&
+        ((s0 == other_dst && s1 == tmp2) || (s0 == tmp2 && s1 == other_dst))) {
+      return true;
+    }
+    MipsHardRegSet defs, uses;
+    CollectHardRegDefsAndUses(p, /*gp64=*/false, /*fp64=*/false, &defs, &uses);
+    if (defs.Test(other_dst) || uses.Test(other_dst) || (tmp2 < 0 && defs.Test(other_src)) ||
+        (tmp2 >= 0 && defs.Test(tmp2))) {
+      return false;
     }
   }
   return false;
@@ -485,11 +809,322 @@ void CollectExistingDiEvenRegs(const std::vector<std::vector<RtlPatternAndNotes>
   }
 }
 
+// Mirrors `config/mips/mips.md:482-494` (`adddi3_internal_2`, `small_int`
+// `-32767 <= C <= 32767`, `C != 0`):
+//   C > 0 (3 insns): `addiu dL, aL, C; sltiu tmp, dL, C; addu dH, aH, tmp`
+//   C < 0 (4 insns): `addiu dL, aL, C; sltiu tmp, dL, C; addiu dH, aH, -1; addu dH, dH, tmp`
+bool TryFoldAdddi3SmallIntAt(size_t i, const std::vector<MipsHardRegSet>& live_after_scratch,
+                             bool mark_newly_folded_sentinel, bool require_explicit_di_subreg,
+                             std::vector<RtlPatternAndNotes>* insns) {
+  if (i + 2 >= insns->size()) return false;
+  const RtlExpr& p0 = (*insns)[i].pattern;
+  const RtlExpr& p1 = (*insns)[i + 1].pattern;
+  int d_lo = -1, a_lo = -1, tmp = -1, cmp_lo = -1;
+  if (!(p0.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &d_lo) && p0.SetSrc().op == RtlOp::kPlus &&
+        p0.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p0.SetSrc().children[0], &a_lo) &&
+        p0.SetSrc().children[1].IsConstInt() && p1.IsSet() &&
+        ExtractGp32SiWordGpr(p1.SetDest(), &tmp) &&
+        (p1.SetSrc().op == RtlOp::kLtu || p1.SetSrc().op == RtlOp::kEq) &&
+        p1.SetSrc().children.size() == 2 &&
+        ExtractGp32SiWordGpr(p1.SetSrc().children[0], &cmp_lo) &&
+        p1.SetSrc().children[1].IsConstInt())) {
+    return false;
+  }
+  const int64_t c_val = p0.SetSrc().children[1].int_val;
+  const bool is_neg = (c_val >= -32767 && c_val < 0);
+  const bool is_pos = (c_val > 0 && c_val < 32768);
+  const size_t span = is_neg ? 4 : 3;
+  if ((!is_neg && !is_pos) || i + span > insns->size() || cmp_lo != d_lo) return false;
+  if (require_explicit_di_subreg && !HasExplicitDiSubregInRange(*insns, i, span)) return false;
+  const bool carry_ok =
+      (p1.SetSrc().op == RtlOp::kLtu && p1.SetSrc().children[1].int_val == c_val) ||
+      (c_val == 1 && p1.SetSrc().op == RtlOp::kEq && p1.SetSrc().children[1].int_val == 0);
+  if (!carry_ok) return false;
+  int d_hi = -1, a_hi = -1;
+  RtlFlags dst_flags, a_flags;
+  const RtlExpr& p2 = (*insns)[i + 2].pattern;
+  if (is_pos) {
+    int rhs = -1;
+    if (!(p2.IsSet() && ExtractGp32SiWordGpr(p2.SetDest(), &d_hi, &dst_flags) &&
+          p2.SetSrc().op == RtlOp::kPlus && p2.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[0], &a_hi, &a_flags) &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[1], &rhs) && rhs == tmp)) {
+      return false;
+    }
+  } else {
+    const RtlExpr& p3 = (*insns)[i + 3].pattern;
+    int d_hi2 = -1, sum_lhs = -1, sum_rhs = -1;
+    if (!(p2.IsSet() && ExtractGp32SiWordGpr(p2.SetDest(), &d_hi) &&
+          p2.SetSrc().op == RtlOp::kPlus && p2.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[0], &a_hi, &a_flags) &&
+          p2.SetSrc().children[1].IsConstInt() && p2.SetSrc().children[1].int_val == -1 &&
+          p3.IsSet() && ExtractGp32SiWordGpr(p3.SetDest(), &d_hi2, &dst_flags) &&
+          p3.SetSrc().op == RtlOp::kPlus && p3.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[0], &sum_lhs) &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[1], &sum_rhs) && d_hi2 == d_hi &&
+          ((sum_lhs == d_hi && sum_rhs == tmp) || (sum_lhs == tmp && sum_rhs == d_hi)) &&
+          tmp != a_hi)) {
+      return false;
+    }
+  }
+  if (!(IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 && IsValidGp32DiPair(a_hi) &&
+        a_lo == a_hi + 1 && tmp != d_hi && tmp != d_lo &&
+        !live_after_scratch[i + span - 1].Test(tmp))) {
+    return false;
+  }
+  (*insns)[i] = MakeFoldedInsn(
+      RtlExpr::MakeParallel({
+          RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
+                           RtlExpr::MakeBinary(RtlOp::kPlus, RtlMachineMode::kDi,
+                                               RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi, a_flags),
+                                               RtlExpr::MakeConstInt(c_val))),
+          RtlExpr::MakeClobber(MakeGccHardReg(RtlMachineMode::kSi, tmp)),
+      }),
+      mark_newly_folded_sentinel);
+  insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
+               insns->begin() + static_cast<ptrdiff_t>(i + span));
+  return true;
+}
+
+// Mirrors `config/mips/mips.md:1705-1717` (`negdi2_internal`):
+// `subu dL, $0, xL; subu dH, $0, xH; sltu tmp, $0, dL; subu dH, dH, tmp`.
+bool TryFoldNegdi2InternalAt(size_t i, const std::vector<MipsHardRegSet>& live_after_scratch,
+                             bool mark_newly_folded_sentinel,
+                             std::vector<RtlPatternAndNotes>* insns) {
+  if (i + 3 >= insns->size()) {
+    return false;
+  }
+  const RtlExpr& p0 = (*insns)[i].pattern;
+  const RtlExpr& p1 = (*insns)[i + 1].pattern;
+  const RtlExpr& p2 = (*insns)[i + 2].pattern;
+  const RtlExpr& p3 = (*insns)[i + 3].pattern;
+  int d_lo = -1, x_lo = -1, d_hi = -1, x_hi = -1;
+  int tmp = -1, cmp_lo = -1, d_hi2 = -1, sum_lhs = -1, sum_rhs = -1;
+  RtlFlags dst_flags, x_flags;
+  if (!(p0.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &d_lo) && p0.SetSrc().op == RtlOp::kNeg &&
+        p0.SetSrc().children.size() == 1 && ExtractGp32SiWordGpr(p0.SetSrc().children[0], &x_lo) &&
+        p1.IsSet() && ExtractGp32SiWordGpr(p1.SetDest(), &d_hi) && p1.SetSrc().op == RtlOp::kNeg &&
+        p1.SetSrc().children.size() == 1 &&
+        ExtractGp32SiWordGpr(p1.SetSrc().children[0], &x_hi, &x_flags) && p2.IsSet() &&
+        ExtractGp32SiWordGpr(p2.SetDest(), &tmp) && p2.SetSrc().op == RtlOp::kNe &&
+        p2.SetSrc().children.size() == 2 &&
+        ExtractGp32SiWordGpr(p2.SetSrc().children[0], &cmp_lo) &&
+        p2.SetSrc().children[1].IsConstInt() && p2.SetSrc().children[1].int_val == 0 &&
+        p3.IsSet() && ExtractGp32SiWordGpr(p3.SetDest(), &d_hi2, &dst_flags) &&
+        p3.SetSrc().op == RtlOp::kMinus && p3.SetSrc().children.size() == 2 &&
+        ExtractGp32SiWordGpr(p3.SetSrc().children[0], &sum_lhs) &&
+        ExtractGp32SiWordGpr(p3.SetSrc().children[1], &sum_rhs) && IsValidGp32DiPair(d_hi) &&
+        d_lo == d_hi + 1 && IsValidGp32DiPair(x_hi) && x_lo == x_hi + 1 && cmp_lo == d_lo &&
+        d_hi2 == d_hi && sum_lhs == d_hi && sum_rhs == tmp && tmp != d_hi && tmp != d_lo &&
+        !live_after_scratch[i + 3].Test(tmp))) {
+    return false;
+  }
+  (*insns)[i] = MakeFoldedInsn(
+      RtlExpr::MakeParallel({
+          RtlExpr::MakeSet(
+              RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
+              RtlExpr::MakeUnary(RtlOp::kNeg, RtlMachineMode::kDi,
+                                 RtlExpr::MakeReg(RtlMachineMode::kDi, x_hi, x_flags))),
+          RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
+      }),
+      mark_newly_folded_sentinel);
+  insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
+               insns->begin() + static_cast<ptrdiff_t>(i + 4));
+  return true;
+}
+
+// Mirrors `config/mips/mips.md:3805-3893, 4031-4118, 4257-4344`
+// (`ashldi3_internal3`, `ashrdi3_internal3`, `lshrdi3_internal3`, `1 <= k <= 31`).
+bool TryFoldDiShift4InsnAt(size_t i, const std::vector<MipsHardRegSet>& live_after_scratch,
+                           bool mark_newly_folded_sentinel,
+                           std::vector<RtlPatternAndNotes>* insns) {
+  if (i + 3 >= insns->size()) {
+    return false;
+  }
+  const RtlExpr& p0 = (*insns)[i].pattern;
+  const RtlExpr& p1 = (*insns)[i + 1].pattern;
+  const RtlExpr& p2 = (*insns)[i + 2].pattern;
+  const RtlExpr& p3 = (*insns)[i + 3].pattern;
+  int d_hi = -1, d_lo = -1, tmp = -1;
+  int s_hi = -1, s_lo = -1, s_lo2 = -1, d_hi_or = -1, or_lhs = -1, or_rhs = -1;
+  RtlFlags dst_flags, src_flags;
+
+  // 4a. 4-insn `ashldi3_internal3`: `sll dH, sH, k; srl tmp, sL, 32-k;
+  // or dH, dH, tmp; sll dL, sL, k`.
+  if (p0.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &d_hi) && p0.SetSrc().op == RtlOp::kAshift &&
+      p0.SetSrc().children.size() == 2 &&
+      ExtractGp32SiWordGpr(p0.SetSrc().children[0], &s_hi, &src_flags) &&
+      p0.SetSrc().children[1].IsConstInt() && p1.IsSet() &&
+      ExtractGp32SiWordGpr(p1.SetDest(), &tmp) && p1.SetSrc().op == RtlOp::kLshiftrt &&
+      p1.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p1.SetSrc().children[0], &s_lo) &&
+      p1.SetSrc().children[1].IsConstInt() && p2.IsSet() &&
+      ExtractGp32SiWordGpr(p2.SetDest(), &d_hi_or, &dst_flags) && p2.SetSrc().op == RtlOp::kIor &&
+      p2.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p2.SetSrc().children[0], &or_lhs) &&
+      ExtractGp32SiWordGpr(p2.SetSrc().children[1], &or_rhs) && p3.IsSet() &&
+      ExtractGp32SiWordGpr(p3.SetDest(), &d_lo) && p3.SetSrc().op == RtlOp::kAshift &&
+      p3.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p3.SetSrc().children[0], &s_lo2) &&
+      p3.SetSrc().children[1].IsConstInt()) {
+    const int64_t k = p0.SetSrc().children[1].int_val;
+    if (k >= 1 && k <= 31 && p1.SetSrc().children[1].int_val == 32 - k &&
+        p3.SetSrc().children[1].int_val == k && IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 &&
+        IsValidGp32DiPair(s_hi) && s_lo == s_hi + 1 && s_lo2 == s_lo && d_hi_or == d_hi &&
+        ((or_lhs == d_hi && or_rhs == tmp) || (or_lhs == tmp && or_rhs == d_hi)) && tmp != d_hi &&
+        tmp != d_lo && !live_after_scratch[i + 3].Test(tmp) &&
+        !HasTrailingDiRotatePartner(*insns, i + 4, d_lo, s_hi, RtlOp::kLshiftrt, 32 - k)) {
+      (*insns)[i] = MakeFoldedInsn(
+          RtlExpr::MakeParallel({
+              RtlExpr::MakeSet(
+                  RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
+                  RtlExpr::MakeBinary(RtlOp::kAshift, RtlMachineMode::kDi,
+                                      RtlExpr::MakeReg(RtlMachineMode::kDi, s_hi, src_flags),
+                                      RtlExpr::MakeConstInt(k))),
+              RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
+          }),
+          mark_newly_folded_sentinel);
+      insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
+                   insns->begin() + static_cast<ptrdiff_t>(i + 4));
+      return true;
+    }
+  }
+
+  // 5a. 4-insn `ashrdi3_internal3` / `lshrdi3_internal3`: `srl dL, sL, k;
+  // sll tmp, sH, 32-k; or dL, dL, tmp; sra|srl dH, sH, k`.
+  int d_lo_or = -1, s_hi2 = -1;
+  if (p0.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &d_lo) &&
+      p0.SetSrc().op == RtlOp::kLshiftrt && p0.SetSrc().children.size() == 2 &&
+      ExtractGp32SiWordGpr(p0.SetSrc().children[0], &s_lo) &&
+      p0.SetSrc().children[1].IsConstInt() && p1.IsSet() &&
+      ExtractGp32SiWordGpr(p1.SetDest(), &tmp) && p1.SetSrc().op == RtlOp::kAshift &&
+      p1.SetSrc().children.size() == 2 &&
+      ExtractGp32SiWordGpr(p1.SetSrc().children[0], &s_hi, &src_flags) &&
+      p1.SetSrc().children[1].IsConstInt() && p2.IsSet() &&
+      ExtractGp32SiWordGpr(p2.SetDest(), &d_lo_or) && p2.SetSrc().op == RtlOp::kIor &&
+      p2.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p2.SetSrc().children[0], &or_lhs) &&
+      ExtractGp32SiWordGpr(p2.SetSrc().children[1], &or_rhs) && p3.IsSet() &&
+      ExtractGp32SiWordGpr(p3.SetDest(), &d_hi, &dst_flags) &&
+      (p3.SetSrc().op == RtlOp::kAshiftrt || p3.SetSrc().op == RtlOp::kLshiftrt) &&
+      p3.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p3.SetSrc().children[0], &s_hi2) &&
+      p3.SetSrc().children[1].IsConstInt()) {
+    const int64_t k = p0.SetSrc().children[1].int_val;
+    const RtlOp shr_op = p3.SetSrc().op;
+    const bool is_rotr =
+        (shr_op == RtlOp::kLshiftrt) &&
+        HasTrailingDiRotatePartner(*insns, i + 4, d_hi, s_lo, RtlOp::kAshift, 32 - k);
+    if (k >= 1 && k <= 31 && p1.SetSrc().children[1].int_val == 32 - k &&
+        p3.SetSrc().children[1].int_val == k && IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 &&
+        IsValidGp32DiPair(s_hi) && s_lo == s_hi + 1 && s_hi2 == s_hi && d_lo_or == d_lo &&
+        ((or_lhs == d_lo && or_rhs == tmp) || (or_lhs == tmp && or_rhs == d_lo)) && tmp != d_hi &&
+        tmp != d_lo && !live_after_scratch[i + 3].Test(tmp) && !is_rotr) {
+      (*insns)[i] = MakeFoldedInsn(
+          RtlExpr::MakeParallel({
+              RtlExpr::MakeSet(
+                  RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
+                  RtlExpr::MakeBinary(shr_op, RtlMachineMode::kDi,
+                                      RtlExpr::MakeReg(RtlMachineMode::kDi, s_hi, src_flags),
+                                      RtlExpr::MakeConstInt(k))),
+              RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
+          }),
+          mark_newly_folded_sentinel);
+      insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
+                   insns->begin() + static_cast<ptrdiff_t>(i + 4));
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `config/mips/mips.md:3756-3802, 3983-4028, 4208-4254`
+// (`ashldi3_internal2`, `ashrdi3_internal2`, `lshrdi3_internal2`, `32 <= k <= 63`).
+bool TryFoldDiShift2InsnAt(size_t i, const std::vector<MipsHardRegSet>& live_after,
+                           bool mark_newly_folded_sentinel,
+                           std::vector<RtlPatternAndNotes>* insns) {
+  if (i + 1 >= insns->size()) {
+    return false;
+  }
+  const RtlExpr& p0 = (*insns)[i].pattern;
+  const RtlExpr& p1 = (*insns)[i + 1].pattern;
+  int r0 = -1, s0 = -1, r1 = -1, s1 = -1;
+  RtlFlags dst0_flags, dst1_flags, src0_flags;
+  if (!(p0.IsSet() && p1.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &r0, &dst0_flags) &&
+        ExtractGp32SiWordGpr(p1.SetDest(), &r1, &dst1_flags))) {
+    return false;
+  }
+  auto emit_shift2 = [&](int dst_hi, RtlFlags dst_flags, RtlOp op, int src_hi, RtlFlags src_flags,
+                         int64_t k_lo) -> bool {
+    MipsHardRegSet forbidden;
+    forbidden.Set(dst_hi);
+    forbidden.Set(dst_hi + 1);
+    forbidden.Set(src_hi);
+    forbidden.Set(src_hi + 1);
+    MarkForwardOverlapExtendsidi2PartnerRegsForbidden(*insns, i + 1, live_after[i + 1], &forbidden);
+    const int scratch = PickDeadCallerSavedGpr(live_after[i + 1], forbidden);
+    if (scratch < 2) {
+      return false;
+    }
+    (*insns)[i] = MakeFoldedInsn(
+        RtlExpr::MakeParallel({
+            RtlExpr::MakeSet(
+                RtlExpr::MakeReg(RtlMachineMode::kDi, dst_hi, dst_flags),
+                RtlExpr::MakeBinary(op, RtlMachineMode::kDi,
+                                    RtlExpr::MakeReg(RtlMachineMode::kDi, src_hi, src_flags),
+                                    RtlExpr::MakeConstInt(32 + k_lo))),
+            RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, scratch)),
+        }),
+        mark_newly_folded_sentinel);
+    insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1));
+    return true;
+  };
+
+  if (p0.SetSrc().op == RtlOp::kAshift && p0.SetSrc().children.size() == 2 &&
+      ExtractGp32SiWordGpr(p0.SetSrc().children[0], &s0, &src0_flags) &&
+      p0.SetSrc().children[1].IsConstInt() && p1.SetSrc().IsConstInt() &&
+      p1.SetSrc().int_val == 0) {
+    const int64_t k_lo = p0.SetSrc().children[1].int_val;
+    const int s_hi = s0 - 1;
+    if (k_lo >= 0 && k_lo <= 31 && IsValidGp32DiPair(r0) && r1 == r0 + 1 &&
+        IsValidGp32DiPair(s_hi)) {
+      return emit_shift2(r0, dst0_flags, RtlOp::kAshift, s_hi, src0_flags, k_lo);
+    }
+  }
+  if (p0.SetSrc().op == RtlOp::kLshiftrt && p0.SetSrc().children.size() == 2 &&
+      ExtractGp32SiWordGpr(p0.SetSrc().children[0], &s0, &src0_flags) &&
+      p0.SetSrc().children[1].IsConstInt() && p1.SetSrc().IsConstInt() &&
+      p1.SetSrc().int_val == 0) {
+    const int64_t k_lo = p0.SetSrc().children[1].int_val;
+    if (k_lo >= 0 && k_lo <= 31 && IsValidGp32DiPair(r1) && r0 == r1 + 1 && IsValidGp32DiPair(s0)) {
+      return emit_shift2(r1, dst1_flags, RtlOp::kLshiftrt, s0, src0_flags, k_lo);
+    }
+  }
+  if (p0.SetSrc().op == RtlOp::kAshiftrt && p0.SetSrc().children.size() == 2 &&
+      ExtractGp32SiWordGpr(p0.SetSrc().children[0], &s0, &src0_flags) &&
+      p0.SetSrc().children[1].IsConstInt() && p1.SetSrc().op == RtlOp::kAshiftrt &&
+      p1.SetSrc().children.size() == 2 && ExtractGp32SiWordGpr(p1.SetSrc().children[0], &s1) &&
+      p1.SetSrc().children[1].IsConstInt() && p1.SetSrc().children[1].int_val == 31) {
+    const int64_t k_lo = p0.SetSrc().children[1].int_val;
+    // `config/mips/mips.md:3983-3996, 4015-4028` (`ashrdi3_internal2` and
+    // its post-reload big-endian `define_split`): shift counts in `[32, 62]`
+    // emit `sra d_lo, s_hi, (amt & 31); sra d_hi, s_hi, 31`, so `k_lo == 0`
+    // uniquely identifies `amt == 32` (GCC never emits a 32-bit `sra r, s, 0`).
+    // Partial-word liveness (`flow.c:2529-2553`) preserves `s0 + 1` live
+    // via a single-word `(REG_DEAD (reg:SI s0))` when `s0 + 1` is still read.
+    if (k_lo >= 0 && k_lo <= 30 && IsValidGp32DiPair(r1) && r0 == r1 + 1 && IsValidGp32DiPair(s0) &&
+        s1 == s0 && !IsNarrowSignExtendShiftTemp(*insns, i, s0, k_lo, r1, live_after[i + 1])) {
+      return emit_shift2(r1, dst1_flags, RtlOp::kAshiftrt, s0, src0_flags, k_lo);
+    }
+  }
+  return false;
+}
+
 bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t b,
                                          bool mark_newly_folded_sentinel,
                                          std::vector<RtlPatternAndNotes>* insns,
-                                         bool compute_live_in_when_sideband_empty) {
+                                         bool compute_live_in_when_sideband_empty,
+                                         bool require_explicit_di_subreg,
+                                         bool* out_folded_bare_si) {
   bool changed = false;
+  if (out_folded_bare_si != nullptr) {
+    *out_folded_bare_si = false;
+  }
   auto recompute_live_after = [&]() {
     return ComputeBlockHardRegLiveAfter(cfg, b, *insns, /*gp64=*/false, /*fp64=*/false,
                                         /*epilogue_delay_override=*/nullptr,
@@ -517,8 +1152,8 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
     // 1. Widening 32x32->64 multiply (`mulsidi3_internal` / `umulsidi3_internal`),
     // supporting both `[mfhi; mflo]` and `[mflo; mfhi]`.
     const RtlExpr& pat_i = (*insns)[i].pattern;
-    if (pat_i.op == RtlOp::kParallel && pat_i.children.size() == 3 && pat_i.children[0].IsSet() &&
-        pat_i.children[0].SetDest().IsReg() &&
+    if (!require_explicit_di_subreg && pat_i.op == RtlOp::kParallel && pat_i.children.size() == 3 &&
+        pat_i.children[0].IsSet() && pat_i.children[0].SetDest().IsReg() &&
         pat_i.children[0].SetDest().mode == RtlMachineMode::kSi &&
         pat_i.children[0].SetDest().RegNo() == 64 && pat_i.children[1].op == RtlOp::kClobber &&
         !pat_i.children[1].children.empty() && pat_i.children[1].children[0].IsReg() &&
@@ -540,7 +1175,8 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
           bool matched_mf = false;
           RtlFlags dst_flags;
           if (p0.IsSet() && p1.IsSet() && IsPlainSiGpr(p0.SetDest(), &r_hi) &&
-              IsPlainSiGpr(p1.SetDest(), &r_lo) && p0.SetSrc().IsReg() && p1.SetSrc().IsReg()) {
+              !p0.SetDest().flags.volatil && IsPlainSiGpr(p1.SetDest(), &r_lo) &&
+              !p1.SetDest().flags.volatil && p0.SetSrc().IsReg() && p1.SetSrc().IsReg()) {
             if (p0.SetSrc().RegNo() == 64 && p1.SetSrc().RegNo() == 65 && IsValidGp32DiPair(r_hi) &&
                 r_lo == r_hi + 1) {
               matched_mf = true;
@@ -565,9 +1201,9 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
                                  RtlExpr::MakeReg(RtlMachineMode::kDi, 64)),
                 mark_newly_folded_sentinel);
             insns->erase(insns->begin() + static_cast<ptrdiff_t>(j + 1));
-            live_after = recompute_live_after();
-            live_after_scratch = recompute_live_after_scratch();
+            refresh_liveness();
             changed = true;
+            if (out_folded_bare_si != nullptr) *out_folded_bare_si = true;
             break;
           }
           if (IsBarrierForFolding(p0) || p0.ContainsReg(64) || p0.ContainsReg(65)) {
@@ -577,9 +1213,10 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
       }
     }
 
-    // 2a. 4-insn `adddi3_internal_1` (`addu dL, xL, yL; sltu tmp, dL, yL; addu dH, xH, yH;
-    // addu dH, dH, tmp`).
-    if (i + 3 < insns->size()) {
+    // 2a-5a. 4-instruction `DImode` idioms.
+    if (i + 3 < insns->size() &&
+        (!require_explicit_di_subreg || HasExplicitDiSubregInRange(*insns, i, 4))) {
+      const bool has_subreg_4 = HasAnyExplicitDiSubregInRange(*insns, i, 4);
       const RtlExpr& p0 = (*insns)[i].pattern;
       const RtlExpr& p1 = (*insns)[i + 1].pattern;
       const RtlExpr& p2 = (*insns)[i + 2].pattern;
@@ -588,41 +1225,49 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
       int tmp = -1, cmp_lo = -1, carry_rhs = -1;
       int d_hi = -1, x_hi = -1, y_hi = -1;
       int d_hi2 = -1, sum_lhs = -1, sum_rhs = -1;
-      if (p0.IsSet() && IsPlainSiGpr(p0.SetDest(), &d_lo) && p0.SetSrc().op == RtlOp::kPlus &&
-          p0.SetSrc().children.size() == 2 && IsPlainSiGpr(p0.SetSrc().children[0], &x_lo) &&
-          IsPlainSiGpr(p0.SetSrc().children[1], &y_lo) && p1.IsSet() &&
-          IsPlainSiGpr(p1.SetDest(), &tmp) && p1.SetSrc().op == RtlOp::kLtu &&
-          p1.SetSrc().children.size() == 2 && IsPlainSiGpr(p1.SetSrc().children[0], &cmp_lo) &&
-          IsPlainSiGpr(p1.SetSrc().children[1], &carry_rhs) && p2.IsSet() &&
-          IsPlainSiGpr(p2.SetDest(), &d_hi) && p2.SetSrc().op == RtlOp::kPlus &&
-          p2.SetSrc().children.size() == 2 && IsPlainSiGpr(p2.SetSrc().children[0], &x_hi) &&
-          IsPlainSiGpr(p2.SetSrc().children[1], &y_hi) && p3.IsSet() &&
-          IsPlainSiGpr(p3.SetDest(), &d_hi2) && p3.SetSrc().op == RtlOp::kPlus &&
-          p3.SetSrc().children.size() == 2 && IsPlainSiGpr(p3.SetSrc().children[0], &sum_lhs) &&
-          IsPlainSiGpr(p3.SetSrc().children[1], &sum_rhs)) {
+      RtlFlags dst_flags, x_flags, y_flags;
+      if (p0.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &d_lo) &&
+          p0.SetSrc().op == RtlOp::kPlus && p0.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p0.SetSrc().children[0], &x_lo) &&
+          ExtractGp32SiWordGpr(p0.SetSrc().children[1], &y_lo) && p1.IsSet() &&
+          ExtractGp32SiWordGpr(p1.SetDest(), &tmp) && p1.SetSrc().op == RtlOp::kLtu &&
+          p1.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p1.SetSrc().children[0], &cmp_lo) &&
+          ExtractGp32SiWordGpr(p1.SetSrc().children[1], &carry_rhs) && p2.IsSet() &&
+          ExtractGp32SiWordGpr(p2.SetDest(), &d_hi) && p2.SetSrc().op == RtlOp::kPlus &&
+          p2.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[0], &x_hi, &x_flags) &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[1], &y_hi, &y_flags) && p3.IsSet() &&
+          ExtractGp32SiWordGpr(p3.SetDest(), &d_hi2, &dst_flags) &&
+          p3.SetSrc().op == RtlOp::kPlus && p3.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[0], &sum_lhs) &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[1], &sum_rhs)) {
         const bool sum_matches =
             (sum_lhs == d_hi && sum_rhs == tmp) || (sum_lhs == tmp && sum_rhs == d_hi);
         int a_hi = -1;
         int b_hi = -1;
+        RtlFlags a_flags, b_flags;
         if ((x_lo == x_hi + 1 && y_lo == y_hi + 1) || (x_lo == y_hi + 1 && y_lo == x_hi + 1)) {
           a_hi = x_hi;
           b_hi = y_hi;
+          a_flags = x_flags;
+          b_flags = y_flags;
         }
         if (a_hi != -1 && carry_rhs == a_hi + 1 && carry_rhs != b_hi + 1 && d_hi != b_hi) {
           std::swap(a_hi, b_hi);
+          std::swap(a_flags, b_flags);
         }
         if (IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 && d_hi2 == d_hi && cmp_lo == d_lo &&
             sum_matches && a_hi != -1 && IsValidGp32DiPair(a_hi) && IsValidGp32DiPair(b_hi) &&
             carry_rhs == b_hi + 1 && tmp != d_hi && tmp != d_lo &&
             !live_after_scratch[i + 3].Test(tmp)) {
-          const RtlFlags dst_flags = p3.SetDest().flags;
           (*insns)[i] = MakeFoldedInsn(
               RtlExpr::MakeParallel({
                   RtlExpr::MakeSet(
                       RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
                       RtlExpr::MakeBinary(RtlOp::kPlus, RtlMachineMode::kDi,
-                                          RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi),
-                                          RtlExpr::MakeReg(RtlMachineMode::kDi, b_hi))),
+                                          RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi, a_flags),
+                                          RtlExpr::MakeReg(RtlMachineMode::kDi, b_hi, b_flags))),
                   RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
               }),
               mark_newly_folded_sentinel);
@@ -630,34 +1275,39 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
                        insns->begin() + static_cast<ptrdiff_t>(i + 4));
           refresh_liveness();
           changed = true;
+          if (!has_subreg_4 && out_folded_bare_si != nullptr) *out_folded_bare_si = true;
           continue;
         }
       }
 
       // 2b. Self-double `adddi3_internal_1` (`srl tmp, dL, 31; sll dH, dH, 1; sll dL, dL, 1;
       // addu dH, dH, tmp`).
-      if (p0.IsSet() && IsPlainSiGpr(p0.SetDest(), &tmp) && p0.SetSrc().op == RtlOp::kLshiftrt &&
-          p0.SetSrc().children.size() == 2 && IsPlainSiGpr(p0.SetSrc().children[0], &d_lo) &&
+      if (p0.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &tmp) &&
+          p0.SetSrc().op == RtlOp::kLshiftrt && p0.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p0.SetSrc().children[0], &d_lo) &&
           p0.SetSrc().children[1].IsConstInt() && p0.SetSrc().children[1].int_val == 31 &&
-          p1.IsSet() && IsPlainSiGpr(p1.SetDest(), &d_hi) && p1.SetSrc().op == RtlOp::kAshift &&
-          p1.SetSrc().children.size() == 2 && IsPlainSiGpr(p1.SetSrc().children[0], &x_hi) &&
+          p1.IsSet() && ExtractGp32SiWordGpr(p1.SetDest(), &d_hi) &&
+          p1.SetSrc().op == RtlOp::kAshift && p1.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p1.SetSrc().children[0], &x_hi, &x_flags) &&
           p1.SetSrc().children[1].IsConstInt() && p1.SetSrc().children[1].int_val == 1 &&
-          p2.IsSet() && IsPlainSiGpr(p2.SetDest(), &y_lo) && p2.SetSrc().op == RtlOp::kAshift &&
-          p2.SetSrc().children.size() == 2 && IsPlainSiGpr(p2.SetSrc().children[0], &x_lo) &&
+          p2.IsSet() && ExtractGp32SiWordGpr(p2.SetDest(), &y_lo) &&
+          p2.SetSrc().op == RtlOp::kAshift && p2.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[0], &x_lo) &&
           p2.SetSrc().children[1].IsConstInt() && p2.SetSrc().children[1].int_val == 1 &&
-          p3.IsSet() && IsPlainSiGpr(p3.SetDest(), &d_hi2) && p3.SetSrc().op == RtlOp::kPlus &&
-          p3.SetSrc().children.size() == 2 && IsPlainSiGpr(p3.SetSrc().children[0], &sum_lhs) &&
-          IsPlainSiGpr(p3.SetSrc().children[1], &sum_rhs) && IsValidGp32DiPair(d_hi) &&
+          p3.IsSet() && ExtractGp32SiWordGpr(p3.SetDest(), &d_hi2, &dst_flags) &&
+          p3.SetSrc().op == RtlOp::kPlus && p3.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[0], &sum_lhs) &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[1], &sum_rhs) && IsValidGp32DiPair(d_hi) &&
           d_lo == d_hi + 1 && x_hi == d_hi && y_lo == d_lo && x_lo == d_lo && d_hi2 == d_hi &&
           ((sum_lhs == d_hi && sum_rhs == tmp) || (sum_lhs == tmp && sum_rhs == d_hi)) &&
           tmp != d_hi && tmp != d_lo && !live_after_scratch[i + 3].Test(tmp)) {
-        const RtlFlags dst_flags = p3.SetDest().flags;
         (*insns)[i] = MakeFoldedInsn(
             RtlExpr::MakeParallel({
-                RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                                 RtlExpr::MakeBinary(RtlOp::kPlus, RtlMachineMode::kDi,
-                                                     RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi),
-                                                     RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi))),
+                RtlExpr::MakeSet(
+                    RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
+                    RtlExpr::MakeBinary(RtlOp::kPlus, RtlMachineMode::kDi,
+                                        RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, x_flags),
+                                        RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, x_flags))),
                 RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
             }),
             mark_newly_folded_sentinel);
@@ -665,34 +1315,39 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
                      insns->begin() + static_cast<ptrdiff_t>(i + 4));
         refresh_liveness();
         changed = true;
+        if (!has_subreg_4 && out_folded_bare_si != nullptr) *out_folded_bare_si = true;
         continue;
       }
 
       // 3. 4-insn `subdi3_internal` (`sltu tmp, aL, bL; subu dL, aL, bL; subu dH, aH, bH;
       // subu dH, dH, tmp`).
-      if (p0.IsSet() && IsPlainSiGpr(p0.SetDest(), &tmp) && p0.SetSrc().op == RtlOp::kLtu &&
-          p0.SetSrc().children.size() == 2 && IsPlainSiGpr(p0.SetSrc().children[0], &x_lo) &&
-          IsPlainSiGpr(p0.SetSrc().children[1], &y_lo) && p1.IsSet() &&
-          IsPlainSiGpr(p1.SetDest(), &d_lo) && p1.SetSrc().op == RtlOp::kMinus &&
-          p1.SetSrc().children.size() == 2 && IsPlainSiGpr(p1.SetSrc().children[0], &cmp_lo) &&
-          IsPlainSiGpr(p1.SetSrc().children[1], &carry_rhs) && p2.IsSet() &&
-          IsPlainSiGpr(p2.SetDest(), &d_hi) && p2.SetSrc().op == RtlOp::kMinus &&
-          p2.SetSrc().children.size() == 2 && IsPlainSiGpr(p2.SetSrc().children[0], &x_hi) &&
-          IsPlainSiGpr(p2.SetSrc().children[1], &y_hi) && p3.IsSet() &&
-          IsPlainSiGpr(p3.SetDest(), &d_hi2) && p3.SetSrc().op == RtlOp::kMinus &&
-          p3.SetSrc().children.size() == 2 && IsPlainSiGpr(p3.SetSrc().children[0], &sum_lhs) &&
-          IsPlainSiGpr(p3.SetSrc().children[1], &sum_rhs) && IsValidGp32DiPair(d_hi) &&
+      if (p0.IsSet() && ExtractGp32SiWordGpr(p0.SetDest(), &tmp) && p0.SetSrc().op == RtlOp::kLtu &&
+          p0.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p0.SetSrc().children[0], &x_lo) &&
+          ExtractGp32SiWordGpr(p0.SetSrc().children[1], &y_lo) && p1.IsSet() &&
+          ExtractGp32SiWordGpr(p1.SetDest(), &d_lo) && p1.SetSrc().op == RtlOp::kMinus &&
+          p1.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p1.SetSrc().children[0], &cmp_lo) &&
+          ExtractGp32SiWordGpr(p1.SetSrc().children[1], &carry_rhs) && p2.IsSet() &&
+          ExtractGp32SiWordGpr(p2.SetDest(), &d_hi) && p2.SetSrc().op == RtlOp::kMinus &&
+          p2.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[0], &x_hi, &x_flags) &&
+          ExtractGp32SiWordGpr(p2.SetSrc().children[1], &y_hi, &y_flags) && p3.IsSet() &&
+          ExtractGp32SiWordGpr(p3.SetDest(), &d_hi2, &dst_flags) &&
+          p3.SetSrc().op == RtlOp::kMinus && p3.SetSrc().children.size() == 2 &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[0], &sum_lhs) &&
+          ExtractGp32SiWordGpr(p3.SetSrc().children[1], &sum_rhs) && IsValidGp32DiPair(d_hi) &&
           d_lo == d_hi + 1 && IsValidGp32DiPair(x_hi) && x_lo == x_hi + 1 &&
           IsValidGp32DiPair(y_hi) && y_lo == y_hi + 1 && cmp_lo == x_lo && carry_rhs == y_lo &&
           d_hi2 == d_hi && sum_lhs == d_hi && sum_rhs == tmp && tmp != d_hi && tmp != d_lo &&
           !live_after_scratch[i + 3].Test(tmp)) {
-        const RtlFlags dst_flags = p3.SetDest().flags;
         (*insns)[i] = MakeFoldedInsn(
             RtlExpr::MakeParallel({
-                RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                                 RtlExpr::MakeBinary(RtlOp::kMinus, RtlMachineMode::kDi,
-                                                     RtlExpr::MakeReg(RtlMachineMode::kDi, x_hi),
-                                                     RtlExpr::MakeReg(RtlMachineMode::kDi, y_hi))),
+                RtlExpr::MakeSet(
+                    RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
+                    RtlExpr::MakeBinary(RtlOp::kMinus, RtlMachineMode::kDi,
+                                        RtlExpr::MakeReg(RtlMachineMode::kDi, x_hi, x_flags),
+                                        RtlExpr::MakeReg(RtlMachineMode::kDi, y_hi, y_flags))),
                 RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
             }),
             mark_newly_folded_sentinel);
@@ -700,595 +1355,56 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
                      insns->begin() + static_cast<ptrdiff_t>(i + 4));
         refresh_liveness();
         changed = true;
+        if (!has_subreg_4 && out_folded_bare_si != nullptr) *out_folded_bare_si = true;
         continue;
       }
 
-      // 4a. 4-insn `ashldi3_internal3` (`1 <= k <= 31`: `sll dH, sH, k; srl tmp, sL, 32-k;
-      // or dH, dH, tmp; sll dL, sL, k`).
-      int s_hi = -1, s_lo = -1, s_lo2 = -1, d_hi_or = -1, or_lhs = -1, or_rhs = -1;
-      if (p0.IsSet() && IsPlainSiGpr(p0.SetDest(), &d_hi) && p0.SetSrc().op == RtlOp::kAshift &&
-          p0.SetSrc().children.size() == 2 && IsPlainSiGpr(p0.SetSrc().children[0], &s_hi) &&
-          p0.SetSrc().children[1].IsConstInt() && p1.IsSet() && IsPlainSiGpr(p1.SetDest(), &tmp) &&
-          p1.SetSrc().op == RtlOp::kLshiftrt && p1.SetSrc().children.size() == 2 &&
-          IsPlainSiGpr(p1.SetSrc().children[0], &s_lo) && p1.SetSrc().children[1].IsConstInt() &&
-          p2.IsSet() && IsPlainSiGpr(p2.SetDest(), &d_hi_or) && p2.SetSrc().op == RtlOp::kIor &&
-          p2.SetSrc().children.size() == 2 && IsPlainSiGpr(p2.SetSrc().children[0], &or_lhs) &&
-          IsPlainSiGpr(p2.SetSrc().children[1], &or_rhs) && p3.IsSet() &&
-          IsPlainSiGpr(p3.SetDest(), &d_lo) && p3.SetSrc().op == RtlOp::kAshift &&
-          p3.SetSrc().children.size() == 2 && IsPlainSiGpr(p3.SetSrc().children[0], &s_lo2) &&
-          p3.SetSrc().children[1].IsConstInt()) {
-        const int64_t k = p0.SetSrc().children[1].int_val;
-        if (k >= 1 && k <= 31 && p1.SetSrc().children[1].int_val == 32 - k &&
-            p3.SetSrc().children[1].int_val == k && IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 &&
-            IsValidGp32DiPair(s_hi) && s_lo == s_hi + 1 && s_lo2 == s_lo && d_hi_or == d_hi &&
-            ((or_lhs == d_hi && or_rhs == tmp) || (or_lhs == tmp && or_rhs == d_hi)) &&
-            tmp != d_hi && tmp != d_lo && !live_after_scratch[i + 3].Test(tmp)) {
-          const RtlFlags dst_flags = p2.SetDest().flags;
-          (*insns)[i] = MakeFoldedInsn(
-              RtlExpr::MakeParallel({
-                  RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                                   RtlExpr::MakeBinary(RtlOp::kAshift, RtlMachineMode::kDi,
-                                                       RtlExpr::MakeReg(RtlMachineMode::kDi, s_hi),
-                                                       RtlExpr::MakeConstInt(k))),
-                  RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
-              }),
-              mark_newly_folded_sentinel);
-          insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
-                       insns->begin() + static_cast<ptrdiff_t>(i + 4));
-          refresh_liveness();
-          changed = true;
-          continue;
-        }
+      // 3b. 4-insn `negdi2_internal` (`config/mips/mips.md:1705-1717`).
+      if (TryFoldNegdi2InternalAt(i, live_after_scratch, mark_newly_folded_sentinel, insns)) {
+        refresh_liveness();
+        changed = true;
+        if (!has_subreg_4 && out_folded_bare_si != nullptr) *out_folded_bare_si = true;
+        continue;
       }
 
-      // 5a. 4-insn `ashrdi3_internal3` / `lshrdi3_internal3` (`1 <= k <= 31`: `srl dL, sL, k;
-      // sll tmp, sH, 32-k; or dL, dL, tmp; sra|srl dH, sH, k`).
-      int d_lo_or = -1, s_hi2 = -1;
-      if (p0.IsSet() && IsPlainSiGpr(p0.SetDest(), &d_lo) && p0.SetSrc().op == RtlOp::kLshiftrt &&
-          p0.SetSrc().children.size() == 2 && IsPlainSiGpr(p0.SetSrc().children[0], &s_lo) &&
-          p0.SetSrc().children[1].IsConstInt() && p1.IsSet() && IsPlainSiGpr(p1.SetDest(), &tmp) &&
-          p1.SetSrc().op == RtlOp::kAshift && p1.SetSrc().children.size() == 2 &&
-          IsPlainSiGpr(p1.SetSrc().children[0], &s_hi) && p1.SetSrc().children[1].IsConstInt() &&
-          p2.IsSet() && IsPlainSiGpr(p2.SetDest(), &d_lo_or) && p2.SetSrc().op == RtlOp::kIor &&
-          p2.SetSrc().children.size() == 2 && IsPlainSiGpr(p2.SetSrc().children[0], &or_lhs) &&
-          IsPlainSiGpr(p2.SetSrc().children[1], &or_rhs) && p3.IsSet() &&
-          IsPlainSiGpr(p3.SetDest(), &d_hi) &&
-          (p3.SetSrc().op == RtlOp::kAshiftrt || p3.SetSrc().op == RtlOp::kLshiftrt) &&
-          p3.SetSrc().children.size() == 2 && IsPlainSiGpr(p3.SetSrc().children[0], &s_hi2) &&
-          p3.SetSrc().children[1].IsConstInt()) {
-        const int64_t k = p0.SetSrc().children[1].int_val;
-        const RtlOp shr_op = p3.SetSrc().op;
-        if (k >= 1 && k <= 31 && p1.SetSrc().children[1].int_val == 32 - k &&
-            p3.SetSrc().children[1].int_val == k && IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 &&
-            IsValidGp32DiPair(s_hi) && s_lo == s_hi + 1 && s_hi2 == s_hi && d_lo_or == d_lo &&
-            ((or_lhs == d_lo && or_rhs == tmp) || (or_lhs == tmp && or_rhs == d_lo)) &&
-            tmp != d_hi && tmp != d_lo && !live_after_scratch[i + 3].Test(tmp)) {
-          const RtlFlags dst_flags = p3.SetDest().flags;
-          (*insns)[i] = MakeFoldedInsn(
-              RtlExpr::MakeParallel({
-                  RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                                   RtlExpr::MakeBinary(shr_op, RtlMachineMode::kDi,
-                                                       RtlExpr::MakeReg(RtlMachineMode::kDi, s_hi),
-                                                       RtlExpr::MakeConstInt(k))),
-                  RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
-              }),
-              mark_newly_folded_sentinel);
-          insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
-                       insns->begin() + static_cast<ptrdiff_t>(i + 4));
-          refresh_liveness();
-          changed = true;
-          continue;
-        }
+      // 4a & 5a. 4-insn `ashldi3_internal3` / `ashrdi3_internal3` / `lshrdi3_internal3`.
+      if (TryFoldDiShift4InsnAt(i, live_after_scratch, mark_newly_folded_sentinel, insns)) {
+        refresh_liveness();
+        changed = true;
+        if (!has_subreg_4 && out_folded_bare_si != nullptr) *out_folded_bare_si = true;
+        continue;
       }
     }
 
-    // 2c. 3-insn `adddi3_internal_2` (`config/mips/mips.md:482-494`,
-    // `1 <= C <= 32767`: `addiu dL, aL, C; sltiu tmp, dL, C; addu dH, aH, tmp`).
-    // For `C == 1`, `sltiu tmp, dL, 1` is decoded as `(eq:SI dL (const_int 0))`.
-    if (i + 2 < insns->size()) {
-      const RtlExpr& p0 = (*insns)[i].pattern;
-      const RtlExpr& p1 = (*insns)[i + 1].pattern;
-      const RtlExpr& p2 = (*insns)[i + 2].pattern;
-      int d_lo = -1, a_lo = -1, tmp = -1, cmp_lo = -1, d_hi = -1, a_hi = -1, rhs = -1;
-      if (p0.IsSet() && IsPlainSiGpr(p0.SetDest(), &d_lo) && p0.SetSrc().op == RtlOp::kPlus &&
-          p0.SetSrc().children.size() == 2 && IsPlainSiGpr(p0.SetSrc().children[0], &a_lo) &&
-          p0.SetSrc().children[1].IsConstInt() && p1.IsSet() && IsPlainSiGpr(p1.SetDest(), &tmp) &&
-          (p1.SetSrc().op == RtlOp::kLtu || p1.SetSrc().op == RtlOp::kEq) &&
-          p1.SetSrc().children.size() == 2 && IsPlainSiGpr(p1.SetSrc().children[0], &cmp_lo) &&
-          p1.SetSrc().children[1].IsConstInt() && p2.IsSet() && IsPlainSiGpr(p2.SetDest(), &d_hi) &&
-          p2.SetSrc().op == RtlOp::kPlus && p2.SetSrc().children.size() == 2 &&
-          IsPlainSiGpr(p2.SetSrc().children[0], &a_hi) &&
-          IsPlainSiGpr(p2.SetSrc().children[1], &rhs)) {
-        const int64_t c_val = p0.SetSrc().children[1].int_val;
-        const bool carry_matches =
-            (p1.SetSrc().op == RtlOp::kLtu && p1.SetSrc().children[1].int_val == c_val) ||
-            (c_val == 1 && p1.SetSrc().op == RtlOp::kEq && p1.SetSrc().children[1].int_val == 0);
-        if (c_val > 0 && c_val < 32768 && carry_matches && IsValidGp32DiPair(d_hi) &&
-            d_lo == d_hi + 1 && IsValidGp32DiPair(a_hi) && a_lo == a_hi + 1 && cmp_lo == d_lo &&
-            rhs == tmp && tmp != d_hi && tmp != d_lo && !live_after_scratch[i + 2].Test(tmp)) {
-          const RtlFlags dst_flags = p2.SetDest().flags;
-          (*insns)[i] = MakeFoldedInsn(
-              RtlExpr::MakeParallel({
-                  RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                                   RtlExpr::MakeBinary(RtlOp::kPlus, RtlMachineMode::kDi,
-                                                       RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi),
-                                                       RtlExpr::MakeConstInt(c_val))),
-                  RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp)),
-              }),
-              mark_newly_folded_sentinel);
-          insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
-                       insns->begin() + static_cast<ptrdiff_t>(i + 3));
-          refresh_liveness();
-          changed = true;
-          continue;
-        }
-      }
+    // 2c. 3/4-insn `adddi3_internal_2` (`config/mips/mips.md:482-494`, `small_int`).
+    const bool has_subreg_add = HasAnyExplicitDiSubregInRange(*insns, i, 3);
+    if (TryFoldAdddi3SmallIntAt(i, live_after_scratch, mark_newly_folded_sentinel,
+                                require_explicit_di_subreg, insns)) {
+      refresh_liveness();
+      changed = true;
+      if (!has_subreg_add && out_folded_bare_si != nullptr) *out_folded_bare_si = true;
+      continue;
     }
 
-    // 4b & 5b. 2-insn `ashldi3_internal2` (`sll dH, sL, k_lo; move dL, $0`, `1 <= k_lo <= 31`),
-    // `lshrdi3_internal2` (`srl dL, sH, k_lo; move dH, $0`, `1 <= k_lo <= 31`), and
-    // `ashrdi3_internal2` (`sra dL, sH, k_lo; sra dH, sH, 31`, `0 <= k_lo <= 30`;
-    // `k_lo == 0` is `sra dL, sH, 0`, distinct from `extendsidi2` `move dL, s`).
-    if (i + 1 < insns->size()) {
-      const RtlExpr& p0 = (*insns)[i].pattern;
-      const RtlExpr& p1 = (*insns)[i + 1].pattern;
-      int r0 = -1, s0 = -1, r1 = -1, s1 = -1;
-      if (p0.IsSet() && p1.IsSet() && IsPlainSiGpr(p0.SetDest(), &r0) &&
-          IsPlainSiGpr(p1.SetDest(), &r1)) {
-        if (p0.SetSrc().op == RtlOp::kAshift && p0.SetSrc().children.size() == 2 &&
-            IsPlainSiGpr(p0.SetSrc().children[0], &s0) && p0.SetSrc().children[1].IsConstInt() &&
-            p1.SetSrc().IsConstInt() && p1.SetSrc().int_val == 0) {
-          const int64_t k_lo = p0.SetSrc().children[1].int_val;
-          const int s_hi = s0 - 1;
-          if (k_lo >= 1 && k_lo <= 31 && IsValidGp32DiPair(r0) && r1 == r0 + 1 &&
-              IsValidGp32DiPair(s_hi)) {
-            MipsHardRegSet forbidden;
-            forbidden.Set(r0);
-            forbidden.Set(r1);
-            forbidden.Set(s_hi);
-            forbidden.Set(s0);
-            MarkForwardOverlapExtendsidi2PartnerRegsForbidden(*insns, i + 1, live_after[i + 1],
-                                                              &forbidden);
-            const int scratch = PickDeadCallerSavedGpr(live_after[i + 1], forbidden);
-            if (scratch >= 2) {
-              const RtlFlags dst_flags = p0.SetDest().flags;
-              (*insns)[i] = MakeFoldedInsn(
-                  RtlExpr::MakeParallel({
-                      RtlExpr::MakeSet(
-                          RtlExpr::MakeReg(RtlMachineMode::kDi, r0, dst_flags),
-                          RtlExpr::MakeBinary(RtlOp::kAshift, RtlMachineMode::kDi,
-                                              RtlExpr::MakeReg(RtlMachineMode::kDi, s_hi),
-                                              RtlExpr::MakeConstInt(32 + k_lo))),
-                      RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, scratch)),
-                  }),
-                  mark_newly_folded_sentinel);
-              insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1));
-              live_after = recompute_live_after();
-              live_after_scratch = recompute_live_after_scratch();
-              changed = true;
-              continue;
-            }
-          }
-        }
-        if (p0.SetSrc().op == RtlOp::kLshiftrt && p0.SetSrc().children.size() == 2 &&
-            IsPlainSiGpr(p0.SetSrc().children[0], &s0) && p0.SetSrc().children[1].IsConstInt() &&
-            p1.SetSrc().IsConstInt() && p1.SetSrc().int_val == 0) {
-          const int64_t k_lo = p0.SetSrc().children[1].int_val;
-          if (k_lo >= 1 && k_lo <= 31 && IsValidGp32DiPair(r1) && r0 == r1 + 1 &&
-              IsValidGp32DiPair(s0)) {
-            MipsHardRegSet forbidden;
-            forbidden.Set(r1);
-            forbidden.Set(r0);
-            forbidden.Set(s0);
-            forbidden.Set(s0 + 1);
-            MarkForwardOverlapExtendsidi2PartnerRegsForbidden(*insns, i + 1, live_after[i + 1],
-                                                              &forbidden);
-            const int scratch = PickDeadCallerSavedGpr(live_after[i + 1], forbidden);
-            if (scratch >= 2) {
-              const RtlFlags dst_flags = p1.SetDest().flags;
-              (*insns)[i] = MakeFoldedInsn(
-                  RtlExpr::MakeParallel({
-                      RtlExpr::MakeSet(
-                          RtlExpr::MakeReg(RtlMachineMode::kDi, r1, dst_flags),
-                          RtlExpr::MakeBinary(RtlOp::kLshiftrt, RtlMachineMode::kDi,
-                                              RtlExpr::MakeReg(RtlMachineMode::kDi, s0),
-                                              RtlExpr::MakeConstInt(32 + k_lo))),
-                      RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, scratch)),
-                  }),
-                  mark_newly_folded_sentinel);
-              insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1));
-              live_after = recompute_live_after();
-              live_after_scratch = recompute_live_after_scratch();
-              changed = true;
-              continue;
-            }
-          }
-        }
-        if (p0.SetSrc().op == RtlOp::kAshiftrt && p0.SetSrc().children.size() == 2 &&
-            IsPlainSiGpr(p0.SetSrc().children[0], &s0) && p0.SetSrc().children[1].IsConstInt() &&
-            p1.SetSrc().op == RtlOp::kAshiftrt && p1.SetSrc().children.size() == 2 &&
-            IsPlainSiGpr(p1.SetSrc().children[0], &s1) && p1.SetSrc().children[1].IsConstInt() &&
-            p1.SetSrc().children[1].int_val == 31) {
-          const int64_t k_lo = p0.SetSrc().children[1].int_val;
-          // `config/mips/mips.md:3983-3996, 4015-4028` (`ashrdi3_internal2` and
-          // its post-reload big-endian `define_split`): shift counts in `[32, 62]`
-          // emit `sra d_lo, s_hi, (amt & 31); sra d_hi, s_hi, 31`, so `k_lo == 0`
-          // uniquely identifies `amt == 32` (GCC never emits a 32-bit `sra r, s, 0`).
-          // Partial-word liveness (`flow.c:2529-2553`) preserves `s0 + 1` live
-          // via a single-word `(REG_DEAD (reg:SI s0))` when `s0 + 1` is still read.
-          const bool k_lo_ok = (k_lo >= 0 && k_lo <= 30);
-          if (k_lo_ok && IsValidGp32DiPair(r1) && r0 == r1 + 1 && IsValidGp32DiPair(s0) &&
-              s1 == s0 &&
-              !IsNarrowSignExtendShiftTemp(*insns, i, s0, k_lo, r1, live_after[i + 1])) {
-            MipsHardRegSet forbidden;
-            forbidden.Set(r1);
-            forbidden.Set(r0);
-            forbidden.Set(s0);
-            forbidden.Set(s0 + 1);
-            MarkForwardOverlapExtendsidi2PartnerRegsForbidden(*insns, i + 1, live_after[i + 1],
-                                                              &forbidden);
-            const int scratch = PickDeadCallerSavedGpr(live_after[i + 1], forbidden);
-            if (scratch >= 2) {
-              const RtlFlags dst_flags = p1.SetDest().flags;
-              (*insns)[i] = MakeFoldedInsn(
-                  RtlExpr::MakeParallel({
-                      RtlExpr::MakeSet(
-                          RtlExpr::MakeReg(RtlMachineMode::kDi, r1, dst_flags),
-                          RtlExpr::MakeBinary(RtlOp::kAshiftrt, RtlMachineMode::kDi,
-                                              RtlExpr::MakeReg(RtlMachineMode::kDi, s0),
-                                              RtlExpr::MakeConstInt(32 + k_lo))),
-                      RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, scratch)),
-                  }),
-                  mark_newly_folded_sentinel);
-              insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1));
-              live_after = recompute_live_after();
-              live_after_scratch = recompute_live_after_scratch();
-              changed = true;
-              continue;
-            }
-          }
-        }
-      }
+    // 4b & 5b. 2-insn `ashldi3_internal2` / `lshrdi3_internal2` / `ashrdi3_internal2`.
+    const bool has_subreg_2 = i + 1 < insns->size() && HasAnyExplicitDiSubregInRange(*insns, i, 2);
+    if (i + 1 < insns->size() &&
+        (!require_explicit_di_subreg || HasExplicitDiSubregInRange(*insns, i, 2)) &&
+        TryFoldDiShift2InsnAt(i, live_after, mark_newly_folded_sentinel, insns)) {
+      refresh_liveness();
+      changed = true;
+      if (!has_subreg_2 && out_folded_bare_si != nullptr) *out_folded_bare_si = true;
+      continue;
     }
   }
   return changed;
 }
 
-bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size,
-                                  const absl::btree_set<int>& compare_di_pairs,
-                                  const absl::btree_set<int>& existing_di_regs,
-                                  const MipsWitnessedDiFoldOptions& options,
-                                  std::vector<std::vector<RtlPatternAndNotes>>* blocks) {
+bool FoldGp32DiConstLoadsAndExitUse(const absl::btree_set<int>& compare_di_pairs,
+                                    const MipsWitnessedDiFoldOptions& options,
+                                    std::vector<std::vector<RtlPatternAndNotes>>* blocks,
+                                    std::vector<bool>* out_block_folded_bare_si) {
   bool changed = false;
-  for (size_t b = 0; b < blocks->size(); ++b) {
-    auto& insns = (*blocks)[b];
-    const bool is_exit_blk = cfg.rpo_blocks[b].successors.empty();
-    MipsHardRegSet defined_so_far;
-
-    for (size_t i = 0; i < insns.size(); ++i) {
-      // 1. Contiguous 2-insn `anddi3`, `iordi3`, `xordi3`, `movdi` load, and `movdi` store.
-      if (i + 1 < insns.size()) {
-        const RtlExpr& p0 = insns[i].pattern;
-        const RtlExpr& p1 = insns[i + 1].pattern;
-
-        if (p0.IsSet() && p1.IsSet()) {
-          int d_hi = -1, d_lo = -1, a_hi = -1, b_hi = -1, a_lo = -1, b_lo = -1;
-          const RtlOp op0 = p0.SetSrc().op;
-          if ((op0 == RtlOp::kAnd || op0 == RtlOp::kIor || op0 == RtlOp::kXor) &&
-              p1.SetSrc().op == op0 && p0.SetSrc().children.size() == 2 &&
-              p1.SetSrc().children.size() == 2 && IsPlainSiGpr(p0.SetDest(), &d_hi) &&
-              IsPlainSiGpr(p1.SetDest(), &d_lo) && IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 &&
-              IsPlainSiGpr(p0.SetSrc().children[0], &a_hi) &&
-              IsPlainSiGpr(p0.SetSrc().children[1], &b_hi) &&
-              IsPlainSiGpr(p1.SetSrc().children[0], &a_lo) &&
-              IsPlainSiGpr(p1.SetSrc().children[1], &b_lo)) {
-            if (a_lo == b_hi + 1 && b_lo == a_hi + 1) {
-              std::swap(a_lo, b_lo);
-            }
-            if (IsValidGp32DiPair(a_hi) && a_lo == a_hi + 1 && IsValidGp32DiPair(b_hi) &&
-                b_lo == b_hi + 1) {
-              const RtlFlags dst_flags = p0.SetDest().flags;
-              insns[i] = MakeFoldedInsn(
-                  RtlExpr::MakeSet(
-                      RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                      RtlExpr::MakeBinary(op0, RtlMachineMode::kDi,
-                                          RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi),
-                                          RtlExpr::MakeReg(RtlMachineMode::kDi, b_hi))),
-                  options.mark_newly_folded_sentinel);
-              insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
-              defined_so_far.Set(d_hi);
-              defined_so_far.Set(d_lo);
-              changed = true;
-              continue;
-            }
-          }
-          if (op0 == RtlOp::kNot && p1.SetSrc().op == RtlOp::kNot &&
-              p0.SetSrc().children.size() == 1 && p1.SetSrc().children.size() == 1 &&
-              IsPlainSiGpr(p0.SetDest(), &d_hi) && IsPlainSiGpr(p1.SetDest(), &d_lo) &&
-              IsValidGp32DiPair(d_hi) && d_lo == d_hi + 1 &&
-              IsPlainSiGpr(p0.SetSrc().children[0], &a_hi) &&
-              IsPlainSiGpr(p1.SetSrc().children[0], &a_lo) && IsValidGp32DiPair(a_hi) &&
-              a_lo == a_hi + 1) {
-            const RtlFlags dst_flags = p0.SetDest().flags;
-            insns[i] = MakeFoldedInsn(
-                RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                                 RtlExpr::MakeUnary(RtlOp::kNot, RtlMachineMode::kDi,
-                                                    RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi))),
-                options.mark_newly_folded_sentinel);
-            insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
-            defined_so_far.Set(d_hi);
-            defined_so_far.Set(d_lo);
-            changed = true;
-            continue;
-          }
-
-          // `movdi` load (`[dH <- mem(addr0), dL <- mem(addr4)]` when `dH != base`, or
-          // `[dL <- mem(addr4), dH <- mem(addr0)]` when `dH == base`).
-          int r0 = -1, r1 = -1;
-          if (IsPlainSiGpr(p0.SetDest(), &r0) && IsPlainSiGpr(p1.SetDest(), &r1) &&
-              p0.SetSrc().IsMem() && p0.SetSrc().mode == RtlMachineMode::kSi &&
-              !p0.SetSrc().flags.volatil && !p0.SetSrc().flags.in_struct &&
-              p0.SetSrc().children.size() == 1 && p1.SetSrc().IsMem() &&
-              p1.SetSrc().mode == RtlMachineMode::kSi && !p1.SetSrc().flags.volatil &&
-              !p1.SetSrc().flags.in_struct && p1.SetSrc().children.size() == 1) {
-            int base_reg = -1;
-            int64_t off0 = 0;
-            int fold_d_hi = -1;
-            RtlExpr fold_addr0;
-            RtlFlags dst_flags;
-            if (IsValidGp32DiPair(r0) && r1 == r0 + 1 &&
-                TryMatchAddrPlusFour(p0.SetSrc().children[0], p1.SetSrc().children[0], &base_reg,
-                                     &off0) &&
-                r0 != base_reg) {
-              fold_d_hi = r0;
-              fold_addr0 = p0.SetSrc().children[0];
-              dst_flags = p0.SetDest().flags;
-            } else if (IsValidGp32DiPair(r1) && r0 == r1 + 1 &&
-                       TryMatchAddrPlusFour(p1.SetSrc().children[0], p0.SetSrc().children[0],
-                                            &base_reg, &off0) &&
-                       r1 == base_reg) {
-              fold_d_hi = r1;
-              fold_addr0 = p1.SetSrc().children[0];
-              dst_flags = p1.SetDest().flags;
-            }
-            const bool is_epilogue_callee_restore = is_exit_blk && base_reg == 29 &&
-                                                    IsSavedGprOrRaRegno(fold_d_hi) && off0 >= 0 &&
-                                                    off0 + 4 < frame_size;
-            const bool aligned_frame_off = (base_reg != 29 && base_reg != 30) || (off0 % 8) == 0;
-            if (fold_d_hi != -1 && !is_epilogue_callee_restore && aligned_frame_off) {
-              insns[i] = MakeFoldedInsn(
-                  RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, fold_d_hi, dst_flags),
-                                   RtlExpr::MakeMem(RtlMachineMode::kDi, std::move(fold_addr0))),
-                  options.mark_newly_folded_sentinel);
-              insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
-              defined_so_far.Set(fold_d_hi);
-              defined_so_far.Set(fold_d_hi + 1);
-              changed = true;
-              continue;
-            }
-          }
-
-          // `movdi` store (`[mem(addr0) <- sH, mem(addr4) <- sL]`).
-          int s0 = -1, s1 = -1;
-          if (p0.SetDest().IsMem() && p0.SetDest().mode == RtlMachineMode::kSi &&
-              !p0.SetDest().flags.volatil && !p0.SetDest().flags.in_struct &&
-              p0.SetDest().children.size() == 1 && p1.SetDest().IsMem() &&
-              p1.SetDest().mode == RtlMachineMode::kSi && !p1.SetDest().flags.volatil &&
-              !p1.SetDest().flags.in_struct && p1.SetDest().children.size() == 1 &&
-              IsPlainSiGpr(p0.SetSrc(), &s0) && IsPlainSiGpr(p1.SetSrc(), &s1) &&
-              IsValidGp32DiPair(s0) && s1 == s0 + 1) {
-            int base_reg = -1;
-            int64_t off0 = 0;
-            if (TryMatchAddrPlusFour(p0.SetDest().children[0], p1.SetDest().children[0], &base_reg,
-                                     &off0)) {
-              const bool is_prologue_callee_save =
-                  b == 0 && base_reg == 29 && IsSavedGprOrRaRegno(s0) && off0 >= 0 &&
-                  off0 + 4 < frame_size && !defined_so_far.Test(s0) && !defined_so_far.Test(s1);
-              const bool is_prologue_variadic_save =
-                  b == 0 && frame_size > 0 && base_reg == 29 && !defined_so_far.Test(29) &&
-                  (s0 == 4 || s0 == 6) && off0 == (s0 - 4) * 4 && !defined_so_far.Test(s0) &&
-                  !defined_so_far.Test(s1);
-              const bool aligned_frame_off = (base_reg != 29 && base_reg != 30) || (off0 % 8) == 0;
-              bool separate_si_frame_slots = false;
-              if (aligned_frame_off && (base_reg == 29 || base_reg == 30)) {
-                bool saw_di_slot = false;
-                bool saw_si_read_lo = false;
-                bool saw_si_read_hi = false;
-                auto extract_base_disp = [&](const RtlExpr& addr, int64_t* out_disp) -> bool {
-                  if (addr.op == RtlOp::kReg && addr.RegNo() == base_reg) {
-                    *out_disp = 0;
-                    return true;
-                  }
-                  if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-                      addr.children[0].op == RtlOp::kReg && addr.children[0].RegNo() == base_reg &&
-                      addr.children[1].IsConstInt()) {
-                    *out_disp = addr.children[1].int_val;
-                    return true;
-                  }
-                  return false;
-                };
-                for (size_t qb = 0; qb < blocks->size() && !saw_di_slot; ++qb) {
-                  const bool q_is_exit_blk = cfg.rpo_blocks[qb].successors.empty();
-                  for (size_t qi = 0; qi < (*blocks)[qb].size(); ++qi) {
-                    if (qb == b && (qi == i || qi == i + 1)) {
-                      continue;
-                    }
-                    const RtlExpr& qpat = (*blocks)[qb][qi].pattern;
-                    if (qi + 1 < (*blocks)[qb].size() && (qb != b || qi + 1 != i)) {
-                      const RtlExpr& qnext = (*blocks)[qb][qi + 1].pattern;
-                      int qr0 = -1, qr1 = -1, qbase = -1;
-                      int64_t qload_off = 0;
-                      if (qpat.IsSet() && qnext.IsSet() && IsPlainSiGpr(qpat.SetDest(), &qr0) &&
-                          IsPlainSiGpr(qnext.SetDest(), &qr1) && qpat.SetSrc().IsMem() &&
-                          qpat.SetSrc().mode == RtlMachineMode::kSi &&
-                          !qpat.SetSrc().flags.volatil && !qpat.SetSrc().flags.in_struct &&
-                          qpat.SetSrc().children.size() == 1 && qnext.SetSrc().IsMem() &&
-                          qnext.SetSrc().mode == RtlMachineMode::kSi &&
-                          !qnext.SetSrc().flags.volatil && !qnext.SetSrc().flags.in_struct &&
-                          qnext.SetSrc().children.size() == 1) {
-                        int fold_qr = -1;
-                        if (IsValidGp32DiPair(qr0) && qr1 == qr0 + 1 &&
-                            TryMatchAddrPlusFour(qpat.SetSrc().children[0],
-                                                 qnext.SetSrc().children[0], &qbase, &qload_off) &&
-                            qr0 != qbase) {
-                          fold_qr = qr0;
-                        } else if (IsValidGp32DiPair(qr1) && qr0 == qr1 + 1 &&
-                                   TryMatchAddrPlusFour(qnext.SetSrc().children[0],
-                                                        qpat.SetSrc().children[0], &qbase,
-                                                        &qload_off) &&
-                                   qr1 == qbase) {
-                          fold_qr = qr1;
-                        }
-                        const bool is_epilogue_restore =
-                            q_is_exit_blk && qbase == 29 && IsSavedGprOrRaRegno(fold_qr) &&
-                            qload_off >= 0 && qload_off + 4 < frame_size;
-                        if (fold_qr != -1 && !is_epilogue_restore && qbase == base_reg &&
-                            qload_off == off0) {
-                          saw_di_slot = true;
-                          break;
-                        }
-                      }
-                    }
-                    qpat.Visit([&](const RtlExpr& n) {
-                      if (n.op != RtlOp::kMem || n.children.empty()) {
-                        return;
-                      }
-                      int64_t qoff = 0;
-                      if (!extract_base_disp(n.children[0], &qoff)) {
-                        return;
-                      }
-                      if (n.mode == RtlMachineMode::kDi && qoff == off0) {
-                        saw_di_slot = true;
-                        return;
-                      }
-                      const bool is_lhs = qpat.IsSet() && &qpat.SetDest() == &n;
-                      if (!is_lhs && n.mode == RtlMachineMode::kSi) {
-                        if (qoff == off0) {
-                          saw_si_read_lo = true;
-                        } else if (qoff == off0 + 4) {
-                          saw_si_read_hi = true;
-                        }
-                      }
-                    });
-                  }
-                }
-                separate_si_frame_slots = !saw_di_slot && saw_si_read_lo && saw_si_read_hi;
-              }
-              if (!is_prologue_callee_save && !is_prologue_variadic_save && aligned_frame_off &&
-                  !separate_si_frame_slots) {
-                insns[i] = MakeFoldedInsn(
-                    RtlExpr::MakeSet(
-                        RtlExpr::MakeMem(RtlMachineMode::kDi, p0.SetDest().children[0]),
-                        RtlExpr::MakeReg(RtlMachineMode::kDi, s0)),
-                    options.mark_newly_folded_sentinel);
-                insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
-                changed = true;
-                continue;
-              }
-            }
-          }
-        }
-      }
-
-      // 2. `movdi` reg-reg / HILO move (`[dH <- sH, dL <- sL]` or `[dL <- sL, dH <- sH]`
-      // including `[mfhi; mflo]` and `[mflo; mfhi]`).
-      auto is_si_gpr_or_hilo = [](const RtlExpr& expr, int* out_reg) -> bool {
-        if (expr.op != RtlOp::kReg || expr.mode != RtlMachineMode::kSi) {
-          return false;
-        }
-        const int r = expr.RegNo();
-        if ((r < 1 || r > 31) && r != 64 && r != 65) {
-          return false;
-        }
-        *out_reg = r;
-        return true;
-      };
-      const RtlExpr& pi = insns[i].pattern;
-      int di0 = -1, si0 = -1;
-      if (pi.IsSet() && is_si_gpr_or_hilo(pi.SetDest(), &di0) &&
-          is_si_gpr_or_hilo(pi.SetSrc(), &si0)) {
-        int d_hi = -1, s_hi = -1;
-        bool first_is_hi = true;
-        if ((IsValidGp32DiPair(di0) || di0 == 64) && (IsValidGp32DiPair(si0) || si0 == 64) &&
-            di0 != si0) {
-          d_hi = di0;
-          s_hi = si0;
-        } else if (si0 == 65 && IsValidGp32DiPair(di0 - 1)) {
-          d_hi = di0 - 1;
-          s_hi = 64;
-          first_is_hi = false;
-        } else if (IsValidGp32DiPair(di0 - 1) && IsValidGp32DiPair(si0 - 1) && di0 - 1 == si0) {
-          d_hi = di0 - 1;
-          s_hi = si0 - 1;
-          first_is_hi = false;
-        }
-        bool allow_pair = (d_hi != -1);
-        if (allow_pair && (d_hi == 64 || s_hi == 64)) {
-          const int gpr_hi = (s_hi == 64) ? d_hi : s_hi;
-          allow_pair = existing_di_regs.contains(gpr_hi) || compare_di_pairs.contains(gpr_hi);
-          if (allow_pair && s_hi == 64) {
-            for (size_t rev = i; rev > 0; --rev) {
-              const RtlExpr& prev = insns[rev - 1].pattern;
-              if (!prev.ContainsReg(64) && !prev.ContainsReg(65)) {
-                continue;
-              }
-              bool is_divmod = false;
-              prev.Visit([&](const RtlExpr& node) {
-                if (node.op == RtlOp::kDiv || node.op == RtlOp::kUdiv || node.op == RtlOp::kMod ||
-                    node.op == RtlOp::kUmod) {
-                  is_divmod = true;
-                }
-              });
-              if (is_divmod) {
-                allow_pair = false;
-              }
-              break;
-            }
-          }
-        }
-        if (allow_pair) {
-          const int d_lo = d_hi + 1;
-          const int s_lo = s_hi + 1;
-          const int want_dj = first_is_hi ? d_lo : d_hi;
-          const int want_sj = first_is_hi ? s_lo : s_hi;
-          const size_t max_j =
-              options.allow_noncontiguous_reg_move ? insns.size() : std::min(insns.size(), i + 2);
-          bool folded_reg_move = false;
-          for (size_t j = i + 1; j < max_j; ++j) {
-            const RtlExpr& pj = insns[j].pattern;
-            int dj = -1, sj = -1;
-            if (pj.IsSet() && is_si_gpr_or_hilo(pj.SetDest(), &dj) &&
-                is_si_gpr_or_hilo(pj.SetSrc(), &sj) && dj == want_dj && sj == want_sj) {
-              const RtlFlags dst_flags = first_is_hi ? pi.SetDest().flags : pj.SetDest().flags;
-              insns[i] = MakeFoldedInsn(
-                  RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
-                                   RtlExpr::MakeReg(RtlMachineMode::kDi, s_hi)),
-                  options.mark_newly_folded_sentinel);
-              insns.erase(insns.begin() + static_cast<ptrdiff_t>(j));
-              defined_so_far.Set(d_hi);
-              defined_so_far.Set(d_lo);
-              changed = true;
-              folded_reg_move = true;
-              break;
-            }
-            if (IsBarrierForFolding(pj) || pj.ContainsReg(d_hi) || pj.ContainsReg(d_lo) ||
-                pj.ContainsReg(s_hi) || pj.ContainsReg(s_lo)) {
-              break;
-            }
-          }
-          if (folded_reg_move) {
-            continue;
-          }
-        }
-      }
-
-      MipsHardRegSet defs_i;
-      MipsHardRegSet uses_i;
-      CollectHardRegDefsAndUses(insns[i].pattern, /*gp64=*/false, /*fp64=*/false, &defs_i, &uses_i);
-      defined_so_far.Or(defs_i);
-    }
-  }
-
   // 3. Collect all even GPRs now known to hold `DImode` values, and fold contiguous
   // 64-bit constant loads into `(dH, dL = dH + 1)`, where each 32-bit half is
   // either a 1-insn `const_int`/`ori $r, $0, C` or a 2-insn GAS-expanded
@@ -1305,7 +1421,7 @@ bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size
     }
     const RtlExpr& p0 = blk_insns[pos].pattern;
     int r0 = -1;
-    if (!p0.IsSet() || !IsPlainSiGpr(p0.SetDest(), &r0)) {
+    if (!p0.IsSet() || !IsPlainSiGpr(p0.SetDest(), &r0) || p0.SetDest().flags.volatil) {
       return false;
     }
     if (pos + 1 < blk_insns.size() && p0.SetSrc().IsConstInt()) {
@@ -1387,6 +1503,9 @@ bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size
                            options.mark_newly_folded_sentinel);
         insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1),
                     insns.begin() + static_cast<ptrdiff_t>(i + total_len));
+        if (out_block_folded_bare_si != nullptr && b < out_block_folded_bare_si->size()) {
+          (*out_block_folded_bare_si)[b] = true;
+        }
         changed = true;
       }
     }
@@ -1436,6 +1555,809 @@ bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size
   return changed;
 }
 
+bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size,
+                                  const absl::btree_set<int>& compare_di_pairs,
+                                  const absl::btree_set<int>& existing_di_regs,
+                                  const MipsWitnessedDiFoldOptions& options,
+                                  std::vector<std::vector<RtlPatternAndNotes>>* blocks,
+                                  std::vector<bool>* out_block_folded_bare_si) {
+  const absl::btree_set<std::pair<int, int64_t>> caller_save_pair_slots =
+      CollectGp32CallerSavePairSlots(*blocks, frame_size);
+  if (out_block_folded_bare_si != nullptr) {
+    out_block_folded_bare_si->assign(blocks->size(), false);
+  }
+  auto mark_bare_si = [&](size_t blk_idx) {
+    if (out_block_folded_bare_si != nullptr && blk_idx < out_block_folded_bare_si->size()) {
+      (*out_block_folded_bare_si)[blk_idx] = true;
+    }
+  };
+  bool changed = false;
+  for (size_t b = 0; b < blocks->size(); ++b) {
+    auto& insns = (*blocks)[b];
+    const bool is_exit_blk = cfg.rpo_blocks[b].successors.empty();
+    MipsHardRegSet defined_so_far;
+
+    for (size_t i = 0; i < insns.size(); ++i) {
+      // 1. Contiguous 2-insn `anddi3`, `iordi3`, `xordi3`, `movdi` load, and `movdi` store.
+      if (i + 1 < insns.size()) {
+        const RtlExpr& p0 = insns[i].pattern;
+        const RtlExpr& p1 = insns[i + 1].pattern;
+
+        if (p0.IsSet() && p1.IsSet()) {
+          int d_hi = -1, d_lo = -1, a_hi = -1, b_hi = -1, a_lo = -1, b_lo = -1;
+          RtlFlags d_flags, a_flags, b_flags;
+          const RtlOp op0 = p0.SetSrc().op;
+          if ((op0 == RtlOp::kAnd || op0 == RtlOp::kIor || op0 == RtlOp::kXor) &&
+              p1.SetSrc().op == op0 && p0.SetSrc().children.size() == 2 &&
+              p1.SetSrc().children.size() == 2 &&
+              ExtractGp32SiWordGpr(p0.SetDest(), &d_hi, &d_flags) &&
+              ExtractGp32SiWordGpr(p1.SetDest(), &d_lo) && IsValidGp32DiPair(d_hi) &&
+              d_lo == d_hi + 1 && ExtractGp32SiWordGpr(p0.SetSrc().children[0], &a_hi, &a_flags) &&
+              ExtractGp32SiWordGpr(p0.SetSrc().children[1], &b_hi, &b_flags) &&
+              ExtractGp32SiWordGpr(p1.SetSrc().children[0], &a_lo) &&
+              ExtractGp32SiWordGpr(p1.SetSrc().children[1], &b_lo)) {
+            const bool all_subreg = IsExplicitDiSubreg(p0.SetDest()) &&
+                                    IsExplicitDiSubreg(p1.SetDest()) &&
+                                    IsExplicitDiSubreg(p0.SetSrc().children[0]) &&
+                                    IsExplicitDiSubreg(p0.SetSrc().children[1]) &&
+                                    IsExplicitDiSubreg(p1.SetSrc().children[0]) &&
+                                    IsExplicitDiSubreg(p1.SetSrc().children[1]);
+            if (a_lo == b_hi + 1 && b_lo == a_hi + 1) {
+              std::swap(a_lo, b_lo);
+            }
+            if (!(all_subreg && HasReorgZeroedDeadNoteInRange(insns, i, 2)) &&
+                IsValidGp32DiPair(a_hi) && a_lo == a_hi + 1 && IsValidGp32DiPair(b_hi) &&
+                b_lo == b_hi + 1) {
+              insns[i] = MakeFoldedInsn(
+                  RtlExpr::MakeSet(
+                      RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, d_flags),
+                      RtlExpr::MakeBinary(op0, RtlMachineMode::kDi,
+                                          RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi, a_flags),
+                                          RtlExpr::MakeReg(RtlMachineMode::kDi, b_hi, b_flags))),
+                  options.mark_newly_folded_sentinel);
+              insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
+              defined_so_far.Set(d_hi);
+              defined_so_far.Set(d_lo);
+              if (!all_subreg) mark_bare_si(b);
+              changed = true;
+              continue;
+            }
+          }
+          if (op0 == RtlOp::kNot && p1.SetSrc().op == RtlOp::kNot &&
+              p0.SetSrc().children.size() == 1 && p1.SetSrc().children.size() == 1 &&
+              ExtractGp32SiWordGpr(p0.SetDest(), &d_hi, &d_flags) &&
+              ExtractGp32SiWordGpr(p1.SetDest(), &d_lo) && IsValidGp32DiPair(d_hi) &&
+              d_lo == d_hi + 1 && ExtractGp32SiWordGpr(p0.SetSrc().children[0], &a_hi, &a_flags) &&
+              ExtractGp32SiWordGpr(p1.SetSrc().children[0], &a_lo) && IsValidGp32DiPair(a_hi) &&
+              a_lo == a_hi + 1) {
+            const bool all_subreg = IsExplicitDiSubreg(p0.SetDest()) &&
+                                    IsExplicitDiSubreg(p1.SetDest()) &&
+                                    IsExplicitDiSubreg(p0.SetSrc().children[0]) &&
+                                    IsExplicitDiSubreg(p1.SetSrc().children[0]);
+            if (!(all_subreg && HasReorgZeroedDeadNoteInRange(insns, i, 2))) {
+              insns[i] = MakeFoldedInsn(
+                  RtlExpr::MakeSet(
+                      RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, d_flags),
+                      RtlExpr::MakeUnary(RtlOp::kNot, RtlMachineMode::kDi,
+                                         RtlExpr::MakeReg(RtlMachineMode::kDi, a_hi, a_flags))),
+                  options.mark_newly_folded_sentinel);
+              insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
+              defined_so_far.Set(d_hi);
+              defined_so_far.Set(d_lo);
+              if (!all_subreg) mark_bare_si(b);
+              changed = true;
+              continue;
+            }
+          }
+
+          // `movdi` load (`[dH <- mem(addr0), dL <- mem(addr4)]` when `dH != base`, or
+          // `[dL <- mem(addr4), dH <- mem(addr0)]` when `dH == base`).
+          int r0 = -1, r1 = -1;
+          if (IsPlainSiGpr(p0.SetDest(), &r0) && !p0.SetDest().flags.volatil &&
+              IsPlainSiGpr(p1.SetDest(), &r1) && !p1.SetDest().flags.volatil &&
+              p0.SetSrc().IsMem() && p0.SetSrc().mode == RtlMachineMode::kSi &&
+              !p0.SetSrc().flags.volatil && !p0.SetSrc().flags.in_struct &&
+              p0.SetSrc().children.size() == 1 && p1.SetSrc().IsMem() &&
+              p1.SetSrc().mode == RtlMachineMode::kSi && !p1.SetSrc().flags.volatil &&
+              !p1.SetSrc().flags.in_struct && p1.SetSrc().children.size() == 1) {
+            int base_reg = -1;
+            int64_t off0 = 0;
+            int fold_d_hi = -1;
+            RtlExpr fold_addr0;
+            RtlFlags dst_flags;
+            if (IsValidGp32DiPair(r0) && r1 == r0 + 1 &&
+                TryMatchAddrPlusFour(p0.SetSrc().children[0], p1.SetSrc().children[0], &base_reg,
+                                     &off0) &&
+                r0 != base_reg) {
+              fold_d_hi = r0;
+              fold_addr0 = p0.SetSrc().children[0];
+              dst_flags = p0.SetDest().flags;
+            } else if (IsValidGp32DiPair(r1) && r0 == r1 + 1 &&
+                       TryMatchAddrPlusFour(p1.SetSrc().children[0], p0.SetSrc().children[0],
+                                            &base_reg, &off0) &&
+                       r1 == base_reg) {
+              fold_d_hi = r1;
+              fold_addr0 = p1.SetSrc().children[0];
+              dst_flags = p1.SetDest().flags;
+            }
+            const bool is_epilogue_callee_restore = IsGp32EpilogueCalleeRestoreLoad(
+                is_exit_blk, base_reg, fold_d_hi, off0, frame_size, insns, i + 2);
+            const bool aligned_frame_off = (base_reg != 29 && base_reg != 30) || (off0 % 8) == 0;
+            const bool is_caller_save_pair = caller_save_pair_slots.contains({base_reg, off0});
+            if (fold_d_hi != -1 && !is_epilogue_callee_restore && aligned_frame_off &&
+                !is_caller_save_pair) {
+              insns[i] = MakeFoldedInsn(
+                  RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, fold_d_hi, dst_flags),
+                                   RtlExpr::MakeMem(RtlMachineMode::kDi, std::move(fold_addr0))),
+                  options.mark_newly_folded_sentinel);
+              insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
+              defined_so_far.Set(fold_d_hi);
+              defined_so_far.Set(fold_d_hi + 1);
+              mark_bare_si(b);
+              changed = true;
+              continue;
+            }
+          }
+
+          // `movdi` store (`[mem(addr0) <- sH, mem(addr4) <- sL]`).
+          int s0 = -1, s1 = -1;
+          if (p0.SetDest().IsMem() && p0.SetDest().mode == RtlMachineMode::kSi &&
+              !p0.SetDest().flags.volatil && !p0.SetDest().flags.in_struct &&
+              p0.SetDest().children.size() == 1 && p1.SetDest().IsMem() &&
+              p1.SetDest().mode == RtlMachineMode::kSi && !p1.SetDest().flags.volatil &&
+              !p1.SetDest().flags.in_struct && p1.SetDest().children.size() == 1 &&
+              IsPlainSiGpr(p0.SetSrc(), &s0) && !p0.SetSrc().flags.volatil &&
+              IsPlainSiGpr(p1.SetSrc(), &s1) && !p1.SetSrc().flags.volatil &&
+              IsValidGp32DiPair(s0) && s1 == s0 + 1) {
+            int base_reg = -1;
+            int64_t off0 = 0;
+            if (TryMatchAddrPlusFour(p0.SetDest().children[0], p1.SetDest().children[0], &base_reg,
+                                     &off0)) {
+              const bool is_prologue_callee_save =
+                  b == 0 && base_reg == 29 && IsSavedGprOrRaRegno(s0) && off0 >= 0 &&
+                  off0 + 4 < frame_size && !defined_so_far.Test(s0) && !defined_so_far.Test(s1);
+              const bool is_prologue_variadic_save =
+                  b == 0 && frame_size > 0 && base_reg == 29 && !defined_so_far.Test(29) &&
+                  (s0 == 4 || s0 == 6) && off0 == (s0 - 4) * 4 && !defined_so_far.Test(s0) &&
+                  !defined_so_far.Test(s1);
+              const bool aligned_frame_off = (base_reg != 29 && base_reg != 30) || (off0 % 8) == 0;
+              bool separate_si_frame_slots = false;
+              if (aligned_frame_off && (base_reg == 29 || base_reg == 30)) {
+                bool saw_di_slot = false;
+                bool saw_si_read_lo = false;
+                bool saw_si_read_hi = false;
+                auto extract_base_disp = [&](const RtlExpr& addr, int64_t* out_disp) -> bool {
+                  if (addr.op == RtlOp::kReg && addr.RegNo() == base_reg) {
+                    *out_disp = 0;
+                    return true;
+                  }
+                  if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+                      addr.children[0].op == RtlOp::kReg && addr.children[0].RegNo() == base_reg &&
+                      addr.children[1].IsConstInt()) {
+                    *out_disp = addr.children[1].int_val;
+                    return true;
+                  }
+                  return false;
+                };
+                for (size_t qb = 0; qb < blocks->size() && !saw_di_slot; ++qb) {
+                  const bool q_is_exit_blk = cfg.rpo_blocks[qb].successors.empty();
+                  for (size_t qi = 0; qi < (*blocks)[qb].size(); ++qi) {
+                    if (qb == b && (qi == i || qi == i + 1)) {
+                      continue;
+                    }
+                    const RtlExpr& qpat = (*blocks)[qb][qi].pattern;
+                    if (qi + 1 < (*blocks)[qb].size() && (qb != b || qi + 1 != i)) {
+                      const RtlExpr& qnext = (*blocks)[qb][qi + 1].pattern;
+                      int qr0 = -1, qr1 = -1, qbase = -1;
+                      int64_t qload_off = 0;
+                      if (qpat.IsSet() && qnext.IsSet() && IsPlainSiGpr(qpat.SetDest(), &qr0) &&
+                          IsPlainSiGpr(qnext.SetDest(), &qr1) && qpat.SetSrc().IsMem() &&
+                          qpat.SetSrc().mode == RtlMachineMode::kSi &&
+                          !qpat.SetSrc().flags.volatil && !qpat.SetSrc().flags.in_struct &&
+                          qpat.SetSrc().children.size() == 1 && qnext.SetSrc().IsMem() &&
+                          qnext.SetSrc().mode == RtlMachineMode::kSi &&
+                          !qnext.SetSrc().flags.volatil && !qnext.SetSrc().flags.in_struct &&
+                          qnext.SetSrc().children.size() == 1) {
+                        int fold_qr = -1;
+                        if (IsValidGp32DiPair(qr0) && qr1 == qr0 + 1 &&
+                            TryMatchAddrPlusFour(qpat.SetSrc().children[0],
+                                                 qnext.SetSrc().children[0], &qbase, &qload_off) &&
+                            qr0 != qbase) {
+                          fold_qr = qr0;
+                        } else if (IsValidGp32DiPair(qr1) && qr0 == qr1 + 1 &&
+                                   TryMatchAddrPlusFour(qnext.SetSrc().children[0],
+                                                        qpat.SetSrc().children[0], &qbase,
+                                                        &qload_off) &&
+                                   qr1 == qbase) {
+                          fold_qr = qr1;
+                        }
+                        const bool is_epilogue_restore = IsGp32EpilogueCalleeRestoreLoad(
+                            q_is_exit_blk, qbase, fold_qr, qload_off, frame_size, (*blocks)[qb],
+                            qi + 2);
+                        if (fold_qr != -1 && !is_epilogue_restore && qbase == base_reg &&
+                            qload_off == off0) {
+                          saw_di_slot = true;
+                          break;
+                        }
+                      }
+                    }
+                    qpat.Visit([&](const RtlExpr& n) {
+                      if (n.op != RtlOp::kMem || n.children.empty()) {
+                        return;
+                      }
+                      int64_t qoff = 0;
+                      if (!extract_base_disp(n.children[0], &qoff)) {
+                        return;
+                      }
+                      if (n.mode == RtlMachineMode::kDi && qoff == off0) {
+                        saw_di_slot = true;
+                        return;
+                      }
+                      const bool is_lhs = qpat.IsSet() && &qpat.SetDest() == &n;
+                      if (!is_lhs && n.mode == RtlMachineMode::kSi) {
+                        if (qoff == off0) {
+                          saw_si_read_lo = true;
+                        } else if (qoff == off0 + 4) {
+                          saw_si_read_hi = true;
+                        }
+                      }
+                    });
+                  }
+                }
+                separate_si_frame_slots = !saw_di_slot && saw_si_read_lo && saw_si_read_hi;
+              }
+              if (!is_prologue_callee_save && !is_prologue_variadic_save && aligned_frame_off &&
+                  !separate_si_frame_slots && !caller_save_pair_slots.contains({base_reg, off0})) {
+                insns[i] = MakeFoldedInsn(
+                    RtlExpr::MakeSet(
+                        RtlExpr::MakeMem(RtlMachineMode::kDi, p0.SetDest().children[0]),
+                        RtlExpr::MakeReg(RtlMachineMode::kDi, s0)),
+                    options.mark_newly_folded_sentinel);
+                insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
+                mark_bare_si(b);
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+      }
+
+      // 2. `movdi` reg-reg / HILO move (`[dH <- sH, dL <- sL]` or `[dL <- sL, dH <- sH]`
+      // including `[mfhi; mflo]` and `[mflo; mfhi]`).
+      auto is_si_gpr_or_hilo = [](const RtlExpr& expr, int* out_reg,
+                                  RtlFlags* out_flags = nullptr) -> bool {
+        if (ExtractGp32SiWordGpr(expr, out_reg, out_flags)) {
+          return true;
+        }
+        if (expr.op != RtlOp::kReg || expr.mode != RtlMachineMode::kSi) {
+          return false;
+        }
+        const int r = expr.RegNo();
+        if (r != 64 && r != 65) {
+          return false;
+        }
+        *out_reg = r;
+        if (out_flags != nullptr) *out_flags = expr.flags;
+        return true;
+      };
+      const RtlExpr& pi = insns[i].pattern;
+      int di0 = -1, si0 = -1;
+      RtlFlags di0_flags, si0_flags;
+      if (pi.IsSet() && is_si_gpr_or_hilo(pi.SetDest(), &di0, &di0_flags) &&
+          is_si_gpr_or_hilo(pi.SetSrc(), &si0, &si0_flags)) {
+        int d_hi = -1, s_hi = -1;
+        bool first_is_hi = true;
+        if ((IsValidGp32DiPair(di0) || di0 == 64) && (IsValidGp32DiPair(si0) || si0 == 64) &&
+            di0 != si0) {
+          d_hi = di0;
+          s_hi = si0;
+        } else if (si0 == 65 && IsValidGp32DiPair(di0 - 1)) {
+          d_hi = di0 - 1;
+          s_hi = 64;
+          first_is_hi = false;
+        } else if (IsValidGp32DiPair(di0 - 1) && IsValidGp32DiPair(si0 - 1) && di0 - 1 == si0) {
+          d_hi = di0 - 1;
+          s_hi = si0 - 1;
+          first_is_hi = false;
+        }
+        bool allow_pair = (d_hi != -1);
+        if (allow_pair && (d_hi == 64 || s_hi == 64)) {
+          const int gpr_hi = (s_hi == 64) ? d_hi : s_hi;
+          allow_pair = existing_di_regs.contains(gpr_hi) || compare_di_pairs.contains(gpr_hi);
+          if (allow_pair && s_hi == 64) {
+            for (size_t rev = i; rev > 0; --rev) {
+              const RtlExpr& prev = insns[rev - 1].pattern;
+              if (!prev.ContainsReg(64) && !prev.ContainsReg(65)) {
+                continue;
+              }
+              bool is_divmod = false;
+              prev.Visit([&](const RtlExpr& node) {
+                if (node.op == RtlOp::kDiv || node.op == RtlOp::kUdiv || node.op == RtlOp::kMod ||
+                    node.op == RtlOp::kUmod) {
+                  is_divmod = true;
+                }
+              });
+              if (is_divmod) {
+                allow_pair = false;
+              }
+              break;
+            }
+          }
+        }
+        if (allow_pair) {
+          const int d_lo = d_hi + 1;
+          const int s_lo = s_hi + 1;
+          const int want_dj = first_is_hi ? d_lo : d_hi;
+          const int want_sj = first_is_hi ? s_lo : s_hi;
+          const size_t max_j =
+              options.allow_noncontiguous_reg_move ? insns.size() : std::min(insns.size(), i + 2);
+          bool folded_reg_move = false;
+          for (size_t j = i + 1; j < max_j; ++j) {
+            const RtlExpr& pj = insns[j].pattern;
+            int dj = -1, sj = -1;
+            RtlFlags dj_flags, sj_flags;
+            if (pj.IsSet() && is_si_gpr_or_hilo(pj.SetDest(), &dj, &dj_flags) &&
+                is_si_gpr_or_hilo(pj.SetSrc(), &sj, &sj_flags) && dj == want_dj && sj == want_sj) {
+              const bool all_subreg =
+                  IsExplicitDiSubreg(pi.SetDest()) && IsExplicitDiSubreg(pi.SetSrc()) &&
+                  IsExplicitDiSubreg(pj.SetDest()) && IsExplicitDiSubreg(pj.SetSrc());
+              if (all_subreg &&
+                  (HasReorgZeroedDeadNote(insns[i]) || HasReorgZeroedDeadNote(insns[j]))) {
+                continue;
+              }
+              const RtlFlags dst_flags = first_is_hi ? di0_flags : dj_flags;
+              const RtlFlags src_flags = first_is_hi ? si0_flags : sj_flags;
+              insns[i] = MakeFoldedInsn(
+                  RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, dst_flags),
+                                   RtlExpr::MakeReg(RtlMachineMode::kDi, s_hi, src_flags)),
+                  options.mark_newly_folded_sentinel);
+              insns.erase(insns.begin() + static_cast<ptrdiff_t>(j));
+              defined_so_far.Set(d_hi);
+              defined_so_far.Set(d_lo);
+              if (!all_subreg) mark_bare_si(b);
+              changed = true;
+              folded_reg_move = true;
+              break;
+            }
+            if (IsBarrierForFolding(pj) || pj.ContainsReg(d_hi) || pj.ContainsReg(d_lo) ||
+                pj.ContainsReg(s_hi) || pj.ContainsReg(s_lo)) {
+              break;
+            }
+          }
+          if (folded_reg_move) {
+            continue;
+          }
+        }
+      }
+
+      MipsHardRegSet defs_i;
+      MipsHardRegSet uses_i;
+      CollectHardRegDefsAndUses(insns[i].pattern, /*gp64=*/false, /*fp64=*/false, &defs_i, &uses_i);
+      defined_so_far.Or(defs_i);
+    }
+  }
+
+  if (FoldGp32DiConstLoadsAndExitUse(compare_di_pairs, options, blocks, out_block_folded_bare_si)) {
+    changed = true;
+  }
+  return changed;
+}
+
+bool IsMovstrsiConstantAddrExpr(const RtlExpr& expr) {
+  if (expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef) {
+    return true;
+  }
+  if (expr.op == RtlOp::kConst && expr.children.size() == 1 &&
+      expr.children[0].op == RtlOp::kPlus && expr.children[0].children.size() == 2 &&
+      (expr.children[0].children[0].op == RtlOp::kSymbolRef ||
+       expr.children[0].children[0].op == RtlOp::kLabelRef) &&
+      expr.children[0].children[1].IsConstInt()) {
+    return true;
+  }
+  return false;
+}
+
+bool MatchConstAddrLoadInsn(const RtlExpr& pat, int* out_reg, const RtlExpr** out_addr) {
+  if (!pat.IsSet() || !pat.SetDest().IsReg() || pat.SetDest().mode != RtlMachineMode::kSi) {
+    return false;
+  }
+  const int r = pat.SetDest().RegNo();
+  if (r < 2 || r >= 32 || !IsMovstrsiConstantAddrExpr(pat.SetSrc())) {
+    return false;
+  }
+  *out_reg = r;
+  *out_addr = &pat.SetSrc();
+  return true;
+}
+
+// Mirrors `config/mips/mips.c:2581-2664, 2678-2735` (`output_block_move`):
+// merges a full 4-chunk `movstrsi_internal` (`kind == 0`) with an immediately
+// following `num == 1` scalar load+store tail reusing `clobbers[0]` (e.g.,
+// `10B + 1B = 11B`, `16B + 1B = 17B`, `16B + 2B = 18B` upgrading `align 1->2`,
+// `16B + 4B = 20B`), and handles `BLOCK_MOVE_NOT_LAST`/`BLOCK_MOVE_LAST` when
+// the trailing `num == 1` store fills a delay slot.
+bool TryCoalesceTrailingSingleChunkMovstrsiInBlock(
+    const RtlControlFlowGraph& cfg, size_t b, const MipsMovstrsiFoldOptions& options,
+    std::vector<RtlPatternAndNotes>* insns, std::optional<RtlPatternAndNotes>* epilogue_delay_pn,
+    std::vector<MipsHardRegSet>* live_after) {
+  const int64_t max_move_bytes = 4 * (options.gp64 ? 8 : 4);
+  bool changed = false;
+  for (size_t i = 0; i + 1 < insns->size(); ++i) {
+    ParsedMovstrsiInsn a;
+    if (!ParseMovstrsiInsn((*insns)[i].pattern, &a) || a.kind != 0) {
+      continue;
+    }
+    const int chunks_a = CountOutputBlockMoveChunks(a.bytes, a.align, options.gp64);
+    if (chunks_a <= 0 || (chunks_a % 4) != 0) {
+      continue;
+    }
+    int lk_reg = -1, lk_base = -1, lk_w = 0;
+    int64_t lk_off = -1;
+    if (!MatchMovstrLoad((*insns)[i + 1].pattern, &lk_reg, &lk_base, &lk_off, &lk_w) ||
+        lk_base != a.src_base || lk_off != a.src_off + a.bytes || lk_reg != a.clobbers[0] ||
+        a.bytes + lk_w > 2 * max_move_bytes) {
+      continue;
+    }
+    int64_t new_align = a.align;
+    bool width_ok = false;
+    if (a.align >= 4) {
+      width_ok = (lk_w <= a.align) && ((a.bytes % 4) == 0 || lk_w <= (a.bytes % 4));
+    } else if (a.align == 2) {
+      width_ok = (lk_w == 2 && (a.bytes % 4) == 0) || lk_w == 1;
+    } else if (a.align == 1) {
+      if (lk_w == 2 && a.bytes == max_move_bytes) {
+        width_ok = true;
+        new_align = 2;
+      } else if (lk_w == 1) {
+        width_ok = true;
+      }
+    }
+    if (!width_ok ||
+        CountOutputBlockMoveChunks(a.bytes + lk_w, new_align, options.gp64) != chunks_a + 1) {
+      continue;
+    }
+
+    // Normal `BLOCK_MOVE_NORMAL` case: scalar store at `i + 2`.
+    if (i + 2 < insns->size()) {
+      int sk_reg = -1, sk_base = -1, sk_w = 0;
+      int64_t sk_off = -1;
+      if (MatchMovstrStore((*insns)[i + 2].pattern, &sk_reg, &sk_base, &sk_off, &sk_w) &&
+          sk_reg == lk_reg && sk_w == lk_w && sk_base == a.dst_base &&
+          sk_off == a.dst_off + a.bytes && !(*live_after)[i + 2].Test(lk_reg)) {
+        RtlExpr merged = (*insns)[i].pattern;
+        merged.children[5] = RtlExpr::MakeUse(RtlExpr::MakeConstInt(a.bytes + lk_w));
+        merged.children[6] = RtlExpr::MakeUse(RtlExpr::MakeConstInt(new_align));
+        (*insns)[i] = MakeFoldedInsn(std::move(merged), options.mark_newly_folded_sentinel);
+        insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1),
+                     insns->begin() + static_cast<ptrdiff_t>(i + 3));
+        *live_after = ComputeBlockHardRegLiveAfter(cfg, b, *insns, options.gp64, options.fp64,
+                                                   epilogue_delay_pn,
+                                                   options.compute_live_in_when_sideband_empty);
+        changed = true;
+        continue;
+      }
+    }
+
+    // Split `BLOCK_MOVE_NOT_LAST` + `BLOCK_MOVE_LAST` case: scalar store sits
+    // in the delay slot of the immediately following `SEQUENCE` or exit epilogue.
+    if (options.allow_delay_slot_split_movstrsi && a.src_off == 0 && a.dst_off == 0) {
+      size_t tail_idx = i + 2;
+      while (tail_idx < insns->size() && ((*insns)[tail_idx].pattern.op == RtlOp::kUse ||
+                                          (*insns)[tail_idx].pattern.op == RtlOp::kClobber)) {
+        ++tail_idx;
+      }
+      RtlExpr* slot_pat = nullptr;
+      bool slot_in_seq = false;
+      if (tail_idx < insns->size() && (*insns)[tail_idx].pattern.op == RtlOp::kSequence &&
+          (*insns)[tail_idx].pattern.children.size() >= 2 &&
+          !(*insns)[tail_idx].pattern.children[0].flags.unchanging &&
+          !(*insns)[tail_idx].pattern.children[1].flags.in_struct &&
+          !(*insns)[tail_idx].pattern.children[1].children.empty()) {
+        slot_pat = &(*insns)[tail_idx].pattern.children[1].children[0];
+        slot_in_seq = true;
+      } else if (tail_idx == insns->size() && epilogue_delay_pn != nullptr &&
+                 epilogue_delay_pn->has_value()) {
+        slot_pat = &(*epilogue_delay_pn)->pattern;
+      }
+      bool lk_used_before_slot = false;
+      for (size_t u = i + 2; u < tail_idx; ++u) {
+        MipsHardRegSet u_defs, u_uses;
+        CollectHardRegDefsAndUses((*insns)[u].pattern, options.gp64, options.fp64, &u_defs,
+                                  &u_uses);
+        if (u_uses.Test(lk_reg)) {
+          lk_used_before_slot = true;
+          break;
+        }
+      }
+      if (!lk_used_before_slot && slot_in_seq &&
+          !(*insns)[tail_idx].pattern.children[0].children.empty()) {
+        MipsHardRegSet head_defs, head_uses;
+        CollectHardRegDefsAndUses((*insns)[tail_idx].pattern.children[0].children[0], options.gp64,
+                                  options.fp64, &head_defs, &head_uses);
+        if ((*insns)[tail_idx].pattern.children[0].op == RtlOp::kCallInsn ||
+            ContainsCallInExpr((*insns)[tail_idx].pattern.children[0].children[0])) {
+          auto sub0 =
+              RtlPatternAndNotes::FromSequenceSubInsn((*insns)[tail_idx].pattern.children[0]);
+          if (sub0.ok() && sub0->has_explicit_call_fusage) {
+            ApplyCallClobbersAndUses(*sub0, options.gp64, options.fp64, &head_defs, &head_uses);
+          } else {
+            ApplyCallClobbersAndUses((*insns)[tail_idx], options.gp64, options.fp64, &head_defs,
+                                     &head_uses);
+          }
+        }
+        if (head_uses.Test(lk_reg)) {
+          lk_used_before_slot = true;
+        }
+      }
+      int sk_reg = -1, sk_base = -1, sk_w = 0;
+      int64_t sk_off = -1;
+      if (slot_pat != nullptr && !lk_used_before_slot &&
+          MatchMovstrStore(*slot_pat, &sk_reg, &sk_base, &sk_off, &sk_w) && sk_reg == lk_reg &&
+          sk_w == lk_w && sk_base == a.dst_base && sk_off == a.dst_off + a.bytes &&
+          (!slot_in_seq || !(*live_after)[tail_idx].Test(lk_reg))) {
+        RtlExpr part1 = (*insns)[i].pattern;
+        part1.children[5] = RtlExpr::MakeUse(RtlExpr::MakeConstInt(a.bytes + lk_w));
+        part1.children[6] = RtlExpr::MakeUse(RtlExpr::MakeConstInt(new_align));
+        part1.children[7] = RtlExpr::MakeUse(RtlExpr::MakeConstInt(1));
+        RtlExpr part2 = part1;
+        part2.children[7] = RtlExpr::MakeUse(RtlExpr::MakeConstInt(2));
+        *slot_pat = std::move(part2);
+        (*insns)[i] = MakeFoldedInsn(std::move(part1), options.mark_newly_folded_sentinel);
+        insns->erase(insns->begin() + static_cast<ptrdiff_t>(i + 1));
+        *live_after = ComputeBlockHardRegLiveAfter(cfg, b, *insns, options.gp64, options.fp64,
+                                                   epilogue_delay_pn,
+                                                   options.compute_live_in_when_sideband_empty);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+// Mirrors `config/mips/mips.c:2497-2532` (`output_block_move` `CONSTANT_P` `la`
+// scratch allocation): folds `la r_src, src_sym; [la r_dst, dst_sym]` followed
+// by `num_regs = 2` (both-const) or `num_regs = 3` (single-const) batches back
+// into a single `movstrsi_internal` with constant `(mem:BLK ...)` address(es)
+// and clobbers `[clob0, clob1, r_dst, r_src]` / `[clob0, clob1, clob2, r_const]`.
+bool TryFoldConstantAddrMovstrsiInBlock(const RtlControlFlowGraph& cfg, size_t b,
+                                        const MipsMovstrsiFoldOptions& options,
+                                        std::vector<RtlPatternAndNotes>* insns,
+                                        std::optional<RtlPatternAndNotes>* epilogue_delay_pn,
+                                        std::vector<MipsHardRegSet>* live_after) {
+  // `config/mips/mips.c:2350-2364` (`expand_block_move`): initial RTL always
+  // copies both addresses into registers via `copy_addr_to_reg`; `CONSTANT_P`
+  // `(mem:BLK (symbol_ref ...))` only reaches `movstrsi_internal` via
+  // `cse`/`combine` when `optimize > 0` (`toplev.c:2709`).
+  if (!options.allow_constant_addr_movstrsi) {
+    return false;
+  }
+  const int64_t max_move_bytes = 4 * (options.gp64 ? 8 : 4);
+  bool changed = false;
+
+  for (size_t pos = 0; pos + 1 < insns->size(); ++pos) {
+    int r0 = -1;
+    const RtlExpr* addr0 = nullptr;
+    if (!MatchConstAddrLoadInsn((*insns)[pos].pattern, &r0, &addr0)) {
+      continue;
+    }
+    int r1 = -1;
+    const RtlExpr* addr1 = nullptr;
+    const bool has_two_la =
+        MatchConstAddrLoadInsn((*insns)[pos + 1].pattern, &r1, &addr1) && r1 != r0;
+
+    // Try both-const (`num_regs = 2`: `la src; la dst`) first, then single-const
+    // (`num_regs = 3`: `la src` or `la dst`).
+    for (int mode = has_two_la ? 0 : 1; mode <= 2; ++mode) {
+      if (mode == 0 && !has_two_la) {
+        continue;
+      }
+      const size_t body_start = (mode == 0) ? (pos + 2) : (pos + 1);
+      if (body_start >= insns->size()) {
+        continue;
+      }
+      const int num_regs = (mode == 0) ? 2 : 3;
+      int src_reg = (mode == 0 || mode == 1) ? r0 : -1;
+      int dst_reg = (mode == 0) ? r1 : (mode == 2 ? r0 : -1);
+
+      int64_t total_bytes = 0;
+      int64_t eff_align = 0;
+      int batch_clobs[3] = {-1, -1, -1};
+      int num_batch_clobs = 0;
+      int batch_count = 0;
+      int prev_chunks = num_regs;
+      size_t cur = body_start;
+      bool valid = true;
+
+      while (cur < insns->size() && total_bytes < 2 * max_move_bytes) {
+        if (batch_count > 0 && prev_chunks < num_regs) {
+          break;  // Previous batch was partial -> must be the final batch.
+        }
+        ParsedMovstrsiInsn mi;
+        int chunks = 0;
+        int64_t batch_bytes = 0;
+        int64_t batch_align = 0;
+        int cur_clobs[3] = {-1, -1, -1};
+        size_t next_cur = cur;
+
+        if (ParseMovstrsiInsn((*insns)[cur].pattern, &mi) && mi.kind == 0) {
+          if (src_reg < 0) src_reg = mi.src_base;
+          if (dst_reg < 0) dst_reg = mi.dst_base;
+          if (mi.src_base != src_reg || mi.dst_base != dst_reg || mi.src_off != total_bytes ||
+              mi.dst_off != total_bytes || src_reg == dst_reg) {
+            break;
+          }
+          chunks = CountOutputBlockMoveChunks(mi.bytes, mi.align, options.gp64);
+          if (chunks < 1 || chunks > num_regs) {
+            break;
+          }
+          batch_bytes = mi.bytes;
+          batch_align = mi.align;
+          for (int k = 0; k < chunks; ++k) {
+            cur_clobs[k] = mi.clobbers[k];
+          }
+          next_cur = cur + 1;
+        } else {
+          // Match a raw scalar `1..num_regs`-chunk load+store batch (e.g. `num == 1`
+          // tail or `num == 2` batch skipped by `has_di_witness`).
+          bool matched_raw = false;
+          for (int try_k = num_regs; try_k >= 1; --try_k) {
+            if (cur + static_cast<size_t>(2 * try_k) > insns->size()) {
+              continue;
+            }
+            int raw_src = src_reg;
+            int raw_dst = dst_reg;
+            int raw_regs[3] = {-1, -1, -1};
+            int raw_w[3] = {0, 0, 0};
+            int64_t off_acc = total_bytes;
+            bool raw_ok = true;
+            for (int k = 0; k < try_k; ++k) {
+              int lr = -1, lb = -1, lw = 0;
+              int64_t lo = -1;
+              if (!MatchMovstrLoad((*insns)[cur + static_cast<size_t>(k)].pattern, &lr, &lb, &lo,
+                                   &lw)) {
+                raw_ok = false;
+                break;
+              }
+              if (raw_src < 0) raw_src = lb;
+              if (lb != raw_src || lo != off_acc || (lo % lw) != 0 ||
+                  (k > 0 && lw > raw_w[k - 1])) {
+                raw_ok = false;
+                break;
+              }
+              for (int prev_k = 0; prev_k < k; ++prev_k) {
+                if (raw_regs[prev_k] == lr) raw_ok = false;
+              }
+              if (!raw_ok) break;
+              raw_regs[k] = lr;
+              raw_w[k] = lw;
+              off_acc += lw;
+            }
+            int64_t st_acc = total_bytes;
+            for (int k = 0; raw_ok && k < try_k; ++k) {
+              int sr = -1, sb = -1, sw = 0;
+              int64_t so = -1;
+              if (!MatchMovstrStore((*insns)[cur + static_cast<size_t>(try_k + k)].pattern, &sr,
+                                    &sb, &so, &sw)) {
+                raw_ok = false;
+                break;
+              }
+              if (raw_dst < 0) raw_dst = sb;
+              if (sb != raw_dst || sr != raw_regs[k] || sw != raw_w[k] || so != st_acc ||
+                  (so % sw) != 0) {
+                raw_ok = false;
+                break;
+              }
+              st_acc += sw;
+            }
+            if (raw_ok && raw_src >= 0 && raw_dst >= 0 && raw_src != raw_dst) {
+              src_reg = raw_src;
+              dst_reg = raw_dst;
+              chunks = try_k;
+              batch_bytes = off_acc - total_bytes;
+              batch_align = raw_w[0];
+              for (int k = 0; k < try_k; ++k) {
+                cur_clobs[k] = raw_regs[k];
+              }
+              next_cur = cur + static_cast<size_t>(2 * try_k);
+              matched_raw = true;
+              break;
+            }
+          }
+          if (!matched_raw) {
+            break;
+          }
+        }
+
+        if (batch_count == 0) {
+          eff_align = batch_align;
+          num_batch_clobs = chunks;
+          for (int k = 0; k < chunks; ++k) {
+            batch_clobs[k] = cur_clobs[k];
+          }
+        } else {
+          if (eff_align == 1 && batch_align == 2 && (total_bytes % 4) == 0) {
+            eff_align = 2;
+          } else if (batch_align > eff_align) {
+            valid = false;
+            break;
+          }
+          if (chunks > num_batch_clobs) {
+            valid = false;
+            break;
+          }
+          for (int k = 0; k < chunks; ++k) {
+            if (cur_clobs[k] != batch_clobs[k]) {
+              valid = false;
+              break;
+            }
+          }
+          if (!valid) break;
+        }
+        total_bytes += batch_bytes;
+        prev_chunks = chunks;
+        ++batch_count;
+        cur = next_cur;
+      }
+
+      if (!valid || batch_count == 0 || num_batch_clobs != num_regs ||
+          total_bytes <= 2 * eff_align || total_bytes > 2 * max_move_bytes) {
+        continue;
+      }
+      const MipsHardRegSet& live_end = (*live_after)[cur - 1];
+      MipsHardRegSet used_clobs;
+      bool clobs_ok = true;
+      int final_clobs[4] = {-1, -1, -1, -1};
+      for (int k = 0; k < num_regs; ++k) {
+        const int cr = batch_clobs[k];
+        if (cr < 2 || cr >= 32 || cr == src_reg || cr == dst_reg || used_clobs.Test(cr) ||
+            live_end.Test(cr)) {
+          clobs_ok = false;
+          break;
+        }
+        used_clobs.Set(cr);
+        final_clobs[k] = cr;
+      }
+      if (!clobs_ok) {
+        continue;
+      }
+      if (mode == 0) {
+        if (live_end.Test(src_reg) || live_end.Test(dst_reg)) {
+          continue;
+        }
+        // `config/mips/mips.c:2504, 2521`: `src_reg = operands[7]`, `dest_reg = operands[6]`.
+        final_clobs[2] = dst_reg;
+        final_clobs[3] = src_reg;
+      } else if (mode == 1) {
+        if (live_end.Test(src_reg)) {
+          continue;
+        }
+        final_clobs[3] = src_reg;
+      } else {
+        if (live_end.Test(dst_reg)) {
+          continue;
+        }
+        final_clobs[3] = dst_reg;
+      }
+
+      RtlExpr dst_expr = (mode == 0) ? *addr1 : (mode == 2 ? *addr0 : MakeMovstrsiAddr(dst_reg, 0));
+      RtlExpr src_expr = (mode == 0 || mode == 1) ? *addr0 : MakeMovstrsiAddr(src_reg, 0);
+      (*insns)[pos] = MakeFoldedInsn(
+          MakeMovstrsiParallelWithAddrs(std::move(dst_expr), std::move(src_expr), final_clobs,
+                                        total_bytes, static_cast<int>(eff_align), 0),
+          options.mark_newly_folded_sentinel);
+      insns->erase(insns->begin() + static_cast<ptrdiff_t>(pos + 1),
+                   insns->begin() + static_cast<ptrdiff_t>(cur));
+      *live_after = ComputeBlockHardRegLiveAfter(cfg, b, *insns, options.gp64, options.fp64,
+                                                 epilogue_delay_pn,
+                                                 options.compute_live_in_when_sideband_empty);
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+
 bool TryFoldMovstrsiBlockMovesInBlock(const RtlControlFlowGraph& cfg, size_t b,
                                       const MipsMovstrsiFoldOptions& options,
                                       std::vector<RtlPatternAndNotes>* insns,
@@ -1446,7 +2368,16 @@ bool TryFoldMovstrsiBlockMovesInBlock(const RtlControlFlowGraph& cfg, size_t b,
                                         epilogue_delay_pn,
                                         options.compute_live_in_when_sideband_empty);
   };
+  auto recompute_live_after_no_call = [&]() {
+    return ComputeBlockHardRegLiveAfter(cfg, b, *insns, options.gp64, options.fp64,
+                                        epilogue_delay_pn,
+                                        options.compute_live_in_when_sideband_empty,
+                                        /*include_unannotated_call_arg_uses=*/false);
+  };
   std::vector<MipsHardRegSet> live_after = recompute_live_after();
+  std::vector<MipsHardRegSet> live_after_no_call = options.allow_speculative_call_arg_clobber
+                                                       ? recompute_live_after_no_call()
+                                                       : std::vector<MipsHardRegSet>{};
 
   for (size_t pos = 0; pos < insns->size(); ++pos) {
     bool folded_here = false;
@@ -1547,10 +2478,23 @@ bool TryFoldMovstrsiBlockMovesInBlock(const RtlControlFlowGraph& cfg, size_t b,
                                     (src_base_off + total_bytes <= dst_base_off);
           if (ok && disjoint_mem && !temp_set.Test(dst_base) && !temp_set.Test(src_base)) {
             const MipsHardRegSet& live_end = live_after[pos + 2 * n - 1];
+            const MipsHardRegSet* live_end_no_call = options.allow_speculative_call_arg_clobber
+                                                         ? &live_after_no_call[pos + 2 * n - 1]
+                                                         : nullptr;
             for (size_t k = 0; k < n; ++k) {
               if (live_end.Test(temps[k])) {
-                ok = false;
-                break;
+                // At Stage 0 before `movstrsi` folding, an unfolded 4-word
+                // `movstrsi_internal` scratch load into `$a1..$a3` can spuriously
+                // enter a later `CALL_INSN`'s speculative `call_fusage` when `$a0`
+                // (`4`) is overwritten before the call; Stage 0 immediately clears
+                // and recomputes `call_fusage` after `FoldFinalScanMultiInsnTemplates`.
+                const bool speculative_arg_only =
+                    live_end_no_call != nullptr && n == 4 && temps[k] >= 5 && temps[k] <= 7 &&
+                    !live_end_no_call->Test(temps[k]) && !live_end.Test(4);
+                if (!speculative_arg_only) {
+                  ok = false;
+                  break;
+                }
               }
             }
             bool is_first_nonnote = true;
@@ -1614,6 +2558,9 @@ bool TryFoldMovstrsiBlockMovesInBlock(const RtlControlFlowGraph& cfg, size_t b,
               insns->erase(insns->begin() + static_cast<ptrdiff_t>(pos + 1),
                            insns->begin() + static_cast<ptrdiff_t>(pos + 2 * n));
               live_after = recompute_live_after();
+              if (options.allow_speculative_call_arg_clobber) {
+                live_after_no_call = recompute_live_after_no_call();
+              }
               changed = true;
               folded_here = true;
               break;
@@ -1786,6 +2733,9 @@ bool TryFoldMovstrsiBlockMovesInBlock(const RtlControlFlowGraph& cfg, size_t b,
                 insns->erase(insns->begin() + static_cast<ptrdiff_t>(pos + 1),
                              insns->begin() + static_cast<ptrdiff_t>(pos + 2 * n - 1));
                 live_after = recompute_live_after();
+                if (options.allow_speculative_call_arg_clobber) {
+                  live_after_no_call = recompute_live_after_no_call();
+                }
                 changed = true;
                 folded_here = true;
                 break;
@@ -1800,6 +2750,13 @@ bool TryFoldMovstrsiBlockMovesInBlock(const RtlControlFlowGraph& cfg, size_t b,
   if (TryCoalesceMultiBatchMovstrsiInBlock(insns, options.gp64,
                                            options.mark_newly_folded_sentinel)) {
     live_after = recompute_live_after();
+    changed = true;
+  }
+  if (TryCoalesceTrailingSingleChunkMovstrsiInBlock(cfg, b, options, insns, epilogue_delay_pn,
+                                                    &live_after)) {
+    changed = true;
+  }
+  if (TryFoldConstantAddrMovstrsiInBlock(cfg, b, options, insns, epilogue_delay_pn, &live_after)) {
     changed = true;
   }
 
@@ -1910,9 +2867,8 @@ bool TryFoldGp32DfInGprPairMoves(const RtlControlFlowGraph& cfg, int frame_size,
             fold_addr0 = p1.SetSrc().children[0];
             dst_flags = p1.SetDest().flags;
           }
-          const bool is_epilogue_callee_restore = is_exit_blk && base_reg == 29 &&
-                                                  IsSavedGprOrRaRegno(fold_d_hi) && off0 >= 0 &&
-                                                  off0 + 4 < frame_size;
+          const bool is_epilogue_callee_restore = IsGp32EpilogueCalleeRestoreLoad(
+              is_exit_blk, base_reg, fold_d_hi, off0, frame_size, insns, i + 2);
           if (fold_d_hi != -1 && !is_epilogue_callee_restore) {
             insns[i] = MakeFoldedInsn(
                 RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDf, fold_d_hi, dst_flags),

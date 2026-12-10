@@ -1723,6 +1723,15 @@ bool ApplyMutationM6CallBoundary(RtlControlFlowGraph* cfg, const CompilationProf
     for (size_t i = 0; i < target_blk.instructions.size(); ++i) {
       auto parsed = ParsePatternAndNotes(target_blk.instructions[i]);
       if (!parsed.ok()) continue;
+      const RtlExpr& pat = parsed->pattern;
+      const bool is_jump_or_ret =
+          pat.op == RtlOp::kReturn || (pat.IsSet() && pat.SetDest().op == RtlOp::kPc) ||
+          (pat.IsParallel() && !pat.children.empty() &&
+           (pat.children[0].op == RtlOp::kReturn ||
+            (pat.children[0].IsSet() && pat.children[0].SetDest().op == RtlOp::kPc)));
+      if (is_jump_or_ret && i < latest_ok) {
+        latest_ok = i;
+      }
       bool reads_caller_hard = false;
       bool sets_ret_or_hard = false;
       parsed->pattern.Visit([&](const RtlExpr& n) {

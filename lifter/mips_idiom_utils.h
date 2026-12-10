@@ -59,6 +59,11 @@ struct MipsHardRegSet {
 bool IsSavedGprOrRaRegno(int r);
 bool IsValidGp32DiPair(int reg_hi);
 bool IsPlainSiGpr(const RtlExpr& expr, int* out_reg = nullptr);
+// Per `rtl.h:499, 536-538, 549`, `flags.volatil` denotes volatility only on
+// `MEM` (`MEM_VOLATILE_P`) and `ASM_OPERANDS` (not `REG_USERVAR_P` on `REG` or
+// `LABEL_REF_NONLOCAL_P` on `LABEL_REF`); `ASM_INPUT` and `UNSPEC_VOLATILE` are
+// always volatile (`reorg.c:330-334`).
+bool ExprHasVolatileOrAsm(const RtlExpr& expr);
 int DetectStackFrameSize(const RtlControlFlowGraph& cfg);
 int ModeAccessByteSize(RtlMachineMode mode);
 int HardRegModeSpan(int regno, RtlMachineMode mode, bool gp64, bool fp64);
@@ -106,7 +111,9 @@ void CollectExistingDiEvenRegs(const std::vector<std::vector<RtlPatternAndNotes>
 bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t b,
                                          bool mark_newly_folded_sentinel,
                                          std::vector<RtlPatternAndNotes>* insns,
-                                         bool compute_live_in_when_sideband_empty = false);
+                                         bool compute_live_in_when_sideband_empty = false,
+                                         bool require_explicit_di_subreg = false,
+                                         bool* out_folded_bare_si = nullptr);
 
 struct MipsWitnessedDiFoldOptions {
   // True in Stage 1 (`reorg.c:try_split` after delay-slot unpacking) where the
@@ -123,7 +130,8 @@ bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size
                                   const absl::btree_set<int>& compare_di_pairs,
                                   const absl::btree_set<int>& existing_di_regs,
                                   const MipsWitnessedDiFoldOptions& options,
-                                  std::vector<std::vector<RtlPatternAndNotes>>* blocks);
+                                  std::vector<std::vector<RtlPatternAndNotes>>* blocks,
+                                  std::vector<bool>* out_block_folded_bare_si = nullptr);
 
 // Folds contiguous 2-word `SImode` memory load/store pairs (`mips_move_2words`)
 // into `DFmode` for GPR pairs `r` (`r < 32`, even) that already appear as
@@ -142,7 +150,13 @@ struct MipsMovstrsiFoldOptions {
   bool allow_delay_slot_split_movstrsi = false;
   bool mark_newly_folded_sentinel = false;
   bool compute_live_in_when_sideband_empty = false;
+  bool allow_speculative_call_arg_clobber = false;
+  bool allow_constant_addr_movstrsi = false;
 };
+
+// Returns the number of load/store chunks `output_block_move`
+// (`config/mips/mips.c:2540-2639`) emits for `bytes` with alignment `align`.
+int CountOutputBlockMoveChunks(int64_t bytes, int64_t align, bool gp64);
 
 // Folds `mips_expand_block_move` / `output_block_move` (`mips.md:3573,3609`)
 // load-then-store bursts into `movstrsi_internal` (and, when enabled,
@@ -195,6 +209,14 @@ void RestoreNoConflictExtendClobbersWithTailCheck(RtlControlFlowGraph* cfg, bool
                                                   bool runs_sched2,
                                                   TailDelaySlotDiConsumerFn tail_di_consumer_check,
                                                   const CompilationProfile* profile = nullptr);
+
+// Aligns invisible `!TARGET_64BIT` `(clobber (reg:DI hr)) (REG_LIBCALL)` markers
+// (`optabs.c:2487-2523`, zero-emission in `final.c:1548-1550`) to exact
+// `kSched2`-achievable positions once delay-slot `(sequence ...)` wrappers are
+// absent, preserving the exact relative order of every visible instruction.
+void RealignNoConflictClobbersForSched2(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
+                                        const CompilationProfile* profile = nullptr,
+                                        const absl::btree_set<size_t>* only_blocks = nullptr);
 
 }  // namespace rom_nom_nom::lifter
 

@@ -128,8 +128,22 @@ void InitGlobalAllocnosAndClasses(
     }
 
     const RegModeInfo& pmode = m->pseudo_modes[i];
+    const auto sum_it = pseudo_summaries.find(i);
     if (IsFpCcMode(pmode)) {
       m->pref_class[a] = MipsRegClass::kStRegs;
+      m->alt_class[a] = MipsRegClass::kNoRegs;
+    } else if (sum_it == pseudo_summaries.end() || !sum_it->second.has_regclass_insn_ref) {
+      // Zero-occurrence phantom pseudo or pseudo appearing solely in
+      // `USE`/`CLOBBER`/`ASM_INPUT` insns skipped by `regclass.c:736-743`
+      // (`costs[i] == 0` for all classes and `mem_cost == 0`): in
+      // `regclass.c:931-975` with MIPS `CLASS_MAX_NREGS` (`mips.h:1608-1613`),
+      // the downward scan picks the highest-numbered class whose size covers
+      // `PseudoRegnoSize(pmode)` (`ST_REGS` for 1-word, `MD_REGS` for 2-word,
+      // `FP_REGS` otherwise) and `alt = NO_REGS`.
+      const int nwords = PseudoRegnoSize(pmode, mips_cfg);
+      m->pref_class[a] = (nwords <= 1)
+                             ? MipsRegClass::kStRegs
+                             : (nwords <= 2 ? MipsRegClass::kMdRegs : MipsRegClass::kFpRegs);
       m->alt_class[a] = MipsRegClass::kNoRegs;
     } else if (auto fc_it = float_pseudo_reg_classes.find(i);
                fc_it != float_pseudo_reg_classes.end()) {
@@ -143,34 +157,73 @@ void InitGlobalAllocnosAndClasses(
         m->pref_class[a] = MipsRegClass::kFpRegs;
         m->alt_class[a] = mips_cfg.mem_move_cost_6 ? MipsRegClass::kGrRegs : MipsRegClass::kNoRegs;
       }
+    } else if (sum_it->second.total_def_count == 1 &&
+               sum_it->second.single_reg_md_class != MipsRegClass::kNoRegs &&
+               !sum_it->second.used_in_mem_address && sum_it->second.total_read_count <= 1) {
+      m->pref_class[a] = sum_it->second.single_reg_md_class;
+      m->alt_class[a] = MipsRegClass::kGrRegs;
+    } else if (!mips_cfg.gp_64bit && sum_it->second.total_def_count == 1 &&
+               sum_it->second.defined_by_di_mult && !sum_it->second.used_in_mem_address &&
+               sum_it->second.total_read_count <= 1) {
+      m->pref_class[a] = MipsRegClass::kMdRegs;
+      m->alt_class[a] = MipsRegClass::kGrRegs;
     } else {
-      auto sum_it = pseudo_summaries.find(i);
-      if (sum_it == pseudo_summaries.end()) {
-        // Zero-occurrence `combine`-eliminated phantom pseudo (`costs[i] == 0`
-        // for all classes and `mem_cost == 0`): in `regclass.c:931-975`, the
-        // downward scan starts at `ST_REGS` (`ALL_REGS - 1`) and every pairwise
-        // `reg_class_subunion[ST_REGS][c]` (`regclass.c:230-261`) keeps the
-        // highest-numbered non-subset class `ST_REGS`, while `alt = NO_REGS`.
-        // Because `HARD_REGNO_MODE_OK(67, mode)` is false for non-FP-CC modes
-        // (`config/mips/mips.c:3442-3443`), `global_alloc` leaves it unallocated.
-        m->pref_class[a] = MipsRegClass::kStRegs;
-        m->alt_class[a] = MipsRegClass::kNoRegs;
-      } else if (sum_it->second.total_def_count == 1 &&
-                 sum_it->second.single_reg_md_class != MipsRegClass::kNoRegs &&
-                 !sum_it->second.used_in_mem_address && sum_it->second.total_read_count <= 1) {
-        m->pref_class[a] = sum_it->second.single_reg_md_class;
-        m->alt_class[a] = MipsRegClass::kGrRegs;
-      } else if (!mips_cfg.gp_64bit && sum_it->second.total_def_count == 1 &&
-                 sum_it->second.defined_by_di_mult && !sum_it->second.used_in_mem_address &&
-                 sum_it->second.total_read_count <= 1) {
-        m->pref_class[a] = MipsRegClass::kMdRegs;
-        m->alt_class[a] = MipsRegClass::kGrRegs;
-      } else {
-        m->pref_class[a] = MipsRegClass::kGrRegs;
-        m->alt_class[a] = MipsRegClass::kNoRegs;
-      }
+      m->pref_class[a] = MipsRegClass::kGrRegs;
+      m->alt_class[a] = MipsRegClass::kNoRegs;
     }
   }
+}
+
+// Mirrors MIPS `FRAME_POINTER_REQUIRED (current_function_calls_alloca)`
+// (`config/mips/mips.h:1302`) and `global.c:283-288`: pre-reload dynamic stack
+// allocations (`explow.c:allocate_dynamic_stack_space`) force `need_fp = 1`
+// even when `-fomit-frame-pointer` is active and `frame_pointer_needed` is not
+// yet set before `reload()`.
+bool ParsedCfgCallsAlloca(const ParsedGlobalAllocCfg& parsed_cfg) {
+  constexpr int kMipsStackPointerRegnum = 29;
+  constexpr int kMipsVirtualStackDynamicRegnum = kFirstPseudoRegister + 2;
+  bool found = false;
+  for (size_t b = 0; b < parsed_cfg.blocks.size() && !found; ++b) {
+    if (b < parsed_cfg.reachable_blocks.size() && !parsed_cfg.reachable_blocks[b]) {
+      continue;
+    }
+    const ParsedGlobalAllocCfg::BlockInsns& pblk = parsed_cfg.blocks[b];
+    for (size_t i = 0; i < pblk.out_insns.size() && !found; ++i) {
+      if (!pblk.out_valid[i]) {
+        continue;
+      }
+      pblk.out_insns[i].pattern.Visit([&](const RtlExpr& node) {
+        if (found) {
+          return;
+        }
+        if (node.IsReg() && node.RegNo() == kMipsVirtualStackDynamicRegnum) {
+          found = true;
+          return;
+        }
+        if (!node.IsSet()) {
+          return;
+        }
+        const RtlExpr& dst = node.SetDest();
+        const RtlExpr& src = node.SetSrc();
+        if (!dst.IsReg() || dst.RegNo() != kMipsStackPointerRegnum) {
+          return;
+        }
+        if ((src.op != RtlOp::kPlus && src.op != RtlOp::kMinus) || src.children.size() != 2 ||
+            !src.children[0].IsReg() || src.children[0].RegNo() != kMipsStackPointerRegnum) {
+          return;
+        }
+        const RtlExpr& rhs = src.children[1];
+        if (!rhs.IsConstInt() || (src.op == RtlOp::kPlus && rhs.int_val < 0) ||
+            (src.op == RtlOp::kMinus && rhs.int_val > 0)) {
+          found = true;
+        }
+      });
+    }
+    if (found) {
+      break;
+    }
+  }
+  return found;
 }
 
 // Reconstructs `regs_ever_live` (`flow.c:2046, 2443, 2485`), `bad_spill_regs`,
@@ -182,10 +235,12 @@ void ComputeRegsEverLiveAndBaseUseStats(const RtlControlFlowGraph& out,
                                         const MipsTargetConfig& mips_cfg,
                                         const HardRegSet& scratch_hard_regs, GlobalAllocModel* m) {
   m->fixed_regs = FixedRegSet(mips_cfg);
+  m->call_fixed_regs = CallFixedRegSet(mips_cfg);
   m->call_used_regs = CallUsedRegSet(mips_cfg);
   m->no_global_alloc_regs.Clear();
   m->no_global_alloc_regs.SetBit(kArgPointerRegnum);
-  if (!mips_cfg.omit_frame_pointer || out.sideband.frame_pointer_needed) {
+  if (!mips_cfg.omit_frame_pointer || out.sideband.frame_pointer_needed ||
+      ParsedCfgCallsAlloca(parsed_cfg)) {
     m->no_global_alloc_regs.SetBit(kFramePointerRegnum);
   }
 
@@ -354,6 +409,70 @@ void RecordGlobalInsnMdNeeds(size_t b, const RtlExpr& pat, const MipsTargetConfi
   }
 }
 
+// Mirrors `flow.c:425-645` (`find_basic_blocks`): marks blocks reachable from
+// entry block 0 (plus any block targeted by a `REG_LABEL` / non-jump
+// `label_ref`) via `successors` and `addr_vec_targets`. Unreachable blocks are
+// deleted by `find_basic_blocks` before `global_conflicts()` /
+// `expand_preferences()` run (`global.c:614-824`).
+std::vector<uint8_t> ComputeReachableBlocksForGlobalAlloc(const RtlControlFlowGraph& cfg,
+                                                          const ParsedGlobalAllocCfg& parsed_cfg) {
+  const size_t n = cfg.rpo_blocks.size();
+  std::vector<uint8_t> reachable(n, 0);
+  if (n == 0) {
+    return reachable;
+  }
+  std::vector<size_t> worklist;
+  auto mark = [&](size_t b) {
+    if (b < n && !reachable[b]) {
+      reachable[b] = 1;
+      worklist.push_back(b);
+    }
+  };
+  mark(0);
+  std::vector<std::optional<size_t>> label_to_block;
+  for (size_t b = 0; b < n; ++b) {
+    if (cfg.rpo_blocks[b].has_label) label_to_block.push_back(b);
+    bool has_tbl = !cfg.rpo_blocks[b].addr_vec_targets.empty();
+    if (!has_tbl && b < parsed_cfg.blocks.size()) {
+      for (size_t i = parsed_cfg.blocks[b].live_insns.size(); i > 0; --i) {
+        if (!parsed_cfg.blocks[b].live_valid[i - 1]) continue;
+        const RtlExpr& p = parsed_cfg.blocks[b].live_insns[i - 1].pattern;
+        if (p.op == RtlOp::kNote || p.op == RtlOp::kBarrier) continue;
+        has_tbl =
+            (p.op == RtlOp::kParallel && p.children.size() >= 2 && p.children[0].IsSet() &&
+             p.children[0].SetDest().op == RtlOp::kPc && p.children[1].op == RtlOp::kUse &&
+             !p.children[1].children.empty() && p.children[1].children[0].op == RtlOp::kLabelRef);
+        break;
+      }
+    }
+    if (has_tbl) label_to_block.push_back(std::nullopt);
+  }
+  for (size_t b = 0; !label_to_block.empty() && b < parsed_cfg.blocks.size() && b < n; ++b) {
+    for (size_t i = 0; i < parsed_cfg.blocks[b].live_insns.size(); ++i) {
+      if (!parsed_cfg.blocks[b].live_valid[i]) continue;
+      for (const RtlRegNote& note : parsed_cfg.blocks[b].live_insns[i].reg_notes) {
+        if (note.kind != RtlMachineMode::kRegLabel || note.datum.op != RtlOp::kLabelRef) continue;
+        const std::string_view lbl = note.datum.str_val;
+        size_t idx = 0;
+        bool ok = lbl.size() >= 2 && lbl[0] == 'L';
+        for (size_t k = 1; ok && k < lbl.size(); ++k) {
+          ok = (lbl[k] >= '0' && lbl[k] <= '9');
+          idx = idx * 10 + static_cast<size_t>(lbl[k] - '0');
+        }
+        if (ok && idx < label_to_block.size() && label_to_block[idx].has_value()) {
+          mark(*label_to_block[idx]);
+        }
+      }
+    }
+  }
+  for (size_t head = 0; head < worklist.size(); ++head) {
+    const size_t u = worklist[head];
+    for (size_t s : cfg.rpo_blocks[u].successors) mark(s);
+    for (size_t s : cfg.rpo_blocks[u].addr_vec_targets) mark(s);
+  }
+  return reachable;
+}
+
 // Mirrors `global.c:614-775` (`global_conflicts`), `global.c:1236`
 // (`record_one_conflict`), `global.c:1317` (`mark_reg_store`), `global.c:1381`
 // (`mark_reg_clobber`), and `global.c:1477` (`mark_reg_death`).
@@ -411,6 +530,9 @@ void RecordGlobalConflictsAndPreferences(const RtlControlFlowGraph& out,
   };
 
   for (size_t b = 0; b < parsed_cfg.blocks.size(); ++b) {
+    if (b < parsed_cfg.reachable_blocks.size() && !parsed_cfg.reachable_blocks[b]) {
+      continue;
+    }
     std::fill(allocnos_live.begin(), allocnos_live.end(), 0);
     hard_regs_live.Clear();
     std::vector<int> block_start_allocnos;
@@ -591,12 +713,16 @@ void FinalizeEliminableAndExpandPreferences(const ParsedGlobalAllocCfg& parsed_c
     m->base_hard_reg_preferences[a].AndCompl(elim);
   }
 
-  for (const ParsedGlobalAllocCfg::BlockInsns& pblk : parsed_cfg.blocks) {
-    for (size_t i = 0; i < pblk.live_insns.size(); ++i) {
-      if (!pblk.live_valid[i]) {
+  for (size_t b = 0; b < parsed_cfg.blocks.size(); ++b) {
+    if (b < parsed_cfg.reachable_blocks.size() && !parsed_cfg.reachable_blocks[b]) {
+      continue;
+    }
+    const ParsedGlobalAllocCfg::BlockInsns& pblk = parsed_cfg.blocks[b];
+    for (size_t i = 0; i < pblk.out_insns.size(); ++i) {
+      if (!pblk.out_valid[i]) {
         continue;
       }
-      const RtlPatternAndNotes& parsed = pblk.live_insns[i];
+      const RtlPatternAndNotes& parsed = pblk.out_insns[i];
       const RtlExpr* set = SingleSet(parsed);
       if (set == nullptr || set->children.size() < 2 || set->children[0].op != RtlOp::kReg ||
           set->children[0].IsArgPointerReg()) {
@@ -726,6 +852,7 @@ void SimulateGlobalReloadMdAndGrSpills(
   };
 
   for (int pass = 0; pass < 4; ++pass) {
+    bool spilled_any = false;
     int max_gr_need = 0;
     for (const std::vector<int>& grp : m.non_move_read_pseudo_groups) {
       int insn_gr_need = 0;
@@ -771,14 +898,18 @@ void SimulateGlobalReloadMdAndGrSpills(
       }
     }
 
-    bool spilled_any = false;
     while (spilled_gr_count < max_gr_need) {
       std::array<int, 32> hr_uses{};
       for (int i = kFirstPseudoRegister; i < m.max_regno; ++i) {
         const int r = (*reg_renumber)[i];
-        if (r >= 0 && r < 32) {
-          const int lim = std::min(32, r + HardRegnoNregs(r, m.pseudo_modes[i], m.mips_cfg));
-          const int refs = static_cast<size_t>(i) < m.reg_n_refs.size() ? m.reg_n_refs[i] : 0;
+        if (r >= 0 && r < kFirstFprRegnum) {
+          const int lim =
+              std::min(kFirstFprRegnum, r + HardRegnoNregs(r, m.pseudo_modes[i], m.mips_cfg));
+          const int a = (i < static_cast<int>(m.reg_allocno.size())) ? m.reg_allocno[i] : -1;
+          const int refs =
+              (a >= 0 && static_cast<size_t>(a) < m.allocno_n_refs.size())
+                  ? m.allocno_n_refs[a]
+                  : (static_cast<size_t>(i) < m.reg_n_refs.size() ? m.reg_n_refs[i] : 0);
           for (int k = r; k < lim; ++k) {
             hr_uses[k] += refs;
           }
@@ -909,9 +1040,13 @@ std::pair<int, int> SimulateGlobalAllocCore(const GlobalAllocModel& m,
     const HardRegSet mode_ok = m.allocno_mode_ok[allocno];
     const bool uniform_1 = m.allocno_uniform_nregs_1[allocno] != 0;
 
-    HardRegSet used1 = (accept_call_clobbered || m.allocno_calls_crossed[allocno] == 0)
-                           ? m.fixed_regs
-                           : m.call_used_regs;
+    // Mirrors `global.c:922-927` (`find_reg`): `accept_call_clobbered` uses
+    // `call_fixed_reg_set` (excluding unsavable odd `-mfp32` FPRs & `HI`/`LO`/
+    // `HILO`), non-call-crossing uses `fixed_reg_set`, otherwise `call_used_reg_set`.
+    HardRegSet used1 =
+        accept_call_clobbered
+            ? m.call_fixed_regs
+            : (m.allocno_calls_crossed[allocno] == 0 ? m.fixed_regs : m.call_used_regs);
     used1.Ior(m.no_global_alloc_regs);
     used1.Ior(losers);
     used1.IorCompl(RegClassContents(cls));
@@ -1136,93 +1271,10 @@ ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
     pblk.live_valid.assign(live_blk.instructions.size(), false);
     for (size_t i = 0; i < live_blk.instructions.size(); ++i) {
       auto pn = ParsePatternAndNotes(live_blk.instructions[i]);
-      if (!pn.ok()) {
-        continue;
-      }
-      if (pn->pattern.op != RtlOp::kNote && pn->pattern.op != RtlOp::kCodeLabel &&
-          pn->pattern.op != RtlOp::kBarrier) {
-        auto mark_explicit_hard_regs = [&](const RtlExpr& root, bool is_store_dst) {
-          root.Visit([&](const RtlExpr& e) {
-            if (e.op != RtlOp::kReg || e.IsArgPointerReg() || e.RegNo() >= kFirstPseudoRegister) {
-              return;
-            }
-            const int r0 = e.RegNo();
-            if (r0 == kArgPointerRegnum || (r0 == kFramePointerRegnum && !is_store_dst)) {
-              return;
-            }
-            if (scratch_hard_regs.TestBit(r0) && !is_store_dst) {
-              return;
-            }
-            const int nregs = HardRegnoNregs(r0, {e.mode, e.raw_mode}, mips_cfg);
-            for (int k = r0; k < r0 + nregs && k < kFirstPseudoRegister; ++k) {
-              if (!scratch_hard_regs.TestBit(k)) {
-                parsed_cfg.regs_ever_live.SetBit(k);
-              }
-            }
-          });
-        };
-        NoteStores(pn->pattern, [&](const RtlExpr& dst, const RtlExpr&) {
-          const RtlExpr* base_dst = &dst;
-          while (base_dst->op == RtlOp::kSubreg || base_dst->op == RtlOp::kStrictLowPart ||
-                 base_dst->op == RtlOp::kZeroExtract || base_dst->op == RtlOp::kSignExtract) {
-            if (base_dst->children.empty()) {
-              break;
-            }
-            base_dst = &base_dst->children[0];
-          }
-          if (base_dst->op == RtlOp::kReg) {
-            mark_explicit_hard_regs(*base_dst, /*is_store_dst=*/true);
-          }
-        });
-        mark_explicit_hard_regs(pn->pattern, /*is_store_dst=*/false);
-        for (const RtlExpr& fu : pn->call_fusage) {
-          mark_explicit_hard_regs(fu, /*is_store_dst=*/false);
-        }
-
-        if (pn->pattern.op != RtlOp::kUse) {
-          const RtlExpr* sset = SingleSet(*pn);
-          const bool is_plain_reg_move = sset != nullptr && sset->children.size() == 2 &&
-                                         sset->children[0].op == RtlOp::kReg &&
-                                         sset->children[1].op == RtlOp::kReg;
-          if (!is_plain_reg_move) {
-            absl::btree_set<int> read_pseudos;
-            auto collect_reads = [&](const auto& self, const RtlExpr& e, bool is_dst) -> void {
-              if (e.op == RtlOp::kSet && e.children.size() == 2) {
-                self(self, e.children[0], true);
-                self(self, e.children[1], false);
-                return;
-              }
-              if (e.op == RtlOp::kClobber) {
-                if (!e.children.empty() && e.children[0].op == RtlOp::kMem) {
-                  self(self, e.children[0], false);
-                }
-                return;
-              }
-              if (is_dst &&
-                  (e.op == RtlOp::kReg || (e.op == RtlOp::kSubreg && !e.children.empty() &&
-                                           e.children[0].op == RtlOp::kReg))) {
-                return;
-              }
-              if (e.IsPseudoReg()) {
-                read_pseudos.insert(e.RegNo());
-                return;
-              }
-              for (const RtlExpr& ch : e.children) {
-                self(self, ch, false);
-              }
-            };
-            collect_reads(collect_reads, pn->pattern, false);
-            if (!read_pseudos.empty()) {
-              parsed_cfg.non_move_read_pseudo_groups.emplace_back(read_pseudos.begin(),
-                                                                  read_pseudos.end());
-            }
-          }
-        }
-      }
+      if (!pn.ok()) continue;
       pblk.live_insns[i] = std::move(*pn);
       pblk.live_valid[i] = true;
     }
-
     if (b < out.rpo_blocks.size()) {
       const RtlBasicBlock& out_blk = out.rpo_blocks[b];
       pblk.out_insns.resize(out_blk.instructions.size());
@@ -1234,15 +1286,101 @@ ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
           pblk.out_valid[i] = true;
         } else {
           auto pn = ParsePatternAndNotes(out_blk.instructions[i]);
-          if (!pn.ok()) {
-            continue;
-          }
+          if (!pn.ok()) continue;
           if (ExprContainsOp(pn->pattern, RtlOp::kCall) && i < pblk.live_insns.size() &&
               pblk.live_valid[i]) {
             pn->reg_notes = pblk.live_insns[i].reg_notes;
           }
           pblk.out_insns[i] = std::move(*pn);
           pblk.out_valid[i] = true;
+        }
+      }
+    }
+  }
+
+  parsed_cfg.reachable_blocks = ComputeReachableBlocksForGlobalAlloc(liveness_cfg, parsed_cfg);
+  for (size_t b = 0; b < num_blocks; ++b) {
+    if (b < parsed_cfg.reachable_blocks.size() && !parsed_cfg.reachable_blocks[b]) {
+      continue;
+    }
+    const ParsedGlobalAllocCfg::BlockInsns& pblk = parsed_cfg.blocks[b];
+    for (size_t i = 0; i < pblk.live_insns.size(); ++i) {
+      if (!pblk.live_valid[i]) continue;
+      const RtlPatternAndNotes& pn = pblk.live_insns[i];
+      if (pn.pattern.op == RtlOp::kNote || pn.pattern.op == RtlOp::kCodeLabel ||
+          pn.pattern.op == RtlOp::kBarrier) {
+        continue;
+      }
+      auto mark_explicit_hard_regs = [&](const RtlExpr& root, bool is_store_dst) {
+        root.Visit([&](const RtlExpr& e) {
+          if (e.op != RtlOp::kReg || e.IsArgPointerReg() || e.RegNo() >= kFirstPseudoRegister) {
+            return;
+          }
+          const int r0 = e.RegNo();
+          if (r0 == kArgPointerRegnum || (r0 == kFramePointerRegnum && !is_store_dst) ||
+              (scratch_hard_regs.TestBit(r0) && !is_store_dst)) {
+            return;
+          }
+          const int nregs = HardRegnoNregs(r0, {e.mode, e.raw_mode}, mips_cfg);
+          for (int k = r0; k < r0 + nregs && k < kFirstPseudoRegister; ++k) {
+            if (!scratch_hard_regs.TestBit(k)) {
+              parsed_cfg.regs_ever_live.SetBit(k);
+            }
+          }
+        });
+      };
+      NoteStores(pn.pattern, [&](const RtlExpr& dst, const RtlExpr&) {
+        const RtlExpr* base_dst = &dst;
+        while ((base_dst->op == RtlOp::kSubreg || base_dst->op == RtlOp::kStrictLowPart ||
+                base_dst->op == RtlOp::kZeroExtract || base_dst->op == RtlOp::kSignExtract) &&
+               !base_dst->children.empty()) {
+          base_dst = &base_dst->children[0];
+        }
+        if (base_dst->op == RtlOp::kReg) {
+          mark_explicit_hard_regs(*base_dst, /*is_store_dst=*/true);
+        }
+      });
+      mark_explicit_hard_regs(pn.pattern, /*is_store_dst=*/false);
+      for (const RtlExpr& fu : pn.call_fusage) {
+        mark_explicit_hard_regs(fu, /*is_store_dst=*/false);
+      }
+
+      if (pn.pattern.op != RtlOp::kUse) {
+        const RtlExpr* sset = SingleSet(pn);
+        const bool is_plain_reg_move = sset != nullptr && sset->children.size() == 2 &&
+                                       sset->children[0].op == RtlOp::kReg &&
+                                       sset->children[1].op == RtlOp::kReg;
+        if (!is_plain_reg_move) {
+          absl::btree_set<int> read_pseudos;
+          auto collect_reads = [&](const auto& self, const RtlExpr& e, bool is_dst) -> void {
+            if (e.op == RtlOp::kSet && e.children.size() == 2) {
+              self(self, e.children[0], true);
+              self(self, e.children[1], false);
+              return;
+            }
+            if (e.op == RtlOp::kClobber) {
+              if (!e.children.empty() && e.children[0].op == RtlOp::kMem) {
+                self(self, e.children[0], false);
+              }
+              return;
+            }
+            if (is_dst && (e.op == RtlOp::kReg || (e.op == RtlOp::kSubreg && !e.children.empty() &&
+                                                   e.children[0].op == RtlOp::kReg))) {
+              return;
+            }
+            if (e.IsPseudoReg()) {
+              read_pseudos.insert(e.RegNo());
+              return;
+            }
+            for (const RtlExpr& ch : e.children) {
+              self(self, ch, false);
+            }
+          };
+          collect_reads(collect_reads, pn.pattern, false);
+          if (!read_pseudos.empty()) {
+            parsed_cfg.non_move_read_pseudo_groups.emplace_back(read_pseudos.begin(),
+                                                                read_pseudos.end());
+          }
         }
       }
     }

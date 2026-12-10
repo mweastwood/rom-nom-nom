@@ -198,7 +198,13 @@ TEST_F(LocalAllocModelDifferentialTest, StratifiedCorpusParityAgainstLiveGccBloc
   ASSERT_FALSE(all_cases.empty());
 
   constexpr size_t kTargetSamples = 64;
-  const size_t stride = std::max<size_t>(1, all_cases.size() / kTargetSamples);
+  const size_t num_profiles = GetRoundTripCompilerFlagProfiles().size();
+  size_t stride = std::max<size_t>(1, all_cases.size() / kTargetSamples);
+  // Keep `stride` non-divisible by `num_profiles` so stratified sampling does
+  // not land exclusively on `-O0` (`idx % num_profiles == 0`).
+  if (num_profiles > 1 && stride % num_profiles == 0) {
+    ++stride;
+  }
 
   size_t cases_checked = 0;
   size_t blocks_checked = 0;
@@ -524,6 +530,66 @@ TEST(LocalAllocModelUnitTest, PreParsedInsnsAndFastCounterMatchFullLocalBlockMod
       SimulateLocalBlockAlloc(*cached, /*custom_pass2_order=*/nullptr, /*sim_hr_out=*/nullptr);
   EXPECT_GT(bad_map_mis, 0);
   EXPECT_EQ(bad_fast_mis, bad_map_mis);
+}
+
+TEST(LocalAllocModelUnitTest, AcceptCallClobberedExcludesOddMfp32FprsViaCallFixedRegSet) {
+  auto build_model = [](bool float_64bit, RtlMachineMode mode) {
+    MipsTargetConfig cfg;
+    cfg.float_64bit = float_64bit;
+    cfg.caller_saves = true;
+
+    LocalBlockAllocModel m;
+    m.mips_cfg = cfg;
+    m.fixed_regs = FixedRegSet(cfg);
+    m.call_fixed_regs = CallFixedRegSet(cfg);
+    m.call_used_regs = CallUsedRegSet(cfg);
+    m.eligible_pseudos = {72};
+    m.reg_offset.assign(73, 0);
+    m.target_hr_by_pseudo[72] = -1;
+    // Mark all callee-saved FPRs (`$f20..$f31` = `52..63`) live across the
+    // quantity's span so `find_free_reg` (`local-alloc.c:2101-2106, 2206-2214`)
+    // must attempt `accept_call_clobbered = true`.
+    HardRegSet busy;
+    for (int r = 52; r <= 63; ++r) {
+      busy.SetBit(r);
+    }
+    m.base_regs_live_at.assign(6, busy);
+
+    LocalBlockQty q;
+    q.qty_id = 0;
+    q.first_reg = 72;
+    q.member_regs = {72};
+    q.member_offsets = {0};
+    q.mode = {mode, ""};
+    q.size = PseudoRegnoSize(q.mode, cfg);
+    q.birth = 0;
+    q.death = 4;
+    q.calls_crossed = 1;
+    q.min_class = MipsRegClass::kFpRegs;
+    q.alt_class = MipsRegClass::kNoRegs;
+    q.n_refs = 20;  // `4 * 1 < 20`: `CALLER_SAVE_PROFITABLE` holds.
+    m.qtys.push_back(std::move(q));
+    return m;
+  };
+
+  // Positive (`-mfp32`, `DFmode`): odd caller-saved FPRs (`33, 35, ..., 51`)
+  // are in `call_fixed_regs`, so no 2-register caller-saved FP pair is valid.
+  absl::btree_map<int, int> fp32_df_hr;
+  SimulateLocalBlockAlloc(build_model(/*float_64bit=*/false, RtlMachineMode::kDf),
+                          /*custom_pass2_order=*/nullptr, &fp32_df_hr);
+  EXPECT_EQ(fp32_df_hr[72], -1);
+
+  // Negative 1 (`-mfp32`, `SFmode`): single even FPR `$f0` (`32`) is savable.
+  absl::btree_map<int, int> fp32_sf_hr;
+  SimulateLocalBlockAlloc(build_model(/*float_64bit=*/false, RtlMachineMode::kSf),
+                          /*custom_pass2_order=*/nullptr, &fp32_sf_hr);
+  EXPECT_EQ(fp32_sf_hr[72], 32);
+
+  // Negative 2 (`-mfp64`, `DFmode`): single 64-bit FPR `$f0` (`32`) is savable.
+  absl::btree_map<int, int> fp64_df_hr;
+  SimulateLocalBlockAlloc(build_model(/*float_64bit=*/true, RtlMachineMode::kDf),
+                          /*custom_pass2_order=*/nullptr, &fp64_df_hr);
+  EXPECT_EQ(fp64_df_hr[72], 32);
 }
 
 }  // namespace

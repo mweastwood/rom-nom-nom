@@ -392,6 +392,15 @@ bool RunReplayCase(size_t case_index, const RoundTripTestCase& tc, GccContext* c
   return true;
 }
 
+int RunMetadataMode() {
+  const size_t base_cases = GetBaseRoundTripTestCases().size();
+  const size_t profiles = GetRoundTripCompilerFlagProfiles().size();
+  const size_t total_cases = GetSharedRoundTripTestCases().size();
+  std::cout << "{\"base_cases\": " << base_cases << ", \"profiles\": " << profiles
+            << ", \"total_cases\": " << total_cases << "}\n";
+  return 0;
+}
+
 int RunReplayMode(size_t shard_index, size_t num_shards) {
   const std::vector<RoundTripTestCase>& all_cases = GetSharedRoundTripTestCases();
   GccContext ctx;
@@ -441,12 +450,15 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  if (mode == "metadata") {
+    return rom_nom_nom::lifter::RunMetadataMode();
+  }
   if (mode == "forward") {
     return rom_nom_nom::lifter::RunForwardMode(shard_index, num_shards);
   }
   if (mode == "replay") {
     return rom_nom_nom::lifter::RunReplayMode(shard_index, num_shards);
   }
-  std::cerr << "Required flag --mode=forward|replay (got '" << mode << "')\n";
+  std::cerr << "Required flag --mode=forward|replay|metadata (got '" << mode << "')\n";
   return 2;
 }

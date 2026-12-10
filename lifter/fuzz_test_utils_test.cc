@@ -263,5 +263,79 @@ TEST(FuzzTestUtilsTest, GreedyShrinkStage0InputUpdatesBranchesRelocsAndJumpTable
   EXPECT_EQ(unshrunk.jump_tables, input.jump_tables);
 }
 
+TEST(FuzzTestUtilsTest, GreedyShrinkRtlCfgRejectsInvalidPreReloadInvariants) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2"}};
+  // Positive: deleting half of a `REG_LIBCALL`/`REG_RETVAL` pair or creating a
+  // dead pure single-set pseudo (`REG_UNUSED` -> `local-alloc.c:2093` abort)
+  // must be rejected by `GreedyShrinkRtlCfg`'s pre-reload invariant guard.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kSched;
+  cfg.sideband.max_regno = 76;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+  RtlBasicBlock bb0;
+  bb0.id = 0;
+  bb0.AddPatternOnly(
+      "(set (reg:SI 72) (reg:SI 4 a0)) "
+      "(expr_list:REG_LIBCALL (symbol_ref:SI (\"__libcall\")) (nil))");
+  bb0.AddPatternOnly(
+      "(set (reg:SI 73) (reg:SI 72)) "
+      "(expr_list:REG_RETVAL (symbol_ref:SI (\"__libcall\")) (nil))");
+  bb0.AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 73) (const_int 1)))");
+  bb0.AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 74) (const_int 2)))");
+  bb0.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 75))");
+  bb0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  cfg.rpo_blocks.push_back(std::move(bb0));
+
+  // Predicate accepts any candidate that still returns in `v0`, so the only
+  // reason an invalid deletion is prevented is `IsValidShrunkPreReloadCfg`.
+  bool saw_unbalanced_libcall = false;
+  bool saw_dead_reg_unused_pseudo = false;
+  const RtlControlFlowGraph shrunk = GreedyShrinkRtlCfg(
+      cfg, o2_prof, /*reload_completed=*/false, [&](const RtlControlFlowGraph& cand) {
+        int libcalls = 0;
+        int retvals = 0;
+        for (const RtlBasicBlock& b : cand.rpo_blocks) {
+          for (const std::string& s : b.instructions) {
+            if (s.find("REG_LIBCALL") != std::string::npos) {
+              ++libcalls;
+            }
+            if (s.find("REG_RETVAL") != std::string::npos) {
+              ++retvals;
+            }
+            if (s.find("REG_UNUSED (reg:SI 74)") != std::string::npos) {
+              saw_dead_reg_unused_pseudo = true;
+            }
+          }
+        }
+        if (libcalls != retvals) {
+          saw_unbalanced_libcall = true;
+        }
+        return !cand.rpo_blocks.empty() && !cand.rpo_blocks[0].instructions.empty();
+      });
+  EXPECT_FALSE(saw_unbalanced_libcall);
+  EXPECT_FALSE(saw_dead_reg_unused_pseudo);
+
+  // Negative: deleting an unrelated valid pure instruction (no libcall note,
+  // no live consumer orphaned into `REG_UNUSED`) IS allowed.
+  RtlControlFlowGraph shrinkable;
+  shrinkable.pass = RtlPassKind::kSched;
+  shrinkable.sideband.max_regno = 74;
+  shrinkable.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+  RtlBasicBlock sbb;
+  sbb.id = 0;
+  sbb.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+  sbb.AddPatternOnly("(set (mem:SI (reg:SI 4 a0)) (const_int 0))");
+  sbb.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+  sbb.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  shrinkable.rpo_blocks.push_back(std::move(sbb));
+  const RtlControlFlowGraph shrunk_ok = GreedyShrinkRtlCfg(
+      shrinkable, o2_prof, /*reload_completed=*/false, [](const RtlControlFlowGraph& cand) {
+        return cand.rpo_blocks.size() == 1 && cand.rpo_blocks[0].instructions.size() >= 3;
+      });
+  EXPECT_LT(shrunk_ok.rpo_blocks[0].instructions.size(),
+            shrinkable.rpo_blocks[0].instructions.size());
+  EXPECT_LE(shrunk.rpo_blocks[0].instructions.size(), cfg.rpo_blocks[0].instructions.size());
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

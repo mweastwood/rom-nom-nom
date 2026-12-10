@@ -1347,7 +1347,9 @@ bool MutateM12BranchPolarityAndTrampoline(RtlControlFlowGraph* cfg,
       }
     }
     if (!free_gprs.empty() && !sites.empty()) {
-      const auto [split_b, split_pos] = sites[static_cast<size_t>((*rng)() % sites.size())];
+      const auto site = sites[static_cast<size_t>((*rng)() % sites.size())];
+      const size_t split_b = site.first;
+      const size_t split_pos = site.second;
       fresh_regs.insert(free_gprs[0]);
       const std::string r_atom = FormatRegAtom(RtlMachineMode::kSi, free_gprs[0]);
       RtlBasicBlock& orig = cfg->rpo_blocks[split_b];
@@ -1642,7 +1644,9 @@ bool MutateM14HazardAndMayTrapInjection(RtlControlFlowGraph* cfg, const Compilat
       }
     }
     if (!sites.empty()) {
-      const auto [split_b, split_pos] = sites[static_cast<size_t>((*rng)() % sites.size())];
+      const auto site = sites[static_cast<size_t>((*rng)() % sites.size())];
+      const size_t split_b = site.first;
+      const size_t split_pos = site.second;
       RtlBasicBlock& orig = cfg->rpo_blocks[split_b];
       if (orig.rtl_insns.size() != orig.instructions.size()) {
         orig.SyncRtlInsnsFromInstructions();
@@ -1898,9 +1902,9 @@ std::string CheckDelayEligibilityParity(const RtlControlFlowGraph& y_prime,
   //    materialized plain `INSN` in `y_prime`.
   ctx->BeginFunction("fuzz_stage1_elig_parity");
   hooks->ApplyCompilationProfile(profile);
-  rtx_equal_function_value_matters = 0;
   reload_completed = 1;
   Rtx head = ctx->MaterializeFromCfg(y_prime);
+  rtx_equal_function_value_matters = 0;
 
   Rtx sample_branch = nullptr;
   Rtx sample_jump = nullptr;
@@ -2056,8 +2060,8 @@ OracleFailure EvaluateStage1Oracles(const RtlControlFlowGraph& y_prime,
     ResetUnfilledSlotsObstack(ctx, hooks);
     ctx->BeginFunction("fuzz_stage1_2pass_fwd");
     hooks->ApplyCompilationProfile(profile);
-    rtx_equal_function_value_matters = 0;
     ctx->MaterializeFromCfg(y_prime);
+    rtx_equal_function_value_matters = 0;
     hooks->RunDbrSchedule();
     x_dbr = ctx->DematerializeToCfg(nullptr, RtlPassKind::kDbr);
     ResetUnfilledSlotsObstack(ctx, hooks);
@@ -2194,8 +2198,8 @@ OracleFailure EvaluateStage1Oracles(const RtlControlFlowGraph& y_prime,
     const RtlControlFlowGraph& suffix_src = same_as_one_pass ? x_dbr : one_pass_dbr;
     ctx->BeginFunction("fuzz_stage1_suffix_emit");
     hooks->ApplyCompilationProfile(profile);
-    rtx_equal_function_value_matters = 0;
     ctx->MaterializeFromCfg(suffix_src);
+    rtx_equal_function_value_matters = 0;
     const std::string emitted_asm = hooks->RunFinal();
     Stage0FunctionInput stage0_x = hooks->RunGasMdAssembleWithMetadata(emitted_asm);
     stage0_x.profile = profile;
@@ -2223,8 +2227,8 @@ OracleFailure EvaluateStage1Oracles(const RtlControlFlowGraph& y_prime,
     if (!same_as_one_pass) {
       ctx->BeginFunction("fuzz_stage1_2pass_suffix_emit");
       hooks->ApplyCompilationProfile(profile);
-      rtx_equal_function_value_matters = 0;
       ctx->MaterializeFromCfg(x_dbr);
+      rtx_equal_function_value_matters = 0;
       const std::string asm_2p = hooks->RunFinal();
       Stage0FunctionInput stage0_2p = hooks->RunGasMdAssembleWithMetadata(asm_2p);
       stage0_2p.profile = profile;
@@ -2234,8 +2238,8 @@ OracleFailure EvaluateStage1Oracles(const RtlControlFlowGraph& y_prime,
       ResetUnfilledSlotsObstack(ctx, hooks);
       ctx->BeginFunction("fuzz_stage1_2pass_suffix_replay");
       hooks->ApplyCompilationProfile(profile);
-      rtx_equal_function_value_matters = 0;
       ctx->MaterializeFromCfg(s1_jump2);
+      rtx_equal_function_value_matters = 0;
       hooks->RunDbrSchedule();
       const std::string replay_asm = hooks->RunFinal();
       const Stage0FunctionInput replay_s0 = hooks->RunGasMdAssembleWithMetadata(replay_asm);

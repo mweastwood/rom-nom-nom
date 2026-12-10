@@ -31,6 +31,13 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class CorpusMetadata:
+  base_cases: int
+  profiles: int
+  total_cases: int
+
+
+@dataclass(frozen=True)
 class PassSpec:
   stage_label: str
   src_rel: str
@@ -330,19 +337,79 @@ def _pct(num: int, denom: int) -> str:
   return f"{(100.0 * num) / denom:.1f}%"
 
 
+def parse_corpus_metadata(json_text: str) -> CorpusMetadata:
+  """Parses JSON emitted by `gcc_pass_coverage_runner --mode=metadata`."""
+  try:
+    raw = json.loads(json_text)
+  except json.JSONDecodeError as exc:
+    raise ValueError(f"Invalid corpus metadata JSON: {exc}") from exc
+  if not isinstance(raw, dict):
+    raise ValueError("Corpus metadata JSON must be an object")
+
+  parsed: dict[str, int] = {}
+  for key in ("base_cases", "profiles", "total_cases"):
+    if key not in raw:
+      raise ValueError(f"Missing required corpus metadata key: '{key}'")
+    val = raw[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+      raise ValueError(
+          f"Corpus metadata key '{key}' must be a non-negative integer (got {val!r})"
+      )
+    parsed[key] = val
+
+  return CorpusMetadata(
+      base_cases=parsed["base_cases"],
+      profiles=parsed["profiles"],
+      total_cases=parsed["total_cases"],
+  )
+
+
+def query_corpus_metadata(repo_root: Path, runner_bin: Path) -> CorpusMetadata:
+  """Queries exact corpus counts from `runner_bin --mode=metadata` in a throwaway GCOV_PREFIX."""
+  runfiles_dir = Path(str(runner_bin) + ".runfiles")
+  with tempfile.TemporaryDirectory(prefix="gcc_pass_cov_meta_") as tmp_dir:
+    env = os.environ.copy()
+    env["GCOV_PREFIX"] = tmp_dir
+    env["GCOV_PREFIX_STRIP"] = "0"
+    if runfiles_dir.is_dir():
+      env["RUNFILES_DIR"] = str(runfiles_dir)
+      env["TEST_WORKSPACE"] = "_main"
+    proc = subprocess.run(
+        [str(runner_bin), "--mode=metadata"],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+  if proc.returncode != 0:
+    raise RuntimeError(
+        f"Metadata query failed (exit {proc.returncode}): {proc.stderr.strip()}"
+    )
+  return parse_corpus_metadata(proc.stdout)
+
+
 def render_markdown_report(
     diffs: list[FileDiffSummary],
     repro_cmd: str,
     corpus_case_count: int,
     num_workers: int,
+    base_case_count: int | None = None,
+    profile_count: int | None = None,
 ) -> str:
   """Renders the complete human-readable Markdown coverage & diff report."""
   out: list[str] = []
   out.append("# GCC 2.7.2 Per-Pass Line & Branch Coverage Baseline (Stages 0–6)")
   out.append("")
-  out.append(
-      f"- **Shared Corpus Size**: {corpus_case_count:,} cases (626 base C functions × 7 compiler/assembler flag profiles)"
-  )
+  if base_case_count is not None and profile_count is not None:
+    corpus_line = (
+        f"- **Shared Corpus Size**: {corpus_case_count:,} cases "
+        f"({base_case_count:,} base C functions × {profile_count:,} compiler/assembler flag profiles)"
+    )
+  else:
+    corpus_line = f"- **Shared Corpus Size**: {corpus_case_count:,} cases"
+  out.append(corpus_line)
   out.append(f"- **Parallel Shards / Workers**: {num_workers}")
   out.append(f"- **Reproduction Command**: `{repro_cmd}`")
   out.append(
@@ -780,14 +847,17 @@ def main(argv: list[str] | None = None) -> int:
       for spec in PASS_SPECS
   ]
 
+  metadata = query_corpus_metadata(repo_root, runner_bin)
   md_path = args.markdown_out if args.markdown_out.is_absolute() else (repo_root / args.markdown_out)
   md_path.parent.mkdir(parents=True, exist_ok=True)
   repro_cmd = f"python3 tools/gcc_pass_coverage.py --markdown-out={args.markdown_out}"
   report_text = render_markdown_report(
       diffs=diffs,
       repro_cmd=repro_cmd,
-      corpus_case_count=4382,
+      corpus_case_count=metadata.total_cases,
       num_workers=num_shards,
+      base_case_count=metadata.base_cases,
+      profile_count=metadata.profiles,
   )
   md_path.write_text(report_text, encoding="utf-8")
   print(f"[gcc_pass_coverage] Wrote Markdown report to {md_path}", flush=True)

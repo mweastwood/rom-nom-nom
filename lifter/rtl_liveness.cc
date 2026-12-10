@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -63,6 +64,38 @@ bool IsStackPopConstPattern(const RtlExpr& pat) {
   return dst.IsReg() && dst.RegNo() == kMipsStackPointerRegno && src.op == RtlOp::kPlus &&
          src.children.size() == 2 && src.children[0].IsReg() &&
          src.children[0].RegNo() == kMipsStackPointerRegno && src.children[1].IsConstInt();
+}
+
+bool PatternHasDynamicStackAllocation(const RtlExpr& pat) {
+  // Mirrors MIPS `FRAME_POINTER_REQUIRED (current_function_calls_alloca)`
+  // (`config/mips/mips.h:1302`) under `ACCUMULATE_OUTGOING_ARGS`
+  // (`config/mips/mips.h:1785`): pre-reload stack-pointer decrements come only
+  // from dynamic stack allocations (`explow.c:allocate_dynamic_stack_space`).
+  bool found = false;
+  pat.Visit([&](const RtlExpr& node) {
+    if (found || !node.IsSet()) {
+      return;
+    }
+    const RtlExpr& dst = node.SetDest();
+    const RtlExpr& src = node.SetSrc();
+    if (!dst.IsReg() || dst.RegNo() != kMipsStackPointerRegno) {
+      return;
+    }
+    if ((src.op != RtlOp::kPlus && src.op != RtlOp::kMinus) || src.children.size() != 2 ||
+        !src.children[0].IsReg() || src.children[0].RegNo() != kMipsStackPointerRegno) {
+      return;
+    }
+    const RtlExpr& rhs = src.children[1];
+    if (!rhs.IsConstInt()) {
+      found = true;
+      return;
+    }
+    if ((src.op == RtlOp::kPlus && rhs.int_val < 0) ||
+        (src.op == RtlOp::kMinus && rhs.int_val > 0)) {
+      found = true;
+    }
+  });
+  return found;
 }
 
 bool IsVectorFormattedOp(RtlOp op) {
@@ -283,12 +316,124 @@ struct FlowEnv {
   bool sp_live_at_exit = true;
   bool emit_notes_to_pn = true;
   bool include_call_reg_notes = false;
+  bool model_dead_insn_elimination = false;
   std::vector<int> reg_n_refs;
   std::vector<int> reg_n_sets;
   std::vector<int> reg_n_deaths;
   std::vector<int> reg_live_length;
   std::vector<int> reg_n_calls_crossed;
 };
+
+// Mirrors `rtlanal.c:1429-1486` (`volatile_refs_p`).
+bool VolatileRefsP(const RtlExpr& expr) {
+  switch (expr.op) {
+    case RtlOp::kLabelRef:
+    case RtlOp::kSymbolRef:
+    case RtlOp::kConstInt:
+    case RtlOp::kConst:
+    case RtlOp::kConstDouble:
+    case RtlOp::kPc:
+    case RtlOp::kReg:
+    case RtlOp::kScratch:
+    case RtlOp::kClobber:
+    case RtlOp::kAsmInput:
+    case RtlOp::kAddrVec:
+    case RtlOp::kAddrDiffVec:
+      return false;
+    case RtlOp::kCall:
+    case RtlOp::kUnspecVolatile:
+      return true;
+    case RtlOp::kMem:
+    case RtlOp::kAsmOperands:
+      if (expr.flags.volatil) {
+        return true;
+      }
+      break;
+    default:
+      break;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (VolatileRefsP(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `flow.c:957-996`: pre-pass deletion of no-op register self-moves
+// without `REG_EQUAL`.
+bool IsNoopSelfMoveWithoutRegEqual(const RtlPatternAndNotes& pn) {
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegEqual) {
+      return false;
+    }
+  }
+  auto is_self_reg_set = [](const RtlExpr& e) -> bool {
+    return e.IsSet() && e.SetDest().IsReg() && e.SetSrc().IsReg() &&
+           e.SetDest().RegNo() == e.SetSrc().RegNo();
+  };
+  if (is_self_reg_set(pn.pattern)) {
+    return true;
+  }
+  if (pn.pattern.IsParallel() && !pn.pattern.children.empty()) {
+    for (const RtlExpr& elt : pn.pattern.children) {
+      if (elt.op == RtlOp::kUse || elt.op == RtlOp::kClobber) {
+        continue;
+      }
+      if (!is_self_reg_set(elt)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+// Mirrors `flow.c:1705-1796` (`insn_dead_p`).
+bool InsnDeadP(const RtlExpr& pat, const RegBitSet& needed, bool gp64, bool fp64, bool call_ok) {
+  if (pat.IsSet()) {
+    if (!call_ok && pat.SetSrc().op == RtlOp::kCall) {
+      return false;
+    }
+    const RtlExpr* r = &pat.SetDest();
+    while (r->IsSubreg() || r->op == RtlOp::kStrictLowPart || r->op == RtlOp::kZeroExtract ||
+           r->op == RtlOp::kSignExtract) {
+      if (r->children.empty()) {
+        return false;
+      }
+      r = &r->children[0];
+    }
+    if (r->IsReg()) {
+      const int regno = r->RegNo();
+      if (regno < 0 || regno == kMipsFramePointerRegno || regno == kMipsArgPointerRegno ||
+          needed.Test(regno)) {
+        return false;
+      }
+      if (regno < kMipsFirstPseudoRegister) {
+        const int n = MipsHardRegNregs(regno, r->mode, gp64, fp64);
+        for (int k = 1; k < n; ++k) {
+          if (needed.Test(regno + k)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (pat.IsParallel()) {
+    for (const RtlExpr& elt : pat.children) {
+      if (elt.op == RtlOp::kClobber || elt.op == RtlOp::kUse) {
+        continue;
+      }
+      if (!InsnDeadP(elt, needed, gp64, fp64, call_ok)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
 
 void MarkSet1(const FlowEnv& env, const RtlExpr& x, const RegBitSet& needed, RegBitSet* dead,
               bool final_pass, int loop_depth, RtlPatternAndNotes* working_pn,
@@ -401,10 +546,12 @@ void MarkSetRegs(const FlowEnv& env, const RtlExpr& pat, const RegBitSet& needed
 
 void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& needed, RegBitSet* live,
                   bool final_pass, int loop_depth, bool is_call, RtlPatternAndNotes* working_pn,
-                  FlowEnv* mutable_stats) {
+                  FlowEnv* mutable_stats, HardRegMask suppressed_uses = 0) {
   // Mirrors `flow.c:2338-2676` (`mark_used_regs`).
   const RtlExpr* x = &expr;
   while (true) {
+    int narrowed_subreg_lo = -1;
+    int narrowed_subreg_hi = -1;
     switch (x->op) {
       case RtlOp::kLabelRef:
       case RtlOp::kSymbolRef:
@@ -423,7 +570,7 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
       case RtlOp::kClobber:
         if (!x->children.empty() && x->children[0].IsMem() && !x->children[0].children.empty()) {
           MarkUsedRegs(env, x->children[0].children[0], needed, live, final_pass, loop_depth,
-                       is_call, working_pn, mutable_stats);
+                       is_call, working_pn, mutable_stats, suppressed_uses);
         }
         return;
 
@@ -440,6 +587,27 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
         // `case SUBREG:` -> `attach_deaths (XEXP (x, 0), insn, set_p)`):
         // both pre-reload and post-reload passes unwrap `SUBREG` directly to
         // its inner `REG` without narrowing multi-word hard registers.
+        // Post-reload `MarkSet1`, however, narrows `(set (subreg:M (reg:Inner r) w) ...)`
+        // to kill only word `w`. Restrict partial-death single-word `REG_DEAD`
+        // notes (`some_needed && !all_needed`) to words actually covered by the
+        // `subreg` slice so reading `(subreg:SI (reg:DI r) 0)` cannot attach a
+        // spurious `(REG_DEAD (reg:SI r+1))` for an unread sibling word killed
+        // by a subsequent subword store.
+        if (env.reload_completed && x->children[0].RegNo() >= 0 &&
+            x->children[0].RegNo() < kMipsFirstPseudoRegister) {
+          const int inner_regno = x->children[0].RegNo();
+          const int inner_span =
+              MipsHardRegNregs(inner_regno, x->children[0].mode, env.gp64, env.fp64);
+          const int sub_lo = static_cast<int>(x->int_val);
+          if (sub_lo >= 0 && inner_regno + sub_lo < kMipsFirstPseudoRegister) {
+            const int sub_span =
+                MipsHardRegNregs(inner_regno + sub_lo, x->mode, env.gp64, env.fp64);
+            if (sub_span > 0 && sub_span < inner_span && sub_lo + sub_span <= inner_span) {
+              narrowed_subreg_lo = sub_lo;
+              narrowed_subreg_hi = sub_lo + sub_span;
+            }
+          }
+        }
         x = &x->children[0];
         [[fallthrough]];
       }
@@ -448,6 +616,12 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
         const int regno = x->RegNo();
         if (regno < 0 || regno >= env.nregs) {
           return;
+        }
+        if (suppressed_uses != 0 && regno < kMipsFirstPseudoRegister) {
+          const HardRegMask rm = HardRegBitMask(regno, x->mode, env.gp64, env.fp64);
+          if (rm != 0 && (suppressed_uses & rm) == rm) {
+            return;
+          }
         }
         if (!env.reload_completed || regno != kMipsArgPointerRegno) {
           live->Set(regno);
@@ -490,6 +664,10 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
               mutable_stats->reg_n_deaths[regno] += 1;
             } else {
               for (int k = span - 1; k >= 0; --k) {
+                if (narrowed_subreg_lo >= 0 &&
+                    (k < narrowed_subreg_lo || k >= narrowed_subreg_hi)) {
+                  continue;
+                }
                 if (!needed.Test(regno + k) &&
                     !DeadOrSetRegnoP(*working_pn, is_call, regno + k, env.gp64, env.fp64,
                                      env.reload_completed)) {
@@ -514,7 +692,7 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
         if (test_dst.IsMem()) {
           if (!test_dst.children.empty()) {
             MarkUsedRegs(env, test_dst.children[0], needed, live, final_pass, loop_depth, is_call,
-                         working_pn, mutable_stats);
+                         working_pn, mutable_stats, suppressed_uses);
           }
           x = &set_src;
           continue;
@@ -547,7 +725,7 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
           if (!ignored_fp && !ignored_argp) {
             if (mark_dest) {
               MarkUsedRegs(env, set_src, needed, live, final_pass, loop_depth, is_call, working_pn,
-                           mutable_stats);
+                           mutable_stats, suppressed_uses);
               x = &test_dst;
               continue;
             }
@@ -574,13 +752,13 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
     if (IsVectorFormattedOp(x->op)) {
       for (const RtlExpr& child : x->children) {
         MarkUsedRegs(env, child, needed, live, final_pass, loop_depth, is_call, working_pn,
-                     mutable_stats);
+                     mutable_stats, suppressed_uses);
       }
       return;
     }
     for (size_t i = x->children.size(); i > 1; --i) {
       MarkUsedRegs(env, x->children[i - 1], needed, live, final_pass, loop_depth, is_call,
-                   working_pn, mutable_stats);
+                   working_pn, mutable_stats, suppressed_uses);
     }
     x = &x->children[0];
   }
@@ -588,10 +766,27 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
 
 void StepSingleInsnBackward(const FlowEnv& env, RtlPatternAndNotes* pn, bool is_call,
                             bool final_pass, int loop_depth, RegBitSet* old_live,
-                            RegBitSet* maxlive, FlowEnv* mutable_stats) {
+                            RegBitSet* maxlive, FlowEnv* mutable_stats,
+                            HardRegMask suppressed_uses = 0) {
   if (pn->pattern.op == RtlOp::kNote || pn->pattern.op == RtlOp::kAddrVec ||
       pn->pattern.op == RtlOp::kAddrDiffVec) {
     return;
+  }
+
+  bool insn_is_dead = false;
+  if (env.model_dead_insn_elimination) {
+    if (!is_call && IsNoopSelfMoveWithoutRegEqual(*pn)) {
+      return;
+    }
+    // Mirrors `flow.c:953-954, 1000-1001, 1478-1518`: `CALL_INSN` always sets
+    // `INSN_VOLATILE = 1`; other insns check `insn_dead_p && !volatile_refs_p`.
+    const bool insn_volatile =
+        is_call || (pn->pattern.op != RtlOp::kUse && VolatileRefsP(pn->pattern));
+    insn_is_dead =
+        !insn_volatile && InsnDeadP(pn->pattern, *old_live, env.gp64, env.fp64, /*call_ok=*/false);
+    if (final_pass && insn_is_dead) {
+      return;
+    }
   }
 
   // Always work on a clean note list during `final_pass` so `dead_or_set_p` and
@@ -632,10 +827,19 @@ void StepSingleInsnBackward(const FlowEnv& env, RtlPatternAndNotes* pn, bool is_
         dead.words[w] &= ~old_live->words[w];
       }
     }
-    MarkUsedRegs(env, pn->pattern, *old_live, &live, final_pass, loop_depth, is_call,
-                 final_pass ? &working_pn : nullptr, mutable_stats);
+    if (!insn_is_dead) {
+      MarkUsedRegs(env, pn->pattern, *old_live, &live, final_pass, loop_depth, is_call,
+                   final_pass ? &working_pn : nullptr, mutable_stats, suppressed_uses);
+      if (suppressed_uses != 0) {
+        for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+          if ((suppressed_uses & (HardRegMask{1} << r)) != 0) {
+            live.Reset(r);
+          }
+        }
+      }
+    }
 
-    if (is_call) {
+    if (!insn_is_dead && is_call) {
       for (const RtlExpr& fu : pn->call_fusage) {
         if (fu.op == RtlOp::kUse && !fu.children.empty()) {
           MarkUsedRegs(env, fu.children[0], *old_live, &live, final_pass, loop_depth,
@@ -1199,6 +1403,33 @@ void ParseRtlLivenessBlocks(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
   }
 }
 
+// Mirrors `flow.c:434-472, 1385, 2067, 2501` (`basic_block_loop_depth`) when a
+// post-`final` reconstructed CFG lacks `NOTE_INSN_LOOP_BEG`/`NOTE_INSN_LOOP_END`
+// notes: computes dominators over reachable blocks (including tablejump
+// `addr_vec_targets`), groups dominator back-edges by header `h`, and assigns
+// each block `1 +` the number of distinct natural loops containing it.
+void InferNaturalLoopDepthsIfNoLoopNotes(const RtlControlFlowGraph& cfg,
+                                         std::vector<std::vector<ParsedInsnSlot>>* block_slots) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  if (n_blocks == 0 || block_slots->size() != n_blocks) {
+    return;
+  }
+  for (size_t b = 0; b < n_blocks; ++b) {
+    for (const ParsedInsnSlot& slot : (*block_slots)[b]) {
+      if (slot.loop_note.has_value() && (*slot.loop_note == RtlLoopNoteKind::kLoopBeg ||
+                                         *slot.loop_note == RtlLoopNoteKind::kLoopEnd)) {
+        return;
+      }
+    }
+  }
+  const std::vector<int> block_depth = ComputeNaturalLoopBlockDepths(cfg);
+  for (size_t b = 0; b < n_blocks; ++b) {
+    for (ParsedInsnSlot& slot : (*block_slots)[b]) {
+      slot.forward_loop_depth = block_depth[b];
+    }
+  }
+}
+
 void RunStupidLifeAnalysis(RtlControlFlowGraph* cfg, const RtlLivenessOptions& options, int nregs,
                            bool gp64, std::vector<std::vector<ParsedInsnSlot>>* block_slots) {
   const size_t n_blocks = cfg->rpo_blocks.size();
@@ -1517,6 +1748,118 @@ void CommitFlowBlockFinalNotesAndLiveAtStart(
 
 }  // namespace
 
+std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  std::vector<int> block_depth(n_blocks, 1);
+  if (n_blocks == 0) {
+    return block_depth;
+  }
+
+  std::vector<std::vector<size_t>> succs(n_blocks);
+  std::vector<std::vector<size_t>> preds(n_blocks);
+  for (size_t b = 0; b < n_blocks; ++b) {
+    absl::btree_set<size_t> unique_succs;
+    for (size_t s : cfg.rpo_blocks[b].successors) {
+      if (s < n_blocks) unique_succs.insert(s);
+    }
+    for (size_t s : cfg.rpo_blocks[b].addr_vec_targets) {
+      if (s < n_blocks) unique_succs.insert(s);
+    }
+    succs[b].assign(unique_succs.begin(), unique_succs.end());
+    for (size_t s : succs[b]) {
+      preds[s].push_back(b);
+    }
+  }
+
+  std::vector<uint8_t> reachable(n_blocks, 0);
+  std::vector<size_t> worklist;
+  reachable[0] = 1;
+  worklist.push_back(0);
+  for (size_t wi = 0; wi < worklist.size(); ++wi) {
+    for (size_t s : succs[worklist[wi]]) {
+      if (reachable[s] == 0) {
+        reachable[s] = 1;
+        worklist.push_back(s);
+      }
+    }
+  }
+
+  RegBitSet all_reachable(static_cast<int>(n_blocks));
+  for (size_t b = 0; b < n_blocks; ++b) {
+    if (reachable[b] != 0) all_reachable.Set(static_cast<int>(b));
+  }
+  std::vector<RegBitSet> dom(n_blocks, all_reachable);
+  dom[0].Clear();
+  dom[0].Set(0);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t b = 1; b < n_blocks; ++b) {
+      if (reachable[b] == 0) continue;
+      RegBitSet inter(static_cast<int>(n_blocks));
+      bool first = true;
+      for (size_t p : preds[b]) {
+        if (reachable[p] == 0) continue;
+        if (first) {
+          inter = dom[p];
+          first = false;
+        } else {
+          for (size_t w = 0; w < inter.words.size(); ++w) {
+            inter.words[w] &= dom[p].words[w];
+          }
+        }
+      }
+      if (first) inter.Clear();
+      inter.Set(static_cast<int>(b));
+      if (inter.words != dom[b].words) {
+        dom[b] = std::move(inter);
+        changed = true;
+      }
+    }
+  }
+
+  absl::btree_map<size_t, std::vector<size_t>> latches_by_header;
+  for (size_t u = 0; u < n_blocks; ++u) {
+    if (reachable[u] == 0) continue;
+    for (size_t h : succs[u]) {
+      if (reachable[h] != 0 && dom[u].Test(static_cast<int>(h))) {
+        latches_by_header[h].push_back(u);
+      }
+    }
+  }
+  if (latches_by_header.empty()) {
+    return block_depth;
+  }
+
+  for (const auto& [h, latches] : latches_by_header) {
+    std::vector<uint8_t> in_loop(n_blocks, 0);
+    std::vector<size_t> stack;
+    in_loop[h] = 1;
+    for (size_t u : latches) {
+      if (in_loop[u] == 0) {
+        in_loop[u] = 1;
+        stack.push_back(u);
+      }
+    }
+    while (!stack.empty()) {
+      const size_t cur = stack.back();
+      stack.pop_back();
+      for (size_t p : preds[cur]) {
+        if (reachable[p] != 0 && in_loop[p] == 0) {
+          in_loop[p] = 1;
+          stack.push_back(p);
+        }
+      }
+    }
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (in_loop[b] != 0) {
+        ++block_depth[b];
+      }
+    }
+  }
+  return block_depth;
+}
+
 void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                             const RtlLivenessOptions& options) {
   if (cfg == nullptr) {
@@ -1576,6 +1919,10 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     return;
   }
 
+  if (options.infer_natural_loop_depth_if_no_notes) {
+    InferNaturalLoopDepthsIfNoLoopNotes(*cfg, &block_slots);
+  }
+
   // `-O1/-O2/-O3`: `flow.c:life_analysis` + `propagate_block`.
   FlowEnv env;
   env.nregs = nregs;
@@ -1583,9 +1930,34 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
   env.fp64 = fp64;
   env.reload_completed = options.reload_completed;
   env.fp_is_fixed = !options.reload_completed || cfg->sideband.frame_pointer_needed;
-  env.sp_live_at_exit = true;
+  // Mirrors `flow.c:1021-1030, 2636-2641` with MIPS `config/mips/mips.h:1302, 2095`
+  // (`EXIT_IGNORE_STACK == 1`, `FRAME_POINTER_REQUIRED == current_function_calls_alloca`):
+  // pre-reload, `$sp` is exit-live only when `!FRAME_POINTER_REQUIRED && flag_omit_frame_pointer`.
+  bool calls_alloca = false;
+  if (!options.reload_completed) {
+    for (size_t b = 0; b < n_blocks && !calls_alloca; ++b) {
+      for (const ParsedInsnSlot& s : block_slots[b]) {
+        if (!s.valid || s.is_note) {
+          continue;
+        }
+        if (s.is_sequence) {
+          calls_alloca = PatternHasDynamicStackAllocation(s.head_pn.pattern) ||
+                         PatternHasDynamicStackAllocation(s.slot_pn.pattern);
+        } else {
+          calls_alloca = PatternHasDynamicStackAllocation(s.top_pn.pattern);
+        }
+        if (calls_alloca) {
+          break;
+        }
+      }
+    }
+  }
+  env.sp_live_at_exit =
+      options.reload_completed || (!calls_alloca && parsed_flags.flag_omit_frame_pointer);
   env.emit_notes_to_pn = options.update_reg_notes;
   env.include_call_reg_notes = options.include_call_reg_notes;
+  env.model_dead_insn_elimination =
+      options.model_dead_insn_elimination && !options.reload_completed;
   env.reg_n_refs.assign(static_cast<size_t>(nregs), 0);
   env.reg_n_sets.assign(static_cast<size_t>(nregs), 0);
   env.reg_n_deaths.assign(static_cast<size_t>(nregs), 0);
@@ -1673,27 +2045,42 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     return std::find(succs.begin(), succs.end(), b + 1) != succs.end();
   };
 
+  // Because `toplev.c:2983` (`flow_analysis`) computes
+  // `basic_block_live_at_start[0]` BEFORE `toplev.c:3103`
+  // (`thread_prologue_and_epilogue_insns`), post-reload prologue saves of
+  // callee-saved registers and `$31` (`$ra`) in B0 must not mark those
+  // registers live at B0 entry.
+  const std::vector<std::pair<HardRegMask, HardRegMask>> b0_prologue_suppressed =
+      options.reload_completed ? ComputeB0PrologueSaveSuppressedUses(*cfg, gp64, fp64)
+                               : std::vector<std::pair<HardRegMask, HardRegMask>>{};
+
   std::vector<RegBitSet> live_at_start(n_blocks, RegBitSet(nregs));
   std::vector<RegBitSet> live_at_end(n_blocks, RegBitSet(nregs));
 
-  auto propagate_slot_backward = [&](size_t b, ParsedInsnSlot* slot, bool final_pass,
-                                     RegBitSet* cur_live, RegBitSet* maxlive) {
+  auto propagate_slot_backward = [&](size_t b, size_t insn_idx, ParsedInsnSlot* slot,
+                                     bool final_pass, RegBitSet* cur_live, RegBitSet* maxlive) {
     if (!slot->valid || slot->is_note) {
       return;
     }
+    const HardRegMask suppress_head = (b == 0 && insn_idx < b0_prologue_suppressed.size())
+                                          ? b0_prologue_suppressed[insn_idx].first
+                                          : 0;
+    const HardRegMask suppress_slot = (b == 0 && insn_idx < b0_prologue_suppressed.size())
+                                          ? b0_prologue_suppressed[insn_idx].second
+                                          : 0;
     if (!slot->is_sequence) {
       StepSingleInsnBackward(env, &slot->top_pn, slot->is_call, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr);
+                             final_pass ? &env : nullptr, suppress_head);
       return;
     }
     if (slot->is_call_seq) {
       StepSingleInsnBackward(env, &slot->head_pn, /*is_call=*/true, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr);
+                             final_pass ? &env : nullptr, suppress_head);
       StepSingleInsnBackward(env, &slot->slot_pn, /*is_call=*/false, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr);
+                             final_pass ? &env : nullptr, suppress_slot);
       return;
     }
     if (slot->is_annulled_target_seq && has_fallthrough_edge(b)) {
@@ -1705,20 +2092,20 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
       }
       StepSingleInsnBackward(env, &slot->slot_pn, /*is_call=*/false, final_pass,
                              slot->forward_loop_depth, &taken_live, maxlive,
-                             final_pass ? &env : nullptr);
+                             final_pass ? &env : nullptr, suppress_slot);
       *cur_live = taken_live;
       cur_live->OrWith(live_at_start[b + 1]);
       StepSingleInsnBackward(env, &slot->head_pn, /*is_call=*/false, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr);
+                             final_pass ? &env : nullptr, suppress_head);
       return;
     }
     StepSingleInsnBackward(env, &slot->slot_pn, /*is_call=*/false, final_pass,
-                           slot->forward_loop_depth, cur_live, maxlive,
-                           final_pass ? &env : nullptr);
+                           slot->forward_loop_depth, cur_live, maxlive, final_pass ? &env : nullptr,
+                           suppress_slot);
     StepSingleInsnBackward(env, &slot->head_pn, /*is_call=*/false, final_pass,
-                           slot->forward_loop_depth, cur_live, maxlive,
-                           final_pass ? &env : nullptr);
+                           slot->forward_loop_depth, cur_live, maxlive, final_pass ? &env : nullptr,
+                           suppress_head);
   };
 
   // Fixed-point backward relaxation across RPO basic blocks (`flow.c:1086-1193`).
@@ -1736,8 +2123,13 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
       live_at_end[b] = out;
       RegBitSet cur = std::move(out);
       for (size_t i = block_slots[b].size(); i > 0; --i) {
-        propagate_slot_backward(b, &block_slots[b][i - 1], /*final_pass=*/false, &cur,
+        propagate_slot_backward(b, i - 1, &block_slots[b][i - 1], /*final_pass=*/false, &cur,
                                 /*maxlive=*/nullptr);
+      }
+      if (options.reload_completed && b == 0 && cfg->sideband.frame_pointer_needed) {
+        // `reload1.c:1946-1950`: `HARD_FRAME_POINTER_REGNUM` stays live at B0
+        // start whenever `frame_pointer_needed`.
+        cur.Set(kMipsFramePointerRegno);
       }
       if (cur != live_at_start[b]) {
         live_at_start[b] = std::move(cur);
@@ -1758,7 +2150,7 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     bool block_mutated = false;
     for (size_t i = block_slots[b].size(); i > 0; --i) {
       ParsedInsnSlot& slot = block_slots[b][i - 1];
-      propagate_slot_backward(b, &slot, /*final_pass=*/true, &cur, &maxlive);
+      propagate_slot_backward(b, i - 1, &slot, /*final_pass=*/true, &cur, &maxlive);
       if (options.update_reg_notes && slot.valid && !slot.is_note) {
         std::string formatted;
         if (slot.is_sequence) {
@@ -2244,6 +2636,71 @@ void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, bool sched_note_
           blk.rtl_insns[i].has_explicit_call_fusage = true;
           blk.rtl_insns[i].call_fusage = std::move(*saved_fusage[i]);
         }
+      }
+    }
+  }
+}
+
+void RestoreDeletedNoConflictRetvalRefCounts(RtlControlFlowGraph* cfg,
+                                             const CompilationProfile& profile) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty()) {
+    return;
+  }
+  const ParsedCompilerFlags parsed_flags = ParseCompilationProfileFlags(profile);
+  if (parsed_flags.opt_level <= 0) {
+    return;
+  }
+  int running_loop_depth = 1;
+  for (const RtlBasicBlock& blk : cfg->rpo_blocks) {
+    absl::btree_map<int, int> libcall_clobber_depth;
+    absl::btree_set<int> subreg_set_pseudos;
+    absl::btree_set<int> self_move_pseudos;
+    for (const std::string& raw : blk.instructions) {
+      if (auto lk = ParseRtlLoopNoteKind(raw); lk.has_value()) {
+        if (*lk == RtlLoopNoteKind::kLoopBeg) {
+          ++running_loop_depth;
+        } else if (*lk == RtlLoopNoteKind::kLoopEnd) {
+          running_loop_depth = std::max(1, running_loop_depth - 1);
+        }
+        continue;
+      }
+      auto pn = ParsePatternAndNotes(raw);
+      if (!pn.ok()) {
+        continue;
+      }
+      const RtlExpr& pat = pn->pattern;
+      if (pat.op == RtlOp::kClobber && pat.children.size() == 1 && pat.children[0].IsPseudoReg()) {
+        const bool has_libcall =
+            std::any_of(pn->reg_notes.begin(), pn->reg_notes.end(),
+                        [](const RtlRegNote& n) { return n.kind == RtlMachineMode::kRegLibcall; });
+        if (has_libcall) {
+          libcall_clobber_depth.try_emplace(pat.children[0].RegNo(), running_loop_depth);
+        }
+        continue;
+      }
+      if (pat.IsSet() && pat.children.size() == 2) {
+        const RtlExpr& dst = pat.SetDest();
+        const RtlExpr& src = pat.SetSrc();
+        if (dst.op == RtlOp::kSubreg && !dst.children.empty() && dst.children[0].IsPseudoReg()) {
+          subreg_set_pseudos.insert(dst.children[0].RegNo());
+        } else if (dst.IsPseudoReg() && src.IsPseudoReg() && dst.RegNo() == src.RegNo() &&
+                   dst.mode == src.mode) {
+          self_move_pseudos.insert(dst.RegNo());
+        }
+      }
+    }
+    // Mirrors `optabs.c:2485-2526` (`emit_no_conflict_block`),
+    // `flow.c:2063-2067, 2501` (`mark_set_1`, `mark_used_regs`), and
+    // `sched.c:4803-4821` (`schedule_insns`): a deleted trailing
+    // `(set (reg:M P) (reg:M P)) (REG_RETVAL)` self-move contributed
+    // `2 * loop_depth` to `reg_n_refs[P]`.
+    for (const auto& [p, depth] : libcall_clobber_depth) {
+      if (!subreg_set_pseudos.contains(p) || self_move_pseudos.contains(p)) {
+        continue;
+      }
+      if (auto it = cfg->sideband.reg_n_refs.find(p);
+          it != cfg->sideband.reg_n_refs.end() && it->second > 0) {
+        it->second += 2 * depth;
       }
     }
   }

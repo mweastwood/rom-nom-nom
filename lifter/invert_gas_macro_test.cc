@@ -791,6 +791,230 @@ TEST(InvertGasMacroTest, LinkedRomReachingDefinitionsHiLoAndGpResolution) {
   EXPECT_TRUE(hi_order_res.matches) << hi_order_res.diff_detail;
 }
 
+TEST(InvertGasMacroTest, LargeConstantOffsetLoadStoreFpDoubleAndGprLiDMacrosPositiveAndNegative) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  ProductionGasMacroInverseProvider provider;
+  RightInverseVerifier verifier(&ctx, &hooks, &provider);
+
+  // 1. Positive 3-word `M_LB_AB..M_SDC1_AB` (`tc-mips.c:3381-3613`): large
+  //    constant offsets `|off| >= 32768` for GPR load (`tempreg == treg`,
+  //    `breg == treg -> $at`), store (`$at`), and MIPS II FP `l.d`/`s.d` (`$at`).
+  hooks.ApplyCompilationProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-Wa,-g"}});
+  const std::vector<std::string> large_off_macros = {
+      "lw $3,36012($29)",    "lw $4,33000($4)",     "sw $2,36012($29)",
+      "l.d $f20,36064($29)", "s.d $f20,36064($29)",
+  };
+  for (const std::string& asm_line : large_off_macros) {
+    const std::vector<uint32_t> words = hooks.RunGasMacro(asm_line);
+    ASSERT_EQ(words.size(), 3u) << asm_line;
+    EXPECT_EQ(InvertGasMacro(words), asm_line) << asm_line;
+    const RightInverseResult res = verifier.VerifyGasMacroRightInverse(words);
+    EXPECT_TRUE(res.matches) << asm_line << ": " << res.diff_detail;
+  }
+
+  // 2. Negative 3-word: small offset (`<= 32767`) or store using non-`$at`
+  //    tempreg must NOT collapse into a large-offset load/store macro.
+  const std::vector<uint32_t> small_off_3 = {
+      0x3c010000u,  // lui $1, 0
+      0x003d0821u,  // addu $1, $1, $29
+      0x8c220010u,  // lw $2, 16($1)
+  };
+  EXPECT_TRUE(InvertGasMacro(small_off_3).empty());
+  const std::vector<uint32_t> bad_store_tempreg_3 = {
+      0x3c020001u,  // lui $2, 1
+      0x005d1021u,  // addu $2, $2, $29
+      0xac438cacu,  // sw $3, -29524($2) (stores must use $1)
+  };
+  EXPECT_TRUE(InvertGasMacro(bad_store_tempreg_3).empty());
+
+  // 3. Positive & negative 4-word MIPS I big-endian `M_L_DAB` / `M_S_DAB`
+  //    (`tc-mips.c:3840-4007`): `lui $1, hi; addu $1, $breg, $1; lwc1/swc1`.
+  hooks.ApplyCompilationProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-Wa,-g"}});
+  const std::vector<std::string> mips1_fp_lines = {"l.d $f20,36064($29)", "s.d $f4,33008($5)"};
+  for (const std::string& fp_line : mips1_fp_lines) {
+    const std::vector<uint32_t> words = hooks.RunGasMacro(fp_line);
+    ASSERT_EQ(words.size(), 4u) << fp_line;
+    EXPECT_EQ(InvertGasMacro(words), fp_line) << fp_line;
+    const RightInverseResult res = verifier.VerifyGasMacroRightInverse(words);
+    EXPECT_TRUE(res.matches) << fp_line << ": " << res.diff_detail;
+  }
+  const std::vector<uint32_t> bad_mismatched_lo_4 = {
+      0x3c010001u,  // lui $1, 1
+      0x03a10821u,  // addu $1, $29, $1
+      0xc4358ce0u,  // lwc1 $f21, -29472($1)
+      0xc4348ce8u,  // lwc1 $f20, -29464($1) (+8 instead of +4)
+  };
+  EXPECT_TRUE(InvertGasMacro(bad_mismatched_lo_4).empty());
+
+  // 4. Positive & negative GPR-pair `M_LI_D` (`tc-mips.c:3717-3767`):
+  //    `lui $1, %hi($LC0); lw $6, %lo($LC0)($1); lw $7, %lo($LC0+4)($1)`.
+  {
+    Stage0FunctionInput gpr_lid;
+    gpr_lid.profile = {.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-Wa,-O2"}};
+    gpr_lid.base_vram = 0x80020000u;
+    gpr_lid.constant_pool.push_back(Stage0ConstantPoolEntry{
+        .label_name = "$LC0",
+        .section_name = ".rdata",
+        .byte_size = 8,
+        .words = {0x3ff80000u, 0x00000000u},  // 1.5
+    });
+    gpr_lid.relocations = {
+        {.word_index = 0, .kind = Stage0RelocKind::kMipsHi16, .symbol_name = "$LC0", .addend = 0},
+        {.word_index = 1, .kind = Stage0RelocKind::kMipsLo16, .symbol_name = "$LC0", .addend = 0},
+        {.word_index = 2, .kind = Stage0RelocKind::kMipsLo16, .symbol_name = "$LC0", .addend = 4},
+    };
+    gpr_lid.machine_words = {
+        0x3c010000u,  // lui $1, %hi($LC0)
+        0x8c260000u,  // lw $6, %lo($LC0)($1)
+        0x8c270004u,  // lw $7, %lo($LC0+4)($1)
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    const RtlControlFlowGraph lifted_pos = lifter::InvertFinalAndGasFunction(gpr_lid);
+    EXPECT_NE(lifted_pos.FormatSummary().find("(set (reg:DF 6 a2) (const_double:DF"),
+              std::string::npos)
+        << lifted_pos.FormatSummary();
+    const RightInverseResult res = verifier.VerifyFinalAndGasStageRightInverse(gpr_lid);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+
+    // Negative: non-consecutive GPR target pair (`$6`, `$8`) or self-clobbering
+    // `$1` (`$at`) target (`treg == 1`) must NOT collapse to `li.d`.
+    Stage0FunctionInput non_consec = gpr_lid;
+    non_consec.machine_words[2] = 0x8c280004u;  // lw $8, %lo($LC0+4)($1)
+    const RtlControlFlowGraph lifted_neg = lifter::InvertFinalAndGasFunction(non_consec);
+    EXPECT_EQ(lifted_neg.FormatSummary().find("(set (reg:DF 6 a2) (const_double:DF"),
+              std::string::npos)
+        << lifted_neg.FormatSummary();
+
+    Stage0FunctionInput clobber_at = gpr_lid;
+    clobber_at.machine_words[1] = 0x8c210000u;  // lw $1, %lo($LC0)($1)
+    clobber_at.machine_words[2] = 0x8c220004u;  // lw $2, %lo($LC0+4)($1)
+    const RtlControlFlowGraph lifted_at = lifter::InvertFinalAndGasFunction(clobber_at);
+    EXPECT_EQ(lifted_at.FormatSummary().find("(const_double:DF"), std::string::npos)
+        << lifted_at.FormatSummary();
+  }
+  hooks.ApplyCompilationProfile(CompilationProfile{});
+}
+
+TEST(InvertGasMacroTest, Gp32ZeroHalfDiLiPairCollapsePositiveAndNegative) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  ProductionGasMacroInverseProvider provider;
+  RightInverseVerifier verifier(&ctx, &hooks, &provider);
+
+  const CompilationProfile gp32_prof{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
+  };
+  const CompilationProfile gp64_prof{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips3", "-mcpu=r4000", "-Wa,-g"},
+  };
+
+  auto run_collapse = [](std::vector<uint32_t> words, const CompilationProfile& prof,
+                         std::vector<Stage0Relocation> relocs = {}) {
+    if (words.size() < 2 || words[words.size() - 2] != 0x03e00008u) {
+      words.push_back(0x03e00008u);  // jr $ra
+      words.push_back(0x00000000u);  // nop
+    }
+    Stage0FunctionInput input;
+    input.profile = prof;
+    input.base_vram = 0x80020000u;
+    input.machine_words = words;
+    input.relocations = std::move(relocs);
+    std::vector<lifter::AsmItem> items;
+    EXPECT_TRUE(lifter::InvertGasAppendInsnToItems(words, &items));
+    std::vector<Stage0ResolvedJumpTable> jts;
+    std::vector<Stage0ConstantPoolEntry> cp;
+    return lifter::CollapseGasMacrosAndFlattenLines(items, input, /*word_to_label=*/{}, &jts, &cp);
+  };
+
+  // Positive 1: `hi == 0` (`addiu $2,$0,0`) + 2-word `M_LI` (`lui $3,0x1234;
+  // ori $3,$3,0x5678`) collapses to decimal `li $2,0` + `li $3,305419896` under
+  // GP32 (`mips.c:1399-1400, 1467-1468`) and round-trips bit-exactly.
+  {
+    const std::vector<uint32_t> words = {
+        0x24020000u,  // addiu $2, $0, 0
+        0x3c031234u,  // lui $3, 0x1234
+        0x34635678u,  // ori $3, $3, 0x5678
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    const auto lines = run_collapse(words, gp32_prof);
+    ASSERT_GE(lines.size(), 2u);
+    EXPECT_EQ(lines[0], "li $2,0");
+    EXPECT_EQ(lines[1], "li $3,305419896");
+
+    Stage0FunctionInput input;
+    input.profile = gp32_prof;
+    input.base_vram = 0x80020000u;
+    input.machine_words = words;
+    hooks.ApplyCompilationProfile(gp32_prof);
+    const RightInverseResult res = verifier.VerifyFinalAndGasStageRightInverse(input);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Positive 2: `lo == 0` (2-word `lui $4,0x8000; ori $4,$4,0x0001` +
+  // `addiu $5,$0,0`) and 1-word `ori $6,$0,0x9000` + `addiu $7,$0,0`.
+  {
+    const std::vector<uint32_t> words = {
+        0x3c048000u,  // lui $4, 0x8000
+        0x34840001u,  // ori $4, $4, 0x0001
+        0x24050000u,  // addiu $5, $0, 0
+        0x34069000u,  // ori $6, $0, 0x9000
+        0x24070000u,  // addiu $7, $0, 0
+    };
+    const auto lines = run_collapse(words, gp32_prof);
+    ASSERT_GE(lines.size(), 4u);
+    EXPECT_EQ(lines[0], "li $4,-2147483647");
+    EXPECT_EQ(lines[1], "li $5,0");
+    EXPECT_EQ(lines[2], "li $6,36864");
+    EXPECT_EQ(lines[3], "li $7,0");
+  }
+
+  // Negative 1: GP64 (`-mips3`) must NOT apply GP32 `mips_move_2words`
+  // collapse (`addiu $2,$0,0` stays uncollapsed).
+  {
+    const std::vector<uint32_t> words = {
+        0x24020000u,  // addiu $2, $0, 0
+        0x3c031234u,  // lui $3, 0x1234
+        0x34635678u,  // ori $3, $3, 0x5678
+    };
+    const auto lines = run_collapse(words, gp64_prof);
+    ASSERT_FALSE(lines.empty());
+    EXPECT_NE(lines[0], "li $2,0");
+  }
+
+  // Negative 2: odd-aligned pair (`$3`/`$4`) or relocated instruction must NOT
+  // collapse as a GP32 `DI` zero-half pair.
+  {
+    const std::vector<uint32_t> odd_pair = {
+        0x24030000u,  // addiu $3, $0, 0
+        0x34049000u,  // ori $4, $0, 0x9000
+    };
+    const auto odd_lines = run_collapse(odd_pair, gp32_prof);
+    ASSERT_GE(odd_lines.size(), 2u);
+    EXPECT_NE(odd_lines[0], "li $3,0");
+
+    const std::vector<uint32_t> reloc_pair = {
+        0x24020000u,  // addiu $2, $0, 0
+        0x3c031234u,  // lui $3, %hi(sym)
+        0x34635678u,  // ori $3, $3, %lo(sym)
+    };
+    const auto reloc_lines =
+        run_collapse(reloc_pair, gp32_prof,
+                     {{.word_index = 1, .kind = Stage0RelocKind::kMipsHi16, .symbol_name = "sym"},
+                      {.word_index = 2, .kind = Stage0RelocKind::kMipsLo16, .symbol_name = "sym"}});
+    ASSERT_FALSE(reloc_lines.empty());
+    EXPECT_NE(reloc_lines[0], "li $2,0");
+  }
+
+  hooks.ApplyCompilationProfile(CompilationProfile{});
+}
+
 class InvertGasMacroRoundTripCorpusTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {

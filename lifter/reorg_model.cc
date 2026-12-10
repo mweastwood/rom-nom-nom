@@ -44,17 +44,52 @@ bool ExprHasVolatileForReorg(const RtlExpr& expr) {
   return found;
 }
 
-bool ExprWritesMemOrCalls(const RtlExpr& expr) {
+bool ExprWritesMemOrCalls(const RtlExpr& expr, bool* writes_unch = nullptr) {
   bool writes = false;
-  expr.Visit([&writes](const RtlExpr& node) {
-    if (writes) {
-      return;
-    }
-    if (node.op == RtlOp::kCall || (node.IsSet() && node.SetDest().IsMem())) {
+  expr.Visit([&writes, writes_unch](const RtlExpr& node) {
+    if (node.op == RtlOp::kCall) {
       writes = true;
+    } else if (node.IsSet() && node.SetDest().IsMem()) {
+      writes = true;
+      if (writes_unch != nullptr && node.SetDest().flags.unchanging) {
+        *writes_unch = true;
+      }
     }
   });
   return writes;
+}
+
+// Mirrors `reorg.c:313-324` (`mark_referenced_resources`): classifies read
+// `MEM` operands into `memory` (non-`/u`) and `unch_memory` (`/u`).
+void ClassifyExprMemReads(const RtlExpr& expr, bool* reads_mem, bool* reads_unch) {
+  auto scan_read = [&](const RtlExpr& e) {
+    e.Visit([&](const RtlExpr& n) {
+      if (n.op == RtlOp::kMem) {
+        if (n.flags.unchanging) {
+          *reads_unch = true;
+        } else {
+          *reads_mem = true;
+        }
+      }
+    });
+  };
+  auto scan_elem = [&](const RtlExpr& el) {
+    if (el.IsSet()) {
+      if (el.SetSrc().op != RtlOp::kCall) {
+        scan_read(el.SetSrc());
+      }
+      if (el.SetDest().IsMem() && !el.SetDest().children.empty()) {
+        scan_read(el.SetDest().children[0]);
+      }
+    } else if (el.op != RtlOp::kCall && el.op != RtlOp::kClobber) {
+      scan_read(el);
+    }
+  };
+  if (expr.IsParallel()) {
+    for (const RtlExpr& ch : expr.children) scan_elem(ch);
+  } else {
+    scan_elem(expr);
+  }
 }
 
 bool IsMipsCallClobberedReg(int regno) {
@@ -91,11 +126,24 @@ bool PatternsConflictForReorg(const RtlExpr& a, const RtlExpr& b) {
   if (ExprHasVolatileForReorg(a) || ExprHasVolatileForReorg(b)) {
     return true;
   }
-  const bool a_writes_mem = ExprWritesMemOrCalls(a);
-  const bool b_writes_mem = ExprWritesMemOrCalls(b);
-  if ((a_writes_mem && (ExprHasMem(b) || b_writes_mem)) ||
-      (b_writes_mem && (ExprHasMem(a) || a_writes_mem))) {
-    return true;
+  // Mirrors `reorg.c:313-324, 541, 620-626, 715-716` (`resource_conflicts_p`):
+  // non-`/u` stores/calls set `memory`; `/u` stores set both `memory` and
+  // `unch_memory`; `/u` loads read `unch_memory` only, non-`/u` loads `memory`.
+  bool a_writes_unch = false;
+  bool b_writes_unch = false;
+  const bool a_writes_mem = ExprWritesMemOrCalls(a, &a_writes_unch);
+  const bool b_writes_mem = ExprWritesMemOrCalls(b, &b_writes_unch);
+  if (a_writes_mem || b_writes_mem) {
+    bool a_reads_mem = false, a_reads_unch = false;
+    bool b_reads_mem = false, b_reads_unch = false;
+    ClassifyExprMemReads(a, &a_reads_mem, &a_reads_unch);
+    ClassifyExprMemReads(b, &b_reads_mem, &b_reads_unch);
+    if ((a_writes_mem && (b_reads_mem || b_writes_mem)) ||
+        (b_writes_mem && (a_reads_mem || a_writes_mem)) ||
+        (a_writes_unch && (b_reads_unch || b_writes_unch)) ||
+        (b_writes_unch && (a_reads_unch || a_writes_unch))) {
+      return true;
+    }
   }
   if (ContainsCallInExpr(a) && ExprTouchesCallClobberedReg(b)) {
     return true;
@@ -241,6 +289,8 @@ bool RegSetsIntersect(const absl::btree_set<int>& a, const absl::btree_set<int>&
   return false;
 }
 
+}  // namespace
+
 // Mirrors `reorg.c:2905-2906`: backward delay-slot search marks the delay
 // bearer with `include_delayed_effects = 0`, so for a `CALL_INSN`
 // (`reorg.c:348-353, 374-462, 530-597`) neither `(call (mem ...))`'s memory
@@ -265,6 +315,8 @@ bool PatternsConflictWithDelayBearer(const RtlExpr& trial, const RtlExpr& bearer
          RegSetsIntersect(trial_writes, bearer_writes) ||
          RegSetsIntersect(trial_reads, bearer_writes);
 }
+
+namespace {
 
 bool BlockHasActiveInsn(const RtlBasicBlock& blk) {
   for (const std::string& s : blk.instructions) {
@@ -375,12 +427,10 @@ int RareDestinationScore(const RtlControlFlowGraph& cfg, size_t start_b) {
       const RtlExpr* pat = &parsed->pattern;
       if (pat->op == RtlOp::kSequence && !pat->children.empty() &&
           !pat->children[0].children.empty()) {
-        // `reorg.c:1295-1298`: stepping into `XVECEXP(PATTERN(insn), 0, 0)` on
-        // a `CALL_INSN` `SEQUENCE` walks only the detached delay-slot sub-insn
-        // chain and terminates returning 1.
-        if (pat->children[0].op == RtlOp::kCallInsn) {
-          return 1;
-        }
+        // `reorg.c:914, 923, 1295-1298`: `emit_delay_sequence` links the delay
+        // slot chain back to `NEXT_INSN (seq_insn)`, so stepping into
+        // `XVECEXP (PATTERN (insn), 0, 0)` inspects the head insn (jump/return)
+        // and continues scanning past a `CALL_INSN` `SEQUENCE`.
         pat = &pat->children[0].children[0];
       }
       if (pat->op == RtlOp::kBarrier) {
@@ -510,9 +560,15 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   if (pat.op == RtlOp::kParallel) {
     return IsEligibleMipsParallelForDelaySlot(pat, options);
   }
+  // `config/mips/mips.md:79-82, 125-138, 6441-6447`: `(const_int 0)` (`nop`)
+  // has `type="nop"`, `dslot="no"`, `length="1"` and is the sole non-`SET`,
+  // non-`PARALLEL` delay-slot-eligible pattern (`blockage` has `length="0"`).
+  if (pat.IsConstInt() && pat.IntVal() == 0) {
+    return true;
+  }
 
   // `config/mips/mips.md:79-82, 125-138`: only single-instruction `SET` patterns
-  // (plus the 1-word `PARALLEL`s checked above) with `dslot == "no"` and
+  // (plus the 1-word `PARALLEL`s and `nop` checked above) with `dslot == "no"` and
   // `length == 1` are eligible. Reject `SEQUENCE`, `CALL`, jumps/returns,
   // `USE`/`CLOBBER`/`NOTE`, unaligned/asm/unspec.
   if (!pat.IsSet() || IsAnyJumpOrReturnTopExpr(pat)) {

@@ -19,6 +19,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/mips_reg_alloc_common.h"
 #include "lifter/stack_frame_slot_classifier.h"
 
 namespace rom_nom_nom::lifter {
@@ -287,6 +288,9 @@ struct ArgScratchState {
   RegMask in_scratch = 0;
   RegMask out_spill_cand = 0;
   RegMask addr_scratch = 0;
+  RegMask loop_iv_cand = 0;
+  RegMask di_pair_even = 0;
+  bool block_has_backedge = false;
 };
 
 struct CallArgFusageContext {
@@ -371,6 +375,93 @@ struct CallArgFusageContext {
     return 0;
   }
 
+  // Recognizes basic loop induction-variable updates (`loop.c:4819-4880`
+  // `basic_induction_var`) allocated to an outgoing argument GPR `$a0..$a3`
+  // inside a back-edge block: once consumed by the loop-exit comparison
+  // (`lt/ltu/le/leu/gt/gtu/ge/geu/eq/ne` or `if_then_else`), the IV is dead on
+  // the loop exit rather than an outgoing argument (`calls.c:1886-1904, 2483`).
+  RegMask ClassifyLoopIvArgDef(const RtlExpr& pat, bool block_has_backedge) const {
+    if (profile == nullptr || is_unoptimized || !block_has_backedge || !pat.IsSet() ||
+        !pat.SetDest().IsReg() || pat.SetDest().IsArgPointerReg()) {
+      return 0;
+    }
+    const int dst_r = pat.SetDest().RegNo();
+    if (dst_r < 4 || dst_r > 7) return 0;
+    const RtlExpr& src = pat.SetSrc();
+    if ((src.op == RtlOp::kPlus || src.op == RtlOp::kMinus) && src.children.size() == 2 &&
+        src.children[0].IsReg() && !src.children[0].IsArgPointerReg() &&
+        src.children[0].RegNo() == dst_r && src.children[1].IsConstInt()) {
+      return RegMask{1} << dst_r;
+    }
+    return 0;
+  }
+
+  static bool IsLoopExitComparePattern(const RtlExpr& pat) {
+    if (!pat.IsSet()) return false;
+    if (pat.SetDest().op == RtlOp::kPc && pat.SetSrc().op == RtlOp::kIfThenElse) return true;
+    if (!pat.SetDest().IsReg()) return false;
+    switch (pat.SetSrc().op) {
+      case RtlOp::kLt:
+      case RtlOp::kLtu:
+      case RtlOp::kLe:
+      case RtlOp::kLeu:
+      case RtlOp::kGt:
+      case RtlOp::kGtu:
+      case RtlOp::kGe:
+      case RtlOp::kGeu:
+      case RtlOp::kEq:
+      case RtlOp::kNe:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // Mirrors `caller-save.c:455-463, 536-543` (`save_call_clobbered_regs` +
+  // `set_reg_live`): a genuine caller-save store `(set [sp+off] (reg r))` is
+  // never followed by a redefinition of `r` before the `CALL_INSN`, and any
+  // post-call write to `r` that is not restoring `(off, r)` from
+  // `active_call_saves` clears `hard_regs_saved[r]` / `hard_regs_need_restore[r]`.
+  void InvalidateSavedArgSlotsOnDef(RegMask def_mask, const RtlExpr& pat, bool saw_call,
+                                    absl::btree_set<uint64_t>* pending_saves,
+                                    absl::btree_set<uint64_t>* active_call_saves) const {
+    const RegMask arg_defs = def_mask & (RegMask{0xF} << 4);
+    if (arg_defs == 0) {
+      return;
+    }
+    std::optional<uint64_t> restored_key;
+    if (saw_call && !cfg.sideband.frame_pointer_needed && effective_sp_local_limit > 0 &&
+        pat.IsSet() && pat.SetDest().IsReg()) {
+      const int dst_r = pat.SetDest().RegNo();
+      int64_t off = 0;
+      if (dst_r >= 4 && dst_r <= 7 && ExtractLocalSpDisp(pat.SetSrc(), &off)) {
+        const uint64_t key = (static_cast<uint64_t>(off) << 8) | static_cast<uint64_t>(dst_r);
+        if (active_call_saves->contains(key)) {
+          restored_key = key;
+        }
+      }
+    }
+    for (auto it = pending_saves->begin(); it != pending_saves->end();) {
+      const int saved_r = static_cast<int>(*it & 0xFFu);
+      if ((arg_defs & (RegMask{1} << saved_r)) != 0) {
+        it = pending_saves->erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (saw_call) {
+      for (auto it = active_call_saves->begin(); it != active_call_saves->end();) {
+        const int saved_r = static_cast<int>(*it & 0xFFu);
+        if ((arg_defs & (RegMask{1} << saved_r)) != 0 &&
+            (!restored_key.has_value() || *restored_key != *it)) {
+          it = active_call_saves->erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+
   void StepArgElem(const HardRegElemSummary& e, const RtlPatternAndNotes& pn,
                    bool* saw_call_in_block, absl::btree_set<uint64_t>* pending_saves,
                    absl::btree_set<uint64_t>* active_call_saves, RegMask* must_valid,
@@ -383,7 +474,8 @@ struct CallArgFusageContext {
       *must_valid = 0;
       *may_explicit = 0;
       *may_unread_explicit = 0;
-      *active_scratch = {};
+      const bool keep_be = active_scratch->block_has_backedge;
+      *active_scratch = {.block_has_backedge = keep_be};
       return;
     }
     if (pn.pattern.op == RtlOp::kNote) {
@@ -393,7 +485,8 @@ struct CallArgFusageContext {
       *must_valid = 0;
       *may_explicit = 0;
       *may_unread_explicit = 0;
-      *active_scratch = {};
+      const bool keep_be = active_scratch->block_has_backedge;
+      *active_scratch = {.block_has_backedge = keep_be};
       return;
     }
     if (!is_unoptimized && !cfg.sideband.frame_pointer_needed &&
@@ -416,6 +509,22 @@ struct CallArgFusageContext {
         }
       }
     }
+    // Mirrors `config/mips/mips.h:1255-1258` (`HARD_REGNO_NREGS`) +
+    // `config/mips/mips.c:2925-2929` (`function_arg` `case DImode`): in 32-bit
+    // O32 (`!gp64`), a `DImode` value occupies an aligned GPR pair `($a0/$a1)`
+    // or `($a2/$a3)`. A subsequent single-word overwrite of the even half
+    // destroys that 64-bit value, so the stale odd half cannot survive as an
+    // independent trailing call argument register.
+    if (!gp64) {
+      for (int even_gpr : {4, 6}) {
+        const RegMask even_bit = RegMask{1} << even_gpr;
+        const RegMask odd_bit = RegMask{1} << (even_gpr + 1);
+        if ((active_scratch->di_pair_even & even_bit) != 0 && (arg_explicit_sets & even_bit) != 0 &&
+            (arg_explicit_sets & odd_bit) == 0) {
+          clobbered |= odd_bit;
+        }
+      }
+    }
     *must_valid = ((*must_valid & ~clobbered) | (arg_explicit_sets & kArgRegMask)) & kArgRegMask;
     if (profile != nullptr) {
       const RegMask read_without_set = (e.uses & kArgRegMask) & ~arg_explicit_sets;
@@ -427,23 +536,44 @@ struct CallArgFusageContext {
         const RegMask spill_st_reg = MatchProvenGprSpillStore(pn.pattern);
         const RegMask addr_only_read =
             CollectMemAddrOnlyGprArgReads(pn.pattern, gp64, fp64) & read_without_set;
+        const RegMask consumed_iv = IsLoopExitComparePattern(pn.pattern)
+                                        ? (active_scratch->loop_iv_cand & read_without_set)
+                                        : RegMask{0};
         const RegMask consumed_scratch = (active_scratch->in_scratch & read_without_set) |
-                                         (active_scratch->out_spill_cand & spill_st_reg);
+                                         (active_scratch->out_spill_cand & spill_st_reg) |
+                                         consumed_iv;
         const RegMask consumed_addr_scratch = active_scratch->addr_scratch & addr_only_read;
         *must_valid &= ~consumed_scratch;
         *may_explicit &= ~(consumed_scratch | consumed_addr_scratch);
         active_scratch->in_scratch &= ~read_without_set;
         active_scratch->out_spill_cand &= ~read_without_set;
         active_scratch->addr_scratch &= ~read_without_set;
+        active_scratch->loop_iv_cand &= ~read_without_set;
       }
     }
     active_scratch->in_scratch &= ~(clobbered | arg_explicit_sets);
     active_scratch->out_spill_cand &= ~(clobbered | arg_explicit_sets);
     active_scratch->addr_scratch &= ~(clobbered | arg_explicit_sets);
+    active_scratch->loop_iv_cand &= ~(clobbered | arg_explicit_sets);
+    if (!gp64) {
+      for (int even_gpr : {4, 6}) {
+        const RegMask pair_mask = (RegMask{1} << even_gpr) | (RegMask{1} << (even_gpr + 1));
+        if (((clobbered | arg_explicit_sets) & pair_mask) != 0) {
+          active_scratch->di_pair_even &= ~(RegMask{1} << even_gpr);
+        }
+        if ((arg_explicit_sets & pair_mask) == pair_mask) {
+          active_scratch->di_pair_even |= (RegMask{1} << even_gpr);
+        }
+      }
+    }
     active_scratch->in_scratch |=
         ClassifyReloadScratchArgDef(pn.pattern, *saw_call_in_block, *active_call_saves);
+    InvalidateSavedArgSlotsOnDef(e.defs | arg_explicit_sets, pn.pattern, *saw_call_in_block,
+                                 pending_saves, active_call_saves);
     active_scratch->out_spill_cand |= ClassifyOutSpillScratchDef(pn.pattern);
     active_scratch->addr_scratch |= ClassifyAddrScratchArgDef(pn.pattern, gp64, fp64);
+    active_scratch->loop_iv_cand |=
+        ClassifyLoopIvArgDef(pn.pattern, active_scratch->block_has_backedge);
     *may_explicit =
         ((*may_explicit & ~clobbered) | (arg_explicit_sets & kArgRegMask)) & kArgRegMask;
     *may_unread_explicit =
@@ -733,6 +863,8 @@ void PruneIntraBlockReloadScratchCallArgs(const CallArgFusageContext& ctx,
       active_out_spill_cand &= ~(read_without_set | e->defs | arg_explicit_sets);
       consumed_scratch &= ~(e->defs | arg_explicit_sets);
       active_scratch |= ctx.ClassifyReloadScratchArgDef(pn.pattern, saw_call, active_call_saves);
+      ctx.InvalidateSavedArgSlotsOnDef(e->defs | arg_explicit_sets, pn.pattern, saw_call,
+                                       &pending_saves, &active_call_saves);
       active_out_spill_cand |= ctx.ClassifyOutSpillScratchDef(pn.pattern);
     };
     for (HardRegInsnSummary& isum : res->block_summaries[b]) {
@@ -791,7 +923,11 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
       RegMask cur_valid = must_valid_in[b];
       RegMask cur_explicit = may_explicit_in[b];
       RegMask cur_unread = may_unread_in[b];
-      ArgScratchState cur_scratch;
+      ArgScratchState cur_scratch{
+          .block_has_backedge = std::any_of(ctx.cfg.rpo_blocks[b].successors.begin(),
+                                            ctx.cfg.rpo_blocks[b].successors.end(),
+                                            [b](size_t sb) { return sb <= b; }),
+      };
       RegMask ft_valid = 0;
       RegMask ft_explicit = 0;
       RegMask ft_unread = 0;
@@ -890,7 +1026,11 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
       RegMask cur_valid = must_valid_in[b];
       RegMask cur_explicit = may_explicit_in[b];
       RegMask cur_unread = may_unread_in[b];
-      ArgScratchState cur_scratch;
+      ArgScratchState cur_scratch{
+          .block_has_backedge = std::any_of(ctx.cfg.rpo_blocks[b].successors.begin(),
+                                            ctx.cfg.rpo_blocks[b].successors.end(),
+                                            [b](size_t sb) { return sb <= b; }),
+      };
       for (size_t i = 0; i < res->block_summaries[b].size(); ++i) {
         HardRegInsnSummary& isum = res->block_summaries[b][i];
         if (!isum.valid) continue;
@@ -1390,6 +1530,91 @@ void InferEntryFirstCallDeletedNoopArgMoves(const CompilationProfile* profile,
       }
     }
   }
+
+  // Mirrors `jump.c:434-465` (`noop_moves`) + `local-alloc.c:2104-2181`
+  // (`find_free_reg`): an unmodified incoming `$a0..$a3` argument kept until
+  // `B0`'s first call stays live across intervening `match_scratch` `PARALLEL`
+  // insns. Because `find_free_reg` scans call-used GPRs in ascending order, a
+  // single-reg GPR clobber `h > arg_r` after `arg_r`'s last read (with `h` or a
+  // lower clobbered scratch `c < arg_r` already used/defined before `s`, ruling
+  // out `reload`'s unused-first `order_regs_for_reload`) proves `arg_r` is live
+  // into the first call.
+  auto is_call_used_gpr = [](int r) { return (r >= 2 && r <= 15) || r == 24 || r == 25; };
+  auto has_dep_chain = [&](size_t from_idx, size_t to_idx) -> bool {
+    if (!runs_sched2) return true;
+    auto writes_mem = [](const RtlExpr& e) {
+      bool w = false;
+      e.Visit([&w](const RtlExpr& n) { w |= (n.IsSet() && n.SetDest().op == RtlOp::kMem); });
+      return w;
+    };
+    RegMask dep_regs = pre_elems[from_idx].esum->defs;
+    bool dep_mem = writes_mem(pre_elems[from_idx].pn->pattern);
+    for (size_t k = from_idx + 1; k <= to_idx; ++k) {
+      bool mem_hit = false;
+      if (dep_mem) {
+        pre_elems[k].pn->pattern.Visit([&mem_hit](const RtlExpr& n) { mem_hit |= n.IsMem(); });
+      }
+      if (((pre_elems[k].esum->uses | pre_elems[k].esum->defs) & dep_regs) != 0 || mem_hit) {
+        if (k == to_idx) return true;
+        dep_regs |= pre_elems[k].esum->defs;
+        dep_mem |= writes_mem(pre_elems[k].pn->pattern);
+      }
+    }
+    return false;
+  };
+  RegMask touched = 0;
+  std::vector<RegMask> touched_before(pre_elems.size(), 0);
+  for (size_t k = 0; k < pre_elems.size(); ++k) {
+    touched_before[k] = touched;
+    touched |= pre_elems[k].esum->uses | pre_elems[k].esum->explicit_sets;
+  }
+  for (int arg_r = 4; arg_r <= 7; ++arg_r) {
+    const RegMask arg_bit = RegMask{1} << arg_r;
+    const RegMask supplied = arg_gpr_live_into_call | arg_gpr_saved_in_callee_reg |
+                             arg_word_occupied_by_fpr | first_call_elem->arg_fusage_uses;
+    const RegMask lower_mask = ((RegMask{1} << arg_r) - 1) & ~((RegMask{1} << 4) - 1);
+    if ((supplied & arg_bit) != 0 || (supplied & lower_mask) != lower_mask) continue;
+    int last_read = -1;
+    bool defined = false;
+    for (size_t k = 0; k < pre_elems.size(); ++k) {
+      if ((pre_elems[k].esum->defs & arg_bit) != 0) {
+        defined = true;
+        break;
+      }
+      if ((pre_elems[k].esum->uses & arg_bit) != 0) last_read = static_cast<int>(k);
+    }
+    if (defined || last_read < 0) continue;
+    for (size_t s = static_cast<size_t>(last_read) + 1; s < pre_elems.size(); ++s) {
+      const RtlExpr& pat = pre_elems[s].pn->pattern;
+      if (pre_elems[s].esum->is_call || pre_elems[s].esum->is_note_or_pseudo ||
+          !IsMipsMatchScratchParallel(pat) || !has_dep_chain(static_cast<size_t>(last_read), s)) {
+        continue;
+      }
+      bool clobbers_higher = false, has_used_anchor = false;
+      for (const RtlExpr& ch : pat.children) {
+        if (ch.op != RtlOp::kClobber || ch.children.empty() || !ch.children[0].IsHardReg()) {
+          continue;
+        }
+        const int cr = ch.children[0].RegNo();
+        if (!is_call_used_gpr(cr) ||
+            MipsHardRegNregs(cr, ch.children[0].mode, res->gp64, res->fp64) != 1) {
+          continue;
+        }
+        const bool was_used = (touched_before[s] & (RegMask{1} << cr)) != 0;
+        if (cr > arg_r) {
+          clobbers_higher = true;
+          has_used_anchor |= was_used;
+        } else if (cr < arg_r) {
+          has_used_anchor |= was_used;
+        }
+      }
+      if (clobbers_higher && has_used_anchor) {
+        first_call_elem->arg_fusage_uses |= arg_bit;
+        first_call_elem->uses |= arg_bit;
+        break;
+      }
+    }
+  }
 }
 
 void RefineCallArgumentFusageAcrossCfg(
@@ -1738,6 +1963,7 @@ RegMask SummarizeCfgBlocksForHardRegDataflow(
         res->can_exit[b] && !ends_with_ret_insn && res->has_epilogue_delay;
 
     RegMask pending_arg_defs = 0;
+    RegMask pending_di_pair_even = 0;
     res->block_summaries[b].resize(blk.instructions.size());
     (*top_level_blocks)[b].resize(blk.instructions.size());
     for (size_t i = 0; i < blk.instructions.size(); ++i) {
@@ -1770,19 +1996,19 @@ RegMask SummarizeCfgBlocksForHardRegDataflow(
               (isum.seq_head_wrap.op == RtlOp::kJumpInsn && isum.seq_head_wrap.flags.unchanging &&
                isum.seq_slot_wrap.flags.in_struct && i + 1 == blk.instructions.size());
           if (isum.is_call_seq) {
-            isum.slot =
-                SummarizeHardRegSingleElem(isum.slot_pn, /*force_call=*/false, res->gp64, res->fp64,
-                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
-            isum.head =
-                SummarizeHardRegSingleElem(isum.head_pn, /*force_call=*/true, res->gp64, res->fp64,
-                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
+            isum.slot = SummarizeHardRegSingleElem(isum.slot_pn, /*force_call=*/false, res->gp64,
+                                                   res->fp64, is_unoptimized, jt_table_labels,
+                                                   &pending_arg_defs, &pending_di_pair_even);
+            isum.head = SummarizeHardRegSingleElem(isum.head_pn, /*force_call=*/true, res->gp64,
+                                                   res->fp64, is_unoptimized, jt_table_labels,
+                                                   &pending_arg_defs, &pending_di_pair_even);
           } else {
-            isum.head =
-                SummarizeHardRegSingleElem(isum.head_pn, /*force_call=*/false, res->gp64, res->fp64,
-                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
-            isum.slot =
-                SummarizeHardRegSingleElem(isum.slot_pn, /*force_call=*/false, res->gp64, res->fp64,
-                                           is_unoptimized, jt_table_labels, &pending_arg_defs);
+            isum.head = SummarizeHardRegSingleElem(isum.head_pn, /*force_call=*/false, res->gp64,
+                                                   res->fp64, is_unoptimized, jt_table_labels,
+                                                   &pending_arg_defs, &pending_di_pair_even);
+            isum.slot = SummarizeHardRegSingleElem(isum.slot_pn, /*force_call=*/false, res->gp64,
+                                                   res->fp64, is_unoptimized, jt_table_labels,
+                                                   &pending_arg_defs, &pending_di_pair_even);
           }
           any_integrated_ret |= isum.head.integrated_ret_regs | isum.slot.integrated_ret_regs;
           (*top_level_blocks)[b][i] = isum.top_pn;
@@ -1794,9 +2020,9 @@ RegMask SummarizeCfgBlocksForHardRegDataflow(
         isum.top_pn.has_explicit_call_fusage = true;
         isum.top_pn.call_fusage = src_rinsn->call_fusage;
       }
-      isum.single =
-          SummarizeHardRegSingleElem(isum.top_pn, /*force_call=*/false, res->gp64, res->fp64,
-                                     is_unoptimized, jt_table_labels, &pending_arg_defs);
+      isum.single = SummarizeHardRegSingleElem(isum.top_pn, /*force_call=*/false, res->gp64,
+                                               res->fp64, is_unoptimized, jt_table_labels,
+                                               &pending_arg_defs, &pending_di_pair_even);
       any_integrated_ret |= isum.single.integrated_ret_regs;
       (*top_level_blocks)[b][i] = isum.top_pn;
     }
@@ -2184,6 +2410,120 @@ RegMask InferStage0ExitReturnRegisterMask(const RtlControlFlowGraph& cfg, bool i
   return inferred;
 }
 
+// Computes per-instruction suppressed-use masks in `B0` for MIPS prologue
+// callee-saved register save stores emitted by `mips_expand_prologue` ->
+// `save_restore_insns(TRUE, ...)` (`config/mips/mips.c:4587-4820, 5022-5053`).
+// Because `toplev.c:2983` (`flow_analysis`) computes `basic_block_live_at_start`
+// BEFORE `toplev.c:3103` (`thread_prologue_and_epilogue_insns`), prologue saves
+// never mark saved registers live at entry of `B0` (which `reorg.c:2193-2208,
+// 2512-2664` reads when `find_basic_block` walks back past a fallthrough into
+// `B0`).
+std::vector<std::pair<RegMask, RegMask>> ComputeB0PrologueSaveSuppressedUsesFromSummaries(
+    const std::vector<HardRegInsnSummary>& b0_sums, bool gp64, bool fp64) {
+  std::vector<std::pair<RegMask, RegMask>> suppressed;
+  if (b0_sums.empty()) return suppressed;
+  suppressed.assign(b0_sums.size(), {0, 0});
+
+  bool saw_sp_dec = false;
+  int64_t b0_tsize = 0;
+  bool large_frame_base_live = false;
+  RegMask defined_in_b0 = 0;
+  RegMask saved_in_b0 = 0;
+
+  auto is_sp_alloc = [&](const RtlExpr& pat, int64_t* out_tsize) -> bool {
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != 29) return false;
+    const RtlExpr& src = pat.SetSrc();
+    if (src.children.size() != 2 || !src.children[0].IsHardReg() || src.children[0].RegNo() != 29) {
+      return false;
+    }
+    if (src.op == RtlOp::kMinus) {
+      if (src.children[1].IsConstInt() && src.children[1].int_val > 0) {
+        *out_tsize = src.children[1].int_val;
+        return true;
+      }
+      if (src.children[1].IsHardReg()) {
+        *out_tsize = 0;  // Large-frame `tsize > 32767` (`config/mips/mips.c:5029-5041`).
+        return true;
+      }
+    } else if (src.op == RtlOp::kPlus && src.children[1].IsConstInt() &&
+               src.children[1].int_val < 0) {
+      *out_tsize = -src.children[1].int_val;
+      return true;
+    }
+    return false;
+  };
+  auto is_large_frame_base_setup = [](const RtlExpr& pat) -> bool {
+    // `config/mips/mips.c:4639-4667, 4750-4778`: `MIPS_TEMP2_REGNUM` (13)
+    // initialized as `large_reg + sp` or `tmp + sp`.
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != 13) return false;
+    const RtlExpr& src = pat.SetSrc();
+    return src.op == RtlOp::kPlus && src.children.size() == 2 &&
+           ((src.children[0].IsHardReg() && src.children[0].RegNo() == 29) ||
+            (src.children[1].IsHardReg() && src.children[1].RegNo() == 29));
+  };
+  auto check_elem = [&](const RtlPatternAndNotes& pn, const HardRegElemSummary& esum,
+                        RegMask* out_suppressed) -> bool {
+    if (esum.is_call) return false;
+    const RtlExpr& pat = pn.pattern;
+    if (!saw_sp_dec) {
+      int64_t tsize = 0;
+      if (is_sp_alloc(pat, &tsize)) {
+        saw_sp_dec = true;
+        b0_tsize = tsize;
+      }
+      defined_in_b0 |= esum.defs;
+      return true;
+    }
+    if (is_large_frame_base_setup(pat)) {
+      large_frame_base_live = true;
+      defined_in_b0 |= esum.defs;
+      return true;
+    }
+    if (pat.IsSet() && pat.SetDest().IsMem() && pat.SetDest().children.size() == 1 &&
+        !pat.SetDest().flags.volatil && !pat.SetDest().flags.in_struct &&
+        !pat.SetDest().flags.unchanging && pat.SetSrc().IsHardReg()) {
+      const int sr = pat.SetSrc().RegNo();
+      const bool is_saveable_reg = IsCalleeSavedMipsReg(sr) || sr == 31;
+      const auto sp_off = ExtractStackBaseOffset(pat.SetDest().children[0], 29);
+      const bool sp_addr_ok =
+          sp_off.has_value() && *sp_off >= 0 && (b0_tsize <= 0 || *sp_off < b0_tsize);
+      const bool large_addr_ok = large_frame_base_live &&
+                                 ExtractStackBaseOffset(pat.SetDest().children[0], 13).has_value();
+      if (is_saveable_reg && (sp_addr_ok || large_addr_ok) &&
+          !HasRegNote(pn.reg_notes, RtlMachineMode::kRegDead, sr)) {
+        const RegMask rm = HardRegBitMask(sr, pat.SetSrc().mode, gp64, fp64);
+        if ((defined_in_b0 & rm) == 0 && (saved_in_b0 & rm) == 0) {
+          *out_suppressed |= rm;
+          saved_in_b0 |= rm;
+        }
+      }
+    }
+    if ((esum.defs & (RegMask{1} << 13)) != 0) large_frame_base_live = false;
+    defined_in_b0 |= esum.defs;
+    return true;
+  };
+
+  for (size_t i = 0; i < b0_sums.size(); ++i) {
+    const HardRegInsnSummary& isum = b0_sums[i];
+    if (!isum.valid) continue;
+    if (isum.is_sequence) {
+      if (isum.is_call_seq) {
+        // Delay slot executes before the call transfers control.
+        check_elem(isum.slot_pn, isum.slot, &suppressed[i].second);
+        break;
+      }
+      if (!check_elem(isum.head_pn, isum.head, &suppressed[i].first)) break;
+      if (isum.seq_slot_wrap.flags.in_struct ||
+          !check_elem(isum.slot_pn, isum.slot, &suppressed[i].second)) {
+        break;
+      }
+    } else if (!check_elem(isum.top_pn, isum.single, &suppressed[i].first)) {
+      break;
+    }
+  }
+  return suppressed;
+}
+
 // Phase 3 of `RunHardRegDataflow`: solves the backward liveness fixed point
 // across `cfg` (including `reorg.c:2699-2748` `mark_target_live_regs` markers
 // when `dbr_post_simple_markers` is true).
@@ -2192,6 +2532,10 @@ void SolveBackwardHardRegLivenessFixpoint(const RtlControlFlowGraph& cfg,
                                           HardRegDataflowResult* res) {
   const size_t n_blocks = cfg.rpo_blocks.size();
   const std::vector<RegMask> may_ret_def_exit = ComputeMayRetDefExit(cfg, *res, kRetCandMask);
+  const std::vector<std::pair<RegMask, RegMask>> b0_prologue_suppressed =
+      res->block_summaries.empty() ? std::vector<std::pair<RegMask, RegMask>>{}
+                                   : ComputeB0PrologueSaveSuppressedUsesFromSummaries(
+                                         res->block_summaries[0], res->gp64, res->fp64);
   auto exit_live_for_block = [&](size_t b) -> RegMask {
     if (!res->can_exit[b]) return 0;
     const RegMask base_exit_live = (res->live_at_exit & ~kRetCandMask) |
@@ -2212,13 +2556,19 @@ void SolveBackwardHardRegLivenessFixpoint(const RtlControlFlowGraph& cfg,
     return !succs.empty() &&
            std::all_of(succs.begin(), succs.end(), [b](size_t s) { return s == b + 1; });
   };
-  auto backward_transfer = [&](const HardRegInsnSummary& isum, size_t b,
+  auto backward_transfer = [&](const HardRegInsnSummary& isum, size_t b, size_t i,
                                RegMask after_live) -> RegMask {
     if (!isum.valid) return after_live;
+    const RegMask suppress_head =
+        (b == 0 && i < b0_prologue_suppressed.size()) ? b0_prologue_suppressed[i].first : 0;
+    const RegMask suppress_slot =
+        (b == 0 && i < b0_prologue_suppressed.size()) ? b0_prologue_suppressed[i].second : 0;
     if (isum.is_sequence) {
+      const RegMask head_uses = isum.head.uses & ~suppress_head;
+      const RegMask slot_uses = isum.slot.uses & ~suppress_slot;
       if (isum.is_call_seq) {
-        const RegMask before_call = (after_live & ~isum.head.defs) | isum.head.uses;
-        return (before_call & ~isum.slot.defs) | isum.slot.uses;
+        const RegMask before_call = (after_live & ~isum.head.defs) | head_uses;
+        return (before_call & ~isum.slot.defs) | slot_uses;
       }
       if (isum.is_annulled_target_seq && has_fallthrough_edge(b)) {
         RegMask taken_live = exit_live_for_block(b);
@@ -2228,13 +2578,13 @@ void SolveBackwardHardRegLivenessFixpoint(const RtlControlFlowGraph& cfg,
           }
         }
         const RegMask before_slot =
-            ((taken_live & ~isum.slot.defs) | isum.slot.uses) | res->live_in[b + 1];
-        return (before_slot & ~isum.head.defs) | isum.head.uses;
+            ((taken_live & ~isum.slot.defs) | slot_uses) | res->live_in[b + 1];
+        return (before_slot & ~isum.head.defs) | head_uses;
       }
-      const RegMask before_slot = (after_live & ~isum.slot.defs) | isum.slot.uses;
-      return (before_slot & ~isum.head.defs) | isum.head.uses;
+      const RegMask before_slot = (after_live & ~isum.slot.defs) | slot_uses;
+      return (before_slot & ~isum.head.defs) | head_uses;
     }
-    return (after_live & ~isum.single.defs) | isum.single.uses;
+    return (after_live & ~isum.single.defs) | (isum.single.uses & ~suppress_head);
   };
 
   bool changed_bwd = true;
@@ -2259,45 +2609,129 @@ void SolveBackwardHardRegLivenessFixpoint(const RtlControlFlowGraph& cfg,
                 (isum.single.uses & ~res->block_summaries[b][i + 1].slot.defs);
           continue;
         }
-        cur = backward_transfer(isum, b, cur);
+        cur = backward_transfer(isum, b, i, cur);
       }
-      if (dbr_post_simple_markers && cfg.rpo_blocks[b].successors.size() >= 2 &&
-          res->block_summaries[b].size() >= 2) {
-        std::vector<const HardRegInsnSummary*> active_insns;
-        active_insns.reserve(res->block_summaries[b].size());
-        for (const HardRegInsnSummary& s : res->block_summaries[b]) {
-          if (s.valid && (s.is_sequence || !s.single.is_note_or_pseudo)) {
-            active_insns.push_back(&s);
-          }
-        }
-        if (active_insns.size() >= 2) {
-          const HardRegInsnSummary* last_active = active_insns.back();
-          if (last_active->is_sequence && !last_active->is_call_seq &&
-              !last_active->is_annulled_target_seq && !last_active->seq_slot_wrap.flags.in_struct &&
-              last_active->slot.explicit_sets != 0) {
-            // `reorg.c:2699-2748` (`mark_target_live_regs`): a non-annulled
-            // conditional `SEQUENCE` slot set with no prefix redefinition stays
-            // live in `res->regs`.
-            bool no_prefix_seq_or_redef =
-                (last_active->head.uses & last_active->slot.explicit_sets) == 0;
-            for (size_t ai = active_insns.size() - 1; ai > 0 && no_prefix_seq_or_redef; --ai) {
-              const HardRegInsnSummary* prefix = active_insns[ai - 1];
-              if (prefix->is_sequence ||
-                  (prefix->single.defs & last_active->slot.explicit_sets) != 0) {
-                no_prefix_seq_or_redef = false;
-              }
-            }
-            if (no_prefix_seq_or_redef) {
-              cur |= last_active->slot.explicit_sets;
-            }
-          }
-        }
+      if (b == 0 && cfg.sideband.frame_pointer_needed) {
+        // `reload1.c:1948`: `HARD_FRAME_POINTER_REGNUM` is marked live in
+        // `basic_block_live_at_start` for every block when `frame_pointer_needed`.
+        cur |= (RegMask{1} << 30);
       }
       cur &= ~RegMask{1};
       if (cur != res->live_in[b]) {
         res->live_in[b] = cur;
         changed_bwd = true;
       }
+    }
+  }
+
+  if (dbr_post_simple_markers) {
+    // `reorg.c:2681-2780` (`mark_target_live_regs`): a non-annulled `SEQUENCE`
+    // whose jump breaks the forward scan (`reorg.c:2725-2740`, i.e., a
+    // conditional branch or `(parallel [(return) ...])` whose `GET_CODE` is
+    // `PARALLEL` rather than `RETURN`) and whose slot was moved forward by
+    // `fill_simple_delay_slots` leaves an `update_block` `(use (insn slot))`
+    // marker (`reorg.c:2245, 2704-2705`) that sets `slot.explicit_sets` in
+    // `res->regs`. A register in `slot.explicit_sets` stays set unless a
+    // subsequent active prefix insn clears it via `scratch = set.regs &
+    // ~needed.regs` (`reorg.c:2745-2747`); if the final prefix insn defines a
+    // reg that `slot` reads and writes, `reorg.c:2922-2924` guarantees the
+    // marker sits immediately before the breaking jump with no later active
+    // insn to clear it. Forward scanning breaks at conditional/parallel-return
+    // jumps, so these marker bits propagate backward only across
+    // single-successor fallthrough or unconditional-jump chains.
+    std::vector<RegMask> marker_live(n_blocks, 0);
+    std::vector<RegMask> marker_needed(n_blocks, 0);
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (res->block_summaries[b].size() < 2) {
+        continue;
+      }
+      std::vector<const HardRegInsnSummary*> active_insns;
+      active_insns.reserve(res->block_summaries[b].size());
+      for (const HardRegInsnSummary& s : res->block_summaries[b]) {
+        if (s.valid && (s.is_sequence || !s.single.is_note_or_pseudo)) {
+          active_insns.push_back(&s);
+        }
+      }
+      if (active_insns.size() < 2) {
+        continue;
+      }
+      const HardRegInsnSummary* last_active = active_insns.back();
+      const bool is_breaking_jump_seq =
+          cfg.rpo_blocks[b].successors.size() >= 2 ||
+          (cfg.rpo_blocks[b].successors.empty() && last_active->head_pn.pattern.IsParallel() &&
+           IsReturnJumpPattern(last_active->head_pn.pattern));
+      if (!is_breaking_jump_seq || !last_active->is_sequence || last_active->is_call_seq ||
+          last_active->is_annulled_target_seq || last_active->seq_slot_wrap.flags.in_struct ||
+          last_active->slot.explicit_sets == 0) {
+        continue;
+      }
+      bool has_prefix_seq = false;
+      RegMask prefix_defs = 0;
+      RegMask prefix_uses = 0;
+      for (size_t ai = 0; ai + 1 < active_insns.size(); ++ai) {
+        const HardRegInsnSummary* prefix = active_insns[ai];
+        if (prefix->is_sequence) {
+          has_prefix_seq = true;
+          break;
+        }
+        prefix_defs |= prefix->single.defs;
+        prefix_uses |= prefix->single.uses;
+      }
+      if (has_prefix_seq) {
+        continue;
+      }
+      const HardRegInsnSummary* last_prefix = active_insns[active_insns.size() - 2];
+      const bool marker_immediately_before_jump =
+          (last_prefix->single.defs & last_active->slot.uses & last_active->slot.explicit_sets) !=
+          0;
+      const RegMask killed_by_prefix =
+          marker_immediately_before_jump ? 0 : (prefix_defs & ~prefix_uses);
+      const RegMask surviving =
+          (last_active->slot.explicit_sets & ~last_active->head.uses) & ~killed_by_prefix;
+      marker_live[b] = surviving & ~RegMask{1};
+      marker_needed[b] = marker_live[b] & prefix_uses;
+    }
+
+    bool changed_marker = true;
+    while (changed_marker) {
+      changed_marker = false;
+      for (size_t rev = n_blocks; rev > 0; --rev) {
+        const size_t b = rev - 1;
+        if (cfg.rpo_blocks[b].successors.size() != 1 ||
+            !cfg.rpo_blocks[b].addr_vec_targets.empty()) {
+          continue;
+        }
+        const size_t succ = cfg.rpo_blocks[b].successors[0];
+        if (succ >= n_blocks || marker_live[succ] == 0) {
+          continue;
+        }
+        RegMask b_defs = 0;
+        RegMask b_uses = 0;
+        for (const HardRegInsnSummary& s : res->block_summaries[b]) {
+          if (!s.valid) {
+            continue;
+          }
+          if (s.is_sequence) {
+            b_defs |= s.head.defs | s.slot.defs;
+            b_uses |= s.head.uses | s.slot.uses;
+          } else if (!s.single.is_note_or_pseudo) {
+            b_defs |= s.single.defs;
+            b_uses |= s.single.uses;
+          }
+        }
+        const RegMask prop = marker_live[succ] & ~((b_defs & ~b_uses) & ~marker_needed[succ]);
+        const RegMask next_live = marker_live[b] | prop;
+        const RegMask next_needed = marker_needed[b] | (prop & (marker_needed[succ] | b_uses));
+        if (next_live != marker_live[b] || next_needed != marker_needed[b]) {
+          marker_live[b] = next_live;
+          marker_needed[b] = next_needed;
+          changed_marker = true;
+        }
+      }
+    }
+
+    for (size_t b = 0; b < n_blocks; ++b) {
+      res->live_in[b] |= (marker_live[b] & ~RegMask{1});
     }
   }
 }
@@ -2728,7 +3162,8 @@ void AnalyzeHardRegPatternAst(const RtlExpr& pat, bool gp64, bool fp64, HardRegE
 HardRegElemSummary SummarizeHardRegSingleElem(const RtlPatternAndNotes& pn, bool force_call,
                                               bool gp64, bool fp64, bool is_unoptimized,
                                               const absl::btree_set<std::string>& jt_table_labels,
-                                              HardRegMask* pending_arg_defs) {
+                                              HardRegMask* pending_arg_defs,
+                                              HardRegMask* pending_di_pair_even) {
   HardRegElemSummary s;
   s.use_modes.fill(RtlMachineMode::kSi);
   s.def_modes.fill(RtlMachineMode::kSi);
@@ -2748,6 +3183,20 @@ HardRegElemSummary SummarizeHardRegSingleElem(const RtlPatternAndNotes& pn, bool
   }
   if (!is_no_conflict_libcall_clobber) {
     AnalyzeHardRegPatternAst(pat, gp64, fp64, &s);
+    // Mirrors `flow.c:2093-2136` (`mark_set_1`): a `PARALLEL` `SET` arm already
+    // marked `REG_UNUSED` (e.g., the discarded arm of `divmodsi4`,
+    // `config/mips/mips.md:1285-1369`) is dead after the insn and never feeds a
+    // function return value or outgoing call argument (unlike single-`SET`
+    // delay-slot `update_block` markers whose `explicit_sets` are tracked by
+    // `dbr_post_simple_markers`).
+    if (pat.IsParallel()) {
+      for (const RtlRegNote& note : pn.reg_notes) {
+        if (note.kind == RtlMachineMode::kRegUnused && note.datum.IsHardReg() &&
+            !note.datum.IsArgPointerReg()) {
+          s.explicit_sets &= ~HardRegBitMask(note.datum.RegNo(), note.datum.mode, gp64, fp64);
+        }
+      }
+    }
   }
 
   if (s.is_call) {
@@ -2771,9 +3220,11 @@ HardRegElemSummary SummarizeHardRegSingleElem(const RtlPatternAndNotes& pn, bool
     }
     s.defs |= kCallClobberedMask;
     *pending_arg_defs = 0;
+    if (pending_di_pair_even != nullptr) *pending_di_pair_even = 0;
   } else if (pat.op != RtlOp::kNote) {
     if (is_unoptimized && (s.defs & ((RegMask{1} << 29) | (RegMask{1} << 30))) != 0) {
       *pending_arg_defs = 0;
+      if (pending_di_pair_even != nullptr) *pending_di_pair_even = 0;
     } else {
       const bool is_jt_base_set = PatternSrcContainsAnyLabelRef(pat, jt_table_labels);
       const RegMask arg_explicit_sets = is_jt_base_set ? RegMask{0} : s.explicit_sets;
@@ -2786,6 +3237,26 @@ HardRegElemSummary SummarizeHardRegSingleElem(const RtlPatternAndNotes& pn, bool
           if ((arg_explicit_sets & (RegMask{1} << even_fpr)) != 0 &&
               (arg_explicit_sets & (RegMask{1} << (even_fpr + 1))) == 0) {
             *pending_arg_defs &= ~(RegMask{1} << (even_fpr + 1));
+          }
+        }
+      }
+      if (!gp64 && pending_di_pair_even != nullptr) {
+        // Mirrors `config/mips/mips.h:1255-1258` + `config/mips/mips.c:2925-2929`:
+        // overwriting the even half of a 32-bit `DImode` GPR pair destroys the
+        // stale odd half.
+        for (int even_gpr : {4, 6}) {
+          const RegMask even_bit = RegMask{1} << even_gpr;
+          const RegMask odd_bit = RegMask{1} << (even_gpr + 1);
+          const RegMask pair_mask = even_bit | odd_bit;
+          if ((*pending_di_pair_even & even_bit) != 0 && (arg_explicit_sets & even_bit) != 0 &&
+              (arg_explicit_sets & odd_bit) == 0) {
+            *pending_arg_defs &= ~odd_bit;
+          }
+          if (((s.defs | arg_explicit_sets) & pair_mask) != 0) {
+            *pending_di_pair_even &= ~even_bit;
+          }
+          if ((arg_explicit_sets & pair_mask) == pair_mask) {
+            *pending_di_pair_even |= even_bit;
           }
         }
       }
@@ -2830,10 +3301,36 @@ bool MarkExitReachingReturnSetsInExpr(RtlExpr* pat, HardRegMask needed_ret, bool
 bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& esum,
                               HardRegMask live_after, HardRegMask fixed_mask, bool gp64, bool fp64,
                               bool in_delay_slot, HardRegMask call_arg_need_after,
-                              bool force_reverse_clobbers) {
+                              bool force_reverse_clobbers, bool runs_sched2) {
   if (esum.is_call || esum.is_note_or_pseudo) return false;
   bool changed = false;
-  const RegMask dead_mask = esum.uses & ~esum.defs & ~live_after & ~fixed_mask;
+  // Mirrors `flow.c:2506-2515` + `reload1.c:2309-2326`: a multi-`SET`
+  // `PARALLEL` (e.g., `divmodsi4`, `config/mips/mips.md:1285-1369`) can reuse
+  // a dying input hard reg for its `REG_UNUSED` output arm because the unused
+  // arm was a distinct fresh pseudo before `alter_reg`; do not let a
+  // `REG_UNUSED`-only write suppress `REG_DEAD` on that dying input.
+  RegMask unused_only_defs = 0;
+  if (pn->pattern.IsParallel()) {
+    RegMask live_arm_defs = 0;
+    RegMask unused_arm_defs = 0;
+    for (const RtlExpr& ch : pn->pattern.children) {
+      if (ch.IsSet() && ch.SetDest().IsHardReg() && !ch.SetDest().IsArgPointerReg()) {
+        const int dr = ch.SetDest().RegNo();
+        const RegMask dm = HardRegBitMask(dr, ch.SetDest().mode, gp64, fp64);
+        if (HasRegNote(pn->reg_notes, RtlMachineMode::kRegUnused, dr)) {
+          unused_arm_defs |= dm;
+        } else {
+          live_arm_defs |= dm;
+        }
+      } else if (ch.op == RtlOp::kClobber && !ch.children.empty() && ch.children[0].IsHardReg() &&
+                 !ch.children[0].IsArgPointerReg()) {
+        live_arm_defs |= HardRegBitMask(ch.children[0].RegNo(), ch.children[0].mode, gp64, fp64);
+      }
+    }
+    unused_only_defs = unused_arm_defs & ~live_arm_defs;
+  }
+  const RegMask dead_mask =
+      esum.uses & ~(esum.defs & ~unused_only_defs) & ~live_after & ~fixed_mask;
   const RegMask unused_mask = esum.defs & ~live_after & ~fixed_mask;
   auto is_two_word_use_partially_overwritten_dead = [&](int r) -> bool {
     if ((esum.uses & ~fixed_mask & (RegMask{1} << r)) == 0) return false;
@@ -2848,6 +3345,33 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
     }
     return true;
   };
+  // Checks whether `pn->pattern` writes a standalone 1-word hard register
+  // `target_r` (not a `(subreg ... (reg:DI/DF r) ...)` partial write of the
+  // same multi-word pseudo), so under `!runs_sched2` (`flow.c:2510-2534` +
+  // `reload1.c:2309-2326` `alter_reg`) a dying 2-word input pseudo whose low
+  // word `r + 1` is overwritten retains its full wide `(REG_DEAD (reg:DI/DF r))`.
+  auto has_distinct_single_word_set_dest = [&](int target_r) -> bool {
+    auto check_arm = [&](const RtlExpr& arm) -> bool {
+      if (!arm.IsSet() || !arm.SetDest().IsHardReg() || arm.SetDest().IsArgPointerReg()) {
+        return false;
+      }
+      return arm.SetDest().RegNo() == target_r &&
+             MipsHardRegNregs(target_r, arm.SetDest().mode, gp64, fp64) == 1;
+    };
+    if (pn->pattern.IsParallel()) {
+      for (const RtlExpr& ch : pn->pattern.children) {
+        if (check_arm(ch)) return true;
+      }
+      return false;
+    }
+    return check_arm(pn->pattern);
+  };
+  auto is_pre_sched2_two_word_lo_overwritten_dead = [&](int r, RtlMachineMode mode) -> bool {
+    return !runs_sched2 && MipsHardRegNregs(r, mode, gp64, fp64) == 2 &&
+           r + 1 < kMipsFirstPseudoRegister && (esum.defs & (RegMask{1} << (r + 1))) != 0 &&
+           (esum.defs & (RegMask{1} << r)) == 0 && (live_after & (RegMask{1} << r)) == 0 &&
+           has_distinct_single_word_set_dest(r + 1);
+  };
   if (in_delay_slot) {
     // `reorg.c:915-920` (`emit_delay_sequence`): `REG_DEAD` notes on delay-slot
     // instructions carry `(const_int 0)` (`const0_rtx`).
@@ -2856,7 +3380,9 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
       if ((dead_mask & (RegMask{1} << r)) != 0) {
         ++expected_dead_count;
         const RtlMachineMode mode = esum.use_modes[r];
-        r += all_words_dead(r, mode) ? MipsHardRegNregs(r, mode, gp64, fp64) : 1;
+        const bool emit_wide =
+            all_words_dead(r, mode) || is_pre_sched2_two_word_lo_overwritten_dead(r, mode);
+        r += emit_wide ? MipsHardRegNregs(r, mode, gp64, fp64) : 1;
       } else if (is_two_word_use_partially_overwritten_dead(r)) {
         ++expected_dead_count;
         r += 2;
@@ -2879,13 +3405,16 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
       if ((dead_mask & (RegMask{1} << r)) != 0) {
         const RtlMachineMode mode = esum.use_modes[r];
         const bool full_dead = all_words_dead(r, mode);
-        // `flow.c:2527-2553` / `sched.c:2885-2906`: full wide `REG_DEAD` when
-        // all words die, else per-word `reg_raw_mode` partial `REG_DEAD` notes.
+        const bool emit_wide = full_dead || is_pre_sched2_two_word_lo_overwritten_dead(r, mode);
+        // `flow.c:2510-2553` + `reload1.c:2309-2326` / `sched.c:2872-2907`:
+        // full wide `REG_DEAD` when all words die (or under `!runs_sched2` when
+        // a distinct single-word dest overwrites word `r + 1`), else per-word
+        // `reg_raw_mode` partial `REG_DEAD` notes.
         const RtlMachineMode note_mode =
-            full_dead ? mode
+            emit_wide ? mode
                       : ((r < 32) ? (gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi)
                                   : (fp64 ? RtlMachineMode::kDf : RtlMachineMode::kSf));
-        const std::string& raw_mode = full_dead ? esum.use_raw_modes[r] : std::string();
+        const std::string& raw_mode = emit_wide ? esum.use_raw_modes[r] : std::string();
         if (!HasRegNote(pn->reg_notes, RtlMachineMode::kRegDead, r)) {
           pn->reg_notes.push_back(RtlRegNote{
               .kind = RtlMachineMode::kRegDead,
@@ -2894,7 +3423,7 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
           });
           changed = true;
         }
-        r += full_dead ? MipsHardRegNregs(r, mode, gp64, fp64) : 1;
+        r += emit_wide ? MipsHardRegNregs(r, mode, gp64, fp64) : 1;
       } else if (is_two_word_use_partially_overwritten_dead(r)) {
         const RtlMachineMode mode = esum.use_modes[r];
         if (!HasRegNote(pn->reg_notes, RtlMachineMode::kRegDead, r)) {
@@ -3259,6 +3788,44 @@ std::vector<std::vector<int>> ComputePostReloadHardRegLiveIn(const RtlControlFlo
     }
   }
   return out;
+}
+
+std::vector<std::pair<HardRegMask, HardRegMask>> ComputeB0PrologueSaveSuppressedUses(
+    const RtlControlFlowGraph& cfg, bool gp64, bool fp64) {
+  if (cfg.rpo_blocks.empty()) {
+    return {};
+  }
+  const RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+  std::vector<HardRegInsnSummary> b0_sums(b0.instructions.size());
+  for (size_t i = 0; i < b0.instructions.size(); ++i) {
+    auto pn = ParsePatternAndNotes(b0.instructions[i]);
+    if (!pn.ok()) {
+      continue;
+    }
+    HardRegInsnSummary& isum = b0_sums[i];
+    isum.valid = true;
+    isum.top_pn = std::move(*pn);
+    if (isum.top_pn.pattern.op == RtlOp::kSequence && isum.top_pn.pattern.children.size() == 2) {
+      auto h_pn = RtlPatternAndNotes::FromSequenceSubInsn(isum.top_pn.pattern.children[0]);
+      auto s_pn = RtlPatternAndNotes::FromSequenceSubInsn(isum.top_pn.pattern.children[1]);
+      if (h_pn.ok() && s_pn.ok()) {
+        isum.is_sequence = true;
+        isum.seq_head_wrap = isum.top_pn.pattern.children[0];
+        isum.seq_slot_wrap = isum.top_pn.pattern.children[1];
+        isum.head_pn = std::move(*h_pn);
+        isum.slot_pn = std::move(*s_pn);
+        isum.is_call_seq = (isum.seq_head_wrap.op == RtlOp::kCallInsn);
+        AnalyzeHardRegPatternAst(isum.head_pn.pattern, gp64, fp64, &isum.head);
+        if (isum.is_call_seq) {
+          isum.head.is_call = true;
+        }
+        AnalyzeHardRegPatternAst(isum.slot_pn.pattern, gp64, fp64, &isum.slot);
+        continue;
+      }
+    }
+    AnalyzeHardRegPatternAst(isum.top_pn.pattern, gp64, fp64, &isum.single);
+  }
+  return ComputeB0PrologueSaveSuppressedUsesFromSummaries(b0_sums, gp64, fp64);
 }
 
 }  // namespace rom_nom_nom::lifter

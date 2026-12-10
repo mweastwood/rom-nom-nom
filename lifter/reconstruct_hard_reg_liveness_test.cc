@@ -2980,10 +2980,19 @@ TEST(ReconstructHardRegLivenessTest,
         << cfg.rpo_blocks[5].instructions[3];
   }
 
-  // 3. Negative contrast (multi-cycle load in `B1` under `-O2` `sched2`): `B5` is not
-  //    unit-latency-safe across predecessors, so `B4[0]` must NOT receive `REG_EQUIV "g_c3"`.
+  // 3. Negative contrast (`kSched2`-unachievable multi-cycle load in `B1` under `-O2` `sched2`):
+  //    when `B5[1]` is an independent reg def `(set v1 22)` that `sched2` would hoist into
+  //    `B1`'s load-delay slot, `B5` cannot un-cross-jump cleanly, so `B4[0]` gets no `REG_EQUIV`.
   {
     RtlControlFlowGraph cfg = build_cfg(/*bare_return_exit=*/false, /*load_in_b1=*/true);
+    cfg.rpo_blocks[5] = MakeBlock(5, true,
+                                  {
+                                      "(set (mem:QI (symbol_ref:SI (\"g_c3\"))) (reg:QI 2 v0))",
+                                      "(set (reg:QI 3 v1) (const_int 22))",
+                                      "(set (mem:QI (symbol_ref:SI (\"g_c4\"))) (reg:QI 3 v1))",
+                                      "(set (reg:QI 2 v0) (const_int 23))",
+                                  },
+                                  {6});
     ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, profile_o2);
     EXPECT_EQ(cfg.rpo_blocks[4].instructions[0].find("REG_EQUIV"), std::string::npos)
         << cfg.rpo_blocks[4].instructions[0];
@@ -4716,6 +4725,218 @@ TEST(ReconstructHardRegLivenessTest, CrossBlockSplitMulsi3OutputReloadNotesAndUn
   ReconstructPostDbrHardRegLivenessAndReturnUse(&neg, o2_mips1);
   EXPECT_NE(neg.rpo_blocks[3].instructions[0].find("REG_DEAD (reg:SI 65 lo)"), std::string::npos)
       << neg.rpo_blocks[3].instructions[0];
+}
+
+TEST(ReconstructHardRegLivenessTest,
+     RewriteStage0AtFixScratchClobbersRespectsNoConflictCombinedDiSibling) {
+  // Mirrors `local-alloc.c:376-388, 1317-1352, 1855-1881, 2158-2182`: when a
+  // `fix_truncdfsi2` defines even `-mgp32` `SImode` register `$2 v0` feeding a
+  // self-overlapping `(clobber (reg:DI 2 v0)) (REG_LIBCALL)` / `REG_NO_CONFLICT`
+  // extension, `combine_regs` upgrades the quantity to `DImode` at `fix_trunc`'s
+  // birth, occupying `$3 v1` so the `SCRATCH` allocates `$4 a0` (positive).
+  // Without the `REG_NO_CONFLICT` extension (negative 1) or under `-mgp64`
+  // where `DImode` fits in a single 64-bit GPR (negative 2), `$3 v1` remains free.
+  const CompilationProfile o1_mips2{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o1_gp64{.optimize_level = 1, .c_flags = {"-O1", "-mips3", "-mgp64"}};
+
+  auto run_case = [&](bool with_no_conflict_ext, const CompilationProfile& prof) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    std::vector<std::string> insns = {
+        "(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+        "(clobber (reg:SI 1 $1)) (clobber (reg:DF 32 $f0)) ] ) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) "
+        "(expr_list:REG_UNUSED (reg:SI 1 $1) (expr_list:REG_UNUSED (reg:DF 32 $f0) (nil))))",
+    };
+    if (with_no_conflict_ext) {
+      insns.push_back("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))");
+      insns.push_back(
+          "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 2 v0)) "
+          "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+      insns.push_back(
+          "(set (subreg:SI (reg:DI 2 v0) 0) (ashiftrt:SI (reg:SI 2 v0) (const_int 31))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil)))");
+      insns.push_back("(use (reg/i:DI 2 v0))");
+    } else {
+      insns.push_back("(use (reg/i:SI 2 v0))");
+    }
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, insns, {})};
+    RewriteStage0AtFixScratchClobbers(&cfg, prof);
+    return cfg.rpo_blocks[0].instructions[0];
+  };
+
+  const std::string pos = run_case(/*with_no_conflict_ext=*/true, o1_mips2);
+  EXPECT_NE(pos.find("(clobber (reg:SI 4 a0))"), std::string::npos) << pos;
+  EXPECT_NE(pos.find("REG_UNUSED (reg:SI 4 a0)"), std::string::npos) << pos;
+
+  const std::string neg_no_ext = run_case(/*with_no_conflict_ext=*/false, o1_mips2);
+  EXPECT_NE(neg_no_ext.find("(clobber (reg:SI 3 v1))"), std::string::npos) << neg_no_ext;
+  EXPECT_NE(neg_no_ext.find("REG_UNUSED (reg:SI 3 v1)"), std::string::npos) << neg_no_ext;
+
+  const std::string neg_gp64 = run_case(/*with_no_conflict_ext=*/true, o1_gp64);
+  EXPECT_NE(neg_gp64.find("(clobber (reg:SI 3 v1))"), std::string::npos) << neg_gp64;
+
+  // Annulled target-branch delay slot (`reorg.c`): `insn/s` overwriting `$3 v1`
+  // on the taken path does NOT kill `$3 v1` on the fallthrough path, so an
+  // earlier `fix_trunc*` in the same block must NOT clobber `$3 v1`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+            "(clobber (reg:SI 1 $1)) (clobber (reg:DF 32 $f0)) ] ) "
+            "(expr_list:REG_DEAD (reg:DF 44 $f12) "
+            "(expr_list:REG_UNUSED (reg:SI 1 $1) (expr_list:REG_UNUSED (reg:DF 32 $f0) (nil))))",
+            "(sequence[ "
+            "(jump_insn/u (set (pc) (if_then_else (ne (reg:SI 4 a0) (const_int 0)) "
+            "(label_ref 2) (pc)))) "
+            "(insn/s (set (reg:SI 3 v1) (const_int 7))) ] )",
+        },
+        {1, 2});
+    RtlBasicBlock b1 = MakeBlock(1, false,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    RtlBasicBlock b2 = MakeBlock(2, true,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (reg:SI 3 v1))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    RewriteStage0AtFixScratchClobbers(&cfg, o1_mips2);
+    const std::string& fixed = cfg.rpo_blocks[0].instructions[0];
+    EXPECT_EQ(fixed.find("(clobber (reg:SI 3 v1))"), std::string::npos) << fixed;
+    EXPECT_NE(fixed.find("(clobber (reg:SI 5 a1))"), std::string::npos) << fixed;
+  }
+}
+
+TEST(ReconstructHardRegLivenessTest, O0AtFixExcludesPostReloadScratchPairsAndMatchScratchClobbers) {
+  const CompilationProfile o0_mips2{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+  auto run_case = [&](bool make_t0_live_after_store) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = true;
+    std::vector<std::string> insns = {
+        "(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+        "(clobber (reg:SI 1 $1)) (clobber (reg:DF 32 $f0)) ] )",
+        "(set (reg:SI 3 v1) (const_int 1))",
+        "(set (reg:SI 4 a0) (const_int 2))",
+        "(set (reg:SI 5 a1) (const_int 3))",
+        "(set (reg:SI 6 a2) (const_int 4))",
+        "(set (reg:SI 7 a3) (const_int 5))",
+        // Post-reload 32-bit `movdi 0 -> mem:DI` scratch pair on `$8 t0 / $9 t1`.
+        "(set (reg:DI 8 t0) (const_int 0))",
+        "(set (mem:DI (plus:SI (reg:SI 30 $fp) (const_int 16))) (reg:DI 8 t0))",
+    };
+    if (make_t0_live_after_store) {
+      insns.push_back("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 8 t0)))");
+    }
+    // Post-reload `mulsidi3` `hi:lo -> $10/$11 -> mem:DI` output-reload copy
+    // and `match_scratch` `PARALLEL` clobber on `$12 t4`.
+    insns.push_back(
+        "(parallel[ (set (reg:DI 64 hi) (mult:DI (zero_extend:DI (reg:SI 4 a0)) "
+        "(zero_extend:DI (reg:SI 5 a1)))) (clobber (reg:SI 66 accum)) ] )");
+    insns.push_back("(set (reg:DI 10 t2) (reg:DI 64 hi))");
+    insns.push_back("(set (mem:DI (plus:SI (reg:SI 30 $fp) (const_int 24))) (reg:DI 10 t2))");
+    insns.push_back(
+        "(parallel[ (set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+        "(clobber (reg:SI 12 t4)) ] )");
+    insns.push_back("(use (reg/i:SI 2 v0))");
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, insns, {})};
+    RewriteStage0AtFixScratchClobbers(&cfg, o0_mips2);
+    return cfg.rpo_blocks[0].instructions[0];
+  };
+
+  // Positive: dead `$8/$9` `movdi 0` reload pair is excluded from
+  // `global_explicit_reg_mask` (`reload1.c:3606-3700`), so `fix:SI` picks `$8 t0`.
+  const std::string pos = run_case(/*make_t0_live_after_store=*/false);
+  EXPECT_NE(pos.find("(clobber (reg:SI 8 t0))"), std::string::npos) << pos;
+
+  // Negative: when `$8 t0` is read after the store, `$8/$9` is NOT a dead
+  // reload pair, so `fix:SI` skips `$8 t0` (picking `$10 t2` instead).
+  const std::string neg = run_case(/*make_t0_live_after_store=*/true);
+  EXPECT_EQ(neg.find("(clobber (reg:SI 8 t0))"), std::string::npos) << neg;
+  EXPECT_NE(neg.find("(clobber (reg:SI 10 t2))"), std::string::npos) << neg;
+
+  // Negative 2 (Pattern 3 source-overlap guard): when `plus:DI` writes `$8/$9`
+  // AND explicitly reads `$8/$9` in its RHS before copying `$8/$9 -> $4/$5`,
+  // `$8/$9` is NOT a post-reload-only earlyclobber scratch and must remain in
+  // `global_explicit_reg_mask` so `fix:SI` skips `$8 t0`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+                      "(clobber (reg:SI 1 $1)) (clobber (reg:DF 32 $f0)) ] )",
+                      "(set (reg:SI 3 v1) (const_int 1))",
+                      "(set (reg:SI 4 a0) (const_int 2))",
+                      "(set (reg:SI 5 a1) (const_int 3))",
+                      "(set (reg:SI 6 a2) (const_int 4))",
+                      "(set (reg:SI 7 a3) (const_int 5))",
+                      "(parallel[ (set (reg:DI 8 t0) (plus:DI (reg:DI 8 t0) (reg:DI 4 a0))) "
+                      "(clobber (reg:SI 12 t4)) ] )",
+                      "(set (reg:DI 4 a0) (reg:DI 8 t0))",
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {})};
+    RewriteStage0AtFixScratchClobbers(&cfg, o0_mips2);
+    const std::string& fixed = cfg.rpo_blocks[0].instructions[0];
+    EXPECT_EQ(fixed.find("(clobber (reg:SI 8 t0))"), std::string::npos) << fixed;
+    EXPECT_NE(fixed.find("(clobber (reg:SI 10 t2))"), std::string::npos) << fixed;
+  }
+}
+
+TEST(ReconstructHardRegLivenessTest, UseBeforeReturnSequenceMasksDelaySlotDefsInBlockLiveness) {
+  // Mirrors `hard_reg_dataflow.cc:2604-2611` + `reorg.c:2800-2910`: when a
+  // return-value `(use (reg/i:SI 2 v0))` immediately precedes a return
+  // `SEQUENCE` whose delay slot defines `$v0`, stepping backward across `(use)`
+  // must mask `~next.slot.defs` so `$v0` does NOT stay artificially live across
+  // an earlier store (positive), whereas when the return delay slot defines a
+  // different register `$v1`, `$v0` remains live across the store (negative).
+  const CompilationProfile o2_mips2 = MakeProfile(2, {"-O2", "-mips2", "-mcpu=r4000"});
+  auto run_case = [&](std::string_view return_slot) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0))",
+                      "(use (reg/i:SI 2 v0))",
+                      std::string("(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) "
+                                  "] )) (insn ") +
+                          std::string(return_slot) + ")])",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_mips2);
+    return cfg;
+  };
+
+  const RtlControlFlowGraph pos = run_case("(set (reg/i:SI 2 v0) (const_int 0))");
+  EXPECT_TRUE(TopLevelInsnHasNote(pos.rpo_blocks[0].instructions[0], RtlMachineMode::kRegDead, 2))
+      << pos.rpo_blocks[0].instructions[0];
+
+  const RtlControlFlowGraph neg = run_case("(set (reg:SI 3 v1) (const_int 0))");
+  EXPECT_FALSE(TopLevelInsnHasNote(neg.rpo_blocks[0].instructions[0], RtlMachineMode::kRegDead, 2))
+      << neg.rpo_blocks[0].instructions[0];
 }
 
 }  // namespace

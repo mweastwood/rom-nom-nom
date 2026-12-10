@@ -186,6 +186,7 @@ cc_library(
     hdrs = ["hard_reg_dataflow.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_reg_alloc_common",
         ":rtl_cfg_utils",
         ":stack_frame_slot_classifier",
         "//core:compiler_flags",
@@ -297,6 +298,7 @@ cc_library(
     hdrs = ["sched_post_reload_projection.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_reg_alloc_common",
         ":sched_model",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -575,6 +577,7 @@ cc_library(
         ":reconstruct_hard_reg_liveness",
         ":reconstruct_o0_final_scan",
         ":reorg_model",
+        ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
         ":sched_stage0_attribution",
@@ -852,6 +855,7 @@ cc_library(
     hdrs = ["mips_idiom_utils.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_reg_alloc_common",
         ":rtl_cfg_utils",
         ":sched_model",
         "//core:rtl_cfg",
@@ -920,6 +924,7 @@ cc_library(
     hdrs = ["invert_relax_delay_slots.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_idiom_utils",
         ":reconstruct_hard_reg_liveness",
         ":reorg_model",
         ":rtl_cfg_utils",
@@ -1015,6 +1020,7 @@ cc_library(
         ":sched_model",
         ":sched_post_reload_projection",
         ":sched_stage0_attribution",
+        ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -1170,6 +1176,7 @@ cc_library(
         ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
+        ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -1506,6 +1513,7 @@ cc_library(
         ":mips_reg_alloc_common",
         ":reconstruct_hard_reg_liveness",
         ":rtl_liveness",
+        ":sched_model",
         ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",

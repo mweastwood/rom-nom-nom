@@ -44,6 +44,7 @@ struct GlobalAllocModel {
   std::vector<int> target_hr;
 
   HardRegSet fixed_regs;
+  HardRegSet call_fixed_regs;
   HardRegSet call_used_regs;
   HardRegSet no_global_alloc_regs;
   HardRegSet bad_spill_regs;
@@ -108,6 +109,7 @@ struct ParsedGlobalAllocCfg {
     std::vector<bool> live_valid;
   };
   std::vector<BlockInsns> blocks;
+  std::vector<uint8_t> reachable_blocks;
   HardRegSet regs_ever_live;
   std::vector<std::vector<int>> non_move_read_pseudo_groups;
 };

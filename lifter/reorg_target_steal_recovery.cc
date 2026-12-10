@@ -9,6 +9,7 @@
 #include "absl/types/span.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/mips_idiom_utils.h"
 #include "lifter/mips_reg_alloc_common.h"
 #include "lifter/reorg_model.h"
 #include "lifter/stack_frame_slot_classifier.h"
@@ -286,6 +287,128 @@ void MarkSequenceSlotInStruct(RtlControlFlowGraph* cfg,
   marked_blocks->push_back(blk_idx);
 }
 
+int ExtractGp32SiRegno(const RtlExpr& e) {
+  if (e.IsHardReg() && !e.IsArgPointerReg() && e.mode == RtlMachineMode::kSi) {
+    return (e.RegNo() >= 1 && e.RegNo() < 32) ? e.RegNo() : -1;
+  }
+  if (e.IsSubreg() && e.mode == RtlMachineMode::kSi && e.children.size() == 1 &&
+      e.children[0].IsHardReg() && !e.children[0].IsArgPointerReg() &&
+      (e.children[0].mode == RtlMachineMode::kDi || e.children[0].mode == RtlMachineMode::kDf) &&
+      (e.int_val == 0 || e.int_val == 1)) {
+    const int r = e.children[0].RegNo() + static_cast<int>(e.int_val);
+    return (r >= 1 && r < 32) ? r : -1;
+  }
+  return -1;
+}
+
+// Mirrors `reorg.c:3300, 3380` (`try_split`) + `config/mips/mips.md` GP32
+// big-endian `DI`/`DF` `define_split` family: returns true iff `s_pat` (#0 in
+// `b`'s slot) and `t_pat` (#1 at `target_b[0]`) match a valid split pair
+// (`one_cmpldi2` `1781`, `nordi3` `1824`, `anddi3` `1876`, `iordi3` `1934`,
+// `xordi3` `1979`, `movdi_internal` `3050`, `movdf_internal2` `3540`,
+// `ashldi3_internal2/3` `3789, 3862`, `ashrdi3_internal2/3` `4015, 4087`,
+// `lshrdi3_internal2/3` `4241, 4313`, `adddi3_internal_1/2` `453, 519`,
+// `subdi3_internal/_2` `679, 743`).
+bool IsGp32SplitDiTargetPair(const RtlExpr& s_pat, const RtlExpr& t_pat) {
+  if (!s_pat.IsSet() || !t_pat.IsSet()) return false;
+  const int s_dst = ExtractGp32SiRegno(s_pat.SetDest());
+  const int t_dst = ExtractGp32SiRegno(t_pat.SetDest());
+  if (s_dst < 1 || t_dst < 1) return false;
+  const RtlExpr& s_src = s_pat.SetSrc();
+  const RtlExpr& t_src = t_pat.SetSrc();
+  auto is_pair = [](const RtlExpr& hi, const RtlExpr& lo) {
+    const int r = ExtractGp32SiRegno(hi);
+    return IsValidGp32DiPair(r) && ExtractGp32SiRegno(lo) == r + 1;
+  };
+  auto lo_gpr = [](const RtlExpr& e) {
+    const int r = ExtractGp32SiRegno(e);
+    return (r >= 3 && IsValidGp32DiPair(r - 1)) ? r : -1;
+  };
+  auto imm_in = [](const RtlExpr& e, int64_t lo, int64_t hi) {
+    return e.IsConstInt() && e.int_val >= lo && e.int_val < hi;
+  };
+
+  if (IsValidGp32DiPair(s_dst) && t_dst == s_dst + 1) {
+    if (is_pair(s_src, t_src) && ExtractGp32SiRegno(s_src) != s_dst) return true;  // movdi/movdf
+    if (s_src.op == RtlOp::kNot && t_src.op == RtlOp::kNot && s_src.children.size() == 1 &&
+        t_src.children.size() == 1) {
+      const RtlExpr& sc = s_src.children[0];
+      const RtlExpr& tc = t_src.children[0];
+      if (is_pair(sc, tc)) return true;  // one_cmpldi2
+      if (sc.op == RtlOp::kIor && tc.op == RtlOp::kIor && sc.children.size() == 2 &&
+          tc.children.size() == 2 && is_pair(sc.children[0], tc.children[0]) &&
+          is_pair(sc.children[1], tc.children[1])) {
+        return true;  // nordi3
+      }
+    }
+    if ((s_src.op == RtlOp::kAnd || s_src.op == RtlOp::kIor || s_src.op == RtlOp::kXor) &&
+        t_src.op == s_src.op && s_src.children.size() == 2 && t_src.children.size() == 2 &&
+        is_pair(s_src.children[0], t_src.children[0]) &&
+        is_pair(s_src.children[1], t_src.children[1])) {
+      return true;  // anddi3/iordi3/xordi3
+    }
+    if (s_src.op == RtlOp::kAshift && s_src.children.size() == 2 && lo_gpr(s_src.children[0]) > 0 &&
+        imm_in(s_src.children[1], 0, 32) && t_src.IsConstInt() && t_src.int_val == 0) {
+      return true;  // ashldi3_internal2
+    }
+  }
+  if (IsValidGp32DiPair(t_dst) && s_dst == t_dst + 1 && s_src.children.size() == 2) {
+    const int s_hi = ExtractGp32SiRegno(s_src.children[0]);
+    if (IsValidGp32DiPair(s_hi) && imm_in(s_src.children[1], 0, 32)) {
+      if (s_src.op == RtlOp::kAshiftrt && t_src.op == RtlOp::kAshiftrt &&
+          t_src.children.size() == 2 && ExtractGp32SiRegno(t_src.children[0]) == s_hi &&
+          t_src.children[1].IsConstInt() && t_src.children[1].int_val == 31) {
+        return true;  // ashrdi3_internal2
+      }
+      if (s_src.op == RtlOp::kLshiftrt && t_src.IsConstInt() && t_src.int_val == 0) {
+        return true;  // lshrdi3_internal2
+      }
+    }
+  }
+  if (s_src.children.size() == 2 && t_src.children.size() == 2) {
+    if (IsValidGp32DiPair(s_dst) && t_dst != s_dst && t_dst != s_dst + 1 &&
+        s_src.op == RtlOp::kAshift && t_src.op == RtlOp::kLshiftrt &&
+        is_pair(s_src.children[0], t_src.children[0]) && imm_in(s_src.children[1], 1, 32) &&
+        t_src.children[1].IsConstInt() &&
+        t_src.children[1].int_val == 32 - s_src.children[1].int_val) {
+      return true;  // ashldi3_internal3
+    }
+    if (lo_gpr(s_pat.SetDest()) > 0 && t_dst != s_dst && t_dst != s_dst - 1) {
+      if (s_src.op == RtlOp::kLshiftrt && t_src.op == RtlOp::kAshift &&
+          is_pair(t_src.children[0], s_src.children[0]) && imm_in(s_src.children[1], 1, 32) &&
+          t_src.children[1].IsConstInt() &&
+          t_src.children[1].int_val == 32 - s_src.children[1].int_val) {
+        return true;  // ashrdi3_internal3 / lshrdi3_internal3
+      }
+      if (s_src.op == RtlOp::kPlus && t_src.op == RtlOp::kLtu &&
+          ExtractGp32SiRegno(t_src.children[0]) == s_dst && lo_gpr(s_src.children[0]) > 0) {
+        const int s1_lo = lo_gpr(s_src.children[0]);
+        const int s2_lo = lo_gpr(s_src.children[1]);
+        if ((s2_lo > 0 && (ExtractGp32SiRegno(t_src.children[1]) == s2_lo ||
+                           ExtractGp32SiRegno(t_src.children[1]) == s1_lo)) ||
+            (s_src.children[1].IsConstInt() && s_src.children[1].int_val > 0 &&
+             t_src.children[1].IsConstInt() &&
+             t_src.children[1].int_val == s_src.children[1].int_val)) {
+          return true;  // adddi3_internal_1 / adddi3_internal_2
+        }
+      }
+    }
+    if (lo_gpr(t_pat.SetDest()) > 0 && s_dst != t_dst && s_dst != t_dst - 1 &&
+        s_src.op == RtlOp::kLtu && t_src.op == RtlOp::kMinus) {
+      const int s1_lo = lo_gpr(s_src.children[0]);
+      const int s2_lo = lo_gpr(s_src.children[1]);
+      if (s1_lo > 0 && ExtractGp32SiRegno(t_src.children[0]) == s1_lo &&
+          ((s2_lo > 0 && ExtractGp32SiRegno(t_src.children[1]) == s2_lo) ||
+           (s_src.children[1].IsConstInt() && s_src.children[1].int_val > 0 &&
+            t_src.children[1].IsConstInt() &&
+            t_src.children[1].int_val == s_src.children[1].int_val))) {
+        return true;  // subdi3_internal / subdi3_internal_2
+      }
+    }
+  }
+  return false;
+}
+
 // (I3) & (I3c): dead-on-fallthrough, live-on-taken delay slot corroborated by
 // sibling target predecessors, fallthrough merge/overwrite, diamond join, or
 // single-predecessor `steal_delay_list_from_target` (`reorg.c:1796-1848,
@@ -394,6 +517,57 @@ bool CheckConditionalTargetStealI3(const RtlControlFlowGraph& cfg,
         (ft_last.slot.explicit_sets & slot_defs) == slot_defs) {
       return true;
     }
+    // Mirrors `reorg.c:3508-3586, 3989-4035` (`steal_delay_list_from_fallthrough`
+    // + `relax_delay_slots` `invert_jump` flipping `INSN_FROM_TARGET_P = 1`):
+    // when an unlabeled single-pred diamond fallthrough `ft_b -> target_b`
+    // immediately overwrites `slot_defs` with a distinct value, a self-RMW delay
+    // slot whose prior definition in `b` was a same-bank register copy could not
+    // have originated in `b` (where `cse`/`combine` would have folded the copy
+    // into the RMW operand) and therefore came from the absorbed opposite arm.
+    auto extract_copy_hard_reg = [](const RtlExpr& e) -> int {
+      if (e.IsHardReg() && !e.IsArgPointerReg()) return e.RegNo();
+      if (e.IsSubreg() && e.children.size() == 1 && e.children[0].IsHardReg() &&
+          !e.children[0].IsArgPointerReg()) {
+        return e.children[0].RegNo();
+      }
+      return -1;
+    };
+    if (!has_competing_simple && preds[ft_b].size() == 1 && preds[ft_b][0] == b &&
+        cfg.rpo_blocks[ft_b].successors.size() == 1 &&
+        cfg.rpo_blocks[ft_b].successors[0] == target_b &&
+        cfg.rpo_blocks[ft_b].addr_vec_targets.empty() && isum.slot_pn.pattern.IsSet() &&
+        !isum.slot_pn.pattern.SetSrc().IsReg() && (isum.slot.uses & slot_defs) == slot_defs) {
+      bool ft_overwrites_distinct = false;
+      for (const TargetStealInsn& fs : sums[ft_b]) {
+        if (!fs.valid || (!fs.is_sequence && fs.single.is_note_or_pseudo)) continue;
+        if (fs.is_sequence || fs.single.is_call || (fs.single.uses & slot_defs) != 0) break;
+        if ((fs.single.explicit_sets & slot_defs) == slot_defs) {
+          ft_overwrites_distinct = !(fs.top_pn.pattern == isum.slot_pn.pattern);
+          break;
+        }
+        if ((fs.single.defs & slot_defs) != 0) break;
+      }
+      if (ft_overwrites_distinct) {
+        for (size_t bi = sums[b].size() - 1; bi-- > 0;) {
+          const TargetStealInsn& bs = sums[b][bi];
+          if (!bs.valid || (!bs.is_sequence && bs.single.is_note_or_pseudo)) continue;
+          const RegMask bdefs = bs.is_sequence ? (bs.head.defs | bs.slot.defs) : bs.single.defs;
+          if ((bdefs & slot_defs) == 0) continue;
+          if (!bs.is_sequence && !bs.single.is_call && bs.top_pn.pattern.IsSet() &&
+              (bs.single.explicit_sets & slot_defs) == slot_defs &&
+              (bs.single.uses & slot_defs) == 0) {
+            const int dst_r = extract_copy_hard_reg(bs.top_pn.pattern.SetDest());
+            const int src_r = extract_copy_hard_reg(bs.top_pn.pattern.SetSrc());
+            const bool same_gpr = dst_r >= 1 && dst_r < 32 && src_r >= 1 && src_r < 32;
+            const bool same_fpr = dst_r >= 32 && dst_r < 64 && src_r >= 32 && src_r < 64;
+            if ((same_gpr || same_fpr) && dst_r != src_r) {
+              return true;
+            }
+          }
+          break;
+        }
+      }
+    }
   }
 
   // Diamond join `target_b == b + 3` where unlabeled single-pred `ft_b` falls
@@ -428,72 +602,97 @@ bool CheckConditionalTargetStealI3(const RtlControlFlowGraph& cfg,
     }
   }
 
-  // (I3c) Single-predecessor non-exit `target_b` (`preds[target_b] == {b}`).
+  // (I3c) Single-predecessor `target_b` (`preds[target_b] == {b}`).
   if (target_b < n_blocks && preds[target_b].size() == 1 && preds[target_b][0] == b &&
-      !cfg.rpo_blocks[target_b].successors.empty() && isum.slot_pn.pattern.IsSet() &&
-      isum.slot_pn.pattern.SetDest().IsReg() && !isum.slot_pn.pattern.SetSrc().IsConstInt() &&
-      !isum.slot_pn.pattern.SetSrc().IsReg() && !has_competing_simple) {
-    bool prior_or_ft_defs = false;
-    for (size_t bi = 0; bi + 1 < sums[b].size(); ++bi) {
-      const TargetStealInsn& bs = sums[b][bi];
-      if (!bs.valid) {
-        continue;
-      }
-      const RegMask bdefs = bs.is_sequence ? (bs.head.defs | bs.slot.defs) : bs.single.defs;
-      if ((bdefs & slot_defs) != 0) {
-        prior_or_ft_defs = true;
+      !has_competing_simple && isum.slot_pn.pattern.IsSet()) {
+    // `reorg.c:3300, 3380` (`try_split`) + `config/mips/mips.md`: on GP32,
+    // splitting a `DI`/`DF` op at `target_b[0]` moves sub-insn #0 into `b`'s
+    // delay slot with `INSN_FROM_TARGET_P = 1` and leaves sub-insn #1 at
+    // `target_b[0]` (or inside `target_b[0]`'s non-annulled, non-`/s` delay
+    // slot if `fill_simple_delay_slots` placed sub-insn #1 in `target_b`'s
+    // trailing jump/call/return slot first).
+    if (!branch_opts.gp64) {
+      for (const TargetStealInsn& tsum : sums[target_b]) {
+        if (!tsum.valid || (!tsum.is_sequence && tsum.single.is_note_or_pseudo)) {
+          continue;
+        }
+        const RtlExpr* target_first_pat = nullptr;
+        if (!tsum.is_sequence) {
+          target_first_pat = &tsum.top_pn.pattern;
+        } else if (!tsum.seq_head_wrap.flags.unchanging && !tsum.seq_slot_wrap.flags.in_struct) {
+          target_first_pat = &tsum.slot_pn.pattern;
+        }
+        if (target_first_pat != nullptr &&
+            IsGp32SplitDiTargetPair(isum.slot_pn.pattern, *target_first_pat)) {
+          return true;
+        }
         break;
       }
-      if (!bs.is_sequence && bs.top_pn.pattern.IsSet() && bs.top_pn.pattern.SetDest().IsReg() &&
-          bs.top_pn.pattern.SetSrc().IsReg() && (bs.single.defs & isum.head.uses) != 0 &&
-          (bs.single.uses & slot_defs) != 0) {
-        bool overwritten_later = false;
-        for (size_t bj = bi + 1; bj + 1 < sums[b].size(); ++bj) {
-          const TargetStealInsn& lsum = sums[b][bj];
-          if (!lsum.valid) {
-            continue;
+    }
+    if (!cfg.rpo_blocks[target_b].successors.empty() && isum.slot_pn.pattern.SetDest().IsReg() &&
+        !isum.slot_pn.pattern.SetSrc().IsConstInt() && !isum.slot_pn.pattern.SetSrc().IsReg()) {
+      bool prior_or_ft_defs = false;
+      for (size_t bi = 0; bi + 1 < sums[b].size(); ++bi) {
+        const TargetStealInsn& bs = sums[b][bi];
+        if (!bs.valid) {
+          continue;
+        }
+        const RegMask bdefs = bs.is_sequence ? (bs.head.defs | bs.slot.defs) : bs.single.defs;
+        if ((bdefs & slot_defs) != 0) {
+          prior_or_ft_defs = true;
+          break;
+        }
+        if (!bs.is_sequence && bs.top_pn.pattern.IsSet() && bs.top_pn.pattern.SetDest().IsReg() &&
+            bs.top_pn.pattern.SetSrc().IsReg() && (bs.single.defs & isum.head.uses) != 0 &&
+            (bs.single.uses & slot_defs) != 0) {
+          bool overwritten_later = false;
+          for (size_t bj = bi + 1; bj + 1 < sums[b].size(); ++bj) {
+            const TargetStealInsn& lsum = sums[b][bj];
+            if (!lsum.valid) {
+              continue;
+            }
+            const RegMask ldefs =
+                lsum.is_sequence ? (lsum.head.defs | lsum.slot.defs) : lsum.single.defs;
+            if ((ldefs & bs.single.defs) != 0) {
+              overwritten_later = true;
+              break;
+            }
           }
-          const RegMask ldefs =
-              lsum.is_sequence ? (lsum.head.defs | lsum.slot.defs) : lsum.single.defs;
-          if ((ldefs & bs.single.defs) != 0) {
-            overwritten_later = true;
+          if (!overwritten_later) {
+            prior_or_ft_defs = true;
             break;
           }
         }
-        if (!overwritten_later) {
+      }
+      for (size_t fi = 0; !prior_or_ft_defs && fi < sums[ft_b].size(); ++fi) {
+        const TargetStealInsn& fs = sums[ft_b][fi];
+        if (!fs.valid) {
+          continue;
+        }
+        const RegMask fdefs = fs.is_sequence ? (fs.head.defs | fs.slot.defs) : fs.single.defs;
+        if ((fdefs & slot_defs) != 0) {
           prior_or_ft_defs = true;
           break;
         }
       }
-    }
-    for (size_t fi = 0; !prior_or_ft_defs && fi < sums[ft_b].size(); ++fi) {
-      const TargetStealInsn& fs = sums[ft_b][fi];
-      if (!fs.valid) {
-        continue;
-      }
-      const RegMask fdefs = fs.is_sequence ? (fs.head.defs | fs.slot.defs) : fs.single.defs;
-      if ((fdefs & slot_defs) != 0) {
-        prior_or_ft_defs = true;
-        break;
-      }
-    }
-    bool dying_mismatched_src_reg = false;
-    if (prior_or_ft_defs && (isum.slot.uses & slot_defs) == 0) {
-      const int dst_r = isum.slot_pn.pattern.SetDest().RegNo();
-      const RtlExpr& src = isum.slot_pn.pattern.SetSrc();
-      if (!src.children.empty() && src.children[0].IsHardReg()) {
-        const int src_r = src.children[0].RegNo();
-        if (call_used_non_fixed.TestBit(src_r) && src_r != dst_r) {
-          const RegMask src_mask =
-              HardRegBitMask(src_r, src.children[0].mode, branch_opts.gp64, branch_opts.fp64);
-          if (src_mask != 0 && ((isum.head.uses | taken_live | ft_live) & src_mask) == 0) {
-            dying_mismatched_src_reg = true;
+      bool dying_mismatched_src_reg = false;
+      if (prior_or_ft_defs && (isum.slot.uses & slot_defs) == 0) {
+        const int dst_r = isum.slot_pn.pattern.SetDest().RegNo();
+        const RtlExpr& src = isum.slot_pn.pattern.SetSrc();
+        if (!src.children.empty() && src.children[0].IsHardReg()) {
+          const int src_r = src.children[0].RegNo();
+          if (call_used_non_fixed.TestBit(src_r) && src_r != dst_r) {
+            const RegMask src_mask =
+                HardRegBitMask(src_r, src.children[0].mode, branch_opts.gp64, branch_opts.fp64);
+            if (src_mask != 0 && ((isum.head.uses | taken_live | ft_live) & src_mask) == 0) {
+              dying_mismatched_src_reg = true;
+            }
           }
         }
       }
-    }
-    if (!prior_or_ft_defs || dying_mismatched_src_reg) {
-      return true;
+      if (!prior_or_ft_defs || dying_mismatched_src_reg) {
+        return true;
+      }
     }
   }
   return false;

@@ -1371,12 +1371,33 @@ TEST_F(InvertDoCrossJumpTest, UnCrossJumpChainedPureFallthroughStoreTailsPositiv
   const RtlControlFlowGraph lifted_uncond_next = InvertDoCrossJump(uncond_next_cfg, o2_profile);
   EXPECT_GE(lifted_uncond_next.rpo_blocks.size(), 9u) << lifted_uncond_next.FormatSummary();
 
-  // 3. Negative (multi-cycle memory load in `B2` under `-O2` `sched2`): `B6` is NOT unwound
-  //    because `B2` is not unit-latency ALU/store.
+  // 3. Positive (`sched2`-achievable multi-cycle load in `B2`) + Negative
+  //    (`sched2`-unachievable independent tail insn hoisted into load-delay slot):
+  //    `B2 + B6` is a single chain `[load v0 -> store v0 -> v0 = 22 -> ...]` that
+  //    remains `kSched2`-achievable so `B6` unwinds cleanly (`7` blocks), whereas
+  //    changing `B6[1]` to an independent `v1 = 22` breaks `kSched2` achievability
+  //    so `B6` is NOT unwound (`8` blocks).
   const RtlControlFlowGraph load_pred_cfg =
       build_cfg(/*uncond_jump_next=*/false, /*load_in_b2=*/true, /*tail_kills_v0=*/true);
   const RtlControlFlowGraph lifted_load_pred = InvertDoCrossJump(load_pred_cfg, o2_profile);
-  EXPECT_EQ(lifted_load_pred.rpo_blocks.size(), 8u) << lifted_load_pred.FormatSummary();
+  EXPECT_EQ(lifted_load_pred.rpo_blocks.size(), 7u) << lifted_load_pred.FormatSummary();
+  const RightInverseResult load_pred_res = verifier_.VerifyDoCrossJumpRightInverse(load_pred_cfg);
+  EXPECT_TRUE(load_pred_res.matches) << load_pred_res.diff_detail;
+
+  RtlControlFlowGraph unach_load_cfg = load_pred_cfg;
+  unach_load_cfg.rpo_blocks[6] =
+      MakeBlock(6, true,
+                {
+                    "(set (mem:QI (symbol_ref:SI (\"g_c3\"))) (reg:QI 2 v0)) "
+                    "(expr_list:REG_DEAD (reg:QI 2 v0) (nil))",
+                    "(set (reg:QI 3 v1) (const_int 22))",
+                    "(set (mem:QI (symbol_ref:SI (\"g_c4\"))) (reg:QI 3 v1)) "
+                    "(expr_list:REG_DEAD (reg:QI 3 v1) (nil))",
+                    "(set (reg:QI 2 v0) (const_int 23))",
+                },
+                {7});
+  const RtlControlFlowGraph lifted_unach_load = InvertDoCrossJump(unach_load_cfg, o2_profile);
+  EXPECT_EQ(lifted_unach_load.rpo_blocks.size(), 8u) << lifted_unach_load.FormatSummary();
 
   // 4. Negative (missing `REG_DEAD` on `B7[0]`): `B7` is NOT unwound.
   const RtlControlFlowGraph no_dead_cfg =
@@ -2528,18 +2549,98 @@ TEST_F(InvertDoCrossJumpTest, ChainedFallthroughStoreTailUsesMachineModelUnitAnd
     EXPECT_EQ(pos.rpo_blocks[1].instructions.size(), 3u) << pos.FormatSummary();
   }
 
-  // Negative 1: multi-cycle `kLoad` (`ResultReadyCost > 1`) in `B1` -> `B3` kept.
+  // Negative 1: multi-cycle `kLoad` (`ResultReadyCost > 1`) in `B1` with an
+  // independent second insn in `B3` that `sched2` would hoist into the load-delay
+  // slot (breaking `IsExpandedPredSched2Achievable`) -> `B3` kept.
   {
-    const RtlControlFlowGraph neg_load =
-        InvertDoCrossJump(make_cfg("(set (reg:SI 2 v0) (mem:SI (reg:SI 5 a1)))"), o2_prof);
+    RtlControlFlowGraph cfg = make_cfg("(set (reg:SI 2 v0) (mem:SI (reg:SI 5 a1)))");
+    cfg.rpo_blocks[3] = MakeBlock(3, true,
+                                  {
+                                      "(set (mem:SI (reg:SI 6 a2)) (reg:SI 2 v0)) "
+                                      "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                                      "(set (reg:SI 3 v1) (const_int 9))",
+                                      "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) "
+                                      "(reg:SI 3 v1)) (expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                                  },
+                                  {4});
+    const RtlControlFlowGraph neg_load = InvertDoCrossJump(cfg, o2_prof);
     ASSERT_EQ(neg_load.rpo_blocks.size(), 5u) << neg_load.FormatSummary();
   }
 
-  // Negative 2: `kHilo` (`UnitOf.issue == 3`) in `B1` -> `B3` kept.
+  // Negative 2: `kHilo` (`UnitOf.issue == 3`) in `B1` with the same independent
+  // second insn in `B3` -> `B3` kept.
   {
-    const RtlControlFlowGraph neg_hilo =
-        InvertDoCrossJump(make_cfg("(set (reg:SI 2 v0) (reg:SI 64 hi))"), o2_prof);
+    RtlControlFlowGraph cfg = make_cfg("(set (reg:SI 2 v0) (reg:SI 64 hi))");
+    cfg.rpo_blocks[3] = MakeBlock(3, true,
+                                  {
+                                      "(set (mem:SI (reg:SI 6 a2)) (reg:SI 2 v0)) "
+                                      "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                                      "(set (reg:SI 3 v1) (const_int 9))",
+                                      "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) "
+                                      "(reg:SI 3 v1)) (expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                                  },
+                                  {4});
+    const RtlControlFlowGraph neg_hilo = InvertDoCrossJump(cfg, o2_prof);
     ASSERT_EQ(neg_hilo.rpo_blocks.size(), 5u) << neg_hilo.FormatSummary();
+  }
+
+  // Positive 2 (`core/rtl_sexpr_utils.cc:1071` + `gcc_harness/gcc_context.cc:3032-3065`):
+  // canonical `kJump2` CFGs with `has_label == false` on all blocks must derive
+  // `block_has_label` from incoming non-fallthrough jump edges so `B4` is still
+  // absorbed (positive), whereas a purely sequential chain with no incoming jump
+  // edges leaves `B1` unabsorbed (negative).
+  {
+    RtlControlFlowGraph unlabeled_cfg;
+    unlabeled_cfg.pass = RtlPassKind::kJump2;
+    unlabeled_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (pc) (if_then_else (lt:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L3) (pc)))"},
+                  {5, 1}),
+        MakeBlock(1, false,
+                  {"(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L1) (pc)))"},
+                  {3, 2}),
+        MakeBlock(2, false,
+                  {"(set (reg:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 3)))",
+                   "(set (pc) (label_ref L2))"},
+                  {4}),
+        MakeBlock(3, false, {"(set (reg:SI 2 v0) (xor:SI (reg:SI 5 a1) (const_int 7)))"}, {4}),
+        MakeBlock(4, false,
+                  {"(set (mem:SI (reg:SI 6 a2)) (reg:SI 2 v0)) "
+                   "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))"},
+                  {5}),
+        MakeBlock(5, false,
+                  {"(set (reg/i:SI 2 v0) (reg:SI 5 a1))", "(use (reg/i:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    unlabeled_cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6}}, {1, {4, 5, 6}}, {2, {5, 6}}, {3, {5, 6}}, {4, {2, 5, 6}}, {5, {5}},
+    };
+    const RtlControlFlowGraph pos_unlabeled = InvertDoCrossJump(unlabeled_cfg, o2_prof);
+    ASSERT_EQ(pos_unlabeled.rpo_blocks.size(), 5u) << pos_unlabeled.FormatSummary();
+    EXPECT_EQ(pos_unlabeled.rpo_blocks[2].instructions.size(), 3u) << pos_unlabeled.FormatSummary();
+  }
+  {
+    RtlControlFlowGraph fallthrough_only;
+    fallthrough_only.pass = RtlPassKind::kJump2;
+    fallthrough_only.rpo_blocks = {
+        MakeBlock(0, false, {"(set (reg:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 3)))"}, {1}),
+        MakeBlock(1, false,
+                  {"(set (mem:SI (reg:SI 6 a2)) (reg:SI 2 v0)) "
+                   "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))"},
+                  {2}),
+        MakeBlock(2, false,
+                  {"(set (reg/i:SI 2 v0) (reg:SI 5 a1))", "(use (reg/i:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    fallthrough_only.sideband.basic_block_live_at_start = {{0, {5, 6}}, {1, {2, 5, 6}}, {2, {5}}};
+    const RtlControlFlowGraph neg_ft = InvertDoCrossJump(fallthrough_only, o2_prof);
+    ASSERT_GE(neg_ft.rpo_blocks.size(), 3u) << neg_ft.FormatSummary();
+    EXPECT_EQ(neg_ft.rpo_blocks[0].instructions.size(), 1u) << neg_ft.FormatSummary();
+    EXPECT_EQ(neg_ft.rpo_blocks[1].instructions.size(), 1u) << neg_ft.FormatSummary();
   }
 }
 
@@ -2925,6 +3026,707 @@ TEST_F(InvertDoCrossJumpTest, RestoreJump2ConsumedDeathsWithCrossBankReloadProlo
   }
 }
 
+TEST_F(InvertDoCrossJumpTest, ExplicitCallFusageParallelOutputReloadAndSpillScratchGuard) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2", "-Wa,-g"}};
+  auto has_dead = [](const std::string& insn, std::string_view reg_text) {
+    return insn.find(std::string("REG_DEAD ") + std::string(reg_text)) != std::string::npos;
+  };
+
+  // Part A (`flow.c:1593-1604` `has_explicit_call_fusage`): when `CALL_INSN`
+  // has explicit `call_fusage` using only `$f12`, `$a0` set earlier must NOT
+  // poison `call_arg_dead_regnos`, so `(set a0 s0)` restores `REG_DEAD a0`
+  // onto the preceding reader of `$a0` (positive). When `call_fusage`
+  // explicitly uses `$a0` (negative), the call absorbs it instead.
+  auto make_fusage_cfg = [](bool fusage_uses_a0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 4 a0) (const_int 7))",
+                      "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+                      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                      "(set (reg:SI 4 a0) (reg:SI 16 s0))",
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    cfg.rpo_blocks[0].rtl_insns[2].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[0].rtl_insns[2].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(
+            fusage_uses_a0 ? RtlMachineMode::kSi : RtlMachineMode::kDf, fusage_uses_a0 ? 4 : 44)),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {16, 44, 45}}};
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos =
+        InvertDoCrossJump(make_fusage_cfg(/*fusage_uses_a0=*/false), o1_prof);
+    EXPECT_TRUE(has_dead(pos.rpo_blocks[0].instructions[1], "(reg:SI 4 a0)"))
+        << pos.FormatSummary();
+    const RtlControlFlowGraph neg =
+        InvertDoCrossJump(make_fusage_cfg(/*fusage_uses_a0=*/true), o1_prof);
+    EXPECT_FALSE(has_dead(neg.rpo_blocks[0].instructions[1], "(reg:SI 4 a0)"))
+        << neg.FormatSummary();
+  }
+
+  // Part B (`reload1.c:5276-5356, 5641-6639`): `PARALLEL` `divmodsi4` output
+  // reload store (`sw t1, 28($sp)`) and reload-inherited output-spill consumer
+  // (`s.d $f4, 40($sp)` -> `add.d $f12, $f4, $f6`) must NOT receive spurious
+  // `REG_DEAD` from a later register overwrite (positive), whereas removing the
+  // preceding `PARALLEL` def / spill store restores `REG_DEAD` (negative).
+  auto make_spill_cfg = [](bool has_reload_producers) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    cfg.sideband.saved_fpr_regnos = {52, 54, 56, 58, 60, 62};
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))",
+                      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 31 ra))",
+                      has_reload_producers
+                          ? "(parallel[ (set (reg:SI 22 s6) (div:SI (reg:SI 22 s6) (reg:SI 2 v0))) "
+                            "(set (reg:SI 9 t1) (mod:SI (reg:SI 22 s6) (reg:SI 2 v0))) "
+                            "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) "
+                            "(clobber (reg:SI 66 accum)) ] )"
+                          : "(set (reg:SI 22 s6) (plus:SI (reg:SI 22 s6) (reg:SI 2 v0)))",
+                      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 9 t1))",
+                      "(set (reg:SI 9 t1) (reg:SI 16 s0))",
+                      "(set (reg:DF 36 $f4) (mem/u:DF (plus:SI (reg:SI 5 a1) (const_int 16))))",
+                      has_reload_producers
+                          ? "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DF 36 $f4))"
+                          : "(set (reg:DF 40 $f8) (plus:DF (reg:DF 38 $f6) (reg:DF 38 $f6)))",
+                      "(set (reg:DF 44 $f12) (plus:DF (reg:DF 36 $f4) (reg:DF 38 $f6)))",
+                      "(set (reg:DF 36 $f4) (reg:DF 52 $f20))",
+                      "(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28)))) "
+                      "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (nil))",
+                      "(set (reg:DF 40 $f8) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32)))) "
+                      "(expr_list:REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (nil))",
+                      "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 40 $f8)))",
+                      "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 36 $f4)))",
+                      "(use (reg/i:DF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {2, 5, 9, 16, 22, 29, 31, 38, 39, 52, 53}}};
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos =
+        InvertDoCrossJump(make_spill_cfg(/*has_reload_producers=*/true), o1_prof);
+    EXPECT_FALSE(has_dead(pos.rpo_blocks[0].instructions[3], "(reg:SI 9 t1)"))
+        << pos.FormatSummary();
+    EXPECT_FALSE(has_dead(pos.rpo_blocks[0].instructions[7], "(reg:DF 36 $f4)"))
+        << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg =
+        InvertDoCrossJump(make_spill_cfg(/*has_reload_producers=*/false), o1_prof);
+    EXPECT_TRUE(has_dead(neg.rpo_blocks[0].instructions[3], "(reg:SI 9 t1)"))
+        << neg.FormatSummary();
+    EXPECT_TRUE(has_dead(neg.rpo_blocks[0].instructions[7], "(reg:DF 36 $f4)"))
+        << neg.FormatSummary();
+  }
+}
+
+TEST_F(InvertDoCrossJumpTest, FallbackCallArgDeadMultiWordPositiveAndNegative) {
+  // Mirrors `flow.c:1593-1604` (`propagate_block`) + `BuildLabelFreeInsnRun`:
+  // when a `CALL_INSN` lacks explicit `CALL_INSN_FUNCTION_USAGE`, a preceding
+  // multi-word O32 call-arg definition `(set (reg:DI 4 a0) ...)` covers BOTH
+  // words `4` (`a0`) and `5` (`a1`), so an intervening reader of word 1 (`a1`)
+  // must NOT receive a spurious `REG_DEAD (reg:SI 5 a1)` (positive). When the
+  // preceding definition is single-word `(set (reg:SI 4 a0) ...)`, `a1` is not
+  // marked call-arg-live and the reader DOES receive `REG_DEAD (reg:SI 5 a1)`
+  // (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto has_dead = [](const std::string& insn_str, std::string_view reg_sub) {
+    return insn_str.find(std::string("REG_DEAD ") + std::string(reg_sub)) != std::string::npos;
+  };
+  auto make_cfg = [](bool multi_word_a0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      multi_word_a0 ? "(set (reg:DI 4 a0) (mem/u:DI (reg:SI 16 s0)))"
+                                    : "(set (reg:SI 4 a0) (mem/u:SI (reg:SI 16 s0)))",
+                      "(set (reg:SI 8 t0) (plus:SI (reg:SI 5 a1) (const_int 1)))",
+                      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                      "(set (reg:SI 5 a1) (reg:SI 16 s0))",
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {5, 16, 29, 31}}};
+    return cfg;
+  };
+
+  const RtlControlFlowGraph pos = InvertDoCrossJump(make_cfg(/*multi_word_a0=*/true), o1_prof);
+  EXPECT_FALSE(has_dead(pos.rpo_blocks[0].instructions[1], "(reg:SI 5 a1)")) << pos.FormatSummary();
+
+  const RtlControlFlowGraph neg = InvertDoCrossJump(make_cfg(/*multi_word_a0=*/false), o1_prof);
+  EXPECT_TRUE(has_dead(neg.rpo_blocks[0].instructions[1], "(reg:SI 5 a1)")) << neg.FormatSummary();
+}
+
+TEST_F(InvertDoCrossJumpTest, ExplicitCallFusageMultiWordArgDeadPositiveAndNegative) {
+  // Mirrors `flow.c:1593-1604` (`propagate_block`) + `BuildLabelFreeInsnRun`:
+  // when explicit `CALL_INSN_FUNCTION_USAGE` records a multi-word `(use (reg:DI 4 a0))`,
+  // BOTH words `4` (`a0`) and `5` (`a1`) are live into the call (suppressing
+  // `REG_DEAD (reg:SI 5 a1)` on an intervening reader), while the fallback scan
+  // is skipped so a preceding `a2` definition NOT in `call_fusage` still dies
+  // before the call (positive). When explicit `call_fusage` records only
+  // single-word `(use (reg:SI 4 a0))` despite a preceding `(set (reg:DI 4 a0) ...)`,
+  // fallback scanning is skipped so `$5` (`a1`) DOES receive `REG_DEAD` (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto has_dead = [](const std::string& insn_str, std::string_view reg_sub) {
+    return insn_str.find(std::string("REG_DEAD ") + std::string(reg_sub)) != std::string::npos;
+  };
+  auto make_cfg = [](bool di_fusage) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    RtlBasicBlock blk =
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:DI 4 a0) (mem/u:DI (reg:SI 16 s0)))",
+                      "(set (reg:SI 6 a2) (const_int 7))",
+                      "(set (reg:SI 8 t0) (plus:SI (reg:SI 5 a1) (reg:SI 6 a2)))",
+                      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                      "(set (reg:SI 5 a1) (reg:SI 16 s0))",
+                      "(set (reg:SI 6 a2) (reg:SI 17 s1))",
+                      "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))",
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 6 a2)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
+    blk.SyncRtlInsnsFromInstructions();
+    blk.rtl_insns[3].has_explicit_call_fusage = true;
+    blk.rtl_insns[3].call_fusage = {
+        RtlExpr::MakeUse(
+            RtlExpr::MakeReg(di_fusage ? RtlMachineMode::kDi : RtlMachineMode::kSi, 4)),
+    };
+    cfg.rpo_blocks = {std::move(blk)};
+    cfg.sideband.basic_block_live_at_start = {{0, {5, 6, 16, 17, 29, 31}}};
+    return cfg;
+  };
+
+  const RtlControlFlowGraph pos = InvertDoCrossJump(make_cfg(/*di_fusage=*/true), o1_prof);
+  EXPECT_FALSE(has_dead(pos.rpo_blocks[0].instructions[2], "(reg:SI 5 a1)")) << pos.FormatSummary();
+  EXPECT_TRUE(has_dead(pos.rpo_blocks[0].instructions[2], "(reg:SI 6 a2)")) << pos.FormatSummary();
+
+  const RtlControlFlowGraph neg = InvertDoCrossJump(make_cfg(/*di_fusage=*/false), o1_prof);
+  EXPECT_TRUE(has_dead(neg.rpo_blocks[0].instructions[2], "(reg:SI 5 a1)")) << neg.FormatSummary();
+  EXPECT_TRUE(has_dead(neg.rpo_blocks[0].instructions[2], "(reg:SI 6 a2)")) << neg.FormatSummary();
+}
+
+TEST_F(InvertDoCrossJumpTest, DyingOutputReloadSelfRmwRestoresRegDeadPositiveAndNegative) {
+  // Mirrors `reload1.c:5641-6639` + `flow.c:2506-2515` + `jump.c:452-458`:
+  // when an output-reloaded non-copy self-RMW producer (`t1 = t1 + a1`) feeds a
+  // proven output-reload spill store (`[sp + 28] = t1`) before `t1` is
+  // overwritten by a register move (`t1 = s0`), `is_dying_output_reload_rmw`
+  // restores `REG_DEAD (reg:SI 9 t1)` onto the self-RMW producer (positive),
+  // whereas when `t1` was loaded as a note-free input reload from a proven
+  // spill slot (`t1 = [sp + 28]`), `is_reload_spill_scratch_consumer`
+  // suppresses `REG_DEAD (reg:SI 9 t1)` on both the RMW and spill store
+  // (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto has_dead = [](const std::string& insn_str, std::string_view reg_sub) {
+    return insn_str.find(std::string("REG_DEAD ") + std::string(reg_sub)) != std::string::npos;
+  };
+  auto make_cfg = [](bool from_spill_load) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 31};
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))",
+                      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 31 ra))",
+                      from_spill_load
+                          ? "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))"
+                          : "(set (reg:SI 9 t1) (plus:SI (reg:SI 4 a0) (const_int 3)))",
+                      "(set (reg:SI 9 t1) (plus:SI (reg:SI 9 t1) (reg:SI 5 a1)))",
+                      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 9 t1))",
+                      "(set (reg:SI 9 t1) (reg:SI 16 s0))",
+                      "(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28)))) "
+                      "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (nil))",
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 9 t1) (reg:SI 10 t2)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 5, 16, 29, 31}}};
+    return cfg;
+  };
+
+  const RtlControlFlowGraph pos = InvertDoCrossJump(make_cfg(/*from_spill_load=*/false), o1_prof);
+  EXPECT_TRUE(has_dead(pos.rpo_blocks[0].instructions[3], "(reg:SI 9 t1)")) << pos.FormatSummary();
+  EXPECT_FALSE(has_dead(pos.rpo_blocks[0].instructions[4], "(reg:SI 9 t1)")) << pos.FormatSummary();
+
+  const RtlControlFlowGraph neg = InvertDoCrossJump(make_cfg(/*from_spill_load=*/true), o1_prof);
+  EXPECT_FALSE(has_dead(neg.rpo_blocks[0].instructions[3], "(reg:SI 9 t1)")) << neg.FormatSummary();
+  EXPECT_FALSE(has_dead(neg.rpo_blocks[0].instructions[4], "(reg:SI 9 t1)")) << neg.FormatSummary();
+}
+
+TEST_F(InvertDoCrossJumpTest,
+       CrossBlockUncrossJumpSurvivingRegDeadEmitsEntryLabelBarrierPositiveAndNegative) {
+  // Mirrors `jump.c:452-458, 664-669, 2537-2582` and `sched.c:2842-2860`:
+  // (1) Positive: a 3-predecessor (`preds.size() >= 2`) cross-jumped join block
+  //     preceded by a `REG_EQUIV` head is un-cross-jumped into all 3 arms; when
+  //     a copied reg-to-reg move `(set a2 s0)` in unlabeled fallthrough `B1`
+  //     sees a surviving cross-block `(REG_DEAD a2)` in `B0`, `InvertDoCrossJump`
+  //     restores a jump-to-next-insn `CODE_LABEL` barrier at `B1`'s entry
+  //     (keeping `B1` unsplit and `B0` free of duplicate `REG_DEAD`).
+  // (2) Negative (entry-barrier guard): when an earlier copied move
+  //     `(set a3 s1)` in `B1` already restored a cross-block `REG_DEAD a3` onto
+  //     `B0`, the `CODE_LABEL` barrier is placed at `(set a2 s0)` instead of
+  //     `B1`'s entry so `jump2` Phase 1 still strips `B0`'s restored `REG_DEAD a3`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto count_substr = [](const std::string& haystack, std::string_view needle) {
+    int count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+  auto make_cfg = [](bool with_earlier_cross_block_restore) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    std::vector<std::string> b0_insns = {
+        "(set (reg:SI 18 s2) (reg:SI 6 a2)) (expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
+    };
+    if (with_earlier_cross_block_restore) {
+      // Stripped `REG_DEAD (reg:SI 7 a3)` that `(set a3 s1)` in `B1` will restore.
+      b0_insns.push_back("(set (reg:SI 19 s3) (plus:SI (reg:SI 7 a3) (const_int 1)))");
+    }
+    b0_insns.push_back(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+
+    std::vector<std::string> join_insns;
+    if (with_earlier_cross_block_restore) {
+      join_insns.push_back("(set (reg:SI 7 a3) (reg:SI 17 s1))");
+    }
+    join_insns.push_back("(set (reg:SI 6 a2) (reg:SI 16 s0))");
+    join_insns.push_back(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    join_insns.push_back(
+        "(set (reg:SI 3 v1) (const_int 10)) (expr_list:REG_EQUIV (const_int 10) (nil))");
+    join_insns.push_back("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))");
+    join_insns.push_back("(use (reg/i:SI 2 v0))");
+    join_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    cfg.rpo_blocks = {
+        MakeBlock(0, false, std::move(b0_insns), {2, 1}),
+        MakeBlock(1, false,
+                  {"(set (reg:SI 16 s0) (plus:SI (reg:SI 5 a1) (const_int 1)))",
+                   "(set (pc) (label_ref L2))"},
+                  {5}),
+        MakeBlock(2, true,
+                  {"(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 1)) "
+                   "(label_ref L1) (pc)))"},
+                  {4, 3}),
+        MakeBlock(3, false,
+                  {"(set (reg:SI 16 s0) (plus:SI (reg:SI 5 a1) (const_int 2)))",
+                   "(set (pc) (label_ref L2))"},
+                  {5}),
+        MakeBlock(4, true, {"(set (reg:SI 16 s0) (plus:SI (reg:SI 5 a1) (const_int 3)))"}, {5}),
+        MakeBlock(5, true, std::move(join_insns), {}),
+    };
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+    cfg.rpo_blocks[3].has_trailing_barrier = true;
+    const size_t call_idx = with_earlier_cross_block_restore ? 2u : 1u;
+    cfg.rpo_blocks[5].rtl_insns[call_idx].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[5].rtl_insns[call_idx].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 6)),
+    };
+    if (with_earlier_cross_block_restore) {
+      cfg.rpo_blocks[5].rtl_insns[call_idx].call_fusage.push_back(
+          RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 7)));
+    }
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6, 7, 17}}, {1, {5, 17}}, {2, {4, 5, 17}},
+        {3, {5, 17}},          {4, {5, 17}}, {5, {16, 17}},
+    };
+    return cfg;
+  };
+
+  // Positive: entry `CODE_LABEL` barrier inserted before unsplit `B1`, single `REG_DEAD a2`.
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*with_earlier_cross_block_restore=*/false);
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_GE(lifted.rpo_blocks.size(), 7u) << lifted.FormatSummary();
+    EXPECT_EQ(count_substr(lifted.rpo_blocks[0].instructions[0], "REG_DEAD (reg:SI 6 a2)"), 1)
+        << lifted.FormatSummary();
+    EXPECT_EQ(lifted.rpo_blocks[1].instructions.size(), 1u) << lifted.FormatSummary();
+    EXPECT_TRUE(lifted.rpo_blocks[2].has_label) << lifted.FormatSummary();
+    EXPECT_GE(lifted.rpo_blocks[2].instructions.size(), 4u) << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyJump2CrossJumpStageRightInverse(cfg, lifted);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nlifted:\n" << lifted.FormatSummary();
+  }
+
+  // Negative: prior cross-block restore for `$a3` places barrier at `(set a2 s0)` mid-block.
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*with_earlier_cross_block_restore=*/true);
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_GE(lifted.rpo_blocks.size(), 7u) << lifted.FormatSummary();
+    EXPECT_EQ(count_substr(lifted.rpo_blocks[0].instructions[0], "REG_DEAD (reg:SI 6 a2)"), 1)
+        << lifted.FormatSummary();
+    EXPECT_FALSE(lifted.rpo_blocks[1].has_label) << lifted.FormatSummary();
+    EXPECT_GE(lifted.rpo_blocks[1].instructions.size(), 3u) << lifted.FormatSummary();
+    EXPECT_TRUE(lifted.rpo_blocks[2].has_label) << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyJump2CrossJumpStageRightInverse(cfg, lifted);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nlifted:\n" << lifted.FormatSummary();
+  }
+}
+
+TEST_F(InvertDoCrossJumpTest, RestoreDeletedNoopCallArgMovesSplitsAroundIndependentMultiCycleLoad) {
+  // Mirrors `sched.c:2385-2703` + `config/mips/mips.md:142-151`: when 4
+  // restored GPR call-arg moves precede `sw $ra` after an independent
+  // multi-cycle stack-arg load (`lw s6, 64(sp)` paired with `sw s6, 40(sp)`),
+  // `SelectCallArgInsertPosAndApply` places `ready_cost - 1` trailing moves
+  // after `lw s6` (2 on `-mips2 -mcpu=r4000`, 1 on `-mips1`) and the remaining
+  // moves ahead of `sw s6; lw s6` (positive). Replacing `lw s6` with a
+  // unit-latency constant set keeps all 4 moves grouped after it (negative).
+  const CompilationProfile mips2_prof{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile mips1_prof{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  auto make_cfg = [](bool with_stack_load) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 48;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 31};
+    cfg.rpo_blocks = {
+        MakeBlock(
+            0, false,
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -48)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 18 s2))",
+                "(set (reg:SI 18 s2) (reg:SI 4 a0))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 19 s3))",
+                "(set (reg:SI 19 s3) (reg:SI 5 a1))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 20 s4))",
+                "(set (reg:SI 20 s4) (reg:SI 6 a2))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 21 s5))",
+                "(set (reg:SI 21 s5) (reg:SI 7 a3))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 22 s6))",
+                with_stack_load
+                    ? "(set (reg:SI 22 s6) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64)))) "
+                      "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))) (nil))"
+                    : "(set (reg:SI 22 s6) (const_int 9))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 31 ra))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 17 s1))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 16 s0))",
+                "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 18 s2)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 19 s3)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 20 s4)))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 21 s5)))",
+                "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 22 s6)))",
+                "(use (reg/i:SI 2 v0))",
+                "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+            },
+            {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 5, 6, 7}}};
+    return cfg;
+  };
+
+  auto find_idx = [](const std::vector<std::string>& insns, std::string_view sub) -> size_t {
+    for (size_t i = 0; i < insns.size(); ++i) {
+      if (insns[i].find(sub) != std::string::npos) return i;
+    }
+    return insns.size();
+  };
+
+  // Positive 1 (`-mips2 -mcpu=r4000`, `ready_cost == 3`): `a0, a1` precede `sw s6; lw s6`,
+  // `a2, a3` follow `lw s6`.
+  {
+    const RtlControlFlowGraph lifted =
+        InvertDoCrossJump(make_cfg(/*with_stack_load=*/true), mips2_prof);
+    const auto& insns = lifted.rpo_blocks[0].instructions;
+    const size_t sw_s6 = find_idx(insns, "(const_int 40))) (reg:SI 22 s6)");
+    const size_t lw_s6 = find_idx(insns, "(const_int 64)");
+    EXPECT_LT(find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 18 s2))"), sw_s6);
+    EXPECT_LT(find_idx(insns, "(set (reg:SI 5 a1) (reg:SI 19 s3))"), sw_s6);
+    EXPECT_GT(find_idx(insns, "(set (reg:SI 6 a2) (reg:SI 20 s4))"), lw_s6);
+    EXPECT_GT(find_idx(insns, "(set (reg:SI 7 a3) (reg:SI 21 s5))"), lw_s6);
+  }
+
+  // Positive 2 (`-mips1`, `ready_cost == 2`): `a0, a1, a2` precede `sw s6; lw s6`,
+  // `a3` follows `lw s6`.
+  {
+    const RtlControlFlowGraph lifted =
+        InvertDoCrossJump(make_cfg(/*with_stack_load=*/true), mips1_prof);
+    const auto& insns = lifted.rpo_blocks[0].instructions;
+    const size_t sw_s6 = find_idx(insns, "(const_int 40))) (reg:SI 22 s6)");
+    const size_t lw_s6 = find_idx(insns, "(const_int 64)");
+    EXPECT_LT(find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 18 s2))"), sw_s6);
+    EXPECT_LT(find_idx(insns, "(set (reg:SI 5 a1) (reg:SI 19 s3))"), sw_s6);
+    EXPECT_LT(find_idx(insns, "(set (reg:SI 6 a2) (reg:SI 20 s4))"), sw_s6);
+    EXPECT_GT(find_idx(insns, "(set (reg:SI 7 a3) (reg:SI 21 s5))"), lw_s6);
+  }
+
+  // Negative: unit-latency `(set s6 (const_int 9))` keeps all 4 moves after it.
+  {
+    const RtlControlFlowGraph lifted =
+        InvertDoCrossJump(make_cfg(/*with_stack_load=*/false), mips2_prof);
+    const auto& insns = lifted.rpo_blocks[0].instructions;
+    const size_t set_s6 = find_idx(insns, "(set (reg:SI 22 s6) (const_int 9))");
+    EXPECT_GT(find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 18 s2))"), set_s6);
+    EXPECT_GT(find_idx(insns, "(set (reg:SI 7 a3) (reg:SI 21 s5))"), set_s6);
+  }
+}
+
+TEST(InvertDoCrossJumpUnitTest, RestoreSched2BlockedJump2ReverseCopiesPositiveAndNegative) {
+  // Mirrors `jump.c:434-463` (`find_equiv_reg` + `remove_death` + `delete_insn`)
+  // and `sched.c:1200-1230`: when `jump2` deletes `(set a0 v1)` between
+  // `lw t0, 40(sp)` and `slt v0, a0, a1` (and strips `(REG_DEAD a0)` from
+  // `v1 = a0`), the resulting block is NOT `kSched2`-achievable; `InvertDoCrossJump`
+  // restores `(set (reg:SI 4 a0) (reg:SI 3 v1))` and `(REG_DEAD a0)` (positive).
+  // When the block is already `kSched2`-achievable (negative 1) or `v1` is
+  // clobbered before `a0`'s use (negative 2), no reverse copy is inserted.
+  const CompilationProfile prof{.optimize_level = 2,
+                                .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-G", "0"}};
+  auto make_cfg = [](bool already_achievable, bool clobber_v1) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 24;
+    cfg.sideband.saved_gpr_regnos = {31};
+    std::vector<std::string> b0_insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -24)))",
+    };
+    if (already_achievable) {
+      b0_insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 31 ra))");
+      b0_insns.push_back("(set (reg:SI 3 v1) (reg:SI 4 a0))");
+      b0_insns.push_back("(set (reg:SI 2 v0) (lt:SI (reg:SI 4 a0) (reg:SI 5 a1)))");
+    } else {
+      b0_insns.push_back("(set (reg:SI 3 v1) (reg:SI 4 a0))");
+      b0_insns.push_back("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))))");
+      if (clobber_v1) {
+        b0_insns.push_back("(set (reg:SI 3 v1) (const_int 7))");
+      }
+      b0_insns.push_back("(set (reg:SI 2 v0) (lt:SI (reg:SI 4 a0) (reg:SI 5 a1)))");
+      b0_insns.push_back("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 31 ra))");
+    }
+    b0_insns.push_back(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L2) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    cfg.rpo_blocks = {
+        MakeBlock(0, false, b0_insns, {2, 1}),
+        MakeBlock(1, false,
+                  {
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 3 v1)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+        MakeBlock(2, true,
+                  {
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 3 v1)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}},
+        {1, {3, 8, 29, 31}},
+        {2, {3, 4, 29, 31}},
+    };
+    return cfg;
+  };
+
+  auto find_idx = [](const std::vector<std::string>& insns, std::string_view sub) -> size_t {
+    for (size_t i = 0; i < insns.size(); ++i) {
+      if (insns[i].find(sub) != std::string::npos) return i;
+    }
+    return insns.size();
+  };
+
+  // Positive: restores `(set (reg:SI 4 a0) (reg:SI 3 v1))` before `lt:SI` and
+  // re-attaches `(REG_DEAD (reg:SI 4 a0))` on `(set (reg:SI 3 v1) (reg:SI 4 a0))`.
+  {
+    const RtlControlFlowGraph pos =
+        InvertDoCrossJump(make_cfg(/*already_achievable=*/false, /*clobber_v1=*/false), prof);
+    const auto& insns = pos.rpo_blocks[0].instructions;
+    const size_t copy_idx = find_idx(insns, "(set (reg:SI 3 v1) (reg:SI 4 a0))");
+    const size_t rev_idx = find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 3 v1))");
+    const size_t slt_idx = find_idx(insns, "(lt:SI (reg:SI 4 a0) (reg:SI 5 a1))");
+    ASSERT_LT(copy_idx, insns.size()) << pos.FormatSummary();
+    ASSERT_LT(rev_idx, insns.size()) << pos.FormatSummary();
+    ASSERT_LT(slt_idx, insns.size()) << pos.FormatSummary();
+    EXPECT_GT(rev_idx, copy_idx) << pos.FormatSummary();
+    EXPECT_LT(rev_idx, slt_idx) << pos.FormatSummary();
+    EXPECT_NE(insns[copy_idx].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << pos.FormatSummary();
+  }
+
+  // Positive 2: when `v1` is overwritten by `lt:SI` after `ins_s` even though
+  // `v1` is in `live_at_end`, backward liveness proves `v1` dies at `(set a0 v1)`
+  // and attaches `(REG_DEAD (reg:SI 3 v1))` to the restored reverse copy.
+  {
+    RtlControlFlowGraph cfg = make_cfg(/*already_achievable=*/false, /*clobber_v1=*/false);
+    cfg.rpo_blocks[0] = MakeBlock(
+        0, false,
+        {
+            "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -24)))",
+            "(set (reg:SI 3 v1) (reg:SI 4 a0))",
+            "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))))",
+            "(set (reg:SI 3 v1) (lt:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+            "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 31 ra))",
+            "(set (pc) (if_then_else (eq:SI (reg:SI 3 v1) (const_int 0)) (label_ref L2) (pc)))",
+        },
+        {2, 1});
+    const RtlControlFlowGraph pos2 = InvertDoCrossJump(cfg, prof);
+    const auto& insns = pos2.rpo_blocks[0].instructions;
+    const size_t rev_idx = find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 3 v1))");
+    ASSERT_LT(rev_idx, insns.size()) << pos2.FormatSummary();
+    EXPECT_NE(insns[rev_idx].find("REG_DEAD (reg:SI 3 v1)"), std::string::npos)
+        << pos2.FormatSummary();
+  }
+
+  // Positive 3: when an intervening reader of `v1` between `v1 = a0` and
+  // restored `a0 = v1` carries a stranded `(REG_DEAD v1)`, restoring
+  // `(set a0 v1)` strips `(REG_DEAD v1)` from that intervening reader.
+  {
+    RtlControlFlowGraph cfg = make_cfg(/*already_achievable=*/false, /*clobber_v1=*/false);
+    cfg.rpo_blocks[0] = MakeBlock(
+        0, false,
+        {
+            "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -24)))",
+            "(set (reg:SI 3 v1) (reg:SI 4 a0))",
+            "(set (reg:SI 9 t1) (plus:SI (reg:SI 3 v1) (const_int 1))) "
+            "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+            "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))))",
+            "(set (reg:SI 2 v0) (lt:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+            "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 31 ra))",
+            "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) (label_ref L2) (pc))) "
+            "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+        },
+        {2, 1});
+    cfg.rpo_blocks[1].instructions[0] =
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))";
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks[2].instructions[0] =
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 9 t1)))";
+    cfg.rpo_blocks[2].SyncRtlInsnsFromInstructions();
+    cfg.sideband.basic_block_live_at_start[1] = {8, 9, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {4, 9, 29, 31};
+    const RtlControlFlowGraph pos3 = InvertDoCrossJump(cfg, prof);
+    const auto& insns = pos3.rpo_blocks[0].instructions;
+    const size_t t1_idx = find_idx(insns, "(set (reg:SI 9 t1) (plus:SI (reg:SI 3 v1)");
+    const size_t rev_idx = find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 3 v1))");
+    const size_t slt_idx = find_idx(insns, "(lt:SI (reg:SI 4 a0) (reg:SI 5 a1))");
+    ASSERT_LT(t1_idx, insns.size()) << pos3.FormatSummary();
+    ASSERT_LT(rev_idx, insns.size()) << pos3.FormatSummary();
+    ASSERT_LT(slt_idx, insns.size()) << pos3.FormatSummary();
+    EXPECT_GT(rev_idx, t1_idx) << pos3.FormatSummary();
+    EXPECT_LT(rev_idx, slt_idx) << pos3.FormatSummary();
+    EXPECT_EQ(insns[t1_idx].find("REG_DEAD (reg:SI 3 v1)"), std::string::npos)
+        << pos3.FormatSummary();
+    EXPECT_NE(insns[rev_idx].find("REG_DEAD (reg:SI 3 v1)"), std::string::npos)
+        << pos3.FormatSummary();
+  }
+
+  // Negative 1: already `kSched2`-achievable block inserts no reverse copy.
+  {
+    const RtlControlFlowGraph neg1 =
+        InvertDoCrossJump(make_cfg(/*already_achievable=*/true, /*clobber_v1=*/false), prof);
+    const auto& insns = neg1.rpo_blocks[0].instructions;
+    EXPECT_EQ(find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 3 v1))"), insns.size())
+        << neg1.FormatSummary();
+  }
+
+  // Negative 2: clobbering `v1` before `a0`'s use blocks reverse-copy insertion.
+  {
+    const RtlControlFlowGraph neg2 =
+        InvertDoCrossJump(make_cfg(/*already_achievable=*/false, /*clobber_v1=*/true), prof);
+    const auto& insns = neg2.rpo_blocks[0].instructions;
+    EXPECT_EQ(find_idx(insns, "(set (reg:SI 4 a0) (reg:SI 3 v1))"), insns.size())
+        << neg2.FormatSummary();
+  }
+}
+
+TEST_F(InvertDoCrossJumpTest, UnCrossJumpPureFallthroughStoreWithDeadAddressReg) {
+  const CompilationProfile prof{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
+  };
+  auto make_cfg = [](bool pred1_defines_v0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(5);
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+    cfg.rpo_blocks[0].successors = {2, 1};
+
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 3)))");
+    if (pred1_defines_v0) {
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 6 a2) (reg:SI 7 a3)))");
+    }
+    cfg.rpo_blocks[1].AddPatternOnly("(set (pc) (label_ref L1))");
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+    cfg.rpo_blocks[1].successors = {3};
+
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 5 a1) (xor:SI (reg:SI 5 a1) (const_int 7)))");
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 6 a2) (const_int 4)))");
+    cfg.rpo_blocks[2].successors = {3};
+
+    // Pure-fallthrough 1-insn store tail whose `REG_DEAD` is the address reg
+    // `v0` in `SetDest()` while stored value `a1` remains live in `B4`.
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (mem/s:SI (reg:SI 2 v0)) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    cfg.rpo_blocks[3].successors = {4};
+
+    cfg.rpo_blocks[4].has_label = true;
+    cfg.rpo_blocks[4].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 1)))");
+    cfg.rpo_blocks[4].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[4].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive: both predecessors define dead store-address reg `v0`, so `B3` is
+  // absorbed into `B1` and `B2`.
+  const RtlControlFlowGraph pos = InvertDoCrossJump(make_cfg(/*pred1_defines_v0=*/true), prof);
+  EXPECT_EQ(pos.rpo_blocks.size(), 4u) << pos.FormatSummary();
+  EXPECT_TRUE(pos.rpo_blocks[1].instructions.size() >= 3 &&
+              pos.rpo_blocks[1].instructions[2].find("(set (mem/s:SI (reg:SI 2 v0))") !=
+                  std::string::npos)
+      << pos.FormatSummary();
+  EXPECT_TRUE(pos.rpo_blocks[2].instructions.back().find("(set (mem/s:SI (reg:SI 2 v0))") !=
+              std::string::npos)
+      << pos.FormatSummary();
+
+  // Negative: when a predecessor does not define `v0`, `B3` is NOT absorbed.
+  const RtlControlFlowGraph neg = InvertDoCrossJump(make_cfg(/*pred1_defines_v0=*/false), prof);
+  EXPECT_EQ(neg.rpo_blocks.size(), 5u) << neg.FormatSummary();
+}
+
 class DoCrossJumpCorpusTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {
@@ -2984,6 +3786,662 @@ TEST_P(DoCrossJumpCorpusTest, RoundTrip2480Cases) {
                              << res.actual_summary;
   }
   EXPECT_TRUE(found_snap) << "Missing kDoCrossJump snapshot for " << tc.test_name;
+}
+
+TEST_F(InvertDoCrossJumpTest, UnCrossJumpsFpStoreConsumerBeforeUncondJumpOnlyWhenPredUnachievable) {
+  // Mirrors `jump.c:2371-2563` + `sched.c:1451-1497`: when a join block ends in
+  // an unconditional jump `(set (pc) (label_ref ...))` preceded by a non-volatile
+  // FP store (`swc1`) consuming a multi-cycle FP def from each predecessor, lift
+  // the FP store into each predecessor iff at least one predecessor is currently
+  // unachievable under `kSched2` and all expanded predecessors become achievable
+  // (positive). When all predecessors are already `kSched2`-achievable, keep the
+  // FP store in the join block (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto make_cfg = [](bool pred_already_achievable) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    std::vector<std::string> b1 =
+        pred_already_achievable
+            ? std::vector<std::string>{
+                  "(set (reg:SI 9 t1) (mem:SI (reg:SI 5 a1)))",
+                  "(set (reg:SF 32 $f0) (div:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                  "(set (reg:SI 8 t0) (plus:SI (reg:SI 9 t1) (const_int 1)))",
+                  "(set (pc) (label_ref L3))",
+              }
+            : std::vector<std::string>{
+                  "(set (reg:SF 32 $f0) (div:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                  "(set (reg:SI 9 t1) (mem:SI (reg:SI 5 a1)))",
+                  "(set (reg:SI 8 t0) (plus:SI (reg:SI 9 t1) (const_int 1)))",
+                  "(set (pc) (label_ref L3))",
+              };
+    std::vector<std::string> b2 =
+        pred_already_achievable
+            ? std::vector<std::string>{
+                  "(set (reg:SI 9 t1) (mem:SI (reg:SI 6 a2)))",
+                  "(set (reg:SF 32 $f0) (div:SF (reg:SF 46 $f14) (reg:SF 44 $f12)))",
+                  "(set (reg:SI 8 t0) (plus:SI (reg:SI 9 t1) (const_int 2)))",
+              }
+            : std::vector<std::string>{
+                  "(set (reg:SF 32 $f0) (div:SF (reg:SF 46 $f14) (reg:SF 44 $f12)))",
+                  "(set (reg:SI 9 t1) (mem:SI (reg:SI 6 a2)))",
+                  "(set (reg:SI 8 t0) (plus:SI (reg:SI 9 t1) (const_int 2)))",
+              };
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L2) (pc)))"},
+                  {2, 1}),
+        MakeBlock(1, false, std::move(b1), {3}),
+        MakeBlock(2, true, std::move(b2), {3}),
+        MakeBlock(3, true,
+                  {"(set (mem:SF (reg:SI 7 a3)) (reg:SF 32 $f0)) "
+                   "(expr_list:REG_DEAD (reg:SF 32 $f0) (nil))",
+                   "(set (pc) (label_ref L4))"},
+                  {4}),
+        MakeBlock(4, true,
+                  {"(set (reg/i:SI 2 v0) (reg:SI 8 t0))", "(use (reg/i:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6, 7, 44, 46}},
+        {1, {5, 7, 44, 46}},
+        {2, {6, 7, 44, 46}},
+        {3, {7, 8, 32}},
+        {4, {8}},
+    };
+    return cfg;
+  };
+
+  auto blk_has = [](const RtlBasicBlock& blk, std::string_view sub) {
+    return std::any_of(blk.instructions.begin(), blk.instructions.end(),
+                       [&](const std::string& s) { return s.find(sub) != std::string::npos; });
+  };
+  const RtlControlFlowGraph pos = InvertDoCrossJump(make_cfg(false), o2_prof);
+  ASSERT_EQ(pos.rpo_blocks.size(), 5u) << pos.FormatSummary();
+  EXPECT_TRUE(blk_has(pos.rpo_blocks[1], "(set (mem:SF (reg:SI 7 a3)) (reg:SF 32 $f0))"))
+      << pos.FormatSummary();
+  EXPECT_EQ(pos.rpo_blocks[3].instructions.size(), 1u) << pos.FormatSummary();
+
+  const RtlControlFlowGraph neg = InvertDoCrossJump(make_cfg(true), o2_prof);
+  ASSERT_EQ(neg.rpo_blocks.size(), 5u) << neg.FormatSummary();
+  EXPECT_FALSE(blk_has(neg.rpo_blocks[1], "(mem:SF (reg:SI 7 a3))")) << neg.FormatSummary();
+  EXPECT_EQ(neg.rpo_blocks[3].instructions.size(), 2u) << neg.FormatSummary();
+
+  // Generalized `(return)` / `(use)+(return)` tail (`jump.c:2371-2563`):
+  // `B3` ends directly in `(use)+(return)` without an unconditional jump.
+  auto make_ret_cfg = [&](bool pred_already_achievable) {
+    RtlControlFlowGraph cfg = make_cfg(pred_already_achievable);
+    cfg.rpo_blocks.pop_back();
+    cfg.rpo_blocks[3] =
+        MakeBlock(3, true,
+                  {"(set (mem:SF (reg:SI 7 a3)) (reg:SF 32 $f0)) "
+                   "(expr_list:REG_DEAD (reg:SF 32 $f0) (nil))",
+                   "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {});
+    cfg.sideband.basic_block_live_at_start.erase(4);
+    return cfg;
+  };
+  const RtlControlFlowGraph ret_pos = InvertDoCrossJump(make_ret_cfg(false), o2_prof);
+  ASSERT_EQ(ret_pos.rpo_blocks.size(), 4u) << ret_pos.FormatSummary();
+  EXPECT_TRUE(blk_has(ret_pos.rpo_blocks[1], "(set (mem:SF (reg:SI 7 a3)) (reg:SF 32 $f0))"))
+      << ret_pos.FormatSummary();
+  EXPECT_EQ(ret_pos.rpo_blocks[3].instructions.size(), 1u) << ret_pos.FormatSummary();
+
+  const RtlControlFlowGraph ret_neg = InvertDoCrossJump(make_ret_cfg(true), o2_prof);
+  ASSERT_EQ(ret_neg.rpo_blocks.size(), 4u) << ret_neg.FormatSummary();
+  EXPECT_FALSE(blk_has(ret_neg.rpo_blocks[1], "(mem:SF (reg:SI 7 a3))")) << ret_neg.FormatSummary();
+  EXPECT_EQ(ret_neg.rpo_blocks[3].instructions.size(), 2u) << ret_neg.FormatSummary();
+}
+
+TEST(DoCrossJumpUnitTest, CalleeSavedFprCrossBankReloadSuppressesSpuriousRegDead) {
+  // Mirrors `reload1.c:1611-1890, 3606-3712, 5641-6130` + `jump.c:452-458`:
+  // a spilled callee-saved FPR (`$f30` = `62`) used as a cross-bank GPR->FPR
+  // (`mtc1`) input reload scratch register never carried `REG_DEAD` on its
+  // arithmetic consumer in `.10.sched2`, so overwriting `$f30` in a subsequent
+  // move MUST NOT restore `(REG_DEAD (reg:DF 62 $f30))` (positive). When the
+  // `mtc1` move carries `(REG_DEAD (reg:DF 16 s0))` (real register move, not a
+  // reload scratch), `RestoreConsumedDeathForRegMove` DOES restore
+  // `(REG_DEAD (reg:DF 62 $f30))` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto run_case = [&](bool mtc1_has_reg_dead_src) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {mtc1_has_reg_dead_src ? "(set (reg:DF 62 $f30) (reg:DF 16 s0)) "
+                                           "(expr_list:REG_DEAD (reg:DF 16 s0) (nil))"
+                                         : "(set (reg:DF 62 $f30) (reg:DF 16 s0))",
+                   "(set (reg:DF 32 $f0) (plus:DF (reg:DF 62 $f30) (reg:DF 44 $f12))) "
+                   "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))",
+                   "(set (reg:DF 62 $f30) (reg:DF 46 $f14)) "
+                   "(expr_list:REG_DEAD (reg:DF 46 $f14) (nil))",
+                   "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 62 $f30))) "
+                   "(expr_list:REG_DEAD (reg:DF 62 $f30) (nil))",
+                   "(use (reg/i:DF 32 $f0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {16, 17, 29, 31, 44, 45, 46, 47}}};
+    return InvertDoCrossJump(cfg, o2_prof);
+  };
+
+  const RtlControlFlowGraph pos = run_case(/*mtc1_has_reg_dead_src=*/false);
+  ASSERT_GE(pos.rpo_blocks[0].instructions.size(), 2u) << pos.FormatSummary();
+  EXPECT_EQ(pos.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DF 62 $f30)"), std::string::npos)
+      << pos.FormatSummary();
+
+  const RtlControlFlowGraph neg = run_case(/*mtc1_has_reg_dead_src=*/true);
+  ASSERT_GE(neg.rpo_blocks[0].instructions.size(), 2u) << neg.FormatSummary();
+  EXPECT_NE(neg.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DF 62 $f30)"), std::string::npos)
+      << neg.FormatSummary();
+
+  // Also verify `last_dying_read_idx` skips `kMove` cross-bank `mtc1` reload
+  // scratches even when an earlier surviving `REG_DEAD $f30` is present, and
+  // `IsCrossBankFprOutputReloadMove` covers callee-saved FPR `$f30` (`62`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (reg:DF 62 $f30) (const_double:DF (cc0) 0 1071644672))",
+                   "(set (reg:DF 34 $f2) (plus:DF (reg:DF 62 $f30) (reg:DF 44 $f12))) "
+                   "(expr_list:REG_DEAD (reg:DF 62 $f30) (nil))",
+                   "(set (reg:DF 62 $f30) (reg:DF 16 s0))",
+                   "(set (reg:DF 32 $f0) (plus:DF (reg:DF 62 $f30) (reg:DF 44 $f12))) "
+                   "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))",
+                   "(set (reg:DF 62 $f30) (reg:DF 46 $f14)) "
+                   "(expr_list:REG_DEAD (reg:DF 46 $f14) (nil))",
+                   "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 62 $f30))) "
+                   "(expr_list:REG_DEAD (reg:DF 62 $f30) (nil))",
+                   "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 34 $f2))) "
+                   "(expr_list:REG_DEAD (reg:DF 34 $f2) (nil))",
+                   "(use (reg/i:DF 32 $f0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {16, 17, 29, 31, 44, 45, 46, 47}}};
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_GE(lifted.rpo_blocks[0].instructions.size(), 4u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[3].find("REG_DEAD (reg:DF 62 $f30)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+  }
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(
+            0, false,
+            {"(set (reg:DF 62 $f30) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))",
+             "(set (reg:DF 16 s0) (reg:DF 62 $f30))", "(set (reg:DF 62 $f30) (reg:DF 46 $f14))",
+             "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 62 $f30))) "
+             "(expr_list:REG_DEAD (reg:DF 62 $f30) (nil))",
+             "(use (reg/i:DF 32 $f0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+            {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {{0, {29, 31, 44, 45, 46, 47}}};
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_GE(lifted.rpo_blocks[0].instructions.size(), 2u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DF 62 $f30)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+  }
+}
+
+TEST_F(InvertDoCrossJumpTest,
+       RestoreNoopMovesConsumedDeathsSkipsLoopCarriedSpillReloadAndConstRemat) {
+  // Mirrors `reload1.c:3445-3508, 5641-6130` + `jump.c:452-458`:
+  // when a loop-carried proven spill slot (`[sp+28]`, never carrying
+  // `REG_DEAD (mem [sp+28])`) is reloaded into `$s0` (`block_spill_regs`),
+  // neither a loop-carried reload consumer nor a note-free constant
+  // rematerialization consumer into `$s0` should receive a spurious
+  // `REG_DEAD (reg:SI 16 s0)` from a later `(set s0 lo)` overwrite (positive).
+  // When `$s0` is NOT a `block_spill_regs` register (negative), the same
+  // constant-init consumer DOES receive restored `REG_DEAD (reg:SI 16 s0)`.
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  auto run_case = [&](bool with_loop_carried_spill_slot) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))");
+    for (int r = 16; r <= 23; ++r) {
+      b0.AddPatternOnly(
+          absl::StrFormat("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int %d))) (reg:SI %d))",
+                          56 + 4 * (r - 16), r));
+    }
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:SI 30 $fp))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))) (reg:SI 31 ra))");
+    if (with_loop_carried_spill_slot) {
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 4 a0))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (const_int 0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0, 1};
+    b1.successors = {1, 2};
+    if (with_loop_carried_spill_slot) {
+      b1.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+      b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 16 s0)))");
+    }
+    b1.AddPatternOnly("(set (reg:SI 16 s0) (const_int 1))");
+    const size_t const_cons_idx = b1.instructions.size();
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 16 s0)))");
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 8 t0) (reg:SI 5 a1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+    b1.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 65 lo))");
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 16 s0)))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (lt:SI (reg:SI 8 t0) (const_int 100)) (label_ref L1) (pc)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.predecessors = {1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))))");
+    b2.AddPatternOnly("(set (reg:SI 30 $fp) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))))");
+    for (int r = 16; r <= 23; ++r) {
+      b2.AddPatternOnly(
+          absl::StrFormat("(set (reg:SI %d) (mem:SI (plus:SI (reg:SI 29 sp) (const_int %d))))", r,
+                          56 + 4 * (r - 16)));
+    }
+    b2.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {5, 8, 29, 31}}, {2, {8, 29, 31}}};
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_mips1);
+    return std::make_pair(lifted, const_cons_idx);
+  };
+
+  // Positive: loop-carried spill slot `[sp+28]` marks `$s0` in `block_spill_regs`,
+  // suppressing spurious `REG_DEAD s0` on both the spill-reload consumer and the
+  // note-free constant-remat consumer.
+  {
+    const auto [pos, const_cons_idx] = run_case(/*with_loop_carried_spill_slot=*/true);
+    ASSERT_GE(pos.rpo_blocks.size(), 2u);
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[1].find("REG_DEAD (reg:SI 16 s0)"), std::string::npos)
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[const_cons_idx].find("REG_DEAD (reg:SI 16 s0)"),
+              std::string::npos)
+        << pos.FormatSummary();
+  }
+
+  // Negative: without a proven spill slot reloaded into `$s0`, the constant-init
+  // consumer DOES receive restored `REG_DEAD (reg:SI 16 s0)`.
+  {
+    const auto [neg, const_cons_idx] = run_case(/*with_loop_carried_spill_slot=*/false);
+    ASSERT_GE(neg.rpo_blocks.size(), 2u);
+    EXPECT_NE(neg.rpo_blocks[1].instructions[const_cons_idx].find("REG_DEAD (reg:SI 16 s0)"),
+              std::string::npos)
+        << neg.FormatSummary();
+  }
+
+  // Negative (store-only must NOT add to `block_spill_regs`): storing an
+  // allocated local register `$s0` into proven spill slot `[sp+28]` (while
+  // `[sp+28]` is only loaded into `$s1`, never `$s0`) must NOT place `$s0` in
+  // `block_spill_regs` or suppress `REG_DEAD (reg:SI 16 s0)` restoration on a
+  // subsequent constant-init web in `$s0`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))");
+    for (int r = 16; r <= 23; ++r) {
+      b0.AddPatternOnly(
+          absl::StrFormat("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int %d))) (reg:SI %d))",
+                          56 + 4 * (r - 16), r));
+    }
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:SI 30 $fp))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (const_int 0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0, 1};
+    b1.successors = {1, 2};
+    // Store `$s0` into `[sp+28]` and reload `[sp+28]` into `$s1` (not `$s0`).
+    b1.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 8 t0) (const_int 3)))");
+    b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 16 s0))");
+    b1.AddPatternOnly("(set (reg:SI 17 s1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 17 s1)))");
+    // Subsequent constant-init web in `$s0` before `(set s0 lo)`.
+    b1.AddPatternOnly("(set (reg:SI 16 s0) (const_int 1))");
+    const size_t const_cons_idx = b1.instructions.size();
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 16 s0)))");
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 8 t0) (reg:SI 5 a1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+    b1.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 65 lo))");
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 16 s0)))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (lt:SI (reg:SI 8 t0) (const_int 100)) (label_ref L1) (pc)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.predecessors = {1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))))");
+    b2.AddPatternOnly("(set (reg:SI 30 $fp) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))))");
+    for (int r = 16; r <= 23; ++r) {
+      b2.AddPatternOnly(
+          absl::StrFormat("(set (reg:SI %d) (mem:SI (plus:SI (reg:SI 29 sp) (const_int %d))))", r,
+                          56 + 4 * (r - 16)));
+    }
+    b2.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {5, 8, 29, 31}}, {2, {8, 29, 31}}};
+    const RtlControlFlowGraph neg_store = InvertDoCrossJump(cfg, o2_mips1);
+    ASSERT_GE(neg_store.rpo_blocks.size(), 2u);
+    EXPECT_NE(neg_store.rpo_blocks[1].instructions[const_cons_idx].find("REG_DEAD (reg:SI 16 s0)"),
+              std::string::npos)
+        << neg_store.FormatSummary();
+  }
+}
+
+TEST(DoCrossJumpTest, UnCrossJumpAbsorbsRmwDeadFallthroughTailWithSched2AchievablePreds) {
+  // Mirrors `jump.c:1978, 2371-2563` + `sched.c:2373-2703`: a 2-insn
+  // fallthrough cross-jump tail `(set v0 (+ v0 v1)) (REG_DEAD v1) (REG_DEAD v0) ;
+  // (set (mem [+ fp 16]) v0) (REG_DEAD v0)` whose predecessors both define `v0`
+  // and `v1` and remain `sched2`-achievable when expanded (even with a non-ALU
+  // `fix_truncsfsi2` insn in one predecessor) is absorbed into both
+  // predecessors while preserving notes verbatim (positive). When `v0` stays
+  // live past the tail (no `REG_DEAD v0` on the store), the tail is NOT
+  // absorbed (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](bool v0_dies_in_tail) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = true;
+    cfg.sideband.frame_size_bytes = 32;
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1, 2};
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {3};
+    b1.AddPatternOnly(
+        "(set (reg:SI 3 v1) (sign_extend:SI (mem:HI (plus:SI (reg:SI 30 $fp) (const_int 10)))))");
+    b1.AddPatternOnly(
+        "(set (reg:SI 2 v0) (mem:SI (reg:SI 30 $fp))) (expr_list:REG_EQUIV (mem:SI (reg:SI 30 "
+        "$fp)) (nil))");
+    b1.AddPatternOnly("(set (pc) (label_ref L3))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    b2.AddPatternOnly("(set (reg:SF 32 $f0) (mem:SF (plus:SI (reg:SI 30 $fp) (const_int 12))))");
+    b2.AddPatternOnly(
+        "(set (reg:SI 3 v1) (sign_extend:SI (mem:HI (plus:SI (reg:SI 30 $fp) (const_int 4)))))");
+    b2.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:SF 32 $f0))) (clobber (reg:SI 4 a0)) "
+        "(clobber (reg:SF 34 $f2)) ] ) (expr_list:REG_DEAD (reg:SF 32 $f0) "
+        "(expr_list:REG_UNUSED (reg:SI 4 a0) (expr_list:REG_UNUSED (reg:SF 34 $f2) (nil))))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b3;
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.successors = {4};
+    b3.AddPatternOnly(
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+        "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) "
+        "(expr_list:REG_DEAD (reg:SI 3 v1) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))))");
+    b3.AddPatternOnly(
+        v0_dies_in_tail ? "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) (reg:SI 2 v0)) "
+                          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))"
+                        : "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) (reg:SI 2 v0))");
+    b3.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b4;
+    b4.id = 4;
+    b4.has_label = true;
+    b4.predecessors = {3};
+    if (v0_dies_in_tail) {
+      b4.AddPatternOnly("(set (reg/i:SI 2 v0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))))");
+    } else {
+      b4.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 1)))");
+    }
+    b4.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b4.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3), std::move(b4)};
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 29, 30}}, {1, {29, 30}}, {2, {29, 30}}, {3, {2, 3, 29, 30}}, {4, {29, 30}},
+    };
+    if (!v0_dies_in_tail) {
+      cfg.sideband.basic_block_live_at_start[4].insert(2);
+    }
+    return InvertDoCrossJump(cfg, o2_prof);
+  };
+
+  // Positive: `B3` absorbed into `B1` and `B2` cleanly while preserving notes verbatim.
+  const RtlControlFlowGraph pos = run_case(/*v0_dies_in_tail=*/true);
+  ASSERT_EQ(pos.rpo_blocks.size(), 4u) << pos.FormatSummary();
+  EXPECT_GE(pos.rpo_blocks[1].instructions.size(), 5u) << pos.FormatSummary();
+  EXPECT_GE(pos.rpo_blocks[2].instructions.size(), 5u) << pos.FormatSummary();
+
+  // Negative: `v0` stays live past `B3`, so `B3` is preserved as its own join block.
+  const RtlControlFlowGraph neg = run_case(/*v0_dies_in_tail=*/false);
+  EXPECT_EQ(neg.rpo_blocks.size(), 5u) << neg.FormatSummary();
+}
+
+TEST_F(InvertDoCrossJumpTest, RestoreNoopMoveConsumedDeadOnDyingCrossBankFprOutputReloadRmw) {
+  // Mirrors `reload.c:1575-1606`, `reload1.c:5641-6639`, `flow.c:2506-2515`,
+  // and `jump.c:452-458`: when a self-RMW FP producer (`$f24 = $f24 + $f26`)
+  // is followed by a note-free cross-bank FPR->GPR output reload (`a2 = $f24`)
+  // where `$f24` is dead after the move (overwritten by `$f24 = $f0` after a
+  // call), `RestoreJump2ConsumedRegDeadNotes` must restore `(REG_DEAD $f24)`
+  // onto the `plus` producer (not onto the cross-bank move) for both `DFmode`
+  // and `SFmode`. Negative contrasts: when `$f24` remains live after the move
+  // OR an intervening pure read of `$f24` sits between `plus` and the move,
+  // `(REG_DEAD $f24)` must NOT be restored onto `plus`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto make_cfg = [](bool is_df, bool keep_fpr_live_after_move, bool insert_intervening_read) {
+    const std::string mode = is_df ? "DF" : "SF";
+    const RtlMachineMode rmode = is_df ? RtlMachineMode::kDf : RtlMachineMode::kSf;
+    std::vector<std::string> insns;
+    insns.push_back("(set (reg:" + mode + " 56 $f24) (plus:" + mode + " (reg:" + mode +
+                    " 56 $f24) (reg:" + mode + " 58 $f26)))");
+    if (insert_intervening_read) {
+      insns.push_back("(set (reg:" + mode + " 52 $f20) (plus:" + mode + " (reg:" + mode +
+                      " 56 $f24) (reg:" + mode + " 58 $f26)))");
+    }
+    insns.push_back("(set (reg:" + mode + " 6 a2) (reg:" + mode + " 56 $f24))");
+    if (keep_fpr_live_after_move) {
+      insns.push_back("(set (reg:" + mode + " 52 $f20) (plus:" + mode + " (reg:" + mode +
+                      " 56 $f24) (reg:" + mode + " 58 $f26)))");
+    }
+    const size_t call_idx = insns.size();
+    insns.push_back("(parallel[ (set (reg:" + mode +
+                    " 32 $f0) (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16))) "
+                    "(clobber (reg:SI 31 ra)) ] )");
+    insns.push_back("(set (reg:" + mode + " 56 $f24) (reg:" + mode +
+                    " 32 $f0)) (expr_list:REG_DEAD (reg:" + mode + " 32 $f0) (nil))");
+    insns.push_back("(set (reg/i:" + mode + " 32 $f0) (plus:" + mode + " (reg:" + mode +
+                    " 56 $f24) (reg:" + mode + " 58 $f26)))");
+    insns.push_back("(use (reg/i:" + mode + " 32 $f0))");
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {MakeBlock(0, false, std::move(insns), {})};
+    cfg.rpo_blocks[0].rtl_insns[call_idx].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[0].rtl_insns[call_idx].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(rmode, 6)),
+    };
+    cfg.sideband.basic_block_live_at_start[0] = {56, 58};
+    if (is_df) {
+      cfg.sideband.basic_block_live_at_start[0].insert(57);
+      cfg.sideband.basic_block_live_at_start[0].insert(59);
+    }
+    return cfg;
+  };
+
+  // Positive 1 (`DFmode`) & Positive 2 (`SFmode`): `(REG_DEAD $f24)` restored onto
+  // `plus` (`[0]`), NOT onto cross-bank `a2 = $f24` (`[1]`), and round-trips cleanly.
+  for (bool is_df : {true, false}) {
+    const std::string expected_dead =
+        is_df ? "REG_DEAD (reg:DF 56 $f24)" : "REG_DEAD (reg:SF 56 $f24)";
+    const RtlControlFlowGraph cfg =
+        make_cfg(is_df, /*keep_fpr_live_after_move=*/false, /*insert_intervening_read=*/false);
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[0].find(expected_dead), std::string::npos)
+        << lifted.rpo_blocks[0].instructions[0];
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[1].find(expected_dead), std::string::npos)
+        << lifted.rpo_blocks[0].instructions[1];
+    const RightInverseResult res = verifier_.VerifyJump2CrossJumpStageRightInverse(cfg, lifted);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nlifted:\n" << lifted.FormatSummary();
+  }
+
+  // Negative 1: `$f24` remains live after `a2 = $f24` -> NO `REG_DEAD $f24` on `plus` (`[0]`).
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*is_df=*/true, /*keep_fpr_live_after_move=*/true,
+                                             /*insert_intervening_read=*/false);
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DF 56 $f24)"),
+              std::string::npos)
+        << lifted.rpo_blocks[0].instructions[0];
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:DF 56 $f24)"),
+              std::string::npos)
+        << lifted.rpo_blocks[0].instructions[2];
+  }
+
+  // Negative 2: intervening pure read of `$f24` between `plus` and `a2 = $f24` clears
+  // the cross-bank pending reload -> NO `REG_DEAD $f24` on `plus` (`[0]`).
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*is_df=*/true, /*keep_fpr_live_after_move=*/false,
+                                             /*insert_intervening_read=*/true);
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DF 56 $f24)"),
+              std::string::npos)
+        << lifted.rpo_blocks[0].instructions[0];
+  }
+
+  // Negative 3 (`reload1.c:5186-5238, 5276-5356, 5477-5493`,
+  // `sched.c:3661-3947`): when `$f8` is a same-bank `reload_override_in`
+  // scratch copied note-free from `$f6` (spilled to proven spill slot `[sp+44]`
+  // either before or after the copy under `sched2`), `plus` consuming `$f8`
+  // before cross-bank `a2 = $f8` must NOT receive a spurious
+  // `(REG_DEAD (reg:SF 40 $f8))`.
+  for (bool spill_sunk_after_copy : {false, true}) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 64;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))",
+        "(set (reg:SF 38 $f6) (mult:SF (reg:SF 38 $f6) (reg:SF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:SF 38 $f6) (expr_list:REG_DEAD (reg:SF 34 $f2) (nil)))",
+    };
+    if (!spill_sunk_after_copy) {
+      insns.push_back("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SF 38 $f6))");
+    }
+    insns.push_back("(set (reg:SF 40 $f8) (reg:SF 38 $f6))");
+    const size_t plus_idx = insns.size();
+    insns.push_back(
+        "(set (reg:SF 40 $f8) (plus:SF (reg:SF 32 $f0) (reg:SF 40 $f8))) "
+        "(expr_list:REG_DEAD (reg:SF 32 $f0) (nil))");
+    insns.push_back("(set (reg:SF 6 a2) (reg:SF 40 $f8))");
+    if (spill_sunk_after_copy) {
+      insns.push_back("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SF 38 $f6))");
+    }
+    insns.push_back("(set (reg:SF 40 $f8) (reg:SF 5 a1))");
+    insns.push_back(
+        "(set (reg:SF 52 $f20) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44)))) "
+        "(expr_list:REG_DEAD (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (nil))");
+    insns.push_back("(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 52 $f20) (reg:SF 40 $f8)))");
+    insns.push_back("(use (reg/i:SF 32 $f0))");
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, std::move(insns), {})};
+    cfg.sideband.basic_block_live_at_start[0] = {5, 29, 32, 34, 38};
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[plus_idx].find("REG_DEAD (reg:SF 40 $f8)"),
+              std::string::npos)
+        << lifted.rpo_blocks[0].instructions[plus_idx];
+  }
+
+  // Negative 4 (cross-bank guard on `IsReloadSpillScratchConsumer`): a
+  // note-free cross-bank move `(set (reg:SF 16 s0) (reg:SF 38 $f6))` from
+  // spilled `$f6` is NOT a same-bank `reload_override_in` scratch copy, so a
+  // dying read of `s0` before `s0` is overwritten by `(set s0 a1)` must still
+  // restore `(REG_DEAD (reg:SF 16 s0))`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.rpo_blocks = {
+        MakeBlock(
+            0, false,
+            {
+                "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))",
+                "(set (reg:SF 38 $f6) (mult:SF (reg:SF 38 $f6) (reg:SF 34 $f2))) "
+                "(expr_list:REG_DEAD (reg:SF 38 $f6) (expr_list:REG_DEAD (reg:SF 34 $f2) (nil)))",
+                "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SF 38 $f6))",
+                "(set (reg:SF 16 s0) (reg:SF 38 $f6))",
+                "(set (mem:SF (reg:SI 4 a0)) (reg:SF 16 s0))",
+                "(set (reg:SF 16 s0) (reg:SF 5 a1))",
+                "(set (reg:SF 52 $f20) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44)))) "
+                "(expr_list:REG_DEAD (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (nil))",
+                "(set (mem:SF (plus:SI (reg:SI 4 a0) (const_int 4))) (reg:SF 16 s0))",
+                "(set (reg/i:SF 32 $f0) (reg:SF 52 $f20))",
+                "(use (reg/i:SF 32 $f0))",
+                "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+            },
+            {}),
+    };
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 34, 38};
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg, o2_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SF 16 s0)"),
+              std::string::npos)
+        << lifted.rpo_blocks[0].instructions[4];
+    const RightInverseResult res = verifier_.VerifyJump2CrossJumpStageRightInverse(cfg, lifted);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nlifted:\n" << lifted.FormatSummary();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, DoCrossJumpCorpusTest,

@@ -240,6 +240,145 @@ std::optional<Stage0FunctionInput> TryDeleteStage0WordRange(const Stage0Function
   return cand;
 }
 
+bool IsValidShrunkPreReloadCfg(const RtlControlFlowGraph& cand) {
+  // Mirrors `local-alloc.c:470-478, 1320-1352, 1998-2058, 2091-2093`:
+  // 1. Every block must have balanced `REG_LIBCALL` / `REG_RETVAL` notes.
+  // 2. No `(set (subreg ...) ...)` may carry `REG_UNUSED`.
+  // 3. Every pseudo appearing in a single block (and not live-in at any block
+  //    start) must die (`REG_DEAD` or `REG_UNUSED`) at or after its last set,
+  //    with `born_index >= 0` and `born_index <= dead_index` (`find_free_reg`).
+  absl::btree_set<int> live_at_any_start;
+  for (const auto& [b, live] : cand.sideband.basic_block_live_at_start) {
+    for (int r : live) {
+      if (r >= kMipsFirstPseudoRegister) {
+        live_at_any_start.insert(r);
+      }
+    }
+  }
+  absl::btree_map<int, int> pseudo_block;
+  absl::btree_map<int, int> pseudo_birth;
+  absl::btree_map<int, int> pseudo_death;
+  for (size_t b = 0; b < cand.rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& cb = cand.rpo_blocks[b];
+    int libcall_depth = 0;
+    for (size_t i = 0; i < cb.instructions.size(); ++i) {
+      if (ParseRtlLoopNoteKind(cb.instructions[i]).has_value()) {
+        continue;
+      }
+      auto p = ParsePatternAndNotes(cb.instructions[i]);
+      if (!p.ok()) {
+        continue;
+      }
+      for (const RtlRegNote& rn : p->reg_notes) {
+        if (rn.kind == RtlMachineMode::kRegLibcall) {
+          ++libcall_depth;
+        } else if (rn.kind == RtlMachineMode::kRegRetval) {
+          --libcall_depth;
+          if (libcall_depth < 0) {
+            return false;
+          }
+        }
+        if (rn.kind == RtlMachineMode::kRegUnused && p->pattern.IsSet()) {
+          if (p->pattern.SetDest().IsSubreg()) {
+            return false;
+          }
+          // Reject dead pure single-set insns carrying `REG_UNUSED` on their
+          // destination pseudo: `flow.c:1705` (`insn_dead_p`) deletes them on
+          // the final backward pass without re-running inter-block dataflow,
+          // which can strand producers with `qty_death == -1` (`local-alloc.c:2092`).
+          if (p->pattern.SetDest().IsReg() && !p->pattern.SetDest().IsArgPointerReg() &&
+              p->pattern.SetDest().RegNo() >= kMipsFirstPseudoRegister && rn.datum.IsReg() &&
+              rn.datum.RegNo() == p->pattern.SetDest().RegNo()) {
+            bool has_side_effect = false;
+            p->pattern.SetSrc().Visit([&](const RtlExpr& e) {
+              if (e.op == RtlOp::kCall || e.op == RtlOp::kAsmOperands ||
+                  e.op == RtlOp::kUnspecVolatile || (e.op == RtlOp::kMem && e.flags.volatil)) {
+                has_side_effect = true;
+              }
+            });
+            if (!has_side_effect) {
+              return false;
+            }
+          }
+        }
+      }
+      auto note_block = [&](const RtlExpr& e) {
+        if (e.IsReg() && !e.IsArgPointerReg() && e.RegNo() >= kMipsFirstPseudoRegister) {
+          const int r = e.RegNo();
+          auto [it, ins] = pseudo_block.emplace(r, static_cast<int>(b));
+          if (!ins && it->second != static_cast<int>(b)) {
+            it->second = -1;
+          }
+        }
+      };
+      p->pattern.Visit(note_block);
+      for (const RtlRegNote& rn : p->reg_notes) {
+        rn.datum.Visit(note_block);
+      }
+      // 1-based instruction index matching `local-alloc.c:1129, 1175` so an
+      // insn-0 `(clobber (reg P))` receives `birth = 1` instead of `-1`.
+      const int insn_idx = static_cast<int>(i) + 1;
+      for (const RtlRegNote& rn : p->reg_notes) {
+        if (rn.kind == RtlMachineMode::kRegDead && rn.datum.IsReg() &&
+            !rn.datum.IsArgPointerReg() && rn.datum.RegNo() >= kMipsFirstPseudoRegister) {
+          const int r = rn.datum.RegNo();
+          if (pseudo_birth.contains(r)) {
+            pseudo_death[r] = 2 * insn_idx;
+          }
+        }
+      }
+      auto record_set = [&](const RtlExpr& elem) {
+        if ((elem.op != RtlOp::kSet && elem.op != RtlOp::kClobber) || elem.children.empty()) {
+          return;
+        }
+        const RtlExpr* d = &elem.children[0];
+        while ((d->op == RtlOp::kSubreg || d->op == RtlOp::kStrictLowPart ||
+                d->op == RtlOp::kZeroExtract || d->op == RtlOp::kSignExtract) &&
+               !d->children.empty()) {
+          d = &d->children[0];
+        }
+        if (d->IsReg() && !d->IsArgPointerReg() && d->RegNo() >= kMipsFirstPseudoRegister) {
+          const int r = d->RegNo();
+          const int birth = 2 * insn_idx - (elem.op == RtlOp::kClobber ? 1 : 0);
+          pseudo_birth.emplace(r, birth);
+          pseudo_death[r] = -1;
+        }
+      };
+      if (p->pattern.IsParallel()) {
+        for (const RtlExpr& ch : p->pattern.children) {
+          record_set(ch);
+        }
+      } else {
+        record_set(p->pattern);
+      }
+      for (const RtlRegNote& rn : p->reg_notes) {
+        if (rn.kind == RtlMachineMode::kRegUnused && rn.datum.IsReg() &&
+            !rn.datum.IsArgPointerReg() && rn.datum.RegNo() >= kMipsFirstPseudoRegister) {
+          const int r = rn.datum.RegNo();
+          if (pseudo_birth.contains(r)) {
+            pseudo_death[r] = 2 * insn_idx + 1;
+          }
+        }
+      }
+    }
+    if (libcall_depth != 0) {
+      return false;
+    }
+  }
+  for (const auto& [r, blk_id] : pseudo_block) {
+    if (blk_id < 0 || live_at_any_start.contains(r)) {
+      continue;
+    }
+    const auto bit = pseudo_birth.find(r);
+    const auto dit = pseudo_death.find(r);
+    if (bit == pseudo_birth.end() || dit == pseudo_death.end() || bit->second < 0 ||
+        bit->second > dit->second) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 std::vector<size_t> GetStratifiedCorpusCaseIndices(int count) {
@@ -757,6 +896,7 @@ RtlControlFlowGraph GreedyShrinkRtlCfg(
     bool reload_completed, absl::FunctionRef<bool(const RtlControlFlowGraph&)> still_fails,
     int max_passes, int max_checks) {
   RtlControlFlowGraph best = failing_cfg;
+  const bool enforce_pre_reload_invariants = !reload_completed && IsValidShrunkPreReloadCfg(best);
   int checks = 0;
 
   if (best.rpo_blocks.size() > 1 && checks < max_checks) {
@@ -775,9 +915,13 @@ RtlControlFlowGraph GreedyShrinkRtlCfg(
     }
     RefreshLivenessPreservingMemDeadNotes(&single, profile, reload_completed,
                                           /*update_reg_notes=*/true);
-    ++checks;
-    if (!single.rpo_blocks[0].instructions.empty() && still_fails(single)) {
-      best = std::move(single);
+    if (enforce_pre_reload_invariants && !IsValidShrunkPreReloadCfg(single)) {
+      // Skip invalid single-block shrink candidate violating `local-alloc.c:2092`.
+    } else {
+      ++checks;
+      if (!single.rpo_blocks[0].instructions.empty() && still_fails(single)) {
+        best = std::move(single);
+      }
     }
   }
 
@@ -822,28 +966,7 @@ RtlControlFlowGraph GreedyShrinkRtlCfg(
           if (!reload_completed) {
             RefreshLivenessPreservingMemDeadNotes(&cand, profile, reload_completed,
                                                   /*update_reg_notes=*/true);
-            bool has_dead_subreg = false;
-            for (const RtlBasicBlock& cb : cand.rpo_blocks) {
-              for (const std::string& raw : cb.instructions) {
-                auto p = ParsePatternAndNotes(raw);
-                if (!p.ok() || !p->pattern.IsSet() || !p->pattern.SetDest().IsSubreg()) {
-                  continue;
-                }
-                for (const RtlRegNote& rn : p->reg_notes) {
-                  if (rn.kind == RtlMachineMode::kRegUnused) {
-                    has_dead_subreg = true;
-                    break;
-                  }
-                }
-                if (has_dead_subreg) {
-                  break;
-                }
-              }
-              if (has_dead_subreg) {
-                break;
-              }
-            }
-            if (has_dead_subreg) {
+            if (enforce_pre_reload_invariants && !IsValidShrunkPreReloadCfg(cand)) {
               continue;
             }
           }

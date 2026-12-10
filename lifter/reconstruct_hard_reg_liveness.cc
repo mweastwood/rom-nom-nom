@@ -484,12 +484,128 @@ RegMask ComputeGlobalExplicitRegMaskForAtFix(const RtlControlFlowGraph& cfg,
       }
     }
   }
+  auto is_di_earlyclobber_op = [](RtlOp op) -> bool {
+    return op == RtlOp::kPlus || op == RtlOp::kMinus || op == RtlOp::kNeg || op == RtlOp::kAshift ||
+           op == RtlOp::kAshiftrt || op == RtlOp::kLshiftrt;
+  };
+  auto is_di_scratch_pair = [](const RtlExpr& e) -> bool {
+    const int r = e.IsHardReg() ? e.RegNo() : -1;
+    return r >= 2 && r <= 24 && (r % 2) == 0 && e.mode == RtlMachineMode::kDi && !e.flags.volatil &&
+           !e.flags.integrated;
+  };
+  auto is_dead_di_mem_store = [](const RtlExpr& p, int r, RegMask live_after_p) -> bool {
+    return p.IsSet() && p.SetDest().IsMem() && p.SetDest().mode == RtlMachineMode::kDi &&
+           p.SetSrc().IsHardReg() && p.SetSrc().mode == RtlMachineMode::kDi &&
+           p.SetSrc().RegNo() == r && !p.SetDest().ContainsReg(r) &&
+           !p.SetDest().ContainsReg(r + 1) && (live_after_p & (RegMask{3} << r)) == 0;
+  };
+  auto collect_non_clobber_reg_mask = [&](const RtlExpr& pat) -> RegMask {
+    RegMask m = 0;
+    for (const RtlExpr& ch : pat.children) {
+      if (ch.op == RtlOp::kClobber) continue;
+      ch.Visit([&](const RtlExpr& n) {
+        if (!n.IsHardReg() || n.IsArgPointerReg() || n.RegNo() < 0 || n.RegNo() >= 64) return;
+        const int r = n.RegNo();
+        const int nw = std::max(1, MipsHardRegNregs(r, n.mode, df.gp64, df.fp64));
+        for (int k = 0; k < nw && r + k < 64; ++k) m |= (RegMask{1} << (r + k));
+      });
+    }
+    return m;
+  };
+  auto is_match_scratch_parallel = [&](const RtlExpr& pat) -> bool {
+    if (pat.op != RtlOp::kParallel || pat.children.size() < 2 || !pat.children[0].IsSet()) {
+      return false;
+    }
+    bool has_asm = false;
+    pat.Visit([&](const RtlExpr& n) {
+      if (n.op == RtlOp::kAsmOperands || n.op == RtlOp::kAsmInput) has_asm = true;
+    });
+    const RtlExpr& s = pat.children[0];
+    return !has_asm &&
+           !(s.SetDest().mode == RtlMachineMode::kDi && s.SetSrc().mode == RtlMachineMode::kDi &&
+             is_di_earlyclobber_op(s.SetSrc().op));
+  };
   for (size_t b = 0; b < n_blocks; ++b) {
+    const auto& sums = df.block_summaries[b];
+    // Precompute post-liveness to exclude post-reload-only GPR scratch pairs
+    // (`reload1.c:3606-3700` `order_regs_for_reload` runs on pre-reload `hard_reg_n_uses`).
+    std::vector<RegMask> live_after(sums.size(), 0);
+    std::vector<RegMask> ignore_mask(sums.size(), 0);
+    if (!df.gp64) {
+      RegMask cur_live = df.live_out[b];
+      for (size_t rev = sums.size(); rev > 0; --rev) {
+        const size_t i = rev - 1;
+        live_after[i] = cur_live;
+        const HardRegInsnSummary& s = sums[i];
+        if (!s.valid) continue;
+        if (!s.is_sequence) {
+          cur_live = (cur_live & ~s.single.defs) | s.single.uses;
+        } else if (s.is_call_seq) {
+          cur_live = (((cur_live & ~s.head.defs) | s.head.uses) & ~s.slot.defs) | s.slot.uses;
+        } else {
+          const RegMask bs = (cur_live & ~s.slot.defs) | s.slot.uses;
+          cur_live =
+              (((s.is_annulled_target_seq ? (cur_live | bs) : bs) & ~s.head.defs) | s.head.uses);
+        }
+      }
+      for (size_t i = 0; i + 1 < sums.size(); ++i) {
+        if (!sums[i].valid || sums[i].is_sequence || !sums[i + 1].valid ||
+            sums[i + 1].is_sequence) {
+          continue;
+        }
+        const RtlExpr& p0 = sums[i].top_pn.pattern;
+        const RtlExpr& p1 = sums[i + 1].top_pn.pattern;
+        // 1) 32-bit `DImode` zero-to-`MEM` reload pair.
+        if (p0.IsSet() && is_di_scratch_pair(p0.SetDest()) && p0.SetSrc().IsConstInt() &&
+            p0.SetSrc().int_val == 0) {
+          const int r = p0.SetDest().RegNo();
+          if (is_dead_di_mem_store(p1, r, live_after[i + 1])) {
+            ignore_mask[i] |= (RegMask{3} << r);
+            ignore_mask[i + 1] |= (RegMask{3} << r);
+          }
+        }
+        // 2) `mulsidi3`/`umulsidi3` `HI:LO` -> GPR -> `MEM` output-reload copy.
+        if (i + 2 < sums.size() && sums[i + 2].valid && !sums[i + 2].is_sequence &&
+            p0.op == RtlOp::kParallel && !p0.children.empty() && p0.children[0].IsSet() &&
+            p0.children[0].SetDest().IsHardReg() && p0.children[0].SetDest().RegNo() == 64 &&
+            p0.children[0].SetDest().mode == RtlMachineMode::kDi &&
+            p0.children[0].SetSrc().op == RtlOp::kMult && p1.IsSet() &&
+            is_di_scratch_pair(p1.SetDest()) && p1.SetSrc().IsHardReg() &&
+            p1.SetSrc().RegNo() == 64 && p1.SetSrc().mode == RtlMachineMode::kDi) {
+          const int r = p1.SetDest().RegNo();
+          if (is_dead_di_mem_store(sums[i + 2].top_pn.pattern, r, live_after[i + 2])) {
+            ignore_mask[i + 1] |= (RegMask{3} << r);
+            ignore_mask[i + 2] |= (RegMask{3} << r);
+          }
+        }
+        // 3) Earlyclobber `DImode` arithmetic/shift output-reload copy.
+        if (p0.op == RtlOp::kParallel && p0.children.size() >= 2 && p0.children[0].IsSet() &&
+            is_di_scratch_pair(p0.children[0].SetDest()) &&
+            p0.children[0].SetSrc().mode == RtlMachineMode::kDi &&
+            is_di_earlyclobber_op(p0.children[0].SetSrc().op) && p1.IsSet() &&
+            p1.SetDest().IsHardReg() && p1.SetDest().mode == RtlMachineMode::kDi &&
+            p1.SetSrc().IsHardReg() && p1.SetSrc().mode == RtlMachineMode::kDi) {
+          const int r = p0.children[0].SetDest().RegNo();
+          const int dst = p1.SetDest().RegNo();
+          if (p1.SetSrc().RegNo() == r && dst >= 0 && dst < 64 && dst != r &&
+              !p0.children[0].SetSrc().ContainsReg(r) &&
+              !p0.children[0].SetSrc().ContainsReg(r + 1) &&
+              (p0.children[0].SetSrc().ContainsReg(dst) ||
+               p0.children[0].SetSrc().ContainsReg(dst + 1)) &&
+              (live_after[i + 1] & (RegMask{3} << r)) == 0) {
+            ignore_mask[i] |= (RegMask{3} << r);
+            ignore_mask[i + 1] |= (RegMask{3} << r);
+          }
+        }
+      }
+    }
     bool saw_b0_sp_dec = !b0_has_sp_dec;
     bool in_b0_prologue = (b == 0 && b0_has_sp_dec);
-    for (const HardRegInsnSummary& isum : df.block_summaries[b]) {
+    for (size_t i = 0; i < sums.size(); ++i) {
+      const HardRegInsnSummary& isum = sums[i];
       if (!isum.valid) continue;
-      auto add_elem_explicit = [&](const HardRegElemSummary& e, const RtlExpr& pat) {
+      auto add_elem_explicit = [&](const HardRegElemSummary& e, const RtlExpr& pat,
+                                   RegMask skip_mask) {
         if (b == 0 && !saw_b0_sp_dec) {
           if (is_sp_decrement(pat)) {
             saw_b0_sp_dec = true;
@@ -505,13 +621,17 @@ RegMask ComputeGlobalExplicitRegMaskForAtFix(const RtlControlFlowGraph& cfg,
           const int sr = pat.SetSrc().RegNo();
           if ((sr >= 16 && sr <= 23) || sr == 30 || sr == 31 || (sr >= 52 && sr <= 63)) return;
         }
-        global_explicit_reg_mask |= e.is_call ? (e.uses | e.explicit_sets) : (e.uses | e.defs);
+        const RegMask elem_mask =
+            (!e.is_call && is_match_scratch_parallel(pat))
+                ? collect_non_clobber_reg_mask(pat)
+                : (e.is_call ? (e.uses | e.explicit_sets) : (e.uses | e.defs));
+        global_explicit_reg_mask |= (elem_mask & ~skip_mask);
       };
       if (isum.is_sequence) {
-        add_elem_explicit(isum.head, isum.head_pn.pattern);
-        add_elem_explicit(isum.slot, isum.slot_pn.pattern);
+        add_elem_explicit(isum.head, isum.head_pn.pattern, 0);
+        add_elem_explicit(isum.slot, isum.slot_pn.pattern, 0);
       } else {
-        add_elem_explicit(isum.single, isum.top_pn.pattern);
+        add_elem_explicit(isum.single, isum.top_pn.pattern, ignore_mask[i]);
       }
     }
   }
@@ -715,10 +835,73 @@ bool MaybeRewriteMulsi3Internal(const HardRegDataflowResult& df, const Compilati
   return true;
 }
 
+// Mirrors `local-alloc.c:376-388, 1317-1352, 1855-1881` (`alloc_qty_for_scratch`,
+// `block_alloc`, `combine_regs`): when `fix_trunc*` defines an even `-mgp32`
+// `SImode` register `dh` that directly feeds a self-overlapping `REG_NO_CONFLICT`
+// `(clobber (reg:DI dh)) (REG_LIBCALL)` block, `combine_regs` upgrades
+// `qty_size[sqty]` from 1 to 2 words while keeping `qty_birth[sqty]` at the
+// `fix_trunc*` insn, so `dh + 1` is also occupied against the insn's `SCRATCH`.
+RegMask NoConflictCombinedDiSiblingBusyMask(const HardRegDataflowResult& df,
+                                            const CompilationProfile& profile, size_t b,
+                                            size_t insn_idx, const RtlExpr& fix_pat) {
+  if (IsUnoptimizedProfile(&profile) || df.gp64) return 0;
+  const RtlExpr& dst = fix_pat.children[0].SetDest();
+  if (!dst.IsHardReg() || dst.IsArgPointerReg() || dst.mode != RtlMachineMode::kSi) return 0;
+  const int dh = dst.RegNo();
+  if (dh < 2 || dh > 24 || (dh & 1) != 0) return 0;
+
+  auto is_si_reg = [](const RtlExpr& e, int r) -> bool {
+    return e.IsHardReg() && !e.IsArgPointerReg() && e.mode == RtlMachineMode::kSi && e.RegNo() == r;
+  };
+  auto is_di_subreg_word = [](const RtlExpr& e, int reg_hi, int word) -> bool {
+    return e.op == RtlOp::kSubreg && e.mode == RtlMachineMode::kSi && e.int_val == word &&
+           e.children.size() == 1 && e.children[0].IsHardReg() &&
+           !e.children[0].IsArgPointerReg() && e.children[0].mode == RtlMachineMode::kDi &&
+           e.children[0].RegNo() == reg_hi;
+  };
+
+  const auto& sums = df.block_summaries[b];
+  for (size_t j = insn_idx + 1; j < sums.size(); ++j) {
+    const HardRegInsnSummary& sj = sums[j];
+    if (!sj.valid) continue;
+    if (sj.is_sequence || sj.single.is_call) break;
+    const RtlPatternAndNotes& pn = sj.top_pn;
+    const RtlExpr& pat = pn.pattern;
+    if (pat.op == RtlOp::kClobber && pat.children.size() == 1 && pat.children[0].IsHardReg() &&
+        !pat.children[0].IsArgPointerReg() && pat.children[0].mode == RtlMachineMode::kDi &&
+        pat.children[0].RegNo() == dh &&
+        std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(),
+                    [](const RtlRegNote& n) { return n.kind == RtlMachineMode::kRegLibcall; })) {
+      for (size_t k = j + 1; k < sums.size(); ++k) {
+        const HardRegInsnSummary& sk = sums[k];
+        if (!sk.valid || (!sk.is_sequence && sk.single.is_note_or_pseudo)) continue;
+        if (sk.is_sequence || sk.single.is_call) break;
+        const RtlPatternAndNotes& kpn = sk.top_pn;
+        if (std::any_of(kpn.reg_notes.begin(), kpn.reg_notes.end(), [&](const RtlRegNote& n) {
+              return n.kind == RtlMachineMode::kRegNoConflict && is_si_reg(n.datum, dh);
+            })) {
+          return RegMask{1} << (dh + 1);
+        }
+        if (kpn.pattern.IsSet() && is_di_subreg_word(kpn.pattern.SetDest(), dh, 1) &&
+            is_si_reg(kpn.pattern.SetSrc(), dh)) {
+          return RegMask{1} << (dh + 1);
+        }
+        if ((sk.single.defs & (RegMask{1} << dh)) != 0) break;
+      }
+      break;
+    }
+    if (sj.single.is_note_or_pseudo) continue;
+    if ((sj.single.defs & (RegMask{3} << dh)) != 0) break;
+    if ((sj.single.uses & (RegMask{1} << (dh + 1))) != 0) break;
+  }
+  return 0;
+}
+
 bool MaybeRewriteAtFixScratchClobber(const RtlControlFlowGraph& cfg,
                                      const HardRegDataflowResult& df,
-                                     const CompilationProfile& profile, RegMask cur_live,
-                                     RegMask fixed_mask, RegMask global_explicit_reg_mask,
+                                     const CompilationProfile& profile, size_t b, size_t insn_idx,
+                                     RegMask cur_live, RegMask fixed_mask,
+                                     RegMask global_explicit_reg_mask, bool replace_unused_in_place,
                                      HardRegInsnSummary* isum) {
   if (!IsAtClobberFixParallel(isum->top_pn.pattern)) return false;
   // Query natural MIPS `GR_REGS` allocation order (`config/mips/mips.h:1186-1210,
@@ -727,7 +910,10 @@ bool MaybeRewriteAtFixScratchClobber(const RtlControlFlowGraph& cfg,
   const HardRegSet gr_regs = RegClassContents(MipsRegClass::kGrRegs);
   const HardRegSet fixed_regs = FixedRegSet(target_cfg);
   const HardRegSet call_used_regs = CallUsedRegSet(target_cfg);
-  const RegMask busy = cur_live | isum->single.defs | isum->single.uses | fixed_mask;
+  const RegMask combined_di_busy =
+      NoConflictCombinedDiSiblingBusyMask(df, profile, b, insn_idx, isum->top_pn.pattern);
+  const RegMask busy =
+      cur_live | isum->single.defs | isum->single.uses | fixed_mask | combined_di_busy;
   auto pick_first_gpr = [&](bool call_used_only, RegMask extra_busy, bool require_saved) -> int {
     for (int r = 0; r < kMipsNaturalAllocOrderCount; ++r) {
       if (!gr_regs.TestBit(r) || fixed_regs.TestBit(r)) continue;
@@ -757,13 +943,21 @@ bool MaybeRewriteAtFixScratchClobber(const RtlControlFlowGraph& cfg,
   if (chosen_gpr < 0) return false;
   const RtlMachineMode scratch_mode = isum->top_pn.pattern.children[1].children[0].mode;
   isum->top_pn.pattern.children[1].children[0] = MakeGccHardReg(scratch_mode, chosen_gpr);
-  isum->top_pn.reg_notes.erase(
-      std::remove_if(isum->top_pn.reg_notes.begin(), isum->top_pn.reg_notes.end(),
-                     [](const RtlRegNote& n) {
-                       return n.kind == RtlMachineMode::kRegUnused && n.datum.IsReg() &&
-                              n.datum.RegNo() == 1;
-                     }),
-      isum->top_pn.reg_notes.end());
+  if (replace_unused_in_place) {
+    for (RtlRegNote& n : isum->top_pn.reg_notes) {
+      if (n.kind == RtlMachineMode::kRegUnused && n.datum.IsReg() && n.datum.RegNo() == 1) {
+        n.datum = MakeGccHardReg(scratch_mode, chosen_gpr);
+      }
+    }
+  } else {
+    isum->top_pn.reg_notes.erase(
+        std::remove_if(isum->top_pn.reg_notes.begin(), isum->top_pn.reg_notes.end(),
+                       [](const RtlRegNote& n) {
+                         return n.kind == RtlMachineMode::kRegUnused && n.datum.IsReg() &&
+                                n.datum.RegNo() == 1;
+                       }),
+        isum->top_pn.reg_notes.end());
+  }
   RegMask dummy_args = 0;
   const absl::btree_set<std::string> empty_jt_labels;
   isum->single =
@@ -775,9 +969,10 @@ bool MaybeRewriteAtFixScratchClobber(const RtlControlFlowGraph& cfg,
 void AttachPostDbrBlockRegNotesAndFixupScratches(
     RtlControlFlowGraph* cfg, HardRegDataflowResult* df, const CompilationProfile& profile,
     RegMask exit_ret_mask, RegMask fixed_mask, RegMask global_explicit_reg_mask, bool attach_notes,
-    bool has_smulsi3_highpart, const std::vector<RegMask>& ret_need_in,
-    const std::vector<RegMask>& ret_need_out) {
+    bool rewrite_at_fix_clobbers, bool has_smulsi3_highpart,
+    const std::vector<RegMask>& ret_need_in, const std::vector<RegMask>& ret_need_out) {
   const size_t n_blocks = cfg->rpo_blocks.size();
+  const bool runs_sched2 = ParseProfileFlags(profile).RunsSched2();
   auto has_fallthrough_edge = [&](size_t b) -> bool {
     if (b + 1 >= n_blocks) return false;
     const auto& succs = cfg->rpo_blocks[b].successors;
@@ -913,7 +1108,8 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
           }
           if (attach_notes &&
               AttachHardRegNotesToElem(&isum.slot_pn, isum.slot, before_call, fixed_mask, df->gp64,
-                                       df->fp64, /*in_delay_slot=*/true, cur_call_arg_need)) {
+                                       df->fp64, /*in_delay_slot=*/true, cur_call_arg_need,
+                                       /*force_reverse_clobbers=*/false, runs_sched2)) {
             insn_changed = true;
           }
           step_pinned_lo_copy(isum.slot_pn, isum.slot, &cur_call_arg_need);
@@ -977,13 +1173,15 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
                     : RegMask{0};
             if (AttachHardRegNotesToElem(
                     &isum.slot_pn, isum.slot, slot_after_live | shared_head_slot_dead, fixed_mask,
-                    df->gp64, df->fp64, /*in_delay_slot=*/true, cur_call_arg_need)) {
+                    df->gp64, df->fp64, /*in_delay_slot=*/true, cur_call_arg_need,
+                    /*force_reverse_clobbers=*/false, runs_sched2)) {
               insn_changed = true;
             }
             step_pinned_lo_copy(isum.slot_pn, isum.slot, &cur_call_arg_need);
             if (AttachHardRegNotesToElem(&isum.head_pn, isum.head,
                                          before_slot & ~shared_head_slot_dead, fixed_mask, df->gp64,
-                                         df->fp64, /*in_delay_slot=*/false, cur_call_arg_need)) {
+                                         df->fp64, /*in_delay_slot=*/false, cur_call_arg_need,
+                                         /*force_reverse_clobbers=*/false, runs_sched2)) {
               insn_changed = true;
             }
             step_pinned_lo_copy(isum.head_pn, isum.head, &cur_call_arg_need);
@@ -1024,16 +1222,19 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
         if (is_early_return_cond_block && isum.top_pn.pattern.op != RtlOp::kUse) {
           cur_ret_need &= ~isum.single.uses;
         }
-        if (MaybeRewriteAtFixScratchClobber(*cfg, *df, profile, cur_live, fixed_mask,
-                                            global_explicit_reg_mask, &isum)) {
+        if (rewrite_at_fix_clobbers &&
+            MaybeRewriteAtFixScratchClobber(*cfg, *df, profile, b, i, cur_live, fixed_mask,
+                                            global_explicit_reg_mask,
+                                            /*replace_unused_in_place=*/false, &isum)) {
           insn_changed = true;
         }
         const bool force_rev =
             attach_notes &&
             IsDemotedParallelHardSetDest(*df, profile, b, i, isum.top_pn, isum.single, cur_live);
-        if (attach_notes && AttachHardRegNotesToElem(
-                                &isum.top_pn, isum.single, cur_live, fixed_mask, df->gp64, df->fp64,
-                                /*in_delay_slot=*/false, cur_call_arg_need, force_rev)) {
+        if (attach_notes &&
+            AttachHardRegNotesToElem(&isum.top_pn, isum.single, cur_live, fixed_mask, df->gp64,
+                                     df->fp64, /*in_delay_slot=*/false, cur_call_arg_need,
+                                     force_rev, runs_sched2)) {
           insn_changed = true;
         }
         if (isum.single.is_call) {
@@ -1041,7 +1242,19 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
         } else {
           step_pinned_lo_copy(isum.top_pn, isum.single, &cur_call_arg_need);
         }
-        cur_live = (cur_live & ~isum.single.defs) | isum.single.uses;
+        if (isum.top_pn.pattern.op == RtlOp::kUse && i + 1 < df->block_summaries[b].size() &&
+            df->block_summaries[b][i + 1].valid && df->block_summaries[b][i + 1].is_sequence &&
+            IsReturnJumpPattern(df->block_summaries[b][i + 1].top_pn.pattern)) {
+          // Mirrors `hard_reg_dataflow.cc` + `reorg.c:2800-2910`: when
+          // liveness is re-run on a block that already carries the return
+          // `(use (reg/i ...))` ahead of a return `SEQUENCE` whose delay slot
+          // defines the return register, mask out `slot.defs` so the `USE`
+          // does not resurrect the return register across earlier insns.
+          cur_live = (cur_live & ~isum.single.defs) |
+                     (isum.single.uses & ~df->block_summaries[b][i + 1].slot.defs);
+        } else {
+          cur_live = (cur_live & ~isum.single.defs) | isum.single.uses;
+        }
         if (insn_changed) {
           cfg->rpo_blocks[b].instructions[i] = FormatInsnWithoutCallFusage(isum.top_pn);
           block_changed = true;
@@ -1068,7 +1281,8 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
 
 void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
                                                    const CompilationProfile& profile,
-                                                   bool strip_jump2_consumed_deaths) {
+                                                   bool strip_jump2_consumed_deaths,
+                                                   bool rewrite_at_fix_clobbers) {
   if (cfg == nullptr || cfg->rpo_blocks.empty()) return;
 
   HardRegDataflowResult df = RunHardRegDataflow(*cfg, &profile);
@@ -1130,9 +1344,9 @@ void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
                              (cfg->sideband.frame_pointer_needed ? (RegMask{1} << 30) : RegMask{0});
   const RegMask global_explicit_reg_mask =
       ComputeGlobalExplicitRegMaskForAtFix(*cfg, df, exit_ret_mask, has_at_fix_clobber);
-  AttachPostDbrBlockRegNotesAndFixupScratches(cfg, &df, profile, exit_ret_mask, fixed_mask,
-                                              global_explicit_reg_mask, attach_notes,
-                                              has_smulsi3_highpart, ret_need_in, ret_need_out);
+  AttachPostDbrBlockRegNotesAndFixupScratches(
+      cfg, &df, profile, exit_ret_mask, fixed_mask, global_explicit_reg_mask, attach_notes,
+      rewrite_at_fix_clobbers, has_smulsi3_highpart, ret_need_in, ret_need_out);
   ApplyMissingCallFusageFromDataflow(df, cfg);
   InsertTrailingReturnValueUseIfNeeded(cfg, df, exit_ret_mask, attach_notes, profile);
   if (attach_notes && !IsUnoptimizedProfile(&profile)) {
@@ -1140,6 +1354,68 @@ void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
       df = RunHardRegDataflow(*cfg, &profile);
     }
     sched_model::NormalizeStage0PostReloadRegNotes(cfg, df, profile, strip_jump2_consumed_deaths);
+  }
+}
+
+void RewriteStage0AtFixScratchClobbers(RtlControlFlowGraph* cfg,
+                                       const CompilationProfile& profile) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty()) return;
+  bool any_at_fix = false;
+  for (const RtlBasicBlock& blk : cfg->rpo_blocks) {
+    for (const std::string& insn : blk.instructions) {
+      const absl::StatusOr<RtlPatternAndNotes> pn = ParsePatternAndNotes(insn);
+      if (pn.ok() && IsAtClobberFixParallel(pn->pattern)) {
+        any_at_fix = true;
+        break;
+      }
+    }
+    if (any_at_fix) break;
+  }
+  if (!any_at_fix) return;
+
+  HardRegDataflowResult df = RunHardRegDataflow(*cfg, &profile);
+  const RegMask exit_ret_mask = df.live_at_exit & kRetCandMask;
+  const RegMask fixed_mask = (RegMask{1} << 0) | (RegMask{1} << 28) | (RegMask{1} << 29) |
+                             (cfg->sideband.frame_pointer_needed ? (RegMask{1} << 30) : RegMask{0});
+  const RegMask global_explicit_reg_mask =
+      ComputeGlobalExplicitRegMaskForAtFix(*cfg, df, exit_ret_mask, /*has_at_fix_clobber=*/true);
+  const size_t n_blocks = cfg->rpo_blocks.size();
+  for (size_t b = 0; b < n_blocks; ++b) {
+    bool block_changed = false;
+    RegMask cur_live = df.live_out[b];
+    for (size_t rev_i = df.block_summaries[b].size(); rev_i > 0; --rev_i) {
+      const size_t i = rev_i - 1;
+      HardRegInsnSummary& isum = df.block_summaries[b][i];
+      if (!isum.valid) continue;
+      if (isum.is_sequence) {
+        if (isum.is_call_seq) {
+          const RegMask before_call = (cur_live & ~isum.head.defs) | isum.head.uses;
+          cur_live = (before_call & ~isum.slot.defs) | isum.slot.uses;
+        } else if (isum.is_annulled_target_seq) {
+          const RegMask before_slot = cur_live | ((cur_live & ~isum.slot.defs) | isum.slot.uses);
+          cur_live = (before_slot & ~isum.head.defs) | isum.head.uses;
+        } else {
+          const RegMask before_slot = (cur_live & ~isum.slot.defs) | isum.slot.uses;
+          cur_live = (before_slot & ~isum.head.defs) | isum.head.uses;
+        }
+        continue;
+      }
+      if (MaybeRewriteAtFixScratchClobber(*cfg, df, profile, b, i, cur_live, fixed_mask,
+                                          global_explicit_reg_mask,
+                                          /*replace_unused_in_place=*/true, &isum)) {
+        std::string updated = FormatInsnWithoutCallFusage(isum.top_pn);
+        if (cfg->rpo_blocks[b].rtl_insns.size() == cfg->rpo_blocks[b].instructions.size()) {
+          cfg->rpo_blocks[b].rtl_insns[i].canonical_pattern = updated;
+        }
+        cfg->rpo_blocks[b].instructions[i] = std::move(updated);
+        block_changed = true;
+      }
+      cur_live = (cur_live & ~isum.single.defs) | isum.single.uses;
+    }
+    if (block_changed &&
+        cfg->rpo_blocks[b].rtl_insns.size() != cfg->rpo_blocks[b].instructions.size()) {
+      cfg->rpo_blocks[b].SyncRtlInsnsFromInstructions();
+    }
   }
 }
 

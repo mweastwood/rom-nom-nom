@@ -96,11 +96,21 @@ bool IsO0FixDiLibcall(const RtlExpr& call_set);
 bool IsO0FpInGprFallback(const O0PseudoSuidSpan& sp, int exp_hr);
 std::optional<int64_t> MatchO0RegPlusConstOffset(const RtlExpr& addr, int base_reg);
 
+// Shared `-O0` backward hard-register liveness transfer and dataflow helpers.
+void StepO0BackwardHardRegLivenessOnInsn(const RtlPatternAndNotes& pn, bool gp64, bool fp64,
+                                         uint64_t* live);
+std::pair<std::vector<uint64_t>, std::vector<uint64_t>> ComputeO0HardRegLiveInOut(
+    const RtlControlFlowGraph& cfg, const std::vector<std::vector<RtlPatternAndNotes>>& all_blocks,
+    bool gp64, bool fp64);
+
 // Reconstructs `final.c:1933, 2095-2107` (`alter_subreg`) collapsed
-// `(subreg:SI (reg:DI hr) 0/1)` subword accesses inside single blocks and
+// `(subreg:SI (reg:DI hr) 0/1)` subword accesses inside single blocks, across
+// dominated multi-block 64-bit comparison regions (`dojump.c`), and in
 // `optabs.c:2485-2525` (`emit_no_conflict_block`) sequences.
 void WrapO0SingleBlockDiSubregs(size_t prologue_end,
                                 std::vector<std::vector<RtlPatternAndNotes>>* blocks);
+void WrapO0MultiBlockDiSubregs(const RtlControlFlowGraph& cfg, size_t prologue_end, bool gp64,
+                               bool fp64, std::vector<std::vector<RtlPatternAndNotes>>* blocks);
 
 // Orders `obey_regdecls` scope markers deterministically for `ComputeO0PostScopeSpan`
 // and `SimulateO0StupidAlloc`.

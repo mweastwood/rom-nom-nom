@@ -322,6 +322,167 @@ std::string InvertTwoWords(uint32_t w0, uint32_t w1) {
   return "";
 }
 
+// Inverts 3-word constant-offset indexed load/store macros (`tc-mips.c:3381-3613`,
+// `M_LB_AB`..`M_SDC1_AB` when `offset_expr.X_op == O_constant` and `breg != 0`):
+//   lui $tempreg, hi16_s(off)
+//   addu/daddu $tempreg, $tempreg, $breg
+//   <ld/st> $treg, lo16(off)($tempreg)
+std::string TryInvertConstOffsetIndexedLoadStore3(uint32_t w0, uint32_t w1, uint32_t w2) {
+  if (Opcode(w0) != 0x0fu || Rs(w0) != 0u || Rt(w0) == 0u || Uimm16(w0) == 0u) {
+    return "";
+  }
+  const uint32_t tempreg = Rt(w0);
+  const uint32_t hi16 = Uimm16(w0);
+
+  if (Opcode(w1) != 0x00u || Sa(w1) != 0u || (Funct(w1) != 0x21u && Funct(w1) != 0x2du) ||
+      Rd(w1) != tempreg || Rs(w1) != tempreg || Rt(w1) == 0u || Rt(w1) == tempreg) {
+    return "";
+  }
+  const uint32_t breg = Rt(w1);
+
+  if (Rs(w2) != tempreg) {
+    return "";
+  }
+  const uint32_t op2 = Opcode(w2);
+  const uint32_t treg = Rt(w2);
+  std::string_view mnem;
+  bool is_fpr = false;
+  bool is_gpr_plain_load = false;
+  switch (op2) {
+    case 0x20u:
+      mnem = "lb";
+      is_gpr_plain_load = true;
+      break;
+    case 0x21u:
+      mnem = "lh";
+      is_gpr_plain_load = true;
+      break;
+    case 0x22u:
+      mnem = "lwl";
+      break;
+    case 0x23u:
+      mnem = "lw";
+      is_gpr_plain_load = true;
+      break;
+    case 0x24u:
+      mnem = "lbu";
+      is_gpr_plain_load = true;
+      break;
+    case 0x25u:
+      mnem = "lhu";
+      is_gpr_plain_load = true;
+      break;
+    case 0x26u:
+      mnem = "lwr";
+      break;
+    case 0x27u:
+      mnem = "lwu";
+      is_gpr_plain_load = true;
+      break;
+    case 0x1au:
+      mnem = "ldl";
+      break;
+    case 0x1bu:
+      mnem = "ldr";
+      break;
+    case 0x37u:
+      mnem = "ld";
+      is_gpr_plain_load = true;
+      break;
+    case 0x28u:
+      mnem = "sb";
+      break;
+    case 0x29u:
+      mnem = "sh";
+      break;
+    case 0x2au:
+      mnem = "swl";
+      break;
+    case 0x2bu:
+      mnem = "sw";
+      break;
+    case 0x2cu:
+      mnem = "sdl";
+      break;
+    case 0x2du:
+      mnem = "sdr";
+      break;
+    case 0x2eu:
+      mnem = "swr";
+      break;
+    case 0x3fu:
+      mnem = "sd";
+      break;
+    case 0x31u:
+      mnem = "l.s";
+      is_fpr = true;
+      break;
+    case 0x35u:
+      mnem = "l.d";
+      is_fpr = true;
+      break;
+    case 0x39u:
+      mnem = "s.s";
+      is_fpr = true;
+      break;
+    case 0x3du:
+      mnem = "s.d";
+      is_fpr = true;
+      break;
+    default:
+      return "";
+  }
+  // `tc-mips.c:3449-3458, 3514-3516`: plain GPR loads reuse `treg` unless
+  // `breg == treg` (or `treg == 0`); stores, coproc, and `lwl`/`lwr` use `$at`.
+  const uint32_t expected_tempreg = (is_gpr_plain_load && breg != treg && treg != 0u) ? treg : 1u;
+  if (tempreg != expected_tempreg) {
+    return "";
+  }
+
+  const int32_t lo16 = static_cast<int32_t>(Simm16(w2));
+  const uint32_t u_off = (hi16 << 16) + static_cast<uint32_t>(lo16);
+  const int32_t offset = static_cast<int32_t>(u_off);
+  const uint32_t check_hi = ((u_off + ((u_off & 0x8000u) ? 0x10000u : 0u)) >> 16) & 0xffffu;
+  if (check_hi != hi16 || (offset >= -32768 && offset <= 32767)) {
+    return "";
+  }
+  return is_fpr ? absl::StrFormat("%s $f%u,%d($%u)", mnem, treg, offset, breg)
+                : absl::StrFormat("%s $%u,%d($%u)", mnem, treg, offset, breg);
+}
+
+// Inverts 4-word MIPS I big-endian constant-offset indexed `l.d`/`s.d` macros
+// (`tc-mips.c:3840-4007`, `M_L_DAB`/`M_S_DAB` with `offset_expr.X_op == O_constant`):
+//   lui $1, hi16_s(off)
+//   addu/daddu $1, $breg, $1
+//   lwc1/swc1 $f(even+1), lo16(off)($1)
+//   lwc1/swc1 $f(even),   lo16(off+4)($1)
+std::string TryInvertConstOffsetIndexedFpDouble4(uint32_t w0, uint32_t w1, uint32_t w2,
+                                                 uint32_t w3) {
+  if (Opcode(w0) != 0x0fu || Rs(w0) != 0u || Rt(w0) != 1u || Uimm16(w0) == 0u) {
+    return "";
+  }
+  if (Opcode(w1) != 0x00u || Sa(w1) != 0u || (Funct(w1) != 0x21u && Funct(w1) != 0x2du) ||
+      Rd(w1) != 1u || Rs(w1) == 0u || Rs(w1) == 1u || Rt(w1) != 1u) {
+    return "";
+  }
+  const uint32_t breg = Rs(w1);
+  const uint32_t op2 = Opcode(w2);
+  if ((op2 != 0x31u && op2 != 0x39u) || Opcode(w3) != op2 || Rs(w2) != 1u || Rs(w3) != 1u ||
+      (Rt(w3) % 2u) != 0u || Rt(w2) != Rt(w3) + 1u ||
+      static_cast<uint16_t>(Uimm16(w3)) != static_cast<uint16_t>(Uimm16(w2) + 4u)) {
+    return "";
+  }
+  const uint32_t hi16 = Uimm16(w0);
+  const int32_t lo16 = static_cast<int32_t>(Simm16(w2));
+  const uint32_t u_off = (hi16 << 16) + static_cast<uint32_t>(lo16);
+  const int32_t offset = static_cast<int32_t>(u_off);
+  const uint32_t check_hi = ((u_off + ((u_off & 0x8000u) ? 0x10000u : 0u)) >> 16) & 0xffffu;
+  if (check_hi != hi16 || (offset >= -32768 && offset <= 32763)) {
+    return "";
+  }
+  return absl::StrFormat("%s $f%u,%d($%u)", op2 == 0x31u ? "l.d" : "s.d", Rt(w3), offset, breg);
+}
+
 std::string InvertThreeWords(uint32_t w0, uint32_t w1, uint32_t w2) {
   const uint32_t op0 = Opcode(w0);
   const uint32_t rs0 = Rs(w0);
@@ -453,6 +614,11 @@ std::string InvertThreeWords(uint32_t w0, uint32_t w1, uint32_t w2) {
     }
   }
 
+  // 7. 3-word constant-offset indexed load/store (`tc-mips.c:3381-3613`).
+  if (std::string ldst = TryInvertConstOffsetIndexedLoadStore3(w0, w1, w2); !ldst.empty()) {
+    return ldst;
+  }
+
   return "";
 }
 
@@ -534,6 +700,11 @@ std::string InvertFourWords(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) 
       return absl::StrFormat("%s $%u,$%u,0x%08x", funct2 == 0x1cu ? "dmul" : "mul", rd3, rs2,
                              imm32);
     }
+  }
+
+  // 5. 4-word MIPS I constant-offset indexed `l.d`/`s.d` (`tc-mips.c:3840-4007`).
+  if (std::string fpd = TryInvertConstOffsetIndexedFpDouble4(w0, w1, w2, w3); !fpd.empty()) {
+    return fpd;
   }
 
   return "";
@@ -737,15 +908,29 @@ bool ParseIndexedAddrAddu(std::string_view line, int expected_tempreg, int* out_
   }
   const std::string_view rest = absl::StripAsciiWhitespace(line.substr(sep + 1));
   const std::string prefix = absl::StrFormat("$%d,$%d,$", expected_tempreg, expected_tempreg);
-  if (!absl::StartsWith(rest, prefix)) {
-    return false;
+  if (absl::StartsWith(rest, prefix)) {
+    int base_reg = -1;
+    if (!absl::SimpleAtoi(rest.substr(prefix.size()), &base_reg) || base_reg < 1 || base_reg > 31) {
+      return false;
+    }
+    *out_base_reg = base_reg;
+    return true;
   }
-  int base_reg = -1;
-  if (!absl::SimpleAtoi(rest.substr(prefix.size()), &base_reg) || base_reg < 1 || base_reg > 31) {
-    return false;
+  // `tc-mips.c:3991-3993` (`ldd_std`) emits `addu $at,$breg,$at`.
+  const std::string dst_prefix = absl::StrFormat("$%d,$", expected_tempreg);
+  const std::string src_suffix = absl::StrFormat(",$%d", expected_tempreg);
+  if (absl::StartsWith(rest, dst_prefix) && absl::EndsWith(rest, src_suffix) &&
+      rest.size() > dst_prefix.size() + src_suffix.size()) {
+    int base_reg = -1;
+    const std::string_view base_str =
+        rest.substr(dst_prefix.size(), rest.size() - dst_prefix.size() - src_suffix.size());
+    if (!absl::SimpleAtoi(base_str, &base_reg) || base_reg < 1 || base_reg > 31) {
+      return false;
+    }
+    *out_base_reg = base_reg;
+    return true;
   }
-  *out_base_reg = base_reg;
-  return true;
+  return false;
 }
 
 bool ParseSameRegAddiuOffset(std::string_view line, int expected_reg, int32_t* out_off) {
@@ -1120,9 +1305,14 @@ std::string TryFormatMips1RelocFreeFpDoublePair(uint32_t w0, uint32_t w1) {
   return "";
 }
 
-std::string TryFormatConstantPoolLiD(const Stage0ConstantPoolEntry* cp,
-                                     std::string_view target_fpreg, bool require_rodata_section) {
-  if (cp == nullptr || cp->words.size() != 2 || !absl::StartsWith(target_fpreg, "$f")) {
+std::string TryFormatConstantPoolLiD(const Stage0ConstantPoolEntry* cp, std::string_view target_reg,
+                                     bool require_rodata_section, bool allow_gpr = false) {
+  if (cp == nullptr || cp->words.size() != 2) {
+    return "";
+  }
+  const bool valid_fpr = absl::StartsWith(target_reg, "$f");
+  const bool valid_gpr = allow_gpr && absl::StartsWith(target_reg, "$") && !valid_fpr;
+  if (!valid_fpr && !valid_gpr) {
     return "";
   }
   if (require_rodata_section && cp->section_name != ".rdata" && cp->section_name != ".rodata") {
@@ -1137,7 +1327,7 @@ std::string TryFormatConstantPoolLiD(const Stage0ConstantPoolEntry* cp,
   if (!allow_lit8 && (std::abs(dv) <= 1.0e-300 || std::abs(dv) >= 1.0e300)) {
     return "";
   }
-  return absl::StrFormat("li.d %s,%.17e", target_fpreg, dv);
+  return absl::StrFormat("li.d %s,%.17e", target_reg, dv);
 }
 
 // Shared Pass 1 matcher for relocation-free GAS macros (`M_TRUNCWS`/`M_TRUNCWD`,
@@ -1218,10 +1408,39 @@ bool TryCollapseRelocFreePass1Macro(
     return reloc_by_word != nullptr && reloc_by_word->contains(raw_items[idx].word_index);
   };
 
+  if (collapse_mips1_fp_double_pair && !item.unswapped_from_branch && i + 3 < raw_items.size() &&
+      raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
+      raw_items[i + 2].kind == AsmItemKind::kReorderInsn &&
+      raw_items[i + 3].kind == AsmItemKind::kReorderInsn && !IsBranchOrJumpWord(item.word) &&
+      !IsBranchOrJumpWord(raw_items[i + 1].word) && !IsBranchOrJumpWord(raw_items[i + 2].word) &&
+      !IsBranchOrJumpWord(raw_items[i + 3].word) && !has_reloc(i) && !has_reloc(i + 1) &&
+      !has_reloc(i + 2) && !has_reloc(i + 3)) {
+    if (std::string fpd_macro = TryInvertConstOffsetIndexedFpDouble4(
+            item.word, raw_items[i + 1].word, raw_items[i + 2].word, raw_items[i + 3].word);
+        !fpd_macro.empty()) {
+      *out_item = item;
+      out_item->line = std::move(fpd_macro);
+      out_item->unswapped_from_branch = false;
+      *out_consumed = 4;
+      return true;
+    }
+  }
+
   if (i + 2 < raw_items.size() && raw_items[i + 1].kind == AsmItemKind::kReorderInsn &&
       raw_items[i + 2].kind == AsmItemKind::kReorderInsn && !IsBranchOrJumpWord(item.word) &&
       !IsBranchOrJumpWord(raw_items[i + 1].word) && !IsBranchOrJumpWord(raw_items[i + 2].word) &&
       !has_reloc(i) && !has_reloc(i + 1) && !has_reloc(i + 2)) {
+    if (!item.unswapped_from_branch) {
+      if (std::string ldst_macro = TryInvertConstOffsetIndexedLoadStore3(
+              item.word, raw_items[i + 1].word, raw_items[i + 2].word);
+          !ldst_macro.empty()) {
+        *out_item = item;
+        out_item->line = std::move(ldst_macro);
+        out_item->unswapped_from_branch = false;
+        *out_consumed = 3;
+        return true;
+      }
+    }
     const uint32_t triple[3] = {item.word, raw_items[i + 1].word, raw_items[i + 2].word};
     const std::string macro_asm = InvertGasMacro(triple);
     if (!macro_asm.empty() && absl::StartsWith(macro_asm, "li.s ")) {
@@ -1257,6 +1476,113 @@ bool TryCollapseRelocFreePass1Macro(
       out_item->line = macro_asm;
       out_item->unswapped_from_branch = false;
       *out_consumed = 2;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Collapses `!TARGET_64BIT` `mips_move_2words` (`mips.c:1399-1400, 1467-1468`)
+// 64-bit constant loads where one 32-bit half is `li $r,0` -> `addiu $r,$0,0`
+// (`tc-mips.c:2148-2153`) and the paired half in the aligned GP32 `DI` register
+// pair is a reloc-free non-zero 32-bit `M_LI` (`tc-mips.c:2141-2177`).
+// `mips_move_1word` and `0LL` always emit `move $r,$0` (`addu`), so
+// `addiu $r,$0,0` uniquely witnesses `mips_move_2words` even under `-O2`
+// (`runs_sched1`) or when GAS `append_insn` swaps the trailing word into an
+// unfilled branch delay slot.
+bool TryCollapseGp32ZeroHalfDiLiPair(
+    absl::Span<const AsmItem> raw_items, size_t i,
+    const absl::btree_map<size_t, const Stage0Relocation*>* reloc_by_word, AsmItem* out_hi,
+    AsmItem* out_lo, size_t* out_consumed) {
+  auto has_reloc = [&](size_t idx) -> bool {
+    return reloc_by_word != nullptr && reloc_by_word->contains(raw_items[idx].word_index);
+  };
+  auto is_reorder_plain = [&](size_t idx) -> bool {
+    return idx < raw_items.size() && raw_items[idx].kind == AsmItemKind::kReorderInsn &&
+           !IsBranchOrJumpWord(raw_items[idx].word) && !has_reloc(idx);
+  };
+  auto match_zero_addiu = [&](size_t idx, uint32_t* out_reg) -> bool {
+    if (!is_reorder_plain(idx)) {
+      return false;
+    }
+    const uint32_t w = raw_items[idx].word;
+    if (Opcode(w) != 0x09u || Rs(w) != 0u || (w & 0xffffu) != 0u) {
+      return false;
+    }
+    *out_reg = Rt(w);
+    return true;
+  };
+  auto match_nonzero_li32 = [&](size_t idx, uint32_t expected_reg, int32_t* out_val,
+                                size_t* out_len) -> bool {
+    if (!is_reorder_plain(idx)) {
+      return false;
+    }
+    const uint32_t w0 = raw_items[idx].word;
+    const uint32_t op0 = Opcode(w0);
+    const uint32_t imm0 = w0 & 0xffffu;
+    if (Rs(w0) != 0u || Rt(w0) != expected_reg) {
+      return false;
+    }
+    if (op0 == 0x09u && imm0 != 0u) {
+      *out_val = static_cast<int16_t>(imm0);
+      *out_len = 1;
+      return true;
+    }
+    if (op0 == 0x0du && imm0 >= 0x8000u) {
+      *out_val = static_cast<int32_t>(imm0);
+      *out_len = 1;
+      return true;
+    }
+    if (op0 == 0x0fu && imm0 != 0u) {
+      if (is_reorder_plain(idx + 1)) {
+        const uint32_t w1 = raw_items[idx + 1].word;
+        const uint32_t imm1 = w1 & 0xffffu;
+        if (Opcode(w1) == 0x0du && Rs(w1) == expected_reg && Rt(w1) == expected_reg && imm1 != 0u &&
+            (imm0 != 0xffffu || imm1 < 0x8000u)) {
+          *out_val = static_cast<int32_t>((imm0 << 16) | imm1);
+          *out_len = 2;
+          return true;
+        }
+      }
+      *out_val = static_cast<int32_t>(imm0 << 16);
+      *out_len = 1;
+      return true;
+    }
+    return false;
+  };
+
+  uint32_t zero_reg = 0;
+  if (match_zero_addiu(i, &zero_reg) && zero_reg >= 2u && zero_reg <= 24u &&
+      (zero_reg % 2u) == 0u) {
+    int32_t lo_val = 0;
+    size_t lo_len = 0;
+    if (match_nonzero_li32(i + 1, zero_reg + 1u, &lo_val, &lo_len)) {
+      *out_hi = raw_items[i];
+      out_hi->line = absl::StrFormat("li $%u,0", zero_reg);
+      out_hi->unswapped_from_branch = false;
+      *out_lo = raw_items[i + 1];
+      out_lo->line = absl::StrFormat("li $%u,%d", zero_reg + 1u, lo_val);
+      out_lo->unswapped_from_branch = false;
+      *out_consumed = 1 + lo_len;
+      return true;
+    }
+  }
+
+  if (is_reorder_plain(i)) {
+    const uint32_t hi_reg = Rt(raw_items[i].word);
+    int32_t hi_val = 0;
+    size_t hi_len = 0;
+    if (hi_reg >= 2u && hi_reg <= 24u && (hi_reg % 2u) == 0u &&
+        match_nonzero_li32(i, hi_reg, &hi_val, &hi_len) &&
+        match_zero_addiu(i + hi_len, &zero_reg) && zero_reg == hi_reg + 1u) {
+      *out_hi = raw_items[i];
+      out_hi->line = absl::StrFormat("li $%u,%d", hi_reg, hi_val);
+      out_hi->unswapped_from_branch = false;
+      *out_lo = raw_items[i + hi_len];
+      out_lo->line = absl::StrFormat("li $%u,0", hi_reg + 1u);
+      out_lo->unswapped_from_branch = false;
+      *out_consumed = hi_len + 1;
       return true;
     }
   }
@@ -2144,6 +2470,7 @@ struct Stage0MacroCollapseContext {
   const Stage0FunctionInput* stage0_input = nullptr;
   bool is_linked_rom = false;
   int mips_isa = 3;
+  bool gp64 = false;
   bool runs_sched1 = false;
   absl::btree_map<size_t, const Stage0Relocation*> reloc_by_word;
   absl::btree_map<std::string, std::string, std::less<>> jt_sym_to_label;
@@ -2286,6 +2613,24 @@ bool BuildStage0MacroCollapseContext(const Stage0FunctionInput& stage0_input, bo
   const ParsedCompilerFlags parsed_flags = ParsedCompilerFlags::Parse(stage0_input.profile.c_flags);
   out_ctx->mips_isa = parsed_flags.mips_isa;
   out_ctx->runs_sched1 = parsed_flags.RunsSched1();
+  // Mirror `mips.c:override_options` (`TARGET_64BIT`): `-mips3`/`-mips4`
+  // defaults to 64-bit GPRs unless overridden by `-mgp32`; `-mgp64` forces it.
+  bool gp64 = false;
+  for (const std::string& flag : stage0_input.profile.c_flags) {
+    if (flag == "-mips3" || flag == "-mips4") {
+      gp64 = true;
+    } else if (flag == "-mips1" || flag == "-mips2") {
+      gp64 = false;
+    }
+  }
+  for (const std::string& flag : stage0_input.profile.c_flags) {
+    if (flag == "-mgp64") {
+      gp64 = true;
+    } else if (flag == "-mgp32") {
+      gp64 = false;
+    }
+  }
+  out_ctx->gp64 = gp64;
 
   absl::btree_set<std::string, std::less<>> referenced_reloc_syms;
   for (const Stage0Relocation& rel : active_relocs) {
@@ -2383,7 +2728,16 @@ std::vector<AsmItem> CollapseStage0Pass1Macros(absl::Span<const AsmItem> raw_ite
     AsmItem item = raw_items[i];
     if (item.kind == AsmItemKind::kReorderInsn) {
       AsmItem collapsed_item;
+      AsmItem collapsed_lo_item;
       size_t consumed = 0;
+      if (!ctx.gp64 &&
+          TryCollapseGp32ZeroHalfDiLiPair(raw_items, i, &ctx.reloc_by_word, &collapsed_item,
+                                          &collapsed_lo_item, &consumed)) {
+        items.push_back(std::move(collapsed_item));
+        items.push_back(std::move(collapsed_lo_item));
+        i += consumed - 1;
+        continue;
+      }
       if (TryCollapseRelocFreePass1Macro(raw_items, i, &ctx.reloc_by_word,
                                          /*collapse_mips1_fp_double_pair=*/ctx.mips_isa < 2,
                                          /*restrict_sched1_li_to_at=*/ctx.runs_sched1,
@@ -2485,6 +2839,38 @@ std::vector<AsmItem> CollapseStage0Pass2SymbolicMacros(absl::Span<const AsmItem>
                                                ? lo_it->second
                                                : nullptr;
           if (rel_lo != nullptr) {
+            // 2a) GPR pair `li.d $r,val` (`M_LI_D`, `tc-mips.c:3717-3767`):
+            //   lui $1, %hi(sym)
+            //   lw  $r, %lo(sym)($1)
+            //   lw  $(r+1), %lo(sym+4)($1)
+            if (tempreg == 1 && rel_lo->addend == 0 && i + 2 < items.size() &&
+                items[i + 2].kind == AsmItemKind::kReorderInsn &&
+                Opcode(items[i + 1].word) == 0x23u && Rs(items[i + 1].word) == 1u &&
+                Opcode(items[i + 2].word) == 0x23u && Rs(items[i + 2].word) == 1u) {
+              const uint32_t treg = Rt(items[i + 1].word);
+              auto lo2_it = ctx.reloc_by_word.find(items[i + 2].word_index);
+              const Stage0Relocation* rel_lo2 =
+                  (lo2_it != ctx.reloc_by_word.end()) ? lo2_it->second : nullptr;
+              if (treg >= 2u && treg < 31u && Rt(items[i + 2].word) == treg + 1u &&
+                  rel_lo2 != nullptr && rel_lo2->kind == Stage0RelocKind::kMipsLo16 &&
+                  rel_lo2->symbol_name == rel_lo->symbol_name && rel_lo2->addend == 4 &&
+                  !IsTempregReusedByLaterLo16(items, i + 3, 1, ctx.reloc_by_word)) {
+                auto cp_it = ctx.cp_by_label.find(rel_lo->symbol_name);
+                const Stage0ConstantPoolEntry* cp =
+                    (cp_it != ctx.cp_by_label.end()) ? cp_it->second : nullptr;
+                if (std::string li_d_line = TryFormatConstantPoolLiD(
+                        cp, absl::StrFormat("$%u", treg), /*require_rodata_section=*/true,
+                        /*allow_gpr=*/true);
+                    !li_d_line.empty()) {
+                  item.line = std::move(li_d_line);
+                  item.unswapped_from_branch = false;
+                  collapsed.push_back(std::move(item));
+                  i += 2;
+                  continue;
+                }
+              }
+            }
+
             const std::string sym_expr = ctx.FormatSymAddend(rel_lo->symbol_name, rel_lo->addend);
             std::string mnem;
             std::string reg;
@@ -2659,7 +3045,15 @@ std::vector<std::string> CollapseGasMacrosAndFlattenLines(absl::Span<const AsmIt
     AsmItem item = raw_items[i];
     if (item.kind == AsmItemKind::kReorderInsn) {
       AsmItem collapsed_item;
+      AsmItem collapsed_lo_item;
       size_t consumed = 0;
+      if (TryCollapseGp32ZeroHalfDiLiPair(raw_items, i, /*reloc_by_word=*/nullptr, &collapsed_item,
+                                          &collapsed_lo_item, &consumed)) {
+        items.push_back(std::move(collapsed_item));
+        items.push_back(std::move(collapsed_lo_item));
+        i += consumed - 1;
+        continue;
+      }
       if (TryCollapseRelocFreePass1Macro(raw_items, i, /*reloc_by_word=*/nullptr,
                                          /*collapse_mips1_fp_double_pair=*/false,
                                          /*restrict_sched1_li_to_at=*/false, &collapsed_item,

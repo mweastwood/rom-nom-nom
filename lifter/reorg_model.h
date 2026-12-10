@@ -126,6 +126,12 @@ std::optional<size_t> FindSharedUseBridgeTarget(const RtlControlFlowGraph& cfg,
 // register RAW/WAR/WAW, memory read/write/volatile, and call-clobber conflicts.
 bool PatternsConflictForReorg(const RtlExpr& a, const RtlExpr& b);
 
+// Mirrors `reorg.c:2905-2906`: checks backward delay-slot conflict between
+// `trial` and delay-slot `bearer` with `include_delayed_effects = 0` on
+// `bearer` (for `CALL_INSN`, only call target addr, operand 1, explicit
+// `CLOBBER`s, volatiles, and nested calls conflict).
+bool PatternsConflictWithDelayBearer(const RtlExpr& trial, const RtlExpr& bearer);
+
 // Mirrors `reorg.c:2901-2955` (`fill_simple_delay_slots` backward scan):
 // returns true if `blk` contains an eligible delay-slot instruction before
 // index `bearer_idx` with no register, memory, or call-clobber conflict
