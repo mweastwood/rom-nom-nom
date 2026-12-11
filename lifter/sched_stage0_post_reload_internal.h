@@ -80,7 +80,9 @@ void FlushNormalizedStage0BlockInsns(size_t b, const Stage0BlockParsed& bp_b,
                                      RtlControlFlowGraph* cfg);
 
 bool StripStage0RegDeadOnStep(Stage0BlockParsed* blk_parsed, Stage0StepRef* st, int regno);
-bool ExtractStage0SpMem(const RtlExpr& mem, int64_t* out_off, int64_t* out_sz);
+inline bool ExtractStage0SpMem(const RtlExpr& mem, int64_t* out_off, int64_t* out_sz) {
+  return ExtractNonVolatileStackMem(mem, /*expected_base_reg=*/29, out_off, out_sz);
+}
 bool Stage0ExprHasCallOp(const RtlExpr& expr);
 HardRegElemSummary SummarizeStage0Step(const Stage0StepRef& st, const HardRegDataflowResult& df);
 const RtlExpr* ExtractStage0SingleSet(const RtlExpr& pat);

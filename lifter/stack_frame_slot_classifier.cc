@@ -11,15 +11,16 @@
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
+#include "absl/types/span.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/mips_reg_alloc_common.h"
 #include "lifter/rtl_cfg_utils.h"
+#include "lifter/rtl_match.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
 
-constexpr int kMipsTemp1Regno = 12;
-constexpr int kMipsTemp2Regno = 13;
 constexpr int kStackPointerRegno = 29;
 constexpr int kFramePointerRegno = 30;
 constexpr int kFirstPseudoRegno = kMipsFirstPseudoRegister;
@@ -111,16 +112,11 @@ void CollectWrittenHardRegWords(const RtlExpr& pat, bool gp64, bool fp64,
                                 const absl::btree_map<int, int>* reg_renumber,
                                 std::array<bool, kFirstPseudoRegno>* written) {
   auto mark_dst = [&](const RtlExpr& dst) {
-    const RtlExpr* d = &dst;
-    while ((d->op == RtlOp::kSubreg || d->op == RtlOp::kStrictLowPart ||
-            d->op == RtlOp::kZeroExtract || d->op == RtlOp::kSignExtract) &&
-           !d->children.empty()) {
-      d = &d->children[0];
-    }
-    if (d->op == RtlOp::kReg && !d->IsArgPointerReg()) {
-      const int r = ResolveEffectiveHardReg(d->RegNo(), reg_renumber);
+    const RtlExpr& d = UnwrapSubregOrExtract(dst);
+    if (d.op == RtlOp::kReg && !d.IsArgPointerReg()) {
+      const int r = ResolveEffectiveHardReg(d.RegNo(), reg_renumber);
       if (r >= 0 && r < kFirstPseudoRegno) {
-        const int span = std::max(1, StackSlotHardRegNregs(r, d->mode, gp64, fp64));
+        const int span = std::max(1, StackSlotHardRegNregs(r, d.mode, gp64, fp64));
         for (int w = r; w < std::min(kFirstPseudoRegno, r + span); ++w) {
           (*written)[w] = true;
         }
@@ -618,31 +614,11 @@ std::vector<std::vector<bool>> BuildCallerSaveInsnMask(
 }  // namespace
 
 int StackSlotModeByteSize(RtlMachineMode mode) {
-  switch (mode) {
-    case RtlMachineMode::kQi:
-      return 1;
-    case RtlMachineMode::kHi:
-      return 2;
-    case RtlMachineMode::kSi:
-    case RtlMachineMode::kSf:
-    case RtlMachineMode::kCc:
-      return 4;
-    case RtlMachineMode::kDi:
-    case RtlMachineMode::kDf:
-      return 8;
-    case RtlMachineMode::kTi:
-    case RtlMachineMode::kTf:
-      return 16;
-    default:
-      return 4;
-  }
+  return MipsModeByteSize(mode);
 }
 
 int StackSlotHardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
-  const int bytes = StackSlotModeByteSize(mode);
-  const bool is_fpr = (regno >= 32 && regno <= 63);
-  const int unit = is_fpr ? (fp64 ? 8 : 4) : (gp64 ? 8 : 4);
-  return (bytes + unit - 1) / unit;
+  return MipsHardRegNregs(regno, mode, gp64, fp64);
 }
 
 bool IsMipsCallerSavableHardReg(int hr) {
@@ -712,15 +688,416 @@ bool IsMipsReturnsTwiceCallPattern(const RtlExpr& pat) {
 }
 
 std::optional<int64_t> ExtractStackBaseOffset(const RtlExpr& addr, int base_regno) {
-  if (addr.op == RtlOp::kReg && !addr.IsArgPointerReg() && addr.RegNo() == base_regno) {
-    return 0;
-  }
-  if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].op == RtlOp::kReg &&
-      !addr.children[0].IsArgPointerReg() && addr.children[0].RegNo() == base_regno &&
-      addr.children[1].op == RtlOp::kConstInt) {
-    return addr.children[1].int_val;
+  int64_t offset = 0;
+  if (MatchRegPlusConst(addr, base_regno, &offset)) {
+    return offset;
   }
   return std::nullopt;
+}
+
+namespace {
+
+int64_t ScalarStackMemModeByteSize(RtlMachineMode mode) {
+  switch (mode) {
+    case RtlMachineMode::kQi:
+      return 1;
+    case RtlMachineMode::kHi:
+      return 2;
+    case RtlMachineMode::kSi:
+    case RtlMachineMode::kSf:
+      return 4;
+    case RtlMachineMode::kDi:
+    case RtlMachineMode::kDf:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+int PrologueHardRegSpan(RtlMachineMode mode) {
+  return (mode == RtlMachineMode::kDf || mode == RtlMachineMode::kDi) ? 2 : 1;
+}
+
+void CollectProloguePatternHardRegWrites(const RtlExpr& pat, absl::btree_set<int>* out_written) {
+  auto record_dst = [&](const RtlExpr& raw_dst) {
+    const RtlExpr& dst = UnwrapSubregOrExtract(raw_dst);
+    int base = -1;
+    RtlMachineMode mode = RtlMachineMode::kNone;
+    if (!MatchHardReg(dst, &base, &mode)) {
+      return;
+    }
+    const int span = PrologueHardRegSpan(mode);
+    for (int k = 0; k < span && base + k < kFirstPseudoRegno; ++k) {
+      out_written->insert(base + k);
+    }
+  };
+  auto visit_elem = [&](const RtlExpr& elem) {
+    const RtlExpr* dst = nullptr;
+    const RtlExpr* src = nullptr;
+    if (MatchSet(elem, &dst, &src)) {
+      record_dst(*dst);
+    } else if (MatchClobber(elem, &dst)) {
+      record_dst(*dst);
+    }
+  };
+  if (pat.op == RtlOp::kParallel) {
+    for (const RtlExpr& ch : pat.children) {
+      visit_elem(ch);
+    }
+  } else {
+    visit_elem(pat);
+  }
+}
+
+}  // namespace
+
+bool ExtractNonVolatileStackMem(const RtlExpr& mem, int expected_base_reg, int64_t* out_off,
+                                int64_t* out_sz, bool allow_negative) {
+  const RtlExpr* addr = nullptr;
+  RtlMachineMode mode = RtlMachineMode::kNone;
+  if (!MatchMem(mem, &addr, &mode, /*reject_volatile=*/true)) {
+    return false;
+  }
+  const int64_t sz = ScalarStackMemModeByteSize(mode);
+  if (sz <= 0) {
+    return false;
+  }
+  int64_t off = 0;
+  if (!MatchRegPlusConst(*addr, expected_base_reg, &off) || (!allow_negative && off < 0)) {
+    return false;
+  }
+  if (out_off != nullptr) {
+    *out_off = off;
+  }
+  if (out_sz != nullptr) {
+    *out_sz = sz;
+  }
+  return true;
+}
+
+bool ExtractStackBaseDispMem(const RtlExpr& mem, int* out_base, int64_t* out_off, int64_t* out_sz) {
+  if (ExtractNonVolatileStackMem(mem, kStackPointerRegno, out_off, out_sz)) {
+    if (out_base != nullptr) {
+      *out_base = kStackPointerRegno;
+    }
+    return true;
+  }
+  if (ExtractNonVolatileStackMem(mem, kFramePointerRegno, out_off, out_sz)) {
+    if (out_base != nullptr) {
+      *out_base = kFramePointerRegno;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool IsCalleeSavedPrologueReg(int regno) {
+  return (regno >= 16 && regno <= 23) || regno == kFramePointerRegno || regno == 31 ||
+         (regno >= 52 && regno <= 63);
+}
+
+bool MatchLargeFrameTempConstLoad(const RtlExpr& pat, int temp_regno, bool* is_ior_lo,
+                                  int64_t* out_val) {
+  const RtlExpr* dst = nullptr;
+  const RtlExpr* src = nullptr;
+  if (!MatchSet(pat, &dst, &src) || !MatchSpecificHardReg(*dst, temp_regno) || dst->flags.volatil ||
+      dst->flags.integrated) {
+    return false;
+  }
+  int64_t val = 0;
+  if (MatchConstInt(*src, &val)) {
+    if (is_ior_lo != nullptr) {
+      *is_ior_lo = false;
+    }
+    if (out_val != nullptr) {
+      *out_val = val;
+    }
+    return true;
+  }
+  const RtlExpr* lhs = nullptr;
+  const RtlExpr* rhs = nullptr;
+  if ((src->op == RtlOp::kIor || src->op == RtlOp::kPlus) &&
+      (src->mode == RtlMachineMode::kSi || src->mode == RtlMachineMode::kDi) &&
+      MatchBinary(*src, src->op, &lhs, &rhs) && MatchSpecificHardReg(*lhs, 0) &&
+      MatchConstInt(*rhs, &val)) {
+    if (is_ior_lo != nullptr) {
+      *is_ior_lo = false;
+    }
+    if (out_val != nullptr) {
+      *out_val = val;
+    }
+    return true;
+  }
+  if (MatchBinary(*src, RtlOp::kIor, &lhs, &rhs) && MatchSpecificHardReg(*lhs, temp_regno) &&
+      MatchConstInt(*rhs, &val) && val > 0 && val <= 0xffff) {
+    if (is_ior_lo != nullptr) {
+      *is_ior_lo = true;
+    }
+    if (out_val != nullptr) {
+      *out_val = val;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool IsSmallPrologueSpDecrement(const RtlExpr& pat, int* out_tsize) {
+  const RtlExpr* dst = nullptr;
+  const RtlExpr* src = nullptr;
+  const RtlExpr* lhs = nullptr;
+  const RtlExpr* rhs = nullptr;
+  int64_t imm = 0;
+  if (!MatchSet(pat, &dst, &src) || !MatchSpecificHardReg(*dst, kStackPointerRegno)) {
+    return false;
+  }
+  if (MatchBinary(*src, RtlOp::kMinus, &lhs, &rhs) &&
+      MatchSpecificHardReg(*lhs, kStackPointerRegno) && MatchConstInt(*rhs, &imm) && imm > 0) {
+    if (out_tsize != nullptr) {
+      *out_tsize = static_cast<int>(imm);
+    }
+    return true;
+  }
+  if (MatchBinary(*src, RtlOp::kPlus, &lhs, &rhs) &&
+      MatchSpecificHardReg(*lhs, kStackPointerRegno) && MatchConstInt(*rhs, &imm) && imm < 0) {
+    if (out_tsize != nullptr) {
+      *out_tsize = static_cast<int>(-imm);
+    }
+    return true;
+  }
+  return false;
+}
+
+bool IsLargePrologueSpDecrement(const RtlExpr& pat) {
+  const RtlExpr* dst = nullptr;
+  const RtlExpr* src = nullptr;
+  const RtlExpr* lhs = nullptr;
+  const RtlExpr* rhs = nullptr;
+  return MatchSet(pat, &dst, &src) && MatchSpecificHardReg(*dst, kStackPointerRegno) &&
+         MatchBinary(*src, RtlOp::kMinus, &lhs, &rhs) &&
+         MatchSpecificHardReg(*lhs, kStackPointerRegno) &&
+         MatchSpecificHardReg(*rhs, kMipsTemp1Regno);
+}
+
+bool IsLargePrologueT5BaseAdd(const RtlExpr& pat, bool has_t4, bool has_t5_const,
+                              bool* used_t5_const) {
+  const RtlExpr* dst = nullptr;
+  const RtlExpr* src = nullptr;
+  const RtlExpr* lhs = nullptr;
+  const RtlExpr* rhs = nullptr;
+  int r0 = -1;
+  int r1 = -1;
+  if (!MatchSet(pat, &dst, &src) || !MatchSpecificHardReg(*dst, kMipsTemp2Regno) ||
+      dst->flags.volatil || !MatchBinary(*src, RtlOp::kPlus, &lhs, &rhs) ||
+      !MatchHardReg(*lhs, &r0) || !MatchHardReg(*rhs, &r1)) {
+    return false;
+  }
+  if (has_t4 && ((r0 == kMipsTemp1Regno && r1 == kStackPointerRegno) ||
+                 (r0 == kStackPointerRegno && r1 == kMipsTemp1Regno))) {
+    if (used_t5_const != nullptr) {
+      *used_t5_const = false;
+    }
+    return true;
+  }
+  if (has_t5_const && ((r0 == kMipsTemp2Regno && r1 == kStackPointerRegno) ||
+                       (r0 == kStackPointerRegno && r1 == kMipsTemp2Regno))) {
+    if (used_t5_const != nullptr) {
+      *used_t5_const = true;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool IsPrologueT5CalleeSaveStore(const RtlExpr& pat, int* out_saved_reg) {
+  const RtlExpr* dst = nullptr;
+  const RtlExpr* src = nullptr;
+  const RtlExpr* addr = nullptr;
+  int saved_reg = -1;
+  int64_t disp = 0;
+  if (!MatchSet(pat, &dst, &src) ||
+      !MatchMem(*dst, &addr, /*mode=*/nullptr, /*reject_volatile=*/true) ||
+      !MatchHardReg(*src, &saved_reg) || !IsCalleeSavedPrologueReg(saved_reg) ||
+      !MatchRegPlusConst(*addr, kMipsTemp2Regno, &disp)) {
+    return false;
+  }
+  if (out_saved_reg != nullptr) {
+    *out_saved_reg = saved_reg;
+  }
+  return true;
+}
+
+bool IsPrologueFpSetup(const RtlExpr& pat) {
+  const RtlExpr* dst = nullptr;
+  const RtlExpr* src = nullptr;
+  return MatchSet(pat, &dst, &src) && MatchSpecificHardReg(*dst, kFramePointerRegno) &&
+         !dst->flags.volatil && MatchSpecificHardReg(*src, kStackPointerRegno);
+}
+
+absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
+    absl::Span<const RtlPatternAndNotes> b0_parsed) {
+  absl::btree_set<size_t> prologue_indices;
+  absl::btree_set<int> body_writes;
+  absl::btree_set<int> saved_regs;
+  bool saw_sp_dec = false;
+  bool saw_fp_setup = false;
+  bool is_large_frame = false;
+  bool has_t4 = false;
+  int64_t t4_val = 0;
+  std::vector<size_t> pending_t4;
+  bool has_t5_const = false;
+  int64_t t5_val = 0;
+  std::vector<size_t> pending_t5_const;
+  bool has_t5_base = false;
+  std::vector<size_t> pending_t5_setup;
+
+  auto can_record_prologue_save = [&](const RtlExpr& pat, int saved_reg) -> bool {
+    if (!IsCalleeSavedPrologueReg(saved_reg) || !pat.IsSet() || pat.SetDest().flags.volatil) {
+      return false;
+    }
+    const int span = PrologueHardRegSpan(pat.SetSrc().mode);
+    for (int k = 0; k < span; ++k) {
+      if (body_writes.contains(saved_reg + k) || saved_regs.contains(saved_reg + k)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto mark_prologue_save = [&](const RtlExpr& pat, int saved_reg) {
+    const int span = PrologueHardRegSpan(pat.SetSrc().mode);
+    for (int k = 0; k < span; ++k) {
+      saved_regs.insert(saved_reg + k);
+    }
+  };
+
+  for (size_t i = 0; i < b0_parsed.size(); ++i) {
+    const RtlExpr& pat = b0_parsed[i].pattern;
+    if (pat.op == RtlOp::kNote) {
+      continue;
+    }
+    if (IsAnyJumpOrReturnTopExpr(pat) || IsCallPattern(pat)) {
+      break;
+    }
+    if (!saw_sp_dec) {
+      if (IsSmallPrologueSpDecrement(pat)) {
+        saw_sp_dec = true;
+        prologue_indices.insert(i);
+        continue;
+      }
+      if (has_t4 && IsLargePrologueSpDecrement(pat)) {
+        saw_sp_dec = true;
+        is_large_frame = true;
+        for (size_t idx : pending_t4) {
+          prologue_indices.insert(idx);
+        }
+        pending_t4.clear();
+        prologue_indices.insert(i);
+        continue;
+      }
+      bool is_ior_lo = false;
+      int64_t imm = 0;
+      if (MatchLargeFrameTempConstLoad(pat, kMipsTemp1Regno, &is_ior_lo, &imm)) {
+        if (!is_ior_lo && imm >= 32768) {
+          has_t4 = true;
+          t4_val = imm;
+          pending_t4 = {i};
+        } else if (is_ior_lo && has_t4 && pending_t4.size() == 1 &&
+                   (static_cast<uint32_t>(t4_val) & 0xffffu) == 0u) {
+          t4_val = static_cast<int32_t>(static_cast<uint32_t>(t4_val) | static_cast<uint32_t>(imm));
+          pending_t4.push_back(i);
+        } else {
+          has_t4 = false;
+          pending_t4.clear();
+          body_writes.insert(kMipsTemp1Regno);
+        }
+        continue;
+      }
+      absl::btree_set<int> insn_writes;
+      CollectProloguePatternHardRegWrites(pat, &insn_writes);
+      if (insn_writes.contains(kMipsTemp1Regno)) {
+        has_t4 = false;
+        pending_t4.clear();
+      }
+      body_writes.insert(insn_writes.begin(), insn_writes.end());
+      continue;
+    }
+
+    int saved_reg = -1;
+    int64_t sp_off = 0;
+    if (IsPrologueStackRegSave(pat, &saved_reg, &sp_off) &&
+        can_record_prologue_save(pat, saved_reg)) {
+      mark_prologue_save(pat, saved_reg);
+      prologue_indices.insert(i);
+      continue;
+    }
+    if (!saw_fp_setup && !body_writes.contains(kFramePointerRegno) && IsPrologueFpSetup(pat)) {
+      saw_fp_setup = true;
+      prologue_indices.insert(i);
+      continue;
+    }
+    if (is_large_frame) {
+      bool is_ior_lo = false;
+      int64_t imm = 0;
+      if (MatchLargeFrameTempConstLoad(pat, kMipsTemp2Regno, &is_ior_lo, &imm)) {
+        if (!is_ior_lo && imm >= 32768) {
+          has_t5_const = true;
+          t5_val = imm;
+          has_t5_base = false;
+          pending_t5_setup.clear();
+          pending_t5_const = {i};
+        } else if (is_ior_lo && has_t5_const && pending_t5_const.size() == 1 &&
+                   (static_cast<uint32_t>(t5_val) & 0xffffu) == 0u) {
+          t5_val = static_cast<int32_t>(static_cast<uint32_t>(t5_val) | static_cast<uint32_t>(imm));
+          pending_t5_const.push_back(i);
+        } else {
+          has_t5_const = false;
+          has_t5_base = false;
+          pending_t5_const.clear();
+          pending_t5_setup.clear();
+          body_writes.insert(kMipsTemp2Regno);
+        }
+        continue;
+      }
+      bool used_t5_const = false;
+      if (IsLargePrologueT5BaseAdd(pat, has_t4, has_t5_const, &used_t5_const)) {
+        has_t5_base = true;
+        pending_t5_setup.clear();
+        if (used_t5_const) {
+          pending_t5_setup = pending_t5_const;
+          pending_t5_const.clear();
+          has_t5_const = false;
+        }
+        pending_t5_setup.push_back(i);
+        continue;
+      }
+      int t5_saved_reg = -1;
+      if (has_t5_base && IsPrologueT5CalleeSaveStore(pat, &t5_saved_reg) &&
+          can_record_prologue_save(pat, t5_saved_reg)) {
+        for (size_t idx : pending_t5_setup) {
+          prologue_indices.insert(idx);
+        }
+        pending_t5_setup.clear();
+        mark_prologue_save(pat, t5_saved_reg);
+        prologue_indices.insert(i);
+        continue;
+      }
+    }
+    absl::btree_set<int> insn_writes;
+    CollectProloguePatternHardRegWrites(pat, &insn_writes);
+    if (insn_writes.contains(kStackPointerRegno)) {
+      break;
+    }
+    if (insn_writes.contains(kMipsTemp1Regno)) {
+      has_t4 = false;
+    }
+    if (insn_writes.contains(kMipsTemp2Regno)) {
+      has_t5_const = false;
+      has_t5_base = false;
+      pending_t5_const.clear();
+      pending_t5_setup.clear();
+    }
+    body_writes.insert(insn_writes.begin(), insn_writes.end());
+  }
+  return prologue_indices;
 }
 
 std::optional<int64_t> ExtractMipsStackSlotOffset(const RtlExpr& addr, bool frame_pointer_needed,
@@ -1012,129 +1389,23 @@ CallerSaveCfgClassification ClassifyCallerSavePairsAcrossCfg(
 
 namespace {
 
-bool IsSpPrologueDecrement(const RtlExpr& pat, int* out_tsize) {
-  if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != kStackPointerRegno) {
-    return false;
-  }
-  const RtlExpr& rhs = pat.SetSrc();
-  if ((rhs.op == RtlOp::kMinus || rhs.op == RtlOp::kPlus) && rhs.children.size() == 2 &&
-      rhs.children[0].IsHardReg() && rhs.children[0].RegNo() == kStackPointerRegno &&
-      rhs.children[1].IsConstInt()) {
-    const int64_t val =
-        (rhs.op == RtlOp::kMinus) ? rhs.children[1].int_val : -rhs.children[1].int_val;
-    if (val > 0) {
-      *out_tsize = static_cast<int>(val);
-      return true;
-    }
-  }
-  return false;
+bool MatchTempConstSingle(const RtlExpr& pat, int regno, int64_t* out_val) {
+  bool is_ior_lo = false;
+  return MatchLargeFrameTempConstLoad(pat, regno, &is_ior_lo, out_val) && !is_ior_lo;
 }
 
-// Matches large-frame (`tsize > 32767`) `$sp` decrement emitted by
-// `mips_expand_prologue` (`config/mips/mips.c:5029-5042`):
-//   `(set (reg sp) (minus (reg sp) (reg 12 t4)))`.
-bool IsLargeSpPrologueDecrement(const RtlExpr& pat) {
-  if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != kStackPointerRegno) {
-    return false;
-  }
-  const RtlExpr& rhs = pat.SetSrc();
-  return rhs.op == RtlOp::kMinus && rhs.children.size() == 2 && rhs.children[0].IsHardReg() &&
-         rhs.children[0].RegNo() == kStackPointerRegno && rhs.children[1].IsHardReg() &&
-         rhs.children[1].RegNo() == kMipsTemp1Regno;
-}
-
-// Matches `(set (reg regno) (const_int val))` or `(set (reg regno) (ior (reg 0) (const_int val)))`
-// (`tc-mips.c:2141-2177` `ori $r,$0,uimm16` for `32768..65535`) for `MIPS_TEMP1_REGNUM` (`$t4`)
-// or `MIPS_TEMP2_REGNUM` (`$t5`) in large-frame prologues
-// (`config/mips/mips.c:4662, 4773, 5032`).
-bool MatchTempConstLoad(const RtlExpr& pat, int regno, int64_t* out_val) {
-  if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != regno) {
-    return false;
-  }
-  if (pat.SetSrc().IsConstInt()) {
-    *out_val = pat.SetSrc().int_val;
-    return true;
-  }
-  if (pat.SetSrc().op == RtlOp::kIor && pat.SetSrc().children.size() == 2 &&
-      pat.SetSrc().children[0].IsHardReg() && !pat.SetSrc().children[0].IsArgPointerReg() &&
-      pat.SetSrc().children[0].RegNo() == 0 && pat.SetSrc().children[1].IsConstInt() &&
-      pat.SetSrc().children[1].int_val >= 32768 && pat.SetSrc().children[1].int_val <= 65535) {
-    *out_val = pat.SetSrc().children[1].int_val;
-    return true;
-  }
-  return false;
-}
-
-// Matches `save_restore_insns` large-frame `$t5` save-base setup
-// (`config/mips/mips.c:4644-4646, 4664-4666, 4755-4757, 4775-4777`):
-//   `(set (reg 13 t5) (plus (reg 12|13) (reg 29 sp)))` (either operand order).
 bool MatchPrologueT5BaseSetup(const RtlExpr& pat, bool has_t4_const, int64_t t4_const,
                               bool has_t5_const, int64_t t5_const, int64_t* out_t5_base) {
-  if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().RegNo() != kMipsTemp2Regno) {
+  bool used_t5_const = false;
+  if (!IsLargePrologueT5BaseAdd(pat, has_t4_const, has_t5_const, &used_t5_const)) {
     return false;
   }
-  const RtlExpr& rhs = pat.SetSrc();
-  if (rhs.op != RtlOp::kPlus || rhs.children.size() != 2 || !rhs.children[0].IsHardReg() ||
-      !rhs.children[1].IsHardReg()) {
-    return false;
-  }
-  const int r0 = rhs.children[0].RegNo();
-  const int r1 = rhs.children[1].RegNo();
-  int other = -1;
-  if (r0 == kStackPointerRegno) {
-    other = r1;
-  } else if (r1 == kStackPointerRegno) {
-    other = r0;
-  } else {
-    return false;
-  }
-  if (other == kMipsTemp1Regno && has_t4_const) {
-    *out_t5_base = t4_const;
-    return true;
-  }
-  if (other == kMipsTemp2Regno && has_t5_const) {
-    *out_t5_base = t5_const;
-    return true;
-  }
-  return false;
-}
-
-bool ExtractNonVolatileBaseMem(const RtlExpr& mem, int base_reg, bool allow_negative,
-                               int64_t* out_off, int64_t* out_sz) {
-  if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) {
-    return false;
-  }
-  int64_t sz = 0;
-  switch (mem.mode) {
-    case RtlMachineMode::kQi:
-      sz = 1;
-      break;
-    case RtlMachineMode::kHi:
-      sz = 2;
-      break;
-    case RtlMachineMode::kSi:
-    case RtlMachineMode::kSf:
-      sz = 4;
-      break;
-    case RtlMachineMode::kDi:
-    case RtlMachineMode::kDf:
-      sz = 8;
-      break;
-    default:
-      return false;
-  }
-  const std::optional<int64_t> off = ExtractStackBaseOffset(mem.children[0], base_reg);
-  if (!off.has_value() || (!allow_negative && *off < 0)) {
-    return false;
-  }
-  *out_off = *off;
-  *out_sz = sz;
+  *out_t5_base = used_t5_const ? t5_const : t4_const;
   return true;
 }
 
 bool ExtractNonVolatileSpMem(const RtlExpr& mem, int64_t* out_off, int64_t* out_sz) {
-  return ExtractNonVolatileBaseMem(mem, kStackPointerRegno, /*allow_negative=*/false, out_off,
-                                   out_sz);
+  return ExtractNonVolatileStackMem(mem, kStackPointerRegno, out_off, out_sz);
 }
 
 bool ExprReadsHardRegWord(const RtlExpr& expr, int target_hr, bool gp64, bool fp64) {
@@ -1223,20 +1494,20 @@ PostReloadPrologueScan ScanPostReloadPrologueFrame(
   size_t t4_load_idx = 0;
   for (size_t i = 0; i < parsed_blocks[0].size(); ++i) {
     const RtlExpr& pat = parsed_blocks[0][i].pattern;
-    if (IsSpPrologueDecrement(pat, &tsize) && tsize > 0) {
+    if (IsSmallPrologueSpDecrement(pat, &tsize) && tsize > 0) {
       pscan.found_sp_dec = true;
       pscan.sp_dec_idx = i;
       break;
     }
     int64_t t4_val = 0;
-    if (MatchTempConstLoad(pat, kMipsTemp1Regno, &t4_val) && t4_val > 32767) {
+    if (MatchTempConstSingle(pat, kMipsTemp1Regno, &t4_val) && t4_val > 32767) {
       has_t4_const = true;
       t4_const = t4_val;
       has_t4_load_idx = true;
       t4_load_idx = i;
       continue;
     }
-    if (has_t4_const && IsLargeSpPrologueDecrement(pat)) {
+    if (has_t4_const && IsLargePrologueSpDecrement(pat)) {
       tsize = static_cast<int>(t4_const);
       pscan.found_sp_dec = true;
       pscan.sp_dec_idx = i;
@@ -1287,7 +1558,7 @@ PostReloadPrologueScan ScanPostReloadPrologueFrame(
         break;
       }
       int64_t t5_val = 0;
-      if (tsize > 32767 && MatchTempConstLoad(pat, kMipsTemp2Regno, &t5_val) && t5_val >= 32768 &&
+      if (tsize > 32767 && MatchTempConstSingle(pat, kMipsTemp2Regno, &t5_val) && t5_val >= 32768 &&
           t5_val <= tsize) {
         has_t5_const = true;
         t5_const = t5_val;
@@ -1318,8 +1589,8 @@ PostReloadPrologueScan ScanPostReloadPrologueFrame(
           matched_save_mem = true;
         } else if (has_t5_base_off) {
           int64_t rel_off = 0;
-          if (ExtractNonVolatileBaseMem(pat.SetDest(), kMipsTemp2Regno, /*allow_negative=*/true,
-                                        &rel_off, &save_sz)) {
+          if (ExtractNonVolatileStackMem(pat.SetDest(), kMipsTemp2Regno, &rel_off, &save_sz,
+                                         /*allow_negative=*/true)) {
             const int64_t eff_off = t5_base_off + rel_off;
             if (eff_off >= 0 && eff_off < tsize) {
               save_off = eff_off;
@@ -2625,17 +2896,17 @@ absl::btree_set<int64_t> CollectProvenGprSpillOffsetsForCallFusage(
       return false;
     }
     if (!saw_b0_sp_dec) {
-      if (IsSpPrologueDecrement(pat, &b0_tsize)) {
+      if (IsSmallPrologueSpDecrement(pat, &b0_tsize)) {
         saw_b0_sp_dec = true;
         return true;
       }
       int64_t t4_val = 0;
-      if (MatchTempConstLoad(pat, kMipsTemp1Regno, &t4_val) && t4_val > 32767) {
+      if (MatchTempConstSingle(pat, kMipsTemp1Regno, &t4_val) && t4_val > 32767) {
         has_b0_t4_const = true;
         b0_t4_const = t4_val;
         return true;
       }
-      if (has_b0_t4_const && IsLargeSpPrologueDecrement(pat)) {
+      if (has_b0_t4_const && IsLargePrologueSpDecrement(pat)) {
         b0_tsize = static_cast<int>(b0_t4_const);
         saw_b0_sp_dec = true;
         return true;
@@ -2643,8 +2914,8 @@ absl::btree_set<int64_t> CollectProvenGprSpillOffsetsForCallFusage(
       return true;
     }
     int64_t t5_val = 0;
-    if (b0_tsize > 32767 && MatchTempConstLoad(pat, kMipsTemp2Regno, &t5_val) && t5_val >= 32768 &&
-        t5_val <= b0_tsize) {
+    if (b0_tsize > 32767 && MatchTempConstSingle(pat, kMipsTemp2Regno, &t5_val) &&
+        t5_val >= 32768 && t5_val <= b0_tsize) {
       has_b0_t5_const = true;
       b0_t5_const = t5_val;
       has_b0_t5_base = false;

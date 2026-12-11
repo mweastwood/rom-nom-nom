@@ -45,6 +45,17 @@ TEST(HardRegDataflowTest, MipsModeByteSizeAndHardRegNregsMatchMipsH) {
   EXPECT_EQ(MipsHardRegNregs(32, RtlMachineMode::kDf, /*gp64=*/false, /*fp64=*/true), 1);
   EXPECT_EQ(MipsHardRegNregs(66, RtlMachineMode::kDi, /*gp64=*/false, /*fp64=*/false), 2);
   EXPECT_EQ(MipsHardRegNregs(66, RtlMachineMode::kDi, /*gp64=*/true, /*fp64=*/false), 1);
+
+  EXPECT_EQ(HardRegSpanMask64(4, RtlMachineMode::kDi, /*gp64=*/false, /*fp64=*/false),
+            (uint64_t{1} << 4) | (uint64_t{1} << 5));
+  EXPECT_EQ(HardRegSpanMask64(4, RtlMachineMode::kDi, /*gp64=*/true, /*fp64=*/false),
+            uint64_t{1} << 4);
+  EXPECT_EQ(HardRegSpanMask64(32, RtlMachineMode::kDf, /*gp64=*/false, /*fp64=*/false),
+            (uint64_t{1} << 32) | (uint64_t{1} << 33));
+  EXPECT_EQ(HardRegSpanMask64(64, RtlMachineMode::kSi, /*gp64=*/false, /*fp64=*/false), 0u);
+  EXPECT_EQ(HardRegSpanMask64(-1, RtlMachineMode::kSi, /*gp64=*/false, /*fp64=*/false), 0u);
+  EXPECT_EQ(HardRegSpanMask64FromCount(62, 4), (uint64_t{1} << 62) | (uint64_t{1} << 63));
+  EXPECT_EQ(HardRegSpanMask64FromCount(16, 0), 0u);
 }
 
 TEST(HardRegDataflowTest, DetectMipsRegisterWidthFlagsFromProfileAndCfg) {

@@ -22,6 +22,7 @@
 #include "lifter/mips_reg_alloc_common.h"
 #include "lifter/post_reload_noop_move_model.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
+#include "lifter/rtl_cfg_utils.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
 #include "lifter/sched_post_reload_projection.h"
@@ -36,8 +37,6 @@ namespace {
 // `GP_REG_FIRST + 31`).
 constexpr int kMipsFirstArgGpr = 4;
 constexpr int kMipsLastArgGpr = 7;
-constexpr int kMipsTemp1Regno = 12;
-constexpr int kMipsTemp2Regno = 13;
 constexpr int kMipsSpRegno = 29;
 constexpr int kMipsFpRegno = 30;
 constexpr int kMipsRaRegno = 31;
@@ -380,41 +379,8 @@ bool SetsAreDisjoint(const absl::btree_set<int>& a, const absl::btree_set<int>& 
   return true;
 }
 
-bool IsCallExpr(const RtlExpr& pat) {
-  if (pat.op == RtlOp::kCall) {
-    return true;
-  }
-  for (const RtlExpr& child : pat.children) {
-    if (IsCallExpr(child)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool IsPrologueSpDecrement(const RtlExpr& pat, int* out_tsize) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  if (dst.op != RtlOp::kReg || dst.RegNo() != kMipsSpRegno || src.children.size() != 2 ||
-      src.children[0].op != RtlOp::kReg || src.children[0].RegNo() != kMipsSpRegno) {
-    return false;
-  }
-  if (src.op == RtlOp::kMinus) {
-    if (src.children[1].op == RtlOp::kConstInt && src.children[1].int_val > 0) {
-      *out_tsize = static_cast<int>(src.children[1].int_val);
-      return true;
-    }
-    return src.children[1].op == RtlOp::kReg && src.children[1].RegNo() == kMipsTemp1Regno;
-  }
-  if (src.op == RtlOp::kPlus && src.children[1].op == RtlOp::kConstInt &&
-      src.children[1].int_val < 0) {
-    *out_tsize = static_cast<int>(-src.children[1].int_val);
-    return true;
-  }
-  return false;
+  return IsSmallPrologueSpDecrement(pat, out_tsize) || IsLargePrologueSpDecrement(pat);
 }
 
 bool HasOnlyFlowLivenessNotes(const RtlPatternAndNotes& pn) {
@@ -427,40 +393,13 @@ bool HasOnlyFlowLivenessNotes(const RtlPatternAndNotes& pn) {
 }
 
 bool MatchConstIntSetToReg(const RtlExpr& pat, int regno, int64_t* out_val) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  if (dst.op != RtlOp::kReg || dst.RegNo() != regno || dst.flags.volatil) {
-    return false;
-  }
-  if (src.op == RtlOp::kConstInt) {
-    *out_val = src.int_val;
-    return true;
-  }
-  if ((src.op == RtlOp::kIor || src.op == RtlOp::kPlus) && src.mode == RtlMachineMode::kSi &&
-      src.children.size() == 2 && src.children[0].op == RtlOp::kReg &&
-      src.children[0].RegNo() == 0 && src.children[1].op == RtlOp::kConstInt) {
-    *out_val = src.children[1].int_val;
-    return true;
-  }
-  return false;
+  bool is_ior_lo = false;
+  return MatchLargeFrameTempConstLoad(pat, regno, &is_ior_lo, out_val) && !is_ior_lo;
 }
 
 bool MatchRegIorConstInt(const RtlExpr& pat, int regno, int64_t* out_lo) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  if (dst.op != RtlOp::kReg || dst.RegNo() != regno || dst.flags.volatil || src.op != RtlOp::kIor ||
-      src.children.size() != 2 || src.children[0].op != RtlOp::kReg ||
-      src.children[0].RegNo() != regno || src.children[1].op != RtlOp::kConstInt) {
-    return false;
-  }
-  *out_lo = src.children[1].int_val;
-  return true;
+  bool is_ior_lo = false;
+  return MatchLargeFrameTempConstLoad(pat, regno, &is_ior_lo, out_lo) && is_ior_lo;
 }
 
 // Matches `< 4`-byte by-value struct/union argument right-shifts emitted by
@@ -633,12 +572,6 @@ bool MatchPrologueSaveStoreWithBase(const RtlExpr& pat, bool has_active_base13_o
   return false;
 }
 
-bool IsPrologueFpSetup(const RtlExpr& pat) {
-  return pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kReg &&
-         pat.children[0].RegNo() == kMipsFpRegno && !pat.children[0].flags.volatil &&
-         pat.children[1].op == RtlOp::kReg && pat.children[1].RegNo() == kMipsSpRegno;
-}
-
 bool IsJumpOrReturnExpr(const RtlExpr& pat) {
   if (pat.op == RtlOp::kReturn) {
     return true;
@@ -680,53 +613,6 @@ bool IsUnconditionalJumpOrReturnExpr(const RtlExpr& pat) {
     }
   }
   return false;
-}
-
-int64_t ScalarMemModeByteSize(RtlMachineMode mode) {
-  switch (mode) {
-    case RtlMachineMode::kQi:
-      return 1;
-    case RtlMachineMode::kHi:
-      return 2;
-    case RtlMachineMode::kSi:
-    case RtlMachineMode::kSf:
-      return 4;
-    case RtlMachineMode::kDi:
-    case RtlMachineMode::kDf:
-      return 8;
-    default:
-      return 0;
-  }
-}
-
-bool ExtractStackBaseDispMem(const RtlExpr& mem, int* out_base, int64_t* out_off,
-                             int64_t* out_size) {
-  if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) {
-    return false;
-  }
-  const int64_t sz = ScalarMemModeByteSize(mem.mode);
-  if (sz <= 0) {
-    return false;
-  }
-  const RtlExpr& addr = mem.children[0];
-  int base = -1;
-  int64_t off = 0;
-  if (addr.op == RtlOp::kReg) {
-    base = addr.RegNo();
-  } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
-             addr.children[0].op == RtlOp::kReg && addr.children[1].op == RtlOp::kConstInt) {
-    base = addr.children[0].RegNo();
-    off = addr.children[1].int_val;
-  } else {
-    return false;
-  }
-  if ((base != kMipsSpRegno && base != kMipsFpRegno) || off < 0) {
-    return false;
-  }
-  *out_base = base;
-  *out_off = off;
-  *out_size = sz;
-  return true;
 }
 
 void PreserveBlockLabelsAndBarriers(RtlControlFlowGraph* cfg) {
@@ -1043,7 +929,7 @@ std::vector<std::vector<bool>> BuildSched2HazardMatrix(const std::vector<ParsedB
     return insn.has_side_effects || op == RtlOp::kCodeLabel || op == RtlOp::kBarrier ||
            op == RtlOp::kAddrVec || op == RtlOp::kAddrDiffVec || op == RtlOp::kNote ||
            op == RtlOp::kUse || op == RtlOp::kClobber || op == RtlOp::kSequence ||
-           op == RtlOp::kAsmOperands || op == RtlOp::kUnspecVolatile || IsCallExpr(pat) ||
+           op == RtlOp::kAsmOperands || op == RtlOp::kUnspecVolatile || ContainsCallInExpr(pat) ||
            IsJumpOrReturnExpr(pat);
   };
 
@@ -1060,7 +946,7 @@ std::vector<std::vector<bool>> BuildSched2HazardMatrix(const std::vector<ParsedB
       mi.pn.call_fusage = insns[i].orig_rtl_insn->call_fusage;
     }
     mi.luid = static_cast<int>(i);
-    if (IsCallExpr(mi.pn.pattern)) {
+    if (ContainsCallInExpr(mi.pn.pattern)) {
       mi.kind = sched_model::Insn::Kind::kCall;
     } else if (IsJumpOrReturnExpr(mi.pn.pattern)) {
       mi.kind = sched_model::Insn::Kind::kJump;
@@ -1125,12 +1011,12 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
       }
       bool killed = false;
       for (size_t k = cons_idx + 1; k < insns.size(); ++k) {
-        if (insns[k].read_regs.contains(w) ||
-            (IsCallExpr(insns[k].parsed.pattern) && CallInsnReadsArgReg(insns[k], w, gp64, fp64))) {
+        if (insns[k].read_regs.contains(w) || (ContainsCallInExpr(insns[k].parsed.pattern) &&
+                                               CallInsnReadsArgReg(insns[k], w, gp64, fp64))) {
           return false;
         }
         if (insns[k].write_regs.contains(w) ||
-            (IsCallExpr(insns[k].parsed.pattern) && IsMipsCallerSavableHardReg(w))) {
+            (ContainsCallInExpr(insns[k].parsed.pattern) && IsMipsCallerSavableHardReg(w))) {
           killed = true;
           break;
         }
@@ -1176,7 +1062,7 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
     }
     const RtlExpr& cpat = insns[f + 1].parsed.pattern;
     if (!cpat.IsSet() || cpat.SetSrc().IsReg() || cpat.SetSrc().IsMem() || cpat.SetDest().IsMem() ||
-        IsCallExpr(cpat) || IsJumpOrReturnExpr(cpat)) {
+        ContainsCallInExpr(cpat) || IsJumpOrReturnExpr(cpat)) {
       return false;
     }
     absl::btree_set<int> fpr_words;
@@ -1198,7 +1084,7 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
     absl::btree_set<int> r1_words;
     InsertRegSpan(r1, m1, gp64, fp64, &r1_words);
     const RtlExpr& g1_cpat = insns[g1 + 1].parsed.pattern;
-    if (!g1_cpat.IsSet() || g1_cpat.SetSrc().IsReg() || IsCallExpr(g1_cpat) ||
+    if (!g1_cpat.IsSet() || g1_cpat.SetSrc().IsReg() || ContainsCallInExpr(g1_cpat) ||
         IsJumpOrReturnExpr(g1_cpat) || SetsAreDisjoint(insns[g1 + 1].read_regs, r1_words) ||
         !is_dead_after(g1 + 1, r1_words)) {
       continue;
@@ -1209,7 +1095,8 @@ bool RestoreCrossBankReloadSpillRoundRobinOrder(
     bool min_gpr_touched = false;
     bool aborted = false;
     for (size_t k = g1 + 2; k < insns.size(); ++k) {
-      if (IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
+      if (ContainsCallInExpr(insns[k].parsed.pattern) ||
+          IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
         aborted = true;
         break;
       }
@@ -1327,7 +1214,8 @@ bool RestoreRoundRobinFpReloadGroupOrder(const sched_model::RegFacts& facts_s2,
     const RtlExpr& prod = insns[prod_idx].parsed.pattern;
     if (!prod.IsSet() || !prod.SetDest().IsHardReg() || prod.SetDest().flags.integrated ||
         prod.SetDest().RegNo() != fpr || prod.SetSrc().IsReg() || prod.SetSrc().op == RtlOp::kMem ||
-        prod.SetSrc().op == RtlOp::kConstDouble || IsCallExpr(prod) || IsJumpOrReturnExpr(prod)) {
+        prod.SetSrc().op == RtlOp::kConstDouble || ContainsCallInExpr(prod) ||
+        IsJumpOrReturnExpr(prod)) {
       return false;
     }
     size_t start = prod_idx;
@@ -1534,7 +1422,7 @@ B0PrologueGprSaves ScanB0PrologueGprSaves(
   absl::btree_set<int> body_defs;
   for (size_t k = 0; k < insns.size(); ++k) {
     const RtlExpr& pat = insns[k].parsed.pattern;
-    if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat)) break;
+    if (ContainsCallInExpr(pat) || IsJumpOrReturnExpr(pat)) break;
     int tsize = 0;
     if (!saw_sp_dec) {
       if (IsPrologueSpDecrement(pat, &tsize)) {
@@ -1671,8 +1559,8 @@ bool TrySinkRoundRobinGroupPast(size_t g1_start, size_t g1_end, size_t g2_start,
                                   bool* has_mem) -> bool {
     const RtlExpr& pat = insn.parsed.pattern;
     const MemAndUnsafeScan scan = ScanMemAndUnsafeOps(pat);
-    if (insn.has_side_effects || scan.has_unsafe_op || scan.mem_count > 1 || IsCallExpr(pat) ||
-        IsJumpOrReturnExpr(pat)) {
+    if (insn.has_side_effects || scan.has_unsafe_op || scan.mem_count > 1 ||
+        ContainsCallInExpr(pat) || IsJumpOrReturnExpr(pat)) {
       return false;
     }
     *has_mem = (scan.mem_count == 1);
@@ -1783,7 +1671,7 @@ void RefillSunkMdLatencyGap(size_t body_start, size_t new_md_start, size_t new_m
       c_idx = j;
       break;
     }
-    if (touches_r_dst(insns[j].write_regs) || IsCallExpr(insns[j].parsed.pattern) ||
+    if (touches_r_dst(insns[j].write_regs) || ContainsCallInExpr(insns[j].parsed.pattern) ||
         IsJumpOrReturnExpr(insns[j].parsed.pattern)) {
       break;
     }
@@ -1824,7 +1712,8 @@ void RefillSunkMdLatencyGap(size_t body_start, size_t new_md_start, size_t new_m
     size_t last_def = insns.size();
     bool has_retval = false;
     for (size_t j = i + 1; j < insns.size(); ++j) {
-      if (IsCallExpr(insns[j].parsed.pattern) || IsJumpOrReturnExpr(insns[j].parsed.pattern)) {
+      if (ContainsCallInExpr(insns[j].parsed.pattern) ||
+          IsJumpOrReturnExpr(insns[j].parsed.pattern)) {
         break;
       }
       if (std::any_of(
@@ -1877,14 +1766,14 @@ void RefillSunkMdLatencyGap(size_t body_start, size_t new_md_start, size_t new_m
     for (size_t rev = new_md_start; rev > body_start; --rev) {
       const size_t k = rev - 1;
       const RtlExpr& kp = insns[k].parsed.pattern;
-      if (IsCallExpr(kp) || IsJumpOrReturnExpr(kp)) break;
+      if (ContainsCallInExpr(kp) || IsJumpOrReturnExpr(kp)) break;
       if (!is_pure_reg_filler(insns[k])) continue;
       bool ok = true;
       for (size_t j = k + 1; j < insert_at; ++j) {
         const RtlOp jop = insns[j].parsed.pattern.op;
         if (note_kills_reads(insns[j], insns[k].read_regs) || insns[j].has_side_effects ||
             jop == RtlOp::kUse || jop == RtlOp::kAsmOperands || jop == RtlOp::kAsmInput ||
-            jop == RtlOp::kUnspecVolatile || IsCallExpr(insns[j].parsed.pattern) ||
+            jop == RtlOp::kUnspecVolatile || ContainsCallInExpr(insns[j].parsed.pattern) ||
             IsJumpOrReturnExpr(insns[j].parsed.pattern) ||
             !SetsAreDisjoint(insns[k].write_regs, insns[j].read_regs) ||
             !SetsAreDisjoint(insns[k].write_regs, insns[j].write_regs) ||
@@ -2108,7 +1997,8 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
     };
     size_t idx = body_start;
     while (idx < insns.size()) {
-      if (IsCallExpr(insns[idx].parsed.pattern) || IsJumpOrReturnExpr(insns[idx].parsed.pattern)) {
+      if (ContainsCallInExpr(insns[idx].parsed.pattern) ||
+          IsJumpOrReturnExpr(insns[idx].parsed.pattern)) {
         groups.push_back(ReloadGroup{.start = idx, .end = idx + 1, .fpr = -2});
         ++idx;
         continue;
@@ -2130,7 +2020,7 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
           last_r = next_in;
           ++cur;
         }
-        if (cur < insns.size() && !IsCallExpr(insns[cur].parsed.pattern) &&
+        if (cur < insns.size() && !ContainsCallInExpr(insns[cur].parsed.pattern) &&
             !IsJumpOrReturnExpr(insns[cur].parsed.pattern)) {
           const size_t cons_pos = cur;
           const auto c_regs = touched_spill_regs(insns[cons_pos]);
@@ -2175,7 +2065,8 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
               // (`load r; use r; inc r; store r`) into a single atomic unit.
               const int solo_r = *used_regs.begin();
               while (cur < insns.size() && match_in_reload(insns[cur]) < 0 &&
-                     match_out_reload(insns[cur]) < 0 && !IsCallExpr(insns[cur].parsed.pattern) &&
+                     match_out_reload(insns[cur]) < 0 &&
+                     !ContainsCallInExpr(insns[cur].parsed.pattern) &&
                      !IsJumpOrReturnExpr(insns[cur].parsed.pattern)) {
                 const auto next_t = touched_spill_regs(insns[cur]);
                 if (next_t.size() == 1 && next_t.contains(solo_r)) {
@@ -2194,7 +2085,8 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
             // Include any immediately following pure consumer inheriting a
             // spill reg loaded by this 2-reg group (`reload1.c:5186-5258`).
             while (used_regs.size() == 2 && cur < insns.size() && match_in_reload(insns[cur]) < 0 &&
-                   match_out_reload(insns[cur]) < 0 && !IsCallExpr(insns[cur].parsed.pattern) &&
+                   match_out_reload(insns[cur]) < 0 &&
+                   !ContainsCallInExpr(insns[cur].parsed.pattern) &&
                    !IsJumpOrReturnExpr(insns[cur].parsed.pattern)) {
               const auto next_t = touched_spill_regs(insns[cur]);
               if (next_t.size() == 1 && used_regs.contains(*next_t.begin()) &&
@@ -9809,7 +9701,7 @@ bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg,
           return false;
         }
         if (insns[k].write_regs.contains(r) ||
-            (IsCallExpr(insns[k].parsed.pattern) && mm.CallUsed(r))) {
+            (ContainsCallInExpr(insns[k].parsed.pattern) && mm.CallUsed(r))) {
           killed = true;
           break;
         }
@@ -9854,7 +9746,7 @@ bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg,
       continue;
     }
     const RtlExpr& cpat = insns[i + 2].parsed.pattern;
-    if (IsCallExpr(cpat) || IsJumpOrReturnExpr(cpat) || cpat.op == RtlOp::kUse ||
+    if (ContainsCallInExpr(cpat) || IsJumpOrReturnExpr(cpat) || cpat.op == RtlOp::kUse ||
         cpat.op == RtlOp::kClobber || SetsAreDisjoint(insns[i + 2].read_regs, w0) ||
         SetsAreDisjoint(insns[i + 2].read_regs, w1) || !is_dead_after(i + 2, w0) ||
         !is_dead_after(i + 2, w1)) {
@@ -9917,7 +9809,7 @@ bool RestoreSunkOutputSpillLiveOverlap(const RtlControlFlowGraph& live_cfg, size
   };
   auto is_barrier_insn = [](const ParsedBlockInsn& insn) {
     const RtlExpr& p = insn.parsed.pattern;
-    if (p.op == RtlOp::kSequence || IsCallExpr(p) || IsJumpOrReturnExpr(p)) return true;
+    if (p.op == RtlOp::kSequence || ContainsCallInExpr(p) || IsJumpOrReturnExpr(p)) return true;
     return std::any_of(
         insn.parsed.reg_notes.begin(), insn.parsed.reg_notes.end(), [](const RtlRegNote& n) {
           return n.kind == RtlMachineMode::kRegLibcall || n.kind == RtlMachineMode::kRegRetval;
@@ -9999,7 +9891,7 @@ bool RestoreSunkOutputSpillLiveOverlap(const RtlControlFlowGraph& live_cfg, size
       size_t last_u = insns.size();
       bool crosses_call = false;
       for (size_t m = st + 1; m < insns.size(); ++m) {
-        crosses_call |= IsCallExpr(insns[m].parsed.pattern);
+        crosses_call |= ContainsCallInExpr(insns[m].parsed.pattern);
         if (std::any_of(insns[m].parsed.reg_notes.begin(), insns[m].parsed.reg_notes.end(),
                         [&](const RtlRegNote& n) {
                           return n.kind == RtlMachineMode::kRegDead &&
@@ -10254,7 +10146,7 @@ bool IsSpanNonMovableInsn(const ParsedBlockInsn& insn) {
       op == RtlOp::kAddrVec || op == RtlOp::kAddrDiffVec || op == RtlOp::kNote ||
       op == RtlOp::kUse || op == RtlOp::kClobber || op == RtlOp::kSequence ||
       op == RtlOp::kAsmOperands || op == RtlOp::kAsmInput || op == RtlOp::kUnspecVolatile ||
-      IsCallExpr(p) || IsJumpOrReturnExpr(p)) {
+      ContainsCallInExpr(p) || IsJumpOrReturnExpr(p)) {
     return true;
   }
   return std::any_of(
@@ -10425,7 +10317,7 @@ std::vector<DyingUseHardSpan> CollectBlockSingleDefSingleUseSpans(
         return;
       }
       for (size_t m = ld_idx + 1; m < cand_u; ++m) {
-        if (IsCallExpr(insns[m].parsed.pattern) || HardRegSetsOverlap(read_m[m], lwords) ||
+        if (ContainsCallInExpr(insns[m].parsed.pattern) || HardRegSetsOverlap(read_m[m], lwords) ||
             HardRegSetsOverlap(write_m[m], lwords)) {
           return;
         }
@@ -10448,7 +10340,7 @@ std::vector<DyingUseHardSpan> CollectBlockSingleDefSingleUseSpans(
       return;
     }
     for (size_t m = pre_def_idx + 1; m <= use_idx; ++m) {
-      if (IsCallExpr(insns[m].parsed.pattern)) return;
+      if (ContainsCallInExpr(insns[m].parsed.pattern)) return;
     }
     DyingUseHardSpan sp{-1, is_fpr,      is_md_origin,   md_src_reg, nregs,         mode_bytes,
                         mo, pre_def_idx, def_idx,        st_idx,     reload_ld_idx, use_idx,
@@ -10477,7 +10369,8 @@ std::vector<DyingUseHardSpan> CollectBlockSingleDefSingleUseSpans(
       bool found_prod = false;
       for (size_t rev = def_idx; rev > body_start; --rev) {
         const size_t p = rev - 1;
-        if (IsCallExpr(insns[p].parsed.pattern) || IsJumpOrReturnExpr(insns[p].parsed.pattern)) {
+        if (ContainsCallInExpr(insns[p].parsed.pattern) ||
+            IsJumpOrReturnExpr(insns[p].parsed.pattern)) {
           break;
         }
         if (!HardRegSetsOverlap(write_m[p], md_words)) continue;
@@ -10517,7 +10410,7 @@ std::vector<DyingUseHardSpan> CollectBlockSingleDefSingleUseSpans(
         return;
       }
       for (size_t k = def_idx + 1; k < n; ++k) {
-        if (IsCallExpr(insns[k].parsed.pattern)) break;
+        if (ContainsCallInExpr(insns[k].parsed.pattern)) break;
         const bool reads_any = HardRegSetsOverlap(read_m[k], words);
         const bool writes_any = HardRegSetsOverlap(write_m[k], words);
         if (!reads_any && !writes_any) continue;
@@ -10536,10 +10429,11 @@ std::vector<DyingUseHardSpan> CollectBlockSingleDefSingleUseSpans(
         if (!IsSpanNonMovableInsn(insns[k]) && !plain_move &&
             !HardRegSetsOverlap(live_after[k], words) && missing.IsEmpty() &&
             CountSpanHardRegReads(upat, words, gp64, fp64) == 1 &&
-            std::none_of(
-                insns.begin() + static_cast<ptrdiff_t>(pre_def_idx + 1),
-                insns.begin() + static_cast<ptrdiff_t>(def_idx),
-                [](const ParsedBlockInsn& insn) { return IsCallExpr(insn.parsed.pattern); })) {
+            std::none_of(insns.begin() + static_cast<ptrdiff_t>(pre_def_idx + 1),
+                         insns.begin() + static_cast<ptrdiff_t>(def_idx),
+                         [](const ParsedBlockInsn& insn) {
+                           return ContainsCallInExpr(insn.parsed.pattern);
+                         })) {
           spans.push_back(DyingUseHardSpan{r,
                                            is_fpr,
                                            is_md_reload,
@@ -10685,7 +10579,7 @@ bool RestoreHoistedDyingUseSpanOrder(
     for (size_t rev = n; rev > 0; --rev) {
       const size_t i = rev - 1;
       live_after[i] = live;
-      const bool is_call = IsCallExpr(insns[i].parsed.pattern);
+      const bool is_call = ContainsCallInExpr(insns[i].parsed.pattern);
       if (is_call) {
         for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
           if (mm.CallUsed(r) && (is_alloc_gpr(r) || (r >= kMipsFirstFpr && r <= kMipsLastFpr))) {
@@ -11293,7 +11187,8 @@ bool FindPrologueConstLoadBefore(const std::vector<ParsedBlockInsn>& insns,
             }
           }
           if (insns[k].read_regs.contains(regno) || insns[k].write_regs.contains(regno) ||
-              IsCallExpr(insns[k].parsed.pattern) || IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
+              ContainsCallInExpr(insns[k].parsed.pattern) ||
+              IsJumpOrReturnExpr(insns[k].parsed.pattern)) {
             break;
           }
         }
@@ -11301,7 +11196,7 @@ bool FindPrologueConstLoadBefore(const std::vector<ParsedBlockInsn>& insns,
       }
     }
     if (cand.read_regs.contains(regno) || cand.write_regs.contains(regno) ||
-        IsCallExpr(cand.parsed.pattern) || IsJumpOrReturnExpr(cand.parsed.pattern)) {
+        ContainsCallInExpr(cand.parsed.pattern) || IsJumpOrReturnExpr(cand.parsed.pattern)) {
       return false;
     }
   }
@@ -11324,7 +11219,7 @@ PrologueSpDecrementInfo LocatePrologueSpDecrement(const std::vector<ParsedBlockI
   PrologueSpDecrementInfo info{.sp_dec_idx = n};
   for (size_t i = 0; i < n; ++i) {
     const RtlExpr& pat = insns[i].parsed.pattern;
-    if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat)) {
+    if (ContainsCallInExpr(pat) || IsJumpOrReturnExpr(pat)) {
       break;
     }
     if (HasOnlyFlowLivenessNotes(insns[i].parsed)) {
@@ -11382,7 +11277,7 @@ PrologueStructShiftInfo LocatePrologueStructArgShifts(const std::vector<ParsedBl
       continue;
     }
     const RtlExpr& pat = insns[i].parsed.pattern;
-    if (IsCallExpr(pat) || pat.op == RtlOp::kReturn ||
+    if (ContainsCallInExpr(pat) || pat.op == RtlOp::kReturn ||
         (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc)) {
       break;
     }
@@ -11459,7 +11354,8 @@ PrologueVariadicStoreInfo LocatePrologueVariadicArgStores(const RtlControlFlowGr
       continue;
     }
     const RtlExpr& pat = insns[i].parsed.pattern;
-    if (IsCallExpr(pat) || IsJumpOrReturnExpr(pat) || insns[i].write_regs.contains(kMipsSpRegno)) {
+    if (ContainsCallInExpr(pat) || IsJumpOrReturnExpr(pat) ||
+        insns[i].write_regs.contains(kMipsSpRegno)) {
       break;
     }
     int store_reg = -1;
@@ -11719,7 +11615,7 @@ PrologueSaveStripInfo LocatePrologueCalleeSavesAndFpSetup(const std::vector<Pars
       continue;
     }
     const RtlExpr& pat = insns[i].parsed.pattern;
-    if (IsCallExpr(pat) || pat.op == RtlOp::kReturn ||
+    if (ContainsCallInExpr(pat) || pat.op == RtlOp::kReturn ||
         (pat.op == RtlOp::kSet && !pat.children.empty() && pat.children[0].op == RtlOp::kPc)) {
       break;
     }
@@ -11923,7 +11819,7 @@ void StripPrologueAndFinalizeEntryBlock(
           }
           break;
         }
-        if (insns[k].write_regs.contains(dead_reg) || IsCallExpr(insns[k].parsed.pattern)) {
+        if (insns[k].write_regs.contains(dead_reg) || ContainsCallInExpr(insns[k].parsed.pattern)) {
           break;
         }
       }

@@ -9,10 +9,16 @@
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
+#include "absl/types/span.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 
 namespace rom_nom_nom::lifter {
+
+// MIPS prologue/epilogue large-frame scratch temporaries
+// (`config/mips/mips.h:1221-1222`, `config/mips/mips.c:4639-4676, 4750-4773`).
+inline constexpr int kMipsTemp1Regno = 12;  // `$t4`
+inline constexpr int kMipsTemp2Regno = 13;  // `$t5`
 
 // GCC 2.7.2 MIPS `BIGGEST_ALIGNMENT` in bytes (`config/mips/mips.h:1080`,
 // `BIGGEST_ALIGNMENT = 64` bits = 8 bytes). Both `reload1.c:2352, 2384`
@@ -71,6 +77,54 @@ bool IsMipsReturnsTwiceCallPattern(const RtlExpr& pat);
 // Extracts the constant byte offset `off` from `base_reg` or
 // `(plus base_reg (const_int off))` (`base_reg` must not be `argp`).
 std::optional<int64_t> ExtractStackBaseOffset(const RtlExpr& addr, int base_regno);
+
+// Extracts a non-volatile scalar stack `MEM` (`QI`/`HI`/`SI`/`SF`/`DI`/`DF`)
+// anchored at `expected_base_reg` (bare register or `(plus base const_int)`),
+// rejecting `argp` and (unless `allow_negative` is true) negative offsets.
+bool ExtractNonVolatileStackMem(const RtlExpr& mem, int expected_base_reg, int64_t* out_off,
+                                int64_t* out_sz, bool allow_negative = false);
+
+// Extracts a non-volatile scalar stack `MEM` (`QI`/`HI`/`SI`/`SF`/`DI`/`DF`)
+// anchored at `$sp` (`29`) or `$fp` (`30`) with non-negative offset.
+bool ExtractStackBaseDispMem(const RtlExpr& mem, int* out_base, int64_t* out_off, int64_t* out_sz);
+
+// Returns true for MIPS O32/N32 callee-saved GPRs (`$16..$23`, `$fp=30`,
+// `$ra=31`) and callee-saved FPRs (`$f20..$f31`, regnos `52..63`).
+bool IsCalleeSavedPrologueReg(int regno);
+
+// Matches a single-instruction constant load or second-half `ori` low-16-bit
+// merge into `temp_regno` (`kMipsTemp1Regno` / `kMipsTemp2Regno`) emitted by
+// MIPS large-frame prologues (`config/mips/mips.c:4662, 4773, 5032`).
+bool MatchLargeFrameTempConstLoad(const RtlExpr& pat, int temp_regno, bool* is_ior_lo,
+                                  int64_t* out_val);
+
+// Matches a small-frame `$sp` decrement (`$sp = $sp - tsize` or
+// `$sp = $sp + (-tsize)` with `tsize > 0`; `config/mips/mips.c:5037-5041`).
+bool IsSmallPrologueSpDecrement(const RtlExpr& pat, int* out_tsize = nullptr);
+
+// Matches a large-frame `$sp` decrement (`$sp = $sp - $t4`;
+// `config/mips/mips.c:5029-5042`).
+bool IsLargePrologueSpDecrement(const RtlExpr& pat);
+
+// Matches `save_restore_insns` large-frame `$t5` (`$13`) save-base setup
+// (`$t5 = $t4 + $sp` or `$t5 = $t5 + $sp`, either operand order;
+// `config/mips/mips.c:4644-4666, 4755-4777`).
+bool IsLargePrologueT5BaseAdd(const RtlExpr& pat, bool has_t4, bool has_t5_const,
+                              bool* used_t5_const);
+
+// Matches a large-frame `$t5`-based callee-saved prologue store
+// `(set (mem ($t5 | (plus $t5 disp))) (reg callee_saved))`.
+bool IsPrologueT5CalleeSaveStore(const RtlExpr& pat, int* out_saved_reg);
+
+// Matches a frame-pointer setup `(set (reg:M 30) (reg:M 29))`
+// (`config/mips/mips.c:5049-5053`).
+bool IsPrologueFpSetup(const RtlExpr& pat);
+
+// Identifies both contiguous and `sched2`-interleaved MIPS small/large-frame
+// prologue instruction indices in block 0 (`config/mips/mips.c:4614-4821,
+// 5022-5053`).
+absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
+    absl::Span<const RtlPatternAndNotes> b0_parsed);
 
 // Extracts the constant byte offset `>= min_offset` from an unflagged `SImode`
 // MIPS frame-slot address anchored at `$fp` (when `frame_pointer_needed`) or

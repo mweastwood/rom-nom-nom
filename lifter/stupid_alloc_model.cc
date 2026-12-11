@@ -23,17 +23,6 @@ namespace {
 
 constexpr int kMaxInt = std::numeric_limits<int>::max();
 
-int O0HardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
-  MipsTargetConfig cfg;
-  cfg.gp_64bit = gp64;
-  cfg.float_64bit = fp64;
-  return HardRegnoNregs(regno, RegModeInfo{.mode = mode}, cfg);
-}
-
-int O0ModeByteSize(RtlMachineMode mode) {
-  return ModeByteSize(RegModeInfo{.mode = mode});
-}
-
 bool IsO0ControlTransferPattern(const RtlExpr& pat) {
   if (pat.op == RtlOp::kReturn) {
     return true;
@@ -122,7 +111,7 @@ O0DiPairScan ScanO0DiPairInsn(const RtlExpr& pat, int hr, bool gp64, bool fp64,
       }
       if (!n.IsHardReg()) return;
       const int r = n.RegNo();
-      const int nw = std::max(1, O0HardRegNregs(r, n.mode, gp64, fp64));
+      const int nw = std::max(1, MipsHardRegNregs(r, n.mode, gp64, fp64));
       if (r + nw <= hr || r > hr + 1) return;
       if (n.mode == RtlMachineMode::kSi && !n.flags.integrated) {
         if (r == hr) out.read_w0 = true;
@@ -145,14 +134,14 @@ O0DiPairScan ScanO0DiPairInsn(const RtlExpr& pat, int hr, bool gp64, bool fp64,
         scan_reads(elem.SetDest());
       } else {
         const int r = elem.SetDest().RegNo();
-        const int nw = std::max(1, O0HardRegNregs(r, elem.SetDest().mode, gp64, fp64));
+        const int nw = std::max(1, MipsHardRegNregs(r, elem.SetDest().mode, gp64, fp64));
         if (r <= hr && hr < r + nw) out.write_w0 = true;
         if (r <= hr + 1 && hr + 1 < r + nw) out.write_w1 = true;
       }
     } else if (elem.op == RtlOp::kClobber && !elem.children.empty() &&
                elem.children[0].IsHardReg()) {
       const int r = elem.children[0].RegNo();
-      const int nw = std::max(1, O0HardRegNregs(r, elem.children[0].mode, gp64, fp64));
+      const int nw = std::max(1, MipsHardRegNregs(r, elem.children[0].mode, gp64, fp64));
       if (r <= hr && hr < r + nw) out.write_w0 = true;
       if (r <= hr + 1 && hr + 1 < r + nw) out.write_w1 = true;
     } else {
@@ -358,7 +347,7 @@ void TryWrapSingleBlockDiSingleWordRead(size_t i, int hr, const RtlFlags& di_fla
     expr.Visit([&](const RtlExpr& n) {
       if (!n.IsHardReg()) return;
       const int r = n.RegNo();
-      const int nw = std::max(1, O0HardRegNregs(r, n.mode, /*gp64=*/false, /*fp64=*/false));
+      const int nw = std::max(1, MipsHardRegNregs(r, n.mode, /*gp64=*/false, /*fp64=*/false));
       if ((!dead_w0 && r <= hr && hr < r + nw) || (!dead_w1 && r <= hr + 1 && hr + 1 < r + nw)) {
         hit = true;
       }
@@ -548,7 +537,7 @@ void FoldTrialO0Mulsidi3TopSpills(const O0PrologueInfo& pinfo, int* next_p, Tria
             if (n.op == RtlOp::kMem && n.children.size() == 1) {
               const std::optional<int64_t> off =
                   MatchO0RegPlusConstOffset(n.children[0], kFramePointerRegnum);
-              const int sz = std::max(1, O0ModeByteSize(n.mode));
+              const int sz = std::max(1, MipsModeByteSize(n.mode));
               if (off.has_value() && *off < top_off + 8 && *off + sz > top_off) {
                 other_fp_ref = true;
               }
@@ -1013,7 +1002,7 @@ void CollectTrialHardRegOccurrences(const TrialO0Model& m, bool gp64, bool fp64,
       g->occs.push_back(TrialHardRegOcc{
           .hr = e.RegNo(),
           .mode = e.mode,
-          .span = std::max(1, O0HardRegNregs(e.RegNo(), e.mode, gp64, fp64)),
+          .span = std::max(1, MipsHardRegNregs(e.RegNo(), e.mode, gp64, fp64)),
           .is_set_dest = (!in_clob && in_dst),
           .is_clobber = in_clob,
       });
@@ -1119,7 +1108,7 @@ void StepTrialReachingDefsBlock(const TrialO0Model& m, size_t b, bool gp64, bool
           g->occs[it->second].pinned = true;
         }
         const int r = cset->SetDest().RegNo();
-        const int nw = std::max(1, O0HardRegNregs(r, cset->SetDest().mode, gp64, fp64));
+        const int nw = std::max(1, MipsHardRegNregs(r, cset->SetDest().mode, gp64, fp64));
         for (int w = r; w < std::min(kFirstPseudoRegister, r + nw); ++w) {
           (*st)[w] = {kPinnedTok};
         }
@@ -1143,7 +1132,7 @@ void StepTrialReachingDefsBlock(const TrialO0Model& m, size_t b, bool gp64, bool
         if (auto it = g->expr_to_occ.find(&in); it != g->expr_to_occ.end() && collect) {
           const TrialHardRegOcc& o = g->occs[it->second];
           const int w0 = o.hr + std::max(0, static_cast<int>(e.int_val));
-          const int snw = std::max(1, O0HardRegNregs(w0, e.mode, gp64, fp64));
+          const int snw = std::max(1, MipsHardRegNregs(w0, e.mode, gp64, fp64));
           for (int w = w0; w < std::min(kFirstPseudoRegister, w0 + snw); ++w) {
             for (int t : (*st)[w]) {
               if (t == kPinnedTok) {
@@ -1196,7 +1185,7 @@ void StepTrialReachingDefsBlock(const TrialO0Model& m, size_t b, bool gp64, bool
           seen_di_subreg_in_blk[in.RegNo()] = true;
         }
         const int w0 = in.RegNo() + std::max(0, static_cast<int>(dst.int_val));
-        const int snw = std::max(1, O0HardRegNregs(w0, dst.mode, gp64, fp64));
+        const int snw = std::max(1, MipsHardRegNregs(w0, dst.mode, gp64, fp64));
         if (auto it = g->expr_to_occ.find(&in);
             it != g->expr_to_occ.end() && !in.flags.integrated) {
           if (collect) {
@@ -1221,7 +1210,7 @@ void StepTrialReachingDefsBlock(const TrialO0Model& m, size_t b, bool gp64, bool
       }
       if (dst.IsHardReg()) {
         const int r = dst.RegNo();
-        const int nw = std::max(1, O0HardRegNregs(r, dst.mode, gp64, fp64));
+        const int nw = std::max(1, MipsHardRegNregs(r, dst.mode, gp64, fp64));
         if (auto it = g->expr_to_occ.find(&dst);
             it != g->expr_to_occ.end() && !dst.flags.integrated) {
           if (collect) {
@@ -1291,7 +1280,7 @@ void StepTrialReachingDefsBlock(const TrialO0Model& m, size_t b, bool gp64, bool
         if (top_clobber && elem.children[0].IsHardReg()) {
           if (auto it = g->expr_to_occ.find(&elem.children[0]); it != g->expr_to_occ.end()) {
             const int r = elem.children[0].RegNo();
-            const int nw = std::max(1, O0HardRegNregs(r, elem.children[0].mode, gp64, fp64));
+            const int nw = std::max(1, MipsHardRegNregs(r, elem.children[0].mode, gp64, fp64));
             for (int w = r; w < std::min(kFirstPseudoRegister, r + nw); ++w) {
               (*st)[w] = {it->second};
             }
@@ -1721,7 +1710,7 @@ void ReassignUnusedO0MovstrsiScratchClobbers(
   std::array<bool, kFirstPseudoRegister> scope_live_to_exit{};
   for (const auto& [p, _] : solved.scope_kinds) {
     const int hr = model.reg_renumber.at(p);
-    const int nw = std::max(1, O0HardRegNregs(hr, solved.tl.spans.at(p).mode, gp64, fp64));
+    const int nw = std::max(1, MipsHardRegNregs(hr, solved.tl.spans.at(p).mode, gp64, fp64));
     for (int w = hr; w < std::min(kFirstPseudoRegister, hr + nw); ++w) {
       scope_live_to_exit[w] = true;
     }
@@ -1749,7 +1738,7 @@ void ReassignUnusedO0MovstrsiScratchClobbers(
     expr.Visit([&](const RtlExpr& n) {
       if (n.IsHardReg() && n.RegNo() >= 0 && n.RegNo() < kFirstPseudoRegister) {
         const int r = n.RegNo();
-        const int nw = std::max(1, O0HardRegNregs(r, n.mode, gp64, fp64));
+        const int nw = std::max(1, MipsHardRegNregs(r, n.mode, gp64, fp64));
         for (int w = r; w < std::min(kFirstPseudoRegister, r + nw); ++w) {
           globally_used[w] = true;
         }
@@ -1963,7 +1952,7 @@ void StepO0BackwardHardRegLivenessOnInsn(const RtlPatternAndNotes& pn, bool gp64
     if (r < 0 || r >= 64) {
       return 0;
     }
-    const int nw = std::max(1, O0HardRegNregs(r, m, gp64, fp64));
+    const int nw = std::max(1, MipsHardRegNregs(r, m, gp64, fp64));
     uint64_t mask = 0;
     for (int w = 0; w < nw && r + w < 64; ++w) {
       mask |= (uint64_t{1} << (r + w));
@@ -2387,7 +2376,7 @@ absl::btree_map<int, int> SimulateO0StupidAlloc(
       if (used[r]) {
         continue;
       }
-      const int nw = std::max(1, O0HardRegNregs(r, mode, gp64, fp64));
+      const int nw = std::max(1, MipsHardRegNregs(r, mode, gp64, fp64));
       const bool mode_ok = (r >= 2 && r <= 25)    ? (nw == 1 || (r % 2) == 0)
                            : (r >= 32 && r <= 63) ? (fp64 || (r % 2) == 0)
                                                   : (r == 64 || (r == 65 && nw == 1));
@@ -2621,7 +2610,7 @@ O0StupidTimeline BuildO0StupidTimeline(bool gp64, bool fp64, const TrialO0Model&
           !expr.children[0].IsArgPointerReg()) {
         const int r = expr.children[0].RegNo();
         if (r >= 0 && r < 68) {
-          const int nw = std::max(1, O0HardRegNregs(r, expr.children[0].mode, gp64, fp64));
+          const int nw = std::max(1, MipsHardRegNregs(r, expr.children[0].mode, gp64, fp64));
           for (int j = 0; j < nw && r + j < 68; ++j) {
             regs_live[r + j] = false;
             tl.after_hr[suid][r + j] = true;
@@ -2654,7 +2643,7 @@ O0StupidTimeline BuildO0StupidTimeline(bool gp64, bool fp64, const TrialO0Model&
     }
     if (expr.op == RtlOp::kSubreg && !expr.children.empty()) {
       if (expr.children[0].IsPseudoReg() &&
-          O0ModeByteSize(expr.mode) != O0ModeByteSize(expr.children[0].mode)) {
+          MipsModeByteSize(expr.mode) != MipsModeByteSize(expr.children[0].mode)) {
         if (auto it = tl.spans.find(expr.children[0].RegNo()); it != tl.spans.end()) {
           it->second.changes_size = true;
         }
@@ -2666,7 +2655,7 @@ O0StupidTimeline BuildO0StupidTimeline(bool gp64, bool fp64, const TrialO0Model&
       if (!expr.IsArgPointerReg()) {
         const int r = expr.RegNo();
         if (r >= 0 && r < 68) {
-          const int nw = std::max(1, O0HardRegNregs(r, expr.mode, gp64, fp64));
+          const int nw = std::max(1, MipsHardRegNregs(r, expr.mode, gp64, fp64));
           for (int j = 0; j < nw && r + j < 68; ++j) {
             regs_live[r + j] = true;
           }
@@ -2745,7 +2734,7 @@ void CoalesceTrialCalleeSavedPseudos(const ScopeSolveResult& prev_solved, bool g
   for (const auto& [p, hr] : model->reg_renumber) {
     const auto mit = model->pseudo_modes.find(p);
     if (mit == model->pseudo_modes.end()) continue;
-    const int nw = std::max(1, O0HardRegNregs(hr, mit->second, gp64, fp64));
+    const int nw = std::max(1, MipsHardRegNregs(hr, mit->second, gp64, fp64));
     if (IsMipsO0CalleeSavedRange(hr, nw)) {
       cs_groups[{hr, mit->second}].push_back(p);
     }
@@ -2834,7 +2823,7 @@ ScopeSolveResult SolveO0ScopesOnModel(bool gp64, bool fp64, const TrialO0Model& 
       return false;
     }
     const int hr = model.reg_renumber.at(p);
-    const int nw = std::max(1, O0HardRegNregs(hr, sp.mode, gp64, fp64));
+    const int nw = std::max(1, MipsHardRegNregs(hr, sp.mode, gp64, fp64));
     if (hr < 2 || hr >= 64) {
       return false;
     }
@@ -2856,7 +2845,7 @@ ScopeSolveResult SolveO0ScopesOnModel(bool gp64, bool fp64, const TrialO0Model& 
         continue;
       }
       const int qhr = model.reg_renumber.at(q);
-      const int qnw = std::max(1, O0HardRegNregs(qhr, qsp.mode, gp64, fp64));
+      const int qnw = std::max(1, MipsHardRegNregs(qhr, qsp.mode, gp64, fp64));
       if (std::max(hr, qhr) < std::min(hr + nw, qhr + qnw) &&
           std::max(start_suid, qsp.born) < std::min(tl.exit_suid, qsp.dead)) {
         return false;
@@ -2909,7 +2898,7 @@ ScopeSolveResult SolveO0ScopesOnModel(bool gp64, bool fp64, const TrialO0Model& 
       }
       const int hr = model.reg_renumber.at(p);
       const bool p_matches = (sim.at(p) == hr);
-      const int nw = std::max(1, O0HardRegNregs(hr, sp.mode, gp64, fp64));
+      const int nw = std::max(1, MipsHardRegNregs(hr, sp.mode, gp64, fp64));
       const int fallback_rank = IsO0FpInGprFallback(sp, hr) ? 1 : 0;
       int p_born = 0;
       int p_dead = 0;
@@ -2922,7 +2911,7 @@ ScopeSolveResult SolveO0ScopesOnModel(bool gp64, bool fp64, const TrialO0Model& 
           continue;
         }
         const auto& qsp = tl.spans.at(q);
-        const int qnw = std::max(1, O0HardRegNregs(got_hr, qsp.mode, gp64, fp64));
+        const int qnw = std::max(1, MipsHardRegNregs(got_hr, qsp.mode, gp64, fp64));
         if (std::max(hr, got_hr) < std::min(hr + nw, got_hr + qnw)) {
           int q_born = 0;
           int q_dead = 0;
@@ -3090,8 +3079,8 @@ void TryReconstructO0DeletedDeadSrcSelfMoves(
         }
         const int q_hr = qit->second;
         const O0PseudoSuidSpan& qsp = qsp_it->second;
-        const int q_nw = std::max(1, O0HardRegNregs(q_hr, qsp.mode, gp64, fp64));
-        const int p_nw = std::max(1, O0HardRegNregs(got_hr, sp.mode, gp64, fp64));
+        const int q_nw = std::max(1, MipsHardRegNregs(q_hr, qsp.mode, gp64, fp64));
+        const int p_nw = std::max(1, MipsHardRegNregs(got_hr, sp.mode, gp64, fp64));
         if (std::max(q_hr, got_hr) < std::min(q_hr + q_nw, got_hr + p_nw) && qsp.dead == sp.born &&
             qsp.born < sp.born - 1 && reg_class_of(q_hr) == reg_class_of(got_hr)) {
           matched_q_hr = q_hr;

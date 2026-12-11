@@ -1109,5 +1109,205 @@ TEST(StackFrameSlotClassifierTest, LiveInEntryArgCallerSavePositiveAndNegative) 
   }
 }
 
+TEST(StackFrameSlotClassifierTest, ExtractNonVolatileStackMemAndStackBaseDispMem) {
+  auto parse = [](std::string_view s) {
+    auto r = RtlExpr::Parse(s);
+    EXPECT_TRUE(r.ok()) << s;
+    return r.ok() ? *r : RtlExpr{};
+  };
+
+  int64_t off = -1;
+  int64_t sz = -1;
+  EXPECT_TRUE(ExtractNonVolatileStackMem(parse("(mem:SI (reg:SI 29 sp))"), 29, &off, &sz));
+  EXPECT_EQ(off, 0);
+  EXPECT_EQ(sz, 4);
+
+  EXPECT_TRUE(ExtractNonVolatileStackMem(
+      parse("(mem/s:DF (plus:SI (reg:SI 29 sp) (const_int 24)))"), 29, &off, &sz));
+  EXPECT_EQ(off, 24);
+  EXPECT_EQ(sz, 8);
+
+  // Negative offset rejected by default, accepted when `allow_negative=true` (e.g., `$t5 - 4`).
+  const RtlExpr neg_t5 = parse("(mem:SI (plus:SI (reg:SI 13 t5) (const_int -4)))");
+  EXPECT_FALSE(ExtractNonVolatileStackMem(neg_t5, kMipsTemp2Regno, &off, &sz));
+  EXPECT_TRUE(ExtractNonVolatileStackMem(neg_t5, kMipsTemp2Regno, &off, &sz,
+                                         /*allow_negative=*/true));
+  EXPECT_EQ(off, -4);
+  EXPECT_EQ(sz, 4);
+
+  // Volatile `MEM`, `BLKmode`, wrong base reg, and `argp` rejected.
+  EXPECT_FALSE(ExtractNonVolatileStackMem(
+      parse("(mem/v:SI (plus:SI (reg:SI 29 sp) (const_int 16)))"), 29, &off, &sz));
+  EXPECT_FALSE(ExtractNonVolatileStackMem(
+      parse("(mem:BLK (plus:SI (reg:SI 29 sp) (const_int 16)))"), 29, &off, &sz));
+  EXPECT_FALSE(ExtractNonVolatileStackMem(
+      parse("(mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16)))"), 29, &off, &sz));
+  const RtlExpr argp_mem =
+      RtlExpr::MakeMem(RtlMachineMode::kSi, RtlExpr::MakeArgPointerReg(RtlMachineMode::kSi));
+  EXPECT_FALSE(ExtractNonVolatileStackMem(argp_mem, 0, &off, &sz));
+
+  // `ExtractStackBaseDispMem` accepts `$sp` and `$fp` only with non-negative offsets.
+  int base = -1;
+  EXPECT_TRUE(ExtractStackBaseDispMem(parse("(mem:HI (plus:SI (reg:SI 29 sp) (const_int 8)))"),
+                                      &base, &off, &sz));
+  EXPECT_EQ(base, 29);
+  EXPECT_EQ(off, 8);
+  EXPECT_EQ(sz, 2);
+
+  EXPECT_TRUE(ExtractStackBaseDispMem(parse("(mem:QI (reg:SI 30 $fp))"), &base, &off, &sz));
+  EXPECT_EQ(base, 30);
+  EXPECT_EQ(off, 0);
+  EXPECT_EQ(sz, 1);
+
+  EXPECT_FALSE(ExtractStackBaseDispMem(parse("(mem:SI (plus:SI (reg:SI 13 t5) (const_int 8)))"),
+                                       &base, &off, &sz));
+  EXPECT_FALSE(ExtractStackBaseDispMem(parse("(mem:SI (plus:SI (reg:SI 29 sp) (const_int -4)))"),
+                                       &base, &off, &sz));
+  EXPECT_FALSE(ExtractStackBaseDispMem(parse("(mem/v:SI (plus:SI (reg:SI 30 $fp) (const_int 4)))"),
+                                       &base, &off, &sz));
+}
+
+TEST(StackFrameSlotClassifierTest, MipsProloguePatternRecognizersPositiveAndNegative) {
+  auto parse = [](std::string_view s) {
+    auto r = RtlExpr::Parse(s);
+    EXPECT_TRUE(r.ok()) << s;
+    return r.ok() ? *r : RtlExpr{};
+  };
+
+  EXPECT_EQ(kMipsTemp1Regno, 12);
+  EXPECT_EQ(kMipsTemp2Regno, 13);
+
+  // Callee-saved register predicate.
+  EXPECT_TRUE(IsCalleeSavedPrologueReg(16));
+  EXPECT_TRUE(IsCalleeSavedPrologueReg(23));
+  EXPECT_TRUE(IsCalleeSavedPrologueReg(30));
+  EXPECT_TRUE(IsCalleeSavedPrologueReg(31));
+  EXPECT_TRUE(IsCalleeSavedPrologueReg(52));
+  EXPECT_TRUE(IsCalleeSavedPrologueReg(63));
+  EXPECT_FALSE(IsCalleeSavedPrologueReg(2));
+  EXPECT_FALSE(IsCalleeSavedPrologueReg(12));
+  EXPECT_FALSE(IsCalleeSavedPrologueReg(29));
+  EXPECT_FALSE(IsCalleeSavedPrologueReg(51));
+  EXPECT_FALSE(IsCalleeSavedPrologueReg(64));
+  EXPECT_FALSE(IsCalleeSavedPrologueReg(72));
+
+  // Small-frame SP decrement.
+  int tsize = 0;
+  EXPECT_TRUE(IsSmallPrologueSpDecrement(
+      parse("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -48)))"), &tsize));
+  EXPECT_EQ(tsize, 48);
+  EXPECT_TRUE(IsSmallPrologueSpDecrement(
+      parse("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (const_int 64)))"), &tsize));
+  EXPECT_EQ(tsize, 64);
+  EXPECT_FALSE(IsSmallPrologueSpDecrement(
+      parse("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 48)))"), &tsize));
+  EXPECT_FALSE(IsSmallPrologueSpDecrement(
+      parse("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))"), &tsize));
+
+  // Large-frame SP decrement.
+  EXPECT_TRUE(IsLargePrologueSpDecrement(
+      parse("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))")));
+  EXPECT_FALSE(IsLargePrologueSpDecrement(
+      parse("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (reg:SI 12 t4)))")));
+  EXPECT_FALSE(IsLargePrologueSpDecrement(
+      parse("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 13 t5)))")));
+
+  // Large-frame `$t4`/`$t5` const loads and `ori` low-16 merges.
+  bool is_ior_lo = true;
+  int64_t val = 0;
+  EXPECT_TRUE(MatchLargeFrameTempConstLoad(parse("(set (reg:SI 12 t4) (const_int 65536))"),
+                                           kMipsTemp1Regno, &is_ior_lo, &val));
+  EXPECT_FALSE(is_ior_lo);
+  EXPECT_EQ(val, 65536);
+
+  EXPECT_TRUE(MatchLargeFrameTempConstLoad(
+      parse("(set (reg:SI 12 t4) (ior:SI (reg:SI 0) (const_int 40960)))"), kMipsTemp1Regno,
+      &is_ior_lo, &val));
+  EXPECT_FALSE(is_ior_lo);
+  EXPECT_EQ(val, 40960);
+
+  EXPECT_TRUE(MatchLargeFrameTempConstLoad(
+      parse("(set (reg:SI 12 t4) (ior:SI (reg:SI 12 t4) (const_int 128)))"), kMipsTemp1Regno,
+      &is_ior_lo, &val));
+  EXPECT_TRUE(is_ior_lo);
+  EXPECT_EQ(val, 128);
+
+  EXPECT_FALSE(MatchLargeFrameTempConstLoad(parse("(set (reg/v:SI 12 t4) (const_int 65536))"),
+                                            kMipsTemp1Regno, &is_ior_lo, &val));
+  EXPECT_FALSE(MatchLargeFrameTempConstLoad(
+      parse("(set (reg:SI 12 t4) (ior:SI (reg:SI 12 t4) (const_int 70000)))"), kMipsTemp1Regno,
+      &is_ior_lo, &val));
+  EXPECT_FALSE(MatchLargeFrameTempConstLoad(parse("(set (reg:SI 13 t5) (const_int 65536))"),
+                                            kMipsTemp1Regno, &is_ior_lo, &val));
+
+  // Large-frame `$t5` base add (`$t4 + $sp` or `$t5 + $sp`, either order).
+  bool used_t5 = false;
+  const RtlExpr t4_plus_sp = parse("(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp)))");
+  const RtlExpr sp_plus_t5 = parse("(set (reg:SI 13 t5) (plus:SI (reg:SI 29 sp) (reg:SI 13 t5)))");
+  EXPECT_TRUE(
+      IsLargePrologueT5BaseAdd(t4_plus_sp, /*has_t4=*/true, /*has_t5_const=*/false, &used_t5));
+  EXPECT_FALSE(used_t5);
+  EXPECT_FALSE(
+      IsLargePrologueT5BaseAdd(t4_plus_sp, /*has_t4=*/false, /*has_t5_const=*/true, &used_t5));
+  EXPECT_TRUE(
+      IsLargePrologueT5BaseAdd(sp_plus_t5, /*has_t4=*/false, /*has_t5_const=*/true, &used_t5));
+  EXPECT_TRUE(used_t5);
+
+  // `$t5`-based callee-save store.
+  int saved_reg = -1;
+  EXPECT_TRUE(IsPrologueT5CalleeSaveStore(
+      parse("(set (mem:SI (plus:SI (reg:SI 13 t5) (const_int -4))) (reg:SI 31 ra))"), &saved_reg));
+  EXPECT_EQ(saved_reg, 31);
+  EXPECT_TRUE(IsPrologueT5CalleeSaveStore(parse("(set (mem:DF (reg:SI 13 t5)) (reg:DF 52 $f20))"),
+                                          &saved_reg));
+  EXPECT_EQ(saved_reg, 52);
+  EXPECT_FALSE(IsPrologueT5CalleeSaveStore(
+      parse("(set (mem:SI (plus:SI (reg:SI 13 t5) (const_int -4))) (reg:SI 8 t0))"), &saved_reg));
+  EXPECT_FALSE(IsPrologueT5CalleeSaveStore(
+      parse("(set (mem/v:SI (plus:SI (reg:SI 13 t5) (const_int -4))) (reg:SI 31 ra))"),
+      &saved_reg));
+
+  // FP setup (`$fp = $sp`).
+  EXPECT_TRUE(IsPrologueFpSetup(parse("(set (reg:SI 30 $fp) (reg:SI 29 sp))")));
+  EXPECT_FALSE(IsPrologueFpSetup(parse("(set (reg/v:SI 30 $fp) (reg:SI 29 sp))")));
+  EXPECT_FALSE(IsPrologueFpSetup(parse("(set (reg:SI 29 sp) (reg:SI 30 $fp))")));
+}
+
+TEST(StackFrameSlotClassifierTest, CollectBlock0PrologueInsnIndicesSmallAndLargeFrames) {
+  // Small frame with `sched2`-interleaved body instruction (`$t0 = $a0 + 1`) and
+  // body write to `$s1` before a body store of `$s1` (which must NOT be marked prologue).
+  const std::vector<RtlPatternAndNotes> small_b0 = {
+      MustParsePn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))"),
+      MustParsePn("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))"),
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))"),
+      MustParsePn("(set (reg:SI 30 $fp) (reg:SI 29 sp))"),
+      MustParsePn("(set (reg:SI 17 s1) (const_int 99))"),
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 17 s1))"),
+      MustParsePn("(call (mem:QI (symbol_ref:SI (\"callee\"))) (const_int 16))"),
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0))"),
+  };
+  const absl::btree_set<size_t> small_idx = CollectBlock0PrologueInsnIndices(small_b0);
+  EXPECT_EQ(small_idx, (absl::btree_set<size_t>{0, 2, 3}));
+
+  // Large frame (`tsize = 0x10080`): 2-insn `lui`/`ori` into `$t4`, `sp -= $t4`,
+  // `$t5 = $t4 + $sp`, `$t5`-based `$ra` save, separate `$t5` const load + base add
+  // for `$f20` save, plus a trailing unused `$t5` body load that must NOT be committed.
+  const std::vector<RtlPatternAndNotes> large_b0 = {
+      MustParsePn("(set (reg:SI 12 t4) (const_int 65536))"),
+      MustParsePn("(set (reg:SI 12 t4) (ior:SI (reg:SI 12 t4) (const_int 128)))"),
+      MustParsePn("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (reg:SI 12 t4)))"),
+      MustParsePn("(set (reg:SI 13 t5) (plus:SI (reg:SI 12 t4) (reg:SI 29 sp)))"),
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 13 t5) (const_int -4))) (reg:SI 31 ra))"),
+      MustParsePn("(set (reg:SI 13 t5) (const_int 65536))"),
+      MustParsePn("(set (reg:SI 13 t5) (ior:SI (reg:SI 13 t5) (const_int 64)))"),
+      MustParsePn("(set (reg:SI 13 t5) (plus:SI (reg:SI 13 t5) (reg:SI 29 sp)))"),
+      MustParsePn("(set (mem:DF (reg:SI 13 t5)) (reg:DF 52 $f20))"),
+      MustParsePn("(set (reg:SI 13 t5) (const_int 40000))"),
+      MustParsePn("(set (reg:SI 2 v0) (reg:SI 13 t5))"),
+  };
+  const absl::btree_set<size_t> large_idx = CollectBlock0PrologueInsnIndices(large_b0);
+  EXPECT_EQ(large_idx, (absl::btree_set<size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter
