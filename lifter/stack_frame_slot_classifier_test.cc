@@ -1307,6 +1307,21 @@ TEST(StackFrameSlotClassifierTest, CollectBlock0PrologueInsnIndicesSmallAndLarge
   };
   const absl::btree_set<size_t> large_idx = CollectBlock0PrologueInsnIndices(large_b0);
   EXPECT_EQ(large_idx, (absl::btree_set<size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
+
+  // Register-width awareness (`gp64`/`fp64` via `MipsHardRegNregs`):
+  // Under 32-bit GPR (`gp64=false`), saving `(reg:DI 16)` spans `{16, 17}` so a
+  // subsequent store of `(reg:SI 17)` is NOT a second prologue save; under
+  // 64-bit GPR (`gp64=true`), `(reg:DI 16)` occupies only reg 16 so `(reg:SI 17)`
+  // IS recognized as a distinct prologue save.
+  const std::vector<RtlPatternAndNotes> wide_save_b0 = {
+      MustParsePn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))"),
+      MustParsePn("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DI 16 s0))"),
+      MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 17 s1))"),
+  };
+  EXPECT_EQ(CollectBlock0PrologueInsnIndices(wide_save_b0, /*gp64=*/false, /*fp64=*/false),
+            (absl::btree_set<size_t>{0, 1}));
+  EXPECT_EQ(CollectBlock0PrologueInsnIndices(wide_save_b0, /*gp64=*/true, /*fp64=*/false),
+            (absl::btree_set<size_t>{0, 1, 2}));
 }
 
 }  // namespace

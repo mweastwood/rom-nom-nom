@@ -162,7 +162,7 @@ bool BlockLiveInContains(const RtlControlFlowGraph& cfg, size_t b, int regno) {
   return it != cfg.sideband.basic_block_live_at_start.end() && it->second.contains(regno);
 }
 
-std::optional<size_t> FindEntryBodyInsertPos(const RtlBasicBlock& b0) {
+std::optional<size_t> FindEntryBodyInsertPos(const RtlBasicBlock& b0, bool gp64, bool fp64) {
   std::vector<RtlPatternAndNotes> parsed;
   parsed.reserve(b0.instructions.size());
   for (const std::string& insn : b0.instructions) {
@@ -172,7 +172,8 @@ std::optional<size_t> FindEntryBodyInsertPos(const RtlBasicBlock& b0) {
     }
     parsed.push_back(std::move(*p));
   }
-  const absl::btree_set<size_t> prologue_indices = CollectBlock0PrologueInsnIndices(parsed);
+  const absl::btree_set<size_t> prologue_indices =
+      CollectBlock0PrologueInsnIndices(parsed, gp64, fp64);
   size_t insert_pos = 0;
   for (size_t i = 0; i < parsed.size(); ++i) {
     if (parsed[i].pattern.op == RtlOp::kNote || prologue_indices.contains(i)) {
@@ -2220,7 +2221,8 @@ bool VerifySched1MutatedArgSafeUnderLocalAlloc(const ParsedCfgContext& ctx,
 
   const absl::btree_set<size_t> b0_prologue_indices =
       ctx.parsed.empty() ? absl::btree_set<size_t>{}
-                         : CollectBlock0PrologueInsnIndices(ctx.parsed[0]);
+                         : CollectBlock0PrologueInsnIndices(ctx.parsed[0], ctx.mips_cfg.gp_64bit,
+                                                            ctx.mips_cfg.float_64bit);
 
   for (size_t b = 0; b < n; ++b) {
     if (!info.live_web[b]) {
@@ -2465,7 +2467,8 @@ ArgSelfMoveRestorePlan PlanArgSelfMoveRestores(const ParsedCfgContext& ctx,
     return plan;
   }
   const RtlControlFlowGraph& cfg = *ctx.cfg;
-  const std::optional<size_t> b0_pos = FindEntryBodyInsertPos(cfg.rpo_blocks[0]);
+  const std::optional<size_t> b0_pos =
+      FindEntryBodyInsertPos(cfg.rpo_blocks[0], ctx.mips_cfg.gp_64bit, ctx.mips_cfg.float_64bit);
   if (!b0_pos.has_value()) {
     return plan;
   }
@@ -3367,7 +3370,9 @@ void RestoreNoConflictSignExtendNoopMoves(RtlControlFlowGraph* cfg,
       continue;
     }
 
-    const std::optional<size_t> b0_pos = (b == 0) ? FindEntryBodyInsertPos(blk) : std::nullopt;
+    const std::optional<size_t> b0_pos =
+        (b == 0) ? FindEntryBodyInsertPos(blk, ctx.mips_cfg.gp_64bit, ctx.mips_cfg.float_64bit)
+                 : std::nullopt;
     std::vector<std::pair<size_t, std::string>> insertions;
     for (const PendingNoConflictRestore& r : restores) {
       if (r.need_entry_copy && b0_pos.has_value()) {
@@ -3496,7 +3501,8 @@ std::vector<int> PredictRestoredEntryArgSelfMoveRegs(const RtlControlFlowGraph& 
   if (scratch.rpo_blocks.size() != cfg.rpo_blocks.size()) {
     return restored;
   }
-  const std::optional<size_t> b0_pos = FindEntryBodyInsertPos(scratch.rpo_blocks[0]);
+  const std::optional<size_t> b0_pos = FindEntryBodyInsertPos(
+      scratch.rpo_blocks[0], ctx.mips_cfg.gp_64bit, ctx.mips_cfg.float_64bit);
   if (!b0_pos.has_value()) {
     return restored;
   }

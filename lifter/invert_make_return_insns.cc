@@ -78,12 +78,14 @@ bool TrailingBlockHasExplicitLabelReference(const RtlControlFlowGraph& cfg) {
 }  // namespace
 
 RtlControlFlowGraph InvertMakeReturnInsns(const RtlControlFlowGraph& dbr_return_cfg_x,
-                                          const CompilationProfile& profile) {
+                                          const CompilationProfile& profile,
+                                          BlockProvenance* out_provenance) {
   if (!IsValidCfg(dbr_return_cfg_x, CfgEmptyBlockPolicy::kAllowAnyEmptyBlock)) {
     return {};
   }
 
   RtlControlFlowGraph out = dbr_return_cfg_x;
+  BlockProvenance prov = MakeIdentityBlockProvenance(out.rpo_blocks.size());
   out.pass = RtlPassKind::kDbr;
   for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
     out.rpo_blocks[b].id = static_cast<uint32_t>(b);
@@ -130,6 +132,7 @@ RtlControlFlowGraph InvertMakeReturnInsns(const RtlControlFlowGraph& dbr_return_
     end_blk.id = static_cast<uint32_t>(end_block_id);
     end_blk.has_label = true;
     out.rpo_blocks.push_back(std::move(end_blk));
+    prov.push_back({});
   }
 
   const auto final_preds = BuildPredecessors(out);
@@ -138,6 +141,9 @@ RtlControlFlowGraph InvertMakeReturnInsns(const RtlControlFlowGraph& dbr_return_
     out.rpo_blocks[b].predecessors = final_preds[b];
   }
   RecomputePostReloadLiveAtStart(&out, profile);
+  if (out_provenance != nullptr) {
+    *out_provenance = std::move(prov);
+  }
   return out;
 }
 

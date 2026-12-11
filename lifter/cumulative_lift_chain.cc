@@ -1,17 +1,11 @@
 #include "lifter/cumulative_lift_chain.h"
 
 #include <string>
+#include <utility>
 
-#include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
-#include "lifter/pass00_final_and_gas.h"
-#include "lifter/pass01_dbr_schedule.h"
-#include "lifter/pass02_jump2_cross_jump.h"
-#include "lifter/pass03_sched2_post_reload.h"
-#include "lifter/pass04_greg_reload.h"
-#include "lifter/pass05_lreg_local_alloc.h"
-#include "lifter/pass06_sched1_pre_alloc.h"
-#include "lifter/reconstruct_hard_reg_liveness.h"
+#include "lifter/pipeline_search.h"
+#include "lifter/stages_0_6_pipeline.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -48,6 +42,48 @@ int PipelineRank(RtlPassKind pass) {
   return 12;
 }
 
+RtlPassKind OutputPassForStage(PipelineStage stage) {
+  switch (stage) {
+    case PipelineStage::kStage0FinalAndGas:
+      return RtlPassKind::kDbr;
+    case PipelineStage::kStage1DbrSchedule:
+      return RtlPassKind::kJump2;
+    case PipelineStage::kStage2Jump2CrossJump:
+      return RtlPassKind::kSched2;
+    case PipelineStage::kStage3Sched2PostReload:
+      return RtlPassKind::kGreg;
+    case PipelineStage::kStage4GregReload:
+      return RtlPassKind::kLreg;
+    case PipelineStage::kStage5LregLocalAlloc:
+      return RtlPassKind::kSched;
+    case PipelineStage::kStage6Sched1PreAlloc:
+      return RtlPassKind::kCombine;
+    default:
+      return RtlPassKind::kCombine;
+  }
+}
+
+std::string FailureLabelForStage(PipelineStage stage) {
+  switch (stage) {
+    case PipelineStage::kStage0FinalAndGas:
+      return "Pass00 (kDbr)";
+    case PipelineStage::kStage1DbrSchedule:
+      return "Pass01 (kJump2)";
+    case PipelineStage::kStage2Jump2CrossJump:
+      return "Pass02 (kSched2)";
+    case PipelineStage::kStage3Sched2PostReload:
+      return "Pass03 (kGreg)";
+    case PipelineStage::kStage4GregReload:
+      return "Pass04 (kLreg)";
+    case PipelineStage::kStage5LregLocalAlloc:
+      return "Pass05 (kSched)";
+    case PipelineStage::kStage6Sched1PreAlloc:
+      return "Pass06 (kCombine)";
+    default:
+      return std::string(PipelineStageName(stage));
+  }
+}
+
 }  // namespace
 
 CompilationProfile BuildEffectiveStage0Profile(const Stage0FunctionInput& input_x) {
@@ -66,8 +102,8 @@ CompilationProfile BuildEffectiveStage0Profile(const Stage0FunctionInput& input_
   return effective_profile;
 }
 
-CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x,
-                                        RtlPassKind target_pass) {
+CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x, RtlPassKind target_pass,
+                                        const PipelineSearchOptions& search_options) {
   CumulativeLiftChain chain;
   chain.effective_profile = BuildEffectiveStage0Profile(input_x);
 
@@ -76,104 +112,42 @@ CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x,
     return chain;
   }
 
-  const ParsedCompilerFlags flags = ParseCompilationProfileFlags(chain.effective_profile);
-  const bool opt_enabled = flags.RunsOptimizerPasses();
-  const bool dbr_enabled = flags.RunsDbrSchedule();
-  const bool sched1_enabled = flags.RunsSched1();
   const int target_rank = PipelineRank(target_pass);
+  const RtlPassKind solver_target =
+      (target_rank < PipelineRank(RtlPassKind::kCombine)) ? RtlPassKind::kCombine : target_pass;
 
-  // Stage 0: `.o` / linked ROM -> `.12.dbr`.
-  RtlControlFlowGraph y = InvertFinalAndGasFunction(input_x);
-  if (y.rpo_blocks.empty()) {
-    chain.failure_stage = "Pass00 (kDbr)";
+  const PipelineSolver solver =
+      MakeStages0To6PipelineSolver(chain.effective_profile, solver_target);
+  PipelineSearchResult solved = solver.SolveFromStage0(input_x, search_options);
+  chain.search_stats = solved.stats;
+
+  if (!solved.ok && (solved.last_conflict.failing_stage != PipelineStage::kStage0FinalAndGas ||
+                     solved.last_conflict.reason.find("budget") != std::string::npos)) {
+    // On search budget exhaustion or unresolvable schedule-replay conflict (not
+    // a hard Stage 0 failure), fall back to the fast-path pipeline with replay
+    // rejection disabled so callers still receive populated stage CFGs while
+    // preserving `chain.search_stats` from the exhausted search.
+    const PipelineSolver fallback_solver = MakeStages0To6PipelineSolver(
+        chain.effective_profile, solver_target, {.verify_sched_replay = false});
+    PipelineSearchResult fallback = fallback_solver.SolveFromStage0(input_x);
+    if (fallback.ok) {
+      solved = std::move(fallback);
+    }
+  }
+
+  if (!solved.ok) {
+    chain.failure_stage = FailureLabelForStage(solved.last_conflict.failing_stage);
     return chain;
   }
-  y.pass = RtlPassKind::kDbr;
-  chain.stages[RtlPassKind::kDbr] = y;
-  chain.deepest_pass = RtlPassKind::kDbr;
 
-  // Stage 1: `.12.dbr` -> `.11.jump2`.
-  if (target_rank <= PipelineRank(RtlPassKind::kJump2)) {
-    if (dbr_enabled) {
-      y = InvertPass01DbrSchedule(y, chain.effective_profile);
-      if (y.rpo_blocks.empty()) {
-        chain.failure_stage = "Pass01 (kJump2)";
-        return chain;
-      }
-    }
-    y.pass = RtlPassKind::kJump2;
-    chain.stages[RtlPassKind::kJump2] = y;
-    chain.deepest_pass = RtlPassKind::kJump2;
-  }
-
-  // Stage 2: `.11.jump2` -> `.10.sched2`.
-  if (target_rank <= PipelineRank(RtlPassKind::kSched2)) {
-    if (opt_enabled) {
-      y = InvertPass02Jump2CrossJump(y, chain.effective_profile);
-      if (y.rpo_blocks.empty()) {
-        chain.failure_stage = "Pass02 (kSched2)";
-        return chain;
-      }
-    }
-    y.pass = RtlPassKind::kSched2;
-    chain.stages[RtlPassKind::kSched2] = y;
-    chain.deepest_pass = RtlPassKind::kSched2;
-  }
-
-  // Stage 3: `.10.sched2` -> `.09.greg`.
-  if (target_rank <= PipelineRank(RtlPassKind::kGreg)) {
-    y = InvertPass03Sched2PostReload(y, chain.effective_profile);
-    if (y.rpo_blocks.empty()) {
-      chain.failure_stage = "Pass03 (kGreg)";
-      return chain;
-    }
-    y.pass = RtlPassKind::kGreg;
-    chain.stages[RtlPassKind::kGreg] = y;
-    chain.deepest_pass = RtlPassKind::kGreg;
-  }
-
-  // Stage 4: `.09.greg` -> `.08.lreg`.
-  if (target_rank <= PipelineRank(RtlPassKind::kLreg)) {
-    y = InvertPass04GregReload(y, chain.effective_profile);
-    if (y.rpo_blocks.empty()) {
-      chain.failure_stage = "Pass04 (kLreg)";
-      return chain;
-    }
-    y.pass = RtlPassKind::kLreg;
-    chain.stages[RtlPassKind::kLreg] = y;
-    chain.deepest_pass = RtlPassKind::kLreg;
-  }
-
-  // Stage 5: `.08.lreg` -> `.07.sched`.
-  if (target_rank <= PipelineRank(RtlPassKind::kSched)) {
-    if (opt_enabled) {
-      y = InvertPass05LregLocalAlloc(y, chain.effective_profile);
-      if (y.rpo_blocks.empty()) {
-        chain.failure_stage = "Pass05 (kSched)";
-        return chain;
-      }
-    }
-    y.pass = RtlPassKind::kSched;
-    chain.stages[RtlPassKind::kSched] = y;
-    chain.deepest_pass = RtlPassKind::kSched;
-  }
-
-  // Stage 6: `.07.sched` -> `.06.combine`.
-  if (target_rank <= PipelineRank(RtlPassKind::kCombine)) {
-    if (sched1_enabled) {
-      y = InvertPass06Sched1PreAlloc(y, chain.effective_profile);
-      if (y.rpo_blocks.empty()) {
-        chain.failure_stage = "Pass06 (kCombine)";
-        return chain;
-      }
-    }
-    y.pass = RtlPassKind::kCombine;
-    chain.stages[RtlPassKind::kCombine] = y;
-    chain.deepest_pass = RtlPassKind::kCombine;
+  for (auto& [stage, cfg] : solved.stage_cfgs) {
+    const RtlPassKind pass = OutputPassForStage(stage);
+    chain.stages[pass] = std::move(cfg);
+    chain.deepest_pass = pass;
   }
 
   // Future stages 7..13 (`kFlow`, `kCse2`, `kLoop`, `kCse`, `kJump`, `kRtl`)
-  // extend directly below as each pass stitcher comes online.
+  // extend directly via `MakeStages0To6PipelineSolver` as each pass comes online.
   if (target_rank < PipelineRank(RtlPassKind::kCombine)) {
     chain.failure_stage = "Unsupported target_pass deeper than kCombine";
   }

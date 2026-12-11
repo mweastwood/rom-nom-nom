@@ -87,6 +87,12 @@ struct StageStepOutput {
   RtlControlFlowGraph cfg;
   std::vector<ChoicePoint> choice_points;
   ConflictWitness conflict;
+  // Optional block-index provenance mapping `output_block_idx -> contributing
+  // input block indices` (expressed in the previous stage's output block-index
+  // space). Empty means identity (`out_b -> {out_b}`). Emitted `choice_points`
+  // use this stage's output block indices, while downstream `ConflictWitness`
+  // `blamed_blocks` are propagated backward through these maps stage by stage.
+  std::vector<absl::btree_set<size_t>> output_block_to_input_blocks;
 };
 
 // Adapter interface for Stage 0 (`Stage0FunctionInput -> RtlControlFlowGraph`).

@@ -854,7 +854,8 @@ namespace {
 void RestoreBareInvertedCondJumpAroundUncondJump(RtlControlFlowGraph* out,
                                                  const CompilationProfile& profile,
                                                  bool cfg_has_any_sequence,
-                                                 bool input_is_unpacked_jump2) {
+                                                 bool input_is_unpacked_jump2,
+                                                 BlockProvenance* prov) {
   const MipsDelaySlotOptions branch_opts =
       MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kBranch);
   const MipsDelaySlotOptions jump_opts =
@@ -990,7 +991,7 @@ void RestoreBareInvertedCondJumpAroundUncondJump(RtlControlFlowGraph* out,
             .ToGccPrintRtlString()};
     const size_t shifted_target_b = (target_b >= b + 1) ? (target_b + 1) : target_b;
     tramp_blk.successors = {shifted_target_b};
-    InsertBlockAt(out, b + 1, std::move(tramp_blk));
+    InsertBlockAt(out, b + 1, std::move(tramp_blk), prov, (*prov)[b]);
     out->rpo_blocks[b].successors = {b + 2, b + 1};
     preds = BuildPredecessors(*out);
     b += 2;
@@ -1124,7 +1125,8 @@ bool IsRedundantInsnEarlierInBlock(const RtlControlFlowGraph& out,
   return false;
 }
 
-void RedirectAndCoalesceRedundantTargetBlocks(bool gp64, bool fp64, RtlControlFlowGraph* out_ptr) {
+void RedirectAndCoalesceRedundantTargetBlocks(bool gp64, bool fp64, RtlControlFlowGraph* out_ptr,
+                                              BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   auto preds = BuildPredecessors(out);
   std::vector<size_t> redirected_targets;
@@ -1250,6 +1252,10 @@ void RedirectAndCoalesceRedundantTargetBlocks(bool gp64, bool fp64, RtlControlFl
     cand_blk.addr_vec_targets = std::move(tgt_blk.addr_vec_targets);
     cand_blk.end_vram = tgt_blk.end_vram;
     out.rpo_blocks.erase(out.rpo_blocks.begin() + static_cast<ptrdiff_t>(target_b));
+    if (prov != nullptr && target_b < prov->size() && cand_b < prov->size()) {
+      (*prov)[cand_b].insert((*prov)[target_b].begin(), (*prov)[target_b].end());
+      prov->erase(prov->begin() + static_cast<ptrdiff_t>(target_b));
+    }
     for (size_t rb = 0; rb < out.rpo_blocks.size(); ++rb) {
       out.rpo_blocks[rb].id = static_cast<uint32_t>(rb);
       for (size_t& s : out.rpo_blocks[rb].successors) {
@@ -1263,7 +1269,8 @@ void RedirectAndCoalesceRedundantTargetBlocks(bool gp64, bool fp64, RtlControlFl
 }
 
 void RestoreRelaxedTargetBlockRedundantInsns(RtlControlFlowGraph* out_ptr,
-                                             const CompilationProfile& profile) {
+                                             const CompilationProfile& profile,
+                                             BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   bool gp64 = false;
   bool fp64 = false;
@@ -1555,8 +1562,14 @@ void RestoreRelaxedTargetBlockRedundantInsns(RtlControlFlowGraph* out_ptr,
                 std::string moved_insn = std::move(ft_blk.instructions.back());
                 ft_blk.instructions.pop_back();
                 tgt_blk.instructions.insert(tgt_blk.instructions.begin(), std::move(moved_insn));
+                if (prov != nullptr && target_b < prov->size() && b + 1 < prov->size()) {
+                  (*prov)[target_b].insert((*prov)[b + 1].begin(), (*prov)[b + 1].end());
+                }
                 if (ft_blk.instructions.empty()) {
                   out.rpo_blocks.erase(out.rpo_blocks.begin() + static_cast<ptrdiff_t>(b + 1));
+                  if (prov != nullptr && b + 1 < prov->size()) {
+                    prov->erase(prov->begin() + static_cast<ptrdiff_t>(b + 1));
+                  }
                   for (size_t rb = 0; rb < out.rpo_blocks.size(); ++rb) {
                     out.rpo_blocks[rb].id = static_cast<uint32_t>(rb);
                     for (size_t& s : out.rpo_blocks[rb].successors) {
@@ -1581,7 +1594,7 @@ void RestoreRelaxedTargetBlockRedundantInsns(RtlControlFlowGraph* out_ptr,
       }
     }
   }
-  RedirectAndCoalesceRedundantTargetBlocks(gp64, fp64, out_ptr);
+  RedirectAndCoalesceRedundantTargetBlocks(gp64, fp64, out_ptr, prov);
 }
 
 // Pass 3: Invert Category 3 (non-annulled `SEQUENCE` conditional branch
@@ -1640,7 +1653,8 @@ bool IsFallthroughFirstActiveRedundantInPredecessor(const RtlBasicBlock& blk,
 
 void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
                                           std::vector<bool>* flavour_4a_restored_blocks_ptr,
-                                          const CompilationProfile& profile) {
+                                          const CompilationProfile& profile,
+                                          BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   std::vector<bool>& flavour_4a_restored_blocks = *flavour_4a_restored_blocks_ptr;
   size_t b = 0;
@@ -2087,7 +2101,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
             .ToGccPrintRtlString()};
     const size_t shifted_target_b = (target_b >= b + 1) ? (target_b + 1) : target_b;
     tramp_blk.successors = {shifted_target_b};
-    InsertBlockAt(&out, b + 1, std::move(tramp_blk));
+    InsertBlockAt(&out, b + 1, std::move(tramp_blk), prov, (*prov)[b]);
     flavour_4a_restored_blocks.insert(
         flavour_4a_restored_blocks.begin() + static_cast<ptrdiff_t>(b + 1), false);
     if (ft_has_note_only_bridge) {
@@ -2113,7 +2127,9 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
       note_blk.has_label = false;
       note_blk.instructions = std::move(note_insns);
       note_blk.successors = {b + 3};
-      InsertBlockAt(&out, b + 2, std::move(note_blk));
+      const absl::btree_set<size_t> note_sources =
+          (prov != nullptr && b + 2 < prov->size()) ? (*prov)[b + 2] : absl::btree_set<size_t>{};
+      InsertBlockAt(&out, b + 2, std::move(note_blk), prov, note_sources);
       flavour_4a_restored_blocks.insert(
           flavour_4a_restored_blocks.begin() + static_cast<ptrdiff_t>(b + 2), false);
       out.rpo_blocks[b + 3].has_label = true;
@@ -2132,7 +2148,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
 // and swap targets with `b + 1`).
 void InvertMostlyTrueBareCondUncondSwap(RtlControlFlowGraph* out_ptr,
                                         const CompilationProfile& profile,
-                                        bool cfg_has_any_sequence) {
+                                        bool cfg_has_any_sequence, BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   auto preds = BuildPredecessors(out);
   const MipsDelaySlotOptions branch_opts =
@@ -2194,7 +2210,7 @@ void InvertMostlyTrueBareCondUncondSwap(RtlControlFlowGraph* out_ptr,
             RtlExpr::MakeSet(RtlExpr::MakePc(), RtlExpr::MakeSymbolicLabelRef("L0"))
                 .ToGccPrintRtlString());
         hop_blk.successors = {shifted_t1};
-        InsertBlockAt(&out, b + 2, std::move(hop_blk));
+        InsertBlockAt(&out, b + 2, std::move(hop_blk), prov, (*prov)[b]);
         out.rpo_blocks[b].instructions.back() = candidate_b_last.ToGccPrintRtlString();
         out.rpo_blocks[b].successors = {shifted_t2, b + 1};
         out.rpo_blocks[b + 1].successors = {b + 2};
@@ -2440,7 +2456,8 @@ void RestoreRedundantInsnOrphanedTargetBlocks(RtlControlFlowGraph* out_ptr) {
 //  - Subcase B: re-wrap `b1` with `S`, restore `S` at owned deleted successors
 //    (`reorg.c:3361`), and unwrap `b0` if it targeted `b1 + 1`.
 void RestoreRelaxedRedundantDeletedDelaySlots(RtlControlFlowGraph* out_ptr,
-                                              const CompilationProfile& profile) {
+                                              const CompilationProfile& profile,
+                                              BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   bool gp64 = false, fp64 = false;
   DetectMipsRegisterWidthFlags(out, &profile, &gp64, &fp64);
@@ -2671,7 +2688,8 @@ void RestoreRelaxedRedundantDeletedDelaySlots(RtlControlFlowGraph* out_ptr,
                                                            RtlExpr::MakeSymbolicLabelRef("L0"))
                                               .ToGccPrintRtlString()},
                          .successors = {src.b0_tgt >= b0 + 1 ? src.b0_tgt + 1 : src.b0_tgt},
-                         .has_trailing_barrier = true});
+                         .has_trailing_barrier = true},
+                        prov, (*prov)[b0]);
           out.rpo_blocks[b0].successors = {b0 + 2, b0 + 1};
           out.rpo_blocks[b0 + 2].has_label = true;
           inserted_block = true;
@@ -2718,7 +2736,8 @@ void RestoreRelaxedRedundantDeletedDelaySlots(RtlControlFlowGraph* out_ptr,
 // the `CODE_LABEL` barrier by splitting `b` ahead of the condition-chain prefix
 // and wrapping the prefix's last instruction in a `(jump L_next)` `SEQUENCE`.
 void SplitMergedDeadLabelBeforeFallthroughStolenCondBranch(RtlControlFlowGraph* out_ptr,
-                                                           const CompilationProfile& profile) {
+                                                           const CompilationProfile& profile,
+                                                           BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   const MipsDelaySlotOptions branch_opts =
       MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kBranch);
@@ -2866,7 +2885,7 @@ void SplitMergedDeadLabelBeforeFallthroughStolenCondBranch(RtlControlFlowGraph* 
         RtlExpr::MakeSet(RtlExpr::MakePc(), RtlExpr::MakeSymbolicLabelRef("L0"));
     blk.instructions.back() = MakeJumpSequenceString(jump_pat_notes, *pre_last);
 
-    InsertBlockAt(&out, b + 1, std::move(post_blk));
+    InsertBlockAt(&out, b + 1, std::move(post_blk), prov, (*prov)[b]);
     out.rpo_blocks[b].successors = {b + 1};
     b += 2;
   }
@@ -2881,7 +2900,8 @@ void SplitMergedDeadLabelBeforeFallthroughStolenCondBranch(RtlControlFlowGraph* 
 // unconditional jump-to-next `SEQUENCE` so `InvertFillSimpleDelaySlots` and
 // replay `fill_simple_delay_slots` reproduce the `(REG_DEAD (const_int 0))`.
 void SplitMergedMidBlockRelaxedZeroDeadJumpToNext(RtlControlFlowGraph* out_ptr,
-                                                  const CompilationProfile& profile) {
+                                                  const CompilationProfile& profile,
+                                                  BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   const MipsDelaySlotOptions jump_opts =
       MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kJump);
@@ -2965,7 +2985,7 @@ void SplitMergedMidBlockRelaxedZeroDeadJumpToNext(RtlControlFlowGraph* out_ptr,
         RtlExpr::MakeSet(RtlExpr::MakePc(), RtlExpr::MakeSymbolicLabelRef("L0"));
     blk.instructions.back() = MakeJumpSequenceString(jump_pat_notes, slot_pn);
 
-    InsertBlockAt(&out, b + 1, std::move(post_blk));
+    InsertBlockAt(&out, b + 1, std::move(post_blk), prov, (*prov)[b]);
     out.rpo_blocks[b].successors = {b + 1};
     ++b;
   }
@@ -3076,7 +3096,8 @@ bool IsStealFromFallthroughVictim(const RtlControlFlowGraph& out,
 // simple-jump `SEQUENCE` targeting `tgt_b` past a `(use)/(clobber)`-only block
 // `use_b = tgt_b - 1` (`next_active_insn` vs `next_real_insn`).
 void SplitMergedDeadLabelBeforeUnfilledSimpleJump(RtlControlFlowGraph* out_ptr,
-                                                  const CompilationProfile& profile) {
+                                                  const CompilationProfile& profile,
+                                                  BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   bool gp64 = false, fp64 = false;
   DetectMipsRegisterWidthFlags(out, &profile, &gp64, &fp64);
@@ -3144,7 +3165,8 @@ void SplitMergedDeadLabelBeforeUnfilledSimpleJump(RtlControlFlowGraph* out_ptr,
                       .instructions = {std::move(jump_str)},
                       .successors = {tramp_tgt_b >= b + 1 ? tramp_tgt_b + 1 : tramp_tgt_b},
                       .has_label = true,
-                      .has_trailing_barrier = true});
+                      .has_trailing_barrier = true},
+        prov, (*prov)[b]);
     out.rpo_blocks[b].successors = {b + 1};
     out.rpo_blocks[*sibling_seq_b >= b + 1 ? *sibling_seq_b + 1 : *sibling_seq_b].successors = {b +
                                                                                                 1};
@@ -3162,7 +3184,8 @@ void SplitMergedDeadLabelBeforeUnfilledSimpleJump(RtlControlFlowGraph* out_ptr,
 // `target_b` until `reorg.c:3775-3780` deleted the jump-to-next after `b` and
 // `b + 1` threaded past it.
 void RestoreDeletedJumpToNextAfterSeqBranchAroundSameTargetJump(
-    RtlControlFlowGraph* out_ptr, std::vector<bool>* flavour_4a_restored_blocks_ptr) {
+    RtlControlFlowGraph* out_ptr, std::vector<bool>* flavour_4a_restored_blocks_ptr,
+    BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   size_t b = 0;
   while (b + 2 < out.rpo_blocks.size()) {
@@ -3223,7 +3246,7 @@ void RestoreDeletedJumpToNextAfterSeqBranchAroundSameTargetJump(
         RtlExpr::MakeSet(RtlExpr::MakePc(), RtlExpr::MakeSymbolicLabelRef("L0"))
             .ToGccPrintRtlString());
     del_jmp.successors = {shifted_target_b};
-    InsertBlockAt(&out, ins_pos, std::move(del_jmp));
+    InsertBlockAt(&out, ins_pos, std::move(del_jmp), prov, (*prov)[b]);
     if (flavour_4a_restored_blocks_ptr != nullptr &&
         ins_pos <= flavour_4a_restored_blocks_ptr->size()) {
       flavour_4a_restored_blocks_ptr->insert(
@@ -3243,13 +3266,15 @@ void RestoreDeletedJumpToNextAfterSeqBranchAroundSameTargetJump(
 }  // namespace
 
 RtlControlFlowGraph InvertRelaxDelaySlots(const RtlControlFlowGraph& dbr_relaxed_cfg_x,
-                                          const CompilationProfile& profile) {
+                                          const CompilationProfile& profile,
+                                          BlockProvenance* out_provenance) {
   if (!IsValidCfg(dbr_relaxed_cfg_x)) {
     return {};
   }
 
   RtlControlFlowGraph out = dbr_relaxed_cfg_x;
   out.pass = RtlPassKind::kDbr;
+  BlockProvenance prov = MakeIdentityBlockProvenance(out.rpo_blocks.size());
   // Preserve trailing empty `CODE_LABEL` block (`reorg.c:3772-3780`,
   // `core/rtl_sexpr_utils.cc:1036, 1071`).
   const bool had_trailing_empty_labeled_block =
@@ -3276,6 +3301,9 @@ RtlControlFlowGraph InvertRelaxDelaySlots(const RtlControlFlowGraph& dbr_relaxed
       out.rpo_blocks[b].predecessors = passthrough_preds[b];
       out.rpo_blocks[b].SyncRtlInsnsFromInstructions();
     }
+    if (out_provenance != nullptr) {
+      *out_provenance = std::move(prov);
+    }
     return out;
   }
 
@@ -3297,31 +3325,32 @@ RtlControlFlowGraph InvertRelaxDelaySlots(const RtlControlFlowGraph& dbr_relaxed
   std::vector<bool> flavour_4a_restored_blocks(out.rpo_blocks.size(), false);
   InvertRelaxUncondAndMergedDelaySlots(&out, &flavour_4a_restored_blocks, profile);
   if (!input_is_unpacked_jump2 && cfg_has_any_sequence) {
-    RestoreDeletedJumpToNextAfterSeqBranchAroundSameTargetJump(&out, &flavour_4a_restored_blocks);
+    RestoreDeletedJumpToNextAfterSeqBranchAroundSameTargetJump(&out, &flavour_4a_restored_blocks,
+                                                               &prov);
   }
-  InvertSequenceBranchAroundUncondJump(&out, &flavour_4a_restored_blocks, profile);
+  InvertSequenceBranchAroundUncondJump(&out, &flavour_4a_restored_blocks, profile, &prov);
   RewrapUnpackedUncondJumpToNext(&out, flavour_4a_restored_blocks, profile);
-  InvertMostlyTrueBareCondUncondSwap(&out, profile, cfg_has_any_sequence);
+  InvertMostlyTrueBareCondUncondSwap(&out, profile, cfg_has_any_sequence, &prov);
   UnthreadJumpsThroughOrphanedTrampoline(&out);
   RestoreRedundantInsnOrphanedTargetBlocks(&out);
   if (!input_is_unpacked_jump2 && cfg_has_any_sequence) {
-    RestoreRelaxedRedundantDeletedDelaySlots(&out, profile);
+    RestoreRelaxedRedundantDeletedDelaySlots(&out, profile, &prov);
   }
 
   // 7c: Target-block redundant instruction re-vectoring
   // (`reorg.c:3903-3915`, `redundant_insn(trial, insn, 0)`).
-  RestoreRelaxedTargetBlockRedundantInsns(&out, profile);
+  RestoreRelaxedTargetBlockRedundantInsns(&out, profile, &prov);
 
   RewrapSharedUseBridgePredecessors(&out, profile);
 
   // 7a: Bare conditional branch inverted around a bare unconditional jump
   // (`reorg.c:3788-3819`, Subcase I.2).
   RestoreBareInvertedCondJumpAroundUncondJump(&out, profile, cfg_has_any_sequence,
-                                              input_is_unpacked_jump2);
-  SplitMergedDeadLabelBeforeFallthroughStolenCondBranch(&out, profile);
+                                              input_is_unpacked_jump2, &prov);
+  SplitMergedDeadLabelBeforeFallthroughStolenCondBranch(&out, profile, &prov);
   if (!input_is_unpacked_jump2 && cfg_has_any_sequence) {
-    SplitMergedMidBlockRelaxedZeroDeadJumpToNext(&out, profile);
-    SplitMergedDeadLabelBeforeUnfilledSimpleJump(&out, profile);
+    SplitMergedMidBlockRelaxedZeroDeadJumpToNext(&out, profile, &prov);
+    SplitMergedDeadLabelBeforeUnfilledSimpleJump(&out, profile, &prov);
   }
 
   SynchronizeCanonicalLabels(&out);
@@ -3336,6 +3365,9 @@ RtlControlFlowGraph InvertRelaxDelaySlots(const RtlControlFlowGraph& dbr_relaxed
     out.rpo_blocks[b].SyncRtlInsnsFromInstructions();
   }
   RecomputePostReloadLiveAtStart(&out, profile);
+  if (out_provenance != nullptr) {
+    *out_provenance = std::move(prov);
+  }
   return out;
 }
 

@@ -1935,5 +1935,429 @@ TEST(PipelineSearchTest, SoundnessAndCompletenessAgainstBruteForceOracle) {
   }
 }
 
+TEST(PipelineSearchTest, BlockIndexRemappingBackjumpsAccuratelyThroughSplitAndShiftedBlocks) {
+  // Stage 0 emits 3 blocks `{B0, B1, B2}` with independent 3-alt choices on
+  // each block. Stage 1 splits `B1` into `{B1, B2}` and shifts old `B2 -> B3`
+  // (`output_block_to_input_blocks = {{0}, {1}, {1}, {2}}`). Stage 2 carries an
+  // unrelated choice on `{0}`.
+  auto run_split_case = [](size_t blamed_out_block, size_t req_s0_b1, size_t req_s0_b2,
+                           size_t* stage2_nonzero) {
+    auto stage0 =
+        MakeStage0Adapter([](const Stage0FunctionInput& /*in*/, const StageAssignments& assign) {
+          const size_t t0 = LookupChoiceAssignment(assign, 0);
+          const size_t t1 = LookupChoiceAssignment(assign, 1);
+          const size_t t2 = LookupChoiceAssignment(assign, 2);
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = MakeTaggedCfg(3, {t0, t1, t2}, RtlPassKind::kDbr);
+          for (size_t b = 0; b < 3; ++b) {
+            ChoicePoint cp;
+            cp.stage = PipelineStage::kStage0FinalAndGas;
+            cp.choice_id = b;
+            cp.scope.block_indices = {b};
+            cp.num_alternatives = 3;
+            out.choice_points.push_back(std::move(cp));
+          }
+          return out;
+        });
+
+    std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage1DbrSchedule,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          const size_t t0 = ReadBlockTag(in, 0);
+          const size_t t1 = ReadBlockTag(in, 1);
+          const size_t t2 = ReadBlockTag(in, 2);
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = MakeTaggedCfg(4, {t0, t1, t1, t2}, RtlPassKind::kJump2);
+          out.output_block_to_input_blocks = {{0}, {1}, {1}, {2}};
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage2Jump2CrossJump,
+        [stage2_nonzero](const RtlControlFlowGraph& in, const StageAssignments& assign) {
+          if (LookupChoiceAssignment(assign, 99) != 0) {
+            ++(*stage2_nonzero);
+          }
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kSched2;
+          ChoicePoint cp;
+          cp.stage = PipelineStage::kStage2Jump2CrossJump;
+          cp.choice_id = 99;
+          cp.scope.block_indices = {0};
+          cp.num_alternatives = 4;
+          out.choice_points.push_back(std::move(cp));
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage3Sched2PostReload,
+        [blamed_out_block, req_s0_b1, req_s0_b2](const RtlControlFlowGraph& in,
+                                                 const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          if (ReadBlockTag(in, 2) != req_s0_b1 || ReadBlockTag(in, 3) != req_s0_b2) {
+            out.ok = false;
+            out.conflict.blamed_blocks = {blamed_out_block};
+            out.conflict.reason = "shifted/split block conflict";
+            return out;
+          }
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kGreg;
+          return out;
+        }));
+
+    PipelineSolver solver(std::move(stage0), std::move(stages));
+    return solver.SolveFromStage0(Stage0FunctionInput{});
+  };
+
+  // Conflict on shifted `B3` at Stage 3 backjumps directly to Stage 0's `B2`.
+  {
+    size_t s2_nonzero = 0;
+    const PipelineSearchResult res = run_split_case(/*blamed_out_block=*/3, /*req_s0_b1=*/0,
+                                                    /*req_s0_b2=*/2, &s2_nonzero);
+    ASSERT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(s2_nonzero, 0u);
+    EXPECT_EQ(res.stats.backtracks, 2u);
+    const auto& s0 = res.chosen_assignments.at(PipelineStage::kStage0FinalAndGas);
+    EXPECT_EQ(LookupChoiceAssignment(s0, 0), 0u);
+    EXPECT_EQ(LookupChoiceAssignment(s0, 1), 0u);
+    EXPECT_EQ(LookupChoiceAssignment(s0, 2), 2u);
+  }
+
+  // Conflict on split `B2` at Stage 3 backjumps directly to Stage 0's `B1`.
+  {
+    size_t s2_nonzero = 0;
+    const PipelineSearchResult res = run_split_case(/*blamed_out_block=*/2, /*req_s0_b1=*/1,
+                                                    /*req_s0_b2=*/0, &s2_nonzero);
+    ASSERT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(s2_nonzero, 0u);
+    EXPECT_EQ(res.stats.backtracks, 1u);
+    const auto& s0 = res.chosen_assignments.at(PipelineStage::kStage0FinalAndGas);
+    EXPECT_EQ(LookupChoiceAssignment(s0, 0), 0u);
+    EXPECT_EQ(LookupChoiceAssignment(s0, 1), 1u);
+    EXPECT_EQ(LookupChoiceAssignment(s0, 2), 0u);
+  }
+
+  // Transitive scope widening across a block-splitting stage:
+  // Stage 0 `X` on `{B1}` -> Stage 1 splits `B1` into `{B1, B2}`, `B2 -> B3` ->
+  // Stage 2 `Y` on `{B2, hr=20}` and unrelated `Z` on `{B0}` -> Stage 3 blames
+  // `{hr=20}` unless `(X == 1 && Y == 0)`.
+  {
+    size_t z_nonzero = 0;
+    auto stage0 =
+        MakeStage0Adapter([](const Stage0FunctionInput& /*in*/, const StageAssignments& assign) {
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = MakeTaggedCfg(3, {0, LookupChoiceAssignment(assign, 1), 0}, RtlPassKind::kDbr);
+          ChoicePoint cp;
+          cp.stage = PipelineStage::kStage0FinalAndGas;
+          cp.choice_id = 1;
+          cp.scope.block_indices = {1};
+          cp.num_alternatives = 2;
+          out.choice_points.push_back(std::move(cp));
+          return out;
+        });
+    std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage1DbrSchedule,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = MakeTaggedCfg(4, {0, ReadBlockTag(in, 1), ReadBlockTag(in, 1), 0},
+                                  RtlPassKind::kJump2);
+          out.output_block_to_input_blocks = {{0}, {1}, {1}, {2}};
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage2Jump2CrossJump,
+        [&z_nonzero](const RtlControlFlowGraph& in, const StageAssignments& assign) {
+          const size_t y = LookupChoiceAssignment(assign, 20);
+          const size_t z = LookupChoiceAssignment(assign, 99);
+          if (z != 0) {
+            ++z_nonzero;
+          }
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = MakeTaggedCfg(4, {z, ReadBlockTag(in, 1), y, 0}, RtlPassKind::kSched2);
+          ChoicePoint cy;
+          cy.stage = PipelineStage::kStage2Jump2CrossJump;
+          cy.choice_id = 20;
+          cy.scope.block_indices = {2};
+          cy.scope.hard_regs = {20};
+          cy.num_alternatives = 2;
+          ChoicePoint cz;
+          cz.stage = PipelineStage::kStage2Jump2CrossJump;
+          cz.choice_id = 99;
+          cz.scope.block_indices = {0};
+          cz.num_alternatives = 3;
+          out.choice_points.push_back(std::move(cy));
+          out.choice_points.push_back(std::move(cz));
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage3Sched2PostReload,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          if (!(ReadBlockTag(in, 1) == 1 && ReadBlockTag(in, 2) == 0)) {
+            out.ok = false;
+            out.conflict.blamed_hard_regs = {20};
+            out.conflict.reason = "transitive conflict across split B1->B2";
+            return out;
+          }
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kGreg;
+          return out;
+        }));
+
+    PipelineSolver solver(std::move(stage0), std::move(stages));
+    const PipelineSearchResult res = solver.SolveFromStage0(Stage0FunctionInput{});
+    ASSERT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(z_nonzero, 0u);
+    EXPECT_EQ(res.stats.backtracks, 2u);
+    EXPECT_EQ(res.chosen_assignments.at(PipelineStage::kStage0FinalAndGas).at(1), 1u);
+    EXPECT_TRUE(res.chosen_assignments.at(PipelineStage::kStage2Jump2CrossJump).empty());
+  }
+}
+
+TEST(PipelineSearchTest, BlockRemappingSoundnessAndCompletenessAgainstBruteForceOracle) {
+  struct VarSpec {
+    size_t stage_idx = 0;
+    uint64_t choice_id = 0;
+    size_t num_alts = 2;
+    ChoiceScope scope;
+  };
+  struct ClauseSpec {
+    std::vector<std::pair<size_t, size_t>> literals;
+    ConflictWitness witness;
+  };
+
+  static constexpr std::array<PipelineStage, 4> kStages = {
+      PipelineStage::kStage1DbrSchedule,
+      PipelineStage::kStage2Jump2CrossJump,
+      PipelineStage::kStage3Sched2PostReload,
+      PipelineStage::kStage4GregReload,
+  };
+  static constexpr std::array<RtlPassKind, 4> kPasses = {
+      RtlPassKind::kJump2,
+      RtlPassKind::kSched2,
+      RtlPassKind::kGreg,
+      RtlPassKind::kLreg,
+  };
+
+  std::mt19937 rng(0x37C2026Bu);
+
+  for (int instance = 0; instance < 120; ++instance) {
+    const size_t num_choice_stages = static_cast<size_t>(2 + (rng() % 2));  // 2..3 choice stages
+
+    // Generate per-stage block counts and random block-splitting/shifting/merging
+    // `output_block_to_input_blocks` maps for stages `1 .. num_choice_stages - 1`.
+    std::vector<size_t> stage_block_counts(num_choice_stages, 0);
+    std::vector<std::vector<absl::btree_set<size_t>>> stage_out_to_in(num_choice_stages);
+    stage_block_counts[0] = static_cast<size_t>(3 + (rng() % 3));  // 3..5 blocks at stage 0
+    for (size_t s = 1; s < num_choice_stages; ++s) {
+      const size_t prev_n = stage_block_counts[s - 1];
+      std::vector<absl::btree_set<size_t>> map;
+      // Split/shift each input block into 1 or 2 output blocks (occasionally
+      // also merging a second input block into the same output block).
+      for (size_t in_b = 0; in_b < prev_n; ++in_b) {
+        const size_t copies = ((rng() % 3) == 0 && map.size() < 9) ? 2u : 1u;
+        for (size_t c = 0; c < copies; ++c) {
+          absl::btree_set<size_t> srcs = {in_b};
+          if ((rng() % 5) == 0 && prev_n > 1) {
+            srcs.insert((in_b + 1) % prev_n);
+          }
+          map.push_back(std::move(srcs));
+        }
+      }
+      stage_block_counts[s] = map.size();
+      stage_out_to_in[s] = std::move(map);
+    }
+
+    // Forward image helper: given a block in stage `src_s`'s output space,
+    // collect all blocks in the final choice stage's output space whose backward
+    // provenance hits that block.
+    auto map_block_forward_to_final = [&](size_t src_s, size_t blk) -> absl::btree_set<size_t> {
+      absl::btree_set<size_t> cur = {blk};
+      for (size_t s = src_s + 1; s < num_choice_stages; ++s) {
+        absl::btree_set<size_t> next;
+        for (size_t out_b = 0; out_b < stage_out_to_in[s].size(); ++out_b) {
+          for (size_t in_b : stage_out_to_in[s][out_b]) {
+            if (cur.contains(in_b)) {
+              next.insert(out_b);
+              break;
+            }
+          }
+        }
+        cur = std::move(next);
+      }
+      return cur;
+    };
+
+    std::vector<VarSpec> vars;
+    size_t total_space = 1;
+    for (size_t s = 0; s < num_choice_stages; ++s) {
+      const size_t vars_in_stage = static_cast<size_t>(2 + (rng() % 2));
+      for (size_t v = 0; v < vars_in_stage; ++v) {
+        size_t alts = (total_space * 3 <= 256 && (rng() % 3) == 0) ? 3u : 2u;
+        if (total_space * alts > 256) {
+          break;
+        }
+        total_space *= alts;
+        VarSpec spec;
+        spec.stage_idx = s;
+        spec.choice_id = static_cast<uint64_t>(v);
+        spec.num_alts = alts;
+        spec.scope.block_indices.insert(static_cast<size_t>(rng() % stage_block_counts[s]));
+        if ((rng() % 3) == 0) {
+          spec.scope.block_indices.insert(static_cast<size_t>(rng() % stage_block_counts[s]));
+        }
+        vars.push_back(std::move(spec));
+      }
+    }
+    ASSERT_FALSE(vars.empty());
+
+    const size_t num_clauses = static_cast<size_t>(3 + (rng() % 9));
+    std::vector<ClauseSpec> clauses;
+    clauses.reserve(num_clauses);
+    for (size_t c = 0; c < num_clauses; ++c) {
+      const size_t arity = std::min(vars.size(), static_cast<size_t>(1 + (rng() % 3)));
+      absl::btree_set<size_t> picked;
+      while (picked.size() < arity) {
+        picked.insert(static_cast<size_t>(rng() % vars.size()));
+      }
+      ClauseSpec cl;
+      const uint32_t witness_kind = rng() % 15;
+      if (witness_kind < 2) {
+        cl.witness.is_global_conflict = true;
+      }
+      for (size_t vi : picked) {
+        const size_t bad_val = static_cast<size_t>(rng() % vars[vi].num_alts);
+        cl.literals.emplace_back(vi, bad_val);
+        if (witness_kind >= 2) {
+          // Blame one forward-mapped block in the final stage's output space
+          // for each literal's variable, testing backward remapping soundness!
+          for (size_t b : vars[vi].scope.block_indices) {
+            const absl::btree_set<size_t> fwd = map_block_forward_to_final(vars[vi].stage_idx, b);
+            if (!fwd.empty()) {
+              cl.witness.blamed_blocks.insert(*fwd.begin());
+            }
+          }
+        }
+      }
+      clauses.push_back(std::move(cl));
+    }
+
+    auto satisfies_all = [&](const std::vector<size_t>& vals) -> bool {
+      for (const ClauseSpec& cl : clauses) {
+        bool hit = true;
+        for (const auto& [vi, bad] : cl.literals) {
+          if (vals[vi] != bad) {
+            hit = false;
+            break;
+          }
+        }
+        if (hit) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    bool brute_sat = false;
+    std::vector<size_t> probe(vars.size(), 0);
+    for (size_t idx = 0; idx < total_space; ++idx) {
+      size_t rem = idx;
+      for (size_t vi = 0; vi < vars.size(); ++vi) {
+        probe[vi] = rem % vars[vi].num_alts;
+        rem /= vars[vi].num_alts;
+      }
+      if (satisfies_all(probe)) {
+        brute_sat = true;
+        break;
+      }
+    }
+
+    std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+    for (size_t s = 0; s < num_choice_stages; ++s) {
+      stages.push_back(MakePipelineStageAdapter(kStages[s], [s, &vars, &stage_out_to_in](
+                                                                const RtlControlFlowGraph& in,
+                                                                const StageAssignments& assign) {
+        std::vector<size_t> tags(vars.size(), 0);
+        for (size_t vi = 0; vi < vars.size(); ++vi) {
+          tags[vi] = (vars[vi].stage_idx == s) ? LookupChoiceAssignment(assign, vars[vi].choice_id)
+                                               : ReadBlockTag(in, vi);
+        }
+        StageStepOutput out;
+        out.ok = true;
+        out.cfg = MakeTaggedCfg(vars.size(), tags, kPasses[s]);
+        out.output_block_to_input_blocks = stage_out_to_in[s];
+        for (const VarSpec& v : vars) {
+          if (v.stage_idx == s) {
+            ChoicePoint cp;
+            cp.stage = kStages[s];
+            cp.choice_id = v.choice_id;
+            cp.scope = v.scope;
+            cp.num_alternatives = v.num_alts;
+            out.choice_points.push_back(std::move(cp));
+          }
+        }
+        return out;
+      }));
+    }
+    stages.push_back(MakePipelineStageAdapter(
+        kStages[num_choice_stages],
+        [num_choice_stages, &vars, &clauses](const RtlControlFlowGraph& in,
+                                             const StageAssignments& /*assign*/) {
+          std::vector<size_t> vals(vars.size(), 0);
+          for (size_t vi = 0; vi < vars.size(); ++vi) {
+            vals[vi] = ReadBlockTag(in, vi);
+          }
+          StageStepOutput out;
+          for (const ClauseSpec& cl : clauses) {
+            bool hit = true;
+            for (const auto& [vi, bad] : cl.literals) {
+              if (vals[vi] != bad) {
+                hit = false;
+                break;
+              }
+            }
+            if (hit) {
+              out.ok = false;
+              out.conflict = cl.witness;
+              out.conflict.reason = "clause violated under remapped blocks";
+              return out;
+            }
+          }
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = kPasses[num_choice_stages];
+          return out;
+        }));
+
+    PipelineSolver solver(std::move(stages));
+    PipelineSearchOptions opts;
+    opts.max_backtracks = 2000;
+    opts.max_stage_evaluations = 8000;
+    opts.enable_conflict_directed_backjumping = true;
+
+    const RtlControlFlowGraph init_cfg =
+        MakeTaggedCfg(vars.size(), std::vector<size_t>(vars.size(), 0), RtlPassKind::kDbr);
+    const PipelineSearchResult res = solver.SolveFromCfg(init_cfg, opts);
+    ASSERT_EQ(res.ok, brute_sat) << "instance=" << instance << " (CDBJ remapped)";
+    if (res.ok) {
+      std::vector<size_t> got(vars.size(), 0);
+      for (size_t vi = 0; vi < vars.size(); ++vi) {
+        got[vi] = LookupChoiceAssignment(res.chosen_assignments.at(kStages[vars[vi].stage_idx]),
+                                         vars[vi].choice_id);
+      }
+      EXPECT_TRUE(satisfies_all(got)) << "instance=" << instance << " returned invalid solution";
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

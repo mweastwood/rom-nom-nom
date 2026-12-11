@@ -1,7 +1,12 @@
 #ifndef LIFTER_INVERT_FILL_EAGER_DELAY_SLOTS_H_
 #define LIFTER_INVERT_FILL_EAGER_DELAY_SLOTS_H_
 
+#include <cstdint>
+#include <vector>
+
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
+#include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -22,6 +27,17 @@ namespace rom_nom_nom::lifter {
 RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eager_cfg_x,
                                               const CompilationProfile& profile);
 RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eager_cfg_x);
+
+// Factored multi-candidate variant for `PipelineSolver`: exposes ranked legal
+// `reorg.c:3258-3460` eager-stolen landing positions per block as
+// `ChoicePoint`s (scoped to `{block_idx}`, `alt = 0` as fast-path default),
+// applies `assignments`, and optionally records block provenance.
+RtlControlFlowGraph InvertFillEagerDelaySlotsWithChoices(const RtlControlFlowGraph& dbr_eager_cfg_x,
+                                                         const CompilationProfile& profile,
+                                                         const StageAssignments& assignments,
+                                                         uint64_t choice_id_prefix,
+                                                         std::vector<ChoicePoint>* out_choices,
+                                                         BlockProvenance* out_provenance = nullptr);
 
 // Returns true when `cfg` contains a simple unconditional-jump `SEQUENCE`
 // whose slot carries `INSN_FROM_TARGET_P` (`in_struct == true`), e.g. a pass-1

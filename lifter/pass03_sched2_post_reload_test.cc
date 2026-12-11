@@ -19,6 +19,7 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
+#include "lifter/cumulative_lift_chain.h"
 #include "lifter/invert_do_cross_jump.h"
 #include "lifter/invert_fill_eager_delay_slots.h"
 #include "lifter/invert_fill_simple_delay_slots.h"
@@ -576,18 +577,11 @@ TEST_P(Pass03Sched2PostReloadRoundTripTest, RoundTrip4172Cases) {
   regclass_init();
 
   ASSERT_FALSE(trace.stage0_input.machine_words.empty()) << "Test case: " << tc.test_name;
-  const RtlControlFlowGraph lifted_y0 = InvertFinalAndGasFunction(trace.stage0_input);
-  ASSERT_FALSE(lifted_y0.rpo_blocks.empty()) << "Empty Pass00 output for " << tc.test_name;
-  const RtlControlFlowGraph lifted_y1 =
-      InvertPass01DbrSchedule(lifted_y0, trace.stage0_input.profile);
-  ASSERT_FALSE(lifted_y1.rpo_blocks.empty()) << "Empty Pass01 output for " << tc.test_name;
-  const RtlControlFlowGraph lifted_y2 =
-      InvertPass02Jump2CrossJump(lifted_y1, trace.stage0_input.profile);
-  ASSERT_FALSE(lifted_y2.rpo_blocks.empty()) << "Empty Pass02 output for " << tc.test_name;
-  const RtlControlFlowGraph lifted_y3 =
-      InvertPass03Sched2PostReload(lifted_y2, trace.stage0_input.profile);
-  ASSERT_FALSE(lifted_y3.rpo_blocks.empty())
-      << "Empty fresh Pass00..Pass03 lifted CFG for " << tc.test_name;
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kGreg);
+  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kGreg) failed at " << chain.failure_stage
+                          << " for " << tc.test_name;
+  const RtlControlFlowGraph& lifted_y2 = chain.stages.at(RtlPassKind::kSched2);
+  const RtlControlFlowGraph& lifted_y3 = chain.stages.at(RtlPassKind::kGreg);
 
   // 1. Verify isolated Stage 3 (`SubfunctionId::kScheduleBlockSched2`) right-inverse
   //    ($F_3(G_3(x_3)) = x_3$) via `InvertPass03Sched2PostReload`.

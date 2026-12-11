@@ -2,6 +2,7 @@
 #define LIFTER_PASS02_JUMP2_CROSS_JUMP_H_
 
 #include "core/rtl_cfg.h"
+#include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -19,7 +20,8 @@ namespace rom_nom_nom::lifter {
 // edges.
 RtlControlFlowGraph InvertPass02Jump2CrossJump(const RtlControlFlowGraph& jump2_cfg_x);
 RtlControlFlowGraph InvertPass02Jump2CrossJump(const RtlControlFlowGraph& jump2_cfg_x,
-                                               const CompilationProfile& profile);
+                                               const CompilationProfile& profile,
+                                               BlockProvenance* out_provenance = nullptr);
 
 inline RtlControlFlowGraph InvertJump2CrossJump(const RtlControlFlowGraph& jump2_cfg_x) {
   return InvertPass02Jump2CrossJump(jump2_cfg_x);

@@ -18,6 +18,7 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
+#include "lifter/cumulative_lift_chain.h"
 #include "lifter/invert_alter_reg.h"
 #include "lifter/invert_block_alloc.h"
 #include "lifter/invert_do_cross_jump.h"
@@ -460,16 +461,10 @@ TEST_P(Pass05LregLocalAllocRoundTripTest, Stage05AndCumulativeSuffixAcrossAll417
   // 2. Fresh-lifted `.08.lreg` Stage 5 subfunction & whole-stage right-inverse checks
   //    (`Pass00 -> Pass01 -> Pass02 -> Pass03 -> Pass04 -> pre_block -> p5`), lifting each
   //    preimage once and passing it to the preimage verifier overloads.
-  const RtlControlFlowGraph p0 = InvertFinalAndGasFunction(trace.stage0_input);
-  ASSERT_FALSE(p0.rpo_blocks.empty()) << "Empty Pass00 output for " << tc.test_name;
-  const RtlControlFlowGraph p1 = InvertPass01DbrSchedule(p0, trace.stage0_input.profile);
-  ASSERT_FALSE(p1.rpo_blocks.empty()) << "Empty Pass01 output for " << tc.test_name;
-  const RtlControlFlowGraph p2 = InvertPass02Jump2CrossJump(p1, trace.stage0_input.profile);
-  ASSERT_FALSE(p2.rpo_blocks.empty()) << "Empty Pass02 output for " << tc.test_name;
-  const RtlControlFlowGraph p3 = InvertPass03Sched2PostReload(p2, trace.stage0_input.profile);
-  ASSERT_FALSE(p3.rpo_blocks.empty()) << "Empty Pass03 output for " << tc.test_name;
-  const RtlControlFlowGraph p4 = InvertPass04GregReload(p3, trace.stage0_input.profile);
-  ASSERT_FALSE(p4.rpo_blocks.empty()) << "Empty Pass04 output for " << tc.test_name;
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kLreg);
+  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kLreg) failed at " << chain.failure_stage
+                          << " for " << tc.test_name;
+  const RtlControlFlowGraph& p4 = chain.stages.at(RtlPassKind::kLreg);
 
   absl::StatusOr<RtlControlFlowGraph> pre_block = InvertBlockAlloc(p4, trace.stage0_input.profile);
   ASSERT_TRUE(pre_block.ok()) << tc.test_name << ": " << pre_block.status();
@@ -523,18 +518,11 @@ TEST_P(Pass05LregLocalAllocRoundTripTest, Stage05AndCumulativeSuffixAcrossAll417
 
   const Stage0FunctionInput linked_stage0 = BakeLinkedRomStage0Input(trace.stage0_input);
   if (HasDistinctLinkedRomRepresentation(trace.stage0_input, linked_stage0)) {
-    const RtlControlFlowGraph lp0 = InvertFinalAndGasFunction(linked_stage0);
-    ASSERT_FALSE(lp0.rpo_blocks.empty()) << "Empty linked Pass00 output for " << tc.test_name;
-    const RtlControlFlowGraph lp1 = InvertPass01DbrSchedule(lp0, linked_stage0.profile);
-    ASSERT_FALSE(lp1.rpo_blocks.empty()) << "Empty linked Pass01 output for " << tc.test_name;
-    const RtlControlFlowGraph lp2 = InvertPass02Jump2CrossJump(lp1, linked_stage0.profile);
-    ASSERT_FALSE(lp2.rpo_blocks.empty()) << "Empty linked Pass02 output for " << tc.test_name;
-    const RtlControlFlowGraph lp3 = InvertPass03Sched2PostReload(lp2, linked_stage0.profile);
-    ASSERT_FALSE(lp3.rpo_blocks.empty()) << "Empty linked Pass03 output for " << tc.test_name;
-    const RtlControlFlowGraph lp4 = InvertPass04GregReload(lp3, linked_stage0.profile);
-    ASSERT_FALSE(lp4.rpo_blocks.empty()) << "Empty linked Pass04 output for " << tc.test_name;
-    const RtlControlFlowGraph lp5 = InvertPass05LregLocalAlloc(lp4, linked_stage0.profile);
-    ASSERT_FALSE(lp5.rpo_blocks.empty()) << "Empty linked Pass05 output for " << tc.test_name;
+    const CumulativeLiftChain linked_chain =
+        LiftCumulativeChain(linked_stage0, RtlPassKind::kSched);
+    ASSERT_TRUE(linked_chain.Ok()) << "Linked LiftCumulativeChain(kSched) failed at "
+                                   << linked_chain.failure_stage << " for " << tc.test_name;
+    const RtlControlFlowGraph& lp5 = linked_chain.stages.at(RtlPassKind::kSched);
     const RightInverseResult linked_suffix_res =
         verifier->VerifySuffixRightInverse(RtlPassKind::kSched, linked_stage0, lp5);
     EXPECT_TRUE(linked_suffix_res.matches)

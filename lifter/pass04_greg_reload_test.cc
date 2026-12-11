@@ -18,6 +18,7 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
+#include "lifter/cumulative_lift_chain.h"
 #include "lifter/invert_alter_reg.h"
 #include "lifter/invert_do_cross_jump.h"
 #include "lifter/invert_fill_eager_delay_slots.h"
@@ -431,16 +432,11 @@ TEST_P(Pass04GregReloadRoundTripTest, Stage04AndCumulativeSuffixAcrossAll4172Cas
   // 2. Fresh-lifted `.09.greg` Stage 4 right-inverse check (`F_4(G_4(p3)) == p3`)
   //    AND cumulative fresh-`GccContext` Stage 0..4 suffix right-inverse check
   //    (`F_{0..4}(G_{4..0}(x_0)) == x_0`) from raw machine words `trace.stage0_input`.
-  const RtlControlFlowGraph p0 = InvertFinalAndGasFunction(trace.stage0_input);
-  ASSERT_FALSE(p0.rpo_blocks.empty()) << "Empty Pass00 output for " << tc.test_name;
-  const RtlControlFlowGraph p1 = InvertPass01DbrSchedule(p0, trace.stage0_input.profile);
-  ASSERT_FALSE(p1.rpo_blocks.empty()) << "Empty Pass01 output for " << tc.test_name;
-  const RtlControlFlowGraph p2 = InvertPass02Jump2CrossJump(p1, trace.stage0_input.profile);
-  ASSERT_FALSE(p2.rpo_blocks.empty()) << "Empty Pass02 output for " << tc.test_name;
-  const RtlControlFlowGraph p3 = InvertPass03Sched2PostReload(p2, trace.stage0_input.profile);
-  ASSERT_FALSE(p3.rpo_blocks.empty()) << "Empty Pass03 output for " << tc.test_name;
-  const RtlControlFlowGraph p4 = InvertPass04GregReload(p3, trace.stage0_input.profile);
-  ASSERT_FALSE(p4.rpo_blocks.empty()) << "Empty Pass04 fresh output for " << tc.test_name;
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kLreg);
+  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kLreg) failed at " << chain.failure_stage
+                          << " for " << tc.test_name;
+  const RtlControlFlowGraph& p3 = chain.stages.at(RtlPassKind::kGreg);
+  const RtlControlFlowGraph& p4 = chain.stages.at(RtlPassKind::kLreg);
   EXPECT_EQ(p4.pass, RtlPassKind::kLreg);
 
   verify_ctx->BeginFunction("harness_fresh_stage4");

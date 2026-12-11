@@ -3776,8 +3776,8 @@ bool SubtreeContainsCallOrCalleeSavedReg(const RtlExpr& expr, const MachineModel
 // on zero-frame `simple_epilogue_p()` leaf functions (`config/mips/mips.md:5928-5941`,
 // `config/mips/mips.c:5398-5406`).
 bool UnexpandPostReloadTrailingReturnInsn(RtlControlFlowGraph* cfg,
-                                          const CompilationProfile& profile,
-                                          const MachineModel& mm) {
+                                          const CompilationProfile& profile, const MachineModel& mm,
+                                          BlockProvenance* provenance) {
   if (profile.optimize_level <= 0 || cfg->rpo_blocks.empty() ||
       cfg->sideband.frame_size_bytes != 0 || cfg->sideband.frame_pointer_needed ||
       cfg->sideband.outgoing_args_size != 0) {
@@ -3878,6 +3878,9 @@ bool UnexpandPostReloadTrailingReturnInsn(RtlControlFlowGraph* cfg,
       auto& pred_succs = cfg->rpo_blocks[n - 2].successors;
       pred_succs.erase(std::remove(pred_succs.begin(), pred_succs.end(), n - 1), pred_succs.end());
       cfg->rpo_blocks.pop_back();
+      if (provenance != nullptr && !provenance->empty()) {
+        provenance->pop_back();
+      }
     }
   } else {
     size_t total_labels = 0;
@@ -3890,6 +3893,10 @@ bool UnexpandPostReloadTrailingReturnInsn(RtlControlFlowGraph* cfg,
     exit_blk.id = static_cast<uint32_t>(exit_idx);
     exit_blk.has_label = true;
     cfg->rpo_blocks.push_back(std::move(exit_blk));
+    if (provenance != nullptr) {
+      provenance->push_back(ret_b < provenance->size() ? (*provenance)[ret_b]
+                                                       : absl::btree_set<size_t>{});
+    }
 
     RtlBasicBlock& mut_b = cfg->rpo_blocks[ret_b];
     if (mut_b.rtl_insns.size() != mut_b.instructions.size()) {
@@ -4063,7 +4070,8 @@ size_t AppendInsnsBeforeTrailingJump(RtlBasicBlock* pred_blk, absl::Span<const s
 // `IsExpandedPredSched2Achievable`).
 bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const RegFacts& facts,
                                                  const MachineModel& mm, bool runs_sched2,
-                                                 std::vector<size_t>* uncross_copied_start_idx) {
+                                                 std::vector<size_t>* uncross_copied_start_idx,
+                                                 BlockProvenance* provenance) {
   const size_t num_blocks = cfg->rpo_blocks.size();
   if (num_blocks < 3) {
     return false;
@@ -4284,6 +4292,9 @@ bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const
         (*uncross_copied_start_idx)[pred_b] =
             std::min((*uncross_copied_start_idx)[pred_b], start_idx);
       }
+      if (provenance != nullptr && pred_b < provenance->size() && join_b < provenance->size()) {
+        (*provenance)[pred_b].insert((*provenance)[join_b].begin(), (*provenance)[join_b].end());
+      }
       cfg->rpo_blocks[pred_b].successors[0] = next_b;
     }
     absorbed[join_b] = true;
@@ -4299,6 +4310,14 @@ bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const
         if (!absorbed[b]) compacted_starts.push_back((*uncross_copied_start_idx)[b]);
       }
       *uncross_copied_start_idx = std::move(compacted_starts);
+    }
+    if (provenance != nullptr && provenance->size() == num_blocks) {
+      BlockProvenance compacted_prov;
+      compacted_prov.reserve(cfg->rpo_blocks.size());
+      for (size_t b = 0; b < num_blocks; ++b) {
+        if (!absorbed[b]) compacted_prov.push_back(std::move((*provenance)[b]));
+      }
+      *provenance = std::move(compacted_prov);
     }
   }
   return any_absorbed;
@@ -4374,7 +4393,8 @@ size_t SelectSurvivingRegDeadCrossJumpPrefixLen(absl::Span<const std::string> sh
 void UnCrossJumpJoinBlockPrefixes(RtlControlFlowGraph* out, const CompilationProfile& profile,
                                   const MipsTargetConfig& mips_cfg, const RegFacts& facts,
                                   const MachineModel& mm, const HardRegSet& call_used,
-                                  bool runs_sched2, std::vector<size_t>* uncross_copied_start_idx) {
+                                  bool runs_sched2, std::vector<size_t>* uncross_copied_start_idx,
+                                  BlockProvenance* provenance) {
   const size_t num_blocks = out->rpo_blocks.size();
   if (uncross_copied_start_idx->size() != num_blocks) {
     uncross_copied_start_idx->assign(num_blocks, std::string::npos);
@@ -4537,6 +4557,9 @@ void UnCrossJumpJoinBlockPrefixes(RtlControlFlowGraph* out, const CompilationPro
           AppendInsnsBeforeTrailingJump(&pred_blk, shared_insns, shared_rtl_insns);
       (*uncross_copied_start_idx)[pred_b] =
           std::min((*uncross_copied_start_idx)[pred_b], pred_uncross_start);
+      if (provenance != nullptr && pred_b < provenance->size() && join_b < provenance->size()) {
+        (*provenance)[pred_b].insert((*provenance)[join_b].begin(), (*provenance)[join_b].end());
+      }
       if (is_fp_consumer_prefix) {
         SinkPreExistingGprAluPastFpArithInUncrossedPred(&pred_blk, pred_uncross_start, facts, mm,
                                                         call_used);
@@ -4623,7 +4646,8 @@ bool HasEarlierEquivBeforeInsn(const RtlControlFlowGraph& cfg, size_t cur_b, siz
 // `delete_jump`) then deletes the jump, its `BARRIER`, and the label, merging
 // the blocks back bit-for-bit identically.
 void InsertJumpToNextLabelBarrierAt(RtlControlFlowGraph* cfg, size_t target_b, size_t split_pos,
-                                    std::vector<size_t>* uncross_copied_start_idx) {
+                                    std::vector<size_t>* uncross_copied_start_idx,
+                                    BlockProvenance* provenance) {
   auto make_guard_jump = []() {
     RtlInsn jmp;
     jmp.SetFromExpr(RtlExpr::MakeSet(RtlExpr::MakePc(), RtlExpr::MakeSymbolicLabelRef("L_guard")));
@@ -4683,6 +4707,10 @@ void InsertJumpToNextLabelBarrierAt(RtlControlFlowGraph* cfg, size_t target_b, s
       uncross_copied_start_idx->insert(
           uncross_copied_start_idx->begin() + static_cast<ptrdiff_t>(target_b + 1), tail_start);
     }
+    if (provenance != nullptr && target_b < provenance->size()) {
+      const absl::btree_set<size_t> src = (*provenance)[target_b];
+      provenance->insert(provenance->begin() + static_cast<ptrdiff_t>(target_b + 1), src);
+    }
     return;
   }
 
@@ -4711,6 +4739,10 @@ void InsertJumpToNextLabelBarrierAt(RtlControlFlowGraph* cfg, size_t target_b, s
     uncross_copied_start_idx->insert(
         uncross_copied_start_idx->begin() + static_cast<ptrdiff_t>(target_b), std::string::npos);
   }
+  if (provenance != nullptr && target_b < provenance->size()) {
+    const absl::btree_set<size_t> src = (*provenance)[target_b];
+    provenance->insert(provenance->begin() + static_cast<ptrdiff_t>(target_b), src);
+  }
 }
 
 // Restores jump-to-next-insn `CODE_LABEL` barriers (`jump.c:664-669`) before
@@ -4719,7 +4751,8 @@ void InsertJumpToNextLabelBarrierAt(RtlControlFlowGraph* cfg, size_t target_b, s
 // replay after Phase 2 deleted the separating label.
 void RestoreDeletedLabelBarriersForEquivInsns(RtlControlFlowGraph* cfg, const MachineModel& mm,
                                               const HardRegSet& call_used,
-                                              std::vector<size_t>* uncross_copied_start_idx) {
+                                              std::vector<size_t>* uncross_copied_start_idx,
+                                              BlockProvenance* provenance) {
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
     int libcall_depth = 0;
     size_t libcall_start_idx = 0;
@@ -4765,7 +4798,7 @@ void RestoreDeletedLabelBarriersForEquivInsns(RtlControlFlowGraph* cfg, const Ma
           if (libcall_depth > 0 && (hit_b < b || hit_i < libcall_start_idx)) {
             split_pos = libcall_start_idx;
           }
-          InsertJumpToNextLabelBarrierAt(cfg, b, split_pos, uncross_copied_start_idx);
+          InsertJumpToNextLabelBarrierAt(cfg, b, split_pos, uncross_copied_start_idx, provenance);
           break;
         }
       }
@@ -4782,7 +4815,8 @@ void RestoreDeletedLabelBarriersForEquivInsns(RtlControlFlowGraph* cfg, const Ma
 // `RestoreNoopMovesConsumedDeaths` (`jump.c:452-458`), applying splits in
 // descending `(block, insn)` order so earlier indices remain valid.
 bool ApplySurvivingRegDeadLabelBarriers(RtlControlFlowGraph* cfg,
-                                        absl::Span<const SurvivingRegDeadSplit> splits) {
+                                        absl::Span<const SurvivingRegDeadSplit> splits,
+                                        BlockProvenance* provenance) {
   if (splits.empty()) {
     return false;
   }
@@ -4823,7 +4857,7 @@ bool ApplySurvivingRegDeadLabelBarriers(RtlControlFlowGraph* cfg,
   }
   bool any_inserted = false;
   for (auto it = split_points.rbegin(); it != split_points.rend(); ++it) {
-    InsertJumpToNextLabelBarrierAt(cfg, it->first, it->second, nullptr);
+    InsertJumpToNextLabelBarrierAt(cfg, it->first, it->second, nullptr, provenance);
     any_inserted = true;
   }
   return any_inserted;
@@ -4847,7 +4881,8 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x) {
 }
 
 RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
-                                      const CompilationProfile& profile) {
+                                      const CompilationProfile& profile,
+                                      BlockProvenance* out_provenance) {
   if (!IsValidCfg(jump2_cfg_x, CfgEmptyBlockPolicy::kAllowTrailingTerminalEmptyBlockOnly)) {
     return RtlControlFlowGraph{};
   }
@@ -4861,16 +4896,17 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
   RtlControlFlowGraph out = jump2_cfg_x;
   out.pass = RtlPassKind::kSched2;
   std::vector<size_t> uncross_copied_start_idx(out.rpo_blocks.size(), std::string::npos);
+  BlockProvenance prov = MakeIdentityBlockProvenance(out.rpo_blocks.size());
 
   if (is_optimized) {
     RegFacts pre_facts = RegFacts::FromPrecomputedLiveness(out);
     if (UnCrossJumpChainedPureFallthroughStoreTails(&out, pre_facts, mm, flags.RunsSched2(),
-                                                    &uncross_copied_start_idx)) {
+                                                    &uncross_copied_start_idx, &prov)) {
       pre_facts = RegFacts::FromPrecomputedLiveness(out);
     }
     UnCrossJumpJoinBlockPrefixes(&out, profile, mips_cfg, pre_facts, mm, call_used,
-                                 flags.RunsSched2(), &uncross_copied_start_idx);
-    RestoreDeletedLabelBarriersForEquivInsns(&out, mm, call_used, &uncross_copied_start_idx);
+                                 flags.RunsSched2(), &uncross_copied_start_idx, &prov);
+    RestoreDeletedLabelBarriersForEquivInsns(&out, mm, call_used, &uncross_copied_start_idx, &prov);
   }
 
   SynchronizeCanonicalLabels(&out, CanonicalLabelSyncOptions{.strip_call_fusage_on_rewrite = true});
@@ -4881,7 +4917,7 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
   if (is_optimized) {
     const std::vector<SurvivingRegDeadSplit> reg_dead_splits =
         RestoreNoopMovesConsumedDeaths(&out, mm, call_used, uncross_copied_start_idx);
-    if (ApplySurvivingRegDeadLabelBarriers(&out, reg_dead_splits)) {
+    if (ApplySurvivingRegDeadLabelBarriers(&out, reg_dead_splits, &prov)) {
       SynchronizeCanonicalLabels(&out,
                                  CanonicalLabelSyncOptions{.strip_call_fusage_on_rewrite = true});
       for (auto& blk : out.rpo_blocks) {
@@ -4901,10 +4937,13 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
     for (auto& blk : out.rpo_blocks) {
       blk.SyncRtlInsnsFromInstructions();
     }
-    UnexpandPostReloadTrailingReturnInsn(&out, profile, mm);
+    UnexpandPostReloadTrailingReturnInsn(&out, profile, mm, &prov);
     RestoreJump2DeletedNoopMoves(&out, profile);
   }
   RebuildCanonicalIdsAndPredecessors(&out);
+  if (out_provenance != nullptr) {
+    *out_provenance = std::move(prov);
+  }
   return out;
 }
 

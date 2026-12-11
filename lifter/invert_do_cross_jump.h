@@ -2,6 +2,7 @@
 #define LIFTER_INVERT_DO_CROSS_JUMP_H_
 
 #include "core/rtl_cfg.h"
+#include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -26,7 +27,8 @@ namespace rom_nom_nom::lifter {
 // or contains malformed RTL instruction patterns or out-of-range edges.
 RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x);
 RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
-                                      const CompilationProfile& profile);
+                                      const CompilationProfile& profile,
+                                      BlockProvenance* out_provenance = nullptr);
 
 }  // namespace rom_nom_nom::lifter
 
