@@ -6007,18 +6007,6 @@ bool ApplyLocalResolutionRewrites(const absl::btree_map<int, int>& coalesce_into
   return true;
 }
 
-uint64_t HardRegSpanMask64(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
-  if (regno < 0 || regno >= 64) {
-    return 0;
-  }
-  uint64_t mask = 0;
-  const int nw = std::max(1, MipsHardRegNregs(regno, mode, gp64, fp64));
-  for (int w = 0; w < nw && regno + w < 64; ++w) {
-    mask |= (uint64_t{1} << (regno + w));
-  }
-  return mask;
-}
-
 const RtlExpr* ExtractSingleSetInPattern(const RtlExpr& pat) {
   if (pat.IsSet()) {
     return &pat;

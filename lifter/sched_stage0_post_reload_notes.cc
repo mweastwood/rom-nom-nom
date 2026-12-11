@@ -2833,17 +2833,6 @@ bool StripStage0RegDeadOnStep(Stage0BlockParsed* blk_parsed, Stage0StepRef* st, 
   return false;
 }
 
-bool ExtractStage0SpMem(const RtlExpr& mem, int64_t* out_off, int64_t* out_sz) {
-  if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) return false;
-  const int sz = MipsModeByteSize(mem.mode);
-  if (sz != 1 && sz != 2 && sz != 4 && sz != 8) return false;
-  const auto off = ExtractStackBaseOffset(mem.children[0], 29);
-  if (!off.has_value() || *off < 0) return false;
-  *out_off = *off;
-  *out_sz = sz;
-  return true;
-}
-
 bool Stage0ExprHasCallOp(const RtlExpr& expr) {
   bool found = false;
   expr.Visit([&](const RtlExpr& n) {

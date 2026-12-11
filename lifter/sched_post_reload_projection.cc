@@ -24,7 +24,9 @@
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 #include "lifter/mips_reg_alloc_common.h"
+#include "lifter/rtl_match.h"
 #include "lifter/sched_model.h"
+#include "lifter/stack_frame_slot_classifier.h"
 
 namespace rom_nom_nom::lifter::sched_model {
 
@@ -6592,137 +6594,60 @@ Sched1ProjectionView ProjectPostReloadBlockToSched1View(absl::Span<const Insn> p
 
 namespace {
 
-constexpr int kMipsTemp2Regno = 13;
-
-bool IsCalleeSavedPrologueReg(int regno) {
-  return (regno >= kMipsCalleeSavedGprFirst && regno <= kMipsCalleeSavedGprLast) ||
-         regno == kMipsFramePointerRegno || regno == kMipsReturnAddrRegno ||
-         (regno >= kMipsCalleeSavedFprFirst && regno <= kMipsFpRegLast);
-}
-
 bool IsReturnInternalPattern(const RtlExpr& pat) {
   return pat.op == RtlOp::kParallel && !pat.children.empty() &&
          pat.children[0].op == RtlOp::kReturn;
 }
 
 bool IsImmediatePrologueSpDecrementPattern(const RtlExpr& pat, int64_t* out_tsize) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
+  int tsize = 0;
+  if (!IsSmallPrologueSpDecrement(pat, &tsize)) {
     return false;
   }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  if (dst.op != RtlOp::kReg || dst.RegNo() != kMipsStackPointerRegno || src.children.size() != 2 ||
-      src.children[0].op != RtlOp::kReg || src.children[0].RegNo() != kMipsStackPointerRegno ||
-      src.children[1].op != RtlOp::kConstInt) {
-    return false;
+  if (out_tsize != nullptr) {
+    *out_tsize = tsize;
   }
-  if (src.op == RtlOp::kMinus && src.children[1].int_val > 0) {
-    if (out_tsize != nullptr) {
-      *out_tsize = src.children[1].int_val;
-    }
-    return true;
-  }
-  if (src.op == RtlOp::kPlus && src.children[1].int_val < 0) {
-    if (out_tsize != nullptr) {
-      *out_tsize = -src.children[1].int_val;
-    }
-    return true;
-  }
-  return false;
+  return true;
 }
 
 bool IsLargePrologueSpDecrementPattern(const RtlExpr& pat) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  return dst.op == RtlOp::kReg && dst.RegNo() == kMipsStackPointerRegno &&
-         src.op == RtlOp::kMinus && src.children.size() == 2 && src.children[0].op == RtlOp::kReg &&
-         src.children[0].RegNo() == kMipsStackPointerRegno && src.children[1].op == RtlOp::kReg &&
-         src.children[1].RegNo() == kMipsTemp1Regno;
+  return IsLargePrologueSpDecrement(pat);
 }
 
 bool IsLargeEpilogueSpIncrementPattern(const RtlExpr& pat) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
+  const RtlExpr* dst = nullptr;
+  const RtlExpr* src = nullptr;
+  const RtlExpr* lhs = nullptr;
+  const RtlExpr* rhs = nullptr;
+  int r0 = -1;
+  int r1 = -1;
+  if (!MatchSet(pat, &dst, &src) || !MatchSpecificHardReg(*dst, kMipsStackPointerRegno) ||
+      !MatchBinary(*src, RtlOp::kPlus, &lhs, &rhs) || !MatchHardReg(*lhs, &r0) ||
+      !MatchHardReg(*rhs, &r1)) {
     return false;
   }
-  const RtlExpr& dst = pat.children[0];
-  const RtlExpr& src = pat.children[1];
-  if (dst.op != RtlOp::kReg || dst.RegNo() != kMipsStackPointerRegno || src.op != RtlOp::kPlus ||
-      src.children.size() != 2 || src.children[0].op != RtlOp::kReg ||
-      src.children[1].op != RtlOp::kReg) {
-    return false;
-  }
-  const int r0 = src.children[0].RegNo();
-  const int r1 = src.children[1].RegNo();
   return (r0 == kMipsStackPointerRegno && r1 == kMipsTemp1Regno) ||
          (r0 == kMipsTemp1Regno && r1 == kMipsStackPointerRegno);
 }
 
 bool IsPrologueSpDecrementPattern(const RtlExpr& pat) {
-  return IsImmediatePrologueSpDecrementPattern(pat, /*out_tsize=*/nullptr) ||
-         IsLargePrologueSpDecrementPattern(pat);
+  return IsSmallPrologueSpDecrement(pat) || IsLargePrologueSpDecrement(pat);
 }
 
 bool MatchTempConstSingleInsn(const RtlExpr& pat, int regno, int64_t* out_val) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.SetDest();
-  const RtlExpr& src = pat.SetSrc();
-  if (dst.op != RtlOp::kReg || dst.RegNo() != regno || dst.flags.volatil) {
-    return false;
-  }
-  if (src.op == RtlOp::kConstInt) {
-    *out_val = src.int_val;
-    return true;
-  }
-  if ((src.op == RtlOp::kIor || src.op == RtlOp::kPlus) && src.mode == RtlMachineMode::kSi &&
-      src.children.size() == 2 && src.children[0].op == RtlOp::kReg &&
-      !src.children[0].IsArgPointerReg() && src.children[0].RegNo() == 0 &&
-      src.children[1].op == RtlOp::kConstInt) {
-    *out_val = src.children[1].int_val;
-    return true;
-  }
-  return false;
+  bool is_ior_lo = false;
+  return MatchLargeFrameTempConstLoad(pat, regno, &is_ior_lo, out_val) && !is_ior_lo;
 }
 
 bool MatchTempRegIorLo(const RtlExpr& pat, int regno, int64_t* out_lo) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.SetDest();
-  const RtlExpr& src = pat.SetSrc();
-  if (dst.op != RtlOp::kReg || dst.RegNo() != regno || dst.flags.volatil || src.op != RtlOp::kIor ||
-      src.children.size() != 2 || src.children[0].op != RtlOp::kReg ||
-      src.children[0].RegNo() != regno || src.children[1].op != RtlOp::kConstInt) {
-    return false;
-  }
-  const uint32_t lo_u32 = static_cast<uint32_t>(src.children[1].int_val);
-  if ((lo_u32 & 0xffff0000u) != 0u) {
-    return false;
-  }
-  *out_lo = src.children[1].int_val;
-  return true;
+  bool is_ior_lo = false;
+  return MatchLargeFrameTempConstLoad(pat, regno, &is_ior_lo, out_lo) && is_ior_lo;
 }
 
 bool MatchBaseDispMemForReg(const RtlExpr& mem, int base_reg, int64_t* out_disp) {
-  if (mem.op != RtlOp::kMem || mem.children.empty() || mem.flags.volatil) {
-    return false;
-  }
-  const RtlExpr& addr = mem.children[0];
-  if (addr.op == RtlOp::kReg && !addr.IsArgPointerReg() && addr.RegNo() == base_reg) {
-    *out_disp = 0;
-    return true;
-  }
-  if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].op == RtlOp::kReg &&
-      !addr.children[0].IsArgPointerReg() && addr.children[0].RegNo() == base_reg &&
-      addr.children[1].op == RtlOp::kConstInt) {
-    *out_disp = addr.children[1].int_val;
-    return true;
-  }
-  return false;
+  const RtlExpr* addr = nullptr;
+  return MatchMem(mem, &addr, /*mode=*/nullptr, /*reject_volatile=*/true) &&
+         MatchRegPlusConst(*addr, base_reg, out_disp);
 }
 
 // Matches `save_restore_insns` large-frame `$t5` (`$13`) base setup
@@ -6731,77 +6656,19 @@ bool MatchBaseDispMemForReg(const RtlExpr& mem, int base_reg, int64_t* out_disp)
 bool MatchPrologueT5BaseSetup(const RtlExpr& pat, bool has_t4_const, int64_t t4_const,
                               bool has_t5_const, int64_t t5_const, int64_t* out_t5_base,
                               bool* out_used_t5_const) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
+  bool used_t5_const = false;
+  if (!IsLargePrologueT5BaseAdd(pat, has_t4_const, has_t5_const, &used_t5_const)) {
     return false;
   }
-  const RtlExpr& dst = pat.SetDest();
-  const RtlExpr& src = pat.SetSrc();
-  if (dst.op != RtlOp::kReg || dst.RegNo() != kMipsTemp2Regno || dst.flags.volatil ||
-      src.op != RtlOp::kPlus || src.children.size() != 2 || src.children[0].op != RtlOp::kReg ||
-      src.children[1].op != RtlOp::kReg) {
-    return false;
+  *out_t5_base = used_t5_const ? t5_const : t4_const;
+  if (out_used_t5_const != nullptr) {
+    *out_used_t5_const = used_t5_const;
   }
-  const int r0 = src.children[0].RegNo();
-  const int r1 = src.children[1].RegNo();
-  int other = -1;
-  if (r0 == kMipsStackPointerRegno) {
-    other = r1;
-  } else if (r1 == kMipsStackPointerRegno) {
-    other = r0;
-  } else {
-    return false;
-  }
-  if (other == kMipsTemp1Regno && has_t4_const) {
-    *out_t5_base = t4_const;
-    if (out_used_t5_const != nullptr) {
-      *out_used_t5_const = false;
-    }
-    return true;
-  }
-  if (other == kMipsTemp2Regno && has_t5_const) {
-    *out_t5_base = t5_const;
-    if (out_used_t5_const != nullptr) {
-      *out_used_t5_const = true;
-    }
-    return true;
-  }
-  return false;
+  return true;
 }
 
 bool MatchEpilogueT5BaseSetup(const RtlExpr& pat, bool* out_used_t5_const) {
-  if (pat.op != RtlOp::kSet || pat.children.size() != 2) {
-    return false;
-  }
-  const RtlExpr& dst = pat.SetDest();
-  const RtlExpr& src = pat.SetSrc();
-  if (dst.op != RtlOp::kReg || dst.RegNo() != kMipsTemp2Regno || dst.flags.volatil ||
-      src.op != RtlOp::kPlus || src.children.size() != 2 || src.children[0].op != RtlOp::kReg ||
-      src.children[1].op != RtlOp::kReg) {
-    return false;
-  }
-  const int r0 = src.children[0].RegNo();
-  const int r1 = src.children[1].RegNo();
-  int other = -1;
-  if (r0 == kMipsStackPointerRegno) {
-    other = r1;
-  } else if (r1 == kMipsStackPointerRegno) {
-    other = r0;
-  } else {
-    return false;
-  }
-  if (other == kMipsTemp1Regno) {
-    if (out_used_t5_const != nullptr) {
-      *out_used_t5_const = false;
-    }
-    return true;
-  }
-  if (other == kMipsTemp2Regno) {
-    if (out_used_t5_const != nullptr) {
-      *out_used_t5_const = true;
-    }
-    return true;
-  }
-  return false;
+  return IsLargePrologueT5BaseAdd(pat, /*has_t4=*/true, /*has_t5_const=*/true, out_used_t5_const);
 }
 
 bool MatchPrologueCalleeSaveStore(const RtlExpr& pat, bool has_t5_base, int64_t t5_base_off,
@@ -6895,9 +6762,7 @@ bool PatternWritesHardRegDirect(const RtlExpr& pat, int target_reg) {
 }
 
 bool IsPrologueFpSetupPattern(const RtlExpr& pat) {
-  return pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].op == RtlOp::kReg &&
-         pat.children[0].RegNo() == kMipsFramePointerRegno && !pat.children[0].flags.volatil &&
-         pat.children[1].op == RtlOp::kReg && pat.children[1].RegNo() == kMipsStackPointerRegno;
+  return IsPrologueFpSetup(pat);
 }
 
 bool IsProloguePrefixPattern(const RtlExpr& pat) {

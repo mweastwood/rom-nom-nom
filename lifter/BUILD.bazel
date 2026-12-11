@@ -299,7 +299,9 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":mips_reg_alloc_common",
+        ":rtl_match",
         ":sched_model",
+        ":stack_frame_slot_classifier",
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",
@@ -727,6 +729,27 @@ cc_test(
 )
 
 cc_library(
+    name = "rtl_match",
+    hdrs = ["rtl_match.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core:rtl_expr",
+    ],
+)
+
+cc_test(
+    name = "rtl_match_test",
+    size = "small",
+    srcs = ["rtl_match_test.cc"],
+    deps = [
+        ":rtl_match",
+        "//core:rtl_expr",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "rtl_cfg_utils",
     srcs = ["rtl_cfg_utils.cc"],
     hdrs = ["rtl_cfg_utils.h"],
@@ -797,10 +820,13 @@ cc_library(
     hdrs = ["stack_frame_slot_classifier.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":mips_reg_alloc_common",
         ":rtl_cfg_utils",
+        ":rtl_match",
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/types:span",
     ],
 )
 
@@ -1300,6 +1326,7 @@ cc_library(
         ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
+        ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -1329,6 +1356,7 @@ cc_library(
         ":mips_reg_alloc_common",
         ":post_reload_noop_move_model",
         ":reconstruct_hard_reg_liveness",
+        ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
         ":sched_post_reload_projection",
@@ -2054,6 +2082,71 @@ cc_test(
         "//gcc_harness:subfunction_inverse_provider",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "pipeline_search",
+    srcs = ["pipeline_search.cc"],
+    hdrs = ["pipeline_search.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core:rtl_cfg",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "pipeline_search_test",
+    size = "small",
+    srcs = ["pipeline_search_test.cc"],
+    deps = [
+        ":pipeline_search",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/strings",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "stages_0_6_pipeline",
+    srcs = ["stages_0_6_pipeline.cc"],
+    hdrs = ["stages_0_6_pipeline.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":mips_reg_alloc_common",
+        ":pass00_final_and_gas",
+        ":pass01_dbr_schedule",
+        ":pass02_jump2_cross_jump",
+        ":pass03_sched2_post_reload",
+        ":pass04_greg_reload",
+        ":pass05_lreg_local_alloc",
+        ":pass06_sched1_pre_alloc",
+        ":pipeline_search",
+        "//core:compiler_flags",
+        "//core:rtl_cfg",
+    ],
+)
+
+cc_test(
+    name = "stages_0_6_pipeline_test",
+    size = "small",
+    srcs = ["stages_0_6_pipeline_test.cc"],
+    linkstatic = True,
+    testonly = True,
+    deps = [
+        ":cumulative_lift_chain",
+        ":pipeline_search",
+        ":stages_0_6_pipeline",
+        "//core:rtl_cfg",
+        "//gcc_harness:function_hooks",
+        "//gcc_harness:gcc_context",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],

@@ -211,19 +211,8 @@ bool RegClassRelatedP(MipsRegClass c1, MipsRegClass c2) {
   return c1 == c2 || RegClassSubsetP(c1, c2) || RegClassSubsetP(c2, c1);
 }
 
-int ModeByteSize(const RegModeInfo& info) {
-  if (info.mode == RtlMachineMode::kUnknown) {
-    if (info.raw_mode == "SC" || info.raw_mode == "CDI") {
-      return 8;
-    }
-    if (info.raw_mode == "DC" || info.raw_mode == "CTI") {
-      return 16;
-    }
-    if (info.raw_mode == "CC_FP" || info.raw_mode == "CC_REV_FP") {
-      return 4;
-    }
-  }
-  switch (info.mode) {
+int MipsModeByteSize(RtlMachineMode mode) {
+  switch (mode) {
     case RtlMachineMode::kQi:
       return 1;
     case RtlMachineMode::kHi:
@@ -241,6 +230,45 @@ int ModeByteSize(const RegModeInfo& info) {
     default:
       return 4;
   }
+}
+
+int MipsHardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
+  const bool is_fp = (regno >= kFirstFprRegnum && regno <= kLastFprRegnum);
+  const int unit_bytes = is_fp ? (fp64 ? 8 : 4) : (gp64 ? 8 : 4);
+  return std::max(1, (MipsModeByteSize(mode) + unit_bytes - 1) / unit_bytes);
+}
+
+uint64_t HardRegSpanMask64FromCount(int regno, int nw) {
+  if (regno < 0 || regno >= 64 || nw <= 0) {
+    return 0;
+  }
+  uint64_t mask = 0;
+  for (int w = 0; w < nw && regno + w < 64; ++w) {
+    mask |= (uint64_t{1} << (regno + w));
+  }
+  return mask;
+}
+
+uint64_t HardRegSpanMask64(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
+  if (regno < 0 || regno >= 64) {
+    return 0;
+  }
+  return HardRegSpanMask64FromCount(regno, MipsHardRegNregs(regno, mode, gp64, fp64));
+}
+
+int ModeByteSize(const RegModeInfo& info) {
+  if (info.mode == RtlMachineMode::kUnknown) {
+    if (info.raw_mode == "SC" || info.raw_mode == "CDI") {
+      return 8;
+    }
+    if (info.raw_mode == "DC" || info.raw_mode == "CTI") {
+      return 16;
+    }
+    if (info.raw_mode == "CC_FP" || info.raw_mode == "CC_REV_FP") {
+      return 4;
+    }
+  }
+  return MipsModeByteSize(info.mode);
 }
 
 bool IsFpCcMode(const RegModeInfo& info) {

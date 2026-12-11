@@ -2738,33 +2738,6 @@ void SolveBackwardHardRegLivenessFixpoint(const RtlControlFlowGraph& cfg,
 
 }  // namespace
 
-int MipsModeByteSize(RtlMachineMode mode) {
-  switch (mode) {
-    case RtlMachineMode::kQi:
-      return 1;
-    case RtlMachineMode::kHi:
-      return 2;
-    case RtlMachineMode::kSi:
-    case RtlMachineMode::kSf:
-    case RtlMachineMode::kCc:
-      return 4;
-    case RtlMachineMode::kDi:
-    case RtlMachineMode::kDf:
-      return 8;
-    case RtlMachineMode::kTi:
-    case RtlMachineMode::kTf:
-      return 16;
-    default:
-      return 4;
-  }
-}
-
-int MipsHardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
-  const bool is_fp = (regno >= 32 && regno < 64);
-  const int unit_bytes = is_fp ? (fp64 ? 8 : 4) : (gp64 ? 8 : 4);
-  return std::max(1, (MipsModeByteSize(mode) + unit_bytes - 1) / unit_bytes);
-}
-
 HardRegMask HardRegBitMask(int regno, RtlMachineMode mode, bool gp64, bool fp64) {
   if (regno < 0 || regno >= kMipsFirstPseudoRegister) {
     return 0;

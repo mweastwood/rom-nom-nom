@@ -1,0 +1,877 @@
+#include "lifter/pipeline_search.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
+#include "absl/strings/str_cat.h"
+#include "core/rtl_cfg.h"
+
+namespace rom_nom_nom::lifter {
+namespace {
+
+template <typename T>
+bool SetsOverlap(const absl::btree_set<T>& a, const absl::btree_set<T>& b) {
+  auto it_a = a.begin();
+  auto it_b = b.begin();
+  while (it_a != a.end() && it_b != b.end()) {
+    if (*it_a < *it_b) {
+      ++it_a;
+    } else if (*it_b < *it_a) {
+      ++it_b;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+void MergeScopeInto(const ChoiceScope& src, ChoiceScope* dst) {
+  dst->is_global = dst->is_global || src.is_global;
+  dst->block_indices.insert(src.block_indices.begin(), src.block_indices.end());
+  dst->hard_regs.insert(src.hard_regs.begin(), src.hard_regs.end());
+  dst->pseudo_regs.insert(src.pseudo_regs.begin(), src.pseudo_regs.end());
+}
+
+void SetSparseAssignment(StageAssignments* assignments, uint64_t choice_id, size_t alt) {
+  if (alt == 0) {
+    assignments->erase(choice_id);
+  } else {
+    (*assignments)[choice_id] = alt;
+  }
+}
+
+using NogoodKey = std::pair<size_t, uint64_t>;
+using NogoodClause = absl::btree_map<NogoodKey, size_t>;
+using NogoodSet = absl::btree_set<NogoodClause>;
+using ConflictKeyMap = absl::btree_map<NogoodKey, absl::btree_set<NogoodKey>>;
+
+struct ActiveChoice {
+  size_t stage_idx = 0;
+  PipelineStage stage = PipelineStage::kStage0FinalAndGas;
+  uint64_t choice_id = 0;
+  ChoiceScope scope;
+  size_t num_alternatives = 1;
+
+  NogoodKey Key() const { return {stage_idx, choice_id}; }
+};
+
+// Canonicalizes a stage's emitted `choice_points` by `choice_id`, merging
+// duplicate IDs via scope union and `std::min` on `num_alternatives` so the
+// solver never selects an out-of-range alternative for any merged sub-choice.
+absl::btree_map<uint64_t, ChoicePoint> CanonicalizeStageChoicePoints(
+    const std::vector<ChoicePoint>& choice_points) {
+  absl::btree_map<uint64_t, ChoicePoint> by_id;
+  for (const ChoicePoint& cp : choice_points) {
+    auto [it, inserted] = by_id.emplace(cp.choice_id, cp);
+    if (!inserted) {
+      it->second.num_alternatives = std::min(it->second.num_alternatives, cp.num_alternatives);
+      MergeScopeInto(cp.scope, &it->second.scope);
+    }
+  }
+  return by_id;
+}
+
+std::vector<ActiveChoice> CollectActiveChoices(
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs, size_t upto_stage_exclusive,
+    const std::vector<PipelineStage>& stage_kinds) {
+  std::vector<ActiveChoice> active;
+  for (size_t s = 0; s < upto_stage_exclusive; ++s) {
+    if (!cached_outputs[s].has_value()) {
+      continue;
+    }
+    const absl::btree_map<uint64_t, ChoicePoint> by_id =
+        CanonicalizeStageChoicePoints(cached_outputs[s]->choice_points);
+    for (const auto& [cid, cp] : by_id) {
+      if (cp.num_alternatives <= 1) {
+        continue;
+      }
+      active.push_back(ActiveChoice{
+          .stage_idx = s,
+          .stage = stage_kinds[s],
+          .choice_id = cid,
+          .scope = cp.scope,
+          .num_alternatives = cp.num_alternatives,
+      });
+    }
+  }
+  return active;
+}
+
+// Tests whether `clause` is violated under `assignments` (with optional
+// single-key override `override_key -> override_alt`), restricting strictly to
+// nogoods whose keys all lie in `prefix_keys` (i.e., `<= current_choice`) so an
+// unrelated or not-yet-repaired choice `> current_choice` can never cross-talk.
+bool MatchesPrefixNogood(const NogoodClause& clause,
+                         const std::vector<StageAssignments>& assignments,
+                         const absl::btree_set<NogoodKey>& prefix_keys,
+                         std::optional<std::pair<NogoodKey, size_t>> override_val = std::nullopt) {
+  if (clause.empty()) {
+    return false;
+  }
+  for (const auto& [key, expected_val] : clause) {
+    if (!prefix_keys.contains(key)) {
+      return false;
+    }
+    const size_t actual_val = (override_val.has_value() && key == override_val->first)
+                                  ? override_val->second
+                                  : LookupChoiceAssignment(assignments[key.first], key.second);
+    if (actual_val != expected_val) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const NogoodClause* FindViolatedPrefixNogood(
+    const NogoodSet& nogoods, const std::vector<StageAssignments>& assignments,
+    const absl::btree_set<NogoodKey>& prefix_keys,
+    std::optional<std::pair<NogoodKey, size_t>> override_val = std::nullopt) {
+  for (const NogoodClause& clause : nogoods) {
+    if (MatchesPrefixNogood(clause, assignments, prefix_keys, override_val)) {
+      return &clause;
+    }
+  }
+  return nullptr;
+}
+
+void RecordNogoodForKeys(const absl::btree_set<NogoodKey>& keys,
+                         const std::vector<StageAssignments>& assignments, NogoodSet* nogoods) {
+  if (keys.empty()) {
+    return;
+  }
+  NogoodClause clause;
+  for (const NogoodKey& key : keys) {
+    clause[key] = LookupChoiceAssignment(assignments[key.first], key.second);
+  }
+  nogoods->insert(std::move(clause));
+}
+
+// Computes the initial conflict explanation set for a `ConflictWitness` using
+// static `ChoiceScope` overlap plus backward transitive static-scope closure
+// (falling back to all active choices `< fail_stage` when global, unmapped, or
+// when conflict-directed backjumping is disabled).
+absl::btree_set<NogoodKey> BuildInitialExplainKeys(const std::vector<ActiveChoice>& active,
+                                                   const ConflictWitness& witness,
+                                                   bool enable_cdbj) {
+  absl::btree_set<size_t> seed_indices;
+  for (size_t i = 0; i < active.size(); ++i) {
+    if (active[i].scope.Overlaps(witness)) {
+      seed_indices.insert(i);
+    }
+  }
+  const bool use_global = !enable_cdbj || witness.is_global_conflict || seed_indices.empty();
+  if (use_global) {
+    absl::btree_set<NogoodKey> all_keys;
+    for (const ActiveChoice& c : active) {
+      all_keys.insert(c.Key());
+    }
+    return all_keys;
+  }
+
+  absl::btree_set<size_t> cone = seed_indices;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    const std::vector<size_t> snapshot(cone.begin(), cone.end());
+    for (size_t u = 0; u < active.size(); ++u) {
+      if (cone.contains(u)) {
+        continue;
+      }
+      for (size_t c : snapshot) {
+        if (active[u].stage_idx <= active[c].stage_idx &&
+            active[u].scope.OverlapsScope(active[c].scope)) {
+          cone.insert(u);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  absl::btree_set<NogoodKey> explain_keys;
+  for (size_t idx : cone) {
+    explain_keys.insert(active[idx].Key());
+  }
+  return explain_keys;
+}
+
+// Computes the transitive set of same-stage choices strictly after `target`
+// that must be reset when `target` advances: any later choice in stage `k`
+// already exhausted in this backtrack, overlapping a reset choice's scope, or
+// depending on a reset choice via `conf_keys` (or all later same-stage choices
+// when CDBJ is disabled).
+absl::btree_set<NogoodKey> ComputeSameStageResetKeys(
+    const std::vector<ActiveChoice>& active, const ActiveChoice& target,
+    const absl::btree_set<NogoodKey>& exhausted_keys, const ConflictKeyMap& conf_keys,
+    bool enable_cdbj) {
+  const size_t k = target.stage_idx;
+  const uint64_t cid = target.choice_id;
+  absl::btree_set<NogoodKey> reset_keys;
+
+  if (!enable_cdbj) {
+    for (const ActiveChoice& c : active) {
+      if (c.stage_idx == k && c.choice_id > cid) {
+        reset_keys.insert(c.Key());
+      }
+    }
+    return reset_keys;
+  }
+
+  std::vector<const ActiveChoice*> later_same_stage;
+  for (const ActiveChoice& c : active) {
+    if (c.stage_idx == k && c.choice_id > cid) {
+      later_same_stage.push_back(&c);
+    }
+  }
+
+  absl::btree_set<NogoodKey> changed_keys = {target.Key()};
+  std::vector<const ChoiceScope*> changed_scopes = {&target.scope};
+  bool grew = true;
+  while (grew) {
+    grew = false;
+    for (const ActiveChoice* c : later_same_stage) {
+      const NogoodKey key = c->Key();
+      if (reset_keys.contains(key)) {
+        continue;
+      }
+      bool coupled = exhausted_keys.contains(key);
+      if (!coupled) {
+        if (const auto it = conf_keys.find(key); it != conf_keys.end()) {
+          coupled = SetsOverlap(it->second, changed_keys);
+        }
+      }
+      if (!coupled) {
+        for (const ChoiceScope* sc : changed_scopes) {
+          if (c->scope.OverlapsScope(*sc)) {
+            coupled = true;
+            break;
+          }
+        }
+      }
+      if (coupled) {
+        reset_keys.insert(key);
+        changed_keys.insert(key);
+        changed_scopes.push_back(&c->scope);
+        grew = true;
+      }
+    }
+  }
+  return reset_keys;
+}
+
+// Textbook Prosser Conflict-Directed Backjumping with sound nogood resolution:
+// pops the deepest key in strict reverse `(stage_idx, choice_id)` order from
+// `explain_keys`, tests prefix-scoped nogoods for remaining alternatives, and
+// resolves sound nogoods whenever a choice exhausts.
+std::optional<size_t> TryBacktrackFromExplain(const std::vector<ActiveChoice>& active,
+                                              absl::btree_set<NogoodKey> explain_keys,
+                                              absl::btree_set<NogoodKey> exhausted_keys,
+                                              bool enable_cdbj,
+                                              std::vector<StageAssignments>* active_assignments,
+                                              NogoodSet* nogoods, ConflictKeyMap* conf_keys,
+                                              PipelineSearchStats* stats) {
+  absl::btree_map<NogoodKey, const ActiveChoice*> by_key;
+  for (const ActiveChoice& c : active) {
+    by_key[c.Key()] = &c;
+  }
+
+  while (!explain_keys.empty()) {
+    const NogoodKey target_key = *explain_keys.rbegin();
+    explain_keys.erase(std::prev(explain_keys.end()));
+
+    const auto target_it = by_key.find(target_key);
+    if (target_it == by_key.end()) {
+      continue;
+    }
+    const ActiveChoice& target = *target_it->second;
+    const size_t k = target.stage_idx;
+    const uint64_t cid = target.choice_id;
+    const size_t cur_alt = LookupChoiceAssignment((*active_assignments)[k], cid);
+
+    absl::btree_set<NogoodKey> prefix_keys;
+    for (const ActiveChoice& c : active) {
+      if (c.Key() <= target_key) {
+        prefix_keys.insert(c.Key());
+      }
+    }
+
+    std::optional<size_t> chosen_alt;
+    for (size_t next_alt = cur_alt + 1; next_alt < target.num_alternatives; ++next_alt) {
+      const NogoodClause* hit = FindViolatedPrefixNogood(*nogoods, *active_assignments, prefix_keys,
+                                                         std::make_pair(target_key, next_alt));
+      if (hit != nullptr) {
+        ++stats->nogood_prunes;
+        for (const auto& [ng_key, _] : *hit) {
+          if (ng_key < target_key) {
+            explain_keys.insert(ng_key);
+          }
+        }
+        continue;
+      }
+      chosen_alt = next_alt;
+      break;
+    }
+
+    if (chosen_alt.has_value()) {
+      const absl::btree_set<NogoodKey> reset_same_stage =
+          ComputeSameStageResetKeys(active, target, exhausted_keys, *conf_keys, enable_cdbj);
+
+      SetSparseAssignment(&(*active_assignments)[k], cid, *chosen_alt);
+      absl::btree_set<NogoodKey>& target_conf = (*conf_keys)[target_key];
+      target_conf.insert(explain_keys.begin(), explain_keys.end());
+
+      for (const NogoodKey& rk : reset_same_stage) {
+        (*active_assignments)[k].erase(rk.second);
+      }
+      for (size_t s = k + 1; s < active_assignments->size(); ++s) {
+        (*active_assignments)[s].clear();
+      }
+      for (auto it = conf_keys->begin(); it != conf_keys->end();) {
+        if (it->first.first > k || reset_same_stage.contains(it->first)) {
+          it = conf_keys->erase(it);
+        } else {
+          ++it;
+        }
+      }
+      return k;
+    }
+
+    // `target` is exhausted: union its accumulated CBJ conflict set into
+    // `explain_keys` (all strictly `< target_key`) and record the resolved nogood.
+    if (const auto conf_it = conf_keys->find(target_key); conf_it != conf_keys->end()) {
+      explain_keys.insert(conf_it->second.begin(), conf_it->second.end());
+      conf_keys->erase(conf_it);
+    }
+    exhausted_keys.insert(target_key);
+    RecordNogoodForKeys(explain_keys, *active_assignments, nogoods);
+  }
+
+  return std::nullopt;
+}
+
+enum class FreshStageCheckStatus {
+  kClear,
+  kNeedsRerunStage,
+  kBlockedNeedsBacktrack,
+};
+
+struct FreshStageCheckResult {
+  FreshStageCheckStatus status = FreshStageCheckStatus::kClear;
+  absl::btree_set<NogoodKey> explain_keys;
+  absl::btree_set<NogoodKey> exhausted_keys;
+  ConflictWitness conflict;
+};
+
+// Sanitizes dynamic choice shifts/shrinking in freshly evaluated stage `s` and
+// performs sound prefix-scoped unit propagation against recorded nogoods in
+// ascending `choice_id` order, retaining CBJ dependencies in `conf_keys`.
+FreshStageCheckResult CheckFreshStageChoicesAndNogoods(
+    size_t stage_idx, PipelineStage stage_kind,
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs,
+    const std::vector<PipelineStage>& stage_kinds, bool enable_cdbj,
+    std::vector<StageAssignments>* active_assignments, NogoodSet* nogoods,
+    ConflictKeyMap* conf_keys, PipelineSearchStats* stats) {
+  FreshStageCheckResult res;
+  const absl::btree_map<uint64_t, ChoicePoint> fresh_map =
+      CanonicalizeStageChoicePoints(cached_outputs[stage_idx]->choice_points);
+
+  // 1. Dynamic choice sanitization: drop active assignments or stale conflict
+  // sets for disappeared or shrunk choices.
+  bool sanitized_changed = false;
+  StageAssignments& stage_assign = (*active_assignments)[stage_idx];
+  for (auto it = stage_assign.begin(); it != stage_assign.end();) {
+    const auto fit = fresh_map.find(it->first);
+    if (fit == fresh_map.end() || fit->second.num_alternatives <= 1 ||
+        it->second >= fit->second.num_alternatives) {
+      conf_keys->erase(NogoodKey{stage_idx, it->first});
+      it = stage_assign.erase(it);
+      sanitized_changed = true;
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = conf_keys->begin(); it != conf_keys->end();) {
+    if (it->first.first == stage_idx) {
+      const auto fit = fresh_map.find(it->first.second);
+      if (fit == fresh_map.end() || fit->second.num_alternatives <= 1) {
+        it = conf_keys->erase(it);
+        continue;
+      }
+    }
+    ++it;
+  }
+
+  // 2. Prefix-scoped sequential unit propagation over stage `s` choices.
+  const std::vector<ActiveChoice> prior_active =
+      CollectActiveChoices(cached_outputs, stage_idx, stage_kinds);
+  absl::btree_set<NogoodKey> prefix_keys;
+  for (const ActiveChoice& c : prior_active) {
+    prefix_keys.insert(c.Key());
+  }
+
+  std::vector<ActiveChoice> stage_choices;
+  for (const auto& [cid, cp] : fresh_map) {
+    if (cp.num_alternatives <= 1) {
+      continue;
+    }
+    stage_choices.push_back(ActiveChoice{
+        .stage_idx = stage_idx,
+        .stage = stage_kind,
+        .choice_id = cid,
+        .scope = cp.scope,
+        .num_alternatives = cp.num_alternatives,
+    });
+  }
+
+  bool any_advanced = sanitized_changed;
+  for (size_t i = 0; i < stage_choices.size(); ++i) {
+    const ActiveChoice& c = stage_choices[i];
+    const NogoodKey c_key = c.Key();
+    prefix_keys.insert(c_key);
+
+    const size_t cur_alt = LookupChoiceAssignment(stage_assign, c.choice_id);
+    const NogoodClause* hit = FindViolatedPrefixNogood(*nogoods, *active_assignments, prefix_keys);
+    if (hit == nullptr) {
+      continue;
+    }
+
+    ++stats->nogood_prunes;
+    absl::btree_set<NogoodKey>& c_conf = (*conf_keys)[c_key];
+    for (const auto& [ng_key, _] : *hit) {
+      if (ng_key < c_key) {
+        c_conf.insert(ng_key);
+      }
+    }
+
+    std::optional<size_t> next_valid;
+    for (size_t alt = cur_alt + 1; alt < c.num_alternatives; ++alt) {
+      const NogoodClause* alt_hit = FindViolatedPrefixNogood(
+          *nogoods, *active_assignments, prefix_keys, std::make_pair(c_key, alt));
+      if (alt_hit != nullptr) {
+        ++stats->nogood_prunes;
+        for (const auto& [ng_key, _] : *alt_hit) {
+          if (ng_key < c_key) {
+            c_conf.insert(ng_key);
+          }
+        }
+        continue;
+      }
+      next_valid = alt;
+      break;
+    }
+
+    if (next_valid.has_value()) {
+      const absl::btree_set<NogoodKey> reset_later = ComputeSameStageResetKeys(
+          stage_choices, c, /*exhausted_keys=*/{}, *conf_keys, enable_cdbj);
+      SetSparseAssignment(&stage_assign, c.choice_id, *next_valid);
+      for (const NogoodKey& rk : reset_later) {
+        stage_assign.erase(rk.second);
+        conf_keys->erase(rk);
+      }
+      any_advanced = true;
+      continue;
+    }
+
+    // All alternatives `0 .. num_alternatives - 1` of `c` are ruled out under `c_conf`.
+    res.explain_keys = c_conf;
+    conf_keys->erase(c_key);
+    res.exhausted_keys.insert(c_key);
+    RecordNogoodForKeys(res.explain_keys, *active_assignments, nogoods);
+    res.conflict.failing_stage = stage_kind;
+    res.conflict.reason =
+        absl::StrCat("All alternatives pruned by nogoods at ", PipelineStageName(stage_kind));
+    res.status = FreshStageCheckStatus::kBlockedNeedsBacktrack;
+    return res;
+  }
+
+  if (any_advanced) {
+    res.status = FreshStageCheckStatus::kNeedsRerunStage;
+  }
+  return res;
+}
+
+bool ValidateStageAdapters(const Stage0EntryAdapter* stage0,
+                           const std::vector<std::unique_ptr<PipelineStageAdapter>>& stages,
+                           ConflictWitness* out_conflict) {
+  bool has_prev = false;
+  PipelineStage prev_stage = PipelineStage::kStage0FinalAndGas;
+  if (stage0 != nullptr) {
+    has_prev = true;
+    prev_stage = stage0->Stage();
+  }
+  for (size_t i = 0; i < stages.size(); ++i) {
+    if (stages[i] == nullptr) {
+      out_conflict->failing_stage = prev_stage;
+      out_conflict->is_global_conflict = true;
+      out_conflict->reason = absl::StrCat("Null PipelineStageAdapter at index ", i);
+      return false;
+    }
+    const PipelineStage cur = stages[i]->Stage();
+    if (has_prev && static_cast<int>(cur) <= static_cast<int>(prev_stage)) {
+      out_conflict->failing_stage = cur;
+      out_conflict->is_global_conflict = true;
+      out_conflict->reason =
+          absl::StrCat("Duplicate or out-of-order PipelineStage ", PipelineStageName(cur),
+                       " after ", PipelineStageName(prev_stage));
+      return false;
+    }
+    prev_stage = cur;
+    has_prev = true;
+  }
+  return true;
+}
+
+class SingleCandidateStage0Adapter final : public Stage0EntryAdapter {
+ public:
+  SingleCandidateStage0Adapter(std::function<RtlControlFlowGraph(const Stage0FunctionInput&)> fn,
+                               std::string failure_reason)
+      : fn_(std::move(fn)), failure_reason_(std::move(failure_reason)) {}
+
+  StageStepOutput Run(const Stage0FunctionInput& input,
+                      const StageAssignments& /*assignments*/) const override {
+    StageStepOutput out;
+    out.cfg = fn_(input);
+    out.ok = !out.cfg.rpo_blocks.empty();
+    if (!out.ok) {
+      out.conflict.failing_stage = Stage();
+      out.conflict.is_global_conflict = true;
+      out.conflict.reason = failure_reason_;
+    }
+    return out;
+  }
+
+ private:
+  std::function<RtlControlFlowGraph(const Stage0FunctionInput&)> fn_;
+  std::string failure_reason_;
+};
+
+class SingleCandidateStageAdapter final : public PipelineStageAdapter {
+ public:
+  SingleCandidateStageAdapter(PipelineStage stage,
+                              std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> fn,
+                              std::string failure_reason)
+      : stage_(stage),
+        fn_(std::move(fn)),
+        failure_reason_(failure_reason.empty()
+                            ? absl::StrCat(PipelineStageName(stage), " produced empty CFG")
+                            : std::move(failure_reason)) {}
+
+  PipelineStage Stage() const override { return stage_; }
+
+  StageStepOutput Run(const RtlControlFlowGraph& input,
+                      const StageAssignments& /*assignments*/) const override {
+    StageStepOutput out;
+    out.cfg = fn_(input);
+    out.ok = !out.cfg.rpo_blocks.empty();
+    if (!out.ok) {
+      out.conflict.failing_stage = stage_;
+      out.conflict.is_global_conflict = true;
+      out.conflict.reason = failure_reason_;
+    }
+    return out;
+  }
+
+ private:
+  PipelineStage stage_;
+  std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> fn_;
+  std::string failure_reason_;
+};
+
+class LambdaStage0Adapter final : public Stage0EntryAdapter {
+ public:
+  explicit LambdaStage0Adapter(
+      std::function<StageStepOutput(const Stage0FunctionInput&, const StageAssignments&)> fn)
+      : fn_(std::move(fn)) {}
+
+  StageStepOutput Run(const Stage0FunctionInput& input,
+                      const StageAssignments& assignments) const override {
+    return fn_(input, assignments);
+  }
+
+ private:
+  std::function<StageStepOutput(const Stage0FunctionInput&, const StageAssignments&)> fn_;
+};
+
+class LambdaStageAdapter final : public PipelineStageAdapter {
+ public:
+  LambdaStageAdapter(
+      PipelineStage stage,
+      std::function<StageStepOutput(const RtlControlFlowGraph&, const StageAssignments&)> fn)
+      : stage_(stage), fn_(std::move(fn)) {}
+
+  PipelineStage Stage() const override { return stage_; }
+
+  StageStepOutput Run(const RtlControlFlowGraph& input,
+                      const StageAssignments& assignments) const override {
+    return fn_(input, assignments);
+  }
+
+ private:
+  PipelineStage stage_;
+  std::function<StageStepOutput(const RtlControlFlowGraph&, const StageAssignments&)> fn_;
+};
+
+PipelineSearchResult SolvePipelineImpl(
+    const std::vector<PipelineStage>& stage_kinds,
+    const std::function<StageStepOutput(size_t, const RtlControlFlowGraph*,
+                                        const StageAssignments&)>& run_stage,
+    const RtlControlFlowGraph* initial_cfg, const PipelineSearchOptions& options) {
+  PipelineSearchResult result;
+  const size_t num_stages = stage_kinds.size();
+  if (num_stages == 0) {
+    result.ok = true;
+    if (initial_cfg != nullptr) {
+      result.final_cfg = *initial_cfg;
+    }
+    return result;
+  }
+
+  std::vector<StageAssignments> active_assignments(num_stages);
+  std::vector<std::optional<StageStepOutput>> cached_outputs(num_stages);
+  NogoodSet nogoods;
+  ConflictKeyMap conf_keys;
+  size_t start_stage = 0;
+
+  while (true) {
+    bool failed = false;
+    size_t fail_stage_limit = 0;
+    bool has_seeded_explain = false;
+    absl::btree_set<NogoodKey> seeded_explain_keys;
+    absl::btree_set<NogoodKey> seeded_exhausted_keys;
+    ConflictWitness current_conflict;
+
+    size_t s = start_stage;
+    while (s < num_stages) {
+      if (result.stats.stage_evals >= options.max_stage_evaluations) {
+        result.last_conflict.failing_stage = stage_kinds[s];
+        result.last_conflict.is_global_conflict = true;
+        result.last_conflict.reason = "Exceeded max_stage_evaluations budget";
+        return result;
+      }
+
+      const RtlControlFlowGraph* prev_cfg = (s == 0) ? initial_cfg : &cached_outputs[s - 1]->cfg;
+      ++result.stats.stage_evals;
+      ++result.stats.per_stage_evals[stage_kinds[s]];
+      StageStepOutput step = run_stage(s, prev_cfg, active_assignments[s]);
+      if (!step.ok) {
+        current_conflict = std::move(step.conflict);
+        current_conflict.failing_stage = stage_kinds[s];
+        if (current_conflict.reason.empty()) {
+          current_conflict.reason = absl::StrCat(PipelineStageName(stage_kinds[s]), " failed");
+        }
+        result.last_conflict = current_conflict;
+        failed = true;
+        fail_stage_limit = s;
+        break;
+      }
+
+      cached_outputs[s] = std::move(step);
+
+      FreshStageCheckResult check = CheckFreshStageChoicesAndNogoods(
+          s, stage_kinds[s], cached_outputs, stage_kinds,
+          options.enable_conflict_directed_backjumping, &active_assignments, &nogoods, &conf_keys,
+          &result.stats);
+      if (check.status == FreshStageCheckStatus::kNeedsRerunStage) {
+        cached_outputs[s].reset();
+        continue;
+      }
+      if (check.status == FreshStageCheckStatus::kBlockedNeedsBacktrack) {
+        current_conflict = std::move(check.conflict);
+        result.last_conflict = current_conflict;
+        has_seeded_explain = true;
+        seeded_explain_keys = std::move(check.explain_keys);
+        seeded_exhausted_keys = std::move(check.exhausted_keys);
+        failed = true;
+        fail_stage_limit = s + 1;
+        break;
+      }
+      ++s;
+    }
+
+    if (!failed) {
+      result.ok = true;
+      result.final_cfg = cached_outputs.back()->cfg;
+      for (size_t i = 0; i < num_stages; ++i) {
+        result.stage_cfgs[stage_kinds[i]] = cached_outputs[i]->cfg;
+        result.chosen_assignments[stage_kinds[i]] = active_assignments[i];
+      }
+      return result;
+    }
+
+    if (result.stats.backtracks >= options.max_backtracks) {
+      return result;
+    }
+
+    const std::vector<ActiveChoice> active =
+        CollectActiveChoices(cached_outputs, fail_stage_limit, stage_kinds);
+    absl::btree_set<NogoodKey> explain_keys;
+    if (has_seeded_explain) {
+      explain_keys = std::move(seeded_explain_keys);
+    } else {
+      explain_keys = BuildInitialExplainKeys(active, current_conflict,
+                                             options.enable_conflict_directed_backjumping);
+      RecordNogoodForKeys(explain_keys, active_assignments, &nogoods);
+    }
+
+    const std::optional<size_t> resume_stage =
+        TryBacktrackFromExplain(active, std::move(explain_keys), std::move(seeded_exhausted_keys),
+                                options.enable_conflict_directed_backjumping, &active_assignments,
+                                &nogoods, &conf_keys, &result.stats);
+    if (!resume_stage.has_value()) {
+      return result;
+    }
+
+    ++result.stats.backtracks;
+    for (size_t i = *resume_stage; i < num_stages; ++i) {
+      cached_outputs[i].reset();
+    }
+    start_stage = *resume_stage;
+  }
+}
+
+}  // namespace
+
+std::string_view PipelineStageName(PipelineStage stage) {
+  switch (stage) {
+    case PipelineStage::kStage0FinalAndGas:
+      return "Stage0FinalAndGas";
+    case PipelineStage::kStage1DbrSchedule:
+      return "Stage1DbrSchedule";
+    case PipelineStage::kStage2Jump2CrossJump:
+      return "Stage2Jump2CrossJump";
+    case PipelineStage::kStage3Sched2PostReload:
+      return "Stage3Sched2PostReload";
+    case PipelineStage::kStage4GregReload:
+      return "Stage4GregReload";
+    case PipelineStage::kStage5LregLocalAlloc:
+      return "Stage5LregLocalAlloc";
+    case PipelineStage::kStage6Sched1PreAlloc:
+      return "Stage6Sched1PreAlloc";
+    case PipelineStage::kStage7Combine:
+      return "Stage7Combine";
+    case PipelineStage::kStage8Flow:
+      return "Stage8Flow";
+    case PipelineStage::kStage9Cse2:
+      return "Stage9Cse2";
+    case PipelineStage::kStage10Loop:
+      return "Stage10Loop";
+    case PipelineStage::kStage11Cse1:
+      return "Stage11Cse1";
+    case PipelineStage::kStage12Jump1:
+      return "Stage12Jump1";
+    case PipelineStage::kStage13Expand:
+      return "Stage13Expand";
+  }
+  return "UnknownStage";
+}
+
+bool ChoiceScope::Overlaps(const ConflictWitness& witness) const {
+  if (is_global || witness.is_global_conflict) {
+    return true;
+  }
+  return SetsOverlap(block_indices, witness.blamed_blocks) ||
+         SetsOverlap(hard_regs, witness.blamed_hard_regs) ||
+         SetsOverlap(pseudo_regs, witness.blamed_pseudos);
+}
+
+bool ChoiceScope::OverlapsScope(const ChoiceScope& other) const {
+  if (is_global || other.is_global) {
+    return true;
+  }
+  return SetsOverlap(block_indices, other.block_indices) ||
+         SetsOverlap(hard_regs, other.hard_regs) || SetsOverlap(pseudo_regs, other.pseudo_regs);
+}
+
+std::unique_ptr<Stage0EntryAdapter> MakeSingleCandidateStage0Adapter(
+    std::function<RtlControlFlowGraph(const Stage0FunctionInput&)> fn, std::string failure_reason) {
+  return std::make_unique<SingleCandidateStage0Adapter>(std::move(fn), std::move(failure_reason));
+}
+
+std::unique_ptr<PipelineStageAdapter> MakeSingleCandidateStageAdapter(
+    PipelineStage stage, std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> fn,
+    std::string failure_reason) {
+  return std::make_unique<SingleCandidateStageAdapter>(stage, std::move(fn),
+                                                       std::move(failure_reason));
+}
+
+std::unique_ptr<Stage0EntryAdapter> MakeStage0Adapter(
+    std::function<StageStepOutput(const Stage0FunctionInput&, const StageAssignments&)> fn) {
+  return std::make_unique<LambdaStage0Adapter>(std::move(fn));
+}
+
+std::unique_ptr<PipelineStageAdapter> MakePipelineStageAdapter(
+    PipelineStage stage,
+    std::function<StageStepOutput(const RtlControlFlowGraph&, const StageAssignments&)> fn) {
+  return std::make_unique<LambdaStageAdapter>(stage, std::move(fn));
+}
+
+PipelineSolver::PipelineSolver(std::unique_ptr<Stage0EntryAdapter> stage0,
+                               std::vector<std::unique_ptr<PipelineStageAdapter>> stages)
+    : stage0_(std::move(stage0)), stages_(std::move(stages)) {}
+
+PipelineSolver::PipelineSolver(std::vector<std::unique_ptr<PipelineStageAdapter>> stages)
+    : stages_(std::move(stages)) {}
+
+PipelineSearchResult PipelineSolver::SolveFromStage0(const Stage0FunctionInput& input,
+                                                     const PipelineSearchOptions& options) const {
+  PipelineSearchResult result;
+  if (stage0_ == nullptr) {
+    result.last_conflict.failing_stage = PipelineStage::kStage0FinalAndGas;
+    result.last_conflict.is_global_conflict = true;
+    result.last_conflict.reason = "PipelineSolver has no Stage0EntryAdapter configured";
+    return result;
+  }
+  if (!ValidateStageAdapters(stage0_.get(), stages_, &result.last_conflict)) {
+    return result;
+  }
+
+  std::vector<PipelineStage> stage_kinds;
+  stage_kinds.reserve(1 + stages_.size());
+  stage_kinds.push_back(stage0_->Stage());
+  for (const auto& adapter : stages_) {
+    stage_kinds.push_back(adapter->Stage());
+  }
+
+  auto run_stage = [&](size_t s, const RtlControlFlowGraph* prev_cfg,
+                       const StageAssignments& assignments) -> StageStepOutput {
+    if (s == 0) {
+      return stage0_->Run(input, assignments);
+    }
+    return stages_[s - 1]->Run(*prev_cfg, assignments);
+  };
+
+  return SolvePipelineImpl(stage_kinds, run_stage, /*initial_cfg=*/nullptr, options);
+}
+
+PipelineSearchResult PipelineSolver::SolveFromCfg(const RtlControlFlowGraph& input,
+                                                  const PipelineSearchOptions& options) const {
+  PipelineSearchResult result;
+  if (!ValidateStageAdapters(/*stage0=*/nullptr, stages_, &result.last_conflict)) {
+    return result;
+  }
+
+  std::vector<PipelineStage> stage_kinds;
+  stage_kinds.reserve(stages_.size());
+  for (const auto& adapter : stages_) {
+    stage_kinds.push_back(adapter->Stage());
+  }
+
+  auto run_stage = [&](size_t s, const RtlControlFlowGraph* prev_cfg,
+                       const StageAssignments& assignments) -> StageStepOutput {
+    return stages_[s]->Run(*prev_cfg, assignments);
+  };
+
+  return SolvePipelineImpl(stage_kinds, run_stage, &input, options);
+}
+
+}  // namespace rom_nom_nom::lifter

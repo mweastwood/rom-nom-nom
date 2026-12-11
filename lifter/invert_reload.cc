@@ -1832,17 +1832,6 @@ bool IsConditionalJumpPattern(const RtlExpr& pat) {
          pat.children[1].op == RtlOp::kIfThenElse;
 }
 
-uint64_t HardRegSpanMask(int hr, int nw) {
-  if (hr < 0 || nw <= 0) {
-    return 0;
-  }
-  uint64_t mask = 0;
-  for (int w = 0; w < nw && hr + w < 64; ++w) {
-    mask |= (uint64_t{1} << (hr + w));
-  }
-  return mask;
-}
-
 void PushFallthroughInheritedReload(int r_rel, RtlMachineMode mode, int eff_hr,
                                     const RtlExpr& pseudo, bool gp64, bool fp64,
                                     std::vector<FallthroughInheritedReload>* fallthrough_out) {
@@ -2488,7 +2477,7 @@ std::vector<RtlPatternAndNotes> FoldSpilledPseudoInputReloadsInBlock(
         const int eff_hr = EffectiveHardReg(dst.RegNo(), reg_renumber);
         if (eff_hr >= 0) {
           const int nw = std::max(1, MipsHardRegNregs(eff_hr, dst.mode, gp64, fp64));
-          pending_kill |= HardRegSpanMask(eff_hr, nw);
+          pending_kill |= HardRegSpanMask64FromCount(eff_hr, nw);
         }
       }
       continue;
@@ -2666,7 +2655,7 @@ bool TryFoldDeletedOutputReloadChain(size_t def_idx, int opt_level, int r_rel, i
     return false;
   }
   auto& after_inputs = *after_inputs_ptr;
-  const uint64_t eff_mask = HardRegSpanMask(eff_hr, rel_nw);
+  const uint64_t eff_mask = HardRegSpanMask64FromCount(eff_hr, rel_nw);
   auto overlaps_eff = [&](int regno, RtlMachineMode mode) -> bool {
     const int hr = EffectiveHardReg(regno, reg_renumber);
     if (hr < 0) return false;
@@ -2943,7 +2932,7 @@ void CommitFoldedSpilledPseudoOutputReload(
       }
     }
   }
-  const uint64_t eff_mask = (eff_hr >= 0) ? HardRegSpanMask(eff_hr, rel_nw) : 0;
+  const uint64_t eff_mask = (eff_hr >= 0) ? HardRegSpanMask64FromCount(eff_hr, rel_nw) : 0;
   bool survived_to_block_end =
       !collapsed_paradoxical && !def_was_subreg && pseudo.op != RtlOp::kSubreg;
   for (size_t m = store_idx + 1; m < after_inputs.size() && !collapsed_paradoxical; ++m) {
@@ -3212,7 +3201,7 @@ void FoldSpilledPseudoOutputReloadsInBlock(
       const int eff_hr = EffectiveHardReg(r_rel, reg_renumber);
       const int def_rel_nw =
           (eff_hr >= 0) ? std::max(1, MipsHardRegNregs(eff_hr, def_outer_mode, gp64, fp64)) : 1;
-      const uint64_t eff_mask = (eff_hr >= 0) ? HardRegSpanMask(eff_hr, def_rel_nw) : 0;
+      const uint64_t eff_mask = (eff_hr >= 0) ? HardRegSpanMask64FromCount(eff_hr, def_rel_nw) : 0;
 
       if (is_parallel) {
         bool par_conflict = false;
@@ -3594,7 +3583,7 @@ void ReconstructSpilledPseudosInBlock(
   const int units_per_word = gp64 ? 8 : 4;
   for (const DirectCopyStoreSeed& seed : copy_store_seeds) {
     const int nw = std::max(1, MipsHardRegNregs(seed.hr, seed.mode, gp64, fp64));
-    const uint64_t seed_mask = HardRegSpanMask(seed.hr, nw);
+    const uint64_t seed_mask = HardRegSpanMask64FromCount(seed.hr, nw);
     const int p_reg = seed.pseudo.RegNo();
     bool survived_to_block_end = true;
     for (size_t j = seed.result_idx + 1; j < result.size(); ++j) {

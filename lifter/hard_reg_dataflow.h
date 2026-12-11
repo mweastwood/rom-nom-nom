@@ -14,6 +14,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/mips_reg_alloc_common.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -87,11 +88,8 @@ struct HardRegDataflowResult {
   std::vector<std::vector<HardRegInsnSummary>> block_summaries;
 };
 
-// Returns the byte width of `mode` under GCC 2.7.2 MIPS `machmode.def`.
-int MipsModeByteSize(RtlMachineMode mode);
-
-// Mirrors GCC 2.7.2 `HARD_REGNO_NREGS(regno, mode)` (`config/mips/mips.h:1255-1258`).
-int MipsHardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64);
+// `MipsModeByteSize`, `MipsHardRegNregs`, `HardRegSpanMask64`, and
+// `HardRegSpanMask64FromCount` are declared in `lifter/mips_reg_alloc_common.h`.
 
 // Returns the bitmask of hard registers covered by `(regno, mode)`.
 HardRegMask HardRegBitMask(int regno, RtlMachineMode mode, bool gp64, bool fp64);

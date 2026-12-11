@@ -2673,19 +2673,6 @@ bool IsIntegralSpillMode(RtlMachineMode mode) {
          mode == RtlMachineMode::kSi || mode == RtlMachineMode::kDi;
 }
 
-bool ExtractNonVolatileSpMemLocal(const RtlExpr& mem, int64_t* out_off, int64_t* out_sz) {
-  if (mem.op != RtlOp::kMem || mem.flags.volatil || mem.children.size() != 1) {
-    return false;
-  }
-  const std::optional<int64_t> off = ExtractStackBaseOffset(mem.children[0], 29);
-  if (!off.has_value()) {
-    return false;
-  }
-  *out_off = *off;
-  *out_sz = detail::ModeByteSize(mem.mode);
-  return *out_sz > 0;
-}
-
 std::string FormatSpMemInvisibleInsn(const WideSpillSlotDesc& slot, bool gp64, bool is_clobber) {
   const RtlMachineMode ptr_mode = gp64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
   RtlExpr sp_reg = RtlExpr::MakeReg(ptr_mode, 29);
@@ -2786,7 +2773,7 @@ std::vector<Sched2SubregSeedInsn> BuildSched2ReloadSubregUseSeed(
     const RtlExpr& sp = steps[i].pn->pattern;
     int64_t off = 0, sz = 0;
     if (!sp.IsSet() || !sp.SetSrc().IsHardReg() || sp.SetSrc().flags.integrated ||
-        !ExtractNonVolatileSpMemLocal(sp.SetDest(), &off, &sz) ||
+        !stage0_internal::ExtractStage0SpMem(sp.SetDest(), &off, &sz) ||
         !frame_slots.proven_reload_spill_offsets.contains(off) ||
         frame_slots.caller_save_offsets.contains(off)) {
       continue;
@@ -2799,10 +2786,11 @@ std::vector<Sched2SubregSeedInsn> BuildSched2ReloadSubregUseSeed(
         // proven spill-slot input-reload load, `steps[i]` is its consumer, not
         // an output reload of `kp`.
         int64_t koff = 0, ksz = 0;
-        const bool kp_is_spill_load = ExtractNonVolatileSpMemLocal(kp.SetSrc(), &koff, &ksz) &&
-                                      ResolveProvenBigEndianSpillOffset(
-                                          koff, ksz, frame_slots.proven_reload_spill_offsets, gp64)
-                                          .has_value();
+        const bool kp_is_spill_load =
+            stage0_internal::ExtractStage0SpMem(kp.SetSrc(), &koff, &ksz) &&
+            ResolveProvenBigEndianSpillOffset(koff, ksz, frame_slots.proven_reload_spill_offsets,
+                                              gp64)
+                .has_value();
         if (!kp.SetSrc().IsReg() && !kp_is_spill_load) {
           move_rel(static_cast<int>(i), static_cast<int>(k), true);
         }
@@ -3078,7 +3066,7 @@ void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
       if (!pn.ok()) continue;
       pn->pattern.Visit([&](const RtlExpr& n) {
         int64_t off = 0, sz = 0;
-        if (!ExtractNonVolatileSpMemLocal(n, &off, &sz) ||
+        if (!stage0_internal::ExtractStage0SpMem(n, &off, &sz) ||
             !frame_slots.proven_reload_spill_offsets.contains(off) ||
             frame_slots.caller_save_offsets.contains(off) || !IsIntegralSpillMode(n.mode) ||
             (sz != 2 && sz != 4 && sz != 8)) {
@@ -3103,7 +3091,7 @@ void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
         pns[i] = std::move(*pn);
         if (pns[i]->pattern.op == RtlOp::kUse && pns[i]->pattern.children.size() == 1) {
           int64_t off = 0, sz = 0;
-          if (ExtractNonVolatileSpMemLocal(pns[i]->pattern.children[0], &off, &sz)) {
+          if (stage0_internal::ExtractStage0SpMem(pns[i]->pattern.children[0], &off, &sz)) {
             ++existing_use_counts[off];
           }
         }
@@ -3117,7 +3105,7 @@ void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
       pns[i]->pattern.Visit([&](const RtlExpr& n) {
         if (found.has_value()) return;
         int64_t sub_off = 0, sub_sz = 0;
-        if (!ExtractNonVolatileSpMemLocal(n, &sub_off, &sub_sz) || sub_off < 0 ||
+        if (!stage0_internal::ExtractStage0SpMem(n, &sub_off, &sub_sz) || sub_off < 0 ||
             !IsIntegralSpillMode(n.mode)) {
           return;
         }
@@ -3158,18 +3146,19 @@ void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
         auto scan_pat = [&](size_t i, const RtlExpr& pat) {
           int64_t off = 0, sz = 0;
           if (pat.op == RtlOp::kClobber && pat.children.size() == 1 &&
-              ExtractNonVolatileSpMemLocal(pat.children[0], &off, &sz) && off == wide.off &&
+              stage0_internal::ExtractStage0SpMem(pat.children[0], &off, &sz) && off == wide.off &&
               sz == 8) {
             has_clobber = true;
             return;
           }
           if (!pat.IsSet()) return;
-          if (ExtractNonVolatileSpMemLocal(pat.SetDest(), &off, &sz)) {
+          if (stage0_internal::ExtractStage0SpMem(pat.SetDest(), &off, &sz)) {
             if (off == wide.off && sz == 8) full_wr = std::min(full_wr, i);
             if (off == wide.off && sz == 4) w0_wr = std::min(w0_wr, i);
             if (off == wide.off + 4 && sz == 4) w1_wr = std::min(w1_wr, i);
           }
-          if (ExtractNonVolatileSpMemLocal(pat.SetSrc(), &off, &sz) && off == wide.off && sz == 8) {
+          if (stage0_internal::ExtractStage0SpMem(pat.SetSrc(), &off, &sz) && off == wide.off &&
+              sz == 8) {
             full_rd = std::min(full_rd, i);
           }
         };
@@ -3213,7 +3202,7 @@ void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
       auto is_spill_load = [&](const RtlExpr& p) {
         int64_t o = 0, s = 0;
         return p.IsSet() && p.SetDest().IsHardReg() &&
-               ExtractNonVolatileSpMemLocal(p.SetSrc(), &o, &s) &&
+               stage0_internal::ExtractStage0SpMem(p.SetSrc(), &o, &s) &&
                ResolveProvenBigEndianSpillOffset(o, s, frame_slots.proven_reload_spill_offsets,
                                                  gp64)
                    .has_value();
@@ -3239,7 +3228,7 @@ void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
         }
         int64_t soff = 0, ssz = 0;
         if (!acc.IsSet() || !acc.SetSrc().IsHardReg() || acc.SetSrc().flags.integrated ||
-            !ExtractNonVolatileSpMemLocal(acc.SetDest(), &soff, &ssz)) {
+            !stage0_internal::ExtractStage0SpMem(acc.SetDest(), &soff, &ssz)) {
           continue;
         }
         const int src_r = acc.SetSrc().RegNo();

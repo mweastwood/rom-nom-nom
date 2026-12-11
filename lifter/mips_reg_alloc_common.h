@@ -128,6 +128,21 @@ struct RegModeInfo {
   std::string raw_mode;
 };
 
+// Returns the byte width of `mode` under GCC 2.7.2 MIPS (`machmode.def`).
+int MipsModeByteSize(RtlMachineMode mode);
+
+// Mirrors GCC 2.7.2 `HARD_REGNO_NREGS(regno, mode)`
+// (`config/mips/mips.h:1255-1258`).
+int MipsHardRegNregs(int regno, RtlMachineMode mode, bool gp64, bool fp64);
+
+// Returns the 64-bit hard-register bitmask covering `nw` consecutive words
+// starting at `regno` within the GPR/FPR range `[0, 64)`.
+uint64_t HardRegSpanMask64FromCount(int regno, int nw);
+
+// Returns the 64-bit hard-register bitmask covering `(regno, mode)` within the
+// GPR/FPR range `[0, 64)`.
+uint64_t HardRegSpanMask64(int regno, RtlMachineMode mode, bool gp64, bool fp64);
+
 int ModeByteSize(const RegModeInfo& info);
 bool IsFpCcMode(const RegModeInfo& info);
 bool IsFloatOrComplexFloatMode(const RegModeInfo& info);
