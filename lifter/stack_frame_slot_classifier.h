@@ -124,7 +124,7 @@ bool IsPrologueFpSetup(const RtlExpr& pat);
 // prologue instruction indices in block 0 (`config/mips/mips.c:4614-4821,
 // 5022-5053`).
 absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
-    absl::Span<const RtlPatternAndNotes> b0_parsed);
+    absl::Span<const RtlPatternAndNotes> b0_parsed, bool gp64 = false, bool fp64 = false);
 
 // Extracts the constant byte offset `>= min_offset` from an unflagged `SImode`
 // MIPS frame-slot address anchored at `$fp` (when `frame_pointer_needed`) or

@@ -2,9 +2,12 @@
 #define ROM_NOM_NOM_LIFTER_SCHED_STAGE0_ATTRIBUTION_H_
 
 #include <functional>
+#include <vector>
 
+#include "absl/container/btree_set.h"
 #include "core/rtl_cfg.h"
 #include "lifter/hard_reg_dataflow.h"
+#include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter::sched_model {
 
@@ -32,22 +35,34 @@ void AttributeStage0PreEquivMemAliasAndVolatileFlags(RtlControlFlowGraph* cfg,
 void CollapseSched1UnsplitConstDoubleLoads(RtlControlFlowGraph* cfg,
                                            const CompilationProfile& profile);
 
-// Stage 0 erased `MEM_UNCHANGING_P` (`/u`) and `MEM_IN_STRUCT_P` (`/s`) alias
-// flag attribution (`varasm.c:601-604`, `expr.c:4534, 4571-4586, 4889`,
-// `sched.c:817-882`): `final.c` erases `MEM` alias qualifiers from emitted
-// assembly, which can reintroduce spurious `true_dependence`/`anti_dependence`
-// edges in `sched2` and `sched1` when `sched2` hoisted read-only or aggregate
-// loads across non-aliasing stores. For any `-O2+` (`RunsSched1 && RunsSched2`)
-// block not already `kSched1`-achievable, recovers the minimal subset of
-// GCC-valid semantic alias groups (read-only static symbols, read-only varying
-// pointer bases, non-zero-offset varying pointer aggregates, and contiguous
-// local stack-array aggregates) iff the attributed block remains in
-// `Im(F_sched2)` and admits a `kSched1`-achievable preimage.
+// Stage 0 `.12.dbr` unmodified non-delay-slot pointer `MEM_VOLATILE_P` (`/v`)
+// factored choice generator (`reorg.c:320, 625, 712-718, 1143-1213, 2961-2969`,
+// `sched.c:807-882`): for each unmodified general pointer GPR `r` never
+// dereferenced inside a non-annulled non-return `SEQUENCE` delay slot (unless
+// GAS reorders instructions) with a non-volatile dereference in a block
+// containing `>= 2` non-stack memory/call/barrier insns, emits a 2-alternative
+// `ChoicePoint` scoped to all `.12.dbr` blocks dereferencing `r` (`alt = 0`:
+// non-volatile fast path; `alt = 1`: mark `mem/v` across all dereferences of
+// `r`) and applies any non-zero `assignments`.
+void ApplyStage0VolatileBaseChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                    const StageAssignments& assignments,
+                                    std::vector<ChoicePoint>* out_choices);
+
+// Post-`jump2` erased non-volatile `MEM_UNCHANGING_P` (`/u`) and
+// `MEM_IN_STRUCT_P` (`/s`) alias flag attribution (`varasm.c:601-604`,
+// `expr.c:4534, 4571-4586, 4889`, `sched.c:817-882`): `final.c` erases `MEM`
+// alias qualifiers from emitted assembly, which can reintroduce spurious
+// `true_dependence`/`anti_dependence` edges in `sched2` and `sched1` when
+// `sched2` hoisted read-only or aggregate loads across non-aliasing stores.
+// For any `-O2+` (`RunsSched1 && RunsSched2`) block not already
+// `kSched1`-achievable, recovers the minimal subset of GCC-valid non-volatile
+// semantic alias groups iff the attributed block remains in `Im(F_sched2)` and
+// admits a `kSched1`-achievable preimage.
 // Returns true if any instruction's `MEM` alias flags were updated.
 bool AttributeSched2ErasedMemAliasFlags(RtlControlFlowGraph* cfg,
                                         const CompilationProfile& profile);
 
-// Stage 0 post-`sched2` stale `REG_DEAD` / `REG_EQUIV` note attribution
+// Post-`jump2` / post-`sched2` stale `REG_DEAD` / `REG_EQUIV` note attribution
 // (`sched.c:3415-3611, 3764-3830`, `local-alloc.c:540-665, 990-1000, 1049-1055`):
 // post-reload `sched2` (`reload_completed == 1`) never updates `REG_DEAD` or
 // `REG_EQUIV` notes when reordering pure readers or moving independent memory

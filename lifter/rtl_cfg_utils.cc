@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "core/rtl_cfg.h"
@@ -329,9 +330,56 @@ std::vector<std::vector<size_t>> BuildPredecessors(const RtlControlFlowGraph& cf
   return preds;
 }
 
-void InsertBlockAt(RtlControlFlowGraph* cfg, size_t insert_idx, RtlBasicBlock new_blk) {
+BlockProvenance MakeIdentityBlockProvenance(size_t num_blocks) {
+  BlockProvenance prov(num_blocks);
+  for (size_t b = 0; b < num_blocks; ++b) {
+    prov[b].insert(b);
+  }
+  return prov;
+}
+
+BlockProvenance ComposeBlockProvenance(const BlockProvenance& prev, const BlockProvenance& next) {
+  if (prev.empty()) {
+    return next;
+  }
+  if (next.empty()) {
+    return prev;
+  }
+  BlockProvenance composed(next.size());
+  for (size_t out_b = 0; out_b < next.size(); ++out_b) {
+    for (size_t mid_b : next[out_b]) {
+      if (mid_b < prev.size()) {
+        composed[out_b].insert(prev[mid_b].begin(), prev[mid_b].end());
+      }
+    }
+  }
+  return composed;
+}
+
+absl::btree_set<size_t> MapBlocksForward(const absl::btree_set<size_t>& in_blocks,
+                                         const BlockProvenance& out_to_in) {
+  if (out_to_in.empty() || in_blocks.empty()) {
+    return in_blocks;
+  }
+  absl::btree_set<size_t> out_blocks;
+  for (size_t out_b = 0; out_b < out_to_in.size(); ++out_b) {
+    for (size_t src_b : out_to_in[out_b]) {
+      if (in_blocks.contains(src_b)) {
+        out_blocks.insert(out_b);
+        break;
+      }
+    }
+  }
+  return out_blocks;
+}
+
+void InsertBlockAt(RtlControlFlowGraph* cfg, size_t insert_idx, RtlBasicBlock new_blk,
+                   BlockProvenance* provenance, const absl::btree_set<size_t>& new_block_sources) {
   cfg->rpo_blocks.insert(cfg->rpo_blocks.begin() + static_cast<ptrdiff_t>(insert_idx),
                          std::move(new_blk));
+  if (provenance != nullptr && insert_idx <= provenance->size()) {
+    provenance->insert(provenance->begin() + static_cast<ptrdiff_t>(insert_idx), new_block_sources);
+  }
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
     if (b == insert_idx) {
       continue;

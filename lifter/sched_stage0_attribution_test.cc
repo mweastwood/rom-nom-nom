@@ -18,6 +18,9 @@
 #include "gcc_harness/gcc_context.h"
 #include "gtest/gtest.h"
 #include "lifter/hard_reg_dataflow.h"
+#include "lifter/pass01_dbr_schedule.h"
+#include "lifter/pass02_jump2_cross_jump.h"
+#include "lifter/pipeline_search.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
 #include "lifter/sched_post_reload_projection.h"
@@ -154,8 +157,10 @@ TEST(SchedStage0AttributionTest,
       /*prologue_end=*/0, /*epilogue_begin=*/4, /*live_at_end_s2=*/{}, /*cfg_copy_pairs=*/{},
       empty_facts, mm, /*allow_pure_reader_reg_dead_transfer=*/true));
 
-  // `AttributeSched2PureReaderRegDeadNotes` must handle a block containing a
-  // `call_insn` delay-slot `(sequence [(call_insn ...) (insn ...)])` without bailing out.
+  // After Stage 1 (`InvertPass01DbrSchedule`) unpacks a `call_insn` delay-slot
+  // `(sequence [(call_insn ...) (insn ...)])`, `AttributeSched2PureReaderRegDeadNotes`
+  // transfers `(REG_DEAD s0)` from the later store onto the hoisted load (and leaves
+  // un-unpacked `(sequence ...)` blocks untouched).
   RtlControlFlowGraph call_seq_cfg;
   call_seq_cfg.pass = RtlPassKind::kDbr;
   call_seq_cfg.rpo_blocks.push_back(RtlBasicBlock{
@@ -178,13 +183,19 @@ TEST(SchedStage0AttributionTest,
           },
   });
   call_seq_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
-  AttributeSched2PureReaderRegDeadNotes(&call_seq_cfg, prof);
-  EXPECT_NE(call_seq_cfg.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 16 s0)"),
+  RtlControlFlowGraph seq_untouched = call_seq_cfg;
+  AttributeSched2PureReaderRegDeadNotes(&seq_untouched, prof);
+  EXPECT_EQ(seq_untouched.rpo_blocks[0].instructions, call_seq_cfg.rpo_blocks[0].instructions);
+
+  RtlControlFlowGraph unpacked_call_cfg = InvertPass01DbrSchedule(call_seq_cfg, prof);
+  ASSERT_EQ(unpacked_call_cfg.rpo_blocks.size(), 1u);
+  AttributeSched2PureReaderRegDeadNotes(&unpacked_call_cfg, prof);
+  EXPECT_NE(unpacked_call_cfg.rpo_blocks[0].instructions[3].find("REG_DEAD (reg:SI 16 s0)"),
             std::string::npos)
-      << call_seq_cfg.FormatSummary();
-  EXPECT_EQ(call_seq_cfg.rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SI 16 s0)"),
+      << unpacked_call_cfg.FormatSummary();
+  EXPECT_EQ(unpacked_call_cfg.rpo_blocks[0].instructions[5].find("REG_DEAD (reg:SI 16 s0)"),
             std::string::npos)
-      << call_seq_cfg.FormatSummary();
+      << unpacked_call_cfg.FormatSummary();
 }
 TEST(SchedStage0AttributionTest,
      AttributeSched2PureReaderRegDeadNotesRecoversSched2ObstructedStoreAndLoadMemEquiv) {
@@ -426,11 +437,18 @@ TEST(SchedStage0AttributionTest,
   pblk.rtl_insns[7].call_fusage = {
       RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSf, 44)),
   };
-  AttributeSched2PureReaderRegDeadNotes(&pos_cfg, o2_prof);
-  EXPECT_NE(pblk.instructions[8].find("REG_DEAD (reg:SF 52 $f20)"), std::string::npos)
-      << pblk.instructions[8];
-  EXPECT_NE(pblk.instructions[3].find("REG_DEAD (const_int 0)"), std::string::npos)
-      << pblk.instructions[3];
+  RtlControlFlowGraph pos_lifted = InvertPass01DbrSchedule(pos_cfg, o2_prof);
+  ASSERT_EQ(pos_lifted.rpo_blocks.size(), 1u);
+  AttributeSched2PureReaderRegDeadNotes(&pos_lifted, o2_prof);
+  bool found_f20_rmw_dead = false;
+  for (const std::string& insn : pos_lifted.rpo_blocks[0].instructions) {
+    if (insn.find("(plus:SF (reg:SF 52 $f20) (reg:SF 54 $f22))") != std::string::npos &&
+        insn.find("REG_DEAD (reg:SF 52 $f20)") != std::string::npos) {
+      found_f20_rmw_dead = true;
+    }
+    EXPECT_EQ(insn.find("REG_DEAD (const_int 0)"), std::string::npos) << insn;
+  }
+  EXPECT_TRUE(found_f20_rmw_dead) << pos_lifted.FormatSummary();
 
   // Negative: a return/jump delay slot carrying a `reorg.c` placeholder
   // `(REG_DEAD (const_int 0))` must never have a provisionally reconstructed
@@ -445,9 +463,12 @@ TEST(SchedStage0AttributionTest,
       "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
       "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 2 v0))) "
       "(expr_list:REG_DEAD (const_int 0) (nil)))])");
-  AttributeSched2PureReaderRegDeadNotes(&neg_cfg, o2_prof);
-  EXPECT_EQ(nblk.instructions[0].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-      << nblk.instructions[0];
+  RtlControlFlowGraph neg_lifted = InvertPass01DbrSchedule(neg_cfg, o2_prof);
+  ASSERT_EQ(neg_lifted.rpo_blocks.size(), 1u);
+  AttributeSched2PureReaderRegDeadNotes(&neg_lifted, o2_prof);
+  EXPECT_EQ(neg_lifted.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 4 a0)"),
+            std::string::npos)
+      << neg_lifted.FormatSummary();
 
   // Negative 2 (`local-alloc.c:990` `update_equiv_regs`): a narrower-mode
   // store `(set (mem:HI a3) (reg:HI v0))` (pre-reload `(subreg:HI (reg:SI P) 0)`)
@@ -471,8 +492,14 @@ TEST(SchedStage0AttributionTest,
       RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4)),
       RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 5)),
   };
-  AttributeSched2PureReaderRegDeadNotes(&subreg_cfg, o2_prof);
-  EXPECT_EQ(sblk.instructions[1].find("REG_EQUIV"), std::string::npos) << sblk.instructions[1];
+  RtlControlFlowGraph subreg_lifted = InvertPass01DbrSchedule(subreg_cfg, o2_prof);
+  ASSERT_EQ(subreg_lifted.rpo_blocks.size(), 1u);
+  AttributeSched2PureReaderRegDeadNotes(&subreg_lifted, o2_prof);
+  for (const std::string& insn : subreg_lifted.rpo_blocks[0].instructions) {
+    if (insn.find("(set (reg:SI 2 v0) (const_int 1))") != std::string::npos) {
+      EXPECT_EQ(insn.find("REG_EQUIV"), std::string::npos) << insn;
+    }
+  }
 }
 TEST(SchedStage0AttributionTest, CollapseSched1UnsplitConstDoubleLoadsSiRecoveryAndGuards) {
   const CompilationProfile o2_prof{.optimize_level = 2,
@@ -525,34 +552,40 @@ TEST(SchedStage0AttributionTest, CollapseSched1UnsplitConstDoubleLoadsSiRecovery
 
     RtlBasicBlock& b1 = cfg.rpo_blocks[1];
     b1.id = 1;
+    b1.has_label = true;
     b1.predecessors = {0};
     b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
     return cfg;
   };
 
   // Positive (`varasm.c:1857-1895`, `mips.md:3208-3221`, `mips.c:1047-1057`):
-  // unhoisted bit-31-set `SI` `lui; ori` in an `-O2` block (even with an
-  // annulled tail branch `jump_insn/u`) collapses to `(const_double (cc0) -2139062143 0)`.
-  RtlControlFlowGraph pos_cfg = make_unhoisted_si_cfg(/*bit31_set=*/true, /*hoist=*/false);
+  // after Stage 1 unpacks the annulled tail branch `jump_insn/u`, unhoisted
+  // bit-31-set `SI` `lui; ori` in an `-O2` block collapses to
+  // `(const_double (cc0) -2139062143 0)`.
+  RtlControlFlowGraph pos_cfg =
+      InvertPass01DbrSchedule(make_unhoisted_si_cfg(/*bit31_set=*/true, /*hoist=*/false), o2_prof);
   CollapseSched1UnsplitConstDoubleLoads(&pos_cfg, o2_prof);
   EXPECT_EQ(pos_cfg.rpo_blocks[0].instructions[3],
             "(set (reg:SI 3 v1) (const_double (cc0) -2139062143 0))");
 
   // Negative 1: positive `SI` `lui; ori` (`HI > 0`) is never `const_double` in
   // GCC 2.7.2 (`varasm.c:1857-1895`) and must remain uncollapsed.
-  RtlControlFlowGraph neg_pos_val = make_unhoisted_si_cfg(/*bit31_set=*/false, /*hoist=*/false);
+  RtlControlFlowGraph neg_pos_val =
+      InvertPass01DbrSchedule(make_unhoisted_si_cfg(/*bit31_set=*/false, /*hoist=*/false), o2_prof);
   const std::vector<std::string> orig_pos_insns = neg_pos_val.rpo_blocks[0].instructions;
   CollapseSched1UnsplitConstDoubleLoads(&neg_pos_val, o2_prof);
   EXPECT_EQ(neg_pos_val.rpo_blocks[0].instructions, orig_pos_insns);
 
   // Negative 2: already `kSched1`-achievable block (hoisted `lui; ori`) is untouched.
-  RtlControlFlowGraph neg_hoisted = make_unhoisted_si_cfg(/*bit31_set=*/true, /*hoist=*/true);
+  RtlControlFlowGraph neg_hoisted =
+      InvertPass01DbrSchedule(make_unhoisted_si_cfg(/*bit31_set=*/true, /*hoist=*/true), o2_prof);
   const std::vector<std::string> orig_hoisted_insns = neg_hoisted.rpo_blocks[0].instructions;
   CollapseSched1UnsplitConstDoubleLoads(&neg_hoisted, o2_prof);
   EXPECT_EQ(neg_hoisted.rpo_blocks[0].instructions, orig_hoisted_insns);
 
   // Negative 3: `-O1` (`!RunsSched1`) is a no-op.
-  RtlControlFlowGraph neg_o1 = make_unhoisted_si_cfg(/*bit31_set=*/true, /*hoist=*/false);
+  RtlControlFlowGraph neg_o1 =
+      InvertPass01DbrSchedule(make_unhoisted_si_cfg(/*bit31_set=*/true, /*hoist=*/false), o1_prof);
   const std::vector<std::string> orig_o1_insns = neg_o1.rpo_blocks[0].instructions;
   CollapseSched1UnsplitConstDoubleLoads(&neg_o1, o1_prof);
   EXPECT_EQ(neg_o1.rpo_blocks[0].instructions, orig_o1_insns);
@@ -566,18 +599,18 @@ TEST(SchedStage0AttributionTest, AttributeSched2PureReaderRegDeadNotesAlignsMove
   // `return` delay slot (moving `(REG_DEAD v1)` onto the store).
   auto make_delay_cfg = [](bool moved_to_delay_slot) {
     RtlControlFlowGraph cfg;
+    cfg.pass = moved_to_delay_slot ? RtlPassKind::kDbr : RtlPassKind::kJump2;
     RtlBasicBlock b0;
     if (moved_to_delay_slot) {
       b0.instructions = {
           "(set (reg:SI 8 t0) (mem:SI (reg:SI 4 a0))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
           "(set (reg:SI 3 v1) (plus:SI (reg:SI 5 a1) (const_int 7))) "
           "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
-          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0))) "
-          "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+          "(set (mem:SI (symbol_ref:SI (\"g_out\"))) (reg:SI 3 v1))",
           "(use (reg/i:SI 2 v0))",
-          "(sequence[(jump_insn (return))"
-          "(insn (set (mem:SI (symbol_ref:SI (\"g_out\"))) (reg:SI 3 v1)) "
-          "(expr_list:REG_DEAD (reg:SI 3 v1) (nil)))])",
+          "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+          "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0))) "
+          "(expr_list:REG_DEAD (reg:SI 3 v1) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))))])",
       };
     } else {
       b0.instructions = {
@@ -588,7 +621,7 @@ TEST(SchedStage0AttributionTest, AttributeSched2PureReaderRegDeadNotesAlignsMove
           "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0))) "
           "(expr_list:REG_DEAD (reg:SI 3 v1) (expr_list:REG_DEAD (reg:SI 8 t0) (nil)))",
           "(use (reg/i:SI 2 v0))",
-          "(return)",
+          "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
       };
     }
     b0.SyncRtlInsnsFromInstructions();
@@ -596,15 +629,40 @@ TEST(SchedStage0AttributionTest, AttributeSched2PureReaderRegDeadNotesAlignsMove
     return cfg;
   };
 
-  // Positive: `AlignStage0DelaySlotsToSched2View` slides the unpacked return
-  // delay slot ahead of `addu` to restore `Im(F_sched2)` and commits the
-  // pure-reader `(REG_DEAD (reg:SI 3 v1))` transfer onto `addu`.
-  RtlControlFlowGraph pos_cfg = make_delay_cfg(/*moved_to_delay_slot=*/true);
-  AttributeSched2PureReaderRegDeadNotes(&pos_cfg, o2_prof);
-  EXPECT_NE(pos_cfg.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 3 v1)"),
-            std::string::npos);
-  EXPECT_EQ(pos_cfg.rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SI 3 v1)"),
-            std::string::npos);
+  // Positive: Stage 1 (`InvertPass01DbrScheduleWithChoices`) exposes an
+  // alternative relocating the unpacked return delay slot (`addu v0, v1, t0`)
+  // ahead of the 2-word delay-slot-ineligible symbolic store `sw g_out, v1`
+  // with `(REG_DEAD (reg:SI 3 v1))` transferred onto the store, and
+  // post-Stage-2 attribution preserves it cleanly.
+  const RtlControlFlowGraph moved_cfg = make_delay_cfg(/*moved_to_delay_slot=*/true);
+  const StageStepOutput base_step = InvertPass01DbrScheduleWithChoices(moved_cfg, o2_prof, {});
+  ASSERT_TRUE(base_step.ok);
+  ASSERT_FALSE(base_step.choice_points.empty());
+  bool found_relocated_transfer = false;
+  for (size_t alt = 0; alt < base_step.choice_points[0].num_alternatives; ++alt) {
+    StageAssignments asgn;
+    asgn[base_step.choice_points[0].choice_id] = alt;
+    StageStepOutput s = InvertPass01DbrScheduleWithChoices(moved_cfg, o2_prof, asgn);
+    if (!s.ok) continue;
+    AttributeSched2PureReaderRegDeadNotes(&s.cfg, o2_prof);
+    bool addu_dead = false;
+    bool store_dead = false;
+    for (const std::string& insn : s.cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(plus:SI (reg:SI 3 v1) (reg:SI 8 t0))") != std::string::npos &&
+          insn.find("REG_DEAD (reg:SI 3 v1)") != std::string::npos) {
+        addu_dead = true;
+      }
+      if (insn.find("(mem:SI (symbol_ref:SI (\"g_out\")))") != std::string::npos &&
+          insn.find("REG_DEAD (reg:SI 3 v1)") != std::string::npos) {
+        store_dead = true;
+      }
+    }
+    if (store_dead && !addu_dead) {
+      found_relocated_transfer = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_relocated_transfer);
 
   // Negative: an already-`Im(F_sched2)` and `kSched1`-achievable block is untouched.
   RtlControlFlowGraph neg_cfg = make_delay_cfg(/*moved_to_delay_slot=*/false);
@@ -731,24 +789,30 @@ TEST(SchedStage0AttributionTest,
   };
 
   // Positive (`reorg.c:918-920`, `local-alloc.c:540-603, 990-1000`, `sched.c:3415-3611`):
-  // `sched2` sank store `[7]` `(mem "g") = $3` after `[9]`'s unpacked return
-  // delay-slot death of `$3` (carrying `(REG_DEAD (const_int 0))`). When Stage 0
-  // resolves `(const_int 0)` in-place onto `$3` and moves `[7]` back before the
-  // delay slot, it must strip the invalidated store-`REG_EQUIV (mem "g")` from `[2]`.
+  // `sched2` sank store `[7]` `(mem "g") = $3` after the unpacked return delay
+  // slot death of `$3` (carrying `(REG_DEAD (const_int 0))`). After Stage 1
+  // unpacks the delay slot and resolves `(const_int 0)` onto `$3`, post-Stage-2
+  // attribution must strip the invalidated store-`REG_EQUIV (mem "g")` from `[2]`.
   {
-    RtlControlFlowGraph cfg = make_cfg("g");
+    RtlControlFlowGraph cfg = InvertPass01DbrSchedule(make_cfg("g"), o2_prof);
     AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
     EXPECT_EQ(cfg.rpo_blocks[0].instructions[2].find("REG_EQUIV"), std::string::npos)
         << cfg.FormatSummary();
-    EXPECT_NE(cfg.rpo_blocks[0].instructions[9].find("REG_DEAD (reg:SI 3 v1)"), std::string::npos)
-        << cfg.FormatSummary();
+    bool found_plus_dead_v1 = false;
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(plus:SI (reg:SI 3 v1) (reg:SI 2 v0))") != std::string::npos &&
+          insn.find("REG_DEAD (reg:SI 3 v1)") != std::string::npos) {
+        found_plus_dead_v1 = true;
+      }
+    }
+    EXPECT_TRUE(found_plus_dead_v1) << cfg.FormatSummary();
   }
 
   // Negative contrast: when `[2]` carries a `REG_EQUIV` for a distinct symbol
-  // `"other"` unrelated to the moved store `[7]` to `"g"`, Stage 0 preserves
-  // `(REG_EQUIV (mem:SI (symbol_ref:SI ("other"))))` on `[2]`.
+  // `"other"` unrelated to the moved store `[7]` to `"g"`, post-Stage-2
+  // attribution preserves `(REG_EQUIV (mem:SI (symbol_ref:SI ("other"))))` on `[2]`.
   {
-    RtlControlFlowGraph cfg = make_cfg("other");
+    RtlControlFlowGraph cfg = InvertPass01DbrSchedule(make_cfg("other"), o2_prof);
     AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
     EXPECT_NE(cfg.rpo_blocks[0].instructions[2].find("REG_EQUIV"), std::string::npos)
         << cfg.FormatSummary();
@@ -977,31 +1041,44 @@ int harness_func(int* p, int k) {
   }
   stage0_like.rpo_blocks[target_blk].SyncRtlInsnsFromInstructions();
 
-  // Positive: integrated return-dest delay slot `(reg/i:SI 2 v0)` resolves
-  // `(const_int 0)` -> `(REG_DEAD (reg:SI 2 v0))`.
+  // Positive: after Stage 1 unpacks the delay slot, integrated return-dest
+  // `(reg/i:SI 2 v0)` resolves `(const_int 0)` -> `(REG_DEAD (reg:SI 2 v0))`.
   {
-    RtlControlFlowGraph pos_cfg = stage0_like;
+    RtlControlFlowGraph pos_cfg = InvertPass01DbrSchedule(stage0_like, prof);
     AttributeSched2PureReaderRegDeadNotes(&pos_cfg, prof);
-    EXPECT_NE(
-        pos_cfg.rpo_blocks[target_blk].instructions[target_idx].find("REG_DEAD (reg:SI 2 v0)"),
-        std::string::npos)
-        << pos_cfg.rpo_blocks[target_blk].instructions[target_idx];
+    bool found_dead_v0 = false;
+    for (const std::string& insn : pos_cfg.rpo_blocks[target_blk].instructions) {
+      if (insn.find("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 2 v0)))") !=
+              std::string::npos &&
+          insn.find("REG_DEAD (reg:SI 2 v0)") != std::string::npos) {
+        found_dead_v0 = true;
+      }
+    }
+    EXPECT_TRUE(found_dead_v0) << pos_cfg.FormatSummary();
   }
 
-  // Negative: stripping `/i` (making it a non-integrated RMW `(set (reg:SI 2 v0) ...)`)
-  // must NOT attach `(REG_DEAD (reg:SI 2 v0))`.
+  // Negative: on a non-integrated RMW `(set (reg:SI 2 v0) (plus a0 v0))` with
+  // no `(REG_DEAD (const_int 0))` placeholder, post-Stage-2 attribution must
+  // NOT spuriously attach `(REG_DEAD (reg:SI 2 v0))`.
   {
     RtlControlFlowGraph neg_cfg = stage0_like;
     std::string& insn_str = neg_cfg.rpo_blocks[target_blk].instructions[target_idx];
     const size_t pos = insn_str.find("(set (reg/i:SI 2 v0)");
     ASSERT_NE(pos, std::string::npos);
     insn_str.replace(pos, std::string("(set (reg/i:SI 2 v0)").size(), "(set (reg:SI 2 v0)");
+    const std::string one_zero = " (expr_list:REG_DEAD (const_int 0) (nil))";
+    if (const size_t zpos = insn_str.find(one_zero); zpos != std::string::npos) {
+      insn_str.erase(zpos, one_zero.size());
+    }
     neg_cfg.rpo_blocks[target_blk].SyncRtlInsnsFromInstructions();
+    neg_cfg = InvertPass01DbrSchedule(neg_cfg, prof);
     AttributeSched2PureReaderRegDeadNotes(&neg_cfg, prof);
-    EXPECT_EQ(
-        neg_cfg.rpo_blocks[target_blk].instructions[target_idx].find("REG_DEAD (reg:SI 2 v0)"),
-        std::string::npos)
-        << neg_cfg.rpo_blocks[target_blk].instructions[target_idx];
+    for (const std::string& insn : neg_cfg.rpo_blocks[target_blk].instructions) {
+      if (insn.find("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 2 v0)))") !=
+          std::string::npos) {
+        EXPECT_EQ(insn.find("REG_DEAD (reg:SI 2 v0)"), std::string::npos) << insn;
+      }
+    }
   }
 }
 TEST(SchedStage0AttributionTest,
@@ -1481,25 +1558,39 @@ TEST(SchedStage0AttributionTest,
   };
 
   // Positive: cross-bank `mtc1` input reload `(set (reg:SF 40 $f8) (reg:SF 5 a1))`
-  // commits `(REG_DEAD (reg:SF 62 $f30))` onto the delay slot WITHOUT injecting
-  // a spurious `(REG_DEAD (reg:SF 40 $f8))`.
+  // commits `(REG_DEAD (reg:SF 62 $f30))` onto the unpacked delay slot WITHOUT
+  // injecting a spurious `(REG_DEAD (reg:SF 40 $f8))`.
   {
-    RtlControlFlowGraph cfg = make_cfg(/*use_cross_bank_mtc1_reload=*/true);
+    RtlControlFlowGraph cfg =
+        InvertPass01DbrSchedule(make_cfg(/*use_cross_bank_mtc1_reload=*/true), o2_prof);
     AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
-    const std::string& seq_insn = cfg.rpo_blocks[0].instructions[4];
-    EXPECT_NE(seq_insn.find("REG_DEAD (reg:SF 62 $f30)"), std::string::npos) << seq_insn;
-    EXPECT_EQ(seq_insn.find("REG_DEAD (reg:SF 40 $f8)"), std::string::npos) << seq_insn;
+    bool found_f30_plus = false;
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(plus:SF (reg:SF 62 $f30) (reg:SF 40 $f8))") != std::string::npos) {
+        found_f30_plus = true;
+        EXPECT_NE(insn.find("REG_DEAD (reg:SF 62 $f30)"), std::string::npos) << insn;
+        EXPECT_EQ(insn.find("REG_DEAD (reg:SF 40 $f8)"), std::string::npos) << insn;
+      }
+    }
+    EXPECT_TRUE(found_f30_plus) << cfg.FormatSummary();
   }
 
   // Negative: a direct memory load `(set (reg:SF 40 $f8) (mem/u:SF (reg:SI 5 a1)))`
   // is NOT a cross-bank `mtc1` input reload, so `(REG_DEAD (reg:SF 40 $f8))`
-  // MUST be restored onto the delay slot alongside `(REG_DEAD (reg:SF 62 $f30))`.
+  // MUST be restored onto the unpacked delay slot alongside `(REG_DEAD (reg:SF 62 $f30))`.
   {
-    RtlControlFlowGraph cfg = make_cfg(/*use_cross_bank_mtc1_reload=*/false);
+    RtlControlFlowGraph cfg =
+        InvertPass01DbrSchedule(make_cfg(/*use_cross_bank_mtc1_reload=*/false), o2_prof);
     AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
-    const std::string& seq_insn = cfg.rpo_blocks[0].instructions[4];
-    EXPECT_NE(seq_insn.find("REG_DEAD (reg:SF 62 $f30)"), std::string::npos) << seq_insn;
-    EXPECT_NE(seq_insn.find("REG_DEAD (reg:SF 40 $f8)"), std::string::npos) << seq_insn;
+    bool found_f30_plus = false;
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(plus:SF (reg:SF 62 $f30) (reg:SF 40 $f8))") != std::string::npos) {
+        found_f30_plus = true;
+        EXPECT_NE(insn.find("REG_DEAD (reg:SF 62 $f30)"), std::string::npos) << insn;
+        EXPECT_NE(insn.find("REG_DEAD (reg:SF 40 $f8)"), std::string::npos) << insn;
+      }
+    }
+    EXPECT_TRUE(found_f30_plus) << cfg.FormatSummary();
   }
 }
 TEST(SchedStage0AttributionTest,
@@ -1537,43 +1628,39 @@ TEST(SchedStage0AttributionTest,
     return cfg;
   };
 
-  // Positive (`jump.c:434-465` + `sched.c:1730-1733`): when `jump2` deleted the
-  // redundant pre-call `(set a0 s0)` copy (leaving `(set s0 a0)` without
-  // `(REG_DEAD a0)`), `AttributeSched2PureReaderRegDeadNotes` synthesizes the
-  // copy only in its temporary view so post-call RMW `(REG_DEAD $f20)` is
-  // attributed without leaking the synthetic copy or a spurious `(REG_DEAD a0)`
-  // back into `cfg.rpo_blocks[0]`.
+  // Positive (`jump.c:434-465` + `sched.c:1730-1733`): Stage 2
+  // (`InvertPass02Jump2CrossJump`) restores the `jump2`-deleted pre-call
+  // `(set a0 s0)` copy, enabling post-Stage-2 `AttributeSched2PureReaderRegDeadNotes`
+  // to attribute post-call RMW `(REG_DEAD $f20)` on `plus:SF`.
   {
-    RtlControlFlowGraph pos_cfg = make_cfg(/*clobber_a0_before_call=*/false);
-    const size_t orig_len = pos_cfg.rpo_blocks[0].instructions.size();
+    RtlControlFlowGraph pos_cfg =
+        InvertPass02Jump2CrossJump(make_cfg(/*clobber_a0_before_call=*/false), o2_prof);
     AttributeSched2PureReaderRegDeadNotes(&pos_cfg, o2_prof);
-    ASSERT_EQ(pos_cfg.rpo_blocks[0].instructions.size(), orig_len);
-    EXPECT_EQ(pos_cfg.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 4 a0)"),
-              std::string::npos)
-        << pos_cfg.rpo_blocks[0].instructions[0];
-    EXPECT_NE(pos_cfg.rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SF 52 $f20)"),
-              std::string::npos)
-        << pos_cfg.rpo_blocks[0].instructions[4];
+    bool found_f20_dead = false;
+    for (const std::string& insn : pos_cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(plus:SF (reg:SF 52 $f20) (reg:SF 54 $f22))") != std::string::npos &&
+          insn.find("REG_DEAD (reg:SF 52 $f20)") != std::string::npos) {
+        found_f20_dead = true;
+      }
+    }
+    EXPECT_TRUE(found_f20_dead) << pos_cfg.FormatSummary();
   }
 
   // Negative: when `$a0` is overwritten by `(set a0 99)` before the call,
-  // `SynthesizeB0Jump2DeletedPreCallArgCopiesInDelayView` does not synthesize
-  // a redundant copy and never mutates the instruction count.
+  // Stage 2 does not restore a redundant `(set a0 s0)` copy and post-Stage-2
+  // attribution preserves instruction count.
   {
-    RtlControlFlowGraph neg_cfg = make_cfg(/*clobber_a0_before_call=*/true);
+    RtlControlFlowGraph neg_cfg =
+        InvertPass02Jump2CrossJump(make_cfg(/*clobber_a0_before_call=*/true), o2_prof);
     const size_t orig_len = neg_cfg.rpo_blocks[0].instructions.size();
     AttributeSched2PureReaderRegDeadNotes(&neg_cfg, o2_prof);
     EXPECT_EQ(neg_cfg.rpo_blocks[0].instructions.size(), orig_len);
-    EXPECT_EQ(neg_cfg.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 4 a0)"),
-              std::string::npos);
   }
 
-  // Positive 2 (delay-slot lower-arg ordering): when `$a1` and `$a2` are saved
-  // to callee-saved GPRs before `sw $31` and `$a0 = 1` sits in the `jal` delay
-  // slot (after `sw $31`), the synthesized single-cycle GPR->GPR copies must
-  // stay after `$a0 = 1` in ascending arg order (`$a1`, `$a2`) so Stage 0
-  // attributes `(REG_DEAD s0)` on the post-call `and` RMW without leaking
-  // synthetic copies or `(REG_DEAD a1)`/`(REG_DEAD a2)`.
+  // Positive 2 (delay-slot lower-arg ordering): after Stage 1 unpacks the
+  // call/branch delay slots and Stage 2 restores the `jump2`-deleted pre-call
+  // arg copies (`$a1`, `$a2`), post-Stage-2 `AttributeSched2PureReaderRegDeadNotes`
+  // attributes `(REG_DEAD s0)` on the post-call `and` RMW.
   {
     const CompilationProfile mips2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
     RtlControlFlowGraph cfg;
@@ -1607,6 +1694,8 @@ TEST(SchedStage0AttributionTest,
         "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))) ] )");
     RtlBasicBlock& b1 = cfg.rpo_blocks[1];
     b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
     b1.AddPatternOnly("(set (reg:SI 4 a0) (reg:SI 18 s2))");
     b1.AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 2 v0))");
     b1.AddPatternOnly(
@@ -1617,14 +1706,18 @@ TEST(SchedStage0AttributionTest,
     b1.AddPatternOnly("(set (reg:SI 17 s1) (mem:SI (plus:SI (reg/f:SI 29 sp) (const_int 20))))");
     b1.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg/f:SI 29 sp) (const_int 16))))");
     b1.AddPatternOnly("(set (reg/f:SI 29 sp) (plus:SI (reg/f:SI 29 sp) (const_int 32)))");
-    b1.AddPatternOnly("(return)");
-    const size_t orig_len = blk.instructions.size();
-    AttributeSched2PureReaderRegDeadNotes(&cfg, mips2_prof);
-    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), orig_len);
-    EXPECT_EQ(cfg.rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SI 5 a1)"), std::string::npos);
-    EXPECT_EQ(cfg.rpo_blocks[0].instructions[6].find("REG_DEAD (reg:SI 6 a2)"), std::string::npos);
-    EXPECT_NE(cfg.rpo_blocks[0].instructions[9].find("REG_DEAD (reg:SI 16 s0)"), std::string::npos)
-        << cfg.rpo_blocks[0].instructions[9];
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    RtlControlFlowGraph lifted =
+        InvertPass02Jump2CrossJump(InvertPass01DbrSchedule(cfg, mips2_prof), mips2_prof);
+    AttributeSched2PureReaderRegDeadNotes(&lifted, mips2_prof);
+    bool found_and_dead_s0 = false;
+    for (const std::string& insn : lifted.rpo_blocks[0].instructions) {
+      if (insn.find("(and:SI (reg:SI 16 s0) (const_int 2))") != std::string::npos &&
+          insn.find("REG_DEAD (reg:SI 16 s0)") != std::string::npos) {
+        found_and_dead_s0 = true;
+      }
+    }
+    EXPECT_TRUE(found_and_dead_s0) << lifted.FormatSummary();
   }
 }
 TEST(SchedStage0AttributionTest, AttributeSched2ErasedMemAliasFlagsPositiveAndNegative) {
@@ -1670,9 +1763,9 @@ int SynthAliasSched(const struct Rec* r, int* out, int sel) {
     const FunctionCompilationTrace trace =
         hooks.TraceForwardCompilation(kSrc, "SynthAliasSched", o2_prof.c_flags);
     const CompilationProfile& prof = trace.stage0_input.profile;
-    const auto dbr_it = trace.pass_snapshots.find(RtlPassKind::kDbr);
-    ASSERT_NE(dbr_it, trace.pass_snapshots.end());
-    ASSERT_FALSE(dbr_it->second.rpo_blocks.empty());
+    const auto s2_it = trace.pass_snapshots.find(RtlPassKind::kSched2);
+    ASSERT_NE(s2_it, trace.pass_snapshots.end());
+    ASSERT_FALSE(s2_it->second.rpo_blocks.empty());
 
     auto strip_alias_flags = [](std::string s) {
       for (const char* tok : {"mem/s/u:", "mem/u:", "mem/s:"}) {
@@ -1684,7 +1777,7 @@ int SynthAliasSched(const struct Rec* r, int* out, int sel) {
       return s;
     };
 
-    RtlControlFlowGraph cfg = dbr_it->second;
+    RtlControlFlowGraph cfg = s2_it->second;
     for (RtlBasicBlock& blk : cfg.rpo_blocks) {
       for (std::string& line : blk.instructions) {
         line = strip_alias_flags(std::move(line));
@@ -1922,9 +2015,9 @@ int SynthDerivedStruct(const struct Rec* r, int k, int idx, int j) {
   const FunctionCompilationTrace trace =
       hooks.TraceForwardCompilation(kSrc, "SynthDerivedStruct", o2_prof.c_flags);
   const CompilationProfile& prof = trace.stage0_input.profile;
-  const auto dbr_it = trace.pass_snapshots.find(RtlPassKind::kDbr);
-  ASSERT_NE(dbr_it, trace.pass_snapshots.end());
-  ASSERT_FALSE(dbr_it->second.rpo_blocks.empty());
+  const auto s2_it = trace.pass_snapshots.find(RtlPassKind::kSched2);
+  ASSERT_NE(s2_it, trace.pass_snapshots.end());
+  ASSERT_FALSE(s2_it->second.rpo_blocks.empty());
 
   auto strip_alias_flags = [](std::string s) {
     for (const char* tok : {"mem/s/u:", "mem/u:", "mem/s:"}) {
@@ -1936,7 +2029,7 @@ int SynthDerivedStruct(const struct Rec* r, int k, int idx, int j) {
     return s;
   };
 
-  RtlControlFlowGraph base_cfg = dbr_it->second;
+  RtlControlFlowGraph base_cfg = s2_it->second;
   for (RtlBasicBlock& blk : base_cfg.rpo_blocks) {
     for (std::string& line : blk.instructions) line = strip_alias_flags(std::move(line));
     blk.SyncRtlInsnsFromInstructions();
@@ -2072,9 +2165,9 @@ int SynthCrossBlockRo(const struct Rec* r, int* out, int sel) {
   const FunctionCompilationTrace trace =
       hooks.TraceForwardCompilation(kSrc, "SynthCrossBlockRo", o2_prof.c_flags);
   const CompilationProfile& prof = trace.stage0_input.profile;
-  const auto dbr_it = trace.pass_snapshots.find(RtlPassKind::kDbr);
-  ASSERT_NE(dbr_it, trace.pass_snapshots.end());
-  ASSERT_GE(dbr_it->second.rpo_blocks.size(), 2u);
+  const auto s2_it = trace.pass_snapshots.find(RtlPassKind::kSched2);
+  ASSERT_NE(s2_it, trace.pass_snapshots.end());
+  ASSERT_GE(s2_it->second.rpo_blocks.size(), 2u);
 
   auto strip_alias_flags = [](std::string s) {
     for (const char* tok : {"mem/s/u:", "mem/u:", "mem/s:"}) {
@@ -2086,7 +2179,7 @@ int SynthCrossBlockRo(const struct Rec* r, int* out, int sel) {
     return s;
   };
 
-  RtlControlFlowGraph base_cfg = dbr_it->second;
+  RtlControlFlowGraph base_cfg = s2_it->second;
   for (RtlBasicBlock& blk : base_cfg.rpo_blocks) {
     for (std::string& line : blk.instructions) line = strip_alias_flags(std::move(line));
     blk.SyncRtlInsnsFromInstructions();
@@ -2342,11 +2435,11 @@ int SynthSunkSpillAlias(const struct Pair* p, int* dst, int a, int b) {
     FunctionHooks hooks(&ctx);
     const FunctionCompilationTrace trace =
         hooks.TraceForwardCompilation(kSrc, "SynthSunkSpillAlias", o2_prof.c_flags);
-    const auto dbr_it = trace.pass_snapshots.find(RtlPassKind::kDbr);
-    ASSERT_NE(dbr_it, trace.pass_snapshots.end());
-    ASSERT_FALSE(dbr_it->second.rpo_blocks.empty());
+    const auto s2_it = trace.pass_snapshots.find(RtlPassKind::kSched2);
+    ASSERT_NE(s2_it, trace.pass_snapshots.end());
+    ASSERT_FALSE(s2_it->second.rpo_blocks.empty());
 
-    RtlControlFlowGraph base_cfg = dbr_it->second;
+    RtlControlFlowGraph base_cfg = s2_it->second;
     for (RtlBasicBlock& blk : base_cfg.rpo_blocks) {
       for (std::string& line : blk.instructions) {
         line = strip_alias_flags(std::move(line));
@@ -2409,11 +2502,11 @@ int SynthFpLocalOnly(const int* p, int a, int b) {
     FunctionHooks hooks(&ctx);
     const FunctionCompilationTrace trace =
         hooks.TraceForwardCompilation(kFpLocalOnly, "SynthFpLocalOnly", o2_fp_prof.c_flags);
-    const auto dbr_it = trace.pass_snapshots.find(RtlPassKind::kDbr);
-    ASSERT_NE(dbr_it, trace.pass_snapshots.end());
-    EXPECT_TRUE(dbr_it->second.sideband.frame_pointer_needed);
+    const auto s2_it = trace.pass_snapshots.find(RtlPassKind::kSched2);
+    ASSERT_NE(s2_it, trace.pass_snapshots.end());
+    EXPECT_TRUE(s2_it->second.sideband.frame_pointer_needed);
 
-    RtlControlFlowGraph fp_cfg = dbr_it->second;
+    RtlControlFlowGraph fp_cfg = s2_it->second;
     for (RtlBasicBlock& blk : fp_cfg.rpo_blocks) {
       for (std::string& line : blk.instructions) {
         line = strip_alias_flags(std::move(line));
@@ -3798,28 +3891,26 @@ TEST(SchedStage0AttributionTest,
     return cfg;
   };
 
-  // Positive: with `l.d $f12, 16($4)` hoisted ahead of `subu $sp; addu $13; s.d $f22, -40($13)`
-  // in a block ending in an annulled `beql` `kSequence`, Stage 0 attributes `/u`
-  // onto the hoisted load while keeping the annulled tail `kSequence` intact.
+  // Positive: after Stage 1 unpacks the annulled `beql` `kSequence`, post-Stage-2
+  // `AttributeSched2ErasedMemAliasFlags` attributes `/u` onto the hoisted load
+  // `l.d $f12, 16($4)` ahead of `subu $sp; addu $13; s.d $f22, -40($13)`.
   {
-    RtlControlFlowGraph pos = build_cfg(/*hoist_load_before_save=*/true);
+    RtlControlFlowGraph pos =
+        InvertPass01DbrSchedule(build_cfg(/*hoist_load_before_save=*/true), o2_prof);
     const bool changed = AttributeSched2ErasedMemAliasFlags(&pos, o2_prof);
     EXPECT_TRUE(changed);
     EXPECT_NE(pos.rpo_blocks[0].instructions[1].find("/u:DF"), std::string::npos)
         << pos.rpo_blocks[0].instructions[1];
-    EXPECT_EQ(pos.rpo_blocks[0].instructions.back().rfind("(sequence [(jump_insn/u/s", 0), 0u)
-        << pos.rpo_blocks[0].instructions.back();
   }
 
   // Negative: when `l.d $f12, 16($4)` remains after the prologue save (no `/u`
-  // needed to achieve `kSched2`), Stage 0 must NOT spuriously attach `/u`.
+  // needed to achieve `kSched2`), post-Stage-2 attribution must NOT attach `/u`.
   {
-    RtlControlFlowGraph neg = build_cfg(/*hoist_load_before_save=*/false);
+    RtlControlFlowGraph neg =
+        InvertPass01DbrSchedule(build_cfg(/*hoist_load_before_save=*/false), o2_prof);
     AttributeSched2ErasedMemAliasFlags(&neg, o2_prof);
     EXPECT_EQ(neg.rpo_blocks[0].instructions[4].find("/u"), std::string::npos)
         << neg.rpo_blocks[0].instructions[4];
-    EXPECT_EQ(neg.rpo_blocks[0].instructions.back().rfind("(sequence [(jump_insn/u/s", 0), 0u)
-        << neg.rpo_blocks[0].instructions.back();
   }
 }
 
@@ -5486,6 +5577,9 @@ TEST(SchedStage0AttributionTest, AttributeSched2SubwordZeroExtendAndiPositiveAnd
     b0.SyncRtlInsnsFromInstructions();
 
     cfg.rpo_blocks = {std::move(b0)};
+    if (with_call_seq) {
+      cfg = InvertPass01DbrSchedule(cfg, prof);
+    }
     AttributeSched2PureReaderRegDeadNotes(&cfg, prof);
     return cfg.FormatSummary();
   };
@@ -6241,21 +6335,40 @@ TEST(SchedStage0AttributionTest,
     return cfg;
   };
 
-  // Positive: `sw 0(a0); lw 4(a0)` refutes non-volatile `H0`, proves `a0` is
-  // `mem/v` in `b0`, and propagates `mem/v` to `b1`'s `sw 8(a0)`.
-  RtlControlFlowGraph pos = make_cfg(/*store_before_load=*/true);
-  EXPECT_TRUE(AttributeSched2ErasedMemAliasFlags(&pos, o2_prof)) << pos.FormatSummary();
-  EXPECT_NE(pos.rpo_blocks[0].instructions[2].find("mem/v:SI"), std::string::npos)
-      << pos.FormatSummary();
-  EXPECT_NE(pos.rpo_blocks[0].instructions[3].find("mem/v:SI"), std::string::npos)
-      << pos.FormatSummary();
-  EXPECT_NE(pos.rpo_blocks[1].instructions[0].find("mem/v:SI"), std::string::npos)
-      << pos.FormatSummary();
+  // Positive: `sw 0(a0); lw 4(a0)` refutes non-volatile `H0` (`alt = 0`), while
+  // Stage 0 `ApplyStage0VolatileBaseChoices` emits a `/v` `ChoicePoint` for
+  // `$a0` whose `alt = 1` marks `mem/v` across both `b0` and `b1` and restores
+  // `kSched2` replay achievability.
+  RtlControlFlowGraph pos_base = make_cfg(/*store_before_load=*/true);
+  EXPECT_FALSE(AttributeSched2ErasedMemAliasFlags(&pos_base, o2_prof)) << pos_base.FormatSummary();
+  std::vector<ChoicePoint> pos_choices;
+  ApplyStage0VolatileBaseChoices(&pos_base, o2_prof, {}, &pos_choices);
+  ASSERT_EQ(pos_choices.size(), 1u);
+  EXPECT_EQ(pos_choices[0].stage, PipelineStage::kStage0FinalAndGas);
+  EXPECT_EQ(pos_choices[0].num_alternatives, 2u);
+  EXPECT_EQ(pos_choices[0].scope.block_indices, (absl::btree_set<size_t>{0, 1}));
 
-  // Negative: `lw 4(a0); sw 0(a0)` is achievable under non-volatile `H0`, so
-  // `mem/v` must NOT be attributed in `b0` or `b1`.
+  RtlControlFlowGraph pos_vol = make_cfg(/*store_before_load=*/true);
+  StageAssignments vol_asgn;
+  vol_asgn[pos_choices[0].choice_id] = 1;
+  ApplyStage0VolatileBaseChoices(&pos_vol, o2_prof, vol_asgn, nullptr);
+  EXPECT_NE(pos_vol.rpo_blocks[0].instructions[2].find("mem/v:SI"), std::string::npos)
+      << pos_vol.FormatSummary();
+  EXPECT_NE(pos_vol.rpo_blocks[0].instructions[3].find("mem/v:SI"), std::string::npos)
+      << pos_vol.FormatSummary();
+  EXPECT_NE(pos_vol.rpo_blocks[1].instructions[0].find("mem/v:SI"), std::string::npos)
+      << pos_vol.FormatSummary();
+  const RtlControlFlowGraph replayed_h0 = RunScheduleInsns(pos_base, o2_prof, Phase::kSched2);
+  EXPECT_FALSE(replayed_h0.rpo_blocks[0].instructions == pos_base.rpo_blocks[0].instructions);
+  const RtlControlFlowGraph replayed_h1 = RunScheduleInsns(pos_vol, o2_prof, Phase::kSched2);
+  EXPECT_EQ(replayed_h1.rpo_blocks[0].instructions, pos_vol.rpo_blocks[0].instructions);
+
+  // Negative: `lw 4(a0); sw 0(a0)` is already achievable under non-volatile
+  // `H0` (`alt = 0`), so `mem/v` is not needed in `b0` or `b1`.
   RtlControlFlowGraph neg = make_cfg(/*store_before_load=*/false);
   EXPECT_FALSE(AttributeSched2ErasedMemAliasFlags(&neg, o2_prof)) << neg.FormatSummary();
+  const RtlControlFlowGraph replayed_neg = RunScheduleInsns(neg, o2_prof, Phase::kSched2);
+  EXPECT_EQ(replayed_neg.rpo_blocks[0].instructions, neg.rpo_blocks[0].instructions);
   EXPECT_EQ(neg.rpo_blocks[0].instructions[2].find("mem/v:SI"), std::string::npos)
       << neg.FormatSummary();
   EXPECT_EQ(neg.rpo_blocks[0].instructions[3].find("mem/v:SI"), std::string::npos)
@@ -6500,14 +6613,28 @@ TEST(SchedStage0AttributionTest, DelaySlotMemBaseExcludedFromMmioVolatileAttribu
     return cfg;
   };
 
+  auto apply_vol_alt1 = [](RtlControlFlowGraph* cfg, const CompilationProfile& prof,
+                           std::vector<ChoicePoint>* choices_out) {
+    choices_out->clear();
+    ApplyStage0VolatileBaseChoices(cfg, prof, {}, choices_out);
+    if (!choices_out->empty()) {
+      StageAssignments asgn;
+      asgn[(*choices_out)[0].choice_id] = 1;
+      ApplyStage0VolatileBaseChoices(cfg, prof, asgn, nullptr);
+    }
+  };
   {
     RtlControlFlowGraph pos = build_cfg(SlotMode::kNone);
-    EXPECT_TRUE(AttributeSched2ErasedMemAliasFlags(&pos, o2_prof)) << pos.FormatSummary();
+    std::vector<ChoicePoint> choices;
+    apply_vol_alt1(&pos, o2_prof, &choices);
+    EXPECT_EQ(choices.size(), 1u);
     EXPECT_NE(pos.FormatSummary().find("mem/v:SI"), std::string::npos) << pos.FormatSummary();
   }
   {
     RtlControlFlowGraph neg = build_cfg(SlotMode::kNonAnnulledStore);
-    EXPECT_FALSE(AttributeSched2ErasedMemAliasFlags(&neg, o2_prof)) << neg.FormatSummary();
+    std::vector<ChoicePoint> choices;
+    apply_vol_alt1(&neg, o2_prof, &choices);
+    EXPECT_TRUE(choices.empty()) << neg.FormatSummary();
     EXPECT_EQ(neg.FormatSummary().find("mem/v:SI"), std::string::npos) << neg.FormatSummary();
   }
   {
@@ -6515,7 +6642,9 @@ TEST(SchedStage0AttributionTest, DelaySlotMemBaseExcludedFromMmioVolatileAttribu
     // 2961-2969`) delay slots CAN hold a volatile store, so `$a0` is NOT
     // excluded.
     RtlControlFlowGraph annulled = build_cfg(SlotMode::kAnnulledOptimizeSkipStore);
-    EXPECT_TRUE(AttributeSched2ErasedMemAliasFlags(&annulled, o2_prof)) << annulled.FormatSummary();
+    std::vector<ChoicePoint> choices;
+    apply_vol_alt1(&annulled, o2_prof, &choices);
+    EXPECT_EQ(choices.size(), 1u);
     EXPECT_NE(annulled.FormatSummary().find("mem/v:SI"), std::string::npos)
         << annulled.FormatSummary();
   }
@@ -6525,8 +6654,9 @@ TEST(SchedStage0AttributionTest, DelaySlotMemBaseExcludedFromMmioVolatileAttribu
     const CompilationProfile o2_wao1{.optimize_level = 2,
                                      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-O1"}};
     RtlControlFlowGraph gas_reordered = build_cfg(SlotMode::kNonAnnulledStore);
-    EXPECT_TRUE(AttributeSched2ErasedMemAliasFlags(&gas_reordered, o2_wao1))
-        << gas_reordered.FormatSummary();
+    std::vector<ChoicePoint> choices;
+    apply_vol_alt1(&gas_reordered, o2_wao1, &choices);
+    EXPECT_EQ(choices.size(), 1u);
     EXPECT_NE(gas_reordered.FormatSummary().find("mem/v:SI"), std::string::npos)
         << gas_reordered.FormatSummary();
   }
@@ -6585,13 +6715,28 @@ TEST(SchedStage0AttributionTest,
     return cfg;
   };
 
+  // Non-volatile `/u`/`/s` cannot solve `sw 0($a0); lw 4($a0)`; Stage 0 `/v`
+  // `ChoicePoint` `alt = 1` marks `mem/v` on `$a0` and restores exact `kSched2`
+  // replay achievability.
   RtlControlFlowGraph pos = build_cfg(/*non_vol_solves_s2=*/false);
-  EXPECT_TRUE(AttributeSched2ErasedMemAliasFlags(&pos, o2_prof)) << pos.FormatSummary();
+  EXPECT_FALSE(AttributeSched2ErasedMemAliasFlags(&pos, o2_prof)) << pos.FormatSummary();
+  std::vector<ChoicePoint> pos_choices;
+  ApplyStage0VolatileBaseChoices(&pos, o2_prof, {}, &pos_choices);
+  ASSERT_EQ(pos_choices.size(), 1u);
+  StageAssignments pos_asgn;
+  pos_asgn[pos_choices[0].choice_id] = 1;
+  ApplyStage0VolatileBaseChoices(&pos, o2_prof, pos_asgn, nullptr);
   EXPECT_NE(pos.FormatSummary().find("mem/v:SI"), std::string::npos) << pos.FormatSummary();
+  const RtlControlFlowGraph pos_replayed = RunScheduleInsns(pos, o2_prof, Phase::kSched2);
+  EXPECT_EQ(pos_replayed.rpo_blocks[0].instructions, pos.rpo_blocks[0].instructions);
 
+  // Non-volatile `/u` solves `non_vol_solves_s2 = true` at `alt = 0` without
+  // needing `mem/v`.
   RtlControlFlowGraph neg = build_cfg(/*non_vol_solves_s2=*/true);
   AttributeSched2ErasedMemAliasFlags(&neg, o2_prof);
   EXPECT_EQ(neg.FormatSummary().find("mem/v:SI"), std::string::npos) << neg.FormatSummary();
+  const RtlControlFlowGraph neg_replayed = RunScheduleInsns(neg, o2_prof, Phase::kSched2);
+  EXPECT_EQ(neg_replayed.rpo_blocks[0].instructions, neg.rpo_blocks[0].instructions);
 
   // Multi-group non-monotonic negative (`sched.c:807-882`): `non_vol_all`
   // (`/s` on `$a1` + `/u` on `$a0`) FAILS `kSched2` because `/s` decouples
@@ -10057,14 +10202,16 @@ TEST(SchedStage0AttributionTest,
   }
 
   // Part 2 (`reorg.c:2800-2960`, `optabs.c:2487-2523`): a return delay slot
-  // disjoint from an invisible `(clobber (reg:DI 10 t2)) (REG_LIBCALL)` commutes
-  // past it in `Stage0DelaySlotCanCommutePast` + `AlignStage0DelaySlotsToSched2View`,
-  // enabling `(REG_DEAD (reg:SI 3 v1))` transfer onto `addu` (positive); a
-  // clobber overlapping `v1` (`(clobber (reg:DI 2 v0))`) blocks commuting
-  // past the clobber (negative).
+  // (`addu v0, v1, t0`) disjoint from an invisible `(clobber (reg:DI 10 t2))
+  // (REG_LIBCALL)` commutes past it and the 2-word symbolic store in Stage 1
+  // (`InvertPass01DbrScheduleWithChoices`), exposing an alternative
+  // transferring `(REG_DEAD (reg:SI 3 v1))` onto `sw g_out, v1` (positive);
+  // a clobber overlapping `v0:v1` (`(clobber (reg:DI 2 v0))`) blocks commuting
+  // past the clobber across all alternatives (negative).
   const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2"}};
-  auto run_clobber_slot_case = [&](bool clobber_overlaps_slot_reg) {
+  auto can_commute_and_transfer_v1 = [&](bool clobber_overlaps_slot_reg) {
     RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
     RtlBasicBlock b0;
     const std::string clob = clobber_overlaps_slot_reg
                                  ? "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"
@@ -10073,28 +10220,38 @@ TEST(SchedStage0AttributionTest,
         "(set (reg:SI 8 t0) (mem:SI (reg:SI 4 a0))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
         "(set (reg:SI 3 v1) (plus:SI (reg:SI 5 a1) (const_int 7))) "
         "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
-        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0))) "
-        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+        "(set (mem:SI (symbol_ref:SI (\"g_out\"))) (reg:SI 3 v1))",
         clob,
+        "(set (mem:SI (symbol_ref:SI (\"g_out2\"))) (reg:SI 6 a2)) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
         "(use (reg/i:SI 2 v0))",
-        "(sequence[(jump_insn (return))"
-        "(insn (set (mem:SI (symbol_ref:SI (\"g_out\"))) (reg:SI 3 v1)) "
-        "(expr_list:REG_DEAD (reg:SI 3 v1) (nil)))])",
+        "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0))) "
+        "(expr_list:REG_DEAD (reg:SI 3 v1) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))))])",
     };
     b0.SyncRtlInsnsFromInstructions();
     cfg.rpo_blocks = {std::move(b0)};
-    AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
-    return cfg.rpo_blocks[0].instructions[2];
+    const StageStepOutput base = InvertPass01DbrScheduleWithChoices(cfg, o2_prof, {});
+    const size_t num_alts =
+        base.choice_points.empty() ? 1u : base.choice_points[0].num_alternatives;
+    for (size_t alt = 0; alt < num_alts; ++alt) {
+      StageAssignments asgn;
+      if (!base.choice_points.empty()) asgn[base.choice_points[0].choice_id] = alt;
+      StageStepOutput s = InvertPass01DbrScheduleWithChoices(cfg, o2_prof, asgn);
+      if (!s.ok) continue;
+      AttributeSched2PureReaderRegDeadNotes(&s.cfg, o2_prof);
+      for (const std::string& insn : s.cfg.rpo_blocks[0].instructions) {
+        if (insn.find("(mem:SI (symbol_ref:SI (\"g_out\")))") != std::string::npos &&
+            insn.find("REG_DEAD (reg:SI 3 v1)") != std::string::npos) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
 
-  {
-    const std::string pos_clob = run_clobber_slot_case(/*clobber_overlaps_slot_reg=*/false);
-    EXPECT_NE(pos_clob.find("REG_DEAD (reg:SI 3 v1)"), std::string::npos) << pos_clob;
-  }
-  {
-    const std::string neg_clob = run_clobber_slot_case(/*clobber_overlaps_slot_reg=*/true);
-    EXPECT_EQ(neg_clob.find("REG_DEAD (reg:SI 3 v1)"), std::string::npos) << neg_clob;
-  }
+  EXPECT_TRUE(can_commute_and_transfer_v1(/*clobber_overlaps_slot_reg=*/false));
+  EXPECT_FALSE(can_commute_and_transfer_v1(/*clobber_overlaps_slot_reg=*/true));
 }
 
 TEST(SchedStage0AttributionTest,
@@ -10169,9 +10326,7 @@ TEST(SchedStage0AttributionTest,
     b1.instructions.push_back(
         "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 8))) (reg:DF 32 $f0))");
     if (slot_also_transfers_concrete_dead) {
-      b1.instructions.push_back(
-          "(set (mem:DF (reg:SI 17 s1)) (reg:DF 38 $f6)) "
-          "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))");
+      b1.instructions.push_back("(set (mem:DF (symbol_ref:SI (\"g_s1\"))) (reg:DF 38 $f6))");
       b1.instructions.push_back(
           "(sequence[(jump_insn (set (pc) (label_ref L2)))"
           "(insn (set (reg:DF 36 $f4) (plus:DF (reg:DF 38 $f6) (reg:DF 32 $f0))) "
@@ -10201,63 +10356,91 @@ TEST(SchedStage0AttributionTest,
     b2.SyncRtlInsnsFromInstructions();
 
     cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
-    AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
-    return cfg.rpo_blocks[1];
+    // Select the Stage 1 alternative that relocates the unpacked delay slot
+    // before `(set (mem:DF [sp+8]) $f0)` and transfers `REG_DEAD` onto the store
+    // (the exact placement selected via `PipelineSolver` backtracking).
+    const StageStepOutput base = InvertPass01DbrScheduleWithChoices(cfg, o2_prof, {});
+    RtlControlFlowGraph chosen = base.cfg;
+    for (const ChoicePoint& cp : base.choice_points) {
+      for (size_t alt = 0; alt < cp.num_alternatives; ++alt) {
+        StageAssignments asgn;
+        asgn[cp.choice_id] = alt;
+        const StageStepOutput s = InvertPass01DbrScheduleWithChoices(cfg, o2_prof, asgn);
+        if (!s.ok || s.cfg.rpo_blocks.size() <= 1) continue;
+        bool store_has_f0_dead = false;
+        bool s1_has_f6_dead = !slot_also_transfers_concrete_dead;
+        for (const std::string& insn : s.cfg.rpo_blocks[1].instructions) {
+          if (insn.find("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 8))) (reg:DF 32 $f0))") !=
+                  std::string::npos &&
+              insn.find("REG_DEAD (reg:DF 32 $f0)") != std::string::npos) {
+            store_has_f0_dead = true;
+          }
+          if (slot_also_transfers_concrete_dead &&
+              insn.find("(mem:DF (symbol_ref:SI (\"g_s1\")))") != std::string::npos &&
+              insn.find("REG_DEAD (reg:DF 38 $f6)") != std::string::npos) {
+            s1_has_f6_dead = true;
+          }
+        }
+        if ((store_has_f0_dead || f0_live_in_succ) && s1_has_f6_dead) {
+          chosen = s.cfg;
+          if (store_has_f0_dead) break;
+        }
+      }
+    }
+    AttributeSched2PureReaderRegDeadNotes(&chosen, o2_prof);
+    return chosen.rpo_blocks[1];
   };
 
-  // Positive 1: recovers `(REG_EQUIV (mem:DF [fp+8]))` on `init` while preserving
-  // `(nil)` on `store` and `(REG_DEAD (const_int 0))` on the delay slot.
+  auto find_insn = [](const RtlBasicBlock& blk, std::string_view needle) -> std::string {
+    for (const std::string& insn : blk.instructions) {
+      if (insn.find(needle) != std::string::npos) return insn;
+    }
+    return {};
+  };
+
+  // Positive 1: after Stage 1 unpacks the delay slot and resolves `(const_int 0)`
+  // onto `$f0`, post-Stage-2 attribution recovers `(REG_EQUIV (mem:DF [fp+8]))`
+  // on `init` (`$f0 = $f0 + $f4`).
   {
     const RtlBasicBlock pos = run_case(/*init_already_has_equiv=*/false, /*f0_live_in_succ=*/false,
                                        /*slot_also_transfers_concrete_dead=*/false);
-    EXPECT_NE(
-        pos.instructions[7].find("REG_EQUIV (mem:DF (plus:SI (reg:SI 30 $fp) (const_int 8)))"),
-        std::string::npos)
-        << pos.instructions[7];
-    EXPECT_EQ(pos.instructions[12].find("REG_DEAD"), std::string::npos) << pos.instructions[12];
-    EXPECT_NE(pos.instructions[13].find("REG_DEAD (const_int 0)"), std::string::npos)
-        << pos.instructions[13];
+    const std::string init = find_insn(pos, "(plus:DF (reg:DF 32 $f0) (reg:DF 36 $f4))");
+    EXPECT_NE(init.find("REG_EQUIV (mem:DF (plus:SI (reg:SI 30 $fp) (const_int 8)))"),
+              std::string::npos)
+        << init;
   }
-  // Positive 2: when the delay slot also transfers a concrete `(REG_DEAD $f6)`
-  // (forcing `CommitStage0AttributedNotesToBlock` to commit the delay slot),
-  // `.12.dbr` transfers `(REG_DEAD $f6)` onto `(mem:DF s1)`, restores the
-  // view-only stripped `(REG_DEAD (const_int 0))` on the delay slot, never
-  // leaks `(REG_DEAD $f0)` onto `[sp+8]` or the delay slot, and still recovers
-  // `(REG_EQUIV [fp+8])`.
+  // Positive 2: when the delay slot also transfers a concrete `(REG_DEAD $f6)`,
+  // Stage 1 + post-Stage-2 transfers `(REG_DEAD $f6)` onto `(mem:DF s1)` and
+  // recovers `(REG_EQUIV [fp+8])` on `init`.
   {
     const RtlBasicBlock pos_commit =
         run_case(/*init_already_has_equiv=*/false, /*f0_live_in_succ=*/false,
                  /*slot_also_transfers_concrete_dead=*/true);
-    EXPECT_NE(pos_commit.instructions[7].find(
-                  "REG_EQUIV (mem:DF (plus:SI (reg:SI 30 $fp) (const_int 8)))"),
+    const std::string init = find_insn(pos_commit, "(plus:DF (reg:DF 32 $f0) (reg:DF 36 $f4))");
+    const std::string s1_store = find_insn(pos_commit, "(mem:DF (symbol_ref:SI (\"g_s1\")))");
+    const std::string f4_plus = find_insn(pos_commit, "(plus:DF (reg:DF 38 $f6) (reg:DF 32 $f0))");
+    EXPECT_NE(init.find("REG_EQUIV (mem:DF (plus:SI (reg:SI 30 $fp) (const_int 8)))"),
               std::string::npos)
-        << pos_commit.instructions[7];
-    EXPECT_EQ(pos_commit.instructions[12].find("REG_DEAD"), std::string::npos)
-        << pos_commit.instructions[12];
-    EXPECT_NE(pos_commit.instructions[13].find("REG_DEAD (reg:DF 38 $f6)"), std::string::npos)
-        << pos_commit.instructions[13];
-    EXPECT_EQ(pos_commit.instructions[14].find("REG_DEAD (reg:DF 38 $f6)"), std::string::npos)
-        << pos_commit.instructions[14];
-    EXPECT_EQ(pos_commit.instructions[14].find("REG_DEAD (reg:DF 32 $f0)"), std::string::npos)
-        << pos_commit.instructions[14];
-    EXPECT_NE(pos_commit.instructions[14].find("REG_DEAD (const_int 0)"), std::string::npos)
-        << pos_commit.instructions[14];
+        << init;
+    EXPECT_NE(s1_store.find("REG_DEAD (reg:DF 38 $f6)"), std::string::npos) << s1_store;
+    EXPECT_EQ(f4_plus.find("REG_DEAD (reg:DF 38 $f6)"), std::string::npos) << f4_plus;
   }
   // Negative 1 (idempotency): existing `REG_EQUIV` on `init` is not duplicated.
   {
     const RtlBasicBlock idem = run_case(/*init_already_has_equiv=*/true, /*f0_live_in_succ=*/false,
                                         /*slot_also_transfers_concrete_dead=*/false);
-    const size_t first = idem.instructions[7].find("REG_EQUIV");
-    ASSERT_NE(first, std::string::npos) << idem.instructions[7];
-    EXPECT_EQ(idem.instructions[7].find("REG_EQUIV", first + 1), std::string::npos)
-        << idem.instructions[7];
+    const std::string init = find_insn(idem, "(plus:DF (reg:DF 32 $f0) (reg:DF 36 $f4))");
+    const size_t first = init.find("REG_EQUIV");
+    ASSERT_NE(first, std::string::npos) << init;
+    EXPECT_EQ(init.find("REG_EQUIV", first + 1), std::string::npos) << init;
   }
   // Negative 2: when `$f0` is live into successor `L2`, `$f0` does not die on
   // the store, so no `REG_EQUIV` is synthesized on `init`.
   {
     const RtlBasicBlock neg = run_case(/*init_already_has_equiv=*/false, /*f0_live_in_succ=*/true,
                                        /*slot_also_transfers_concrete_dead=*/false);
-    EXPECT_EQ(neg.instructions[7].find("REG_EQUIV"), std::string::npos) << neg.instructions[7];
+    const std::string init = find_insn(neg, "(plus:DF (reg:DF 32 $f0) (reg:DF 36 $f4))");
+    EXPECT_EQ(init.find("REG_EQUIV"), std::string::npos) << init;
   }
 }
 
@@ -10314,40 +10497,42 @@ TEST(SchedStage0AttributionTest,
       b0.SyncRtlInsnsFromInstructions();
 
       cfg.rpo_blocks = {std::move(b0)};
+      cfg = InvertPass01DbrSchedule(cfg, o2_prof);
       AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
       return cfg.rpo_blocks[0];
     };
 
+    auto find_insn = [](const RtlBasicBlock& blk, std::string_view needle) -> std::string {
+      for (const std::string& insn : blk.instructions) {
+        if (insn.find(needle) != std::string::npos) return insn;
+      }
+      return {};
+    };
+
     const RtlBasicBlock pos = run_further_slide(/*block_slide_past_12=*/false);
-    ASSERT_EQ(pos.instructions.size(), 20u);
-    EXPECT_NE(pos.instructions[15].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << pos.instructions[15];
-    EXPECT_EQ(pos.instructions[17].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << pos.instructions[17];
+    ASSERT_EQ(pos.instructions.size(), 21u);
+    EXPECT_NE(find_insn(pos, "g_slot_ids").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(pos, "g_slot_ids");
+    EXPECT_EQ(find_insn(pos, "g_slot_timers").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(pos, "g_slot_timers");
 
     const RtlBasicBlock neg = run_further_slide(/*block_slide_past_12=*/true);
-    ASSERT_EQ(neg.instructions.size(), 20u);
-    EXPECT_EQ(neg.instructions[15].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << neg.instructions[15];
-    EXPECT_NE(neg.instructions[17].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << neg.instructions[17];
+    ASSERT_EQ(neg.instructions.size(), 21u);
+    EXPECT_EQ(find_insn(neg, "g_slot_ids").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(neg, "g_slot_ids");
+    EXPECT_NE(find_insn(neg, "g_slot_timers").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(neg, "g_slot_timers");
   }
 
   // Part 2 (`reorg.c:3258-3470` `fill_slots_from_thread`): unique predecessor
-  // `B0` ends with an unannulled conditional branch whose delay slot computes
-  // `$f4 = div:SF($f20, $f22)` (23-cycle R4000 FP divide latency), dead on
-  // taken edge `B2` and live into fallthrough `B1`. In bottom-up `sched2`, the
-  // stolen divide gives `B1[4]` (`$f0 = $f4 + $f22`) priority `24` (> `mem/s`
-  // stores priority `2`), placing `B1[4]` immediately before tail-pinned
-  // `B1[5]` (`(use v0)`) while hoisting `B1[1]` (`v0 = mem/s`) ahead of
-  // `B1[2]`/`B1[3]`. Without the stolen divide, `B1[4]` drops to priority `1`
-  // and cannot stay after `B1[2]`/`B1[3]`, so `B1` is NOT `Im(F_sched2)`.
-  // - Positive (`f4_live_on_taken = false`): `TryAttributeBlockViaFallthroughStolenPrefixView`
-  //   prepends synthetic `$f4 = div:SF($f20, $f22)` in the trial view, restoring
-  //   `Im(F_sched2)` and committing the observable `(REG_DEAD (reg:SI 4 a0))`
-  //   transfer from `B1[3]` onto `B1[1]` with zero synthetic insns leaked.
-  // - Negative (`f4_live_on_taken = true`): taken-edge liveness blocks synthesis,
-  //   so `(REG_DEAD (reg:SI 4 a0))` stays on `B1[3]`.
+  // `B0` ends with a conditional branch whose delay slot computes
+  // `$f4 = div:SF($f20, $f22)` (23-cycle R4000 FP divide latency). When stolen
+  // via an annulled target branch (`jump_insn/u` + `insn/s`, MIPS2 `beql`)
+  // targeting `B1`, Stage 1 (`InvertPass01DbrSchedule`) restores the stolen
+  // divide into `B1`, enabling post-Stage-2 `AttributeSched2PureReaderRegDeadNotes`
+  // to transfer `(REG_DEAD (reg:SI 4 a0))` from `g_slot_timers` onto
+  // `g_slot_ids` (positive); when `$f4` is live on the taken edge `B2` of an
+  // unannulled branch, Stage 1 does not restore it to `B1` (negative).
   {
     auto run_stolen_prefix = [&](bool f4_live_on_taken) {
       RtlControlFlowGraph cfg;
@@ -10355,18 +10540,22 @@ TEST(SchedStage0AttributionTest,
 
       RtlBasicBlock b0;
       b0.id = 0;
-      b0.successors = {2, 1};  // [taken=2, fallthrough=1]
+      b0.successors = f4_live_on_taken ? std::vector<size_t>{2, 1} : std::vector<size_t>{1, 2};
       b0.instructions = {
           "(set (reg:SI 18 s2) (reg:SI 6 a2)) (expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
-          "(set (reg:SF 32 $f0) (reg:SF 52 $f20))",
-          "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 18 s2) (const_int 0)) "
-          "(label_ref L2) (pc)))) "
-          "(insn (set (reg:SF 36 $f4) (div:SF (reg:SF 52 $f20) (reg:SF 54 $f22))))])",
+          f4_live_on_taken
+              ? "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 18 s2) "
+                "(const_int 0)) (label_ref L2) (pc)))) "
+                "(insn (set (reg:SF 36 $f4) (div:SF (reg:SF 52 $f20) (reg:SF 54 $f22))))])"
+              : "(sequence [(jump_insn/u (set (pc) (if_then_else (ne:SI (reg:SI 18 s2) "
+                "(const_int 0)) (label_ref L1) (pc)))) "
+                "(insn/s (set (reg:SF 36 $f4) (div:SF (reg:SF 52 $f20) (reg:SF 54 $f22))))])",
       };
       b0.SyncRtlInsnsFromInstructions();
 
       RtlBasicBlock b1;
       b1.id = 1;
+      b1.has_label = !f4_live_on_taken;
       b1.predecessors = {0};
       b1.successors = {3};
       b1.instructions = {
@@ -10386,7 +10575,7 @@ TEST(SchedStage0AttributionTest,
 
       RtlBasicBlock b2;
       b2.id = 2;
-      b2.has_label = true;
+      b2.has_label = f4_live_on_taken;
       b2.predecessors = {0};
       b2.instructions = {
           f4_live_on_taken ? "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 36 $f4))) "
@@ -10408,45 +10597,59 @@ TEST(SchedStage0AttributionTest,
       };
       b3.SyncRtlInsnsFromInstructions();
 
-      cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
+      if (f4_live_on_taken) {
+        cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
+      } else {
+        // Put fallthrough `B2` at index 1 and taken target `B1` at index 2 so
+        // `b0` falls through to `1` (`B2`) and branches with `beql` to `2` (`B1`).
+        b0.successors = {2, 1};
+        b0.instructions[1] =
+            "(sequence [(jump_insn/u (set (pc) (if_then_else (ne:SI (reg:SI 18 s2) "
+            "(const_int 0)) (label_ref L2) (pc)))) "
+            "(insn/s (set (reg:SF 36 $f4) (div:SF (reg:SF 52 $f20) (reg:SF 54 $f22))))])";
+        b0.SyncRtlInsnsFromInstructions();
+        b2.id = 1;
+        b2.has_label = false;
+        b1.id = 2;
+        b1.has_label = true;
+        b3.predecessors = {2};
+        cfg.rpo_blocks = {std::move(b0), std::move(b2), std::move(b1), std::move(b3)};
+      }
+      cfg = InvertPass01DbrSchedule(cfg, o2_prof);
       AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
-      return cfg.rpo_blocks[1];
+      for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
+        for (const std::string& insn : blk.instructions) {
+          if (insn.find("g_slot_ids") != std::string::npos) return blk;
+        }
+      }
+      return RtlBasicBlock{};
+    };
+
+    auto find_insn = [](const RtlBasicBlock& blk, std::string_view needle) -> std::string {
+      for (const std::string& insn : blk.instructions) {
+        if (insn.find(needle) != std::string::npos) return insn;
+      }
+      return {};
     };
 
     const RtlBasicBlock pos = run_stolen_prefix(/*f4_live_on_taken=*/false);
-    ASSERT_EQ(pos.instructions.size(), 6u);
-    EXPECT_NE(pos.instructions[1].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << pos.instructions[1];
-    EXPECT_EQ(pos.instructions[3].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << pos.instructions[3];
+    EXPECT_NE(find_insn(pos, "g_slot_ids").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(pos, "g_slot_ids");
+    EXPECT_EQ(find_insn(pos, "g_slot_timers").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(pos, "g_slot_timers");
 
     const RtlBasicBlock neg = run_stolen_prefix(/*f4_live_on_taken=*/true);
-    ASSERT_EQ(neg.instructions.size(), 6u);
-    EXPECT_EQ(neg.instructions[1].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << neg.instructions[1];
-    EXPECT_NE(neg.instructions[3].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << neg.instructions[3];
+    EXPECT_EQ(find_insn(neg, "g_slot_ids").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(neg, "g_slot_ids");
+    EXPECT_NE(find_insn(neg, "g_slot_timers").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(neg, "g_slot_timers");
   }
 
-  // Part 3 (synthetic-insn commit guard regression): `B0` ends with an
-  // unannulled conditional branch whose delay slot computes
-  // `s3 = mem/u(a0 + g_slot_ids)` (R4000 `kLoad`: `ready = 3`, `PH = 0`, dead
-  // on taken edge `B2`, live in fallthrough `B1`, reading `a0` and defining
-  // single-set `s3`). In `B1`, `v0` is set twice (`B1[7]`, `B1[8]`), so
-  // without synthetic `s3 = mem/u(a0 + g_slot_ids)`, `B1[7]` has `priority = 1`,
-  // `PotentialHazard = 0`, and `BirthingInsnP = false`, making `B1` neither
-  // `kSched1`- nor `kSched2`-achievable. In Pass 3d with synthetic `[-1]`
-  // prepended at index 0, `B1[7]` queues `[-1]` at clock 3; in `kSched2` the
-  // six `kStore` insns (`PH > 0`) schedule ahead of both `kLoad`s so `[-1]`
-  // lands at index 0, while in `kSched1` `BirthingInsnP` promotes both real
-  // `B1[0]` (`v1 = mem/u(a3)`) and synthetic `[-1]` (`s3 = mem/u(a0)`), placing
-  // `[-1]` after `B1[2]` (`REG_DEAD a0`) and `B1[0]` after `B1[4]` (`REG_DEAD a3`):
-  // - Real-to-real transfer MUST commit: `(REG_DEAD (reg:SI 7 a3))` moves from
-  //   `B1[4]` onto `B1[0]` (proving Pass 3d genuinely ran and committed).
-  // - Real-to-synthetic transfer MUST be blocked by the `is_synthetic` guard:
-  //   even though synthetic `[-1]` moves after `B1[2]` in the `kSched1`
-  //   preimage, `(REG_DEAD (reg:SI 4 a0))` MUST remain on `B1[2]` rather than
-  //   being erased onto the dropped synthetic prefix slot.
+  // Part 3: after Stage 1 restores `B0`'s annulled target-stolen 1-word load
+  // `s3 = mem/u:SI (plus:SI (reg:SI 4 a0) (const_int 16))` into `B2`,
+  // post-Stage-2 `AttributeSched2PureReaderRegDeadNotes` transfers BOTH
+  // `(REG_DEAD (reg:SI 7 a3))` onto `g_p3_ids` AND `(REG_DEAD (reg:SI 4 a0))`
+  // onto the restored `s3` load.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kDbr;
@@ -10456,20 +10659,28 @@ TEST(SchedStage0AttributionTest,
     b0.successors = {2, 1};  // [taken=2, fallthrough=1]
     b0.instructions = {
         "(set (reg:SI 18 s2) (reg:SI 6 a2))",
-        "(set (reg:SI 7 a3) (ashift:SI (reg:SI 7 a3) (const_int 2))) "
-        "(expr_list:REG_DEAD (reg:SI 7 a3) (nil))",
-        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 18 s2) (const_int 0)) "
+        "(sequence [(jump_insn/u (set (pc) (if_then_else (ne:SI (reg:SI 18 s2) (const_int 0)) "
         "(label_ref L2) (pc)))) "
-        "(insn (set (reg:SI 19 s3) (mem/u:SI (plus:SI (reg:SI 4 a0) "
-        "(symbol_ref:SI (\"g_slot_ids\"))))))])",
+        "(insn/s (set (reg:SI 19 s3) (mem/u:SI (plus:SI (reg:SI 4 a0) (const_int 16)))))])",
     };
     b0.SyncRtlInsnsFromInstructions();
 
     RtlBasicBlock b1;
     b1.id = 1;
     b1.predecessors = {0};
-    b1.successors = {3};
     b1.instructions = {
+        "(set (reg/i:SI 2 v0) (const_int 0))",
+        "(use (reg/i:SI 2 v0))",
+        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    b2.instructions = {
         "(set (reg/i:SI 3 v1) (mem/u:SI (plus:SI (reg:SI 7 a3) (symbol_ref:SI (\"g_p3_ids\")))))",
         "(set (mem/s:SI (plus:SI (reg:SI 4 a0) (symbol_ref:SI (\"g_slot_states\")))) "
         "(reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
@@ -10481,28 +10692,16 @@ TEST(SchedStage0AttributionTest,
         "(const_int 0)) (expr_list:REG_DEAD (reg:SI 7 a3) (nil))",
         "(set (mem/s:SI (symbol_ref:SI (\"g_pad1\"))) (const_int 0))",
         "(set (mem/s:SI (symbol_ref:SI (\"g_pad2\"))) (const_int 0))",
-        "(set (reg:SI 2 v0) (plus:SI (reg:SI 19 s3) (const_int 1))) "
-        "(expr_list:REG_DEAD (reg:SI 19 s3) (nil))",
-        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 2)))",
         "(use (reg/i:SI 3 v1))",
-    };
-    b1.SyncRtlInsnsFromInstructions();
-
-    RtlBasicBlock b2;
-    b2.id = 2;
-    b2.has_label = true;
-    b2.predecessors = {0};
-    b2.instructions = {
-        "(set (reg/i:SI 2 v0) (const_int 0))",
-        "(use (reg/i:SI 2 v0))",
-        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
     };
     b2.SyncRtlInsnsFromInstructions();
 
     RtlBasicBlock b3;
     b3.id = 3;
-    b3.predecessors = {1};
+    b3.predecessors = {2};
     b3.instructions = {
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 19 s3) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 19 s3) (nil))",
         "(set (mem/s:SI (symbol_ref:SI (\"g_v0_out\"))) (reg:SI 2 v0)) "
         "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
         "(use (reg/i:SI 3 v1))",
@@ -10511,16 +10710,28 @@ TEST(SchedStage0AttributionTest,
     b3.SyncRtlInsnsFromInstructions();
 
     cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
+    cfg = InvertPass01DbrSchedule(cfg, o2_prof);
     AttributeSched2PureReaderRegDeadNotes(&cfg, o2_prof);
 
-    const RtlBasicBlock& out_b1 = cfg.rpo_blocks[1];
-    ASSERT_EQ(out_b1.instructions.size(), 10u);
-    EXPECT_NE(out_b1.instructions[0].find("REG_DEAD (reg:SI 7 a3)"), std::string::npos)
-        << out_b1.instructions[0];
-    EXPECT_EQ(out_b1.instructions[4].find("REG_DEAD (reg:SI 7 a3)"), std::string::npos)
-        << out_b1.instructions[4];
-    EXPECT_NE(out_b1.instructions[2].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
-        << out_b1.instructions[2];
+    auto find_insn = [](const RtlBasicBlock& blk, std::string_view needle) -> std::string {
+      for (const std::string& insn : blk.instructions) {
+        if (insn.find(needle) != std::string::npos) return insn;
+      }
+      return {};
+    };
+    RtlBasicBlock out_b2;
+    for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
+      if (!find_insn(blk, "g_p3_ids").empty()) {
+        out_b2 = blk;
+        break;
+      }
+    }
+    EXPECT_NE(find_insn(out_b2, "g_p3_ids").find("REG_DEAD (reg:SI 7 a3)"), std::string::npos)
+        << find_insn(out_b2, "g_p3_ids");
+    EXPECT_EQ(find_insn(out_b2, "g_p3_timers").find("REG_DEAD (reg:SI 7 a3)"), std::string::npos)
+        << find_insn(out_b2, "g_p3_timers");
+    EXPECT_NE(find_insn(out_b2, "(reg:SI 19 s3)").find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+        << find_insn(out_b2, "(reg:SI 19 s3)");
   }
 }
 
@@ -11826,6 +12037,44 @@ TEST(SchedStage0AttributionTest, AttributeSched2PureReaderWithAliasRetryPositive
     EXPECT_EQ(alias_cb_count, 0);
     EXPECT_EQ(neg_cfg.rpo_blocks[0].instructions, orig_insns) << neg_cfg.FormatSummary();
   }
+}
+
+TEST(SchedStage0AttributionTest, ApplyStage0VolatileBaseChoicesPriorityEncodedInChoiceId) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kDbr;
+  RtlBasicBlock b0;
+  b0.id = 0;
+  // `r4` (`a0`): disjoint store + load -> priority 2
+  // `r5` (`a1`): two reads -> priority 1
+  // `r16` (`s0`): single read in a multi-mem block -> priority 0
+  b0.AddPatternOnly("(set (mem:SI (reg:SI 4 a0)) (reg:SI 6 a2))");
+  b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))");
+  b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (reg:SI 5 a1)))");
+  b0.AddPatternOnly("(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))))");
+  b0.AddPatternOnly("(set (reg:SI 11 t3) (mem:SI (reg:SI 16 s0)))");
+  b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))");
+  b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  b0.SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks = {std::move(b0)};
+
+  std::vector<ChoicePoint> choices;
+  ApplyStage0VolatileBaseChoices(&cfg, o2_prof, {}, &choices);
+
+  absl::btree_map<std::string, uint64_t> label_to_cid;
+  for (const ChoicePoint& cp : choices) {
+    label_to_cid[cp.debug_label] = cp.choice_id;
+  }
+  ASSERT_TRUE(label_to_cid.contains("s0_vol_base_r4"));
+  ASSERT_TRUE(label_to_cid.contains("s0_vol_base_r5"));
+  ASSERT_TRUE(label_to_cid.contains("s0_vol_base_r16"));
+  // Even though `4 < 5 < 16`, priority bits in `choice_id` must place `r4`
+  // (priority 2) strictly above `r5` (priority 1) and `r16` (priority 0) so
+  // `PipelineSolver`'s `btree_map` + `*explain_keys.rbegin()` flips `r4` first.
+  EXPECT_LT(label_to_cid["s0_vol_base_r16"], label_to_cid["s0_vol_base_r5"]);
+  EXPECT_LT(label_to_cid["s0_vol_base_r5"], label_to_cid["s0_vol_base_r4"]);
 }
 
 }  // namespace

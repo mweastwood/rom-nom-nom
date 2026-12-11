@@ -1949,15 +1949,7 @@ void StepO0BackwardHardRegLivenessOnInsn(const RtlPatternAndNotes& pn, bool gp64
     return;
   }
   auto reg_mask = [&](int r, RtlMachineMode m) -> uint64_t {
-    if (r < 0 || r >= 64) {
-      return 0;
-    }
-    const int nw = std::max(1, MipsHardRegNregs(r, m, gp64, fp64));
-    uint64_t mask = 0;
-    for (int w = 0; w < nw && r + w < 64; ++w) {
-      mask |= (uint64_t{1} << (r + w));
-    }
-    return mask;
+    return HardRegSpanMask64(r, m, gp64, fp64);
   };
   if (IsCallPattern(pat)) {
     for (int h = 0; h < 64; ++h) {

@@ -13,8 +13,9 @@ RtlControlFlowGraph InvertPass02Jump2CrossJump(const RtlControlFlowGraph& jump2_
 }
 
 RtlControlFlowGraph InvertPass02Jump2CrossJump(const RtlControlFlowGraph& jump2_cfg_x,
-                                               const CompilationProfile& profile) {
-  return InvertDoCrossJump(jump2_cfg_x, profile);
+                                               const CompilationProfile& profile,
+                                               BlockProvenance* out_provenance) {
+  return InvertDoCrossJump(jump2_cfg_x, profile, out_provenance);
 }
 
 }  // namespace rom_nom_nom::lifter

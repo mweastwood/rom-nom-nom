@@ -8,10 +8,26 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/container/btree_set.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 
 namespace rom_nom_nom::lifter {
+
+// Per-output-block provenance mapping `output_block_idx -> contributing input
+// block indices` (matching `StageStepOutput::output_block_to_input_blocks`).
+using BlockProvenance = std::vector<absl::btree_set<size_t>>;
+
+// Builds identity provenance `{0}, {1}, ..., {num_blocks - 1}`.
+BlockProvenance MakeIdentityBlockProvenance(size_t num_blocks);
+
+// Composes `prev` (`mid -> orig`) with `next` (`out -> mid`) into (`out -> orig`).
+BlockProvenance ComposeBlockProvenance(const BlockProvenance& prev, const BlockProvenance& next);
+
+// Maps input block indices forward through `out_to_in`: returns all `out_b`
+// whose `out_to_in[out_b]` intersects `in_blocks`.
+absl::btree_set<size_t> MapBlocksForward(const absl::btree_set<size_t>& in_blocks,
+                                         const BlockProvenance& out_to_in);
 
 // GCC 2.7.2 interned `(const_int C)` bound (`emit-rtl.c:167-174, 308-309,
 // 3323-3327`, `#define MAX_SAVED_CONST_INT 64`). Constants in
@@ -89,7 +105,10 @@ std::vector<std::vector<size_t>> BuildPredecessors(const RtlControlFlowGraph& cf
 
 // Inserts `new_blk` at `insert_idx` in `cfg->rpo_blocks` and increments all
 // successor and `addr_vec_targets` indices `>= insert_idx` on existing blocks.
-void InsertBlockAt(RtlControlFlowGraph* cfg, size_t insert_idx, RtlBasicBlock new_blk);
+// If `provenance` is non-null, inserts `new_block_sources` at `insert_idx`.
+void InsertBlockAt(RtlControlFlowGraph* cfg, size_t insert_idx, RtlBasicBlock new_blk,
+                   BlockProvenance* provenance = nullptr,
+                   const absl::btree_set<size_t>& new_block_sources = {});
 
 // Returns true for MIPS `return_internal` (`config/mips/mips.md:5934`):
 // `(parallel [(return) ...])`.

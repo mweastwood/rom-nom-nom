@@ -1,7 +1,12 @@
 #ifndef LIFTER_INVERT_FILL_SIMPLE_DELAY_SLOTS_H_
 #define LIFTER_INVERT_FILL_SIMPLE_DELAY_SLOTS_H_
 
+#include <cstdint>
+#include <vector>
+
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
+#include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -20,6 +25,15 @@ RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_si
                                                const CompilationProfile& profile);
 
 RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& dbr_simple_cfg_x);
+
+// Factored multi-candidate variant for `PipelineSolver`: exposes ranked legal
+// `reorg.c:2901-2955` delay-slot landing positions per block as `ChoicePoint`s
+// (scoped to `{block_idx}`, with `alt = 0` as fast-path default), applies
+// `assignments`, and optionally records block provenance.
+RtlControlFlowGraph InvertFillSimpleDelaySlotsWithChoices(
+    const RtlControlFlowGraph& dbr_simple_cfg_x, const CompilationProfile& profile,
+    const StageAssignments& assignments, uint64_t choice_id_prefix,
+    std::vector<ChoicePoint>* out_choices, BlockProvenance* out_provenance = nullptr);
 
 }  // namespace rom_nom_nom::lifter
 

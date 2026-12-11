@@ -156,16 +156,56 @@ void RecordNogoodForKeys(const absl::btree_set<NogoodKey>& keys,
   nogoods->insert(std::move(clause));
 }
 
+absl::btree_set<size_t> MapBlocksOneStageBack(const absl::btree_set<size_t>& out_blocks,
+                                              const std::optional<StageStepOutput>& stage_output) {
+  if (!stage_output.has_value() || stage_output->output_block_to_input_blocks.empty()) {
+    return out_blocks;
+  }
+  const auto& map = stage_output->output_block_to_input_blocks;
+  absl::btree_set<size_t> in_blocks;
+  for (size_t b : out_blocks) {
+    if (b < map.size()) {
+      in_blocks.insert(map[b].begin(), map[b].end());
+    }
+  }
+  return in_blocks;
+}
+
+std::vector<absl::btree_set<size_t>> ComputeBackwardBlockSets(
+    const absl::btree_set<size_t>& blocks, size_t start_stage,
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs) {
+  std::vector<absl::btree_set<size_t>> per_stage(start_stage + 1);
+  per_stage[start_stage] = blocks;
+  for (size_t s = start_stage; s > 0; --s) {
+    per_stage[s - 1] = MapBlocksOneStageBack(per_stage[s], cached_outputs[s]);
+  }
+  return per_stage;
+}
+
 // Computes the initial conflict explanation set for a `ConflictWitness` using
-// static `ChoiceScope` overlap plus backward transitive static-scope closure
-// (falling back to all active choices `< fail_stage` when global, unmapped, or
-// when conflict-directed backjumping is disabled).
-absl::btree_set<NogoodKey> BuildInitialExplainKeys(const std::vector<ActiveChoice>& active,
-                                                   const ConflictWitness& witness,
-                                                   bool enable_cdbj) {
+// stage-by-stage backward block-index remapping (`output_block_to_input_blocks`),
+// static `ChoiceScope` overlap, and backward transitive static-scope closure
+// (falling back to all active choices `< fail_stage_limit` when global,
+// unmapped, or when conflict-directed backjumping is disabled).
+absl::btree_set<NogoodKey> BuildInitialExplainKeys(
+    const std::vector<ActiveChoice>& active, const ConflictWitness& witness,
+    size_t fail_stage_limit, const std::vector<std::optional<StageStepOutput>>& cached_outputs,
+    bool enable_cdbj) {
+  if (active.empty() || fail_stage_limit == 0) {
+    return {};
+  }
+  const size_t witness_stage = fail_stage_limit - 1;
+  const std::vector<absl::btree_set<size_t>> witness_blocks_at =
+      ComputeBackwardBlockSets(witness.blamed_blocks, witness_stage, cached_outputs);
+
   absl::btree_set<size_t> seed_indices;
   for (size_t i = 0; i < active.size(); ++i) {
-    if (active[i].scope.Overlaps(witness)) {
+    const ChoiceScope& sc = active[i].scope;
+    const bool hit = sc.is_global || witness.is_global_conflict ||
+                     SetsOverlap(sc.block_indices, witness_blocks_at[active[i].stage_idx]) ||
+                     SetsOverlap(sc.hard_regs, witness.blamed_hard_regs) ||
+                     SetsOverlap(sc.pseudo_regs, witness.blamed_pseudos);
+    if (hit) {
       seed_indices.insert(i);
     }
   }
@@ -178,6 +218,15 @@ absl::btree_set<NogoodKey> BuildInitialExplainKeys(const std::vector<ActiveChoic
     return all_keys;
   }
 
+  std::vector<std::vector<absl::btree_set<size_t>>> choice_blocks_at(active.size());
+  auto ensure_choice_blocks = [&](size_t idx) -> const std::vector<absl::btree_set<size_t>>& {
+    if (choice_blocks_at[idx].empty()) {
+      choice_blocks_at[idx] = ComputeBackwardBlockSets(active[idx].scope.block_indices,
+                                                       active[idx].stage_idx, cached_outputs);
+    }
+    return choice_blocks_at[idx];
+  };
+
   absl::btree_set<size_t> cone = seed_indices;
   bool changed = true;
   while (changed) {
@@ -187,9 +236,18 @@ absl::btree_set<NogoodKey> BuildInitialExplainKeys(const std::vector<ActiveChoic
       if (cone.contains(u)) {
         continue;
       }
+      const ChoiceScope& u_scope = active[u].scope;
+      const size_t u_stage = active[u].stage_idx;
       for (size_t c : snapshot) {
-        if (active[u].stage_idx <= active[c].stage_idx &&
-            active[u].scope.OverlapsScope(active[c].scope)) {
+        if (u_stage > active[c].stage_idx) {
+          continue;
+        }
+        const ChoiceScope& c_scope = active[c].scope;
+        const bool overlaps = u_scope.is_global || c_scope.is_global ||
+                              SetsOverlap(u_scope.hard_regs, c_scope.hard_regs) ||
+                              SetsOverlap(u_scope.pseudo_regs, c_scope.pseudo_regs) ||
+                              SetsOverlap(u_scope.block_indices, ensure_choice_blocks(c)[u_stage]);
+        if (overlaps) {
           cone.insert(u);
           changed = true;
           break;
@@ -718,8 +776,9 @@ PipelineSearchResult SolvePipelineImpl(
     if (has_seeded_explain) {
       explain_keys = std::move(seeded_explain_keys);
     } else {
-      explain_keys = BuildInitialExplainKeys(active, current_conflict,
-                                             options.enable_conflict_directed_backjumping);
+      explain_keys =
+          BuildInitialExplainKeys(active, current_conflict, fail_stage_limit, cached_outputs,
+                                  options.enable_conflict_directed_backjumping);
       RecordNogoodForKeys(explain_keys, active_assignments, &nogoods);
     }
 

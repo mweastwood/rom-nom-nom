@@ -8539,40 +8539,7 @@ bool RunStage0PostParseCanonicalizations(RtlControlFlowGraph* cfg,
     ReconstructO0FinalScanDeletions(cfg, profile);
   } else if (const ParsedCompilerFlags sched_flags = ParseCompilationProfileFlags(profile);
              sched_flags.RunsSched1()) {
-    // GCC 2.7.2 `sched1` (`toplev.c:3028-3034`, `sched.c:2779-3018, 3573`) runs after
-    // `combine` whenever `flag_schedule_insns != 0`, unlinking all `REG_DEAD` notes
-    // and rebuilding them via `attach_deaths_insn` ahead of `REG_UNUSED`. Subsequent
-    // passes (`lreg`, `greg`/`reload`, `sched2`, `jump2`, `dbr`) preserve both note
-    // order and note attachment (`sched.c:3415-3611, 3764-3830`).
-    if (sched_flags.RunsSched2()) {
-      auto run_sched2_alias_and_dead_notes = [&]() {
-        if (sched_model::AttributeSched2ErasedMemAliasFlags(cfg, profile)) {
-          SynthesizePostReloadMemRegEquivNotes(cfg, profile);
-        }
-        sched_model::AttributeSched2PureReaderWithAliasRetry(
-            cfg, profile, [&]() { SynthesizePostReloadMemRegEquivNotes(cfg, profile); });
-      };
-      sched_model::CollapseSched1UnsplitConstDoubleLoads(cfg, profile);
-      run_sched2_alias_and_dead_notes();
-    }
-    size_t insn_count_before_subreg_uses = 0;
-    for (const RtlBasicBlock& blk : cfg->rpo_blocks) {
-      insn_count_before_subreg_uses += blk.instructions.size();
-    }
     sched_model::ReconstructStage0ReloadSubregSpillMemUses(cfg, profile);
-    if (sched_flags.RunsSched2()) {
-      size_t insn_count_after_subreg_uses = 0;
-      for (const RtlBasicBlock& blk : cfg->rpo_blocks) {
-        insn_count_after_subreg_uses += blk.instructions.size();
-      }
-      if (insn_count_after_subreg_uses != insn_count_before_subreg_uses) {
-        if (sched_model::AttributeSched2ErasedMemAliasFlags(cfg, profile)) {
-          SynthesizePostReloadMemRegEquivNotes(cfg, profile);
-        }
-        sched_model::AttributeSched2PureReaderWithAliasRetry(
-            cfg, profile, [&]() { SynthesizePostReloadMemRegEquivNotes(cfg, profile); });
-      }
-    }
     // Mirrors `toplev.c:3117` -> `toplev.c:3140-3142`: `jump2` strips
     // move-consumed `REG_DEAD` notes (`jump.c:427-463`) strictly once after
     // `sched2` completes.

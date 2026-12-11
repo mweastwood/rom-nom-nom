@@ -326,6 +326,7 @@ cc_library(
     deps = [
         ":hard_reg_dataflow",
         ":mips_reg_alloc_common",
+        ":pipeline_search",
         ":post_reload_noop_move_model",
         ":rtl_cfg_utils",
         ":rtl_liveness",
@@ -393,6 +394,9 @@ cc_test(
     linkstatic = True,
     deps = [
         ":hard_reg_dataflow",
+        ":pass01_dbr_schedule",
+        ":pass02_jump2_cross_jump",
+        ":pipeline_search",
         ":rtl_liveness",
         ":sched_model",
         ":sched_post_reload_projection",
@@ -992,6 +996,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":mips_idiom_utils",
+        ":pipeline_search",
         ":reconstruct_hard_reg_liveness",
         ":reorg_model",
         ":rtl_cfg_utils",
@@ -1018,6 +1023,8 @@ cc_test(
         ":invert_fill_simple_delay_slots",
         ":pass00_final_and_gas",
         ":pass01_dbr_schedule",
+        ":pipeline_search",
+        ":stages_0_6_pipeline",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
         "//gcc_harness:function_hooks",
@@ -1038,7 +1045,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":mips_idiom_utils",
-        ":post_reload_noop_move_model",
+        ":pipeline_search",
         ":reconstruct_hard_reg_liveness",
         ":reorg_model",
         ":rtl_cfg_utils",
@@ -1065,6 +1072,8 @@ cc_test(
     shard_count = 32,
     deps = [
         ":invert_fill_simple_delay_slots",
+        ":pipeline_search",
+        ":stages_0_6_pipeline",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -1089,6 +1098,8 @@ cc_library(
         ":invert_fill_simple_delay_slots",
         ":invert_make_return_insns",
         ":invert_relax_delay_slots",
+        ":pipeline_search",
+        ":rtl_cfg_utils",
         "//core:rtl_cfg",
     ],
 )
@@ -1100,6 +1111,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_fill_eager_delay_slots",
         ":invert_fill_simple_delay_slots",
         ":invert_final_scan_insn",
@@ -1242,6 +1254,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":invert_do_cross_jump",
+        ":rtl_cfg_utils",
         "//core:rtl_cfg",
     ],
 )
@@ -1253,6 +1266,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_do_cross_jump",
         ":invert_fill_eager_delay_slots",
         ":invert_fill_simple_delay_slots",
@@ -1416,6 +1430,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_do_cross_jump",
         ":invert_fill_eager_delay_slots",
         ":invert_fill_simple_delay_slots",
@@ -1762,6 +1777,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_alter_reg",
         ":invert_do_cross_jump",
         ":invert_fill_eager_delay_slots",
@@ -1941,6 +1957,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_alter_reg",
         ":invert_block_alloc",
         ":invert_do_cross_jump",
@@ -2049,6 +2066,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_alter_reg",
         ":invert_block_alloc",
         ":invert_do_cross_jump",
@@ -2120,6 +2138,8 @@ cc_library(
     hdrs = ["stages_0_6_pipeline.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":invert_schedule_block",
+        ":mips_idiom_utils",
         ":mips_reg_alloc_common",
         ":pass00_final_and_gas",
         ":pass01_dbr_schedule",
@@ -2129,8 +2149,16 @@ cc_library(
         ":pass05_lreg_local_alloc",
         ":pass06_sched1_pre_alloc",
         ":pipeline_search",
+        ":reconstruct_hard_reg_liveness",
+        ":rtl_cfg_utils",
+        ":rtl_liveness",
+        ":sched_model",
+        ":sched_stage0_attribution",
         "//core:compiler_flags",
         "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -2147,6 +2175,8 @@ cc_test(
         "//core:rtl_cfg",
         "//gcc_harness:function_hooks",
         "//gcc_harness:gcc_context",
+        "//gcc_harness:right_inverse_verifier",
+        "//gcc_harness:subfunction_inverse_provider",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
@@ -2158,17 +2188,10 @@ cc_library(
     srcs = ["cumulative_lift_chain.cc"],
     hdrs = ["cumulative_lift_chain.h"],
     deps = [
-        ":pass00_final_and_gas",
-        ":pass01_dbr_schedule",
-        ":pass02_jump2_cross_jump",
-        ":pass03_sched2_post_reload",
-        ":pass04_greg_reload",
-        ":pass05_lreg_local_alloc",
-        ":pass06_sched1_pre_alloc",
-        ":reconstruct_hard_reg_liveness",
-        "//core:compiler_flags",
+        ":pipeline_search",
+        ":stages_0_6_pipeline",
         "//core:rtl_cfg",
-        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:btree",
     ],
 )
 

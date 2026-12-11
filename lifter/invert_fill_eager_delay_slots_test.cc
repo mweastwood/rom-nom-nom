@@ -18,6 +18,8 @@
 #include "lifter/invert_fill_simple_delay_slots.h"
 #include "lifter/pass00_final_and_gas.h"
 #include "lifter/pass01_dbr_schedule.h"
+#include "lifter/pipeline_search.h"
+#include "lifter/stages_0_6_pipeline.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -1053,12 +1055,28 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
 
   const CompilationProfile o2_prof{.optimize_level = 2,
                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
-  const RtlControlFlowGraph lifted_o2 = InvertFillEagerDelaySlots(cfg, o2_prof);
-  ASSERT_EQ(lifted_o2.rpo_blocks.size(), 3u);
-  ASSERT_GE(lifted_o2.rpo_blocks[1].instructions.size(), 2u);
-  EXPECT_EQ(lifted_o2.rpo_blocks[1].instructions[0],
-            "(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 25)))");
-  EXPECT_EQ(lifted_o2.rpo_blocks[1].instructions[1], "(set (reg:SI 2 v0) (const_int -67174400))");
+  std::vector<ChoicePoint> o2_choices;
+  const RtlControlFlowGraph base_o2 =
+      InvertFillEagerDelaySlotsWithChoices(cfg, o2_prof, {}, 0, &o2_choices);
+  ASSERT_EQ(o2_choices.size(), 1u);
+  ASSERT_GE(o2_choices[0].num_alternatives, 2u);
+  bool found_relocated = false;
+  RtlControlFlowGraph relocated_o2;
+  for (size_t alt = 0; alt < o2_choices[0].num_alternatives; ++alt) {
+    StageAssignments asgn;
+    asgn[o2_choices[0].choice_id] = alt;
+    const RtlControlFlowGraph cand =
+        InvertFillEagerDelaySlotsWithChoices(cfg, o2_prof, asgn, 0, nullptr);
+    if (cand.rpo_blocks.size() == 3u && cand.rpo_blocks[1].instructions.size() >= 2u &&
+        cand.rpo_blocks[1].instructions[0] ==
+            "(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 25)))" &&
+        cand.rpo_blocks[1].instructions[1] == "(set (reg:SI 2 v0) (const_int -67174400))") {
+      found_relocated = true;
+      relocated_o2 = cand;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_relocated) << base_o2.FormatSummary();
 
   GccContext ctx;
   FunctionHooks hooks(&ctx);
@@ -1067,13 +1085,17 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
   RightInverseVerifier verifier(&ctx, &hooks, &provider);
   const RightInverseResult res = verifier.VerifyFillEagerDelaySlotsRightInverse(cfg);
   EXPECT_TRUE(res.matches) << res.diff_detail << "\nlifted:\n"
-                           << lifted_o2.FormatSummary() << "\nactual:\n"
+                           << base_o2.FormatSummary() << "\nactual:\n"
                            << res.actual_summary;
 
-  // Negative check: under `-O1` (`!RunsSched1`), relocation does not fire.
+  // Negative check: under `-O1` (`!RunsSched1 && !RunsSched2`), emits zero
+  // relocation choices and preserves index 0.
   const CompilationProfile o1_prof{.optimize_level = 1,
                                    .c_flags = {"-O1", "-mips2", "-mcpu=r4000"}};
-  const RtlControlFlowGraph lifted_o1 = InvertFillEagerDelaySlots(cfg, o1_prof);
+  std::vector<ChoicePoint> o1_choices;
+  const RtlControlFlowGraph lifted_o1 =
+      InvertFillEagerDelaySlotsWithChoices(cfg, o1_prof, {}, 0, &o1_choices);
+  EXPECT_TRUE(o1_choices.empty());
   ASSERT_EQ(lifted_o1.rpo_blocks.size(), 3u);
   EXPECT_EQ(lifted_o1.rpo_blocks[1].instructions[0], "(set (reg:SI 2 v0) (const_int -67174400))");
 }
@@ -1496,15 +1518,18 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
                      {3, 4});
     }
     RtlBasicBlock b2 = MakeBlock(2, true, {load_v0}, {3});
-    RtlBasicBlock b3 = MakeBlock(3, true,
-                                 {
-                                     "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 1)))",
-                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1))) "
-                                     "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
-                                     "(use (reg/i:SI 2 v0))",
-                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
-                                 },
-                                 {});
+    RtlBasicBlock b3 =
+        MakeBlock(3, true,
+                  {
+                      "(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (const_int 1))) "
+                      "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                      "(set (reg:SI 2 v0) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1))) "
+                      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
     cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
     if (b1_kind == 2) {
       cfg.rpo_blocks.push_back(MakeBlock(4, false,
@@ -1518,20 +1543,37 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
     return cfg;
   };
 
-  // Positive 1 & 2: both bare and `SEQUENCE`-wrapped unconditional-jump cross-jump
-  // predecessors trigger `B2 + B3` load-delay evaluation and relocate `li $a1, 7`
-  // after `lw $v0, ($a0)`.
+  // Positive 1 & 2: Stage 1 exposes `li $a1, 7` after `lw $v0, ($a0)` as a
+  // factored `ChoicePoint` on `B2`, and after Stage 2 un-cross-jumps `B2 + B3`
+  // (for both bare and `SEQUENCE`-wrapped unconditional-jump predecessors),
+  // Stage 3's `kSched2` replay conflict backtracks Stage 1 to relocate
+  // `li $a1, 7` after `lw $v0, ($a0)`.
+  const PipelineSolver solver = MakeStages0To6PipelineSolver(o2_g0, RtlPassKind::kGreg);
   for (int b1_kind : {0, 1}) {
-    const RtlControlFlowGraph lifted = InvertFillEagerDelaySlots(make_cfg(b1_kind), o2_g0);
+    const RtlControlFlowGraph in_cfg = make_cfg(b1_kind);
+    std::vector<ChoicePoint> choices;
+    (void)InvertFillEagerDelaySlotsWithChoices(in_cfg, o2_g0, {}, 0, &choices);
+    ASSERT_EQ(choices.size(), 1u);
+    ASSERT_GE(choices[0].num_alternatives, 2u);
+
+    const PipelineSearchResult solved = solver.SolveFromCfg(in_cfg);
+    ASSERT_TRUE(solved.ok) << solved.last_conflict.reason;
+    EXPECT_GT(solved.stats.backtracks, 0u);
+    const RtlControlFlowGraph& lifted = solved.stage_cfgs.at(PipelineStage::kStage1DbrSchedule);
     ASSERT_EQ(lifted.rpo_blocks.size(), 4u) << lifted.FormatSummary();
     ASSERT_EQ(lifted.rpo_blocks[2].instructions.size(), 2u) << lifted.FormatSummary();
     EXPECT_EQ(lifted.rpo_blocks[2].instructions[0], load_v0) << lifted.FormatSummary();
     EXPECT_EQ(lifted.rpo_blocks[2].instructions[1], slot_insn) << lifted.FormatSummary();
   }
 
-  // Negative: conditional-branch diamond merge (`b1_kind == 2`) keeps `li $a1, 7`
-  // at index 0 of `B2`.
-  const RtlControlFlowGraph lifted_diamond = InvertFillEagerDelaySlots(make_cfg(2), o2_g0);
+  // Negative: conditional-branch diamond merge (`b1_kind == 2`) does not
+  // un-cross-jump `B2 + B3`, so Stage 3 succeeds with zero backtracks and
+  // keeps `li $a1, 7` at index 0 of `B2`.
+  const PipelineSearchResult solved_diamond = solver.SolveFromCfg(make_cfg(2));
+  ASSERT_TRUE(solved_diamond.ok) << solved_diamond.last_conflict.reason;
+  EXPECT_EQ(solved_diamond.stats.backtracks, 0u);
+  const RtlControlFlowGraph& lifted_diamond =
+      solved_diamond.stage_cfgs.at(PipelineStage::kStage1DbrSchedule);
   ASSERT_EQ(lifted_diamond.rpo_blocks.size(), 5u) << lifted_diamond.FormatSummary();
   ASSERT_EQ(lifted_diamond.rpo_blocks[2].instructions.size(), 2u) << lifted_diamond.FormatSummary();
   EXPECT_EQ(lifted_diamond.rpo_blocks[2].instructions[0], slot_insn)
@@ -3895,6 +3937,131 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
     ASSERT_EQ(lifted.rpo_blocks[1].instructions.size(), 6u) << lifted.FormatSummary();
     EXPECT_EQ(lifted.rpo_blocks[1].instructions[1], "(set (reg:SI 9 t1) (reg:SI 18 s2))")
         << lifted.FormatSummary();
+  }
+}
+
+TEST(InvertFillEagerDelaySlotsUnitTest,
+     ProvenanceRetainsMergedBlocksAcrossCoalesceEraseAndCaseT3Trampoline) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  // Part 1: Case T1 shared-target merge coalesces input blocks 2 (`pred_b`) and
+  // 3 (`target_b`) into output block 2; provenance for output block 2 must
+  // retain BOTH `{2, 3}` instead of dropping the erased block's provenance.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int "
+                   "0)) (label_ref L0) (pc)))) (insn/s (set (reg:SI 2 v0) (const_int 5)))])"},
+                  {3, 1}),
+        MakeBlock(
+            1, false,
+            {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int "
+             "0)) (label_ref L1) (pc)))) (insn (set (mem:SI (reg:SI 6 a2)) (const_int 0)))])"},
+            {4, 2}),
+        MakeBlock(2, false, {"(set (reg:SI 2 v0) (const_int 5))"}, {3}),
+        MakeBlock(3, true,
+                  {"(set (mem:SI (reg:SI 7 a3)) (reg:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+        MakeBlock(4, true, {"(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    BlockProvenance prov;
+    const RtlControlFlowGraph lifted =
+        InvertFillEagerDelaySlotsWithChoices(cfg, o2_prof, {}, 0, nullptr, &prov);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 4u);
+    ASSERT_EQ(prov.size(), 4u);
+    EXPECT_EQ(prov[2], (absl::btree_set<size_t>{2, 3}));
+    EXPECT_EQ(prov[3], (absl::btree_set<size_t>{4}));
+  }
+
+  // Part 2: Case T3 trampoline insert creates output block 3 from jumper `0`
+  // targeting `2`; provenance for output block 3 must retain `{0, 2}` rather
+  // than inheriting only an adjacent neighbor.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int "
+                   "0)) (label_ref L0) (pc)))) (insn/s (set (reg:SI 2 v0) (const_int 5)))])"},
+                  {2, 1}),
+        MakeBlock(1, false,
+                  {"(set (mem:SI (reg:SI 5 a1)) (const_int 0))",
+                   "(set (reg:SI 2 v0) (mem:SI (reg:SI 5 a1)))"},
+                  {2}),
+        MakeBlock(2, true,
+                  {"(set (mem:SI (reg:SI 7 a3)) (reg:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    BlockProvenance prov;
+    const RtlControlFlowGraph lifted =
+        InvertFillEagerDelaySlotsWithChoices(cfg, o2_prof, {}, 0, nullptr, &prov);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 4u);
+    ASSERT_EQ(prov.size(), 4u);
+    EXPECT_EQ(prov[3], (absl::btree_set<size_t>{0, 2}));
+  }
+
+  // Part 3: Case T2 non-erase target steal moves an annulled delay-slot insn
+  // from jumper `0` into sole target `2`; `prov[2]` must retain `{0, 2}` so
+  // downstream conflicts in `2` map back to `0` for Stage 0 `/v` CBJ.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(sequence [(jump_insn/u (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) "
+                   "(const_int 0)) (label_ref L0) (pc)))) "
+                   "(insn/s (set (reg:SI 2 v0) (mem:SI (reg:SI 5 a1))))])"},
+                  {2, 1}),
+        MakeBlock(1, false,
+                  {"(set (reg/i:SI 2 v0) (const_int 0))", "(use (reg/i:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+        MakeBlock(2, true,
+                  {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 1)))",
+                   "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+    BlockProvenance prov;
+    const RtlControlFlowGraph lifted =
+        InvertFillEagerDelaySlotsWithChoices(cfg, o2_prof, {}, 0, nullptr, &prov);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 3u);
+    ASSERT_EQ(prov.size(), 3u);
+    EXPECT_EQ(prov[2], (absl::btree_set<size_t>{0, 2})) << lifted.FormatSummary();
+  }
+
+  // Part 4: Fallthrough-thread non-erase move unpacks a delay-slot insn from
+  // `0` into its own fallthrough block `1`; `prov[1]` must retain `{0, 1}`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 8 t0) "
+                   "(const_int 0)) (label_ref L0) (pc)))) "
+                   "(insn (set (reg:SI 8 t0) (const_int 5)))])"},
+                  {2, 1}),
+        MakeBlock(1, false,
+                  {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 1)))",
+                   "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+        MakeBlock(2, true,
+                  {"(set (reg/i:SI 2 v0) (const_int 0))", "(use (reg/i:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+    BlockProvenance prov;
+    const RtlControlFlowGraph lifted =
+        InvertFillEagerDelaySlotsWithChoices(cfg, o2_prof, {}, 0, nullptr, &prov);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 3u);
+    ASSERT_EQ(prov.size(), 3u);
+    EXPECT_EQ(prov[1], (absl::btree_set<size_t>{0, 1})) << lifted.FormatSummary();
   }
 }
 

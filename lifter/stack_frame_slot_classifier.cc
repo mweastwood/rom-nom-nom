@@ -714,11 +714,8 @@ int64_t ScalarStackMemModeByteSize(RtlMachineMode mode) {
   }
 }
 
-int PrologueHardRegSpan(RtlMachineMode mode) {
-  return (mode == RtlMachineMode::kDf || mode == RtlMachineMode::kDi) ? 2 : 1;
-}
-
-void CollectProloguePatternHardRegWrites(const RtlExpr& pat, absl::btree_set<int>* out_written) {
+void CollectProloguePatternHardRegWrites(const RtlExpr& pat, bool gp64, bool fp64,
+                                         absl::btree_set<int>* out_written) {
   auto record_dst = [&](const RtlExpr& raw_dst) {
     const RtlExpr& dst = UnwrapSubregOrExtract(raw_dst);
     int base = -1;
@@ -726,7 +723,7 @@ void CollectProloguePatternHardRegWrites(const RtlExpr& pat, absl::btree_set<int
     if (!MatchHardReg(dst, &base, &mode)) {
       return;
     }
-    const int span = PrologueHardRegSpan(mode);
+    const int span = std::max(1, MipsHardRegNregs(base, mode, gp64, fp64));
     for (int k = 0; k < span && base + k < kFirstPseudoRegno; ++k) {
       out_written->insert(base + k);
     }
@@ -934,7 +931,7 @@ bool IsPrologueFpSetup(const RtlExpr& pat) {
 }
 
 absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
-    absl::Span<const RtlPatternAndNotes> b0_parsed) {
+    absl::Span<const RtlPatternAndNotes> b0_parsed, bool gp64, bool fp64) {
   absl::btree_set<size_t> prologue_indices;
   absl::btree_set<int> body_writes;
   absl::btree_set<int> saved_regs;
@@ -954,7 +951,7 @@ absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
     if (!IsCalleeSavedPrologueReg(saved_reg) || !pat.IsSet() || pat.SetDest().flags.volatil) {
       return false;
     }
-    const int span = PrologueHardRegSpan(pat.SetSrc().mode);
+    const int span = std::max(1, MipsHardRegNregs(saved_reg, pat.SetSrc().mode, gp64, fp64));
     for (int k = 0; k < span; ++k) {
       if (body_writes.contains(saved_reg + k) || saved_regs.contains(saved_reg + k)) {
         return false;
@@ -963,7 +960,7 @@ absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
     return true;
   };
   auto mark_prologue_save = [&](const RtlExpr& pat, int saved_reg) {
-    const int span = PrologueHardRegSpan(pat.SetSrc().mode);
+    const int span = std::max(1, MipsHardRegNregs(saved_reg, pat.SetSrc().mode, gp64, fp64));
     for (int k = 0; k < span; ++k) {
       saved_regs.insert(saved_reg + k);
     }
@@ -1012,7 +1009,7 @@ absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
         continue;
       }
       absl::btree_set<int> insn_writes;
-      CollectProloguePatternHardRegWrites(pat, &insn_writes);
+      CollectProloguePatternHardRegWrites(pat, gp64, fp64, &insn_writes);
       if (insn_writes.contains(kMipsTemp1Regno)) {
         has_t4 = false;
         pending_t4.clear();
@@ -1082,7 +1079,7 @@ absl::btree_set<size_t> CollectBlock0PrologueInsnIndices(
       }
     }
     absl::btree_set<int> insn_writes;
-    CollectProloguePatternHardRegWrites(pat, &insn_writes);
+    CollectProloguePatternHardRegWrites(pat, gp64, fp64, &insn_writes);
     if (insn_writes.contains(kStackPointerRegno)) {
       break;
     }

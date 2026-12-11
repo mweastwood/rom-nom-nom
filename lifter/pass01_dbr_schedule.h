@@ -2,6 +2,7 @@
 #define LIFTER_PASS01_DBR_SCHEDULE_H_
 
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -23,6 +24,13 @@ RtlControlFlowGraph InvertPass01DbrSchedule(const RtlControlFlowGraph& dbr_cfg_x
                                             const CompilationProfile& profile);
 
 RtlControlFlowGraph InvertPass01DbrSchedule(const RtlControlFlowGraph& dbr_cfg_x);
+
+// Factored multi-candidate Stage 1 adapter step for `PipelineSolver`: returns
+// the lifted `.11.jump2` CFG along with per-block delay-slot `ChoicePoint`s
+// (scoped in Stage 1's output block-index space) and exact block provenance.
+StageStepOutput InvertPass01DbrScheduleWithChoices(const RtlControlFlowGraph& dbr_cfg_x,
+                                                   const CompilationProfile& profile,
+                                                   const StageAssignments& assignments);
 
 inline RtlControlFlowGraph InvertDbrSchedule(const RtlControlFlowGraph& dbr_cfg_x,
                                              const CompilationProfile& profile) {

@@ -2,6 +2,7 @@
 #define LIFTER_INVERT_MAKE_RETURN_INSNS_H_
 
 #include "core/rtl_cfg.h"
+#include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -23,7 +24,8 @@ namespace rom_nom_nom::lifter {
 // blocks or contains malformed RTL instruction patterns (including bare
 // `(return)` outside `parallel`) or out-of-range successor edges.
 RtlControlFlowGraph InvertMakeReturnInsns(const RtlControlFlowGraph& dbr_return_cfg_x,
-                                          const CompilationProfile& profile);
+                                          const CompilationProfile& profile,
+                                          BlockProvenance* out_provenance = nullptr);
 RtlControlFlowGraph InvertMakeReturnInsns(const RtlControlFlowGraph& dbr_return_cfg_x);
 
 }  // namespace rom_nom_nom::lifter

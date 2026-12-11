@@ -17,6 +17,7 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
+#include "lifter/cumulative_lift_chain.h"
 #include "lifter/invert_fill_eager_delay_slots.h"
 #include "lifter/invert_fill_simple_delay_slots.h"
 #include "lifter/invert_final_scan_insn.h"
@@ -698,13 +699,10 @@ TEST_P(Pass01DbrScheduleRoundTripTest, RoundTrip2480Cases) {
   //    lifting `p0 -> p1` once and replaying live through `dbr_schedule` -> `final` -> `gas`.
   ASSERT_FALSE(trace.stage0_input.machine_words.empty()) << "Test case: " << tc.test_name;
 
-  const RtlControlFlowGraph p0 = InvertFinalAndGasFunction(trace.stage0_input);
-  ASSERT_FALSE(p0.rpo_blocks.empty()) << "Empty Pass00 output for " << tc.test_name;
-  RtlControlFlowGraph p1 = (trace.stage0_input.profile.optimize_level > 0)
-                               ? InvertPass01DbrSchedule(p0, trace.stage0_input.profile)
-                               : p0;
-  ASSERT_FALSE(p1.rpo_blocks.empty()) << "Empty Pass01 output for " << tc.test_name;
-  p1.pass = RtlPassKind::kJump2;
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kJump2);
+  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kJump2) failed at " << chain.failure_stage
+                          << " for " << tc.test_name;
+  const RtlControlFlowGraph& p1 = chain.stages.at(RtlPassKind::kJump2);
 
   const RightInverseResult suffix_res =
       verifier->VerifySuffixRightInverse(RtlPassKind::kJump2, trace.stage0_input, p1);
