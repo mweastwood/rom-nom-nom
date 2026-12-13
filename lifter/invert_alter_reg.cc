@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -57,6 +58,7 @@ RtlControlFlowGraph BuildPreAllocSched1ProbeCfg(
     bool update_reg_notes,
     std::vector<std::vector<RtlPatternAndNotes>>* probe_parsed_out = nullptr) {
   RtlControlFlowGraph probe = base_cfg;
+  const bool fast_ast_only = (probe_parsed_out != nullptr);
   auto rewrite_fn = [&](RtlExpr& r) {
     if (r.IsPseudoReg()) {
       if (const auto it = extra_rewrite.find(r.RegNo()); it != extra_rewrite.end()) {
@@ -67,24 +69,26 @@ RtlControlFlowGraph BuildPreAllocSched1ProbeCfg(
       }
     }
   };
-  if (probe_parsed_out != nullptr) {
-    probe_parsed_out->assign(probe.rpo_blocks.size(), {});
-  }
+  std::vector<std::vector<RtlPatternAndNotes>> in_parsed(probe.rpo_blocks.size());
   for (size_t bi = 0; bi < all_parsed_blocks.size() && bi < probe.rpo_blocks.size(); ++bi) {
     RtlBasicBlock& blk = probe.rpo_blocks[bi];
-    const bool aligned_rtl_insns = (blk.rtl_insns.size() == all_parsed_blocks[bi].size());
+    const size_t n = all_parsed_blocks[bi].size();
+    const bool aligned_rtl_insns = (blk.rtl_insns.size() == n);
+    const bool aligned_insns = (blk.instructions.size() == n);
     std::vector<RtlInsn> old_rtl_insns;
+    std::vector<std::string> old_insns;
     if (aligned_rtl_insns) {
       old_rtl_insns = std::move(blk.rtl_insns);
       blk.rtl_insns.clear();
-      blk.rtl_insns.reserve(all_parsed_blocks[bi].size());
+      blk.rtl_insns.reserve(n);
+    }
+    if (aligned_insns) {
+      old_insns = std::move(blk.instructions);
     }
     blk.instructions.clear();
-    blk.instructions.reserve(all_parsed_blocks[bi].size());
-    if (probe_parsed_out != nullptr) {
-      (*probe_parsed_out)[bi].reserve(all_parsed_blocks[bi].size());
-    }
-    for (size_t i = 0; i < all_parsed_blocks[bi].size(); ++i) {
+    blk.instructions.reserve(n);
+    in_parsed[bi].reserve(n);
+    for (size_t i = 0; i < n; ++i) {
       const RtlPatternAndNotes& src_pn = all_parsed_blocks[bi][i];
       const RtlExpr& pat = src_pn.pattern;
       if (pat.op == RtlOp::kNote &&
@@ -92,55 +96,52 @@ RtlControlFlowGraph BuildPreAllocSched1ProbeCfg(
            (!pat.generic_items.empty() && pat.generic_items[0].text == "NOTE_INSN_DELETED"))) {
         continue;
       }
-      if (!aligned_rtl_insns) {
-        if (extra_rewrite.empty()) {
-          blk.instructions.push_back(FormatGccPrintRtlPatternAndNotes(
-              src_pn.pattern, src_pn.reg_notes, src_pn.bracketed_notes, /*call_fusage=*/{}));
-          if (probe_parsed_out != nullptr) {
-            (*probe_parsed_out)[bi].push_back(src_pn);
-          }
+      RtlPatternAndNotes pn = src_pn;
+      if (!extra_rewrite.empty()) {
+        pn.RewriteRegs(rewrite_fn);
+      }
+      if (fast_ast_only) {
+        if (aligned_insns) {
+          blk.instructions.push_back(std::move(old_insns[i]));
         } else {
-          RtlPatternAndNotes pn = src_pn;
-          pn.RewriteRegs(rewrite_fn);
-          blk.instructions.push_back(FormatGccPrintRtlPatternAndNotes(
-              pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{}));
-          if (probe_parsed_out != nullptr) {
-            (*probe_parsed_out)[bi].push_back(std::move(pn));
-          }
+          blk.instructions.emplace_back();
         }
+        if (aligned_rtl_insns) {
+          RtlInsn ri = std::move(old_rtl_insns[i]);
+          if (pn.has_explicit_call_fusage) {
+            ri.has_explicit_call_fusage = true;
+            ri.call_fusage = pn.call_fusage;
+          } else if (!extra_rewrite.empty() && ri.has_explicit_call_fusage) {
+            for (RtlExpr& fu : ri.call_fusage) {
+              fu.RewriteRegs(rewrite_fn);
+            }
+          }
+          blk.rtl_insns.push_back(std::move(ri));
+        }
+        in_parsed[bi].push_back(std::move(pn));
+        continue;
+      }
+      std::string formatted = FormatGccPrintRtlPatternAndNotes(
+          pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
+      if (!aligned_rtl_insns) {
+        blk.instructions.push_back(std::move(formatted));
+        in_parsed[bi].push_back(std::move(pn));
         continue;
       }
       RtlInsn ri = std::move(old_rtl_insns[i]);
-      if (extra_rewrite.empty()) {
-        ri.canonical_pattern = FormatGccPrintRtlPatternAndNotes(
-            src_pn.pattern, src_pn.reg_notes, src_pn.bracketed_notes, /*call_fusage=*/{});
-        if (src_pn.has_explicit_call_fusage && !ri.has_explicit_call_fusage) {
-          ri.has_explicit_call_fusage = true;
-          ri.call_fusage = src_pn.call_fusage;
-        }
-        if (probe_parsed_out != nullptr) {
-          (*probe_parsed_out)[bi].push_back(src_pn);
-        }
-      } else {
-        RtlPatternAndNotes pn = src_pn;
-        pn.RewriteRegs(rewrite_fn);
-        ri.canonical_pattern = FormatGccPrintRtlPatternAndNotes(
-            pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
-        if (pn.has_explicit_call_fusage) {
-          ri.has_explicit_call_fusage = true;
-          ri.call_fusage = pn.call_fusage;
-        } else if (ri.has_explicit_call_fusage) {
-          for (RtlExpr& fu : ri.call_fusage) {
-            fu.RewriteRegs(rewrite_fn);
-          }
-        }
-        if (probe_parsed_out != nullptr) {
-          (*probe_parsed_out)[bi].push_back(std::move(pn));
+      ri.canonical_pattern = formatted;
+      if (pn.has_explicit_call_fusage) {
+        ri.has_explicit_call_fusage = true;
+        ri.call_fusage = pn.call_fusage;
+      } else if (!extra_rewrite.empty() && ri.has_explicit_call_fusage) {
+        for (RtlExpr& fu : ri.call_fusage) {
+          fu.RewriteRegs(rewrite_fn);
         }
       }
       ri.loop_note_kind = ParseRtlLoopNoteKind(ri.canonical_pattern);
-      blk.instructions.push_back(ri.canonical_pattern);
+      blk.instructions.push_back(std::move(formatted));
       blk.rtl_insns.push_back(std::move(ri));
+      in_parsed[bi].push_back(std::move(pn));
     }
     if (!aligned_rtl_insns) {
       blk.SyncRtlInsnsFromInstructions();
@@ -156,6 +157,9 @@ RtlControlFlowGraph BuildPreAllocSched1ProbeCfg(
                              .update_reg_notes = update_reg_notes,
                              .preserve_phantom_pseudos = true,
                              .include_call_reg_notes = true,
+                             .pre_parsed_blocks = &in_parsed,
+                             .out_parsed_blocks = probe_parsed_out,
+                             .skip_instruction_string_formatting = fast_ast_only,
                          });
   return probe;
 }
@@ -223,11 +227,9 @@ bool ArePreAllocBlocksSched1Achievable(
     return true;
   }
   std::vector<std::vector<RtlPatternAndNotes>> probe_parsed;
-  std::vector<std::vector<RtlPatternAndNotes>>* parsed_ptr =
-      update_reg_notes ? nullptr : &probe_parsed;
   const RtlControlFlowGraph probe = BuildPreAllocSched1ProbeCfg(
-      base_cfg, all_parsed_blocks, extra_rewrite, profile, update_reg_notes, parsed_ptr);
-  return IsPreAllocCfgBlocksSched1Achievable(probe, check_blocks, profile, parsed_ptr);
+      base_cfg, all_parsed_blocks, extra_rewrite, profile, update_reg_notes, &probe_parsed);
+  return IsPreAllocCfgBlocksSched1Achievable(probe, check_blocks, profile, &probe_parsed);
 }
 
 std::optional<RtlLoopNoteKind> ExtractLoopNoteKind(const RtlBasicBlock& blk, size_t idx,
@@ -5059,19 +5061,32 @@ std::vector<std::vector<uint64_t>> DemoteReloadAndCallerSaveHardScratches(
 void SyncLiveProbeFromParsedBlocks(
     const CompilationProfile& profile,
     const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
-    RtlControlFlowGraph* live_probe, bool update_reg_notes = true) {
+    RtlControlFlowGraph* live_probe, bool update_reg_notes = true,
+    std::vector<std::vector<RtlPatternAndNotes>>* out_live_blocks = nullptr,
+    std::vector<std::vector<uint8_t>>* out_live_valid = nullptr,
+    bool skip_instruction_string_formatting = false) {
+  const bool opt_enabled = ParseCompilationProfileFlags(profile).opt_level > 0;
   for (size_t b = 0; b < all_parsed_blocks.size(); ++b) {
     RtlBasicBlock& blk = live_probe->rpo_blocks[b];
     const size_t n = all_parsed_blocks[b].size();
     const bool aligned_rtl_insns = (blk.rtl_insns.size() == n);
+    const bool aligned_insns = (blk.instructions.size() == n);
     blk.instructions.resize(n);
+    const bool defer_fmt_to_liveness =
+        skip_instruction_string_formatting || (opt_enabled && update_reg_notes && aligned_insns);
     for (size_t i = 0; i < n; ++i) {
       const RtlPatternAndNotes& pn = all_parsed_blocks[b][i];
-      blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
-          pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
+      if (!defer_fmt_to_liveness || pn.pattern.op == RtlOp::kNote ||
+          pn.pattern.op == RtlOp::kUnknown) {
+        blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
+            pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
+      }
       if (aligned_rtl_insns) {
-        blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
-        blk.rtl_insns[i].loop_note_kind = ParseRtlLoopNoteKind(blk.instructions[i]);
+        if (!defer_fmt_to_liveness || pn.pattern.op == RtlOp::kNote ||
+            pn.pattern.op == RtlOp::kUnknown) {
+          blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+          blk.rtl_insns[i].loop_note_kind = ParseRtlLoopNoteKind(blk.instructions[i]);
+        }
         if (pn.has_explicit_call_fusage) {
           blk.rtl_insns[i].has_explicit_call_fusage = true;
           blk.rtl_insns[i].call_fusage = pn.call_fusage;
@@ -5092,14 +5107,19 @@ void SyncLiveProbeFromParsedBlocks(
       }
     }
   }
-  ReconstructRtlLiveness(live_probe, profile,
-                         RtlLivenessOptions{
-                             .reload_completed = false,
-                             .update_reg_notes = update_reg_notes,
-                             .preserve_phantom_pseudos = true,
-                             .apply_post_sched_and_equiv_live_length = true,
-                             .include_call_reg_notes = true,
-                         });
+  ReconstructRtlLiveness(
+      live_probe, profile,
+      RtlLivenessOptions{
+          .reload_completed = false,
+          .update_reg_notes = update_reg_notes,
+          .preserve_phantom_pseudos = true,
+          .apply_post_sched_and_equiv_live_length = true,
+          .include_call_reg_notes = true,
+          .pre_parsed_blocks = &all_parsed_blocks,
+          .out_parsed_blocks = out_live_blocks,
+          .out_parsed_valid = out_live_valid,
+          .skip_instruction_string_formatting = skip_instruction_string_formatting,
+      });
 }
 
 // Identifies the single-register MD output register (`64 hi` / `65 lo`) and
@@ -6288,12 +6308,14 @@ struct PreReloadSimView {
   RtlControlFlowGraph sim_cfg;
   std::vector<std::vector<RtlPatternAndNotes>> sim_blocks;
   std::vector<std::vector<RtlPatternAndNotes>> live_blocks;
+  std::vector<std::vector<uint8_t>> live_valid;
   MipsCfgRegAllocSummary summary;
   absl::btree_set<int> synthetic_spill_pseudos;
   absl::btree_set<int> equiv_pseudos;
   absl::btree_map<int, int> raw_note_deaths;
   absl::btree_map<int, const RtlExpr*> sample_expr;
   absl::btree_set<int> cached_global_unalloc_locals;
+  std::optional<ParsedGlobalAllocCfg> cached_parsed_global_cfg;
   std::optional<GlobalAllocModel> cached_global_model;
   std::optional<SimResult> cached_global_sim;
 };
@@ -7275,7 +7297,8 @@ PreReloadSimView BuildPreReloadSimView(
     const absl::flat_hash_set<int64_t>& reload_spill_offsets,
     const std::vector<std::vector<uint64_t>>& demoted_reload_scratch_masks,
     const std::vector<std::vector<int>>& cs_save_span,
-    const std::vector<std::vector<int>>& cs_restore_span, bool gp64, bool fp64) {
+    const std::vector<std::vector<int>>& cs_restore_span, bool gp64, bool fp64,
+    bool skip_instruction_string_formatting = false) {
   PreReloadSimView view;
   view.sim_cfg = out;
   view.sim_blocks = all_parsed_blocks;
@@ -7325,32 +7348,23 @@ PreReloadSimView BuildPreReloadSimView(
   }
 
   SyncLiveProbeFromParsedBlocks(profile, view.sim_blocks, &view.sim_cfg,
-                                /*update_reg_notes=*/true);
-  view.summary = AnalyzeCfgForMipsRegAlloc(view.sim_cfg, view.sim_cfg, mips_cfg);
-
-  view.live_blocks.resize(view.sim_cfg.rpo_blocks.size());
-  for (size_t b = 0; b < view.sim_cfg.rpo_blocks.size(); ++b) {
-    view.live_blocks[b].reserve(view.sim_cfg.rpo_blocks[b].instructions.size());
-    for (const std::string& insn_str : view.sim_cfg.rpo_blocks[b].instructions) {
-      auto parsed = ParsePatternAndNotes(insn_str);
-      view.live_blocks[b].push_back(parsed.ok() ? std::move(*parsed) : RtlPatternAndNotes{});
-    }
-  }
+                                /*update_reg_notes=*/true, &view.live_blocks, &view.live_valid,
+                                skip_instruction_string_formatting);
+  view.summary = AnalyzeCfgForMipsRegAlloc(view.sim_cfg, view.sim_cfg, mips_cfg, &view.live_blocks,
+                                           &view.live_valid);
   return view;
 }
 
-// Builds the pre-`global_alloc` input CFG for `BuildGlobalAllocModel`: retains
-// `reg_renumber` ONLY for locally allocated single-block pseudos (clearing
-// multi-block, multi-death, MD `CLASS_LIKELY_SPILLED_P`, and unallocated
-// fallthrough pseudos so `global_alloc_model` creates allocnos for them per
-// `global.c:365-430`).
-RtlControlFlowGraph BuildPreGlobalInputCfg(const RtlControlFlowGraph& sim_cfg,
-                                           const MipsCfgRegAllocSummary& summary,
-                                           const absl::btree_set<int>& synthetic_spill_pseudos,
-                                           const absl::btree_set<int>& unalloc_local_pseudos) {
-  RtlControlFlowGraph pre_global = sim_cfg;
-  for (auto it = pre_global.sideband.reg_renumber.begin();
-       it != pre_global.sideband.reg_renumber.end();) {
+// Filters `reg_renumber` in-place to retain ONLY locally allocated single-block
+// pseudos (clearing multi-block, multi-death, MD `CLASS_LIKELY_SPILLED_P`, and
+// unallocated fallthrough pseudos so `global_alloc_model` creates allocnos for
+// them per `global.c:365-430`).
+void FilterPreGlobalLocalRenumber(const RtlControlFlowGraph& sim_cfg,
+                                  const MipsCfgRegAllocSummary& summary,
+                                  const absl::btree_set<int>& synthetic_spill_pseudos,
+                                  const absl::btree_set<int>& unalloc_local_pseudos,
+                                  RtlSidebandState* sideband) {
+  for (auto it = sideband->reg_renumber.begin(); it != sideband->reg_renumber.end();) {
     const int p = it->first;
     const auto sit = summary.pseudo_summaries.find(p);
     const auto dit = sim_cfg.sideband.reg_n_deaths.find(p);
@@ -7363,12 +7377,49 @@ RtlControlFlowGraph BuildPreGlobalInputCfg(const RtlControlFlowGraph& sim_cfg,
         dit->second == 1 && !IsLikelySpilledLocalPseudo(p, summary) &&
         it->second != kFramePointerRegno;
     if (!is_local_alloc) {
-      pre_global.sideband.reg_renumber.erase(it++);
+      sideband->reg_renumber.erase(it++);
     } else {
       ++it;
     }
   }
+}
+
+// Builds a sideband-only pre-`global_alloc` input CFG for
+// `BuildGlobalAllocModel(..., parsed_cache)` without copying `rpo_blocks`.
+RtlControlFlowGraph BuildPreGlobalSidebandOnlyCfg(
+    const RtlControlFlowGraph& sim_cfg, const MipsCfgRegAllocSummary& summary,
+    const absl::btree_set<int>& synthetic_spill_pseudos,
+    const absl::btree_set<int>& unalloc_local_pseudos) {
+  RtlControlFlowGraph pre_global;
+  pre_global.sideband = sim_cfg.sideband;
+  FilterPreGlobalLocalRenumber(sim_cfg, summary, synthetic_spill_pseudos, unalloc_local_pseudos,
+                               &pre_global.sideband);
   return pre_global;
+}
+
+// Builds the pre-`global_alloc` input CFG for `BuildGlobalAllocModel`: retains
+// `reg_renumber` ONLY for locally allocated single-block pseudos (clearing
+// multi-block, multi-death, MD `CLASS_LIKELY_SPILLED_P`, and unallocated
+// fallthrough pseudos so `global_alloc_model` creates allocnos for them per
+// `global.c:365-430`).
+RtlControlFlowGraph BuildPreGlobalInputCfg(const RtlControlFlowGraph& sim_cfg,
+                                           const MipsCfgRegAllocSummary& summary,
+                                           const absl::btree_set<int>& synthetic_spill_pseudos,
+                                           const absl::btree_set<int>& unalloc_local_pseudos) {
+  RtlControlFlowGraph pre_global = sim_cfg;
+  FilterPreGlobalLocalRenumber(sim_cfg, summary, synthetic_spill_pseudos, unalloc_local_pseudos,
+                               &pre_global.sideband);
+  return pre_global;
+}
+
+const ParsedGlobalAllocCfg& EnsureParsedGlobalCfg(const MipsTargetConfig& mips_cfg,
+                                                  PreReloadSimView* view) {
+  if (!view->cached_parsed_global_cfg.has_value()) {
+    view->cached_parsed_global_cfg =
+        BuildParsedGlobalAllocCfgFromPreParsed(view->sim_cfg, view->live_blocks, view->live_valid,
+                                               mips_cfg, view->summary.scratch_hard_regs);
+  }
+  return *view->cached_parsed_global_cfg;
 }
 
 const SimResult& EnsureGlobalModelSimulated(const MipsTargetConfig& mips_cfg,
@@ -7376,13 +7427,14 @@ const SimResult& EnsureGlobalModelSimulated(const MipsTargetConfig& mips_cfg,
                                             const absl::btree_set<int>& unalloc_locals = {}) {
   if (!view->cached_global_model.has_value() ||
       unalloc_locals != view->cached_global_unalloc_locals) {
-    const RtlControlFlowGraph pre_global = BuildPreGlobalInputCfg(
+    const ParsedGlobalAllocCfg& parsed_cfg = EnsureParsedGlobalCfg(mips_cfg, view);
+    const RtlControlFlowGraph pre_global = BuildPreGlobalSidebandOnlyCfg(
         view->sim_cfg, view->summary, view->synthetic_spill_pseudos, unalloc_locals);
     view->cached_global_unalloc_locals = unalloc_locals;
     view->cached_global_model = BuildGlobalAllocModel(
         pre_global, view->sim_cfg, view->sim_cfg, mips_cfg, view->summary.pseudo_summaries,
         view->summary.pseudo_modes, view->summary.float_pseudo_reg_classes,
-        view->summary.scratch_hard_regs);
+        view->summary.scratch_hard_regs, &parsed_cfg);
     view->cached_global_sim = SimulateGlobalAlloc(*view->cached_global_model,
                                                   SortAllocnoOrder(*view->cached_global_model),
                                                   /*simulate_reload_spills=*/true);
@@ -7727,11 +7779,31 @@ LocalBlockEvalResult EvaluateLocalBlockWithModel(
 LocalBlockEvalResult TrialEvaluateSingleBlockDemotion(size_t b, int cand_p, int cand_hr, bool gp64,
                                                       const MipsTargetConfig& mips_cfg,
                                                       PreReloadSimView* view) {
-  std::vector<RtlPatternAndNotes> trial_blk = view->live_blocks[b];
-  std::vector<std::pair<size_t, std::string>> saved_insns;
-  RtlBasicBlock& sim_blk = view->sim_cfg.rpo_blocks[b];
-  for (size_t i = 0; i < trial_blk.size(); ++i) {
-    RtlPatternAndNotes& pn = trial_blk[i];
+  std::vector<RtlPatternAndNotes>& live_blk = view->live_blocks[b];
+  std::vector<std::pair<size_t, RtlPatternAndNotes>> saved_live;
+  for (size_t i = 0; i < live_blk.size(); ++i) {
+    RtlPatternAndNotes& pn = live_blk[i];
+    bool touches = pn.pattern.ContainsReg(cand_p);
+    if (!touches) {
+      for (const RtlRegNote& n : pn.reg_notes) {
+        if (n.datum.ContainsReg(cand_p)) {
+          touches = true;
+          break;
+        }
+      }
+    }
+    if (!touches) {
+      for (const RtlExpr& fu : pn.call_fusage) {
+        if (fu.ContainsReg(cand_p)) {
+          touches = true;
+          break;
+        }
+      }
+    }
+    if (!touches) {
+      continue;
+    }
+    RtlPatternAndNotes orig = pn;
     bool changed = false;
     pn.RewriteRegs([&](RtlExpr& r) {
       if (r.IsPseudoReg() && r.RegNo() == cand_p) {
@@ -7744,12 +7816,32 @@ LocalBlockEvalResult TrialEvaluateSingleBlockDemotion(size_t b, int cand_p, int 
     });
     if (changed) {
       CleanInvalidOrDuplicateRegDeadNotesOnInsn(&pn, gp64);
-      if (i < sim_blk.instructions.size()) {
-        saved_insns.emplace_back(i, std::move(sim_blk.instructions[i]));
-        sim_blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
-            pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
+      saved_live.emplace_back(i, std::move(orig));
+    }
+  }
+
+  std::vector<std::pair<size_t, RtlPatternAndNotes>> saved_pcfg_live;
+  std::vector<std::pair<size_t, RtlPatternAndNotes>> saved_pcfg_out;
+  HardRegSet saved_regs_ever_live;
+  std::vector<std::vector<int>> saved_non_move_groups;
+  const bool patched_pcfg = view->cached_parsed_global_cfg.has_value() &&
+                            b < view->cached_parsed_global_cfg->blocks.size();
+  if (patched_pcfg) {
+    ParsedGlobalAllocCfg& pcfg = *view->cached_parsed_global_cfg;
+    saved_regs_ever_live = pcfg.regs_ever_live;
+    saved_non_move_groups = pcfg.non_move_read_pseudo_groups;
+    ParsedGlobalAllocCfg::BlockInsns& pblk = pcfg.blocks[b];
+    for (const auto& [idx, _] : saved_live) {
+      if (idx < pblk.live_insns.size()) {
+        saved_pcfg_live.emplace_back(idx, std::move(pblk.live_insns[idx]));
+        pblk.live_insns[idx] = live_blk[idx];
+      }
+      if (idx < pblk.out_insns.size()) {
+        saved_pcfg_out.emplace_back(idx, std::move(pblk.out_insns[idx]));
+        pblk.out_insns[idx] = live_blk[idx];
       }
     }
+    RecomputeParsedGlobalAllocCfgSummaries(mips_cfg, view->summary.scratch_hard_regs, &pcfg);
   }
 
   const auto saved_ren_it = view->sim_cfg.sideband.reg_renumber.find(cand_p);
@@ -7772,10 +7864,26 @@ LocalBlockEvalResult TrialEvaluateSingleBlockDemotion(size_t b, int cand_p, int 
   view->summary.pseudo_summaries.erase(cand_p);
 
   const LocalBlockEvalResult res =
-      EvaluateLocalBlockWithModel(b, mips_cfg, view, /*allow_global_fallthrough=*/true, &trial_blk);
+      EvaluateLocalBlockWithModel(b, mips_cfg, view, /*allow_global_fallthrough=*/true, &live_blk);
 
-  for (auto& [idx, orig_str] : saved_insns) {
-    sim_blk.instructions[idx] = std::move(orig_str);
+  if (patched_pcfg) {
+    ParsedGlobalAllocCfg& pcfg = *view->cached_parsed_global_cfg;
+    ParsedGlobalAllocCfg::BlockInsns& pblk = pcfg.blocks[b];
+    for (auto& [idx, orig_pn] : saved_pcfg_live) {
+      pblk.live_insns[idx] = std::move(orig_pn);
+    }
+    for (auto& [idx, orig_pn] : saved_pcfg_out) {
+      pblk.out_insns[idx] = std::move(orig_pn);
+    }
+    pcfg.regs_ever_live = saved_regs_ever_live;
+    pcfg.non_move_read_pseudo_groups = std::move(saved_non_move_groups);
+  } else {
+    // If `EvaluateLocalBlockWithModel` lazily constructed `cached_parsed_global_cfg`
+    // while `live_blk` was patched, drop it so future calls build from the restored block.
+    view->cached_parsed_global_cfg.reset();
+  }
+  for (auto& [idx, orig_pn] : saved_live) {
+    live_blk[idx] = std::move(orig_pn);
   }
   if (saved_ren.has_value()) {
     view->sim_cfg.sideband.reg_renumber[cand_p] = *saved_ren;
@@ -7891,12 +7999,13 @@ bool DemotionsPreserveGlobalPreferences(size_t b, const absl::btree_map<int, int
   for (const auto& [p, _] : demotes) {
     unalloc_with_cands.insert(p);
   }
-  const RtlControlFlowGraph pre_global_unalloc = BuildPreGlobalInputCfg(
+  const ParsedGlobalAllocCfg& base_parsed_cfg = EnsureParsedGlobalCfg(mips_cfg, view);
+  const RtlControlFlowGraph pre_global_unalloc = BuildPreGlobalSidebandOnlyCfg(
       view->sim_cfg, view->summary, view->synthetic_spill_pseudos, unalloc_with_cands);
   const GlobalAllocModel unalloc_gm = BuildGlobalAllocModel(
       pre_global_unalloc, view->sim_cfg, view->sim_cfg, mips_cfg, view->summary.pseudo_summaries,
       view->summary.pseudo_modes, view->summary.float_pseudo_reg_classes,
-      view->summary.scratch_hard_regs);
+      view->summary.scratch_hard_regs, &base_parsed_cfg);
   const SimResult unalloc_sim = SimulateGlobalAlloc(unalloc_gm, SortAllocnoOrder(unalloc_gm),
                                                     /*simulate_reload_spills=*/true);
   const int ref_mismatches = std::min(base_sim.primary_mismatches, unalloc_sim.primary_mismatches);
@@ -7905,17 +8014,17 @@ bool DemotionsPreserveGlobalPreferences(size_t b, const absl::btree_map<int, int
     return false;
   }
 
-  RtlControlFlowGraph trial_cfg = view->sim_cfg;
-  RtlBasicBlock& trial_sim_blk = trial_cfg.rpo_blocks[b];
-  for (size_t i = 0; i < view->live_blocks[b].size(); ++i) {
+  std::vector<RtlPatternAndNotes>& live_blk = view->live_blocks[b];
+  std::vector<std::pair<size_t, RtlPatternAndNotes>> saved_live;
+  for (size_t i = 0; i < live_blk.size(); ++i) {
     bool touches_any = false;
-    view->live_blocks[b][i].pattern.Visit([&](const RtlExpr& n) {
+    live_blk[i].pattern.Visit([&](const RtlExpr& n) {
       if (!touches_any && n.IsPseudoReg() && demotes.contains(n.RegNo())) {
         touches_any = true;
       }
     });
     if (!touches_any) {
-      for (const RtlRegNote& n : view->live_blocks[b][i].reg_notes) {
+      for (const RtlRegNote& n : live_blk[i].reg_notes) {
         n.datum.Visit([&](const RtlExpr& e) {
           if (!touches_any && e.IsPseudoReg() && demotes.contains(e.RegNo())) {
             touches_any = true;
@@ -7929,9 +8038,9 @@ bool DemotionsPreserveGlobalPreferences(size_t b, const absl::btree_map<int, int
     if (!touches_any) {
       continue;
     }
-    RtlPatternAndNotes pn = view->live_blocks[b][i];
+    RtlPatternAndNotes orig = live_blk[i];
     bool changed = false;
-    pn.RewriteRegs([&](RtlExpr& r) {
+    live_blk[i].RewriteRegs([&](RtlExpr& r) {
       if (r.IsPseudoReg()) {
         if (const auto dit = demotes.find(r.RegNo()); dit != demotes.end()) {
           r.SetRegNo(dit->second);
@@ -7943,25 +8052,67 @@ bool DemotionsPreserveGlobalPreferences(size_t b, const absl::btree_map<int, int
       }
     });
     if (changed) {
-      CleanInvalidOrDuplicateRegDeadNotesOnInsn(&pn, gp64);
-      if (i < trial_sim_blk.instructions.size()) {
-        trial_sim_blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
-            pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
+      CleanInvalidOrDuplicateRegDeadNotesOnInsn(&live_blk[i], gp64);
+      saved_live.emplace_back(i, std::move(orig));
+    }
+  }
+
+  ParsedGlobalAllocCfg& pcfg = *view->cached_parsed_global_cfg;
+  const HardRegSet saved_regs_ever_live = pcfg.regs_ever_live;
+  std::vector<std::vector<int>> saved_non_move_groups = pcfg.non_move_read_pseudo_groups;
+  std::vector<std::pair<size_t, RtlPatternAndNotes>> saved_pcfg_live;
+  std::vector<std::pair<size_t, RtlPatternAndNotes>> saved_pcfg_out;
+  if (b < pcfg.blocks.size()) {
+    ParsedGlobalAllocCfg::BlockInsns& pblk = pcfg.blocks[b];
+    for (const auto& [idx, _] : saved_live) {
+      if (idx < pblk.live_insns.size()) {
+        saved_pcfg_live.emplace_back(idx, std::move(pblk.live_insns[idx]));
+        pblk.live_insns[idx] = live_blk[idx];
+      }
+      if (idx < pblk.out_insns.size()) {
+        saved_pcfg_out.emplace_back(idx, std::move(pblk.out_insns[idx]));
+        pblk.out_insns[idx] = live_blk[idx];
       }
     }
   }
+  std::vector<std::pair<int, int>> saved_ren;
   absl::btree_set<int> trial_unalloc = unalloc_locals;
   for (const auto& [p, _] : demotes) {
-    trial_cfg.sideband.reg_renumber.erase(p);
+    if (const auto rit = view->sim_cfg.sideband.reg_renumber.find(p);
+        rit != view->sim_cfg.sideband.reg_renumber.end()) {
+      saved_ren.emplace_back(p, rit->second);
+      view->sim_cfg.sideband.reg_renumber.erase(rit);
+    }
     trial_unalloc.erase(p);
   }
-  const MipsCfgRegAllocSummary trial_sum =
-      AnalyzeCfgForMipsRegAlloc(trial_cfg, trial_cfg, mips_cfg);
-  const RtlControlFlowGraph pre_global =
-      BuildPreGlobalInputCfg(trial_cfg, trial_sum, view->synthetic_spill_pseudos, trial_unalloc);
-  const GlobalAllocModel trial_gm = BuildGlobalAllocModel(
-      pre_global, trial_cfg, trial_cfg, mips_cfg, trial_sum.pseudo_summaries,
-      trial_sum.pseudo_modes, trial_sum.float_pseudo_reg_classes, trial_sum.scratch_hard_regs);
+
+  const MipsCfgRegAllocSummary trial_sum = AnalyzeCfgForMipsRegAlloc(
+      view->sim_cfg, view->sim_cfg, mips_cfg, &view->live_blocks, &view->live_valid);
+  RecomputeParsedGlobalAllocCfgSummaries(mips_cfg, trial_sum.scratch_hard_regs, &pcfg);
+  const RtlControlFlowGraph pre_global = BuildPreGlobalSidebandOnlyCfg(
+      view->sim_cfg, trial_sum, view->synthetic_spill_pseudos, trial_unalloc);
+  const GlobalAllocModel trial_gm =
+      BuildGlobalAllocModel(pre_global, view->sim_cfg, view->sim_cfg, mips_cfg,
+                            trial_sum.pseudo_summaries, trial_sum.pseudo_modes,
+                            trial_sum.float_pseudo_reg_classes, trial_sum.scratch_hard_regs, &pcfg);
+
+  if (b < pcfg.blocks.size()) {
+    ParsedGlobalAllocCfg::BlockInsns& pblk = pcfg.blocks[b];
+    for (auto& [idx, orig_pn] : saved_pcfg_live) {
+      pblk.live_insns[idx] = std::move(orig_pn);
+    }
+    for (auto& [idx, orig_pn] : saved_pcfg_out) {
+      pblk.out_insns[idx] = std::move(orig_pn);
+    }
+  }
+  pcfg.regs_ever_live = saved_regs_ever_live;
+  pcfg.non_move_read_pseudo_groups = std::move(saved_non_move_groups);
+  for (auto& [idx, orig_pn] : saved_live) {
+    live_blk[idx] = std::move(orig_pn);
+  }
+  for (const auto& [p, hr] : saved_ren) {
+    view->sim_cfg.sideband.reg_renumber[p] = hr;
+  }
   bool any_poisoned = false;
   for (int a_t = 0; a_t < trial_gm.max_allocno; ++a_t) {
     const int g = trial_gm.allocno_reg[a_t];
@@ -8192,6 +8343,18 @@ std::optional<std::pair<int, int>> TryCoalesceDisjointBlockFramePointerLocal(
 
 enum class Sched1ProbeMode { kNone, kSimBlocks, kRawBlocks };
 
+struct LazySched1ProbeMode {
+  std::function<Sched1ProbeMode()> compute;
+  mutable std::optional<Sched1ProbeMode> cached;
+
+  Sched1ProbeMode Get() const {
+    if (!cached.has_value()) {
+      cached = compute ? compute() : Sched1ProbeMode::kNone;
+    }
+    return *cached;
+  }
+};
+
 bool PreservesBlockSched1(Sched1ProbeMode mode, size_t b, const RtlControlFlowGraph& raw_cfg,
                           const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
                           const PreReloadSimView& view, const absl::btree_map<int, int>& rewrite,
@@ -8399,8 +8562,9 @@ bool IsDedicatedUnusedMultiSetParallelPseudo(
 // `local_alloc_model`, `global_alloc_model`, and `sched_model`.
 std::optional<std::pair<int, int>> TryCoalesceMismatchedLocalQty(
     size_t b, int p, int target_hr, int cur_block_mismatches, const CompilationProfile& profile,
-    const MipsTargetConfig& mips_cfg, bool gp64, bool fp64, Sched1ProbeMode sched1_mode,
-    const RtlControlFlowGraph& raw_cfg, const absl::flat_hash_set<int64_t>& reload_spill_offsets,
+    const MipsTargetConfig& mips_cfg, bool gp64, bool fp64,
+    const LazySched1ProbeMode& sched1_mode_probe, const RtlControlFlowGraph& raw_cfg,
+    const absl::flat_hash_set<int64_t>& reload_spill_offsets,
     const absl::btree_set<int>& base_unalloc_locals,
     const absl::btree_map<int, int>& base_local_sim_hr,
     const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, PreReloadSimView* view,
@@ -8747,6 +8911,7 @@ std::optional<std::pair<int, int>> TryCoalesceMismatchedLocalQty(
       continue;
     }
 
+    const Sched1ProbeMode sched1_mode = sched1_mode_probe.Get();
     if (sched1_mode != Sched1ProbeMode::kNone) {
       const absl::btree_map<int, int> rewrite = {{drop, keep}};
       if (!PreservesBlockSched1(sched1_mode, b, raw_cfg, all_parsed_blocks, *view, rewrite,
@@ -8784,8 +8949,8 @@ struct LocalResolutionAction {
 LocalResolutionAction TryShieldUnDemotablePoisonedConsumer(
     size_t b, int cand_p, int cand_hr, const absl::btree_map<int, int>& base_demotes, int g,
     int g_hr, const LocalBlockEvalResult& cur_eval, const CompilationProfile& profile,
-    const MipsTargetConfig& mips_cfg, bool gp64, bool fp64, Sched1ProbeMode sched1_mode,
-    const RtlControlFlowGraph& raw_cfg,
+    const MipsTargetConfig& mips_cfg, bool gp64, bool fp64,
+    const LazySched1ProbeMode& sched1_mode_probe, const RtlControlFlowGraph& raw_cfg,
     const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, PreReloadSimView* view) {
   const std::vector<RtlPatternAndNotes>& raw_blk = all_parsed_blocks[b];
   const std::vector<RtlPatternAndNotes>& sim_blk =
@@ -9062,6 +9227,7 @@ LocalResolutionAction TryShieldUnDemotablePoisonedConsumer(
           continue;
         }
 
+        const Sched1ProbeMode sched1_mode = sched1_mode_probe.Get();
         if (sched1_mode != Sched1ProbeMode::kNone) {
           absl::btree_map<int, int> rewrite = trial_demotes;
           rewrite[drop] = keep;
@@ -9092,7 +9258,7 @@ LocalResolutionAction TryShieldUnDemotablePoisonedConsumer(
 LocalResolutionAction TryBuildPoisonedConsumerJointDemotion(
     size_t b, int cand_p, int cand_hr, const LocalBlockEvalResult& cur_eval,
     const CompilationProfile& profile, const MipsTargetConfig& mips_cfg, bool gp64, bool fp64,
-    Sched1ProbeMode sched1_mode, const RtlControlFlowGraph& raw_cfg,
+    const LazySched1ProbeMode& sched1_mode_probe, const RtlControlFlowGraph& raw_cfg,
     const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, PreReloadSimView* view) {
   absl::btree_set<int> poisoned_globals;
   if (DemotionPreservesGlobalPreferences(b, cand_p, cand_hr, gp64, mips_cfg,
@@ -9156,13 +9322,14 @@ LocalResolutionAction TryBuildPoisonedConsumerJointDemotion(
     }
     return TryShieldUnDemotablePoisonedConsumer(
         b, cand_p, cand_hr, joint_demotes, undemotable_poisoned[0].first,
-        undemotable_poisoned[0].second, cur_eval, profile, mips_cfg, gp64, fp64, sched1_mode,
+        undemotable_poisoned[0].second, cur_eval, profile, mips_cfg, gp64, fp64, sched1_mode_probe,
         raw_cfg, all_parsed_blocks, view);
   }
   if (!DemotionsPreserveGlobalPreferences(b, joint_demotes, gp64, mips_cfg, cur_eval.unalloc_locals,
                                           view)) {
     return {};
   }
+  const Sched1ProbeMode sched1_mode = sched1_mode_probe.Get();
   if (sched1_mode != Sched1ProbeMode::kNone &&
       !PreservesBlockSched1(sched1_mode, b, raw_cfg, all_parsed_blocks, *view, joint_demotes,
                             profile)) {
@@ -9201,7 +9368,7 @@ bool HasRegEquivBeforeRegDeadOnDef(const std::vector<RtlPatternAndNotes>& blk, i
 LocalResolutionAction SelectLocalDemotionWithModel(
     size_t b, int target_q_idx, const LocalBlockEvalResult& cur_eval,
     const CompilationProfile& profile, const MipsTargetConfig& mips_cfg, bool gp64, bool fp64,
-    Sched1ProbeMode sched1_mode, const RtlControlFlowGraph& raw_cfg,
+    const LazySched1ProbeMode& sched1_mode_probe, const RtlControlFlowGraph& raw_cfg,
     const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, PreReloadSimView* view) {
   const LocalBlockAllocModel& model = *cur_eval.model;
   const LocalBlockQty& target_qty = model.qtys[target_q_idx];
@@ -9452,6 +9619,15 @@ LocalResolutionAction SelectLocalDemotionWithModel(
 
   const bool target_q_unalloc_in_local = cur_eval.sim_hr.contains(target_qty.first_reg) &&
                                          cur_eval.sim_hr.at(target_qty.first_reg) < 0;
+  const bool target_q_has_spilled_member =
+      std::any_of(target_qty.member_regs.begin(), target_qty.member_regs.end(), [&](int mp) {
+        return view->synthetic_spill_pseudos.contains(mp) ||
+               !model.target_hr_by_pseudo.contains(mp) || model.target_hr_by_pseudo.at(mp) < 0;
+      });
+  // Pre-populate `cached_parsed_global_cfg` once before the candidate loop so
+  // `TrialEvaluateSingleBlockDemotion` patches only the touched instructions
+  // in-place instead of re-parsing the CFG on every candidate.
+  (void)EnsureParsedGlobalCfg(mips_cfg, view);
   for (const DemoteCandidate& cand : candidates) {
     const LocalBlockEvalResult trial_eval =
         TrialEvaluateSingleBlockDemotion(b, cand.regno, cand.hr, gp64, mips_cfg, view);
@@ -9463,6 +9639,18 @@ LocalResolutionAction SelectLocalDemotionWithModel(
     if ((!cand.in_target_q ||
          (target_q_unalloc_in_local && !cur_eval.mismatched_pseudos.contains(cand.regno))) &&
         trial_eval.total_mismatches >= cur_eval.total_mismatches) {
+      continue;
+    }
+    // Never accept a demotion that strictly worsens `(total_mismatches,
+    // unalloc_locals.size())` (e.g. splitting a combined `local_alloc` quantity
+    // into a high-priority stub that evicts another live quantity without
+    // reducing mismatches). When `target_qty` contains a spilled bridge pseudo
+    // (`target_q_has_spilled_member`), moving the bridge into `unalloc_locals`
+    // is expected so `global_alloc` / joint poisoned-consumer demotion can run.
+    if (!target_q_has_spilled_member &&
+        (trial_eval.total_mismatches > cur_eval.total_mismatches ||
+         (trial_eval.total_mismatches == cur_eval.total_mismatches &&
+          trial_eval.unalloc_locals.size() > cur_eval.unalloc_locals.size()))) {
       continue;
     }
 
@@ -9486,12 +9674,10 @@ LocalResolutionAction SelectLocalDemotionWithModel(
                                    raw_blk, bi, di, gp64, fp64);
     const bool clean = !has_equiv && !multi_clob && !self_dead && !poisons_dn;
 
-    const bool global_ok = DemotionPreservesGlobalPreferences(
-        b, cand.regno, cand.hr, gp64, mips_cfg, cur_eval.unalloc_locals, view);
     const int breaks_sched1_equiv_order =
         (mips_cfg.runs_sched1 && HasRegEquivBeforeRegDeadOnDef(raw_blk, cand.regno)) ? 1 : 0;
     const CandidateRank rank{
-        .global_pref_broken = global_ok ? 0 : 1,
+        .global_pref_broken = 0,
         .callee_saved_with_bank_spills = cand.callee_saved_with_bank_spills,
         .breaks_sched1_equiv_note_order = breaks_sched1_equiv_order,
         .not_clean = clean ? 0 : 1,
@@ -9510,34 +9696,71 @@ LocalResolutionAction SelectLocalDemotionWithModel(
   std::sort(ranked.begin(), ranked.end(),
             [](const auto& a, const auto& b) { return a.first < b.first; });
 
-  // Evaluate `PreservesBlockSched1` lazily in ascending rank order so the first
-  // `sched1`-preserving candidate is guaranteed optimal without probing worse
-  // candidates.
+  // Evaluate `DemotionPreservesGlobalPreferences` (most-significant tie-break
+  // tier) and `PreservesBlockSched1` lazily in ascending rank order: when at
+  // most one candidate satisfies `DemotionPreservesGlobalPreferences`, it is
+  // selected unconditionally without probing `sched1` achievability.
   const std::pair<CandidateRank, DemoteCandidate>* best = nullptr;
-  if (sched1_mode == Sched1ProbeMode::kNone || ranked.front().first.global_pref_broken != 0) {
-    best = &ranked.front();
-  } else {
-    for (const auto& entry : ranked) {
-      if (entry.first.global_pref_broken != 0) {
-        break;
-      }
-      const absl::btree_map<int, int> rewrite = {{entry.second.regno, entry.second.hr}};
-      if (PreservesBlockSched1(sched1_mode, b, raw_cfg, all_parsed_blocks, *view, rewrite,
-                               profile)) {
-        best = &entry;
+  const std::pair<CandidateRank, DemoteCandidate>* first_global_ok = nullptr;
+  size_t first_global_idx = ranked.size();
+  for (size_t i = 0; i < ranked.size(); ++i) {
+    if (DemotionPreservesGlobalPreferences(b, ranked[i].second.regno, ranked[i].second.hr, gp64,
+                                           mips_cfg, cur_eval.unalloc_locals, view)) {
+      first_global_ok = &ranked[i];
+      first_global_idx = i;
+      break;
+    }
+  }
+  if (first_global_ok != nullptr) {
+    size_t second_global_idx = ranked.size();
+    for (size_t i = first_global_idx + 1; i < ranked.size(); ++i) {
+      if (DemotionPreservesGlobalPreferences(b, ranked[i].second.regno, ranked[i].second.hr, gp64,
+                                             mips_cfg, cur_eval.unalloc_locals, view)) {
+        second_global_idx = i;
         break;
       }
     }
-    if (best == nullptr) {
-      best = &ranked.front();
+    if (second_global_idx == ranked.size()) {
+      best = first_global_ok;
+    } else {
+      const Sched1ProbeMode sched1_mode = sched1_mode_probe.Get();
+      if (sched1_mode == Sched1ProbeMode::kNone) {
+        best = first_global_ok;
+      } else {
+        auto preserves_entry = [&](const std::pair<CandidateRank, DemoteCandidate>& entry) {
+          const absl::btree_map<int, int> rewrite = {{entry.second.regno, entry.second.hr}};
+          return PreservesBlockSched1(sched1_mode, b, raw_cfg, all_parsed_blocks, *view, rewrite,
+                                      profile);
+        };
+        if (preserves_entry(*first_global_ok)) {
+          best = first_global_ok;
+        } else if (preserves_entry(ranked[second_global_idx])) {
+          best = &ranked[second_global_idx];
+        } else {
+          for (size_t i = second_global_idx + 1; i < ranked.size(); ++i) {
+            if (!DemotionPreservesGlobalPreferences(b, ranked[i].second.regno, ranked[i].second.hr,
+                                                    gp64, mips_cfg, cur_eval.unalloc_locals,
+                                                    view)) {
+              continue;
+            }
+            if (preserves_entry(ranked[i])) {
+              best = &ranked[i];
+              break;
+            }
+          }
+          if (best == nullptr) {
+            best = first_global_ok;
+          }
+        }
+      }
     }
   }
 
-  if (best->first.global_pref_broken != 0) {
+  if (best == nullptr) {
     for (const auto& entry : ranked) {
       LocalResolutionAction joint = TryBuildPoisonedConsumerJointDemotion(
           b, entry.second.regno, entry.second.hr, cur_eval, profile, mips_cfg, gp64, fp64,
-          sched1_mode, raw_cfg, all_parsed_blocks, view);
+          sched1_mode_probe, raw_cfg, all_parsed_blocks, view);
       if (!joint.Empty()) {
         return joint;
       }
@@ -9553,8 +9776,9 @@ LocalResolutionAction SelectLocalDemotionWithModel(
 // first `local-alloc.c:723-736` / `rtlanal.c:454-465` barrier so
 // `sched_model::IsAchievable` sees the exact pre-`local_alloc` anti-dependences
 // and `REG_DEAD` boundaries.
-void ProjectCopy1ReversalOnBlockForSched1(const RtlBasicBlock& orig_blk, bool gp64, bool fp64,
+bool ProjectCopy1ReversalOnBlockForSched1(const RtlBasicBlock& orig_blk, bool gp64, bool fp64,
                                           std::vector<RtlPatternAndNotes>* blk_ptr) {
+  bool any_changed = false;
   auto& blk = *blk_ptr;
   const size_t m = blk.size();
   // Strip Stage-5-added (`local-alloc.c:1049-1055`) `REG_EQUIV (mem ...)` notes
@@ -9598,12 +9822,16 @@ void ProjectCopy1ReversalOnBlockForSched1(const RtlBasicBlock& orig_blk, bool gp
       continue;
     }
     auto& notes = blk[i].reg_notes;
+    const size_t old_size = notes.size();
     notes.erase(std::remove_if(notes.begin(), notes.end(),
                                [&](const RtlRegNote& n) {
                                  return n.kind == RtlMachineMode::kRegEquiv &&
                                         n.datum == pat.SetSrc();
                                }),
                 notes.end());
+    if (notes.size() != old_size) {
+      any_changed = true;
+    }
   }
 
   auto rewrite_pseudo_reads = [](int pseudo, RtlMachineMode mode, const RtlExpr& repl,
@@ -9711,9 +9939,12 @@ void ProjectCopy1ReversalOnBlockForSched1(const RtlBasicBlock& orig_blk, bool gp
       if (writes_p || writes_hr) {
         break;
       }
-      rewrite_pseudo_reads(p, mode, hr_expr, &blk[k].pattern);
+      if (rewrite_pseudo_reads(p, mode, hr_expr, &blk[k].pattern)) {
+        any_changed = true;
+      }
     }
   }
+  return any_changed;
 }
 
 // Mirrors `sched.c:2469-2549` (`birthing_insn_p`, `adjust_priority`): when
@@ -9726,6 +9957,248 @@ void ProjectCopy1ReversalOnBlockForSched1(const RtlBasicBlock& orig_blk, bool gp
 // `p -> hr` raises `reg_n_sets[hr] >= 2` and clears `birthing_insn_p`) that
 // restores `sched_model::IsAchievable(kSched1)` while preserving zero
 // `local_alloc_model` mismatches and `global_alloc_model` preferences.
+struct Sched1BaseConflictProfile {
+  bool block_has_call = false;
+  bool has_pending_flush = false;
+  bool has_unpaired_libcall = false;
+  bool has_expanded_libcall = false;
+  bool expanded_include_disjoint = false;
+  size_t expanded_size = 0;
+  std::vector<int> base_expanded_sched_order;
+  absl::btree_set<int> pseudos_with_reg_equal;
+  sched_model::DepGraph base_graph;
+  sched_model::detail::ForcedReplayResult base_replay;
+  std::optional<sched_model::DepGraph> base_nocap_graph;
+  std::optional<sched_model::detail::ForcedReplayResult> base_nocap_replay;
+  std::optional<sched_model::detail::ForcedReplayResult> base_unexp_replay;
+  std::optional<sched_model::detail::ForcedReplayResult> base_unexp_nocap_replay;
+};
+
+bool SameForcedReplayConflict(const sched_model::detail::ForcedReplayResult& a,
+                              const sched_model::detail::ForcedReplayResult& b) {
+  return a.had_conflict && b.had_conflict && a.first_conflict_target == b.first_conflict_target &&
+         a.first_conflict_competitor == b.first_conflict_competitor;
+}
+
+bool SameForcedReplayConstraints(const sched_model::detail::ForcedReplayResult& a,
+                                 const sched_model::detail::ForcedReplayResult& b) {
+  if (a.had_conflict != b.had_conflict || a.constraints.size() != b.constraints.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.constraints.size(); ++i) {
+    if (a.constraints[i].must_have_greater_luid != b.constraints[i].must_have_greater_luid ||
+        a.constraints[i].than != b.constraints[i].than) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Sched1BaseConflictProfile BuildSched1BaseConflictProfile(
+    absl::Span<const sched_model::Insn> sched_block, const sched_model::RegFacts& facts,
+    const sched_model::MachineModel& mm, const absl::btree_set<int>& live_at_end) {
+  Sched1BaseConflictProfile prof;
+  int mem_ops = 0;
+  int libcall_count = 0;
+  int retval_count = 0;
+  for (const sched_model::Insn& insn : sched_block) {
+    if (insn.kind == sched_model::Insn::Kind::kCall) {
+      prof.block_has_call = true;
+    }
+    insn.pn.pattern.Visit([&](const RtlExpr& e) {
+      if (e.op == RtlOp::kMem) ++mem_ops;
+    });
+    for (const RtlRegNote& note : insn.pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegLibcall) {
+        ++libcall_count;
+      } else if (note.kind == RtlMachineMode::kRegRetval) {
+        ++retval_count;
+      } else if (note.kind == RtlMachineMode::kRegEqual && insn.pn.pattern.IsSet() &&
+                 insn.pn.pattern.SetDest().IsPseudoReg()) {
+        prof.pseudos_with_reg_equal.insert(insn.pn.pattern.SetDest().RegNo());
+      }
+    }
+  }
+  prof.has_unpaired_libcall = (libcall_count > retval_count);
+  prof.has_pending_flush = (mem_ops > 32);
+
+  std::vector<sched_model::Insn> exp_blk;
+  sched_model::RegFacts exp_facts;
+  std::vector<int> exp_to_orig;
+  bool did_expand = false;
+  bool expand_disjoint = false;
+  if (prof.has_unpaired_libcall) {
+    if (sched_model::detail::TryExpandUnpairedNoConflictRetvalForSched1(
+            sched_block, facts, &exp_blk, &exp_facts, &exp_to_orig,
+            /*include_disjoint_extends=*/false)) {
+      did_expand = true;
+    } else if (sched_model::detail::TryExpandUnpairedNoConflictRetvalForSched1(
+                   sched_block, facts, &exp_blk, &exp_facts, &exp_to_orig,
+                   /*include_disjoint_extends=*/true)) {
+      did_expand = true;
+      expand_disjoint = true;
+    }
+  }
+  const absl::Span<const sched_model::Insn> eval_blk =
+      did_expand ? absl::MakeConstSpan(exp_blk) : sched_block;
+  const sched_model::RegFacts& eval_facts = did_expand ? exp_facts : facts;
+
+  prof.base_graph = sched_model::Analyze(eval_blk, eval_facts, mm, sched_model::Phase::kSched1);
+  prof.base_replay = sched_model::detail::RunForcedReplay(eval_blk, prof.base_graph, eval_facts, mm,
+                                                          sched_model::Phase::kSched1, live_at_end,
+                                                          /*continue_on_conflict=*/false);
+  if (prof.has_pending_flush) {
+    prof.base_nocap_graph = sched_model::detail::AnalyzeWithoutPendingListFlushCap(
+        eval_blk, eval_facts, mm, sched_model::Phase::kSched1);
+    prof.base_nocap_replay = sched_model::detail::RunForcedReplay(
+        eval_blk, *prof.base_nocap_graph, eval_facts, mm, sched_model::Phase::kSched1, live_at_end,
+        /*continue_on_conflict=*/false);
+  }
+  if (did_expand) {
+    prof.has_expanded_libcall = true;
+    prof.expanded_include_disjoint = expand_disjoint;
+    prof.has_unpaired_libcall = false;
+    prof.expanded_size = exp_blk.size();
+    prof.base_expanded_sched_order =
+        sched_model::Schedule(eval_blk, prof.base_graph, eval_facts, mm,
+                              sched_model::Phase::kSched1, live_at_end)
+            .order;
+    if (expand_disjoint) {
+      const sched_model::DepGraph ug =
+          sched_model::Analyze(sched_block, facts, mm, sched_model::Phase::kSched1);
+      prof.base_unexp_replay = sched_model::detail::RunForcedReplay(
+          sched_block, ug, facts, mm, sched_model::Phase::kSched1, live_at_end,
+          /*continue_on_conflict=*/false);
+      if (prof.has_pending_flush) {
+        const sched_model::DepGraph ung = sched_model::detail::AnalyzeWithoutPendingListFlushCap(
+            sched_block, facts, mm, sched_model::Phase::kSched1);
+        prof.base_unexp_nocap_replay = sched_model::detail::RunForcedReplay(
+            sched_block, ung, facts, mm, sched_model::Phase::kSched1, live_at_end,
+            /*continue_on_conflict=*/false);
+      }
+    }
+  }
+  return prof;
+}
+
+bool ExternalCandidateMayResolveSched1Conflict(const Sched1BaseConflictProfile& prof,
+                                               absl::Span<const sched_model::Insn> sched_block,
+                                               int p, bool changes_call_crossed,
+                                               const sched_model::RegFacts& trial_facts,
+                                               const sched_model::MachineModel& mm,
+                                               const absl::btree_set<int>& live_at_end) {
+  if (prof.has_unpaired_libcall || prof.has_expanded_libcall || changes_call_crossed ||
+      prof.pseudos_with_reg_equal.contains(p)) {
+    return true;
+  }
+  const sched_model::detail::ForcedReplayResult trial_replay = sched_model::detail::RunForcedReplay(
+      sched_block, prof.base_graph, trial_facts, mm, sched_model::Phase::kSched1, live_at_end,
+      /*continue_on_conflict=*/false);
+  const bool same_cap = prof.base_replay.had_conflict
+                            ? SameForcedReplayConflict(prof.base_replay, trial_replay)
+                            : SameForcedReplayConstraints(prof.base_replay, trial_replay);
+  if (!same_cap) {
+    return true;
+  }
+  if (!prof.has_pending_flush) {
+    return false;
+  }
+  const sched_model::detail::ForcedReplayResult trial_nocap =
+      sched_model::detail::RunForcedReplay(sched_block, *prof.base_nocap_graph, trial_facts, mm,
+                                           sched_model::Phase::kSched1, live_at_end,
+                                           /*continue_on_conflict=*/false);
+  const bool same_nocap = prof.base_nocap_replay->had_conflict
+                              ? SameForcedReplayConflict(*prof.base_nocap_replay, trial_nocap)
+                              : SameForcedReplayConstraints(*prof.base_nocap_replay, trial_nocap);
+  return !same_nocap;
+}
+
+bool InBlockCandidateMayResolveSched1Conflict(const Sched1BaseConflictProfile& prof,
+                                              absl::Span<const sched_model::Insn> local_blk,
+                                              const sched_model::RegFacts& trial_facts,
+                                              const sched_model::MachineModel& mm,
+                                              const absl::btree_set<int>& trial_live_end) {
+  if (prof.has_unpaired_libcall) {
+    return true;
+  }
+  auto replay_changed = [&prof](const sched_model::detail::ForcedReplayResult& base,
+                                const sched_model::detail::ForcedReplayResult& trial) {
+    if (!base.had_conflict) {
+      return !SameForcedReplayConstraints(base, trial);
+    }
+    if (!trial.had_conflict) {
+      return true;
+    }
+    if (trial.first_conflict_target > base.first_conflict_target) {
+      // Reverse forced replay walks `n-1 .. 0`: failing strictly earlier than
+      // `base.first_conflict_target` means the trial rewrite introduced a new
+      // hard conflict on a later instruction that previously succeeded.
+      return false;
+    }
+    return !SameForcedReplayConflict(base, trial);
+  };
+  std::vector<sched_model::Insn> exp_blk;
+  sched_model::RegFacts exp_facts;
+  std::vector<int> exp_to_orig;
+  if (prof.has_expanded_libcall) {
+    if (!sched_model::detail::TryExpandUnpairedNoConflictRetvalForSched1(
+            local_blk, trial_facts, &exp_blk, &exp_facts, &exp_to_orig,
+            prof.expanded_include_disjoint) ||
+        exp_blk.size() != prof.expanded_size) {
+      return true;
+    }
+    if (prof.expanded_include_disjoint && prof.base_unexp_replay.has_value()) {
+      const sched_model::DepGraph ug =
+          sched_model::Analyze(local_blk, trial_facts, mm, sched_model::Phase::kSched1);
+      const sched_model::detail::ForcedReplayResult ur = sched_model::detail::RunForcedReplay(
+          local_blk, ug, trial_facts, mm, sched_model::Phase::kSched1, trial_live_end,
+          /*continue_on_conflict=*/false);
+      if (replay_changed(*prof.base_unexp_replay, ur)) {
+        return true;
+      }
+      if (prof.has_pending_flush && prof.base_unexp_nocap_replay.has_value()) {
+        const sched_model::DepGraph ung = sched_model::detail::AnalyzeWithoutPendingListFlushCap(
+            local_blk, trial_facts, mm, sched_model::Phase::kSched1);
+        const sched_model::detail::ForcedReplayResult unr = sched_model::detail::RunForcedReplay(
+            local_blk, ung, trial_facts, mm, sched_model::Phase::kSched1, trial_live_end,
+            /*continue_on_conflict=*/false);
+        if (replay_changed(*prof.base_unexp_nocap_replay, unr)) {
+          return true;
+        }
+      }
+    }
+  }
+  const absl::Span<const sched_model::Insn> eval_blk =
+      prof.has_expanded_libcall ? absl::MakeConstSpan(exp_blk) : local_blk;
+  const sched_model::RegFacts& eval_facts = prof.has_expanded_libcall ? exp_facts : trial_facts;
+
+  const sched_model::DepGraph trial_graph =
+      sched_model::Analyze(eval_blk, eval_facts, mm, sched_model::Phase::kSched1);
+  const sched_model::detail::ForcedReplayResult trial_replay = sched_model::detail::RunForcedReplay(
+      eval_blk, trial_graph, eval_facts, mm, sched_model::Phase::kSched1, trial_live_end,
+      /*continue_on_conflict=*/false);
+  if (replay_changed(prof.base_replay, trial_replay)) {
+    return true;
+  }
+  if (prof.has_expanded_libcall) {
+    const sched_model::ScheduleResult trial_sr = sched_model::Schedule(
+        eval_blk, trial_graph, eval_facts, mm, sched_model::Phase::kSched1, trial_live_end);
+    if (trial_sr.order != prof.base_expanded_sched_order) {
+      return true;
+    }
+  }
+  if (!prof.has_pending_flush) {
+    return false;
+  }
+  const sched_model::DepGraph trial_nocap_graph =
+      sched_model::detail::AnalyzeWithoutPendingListFlushCap(eval_blk, eval_facts, mm,
+                                                             sched_model::Phase::kSched1);
+  const sched_model::detail::ForcedReplayResult trial_nocap = sched_model::detail::RunForcedReplay(
+      eval_blk, trial_nocap_graph, eval_facts, mm, sched_model::Phase::kSched1, trial_live_end,
+      /*continue_on_conflict=*/false);
+  return replay_changed(*prof.base_nocap_replay, trial_nocap);
+}
+
 absl::btree_map<int, int> TryRepairUnachievableSched1Block(size_t b,
                                                            const CompilationProfile& profile,
                                                            const MipsTargetConfig& mips_cfg,
@@ -9836,75 +10309,134 @@ absl::btree_map<int, int> TryRepairUnachievableSched1Block(size_t b,
     return result;
   }
 
-  // Filter to candidates that preserve global preferences (and, for non-spill
-  // quantities, immediately keep zero local mismatches; forced-spill-quantity
-  // head demotions may expose a transient Case S-B `[p_spill, p_tail]` chain
-  // that the outer `ResolveLocalFalseCombineAndSuggPseudos` loop resolves on
-  // the next iteration).
-  std::vector<Sched1DemoteCand> active;
-  for (const Sched1DemoteCand& c : raw_cands) {
-    if (!forced_spill_members.contains(c.regno) &&
-        TrialEvaluateSingleBlockDemotion(b, c.regno, c.hr, gp64, mips_cfg, view).total_mismatches !=
-            0) {
-      continue;
+  // Filter lazily: test in-memory `RunForcedReplay` conflict resolution first
+  // (avoiding O(|raw_cands|) `SimulateGlobalAlloc` and `ReconstructRtlLiveness`
+  // rebuilds on blocks whose `kSched1` conflict is unrelated to `birthing_insn_p`),
+  // then verify `local_alloc_model`, `global_alloc_model`, and full
+  // `ArePreAllocBlocksSched1Achievable` only on subsets that break the conflict.
+  const Sched1BaseConflictProfile conflict_prof =
+      BuildSched1BaseConflictProfile(region.sched_block, facts, mm, live_at_end);
+  absl::btree_map<int, bool> alloc_safe_cache;
+  auto is_alloc_safe = [&](const Sched1DemoteCand& c) -> bool {
+    auto [it, inserted] = alloc_safe_cache.emplace(c.regno, false);
+    if (inserted) {
+      const bool local_ok = forced_spill_members.contains(c.regno) ||
+                            TrialEvaluateSingleBlockDemotion(b, c.regno, c.hr, gp64, mips_cfg, view)
+                                    .total_mismatches == 0;
+      it->second = local_ok && DemotionPreservesGlobalPreferences(b, c.regno, c.hr, gp64, mips_cfg,
+                                                                  base_eval.unalloc_locals, view);
     }
-    if (!DemotionPreservesGlobalPreferences(b, c.regno, c.hr, gp64, mips_cfg,
-                                            base_eval.unalloc_locals, view)) {
-      continue;
+    return it->second;
+  };
+  auto may_resolve_in_mem = [&](const absl::btree_map<int, int>& sub) -> bool {
+    std::vector<sched_model::Insn> local_blk = region.sched_block;
+    auto local_rw = [&sub](RtlExpr& reg_expr) {
+      if (reg_expr.IsPseudoReg()) {
+        if (const auto it = sub.find(reg_expr.RegNo()); it != sub.end()) {
+          reg_expr.int_val = it->second;
+        }
+      }
+    };
+    for (sched_model::Insn& insn : local_blk) {
+      insn.pn.RewriteRegs(local_rw);
     }
-    active.push_back(c);
-  }
-  if (active.empty()) {
-    return result;
-  }
+    sched_model::RegFacts trial_facts = facts;
+    for (const auto& [p, hr] : sub) {
+      if (const auto nit = trial_facts.reg_n_sets.find(p); nit != trial_facts.reg_n_sets.end()) {
+        trial_facts.reg_n_sets[hr] += nit->second;
+        trial_facts.reg_n_sets.erase(nit);
+      } else {
+        trial_facts.reg_n_sets[hr] += 1;
+      }
+      if (const auto cit = trial_facts.reg_n_calls_crossed.find(p);
+          cit != trial_facts.reg_n_calls_crossed.end()) {
+        trial_facts.reg_n_calls_crossed[hr] += cit->second;
+        trial_facts.reg_n_calls_crossed.erase(cit);
+      }
+    }
+    return InBlockCandidateMayResolveSched1Conflict(conflict_prof, local_blk, trial_facts, mm,
+                                                    live_at_end);
+  };
 
   // Clearing `birthing_insn_p` on unrelated pseudos is non-monotonic (it can
   // break scheduling at their own sites), so search minimal sets in ascending
   // cardinality: singletons first, then nearby pairs and triples (`span <= 12`).
   const std::array<size_t, 1> check_b = {b};
   constexpr size_t kMaxClusterSpan = 12;
-  int checks = 0;
-  constexpr int kMaxChecks = 48;
-  auto try_subset = [&](const absl::btree_map<int, int>& sub) -> bool {
-    if (checks >= kMaxChecks) {
-      return false;
+  int full_checks = 0;
+  constexpr int kMaxFullChecks = 48;
+  int in_mem_checks = 0;
+  constexpr int kMaxInMemMultiChecks = 64;
+  auto try_subset =
+      [&](absl::Span<const Sched1DemoteCand> cands) -> std::optional<absl::btree_map<int, int>> {
+    if (full_checks >= kMaxFullChecks) {
+      return std::nullopt;
     }
-    ++checks;
-    return ArePreAllocBlocksSched1Achievable(view->sim_cfg, check_b, probe_blocks, sub, profile,
-                                             /*update_reg_notes=*/true);
-  };
-  for (const Sched1DemoteCand& c : active) {
-    absl::btree_map<int, int> sub = {{c.regno, c.hr}};
-    if (try_subset(sub)) {
+    if (cands.size() > 1) {
+      if (in_mem_checks >= kMaxInMemMultiChecks) {
+        return std::nullopt;
+      }
+      ++in_mem_checks;
+    }
+    absl::btree_map<int, int> sub;
+    for (const Sched1DemoteCand& c : cands) {
+      sub[c.regno] = c.hr;
+    }
+    if (!may_resolve_in_mem(sub)) {
+      return std::nullopt;
+    }
+    for (const Sched1DemoteCand& c : cands) {
+      if (!is_alloc_safe(c)) {
+        return std::nullopt;
+      }
+    }
+    ++full_checks;
+    if (ArePreAllocBlocksSched1Achievable(view->sim_cfg, check_b, probe_blocks, sub, profile,
+                                          /*update_reg_notes=*/true)) {
       return sub;
     }
+    return std::nullopt;
+  };
+  for (const Sched1DemoteCand& c : raw_cands) {
+    const std::array<Sched1DemoteCand, 1> single = {c};
+    if (auto hit = try_subset(single); hit.has_value()) {
+      return *hit;
+    }
   }
-  for (size_t i = 0; i < active.size() && checks < kMaxChecks; ++i) {
-    for (size_t j = i + 1; j < active.size() && checks < kMaxChecks; ++j) {
-      if (active[j].sched_pos - active[i].sched_pos > kMaxClusterSpan) {
+  for (size_t i = 0;
+       i < raw_cands.size() && full_checks < kMaxFullChecks && in_mem_checks < kMaxInMemMultiChecks;
+       ++i) {
+    for (size_t j = i + 1; j < raw_cands.size() && full_checks < kMaxFullChecks &&
+                           in_mem_checks < kMaxInMemMultiChecks;
+         ++j) {
+      if (raw_cands[j].sched_pos - raw_cands[i].sched_pos > kMaxClusterSpan) {
         break;
       }
-      absl::btree_map<int, int> sub = {{active[i].regno, active[i].hr},
-                                       {active[j].regno, active[j].hr}};
-      if (try_subset(sub)) {
-        return sub;
+      const std::array<Sched1DemoteCand, 2> pair_cands = {raw_cands[i], raw_cands[j]};
+      if (auto hit = try_subset(pair_cands); hit.has_value()) {
+        return *hit;
       }
     }
   }
-  for (size_t i = 0; i < active.size() && checks < kMaxChecks; ++i) {
-    for (size_t j = i + 1; j < active.size() && checks < kMaxChecks; ++j) {
-      if (active[j].sched_pos - active[i].sched_pos > kMaxClusterSpan) {
+  for (size_t i = 0;
+       i < raw_cands.size() && full_checks < kMaxFullChecks && in_mem_checks < kMaxInMemMultiChecks;
+       ++i) {
+    for (size_t j = i + 1; j < raw_cands.size() && full_checks < kMaxFullChecks &&
+                           in_mem_checks < kMaxInMemMultiChecks;
+         ++j) {
+      if (raw_cands[j].sched_pos - raw_cands[i].sched_pos > kMaxClusterSpan) {
         break;
       }
-      for (size_t k = j + 1; k < active.size() && checks < kMaxChecks; ++k) {
-        if (active[k].sched_pos - active[i].sched_pos > kMaxClusterSpan) {
+      for (size_t k = j + 1; k < raw_cands.size() && full_checks < kMaxFullChecks &&
+                             in_mem_checks < kMaxInMemMultiChecks;
+           ++k) {
+        if (raw_cands[k].sched_pos - raw_cands[i].sched_pos > kMaxClusterSpan) {
           break;
         }
-        absl::btree_map<int, int> sub = {{active[i].regno, active[i].hr},
-                                         {active[j].regno, active[j].hr},
-                                         {active[k].regno, active[k].hr}};
-        if (try_subset(sub)) {
-          return sub;
+        const std::array<Sched1DemoteCand, 3> triple_cands = {raw_cands[i], raw_cands[j],
+                                                              raw_cands[k]};
+        if (auto hit = try_subset(triple_cands); hit.has_value()) {
+          return *hit;
         }
       }
     }
@@ -9921,25 +10453,69 @@ absl::btree_map<int, int> TryRepairUnachievableSched1Block(size_t b,
 std::optional<std::pair<int, int>> TryCoalesceDisjointSameHrPseudosForSched1(
     size_t b, const CompilationProfile& profile, const MipsTargetConfig& mips_cfg, bool gp64,
     bool fp64, const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
+    const sched_model::MachineModel& mm, const sched_model::RegFacts& sim_base_facts,
     PreReloadSimView* view) {
   if (!mips_cfg.runs_sched1 || b >= view->sim_blocks.size() ||
       b >= view->sim_cfg.rpo_blocks.size() || view->sim_blocks[b].size() <= 1) {
     return std::nullopt;
   }
-  std::vector<std::vector<RtlPatternAndNotes>> probe_blocks = view->sim_blocks;
-  ProjectCopy1ReversalOnBlockForSched1(view->sim_cfg.rpo_blocks[b], gp64, fp64, &probe_blocks[b]);
-  const RtlControlFlowGraph probe = BuildPreAllocSched1ProbeCfg(
-      view->sim_cfg, probe_blocks, /*extra_rewrite=*/{}, profile, /*update_reg_notes=*/true);
-  if (b >= probe.rpo_blocks.size()) return std::nullopt;
-  const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
-  const sched_model::RegFacts facts = sched_model::RegFacts::FromPrecomputedLiveness(probe);
+  const bool sim_b_has_deleted = std::any_of(
+      view->sim_blocks[b].begin(), view->sim_blocks[b].end(), [](const RtlPatternAndNotes& pn) {
+        return pn.pattern.op == RtlOp::kNote &&
+               (pn.pattern.str_val == "NOTE_INSN_DELETED" ||
+                (!pn.pattern.generic_items.empty() &&
+                 pn.pattern.generic_items[0].text == "NOTE_INSN_DELETED"));
+      });
+  std::vector<RtlPatternAndNotes> proj_blk = view->sim_blocks[b];
+  const bool proj_changed =
+      ProjectCopy1ReversalOnBlockForSched1(view->sim_cfg.rpo_blocks[b], gp64, fp64, &proj_blk);
+  const bool need_rebuilt_probe = (sim_b_has_deleted || proj_changed);
+  std::vector<std::vector<RtlPatternAndNotes>> probe_blocks;
+  std::optional<RtlControlFlowGraph> rebuilt_probe;
+  std::optional<sched_model::RegFacts> rebuilt_facts;
+  if (need_rebuilt_probe) {
+    probe_blocks = view->sim_blocks;
+    probe_blocks[b] = std::move(proj_blk);
+    rebuilt_probe = BuildPreAllocSched1ProbeCfg(view->sim_cfg, probe_blocks, /*extra_rewrite=*/{},
+                                                profile, /*update_reg_notes=*/true);
+    if (b >= rebuilt_probe->rpo_blocks.size()) return std::nullopt;
+    rebuilt_facts = sched_model::RegFacts::FromPrecomputedLiveness(*rebuilt_probe);
+  }
+  const RtlControlFlowGraph& probe = need_rebuilt_probe ? *rebuilt_probe : view->sim_cfg;
+  const sched_model::RegFacts& facts = need_rebuilt_probe ? *rebuilt_facts : sim_base_facts;
   const sched_model::ParsedSchedRegion region =
-      sched_model::ParseBlockForSchedModel(probe.rpo_blocks[b], b, sched_model::Phase::kSched1);
+      (!need_rebuilt_probe && b < view->live_blocks.size() &&
+       view->live_blocks[b].size() == probe.rpo_blocks[b].instructions.size())
+          ? sched_model::ParseBlockForSchedModelFromParsed(
+                probe.rpo_blocks[b], view->live_blocks[b], b, sched_model::Phase::kSched1)
+          : sched_model::ParseBlockForSchedModel(probe.rpo_blocks[b], b,
+                                                 sched_model::Phase::kSched1);
+  const absl::btree_set<int> live_at_end_b = CollectBlockLiveAtEnd(probe, b);
   if (!region.valid || region.has_mid_block_loop_barrier || region.sched_block.size() <= 1 ||
       sched_model::IsAchievable(region.sched_block, facts, mm, sched_model::Phase::kSched1,
-                                CollectBlockLiveAtEnd(probe, b))) {
+                                live_at_end_b)) {
     return std::nullopt;
   }
+  if (!need_rebuilt_probe) {
+    probe_blocks = view->sim_blocks;
+  }
+  const Sched1BaseConflictProfile conflict_prof =
+      BuildSched1BaseConflictProfile(region.sched_block, facts, mm, live_at_end_b);
+
+  std::vector<absl::btree_set<int>> all_live_end(probe.rpo_blocks.size());
+  for (size_t k = 0; k < probe.rpo_blocks.size(); ++k) {
+    all_live_end[k] = CollectBlockLiveAtEnd(probe, k);
+  }
+  absl::btree_set<int> live_start_b;
+  if (const auto ls_it = probe.sideband.basic_block_live_at_start.find(static_cast<int>(b));
+      ls_it != probe.sideband.basic_block_live_at_start.end()) {
+    live_start_b.insert(ls_it->second.begin(), ls_it->second.end());
+  }
+  absl::btree_map<size_t, bool> base_tb_achievable;
+  auto lookup_fact = [](const absl::btree_map<int, int>& m, int reg) {
+    const auto it = m.find(reg);
+    return (it != m.end()) ? it->second : 0;
+  };
 
   std::vector<std::pair<int, int>> single_def_pseudos;
   absl::btree_set<int> seen_p;
@@ -9982,7 +10558,7 @@ std::optional<std::pair<int, int>> TryCoalesceDisjointSameHrPseudosForSched1(
           it != live_start.end() && it->second.contains(p) && it->second.contains(q)) {
         return false;
       }
-      const absl::btree_set<int> live_end = CollectBlockLiveAtEnd(probe, k);
+      const absl::btree_set<int>& live_end = all_live_end[k];
       bool lp = live_end.contains(p), lq = live_end.contains(q);
       if (lp && lq) return false;
       for (size_t rev = probe_blocks[k].size(); rev > 0; --rev) {
@@ -10012,6 +10588,29 @@ std::optional<std::pair<int, int>> TryCoalesceDisjointSameHrPseudosForSched1(
   const SimResult base_gsim = EnsureGlobalModelSimulated(mips_cfg, view, base_unalloc_locals);
   const GlobalAllocModel& base_gm = *view->cached_global_model;
 
+  absl::btree_map<int, int> first_def_pos_in_b;
+  for (size_t pos = 0; pos < region.sched_block.size(); ++pos) {
+    auto record_def = [&](const RtlExpr& s) {
+      if (s.IsSet() && s.SetDest().IsPseudoReg()) {
+        first_def_pos_in_b.emplace(s.SetDest().RegNo(), static_cast<int>(pos));
+      }
+    };
+    const RtlExpr& pat = region.sched_block[pos].pn.pattern;
+    if (pat.IsParallel()) {
+      for (const RtlExpr& ch : pat.children) record_def(ch);
+    } else {
+      record_def(pat);
+    }
+  }
+  struct DisjointCoalCand {
+    int p = -1;
+    int q = -1;
+    int hr = -1;
+    bool q_in_b = false;
+    int dist = 0;
+  };
+  std::vector<DisjointCoalCand> cand_pairs;
+  absl::btree_set<std::pair<int, int>> seen_pairs;
   for (const auto& [p, hr] : single_def_pseudos) {
     if (IsDedicatedUnusedMultiSetParallelPseudo(all_parsed_blocks, p)) continue;
     const auto pe_it = view->sample_expr.find(p);
@@ -10024,6 +10623,7 @@ std::optional<std::pair<int, int>> TryCoalesceDisjointSameHrPseudosForSched1(
     }
     std::sort(partner_pseudos.begin(), partner_pseudos.end());
     for (int q : partner_pseudos) {
+      if (!seen_pairs.insert({std::min(p, q), std::max(p, q)}).second) continue;
       if (view->synthetic_spill_pseudos.contains(q) || view->equiv_pseudos.contains(q) ||
           IsDedicatedUnusedMultiSetParallelPseudo(all_parsed_blocks, q)) {
         continue;
@@ -10043,71 +10643,160 @@ std::optional<std::pair<int, int>> TryCoalesceDisjointSameHrPseudosForSched1(
         }
       }
       if (!pseudos_disjoint_in_cfg(p, q)) continue;
+      const auto qs_it = view->summary.pseudo_summaries.find(q);
+      const bool q_in_b = (qs_it != view->summary.pseudo_summaries.end() &&
+                           qs_it->second.blocks_referenced.contains(b)) ||
+                          live_start_b.contains(q) || live_at_end_b.contains(q);
+      int dist = static_cast<int>(region.sched_block.size());
+      if (q_in_b) {
+        const auto pit = first_def_pos_in_b.find(p);
+        const auto qit = first_def_pos_in_b.find(q);
+        if (pit != first_def_pos_in_b.end() && qit != first_def_pos_in_b.end()) {
+          dist = std::abs(pit->second - qit->second);
+        }
+      }
+      cand_pairs.push_back(
+          DisjointCoalCand{.p = p, .q = q, .hr = hr, .q_in_b = q_in_b, .dist = dist});
+    }
+  }
+  std::stable_sort(cand_pairs.begin(), cand_pairs.end(),
+                   [](const DisjointCoalCand& a, const DisjointCoalCand& b_cand) {
+                     if (a.q_in_b != b_cand.q_in_b) return !a.q_in_b;
+                     return a.dist < b_cand.dist;
+                   });
 
-      const int keep = std::min(p, q), drop = std::max(p, q);
-      absl::btree_set<size_t> touched_set = {b};
-      for (int r : {p, q}) {
-        if (const auto s = view->summary.pseudo_summaries.find(r);
-            s != view->summary.pseudo_summaries.end()) {
-          touched_set.insert(s->second.blocks_referenced.begin(),
-                             s->second.blocks_referenced.end());
+  constexpr size_t kLargeBlockInsnThreshold = 48;
+  constexpr size_t kMaxLargeBlockInBlockChecks = 48;
+  size_t in_block_checks = 0;
+  absl::btree_map<std::pair<int, size_t>, bool> ext_sched1_ok_cache;
+  for (const DisjointCoalCand& cand : cand_pairs) {
+    const int p = cand.p;
+    const int q = cand.q;
+    const int hr = cand.hr;
+    const int keep = std::min(p, q), drop = std::max(p, q);
+    const int p_nsets = lookup_fact(facts.reg_n_sets, p);
+    const int q_nsets = lookup_fact(facts.reg_n_sets, q);
+    const int p_cc = lookup_fact(facts.reg_n_calls_crossed, p);
+    const int q_cc = lookup_fact(facts.reg_n_calls_crossed, q);
+    if (!cand.q_in_b) {
+      const bool changes_cc = (conflict_prof.block_has_call && p_cc == 0 && q_cc > 0);
+      const size_t cc_bucket = changes_cc ? 1u : 0u;
+      const auto key = std::make_pair(p, cc_bucket);
+      auto [it, inserted] = ext_sched1_ok_cache.emplace(key, false);
+      if (inserted) {
+        sched_model::RegFacts trial_facts = facts;
+        trial_facts.reg_n_sets[p] = std::max(2, p_nsets + std::max(1, q_nsets));
+        if (cc_bucket == 1u) {
+          trial_facts.reg_n_calls_crossed[p] = std::max(1, p_cc + q_cc);
+        }
+        if (ExternalCandidateMayResolveSched1Conflict(conflict_prof, region.sched_block, p,
+                                                      changes_cc, trial_facts, mm, live_at_end_b)) {
+          it->second = sched_model::IsAchievable(region.sched_block, trial_facts, mm,
+                                                 sched_model::Phase::kSched1, live_at_end_b);
         }
       }
-      std::vector<size_t> check_blocks = {b};
-      for (size_t tb : touched_set) {
-        const std::array<size_t, 1> sb = {tb};
-        if (tb != b && tb < probe.rpo_blocks.size() &&
-            IsPreAllocCfgBlocksSched1Achievable(probe, sb, profile)) {
-          check_blocks.push_back(tb);
-        }
-      }
-      const absl::btree_map<int, int> rewrite = {{drop, keep}};
-      if (!ArePreAllocBlocksSched1Achievable(view->sim_cfg, check_blocks, probe_blocks, rewrite,
-                                             profile, /*update_reg_notes=*/true)) {
+      if (!it->second) {
         continue;
       }
+    } else {
+      if (region.sched_block.size() > kLargeBlockInsnThreshold &&
+          in_block_checks >= kMaxLargeBlockInBlockChecks) {
+        break;
+      }
+      ++in_block_checks;
+      std::vector<sched_model::Insn> local_blk = region.sched_block;
+      auto local_rw = [drop, keep](RtlExpr& reg_expr) {
+        if (reg_expr.IsPseudoReg() && reg_expr.RegNo() == drop) {
+          reg_expr.int_val = keep;
+        }
+      };
+      for (sched_model::Insn& insn : local_blk) {
+        insn.pn.RewriteRegs(local_rw);
+      }
+      sched_model::RegFacts trial_facts = facts;
+      trial_facts.reg_n_sets[keep] = p_nsets + q_nsets;
+      trial_facts.reg_n_sets.erase(drop);
+      trial_facts.reg_n_calls_crossed[keep] = p_cc + q_cc;
+      trial_facts.reg_n_calls_crossed.erase(drop);
+      absl::btree_set<int> trial_live_end = live_at_end_b;
+      if (trial_live_end.erase(drop) > 0) {
+        trial_live_end.insert(keep);
+      }
+      if (!InBlockCandidateMayResolveSched1Conflict(conflict_prof, local_blk, trial_facts, mm,
+                                                    trial_live_end)) {
+        continue;
+      }
+      if (!sched_model::IsAchievable(local_blk, trial_facts, mm, sched_model::Phase::kSched1,
+                                     trial_live_end)) {
+        continue;
+      }
+    }
 
-      RtlControlFlowGraph trial_cfg = BuildPreAllocSched1ProbeCfg(
-          view->sim_cfg, view->sim_blocks, rewrite, profile, /*update_reg_notes=*/true);
-      trial_cfg.sideband.reg_renumber.erase(drop);
-      const MipsCfgRegAllocSummary trial_sum =
-          AnalyzeCfgForMipsRegAlloc(trial_cfg, trial_cfg, mips_cfg);
-      PreReloadSimView trial_view;
-      trial_view.sim_cfg = trial_cfg;
-      trial_view.summary = trial_sum;
-      trial_view.synthetic_spill_pseudos = view->synthetic_spill_pseudos;
-      trial_view.raw_note_deaths = view->raw_note_deaths;
-      trial_view.raw_note_deaths[keep] = 2;
-      trial_view.raw_note_deaths.erase(drop);
-      absl::btree_set<int> trial_unalloc_locals = base_unalloc_locals;
-      trial_unalloc_locals.erase(drop);
-      bool local_ok = true;
-      for (size_t tb : touched_set) {
-        const LocalBlockEvalResult base_ev = EvaluateLocalBlockWithModel(tb, mips_cfg, view);
-        const LocalBlockEvalResult tr_ev = EvaluateLocalBlockWithModel(
-            tb, mips_cfg, &trial_view, /*allow_global_fallthrough=*/true);
-        if (tr_ev.total_mismatches > base_ev.total_mismatches) {
-          local_ok = false;
-          break;
-        }
-        for (int u : base_ev.unalloc_locals) {
-          trial_unalloc_locals.erase(u);
-        }
-        trial_unalloc_locals.insert(tr_ev.unalloc_locals.begin(), tr_ev.unalloc_locals.end());
+    absl::btree_set<size_t> touched_set = {b};
+    for (int r : {p, q}) {
+      if (const auto s = view->summary.pseudo_summaries.find(r);
+          s != view->summary.pseudo_summaries.end()) {
+        touched_set.insert(s->second.blocks_referenced.begin(), s->second.blocks_referenced.end());
       }
-      if (!local_ok) continue;
-      const RtlControlFlowGraph pre_global = BuildPreGlobalInputCfg(
-          trial_cfg, trial_sum, view->synthetic_spill_pseudos, trial_unalloc_locals);
-      const GlobalAllocModel trial_gm = BuildGlobalAllocModel(
-          pre_global, trial_cfg, trial_cfg, mips_cfg, trial_sum.pseudo_summaries,
-          trial_sum.pseudo_modes, trial_sum.float_pseudo_reg_classes, trial_sum.scratch_hard_regs);
-      const SimResult trial_gsim = SimulateGlobalAlloc(trial_gm, SortAllocnoOrder(trial_gm),
-                                                       /*simulate_reload_spills=*/true);
-      if (keep < static_cast<int>(trial_gsim.reg_renumber.size()) &&
-          trial_gsim.reg_renumber[keep] == hr &&
-          trial_gsim.primary_mismatches <= base_gsim.primary_mismatches) {
-        return std::pair<int, int>{drop, keep};
+    }
+    std::vector<size_t> check_blocks = {b};
+    for (size_t tb : touched_set) {
+      if (tb == b || tb >= probe.rpo_blocks.size()) continue;
+      auto [it, inserted] = base_tb_achievable.emplace(tb, false);
+      if (inserted) {
+        const std::array<size_t, 1> sb = {tb};
+        it->second = IsPreAllocCfgBlocksSched1Achievable(probe, sb, profile);
       }
+      if (it->second) {
+        check_blocks.push_back(tb);
+      }
+    }
+    const absl::btree_map<int, int> rewrite = {{drop, keep}};
+    if (!ArePreAllocBlocksSched1Achievable(view->sim_cfg, check_blocks, probe_blocks, rewrite,
+                                           profile, /*update_reg_notes=*/true)) {
+      continue;
+    }
+
+    RtlControlFlowGraph trial_cfg = BuildPreAllocSched1ProbeCfg(
+        view->sim_cfg, view->sim_blocks, rewrite, profile, /*update_reg_notes=*/true);
+    trial_cfg.sideband.reg_renumber.erase(drop);
+    const MipsCfgRegAllocSummary trial_sum =
+        AnalyzeCfgForMipsRegAlloc(trial_cfg, trial_cfg, mips_cfg);
+    PreReloadSimView trial_view;
+    trial_view.sim_cfg = trial_cfg;
+    trial_view.summary = trial_sum;
+    trial_view.synthetic_spill_pseudos = view->synthetic_spill_pseudos;
+    trial_view.raw_note_deaths = view->raw_note_deaths;
+    trial_view.raw_note_deaths[keep] = 2;
+    trial_view.raw_note_deaths.erase(drop);
+    absl::btree_set<int> trial_unalloc_locals = base_unalloc_locals;
+    trial_unalloc_locals.erase(drop);
+    bool local_ok = true;
+    for (size_t tb : touched_set) {
+      const LocalBlockEvalResult base_ev = EvaluateLocalBlockWithModel(tb, mips_cfg, view);
+      const LocalBlockEvalResult tr_ev =
+          EvaluateLocalBlockWithModel(tb, mips_cfg, &trial_view, /*allow_global_fallthrough=*/true);
+      if (tr_ev.total_mismatches > base_ev.total_mismatches) {
+        local_ok = false;
+        break;
+      }
+      for (int u : base_ev.unalloc_locals) {
+        trial_unalloc_locals.erase(u);
+      }
+      trial_unalloc_locals.insert(tr_ev.unalloc_locals.begin(), tr_ev.unalloc_locals.end());
+    }
+    if (!local_ok) continue;
+    const RtlControlFlowGraph pre_global = BuildPreGlobalInputCfg(
+        trial_cfg, trial_sum, view->synthetic_spill_pseudos, trial_unalloc_locals);
+    const GlobalAllocModel trial_gm = BuildGlobalAllocModel(
+        pre_global, trial_cfg, trial_cfg, mips_cfg, trial_sum.pseudo_summaries,
+        trial_sum.pseudo_modes, trial_sum.float_pseudo_reg_classes, trial_sum.scratch_hard_regs);
+    const SimResult trial_gsim = SimulateGlobalAlloc(trial_gm, SortAllocnoOrder(trial_gm),
+                                                     /*simulate_reload_spills=*/true);
+    if (keep < static_cast<int>(trial_gsim.reg_renumber.size()) &&
+        trial_gsim.reg_renumber[keep] == hr &&
+        trial_gsim.primary_mismatches <= base_gsim.primary_mismatches) {
+      return std::pair<int, int>{drop, keep};
     }
   }
   return std::nullopt;
@@ -10368,33 +11057,45 @@ void ResolveLocalFalseCombineAndSuggPseudos(
       }
       std::sort(ordered_qtys.begin(), ordered_qtys.end());
 
-      Sched1ProbeMode sched1_mode = Sched1ProbeMode::kNone;
-      if (mips_cfg.runs_sched1) {
-        const std::array<size_t, 1> check_b = {b};
-        const bool sim_b_has_deleted =
-            b < view.sim_blocks.size() &&
-            std::any_of(view.sim_blocks[b].begin(), view.sim_blocks[b].end(),
-                        [](const RtlPatternAndNotes& pn) {
-                          return pn.pattern.op == RtlOp::kNote &&
-                                 (pn.pattern.str_val == "NOTE_INSN_DELETED" ||
-                                  (!pn.pattern.generic_items.empty() &&
-                                   pn.pattern.generic_items[0].text == "NOTE_INSN_DELETED"));
-                        });
-        const bool sim_ok =
-            sim_b_has_deleted
-                ? ArePreAllocBlocksSched1Achievable(view.sim_cfg, check_b, view.sim_blocks,
+      LazySched1ProbeMode sched1_mode_probe{
+          .compute = [&]() -> Sched1ProbeMode {
+            if (!mips_cfg.runs_sched1) {
+              return Sched1ProbeMode::kNone;
+            }
+            Sched1ProbeMode mode = Sched1ProbeMode::kNone;
+            const std::array<size_t, 1> check_b = {b};
+            const bool sim_b_has_deleted =
+                b < view.sim_blocks.size() &&
+                std::any_of(view.sim_blocks[b].begin(), view.sim_blocks[b].end(),
+                            [](const RtlPatternAndNotes& pn) {
+                              return pn.pattern.op == RtlOp::kNote &&
+                                     (pn.pattern.str_val == "NOTE_INSN_DELETED" ||
+                                      (!pn.pattern.generic_items.empty() &&
+                                       pn.pattern.generic_items[0].text == "NOTE_INSN_DELETED"));
+                            });
+            const bool sim_ok =
+                sim_b_has_deleted
+                    ? ArePreAllocBlocksSched1Achievable(view.sim_cfg, check_b, view.sim_blocks,
+                                                        /*extra_rewrite=*/{}, profile,
+                                                        /*update_reg_notes=*/true)
+                    : IsPreAllocCfgBlocksSched1Achievable(view.sim_cfg, check_b, profile,
+                                                          &view.live_blocks);
+            if (sim_ok) {
+              mode = Sched1ProbeMode::kSimBlocks;
+            } else {
+              const bool raw_identical_to_sim =
+                  !sim_b_has_deleted && view.sim_blocks == all_parsed_blocks &&
+                  b < view.live_blocks.size() && view.live_blocks[b] == all_parsed_blocks[b];
+              if (!raw_identical_to_sim &&
+                  ArePreAllocBlocksSched1Achievable(*out, check_b, all_parsed_blocks,
                                                     /*extra_rewrite=*/{}, profile,
-                                                    /*update_reg_notes=*/true)
-                : IsPreAllocCfgBlocksSched1Achievable(view.sim_cfg, check_b, profile,
-                                                      &view.live_blocks);
-        if (sim_ok) {
-          sched1_mode = Sched1ProbeMode::kSimBlocks;
-        } else if (ArePreAllocBlocksSched1Achievable(*out, check_b, all_parsed_blocks,
-                                                     /*extra_rewrite=*/{}, profile,
-                                                     /*update_reg_notes=*/false)) {
-          sched1_mode = Sched1ProbeMode::kRawBlocks;
-        }
-      }
+                                                    /*update_reg_notes=*/false)) {
+                mode = Sched1ProbeMode::kRawBlocks;
+              }
+            }
+            return mode;
+          },
+      };
 
       absl::btree_set<int> mixed_base_local_members;
       if (eval.model.has_value()) {
@@ -10426,7 +11127,7 @@ void ResolveLocalFalseCombineAndSuggPseudos(
           }
           if (const auto coal = TryCoalesceMismatchedLocalQty(
                   b, mp, tit->second, eval.total_mismatches, profile, mips_cfg, gp64, fp64,
-                  sched1_mode, *out, reload_spill_offsets, effective_base_unalloc_locals,
+                  sched1_mode_probe, *out, reload_spill_offsets, effective_base_unalloc_locals,
                   eval.sim_hr, all_parsed_blocks, &view, &iter_tested_pairs,
                   &sched1_rejected_by_block[b]);
               coal.has_value()) {
@@ -10439,10 +11140,10 @@ void ResolveLocalFalseCombineAndSuggPseudos(
           break;
         }
 
-        if (const LocalResolutionAction act =
-                SelectLocalDemotionWithModel(b, target_q, eval, profile, mips_cfg, gp64, fp64,
-                                             sched1_mode, *out, all_parsed_blocks, &view);
-            !act.Empty()) {
+        const LocalResolutionAction act =
+            SelectLocalDemotionWithModel(b, target_q, eval, profile, mips_cfg, gp64, fp64,
+                                         sched1_mode_probe, *out, all_parsed_blocks, &view);
+        if (!act.Empty()) {
           for (const auto& [cp, ctarget] : act.coalesces) {
             coalesce_into[cp] = ctarget;
           }
@@ -10463,6 +11164,9 @@ void ResolveLocalFalseCombineAndSuggPseudos(
 
     if (coalesce_into.empty() && demote_to_hr.empty() && mips_cfg.runs_sched1 &&
         sched1_repairs < 2) {
+      const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
+      const sched_model::RegFacts sim_base_facts =
+          sched_model::RegFacts::FromPrecomputedLiveness(view.sim_cfg, &view.live_blocks);
       for (size_t b = 0; b < all_parsed_blocks.size(); ++b) {
         const absl::btree_map<int, int> rep =
             TryRepairUnachievableSched1Block(b, profile, mips_cfg, gp64, fp64, &view);
@@ -10474,7 +11178,7 @@ void ResolveLocalFalseCombineAndSuggPseudos(
           break;
         }
         if (const auto coal = TryCoalesceDisjointSameHrPseudosForSched1(
-                b, profile, mips_cfg, gp64, fp64, all_parsed_blocks, &view);
+                b, profile, mips_cfg, gp64, fp64, all_parsed_blocks, mm, sim_base_facts, &view);
             coal.has_value()) {
           coalesce_into[coal->first] = coal->second;
           ++sched1_repairs;
@@ -11225,7 +11929,8 @@ PreAlterTrialScore EvaluateTrialPreAlterRewrite(
   ApplyLocalResolutionRewrites(coalesce_into, demote_to_hr, env.gp64, &trial_blocks, &trial_out);
   PreReloadSimView trial_view = BuildPreReloadSimView(
       env.profile, env.mips_cfg, trial_out, trial_blocks, env.reload_spill_offsets,
-      env.demoted_reload_scratch_masks, env.cs_save_span, env.cs_restore_span, env.gp64, env.fp64);
+      env.demoted_reload_scratch_masks, env.cs_save_span, env.cs_restore_span, env.gp64, env.fp64,
+      /*skip_instruction_string_formatting=*/true);
   PreAlterTrialScore score;
   bool tracked_matched_local = false;
   for (size_t b : check_local_blocks) {
@@ -11296,7 +12001,8 @@ void CoalesceRmwSameRegPseudosWithModel(
   auto rebuild_view = [&]() {
     *view = BuildPreReloadSimView(env.profile, env.mips_cfg, *out, all_parsed_blocks,
                                   env.reload_spill_offsets, env.demoted_reload_scratch_masks,
-                                  env.cs_save_span, env.cs_restore_span, env.gp64, env.fp64);
+                                  env.cs_save_span, env.cs_restore_span, env.gp64, env.fp64,
+                                  /*skip_instruction_string_formatting=*/true);
   };
 
   // Phase 1: Same-scope or `reg/v` RMW coalescing.
@@ -11663,6 +12369,22 @@ void CoalesceDisjointSameHardRegPseudosWithModel(
         view->sim_cfg, view->summary, view->synthetic_spill_pseudos, /*unalloc_local_pseudos=*/{});
     bool applied_any = false;
 
+    absl::btree_map<size_t, bool> base_sim_cache;
+    auto is_base_sim_blocks_sched1_ok = [&](absl::Span<const size_t> blocks) -> bool {
+      if (!env.parsed_flags.RunsSched1()) {
+        return true;
+      }
+      for (size_t b : blocks) {
+        auto [it, inserted] = base_sim_cache.emplace(b, false);
+        if (inserted) {
+          it->second = IsSimViewBlocksSched1Achievable(*view, {b}, env.profile);
+        }
+        if (!it->second) {
+          return false;
+        }
+      }
+      return true;
+    };
     absl::btree_map<size_t, bool> base_sched1_cache;
     auto is_base_blocks_sched1_ok = [&](absl::Span<const size_t> blocks) -> bool {
       if (!env.parsed_flags.RunsSched1()) {
@@ -11681,7 +12403,7 @@ void CoalesceDisjointSameHardRegPseudosWithModel(
       }
       for (size_t b : uncached) {
         const bool ok =
-            IsSimViewBlocksSched1Achievable(*view, {b}, env.profile) ||
+            is_base_sim_blocks_sched1_ok({b}) ||
             ArePreAllocBlocksSched1Achievable(*out, {b}, all_parsed_blocks, {}, env.profile);
         base_sched1_cache[b] = ok;
         if (!ok) {
@@ -11742,8 +12464,7 @@ void CoalesceDisjointSameHardRegPseudosWithModel(
           for (size_t b : affected) {
             base_local_mis += EvaluateLocalBlockWithModel(b, env.mips_cfg, view).total_mismatches;
           }
-          const bool base_sim_ok = !env.parsed_flags.RunsSched1() ||
-                                   IsSimViewBlocksSched1Achievable(*view, affected, env.profile);
+          const bool base_sim_ok = is_base_sim_blocks_sched1_ok(affected);
           const bool base_sched1_ok = base_sim_ok || is_base_blocks_sched1_ok(affected);
           const int p_keep = p1;  // `sorted_allocnos` is ordered by `allocno_reg` ascending.
           const int p_drop = p2;
@@ -11847,8 +12568,7 @@ void CoalesceDisjointSameHardRegPseudosWithModel(
         continue;
       }
       const LocalBlockEvalResult base_local = EvaluateLocalBlockWithModel(b, env.mips_cfg, view);
-      const bool base_sim_ok = !env.parsed_flags.RunsSched1() ||
-                               IsSimViewBlocksSched1Achievable(*view, {b}, env.profile);
+      const bool base_sim_ok = is_base_sim_blocks_sched1_ok({b});
       const bool base_sched1_ok = base_sim_ok || is_base_blocks_sched1_ok({b});
       if (base_local.total_mismatches == 0 && base_gsim.primary_mismatches == 0 && base_sched1_ok) {
         continue;
@@ -12086,7 +12806,8 @@ void PostProcessPreAlterCfg(const CompilationProfile& profile,
     };
     PreReloadSimView sim_view = BuildPreReloadSimView(
         profile, env.mips_cfg, *out, *parsed_blocks, reload_spill_offsets,
-        demoted_reload_scratch_masks, cs_save_span, cs_restore_span, gp64, fp64);
+        demoted_reload_scratch_masks, cs_save_span, cs_restore_span, gp64, fp64,
+        /*skip_instruction_string_formatting=*/true);
     CoalesceRmwSameRegPseudosWithModel(env, parsed_blocks, out, &sim_view);
     CoalesceDisjointSameHardRegPseudosWithModel(env, parsed_blocks, out, &sim_view);
     ResolveGlobalPreferenceConflictsWithModel(env, parsed_blocks, out, &sim_view);

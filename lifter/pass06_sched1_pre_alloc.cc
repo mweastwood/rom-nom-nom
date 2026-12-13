@@ -48,24 +48,33 @@ RtlControlFlowGraph InvertPass06Sched1PreAlloc(const RtlControlFlowGraph& sched1
     // pre-merge `unsched_cfg` block when that restores exact `kSched1` replay.
     if (cfg.rpo_blocks.size() == sched1_cfg_x.rpo_blocks.size() &&
         unsched_cfg.rpo_blocks.size() == sched1_cfg_x.rpo_blocks.size()) {
-      const RtlControlFlowGraph replayed =
-          sched_model::RunScheduleInsns(cfg, profile, sched_model::Phase::kSched1);
-      bool any_reverted = false;
-      RtlControlFlowGraph candidate = cfg;
+      bool any_block_changed = false;
       for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
-        if (b < replayed.rpo_blocks.size() &&
-            replayed.rpo_blocks[b].instructions != sched1_cfg_x.rpo_blocks[b].instructions &&
-            cfg.rpo_blocks[b].instructions != unsched_cfg.rpo_blocks[b].instructions) {
-          candidate.rpo_blocks[b] = unsched_cfg.rpo_blocks[b];
-          any_reverted = true;
+        if (cfg.rpo_blocks[b].instructions != unsched_cfg.rpo_blocks[b].instructions) {
+          any_block_changed = true;
+          break;
         }
       }
-      if (any_reverted) {
-        RestorePreSched1FlowLiveness(&candidate, profile);
-        const RtlControlFlowGraph replayed_cand =
-            sched_model::RunScheduleInsns(candidate, profile, sched_model::Phase::kSched1);
-        if (replayed_cand.CompareAgainst(sched1_cfg_x).MatchesExactly()) {
-          cfg = std::move(candidate);
+      if (any_block_changed) {
+        const RtlControlFlowGraph replayed =
+            sched_model::RunScheduleInsns(cfg, profile, sched_model::Phase::kSched1);
+        bool any_reverted = false;
+        RtlControlFlowGraph candidate = cfg;
+        for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
+          if (b < replayed.rpo_blocks.size() &&
+              replayed.rpo_blocks[b].instructions != sched1_cfg_x.rpo_blocks[b].instructions &&
+              cfg.rpo_blocks[b].instructions != unsched_cfg.rpo_blocks[b].instructions) {
+            candidate.rpo_blocks[b] = unsched_cfg.rpo_blocks[b];
+            any_reverted = true;
+          }
+        }
+        if (any_reverted) {
+          RestorePreSched1FlowLiveness(&candidate, profile);
+          const RtlControlFlowGraph replayed_cand =
+              sched_model::RunScheduleInsns(candidate, profile, sched_model::Phase::kSched1);
+          if (replayed_cand.CompareAgainst(sched1_cfg_x).MatchesExactly()) {
+            cfg = std::move(candidate);
+          }
         }
       }
     }

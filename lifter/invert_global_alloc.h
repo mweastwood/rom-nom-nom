@@ -1,10 +1,21 @@
 #ifndef ROM_NOM_NOM_LIFTER_INVERT_GLOBAL_ALLOC_H_
 #define ROM_NOM_NOM_LIFTER_INVERT_GLOBAL_ALLOC_H_
 
+#include <cstddef>
+
+#include "absl/container/btree_set.h"
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
 
 namespace rom_nom_nom::lifter {
+
+// Replay verification summary produced by `InvertGlobalAlloc` from its final
+// `SimulateGlobalAlloc` pass (`global.c:global_alloc`).
+struct GlobalAllocReplayReport {
+  int primary_mismatches = 0;
+  int secondary_mismatches = 0;
+  absl::btree_set<size_t> mismatched_blocks;
+};
 
 // Reverses `global.c:global_alloc` (`SubfunctionId::kGlobalAlloc`, or
 // `stupid.c:stupid_life_analysis` at `-O0`) on a pre-reload `.07.greg`
@@ -27,8 +38,9 @@ namespace rom_nom_nom::lifter {
 //   4. Transitions `pass` from `RtlPassKind::kGreg` back to `RtlPassKind::kLreg`
 //      so re-executing `ExecuteSubfunctionBoundary(SubfunctionId::kGlobalAlloc)`
 //      reproduces `greg_cfg` and `sideband.reg_renumber` bit-for-bit.
-absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph& greg_cfg,
-                                                      const CompilationProfile& profile);
+absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(
+    const RtlControlFlowGraph& greg_cfg, const CompilationProfile& profile,
+    GlobalAllocReplayReport* replay_report = nullptr);
 absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph& greg_cfg);
 
 namespace detail {

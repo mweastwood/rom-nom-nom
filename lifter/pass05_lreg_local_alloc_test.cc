@@ -461,8 +461,8 @@ TEST_P(Pass05LregLocalAllocRoundTripTest, Stage05AndCumulativeSuffixAcrossAll417
   // 2. Fresh-lifted `.08.lreg` Stage 5 subfunction & whole-stage right-inverse checks
   //    (`Pass00 -> Pass01 -> Pass02 -> Pass03 -> Pass04 -> pre_block -> p5`), lifting each
   //    preimage once and passing it to the preimage verifier overloads.
-  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kLreg);
-  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kLreg) failed at " << chain.failure_stage
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kSched);
+  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kSched) failed at " << chain.failure_stage
                           << " for " << tc.test_name;
   const RtlControlFlowGraph& p4 = chain.stages.at(RtlPassKind::kLreg);
 

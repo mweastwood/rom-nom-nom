@@ -18,6 +18,7 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
+#include "lifter/cumulative_lift_chain.h"
 #include "lifter/invert_alter_reg.h"
 #include "lifter/invert_reload.h"
 #include "lifter/pass00_final_and_gas.h"
@@ -1638,14 +1639,11 @@ void VerifyFreshCumulativeCompositionAndReplay(GccContext* ctx, FunctionHooks* h
   //    + `sideband.reg_renumber`) across all 4,172 corpus cases (`-O0` and `-O1..3`).
   // 2. Verify fresh-context forward replay from `kGlobalAlloc` through `Stage0` bit-exact machine
   //    words, relocations, jump tables, and constant pools.
-  const CompilationProfile effective_profile = EffectiveStage0Profile(stage0_input);
-  const RtlControlFlowGraph y0 = InvertFinalAndGasFunction(stage0_input);
-  ASSERT_FALSE(y0.rpo_blocks.empty()) << "Empty Pass00 CFG on " << tc.test_name;
-  const RtlControlFlowGraph y1 = InvertPass01DbrSchedule(y0, effective_profile);
-  ASSERT_FALSE(y1.rpo_blocks.empty()) << "Empty Pass01 CFG on " << tc.test_name;
-  const RtlControlFlowGraph y2 = InvertPass02Jump2CrossJump(y1, effective_profile);
-  ASSERT_FALSE(y2.rpo_blocks.empty()) << "Empty Pass02 CFG on " << tc.test_name;
-  const RtlControlFlowGraph fresh_greg = InvertPass03Sched2PostReload(y2, effective_profile);
+  const CumulativeLiftChain chain = LiftCumulativeChain(stage0_input, RtlPassKind::kLreg);
+  ASSERT_TRUE(chain.stages.contains(RtlPassKind::kGreg))
+      << "Empty Pass03 .09.greg CFG on " << tc.test_name;
+  const CompilationProfile& effective_profile = chain.effective_profile;
+  const RtlControlFlowGraph& fresh_greg = chain.stages.at(RtlPassKind::kGreg);
   ASSERT_FALSE(fresh_greg.rpo_blocks.empty()) << "Empty Pass03 .09.greg CFG on " << tc.test_name;
 
   const RtlControlFlowGraph lifted_pre_alter = InvertAlterReg(fresh_greg, effective_profile, 72);

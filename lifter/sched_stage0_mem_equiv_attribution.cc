@@ -2302,6 +2302,14 @@ void SynthesizeStage0MemRegEquivNotesForBlock(
     }
     bool already_has_equiv = false;
     for (const RtlRegNote& n : def_pn.reg_notes) {
+      if (n.kind == RtlMachineMode::kRegEquiv && src.op == RtlOp::kConstDouble && n.datum == src) {
+        // Mirrors `local-alloc.c:990-1000, 1031-1032`: an existing
+        // `REG_EQUIV (const_double ...)` (including one synthesized on an
+        // earlier Stage 0 pass before `SynthesizeStage0PostReloadMemRegEquivNotes`
+        // re-runs after delay-slot recombination) must not suppress Rule A
+        // `REG_EQUIV (MEM)` attribution; `PrependRegEquiv` deduplicates `src`.
+        continue;
+      }
       if (n.kind == RtlMachineMode::kRegEquiv || n.kind == RtlMachineMode::kRegEqual ||
           n.kind == RtlMachineMode::kRegLibcall || n.kind == RtlMachineMode::kRegRetval) {
         already_has_equiv = true;
@@ -2414,6 +2422,22 @@ void SynthesizeStage0MemRegEquivNotesForBlock(
         src.mode == dst.mode && !ctx.IsPostUeqFrameStep(b, s_dead) &&
         ctx.ValidateEquivMem(s_def, validate_end_s, reg_m, src)) {
       ctx.PrependRegEquiv(s_def, ctx.SubstituteSpilledBaseInEquivMemNote(b, s_def, src));
+    }
+
+    // Mirrors `cse.c:6923-6934` and `local-alloc.c:1031-1032, 1058-1064`:
+    // at `-O1+`, CSE records `(REG_EQUAL (const_double:SF/DF ...))` on every
+    // single-set FP constant load into a pseudo, and `update_equiv_regs`
+    // promotes single-def pseudos to `(REG_EQUIV (const_double:SF/DF ...))`
+    // and doubles `reg_live_length`. Requiring an explicit `(REG_DEAD r)` on
+    // a non-frame, non-`USE` dying consumer distinguishes allocated pseudos
+    // from note-less `reload`-emitted spill-register rematerializations
+    // (`reload1.c:517-524, 5641-6130`) and direct hard-register return defs.
+    if (!added_incoming_param_equiv && effective_init_s == s_def && src.op == RtlOp::kConstDouble &&
+        src.mode == dst.mode &&
+        (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf) &&
+        !ctx.IsPostUeqFrameStep(b, s_dead) && steps[s_dead].pn->pattern.op != RtlOp::kUse &&
+        HasRegNote(steps[s_dead].pn->reg_notes, RtlMachineMode::kRegDead, r)) {
+      ctx.PrependRegEquiv(s_def, src);
     }
 
     // Rule A (`local-alloc.c:990-1000`).

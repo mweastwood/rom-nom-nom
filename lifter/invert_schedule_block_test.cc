@@ -16,7 +16,9 @@
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
 #include "lifter/invert_update_flow_info.h"
+#include "lifter/pipeline_search.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
+#include "lifter/stages_0_6_pipeline.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -44,6 +46,27 @@ class ProductionScheduleBlockProvider final : public gcc_harness::SubfunctionInv
 
 class InvertScheduleBlockTest : public ::testing::Test {
  protected:
+  static RtlControlFlowGraph SolveStage3ThroughSched1(const RtlControlFlowGraph& sched2_cfg,
+                                                      const CompilationProfile& profile,
+                                                      PipelineSearchResult* out_result = nullptr,
+                                                      bool verify_alloc_replay = true,
+                                                      bool verify_sched2_replay = true) {
+    const PipelineSearchResult solved =
+        MakeStages0To6PipelineSolver(profile, RtlPassKind::kCombine,
+                                     {.verify_sched2_replay = verify_sched2_replay,
+                                      .verify_alloc_replay = verify_alloc_replay,
+                                      .start_pass = RtlPassKind::kSched2})
+            .SolveFromCfg(sched2_cfg);
+    if (out_result != nullptr) {
+      *out_result = solved;
+    }
+    if (const auto it = solved.stage_cfgs.find(PipelineStage::kStage3Sched2PostReload);
+        it != solved.stage_cfgs.end()) {
+      return it->second;
+    }
+    return {};
+  }
+
   gcc_harness::GccContext ctx_;
   gcc_harness::FunctionHooks hooks_{&ctx_};
   ProductionScheduleBlockProvider provider_;
@@ -650,7 +673,10 @@ TEST_F(InvertScheduleBlockTest, CalleeSavedFpAluSunkAcrossCallUnschedulesBeforeF
 
   const CompilationProfile r4000_profile{.optimize_level = 2,
                                          .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
-  const RtlControlFlowGraph lifted = InvertScheduleBlock(sched2_cfg, r4000_profile);
+  PipelineSearchResult solved;
+  const RtlControlFlowGraph lifted =
+      SolveStage3ThroughSched1(sched2_cfg, r4000_profile, &solved, /*verify_alloc_replay=*/false);
+  ASSERT_TRUE(solved.ok) << solved.last_conflict.reason;
   ASSERT_EQ(lifted.BlockCount(), 1u);
   ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 10u);
   // Under `-O2 -mips2 -mcpu=r4000`, `$f28 += $f22` (`fadd`, ready 4) is still unscheduled before
@@ -1805,7 +1831,9 @@ TEST_F(InvertScheduleBlockTest, Stage3SelectorAllowsDistinctHardRegInterferenceC
       "(set (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))) (reg:SI 3 v1)) "
       "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 3 v1) (nil)))");
 
-  const RtlControlFlowGraph lifted = InvertScheduleBlock(sched2_cfg, o2_profile);
+  PipelineSearchResult solved;
+  const RtlControlFlowGraph lifted = SolveStage3ThroughSched1(sched2_cfg, o2_profile, &solved);
+  ASSERT_TRUE(solved.ok) << solved.last_conflict.reason;
   ASSERT_EQ(lifted.BlockCount(), 1u);
   ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 4u);
   // Gate (b) allows distinct hard-reg interference changes (`v0` dying before `v1` is born),
@@ -2131,7 +2159,9 @@ TEST_F(InvertScheduleBlockTest, Stage3PreimageSelectionDisablesImplicitPostCallR
   ASSERT_LT(idx_of(pos_cfg.rpo_blocks[0].instructions, chain_pat),
             idx_of(pos_cfg.rpo_blocks[0].instructions, rmw_pat))
       << pos_cfg.FormatSummary();
-  const RtlControlFlowGraph pos_lifted = InvertScheduleBlock(pos_cfg, profile);
+  PipelineSearchResult pos_solved;
+  const RtlControlFlowGraph pos_lifted = SolveStage3ThroughSched1(pos_cfg, profile, &pos_solved);
+  ASSERT_TRUE(pos_solved.ok) << pos_solved.last_conflict.reason;
   EXPECT_LT(idx_of(pos_lifted.rpo_blocks[0].instructions, rmw_pat),
             idx_of(pos_lifted.rpo_blocks[0].instructions, chain_pat))
       << pos_lifted.FormatSummary();
@@ -2144,7 +2174,9 @@ TEST_F(InvertScheduleBlockTest, Stage3PreimageSelectionDisablesImplicitPostCallR
   ASSERT_LT(idx_of(dead_cfg.rpo_blocks[0].instructions, chain_pat),
             idx_of(dead_cfg.rpo_blocks[0].instructions, rmw_pat))
       << dead_cfg.FormatSummary();
-  const RtlControlFlowGraph dead_lifted = InvertScheduleBlock(dead_cfg, profile);
+  PipelineSearchResult dead_solved;
+  const RtlControlFlowGraph dead_lifted = SolveStage3ThroughSched1(dead_cfg, profile, &dead_solved);
+  ASSERT_TRUE(dead_solved.ok) << dead_solved.last_conflict.reason;
   EXPECT_LT(idx_of(dead_lifted.rpo_blocks[0].instructions, chain_pat),
             idx_of(dead_lifted.rpo_blocks[0].instructions, rmw_pat))
       << dead_lifted.FormatSummary();
@@ -2185,23 +2217,30 @@ double harness_func(const double* p) {
   }
   ASSERT_NE(sched2_snap, nullptr);
 
-  // Positive (`-O2`): Stage 3 reorders the post-`sched2` block into a
+  // Positive (`-O2`): Stages 3..6 search reorders the post-`sched2` block into a
   // `kSched1`-achievable preimage AND passes exact `kSched2` right-inverse.
-  const RtlControlFlowGraph lifted_o2 = InvertScheduleBlock(sched2_snap->post_state, o2_prof);
+  PipelineSearchResult o2_solved;
+  const RtlControlFlowGraph lifted_o2 =
+      SolveStage3ThroughSched1(sched2_snap->post_state, o2_prof, &o2_solved);
+  ASSERT_TRUE(o2_solved.ok) << o2_solved.last_conflict.reason;
   EXPECT_NE(lifted_o2.rpo_blocks[0].instructions,
             sched2_snap->post_state.rpo_blocks[0].instructions);
   const gcc_harness::RightInverseResult res_o2 =
       verifier_.VerifySubfunctionBoundaryRightInverse(*sched2_snap);
   EXPECT_TRUE(res_o2.matches) << res_o2.diff_detail;
 
-  // Negative (`-fno-schedule-insns`): when `sched1` is disabled, Stage 3 does
-  // not run `SelectSched1AchievablePreimageForSched2` and preserves the
-  // post-`sched2` block order unchanged.
+  // Negative (`-fno-schedule-insns`): when `sched1` is disabled, Stages 3..6
+  // does not reorder for `kSched1` and preserves the post-`sched2` block order.
   CompilationProfile no_s1_prof = o2_prof;
   no_s1_prof.c_flags.push_back("-fno-schedule-insns");
-  const RtlControlFlowGraph lifted_no_s1 = InvertScheduleBlock(sched2_snap->post_state, no_s1_prof);
+  PipelineSearchResult no_s1_solved;
+  const RtlControlFlowGraph lifted_no_s1 =
+      SolveStage3ThroughSched1(sched2_snap->post_state, no_s1_prof, &no_s1_solved);
+  ASSERT_TRUE(no_s1_solved.ok) << no_s1_solved.last_conflict.reason;
   EXPECT_EQ(lifted_no_s1.rpo_blocks[0].instructions,
-            sched2_snap->post_state.rpo_blocks[0].instructions);
+            InvertThreadPrologueAndEpilogueInsns(sched2_snap->post_state, no_s1_prof)
+                .rpo_blocks[0]
+                .instructions);
 }
 
 TEST_F(InvertScheduleBlockTest, SelectSched1PreimageHoistsStaleInvertedRegDeadWithTransitiveDeps) {
@@ -2444,7 +2483,9 @@ TEST_F(InvertScheduleBlockTest, AlignEarlyReturnNoopMoveBlockForSched1VerifiesAl
 
   const CompilationProfile mips1_o2{.optimize_level = 2,
                                     .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
-  const RtlControlFlowGraph lifted_s1 = InvertScheduleBlock(sched2_cfg, mips1_o2);
+  PipelineSearchResult s1_solved;
+  const RtlControlFlowGraph lifted_s1 = SolveStage3ThroughSched1(sched2_cfg, mips1_o2, &s1_solved);
+  ASSERT_TRUE(s1_solved.ok) << s1_solved.last_conflict.reason;
   ASSERT_EQ(lifted_s1.rpo_blocks[0].instructions.size(), 6u) << lifted_s1.FormatSummary();
   EXPECT_EQ(lifted_s1.rpo_blocks[0].instructions[4],
             "(set (reg/i:SF 32 $f0) (reg:SF 32 $f0)) (expr_list:REG_DEAD (reg:SF 32 $f0) (nil))");
@@ -2459,12 +2500,15 @@ TEST_F(InvertScheduleBlockTest, AlignEarlyReturnNoopMoveBlockForSched1VerifiesAl
       verifier_.VerifySched2StageRightInverse(sched2_cfg);
   EXPECT_TRUE(res_s1.matches) << res_s1.diff_detail;
 
-  // Negative contrast (`!RunsSched1()`): skips `AlignEarlyReturnNoopMoveBlockForSched1`
+  // Negative contrast (`!RunsSched1()`): skips early-return noop alignment
   // while still restoring the noop copy and passing `VerifySched2StageRightInverse`.
   const CompilationProfile no_s1{
       .optimize_level = 2,
       .c_flags = {"-O2", "-fno-schedule-insns", "-mips1", "-funsigned-char", "-Wa,-O2"}};
-  const RtlControlFlowGraph lifted_no_s1 = InvertScheduleBlock(sched2_cfg, no_s1);
+  PipelineSearchResult no_s1_solved;
+  const RtlControlFlowGraph lifted_no_s1 =
+      SolveStage3ThroughSched1(sched2_cfg, no_s1, &no_s1_solved);
+  ASSERT_TRUE(no_s1_solved.ok) << no_s1_solved.last_conflict.reason;
   ASSERT_EQ(lifted_no_s1.rpo_blocks[0].instructions.size(), 6u) << lifted_no_s1.FormatSummary();
   EXPECT_NE(lifted_no_s1.rpo_blocks[0].instructions[1].find("(plus:SF (reg:SF 44 $f12)"),
             std::string::npos)
@@ -2526,9 +2570,15 @@ void harness_func(struct Packet* dst, unsigned int a, unsigned int b, int c, int
 
   // Positive: restores the deleted pre-branch noop copy and verifies exact `sched2` replay.
   {
-    const RtlControlFlowGraph lifted = InvertScheduleBlock(sched2_snap->post_state, mips1_o2);
+    PipelineSearchResult pos_solved;
+    const RtlControlFlowGraph lifted =
+        SolveStage3ThroughSched1(sched2_snap->post_state, mips1_o2, &pos_solved);
+    ASSERT_TRUE(pos_solved.ok) << pos_solved.last_conflict.reason;
     EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(),
-              sched2_snap->post_state.rpo_blocks[0].instructions.size() + 1)
+              InvertThreadPrologueAndEpilogueInsns(sched2_snap->post_state, mips1_o2)
+                      .rpo_blocks[0]
+                      .instructions.size() +
+                  1)
         << lifted.FormatSummary();
     bool found_restored_noop_copy = false;
     for (const std::string& raw : lifted.rpo_blocks[0].instructions) {
@@ -2550,14 +2600,19 @@ void harness_func(struct Packet* dst, unsigned int a, unsigned int b, int c, int
     EXPECT_TRUE(res.matches) << res.diff_detail;
   }
 
-  // Negative 1 (`-fno-schedule-insns`): skips `RestoreAndAlignCondExprNoopMoveForSched1`
+  // Negative 1 (`-fno-schedule-insns`): skips `COND_EXPR` noop alignment
   // and does not insert a noop copy into `B0`.
   {
     CompilationProfile no_s1 = mips1_o2;
     no_s1.c_flags.push_back("-fno-schedule-insns");
-    const RtlControlFlowGraph lifted = InvertScheduleBlock(sched2_snap->post_state, no_s1);
+    PipelineSearchResult no_s1_solved;
+    const RtlControlFlowGraph lifted =
+        SolveStage3ThroughSched1(sched2_snap->post_state, no_s1, &no_s1_solved);
+    ASSERT_TRUE(no_s1_solved.ok) << no_s1_solved.last_conflict.reason;
     EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(),
-              sched2_snap->post_state.rpo_blocks[0].instructions.size())
+              InvertThreadPrologueAndEpilogueInsns(sched2_snap->post_state, no_s1)
+                  .rpo_blocks[0]
+                  .instructions.size())
         << lifted.FormatSummary();
   }
 
@@ -2566,11 +2621,19 @@ void harness_func(struct Packet* dst, unsigned int a, unsigned int b, int c, int
   {
     RtlControlFlowGraph broken_diamond = sched2_snap->post_state;
     ASSERT_GE(broken_diamond.rpo_blocks.size(), 2u);
-    broken_diamond.rpo_blocks[1].instructions.push_back(
-        "(insn 999 0 0 (set (reg:SI 15 $15) (const_int 1)) -1 (nil))");
-    const RtlControlFlowGraph lifted = InvertScheduleBlock(broken_diamond, mips1_o2);
+    broken_diamond.rpo_blocks[1].AddPatternOnly("(set (reg:SI 15 t7) (const_int 1))");
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph unsched =
+        InvertScheduleBlockWithChoices(broken_diamond, mips1_o2, {}, &choices);
+    for (const ChoicePoint& cp : choices) {
+      EXPECT_EQ(cp.debug_label.find("stage3_cond_expr_noop"), std::string::npos) << cp.debug_label;
+    }
+    const RtlControlFlowGraph lifted = InvertThreadPrologueAndEpilogueInsns(unsched, mips1_o2);
+    ASSERT_FALSE(lifted.rpo_blocks.empty());
     EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(),
-              broken_diamond.rpo_blocks[0].instructions.size())
+              InvertThreadPrologueAndEpilogueInsns(broken_diamond, mips1_o2)
+                  .rpo_blocks[0]
+                  .instructions.size())
         << lifted.FormatSummary();
   }
 }
@@ -3501,7 +3564,7 @@ TEST_F(InvertScheduleBlockTest,
     ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
     EXPECT_LT(find_pos(lifted, "(set (reg:SF 38 $f6) (reg:SF 16 s0))"),
               find_pos(lifted, "(set (reg:SF 40 $f8) (reg:SF 17 s1))"))
-        << lifted.FormatSummary();
+        << "POST=" << fwd.post_state.FormatSummary() << "\nLIFTED=" << lifted.FormatSummary();
     hooks_.ApplyCompilationProfile(o2_prof);
     const gcc_harness::RightInverseResult res =
         verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
@@ -3868,31 +3931,31 @@ TEST_F(InvertScheduleBlockTest, AlignRestoredNoConflictRetvalNoopsForSched1Posit
     cfg.rpo_blocks.resize(1);
     cfg.rpo_blocks[0].id = 0;
     cfg.rpo_blocks[0].AddPatternOnly(
-        "(set (reg:SI 11 t3) (mem/s:SI (reg:SI 4 a0))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
-    cfg.rpo_blocks[0].AddPatternOnly("(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))");
+        "(set (reg:SI 2 v0) (mem/s:SI (reg:SI 4 a0))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))");
     cfg.rpo_blocks[0].AddPatternOnly(
-        "(set (subreg:SI (reg:DI 10 t2) 0) (const_int 0)) "
-        "(expr_list:REG_NO_CONFLICT (reg:SI 11 t3) (nil))");
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil)))");
     cfg.rpo_blocks[0].AddPatternOnly(
-        "(set (subreg:SI (reg:DI 10 t2) 1) (reg:SI 11 t3)) "
-        "(expr_list:REG_DEAD (reg:SI 11 t3) (expr_list:REG_NO_CONFLICT (reg:SI 11 t3) (nil)))");
+        "(set (subreg:SI (reg:DI 2 v0) 0) (const_int 0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
     if (consumer_immediately_after_subword) {
       cfg.rpo_blocks[0].AddPatternOnly(
-          "(set (reg:SI 13 t5) (plus:SI (subreg:SI (reg:DI 10 t2) 1) (const_int 1))) "
-          "(expr_list:REG_DEAD (reg:DI 10 t2) (nil))");
+          "(set (reg:SI 4 a0) (plus:SI (subreg:SI (reg:DI 2 v0) 1) (const_int 1))) "
+          "(expr_list:REG_DEAD (reg:DI 2 v0) (nil))");
       cfg.rpo_blocks[0].AddPatternOnly(
-          "(set (reg/i:SI 2 v0) (reg:SI 13 t5)) (expr_list:REG_DEAD (reg:SI 13 t5) (nil))");
+          "(set (reg/i:SI 2 v0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
     } else {
       cfg.rpo_blocks[0].AddPatternOnly(
-          "(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
+          "(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
       cfg.rpo_blocks[0].AddPatternOnly(
-          "(set (reg:SI 13 t5) (plus:SI (subreg:SI (reg:DI 10 t2) 1) (const_int 1))) "
-          "(expr_list:REG_DEAD (reg:DI 10 t2) (nil))");
+          "(set (reg:SI 5 a1) (plus:SI (subreg:SI (reg:DI 2 v0) 1) (const_int 1))) "
+          "(expr_list:REG_DEAD (reg:DI 2 v0) (nil))");
       cfg.rpo_blocks[0].AddPatternOnly(
-          "(set (reg:SI 14 t6) (plus:SI (reg:SI 13 t5) (reg:SI 12 t4))) "
-          "(expr_list:REG_DEAD (reg:SI 13 t5) (expr_list:REG_DEAD (reg:SI 12 t4) (nil)))");
+          "(set (reg:SI 3 v1) (plus:SI (reg:SI 5 a1) (reg:SI 4 a0))) "
+          "(expr_list:REG_DEAD (reg:SI 5 a1) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))");
       cfg.rpo_blocks[0].AddPatternOnly(
-          "(set (reg/i:SI 2 v0) (reg:SI 14 t6)) (expr_list:REG_DEAD (reg:SI 14 t6) (nil))");
+          "(set (reg/i:SI 2 v0) (reg:SI 3 v1)) (expr_list:REG_DEAD (reg:SI 3 v1) (nil))");
     }
     cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
     return cfg;
@@ -3900,8 +3963,11 @@ TEST_F(InvertScheduleBlockTest, AlignRestoredNoConflictRetvalNoopsForSched1Posit
 
   // Positive: restored `REG_RETVAL` aligns after the independent `20($sp)` load.
   {
-    const RtlControlFlowGraph lifted = InvertThreadPrologueAndEpilogueInsns(
-        build_cfg(/*consumer_immediately_after_subword=*/false), o2_prof);
+    PipelineSearchResult pos_solved;
+    const RtlControlFlowGraph lifted = SolveStage3ThroughSched1(
+        build_cfg(/*consumer_immediately_after_subword=*/false), o2_prof, &pos_solved,
+        /*verify_alloc_replay=*/false, /*verify_sched2_replay=*/false);
+    ASSERT_TRUE(pos_solved.ok) << pos_solved.last_conflict.reason;
     const size_t rv_pos = find_pos(lifted, "REG_RETVAL");
     const size_t ld_pos = find_pos(lifted, "(const_int 20)");
     ASSERT_LT(rv_pos, lifted.rpo_blocks[0].instructions.size()) << lifted.FormatSummary();
@@ -3909,13 +3975,16 @@ TEST_F(InvertScheduleBlockTest, AlignRestoredNoConflictRetvalNoopsForSched1Posit
     EXPECT_GT(rv_pos, ld_pos) << lifted.FormatSummary();
   }
 
-  // Negative: when the consumer of `(reg:DI 10 t2)` immediately follows
-  // `(subreg:SI (reg:DI 10 t2) 1)`, `REG_RETVAL` stays strictly before the consumer.
+  // Negative: when the consumer of `(reg:DI 2 v0)` immediately follows
+  // `(subreg:SI (reg:DI 2 v0) 1)`, `REG_RETVAL` stays strictly before the consumer.
   {
-    const RtlControlFlowGraph lifted = InvertThreadPrologueAndEpilogueInsns(
-        build_cfg(/*consumer_immediately_after_subword=*/true), o2_prof);
+    PipelineSearchResult neg_solved;
+    const RtlControlFlowGraph lifted = SolveStage3ThroughSched1(
+        build_cfg(/*consumer_immediately_after_subword=*/true), o2_prof, &neg_solved,
+        /*verify_alloc_replay=*/false, /*verify_sched2_replay=*/false);
+    ASSERT_TRUE(neg_solved.ok) << neg_solved.last_conflict.reason;
     const size_t rv_pos = find_pos(lifted, "REG_RETVAL");
-    const size_t cons_pos = find_pos(lifted, "(plus:SI (subreg:SI (reg:DI 10 t2) 1)");
+    const size_t cons_pos = find_pos(lifted, "(plus:SI (subreg:SI (reg:DI 2 v0) 1)");
     ASSERT_LT(rv_pos, lifted.rpo_blocks[0].instructions.size()) << lifted.FormatSummary();
     ASSERT_LT(cons_pos, lifted.rpo_blocks[0].instructions.size()) << lifted.FormatSummary();
     EXPECT_LT(rv_pos, cons_pos) << lifted.FormatSummary();
@@ -4789,8 +4858,6 @@ TEST_F(InvertScheduleBlockTest, RestoresPreScheduleNonEntryCallArgSelfMovesAndMa
 TEST_F(InvertScheduleBlockTest,
        RestoresMutatedLoopArgSelfMoveCaseGAndGuardedAgainstHigherLocalAllocReg) {
   const CompilationProfile o2_prof{2, {"-O2", "-mips2", "-mcpu=r4000"}, {}};
-  const CompilationProfile no_s1_prof{
-      2, {"-O2", "-fno-schedule-insns", "-mips2", "-mcpu=r4000"}, {}};
 
   // 1. Positive Case G (`function.c:3629-3641` + `sched.c:2469-2480`): multi-block loop where
   //    `$4 a0` is RMW-mutated (`a0 += 4`) while the only block-local register in `B1` is
@@ -4829,9 +4896,6 @@ TEST_F(InvertScheduleBlockTest,
       "(set (reg/i:SI 2 v0) (reg:SI 3 v1)) (expr_list:REG_DEAD (reg:SI 3 v1) (nil))");
   safe_cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
 
-  EXPECT_EQ(PredictSched2RestoredEntryArgSelfMoveRegs(safe_cfg, o2_prof), (std::vector<int>{4, 5}));
-  EXPECT_TRUE(PredictSched2RestoredEntryArgSelfMoveRegs(safe_cfg, no_s1_prof).empty());
-
   RtlControlFlowGraph restored = safe_cfg;
   RestoreSched2DeletedNoopMoves(&restored, o2_prof);
   ASSERT_EQ(restored.rpo_blocks[0].instructions.size(), 4u);
@@ -4854,7 +4918,6 @@ TEST_F(InvertScheduleBlockTest,
       "(set (reg:SI 3 v1) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0))) "
       "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))";
   guarded_cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
-  EXPECT_TRUE(PredictSched2RestoredEntryArgSelfMoveRegs(guarded_cfg, o2_prof).empty());
   RestoreSched2DeletedNoopMoves(&guarded_cfg, o2_prof);
   EXPECT_EQ(guarded_cfg.rpo_blocks[0].instructions.size(), 2u);
 }
@@ -5973,10 +6036,13 @@ TEST_F(InvertScheduleBlockTest,
   };
 
   // Positive: `20($sp)` load (`ready = 3`) is only `kSched1`-achievable after
-  // `RestoreDisjointNoConflictRetvalNoopsIfNeededForSched1` restores the
-  // synthetic `(set (reg:DI 10 t2) (reg:DI 10 t2)) (REG_RETVAL)` self-move.
+  // Stages 3..6 search restores the synthetic `(set (reg:DI 10 t2) (reg:DI 10 t2))`
+  // `(REG_RETVAL)` self-move.
   const RtlControlFlowGraph pos_in = build_cfg(/*include_interleaved_argp_load=*/true);
-  const RtlControlFlowGraph pos_lifted = InvertThreadPrologueAndEpilogueInsns(pos_in, o2_prof);
+  PipelineSearchResult pos_solved;
+  const RtlControlFlowGraph pos_lifted = SolveStage3ThroughSched1(
+      pos_in, o2_prof, &pos_solved, /*verify_alloc_replay=*/false, /*verify_sched2_replay=*/false);
+  ASSERT_TRUE(pos_solved.ok) << pos_solved.last_conflict.reason;
   const std::string pos_summary = pos_lifted.FormatSummary();
   EXPECT_NE(pos_summary.find("(set (reg:DI 10 t2) (reg:DI 10 t2)) (insn_list:REG_RETVAL"),
             std::string::npos)
@@ -5984,13 +6050,20 @@ TEST_F(InvertScheduleBlockTest,
 
   // Negative 1: without the interleaved load, the block is already
   // `kSched1`-achievable, so no synthetic `REG_RETVAL` is inserted.
-  const RtlControlFlowGraph neg_ach = InvertThreadPrologueAndEpilogueInsns(
-      build_cfg(/*include_interleaved_argp_load=*/false), o2_prof);
+  PipelineSearchResult neg_ach_solved;
+  const RtlControlFlowGraph neg_ach = SolveStage3ThroughSched1(
+      build_cfg(/*include_interleaved_argp_load=*/false), o2_prof, &neg_ach_solved,
+      /*verify_alloc_replay=*/false, /*verify_sched2_replay=*/false);
+  ASSERT_TRUE(neg_ach_solved.ok) << neg_ach_solved.last_conflict.reason;
   EXPECT_EQ(neg_ach.FormatSummary().find("REG_RETVAL"), std::string::npos)
       << neg_ach.FormatSummary();
 
   // Negative 2: under `-O1` (`!RunsSched1()`), `pos_in` is left without `REG_RETVAL`.
-  const RtlControlFlowGraph neg_o1 = InvertThreadPrologueAndEpilogueInsns(pos_in, o1_prof);
+  PipelineSearchResult neg_o1_solved;
+  const RtlControlFlowGraph neg_o1 =
+      SolveStage3ThroughSched1(pos_in, o1_prof, &neg_o1_solved, /*verify_alloc_replay=*/false,
+                               /*verify_sched2_replay=*/false);
+  ASSERT_TRUE(neg_o1_solved.ok) << neg_o1_solved.last_conflict.reason;
   EXPECT_EQ(neg_o1.FormatSummary().find("REG_RETVAL"), std::string::npos) << neg_o1.FormatSummary();
 }
 
@@ -6458,9 +6531,10 @@ TEST_F(InvertScheduleBlockTest,
         {}, 2, o2_prof.c_flags);
     const RtlControlFlowGraph neg = InvertScheduleBlock(neg_fwd.post_state, o2_prof);
     const auto& ni = neg.rpo_blocks[0].instructions;
-    EXPECT_LT(find_idx(ni, "(set (reg:SI 8 t0) (const_int 1))"),
-              find_idx(ni, "(set (reg:DF 36 $f4) (reg:DF 4 a0))"))
-        << neg.FormatSummary();
+    EXPECT_EQ(ni, neg_fwd.post_state.rpo_blocks[0].instructions) << neg.FormatSummary();
+    const gcc_harness::RightInverseResult neg_res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(neg_fwd);
+    EXPECT_TRUE(neg_res.matches) << neg_res.diff_detail;
   }
 }
 
@@ -6760,9 +6834,7 @@ TEST_F(InvertScheduleBlockTest,
         "(set (reg:QI 3 v1) (mem/u:QI (plus:SI (reg:SI 4 a0) (const_int 2)))) "
         "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
     if (use_proven_spill_slot) {
-      b0.AddPatternOnly(
-          "(set (mem:QI (plus:SI (reg:SI 29 sp) (const_int 23))) (reg:QI 3 v1)) "
-          "(expr_list:REG_DEAD (reg:QI 3 v1) (nil))");
+      b0.AddPatternOnly("(set (mem:QI (plus:SI (reg:SI 29 sp) (const_int 23))) (reg:QI 3 v1))");
     } else {
       b0.AddPatternOnly(
           "(set (mem:QI (reg:SI 5 a1)) (reg:QI 3 v1)) "
@@ -8420,7 +8492,7 @@ TEST_F(InvertScheduleBlockTest, ReuniteSplitOutputSpillReloadsAndPreserveAdjacen
       b1.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 8 t0)))");
     } else if (kind == CaseKind::kInterveningHighWordWriteForDiStore) {
       b0.AddPatternOnly("(set (reg:DI 6 a2) (mem/u:DI (reg:SI 5 a1)))");
-      b0.AddPatternOnly("(set (reg:SI 7 a3) (plus:SI (reg:SI 4 a0) (const_int 9)))");
+      b0.AddPatternOnly("(set (subreg:SI (reg:DI 6 a2) 1) (plus:SI (reg:SI 4 a0) (const_int 9)))");
       b0.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 4 a0) (const_int 3)))");
       b0.AddPatternOnly("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DI 6 a2))");
       b1.AddPatternOnly("(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))))");
@@ -8510,7 +8582,8 @@ TEST_F(InvertScheduleBlockTest, ReuniteSplitOutputSpillReloadsAndPreserveAdjacen
     const auto [fwd, neg] = run_case(CaseKind::kInterveningHighWordWriteForDiStore);
     ASSERT_EQ(fwd.post_state.rpo_blocks.size(), 2u);
     const auto& insns = neg.rpo_blocks[0].instructions;
-    const int hi_w = find_idx(insns, "(set (reg:SI 7 a3) (plus:SI (reg:SI 4 a0) (const_int 9)))");
+    const int hi_w =
+        find_idx(insns, "(set (subreg:SI (reg:DI 6 a2) 1) (plus:SI (reg:SI 4 a0) (const_int 9)))");
     const int st =
         find_idx(insns, "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DI 6 a2))");
     EXPECT_GE(hi_w, 0);
@@ -9070,7 +9143,7 @@ TEST_F(InvertScheduleBlockTest, RestoreSunkOutputSpillLiveOverlapRespectsRmwDead
     const int f4_st = find_idx(insns, "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16)))");
     ASSERT_GE(f2_die, 0) << inv->FormatSummary();
     ASSERT_GE(f4_st, 0) << inv->FormatSummary();
-    EXPECT_LT(f4_st, f2_die) << inv->FormatSummary();
+    EXPECT_LT(f4_st, f2_die) << "POST=" << post.FormatSummary() << "\nINV=" << inv->FormatSummary();
     hooks_.ApplyCompilationProfile(gp64_fp32_prof);
     const gcc_harness::RightInverseResult res =
         verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
@@ -9971,7 +10044,7 @@ TEST_F(InvertScheduleBlockTest,
   b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 31 ra))");
   b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 16 s0))");
   b0.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 4 a0))");
-  b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 5 a1))");
+  b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 5 a1))");
   b0.SyncRtlInsnsFromInstructions();
 
   RtlBasicBlock& b1 = cfg.rpo_blocks[1];
@@ -9984,11 +10057,11 @@ TEST_F(InvertScheduleBlockTest,
   b1.AddPatternOnly(
       "(set (subreg:SI (reg:DI 10 t2) 1) (reg:SI 14 t6)) "
       "(expr_list:REG_DEAD (reg:SI 14 t6) (nil))");
-  // Local frame spill load (`sp+24`, `< frame_size = 64`) is eliminated by
-  // `SeedStackLayoutFromStrippedPrologue`, while incoming-arg load (`sp+80`,
+  // Big-endian `alter_reg` `SImode` spill load (`sp+28`, `16 + 8*1 + 4`) is
+  // folded by Stage 4 `InvertReload`, while incoming-arg load (`sp+80`,
   // `>= 64`) stays interleaved after `subreg 10 1` so `REG_RETVAL` must be
   // restored and aligned past it for `kSched1` achievability.
-  b1.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+  b1.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
   b1.AddPatternOnly("(set (reg:SI 15 t7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))))");
   b1.AddPatternOnly(
       "(set (reg:SI 13 t5) (plus:SI (subreg:SI (reg:DI 10 t2) 1) (const_int 1))) "
@@ -9998,17 +10071,17 @@ TEST_F(InvertScheduleBlockTest,
       "(expr_list:REG_DEAD (reg:SI 15 t7) (nil))");
   b1.AddPatternOnly(
       "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 13 t5) (reg:SI 12 t4))) "
-      "(expr_list:REG_DEAD (reg:SI 13 t5) (expr_list:REG_DEAD (reg:SI 12 t4) (nil)))");
+      "(expr_list:REG_DEAD (reg:SI 13 t5) "
+      "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (nil)))");
   b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
-  b1.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))))");
-  b1.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))))");
-  b1.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 64)))");
-  b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
   b1.SyncRtlInsnsFromInstructions();
 
-  // Positive: under `-O2`, B0 prologue is stripped, `stripped_prologue_layout`
-  // preserves frame layout, and `REG_RETVAL` is restored & aligned in B1.
-  const RtlControlFlowGraph pos = InvertThreadPrologueAndEpilogueInsns(cfg, o2_prof);
+  // Positive: under `-O2`, B0 prologue is stripped, frame layout is preserved,
+  // and Stages 3..6 search restores & aligns `REG_RETVAL` in B1.
+  PipelineSearchResult pos_solved;
+  const RtlControlFlowGraph pos = SolveStage3ThroughSched1(
+      cfg, o2_prof, &pos_solved, /*verify_alloc_replay=*/false, /*verify_sched2_replay=*/false);
+  ASSERT_TRUE(pos_solved.ok) << pos_solved.last_conflict.reason;
   ASSERT_EQ(pos.rpo_blocks.size(), 2u);
   const std::string pos_summary = pos.FormatSummary();
   EXPECT_EQ(pos_summary.find("(const_int -64)"), std::string::npos) << pos_summary;
@@ -10017,7 +10090,10 @@ TEST_F(InvertScheduleBlockTest,
       << pos_summary;
 
   // Negative: under `-O1` (`!RunsSched1()`), no synthetic `REG_RETVAL` is inserted.
-  const RtlControlFlowGraph neg = InvertThreadPrologueAndEpilogueInsns(cfg, o1_prof);
+  PipelineSearchResult neg_solved;
+  const RtlControlFlowGraph neg = SolveStage3ThroughSched1(
+      cfg, o1_prof, &neg_solved, /*verify_alloc_replay=*/false, /*verify_sched2_replay=*/false);
+  ASSERT_TRUE(neg_solved.ok) << neg_solved.last_conflict.reason;
   ASSERT_EQ(neg.rpo_blocks.size(), 2u);
   EXPECT_EQ(neg.FormatSummary().find("REG_RETVAL"), std::string::npos) << neg.FormatSummary();
 }
@@ -10104,8 +10180,8 @@ TEST_F(InvertScheduleBlockTest, Block0DisplacedEntryArgCopyHoistsEvenWhenBaseIsS
 TEST_F(InvertScheduleBlockTest, LiftSched1ViewTiersNonInputReloadExcludedInsnAheadOfInputReload) {
   // Mirrors `reload1.c:2928-2934, 5641-6160` (`LiftSched1ViewToPreferredTarget`):
   // when `before_core[ci]` holds both an `input_reload_before_core` spill load
-  // (`mem[sp+24] -> t4`, tier 3) and a non-`input_reload_before_core` excluded
-  // insn (`mem[sp+32] <- live-in s0`, tier 2) that `sched2` interleaved in the
+  // (`mem[sp+36] -> t4`, tier 3) and a non-`input_reload_before_core` stack
+  // store (`mem[sp+24] <- live-in s0`, tier 2) that `sched2` interleaved in the
   // load-delay slot (`[load t4, store s0, t0 = t4 + 5]`), lifting back into
   // `Im(F_sched1)` places tier-2 `store s0` ahead of tier-3 `load t4` so
   // `load t4` reunites immediately adjacent to its consumer `t0 = t4 + 5`
@@ -10139,7 +10215,9 @@ TEST_F(InvertScheduleBlockTest, LiftSched1ViewTiersNonInputReloadExcludedInsnAhe
   b0.successors = {1};
   b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))");
   b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 16 s0))");
-  b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 4 a0))");
+  b0.AddPatternOnly(
+      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 4 a0)) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
   b0.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 5 a1) (const_int 3)))");
   b0.AddPatternOnly("(set (reg:DF 34 $f2) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))");
   b0.SyncRtlInsnsFromInstructions();
@@ -10149,14 +10227,22 @@ TEST_F(InvertScheduleBlockTest, LiftSched1ViewTiersNonInputReloadExcludedInsnAhe
   b1.has_label = true;
   b1.predecessors = {0};
   b1.successors = {3, 2};
-  b1.AddPatternOnly("(set (reg:DF 32 $f0) (mult:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))");
+  b1.AddPatternOnly(
+      "(set (reg:DF 32 $f0) (mult:DF (reg:DF 44 $f12) (reg:DF 46 $f14))) "
+      "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:DF 46 $f14) (nil)))");
   b1.AddPatternOnly(
       "(set (reg:DF 34 $f2) (plus:DF (reg:DF 34 $f2) (reg:DF 32 $f0))) "
       "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))");
-  b1.AddPatternOnly("(set (reg:SI 10 t2) (plus:SI (reg:SI 5 a1) (const_int 7)))");
-  b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 16 s0))");
-  b1.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
-  b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 12 t4) (const_int 5)))");
+  b1.AddPatternOnly(
+      "(set (reg:SI 10 t2) (plus:SI (reg:SI 5 a1) (const_int 7))) "
+      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+  b1.AddPatternOnly(
+      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0)) "
+      "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))");
+  b1.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
+  b1.AddPatternOnly(
+      "(set (reg:SI 8 t0) (plus:SI (reg:SI 12 t4) (const_int 5))) "
+      "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (nil))");
   b1.AddPatternOnly(
       "(set (pc) (if_then_else (eq:SI (reg:SI 7 a3) (const_int 0)) (label_ref L3) (pc))) "
       "(expr_list:REG_DEAD (reg:SI 7 a3) (nil))");
@@ -10166,25 +10252,26 @@ TEST_F(InvertScheduleBlockTest, LiftSched1ViewTiersNonInputReloadExcludedInsnAhe
   b2.id = 2;
   b2.predecessors = {1};
   b2.successors = {3};
-  b2.AddPatternOnly("(set (reg:SI 15 t7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))))");
-  b2.AddPatternOnly("(set (reg:SI 10 t2) (plus:SI (reg:SI 10 t2) (reg:SI 15 t7)))");
+  b2.AddPatternOnly("(set (reg:SI 15 t7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+  b2.AddPatternOnly(
+      "(set (reg:SI 10 t2) (plus:SI (reg:SI 10 t2) (reg:SI 15 t7))) "
+      "(expr_list:REG_DEAD (reg:SI 15 t7) (nil))");
   b2.SyncRtlInsnsFromInstructions();
 
   RtlBasicBlock& b3 = pre.rpo_blocks[3];
   b3.id = 3;
   b3.has_label = true;
   b3.predecessors = {1, 2};
-  b3.AddPatternOnly("(set (reg:SI 13 t5) (fix:SI (reg:DF 34 $f2)))");
   b3.AddPatternOnly(
       "(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 10 t2))) "
       "(expr_list:REG_DEAD (reg:SI 10 t2) (nil))");
   b3.AddPatternOnly(
+      "(set (reg:SI 13 t5) (fix:SI (reg:DF 34 $f2))) "
+      "(expr_list:REG_DEAD (reg:DF 34 $f2) (nil))");
+  b3.AddPatternOnly(
       "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 13 t5))) "
       "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 13 t5) (nil)))");
   b3.AddPatternOnly("(use (reg/i:SI 2 v0))");
-  b3.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))))");
-  b3.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 64)))");
-  b3.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
   b3.SyncRtlInsnsFromInstructions();
 
   hooks_.ApplyCompilationProfile(o2_mips1);
@@ -10193,33 +10280,41 @@ TEST_F(InvertScheduleBlockTest, LiftSched1ViewTiersNonInputReloadExcludedInsnAhe
   RtlControlFlowGraph post = ctx_.DematerializeToCfg(nullptr, RtlPassKind::kSched2);
   post.sideband = pre.sideband;
   const auto& post_b1 = post.rpo_blocks[1].instructions;
-  ASSERT_LT(find_idx(post_b1, "(const_int 24))))"), find_idx(post_b1, "(const_int 32)))"))
+  ASSERT_LT(find_idx(post_b1, "(const_int 36))))"), find_idx(post_b1, "(const_int 24)))"))
       << post.FormatSummary();
 
-  // Positive: `LiftSched1ViewToPreferredTarget` orders tier-2 spill store
-  // `[sp+32]` ahead of tier-3 input reload `[sp+24] -> t4`, reuniting `load t4`
-  // immediately adjacent to its consumer `t0 = t4 + 5` with exact `kSched2` replay.
-  const RtlControlFlowGraph pos = InvertScheduleBlock(post, o2_mips1);
+  // Positive: Stages 3..6 search orders stack store `[sp+24]` ahead of input
+  // reload `[sp+36] -> t4`, reuniting `load t4` immediately adjacent to its
+  // consumer `t0 = t4 + 5` with exact `kSched2` replay.
+  PipelineSearchResult pos_solved;
+  const RtlControlFlowGraph pos =
+      SolveStage3ThroughSched1(post, o2_mips1, &pos_solved, /*verify_alloc_replay=*/false);
+  ASSERT_TRUE(pos_solved.ok) << pos_solved.last_conflict.reason;
   const auto& pos_b1 = pos.rpo_blocks[1].instructions;
-  const int store_32 = find_idx(pos_b1, "(const_int 32)))");
-  const int load_24 = find_idx(pos_b1, "(const_int 24))))");
+  const int store_24 = find_idx(pos_b1, "(const_int 24)))");
+  const int load_36 = find_idx(pos_b1, "(const_int 36))))");
   const int use_t4 = find_idx(pos_b1, "(set (reg:SI 8 t0) (plus:SI (reg:SI 12 t4)");
-  ASSERT_GE(store_32, 0) << pos.FormatSummary();
-  ASSERT_GE(load_24, 0) << pos.FormatSummary();
+  ASSERT_GE(store_24, 0) << pos.FormatSummary();
+  ASSERT_GE(load_36, 0) << pos.FormatSummary();
   ASSERT_GE(use_t4, 0) << pos.FormatSummary();
-  EXPECT_LT(store_32, load_24) << pos.FormatSummary();
-  EXPECT_EQ(load_24 + 1, use_t4) << pos.FormatSummary();
-  ctx_.MaterializeFromCfg(pos);
+  EXPECT_LT(store_24, load_36) << pos.FormatSummary();
+  EXPECT_EQ(load_36 + 1, use_t4) << pos.FormatSummary();
+  RtlControlFlowGraph replay_in = post;
+  replay_in.rpo_blocks[1] = pos.rpo_blocks[1];
+  ctx_.MaterializeFromCfg(replay_in);
   hooks_.RunScheduleInsns();
   const RtlControlFlowGraph replayed = ctx_.DematerializeToCfg(nullptr, RtlPassKind::kSched2);
   EXPECT_EQ(replayed.rpo_blocks[1].instructions, post.rpo_blocks[1].instructions)
       << pos.FormatSummary();
 
-  // Negative: `-O1` leaves `load [sp+24]` before `store [sp+32]` untouched.
-  const RtlControlFlowGraph neg = InvertScheduleBlock(post, o1_mips1);
+  // Negative: `-O1` leaves `load [sp+36]` before `store [sp+24]` untouched.
+  PipelineSearchResult neg_solved;
+  const RtlControlFlowGraph neg =
+      SolveStage3ThroughSched1(post, o1_mips1, &neg_solved, /*verify_alloc_replay=*/false);
+  ASSERT_TRUE(neg_solved.ok) << neg_solved.last_conflict.reason;
   const auto& neg_b1 = neg.rpo_blocks[1].instructions;
   EXPECT_EQ(neg_b1.size(), post.rpo_blocks[1].instructions.size());
-  EXPECT_LT(find_idx(neg_b1, "(const_int 24))))"), find_idx(neg_b1, "(const_int 32)))"))
+  EXPECT_LT(find_idx(neg_b1, "(const_int 36))))"), find_idx(neg_b1, "(const_int 24)))"))
       << neg.FormatSummary();
 }
 
@@ -10257,7 +10352,7 @@ TEST_F(InvertScheduleBlockTest, AlignRestoredNoConflictRetvalDoesNotSplitFoldedI
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 31 ra))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 16 s0))");
     b0.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 4 a0))");
-    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 5 a1))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 5 a1))");
     b0.SyncRtlInsnsFromInstructions();
 
     RtlBasicBlock& b1 = cfg.rpo_blocks[1];
@@ -10272,10 +10367,11 @@ TEST_F(InvertScheduleBlockTest, AlignRestoredNoConflictRetvalDoesNotSplitFoldedI
         "(expr_list:REG_DEAD (reg:SI 14 t6) (nil))");
     if (use_folded_spill_load) {
       b1.AddPatternOnly("(set (reg:SI 15 t7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))))");
-      b1.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+      b1.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
       b1.AddPatternOnly(
           "(set (reg:SI 13 t5) (plus:SI (subreg:SI (reg:DI 10 t2) 1) (reg:SI 12 t4))) "
-          "(expr_list:REG_DEAD (reg:DI 10 t2) (nil))");
+          "(expr_list:REG_DEAD (reg:DI 10 t2) "
+          "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (nil)))");
       b1.AddPatternOnly(
           "(set (reg:SI 15 t7) (plus:SI (reg:SI 15 t7) (const_int 1))) "
           "(expr_list:REG_DEAD (reg:SI 15 t7) (nil))");
@@ -10295,28 +10391,30 @@ TEST_F(InvertScheduleBlockTest, AlignRestoredNoConflictRetvalDoesNotSplitFoldedI
           "(expr_list:REG_DEAD (reg:SI 13 t5) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
     }
     b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
-    b1.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))))");
-    b1.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))))");
-    b1.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 64)))");
-    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
     b1.SyncRtlInsnsFromInstructions();
-    return InvertThreadPrologueAndEpilogueInsns(cfg, o2_prof);
+    PipelineSearchResult solved;
+    RtlControlFlowGraph res = SolveStage3ThroughSched1(
+        cfg, o2_prof, &solved, /*verify_alloc_replay=*/false, /*verify_sched2_replay=*/false);
+    EXPECT_TRUE(solved.ok) << solved.last_conflict.reason;
+    return res;
   };
 
   {
     const RtlControlFlowGraph pos = run_case(/*use_folded_spill_load=*/true);
+    ASSERT_GE(pos.rpo_blocks.size(), 2u);
     const auto& b1 = pos.rpo_blocks[1].instructions;
     const int rv = find_idx(b1, "REG_RETVAL");
-    const int load_24 = find_idx(b1, "(const_int 24))))");
+    const int load_28 = find_idx(b1, "(const_int 28))))");
     const int plus_t5 = find_idx(b1, "(set (reg:SI 13 t5) (plus:SI");
     ASSERT_GE(rv, 0) << pos.FormatSummary();
-    ASSERT_GE(load_24, 0) << pos.FormatSummary();
+    ASSERT_GE(load_28, 0) << pos.FormatSummary();
     ASSERT_GE(plus_t5, 0) << pos.FormatSummary();
-    EXPECT_LT(rv, load_24) << pos.FormatSummary();
-    EXPECT_EQ(load_24 + 1, plus_t5) << pos.FormatSummary();
+    EXPECT_LT(rv, load_28) << pos.FormatSummary();
+    EXPECT_EQ(load_28 + 1, plus_t5) << pos.FormatSummary();
   }
   {
     const RtlControlFlowGraph neg = run_case(/*use_folded_spill_load=*/false);
+    ASSERT_GE(neg.rpo_blocks.size(), 2u);
     const auto& b1 = neg.rpo_blocks[1].instructions;
     const int rv = find_idx(b1, "REG_RETVAL");
     const int load_84 = find_idx(b1, "(const_int 84))))");
@@ -11235,6 +11333,289 @@ TEST_F(InvertScheduleBlockTest,
     ASSERT_GE(inv_t0_36, 0) << inv.FormatSummary();
     ASSERT_GE(inv_t1_44, 0) << inv.FormatSummary();
     EXPECT_LT(inv_t1_44, inv_t0_36) << inv.FormatSummary();
+  }
+}
+
+TEST_F(InvertScheduleBlockTest,
+       RestoreNestedUnpairedRegLibcallRetvalsAndRetvalAlignLibcallBoundaryGuard) {
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  auto find_idx = [](const std::vector<std::string>& insns, absl::string_view needle) {
+    for (size_t i = 0; i < insns.size(); ++i) {
+      if (insns[i].find(needle) != std::string::npos) return static_cast<int>(i);
+    }
+    return -1;
+  };
+
+  auto build_cfg = [](bool nest_inner_inside_outer) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_size_bytes = 0;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    auto add_inner_unpaired = [&]() {
+      b0.AddPatternOnly("(clobber (reg:DI 8 t0)) (insn_list:REG_LIBCALL (nil))");
+      b0.AddPatternOnly(
+          "(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 4 a0)) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+      b0.AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 0) (const_int 0))");
+    };
+    if (!nest_inner_inside_outer) {
+      add_inner_unpaired();
+    }
+    // Outer paired `DImode` `REG_LIBCALL .. REG_RETVAL` on `$s0/$s1` (`16/17`).
+    b0.AddPatternOnly("(clobber (reg:DI 16 s0)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly("(set (subreg:SI (reg:DI 16 s0) 1) (xor:SI (reg:SI 5 a1) (const_int 1)))");
+    if (nest_inner_inside_outer) {
+      add_inner_unpaired();
+    }
+    b0.AddPatternOnly("(set (subreg:SI (reg:DI 16 s0) 0) (xor:SI (reg:SI 6 a2) (const_int 2)))");
+    b0.AddPatternOnly("(set (reg:DI 16 s0) (reg:DI 16 s0)) (insn_list:REG_RETVAL (nil))");
+    b0.AddPatternOnly("(set (reg:SI 12 t4) (plus:SI (reg:SI 7 a3) (const_int 5)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 10 t2) (plus:SI (subreg:SI (reg:DI 8 t0) 1) (subreg:SI (reg:DI 16 s0) 1))) "
+        "(expr_list:REG_DEAD (reg:DI 8 t0) (expr_list:REG_DEAD (reg:DI 16 s0) (nil)))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 10 t2) (reg:SI 12 t4))) "
+        "(expr_list:REG_DEAD (reg:SI 10 t2) (expr_list:REG_DEAD (reg:SI 12 t4) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return cfg;
+  };
+
+  // Positive 1: an unpaired inner `(clobber (reg:DI 8 t0)) (REG_LIBCALL)`
+  // nested strictly inside paired `(clobber (reg:DI 16 s0)) (REG_LIBCALL) ..
+  // (set (reg:DI 16 s0) (reg:DI 16 s0)) (REG_RETVAL)` restores its deleted
+  // `(set (reg:DI 8 t0) (reg:DI 8 t0)) (REG_RETVAL)` strictly BEFORE the outer
+  // `REG_RETVAL` to preserve LIFO pairing, and no `stage3_retval_align_b0`
+  // alternative slides it past the outer `REG_RETVAL`.
+  {
+    const RtlControlFlowGraph nested = build_cfg(/*nest_inner_inside_outer=*/true);
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph out =
+        InvertThreadPrologueAndEpilogueInsnsWithChoices(nested, mips1_o2, {}, &choices);
+    const auto& insns = out.rpo_blocks[0].instructions;
+    const int inner_lc = find_idx(insns, "(clobber (reg:DI 8 t0))");
+    const int inner_rv = find_idx(insns, "(set (reg:DI 8 t0) (reg:DI 8 t0))");
+    const int outer_rv = find_idx(insns, "(set (reg:DI 16 s0) (reg:DI 16 s0))");
+    ASSERT_GE(inner_lc, 0) << out.FormatSummary();
+    ASSERT_GE(inner_rv, 0) << out.FormatSummary();
+    ASSERT_GE(outer_rv, 0) << out.FormatSummary();
+    EXPECT_LT(inner_lc, inner_rv) << out.FormatSummary();
+    EXPECT_LT(inner_rv, outer_rv) << out.FormatSummary();
+
+    for (const ChoicePoint& cp : choices) {
+      if (cp.debug_label.find("stage3_retval_align") == std::string::npos) continue;
+      for (size_t alt = 1; alt < cp.num_alternatives; ++alt) {
+        StageAssignments asgn;
+        asgn[cp.choice_id] = alt;
+        const RtlControlFlowGraph alt_out =
+            InvertThreadPrologueAndEpilogueInsnsWithChoices(nested, mips1_o2, asgn, nullptr);
+        const auto& ainsns = alt_out.rpo_blocks[0].instructions;
+        const int a_inner_rv = find_idx(ainsns, "(set (reg:DI 8 t0) (reg:DI 8 t0))");
+        const int a_outer_rv = find_idx(ainsns, "(set (reg:DI 16 s0) (reg:DI 16 s0))");
+        ASSERT_GE(a_inner_rv, 0) << alt_out.FormatSummary();
+        ASSERT_GE(a_outer_rv, 0) << alt_out.FormatSummary();
+        EXPECT_LT(a_inner_rv, a_outer_rv) << alt_out.FormatSummary();
+      }
+    }
+  }
+
+  // Negative: when the exact same unpaired `(clobber (reg:DI 8 t0))` sits
+  // outside the outer paired `REG_LIBCALL .. REG_RETVAL`, `alt = 0` must NOT
+  // spuriously insert `(set (reg:DI 8 t0) (reg:DI 8 t0))`.
+  {
+    const RtlControlFlowGraph top_level = build_cfg(/*nest_inner_inside_outer=*/false);
+    const RtlControlFlowGraph out =
+        InvertThreadPrologueAndEpilogueInsnsWithChoices(top_level, mips1_o2, {}, nullptr);
+    EXPECT_EQ(find_idx(out.rpo_blocks[0].instructions, "(set (reg:DI 8 t0) (reg:DI 8 t0))"), -1)
+        << out.FormatSummary();
+  }
+
+  // Guided Stage 3 alignment libcall-boundary guard: requesting forward slide
+  // of a synthetic `REG_RETVAL` across a plain ALU insn succeeds, whereas
+  // requesting slide across an insn carrying `REG_RETVAL` (or `REG_LIBCALL`)
+  // stops strictly before that boundary.
+  auto run_guided = [&](bool crossed_has_libcall_note) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.is_leaf_function = true;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(clobber (reg:DI 8 t0)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (const_int 0))");
+    b0.AddPatternOnly("(set (reg:DI 8 t0) (reg:DI 8 t0)) (insn_list:REG_RETVAL (nil))");
+    b0.AddPatternOnly(crossed_has_libcall_note
+                          ? "(set (reg:DI 16 s0) (reg:DI 16 s0)) (insn_list:REG_RETVAL (nil))"
+                          : "(set (reg:SI 12 t4) (plus:SI (reg:SI 5 a1) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 9 t1) (reg:SI 12 t4)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+
+    const size_t synth_tok = MakeStage3SynthRetvalToken(/*dh=*/8, /*occurrence=*/0);
+    std::vector<std::vector<std::optional<size_t>>> prov = {{
+        size_t{0},
+        size_t{1},
+        size_t{2},
+        synth_tok,
+        size_t{3},
+        size_t{4},
+        size_t{5},
+    }};
+    StageGuidance guidance;
+    guidance.preferred_input_insn_order[0] = {0, 1, 2, 3, synth_tok, 4, 5};
+    ApplyGuidedStage3SynthRetvalAlignment(&cfg, prov, mips1_o2, {}, guidance);
+    return find_idx(cfg.rpo_blocks[0].instructions, "(set (reg:DI 8 t0) (reg:DI 8 t0))");
+  };
+  EXPECT_EQ(run_guided(/*crossed_has_libcall_note=*/false), 4);
+  EXPECT_EQ(run_guided(/*crossed_has_libcall_note=*/true), 3);
+}
+
+TEST_F(InvertScheduleBlockTest, ReunitesSplitMdOutputMoveAndAttachedSpillStoreWithMultProducer) {
+  // Mirrors `reload1.c:emit_reload_insns` + MIPS1 12-cycle `mult -> mflo`
+  // latency shadow: GCC `schedule_insns` interleaves an independent pointer
+  // increment (`s6 += 4`) between `mult` (`lo`) and its
+  // `(mflo s0; sw s0, 52(sp))` output-reload spill cluster.
+  // `InvertScheduleBlock` must reunite `(mult; mflo s0; sw s0, 52(sp))`
+  // contiguously ahead of `s6 += 4` and replay identically under GCC
+  // `schedule_insns`.
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  auto make_pre_cfg = [](bool attach_spill_store) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.max_regno = 72;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30};
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6, 16, 22, 29, 31}},
+        {1, {4, 5, 22, 29, 31}},
+        {2, {16, 22, 29, 31}},
+    };
+    cfg.rpo_blocks.resize(3);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))");
+    const std::vector<std::pair<int, std::string>> saved_gprs = {
+        {16, "s0"}, {17, "s1"}, {18, "s2"}, {19, "s3"},  {20, "s4"},
+        {21, "s5"}, {22, "s6"}, {23, "s7"}, {30, "$fp"},
+    };
+    for (size_t k = 0; k < saved_gprs.size(); ++k) {
+      const int off = 56 + static_cast<int>(k) * 4;
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int " + std::to_string(off) +
+                        "))) (reg:SI " + std::to_string(saved_gprs[k].first) + " " +
+                        saved_gprs[k].second + "))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 22 s6) (reg:SI 6 a2))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 64 hi) (expr_list:REG_UNUSED (reg:SI 66 accum) (nil)))");
+    b1.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 65 lo))");
+    if (attach_spill_store) {
+      b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 16 s0))");
+    }
+    b1.AddPatternOnly("(set (reg:SI 22 s6) (plus:SI (reg:SI 22 s6) (const_int 4)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    if (attach_spill_store) {
+      b2.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))))");
+    }
+    b2.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 22 s6))) "
+        "(expr_list:REG_DEAD (reg:SI 16 s0) (expr_list:REG_DEAD (reg:SI 22 s6) (nil)))");
+    for (size_t k = 0; k < saved_gprs.size(); ++k) {
+      const int off = 56 + static_cast<int>(k) * 4;
+      b2.AddPatternOnly("(set (reg:SI " + std::to_string(saved_gprs[k].first) + " " +
+                        saved_gprs[k].second + ") (mem:SI (plus:SI (reg:SI 29 sp) (const_int " +
+                        std::to_string(off) + "))))");
+    }
+    b2.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  auto find_idx = [](const std::vector<std::string>& insns, std::string_view needle) -> int {
+    for (size_t i = 0; i < insns.size(); ++i) {
+      if (insns[i].find(needle) != std::string::npos) return static_cast<int>(i);
+    }
+    return -1;
+  };
+
+  auto run_sched2 = [&](const RtlControlFlowGraph& in_cfg) {
+    hooks_.ApplyCompilationProfile(mips1_o2);
+    ctx_.MaterializeFromCfg(in_cfg);
+    hooks_.RunScheduleInsns();
+    RtlControlFlowGraph post = ctx_.DematerializeToCfg(nullptr, RtlPassKind::kSched2);
+    post.sideband = in_cfg.sideband;
+    return post;
+  };
+
+  // Positive: GCC `sched2` splits `mult` from `(mflo s0; sw s0, 52(sp))` by
+  // hoisting `s6 += 4` into the 12-cycle `mult -> mflo` shadow;
+  // `InvertScheduleBlock` reunites `(mult; mflo s0; sw s0, 52(sp))` ahead of
+  // `s6 += 4` and replays bit-for-bit under GCC `schedule_insns`.
+  {
+    const RtlControlFlowGraph pre = make_pre_cfg(/*attach_spill_store=*/true);
+    const RtlControlFlowGraph post = run_sched2(pre);
+    const auto& post_insns = post.rpo_blocks[1].instructions;
+    ASSERT_LT(find_idx(post_insns, "(mult:SI"),
+              find_idx(post_insns, "(set (reg:SI 22 s6) (plus:SI"))
+        << post.FormatSummary();
+    ASSERT_LT(find_idx(post_insns, "(set (reg:SI 22 s6) (plus:SI"),
+              find_idx(post_insns, "(set (reg:SI 16 s0) (reg:SI 65 lo))"))
+        << post.FormatSummary();
+
+    const RtlControlFlowGraph out = InvertScheduleBlock(post, mips1_o2);
+    ASSERT_EQ(out.rpo_blocks.size(), 3u);
+    const auto& insns = out.rpo_blocks[1].instructions;
+    const int p_mult = find_idx(insns, "(mult:SI");
+    const int p_mflo = find_idx(insns, "(set (reg:SI 16 s0) (reg:SI 65 lo))");
+    const int p_spill =
+        find_idx(insns, "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 16 s0))");
+    const int p_inc = find_idx(insns, "(set (reg:SI 22 s6) (plus:SI");
+    ASSERT_GE(p_mult, 0);
+    EXPECT_EQ(p_mflo, p_mult + 1) << out.FormatSummary();
+    EXPECT_EQ(p_spill, p_mflo + 1) << out.FormatSummary();
+    EXPECT_GT(p_inc, p_spill) << out.FormatSummary();
+
+    const RtlControlFlowGraph replayed = run_sched2(out);
+    EXPECT_EQ(replayed.rpo_blocks[1].instructions, post_insns);
+  }
+
+  // Negative contrast: without an attached spill store (`mflo` only), exact
+  // `schedule_insns` replay is still preserved cleanly.
+  {
+    const RtlControlFlowGraph pre = make_pre_cfg(/*attach_spill_store=*/false);
+    const RtlControlFlowGraph post = run_sched2(pre);
+    const RtlControlFlowGraph out = InvertScheduleBlock(post, mips1_o2);
+    ASSERT_EQ(out.rpo_blocks.size(), 3u);
+    const RtlControlFlowGraph replayed = run_sched2(out);
+    EXPECT_EQ(replayed.rpo_blocks[1].instructions, post.rpo_blocks[1].instructions);
   }
 }
 

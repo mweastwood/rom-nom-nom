@@ -1504,5 +1504,70 @@ TEST(RtlLivenessTest, PostReloadB0PrologueSavesSuppressedAndFramePointerLiveWhen
   }
 }
 
+TEST(RtlLivenessTest, PreParsedInputAndSkipFormattingMatchStringParsedPath) {
+  RtlControlFlowGraph base;
+  base.pass = RtlPassKind::kFlow;
+  base.rpo_blocks.resize(2);
+
+  base.rpo_blocks[0].id = 0;
+  base.rpo_blocks[0].successors = {1};
+  base.rpo_blocks[0].AddPatternOnly("(set (reg:SI 80) (reg:SI 4 a0))");
+  base.rpo_blocks[0].AddPatternOnly("(set (reg:SI 81) (const_int 7))");
+  base.rpo_blocks[0].AddPatternOnly("(set (reg:SI 82) (plus:SI (reg:SI 80) (reg:SI 5 a1)))");
+  base.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+  base.rpo_blocks[1].id = 1;
+  base.rpo_blocks[1].has_label = true;
+  base.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 82))");
+  base.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+  base.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  RtlControlFlowGraph str_cfg = base;
+  ReconstructRtlLiveness(&str_cfg, o2_prof, {.reload_completed = false, .update_reg_notes = true});
+
+  std::vector<std::vector<RtlPatternAndNotes>> pre_blocks(base.rpo_blocks.size());
+  for (size_t b = 0; b < base.rpo_blocks.size(); ++b) {
+    for (const std::string& insn : base.rpo_blocks[b].instructions) {
+      auto pn = ParsePatternAndNotes(insn);
+      ASSERT_TRUE(pn.ok()) << insn;
+      pre_blocks[b].push_back(std::move(*pn));
+    }
+  }
+
+  RtlControlFlowGraph pre_cfg = base;
+  std::vector<std::vector<RtlPatternAndNotes>> out_blocks;
+  std::vector<std::vector<uint8_t>> out_valid;
+  ReconstructRtlLiveness(&pre_cfg, o2_prof,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .pre_parsed_blocks = &pre_blocks,
+                          .out_parsed_blocks = &out_blocks,
+                          .out_parsed_valid = &out_valid,
+                          .skip_instruction_string_formatting = true});
+
+  EXPECT_EQ(pre_cfg.sideband.max_regno, str_cfg.sideband.max_regno);
+  EXPECT_EQ(pre_cfg.sideband.basic_block_live_at_start, str_cfg.sideband.basic_block_live_at_start);
+  EXPECT_EQ(pre_cfg.sideband.reg_n_refs, str_cfg.sideband.reg_n_refs);
+  EXPECT_EQ(pre_cfg.sideband.reg_n_sets, str_cfg.sideband.reg_n_sets);
+  EXPECT_EQ(pre_cfg.sideband.reg_n_deaths, str_cfg.sideband.reg_n_deaths);
+  EXPECT_EQ(pre_cfg.sideband.reg_live_length, str_cfg.sideband.reg_live_length);
+  EXPECT_EQ(pre_cfg.sideband.reg_n_calls_crossed, str_cfg.sideband.reg_n_calls_crossed);
+
+  // `skip_instruction_string_formatting = true` must leave instruction strings
+  // untouched while `out_parsed_blocks` carries the exact synthesized notes.
+  EXPECT_EQ(pre_cfg.rpo_blocks[0].instructions, base.rpo_blocks[0].instructions);
+  ASSERT_EQ(out_blocks.size(), str_cfg.rpo_blocks.size());
+  ASSERT_EQ(out_valid.size(), str_cfg.rpo_blocks.size());
+  for (size_t b = 0; b < str_cfg.rpo_blocks.size(); ++b) {
+    ASSERT_EQ(out_blocks[b].size(), str_cfg.rpo_blocks[b].instructions.size());
+    for (size_t i = 0; i < str_cfg.rpo_blocks[b].instructions.size(); ++i) {
+      EXPECT_EQ(out_valid[b][i], 1u);
+      EXPECT_EQ(out_blocks[b][i].ToGccPrintRtlString(), str_cfg.rpo_blocks[b].instructions[i]);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

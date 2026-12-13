@@ -827,5 +827,85 @@ TEST(GlobalAllocModelUnitTest, GrReloadSpillOrderUsesAllocnoNRefsOverStaleRegNRe
   }
 }
 
+TEST(GlobalAllocModelUnitTest, PreParsedCfgAndSummaryRecomputeMatchStringParsedPath) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(o2_prof));
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kLreg;
+  cfg.sideband.max_regno = 76;
+  RtlBasicBlock bb0;
+  bb0.id = 0;
+  bb0.successors = {1};
+  bb0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+  bb0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (reg:SI 5 a1)))");
+  bb0.AddPatternOnly("(set (reg:SI 74) (xor:SI (reg:SI 72) (reg:SI 73)))");
+  bb0.SyncRtlInsnsFromInstructions();
+
+  RtlBasicBlock bb1;
+  bb1.id = 1;
+  bb1.has_label = true;
+  bb1.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 74)))");
+  bb1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  bb1.SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks = {bb0, bb1};
+
+  ReconstructRtlLiveness(&cfg, o2_prof,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .apply_post_sched_and_equiv_live_length = true,
+                          .include_call_reg_notes = true});
+
+  std::vector<std::vector<RtlPatternAndNotes>> pre_blocks(cfg.rpo_blocks.size());
+  std::vector<std::vector<uint8_t>> pre_valid(cfg.rpo_blocks.size());
+  for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
+    for (const std::string& text : cfg.rpo_blocks[b].instructions) {
+      auto pn = ParsePatternAndNotes(text);
+      ASSERT_TRUE(pn.ok()) << text;
+      pre_blocks[b].push_back(std::move(*pn));
+      pre_valid[b].push_back(1);
+    }
+  }
+
+  const MipsCfgRegAllocSummary summary =
+      AnalyzeCfgForMipsRegAlloc(cfg, cfg, mips_cfg, &pre_blocks, &pre_valid);
+  const ParsedGlobalAllocCfg from_str =
+      ParseCfgForGlobalAllocModel(cfg, cfg, mips_cfg, summary.scratch_hard_regs);
+  ParsedGlobalAllocCfg from_pre = BuildParsedGlobalAllocCfgFromPreParsed(
+      cfg, pre_blocks, pre_valid, mips_cfg, summary.scratch_hard_regs);
+
+  EXPECT_EQ(from_pre.reachable_blocks, from_str.reachable_blocks);
+  EXPECT_EQ(from_pre.regs_ever_live, from_str.regs_ever_live);
+  EXPECT_EQ(from_pre.non_move_read_pseudo_groups, from_str.non_move_read_pseudo_groups);
+
+  const RtlControlFlowGraph empty_greg;
+  const GlobalAllocModel m_str = BuildGlobalAllocModel(
+      cfg, cfg, empty_greg, mips_cfg, summary.pseudo_summaries, summary.pseudo_modes,
+      summary.float_pseudo_reg_classes, summary.scratch_hard_regs, &from_str);
+  const GlobalAllocModel m_pre = BuildGlobalAllocModel(
+      cfg, cfg, empty_greg, mips_cfg, summary.pseudo_summaries, summary.pseudo_modes,
+      summary.float_pseudo_reg_classes, summary.scratch_hard_regs, &from_pre);
+  EXPECT_EQ(SimulateGlobalAlloc(m_pre, SortAllocnoOrder(m_pre), false).reg_renumber,
+            SimulateGlobalAlloc(m_str, SortAllocnoOrder(m_str), false).reg_renumber);
+
+  // Mutate an in-place AST instruction to read a new hard reg (`$6 a2`) and
+  // pseudo (`75`) and verify `RecomputeParsedGlobalAllocCfgSummaries` matches
+  // fresh string parsing.
+  const std::string mutated = "(set (reg:SI 74) (plus:SI (reg:SI 75) (reg:SI 6 a2)))";
+  auto mutated_pn = ParsePatternAndNotes(mutated);
+  ASSERT_TRUE(mutated_pn.ok());
+  cfg.rpo_blocks[0].instructions[2] = mutated;
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  from_pre.blocks[0].out_insns[2] = *mutated_pn;
+  from_pre.blocks[0].live_insns[2] = *mutated_pn;
+  RecomputeParsedGlobalAllocCfgSummaries(mips_cfg, summary.scratch_hard_regs, &from_pre);
+
+  const ParsedGlobalAllocCfg from_mut_str =
+      ParseCfgForGlobalAllocModel(cfg, cfg, mips_cfg, summary.scratch_hard_regs);
+  EXPECT_EQ(from_pre.regs_ever_live, from_mut_str.regs_ever_live);
+  EXPECT_TRUE(from_pre.regs_ever_live.TestBit(6));
+  EXPECT_EQ(from_pre.non_move_read_pseudo_groups, from_mut_str.non_move_read_pseudo_groups);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

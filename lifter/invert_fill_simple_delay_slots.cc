@@ -24,8 +24,7 @@
 #include "lifter/rtl_cfg_utils.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
-#include "lifter/sched_post_reload_projection.h"
-#include "lifter/sched_stage0_attribution.h"
+#include "lifter/sched_post_reload_bounds.h"
 #include "lifter/stack_frame_slot_classifier.h"
 
 namespace rom_nom_nom::lifter {
@@ -915,26 +914,15 @@ bool RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
       }
     }
     SynthesizePostReloadMemRegEquivNotes(cfg, profile);
-    // `toplev.c:3028-3034, 3105-3118`, `sched.c:2779-3018, 3415-3611`:
+    // `toplev.c:3028-3034, 3105-3118`, `sched.c:2779-3018`:
     // `ReconstructRtlLiveness` above rebuilt `REG_DEAD` after folding
     // delay-slot-split multi-insn idioms (such as a trailing `adddi3` split
-    // across `j $31`); re-run `sched2` pure-reader / `combine_regs` `REG_DEAD`
-    // attribution and `sched` note ordering just like Stage 0
-    // (`InvertFinalScanInsnLinesToCfg`).
+    // across `j $31`); restore `jump2` death stripping and `sched` note
+    // ordering (post-`jump2` note attribution is handled by Stage 2).
+    StripJump2NoopMoveConsumedDeaths(cfg, profile);
     if (flags.RunsSched1()) {
-      if (flags.RunsSched2()) {
-        sched_model::AttributeSched2PureReaderRegDeadNotes(cfg, profile);
-        // Re-synthesize `REG_EQUIV (MEM)` notes now that `AttributeSched2PureReaderRegDeadNotes`
-        // has restored RMW `REG_DEAD` notes (`StepHasExplicitRmwDead`, `local-alloc.c:990-1000`).
-        SynthesizePostReloadMemRegEquivNotes(cfg, profile);
-      }
-      // Mirrors `toplev.c:3117` -> `toplev.c:3140-3142`: run `jump2` death
-      // stripping (`jump.c:427-463`) strictly once after `sched2` attribution.
-      StripJump2NoopMoveConsumedDeaths(cfg, profile);
       CanonicalizeCfgLivenessNoteOrder(cfg, profile, /*sched_note_order=*/true,
                                        /*reload_completed=*/true);
-    } else {
-      StripJump2NoopMoveConsumedDeaths(cfg, profile);
     }
   }
 
@@ -1674,7 +1662,7 @@ std::vector<sched_model::Insn> MakeRotatedSchedSeq(const std::vector<sched_model
 }
 
 int ExtractCallerSaveRestoreReg(const sched_model::Insn& ki,
-                                const sched_model::CfgSched1Context& ctx,
+                                const sched_model::PostReloadStackBounds& stack_bounds,
                                 const sched_model::MachineModel& mm) {
   if (ki.kind != sched_model::Insn::Kind::kInsn) {
     return -1;
@@ -1694,7 +1682,7 @@ int ExtractCallerSaveRestoreReg(const sched_model::Insn& ki,
   } else {
     return -1;
   }
-  if (!ctx.stack_layout.caller_save_slot_offsets.contains(off)) {
+  if (!stack_bounds.caller_save_slot_offsets.contains(off)) {
     return -1;
   }
   const int cs_r = kpat.SetDest().RegNo();
@@ -1703,11 +1691,11 @@ int ExtractCallerSaveRestoreReg(const sched_model::Insn& ki,
 
 std::vector<sched_model::Insn> MakeCallerSaveAdjacentPreimage(
     const std::vector<sched_model::Insn>& seq, const sched_model::PostReloadBodyBounds& bounds,
-    const sched_model::CfgSched1Context& cfg_ctx, const sched_model::MachineModel& mm) {
+    const sched_model::PostReloadStackBounds& stack_bounds, const sched_model::MachineModel& mm) {
   std::vector<sched_model::Insn> out = seq;
   const int len = static_cast<int>(out.size());
   for (int i = bounds.prologue_end; i < bounds.epilogue_begin && i < len; ++i) {
-    const int cs_r = ExtractCallerSaveRestoreReg(out[static_cast<size_t>(i)], cfg_ctx, mm);
+    const int cs_r = ExtractCallerSaveRestoreReg(out[static_cast<size_t>(i)], stack_bounds, mm);
     if (cs_r < 0) {
       continue;
     }
@@ -1740,11 +1728,11 @@ std::vector<sched_model::Insn> MakeCallerSaveAdjacentPreimage(
 int FindCallerSaveRestoreRequiringReadjoin(const std::vector<sched_model::Insn>& sched_block,
                                            int slot_s,
                                            const sched_model::PostReloadBodyBounds& bounds,
-                                           const sched_model::CfgSched1Context& cfg_ctx,
+                                           const sched_model::PostReloadStackBounds& stack_bounds,
                                            const sched_model::RegFacts& facts_s2,
                                            const sched_model::MachineModel& mm,
                                            const absl::btree_set<int>& live_at_end_s2) {
-  if (cfg_ctx.stack_layout.caller_save_slot_offsets.empty() ||
+  if (stack_bounds.caller_save_slot_offsets.empty() ||
       sched_block[static_cast<size_t>(slot_s)].kind != sched_model::Insn::Kind::kInsn) {
     return -1;
   }
@@ -1753,7 +1741,7 @@ int FindCallerSaveRestoreRequiringReadjoin(const std::vector<sched_model::Insn>&
     if (ki.kind == sched_model::Insn::Kind::kCall || ki.kind == sched_model::Insn::Kind::kJump) {
       break;
     }
-    const int cs_r = ExtractCallerSaveRestoreReg(ki, cfg_ctx, mm);
+    const int cs_r = ExtractCallerSaveRestoreReg(ki, stack_bounds, mm);
     if (cs_r < 0 || !sched_block[static_cast<size_t>(slot_s)].pn.pattern.ContainsReg(cs_r)) {
       continue;
     }
@@ -1767,9 +1755,9 @@ int FindCallerSaveRestoreRequiringReadjoin(const std::vector<sched_model::Insn>&
     if (!touched_between && k + 1 < slot_s) {
       const bool sink_ok = CheckSched2ReplaysSeq(MakeRotatedSchedSeq(sched_block, k, k + 1, slot_s),
                                                  sched_block, facts_s2, mm, live_at_end_s2);
-      const bool hoist_all_ok =
-          CheckSched2ReplaysSeq(MakeCallerSaveAdjacentPreimage(sched_block, bounds, cfg_ctx, mm),
-                                sched_block, facts_s2, mm, live_at_end_s2);
+      const bool hoist_all_ok = CheckSched2ReplaysSeq(
+          MakeCallerSaveAdjacentPreimage(sched_block, bounds, stack_bounds, mm), sched_block,
+          facts_s2, mm, live_at_end_s2);
       if (!sink_ok && !hoist_all_ok) {
         return k;
       }
@@ -1788,21 +1776,20 @@ int FindCallerSaveRestoreRequiringReadjoin(const std::vector<sched_model::Insn>&
 // earliest index is `first_eob_cs`, return `first_eob_cs` iff rotating `slot_s`
 // ahead of `first_eob_cs` fails to replay `sched_block` under `kSched2` (proving
 // `reorg`, not `sched2`, moved `slot_s` past the end-of-block restores).
-int FindEndOfBlockCallerSaveRestoreRequiringHoist(const std::vector<sched_model::Insn>& sched_block,
-                                                  int slot_s,
-                                                  const sched_model::PostReloadBodyBounds& bounds,
-                                                  const sched_model::CfgSched1Context& cfg_ctx,
-                                                  const sched_model::RegFacts& facts_s2,
-                                                  const sched_model::MachineModel& mm,
-                                                  const absl::btree_set<int>& live_at_end_s2) {
+int FindEndOfBlockCallerSaveRestoreRequiringHoist(
+    const std::vector<sched_model::Insn>& sched_block, int slot_s,
+    const sched_model::PostReloadBodyBounds& bounds,
+    const sched_model::PostReloadStackBounds& stack_bounds, const sched_model::RegFacts& facts_s2,
+    const sched_model::MachineModel& mm, const absl::btree_set<int>& live_at_end_s2) {
   const int n = static_cast<int>(sched_block.size());
   const int jump_s = bounds.epilogue_begin - 1;
-  if (cfg_ctx.stack_layout.caller_save_slot_offsets.empty() || jump_s <= slot_s || jump_s >= n ||
+  if (stack_bounds.caller_save_slot_offsets.empty() || jump_s <= slot_s || jump_s >= n ||
       sched_block[static_cast<size_t>(jump_s)].kind != sched_model::Insn::Kind::kJump ||
       sched_block[static_cast<size_t>(slot_s)].kind != sched_model::Insn::Kind::kInsn) {
     return -1;
   }
-  if (ExtractCallerSaveRestoreReg(sched_block[static_cast<size_t>(slot_s)], cfg_ctx, mm) >= 0) {
+  if (ExtractCallerSaveRestoreReg(sched_block[static_cast<size_t>(slot_s)], stack_bounds, mm) >=
+      0) {
     return -1;
   }
   auto pat_overlaps_hard_reg = [&](const RtlExpr& pat, int r, RtlMachineMode mode) {
@@ -1829,7 +1816,7 @@ int FindEndOfBlockCallerSaveRestoreRequiringHoist(const std::vector<sched_model:
     if (ki.kind == sched_model::Insn::Kind::kCall || ki.kind == sched_model::Insn::Kind::kJump) {
       break;
     }
-    const int cs_r = ExtractCallerSaveRestoreReg(ki, cfg_ctx, mm);
+    const int cs_r = ExtractCallerSaveRestoreReg(ki, stack_bounds, mm);
     if (cs_r < 0) continue;
     const RtlMachineMode cs_mode = ki.pn.pattern.SetDest().mode;
     bool touched_in_block = false;
@@ -2329,16 +2316,14 @@ MipsDelaySlotOptions MakeDelaySlotOptionsForSite(const CompilationProfile& profi
 }
 
 // Checks whether moving `slot_s` to `cand_s` across block-0 prologue saves
-// preserves `PreservesPostReloadOrderSafety` on the non-prologue body.
+// preserves `PreservesSched2OrderSafety` on the non-prologue body.
 bool IsBodyPostReloadSafeCrossingPrologue(
     absl::Span<const sched_model::Insn> trial_base, absl::Span<const int> cand_in_base,
     size_t block_idx, int slot_s, int cand_s, int search_begin,
     const sched_model::PostReloadBodyBounds& bounds,
     const absl::btree_set<int>& excluded_prologue_body_indices,
-    const absl::btree_set<int>& live_at_end_s2,
-    const absl::btree_set<std::pair<int, int>>& cfg_copy_pairs,
-    const sched_model::RegFacts& facts_s2, const sched_model::MachineModel& mm,
-    const sched_model::PostReloadStackLayout& stack_layout) {
+    const absl::btree_set<int>& live_at_end_s2, const sched_model::RegFacts& facts_s2,
+    const sched_model::MachineModel& mm, const sched_model::PostReloadStackBounds& stack_bounds) {
   if (block_idx != 0) {
     return false;
   }
@@ -2393,9 +2378,9 @@ bool IsBodyPostReloadSafeCrossingPrologue(
       break;
     }
   }
-  return sched_model::PreservesPostReloadOrderSafety(
-      non_pro_base, non_pro_cand, np_pro_end, np_epi_begin, live_at_end_s2, cfg_copy_pairs,
-      facts_s2, mm, /*allow_pure_reader_reg_dead_transfer=*/false, stack_layout, {});
+  return sched_model::PreservesSched2OrderSafety(
+      non_pro_base, non_pro_cand, np_pro_end, np_epi_begin, live_at_end_s2, facts_s2, mm,
+      /*allow_pure_reader_reg_dead_transfer=*/false, stack_bounds, {});
 }
 
 // Factored Stage 1 delay-slot preimage selector for `RunsSched1() || RunsSched2()`:
@@ -2419,8 +2404,8 @@ bool SelectSchedAchievableDelaySlotPositions(
   bool moved_any = false;
   const sched_model::RegFacts facts_s2 =
       sched_model::RegFacts::FromCfg(*cfg, profile, sched_model::Phase::kSched2);
-  const sched_model::CfgSched1Context cfg_ctx =
-      sched_model::ComputeCfgSched1Context(*cfg, *cfg, mm);
+  const sched_model::PostReloadStackBounds stack_bounds =
+      sched_model::ComputePostReloadStackBounds(*cfg, mm);
   const bool zero_frame_leaf =
       (cfg->sideband.frame_size_bytes == 0 && !cfg->sideband.frame_pointer_needed &&
        cfg->sideband.outgoing_args_size == 0);
@@ -2508,17 +2493,17 @@ bool SelectSchedAchievableDelaySlotPositions(
       const bool base_s2_ach = (base_s2_kind != Sched2AchieveKind::kUnachievable);
       const int cs_restore_s =
           (flags.RunsSched2() && base_s2_ach)
-              ? FindCallerSaveRestoreRequiringReadjoin(region.sched_block, slot_s, bounds, cfg_ctx,
-                                                       facts_s2, mm, live_at_end_s2)
+              ? FindCallerSaveRestoreRequiringReadjoin(region.sched_block, slot_s, bounds,
+                                                       stack_bounds, facts_s2, mm, live_at_end_s2)
               : -1;
       const bool base_needs_cs_readjoin = (cs_restore_s >= 0);
       const int eob_cs_s =
           (flags.RunsSched2() && !base_needs_cs_readjoin)
-              ? FindEndOfBlockCallerSaveRestoreRequiringHoist(region.sched_block, slot_s, bounds,
-                                                              cfg_ctx, facts_s2, mm, live_at_end_s2)
+              ? FindEndOfBlockCallerSaveRestoreRequiringHoist(
+                    region.sched_block, slot_s, bounds, stack_bounds, facts_s2, mm, live_at_end_s2)
               : -1;
       const bool base_needs_eob_cs_hoist = (eob_cs_s >= 0);
-      const int stack_base = cfg_ctx.stack_layout.frame_pointer_needed ? 30 : 29;
+      const int stack_base = stack_bounds.frame_pointer_needed ? 30 : 29;
       const int use_hoist_s =
           (flags.RunsSched2() && !base_needs_cs_readjoin && !base_needs_eob_cs_hoist)
               ? FindInvertedSpillStoreSubregUseSlotHoist(region.sched_block, slot_s, bounds,
@@ -2651,17 +2636,17 @@ bool SelectSchedAchievableDelaySlotPositions(
           // until `PipelineSolver` actually backtracks (`assigned_alt > 0`).
           // Keep Gate 2 identical to the `alt > 0` branch: try cheap
           // `PreservesSched2DepOrder` first, falling back to
-          // `PreservesPostReloadOrderSafety` (which exempts `sched.c:1704`
+          // `PreservesSched2OrderSafety` (which exempts `sched.c:1704`
           // post-call artifact and `pending_lists_length > 32` flush-cap edges).
           if (fast_count_only) {
             bool gate2_ok = flags.RunsSched2() &&
                             PreservesSched2DepOrder(trial_base, cand_in_base, facts_s2, mm);
             if (!gate2_ok) {
               gate2_ok = (cand_s >= bounds.prologue_end && slot_s >= bounds.prologue_end) &&
-                         sched_model::PreservesPostReloadOrderSafety(
+                         sched_model::PreservesSched2OrderSafety(
                              trial_base, cand_in_base, bounds.prologue_end, bounds.epilogue_begin,
-                             live_at_end_s2, cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-                             /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
+                             live_at_end_s2, facts_s2, mm,
+                             /*allow_pure_reader_reg_dead_transfer=*/false, stack_bounds,
                              excluded_prologue_body_indices);
             }
             if (gate2_ok) {
@@ -2673,11 +2658,10 @@ bool SelectSchedAchievableDelaySlotPositions(
           // Gate 2: post-reload / `kSched2` DAG order safety.
           const bool strict_post_reload_safe =
               (cand_s >= bounds.prologue_end && slot_s >= bounds.prologue_end) &&
-              sched_model::PreservesPostReloadOrderSafety(
+              sched_model::PreservesSched2OrderSafety(
                   trial_base, cand_in_base, bounds.prologue_end, bounds.epilogue_begin,
-                  live_at_end_s2, cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-                  /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
-                  excluded_prologue_body_indices);
+                  live_at_end_s2, facts_s2, mm, /*allow_pure_reader_reg_dead_transfer=*/false,
+                  stack_bounds, excluded_prologue_body_indices);
           bool safe_or_prologue = strict_post_reload_safe;
           if (!strict_post_reload_safe) {
             if (!flags.RunsSched2() ||
@@ -2686,8 +2670,7 @@ bool SelectSchedAchievableDelaySlotPositions(
             }
             safe_or_prologue = IsBodyPostReloadSafeCrossingPrologue(
                 trial_base, cand_in_base, bidx, slot_s, cand_s, search_begin, bounds,
-                excluded_prologue_body_indices, live_at_end_s2, cfg_ctx.cfg_copy_pairs, facts_s2,
-                mm, cfg_ctx.stack_layout);
+                excluded_prologue_body_indices, live_at_end_s2, facts_s2, mm, stack_bounds);
           }
 
           const std::vector<sched_model::Insn> cand_sched =
@@ -2704,7 +2687,7 @@ bool SelectSchedAchievableDelaySlotPositions(
               hints_ok = false;
             } else {
               const bool cand_hoist_all_ok = CheckSched2ReplaysSeq(
-                  MakeCallerSaveAdjacentPreimage(cand_sched, bounds, cfg_ctx, mm), cand_sched,
+                  MakeCallerSaveAdjacentPreimage(cand_sched, bounds, stack_bounds, mm), cand_sched,
                   facts_s2, mm, live_at_end_s2);
               const bool cand_sink_ok =
                   (cand_s == cs_restore_s + 1) ||

@@ -1,9 +1,14 @@
 #ifndef ROM_NOM_NOM_LIFTER_INVERT_SCHEDULE_BLOCK_H_
 #define ROM_NOM_NOM_LIFTER_INVERT_SCHEDULE_BLOCK_H_
 
+#include <cstddef>
+#include <optional>
+#include <utility>
 #include <vector>
 
+#include "absl/container/btree_set.h"
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -24,6 +29,16 @@ RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph& scheduled_cfg
 RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph& scheduled_cfg,
                                         const CompilationProfile& profile);
 
+// Choice-aware Stage 3 entry point used by `EvaluateStages0To6Stage3Step`.
+// Emits bounded, priority-encoded per-block `ChoicePoint`s for pure `kSched2`
+// preimage alternatives, early-return noop-move alignment, and `COND_EXPR`
+// diamond noop restoration/alignment.
+RtlControlFlowGraph InvertScheduleBlockWithChoices(const RtlControlFlowGraph& scheduled_cfg,
+                                                   const CompilationProfile& profile,
+                                                   const StageAssignments& assignments,
+                                                   std::vector<ChoicePoint>* out_choices,
+                                                   const StageGuidance& guidance = {});
+
 // Inverts `function.c:thread_prologue_and_epilogue_insns` /
 // `mips.c:mips_expand_prologue` in post-reload Stage 3 (`RtlPassKind::kSched2`):
 // recovers `< 4`-byte by-value struct shift specs (`prologue_args`), variadic
@@ -34,6 +49,35 @@ RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph& scheduled_cfg
 RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsns(const RtlControlFlowGraph& scheduled_cfg);
 RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsns(const RtlControlFlowGraph& scheduled_cfg,
                                                          const CompilationProfile& profile);
+
+// Choice-aware Stage 3 prologue/epilogue inversion entry point. Emits bounded,
+// priority-encoded per-block `ChoicePoint`s for disjoint `no_conflict`
+// `REG_RETVAL` restoration and synthetic `REG_RETVAL` alignment.
+RtlControlFlowGraph InvertThreadPrologueAndEpilogueInsnsWithChoices(
+    const RtlControlFlowGraph& scheduled_cfg, const CompilationProfile& profile,
+    const StageAssignments& assignments, std::vector<ChoicePoint>* out_choices);
+
+// Virtual provenance token prefix used by Stage 3 to carry synthetic
+// `(set (reg:DI dh) (reg:DI dh)) (REG_RETVAL)` self-moves through pass-agnostic
+// `StageGuidance::preferred_input_insn_order` back-propagation.
+inline constexpr size_t kStage3SynthRetvalTokenBase = size_t{1} << 30;
+
+inline size_t MakeStage3SynthRetvalToken(int dh, size_t occurrence) {
+  return kStage3SynthRetvalTokenBase | ((static_cast<size_t>(dh) & 0xFFu) << 12) |
+         (occurrence & 0xFFFu);
+}
+
+inline bool IsStage3SynthRetvalToken(size_t token) {
+  return token >= kStage3SynthRetvalTokenBase;
+}
+
+// Aligns synthetic `(set (reg:DI dh) (reg:DI dh)) (REG_RETVAL)` self-moves in
+// `out` to the exact legal positions requested by `guidance` when no explicit
+// non-zero `stage3_retval_align` choice overrides block `b`.
+void ApplyGuidedStage3SynthRetvalAlignment(
+    RtlControlFlowGraph* out, const std::vector<std::vector<std::optional<size_t>>>& out_to_in_prov,
+    const CompilationProfile& profile, const StageAssignments& assignments,
+    const StageGuidance& guidance);
 
 // Restores non-block-end post-reload noop self-moves `(set r r)` (and shared /
 // early-return register moves) deleted by `sched2` (`sched.c:4803-4821` when
@@ -47,12 +91,23 @@ void RestoreSched2DeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationPr
 void RestoreSched2PreScheduleDeletedNoopMoves(RtlControlFlowGraph* cfg,
                                               const CompilationProfile& profile);
 
-// Read-only Stage 3 query returning the hard-register numbers of entry-block
-// (`B0`) incoming ABI parameter self-moves `(set (reg:M hr) (reg:M hr))` that
-// Stage 3 restores for `cfg` under `profile`, so `sched1` pre-image projection
-// keeps `reg_n_sets` aligned with Stage 4/5 `assign_parms` pseudo recovery.
-std::vector<int> PredictSched2RestoredEntryArgSelfMoveRegs(const RtlControlFlowGraph& cfg,
-                                                           const CompilationProfile& profile);
+// Maps each output instruction in `out_cfg` back to its originating input
+// instruction index in `in_cfg` (or synthetic `REG_RETVAL` provenance token),
+// used for pass-agnostic `StageGuidance` back-propagation across Stage 3.
+std::vector<std::vector<std::optional<size_t>>> BuildStage3OutputInsnProvenance(
+    const RtlControlFlowGraph& in_cfg, const RtlControlFlowGraph& out_cfg);
+
+// Extracts per-block partial-order `(u, v)` constraints on `out_cfg` that
+// Stage 3 (`sched2`) cannot invert relative to `sched2_cfg_x`.
+std::vector<std::vector<std::pair<size_t, size_t>>> BuildStage3OutputMustPrecede(
+    const RtlControlFlowGraph& sched2_cfg_x, const RtlControlFlowGraph& out_cfg,
+    const std::vector<std::vector<std::optional<size_t>>>& prov, const CompilationProfile& profile);
+
+// Returns a copy of `cfg` with any remaining `sched2`-interleaved block-0
+// prologue saves hoisted into `mips_expand_prologue`'s canonical order so
+// forward `kSched2` replay verification catches un-hoistable prologue errors.
+RtlControlFlowGraph CanonicalizeBlock0PrologueForSched2Replay(const RtlControlFlowGraph& cfg,
+                                                              const CompilationProfile& profile);
 
 }  // namespace rom_nom_nom::lifter
 

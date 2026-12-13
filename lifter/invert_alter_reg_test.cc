@@ -8988,6 +8988,152 @@ TEST_F(InvertAlterRegTest,
   }
 }
 
+TEST_F(InvertAlterRegTest,
+       SelectLocalDemotionRejectsSplitThatIncreasesUnallocWithoutReducingMismatches) {
+  // Mirrors `local-alloc.c:1469-1565, 2158-2217` + `SelectLocalDemotionWithModel`:
+  // with `frame_pointer_needed = true` (`$30` fixed), `$16..$22` occupied by
+  // high-ref call-crossing locals, and `$2..$15` occupied by high-ref
+  // non-call-crossing locals, only `$23 (s7)` and `$24 (t8)` remain free:
+  // - Call-crossing `B = {b0}` in `$23 (s7)` crosses three calls (`n_refs = 12
+  //   <= 4 * 3`, not caller-save profitable) and dies right before `p1a` is
+  //   born; `B` strictly outranks combined
+  //   `A = {p0a($24), p0b($24), p1a($23), p1b($23)}`.
+  // - Combined `A` crosses `Cal1` via `p1b` (`n_refs = 8 > 4 * 1`, caller-save
+  //   profitable) and overlaps `B` during `{p0a, p0b}`, so `B` takes `$23` (0
+  //   mismatches) and `A` takes `$24` (`p0a, p0b` match; `p1a, p1b` mismatch ->
+  //   `total_mismatches = 2`, `unalloc_locals = 0`).
+  // - Demoting clean `p1a -> $23` splits `A` into `{p0a($24), p0b($24)}` (which
+  //   gets Pass-1 `phys_sugg = $23` from `p1a`, steals `$23` in Pass 1 before
+  //   `B` runs in Pass 2, causing 2 mismatches on `p0a, p0b` and evicting `B`
+  //   into `unalloc_locals`) and `{p1b($23)}`: `total_mismatches` stays `2`
+  //   while `unalloc_locals.size()` rises `0 -> 1`.
+  // - Without the monotonic `(total_mismatches, unalloc_locals.size())` guard,
+  //   clean `p1a` (`not_clean = 0`) would outrank `REG_EQUIV`-annotated `p0b`
+  //   (`not_clean = 1`) and be demoted. With the guard, `p1a` is rejected and
+  //   `p0b -> $24` is demoted instead (resolving all mismatches to `0`), keeping
+  //   `p0a`, `p1a`, `p1b`, and `b0` lifted as pseudos.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-fno-schedule-insns"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kGreg;
+  cfg.sideband.frame_pointer_needed = true;
+  cfg.sideband.frame_size_bytes = 8;
+  cfg.sideband.outgoing_args_size = 16;
+  cfg.sideband.saved_gpr_regnos = {30, 31};
+  cfg.sideband.max_regno = 72;
+  cfg.sideband.basic_block_live_at_start[0] = {29, 30, 31};
+
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))");
+  b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))");
+  b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 30 $fp))");
+  // Occupy `$16..$22` with high-ref (`n_refs = 20`) call-crossing block-locals
+  // so they always allocate first into `$16..$22`.
+  for (int r = 16; r <= 22; ++r) {
+    b0.AddPatternOnly(absl::StrCat("(set (reg:SI ", r, " r", r,
+                                   ") (plus:SI (reg:SI 30 $fp) (const_int ", r, ")))"));
+  }
+  // Call-crossing `B = {b0}` in `$23 (s7)` crossing 3 calls (`n_refs = 12 <=
+  // 4 * 3`, not caller-save profitable, strictly higher priority than `A`).
+  const size_t b0_idx = b0.instructions.size();
+  b0.AddPatternOnly("(set (reg:SI 23 s7) (plus:SI (reg:SI 30 $fp) (const_int 2)))");
+  for (int k = 0; k < 10; ++k) {
+    b0.AddPatternOnly(absl::StrCat("(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int ", 100 + k * 4,
+                                   "))) (reg:SI 23 s7))"));
+  }
+  // Three calls crossed by `$16..$22` and `B`.
+  b0.AddPatternOnly(
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Cal0a\"))) "
+      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+  b0.AddPatternOnly(
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Cal0b\"))) "
+      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+  b0.AddPatternOnly(
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Cal0c\"))) "
+      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+  // Occupy `$2..$15` with high-ref (`n_refs = 16`) non-call-crossing
+  // block-locals; place their 14 extra stores inside `p0a`'s span.
+  for (int r = 2; r <= 15; ++r) {
+    b0.AddPatternOnly(absl::StrCat("(set (reg:SI ", r, " r", r,
+                                   ") (plus:SI (reg:SI 30 $fp) (const_int ", 100 + r, ")))"));
+  }
+  // Chain `A = {p0a($24), p0b($24), p1a($23), p1b($23)}`: `p0a`, `p0b`, `p1b`
+  // carry `REG_EQUIV` (`not_clean = 1`), leaving `p1a` as the sole clean
+  // (`not_clean = 0`) member.
+  const size_t p0a_idx = b0.instructions.size();
+  b0.AddPatternOnly(
+      "(set (reg:SI 24 t8) (plus:SI (reg:SI 30 $fp) (const_int 1))) "
+      "(expr_list:REG_EQUIV (const_int 11) (nil))");
+  for (int r = 2; r <= 15; ++r) {
+    for (int k = 0; k < 14; ++k) {
+      b0.AddPatternOnly(absl::StrCat("(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int ",
+                                     400 + r * 64 + k * 4, "))) (reg:SI ", r, " r", r, "))"));
+    }
+  }
+  const size_t p0b_idx = b0.instructions.size();
+  b0.AddPatternOnly(
+      "(set (reg:SI 24 t8) (plus:SI (reg:SI 24 t8) (const_int 2))) "
+      "(expr_list:REG_DEAD (reg:SI 24 t8) (expr_list:REG_EQUIV (const_int 22) (nil)))");
+  // `B` (`$23 s7`) dies right before `p1a`, overlapping `{p0a, p0b}` while
+  // freeing `$23` for `{p1a, p1b}`.
+  b0.AddPatternOnly(
+      "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 144))) (reg:SI 23 s7)) "
+      "(expr_list:REG_DEAD (reg:SI 23 s7) (nil))");
+  // Clean member `p1a` (`$23`, `not_clean = 0`): demoting `p1a -> $23` gives
+  // `{p0a, p0b}` Pass-1 `phys_sugg = $23`, stealing `$23` and evicting `B`.
+  const size_t p1a_idx = b0.instructions.size();
+  b0.AddPatternOnly(
+      "(set (reg:SI 23 s7) (plus:SI (reg:SI 24 t8) (const_int 5))) "
+      "(expr_list:REG_DEAD (reg:SI 24 t8) (nil))");
+  // Final member `p1b` (`$23`, `REG_EQUIV` -> `not_clean = 1`) crossing `Cal1`.
+  const size_t p1b_idx = b0.instructions.size();
+  b0.AddPatternOnly(
+      "(set (reg:SI 23 s7) (xor:SI (reg:SI 23 s7) (const_int 3))) "
+      "(expr_list:REG_DEAD (reg:SI 23 s7) (expr_list:REG_EQUIV (const_int 77) (nil)))");
+  // Consume `$2..$15` right before `Cal1`.
+  for (int r = 2; r <= 15; ++r) {
+    b0.AddPatternOnly(absl::StrCat("(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int ", 200 + r * 4,
+                                   "))) (reg:SI ", r, " r", r, ")) (expr_list:REG_DEAD (reg:SI ", r,
+                                   " r", r, ") (nil))"));
+  }
+  b0.AddPatternOnly(
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Cal1\"))) "
+      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+  b0.AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 23 s7))) "
+      "(expr_list:REG_DEAD (reg:SI 23 s7) (nil))");
+  // Extra stores + post-call deaths of `$16..$22` (`n_refs = 20`).
+  for (int r = 16; r <= 22; ++r) {
+    for (int k = 0; k < 18; ++k) {
+      b0.AddPatternOnly(absl::StrCat("(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int ",
+                                     3000 + (r - 16) * 80 + k * 4, "))) (reg:SI ", r, " r", r,
+                                     "))"));
+    }
+    b0.AddPatternOnly(absl::StrCat("(set (reg/i:SI 2 v0) (plus:SI (reg/i:SI 2 v0) (reg:SI ", r,
+                                   " r", r, "))) (expr_list:REG_DEAD (reg:SI ", r, " r", r,
+                                   ") (nil))"));
+  }
+  b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  b0.SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks = {std::move(b0)};
+
+  const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_prof, 72);
+  auto p0a_parsed = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[p0a_idx]);
+  auto p0b_parsed = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[p0b_idx]);
+  auto p1a_parsed = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[p1a_idx]);
+  auto p1b_parsed = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[p1b_idx]);
+  auto b0_parsed = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[b0_idx]);
+  ASSERT_TRUE(p0a_parsed.ok() && p0b_parsed.ok() && p1a_parsed.ok() && p1b_parsed.ok() &&
+              b0_parsed.ok())
+      << lifted.FormatSummary();
+  EXPECT_TRUE(p0a_parsed->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+  EXPECT_TRUE(p0b_parsed->pattern.SetDest().IsHardReg()) << lifted.FormatSummary();
+  EXPECT_TRUE(p1a_parsed->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+  EXPECT_TRUE(p1b_parsed->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+  EXPECT_TRUE(b0_parsed->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertAlterRegCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

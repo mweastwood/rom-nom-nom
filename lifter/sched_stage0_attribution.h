@@ -1,9 +1,11 @@
 #ifndef ROM_NOM_NOM_LIFTER_SCHED_STAGE0_ATTRIBUTION_H_
 #define ROM_NOM_NOM_LIFTER_SCHED_STAGE0_ATTRIBUTION_H_
 
+#include <cstddef>
 #include <functional>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "core/rtl_cfg.h"
 #include "lifter/hard_reg_dataflow.h"
@@ -21,20 +23,6 @@ namespace rom_nom_nom::lifter::sched_model {
 void AttributeStage0PreEquivMemAliasAndVolatileFlags(RtlControlFlowGraph* cfg,
                                                      const CompilationProfile& profile);
 
-// Stage 0 `sched1`-unsplit `SImode` `(const_double:VOID ...)` constant-load
-// recovery (`varasm.c:1857-1895`, `config/mips/mips.md:3208-3221`,
-// `config/mips/mips.c:1047-1057`): `large_int` (`mips.md:3208`) splits
-// `CONST_INT` during `sched1` (`reg_n_sets == 2`) but never splits
-// `CONST_DOUBLE` (`reg_n_sets == 1`, `birthing_insn_p == true`), while
-// `mips_move_1word` emits `li` macros that GAS expands into `lui; ori`
-// machine words identical to split `CONST_INT`s. For any `-O2+`
-// (`RunsSched1 && RunsSched2 && !TARGET_64BIT`) block not already
-// `kSched1`-achievable, greedily collapses the minimal subset of eligible
-// bit-31-set `SI` (`lui; ori`) constant-load spans into `(const_double:VOID ...)`
-// iff the collapsed block is both `kSched2`- and `kSched1`-achievable.
-void CollapseSched1UnsplitConstDoubleLoads(RtlControlFlowGraph* cfg,
-                                           const CompilationProfile& profile);
-
 // Stage 0 `.12.dbr` unmodified non-delay-slot pointer `MEM_VOLATILE_P` (`/v`)
 // factored choice generator (`reorg.c:320, 625, 712-718, 1143-1213, 2961-2969`,
 // `sched.c:807-882`): for each unmodified general pointer GPR `r` never
@@ -48,39 +36,82 @@ void ApplyStage0VolatileBaseChoices(RtlControlFlowGraph* cfg, const CompilationP
                                     const StageAssignments& assignments,
                                     std::vector<ChoicePoint>* out_choices);
 
-// Post-`jump2` erased non-volatile `MEM_UNCHANGING_P` (`/u`) and
-// `MEM_IN_STRUCT_P` (`/s`) alias flag attribution (`varasm.c:601-604`,
-// `expr.c:4534, 4571-4586, 4889`, `sched.c:817-882`): `final.c` erases `MEM`
-// alias qualifiers from emitted assembly, which can reintroduce spurious
-// `true_dependence`/`anti_dependence` edges in `sched2` and `sched1` when
-// `sched2` hoisted read-only or aggregate loads across non-aliasing stores.
-// For any `-O2+` (`RunsSched1 && RunsSched2`) block not already
-// `kSched1`-achievable, recovers the minimal subset of GCC-valid non-volatile
-// semantic alias groups iff the attributed block remains in `Im(F_sched2)` and
-// admits a `kSched1`-achievable preimage.
-// Returns true if any instruction's `MEM` alias flags were updated.
-bool AttributeSched2ErasedMemAliasFlags(RtlControlFlowGraph* cfg,
-                                        const CompilationProfile& profile);
+// Stage 2 `.10.jump2` (post-`dbr`/post-`jump2`) acyclic global-to-global RMW
+// `birthing_insn_p` split factored choice generator (`flow.c:2506-2515`,
+// `global.c:950-1120`, `sched.c:2469-2501`): for each remaining acyclic
+// global-to-global RMW in block `b` whose input web has a unique fresh
+// defining block `b_def != b`, emits a 2-alternative `ChoicePoint` scoped to
+// `{b, b_def}` (`alt = 0`: keep merged fast path; `alt = 1`: attach
+// `(REG_DEAD r)` to split the web) and applies any non-zero `assignments`.
+// Runs after Stage 1 delay-slot unpacking / `DImode` fusion and Stage 2
+// un-cross-jumping so split-slot `DImode` RMWs are visible as unified insns.
+void ApplyStage2BirthingSplitChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                     const StageAssignments& assignments,
+                                     std::vector<ChoicePoint>* out_choices);
 
-// Post-`jump2` / post-`sched2` stale `REG_DEAD` / `REG_EQUIV` note attribution
-// (`sched.c:3415-3611, 3764-3830`, `local-alloc.c:540-665, 990-1000, 1049-1055`):
-// post-reload `sched2` (`reload_completed == 1`) never updates `REG_DEAD` or
-// `REG_EQUIV` notes when reordering pure readers or moving independent memory
-// operations across a `MEM`-equivalent register's live range, and `final.c`
-// erases all notes. For any `-O2+` (`RunsSched1 && RunsSched2`) block whose
-// post-`sched2` order is not `kSched1`-achievable, transfers pure-reader
-// `REG_DEAD` notes and synthesizes `sched2`-obstructed `REG_EQUIV (mem ...)`
-// notes iff the attributed block passes exact forward `kSched2` replay,
-// `PreservesPostReloadOrderSafety`, and `IsAchievable(kSched1)`.
-void AttributeSched2PureReaderRegDeadNotes(RtlControlFlowGraph* cfg,
-                                           const CompilationProfile& profile);
+// Stage 2 per-block `sched1`-unsplit `SImode` `(const_double:VOID ...)`
+// constant-load collapse choices (`varasm.c:1857-1895`, `mips.md:3208-3221`,
+// `mips.c:1047-1057`; prefix `0x53320100 << 32`, executed 1st, flipped 6th).
+// Every candidate is gated strictly on `Phase::kSched2` achievability.
+void ApplyStage2ConstDoubleChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                   const StageAssignments& assignments,
+                                   std::vector<ChoicePoint>* out_choices);
 
-// Runs `AttributeSched2PureReaderRegDeadNotes` with speculative RMW-chain
-// fallback, retries `AttributeSched2ErasedMemAliasFlags`, rolls back unsolved
-// fallback blocks, and runs a final non-speculative pass if any solved.
-void AttributeSched2PureReaderWithAliasRetry(RtlControlFlowGraph* cfg,
-                                             const CompilationProfile& profile,
-                                             const std::function<void()>& on_alias_update = {});
+// Stage 2 per-block speculative self-set RMW `(REG_DEAD r)` retraction choices
+// (`flow.c:2506-2515`, `sched.c:2490`; prefix `0x53320200 << 32`, executed 2nd,
+// flipped 5th). Records retracted `orig_idx`s per block when non-null.
+void ApplyStage2RmwRetractChoices(
+    RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+    const StageAssignments& assignments, std::vector<ChoicePoint>* out_choices,
+    absl::btree_map<size_t, absl::btree_set<size_t>>* retracted_orig_idxs_out = nullptr);
+
+// Stage 2 per-block subword `zero_extend:SI` `andi 255|65535` narrowing choices
+// (`config/mips/mips.md`, `flow.c:2504-2534`; prefix `0x53320300 << 32`,
+// executed 3rd, flipped 4th).
+void ApplyStage2SubwordAndiChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                   const StageAssignments& assignments,
+                                   std::vector<ChoicePoint>* out_choices);
+
+// Stage 2 per-block `local-alloc.c:1266-1300, 1851-1886` (`combine_regs`) RMW
+// `(REG_DEAD r)` split choices (prefix `0x53320400 << 32`, executed 4th,
+// flipped 3rd). Skips any `orig_idx` listed in `retracted_orig_idxs` and
+// records applied split `orig_idx`s per block when non-null.
+void ApplyStage2CombineRmwChoices(
+    RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+    const StageAssignments& assignments, std::vector<ChoicePoint>* out_choices,
+    const absl::btree_map<size_t, absl::btree_set<size_t>>& retracted_orig_idxs = {},
+    absl::btree_map<size_t, absl::btree_set<size_t>>* split_rmw_orig_idxs_out = nullptr);
+
+// Stage 2 per-block erased non-volatile `MEM_UNCHANGING_P` (`/u`) and
+// `MEM_IN_STRUCT_P` (`/s`) alias flag choices (`varasm.c:601-604`,
+// `expr.c:4534, 4571-4586, 4889`, `sched.c:817-882`; prefix `0x53320500 << 32`,
+// executed 5th, flipped 2nd). Returns true iff any block selected `alt > 0`.
+bool ApplyStage2MemAliasChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                const StageAssignments& assignments,
+                                std::vector<ChoicePoint>* out_choices);
+
+// Stage 2 per-block pure-reader `(REG_DEAD r)` transfer and `sched2`-obstructed
+// or spurious `(REG_EQUIV (mem ...))` choices (`sched.c:3415-3611`,
+// `local-alloc.c:540-665, 990-1055`; prefix `0x53320600 << 32`, executed 6th,
+// flipped 1st). Runs pure post-reload `local-alloc` lower-order conflict repair
+// on `alt = 0` and enumerates `kSched2`-verified edits on `alt > 0`.
+void ApplyStage2PureReaderChoices(
+    RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+    const StageAssignments& assignments, std::vector<ChoicePoint>* out_choices,
+    const absl::btree_map<size_t, absl::btree_set<size_t>>& split_rmw_orig_idxs = {});
+
+// Executes unified per-block `kSched2`-verified Stage 2 attribution choices
+// across all six families (`S2CD`, `S2RR`, `S2SW`, `S2AL`, `S2RM`, `S2PR`, plus
+// targeted cross-family pairs) behind a single memoized per-block `ChoicePoint`
+// (`stage2_attr_b{b}`, prefix `0x53320000 << 32`), eliminating Cartesian blowup
+// across attribution families on the same block while strictly guaranteeing
+// `num_alternatives` invariance. When `out_choices == nullptr` and
+// `assignments.empty()`, runs only the pure-`kSched2` `alt = 0` fast path.
+void ApplyStage2Sched2AttributionChoices(
+    RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+    const StageAssignments& assignments,
+    const std::function<void(RtlControlFlowGraph*)>& on_alias_update,
+    std::vector<ChoicePoint>* out_choices);
 
 // Recovers `combine.c:10831-10846` (`distribute_notes`) `(use (reg:M r))`
 // death-marker insns emitted at natural loop-header `CODE_LABEL`s when an

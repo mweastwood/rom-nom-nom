@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,29 @@ struct ConflictWitness {
   absl::btree_set<int> blamed_pseudos;
   bool is_global_conflict = false;
   std::string reason;
+  // Optional pass-agnostic ordering witness: for a blamed block `b` (in the
+  // failing stage's input block-index space), lists one or more ranked
+  // preferred permutations of distinct input instruction indices that would
+  // satisfy this stage.
+  absl::btree_map<size_t, std::vector<std::vector<size_t>>> preferred_block_insn_orders;
+};
+
+// Optional pass-agnostic refinement guidance propagated across stages:
+// - `preferred_input_insn_order`: back-propagated from downstream conflicts.
+// - `input_insn_must_precede`: forward-propagated partial-order edges `(u, v)`
+//   on this stage's input instructions that upstream stages cannot invert.
+struct StageGuidance {
+  absl::btree_map<size_t, std::vector<size_t>> preferred_input_insn_order;
+  absl::btree_map<size_t, std::vector<std::pair<size_t, size_t>>> input_insn_must_precede;
+  // Optional solver hint: blocks whose local choices cannot be explored under
+  // the current search constraint (e.g. discrepancy-first single-stage probe
+  // when an upstream choice on the block is already non-zero), allowing the
+  // stage to skip eager choice-alternative enumeration on those blocks.
+  absl::btree_set<size_t> suppress_choice_blocks;
+  // Optional solver hint: blocks for which the deepest upstream guidance-
+  // capable stage has no remaining order-refinement budget, allowing downstream
+  // conflict reporters to skip expensive preferred-order enumeration.
+  absl::btree_set<size_t> skip_order_guidance_blocks;
 };
 
 // Local dependency scope attached to a revisable `ChoicePoint`. Disjoint
@@ -69,6 +93,9 @@ struct ChoicePoint {
   ChoiceScope scope;
   size_t num_alternatives = 1;
   std::string debug_label;
+  // When true, a non-zero assignment to this choice supersedes back-propagated
+  // `StageGuidance::preferred_input_insn_order` on overlapping blocks.
+  bool overrides_input_order_guidance = false;
 };
 
 // Per-stage sparse assignment mapping `choice_id -> alternative_index`.
@@ -93,6 +120,17 @@ struct StageStepOutput {
   // use this stage's output block indices, while downstream `ConflictWitness`
   // `blamed_blocks` are propagated backward through these maps stage by stage.
   std::vector<absl::btree_set<size_t>> output_block_to_input_blocks;
+  // Optional per-output-block instruction provenance mapping
+  // `output_block_idx -> (output_insn_idx -> contributing input_insn_idx)`.
+  // Empty means identity (`out_i -> out_i`). Used to back-propagate
+  // `ConflictWitness::preferred_block_insn_orders` and forward-propagate
+  // `output_insn_must_precede` stage by stage.
+  std::vector<std::vector<std::optional<size_t>>> output_insn_to_input_insn;
+  // Optional pass-agnostic partial-order constraints on this stage's output
+  // instructions: `output_insn_must_precede[b]` lists pairs `(u, v)` of
+  // instruction indices in `cfg.rpo_blocks[b].instructions` that this stage
+  // cannot invert without violating its own invariant.
+  std::vector<std::vector<std::pair<size_t, size_t>>> output_insn_must_precede;
 };
 
 // Adapter interface for Stage 0 (`Stage0FunctionInput -> RtlControlFlowGraph`).
@@ -111,6 +149,12 @@ class PipelineStageAdapter {
   virtual PipelineStage Stage() const = 0;
   virtual StageStepOutput Run(const RtlControlFlowGraph& input,
                               const StageAssignments& assignments) const = 0;
+  virtual bool SupportsInputOrderGuidance() const { return false; }
+  virtual StageStepOutput RunWithGuidance(const RtlControlFlowGraph& input,
+                                          const StageAssignments& assignments,
+                                          const StageGuidance& /*guidance*/) const {
+    return Run(input, assignments);
+  }
 };
 
 // Wraps an existing single-candidate Stage 0 function into `Stage0EntryAdapter`.
@@ -132,16 +176,31 @@ std::unique_ptr<PipelineStageAdapter> MakePipelineStageAdapter(
     PipelineStage stage,
     std::function<StageStepOutput(const RtlControlFlowGraph&, const StageAssignments&)> fn);
 
+// Wraps a multi-candidate CFG stage callback that accepts pass-agnostic
+// `StageGuidance`. Set `accepts_order_refinement = true` when the stage can
+// act on back-propagated `preferred_input_insn_order` refinements.
+std::unique_ptr<PipelineStageAdapter> MakeGuidedPipelineStageAdapter(
+    PipelineStage stage,
+    std::function<StageStepOutput(const RtlControlFlowGraph&, const StageAssignments&,
+                                  const StageGuidance&)>
+        fn,
+    bool accepts_order_refinement = true);
+
 struct PipelineSearchOptions {
-  size_t max_backtracks = 64;
-  size_t max_stage_evaluations = 256;
+  size_t max_backtracks = 256;
+  size_t max_stage_evaluations = 1536;
   bool enable_conflict_directed_backjumping = true;
+  // When true on guided multi-stage pipelines, probes single-stage-per-block
+  // deviations (Limited Discrepancy Search) before exploring deep multi-stage
+  // Cartesian products.
+  bool enable_discrepancy_first_probe = true;
 };
 
 struct PipelineSearchStats {
   size_t backtracks = 0;
   size_t stage_evals = 0;
   size_t nogood_prunes = 0;
+  bool budget_exhausted = false;
   absl::btree_map<PipelineStage, size_t> per_stage_evals;
 };
 

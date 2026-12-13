@@ -1103,16 +1103,20 @@ TEST_F(InvertUpdateEquivRegsTest,
     pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73))");
     pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
 
+    // `pre` is constructed without running `sched1`, so exercise `attach_deaths` note
+    // ordering under `nosched_prof` (`-O2 -fno-schedule-insns`, matching the real
+    // `flow` -> `update_equiv_regs` boundary without `sched1`).
     ctx->BeginFunction("copy1_note_order_fwd");
-    hooks->ApplyCompilationProfile(o2_prof);
+    hooks->ApplyCompilationProfile(nosched_prof);
     regclass_init();
     const SubfunctionBoundarySnapshot flow = hooks->ExecuteSubfunctionBoundary(
-        SubfunctionId::kPropagateBlock, pre, {}, o2_prof.optimize_level, o2_prof.c_flags);
+        SubfunctionId::kPropagateBlock, pre, {}, nosched_prof.optimize_level, nosched_prof.c_flags);
     const SubfunctionBoundarySnapshot equiv =
         hooks->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, flow.post_state, {},
-                                          o2_prof.optimize_level, o2_prof.c_flags);
+                                          nosched_prof.optimize_level, nosched_prof.c_flags);
 
-    absl::StatusOr<RtlControlFlowGraph> lifted = InvertUpdateEquivRegs(equiv.post_state, o2_prof);
+    absl::StatusOr<RtlControlFlowGraph> lifted =
+        InvertUpdateEquivRegs(equiv.post_state, nosched_prof);
     ASSERT_TRUE(lifted.ok()) << lifted.status();
 
     // Check `PARALLEL` multiply note order: `REG_DEAD a0` < `REG_DEAD a1` < `REG_UNUSED`.
@@ -1135,7 +1139,7 @@ TEST_F(InvertUpdateEquivRegsTest,
     EXPECT_LT(pos_72, pos_76) << store_insn;
 
     ctx->BeginFunction("copy1_note_order_verify");
-    hooks->ApplyCompilationProfile(o2_prof);
+    hooks->ApplyCompilationProfile(nosched_prof);
     regclass_init();
     const RightInverseResult res = verifier.VerifyUpdateEquivRegsRightInverse(equiv.post_state);
     EXPECT_TRUE(res.matches) << res.diff_detail;

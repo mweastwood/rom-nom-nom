@@ -1105,5 +1105,59 @@ TEST(MipsRegAllocCommonTest, MatchDupOperandsNotDoubleCountedInReadCounts) {
   }
 }
 
+TEST(MipsRegAllocCommonTest, AnalyzeCfgForMipsRegAllocPreParsedMatchesStringParsed) {
+  const MipsTargetConfig cfg32 = ExtractMipsTargetConfig(
+      ParseProfileFlags({.optimize_level = 2, .c_flags = {"-O2", "-mips2"}}));
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kLreg;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 5, 44, 45};
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DF 73) (plus:DF (reg:DF 44 $f12) (reg:DF 44 $f12)))");
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))");
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:DF 32 $f0) (reg:DF 73)) (expr_list:REG_DEAD (reg:DF 73) (nil))");
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+  const MipsCfgRegAllocSummary from_str = AnalyzeCfgForMipsRegAlloc(cfg, cfg, cfg32);
+
+  std::vector<std::vector<RtlPatternAndNotes>> pre_blocks(1);
+  std::vector<std::vector<uint8_t>> pre_valid(1);
+  for (const std::string& text : cfg.rpo_blocks[0].instructions) {
+    pre_blocks[0].push_back(MustParsePatternAndNotes(text));
+    pre_valid[0].push_back(1);
+  }
+  // Overwrite instruction text in a copy to prove the pre-parsed overload reads
+  // `pre_blocks` instead of re-parsing `liveness_cfg.rpo_blocks[b].instructions`.
+  RtlControlFlowGraph empty_text_cfg = cfg;
+  for (std::string& s : empty_text_cfg.rpo_blocks[0].instructions) {
+    s = "(unparseable";
+  }
+  const MipsCfgRegAllocSummary from_pre =
+      AnalyzeCfgForMipsRegAlloc(cfg, empty_text_cfg, cfg32, &pre_blocks, &pre_valid);
+
+  EXPECT_EQ(from_pre.live_at_any_block_start, from_str.live_at_any_block_start);
+  EXPECT_EQ(from_pre.pseudo_modes.size(), from_str.pseudo_modes.size());
+  for (const auto& [p, info] : from_str.pseudo_modes) {
+    ASSERT_TRUE(from_pre.pseudo_modes.contains(p));
+    EXPECT_EQ(from_pre.pseudo_modes.at(p).mode, info.mode);
+  }
+  EXPECT_EQ(from_pre.pseudo_summaries.size(), from_str.pseudo_summaries.size());
+  for (const auto& [p, ps] : from_str.pseudo_summaries) {
+    ASSERT_TRUE(from_pre.pseudo_summaries.contains(p));
+    EXPECT_EQ(from_pre.pseudo_summaries.at(p).total_read_count, ps.total_read_count);
+    EXPECT_EQ(from_pre.pseudo_summaries.at(p).total_def_count, ps.total_def_count);
+    EXPECT_EQ(from_pre.pseudo_summaries.at(p).blocks_referenced, ps.blocks_referenced);
+  }
+  EXPECT_EQ(from_pre.float_pseudo_reg_classes, from_str.float_pseudo_reg_classes);
+  EXPECT_EQ(from_pre.scratch_hard_regs, from_str.scratch_hard_regs);
+  EXPECT_EQ(from_pre.block_insn_clobbers_md, from_str.block_insn_clobbers_md);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

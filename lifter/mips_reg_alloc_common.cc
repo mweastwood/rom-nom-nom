@@ -2282,9 +2282,11 @@ absl::btree_map<int, PseudoRegClassChoice> ComputeMipsFloatPseudoRegClasses(
                                               /*pre_parsed_blocks=*/nullptr);
 }
 
-MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
-                                                 const RtlControlFlowGraph& liveness_cfg,
-                                                 const MipsTargetConfig& mips_cfg) {
+MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(
+    const RtlControlFlowGraph& out, const RtlControlFlowGraph& liveness_cfg,
+    const MipsTargetConfig& mips_cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>* pre_parsed_live_blocks,
+    const std::vector<std::vector<uint8_t>>* pre_parsed_live_valid) {
   MipsCfgRegAllocSummary res;
   const size_t num_blocks = out.rpo_blocks.size();
   for (const auto& [bb_idx, live_set] : out.sideband.basic_block_live_at_start) {
@@ -2306,11 +2308,26 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
     absl::btree_set<int> died_in_block;
     res.block_insn_clobbers_md[b].resize(blk.instructions.size(), false);
     pre_parsed_blocks[b].resize(blk.instructions.size());
+    const bool use_pre = (pre_parsed_live_blocks != nullptr && b < pre_parsed_live_blocks->size() &&
+                          (*pre_parsed_live_blocks)[b].size() == blk.instructions.size());
+    const bool has_valid = (pre_parsed_live_valid != nullptr && b < pre_parsed_live_valid->size() &&
+                            (*pre_parsed_live_valid)[b].size() == blk.instructions.size());
 
     for (size_t i = 0; i < blk.instructions.size(); ++i) {
-      absl::StatusOr<RtlPatternAndNotes> parsed = ParsePatternAndNotes(blk.instructions[i]);
-      if (!parsed.ok()) {
-        continue;
+      RtlPatternAndNotes owned_parsed;
+      const RtlPatternAndNotes* parsed = nullptr;
+      if (use_pre) {
+        if (has_valid && !(*pre_parsed_live_valid)[b][i]) {
+          continue;
+        }
+        parsed = &(*pre_parsed_live_blocks)[b][i];
+      } else {
+        absl::StatusOr<RtlPatternAndNotes> parsed_or = ParsePatternAndNotes(blk.instructions[i]);
+        if (!parsed_or.ok()) {
+          continue;
+        }
+        owned_parsed = *std::move(parsed_or);
+        parsed = &owned_parsed;
       }
 
       // Mirrors `local-alloc.c:1399, 1557`, `global.c:451`, `reload1.c:504-506`,
@@ -2441,7 +2458,11 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
           summary.alive_after_redef = false;
         }
       }
-      pre_parsed_blocks[b][i] = std::move(*parsed);
+      if (use_pre) {
+        pre_parsed_blocks[b][i] = *parsed;
+      } else {
+        pre_parsed_blocks[b][i] = std::move(owned_parsed);
+      }
     }
   }
   res.float_pseudo_reg_classes = ComputeMipsFloatPseudoRegClassesImpl(

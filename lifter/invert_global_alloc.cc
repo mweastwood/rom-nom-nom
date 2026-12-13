@@ -1496,14 +1496,39 @@ void RealizeGlobalAllocOrder(
           const int needed_gap = (u > v) ? 1 : 0;
           if (pri_u >= pri_v + needed_gap) continue;
           if (lower_m.allocno_live_length[v] <= 0 || !has_cfg_sched_live_length(v)) continue;
+          const int regno_v = m.allocno_reg[v];
           int cand_refs = lower_m.allocno_n_refs[v];
           int cand_len = lower_m.allocno_live_length[v];
-          if (FindBestRefsAndLengthInPriorityRange(
+          bool found_lower =
+              FindBestRefsAndLengthInPriorityRange(
                   m.allocno_n_refs[v], m.allocno_live_length[v], lower_m.allocno_size[v],
                   lower_m.allocno_calls_crossed[v], needs_cs_prof_guard(v), min_density[v],
                   max_density[v], /*min_pri=*/0, pri_u - needed_gap, &cand_refs, &cand_len,
                   /*lock_refs=*/false, /*lock_len=*/true, require_even_len_for(v)) &&
-              cand_len == lower_m.allocno_live_length[v] && cand_refs < lower_m.allocno_n_refs[v]) {
+              cand_len == lower_m.allocno_live_length[v] && cand_refs < lower_m.allocno_n_refs[v];
+          // Avoid crossing `reg_n_refs == 2` on `REG_EQUIV`-doubled pseudos
+          // (`local-alloc.c:1058-1064`), which would invalidate the entire
+          // lowered candidate on unrelated non-competing allocnos.
+          if (found_lower && crosses_equiv_two_refs(regno_v, m.allocno_n_refs[v], cand_refs)) {
+            found_lower = false;
+            if (cand_refs == 2 && m.allocno_n_refs[v] > 2) {
+              int alt_refs = lower_m.allocno_n_refs[v];
+              int alt_len = lower_m.allocno_live_length[v];
+              if (FindBestRefsAndLengthInPriorityRange(
+                      m.allocno_n_refs[v], m.allocno_live_length[v], lower_m.allocno_size[v],
+                      lower_m.allocno_calls_crossed[v], needs_cs_prof_guard(v), min_density[v],
+                      max_density[v], /*min_pri=*/0, /*max_pri=*/0, &alt_refs, &alt_len,
+                      /*lock_refs=*/false, /*lock_len=*/true, require_even_len_for(v)) &&
+                  alt_len == lower_m.allocno_live_length[v] &&
+                  alt_refs < lower_m.allocno_n_refs[v] &&
+                  !crosses_equiv_two_refs(regno_v, m.allocno_n_refs[v], alt_refs)) {
+                cand_refs = alt_refs;
+                cand_len = alt_len;
+                found_lower = true;
+              }
+            }
+          }
+          if (found_lower) {
             lower_m.allocno_n_refs[v] = cand_refs;
             any_lowered = true;
           }
@@ -7254,11 +7279,50 @@ void PromoteMinUseScratchBankLocalsForRetryGlobalAlloc(
   }
 }
 
+void PopulateGlobalAllocReplayReport(
+    const GlobalAllocModel& fin_m, const SimResult& fin_sim,
+    const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
+    GlobalAllocReplayReport* report) {
+  if (report == nullptr) {
+    return;
+  }
+  *report = GlobalAllocReplayReport{
+      .primary_mismatches = fin_sim.primary_mismatches,
+      .secondary_mismatches = fin_sim.secondary_mismatches,
+  };
+  if (fin_sim.primary_mismatches <= 0) {
+    return;
+  }
+  auto record_reg_blocks = [&](int regno) {
+    if (const auto it = pseudo_summaries.find(regno); it != pseudo_summaries.end()) {
+      report->mismatched_blocks.insert(it->second.blocks_referenced.begin(),
+                                       it->second.blocks_referenced.end());
+    }
+  };
+  for (int a = 0; a < fin_m.max_allocno; ++a) {
+    if (fin_m.target_hr[a] >= 0 && a < static_cast<int>(fin_sim.allocno_hr.size()) &&
+        fin_sim.allocno_hr[a] != fin_m.target_hr[a]) {
+      record_reg_blocks(fin_m.allocno_reg[a]);
+    }
+  }
+  for (int k = kFirstPseudoRegister;
+       k < fin_m.max_regno && k < static_cast<int>(fin_sim.reg_renumber.size()); ++k) {
+    if (fin_m.local_reg_renumber[k] >= 0) {
+      const int expected_hr =
+          fin_m.has_target_greg ? fin_m.target_reg_renumber[k] : fin_m.local_reg_renumber[k];
+      if (expected_hr >= 0 && fin_sim.reg_renumber[k] != expected_hr) {
+        record_reg_blocks(k);
+      }
+    }
+  }
+}
+
 void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cfg,
                                          const CompilationProfile& profile,
                                          const MipsTargetConfig& mips_cfg, int base_max_regno,
                                          RtlControlFlowGraph* dst_out,
-                                         std::pair<int, int>* final_score_out = nullptr) {
+                                         std::pair<int, int>* final_score_out = nullptr,
+                                         GlobalAllocReplayReport* report_out = nullptr) {
   *dst_out = base_greg_cfg;
   dst_out->pass = RtlPassKind::kLreg;
   dst_out->sideband.max_regno = base_max_regno;
@@ -7627,20 +7691,27 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
       dst_out, liveness_cfg, orig_reg_n_refs, base_greg_cfg, mips_cfg, live_at_any_block_start,
       pseudo_summaries, pseudo_modes, float_pseudo_reg_classes, scratch_hard_regs, class_exhausted,
       strict_reload_order, &parsed_cfg);
-  if (final_score_out != nullptr) {
+  if (final_score_out != nullptr || report_out != nullptr) {
     const GlobalAllocModel fin_m = BuildGlobalAllocModel(
         *dst_out, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries, pseudo_modes,
         float_pseudo_reg_classes, scratch_hard_regs, &parsed_cfg);
     const SimResult fin_sim =
         fin_m.max_allocno > 0 ? SimulateGlobalAlloc(fin_m, SortAllocnoOrder(fin_m)) : SimResult{};
-    *final_score_out = SimScore(fin_sim);
+    if (final_score_out != nullptr) {
+      *final_score_out = SimScore(fin_sim);
+    }
+    PopulateGlobalAllocReplayReport(fin_m, fin_sim, pseudo_summaries, report_out);
   }
 }
 
 }  // namespace
 
 absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph& greg_cfg,
-                                                      const CompilationProfile& profile) {
+                                                      const CompilationProfile& profile,
+                                                      GlobalAllocReplayReport* replay_report) {
+  if (replay_report != nullptr) {
+    *replay_report = {};
+  }
   int max_seen_regno = kFirstPseudoRegister;
   if (absl::Status st = ValidateInvertGlobalAllocInput(greg_cfg, &max_seen_regno); !st.ok()) {
     return st;
@@ -7655,18 +7726,26 @@ absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph&
 
   RtlControlFlowGraph out;
   std::pair<int, int> score = {0, 0};
-  RunOptimizingGlobalAllocInverseOnce(greg_cfg, profile, mips_cfg, max_seen_regno, &out, &score);
+  GlobalAllocReplayReport report;
+  RunOptimizingGlobalAllocInverseOnce(greg_cfg, profile, mips_cfg, max_seen_regno, &out, &score,
+                                      replay_report != nullptr ? &report : nullptr);
   if (score.first > 0 || score.second > 0) {
     RtlControlFlowGraph canon_greg = greg_cfg;
     if (CanonicalizeAllocatedPseudoBirthOrder(mips_cfg, &canon_greg)) {
       RtlControlFlowGraph cand_out;
       std::pair<int, int> cand_score = {0, 0};
+      GlobalAllocReplayReport cand_report;
       RunOptimizingGlobalAllocInverseOnce(canon_greg, profile, mips_cfg, max_seen_regno, &cand_out,
-                                          &cand_score);
+                                          &cand_score,
+                                          replay_report != nullptr ? &cand_report : nullptr);
       if (cand_score < score) {
         out = std::move(cand_out);
+        report = std::move(cand_report);
       }
     }
+  }
+  if (replay_report != nullptr) {
+    *replay_report = std::move(report);
   }
   return out;
 }

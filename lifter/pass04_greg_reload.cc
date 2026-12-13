@@ -11,7 +11,11 @@
 namespace rom_nom_nom::lifter {
 
 RtlControlFlowGraph InvertPass04GregReload(const RtlControlFlowGraph& greg_cfg_x,
-                                           const CompilationProfile& profile) {
+                                           const CompilationProfile& profile,
+                                           GlobalAllocReplayReport* replay_report) {
+  if (replay_report != nullptr) {
+    *replay_report = {};
+  }
   if (greg_cfg_x.rpo_blocks.empty()) {
     return {};
   }
@@ -23,7 +27,8 @@ RtlControlFlowGraph InvertPass04GregReload(const RtlControlFlowGraph& greg_cfg_x
   if (!pre_reload.ok() || pre_reload->rpo_blocks.empty()) {
     return {};
   }
-  absl::StatusOr<RtlControlFlowGraph> pre_global = InvertGlobalAlloc(*pre_reload, profile);
+  absl::StatusOr<RtlControlFlowGraph> pre_global =
+      InvertGlobalAlloc(*pre_reload, profile, replay_report);
   if (!pre_global.ok() || pre_global->rpo_blocks.empty()) {
     return {};
   }

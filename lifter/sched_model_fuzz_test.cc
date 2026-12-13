@@ -29,7 +29,7 @@
 #include "lifter/invert_schedule_block.h"
 #include "lifter/pass06_sched1_pre_alloc.h"
 #include "lifter/sched_model.h"
-#include "lifter/sched_post_reload_projection.h"
+#include "lifter/sched_post_reload_bounds.h"
 
 namespace rom_nom_nom::lifter::sched_model {
 namespace {

@@ -295,7 +295,7 @@ ParsedSchedRegion ParseBlockForSchedModelFromParsed(const RtlBasicBlock& blk,
                                                     size_t block_idx, Phase phase);
 
 // Narrow core `sched.c` primitives shared with companion libraries
-// (`sched_post_reload_projection` and `sched_stage0_attribution`).
+// (`sched_post_reload_bounds` and `sched_stage0_attribution`).
 namespace detail {
 
 // MIPS hard-register numbers (`config/mips/mips.h:1186-1210`).
@@ -344,6 +344,8 @@ struct ForcedReplayResult {
   std::vector<Constraint> constraints;
   int last_tail = -1;
   bool had_conflict = false;
+  int first_conflict_target = -1;
+  int first_conflict_competitor = -1;
 };
 
 ForcedReplayResult RunForcedReplay(absl::Span<const Insn> block, const DepGraph& graph,
@@ -369,6 +371,28 @@ bool IsPureSched1704CallArtifactEdge(absl::Span<const Insn> block, const DepGrap
 std::vector<int> ScheduleClosestSched1Order(absl::Span<const Insn> block, const RegFacts& facts,
                                             const MachineModel& mm,
                                             const absl::btree_set<int>& live_at_end);
+
+// Returns up to `max_orders` distinct candidate `Phase::kSched1` instruction
+// permutations (indices into `block`, all in `Im(F_sched1)`) ordered best-first
+// for pass-agnostic guidance when `block` is not directly in `Im(F_sched1)`.
+// When `must_precede` is non-empty, prioritizes schedules satisfying every
+// `(u, v)` ordering constraint (`pos[u] < pos[v]`).
+std::vector<std::vector<int>> CollectSched1GuidanceOrders(
+    absl::Span<const Insn> block, const RegFacts& facts, const MachineModel& mm,
+    const absl::btree_set<int>& live_at_end, int max_orders = 16,
+    absl::Span<const std::pair<int, int>> must_precede = {});
+
+// Pure `Phase::kSched2` helper: computes the transitive must-precede partial
+// order `(o_u, o_v)` (`o_u < o_v`) on `out_block` induced by `out_block`'s
+// `Phase::kSched2` `DepGraph` + pure-reader `REG_DEAD` order and `target_block`'s
+// `RunForcedReplay(..., Phase::kSched2)` constraints (excluding `sched.c:1704`
+// call-artifact edges).
+std::vector<std::pair<int, int>> ExtractSched2OutputMustPrecede(
+    absl::Span<const Insn> target_block, absl::Span<const Insn> out_block,
+    absl::Span<const int> out_to_target, const RegFacts& facts_target, const RegFacts& facts_out,
+    const MachineModel& mm, const absl::btree_set<int>& live_at_end_target,
+    absl::Span<const std::pair<int, int>> reload_input_to_owner_in_target = {},
+    absl::Span<const std::pair<int, int>> reload_output_to_owner_in_target = {});
 
 // Mirrors `optabs.c:2507-2523` (`emit_no_conflict_block`) + `sched.c:4803-4818`:
 // expands unpaired `REG_LIBCALL` `DImode` blocks with their deleted `REG_RETVAL`

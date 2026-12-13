@@ -2107,6 +2107,9 @@ class DepAnalyzer {
         last_function_call_ = idx;
       }
     }
+    for (auto& links : graph_.log_links) {
+      std::reverse(links.begin(), links.end());
+    }
     return std::move(graph_);
   }
 
@@ -2204,8 +2207,7 @@ class DepAnalyzer {
           if (all_needed && y > idx && !insn.created_by_sched1_split &&
               !InsnAt(y).created_by_sched1_split && !HasAsmOperands(InsnAt(y).pn.pattern) &&
               !HasLink(y, idx)) {
-            graph_.log_links[static_cast<size_t>(y)].insert(
-                graph_.log_links[static_cast<size_t>(y)].begin(),
+            graph_.log_links[static_cast<size_t>(y)].push_back(
                 Link{.target = idx, .kind = DepKind::kTrue});
           }
         } else {
@@ -2216,8 +2218,7 @@ class DepAnalyzer {
           dead_here.push_back(r);
           if (needed && y > idx && !insn.created_by_sched1_split &&
               !InsnAt(y).created_by_sched1_split && !HasLink(y, idx)) {
-            graph_.log_links[static_cast<size_t>(y)].insert(
-                graph_.log_links[static_cast<size_t>(y)].begin(),
+            graph_.log_links[static_cast<size_t>(y)].push_back(
                 Link{.target = idx, .kind = DepKind::kTrue});
           }
         }
@@ -2386,8 +2387,9 @@ class DepAnalyzer {
         return;
       }
     }
-    // Exact GCC prepend order (`sched.c:948-953`).
-    links.insert(links.begin(), Link{.target = elem_idx, .kind = dep_type});
+    // Appended during `Run()` and reversed once at the end to match exact GCC
+    // prepend order (`sched.c:948-953`) in O(1) amortized time.
+    links.push_back(Link{.target = elem_idx, .kind = dep_type});
   }
 
   void AddSchedBeforeNextCall(int elem_idx) {
@@ -2701,10 +2703,10 @@ class DepAnalyzer {
       int dep = insn_idx - 1;
       while (dep >= 0 && IsUseOfRegInsn(InsnAt(dep))) {
         graph_.sched_group_p[static_cast<size_t>(prev_dep)] = true;
-        // Copy links in forward traversal order of `LOG_LINKS(dep)`.
+        // Copy links in forward traversal order of `LOG_LINKS(dep)` (stored reversed during `Run`).
         const std::vector<Link> dep_links = graph_.log_links[static_cast<size_t>(dep)];
-        for (const Link& l : dep_links) {
-          AddDependence(insn_idx, l.target, l.kind);
+        for (auto it = dep_links.rbegin(); it != dep_links.rend(); ++it) {
+          AddDependence(insn_idx, it->target, it->kind);
         }
         prev_dep = dep;
         --dep;
@@ -3564,6 +3566,10 @@ class ForcedReplayTracker {
         break;
       }
       if (!sched_.AdvanceClockAndPopQueue(&ready, &clock, &q_ptr)) {
+        if (!res.had_conflict) {
+          res.first_conflict_target = cursor;
+          res.first_conflict_competitor = -1;
+        }
         res.had_conflict = true;
         break;
       }
@@ -3586,6 +3592,10 @@ class ForcedReplayTracker {
       if (!CommitScheduledGroup(&sched_, chosen, &ready, clock, q_ptr, &scheduled,
                                 /*rev_order_out=*/nullptr, &cursor,
                                 /*require_cursor_match=*/!continue_on_conflict)) {
+        if (!res.had_conflict) {
+          res.first_conflict_target = target;
+          res.first_conflict_competitor = chosen;
+        }
         res.had_conflict = true;
         return res;
       }
@@ -3660,6 +3670,10 @@ class ForcedReplayTracker {
       }
     }
     if (!target_in_group) {
+      if (!res->had_conflict) {
+        res->first_conflict_target = target;
+        res->first_conflict_competitor = winning_group.empty() ? -1 : winning_group[0];
+      }
       res->had_conflict = true;
       if (!continue_on_conflict) {
         return -1;
@@ -3683,12 +3697,20 @@ class ForcedReplayTracker {
       }
       const int c_ph = sched_.PotentialHazard(c);
       if (c_ph > target_ph) {
+        if (!res->had_conflict) {
+          res->first_conflict_target = target;
+          res->first_conflict_competitor = c;
+        }
         res->had_conflict = true;
       } else if (c_ph == target_ph) {
         const CmpRecord& rec = CmpAt(target, c);
         if (!rec.valid || (rec.pri_u == rec.pri_v && rec.cls_u == rec.cls_v)) {
           res->constraints.push_back(Constraint{.must_have_greater_luid = target, .than = c});
         } else if (rec.pri_u < rec.pri_v || (rec.pri_u == rec.pri_v && rec.cls_u < rec.cls_v)) {
+          if (!res->had_conflict) {
+            res->first_conflict_target = target;
+            res->first_conflict_competitor = c;
+          }
           res->had_conflict = true;
         }
       }
@@ -3741,17 +3763,35 @@ std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
     return std::nullopt;
   }
 
-  const auto is_sp_alloc = [&](int idx) -> bool {
+  // Mirrors `config/mips/mips.c:4891-5063` (`mips_expand_prologue`): the
+  // prologue stack allocation (`sp -= frame_size`) is always emitted before
+  // every body insn and every `(clobber/use ...)` marker, so its pre-`sched2`
+  // LUID is strictly smaller even when `sched2` hoists non-stack loads ahead
+  // of `sp -= frame_size` (`idx > first_visible_idx`).
+  const auto is_prologue_sp_alloc = [&](int idx) -> bool {
+    if (idx < 0 || idx >= n) {
+      return false;
+    }
     const RtlExpr* set = SingleSetOf(block[static_cast<size_t>(idx)].pn.pattern);
     if (set == nullptr || !set->SetDest().IsHardReg() ||
         set->SetDest().RegNo() != kMipsStackPointerRegno) {
       return false;
     }
     const RtlExpr& src = set->SetSrc();
-    return (src.op == RtlOp::kPlus || src.op == RtlOp::kMinus) && src.children.size() == 2 &&
-           src.children[0].IsHardReg() && src.children[0].RegNo() == kMipsStackPointerRegno;
+    if (src.children.size() != 2 || !src.children[0].IsHardReg() ||
+        src.children[0].RegNo() != kMipsStackPointerRegno) {
+      return false;
+    }
+    if (src.op == RtlOp::kPlus) {
+      return src.children[1].IsConstInt() ? (src.children[1].int_val < 0)
+                                          : (idx == first_visible_idx);
+    }
+    if (src.op == RtlOp::kMinus) {
+      return src.children[1].IsConstInt() ? (src.children[1].int_val > 0)
+                                          : (idx == first_visible_idx);
+    }
+    return false;
   };
-  const bool first_visible_is_sp_alloc = is_sp_alloc(first_visible_idx);
   const bool may_have_pending_flush_shift = (total_mem_ops > 32);
 
   const DepGraph graph = Analyze(block, facts, mm, Phase::kSched2);
@@ -3874,8 +3914,8 @@ std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
       }
 
       int chosen = -1;
-      const bool defer_sp_for_clobber = vis_cursor == first_visible_idx &&
-                                        first_visible_is_sp_alloc && !clobbers_in_group.empty() &&
+      const bool defer_sp_for_clobber = is_prologue_sp_alloc(vis_cursor) &&
+                                        !clobbers_in_group.empty() &&
                                         sched.PotentialHazard(vis_cursor) == 0;
       if (ready_late_invis >= 0) {
         chosen = ready_late_invis;
@@ -4890,14 +4930,25 @@ VerifyOutcome VerifyCandidateOrder(absl::Span<const Insn> scheduled_block,
   // Compare directed edge sets in `scheduled_block` coordinates only when
   // `pending_lists_length > 32` flush-boundary shifts are possible.
   if (target_log_edges != nullptr) {
-    absl::btree_set<std::pair<int, int>> cand_edges;
+    size_t cand_edge_count = 0;
     for (int cons_pos = 0; cons_pos < n; ++cons_pos) {
-      const int cons_orig = cand[static_cast<size_t>(cons_pos)];
-      for (const Link& l : pre_graph.log_links[static_cast<size_t>(cons_pos)]) {
-        cand_edges.insert({cand[static_cast<size_t>(l.target)], cons_orig});
-      }
+      cand_edge_count += pre_graph.log_links[static_cast<size_t>(cons_pos)].size();
     }
-    out.dag_differs = (*target_log_edges != cand_edges);
+    if (cand_edge_count != target_log_edges->size()) {
+      out.dag_differs = true;
+    } else {
+      bool differs = false;
+      for (int cons_pos = 0; cons_pos < n && !differs; ++cons_pos) {
+        const int cons_orig = cand[static_cast<size_t>(cons_pos)];
+        for (const Link& l : pre_graph.log_links[static_cast<size_t>(cons_pos)]) {
+          if (!target_log_edges->contains({cand[static_cast<size_t>(l.target)], cons_orig})) {
+            differs = true;
+            break;
+          }
+        }
+      }
+      out.dag_differs = differs;
+    }
   }
   return out;
 }
@@ -6721,7 +6772,8 @@ std::vector<int> BuildSched2PrologueTopPreferredOrder(absl::Span<const Insn> blo
 std::optional<std::vector<int>> InvertBlockOrderImpl(
     absl::Span<const Insn> scheduled_block, const RegFacts& facts, const MachineModel& mm,
     Phase phase, const absl::btree_set<int>& live_at_end, absl::Span<const int> preferred_order,
-    absl::Span<const AdjacentPair> preferred_adjacent, bool allow_prologue_pref_fallback);
+    absl::Span<const AdjacentPair> preferred_adjacent, bool allow_prologue_pref_fallback,
+    bool allow_unseeded_fallback = true);
 
 }  // namespace
 
@@ -6738,7 +6790,8 @@ namespace {
 std::optional<std::vector<int>> InvertBlockOrderImpl(
     absl::Span<const Insn> scheduled_block, const RegFacts& facts, const MachineModel& mm,
     Phase phase, const absl::btree_set<int>& live_at_end, absl::Span<const int> preferred_order,
-    absl::Span<const AdjacentPair> preferred_adjacent, bool allow_prologue_pref_fallback) {
+    absl::Span<const AdjacentPair> preferred_adjacent, bool allow_prologue_pref_fallback,
+    bool allow_unseeded_fallback) {
   const int n = static_cast<int>(scheduled_block.size());
   if (n == 0) {
     return std::vector<int>{};
@@ -6901,10 +6954,11 @@ std::optional<std::vector<int>> InvertBlockOrderImpl(
   // `preferred_order` and `preferred_adjacent` are soft biases; never let a
   // conflicting soft preference exhaust `kMaxConflictRefinements` and mask a
   // valid right-inverse (`sched.c:3144-3939`).
-  if (has_valid_pref) {
+  if (has_valid_pref && allow_unseeded_fallback) {
     return InvertBlockOrderImpl(scheduled_block, facts, mm, phase, live_at_end,
                                 /*preferred_order=*/{}, preferred_adjacent,
-                                /*allow_prologue_pref_fallback=*/false);
+                                /*allow_prologue_pref_fallback=*/false,
+                                /*allow_unseeded_fallback=*/false);
   }
   if (!preferred_adjacent.empty()) {
     return InvertBlockOrderImpl(scheduled_block, facts, mm, phase, live_at_end,
@@ -7002,6 +7056,1464 @@ std::vector<int> ScheduleClosestSched1Order(absl::Span<const Insn> insns, const 
     mapped.push_back((*best_pre)[static_cast<size_t>(idx)]);
   }
   return mapped;
+}
+
+namespace {
+
+int CountOrderDistanceFromIdentity(absl::Span<const int> order) {
+  const int n = static_cast<int>(order.size());
+  int inversions = 0;
+  int pos_diffs = 0;
+  for (int i = 0; i < n; ++i) {
+    if (order[static_cast<size_t>(i)] != i) {
+      ++pos_diffs;
+    }
+    for (int j = i + 1; j < n; ++j) {
+      if (order[static_cast<size_t>(i)] > order[static_cast<size_t>(j)]) {
+        ++inversions;
+      }
+    }
+  }
+  return inversions * 4 + pos_diffs;
+}
+
+std::optional<std::pair<std::vector<int>, ScheduleResult>> EvaluateSched1SeedEdges(
+    absl::Span<const Insn> insns, const RegFacts& facts, const MachineModel& mm,
+    const absl::btree_set<int>& live_at_end, const absl::btree_set<std::pair<int, int>>& edges,
+    const std::vector<int>& hard_next, const std::vector<int>& hard_prev,
+    const std::vector<int>& rank_vec, std::vector<int>* seed_input_out = nullptr) {
+  const int n = static_cast<int>(insns.size());
+  const std::optional<std::vector<int>> seed_input =
+      SolveSupernodeKahn(n, edges, hard_next, hard_prev, rank_vec);
+  if (!seed_input.has_value()) {
+    return std::nullopt;
+  }
+  std::vector<Insn> permuted;
+  permuted.reserve(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    Insn copy = insns[static_cast<size_t>((*seed_input)[static_cast<size_t>(pos)])];
+    copy.luid = pos;
+    permuted.push_back(std::move(copy));
+  }
+  const DepGraph g_pre = Analyze(permuted, facts, mm, Phase::kSched1);
+  ScheduleResult res = Schedule(permuted, g_pre, facts, mm, Phase::kSched1, live_at_end);
+  if (static_cast<int>(res.order.size()) != n) {
+    return std::nullopt;
+  }
+  std::vector<int> mapped(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    mapped[static_cast<size_t>(pos)] =
+        (*seed_input)[static_cast<size_t>(res.order[static_cast<size_t>(pos)])];
+  }
+  if (seed_input_out != nullptr) {
+    *seed_input_out = *seed_input;
+  }
+  return std::make_pair(std::move(mapped), std::move(res));
+}
+
+std::vector<std::pair<int, int>> ExtractSched1PriorityTies(const ScheduleResult& res,
+                                                           absl::Span<const int> input_to_orig,
+                                                           int branch_limit) {
+  const int m = static_cast<int>(input_to_orig.size());
+  int first_bwd_div = static_cast<int>(res.trace.size());
+  for (int step_idx = 0; step_idx < static_cast<int>(res.trace.size()); ++step_idx) {
+    const int chosen_orig =
+        input_to_orig[static_cast<size_t>(res.trace[static_cast<size_t>(step_idx)].chosen)];
+    if (chosen_orig != m - 1 - step_idx) {
+      first_bwd_div = step_idx;
+      break;
+    }
+  }
+  int first_fwd_div = 0;
+  for (int pos = 0; pos < m && pos < static_cast<int>(res.order.size()); ++pos) {
+    if (input_to_orig[static_cast<size_t>(res.order[static_cast<size_t>(pos)])] != pos) {
+      first_fwd_div = pos;
+      break;
+    }
+  }
+  const int fwd_div_step = std::max(0, m - 1 - first_fwd_div);
+
+  struct TieCand {
+    int matches_block_dir = 1;  // 0 when `other_orig < chosen_orig` (preferred)
+    int min_dist = 0;
+    int step_idx = 0;
+    int chosen_orig = -1;
+    int other_orig = -1;
+    bool operator<(const TieCand& rhs) const {
+      return std::tie(matches_block_dir, min_dist, step_idx, chosen_orig, other_orig) <
+             std::tie(rhs.matches_block_dir, rhs.min_dist, rhs.step_idx, rhs.chosen_orig,
+                      rhs.other_orig);
+    }
+  };
+  std::vector<TieCand> ties;
+  absl::btree_set<std::pair<int, int>> seen_pairs;
+  for (int step_idx = 0; step_idx < static_cast<int>(res.trace.size()); ++step_idx) {
+    const StepTrace& st = res.trace[static_cast<size_t>(step_idx)];
+    if (st.ready_before_select.size() < 2 ||
+        st.ready_before_select.size() != st.priorities.size()) {
+      continue;
+    }
+    int chosen_pri = 0;
+    bool found_chosen = false;
+    for (size_t k = 0; k < st.ready_before_select.size(); ++k) {
+      if (st.ready_before_select[k] == st.chosen) {
+        chosen_pri = st.priorities[k];
+        found_chosen = true;
+        break;
+      }
+    }
+    if (!found_chosen) {
+      continue;
+    }
+    const int chosen_orig = input_to_orig[static_cast<size_t>(st.chosen)];
+    for (size_t k = 0; k < st.ready_before_select.size(); ++k) {
+      const int other = st.ready_before_select[k];
+      if (other == st.chosen || st.priorities[k] != chosen_pri) {
+        continue;
+      }
+      const int other_orig = input_to_orig[static_cast<size_t>(other)];
+      if (!seen_pairs.insert({chosen_orig, other_orig}).second) {
+        continue;
+      }
+      ties.push_back(TieCand{
+          .matches_block_dir = (other_orig < chosen_orig) ? 0 : 1,
+          .min_dist =
+              std::min(std::abs(step_idx - first_bwd_div), std::abs(step_idx - fwd_div_step)),
+          .step_idx = step_idx,
+          .chosen_orig = chosen_orig,
+          .other_orig = other_orig,
+      });
+    }
+  }
+  std::sort(ties.begin(), ties.end());
+  std::vector<std::pair<int, int>> result;
+  for (const TieCand& tc : ties) {
+    if (static_cast<int>(result.size()) >= branch_limit) {
+      break;
+    }
+    result.emplace_back(tc.chosen_orig, tc.other_orig);
+  }
+  return result;
+}
+
+void CollectCanonicalSched1SeedRanks(const DepGraph& g_s1, int m,
+                                     std::vector<std::vector<int>>* out_ranks) {
+  std::vector<bool> has_consumer(static_cast<size_t>(m), false);
+  std::vector<bool> has_true_consumer(static_cast<size_t>(m), false);
+  std::vector<int> true_indeg(static_cast<size_t>(m), 0);
+  for (int u = 0; u < m; ++u) {
+    for (const Link& l : g_s1.log_links[static_cast<size_t>(u)]) {
+      if (l.target < 0 || l.target >= m || l.target == u) {
+        continue;
+      }
+      has_consumer[static_cast<size_t>(l.target)] = true;
+      if (l.kind == DepKind::kTrue) {
+        has_true_consumer[static_cast<size_t>(l.target)] = true;
+        ++true_indeg[static_cast<size_t>(u)];
+      }
+    }
+  }
+  auto build_dfs = [&](bool reverse_roots, bool consumer_clustered) {
+    std::vector<int> finish_rank(static_cast<size_t>(m), m);
+    std::vector<bool> visited(static_cast<size_t>(m), false);
+    int next_rank = 0;
+    auto dfs = [&](auto& self, int u) -> void {
+      if (visited[static_cast<size_t>(u)]) return;
+      visited[static_cast<size_t>(u)] = true;
+      std::vector<int> true_preds, other_preds;
+      for (const Link& l : g_s1.log_links[static_cast<size_t>(u)]) {
+        if (l.target < 0 || l.target >= m || l.target == u) continue;
+        if (l.kind == DepKind::kTrue) {
+          true_preds.push_back(l.target);
+        } else {
+          other_preds.push_back(l.target);
+        }
+      }
+      std::sort(true_preds.begin(), true_preds.end());
+      std::sort(other_preds.begin(), other_preds.end());
+      for (int p : true_preds) self(self, p);
+      for (int p : other_preds) self(self, p);
+      finish_rank[static_cast<size_t>(u)] = next_rank++;
+    };
+    if (consumer_clustered) {
+      for (int u = 0; u < m; ++u) {
+        if (true_indeg[static_cast<size_t>(u)] > 0 || !has_true_consumer[static_cast<size_t>(u)]) {
+          dfs(dfs, u);
+        }
+      }
+      for (int u = 0; u < m; ++u) dfs(dfs, u);
+    } else if (reverse_roots) {
+      for (int u = m - 1; u >= 0; --u) {
+        if (!has_consumer[static_cast<size_t>(u)]) dfs(dfs, u);
+      }
+      for (int u = m - 1; u >= 0; --u) dfs(dfs, u);
+    } else {
+      for (int u = 0; u < m; ++u) {
+        if (!has_consumer[static_cast<size_t>(u)]) dfs(dfs, u);
+      }
+      for (int u = 0; u < m; ++u) dfs(dfs, u);
+    }
+    return finish_rank;
+  };
+  out_ranks->push_back(build_dfs(/*reverse_roots=*/false, /*consumer_clustered=*/true));
+  out_ranks->push_back(build_dfs(/*reverse_roots=*/false, /*consumer_clustered=*/false));
+  out_ranks->push_back(build_dfs(/*reverse_roots=*/true, /*consumer_clustered=*/false));
+
+  std::vector<int> asap(static_cast<size_t>(m), 0);
+  for (int u = 0; u < m; ++u) {
+    for (const Link& l : g_s1.log_links[static_cast<size_t>(u)]) {
+      if (l.target >= 0 && l.target < u) {
+        asap[static_cast<size_t>(u)] =
+            std::max(asap[static_cast<size_t>(u)], asap[static_cast<size_t>(l.target)] + 1);
+      }
+    }
+  }
+  std::vector<int> ord(static_cast<size_t>(m));
+  for (int i = 0; i < m; ++i) ord[static_cast<size_t>(i)] = i;
+  std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+    return (asap[static_cast<size_t>(a)] != asap[static_cast<size_t>(b)])
+               ? (asap[static_cast<size_t>(a)] < asap[static_cast<size_t>(b)])
+               : (a < b);
+  });
+  std::vector<int> asap_rank(static_cast<size_t>(m));
+  for (int pos = 0; pos < m; ++pos) {
+    asap_rank[static_cast<size_t>(ord[static_cast<size_t>(pos)])] = pos;
+  }
+  out_ranks->push_back(std::move(asap_rank));
+
+  std::vector<int> dist_to_sink(static_cast<size_t>(m), 0);
+  for (int u = m - 1; u >= 0; --u) {
+    for (const Link& l : g_s1.log_links[static_cast<size_t>(u)]) {
+      if (l.target >= 0 && l.target < u) {
+        dist_to_sink[static_cast<size_t>(l.target)] = std::max(
+            dist_to_sink[static_cast<size_t>(l.target)], dist_to_sink[static_cast<size_t>(u)] + 1);
+      }
+    }
+  }
+  for (int i = 0; i < m; ++i) ord[static_cast<size_t>(i)] = i;
+  std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+    return (dist_to_sink[static_cast<size_t>(a)] != dist_to_sink[static_cast<size_t>(b)])
+               ? (dist_to_sink[static_cast<size_t>(a)] > dist_to_sink[static_cast<size_t>(b)])
+               : (a < b);
+  });
+  std::vector<int> crit_rank(static_cast<size_t>(m));
+  for (int pos = 0; pos < m; ++pos) {
+    crit_rank[static_cast<size_t>(ord[static_cast<size_t>(pos)])] = pos;
+  }
+  out_ranks->push_back(std::move(crit_rank));
+}
+
+void CollectSunkConsumerHoistGuidance(absl::Span<const Insn> insns, const DepGraph& dg,
+                                      const ScheduleResult& sr, int max_hoists,
+                                      absl::btree_set<std::vector<int>>* seen_orders,
+                                      std::vector<std::vector<int>>* out_hoists) {
+  const int m = static_cast<int>(insns.size());
+  if (m <= 2 || static_cast<int>(sr.order.size()) != m) return;
+  std::vector<int> sched_pos(static_cast<size_t>(m), -1);
+  for (int pos = 0; pos < m; ++pos) {
+    if (sr.order[static_cast<size_t>(pos)] >= 0 && sr.order[static_cast<size_t>(pos)] < m) {
+      sched_pos[static_cast<size_t>(sr.order[static_cast<size_t>(pos)])] = pos;
+    }
+  }
+  std::vector<int> min_true_cons(static_cast<size_t>(m), -1);
+  std::vector<int> min_any_cons(static_cast<size_t>(m), -1);
+  for (int c = 0; c < m; ++c) {
+    for (const Link& lk : dg.log_links[static_cast<size_t>(c)]) {
+      if (lk.target < 0 || lk.target >= c) continue;
+      if (min_any_cons[static_cast<size_t>(lk.target)] < 0) {
+        min_any_cons[static_cast<size_t>(lk.target)] = c;
+      }
+      if (lk.kind == DepKind::kTrue && min_true_cons[static_cast<size_t>(lk.target)] < 0) {
+        min_true_cons[static_cast<size_t>(lk.target)] = c;
+      }
+    }
+  }
+  int emitted = 0;
+  auto emit = [&](int consumer, int target_pos) {
+    if (emitted >= max_hoists || target_pos < 0 || target_pos >= consumer || consumer >= m) return;
+    std::vector<bool> in_closure(static_cast<size_t>(m), false);
+    in_closure[static_cast<size_t>(consumer)] = true;
+    for (int u = consumer; u > target_pos; --u) {
+      if (!in_closure[static_cast<size_t>(u)]) continue;
+      for (const Link& lk : dg.log_links[static_cast<size_t>(u)]) {
+        if (lk.target >= target_pos && lk.target < u) {
+          in_closure[static_cast<size_t>(lk.target)] = true;
+        }
+      }
+    }
+    if (in_closure[static_cast<size_t>(target_pos)]) return;
+    std::vector<int> hoist_in;
+    hoist_in.reserve(static_cast<size_t>(m));
+    for (int u = 0; u < target_pos; ++u) hoist_in.push_back(u);
+    for (int u = target_pos; u <= consumer; ++u) {
+      if (in_closure[static_cast<size_t>(u)]) hoist_in.push_back(u);
+    }
+    for (int u = target_pos; u <= consumer; ++u) {
+      if (!in_closure[static_cast<size_t>(u)]) hoist_in.push_back(u);
+    }
+    for (int u = consumer + 1; u < m; ++u) hoist_in.push_back(u);
+    // Emit the hoisted consumer-closure order directly (matching pre-`sched2`
+    // consumer placement rather than re-sinking it through `Schedule(..., kSched1)`).
+    if (seen_orders->insert(hoist_in).second) {
+      out_hoists->push_back(std::move(hoist_in));
+      ++emitted;
+    }
+  };
+  for (int p = 0; p < m && emitted < max_hoists; ++p) {
+    const int sp = sched_pos[static_cast<size_t>(p)];
+    if (sp < 0) continue;
+    const int c_p = min_true_cons[static_cast<size_t>(p)] >= 0
+                        ? min_true_cons[static_cast<size_t>(p)]
+                        : min_any_cons[static_cast<size_t>(p)];
+    if (c_p < 0) continue;
+    int g_min = -1;
+    int min_c_g = -1;
+    for (int g = p + 1; g < m; ++g) {
+      if (sched_pos[static_cast<size_t>(g)] >= 0 && sched_pos[static_cast<size_t>(g)] < sp) {
+        if (g_min < 0) g_min = g;
+        const int c_g = min_true_cons[static_cast<size_t>(g)] >= 0
+                            ? min_true_cons[static_cast<size_t>(g)]
+                            : min_any_cons[static_cast<size_t>(g)];
+        if (c_g >= 0 && (min_c_g < 0 || c_g < min_c_g)) min_c_g = c_g;
+      }
+    }
+    if (g_min < 0) continue;
+    if (min_c_g >= 0 && c_p > min_c_g) {
+      emit(c_p, min_c_g);
+      if (g_min > p && g_min < min_c_g) emit(c_p, g_min);
+    } else if (c_p > g_min) {
+      emit(c_p, g_min);
+    }
+  }
+}
+
+std::vector<std::tuple<int, int, int, int>> CollectSched1OrderInversions(
+    const ScheduleResult& res, absl::Span<const int> input_to_orig,
+    absl::Span<const int> step_of_orig, int m, int max_per_dir) {
+  std::vector<std::tuple<int, int, int, int>> invs;
+  absl::btree_set<std::pair<int, int>> seen;
+  const int n_steps = static_cast<int>(res.trace.size());
+  // Earliest backward inversions (`su < sv` with `u < v`).
+  int added_bwd = 0;
+  for (int su = 0; su < n_steps && added_bwd < max_per_dir; ++su) {
+    const int u = input_to_orig[static_cast<size_t>(res.trace[static_cast<size_t>(su)].chosen)];
+    for (int v = m - 1; v > u; --v) {
+      const int sv = step_of_orig[static_cast<size_t>(v)];
+      if (sv > su && seen.insert({u, v}).second) {
+        invs.emplace_back(su, sv, u, v);
+        ++added_bwd;
+        break;
+      }
+    }
+  }
+  // Earliest forward inversions (smallest `pos` where `mapped[pos]` beats an
+  // earlier-in-block `u < mapped[pos]`).
+  int added_fwd = 0;
+  for (int pos = 0; pos < m && pos < static_cast<int>(res.order.size()) && added_fwd < max_per_dir;
+       ++pos) {
+    const int v = input_to_orig[static_cast<size_t>(res.order[static_cast<size_t>(pos)])];
+    const int sv = step_of_orig[static_cast<size_t>(v)];
+    for (int u = 0; u < v; ++u) {
+      const int su = step_of_orig[static_cast<size_t>(u)];
+      if (su >= 0 && sv > su && seen.insert({u, v}).second) {
+        invs.emplace_back(su, sv, u, v);
+        ++added_fwd;
+        break;
+      }
+    }
+  }
+  return invs;
+}
+
+// Identifies the most recent earlier-scheduled instruction on the same
+// functional unit that evicted `cur_v` from `ready_before_select` via
+// `ActualHazard` (`sched.c:2629-2703`), or `-1` if `cur_v` was not hazard-stalled.
+int FindHazardBlocker(int cur_v, int scur, const ScheduleResult& res,
+                      absl::Span<const int> input_to_orig, absl::Span<const int> insn_units) {
+  const int unit = insn_units[static_cast<size_t>(cur_v)];
+  if (unit < 0 || scur <= 0 || scur > static_cast<int>(res.trace.size())) return -1;
+  auto in_ready = [&](int t) {
+    for (int r_in : res.trace[static_cast<size_t>(t)].ready_before_select) {
+      if (input_to_orig[static_cast<size_t>(r_in)] == cur_v) return true;
+    }
+    return false;
+  };
+  const int lo = std::max(0, scur - 16);
+  for (int t = scur - 1; t >= lo; --t) {
+    if (t + 1 < scur && in_ready(t) && !in_ready(t + 1)) {
+      const int s_lo = std::max(0, t - 12);
+      for (int s = t; s >= s_lo; --s) {
+        const int cand =
+            input_to_orig[static_cast<size_t>(res.trace[static_cast<size_t>(s)].chosen)];
+        if (cand != cur_v && insn_units[static_cast<size_t>(cand)] == unit) {
+          return cand;
+        }
+      }
+      break;
+    }
+  }
+  return -1;
+}
+
+std::vector<absl::btree_set<std::pair<int, int>>> ExtractInversionPromotionSets(
+    const ScheduleResult& res, absl::Span<const int> input_to_orig,
+    const std::vector<std::vector<int>>& consumers_of, absl::Span<const int> insn_units, int m,
+    absl::Span<const std::pair<int, int>> must_precede, bool include_u_demote) {
+  std::vector<int> step_of_orig(static_cast<size_t>(m), -1);
+  for (int s = 0; s < static_cast<int>(res.trace.size()); ++s) {
+    const int orig = input_to_orig[static_cast<size_t>(res.trace[static_cast<size_t>(s)].chosen)];
+    step_of_orig[static_cast<size_t>(orig)] = s;
+  }
+  std::vector<std::tuple<int, int, int, int>> viols;
+  for (const auto& [u, v] : must_precede) {
+    if (u < 0 || u >= m || v < 0 || v >= m || u == v) continue;
+    const int su = step_of_orig[static_cast<size_t>(u)];
+    const int sv = step_of_orig[static_cast<size_t>(v)];
+    if (su >= 0 && sv >= 0 && su < sv) {
+      viols.emplace_back(su, sv, u, v);
+    }
+  }
+  std::sort(viols.begin(), viols.end());
+  if (viols.size() > 3) {
+    viols.resize(3);
+  }
+  if (viols.empty()) {
+    viols = CollectSched1OrderInversions(res, input_to_orig, step_of_orig, m, /*max_per_dir=*/2);
+  }
+
+  std::vector<absl::btree_set<std::pair<int, int>>> edge_sets;
+  absl::btree_set<absl::btree_set<std::pair<int, int>>> dedup;
+  auto push_set = [&](absl::btree_set<std::pair<int, int>> es) {
+    if (!es.empty() && dedup.insert(es).second) {
+      edge_sets.push_back(std::move(es));
+    }
+  };
+  auto emit_promote_node = [&](int target_orig, int max_shift) {
+    const int st_target = step_of_orig[static_cast<size_t>(target_orig)];
+    if (st_target <= 0) return;
+    absl::btree_set<std::pair<int, int>> accum;
+    const int low_step = std::max(0, st_target - max_shift);
+    for (int t = st_target - 1; t >= low_step; --t) {
+      const StepTrace& st = res.trace[static_cast<size_t>(t)];
+      if (st.ready_before_select.size() != st.priorities.size()) continue;
+      int chosen_pri = 0, target_pri = 0;
+      bool found_chosen = false, found_target = false;
+      for (size_t k = 0; k < st.ready_before_select.size(); ++k) {
+        const int r_in = st.ready_before_select[k];
+        if (r_in == st.chosen) {
+          chosen_pri = st.priorities[k];
+          found_chosen = true;
+        }
+        if (input_to_orig[static_cast<size_t>(r_in)] == target_orig) {
+          target_pri = st.priorities[k];
+          found_target = true;
+        }
+      }
+      if (found_chosen && found_target && target_pri == chosen_pri) {
+        const int chosen_orig = input_to_orig[static_cast<size_t>(st.chosen)];
+        if (chosen_orig != target_orig) {
+          accum.insert({chosen_orig, target_orig});
+          push_set(accum);
+        }
+      }
+    }
+  };
+  auto emit_demote_node = [&](int target_orig, bool single_only) {
+    const int st_target = step_of_orig[static_cast<size_t>(target_orig)];
+    if (st_target < 0 || st_target >= static_cast<int>(res.trace.size())) return;
+    const StepTrace& st = res.trace[static_cast<size_t>(st_target)];
+    if (st.ready_before_select.size() != st.priorities.size()) return;
+    int target_pri = 0;
+    bool found_target = false;
+    for (size_t k = 0; k < st.ready_before_select.size(); ++k) {
+      if (st.ready_before_select[k] == st.chosen) {
+        target_pri = st.priorities[k];
+        found_target = true;
+        break;
+      }
+    }
+    if (!found_target) return;
+    absl::btree_set<std::pair<int, int>> accum;
+    for (size_t k = 0; k < st.ready_before_select.size(); ++k) {
+      const int other_orig = input_to_orig[static_cast<size_t>(st.ready_before_select[k])];
+      if (other_orig != target_orig && st.priorities[k] == target_pri) {
+        push_set({{target_orig, other_orig}});
+        accum.insert({target_orig, other_orig});
+      }
+    }
+    if (!single_only && accum.size() > 1) {
+      push_set(std::move(accum));
+    }
+  };
+
+  for (const auto& [su, sv, u, v] : viols) {
+    const int shift = std::max(1, sv - su) + 3;
+    emit_promote_node(v, shift);
+    std::vector<int> v_frontier = {v};
+    absl::btree_set<int> v_seen = {v};
+    for (int depth = 0; depth < 5 && !v_frontier.empty(); ++depth) {
+      std::vector<std::pair<int, int>> next_cons;
+      for (int cur_v : v_frontier) {
+        const int scur = step_of_orig[static_cast<size_t>(cur_v)];
+        for (int c : consumers_of[static_cast<size_t>(cur_v)]) {
+          const int sc = step_of_orig[static_cast<size_t>(c)];
+          if (sc >= 0 && sc < scur && !v_seen.contains(c)) {
+            next_cons.emplace_back(-sc, c);
+          }
+        }
+        const int hb = FindHazardBlocker(cur_v, scur, res, input_to_orig, insn_units);
+        if (hb >= 0 && !v_seen.contains(hb)) {
+          const int shb = step_of_orig[static_cast<size_t>(hb)];
+          if (shb >= 0 && shb < scur) {
+            next_cons.emplace_back(-shb, hb);
+          }
+        }
+      }
+      std::sort(next_cons.begin(), next_cons.end());
+      v_frontier.clear();
+      for (size_t ci = 0; ci < next_cons.size() && v_frontier.size() < 2; ++ci) {
+        const int c = next_cons[ci].second;
+        if (v_seen.insert(c).second) {
+          emit_promote_node(c, std::max(shift, sv - step_of_orig[static_cast<size_t>(c)] + 3));
+          v_frontier.push_back(c);
+        }
+      }
+    }
+    if (!include_u_demote) {
+      emit_demote_node(u, /*single_only=*/true);
+    } else {
+      emit_demote_node(u, /*single_only=*/false);
+      std::vector<int> u_frontier = {u};
+      absl::btree_set<int> u_seen = {u};
+      for (int depth = 0; depth < 4 && !u_frontier.empty(); ++depth) {
+        std::vector<std::pair<int, int>> next_cons;
+        for (int cur_u : u_frontier) {
+          const int scur = step_of_orig[static_cast<size_t>(cur_u)];
+          for (int c : consumers_of[static_cast<size_t>(cur_u)]) {
+            const int sc = step_of_orig[static_cast<size_t>(c)];
+            if (sc >= 0 && sc < scur && !u_seen.contains(c)) {
+              next_cons.emplace_back(-sc, c);
+            }
+          }
+        }
+        std::sort(next_cons.begin(), next_cons.end());
+        u_frontier.clear();
+        for (size_t ci = 0; ci < next_cons.size() && u_frontier.size() < 2; ++ci) {
+          const int c = next_cons[ci].second;
+          if (u_seen.insert(c).second) {
+            emit_demote_node(c, /*single_only=*/false);
+            u_frontier.push_back(c);
+          }
+        }
+      }
+    }
+  }
+  return edge_sets;
+}
+
+struct GuidanceScore {
+  int must_viol = 0;
+  int neg_first_viol_step = 0;
+  int dist = 0;
+  bool operator<(const GuidanceScore& rhs) const {
+    return std::tie(must_viol, neg_first_viol_step, dist) <
+           std::tie(rhs.must_viol, rhs.neg_first_viol_step, rhs.dist);
+  }
+};
+
+GuidanceScore ScoreGuidanceOrder(absl::Span<const int> mapped,
+                                 absl::Span<const std::pair<int, int>> must_precede) {
+  const int m = static_cast<int>(mapped.size());
+  int viol = 0;
+  int first_v = m;
+  if (!must_precede.empty()) {
+    std::vector<int> pos_of(static_cast<size_t>(m), -1);
+    for (int pos = 0; pos < m; ++pos) {
+      if (mapped[static_cast<size_t>(pos)] >= 0 && mapped[static_cast<size_t>(pos)] < m) {
+        pos_of[static_cast<size_t>(mapped[static_cast<size_t>(pos)])] = pos;
+      }
+    }
+    for (const auto& [u, v] : must_precede) {
+      if (u < 0 || u >= m || v < 0 || v >= m) continue;
+      if (pos_of[static_cast<size_t>(v)] >= 0 && pos_of[static_cast<size_t>(u)] >= 0 &&
+          pos_of[static_cast<size_t>(v)] < pos_of[static_cast<size_t>(u)]) {
+        ++viol;
+        first_v = std::min(first_v, m - 1 - pos_of[static_cast<size_t>(u)]);
+      }
+    }
+  }
+  return GuidanceScore{
+      .must_viol = viol,
+      .neg_first_viol_step = -first_v,
+      .dist = CountOrderDistanceFromIdentity(mapped),
+  };
+}
+
+int ComputeFirstViolationCriticalChainCost(const ScheduleResult& res,
+                                           absl::Span<const int> input_to_orig,
+                                           const std::vector<std::vector<int>>& consumers_of,
+                                           absl::Span<const int> insn_units, int m,
+                                           absl::Span<const std::pair<int, int>> must_precede) {
+  if (must_precede.empty()) return 0;
+  std::vector<int> step_of_orig(static_cast<size_t>(m), -1);
+  for (int s = 0; s < static_cast<int>(res.trace.size()); ++s) {
+    const int orig = input_to_orig[static_cast<size_t>(res.trace[static_cast<size_t>(s)].chosen)];
+    step_of_orig[static_cast<size_t>(orig)] = s;
+  }
+  int best_su = m;
+  int best_sv = m;
+  int best_u = -1;
+  int best_v = -1;
+  for (const auto& [u, v] : must_precede) {
+    if (u < 0 || u >= m || v < 0 || v >= m || u == v) continue;
+    const int su = step_of_orig[static_cast<size_t>(u)];
+    const int sv = step_of_orig[static_cast<size_t>(v)];
+    if (su >= 0 && sv >= 0 && su < sv &&
+        std::tie(su, sv, u, v) < std::tie(best_su, best_sv, best_u, best_v)) {
+      best_su = su;
+      best_sv = sv;
+      best_u = u;
+      best_v = v;
+    }
+  }
+  if (best_v < 0) return 0;
+  // Walk the critical (latest-scheduled, i.e., max reverse-step) blocking
+  // consumer / functional-unit hazard chain of `best_v` up to depth 5.
+  // Promoting any bottleneck along this chain strictly decreases the sum even
+  // before `must_viol` drops.
+  int cost = best_sv - best_su;
+  int cur = best_v;
+  absl::btree_set<int> visited = {best_v};
+  for (int depth = 0; depth < 5; ++depth) {
+    const int scur = step_of_orig[static_cast<size_t>(cur)];
+    int next_c = -1;
+    int next_sc = -1;
+    auto consider = [&](int cand) {
+      if (cand < 0 || visited.contains(cand)) return;
+      const int sc = step_of_orig[static_cast<size_t>(cand)];
+      if (sc >= 0 && sc < scur &&
+          (next_c < 0 || sc > next_sc || (sc == next_sc && cand < next_c))) {
+        next_c = cand;
+        next_sc = sc;
+      }
+    };
+    for (int c : consumers_of[static_cast<size_t>(cur)]) {
+      consider(c);
+    }
+    consider(FindHazardBlocker(cur, scur, res, input_to_orig, insn_units));
+    if (next_c < 0) break;
+    visited.insert(next_c);
+    cost += next_sc;
+    cur = next_c;
+  }
+  return cost;
+}
+
+// Pure `Phase::kSched1` conflict-driven inversion hill-climb: walks blocking
+// `g_s1` consumer chains (depth <= 5) of violated `must_precede` pairs (or
+// inverted `(u < v)` pairs) where `Schedule` emitted `v` ahead of `u`,
+// resolving equal-priority LUID ties via `SolveSupernodeKahn`.
+bool CollectConflictDrivenSched1InversionOrders(
+    absl::Span<const Insn> insns, const DepGraph& g_s1, const ScheduleResult& seed_res,
+    const absl::btree_set<std::pair<int, int>>& base_edges,
+    const absl::btree_set<std::pair<int, int>>& dag_edges, const std::vector<int>& hard_next,
+    const std::vector<int>& hard_prev, const std::vector<int>& seed_input, const RegFacts& facts,
+    const MachineModel& mm, const absl::btree_set<int>& live_at_end,
+    absl::Span<const std::pair<int, int>> must_precede,
+    absl::btree_set<std::vector<int>>* seen_orders,
+    std::vector<std::pair<GuidanceScore, std::vector<int>>>* scored_out,
+    std::vector<std::vector<int>>* priority_resolved_out = nullptr) {
+  const int m = static_cast<int>(insns.size());
+  if (m <= 1 || static_cast<int>(seed_res.order.size()) != m) return false;
+  std::vector<int> base_rank(static_cast<size_t>(m), 0);
+  for (int pos = 0; pos < m; ++pos) {
+    base_rank[static_cast<size_t>(seed_input[static_cast<size_t>(pos)])] = pos;
+  }
+  std::vector<std::vector<int>> consumers_of(static_cast<size_t>(m));
+  for (int cons = 0; cons < m; ++cons) {
+    for (const Link& l : g_s1.log_links[static_cast<size_t>(cons)]) {
+      if (l.target >= 0 && l.target < m && l.target != cons) {
+        consumers_of[static_cast<size_t>(l.target)].push_back(cons);
+      }
+    }
+  }
+  std::vector<int> insn_units(static_cast<size_t>(m), -1);
+  for (int i = 0; i < m; ++i) {
+    insn_units[static_cast<size_t>(i)] =
+        mm.UnitOf(mm.TypeOf(insns[static_cast<size_t>(i)].pn, Phase::kSched1),
+                  mm.AttrModeOf(insns[static_cast<size_t>(i)].pn))
+            .unit;
+  }
+  struct EvalState {
+    absl::btree_set<std::pair<int, int>> extra_edges;
+    std::vector<int> input_to_orig;
+    ScheduleResult res;
+    std::vector<int> mapped;
+    GuidanceScore score;
+    int chain_cost = 0;
+  };
+  auto climb_key = [](const EvalState& st) {
+    return std::tuple<int, int, int, int>(st.score.must_viol, st.chain_cost,
+                                          st.score.neg_first_viol_step, st.score.dist);
+  };
+  auto build_mapped = [&](const ScheduleResult& r, absl::Span<const int> in_to_orig) {
+    std::vector<int> mapped(static_cast<size_t>(m));
+    for (int pos = 0; pos < m; ++pos) {
+      mapped[static_cast<size_t>(pos)] =
+          in_to_orig[static_cast<size_t>(r.order[static_cast<size_t>(pos)])];
+    }
+    return mapped;
+  };
+  EvalState base_st;
+  base_st.input_to_orig = seed_input;
+  base_st.res = seed_res;
+  base_st.mapped = build_mapped(seed_res, seed_input);
+  base_st.score = ScoreGuidanceOrder(base_st.mapped, must_precede);
+  base_st.chain_cost = ComputeFirstViolationCriticalChainCost(
+      base_st.res, base_st.input_to_orig, consumers_of, insn_units, m, must_precede);
+  if (base_st.score.must_viol == 0 && base_st.score.dist == 0) return true;
+
+  const bool s1_inversion_mode = (base_st.score.must_viol == 0);
+  int seed_inv_u = -1;
+  int seed_inv_v = -1;
+  if (s1_inversion_mode) {
+    std::vector<int> base_step(static_cast<size_t>(m), -1);
+    for (int s = 0; s < static_cast<int>(base_st.res.trace.size()); ++s) {
+      base_step[static_cast<size_t>(base_st.input_to_orig[static_cast<size_t>(
+          base_st.res.trace[static_cast<size_t>(s)].chosen)])] = s;
+    }
+    const auto invs =
+        CollectSched1OrderInversions(base_st.res, base_st.input_to_orig, base_step, m, 1);
+    if (!invs.empty()) {
+      seed_inv_u = std::get<2>(invs[0]);
+      seed_inv_v = std::get<3>(invs[0]);
+    }
+  }
+
+  bool found_target = false;
+  constexpr int kMaxSteps = 16;
+  for (const bool include_u_demote : {false, true}) {
+    if (found_target) break;
+    EvalState cur = base_st;
+    absl::btree_set<absl::btree_set<std::pair<int, int>>> visited;
+    visited.insert({});
+    for (int step = 0; step < kMaxSteps; ++step) {
+      const std::vector<absl::btree_set<std::pair<int, int>>> promos =
+          ExtractInversionPromotionSets(cur.res, cur.input_to_orig, consumers_of, insn_units, m,
+                                        must_precede, include_u_demote);
+      if (promos.empty()) break;
+      bool has_best = false;
+      EvalState best;
+      for (const auto& add_edges : promos) {
+        absl::btree_set<std::pair<int, int>> next_extra = cur.extra_edges;
+        bool conflict = false;
+        for (const auto& [a, b] : add_edges) {
+          if (next_extra.contains({b, a})) {
+            conflict = true;
+            break;
+          }
+          next_extra.insert({a, b});
+        }
+        if (conflict || !visited.insert(next_extra).second) continue;
+        absl::btree_set<std::pair<int, int>> edges = base_edges;
+        for (const auto& e : next_extra) {
+          if (!dag_edges.contains({e.second, e.first})) {
+            edges.erase({e.second, e.first});
+          }
+          edges.insert(e);
+        }
+        std::vector<int> flip_in;
+        auto eval = EvaluateSched1SeedEdges(insns, facts, mm, live_at_end, edges, hard_next,
+                                            hard_prev, base_rank, &flip_in);
+        if (!eval.has_value()) continue;
+        const GuidanceScore cand_score = ScoreGuidanceOrder(eval->first, must_precede);
+        bool resolved_seed = false;
+        if (s1_inversion_mode && cand_score.must_viol == 0 && seed_inv_u >= 0 && seed_inv_v >= 0) {
+          int pos_u = -1;
+          int pos_v = -1;
+          for (int pos = 0; pos < m; ++pos) {
+            if (eval->first[static_cast<size_t>(pos)] == seed_inv_u) pos_u = pos;
+            if (eval->first[static_cast<size_t>(pos)] == seed_inv_v) pos_v = pos;
+          }
+          resolved_seed = (pos_u >= 0 && pos_v >= 0 && pos_u < pos_v);
+        }
+        if (seen_orders->insert(eval->first).second) {
+          if (resolved_seed && priority_resolved_out != nullptr) {
+            priority_resolved_out->push_back(eval->first);
+          }
+          scored_out->emplace_back(cand_score, eval->first);
+        }
+        if (s1_inversion_mode) {
+          if (resolved_seed) found_target = true;
+        } else if (!must_precede.empty() && cand_score.must_viol == 0) {
+          found_target = true;
+        }
+        const int cand_chain_cost = ComputeFirstViolationCriticalChainCost(
+            eval->second, flip_in, consumers_of, insn_units, m, must_precede);
+        EvalState cand{
+            .extra_edges = std::move(next_extra),
+            .input_to_orig = std::move(flip_in),
+            .res = std::move(eval->second),
+            .mapped = std::move(eval->first),
+            .score = cand_score,
+            .chain_cost = cand_chain_cost,
+        };
+        if (climb_key(cand) < climb_key(cur) && (!has_best || climb_key(cand) < climb_key(best))) {
+          best = std::move(cand);
+          has_best = true;
+        }
+      }
+      if (found_target || !has_best) break;
+      cur = std::move(best);
+      if (cur.score.must_viol == 0 && cur.score.dist == 0) break;
+    }
+  }
+  return found_target;
+}
+
+std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
+    absl::Span<const Insn> insns, const RegFacts& facts, const MachineModel& mm,
+    const absl::btree_set<int>& live_at_end, int max_orders,
+    absl::Span<const std::pair<int, int>> must_precede) {
+  std::vector<std::vector<int>> out;
+  const int n = static_cast<int>(insns.size());
+  if (n <= 1 || max_orders <= 0) return out;
+
+  const DepGraph target_graph = Analyze(insns, facts, mm, Phase::kSched1);
+  const ForcedReplayResult replay =
+      RunForcedReplay(insns, target_graph, facts, mm, Phase::kSched1, live_at_end,
+                      /*continue_on_conflict=*/true);
+  const ScheduleResult base_res =
+      Schedule(insns, target_graph, facts, mm, Phase::kSched1, live_at_end);
+
+  absl::btree_set<std::pair<int, int>> dag_edges;
+  for (int cons = 0; cons < n; ++cons) {
+    for (const Link& l : target_graph.log_links[static_cast<size_t>(cons)]) {
+      dag_edges.insert({l.target, cons});
+    }
+  }
+  if (replay.last_tail >= 0) {
+    for (int u = 0; u < replay.last_tail; ++u) dag_edges.insert({u, replay.last_tail});
+    for (int k = replay.last_tail; k + 1 < n; ++k) dag_edges.insert({k, k + 1});
+  }
+  std::vector<int> hard_next(static_cast<size_t>(n), -1);
+  std::vector<int> hard_prev(static_cast<size_t>(n), -1);
+  for (int i = 1; i < n; ++i) {
+    if (target_graph.sched_group_p[static_cast<size_t>(i)]) {
+      hard_next[static_cast<size_t>(i - 1)] = i;
+      hard_prev[static_cast<size_t>(i)] = i - 1;
+    }
+  }
+  std::vector<int> identity_rank(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) identity_rank[static_cast<size_t>(i)] = i;
+
+  absl::btree_set<std::pair<int, int>> constrained_edges = dag_edges;
+  for (const Constraint& c : replay.constraints) {
+    if (c.than < 0 || c.than >= n || c.must_have_greater_luid < 0 ||
+        c.must_have_greater_luid >= n || c.than == c.must_have_greater_luid) {
+      continue;
+    }
+    const std::pair<int, int> edge = {c.than, c.must_have_greater_luid};
+    if (constrained_edges.contains(edge)) continue;
+    constrained_edges.insert(edge);
+    if (!SolveSupernodeKahn(n, constrained_edges, hard_next, hard_prev, identity_rank)
+             .has_value()) {
+      constrained_edges.erase(edge);
+    }
+  }
+
+  absl::btree_set<std::pair<int, int>> joint_must_edges = dag_edges;
+  if (!must_precede.empty()) {
+    for (const auto& [u, v] : must_precede) {
+      if (u < 0 || u >= n || v < 0 || v >= n || u == v) continue;
+      joint_must_edges.insert({u, v});
+    }
+    if (!SolveSupernodeKahn(n, joint_must_edges, hard_next, hard_prev, identity_rank).has_value()) {
+      joint_must_edges = dag_edges;
+      for (const auto& [u, v] : must_precede) {
+        if (u < 0 || u >= n || v < 0 || v >= n || u == v || joint_must_edges.contains({u, v})) {
+          continue;
+        }
+        joint_must_edges.insert({u, v});
+        if (!SolveSupernodeKahn(n, joint_must_edges, hard_next, hard_prev, identity_rank)
+                 .has_value()) {
+          joint_must_edges.erase({u, v});
+        }
+      }
+    }
+  }
+
+  absl::btree_set<std::vector<int>> seen_orders;
+  seen_orders.insert(identity_rank);
+  std::vector<std::pair<GuidanceScore, std::vector<int>>> scored_all;
+
+  // 1. Primary minimal-edit `ScheduleClosestSched1Order`.
+  std::vector<int> closest_input;
+  std::optional<ScheduleResult> closest_res;
+  std::optional<std::vector<int>> closest_mapped;
+  GuidanceScore closest_score;
+  if (auto eval = EvaluateSched1SeedEdges(insns, facts, mm, live_at_end, constrained_edges,
+                                          hard_next, hard_prev, identity_rank, &closest_input);
+      eval.has_value()) {
+    closest_score = ScoreGuidanceOrder(eval->first, must_precede);
+    if (seen_orders.insert(eval->first).second) {
+      closest_mapped = eval->first;
+      scored_all.emplace_back(closest_score, eval->first);
+    }
+    closest_res = std::move(eval->second);
+  }
+  // 2. Unconstrained default `Schedule(insns, kSched1)`.
+  bool base_valid = false;
+  GuidanceScore base_score;
+  if (static_cast<int>(base_res.order.size()) == n && seen_orders.insert(base_res.order).second) {
+    base_score = ScoreGuidanceOrder(base_res.order, must_precede);
+    base_valid = true;
+    scored_all.emplace_back(base_score, base_res.order);
+  }
+
+  // 3. Conflict-driven `must_precede` / inversion hill-climb + canonical
+  //    pre-`sched1` topological seeds + local equal-priority tie-flip BFS.
+  //    Keep buckets separate so small-distance local tie-flips never evict
+  //    canonical `.combine` (`consumer_clustered` / DFS / ASAP / crit) seeds
+  //    or conflict-driven climbs past `max_orders`.
+  std::vector<std::vector<int>> priority_resolved;
+  std::vector<std::pair<GuidanceScore, std::vector<int>>> scored_conflict;
+  std::vector<std::pair<GuidanceScore, std::vector<int>>> scored_seeds;
+  std::vector<std::pair<GuidanceScore, std::vector<int>>> scored_bfs;
+  bool solved_must =
+      !must_precede.empty() && ((closest_mapped.has_value() && closest_score.must_viol == 0) ||
+                                (base_valid && base_score.must_viol == 0));
+  if (closest_res.has_value()) {
+    const bool hit = CollectConflictDrivenSched1InversionOrders(
+        insns, target_graph, *closest_res, constrained_edges, dag_edges, hard_next, hard_prev,
+        closest_input, facts, mm, live_at_end, must_precede, &seen_orders, &scored_conflict,
+        &priority_resolved);
+    if (!solved_must && hit) solved_must = true;
+  }
+  if (!solved_must || (base_valid && base_score.must_viol == 0 && priority_resolved.empty())) {
+    const bool hit = CollectConflictDrivenSched1InversionOrders(
+        insns, target_graph, base_res, dag_edges, dag_edges, hard_next, hard_prev, identity_rank,
+        facts, mm, live_at_end, must_precede, &seen_orders, &scored_conflict, &priority_resolved);
+    if (!solved_must && hit) solved_must = true;
+  }
+
+  std::vector<std::vector<int>> seed_ranks;
+  CollectCanonicalSched1SeedRanks(target_graph, n, &seed_ranks);
+  std::optional<std::tuple<GuidanceScore, std::vector<int>, ScheduleResult>> best_seed_for_climb;
+  auto eval_seed = [&](const absl::btree_set<std::pair<int, int>>& se, const std::vector<int>& rk) {
+    std::vector<int> sin;
+    auto eval =
+        EvaluateSched1SeedEdges(insns, facts, mm, live_at_end, se, hard_next, hard_prev, rk, &sin);
+    if (!eval.has_value()) return;
+    const GuidanceScore sc = ScoreGuidanceOrder(eval->first, must_precede);
+    if (seen_orders.insert(eval->first).second) {
+      scored_seeds.emplace_back(sc, eval->first);
+    }
+    if (!must_precede.empty() && sc.must_viol == 0) {
+      solved_must = true;
+    } else if (!must_precede.empty() &&
+               (!best_seed_for_climb.has_value() || sc < std::get<0>(*best_seed_for_climb))) {
+      best_seed_for_climb.emplace(sc, std::move(sin), std::move(eval->second));
+    }
+  };
+  for (const std::vector<int>& rk : seed_ranks) {
+    if (!must_precede.empty()) {
+      eval_seed(joint_must_edges, rk);
+    }
+    eval_seed(constrained_edges, rk);
+    eval_seed(dag_edges, rk);
+  }
+  if (!solved_must && best_seed_for_climb.has_value()) {
+    const bool hit = CollectConflictDrivenSched1InversionOrders(
+        insns, target_graph, std::get<2>(*best_seed_for_climb), dag_edges, dag_edges, hard_next,
+        hard_prev, std::get<1>(*best_seed_for_climb), facts, mm, live_at_end, must_precede,
+        &seen_orders, &scored_conflict);
+    if (hit) solved_must = true;
+  }
+
+  auto run_tie_bfs = [&](const absl::btree_set<std::pair<int, int>>& base_edges,
+                         const ScheduleResult& seed_res, absl::Span<const int> seed_in,
+                         int max_visits) {
+    struct BfsNode {
+      absl::btree_set<std::pair<int, int>> extra;
+      int depth = 0;
+    };
+    std::deque<BfsNode> worklist;
+    absl::btree_set<absl::btree_set<std::pair<int, int>>> visited;
+    visited.insert({});
+    for (const auto& [u, v] : ExtractSched1PriorityTies(seed_res, seed_in, /*branch_limit=*/8)) {
+      absl::btree_set<std::pair<int, int>> e = {{u, v}};
+      if (visited.insert(e).second) {
+        worklist.push_back(BfsNode{.extra = std::move(e), .depth = 1});
+      }
+    }
+    int visits = 0;
+    while (!worklist.empty() && visits < max_visits) {
+      BfsNode node = std::move(worklist.front());
+      worklist.pop_front();
+      ++visits;
+      absl::btree_set<std::pair<int, int>> edges = base_edges;
+      for (const auto& e : node.extra) {
+        if (!dag_edges.contains({e.second, e.first})) {
+          edges.erase({e.second, e.first});
+        }
+        edges.insert(e);
+      }
+      std::vector<int> flip_in;
+      auto eval = EvaluateSched1SeedEdges(insns, facts, mm, live_at_end, edges, hard_next,
+                                          hard_prev, identity_rank, &flip_in);
+      if (!eval.has_value()) continue;
+      if (seen_orders.insert(eval->first).second) {
+        scored_bfs.emplace_back(ScoreGuidanceOrder(eval->first, must_precede),
+                                std::move(eval->first));
+      }
+      if (node.depth < 3) {
+        for (const auto& [u, v] :
+             ExtractSched1PriorityTies(eval->second, flip_in, /*branch_limit=*/4)) {
+          if (node.extra.contains({u, v}) || node.extra.contains({v, u})) continue;
+          absl::btree_set<std::pair<int, int>> nxt = node.extra;
+          nxt.insert({u, v});
+          if (visited.insert(nxt).second) {
+            worklist.push_back(BfsNode{.extra = std::move(nxt), .depth = node.depth + 1});
+          }
+        }
+      }
+    }
+  };
+  if (closest_res.has_value()) {
+    run_tie_bfs(constrained_edges, *closest_res, closest_input, /*max_visits=*/12);
+  }
+  run_tie_bfs(dag_edges, base_res, identity_rank, /*max_visits=*/12);
+
+  std::vector<std::vector<int>> hoist_raw;
+  if (!solved_must) {
+    CollectSunkConsumerHoistGuidance(insns, target_graph, base_res, /*max_hoists=*/6, &seen_orders,
+                                     &hoist_raw);
+  }
+  int base_s1_diffs = 0;
+  int base_first_diff = n;
+  if (base_valid && !hoist_raw.empty()) {
+    for (int k = 0; k < n; ++k) {
+      if (base_res.order[static_cast<size_t>(k)] != k) {
+        if (base_first_diff == n) base_first_diff = k;
+        ++base_s1_diffs;
+      }
+    }
+  }
+  struct ScoredHoist {
+    GuidanceScore gs;
+    int s1_diffs = 0;
+    int first_diff = 0;
+    int discovery_idx = 0;
+    std::vector<int> ord;
+  };
+  std::vector<ScoredHoist> scored_hoists;
+  scored_hoists.reserve(hoist_raw.size());
+  for (int hi = 0; hi < static_cast<int>(hoist_raw.size()); ++hi) {
+    std::vector<int>& h_ord = hoist_raw[static_cast<size_t>(hi)];
+    std::vector<Insn> h_insns;
+    h_insns.reserve(static_cast<size_t>(n));
+    for (int k = 0; k < n; ++k) {
+      Insn copy = insns[static_cast<size_t>(h_ord[static_cast<size_t>(k)])];
+      copy.luid = k;
+      h_insns.push_back(std::move(copy));
+    }
+    const DepGraph h_dg = Analyze(h_insns, facts, mm, Phase::kSched1);
+    const ScheduleResult h_res = Schedule(h_insns, h_dg, facts, mm, Phase::kSched1, live_at_end);
+    int h_s1_diffs = n;
+    int h_first_diff = 0;
+    if (static_cast<int>(h_res.order.size()) == n) {
+      h_s1_diffs = 0;
+      h_first_diff = n;
+      std::vector<int> mapped_h(static_cast<size_t>(n));
+      for (int k = 0; k < n; ++k) {
+        if (h_res.order[static_cast<size_t>(k)] != k) {
+          if (h_first_diff == n) h_first_diff = k;
+          ++h_s1_diffs;
+        }
+        mapped_h[static_cast<size_t>(k)] =
+            h_ord[static_cast<size_t>(h_res.order[static_cast<size_t>(k)])];
+      }
+      if (seen_orders.insert(mapped_h).second) {
+        const GuidanceScore msc = ScoreGuidanceOrder(mapped_h, must_precede);
+        if (!must_precede.empty() && msc.must_viol == 0) solved_must = true;
+        scored_conflict.emplace_back(msc, std::move(mapped_h));
+      }
+    }
+    scored_hoists.push_back(ScoredHoist{
+        .gs = ScoreGuidanceOrder(h_ord, must_precede),
+        .s1_diffs = h_s1_diffs,
+        .first_diff = h_first_diff,
+        .discovery_idx = hi,
+        .ord = std::move(h_ord),
+    });
+  }
+  std::stable_sort(scored_hoists.begin(), scored_hoists.end(),
+                   [base_s1_diffs, base_first_diff](const ScoredHoist& a, const ScoredHoist& b) {
+                     if (a.gs.must_viol != b.gs.must_viol) return a.gs.must_viol < b.gs.must_viol;
+                     const bool a_exact = (a.s1_diffs == 0);
+                     const bool b_exact = (b.s1_diffs == 0);
+                     if (a_exact != b_exact) return a_exact;
+                     const bool a_adv = (a.first_diff > base_first_diff);
+                     const bool b_adv = (b.first_diff > base_first_diff);
+                     if (a_adv != b_adv) return a_adv;
+                     const bool a_red = (a.s1_diffs < base_s1_diffs);
+                     const bool b_red = (b.s1_diffs < base_s1_diffs);
+                     if (a_red != b_red) return a_red;
+                     if (a.first_diff != b.first_diff) return a.first_diff > b.first_diff;
+                     if (a.s1_diffs != b.s1_diffs) return a.s1_diffs < b.s1_diffs;
+                     return a.discovery_idx < b.discovery_idx;
+                   });
+
+  auto cmp_by_viol = [](const auto& a, const auto& b) {
+    return a.first.must_viol < b.first.must_viol;
+  };
+  auto cmp_by_score = [](const auto& a, const auto& b) { return a.first < b.first; };
+  std::stable_sort(scored_conflict.begin(), scored_conflict.end(), cmp_by_viol);
+  std::stable_sort(scored_seeds.begin(), scored_seeds.end(), cmp_by_viol);
+  std::stable_sort(scored_bfs.begin(), scored_bfs.end(), cmp_by_score);
+  std::stable_sort(scored_all.begin(), scored_all.end(), cmp_by_score);
+
+  auto push_unique = [&](const std::vector<int>& ord) {
+    if (static_cast<int>(out.size()) >= max_orders) return;
+    if (std::find(out.begin(), out.end(), ord) == out.end()) {
+      out.push_back(ord);
+    }
+  };
+  // 1. Zero-violation `base_res.order` / `closest_mapped` + top minimal
+  //    `priority_resolved` fixes.
+  const bool base_zero = base_valid && base_score.must_viol == 0;
+  const bool closest_zero = closest_mapped.has_value() && closest_score.must_viol == 0;
+  if (base_zero && (!closest_zero || base_score.dist <= closest_score.dist + 4)) {
+    push_unique(base_res.order);
+    if (closest_zero) push_unique(*closest_mapped);
+  } else if (closest_zero) {
+    push_unique(*closest_mapped);
+    if (base_zero) push_unique(base_res.order);
+  }
+  for (size_t i = 0; i < priority_resolved.size() && i < 2; ++i) {
+    push_unique(priority_resolved[i]);
+  }
+  // 2. Zero-violation canonical `.combine` (`consumer_clustered`, DFS, ASAP,
+  //    crit) seeds so un-sunk expression orders are never starved by local flips.
+  for (const auto& [sc, ord] : scored_seeds) {
+    if (sc.must_viol == 0) push_unique(ord);
+  }
+  for (size_t i = 2; i < priority_resolved.size(); ++i) {
+    push_unique(priority_resolved[i]);
+  }
+  for (const auto& [sc, ord] : scored_conflict) {
+    if (sc.must_viol == 0) push_unique(ord);
+  }
+  // 3. Exact zero-violation `kSched1` fixed-point hoists.
+  for (const ScoredHoist& sh : scored_hoists) {
+    if (sh.gs.must_viol == 0 && sh.s1_diffs == 0) push_unique(sh.ord);
+  }
+  // 4. Ranked non-zero conflict climbs & canonical seeds (leaving room for
+  //    local tie-flip BFS and sunk-consumer hoists).
+  std::vector<std::pair<int, std::vector<int>>> ranked_main;
+  for (const auto& [sc, ord] : scored_all) {
+    ranked_main.emplace_back(sc.must_viol, ord);
+  }
+  for (const auto& [sc, ord] : scored_conflict) {
+    ranked_main.emplace_back(sc.must_viol, ord);
+  }
+  for (const auto& [sc, ord] : scored_seeds) {
+    ranked_main.emplace_back(sc.must_viol, ord);
+  }
+  std::stable_sort(ranked_main.begin(), ranked_main.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (!ranked_main.empty()) {
+    push_unique(ranked_main[0].second);
+  }
+  int early_hoists = 0;
+  if (!solved_must) {
+    for (const ScoredHoist& sh : scored_hoists) {
+      if (early_hoists >= 2) break;
+      if (sh.gs.must_viol == 0 &&
+          (sh.first_diff > base_first_diff || sh.s1_diffs < base_s1_diffs)) {
+        const size_t before = out.size();
+        push_unique(sh.ord);
+        if (out.size() > before) ++early_hoists;
+      }
+    }
+  }
+  const int hoist_reserve =
+      std::min<int>(2, std::max<int>(0, static_cast<int>(scored_hoists.size()) - early_hoists));
+  const int bfs_reserve = std::min<int>(4, static_cast<int>(scored_bfs.size()));
+  const int main_cap = std::max<int>(1, max_orders - bfs_reserve - hoist_reserve);
+  for (const auto& [_, ord] : ranked_main) {
+    if (static_cast<int>(out.size()) >= main_cap) break;
+    push_unique(ord);
+  }
+  const int bfs_cap = std::max<int>(main_cap, max_orders - hoist_reserve);
+  for (const auto& [_, ord] : scored_bfs) {
+    if (static_cast<int>(out.size()) >= bfs_cap) break;
+    push_unique(ord);
+  }
+  for (const ScoredHoist& sh : scored_hoists) {
+    if (static_cast<int>(out.size()) >= max_orders) break;
+    push_unique(sh.ord);
+  }
+  return out;
+}
+
+}  // namespace
+
+std::vector<std::vector<int>> CollectSched1GuidanceOrders(
+    absl::Span<const Insn> block, const RegFacts& facts, const MachineModel& mm,
+    const absl::btree_set<int>& live_at_end, int max_orders,
+    absl::Span<const std::pair<int, int>> must_precede) {
+  return CollectSched1GuidanceOrdersImpl(block, facts, mm, live_at_end, max_orders, must_precede);
+}
+
+std::vector<std::pair<int, int>> ExtractSched2OutputMustPrecede(
+    absl::Span<const Insn> target_block, absl::Span<const Insn> out_block,
+    absl::Span<const int> out_to_target, const RegFacts& facts_target, const RegFacts& facts_out,
+    const MachineModel& mm, const absl::btree_set<int>& live_at_end_target,
+    absl::Span<const std::pair<int, int>> reload_input_to_owner_in_target,
+    absl::Span<const std::pair<int, int>> reload_output_to_owner_in_target) {
+  std::vector<std::pair<int, int>> edges_out;
+  const int m = static_cast<int>(out_block.size());
+  const int nt = static_cast<int>(target_block.size());
+  if (m <= 1 || static_cast<int>(out_to_target.size()) != m) return edges_out;
+
+  absl::btree_set<std::pair<int, int>> merged;
+  const DepGraph g_out =
+      AnalyzeWithoutPendingListFlushCap(out_block, facts_out, mm, Phase::kSched2);
+  const int out_words = (m + 63) / 64;
+  std::vector<std::vector<uint64_t>> reach_out(
+      static_cast<size_t>(m), std::vector<uint64_t>(static_cast<size_t>(out_words), 0));
+  std::vector<std::vector<int>> out_succs(static_cast<size_t>(m));
+  for (int cons = 0; cons < m; ++cons) {
+    for (const Link& l : g_out.log_links[static_cast<size_t>(cons)]) {
+      if (l.target < 0 || l.target >= cons) continue;
+      if (out_block[static_cast<size_t>(l.target)].kind == Insn::Kind::kCall &&
+          IsPureSched1704CallArtifactEdge(out_block, g_out, l.target, cons, mm)) {
+        continue;
+      }
+      out_succs[static_cast<size_t>(l.target)].push_back(cons);
+    }
+  }
+  // Include pure-reader `REG_DEAD` order edges on `out_block`.
+  std::vector<absl::btree_set<int>> out_reads(static_cast<size_t>(m));
+  std::vector<absl::btree_set<int>> out_defs(static_cast<size_t>(m));
+  auto add_reg_span = [&](int r, RtlMachineMode mode, absl::btree_set<int>* dst) {
+    if (r < 0) return;
+    const int nr = (r < kMipsFirstPseudoRegister) ? std::max(1, mm.HardRegNRegs(r, mode)) : 1;
+    for (int k = 0; k < nr; ++k) dst->insert(r + k);
+  };
+  for (int i = 0; i < m; ++i) {
+    auto walk = [&](const auto& self, const RtlExpr& e, bool in_dst) -> void {
+      if (e.op == RtlOp::kSet && e.children.size() == 2) {
+        if (e.SetDest().op == RtlOp::kMem) {
+          self(self, e.SetDest(), /*in_dst=*/false);
+        } else if (e.SetDest().op != RtlOp::kPc) {
+          self(self, e.SetDest(), /*in_dst=*/true);
+        }
+        self(self, e.SetSrc(), /*in_dst=*/false);
+        return;
+      }
+      if (e.op == RtlOp::kClobber && !e.children.empty()) {
+        self(self, e.children[0], /*in_dst=*/true);
+        return;
+      }
+      if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
+          !e.children[0].IsArgPointerReg()) {
+        const int r = e.children[0].RegNo();
+        add_reg_span(
+            r < kMipsFirstPseudoRegister ? r + static_cast<int>(e.int_val) : r,
+            r < kMipsFirstPseudoRegister ? e.mode : e.children[0].mode,
+            in_dst ? &out_defs[static_cast<size_t>(i)] : &out_reads[static_cast<size_t>(i)]);
+        return;
+      }
+      if (e.op == RtlOp::kReg && !e.IsArgPointerReg()) {
+        add_reg_span(
+            e.RegNo(), e.mode,
+            in_dst ? &out_defs[static_cast<size_t>(i)] : &out_reads[static_cast<size_t>(i)]);
+        return;
+      }
+      for (const RtlExpr& ch : e.children) self(self, ch, in_dst);
+    };
+    walk(walk, out_block[static_cast<size_t>(i)].pn.pattern, /*in_dst=*/false);
+    for (const RtlExpr& fu : out_block[static_cast<size_t>(i)].pn.call_fusage) {
+      if (fu.op == RtlOp::kUse) walk(walk, fu, /*in_dst=*/false);
+    }
+    if (out_block[static_cast<size_t>(i)].kind == Insn::Kind::kCall) {
+      for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+        if (mm.CallUsed(r) && r != 0 && r != 28 && r != 29) {
+          out_defs[static_cast<size_t>(i)].insert(r);
+        }
+      }
+    }
+  }
+  for (int j = 0; j < m; ++j) {
+    for (const RtlRegNote& note : out_block[static_cast<size_t>(j)].pn.reg_notes) {
+      if (note.kind != RtlMachineMode::kRegDead || note.datum.op != RtlOp::kReg ||
+          note.datum.IsArgPointerReg()) {
+        continue;
+      }
+      absl::btree_set<int> dead_span;
+      add_reg_span(note.datum.RegNo(), note.datum.mode, &dead_span);
+      bool j_defs = false;
+      for (int r : dead_span) {
+        if (out_defs[static_cast<size_t>(j)].contains(r)) j_defs = true;
+      }
+      if (j_defs) continue;
+      for (int i = j - 1; i >= 0; --i) {
+        bool i_defs = false;
+        bool i_reads = false;
+        for (int r : dead_span) {
+          if (out_defs[static_cast<size_t>(i)].contains(r)) i_defs = true;
+          if (out_reads[static_cast<size_t>(i)].contains(r)) i_reads = true;
+        }
+        if (i_defs) break;
+        if (i_reads) out_succs[static_cast<size_t>(i)].push_back(j);
+      }
+    }
+  }
+  for (int u = m - 1; u >= 0; --u) {
+    reach_out[static_cast<size_t>(u)][static_cast<size_t>(u / 64)] |= (uint64_t{1} << (u % 64));
+    for (int v : out_succs[static_cast<size_t>(u)]) {
+      for (int w = 0; w < out_words; ++w) {
+        reach_out[static_cast<size_t>(u)][static_cast<size_t>(w)] |=
+            reach_out[static_cast<size_t>(v)][static_cast<size_t>(w)];
+      }
+    }
+  }
+  for (int u = 0; u < m; ++u) {
+    for (int v = u + 1; v < m; ++v) {
+      if ((reach_out[static_cast<size_t>(u)][static_cast<size_t>(v / 64)] &
+           (uint64_t{1} << (v % 64))) != 0) {
+        merged.insert({u, v});
+      }
+    }
+  }
+
+  // Project `target_block`'s `RunForcedReplay(..., Phase::kSched2)` constraints
+  // onto `(o_u, o_v)` (`o_u < o_v`).
+  if (nt > 1) {
+    const DepGraph g_t =
+        AnalyzeWithoutPendingListFlushCap(target_block, facts_target, mm, Phase::kSched2);
+    const ForcedReplayResult replay =
+        RunForcedReplay(target_block, g_t, facts_target, mm, Phase::kSched2, live_at_end_target,
+                        /*continue_on_conflict=*/true);
+    absl::btree_set<std::pair<int, int>> t_edges;
+    for (int cons = 0; cons < nt; ++cons) {
+      for (const Link& l : g_t.log_links[static_cast<size_t>(cons)]) {
+        if (l.target < 0 || l.target >= cons) continue;
+        if (target_block[static_cast<size_t>(l.target)].kind == Insn::Kind::kCall &&
+            IsPureSched1704CallArtifactEdge(target_block, g_t, l.target, cons, mm)) {
+          continue;
+        }
+        t_edges.insert({l.target, cons});
+      }
+    }
+    std::vector<int> hard_next(static_cast<size_t>(nt), -1);
+    std::vector<int> hard_prev(static_cast<size_t>(nt), -1);
+    for (int i = 1; i < nt; ++i) {
+      if (g_t.sched_group_p[static_cast<size_t>(i)]) {
+        hard_next[static_cast<size_t>(i - 1)] = i;
+        hard_prev[static_cast<size_t>(i)] = i - 1;
+      }
+    }
+    std::vector<int> id_rank(static_cast<size_t>(nt));
+    for (int i = 0; i < nt; ++i) id_rank[static_cast<size_t>(i)] = i;
+    std::vector<Constraint> filtered_constraints;
+    filtered_constraints.reserve(replay.constraints.size());
+    for (const Constraint& c : replay.constraints) {
+      if (c.than < 0 || c.than >= nt || c.must_have_greater_luid < 0 ||
+          c.must_have_greater_luid >= nt || c.than == c.must_have_greater_luid) {
+        continue;
+      }
+      if (target_block[static_cast<size_t>(c.than)].kind == Insn::Kind::kCall &&
+          IsPureSched1704CallArtifactEdge(target_block, g_t, c.than, c.must_have_greater_luid,
+                                          mm)) {
+        continue;
+      }
+      filtered_constraints.push_back(c);
+    }
+    absl::btree_set<std::pair<int, int>> replay_extra;
+    t_edges = BuildForcedReplayEdgeSet(nt, t_edges, filtered_constraints, hard_next, hard_prev,
+                                       id_rank, &replay_extra);
+    // Project `kSched2` forced-replay constraints on adjacent input/output reload
+    // insns onto their owning core insn (`reload1.c:emit_reload_insns` places
+    // input reloads immediately before and output reloads immediately after
+    // their owner, with no other core insn intervening).
+    if (!reload_input_to_owner_in_target.empty() || !reload_output_to_owner_in_target.empty()) {
+      std::vector<int> target_reload_owner(static_cast<size_t>(nt), -1);
+      for (const auto& [tr, tu] : reload_input_to_owner_in_target) {
+        if (tr >= 0 && tr < nt && tu >= 0 && tu < nt) {
+          target_reload_owner[static_cast<size_t>(tr)] = tu;
+        }
+      }
+      for (const auto& [ts, tu] : reload_output_to_owner_in_target) {
+        if (ts >= 0 && ts < nt && tu >= 0 && tu < nt) {
+          target_reload_owner[static_cast<size_t>(ts)] = tu;
+        }
+      }
+      const std::vector<std::pair<int, int>> base_t_edges(t_edges.begin(), t_edges.end());
+      auto add_projected = [&](int from_t, int to_t) {
+        if (from_t < 0 || from_t >= nt || to_t < 0 || to_t >= nt || from_t == to_t) return;
+        const std::pair<int, int> edge = {from_t, to_t};
+        if (t_edges.contains(edge)) return;
+        t_edges.insert(edge);
+        if (!SolveSupernodeKahn(nt, t_edges, hard_next, hard_prev, id_rank).has_value()) {
+          t_edges.erase(edge);
+        }
+      };
+      for (const auto& [tr, tu] : reload_input_to_owner_in_target) {
+        if (tr < 0 || tr >= nt || tu < 0 || tu >= nt || tr == tu) continue;
+        for (const auto& [u, v] : base_t_edges) {
+          if (u == tr && v != tu && target_reload_owner[static_cast<size_t>(v)] != tu) {
+            add_projected(tu, v);
+          }
+        }
+      }
+      for (const auto& [ts, tu] : reload_output_to_owner_in_target) {
+        if (ts < 0 || ts >= nt || tu < 0 || tu >= nt || ts == tu) continue;
+        for (const auto& [u, v] : base_t_edges) {
+          if (v == ts && u != tu && target_reload_owner[static_cast<size_t>(u)] != tu) {
+            add_projected(u, tu);
+          }
+        }
+      }
+    }
+    const std::optional<std::vector<int>> topo =
+        SolveSupernodeKahn(nt, t_edges, hard_next, hard_prev, id_rank);
+    if (topo.has_value()) {
+      std::vector<std::vector<int>> t_succs(static_cast<size_t>(nt));
+      for (const auto& [u, v] : t_edges) t_succs[static_cast<size_t>(u)].push_back(v);
+      const int t_words = (nt + 63) / 64;
+      std::vector<std::vector<uint64_t>> reach_t(
+          static_cast<size_t>(nt), std::vector<uint64_t>(static_cast<size_t>(t_words), 0));
+      for (int idx = nt - 1; idx >= 0; --idx) {
+        const int u = (*topo)[static_cast<size_t>(idx)];
+        reach_t[static_cast<size_t>(u)][static_cast<size_t>(u / 64)] |= (uint64_t{1} << (u % 64));
+        for (int v : t_succs[static_cast<size_t>(u)]) {
+          for (int w = 0; w < t_words; ++w) {
+            reach_t[static_cast<size_t>(u)][static_cast<size_t>(w)] |=
+                reach_t[static_cast<size_t>(v)][static_cast<size_t>(w)];
+          }
+        }
+      }
+      for (int o_u = 0; o_u < m; ++o_u) {
+        const int tu = out_to_target[static_cast<size_t>(o_u)];
+        if (tu < 0 || tu >= nt) continue;
+        for (int o_v = 0; o_v < m; ++o_v) {
+          if (o_v == o_u) continue;
+          const int tv = out_to_target[static_cast<size_t>(o_v)];
+          if (tv < 0 || tv >= nt || tu == tv) continue;
+          if ((reach_t[static_cast<size_t>(tu)][static_cast<size_t>(tv / 64)] &
+               (uint64_t{1} << (tv % 64))) != 0) {
+            merged.insert({o_u, o_v});
+          }
+        }
+      }
+    }
+  }
+  edges_out.assign(merged.begin(), merged.end());
+  return edges_out;
 }
 
 // Mirrors `optabs.c:2507-2523` (`emit_no_conflict_block`) + `sched.c:4803-4818`
@@ -7121,11 +8633,14 @@ bool TryExpandUnpairedNoConflictRetvalForSched1(absl::Span<const Insn> block, co
                        src.children[1].IsConstInt() && src.children[1].int_val == 31) {
               word0_idx = k;
               word0_src = src.children[0].RegNo();
-            } else if (src.op == RtlOp::kReg && src.mode == RtlMachineMode::kSi) {
+            } else if ((src.op == RtlOp::kReg && src.mode == RtlMachineMode::kSi) ||
+                       (src.op == RtlOp::kMem && src.mode == RtlMachineMode::kSi &&
+                        !src.flags.volatil)) {
               // Mirrors `loop.c` hoisting the sign-bit `(ashiftrt:SI s 31)`
               // out of a loop while leaving the `emit_no_conflict_block`
               // `(clobber (reg:DI r)) (REG_LIBCALL)` + word1/word0 inside the
-              // loop body (`optabs.c:2485-2526`).
+              // loop body (`optabs.c:2485-2526`), including post-reload stack
+              // spill loads of that hoisted sign-bit pseudo.
               word0_idx = k;
               word0_is_hoisted_reg = true;
             }
@@ -7531,7 +9046,8 @@ bool IsAchievable(absl::Span<const Insn> block, const RegFacts& facts, const Mac
         if (!canonical_pref.empty() &&
             InvertBlockOrderImpl(cand, expanded_facts, mm, phase, live_at_end, canonical_pref,
                                  /*preferred_adjacent=*/{},
-                                 /*allow_prologue_pref_fallback=*/false)
+                                 /*allow_prologue_pref_fallback=*/false,
+                                 /*allow_unseeded_fallback=*/false)
                 .has_value()) {
           return true;
         }
@@ -7613,7 +9129,8 @@ bool IsAchievable(absl::Span<const Insn> block, const RegFacts& facts, const Mac
         BuildCanonicalPreSched1PreferenceOrder(block, /*block_idx=*/1, facts, mm);
     if (!canonical_pref.empty() &&
         InvertBlockOrderImpl(block, facts, mm, phase, live_at_end, canonical_pref,
-                             /*preferred_adjacent=*/{}, /*allow_prologue_pref_fallback=*/false)
+                             /*preferred_adjacent=*/{}, /*allow_prologue_pref_fallback=*/false,
+                             /*allow_unseeded_fallback=*/false)
             .has_value()) {
       return true;
     }
@@ -7679,7 +9196,19 @@ ParsedSchedRegion ParseBlockForSchedModelImpl(
   for (size_t i = 0; i < blk.instructions.size(); ++i) {
     RawEntry e;
     e.orig_idx = i;
-    if (auto nk = ParseRtlLoopNoteKind(blk.instructions[i]); nk.has_value()) {
+    std::optional<RtlLoopNoteKind> nk = ParseRtlLoopNoteKind(blk.instructions[i]);
+    if (!nk.has_value() && use_pre_parsed) {
+      if (i < blk.rtl_insns.size() && blk.rtl_insns[i].loop_note_kind.has_value()) {
+        nk = blk.rtl_insns[i].loop_note_kind;
+      } else if ((*pre_parsed)[i].pattern.op == RtlOp::kNote) {
+        if (!(*pre_parsed)[i].pattern.str_val.empty()) {
+          nk = ParseRtlLoopNoteKind((*pre_parsed)[i].pattern.str_val);
+        } else if (!(*pre_parsed)[i].pattern.generic_items.empty()) {
+          nk = ParseRtlLoopNoteKind((*pre_parsed)[i].pattern.generic_items[0].text);
+        }
+      }
+    }
+    if (nk.has_value()) {
       e.is_note = true;
       e.note_kind = *nk;
       entries.push_back(std::move(e));

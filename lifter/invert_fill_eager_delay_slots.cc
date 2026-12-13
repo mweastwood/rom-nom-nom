@@ -23,7 +23,7 @@
 #include "lifter/reorg_model.h"
 #include "lifter/rtl_cfg_utils.h"
 #include "lifter/sched_model.h"
-#include "lifter/sched_post_reload_projection.h"
+#include "lifter/sched_post_reload_bounds.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -4250,8 +4250,8 @@ void SelectSchedAchievableEagerStolenPositions(RtlControlFlowGraph* cfg,
   const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
   const sched_model::RegFacts facts_s2 =
       sched_model::RegFacts::FromCfg(*cfg, profile, sched_model::Phase::kSched2);
-  const sched_model::CfgSched1Context cfg_ctx =
-      sched_model::ComputeCfgSched1Context(*cfg, *cfg, mm);
+  const sched_model::PostReloadStackBounds stack_bounds =
+      sched_model::ComputePostReloadStackBounds(*cfg, mm);
 
   const auto preds = BuildPredecessors(*cfg);
   absl::btree_map<size_t, size_t> per_block_site_ord;
@@ -4443,11 +4443,10 @@ void SelectSchedAchievableEagerStolenPositions(RtlControlFlowGraph* cfg,
         bool gate2_ok = flags.RunsSched2() &&
                         PreservesSched2DepOrder(region.sched_block, cand_in_base, facts_s2, mm);
         if (!gate2_ok) {
-          gate2_ok = sched_model::PreservesPostReloadOrderSafety(
+          gate2_ok = sched_model::PreservesSched2OrderSafety(
               region.sched_block, cand_in_base, bounds.prologue_end, bounds.epilogue_begin,
-              live_at_end_s2, cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-              /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
-              excluded_prologue_body_indices);
+              live_at_end_s2, facts_s2, mm, /*allow_pure_reader_reg_dead_transfer=*/false,
+              stack_bounds, excluded_prologue_body_indices);
         }
         if (gate2_ok) {
           legal_cands.push_back(EagerSlotCandidate{.rank_tier = 1, .is_base = false});
@@ -4456,10 +4455,9 @@ void SelectSchedAchievableEagerStolenPositions(RtlControlFlowGraph* cfg,
       }
 
       // Gate 2: post-reload / `kSched2` DAG safety.
-      const bool strict_post_reload_safe = sched_model::PreservesPostReloadOrderSafety(
+      const bool strict_post_reload_safe = sched_model::PreservesSched2OrderSafety(
           region.sched_block, cand_in_base, bounds.prologue_end, bounds.epilogue_begin,
-          live_at_end_s2, cfg_ctx.cfg_copy_pairs, facts_s2, mm,
-          /*allow_pure_reader_reg_dead_transfer=*/false, cfg_ctx.stack_layout,
+          live_at_end_s2, facts_s2, mm, /*allow_pure_reader_reg_dead_transfer=*/false, stack_bounds,
           excluded_prologue_body_indices);
       const bool post_sched2_dep_safe =
           flags.RunsSched2() &&

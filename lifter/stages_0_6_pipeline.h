@@ -7,10 +7,23 @@
 namespace rom_nom_nom::lifter {
 
 struct Stages0To6PipelineOptions {
-  // When true (default), Stage 3 (`kSched2`) and Stage 6 (`kSched1`) verify
-  // forward schedule replay and emit block-scoped `ConflictWitness`es on
-  // mismatch to drive `PipelineSolver` backtracking.
+  // When true (default), Stage 3 (`kSched2`), Stage 4 (`global_alloc`),
+  // Stage 5 (`local_alloc`), and Stage 6 (`kSched1`) verify forward replay and
+  // emit block-scoped `ConflictWitness`es on mismatch to drive `PipelineSolver`
+  // backtracking.
   bool verify_sched_replay = true;
+
+  // Fine-grained gates (default true; also gated by `verify_sched_replay`)
+  // allowing targeted Stages 3..6 callers to disable Stage 3 `kSched2` replay
+  // or Stage 4/5 register-allocator replay while keeping Stage 6 `kSched1`
+  // replay verification active.
+  bool verify_sched2_replay = true;
+  bool verify_alloc_replay = true;
+
+  // Input pass kind for `SolveFromCfg` (defaults to `kDbr`, starting at Stage 1).
+  // Setting `start_pass = RtlPassKind::kSched2` constructs a Stages 3..N solver
+  // directly accepting post-`sched2` CFGs.
+  RtlPassKind start_pass = RtlPassKind::kDbr;
 };
 
 // Builds a `PipelineSolver` wired across the production Stages 0..N inverse
@@ -22,6 +35,17 @@ struct Stages0To6PipelineOptions {
 PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
                                             RtlPassKind target_pass = RtlPassKind::kCombine,
                                             Stages0To6PipelineOptions options = {});
+
+// Memoized Stage 3 solver step (`InvertScheduleBlockWithChoices` + optional
+// `kSched2` forward replay conflict witness +
+// `InvertThreadPrologueAndEpilogueInsnsWithChoices` + post-strip liveness)
+// used by `MakeStages0To6PipelineSolver`.
+StageStepOutput EvaluateStages0To6Stage3Step(const RtlControlFlowGraph& sched2_cfg_x,
+                                             const CompilationProfile& profile,
+                                             const StageAssignments& assignments,
+                                             bool verify_sched_replay = false,
+                                             bool emit_stage3_choices = true,
+                                             const StageGuidance& guidance = {});
 
 }  // namespace rom_nom_nom::lifter
 

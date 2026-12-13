@@ -3760,6 +3760,86 @@ TEST(SchedModelTest,
   }
 }
 
+TEST(SchedModelTest, ParseBlockForSchedModelFromParsedStripsLoopNotesWithEmptyInstructionStrings) {
+  auto parse_all = [](const RtlBasicBlock& blk) {
+    std::vector<RtlPatternAndNotes> out;
+    out.reserve(blk.instructions.size());
+    for (const std::string& s : blk.instructions) {
+      auto parsed = ParsePatternAndNotes(s);
+      EXPECT_TRUE(parsed.ok()) << s;
+      out.push_back(std::move(*parsed));
+    }
+    return out;
+  };
+
+  // 1. Leading and trailing loop notes with empty `blk.instructions[i]`
+  //    (mirroring `skip_instruction_string_formatting = true`).
+  {
+    RtlBasicBlock full_blk;
+    full_blk.id = 1;
+    full_blk.AddPatternOnly("(note NOTE_INSN_LOOP_BEG)");
+    full_blk.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    full_blk.AddPatternOnly("(set (reg:SI 3 v1) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    full_blk.AddPatternOnly("(note NOTE_INSN_LOOP_END)");
+    full_blk.SyncRtlInsnsFromInstructions();
+    const std::vector<RtlPatternAndNotes> pre_parsed = parse_all(full_blk);
+    const ParsedSchedRegion expected =
+        ParseBlockForSchedModel(full_blk, /*block_idx=*/1, Phase::kSched1);
+    ASSERT_TRUE(expected.valid);
+    ASSERT_EQ(expected.sched_block.size(), 2u);
+    ASSERT_FALSE(expected.has_mid_block_loop_barrier);
+
+    // Path A: `rtl_insns[i].loop_note_kind` populated, instruction strings empty.
+    RtlBasicBlock empty_with_rtl = full_blk;
+    for (std::string& s : empty_with_rtl.instructions) s.clear();
+    const ParsedSchedRegion got_rtl = ParseBlockForSchedModelFromParsed(
+        empty_with_rtl, pre_parsed, /*block_idx=*/1, Phase::kSched1);
+    EXPECT_TRUE(got_rtl.valid);
+    EXPECT_EQ(got_rtl.sched_block.size(), expected.sched_block.size());
+    EXPECT_EQ(got_rtl.sched_orig_indices, expected.sched_orig_indices);
+    EXPECT_EQ(got_rtl.prefix_orig_indices, expected.prefix_orig_indices);
+    EXPECT_EQ(got_rtl.suffix_orig_indices, expected.suffix_orig_indices);
+    EXPECT_EQ(got_rtl.has_mid_block_loop_barrier, expected.has_mid_block_loop_barrier);
+
+    // Path B: `rtl_insns` cleared, fallback via `pre_parsed[i].pattern` `kNote`.
+    RtlBasicBlock empty_no_rtl = empty_with_rtl;
+    empty_no_rtl.rtl_insns.clear();
+    const ParsedSchedRegion got_pre = ParseBlockForSchedModelFromParsed(
+        empty_no_rtl, pre_parsed, /*block_idx=*/1, Phase::kSched1);
+    EXPECT_TRUE(got_pre.valid);
+    EXPECT_EQ(got_pre.sched_block.size(), expected.sched_block.size());
+    EXPECT_EQ(got_pre.sched_orig_indices, expected.sched_orig_indices);
+    EXPECT_EQ(got_pre.prefix_orig_indices, expected.prefix_orig_indices);
+    EXPECT_EQ(got_pre.suffix_orig_indices, expected.suffix_orig_indices);
+    EXPECT_EQ(got_pre.has_mid_block_loop_barrier, expected.has_mid_block_loop_barrier);
+  }
+
+  // 2. Mid-block loop note barrier must still be detected when instruction
+  //    strings are empty.
+  {
+    RtlBasicBlock mid_blk;
+    mid_blk.id = 2;
+    mid_blk.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    mid_blk.AddPatternOnly("(note NOTE_INSN_LOOP_BEG)");
+    mid_blk.AddPatternOnly("(set (reg:SI 3 v1) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    mid_blk.SyncRtlInsnsFromInstructions();
+    const std::vector<RtlPatternAndNotes> pre_parsed = parse_all(mid_blk);
+
+    RtlBasicBlock empty_mid = mid_blk;
+    for (std::string& s : empty_mid.instructions) s.clear();
+    const ParsedSchedRegion got_rtl =
+        ParseBlockForSchedModelFromParsed(empty_mid, pre_parsed, /*block_idx=*/2, Phase::kSched1);
+    EXPECT_TRUE(got_rtl.valid);
+    EXPECT_TRUE(got_rtl.has_mid_block_loop_barrier);
+
+    empty_mid.rtl_insns.clear();
+    const ParsedSchedRegion got_pre =
+        ParseBlockForSchedModelFromParsed(empty_mid, pre_parsed, /*block_idx=*/2, Phase::kSched1);
+    EXPECT_TRUE(got_pre.valid);
+    EXPECT_TRUE(got_pre.has_mid_block_loop_barrier);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

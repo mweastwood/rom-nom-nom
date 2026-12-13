@@ -13,10 +13,9 @@
 #include "core/rtl_expr.h"
 #include "lifter/hard_reg_dataflow.h"
 #include "lifter/mips_reg_alloc_common.h"
-#include "lifter/post_reload_noop_move_model.h"
+#include "lifter/pipeline_search.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
-#include "lifter/sched_post_reload_projection.h"
 #include "lifter/sched_stage0_attribution.h"
 #include "lifter/sched_stage0_post_reload_internal.h"
 
@@ -2497,203 +2496,12 @@ ParsedCompilerFlags ParseStage0EffectiveFlags(const CompilationProfile& profile)
   return ParsedCompilerFlags::Parse(eff);
 }
 
-// Mirrors `reorg.c:3258-3620, 3633-3744` (`fill_slots_from_thread` /
-// `fill_eager_delay_slots`): returns the unique successor `succ_owner` from
-// which a trailing non-annulled conditional-jump delay slot at `(bi, i)` was
-// provably stolen when `slot`'s `defs` are live-in only to `succ_owner` and
-// `slot` carries more `(REG_DEAD (const_int 0))` notes than read operand words
-// that could die at the end of `bi` (i.e., at least one dying input is live-in
-// to the other branch successor). Rejects memory/asm/volatile slots and slots
-// whose inputs are fed by a preceding proven non-caller-save spill load in
-// `bi`, where `(REG_DEAD (const_int 0))` may be a zeroed `(REG_DEAD (mem ...))`.
-std::optional<size_t> FindProvenEagerStolenJumpSlotSucc(const Stage0RmwCtx& ctx, size_t bi,
-                                                        size_t i) {
-  const size_t nb = ctx.cfg.rpo_blocks.size();
-  const RtlBasicBlock& orig_blk = ctx.cfg.rpo_blocks[bi];
-  const Stage0BlockParsed& bp = ctx.all_bp[bi];
-  if (orig_blk.successors.size() != 2 || bp.seq_head_wraps[i].op != RtlOp::kJumpInsn ||
-      !IsConditionalJumpPattern(bp.seq_heads[i].pattern)) {
-    return std::nullopt;
-  }
-  const RtlPatternAndNotes& slot_pn = bp.seq_slots[i];
-  const size_t zero_dead = CountConstZeroRegDeadNotes(slot_pn.reg_notes);
-  if (zero_dead == 0) return std::nullopt;
-  bool has_mem_or_unsafe_op = false;
-  slot_pn.pattern.Visit([&](const RtlExpr& e) {
-    if (e.op == RtlOp::kMem || e.op == RtlOp::kAsmOperands || e.op == RtlOp::kAsmInput ||
-        e.op == RtlOp::kUnspecVolatile || e.flags.volatil) {
-      has_mem_or_unsafe_op = true;
-    }
-  });
-  if (has_mem_or_unsafe_op) return std::nullopt;
-  const Stage0StepRef* slot_step = nullptr;
-  const Stage0StepRef* head_step = nullptr;
-  size_t slot_step_idx = bp.steps.size();
-  for (size_t si = 0; si < bp.steps.size(); ++si) {
-    const Stage0StepRef& st = bp.steps[si];
-    if (st.insn_idx != i) continue;
-    if (st.in_slot) {
-      slot_step = &st;
-      slot_step_idx = si;
-    } else {
-      head_step = &st;
-    }
-  }
-  if (slot_step == nullptr || head_step == nullptr) return std::nullopt;
-  const HardRegElemSummary slot_es = SummarizeStage0Step(*slot_step, ctx.df);
-  const HardRegElemSummary head_es = SummarizeStage0Step(*head_step, ctx.df);
-  if (slot_es.defs == 0 || (slot_es.defs & (head_es.uses | head_es.defs)) != 0) {
-    return std::nullopt;
-  }
-  RegMask spill_fed_regs = 0;
-  for (size_t si = 0; si < slot_step_idx; ++si) {
-    const Stage0StepRef& st = bp.steps[si];
-    const HardRegElemSummary ses = SummarizeStage0Step(st, ctx.df);
-    spill_fed_regs &= ~ses.defs;
-    const RtlExpr& pat = st.pn->pattern;
-    if (!pat.IsSet() || pat.SetDest().flags.integrated) continue;
-    const RtlExpr& src_mem =
-        ((pat.SetSrc().op == RtlOp::kZeroExtend || pat.SetSrc().op == RtlOp::kSignExtend) &&
-         !pat.SetSrc().children.empty())
-            ? pat.SetSrc().children[0]
-            : pat.SetSrc();
-    int64_t loff = 0, lsz = 0;
-    if (ExtractStage0SpMem(src_mem, &loff, &lsz) && !ctx.caller_save_offsets.contains(loff) &&
-        ResolveProvenBigEndianSpillOffset(loff, lsz, ctx.proven_spill_offsets, ctx.df.gp64)
-            .has_value()) {
-      spill_fed_regs |= ses.defs;
-    }
-  }
-  if ((slot_es.uses & spill_fed_regs) != 0) return std::nullopt;
-  const size_t s0 = orig_blk.successors[0];
-  const size_t s1 = orig_blk.successors[1];
-  const bool live0 = s0 < nb && (ctx.df.live_in[s0] & slot_es.defs) != 0;
-  const bool live1 = s1 < nb && (ctx.df.live_in[s1] & slot_es.defs) != 0;
-  if (live0 == live1) return std::nullopt;
-  const size_t succ_owner = live0 ? s0 : s1;
-  const size_t other_succ = live0 ? s1 : s0;
-  if (succ_owner == bi || other_succ >= nb || ctx.block_preds[succ_owner].size() != 1 ||
-      ctx.block_preds[succ_owner][0] != bi) {
-    return std::nullopt;
-  }
-  const RegMask non_other =
-      (slot_es.uses & ~ctx.fixed_mask) & ~ctx.df.live_in[other_succ] & ~head_es.uses;
-  size_t non_other_live_reads = 0;
-  for (RegMask m = non_other; m != 0; m &= (m - 1)) {
-    ++non_other_live_reads;
-  }
-  if (zero_dead <= non_other_live_reads) return std::nullopt;
-  return succ_owner;
-}
-
-// Mirrors `reorg.c:697-702, 2889-2955` (`stop_search_p` /
-// `fill_simple_delay_slots`): when unpacking a non-annulled delay slot
-// immediately before its delay insn yields a block outside `Im(F_sched2)`,
-// slides the unpacked slot backward across independent body instructions
-// (respecting `kSched2` `DepGraph`, call/jump/asm barriers, and hard-reg
-// `(REG_DEAD r)` notes on the slot) to the latest `kSched2`-achievable position.
-void TrySlideUnpackedDelaySlotsToSched2Achievable(std::vector<Insn>* sched_block,
-                                                  const std::vector<size_t>& unpacked_slot_indices,
-                                                  const PostReloadBodyBounds& bounds,
-                                                  const RegFacts& facts_s2, const MachineModel& mm,
-                                                  const absl::btree_set<int>& live_at_end_s2) {
-  if (unpacked_slot_indices.empty() ||
-      IsAchievable(*sched_block, facts_s2, mm, Phase::kSched2, live_at_end_s2)) {
-    return;
-  }
-  auto has_asm = [](const RtlExpr& pat) {
-    bool found = false;
-    pat.Visit([&](const RtlExpr& e) {
-      if (e.op == RtlOp::kAsmOperands || e.op == RtlOp::kAsmInput) found = true;
-    });
-    return found;
-  };
-  auto reads_any_word = [&](const Insn& insn, const absl::btree_set<int>& words) {
-    if (words.empty()) return false;
-    bool hit = false;
-    auto visit = [&](const auto& self, const RtlExpr& e) -> void {
-      if (hit || e.op == RtlOp::kClobber) return;
-      if (e.IsSet()) {
-        const RtlExpr& d = e.SetDest();
-        const bool dst_is_reg_or_subreg =
-            d.IsReg() || (d.IsSubreg() && !d.children.empty() && d.children[0].IsReg());
-        if (!dst_is_reg_or_subreg) self(self, d);
-        self(self, e.SetSrc());
-        return;
-      }
-      if (e.IsHardReg() && !e.IsArgPointerReg()) {
-        const int r = e.RegNo();
-        const int nw = std::max(1, mm.HardRegNRegs(r, e.mode));
-        for (int w = 0; w < nw; ++w) {
-          if (words.contains(r + w)) {
-            hit = true;
-            return;
-          }
-        }
-        return;
-      }
-      for (const RtlExpr& ch : e.children) self(self, ch);
-    };
-    visit(visit, insn.pn.pattern);
-    for (const RtlExpr& fu : insn.pn.call_fusage) {
-      if (!hit) visit(visit, fu);
-    }
-    return hit;
-  };
-  for (size_t slot_pos : unpacked_slot_indices) {
-    if (slot_pos < static_cast<size_t>(bounds.prologue_end) ||
-        slot_pos >= static_cast<size_t>(bounds.epilogue_begin) || slot_pos >= sched_block->size()) {
-      continue;
-    }
-    const DepGraph dep = Analyze(*sched_block, facts_s2, mm, Phase::kSched2);
-    size_t min_pos = static_cast<size_t>(bounds.prologue_end);
-    for (const Link& link : dep.log_links[slot_pos]) {
-      if (link.target >= 0 && static_cast<size_t>(link.target) + 1 > min_pos) {
-        min_pos = static_cast<size_t>(link.target) + 1;
-      }
-    }
-    absl::btree_set<int> dead_regs_on_slot;
-    for (const RtlRegNote& note : (*sched_block)[slot_pos].pn.reg_notes) {
-      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
-          !note.datum.IsArgPointerReg()) {
-        const int dr = note.datum.RegNo();
-        const int nw = std::max(1, mm.HardRegNRegs(dr, note.datum.mode));
-        for (int w = 0; w < nw && dr + w < kMipsFirstPseudoRegister; ++w) {
-          dead_regs_on_slot.insert(dr + w);
-        }
-      }
-    }
-    for (size_t j = min_pos; j < slot_pos; ++j) {
-      const Insn& earlier = (*sched_block)[j];
-      if (earlier.kind == Insn::Kind::kCall || earlier.kind == Insn::Kind::kJump ||
-          has_asm(earlier.pn.pattern) || reads_any_word(earlier, dead_regs_on_slot)) {
-        min_pos = j + 1;
-      }
-    }
-    for (size_t cand_pos = slot_pos; cand_pos > min_pos; --cand_pos) {
-      const size_t dst_pos = cand_pos - 1;
-      std::vector<Insn> cand = *sched_block;
-      Insn moved = std::move(cand[slot_pos]);
-      cand.erase(cand.begin() + static_cast<std::ptrdiff_t>(slot_pos));
-      cand.insert(cand.begin() + static_cast<std::ptrdiff_t>(dst_pos), std::move(moved));
-      for (size_t k = 0; k < cand.size(); ++k) cand[k].luid = static_cast<int>(k);
-      if (IsAchievable(cand, facts_s2, mm, Phase::kSched2, live_at_end_s2)) {
-        *sched_block = std::move(cand);
-        return;
-      }
-    }
-  }
-}
-
 // Mirrors `global.c:950-1120` (`find_reg`) + `flow.c:2506-2515` + `sched.c:2469-2501`
-// (`birthing_insn_p`): returns true iff `in_web` has a unique fresh defining
-// block `b_def != ctx.b` whose `kSched1` schedule is unachievable while `hr`
-// stays merged (`exit_web_other_defs > 0`) and becomes `kSched1`-achievable
-// once `hr` is split at this RMW (rejecting standard multi-set diamonds).
-bool RequiresStage0Sched1BirthingSplitOnInWeb(const Stage0RmwCtx& ctx, int hr,
-                                              RtlMachineMode dst_mode, RegMask hr_m,
-                                              const std::vector<bool>& in_web_blocks,
-                                              bool runs_sched2) {
+// (`birthing_insn_p`): returns the unique defining block `b_def != ctx.b` in
+// `in_web_blocks` where `hr_m` is freshly defined (`live_in` clear, `live_out`
+// set) and `b_def` has `>= 2` non-trivial steps, or `std::nullopt` otherwise.
+std::optional<size_t> FindUniqueFreshInWebDefBlock(const Stage0RmwCtx& ctx, RegMask hr_m,
+                                                   const std::vector<bool>& in_web_blocks) {
   const size_t nb = ctx.cfg.rpo_blocks.size();
   size_t b_def = nb;
   for (size_t u = 0; u < nb; ++u) {
@@ -2703,216 +2511,22 @@ bool RequiresStage0Sched1BirthingSplitOnInWeb(const Stage0RmwCtx& ctx, int hr,
                                        return (SummarizeStage0Step(st, ctx.df).defs & hr_m) != 0;
                                      });
     if (!defs_hr) continue;
-    if (b_def != nb) return false;
+    if (b_def != nb) return std::nullopt;
     b_def = u;
   }
-  if (b_def == nb || (ctx.df.live_in[b_def] & hr_m) != 0 || (ctx.df.live_out[b_def] & hr_m) == 0) {
-    return false;
+  if (b_def == nb || (ctx.df.live_in[b_def] & hr_m) != 0 || (ctx.df.live_out[b_def] & hr_m) == 0 ||
+      ctx.all_bp[b_def].steps.size() < 2) {
+    return std::nullopt;
   }
-
-  RtlControlFlowGraph view_cfg = ctx.cfg;
-  absl::btree_set<int> live_at_end_s2;
-  std::optional<std::pair<size_t, RtlPatternAndNotes>> pending_eager_prepend;
-  std::vector<size_t> bdef_unpacked_slot_indices;
-  for (size_t bi = 0; bi < nb; ++bi) {
-    const Stage0BlockParsed& bp = ctx.all_bp[bi];
-    const RtlBasicBlock& orig_blk = ctx.cfg.rpo_blocks[bi];
-    RtlBasicBlock& vblk = view_cfg.rpo_blocks[bi];
-    vblk.instructions.clear();
-    vblk.rtl_insns.clear();
-    std::vector<std::optional<std::vector<RtlExpr>>> fusage;
-    auto push_pn = [&](const RtlPatternAndNotes& pn, std::optional<std::vector<RtlExpr>> fallback,
-                       const std::string* raw_str = nullptr, bool strip_call_placeholder = false) {
-      if (raw_str != nullptr) {
-        vblk.instructions.push_back(*raw_str);
-      } else {
-        std::vector<RtlRegNote> notes = pn.reg_notes;
-        if (strip_call_placeholder) {
-          notes.erase(std::remove_if(notes.begin(), notes.end(),
-                                     [](const RtlRegNote& n) {
-                                       return n.kind == RtlMachineMode::kRegDead &&
-                                              n.datum.op != RtlOp::kReg &&
-                                              n.datum.op != RtlOp::kMem;
-                                     }),
-                      notes.end());
-        }
-        vblk.instructions.push_back(FormatGccPrintRtlPatternAndNotes(
-            pn.pattern, notes, pn.bracketed_notes, pn.call_fusage));
-      }
-      fusage.push_back(pn.has_explicit_call_fusage ? std::optional(pn.call_fusage)
-                                                   : std::move(fallback));
-    };
-    size_t eff_end = bp.tops.size();
-    while (eff_end > 0 && !bp.is_seq[eff_end - 1] &&
-           bp.tops[eff_end - 1].pattern.op == RtlOp::kBarrier) {
-      --eff_end;
-    }
-    for (size_t i = 0; i < eff_end; ++i) {
-      std::optional<std::vector<RtlExpr>> orig_fu;
-      if (i < orig_blk.rtl_insns.size() && orig_blk.rtl_insns[i].has_explicit_call_fusage) {
-        orig_fu = orig_blk.rtl_insns[i].call_fusage;
-      }
-      if (!bp.is_seq[i]) {
-        push_pn(bp.tops[i], std::move(orig_fu), bp.dirty[i] ? nullptr : &orig_blk.instructions[i]);
-        continue;
-      }
-      const bool annulled =
-          bp.seq_head_wraps[i].flags.unchanging || bp.seq_slot_wraps[i].flags.unchanging;
-      if (!annulled) {
-        if (bi == b_def && i + 1 == eff_end) {
-          if (const std::optional<size_t> eager_succ =
-                  FindProvenEagerStolenJumpSlotSucc(ctx, bi, i);
-              eager_succ.has_value()) {
-            pending_eager_prepend = std::make_pair(*eager_succ, bp.seq_slots[i]);
-            push_pn(bp.seq_heads[i], std::move(orig_fu));
-            continue;
-          }
-        }
-        if (bi == b_def) {
-          bdef_unpacked_slot_indices.push_back(vblk.instructions.size());
-        }
-        push_pn(bp.seq_slots[i], std::nullopt, nullptr,
-                bp.seq_head_wraps[i].op == RtlOp::kCallInsn);
-      } else if (bi == b_def) {
-        detail::CollectRegReads(bp.seq_slots[i].pattern, &live_at_end_s2);
-      }
-      push_pn(bp.seq_heads[i], std::move(orig_fu));
-    }
-    vblk.SyncRtlInsnsFromInstructions();
-    for (size_t vi = 0; vi < vblk.rtl_insns.size() && vi < fusage.size(); ++vi) {
-      if (fusage[vi].has_value() && !vblk.rtl_insns[vi].has_explicit_call_fusage) {
-        vblk.rtl_insns[vi].has_explicit_call_fusage = true;
-        vblk.rtl_insns[vi].call_fusage = *fusage[vi];
-      }
-    }
-  }
-  if (pending_eager_prepend.has_value()) {
-    const size_t succ = pending_eager_prepend->first;
-    RtlPatternAndNotes slot_pn = pending_eager_prepend->second;
-    slot_pn.reg_notes.erase(std::remove_if(slot_pn.reg_notes.begin(), slot_pn.reg_notes.end(),
-                                           [](const RtlRegNote& n) {
-                                             return n.kind == RtlMachineMode::kRegDead &&
-                                                    n.datum.op != RtlOp::kReg &&
-                                                    n.datum.op != RtlOp::kMem;
-                                           }),
-                            slot_pn.reg_notes.end());
-    RtlBasicBlock& sblk = view_cfg.rpo_blocks[succ];
-    std::vector<std::optional<std::vector<RtlExpr>>> saved_fu;
-    saved_fu.reserve(sblk.rtl_insns.size());
-    for (const RtlInsn& insn : sblk.rtl_insns) {
-      saved_fu.push_back(insn.has_explicit_call_fusage ? std::optional(insn.call_fusage)
-                                                       : std::nullopt);
-    }
-    sblk.instructions.insert(
-        sblk.instructions.begin(),
-        FormatGccPrintRtlPatternAndNotes(slot_pn.pattern, slot_pn.reg_notes,
-                                         slot_pn.bracketed_notes, slot_pn.call_fusage));
-    sblk.SyncRtlInsnsFromInstructions();
-    for (size_t vi = 0; vi < saved_fu.size() && vi + 1 < sblk.rtl_insns.size(); ++vi) {
-      if (saved_fu[vi].has_value() && !sblk.rtl_insns[vi + 1].has_explicit_call_fusage) {
-        sblk.rtl_insns[vi + 1].has_explicit_call_fusage = true;
-        sblk.rtl_insns[vi + 1].call_fusage = *saved_fu[vi];
-      }
-    }
-  }
-
-  RtlControlFlowGraph live_cfg = view_cfg;
-  ReconstructRtlLiveness(
-      &live_cfg, ctx.profile,
-      {.reload_completed = true, .update_reg_notes = true, .preserve_phantom_pseudos = false});
-  const MachineModel mm = MachineModel::FromProfile(ctx.profile);
-  const std::vector<int> restored_b0_args =
-      (nb > 1 || (!view_cfg.rpo_blocks.empty() && !view_cfg.rpo_blocks[0].predecessors.empty()))
-          ? post_reload_noop_model::PredictRestoredEntryArgSelfMoveRegs(view_cfg, ctx.profile)
-          : std::vector<int>{};
-  const CfgSched1Context cfg_ctx =
-      ComputeCfgSched1Context(view_cfg, live_cfg, mm, restored_b0_args);
-  ParsedSchedRegion region =
-      ParseBlockForSchedModel(view_cfg.rpo_blocks[b_def], b_def, Phase::kSched2);
-  if (!region.valid || region.has_mid_block_loop_barrier || region.sched_block.size() <= 1) {
-    return false;
-  }
-  const PostReloadBodyBounds bounds = FindPostReloadBodyBounds(region.sched_block, b_def);
-  if (bounds.epilogue_begin - bounds.prologue_end <= 1) return false;
-  for (int succ : view_cfg.rpo_blocks[b_def].successors) {
-    if (const auto it = live_cfg.sideband.basic_block_live_at_start.find(succ);
-        it != live_cfg.sideband.basic_block_live_at_start.end()) {
-      live_at_end_s2.insert(it->second.begin(), it->second.end());
-    }
-  }
-  const RegFacts facts_s2 = RegFacts::FromCfg(view_cfg, ctx.profile, Phase::kSched2);
-  if (runs_sched2 && !bdef_unpacked_slot_indices.empty()) {
-    std::vector<size_t> sched_unpacked_slot_indices;
-    sched_unpacked_slot_indices.reserve(bdef_unpacked_slot_indices.size());
-    for (size_t orig_idx : bdef_unpacked_slot_indices) {
-      for (size_t si = 0; si < region.sched_orig_indices.size(); ++si) {
-        if (region.sched_orig_indices[si] == orig_idx) {
-          sched_unpacked_slot_indices.push_back(si);
-          break;
-        }
-      }
-    }
-    TrySlideUnpackedDelaySlotsToSched2Achievable(&region.sched_block, sched_unpacked_slot_indices,
-                                                 bounds, facts_s2, mm, live_at_end_s2);
-  }
-  std::vector<Insn> body(region.sched_block.begin() + bounds.prologue_end,
-                         region.sched_block.begin() + bounds.epilogue_begin);
-  for (size_t i = 0; i < body.size(); ++i) {
-    body[i].luid = static_cast<int>(i);
-  }
-  Sched1ProjectionContext merged_ctx = BuildSched1ProjectionContextForBlock(b_def, cfg_ctx);
-  merged_ctx.excluded_prologue_body_indices =
-      FindInterleavedPrologueSaveBodyIndices(region.sched_block, bounds, b_def, mm);
-  Sched1ProjectionContext split_ctx = merged_ctx;
-  const int nr = std::max(1, mm.HardRegNRegs(hr, dst_mode));
-  bool split_changed = false;
-  for (int r = hr; r < hr + nr; ++r) {
-    split_changed |= (split_ctx.cross_block_reaching_defs.erase(r) > 0);
-    split_ctx.entry_exit_same_web_regs.erase(r);
-  }
-  auto erase_mode_map = [&](auto& m) {
-    for (auto it = m.begin(); it != m.end();) {
-      if (it->first.first >= hr && it->first.first < hr + nr) {
-        it = m.erase(it);
-        split_changed = true;
-      } else {
-        ++it;
-      }
-    }
-  };
-  erase_mode_map(split_ctx.exit_web_other_defs);
-  erase_mode_map(split_ctx.cross_block_reaching_defs_by_mode);
-  if (!split_changed) return false;
-
-  auto is_achievable = [&](const Sched1ProjectionContext& pctx) {
-    const Sched1ProjectionView view =
-        ProjectPostReloadBlockToSched1View(body, mm, live_at_end_s2, pctx);
-    return view.core_insns.size() <= 1 ||
-           IsAchievable(view.core_insns, view.facts_s1, mm, Phase::kSched1, view.live_at_end_s1) ||
-           (runs_sched2 && HasSched1AchievablePreimageForSched2Block(
-                               region.sched_block, b_def, bounds, view, pctx, cfg_ctx, facts_s2, mm,
-                               live_at_end_s2, /*allow_pure_reader_reg_dead_transfer=*/true));
-  };
-  return !is_achievable(merged_ctx) && is_achievable(split_ctx);
+  return b_def;
 }
-
-struct DeferredBirthingCand {
-  size_t s = 0;
-  int hr = -1;
-  RtlMachineMode dst_mode = RtlMachineMode::kVoid;
-  RtlExpr read_reg_expr;
-  RegMask hr_m = 0;
-  std::vector<bool> in_web_blocks;
-  bool runs_sched2 = false;
-};
 
 bool TryHandleStage0ModeChangeOrEntryOrCaseDRmw(
     const Stage0RmwCtx& ctx, size_t s, int hr, const RtlExpr& pat, const RtlExpr& dst,
     const RtlExpr& rhs, const RtlExpr& read_reg_expr, RegMask hr_m, RegMask read_m,
     bool direct_non_mem_read, bool read_from_subreg, bool is_callee_saved_hr, bool is_abi_arg_hr,
     bool has_seq_head, bool slot_in_struct, bool is_multi_set_parallel,
-    bool dst_is_paradoxical_subword, bool* out_is_pure_entry_arg,
-    std::vector<DeferredBirthingCand>* deferred_birthing_cands) {
+    bool dst_is_paradoxical_subword, bool* out_is_pure_entry_arg) {
   const auto& steps = ctx.blk_parsed->steps;
   const size_t ns = steps.size();
   const size_t nb = ctx.cfg.rpo_blocks.size();
@@ -3085,27 +2699,6 @@ bool TryHandleStage0ModeChangeOrEntryOrCaseDRmw(
         ctx.AttachDeadNote(s, hr, read_reg_expr);
         return true;
       }
-      // Mirrors `global.c:950-1120` (`find_reg`) + `flow.c:2506-2515` +
-      // `sched.c:2469-2501` (`birthing_insn_p`): defer `sched1`-verified
-      // birthing-split checks on acyclic global-to-global RMWs (GPR or FPR,
-      // caller- or callee-saved, diamond or straight-through) until all
-      // direct/local RMW notes in `ctx.b` have been attached.
-      if (deferred_birthing_cands != nullptr && !narrow_widen_rmw && !fallthrough_local_tail &&
-          !acyclic_global_parallel_divmod_rmw && !acyclic_global_diamond_rmw &&
-          direct_non_mem_read && !dst_is_paradoxical_subword && eff_flags.RunsSched1() &&
-          IsStage0UnpinnedOutWebFromStep(ctx, ctx.b, after_s, hr, dst.mode, hr_m,
-                                         /*require_global=*/true, &in_web_blocks) &&
-          CheckStage0AcyclicGlobalOutWebReach(ctx, hr_m)) {
-        deferred_birthing_cands->push_back(DeferredBirthingCand{
-            .s = s,
-            .hr = hr,
-            .dst_mode = dst.mode,
-            .read_reg_expr = read_reg_expr,
-            .hr_m = hr_m,
-            .in_web_blocks = std::move(in_web_blocks),
-            .runs_sched2 = eff_flags.RunsSched2(),
-        });
-      }
     }
   }
   return false;
@@ -3268,7 +2861,6 @@ void AttachStage0SplitLocalToGlobalRmwRegDeadNotes(
     bool is_pure_entry_arg = false;
   };
   std::vector<DeferredLocalCand> deferred_local_cands;
-  std::vector<DeferredBirthingCand> deferred_birthing_cands;
   const bool runs_sched1 = ParseStage0EffectiveFlags(profile).RunsSched1();
 
   const absl::btree_set<size_t> no_prol;
@@ -3480,7 +3072,7 @@ void AttachStage0SplitLocalToGlobalRmwRegDeadNotes(
               ctx, s, hr, pat, dst, rhs, read_reg_expr, hr_m, read_m, direct_non_mem_read,
               read_from_subreg, is_callee_saved_hr, is_abi_arg_hr, has_seq_head, slot_in_struct,
               /*is_multi_set_parallel=*/candidate_sets.size() >= 2, dst_is_paradoxical_subword,
-              &is_pure_entry_arg, &deferred_birthing_cands)) {
+              &is_pure_entry_arg)) {
         continue;
       }
       if (read_hr != hr || dst_is_paradoxical_subword) continue;
@@ -3530,16 +3122,302 @@ void AttachStage0SplitLocalToGlobalRmwRegDeadNotes(
       }
     }
   }
-  for (const DeferredBirthingCand& cand : deferred_birthing_cands) {
-    if (HasRegNote(steps[cand.s].pn->reg_notes, RtlMachineMode::kRegDead, cand.hr) ||
-        (attached_rmw_dead[cand.s] & cand.hr_m) != 0) {
+}
+
+struct Stage0BirthingSplitSite {
+  size_t block_idx = 0;
+  size_t b_def = 0;
+  size_t step_idx = 0;
+  int hr = -1;
+  RtlExpr read_reg_expr;
+};
+
+void CollectStage0BirthingSitesInBlock(const Stage0RmwCtx& ctx,
+                                       std::vector<Stage0BirthingSplitSite>* out_sites) {
+  const auto& steps = ctx.blk_parsed->steps;
+  const size_t ns = steps.size();
+  const HardRegMask block_spill_load_regs = CollectStage0NonDummyBlockSpillLoadRegs(
+      ctx.df, ctx.b, /*found_b0_sp=*/false, /*b0_sp_step=*/0, /*prologue_save_steps=*/{}, steps,
+      ctx.esums, ctx.live_after_step, ctx.caller_save_offsets, ctx.proven_spill_offsets);
+
+  for (size_t s = 0; s < ns; ++s) {
+    const RtlExpr& pat = steps[s].pn->pattern;
+    if (ctx.esums[s].is_call || IsAnyControlTransferPattern(pat) ||
+        HasStage0LibcallOrRetvalNote(steps[s])) {
       continue;
     }
-    if (RequiresStage0Sched1BirthingSplitOnInWeb(ctx, cand.hr, cand.dst_mode, cand.hr_m,
-                                                 cand.in_web_blocks, cand.runs_sched2)) {
-      ctx.AttachDeadNote(cand.s, cand.hr, cand.read_reg_expr);
+    const bool has_seq_head =
+        steps[s].in_slot && s + 1 < ns && steps[s + 1].insn_idx == steps[s].insn_idx;
+    const bool slot_in_struct =
+        steps[s].in_slot && ctx.blk_parsed->seq_slot_wraps[steps[s].insn_idx].flags.in_struct;
+    if (slot_in_struct) continue;
+
+    std::vector<const RtlExpr*> candidate_sets;
+    if (const RtlExpr* single_set = ExtractStage0SingleSet(pat); single_set != nullptr) {
+      candidate_sets.push_back(single_set);
+    } else if (pat.IsParallel()) {
+      for (const RtlExpr& ch : pat.children) {
+        if (ch.IsSet()) candidate_sets.push_back(&ch);
+      }
+    }
+    for (const RtlExpr* single_set : candidate_sets) {
+      const RtlExpr& dst = single_set->SetDest();
+      const RtlExpr& rhs = single_set->SetSrc();
+      if (!dst.IsHardReg() || dst.flags.volatil || dst.flags.integrated || rhs.IsReg()) continue;
+      const int hr = dst.RegNo();
+      if (hr < 2 || hr > 63 || hr == 28 || hr == 29 || hr == 31 ||
+          (ctx.cfg.sideband.frame_pointer_needed && hr == 30)) {
+        continue;
+      }
+      if (HasRegNote(steps[s].pn->reg_notes, RtlMachineMode::kRegDead, hr)) continue;
+      const HardRegMask hr_m = HardRegBitMask(hr, dst.mode, ctx.df.gp64, ctx.df.fp64);
+      if ((ctx.df.live_in[ctx.b] & hr_m) == 0) continue;
+
+      bool direct_non_mem_read = false;
+      RtlExpr read_reg_expr;
+      auto check_rhs = [&](const auto& self, const RtlExpr& e, bool in_mem,
+                           bool in_subreg) -> void {
+        if (e.op == RtlOp::kMem) {
+          for (const RtlExpr& ch : e.children) self(self, ch, true, false);
+          return;
+        }
+        if (e.op == RtlOp::kSubreg) {
+          for (const RtlExpr& ch : e.children) self(self, ch, in_mem, true);
+          return;
+        }
+        if (!in_mem && e.IsHardReg() && !e.flags.volatil && !e.flags.integrated &&
+            e.RegNo() == hr && e.mode == dst.mode && e.raw_mode == dst.raw_mode) {
+          if (!direct_non_mem_read) read_reg_expr = e;
+          direct_non_mem_read = true;
+          return;
+        }
+        for (const RtlExpr& ch : e.children) self(self, ch, in_mem, in_subreg);
+      };
+      check_rhs(check_rhs, rhs, false, false);
+      if (!direct_non_mem_read) continue;
+
+      bool has_overlapping_dead = false;
+      for (const RtlRegNote& n : steps[s].pn->reg_notes) {
+        if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() &&
+            (HardRegBitMask(n.datum.RegNo(), n.datum.mode, ctx.df.gp64, ctx.df.fp64) & hr_m) != 0) {
+          has_overlapping_dead = true;
+          break;
+        }
+      }
+      if (has_overlapping_dead ||
+          !HasStage0OnlyUnpinnedReadsOfMask(rhs, ctx.df, hr, read_reg_expr.mode, hr_m)) {
+        continue;
+      }
+      if (rhs.op != RtlOp::kMem && (block_spill_load_regs & hr_m) == hr_m && s + 1 < ns) {
+        const RtlExpr& next_pat = steps[s + 1].pn->pattern;
+        int64_t soff = 0;
+        int64_t ssz = 0;
+        if (next_pat.IsSet() && next_pat.SetSrc().IsHardReg() && next_pat.SetSrc().RegNo() == hr &&
+            next_pat.SetSrc().mode == dst.mode &&
+            ExtractStage0SpMem(next_pat.SetDest(), &soff, &ssz) &&
+            !ctx.caller_save_offsets.contains(soff) &&
+            ResolveProvenBigEndianSpillOffset(soff, ssz, ctx.proven_spill_offsets, ctx.df.gp64)
+                .has_value() &&
+            HasStage0EarlierSameBlockDef(steps, ctx.esums, s, hr_m)) {
+          continue;
+        }
+      }
+      if (has_seq_head && ((ctx.esums[s + 1].uses | ctx.esums[s + 1].defs) & hr_m) != 0) continue;
+
+      bool prior_write_or_bad = false;
+      for (size_t p = 0; p < s; ++p) {
+        if ((ctx.esums[p].defs & hr_m) != 0 ||
+            (ctx.esums[p].is_call && (ctx.esums[p].uses & hr_m) != 0) ||
+            IsAnyControlTransferPattern(steps[p].pn->pattern) ||
+            HasStage0BlockingLibcallOrRetval(steps[p], ctx.df, hr_m)) {
+          prior_write_or_bad = true;
+          break;
+        }
+        if ((ctx.esums[p].uses & hr_m) != 0 &&
+            !HasStage0OnlyUnpinnedReadsOfMask(steps[p].pn->pattern, ctx.df, hr, read_reg_expr.mode,
+                                              hr_m)) {
+          prior_write_or_bad = true;
+          break;
+        }
+      }
+      if (prior_write_or_bad) continue;
+
+      bool all_narrow_loads = false;
+      std::vector<bool> in_web_blocks;
+      if (!HasStage0UnpinnedGlobalInWeb(ctx, ctx.b, hr, read_reg_expr.mode, hr_m, &all_narrow_loads,
+                                        &in_web_blocks)) {
+        continue;
+      }
+      const size_t after_s = has_seq_head ? (s + 2) : (s + 1);
+      if (!IsStage0UnpinnedOutWebFromStep(ctx, ctx.b, after_s, hr, dst.mode, hr_m,
+                                          /*require_global=*/true, &in_web_blocks) ||
+          !CheckStage0AcyclicGlobalOutWebReach(ctx, hr_m)) {
+        continue;
+      }
+      const std::optional<size_t> b_def = FindUniqueFreshInWebDefBlock(ctx, hr_m, in_web_blocks);
+      if (!b_def.has_value()) continue;
+      out_sites->push_back(Stage0BirthingSplitSite{
+          .block_idx = ctx.b,
+          .b_def = *b_def,
+          .step_idx = s,
+          .hr = hr,
+          .read_reg_expr = read_reg_expr,
+      });
+    }
+  }
+}
+
+void ApplyStage0BirthingSplitChoicesImpl(RtlControlFlowGraph* cfg,
+                                         const CompilationProfile& profile,
+                                         const StageAssignments& assignments,
+                                         std::vector<ChoicePoint>* out_choices) {
+  if (cfg == nullptr || cfg->rpo_blocks.size() <= 1) return;
+  const ParsedCompilerFlags flags = ParseStage0EffectiveFlags(profile);
+  if (flags.opt_level <= 0 || !flags.RunsSched1()) return;
+
+  std::vector<Stage0BlockParsed> all_bp;
+  ParseStage0Blocks(*cfg, &all_bp);
+  const size_t nb = cfg->rpo_blocks.size();
+
+  bool any_possible_rmw = false;
+  for (size_t b = 0; b < nb && !any_possible_rmw; ++b) {
+    for (const Stage0StepRef& st : all_bp[b].steps) {
+      const RtlExpr& pat = st.pn->pattern;
+      if (IsAnyControlTransferPattern(pat) || HasStage0LibcallOrRetvalNote(st)) continue;
+      auto check_set = [&](const RtlExpr& s_expr) {
+        if (!s_expr.IsSet() || !s_expr.SetDest().IsHardReg() || s_expr.SetDest().flags.volatil ||
+            s_expr.SetDest().flags.integrated || s_expr.SetSrc().IsReg()) {
+          return false;
+        }
+        const int hr = s_expr.SetDest().RegNo();
+        if (hr < 2 || hr > 63 || hr == 28 || hr == 29 || hr == 31) return false;
+        return !HasRegNote(st.pn->reg_notes, RtlMachineMode::kRegDead, hr) &&
+               s_expr.SetSrc().ContainsReg(hr);
+      };
+      if (const RtlExpr* ss = ExtractStage0SingleSet(pat); ss != nullptr) {
+        if (check_set(*ss)) {
+          any_possible_rmw = true;
+          break;
+        }
+      } else if (pat.IsParallel()) {
+        for (const RtlExpr& ch : pat.children) {
+          if (check_set(ch)) {
+            any_possible_rmw = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!any_possible_rmw) return;
+
+  const HardRegDataflowResult df = RunHardRegDataflow(*cfg, &profile);
+  const PostReloadFrameSlotClassification frame_slots = ClassifyStage0FrameSlots(*cfg, df, all_bp);
+  const HardRegMask fixed_mask =
+      (HardRegMask{1} << 0) | (HardRegMask{1} << 28) | (HardRegMask{1} << 29) |
+      (cfg->sideband.frame_pointer_needed ? (HardRegMask{1} << 30) : HardRegMask{0});
+  std::vector<std::vector<size_t>> block_preds(nb);
+  for (size_t src_b = 0; src_b < nb; ++src_b) {
+    ForEachStage0CfgSucc(cfg->rpo_blocks[src_b], nb, [&](size_t succ) {
+      if (std::find(block_preds[succ].begin(), block_preds[succ].end(), src_b) ==
+          block_preds[succ].end()) {
+        block_preds[succ].push_back(src_b);
+      }
+    });
+  }
+
+  std::vector<Stage0BirthingSplitSite> sites;
+  for (size_t b = 0; b < nb; ++b) {
+    std::vector<HardRegElemSummary> esums;
+    std::vector<HardRegMask> live_after_step;
+    ComputeStage0BlockLiveAfterSteps(*cfg, df, b, all_bp[b], &esums, &live_after_step);
+    std::vector<HardRegMask> attached_rmw_dead(all_bp[b].steps.size(), 0);
+    bool any_dead_attached = false;
+    const Stage0RmwCtx ctx{
+        .cfg = *cfg,
+        .df = df,
+        .profile = profile,
+        .b = b,
+        .all_bp = all_bp,
+        .esums = esums,
+        .live_after_step = live_after_step,
+        .caller_save_offsets = frame_slots.caller_save_offsets,
+        .proven_spill_offsets = frame_slots.proven_reload_spill_offsets,
+        .fixed_mask = fixed_mask,
+        .block_preds = block_preds,
+        .blk_parsed = &all_bp[b],
+        .attached_rmw_dead = &attached_rmw_dead,
+        .any_dead_attached = &any_dead_attached,
+    };
+    CollectStage0BirthingSitesInBlock(ctx, &sites);
+  }
+  if (sites.empty()) return;
+
+  // Higher prefix than `kStage2UnifiedAttrChoicePrefix` (`0x53320700`) so CBJ
+  // tries cross-block RMW birthing splits before per-block Stage 2 attr alts
+  // while keeping `ApplyStage2Sched2AttributionChoices` input invariant.
+  constexpr uint64_t kStage2BirthingRmwChoicePrefix = uint64_t{0x53320800u} << 32;
+  absl::btree_set<size_t> dirty_blocks;
+  absl::btree_set<size_t> affected_blocks;
+  for (const Stage0BirthingSplitSite& site : sites) {
+    const uint64_t cid = kStage2BirthingRmwChoicePrefix |
+                         (static_cast<uint64_t>(site.block_idx) << 20) |
+                         (static_cast<uint64_t>(site.step_idx & 0xFFFu) << 8) |
+                         static_cast<uint64_t>(site.hr & 0xFF);
+    if (out_choices != nullptr) {
+      ChoicePoint cp;
+      cp.stage = PipelineStage::kStage2Jump2CrossJump;
+      cp.choice_id = cid;
+      cp.scope.block_indices = {site.block_idx, site.b_def};
+      cp.num_alternatives = 2;
+      cp.debug_label =
+          absl::StrCat("s2_birthing_rmw_b", site.block_idx, "_s", site.step_idx, "_r", site.hr);
+      out_choices->push_back(std::move(cp));
+    }
+    if (LookupChoiceAssignment(assignments, cid) == 1) {
+      Stage0BlockParsed& bp = all_bp[site.block_idx];
+      Stage0StepRef& st = bp.steps[site.step_idx];
+      if (!HasRegNote(st.pn->reg_notes, RtlMachineMode::kRegDead, site.hr)) {
+        st.pn->reg_notes.push_back(RtlRegNote{
+            .kind = RtlMachineMode::kRegDead,
+            .list_op = RtlOp::kExprList,
+            .datum = site.read_reg_expr,
+        });
+        bp.dirty[st.insn_idx] = true;
+        dirty_blocks.insert(site.block_idx);
+        affected_blocks.insert(site.block_idx);
+        affected_blocks.insert(site.b_def);
+      }
+    }
+  }
+
+  if (!dirty_blocks.empty()) {
+    for (size_t b : dirty_blocks) {
+      FlushNormalizedStage0BlockInsns(b, all_bp[b], cfg);
+    }
+    // Re-synthesize `REG_EQUIV (mem ...)` and note order only onto blocks
+    // covered by the applied birthing choice scopes (`{site.block_idx,
+    // site.b_def}`), preserving disjoint blocks' `stage2_attr_b*` edits.
+    RtlControlFlowGraph refreshed = *cfg;
+    SynthesizeStage0PostReloadMemRegEquivNotes(&refreshed, df, profile);
+    CanonicalizeCfgLivenessNoteOrder(&refreshed, profile, /*sched_note_order=*/true,
+                                     /*reload_completed=*/true);
+    for (size_t b : affected_blocks) {
+      if (b < cfg->rpo_blocks.size() && b < refreshed.rpo_blocks.size()) {
+        cfg->rpo_blocks[b] = std::move(refreshed.rpo_blocks[b]);
+      }
     }
   }
 }
 
 }  // namespace rom_nom_nom::lifter::sched_model::stage0_internal
+
+namespace rom_nom_nom::lifter::sched_model {
+
+void ApplyStage2BirthingSplitChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                     const StageAssignments& assignments,
+                                     std::vector<ChoicePoint>* out_choices) {
+  stage0_internal::ApplyStage0BirthingSplitChoicesImpl(cfg, profile, assignments, out_choices);
+}
+
+}  // namespace rom_nom_nom::lifter::sched_model

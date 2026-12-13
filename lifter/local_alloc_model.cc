@@ -36,26 +36,23 @@ bool HasRegNoteKind(const RtlPatternAndNotes& insn, RtlMachineMode kind) {
 
 // Selects block-`b`-local pseudos eligible for `local-alloc.c:472-474`
 // (`reg_basic_block[i] >= 0 && reg_n_deaths[i] == 1` and not
-// `CLASS_LIKELY_SPILLED_P` single-reg MD class with alternate class),
-// optionally ensuring `CALLER_SAVE_PROFITABLE` (`regs.h:165`,
-// `local-alloc.c:2209`) for call-crossing targets assigned call-used regs.
+// `CLASS_LIKELY_SPILLED_P` single-reg MD class with alternate class).
 std::vector<int> CollectEligibleBlockLocalPseudos(
-    size_t b, int max_regno, const MipsTargetConfig& mips_cfg, const HardRegSet& call_used,
-    const absl::btree_set<int>& live_at_any_block_start,
+    size_t b, int max_regno, const absl::btree_set<int>& live_at_any_block_start,
     const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
     const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
-    bool bump_caller_saves_refs, RtlControlFlowGraph* dst_out) {
+    const RtlControlFlowGraph& dst_out) {
   std::vector<int> eligible_pseudos;
   for (int p = kFirstPseudoRegister; p < max_regno; ++p) {
     if (live_at_any_block_start.contains(p)) {
       continue;
     }
-    const auto refs_it = dst_out->sideband.reg_n_refs.find(p);
-    const auto deaths_it = dst_out->sideband.reg_n_deaths.find(p);
-    const auto len_it = dst_out->sideband.reg_live_length.find(p);
-    if (refs_it == dst_out->sideband.reg_n_refs.end() || refs_it->second <= 0 ||
-        deaths_it == dst_out->sideband.reg_n_deaths.end() || deaths_it->second != 1 ||
-        (len_it != dst_out->sideband.reg_live_length.end() && len_it->second < 0)) {
+    const auto refs_it = dst_out.sideband.reg_n_refs.find(p);
+    const auto deaths_it = dst_out.sideband.reg_n_deaths.find(p);
+    const auto len_it = dst_out.sideband.reg_live_length.find(p);
+    if (refs_it == dst_out.sideband.reg_n_refs.end() || refs_it->second <= 0 ||
+        deaths_it == dst_out.sideband.reg_n_deaths.end() || deaths_it->second != 1 ||
+        (len_it != dst_out.sideband.reg_live_length.end() && len_it->second < 0)) {
       continue;
     }
     const auto sum_it = pseudo_summaries.find(p);
@@ -78,20 +75,6 @@ std::vector<int> CollectEligibleBlockLocalPseudos(
       continue;
     }
     eligible_pseudos.push_back(p);
-  }
-
-  if (bump_caller_saves_refs && mips_cfg.caller_saves) {
-    for (int p : eligible_pseudos) {
-      const auto ren_it = dst_out->sideband.reg_renumber.find(p);
-      const auto cc_it = dst_out->sideband.reg_n_calls_crossed.find(p);
-      if (ren_it != dst_out->sideband.reg_renumber.end() && ren_it->second >= 0 &&
-          call_used.TestBit(ren_it->second) &&
-          cc_it != dst_out->sideband.reg_n_calls_crossed.end() && cc_it->second > 0) {
-        const int min_refs = 4 * cc_it->second + 1;
-        int& cur_refs = dst_out->sideband.reg_n_refs[p];
-        cur_refs = std::max(cur_refs, min_refs);
-      }
-    }
   }
   return eligible_pseudos;
 }
@@ -529,9 +512,20 @@ int TryCombineNoConflictLibcall(size_t insn_idx, const std::vector<RtlPatternAnd
   const int r0_no = r0.RegNo();
   size_t rv_idx = parsed.size();
   const RtlExpr* eq_expr = nullptr;
+  // Mirrors `gcc_context.cc` / `optabs.c:2485-2526` LIFO `REG_LIBCALL` <->
+  // `REG_RETVAL` pairing: any intervening `REG_LIBCALL` pushes a nested scope
+  // that consumes the next `REG_RETVAL` before our outer `REG_LIBCALL` closes.
+  int libcall_nesting = 0;
   for (size_t k = insn_idx + 1; k < parsed.size(); ++k) {
     const RtlPatternAndNotes& kp = parsed[k];
+    if (HasRegNoteKind(kp, RtlMachineMode::kRegLibcall)) {
+      ++libcall_nesting;
+    }
     if (!HasRegNoteKind(kp, RtlMachineMode::kRegRetval)) {
+      continue;
+    }
+    if (libcall_nesting > 0) {
+      --libcall_nesting;
       continue;
     }
     const RtlExpr* kset = SingleSet(kp);
@@ -972,8 +966,7 @@ std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
   const int max_regno = std::max(dst_out->sideband.max_regno, kFirstPseudoRegister);
   const HardRegSet call_used = CallUsedRegSet(mips_cfg);
   std::vector<int> eligible_pseudos = CollectEligibleBlockLocalPseudos(
-      b, max_regno, mips_cfg, call_used, live_at_any_block_start, pseudo_summaries,
-      float_pseudo_reg_classes, bump_caller_saves_refs, dst_out);
+      b, max_regno, live_at_any_block_start, pseudo_summaries, float_pseudo_reg_classes, *dst_out);
   if (eligible_pseudos.empty() && !include_scratch_only_blocks) {
     return std::nullopt;
   }
@@ -1080,6 +1073,38 @@ std::optional<LocalBlockAllocModel> BuildSingleBlockLocalAllocModel(
   }
   if (any_unclosed) {
     return std::nullopt;
+  }
+  // Mirrors `local-alloc.c:2206-2217` (`find_free_reg`): `CALLER_SAVE_PROFITABLE`
+  // evaluates `4 * qty_n_calls_crossed[q] < qty_n_refs[q]` at the combined
+  // quantity level (after `combine_regs`), not per-member pseudo. Only bump a
+  // call-crossing call-used quantity's deficit when the whole quantity falls at
+  // or below `4 * qty.calls_crossed`.
+  if (bump_caller_saves_refs && mips_cfg.caller_saves) {
+    for (LocalBlockQty& q : st.model.qtys) {
+      if (q.first_reg < 0 || q.calls_crossed <= 0 || q.member_regs.empty()) {
+        continue;
+      }
+      const int min_qty_refs = 4 * q.calls_crossed + 1;
+      if (q.n_refs >= min_qty_refs) {
+        continue;
+      }
+      int bump_p = -1;
+      for (int mr : q.member_regs) {
+        const auto ren_it = dst_out->sideband.reg_renumber.find(mr);
+        const auto cc_it = dst_out->sideband.reg_n_calls_crossed.find(mr);
+        if (ren_it != dst_out->sideband.reg_renumber.end() && ren_it->second >= 0 &&
+            call_used.TestBit(ren_it->second) &&
+            cc_it != dst_out->sideband.reg_n_calls_crossed.end() && cc_it->second > 0) {
+          bump_p = mr;
+          break;
+        }
+      }
+      if (bump_p >= 0) {
+        const int deficit = min_qty_refs - q.n_refs;
+        dst_out->sideband.reg_n_refs[bump_p] += deficit;
+        q.n_refs += deficit;
+      }
+    }
   }
   return st.model;
 }

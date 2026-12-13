@@ -2,6 +2,7 @@
 #define LIFTER_PASS04_GREG_RELOAD_H_
 
 #include "core/rtl_cfg.h"
+#include "lifter/invert_global_alloc.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -23,8 +24,9 @@ namespace rom_nom_nom::lifter {
 // `greg_cfg_x` is empty or contains invalid / malformed RTL patterns or CFG
 // edges.
 RtlControlFlowGraph InvertPass04GregReload(const RtlControlFlowGraph& greg_cfg_x,
-                                           const CompilationProfile& profile = {
-                                               .optimize_level = 2, .c_flags = {"-O2"}});
+                                           const CompilationProfile& profile = {.optimize_level = 2,
+                                                                                .c_flags = {"-O2"}},
+                                           GlobalAllocReplayReport* replay_report = nullptr);
 
 inline RtlControlFlowGraph InvertGregReload(const RtlControlFlowGraph& greg_cfg_x,
                                             const CompilationProfile& profile = {
