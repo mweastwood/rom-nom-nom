@@ -119,6 +119,22 @@ ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
                                                  const MipsTargetConfig& mips_cfg,
                                                  const HardRegSet& scratch_hard_regs);
 
+// Builds a `ParsedGlobalAllocCfg` directly from already-parsed `live_blocks`
+// (when `out` and `liveness_cfg` share identical block instructions, avoiding
+// redundant `ParsePatternAndNotes` string parsing inside `InvertAlterReg`).
+ParsedGlobalAllocCfg BuildParsedGlobalAllocCfgFromPreParsed(
+    const RtlControlFlowGraph& liveness_cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& live_blocks,
+    const std::vector<std::vector<uint8_t>>& live_valid, const MipsTargetConfig& mips_cfg,
+    const HardRegSet& scratch_hard_regs);
+
+// Recomputes `regs_ever_live` and `non_move_read_pseudo_groups` on an already-
+// parsed `ParsedGlobalAllocCfg` after in-place AST mutations that preserve CFG
+// reachability.
+void RecomputeParsedGlobalAllocCfgSummaries(const MipsTargetConfig& mips_cfg,
+                                            const HardRegSet& scratch_hard_regs,
+                                            ParsedGlobalAllocCfg* parsed_cfg);
+
 // Simulates GCC 2.7.2 `global.c:834-886` (`prune_preferences`) +
 // `global.c:904-1195` (`find_reg`, scanning hard registers in natural MIPS
 // order `0 .. 67` because `REG_ALLOC_ORDER` is undefined on MIPS at

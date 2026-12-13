@@ -389,7 +389,9 @@ long long reg_dead_bt_probe(const struct Atom* in_atoms, struct Atom* out_atoms,
   const PipelineSolver solver =
       MakeStages0To6PipelineSolver(trace.stage0_input.profile, RtlPassKind::kCombine);
   const PipelineSearchResult solved = solver.SolveFromStage0(trace.stage0_input);
-  ASSERT_TRUE(solved.ok) << solved.last_conflict.reason;
+  ASSERT_TRUE(solved.ok) << solved.last_conflict.reason << " (bt=" << solved.stats.backtracks
+                         << " evals=" << solved.stats.stage_evals
+                         << " budget=" << solved.stats.budget_exhausted << ")";
   EXPECT_GT(solved.stats.backtracks, 0u);
   ASSERT_TRUE(solved.stage_cfgs.contains(PipelineStage::kStage0FinalAndGas));
   ASSERT_TRUE(solved.stage_cfgs.contains(PipelineStage::kStage6Sched1PreAlloc));
@@ -440,7 +442,9 @@ int volatile_stage0_bt_probe(volatile int* mmio, int mask, int scale) {
   const PipelineSolver solver =
       MakeStages0To6PipelineSolver(trace.stage0_input.profile, RtlPassKind::kCombine);
   const PipelineSearchResult solved = solver.SolveFromStage0(trace.stage0_input);
-  ASSERT_TRUE(solved.ok) << solved.last_conflict.reason;
+  ASSERT_TRUE(solved.ok) << solved.last_conflict.reason << " (bt=" << solved.stats.backtracks
+                         << " evals=" << solved.stats.stage_evals
+                         << " budget=" << solved.stats.budget_exhausted << ")";
   EXPECT_GT(solved.stats.backtracks, 0u);
   ASSERT_TRUE(solved.stage_cfgs.contains(PipelineStage::kStage0FinalAndGas));
   EXPECT_NE(solved.stage_cfgs.at(PipelineStage::kStage0FinalAndGas).FormatSummary().find("mem/v:"),
@@ -489,6 +493,59 @@ int volatile_reg_equiv_delay_slot_probe(volatile int* mmio, int cmd, int mask) {
   const gcc_harness::RightInverseResult equiv_replay = verifier.VerifySuffixRightInverse(
       RtlPassKind::kCombine, equiv_trace.stage0_input, equiv_solved.final_cfg);
   EXPECT_TRUE(equiv_replay.matches) << equiv_replay.diff_detail;
+}
+
+TEST_F(Stages0To6PipelineTest, Stage3MemoPreservesChoicePointsAfterSuppressedBlockProbe) {
+  // Post-`sched2` entry block with a displaced entry-argument copy (`t1 = a0`)
+  // inside a load-delay shadow (`lw t0, 0(a1)`), so multiple pre-`sched2`
+  // orders replay identically under `kSched2` and emit
+  // `stage3_sched2_preimage_b0`. Calling Stage 3 first with
+  // `suppress_choice_blocks = {0}` and then with `suppress_choice_blocks = {}`
+  // on the exact same input must NOT let the inner `Stage3StepMemoEntry` return
+  // the suppressed call's empty `choice_points`.
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  RtlControlFlowGraph sched2_cfg;
+  sched2_cfg.pass = RtlPassKind::kSched2;
+  sched2_cfg.sideband.is_leaf_function = true;
+  sched2_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.AddPatternOnly(
+      "(set (reg:SI 8 t0) (mem:SI (reg:SI 5 a1))) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+  b0.AddPatternOnly("(set (reg:SI 9 t1) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+  b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (const_int 3)))");
+  b0.AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1))) "
+      "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 9 t1) (nil)))");
+  b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  b0.SyncRtlInsnsFromInstructions();
+  sched2_cfg.rpo_blocks = {std::move(b0)};
+
+  auto find_b0_preimage_choice = [](const StageStepOutput& step) -> const ChoicePoint* {
+    for (const ChoicePoint& cp : step.choice_points) {
+      if (cp.debug_label == "stage3_sched2_preimage_b0") {
+        return &cp;
+      }
+    }
+    return nullptr;
+  };
+
+  StageGuidance suppressed;
+  suppressed.suppress_choice_blocks.insert(0);
+  const StageStepOutput step_suppressed =
+      EvaluateStages0To6Stage3Step(sched2_cfg, prof, {}, /*verify_sched_replay=*/false,
+                                   /*emit_stage3_choices=*/true, suppressed);
+  ASSERT_TRUE(step_suppressed.ok) << step_suppressed.conflict.reason;
+  EXPECT_EQ(find_b0_preimage_choice(step_suppressed), nullptr);
+
+  const StageStepOutput step_unsuppressed =
+      EvaluateStages0To6Stage3Step(sched2_cfg, prof, {}, /*verify_sched_replay=*/false,
+                                   /*emit_stage3_choices=*/true, StageGuidance{});
+  ASSERT_TRUE(step_unsuppressed.ok) << step_unsuppressed.conflict.reason;
+  const ChoicePoint* b0_cp = find_b0_preimage_choice(step_unsuppressed);
+  ASSERT_NE(b0_cp, nullptr);
+  EXPECT_GT(b0_cp->num_alternatives, 1u);
 }
 
 }  // namespace

@@ -1299,11 +1299,65 @@ ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
   }
 
   parsed_cfg.reachable_blocks = ComputeReachableBlocksForGlobalAlloc(liveness_cfg, parsed_cfg);
+  RecomputeParsedGlobalAllocCfgSummaries(mips_cfg, scratch_hard_regs, &parsed_cfg);
+  return parsed_cfg;
+}
+
+ParsedGlobalAllocCfg BuildParsedGlobalAllocCfgFromPreParsed(
+    const RtlControlFlowGraph& liveness_cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& live_blocks,
+    const std::vector<std::vector<uint8_t>>& live_valid, const MipsTargetConfig& mips_cfg,
+    const HardRegSet& scratch_hard_regs) {
+  ParsedGlobalAllocCfg parsed_cfg;
+  const size_t num_blocks = liveness_cfg.rpo_blocks.size();
+  parsed_cfg.blocks.resize(num_blocks);
+
   for (size_t b = 0; b < num_blocks; ++b) {
-    if (b < parsed_cfg.reachable_blocks.size() && !parsed_cfg.reachable_blocks[b]) {
+    ParsedGlobalAllocCfg::BlockInsns& pblk = parsed_cfg.blocks[b];
+    const RtlBasicBlock& live_blk = liveness_cfg.rpo_blocks[b];
+    const size_t n = live_blk.instructions.size();
+    const bool use_pre = (b < live_blocks.size() && live_blocks[b].size() == n);
+    const bool has_valid = (b < live_valid.size() && live_valid[b].size() == n);
+    pblk.live_insns.resize(n);
+    pblk.live_valid.assign(n, false);
+    pblk.out_insns.resize(n);
+    pblk.out_valid.assign(n, false);
+    for (size_t i = 0; i < n; ++i) {
+      if (use_pre) {
+        if (has_valid && !live_valid[b][i]) {
+          continue;
+        }
+        pblk.live_insns[i] = live_blocks[b][i];
+        pblk.live_valid[i] = true;
+        pblk.out_insns[i] = live_blocks[b][i];
+        pblk.out_valid[i] = true;
+      } else {
+        auto pn = ParsePatternAndNotes(live_blk.instructions[i]);
+        if (!pn.ok()) continue;
+        pblk.live_insns[i] = *pn;
+        pblk.live_valid[i] = true;
+        pblk.out_insns[i] = std::move(*pn);
+        pblk.out_valid[i] = true;
+      }
+    }
+  }
+
+  parsed_cfg.reachable_blocks = ComputeReachableBlocksForGlobalAlloc(liveness_cfg, parsed_cfg);
+  RecomputeParsedGlobalAllocCfgSummaries(mips_cfg, scratch_hard_regs, &parsed_cfg);
+  return parsed_cfg;
+}
+
+void RecomputeParsedGlobalAllocCfgSummaries(const MipsTargetConfig& mips_cfg,
+                                            const HardRegSet& scratch_hard_regs,
+                                            ParsedGlobalAllocCfg* parsed_cfg) {
+  parsed_cfg->regs_ever_live.Clear();
+  parsed_cfg->non_move_read_pseudo_groups.clear();
+  const size_t num_blocks = parsed_cfg->blocks.size();
+  for (size_t b = 0; b < num_blocks; ++b) {
+    if (b < parsed_cfg->reachable_blocks.size() && !parsed_cfg->reachable_blocks[b]) {
       continue;
     }
-    const ParsedGlobalAllocCfg::BlockInsns& pblk = parsed_cfg.blocks[b];
+    const ParsedGlobalAllocCfg::BlockInsns& pblk = parsed_cfg->blocks[b];
     for (size_t i = 0; i < pblk.live_insns.size(); ++i) {
       if (!pblk.live_valid[i]) continue;
       const RtlPatternAndNotes& pn = pblk.live_insns[i];
@@ -1324,7 +1378,7 @@ ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
           const int nregs = HardRegnoNregs(r0, {e.mode, e.raw_mode}, mips_cfg);
           for (int k = r0; k < r0 + nregs && k < kFirstPseudoRegister; ++k) {
             if (!scratch_hard_regs.TestBit(k)) {
-              parsed_cfg.regs_ever_live.SetBit(k);
+              parsed_cfg->regs_ever_live.SetBit(k);
             }
           }
         });
@@ -1378,14 +1432,13 @@ ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
           };
           collect_reads(collect_reads, pn.pattern, false);
           if (!read_pseudos.empty()) {
-            parsed_cfg.non_move_read_pseudo_groups.emplace_back(read_pseudos.begin(),
-                                                                read_pseudos.end());
+            parsed_cfg->non_move_read_pseudo_groups.emplace_back(read_pseudos.begin(),
+                                                                 read_pseudos.end());
           }
         }
       }
     }
   }
-  return parsed_cfg;
 }
 
 SimResult SimulateGlobalAlloc(const GlobalAllocModel& m, const std::vector<int>& order,

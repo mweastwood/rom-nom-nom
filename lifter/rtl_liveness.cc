@@ -1330,6 +1330,7 @@ void ApplyLocalAllocUpdateEquivLiveLength(
 }
 
 void ParseRtlLivenessBlocks(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
+                            const std::vector<std::vector<RtlPatternAndNotes>>* pre_parsed_blocks,
                             std::vector<std::vector<ParsedInsnSlot>>* block_slots,
                             int* max_seen_regno) {
   const size_t n_blocks = cfg->rpo_blocks.size();
@@ -1340,13 +1341,33 @@ void ParseRtlLivenessBlocks(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
     if (blk.rtl_insns.size() != blk.instructions.size()) {
       blk.SyncRtlInsnsFromInstructions();
     }
+    const bool use_pre = (pre_parsed_blocks != nullptr && b < pre_parsed_blocks->size() &&
+                          (*pre_parsed_blocks)[b].size() == blk.instructions.size());
     (*block_slots)[b].resize(blk.instructions.size());
     for (size_t i = 0; i < blk.instructions.size(); ++i) {
       ParsedInsnSlot& slot = (*block_slots)[b][i];
-      if (auto lk = ParseRtlLoopNoteKind(blk.instructions[i]); lk.has_value()) {
+      std::optional<RtlLoopNoteKind> lk;
+      if (use_pre) {
+        const RtlPatternAndNotes& pre_pn = (*pre_parsed_blocks)[b][i];
+        if (i < blk.rtl_insns.size() && blk.rtl_insns[i].loop_note_kind.has_value()) {
+          lk = blk.rtl_insns[i].loop_note_kind;
+        } else if (pre_pn.pattern.op == RtlOp::kNote) {
+          if (!pre_pn.pattern.str_val.empty()) {
+            lk = ParseRtlLoopNoteKind(pre_pn.pattern.str_val);
+          } else if (!pre_pn.pattern.generic_items.empty()) {
+            lk = ParseRtlLoopNoteKind(pre_pn.pattern.generic_items[0].text);
+          }
+        }
+      } else {
+        lk = ParseRtlLoopNoteKind(blk.instructions[i]);
+      }
+      if (lk.has_value()) {
         slot.valid = true;
         slot.is_note = true;
         slot.loop_note = lk;
+        if (use_pre) {
+          slot.top_pn = (*pre_parsed_blocks)[b][i];
+        }
         if (*lk == RtlLoopNoteKind::kLoopBeg) {
           ++running_loop_depth;
         } else if (*lk == RtlLoopNoteKind::kLoopEnd) {
@@ -1356,13 +1377,23 @@ void ParseRtlLivenessBlocks(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
         continue;
       }
 
-      auto pn = ParsePatternAndNotes(blk.instructions[i]);
-      if (!pn.ok()) {
-        continue;
+      if (use_pre) {
+        const RtlPatternAndNotes& pre_pn = (*pre_parsed_blocks)[b][i];
+        if (pre_pn.pattern.op == RtlOp::kUnknown) {
+          continue;
+        }
+        slot.valid = true;
+        slot.forward_loop_depth = running_loop_depth;
+        slot.top_pn = pre_pn;
+      } else {
+        auto pn = ParsePatternAndNotes(blk.instructions[i]);
+        if (!pn.ok()) {
+          continue;
+        }
+        slot.valid = true;
+        slot.forward_loop_depth = running_loop_depth;
+        slot.top_pn = std::move(*pn);
       }
-      slot.valid = true;
-      slot.forward_loop_depth = running_loop_depth;
-      slot.top_pn = std::move(*pn);
       if (slot.top_pn.pattern.op == RtlOp::kNote) {
         slot.is_note = true;
         continue;
@@ -1455,7 +1486,9 @@ void RunStupidLifeAnalysis(RtlControlFlowGraph* cfg, const RtlLivenessOptions& o
           const size_t prev_s = slot.slot_pn.reg_notes.size();
           StripLivenessNotes(&slot.head_pn.reg_notes);
           StripLivenessNotes(&slot.slot_pn.reg_notes);
-          if (slot.head_pn.reg_notes.size() != prev_h || slot.slot_pn.reg_notes.size() != prev_s) {
+          if (!options.skip_instruction_string_formatting &&
+              (slot.head_pn.reg_notes.size() != prev_h ||
+               slot.slot_pn.reg_notes.size() != prev_s)) {
             cfg->rpo_blocks[b].instructions[i] =
                 RtlExpr::MakeSequence(
                     {
@@ -1470,7 +1503,8 @@ void RunStupidLifeAnalysis(RtlControlFlowGraph* cfg, const RtlLivenessOptions& o
         } else if (!slot.is_call) {
           const size_t prev_n = slot.top_pn.reg_notes.size();
           StripLivenessNotes(&slot.top_pn.reg_notes);
-          if (slot.top_pn.reg_notes.size() != prev_n) {
+          if (!options.skip_instruction_string_formatting &&
+              slot.top_pn.reg_notes.size() != prev_n) {
             cfg->rpo_blocks[b].instructions[i] = slot.top_pn.ToGccPrintRtlString();
             block_mutated = true;
           }
@@ -1891,8 +1925,48 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
   const size_t n_blocks = cfg->rpo_blocks.size();
   std::vector<std::vector<ParsedInsnSlot>> block_slots;
   int max_seen_regno = kMipsFirstPseudoRegister - 1;
-  ParseRtlLivenessBlocks(cfg, gp64, fp64, &block_slots, &max_seen_regno);
+  ParseRtlLivenessBlocks(cfg, gp64, fp64, options.pre_parsed_blocks, &block_slots, &max_seen_regno);
   SyncAndReconstructCallFusage(cfg, profile, gp64, fp64, &block_slots, &max_seen_regno);
+  auto export_parsed_blocks = [&]() {
+    if (options.out_parsed_blocks == nullptr && options.out_parsed_valid == nullptr) {
+      return;
+    }
+    if (options.out_parsed_blocks != nullptr) {
+      options.out_parsed_blocks->assign(n_blocks, {});
+    }
+    if (options.out_parsed_valid != nullptr) {
+      options.out_parsed_valid->assign(n_blocks, {});
+    }
+    for (size_t b = 0; b < n_blocks; ++b) {
+      const size_t m = block_slots[b].size();
+      if (options.out_parsed_blocks != nullptr) {
+        (*options.out_parsed_blocks)[b].reserve(m);
+      }
+      if (options.out_parsed_valid != nullptr) {
+        (*options.out_parsed_valid)[b].reserve(m);
+      }
+      for (size_t i = 0; i < m; ++i) {
+        ParsedInsnSlot& slot = block_slots[b][i];
+        if (options.out_parsed_valid != nullptr) {
+          (*options.out_parsed_valid)[b].push_back(slot.valid ? 1 : 0);
+        }
+        if (options.out_parsed_blocks != nullptr) {
+          if (slot.valid) {
+            if (slot.top_pn.pattern.op == RtlOp::kUnknown && slot.loop_note.has_value() &&
+                i < cfg->rpo_blocks[b].instructions.size()) {
+              auto reparsed = ParsePatternAndNotes(cfg->rpo_blocks[b].instructions[i]);
+              (*options.out_parsed_blocks)[b].push_back(reparsed.ok() ? std::move(*reparsed)
+                                                                      : RtlPatternAndNotes{});
+            } else {
+              (*options.out_parsed_blocks)[b].push_back(std::move(slot.top_pn));
+            }
+          } else {
+            (*options.out_parsed_blocks)[b].push_back(RtlPatternAndNotes{});
+          }
+        }
+      }
+    }
+  };
 
   // Mirrors `reorg.c:3156-3222` (`current_function_epilogue_delay_list`): only
   // post-`reorg` `.12.dbr` CFGs (`reload_completed == true && cfg->pass == kDbr`)
@@ -1916,6 +1990,7 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
   if (parsed_flags.opt_level == 0) {
     RunStupidLifeAnalysis(cfg, options, nregs, gp64, &block_slots);
     RestorePhantomPseudos(saved_phantoms, cfg);
+    export_parsed_blocks();
     return;
   }
 
@@ -2151,7 +2226,8 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     for (size_t i = block_slots[b].size(); i > 0; --i) {
       ParsedInsnSlot& slot = block_slots[b][i - 1];
       propagate_slot_backward(b, i - 1, &slot, /*final_pass=*/true, &cur, &maxlive);
-      if (options.update_reg_notes && slot.valid && !slot.is_note) {
+      if (options.update_reg_notes && !options.skip_instruction_string_formatting && slot.valid &&
+          !slot.is_note) {
         std::string formatted;
         if (slot.is_sequence) {
           RtlPatternAndNotes seq_head_pn = slot.head_pn;
@@ -2218,10 +2294,13 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
   }
 
   RestorePhantomPseudos(saved_phantoms, cfg);
+  export_parsed_blocks();
 }
 
-bool CanonicalizeInsnLivenessNoteOrder(RtlPatternAndNotes* pn, bool sched_note_order, bool gp64,
-                                       bool fp64, bool reload_completed) {
+bool CanonicalizeInsnLivenessNoteOrderWithSpillMap(
+    RtlPatternAndNotes* pn, bool sched_note_order, bool gp64, bool fp64, bool reload_completed,
+    const absl::btree_map<std::string, int>* mem_dead_to_scr_reg,
+    const absl::btree_map<int, int>* reg_dead_to_scr_reg) {
   if (pn == nullptr || pn->reg_notes.empty()) {
     return false;
   }
@@ -2302,6 +2381,43 @@ bool CanonicalizeInsnLivenessNoteOrder(RtlPatternAndNotes* pn, bool sched_note_o
           }
           reordered_dead.insert(reordered_dead.begin(), existing_dead[k]);
           return;
+        }
+      }
+      if (mem_dead_to_scr_reg != nullptr && regno < kMipsFirstPseudoRegister) {
+        for (size_t k = 0; k < existing_dead.size(); ++k) {
+          if (dead_matched[k] || !existing_dead[k].datum.IsMem()) {
+            continue;
+          }
+          const auto it = mem_dead_to_scr_reg->find(existing_dead[k].datum.ToSexprString());
+          if (it != mem_dead_to_scr_reg->end() && it->second == regno) {
+            dead_matched[k] = true;
+            for (int j = 0; j < span; ++j) {
+              attached_regnos.insert(regno + j);
+            }
+            reordered_dead.insert(reordered_dead.begin(), existing_dead[k]);
+            return;
+          }
+        }
+      }
+      if (reg_dead_to_scr_reg != nullptr && regno < kMipsFirstPseudoRegister) {
+        for (size_t k = 0; k < existing_dead.size(); ++k) {
+          if (dead_matched[k] || !existing_dead[k].datum.IsHardReg() ||
+              existing_dead[k].datum.IsArgPointerReg()) {
+            continue;
+          }
+          const int dead_r = existing_dead[k].datum.RegNo();
+          if (pn->pattern.ContainsReg(dead_r)) {
+            continue;
+          }
+          const auto it = reg_dead_to_scr_reg->find(dead_r);
+          if (it != reg_dead_to_scr_reg->end() && it->second == regno) {
+            dead_matched[k] = true;
+            for (int j = 0; j < span; ++j) {
+              attached_regnos.insert(regno + j);
+            }
+            reordered_dead.insert(reordered_dead.begin(), existing_dead[k]);
+            return;
+          }
         }
       }
       if (regno < kMipsFirstPseudoRegister && span > 1) {
@@ -2575,6 +2691,92 @@ bool CanonicalizeInsnLivenessNoteOrder(RtlPatternAndNotes* pn, bool sched_note_o
   return true;
 }
 
+bool CanonicalizeInsnLivenessNoteOrder(RtlPatternAndNotes* pn, bool sched_note_order, bool gp64,
+                                       bool fp64, bool reload_completed) {
+  return CanonicalizeInsnLivenessNoteOrderWithSpillMap(pn, sched_note_order, gp64, fp64,
+                                                       reload_completed, nullptr, nullptr);
+}
+
+void UpdateBlockSpillMemToScrMap(const RtlExpr& pat, bool gp64, bool fp64,
+                                 absl::btree_map<std::string, int>* mem_to_scr,
+                                 absl::btree_map<int, int>* reg_to_scr) {
+  auto contains_call = [](const RtlExpr& expr) {
+    bool found = false;
+    expr.Visit([&](const RtlExpr& n) {
+      if (n.op == RtlOp::kCall || n.op == RtlOp::kCallInsn) found = true;
+    });
+    return found;
+  };
+  if (contains_call(pat)) {
+    mem_to_scr->clear();
+    reg_to_scr->clear();
+    return;
+  }
+  absl::btree_set<int> written_regs;
+  auto collect_def = [&](const RtlExpr& stmt) {
+    if ((stmt.op != RtlOp::kSet && stmt.op != RtlOp::kClobber) || stmt.children.empty()) return;
+    const RtlExpr* d = &stmt.children[0];
+    while (d->IsSubreg() || d->op == RtlOp::kStrictLowPart || d->op == RtlOp::kZeroExtract ||
+           d->op == RtlOp::kSignExtract) {
+      if (d->children.empty()) return;
+      d = &d->children[0];
+    }
+    if (d->IsHardReg() && !d->IsArgPointerReg()) {
+      const int nr = std::max(1, MipsHardRegNregs(d->RegNo(), d->mode, gp64, fp64));
+      for (int w = 0; w < nr; ++w) written_regs.insert(d->RegNo() + w);
+    }
+  };
+  if (pat.IsParallel()) {
+    for (const RtlExpr& ch : pat.children) collect_def(ch);
+  } else {
+    collect_def(pat);
+  }
+  // Propagate reload-override copy `(set (reg:M dst) (reg:M src))` before invalidating `dst`.
+  std::vector<std::pair<std::string, int>> copy_updates;
+  const bool is_reg_copy = pat.IsSet() && pat.children.size() == 2 && pat.SetDest().IsHardReg() &&
+                           !pat.SetDest().IsArgPointerReg() && pat.SetSrc().IsHardReg() &&
+                           !pat.SetSrc().IsArgPointerReg() &&
+                           pat.SetDest().RegNo() != pat.SetSrc().RegNo();
+  if (is_reg_copy) {
+    const int src_r = pat.SetSrc().RegNo();
+    const int dst_r = pat.SetDest().RegNo();
+    for (const auto& [mkey, scr_r] : *mem_to_scr) {
+      if (scr_r == src_r) {
+        copy_updates.emplace_back(mkey, dst_r);
+      }
+    }
+  }
+  for (auto it = mem_to_scr->begin(); it != mem_to_scr->end();) {
+    if (written_regs.contains(it->second)) {
+      it = mem_to_scr->erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = reg_to_scr->begin(); it != reg_to_scr->end();) {
+    if (written_regs.contains(it->first) || written_regs.contains(it->second)) {
+      it = reg_to_scr->erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& [mkey, dst_r] : copy_updates) {
+    (*mem_to_scr)[mkey] = dst_r;
+  }
+  if (is_reg_copy && pat.SetDest().mode == pat.SetSrc().mode) {
+    (*reg_to_scr)[pat.SetSrc().RegNo()] = pat.SetDest().RegNo();
+  }
+  if (pat.IsSet() && pat.children.size() == 2) {
+    if (pat.SetDest().IsHardReg() && !pat.SetDest().IsArgPointerReg() &&
+        pat.SetSrc().op == RtlOp::kMem) {
+      (*mem_to_scr)[pat.SetSrc().ToSexprString()] = pat.SetDest().RegNo();
+    } else if (pat.SetDest().op == RtlOp::kMem && pat.SetSrc().IsHardReg() &&
+               !pat.SetSrc().IsArgPointerReg()) {
+      (*mem_to_scr)[pat.SetDest().ToSexprString()] = pat.SetSrc().RegNo();
+    }
+  }
+}
+
 void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, bool sched_note_order, bool gp64,
                                       bool fp64, bool reload_completed) {
   if (cfg == nullptr) {
@@ -2582,6 +2784,12 @@ void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, bool sched_note_
   }
   for (RtlBasicBlock& blk : cfg->rpo_blocks) {
     bool block_changed = false;
+    absl::btree_map<std::string, int> mem_dead_to_scr;
+    absl::btree_map<int, int> reg_dead_to_scr;
+    const absl::btree_map<std::string, int>* mem_map_ptr =
+        (sched_note_order && reload_completed) ? &mem_dead_to_scr : nullptr;
+    const absl::btree_map<int, int>* reg_map_ptr =
+        (sched_note_order && reload_completed) ? &reg_dead_to_scr : nullptr;
     std::vector<std::optional<std::vector<RtlExpr>>> saved_fusage(blk.instructions.size());
     for (size_t i = 0; i < blk.instructions.size(); ++i) {
       if (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage) {
@@ -2601,10 +2809,16 @@ void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, bool sched_note_
         if (h.ok() && s.ok()) {
           const RtlExpr h_wrap = parsed->pattern.children[0];
           const RtlExpr s_wrap = parsed->pattern.children[1];
-          const bool ch_h = CanonicalizeInsnLivenessNoteOrder(&(*h), sched_note_order, gp64, fp64,
-                                                              reload_completed);
-          const bool ch_s = CanonicalizeInsnLivenessNoteOrder(&(*s), sched_note_order, gp64, fp64,
-                                                              reload_completed);
+          const bool ch_h = CanonicalizeInsnLivenessNoteOrderWithSpillMap(
+              &(*h), sched_note_order, gp64, fp64, reload_completed, mem_map_ptr, reg_map_ptr);
+          if (mem_map_ptr != nullptr) {
+            UpdateBlockSpillMemToScrMap(h->pattern, gp64, fp64, &mem_dead_to_scr, &reg_dead_to_scr);
+          }
+          const bool ch_s = CanonicalizeInsnLivenessNoteOrderWithSpillMap(
+              &(*s), sched_note_order, gp64, fp64, reload_completed, mem_map_ptr, reg_map_ptr);
+          if (mem_map_ptr != nullptr) {
+            UpdateBlockSpillMemToScrMap(s->pattern, gp64, fp64, &mem_dead_to_scr, &reg_dead_to_scr);
+          }
           if (ch_h || ch_s) {
             if (h_wrap.op == RtlOp::kCallInsn) {
               h->reg_notes.clear();
@@ -2622,11 +2836,16 @@ void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, bool sched_note_
         }
         continue;
       }
-      if (CanonicalizeInsnLivenessNoteOrder(&(*parsed), sched_note_order, gp64, fp64,
-                                            reload_completed)) {
+      if (CanonicalizeInsnLivenessNoteOrderWithSpillMap(&(*parsed), sched_note_order, gp64, fp64,
+                                                        reload_completed, mem_map_ptr,
+                                                        reg_map_ptr)) {
         blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
             parsed->pattern, parsed->reg_notes, parsed->bracketed_notes, /*call_fusage=*/{});
         block_changed = true;
+      }
+      if (mem_map_ptr != nullptr) {
+        UpdateBlockSpillMemToScrMap(parsed->pattern, gp64, fp64, &mem_dead_to_scr,
+                                    &reg_dead_to_scr);
       }
     }
     if (block_changed) {

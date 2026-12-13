@@ -21,6 +21,7 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
+#include "lifter/cumulative_lift_chain.h"
 #include "lifter/invert_alter_reg.h"
 #include "lifter/pass00_final_and_gas.h"
 #include "lifter/pass01_dbr_schedule.h"
@@ -2934,17 +2935,14 @@ TEST_P(InvertReloadCorpusTest, All4172CasesSatisfyBoundaryAndFreshPreReloadRight
   }
   EXPECT_TRUE(found_reload) << "Missing kReload snapshot for " << tc.test_name;
 
-  // 2. Fresh cumulative composition (`Pass00 -> Pass01 -> Pass02 -> Pass03 ->
-  //    InvertAlterReg -> InvertReload`) and fresh-context forward replay to
+  // 2. Fresh cumulative composition (`Stages 0..3` via `LiftCumulativeChain` ->
+  //    `InvertAlterReg` -> `InvertReload`) and fresh-context forward replay to
   //    bit-exact `.text` machine words, relocations, jump tables, and constant pools.
-  const CompilationProfile effective_profile = EffectiveStage0Profile(trace.stage0_input);
-  const RtlControlFlowGraph y0 = InvertFinalAndGasFunction(trace.stage0_input);
-  ASSERT_FALSE(y0.rpo_blocks.empty()) << "Empty Pass00 CFG on " << tc.test_name;
-  const RtlControlFlowGraph y1 = InvertPass01DbrSchedule(y0, effective_profile);
-  ASSERT_FALSE(y1.rpo_blocks.empty()) << "Empty Pass01 CFG on " << tc.test_name;
-  const RtlControlFlowGraph y2 = InvertPass02Jump2CrossJump(y1, effective_profile);
-  ASSERT_FALSE(y2.rpo_blocks.empty()) << "Empty Pass02 CFG on " << tc.test_name;
-  const RtlControlFlowGraph fresh_greg = InvertPass03Sched2PostReload(y2, effective_profile);
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kLreg);
+  ASSERT_TRUE(chain.stages.contains(RtlPassKind::kGreg))
+      << "Empty Pass03 .09.greg CFG on " << tc.test_name;
+  const CompilationProfile& effective_profile = chain.effective_profile;
+  const RtlControlFlowGraph& fresh_greg = chain.stages.at(RtlPassKind::kGreg);
   ASSERT_FALSE(fresh_greg.rpo_blocks.empty()) << "Empty Pass03 .09.greg CFG on " << tc.test_name;
 
   const RtlControlFlowGraph lifted_pre_alter = InvertAlterReg(fresh_greg, effective_profile, 72);
@@ -8378,8 +8376,9 @@ TEST_F(InvertReloadTest,
   const CompilationProfile o1_r4000{.optimize_level = 1,
                                     .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-O2"}};
 
-  // Positive (`-O2`, `REG_UNUSED` present): `AlignReconstructedEquivDefsForSched1`
-  // shifts hoisted `reconst_load` past `div1` into its exact `kSched1` slot.
+  // Positive 1 (`-O2`, `REG_UNUSED` present): `AlignReconstructedEquivDefsForSched1`
+  // normalizes `REG_UNUSED` MD clobbers to `(scratch:SI)` and shifts hoisted
+  // `reconst_load` past `div1` into its exact `kSched1` slot.
   {
     const auto pos = run_case(o2_r4000, /*with_reg_unused=*/true);
     ASSERT_TRUE(pos.ok()) << pos.status();
@@ -8389,19 +8388,23 @@ TEST_F(InvertReloadTest,
     ASSERT_GE(d1, 0) << pos->FormatSummary();
     EXPECT_GT(re, d1) << pos->FormatSummary();
   }
-  // Negative 1 (`-O2`, `REG_UNUSED` absent): without `REG_UNUSED`, hard-reg MD
-  // `kOutput` inflates `prio(store_q2)` (`73 > 71`), so `reconst_load` stays
-  // unmoved at `B0[0]` ahead of `div1`.
+  // Positive 2 (`-O2`, `REG_UNUSED` absent, partial-progress alignment): even
+  // when a later unrelated `store_q2`/`store_f` `kSched1` conflict remains
+  // (because hard-reg MD `kOutput` inflates `prio(store_q2)` without
+  // `REG_UNUSED`), `AlignReconstructedEquivDefsForSched1` still advances
+  // `reconst_load` into its `kSched1` slot (`re > d1`) because doing so
+  // strictly reduces `kSched1` displacement without regressing the first
+  // conflict, leaving downstream Stage 3 guidance focused on real insns.
   {
-    const auto neg_no_unused = run_case(o2_r4000, /*with_reg_unused=*/false);
-    ASSERT_TRUE(neg_no_unused.ok()) << neg_no_unused.status();
+    const auto partial = run_case(o2_r4000, /*with_reg_unused=*/false);
+    ASSERT_TRUE(partial.ok()) << partial.status();
     int re = -1, d1 = -1;
-    find_positions(*neg_no_unused, &re, &d1);
-    ASSERT_GE(re, 0) << neg_no_unused->FormatSummary();
-    ASSERT_GE(d1, 0) << neg_no_unused->FormatSummary();
-    EXPECT_LT(re, d1) << neg_no_unused->FormatSummary();
+    find_positions(*partial, &re, &d1);
+    ASSERT_GE(re, 0) << partial->FormatSummary();
+    ASSERT_GE(d1, 0) << partial->FormatSummary();
+    EXPECT_GT(re, d1) << partial->FormatSummary();
   }
-  // Negative 2 (`-O1`, `REG_UNUSED` present): `!RunsSched1()`, so `reconst_load`
+  // Negative (`-O1`, `REG_UNUSED` present): `!RunsSched1()`, so `reconst_load`
   // stays unmoved at `B0[0]` ahead of `div1`.
   {
     const auto neg_o1 = run_case(o1_r4000, /*with_reg_unused=*/true);
@@ -8412,6 +8415,50 @@ TEST_F(InvertReloadTest,
     ASSERT_GE(d1, 0) << neg_o1->FormatSummary();
     EXPECT_LT(re, d1) << neg_o1->FormatSummary();
   }
+}
+
+TEST_F(InvertReloadTest, InsertReconstructedEntryBlockEquivDefsPreservesHardRegEntryArgCopy) {
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips1", "-funsigned-char"}};
+  auto run_case = [&](bool leading_is_entry_arg_copy) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_size_bytes = 0;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.max_regno = 72;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly(leading_is_entry_arg_copy ? "(set (reg:SI 16 s0) (reg:SI 4 a0))"
+                                                : "(set (reg:SI 16 s0) (reg:SI 8 t0))");
+    b0.AddPatternOnly("(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 12 t4)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return InvertReload(cfg, o1_prof);
+  };
+
+  auto find_equiv_idx = [](const RtlControlFlowGraph& cfg) {
+    const auto& insns = cfg.rpo_blocks[0].instructions;
+    for (int i = 0; i < static_cast<int>(insns.size()); ++i) {
+      if (insns[i].find("REG_EQUIV (mem:SI") != std::string::npos) return i;
+    }
+    return -1;
+  };
+
+  // Positive: hard-reg entry-arg copy `(set (reg:SI 16 s0) (reg:SI 4 a0))`
+  // remains at `B0[0]` ahead of the reconstructed `REG_EQUIV` stack-arg def.
+  const auto pos = run_case(/*leading_is_entry_arg_copy=*/true);
+  ASSERT_TRUE(pos.ok()) << pos.status();
+  EXPECT_EQ(find_equiv_idx(*pos), 1) << pos->FormatSummary();
+
+  // Negative: non-arg copy `(set (reg:SI 16 s0) (reg:SI 8 t0))` is not a
+  // leading ABI parameter copy, so the reconstructed `REG_EQUIV` def inserts
+  // ahead of it at `B0[0]`.
+  const auto neg = run_case(/*leading_is_entry_arg_copy=*/false);
+  ASSERT_TRUE(neg.ok()) << neg.status();
+  EXPECT_EQ(find_equiv_idx(*neg), 0) << neg->FormatSummary();
 }
 
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertReloadCorpusTest,

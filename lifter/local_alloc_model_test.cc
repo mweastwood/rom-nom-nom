@@ -592,5 +592,178 @@ TEST(LocalAllocModelUnitTest, AcceptCallClobberedExcludesOddMfp32FprsViaCallFixe
   EXPECT_EQ(fp64_df_hr[72], 32);
 }
 
+TEST(LocalAllocModelUnitTest, CallerSavesProfitableBumpEvaluatedAtCombinedQtyLevel) {
+  const CompilationProfile mips1_o2 = {.optimize_level = 2,
+                                       .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(mips1_o2));
+  ASSERT_TRUE(mips_cfg.caller_saves);
+
+  auto run_case = [&](bool extra_ref_on_r72) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 76;
+    // Both `r72` and `r73` are copy-combined (`combine_regs`) and assigned
+    // call-used `$25 t9`, with only `r73` crossing a call (`calls_crossed = 1`).
+    cfg.sideband.reg_renumber = {{72, 25}, {73, 25}, {74, 8}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    if (extra_ref_on_r72) {
+      b0.AddPatternOnly("(set (reg:SI 74) (xor:SI (reg:SI 72) (const_int 3)))");
+    } else {
+      b0.AddPatternOnly("(set (reg:SI 74) (xor:SI (reg:SI 5 a1) (const_int 3)))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 73) (reg:SI 72))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI \"callee\")) (const_int 0)))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 74)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    RtlControlFlowGraph liveness_cfg = cfg;
+    ReconstructRtlLiveness(&liveness_cfg, mips1_o2,
+                           {.reload_completed = false,
+                            .update_reg_notes = true,
+                            .preserve_phantom_pseudos = true,
+                            .include_call_reg_notes = true});
+    cfg.rpo_blocks = liveness_cfg.rpo_blocks;
+    cfg.sideband.basic_block_live_at_start = liveness_cfg.sideband.basic_block_live_at_start;
+    cfg.sideband.reg_n_refs = liveness_cfg.sideband.reg_n_refs;
+    cfg.sideband.reg_n_sets = liveness_cfg.sideband.reg_n_sets;
+    cfg.sideband.reg_n_deaths = liveness_cfg.sideband.reg_n_deaths;
+    cfg.sideband.reg_live_length = liveness_cfg.sideband.reg_live_length;
+    cfg.sideband.reg_n_calls_crossed = liveness_cfg.sideband.reg_n_calls_crossed;
+    const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, liveness_cfg, mips_cfg);
+
+    std::optional<LocalBlockAllocModel> model = BuildSingleBlockLocalAllocModel(
+        0, &cfg, liveness_cfg, mips_cfg, summary.live_at_any_block_start, summary.pseudo_summaries,
+        summary.pseudo_modes, summary.float_pseudo_reg_classes, /*bump_caller_saves_refs=*/true);
+    return std::make_pair(std::move(model), std::move(cfg));
+  };
+
+  // Positive (`local-alloc.c:2206-2217`): `r72` (3 refs, 0 calls) + `r73`
+  // (2 refs, 1 call) combine into a single qty `{72, 73}` with `qty.n_refs = 5
+  // > 4 * 1`. Even though `r73` alone has `n_refs = 2 <= 4`, the combined
+  // quantity is already `CALLER_SAVE_PROFITABLE`, so `r73`'s `reg_n_refs` and
+  // `qty.n_refs` must NOT be inflated.
+  {
+    auto [model, cfg] = run_case(/*extra_ref_on_r72=*/true);
+    ASSERT_TRUE(model.has_value());
+    const LocalBlockQty* combined = nullptr;
+    for (const LocalBlockQty& q : model->qtys) {
+      if (q.member_regs.size() == 2) {
+        combined = &q;
+      }
+    }
+    ASSERT_NE(combined, nullptr);
+    EXPECT_EQ(combined->calls_crossed, 1);
+    EXPECT_EQ(combined->n_refs, 5);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 2);
+  }
+
+  // Negative: when `r72` has only 2 refs and `r73` has 2 refs, combined
+  // `qty.n_refs = 4 <= 4 * 1`, so only the exact quantity deficit (`+1`) is
+  // added (`qty.n_refs: 4 -> 5`, `reg_n_refs[73]: 2 -> 3`, NOT `2 -> 5`).
+  {
+    auto [model, cfg] = run_case(/*extra_ref_on_r72=*/false);
+    ASSERT_TRUE(model.has_value());
+    const LocalBlockQty* combined = nullptr;
+    for (const LocalBlockQty& q : model->qtys) {
+      if (q.member_regs.size() == 2) {
+        combined = &q;
+      }
+    }
+    ASSERT_NE(combined, nullptr);
+    EXPECT_EQ(combined->calls_crossed, 1);
+    EXPECT_EQ(combined->n_refs, 5);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 3);
+  }
+}
+
+TEST(LocalAllocModelUnitTest, TryCombineNoConflictLibcallRespectsLifoLibcallNesting) {
+  const CompilationProfile mips1_o2 = {.optimize_level = 2,
+                                       .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(mips1_o2));
+
+  auto run_nested = [&](bool close_inner_libcall) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 76;
+    cfg.sideband.reg_renumber = {{72, 16}, {73, 16}, {74, 18}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:DI 73) (mem:DI (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(clobber (reg:DI 72)) (expr_list:REG_LIBCALL (const_int 1) (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 72) 0) (subreg:SI (reg:DI 73) 0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:DI 73) (nil))");
+    b0.AddPatternOnly("(clobber (reg:DI 74)) (expr_list:REG_LIBCALL (const_int 2) (nil))");
+    b0.AddPatternOnly("(set (subreg:SI (reg:DI 74) 0) (reg:SI 5 a1))");
+    b0.AddPatternOnly("(set (subreg:SI (reg:DI 74) 1) (const_int 0))");
+    if (close_inner_libcall) {
+      b0.AddPatternOnly(
+          "(set (reg:DI 74) (reg:DI 74)) "
+          "(expr_list:REG_RETVAL (const_int 2) "
+          "(expr_list:REG_EQUAL (zero_extend:DI (reg:SI 5 a1)) (nil)))");
+    }
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 72) 1) (plus:SI (subreg:SI (reg:DI 73) 1) (const_int 1))) "
+        "(expr_list:REG_NO_CONFLICT (reg:DI 73) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:DI 72) (reg:DI 72)) "
+        "(expr_list:REG_RETVAL (const_int 1) "
+        "(expr_list:REG_EQUAL (plus:DI (reg:DI 73) (const_int 1)) (nil)))");
+    b0.AddPatternOnly("(set (mem:DI (reg:SI 6 a2)) (reg:DI 72))");
+    b0.AddPatternOnly("(set (mem:DI (reg:SI 7 a3)) (reg:DI 74))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    RtlControlFlowGraph liveness_cfg = cfg;
+    ReconstructRtlLiveness(&liveness_cfg, mips1_o2,
+                           {.reload_completed = false,
+                            .update_reg_notes = true,
+                            .preserve_phantom_pseudos = true,
+                            .include_call_reg_notes = true});
+    cfg.rpo_blocks = liveness_cfg.rpo_blocks;
+    cfg.sideband.basic_block_live_at_start = liveness_cfg.sideband.basic_block_live_at_start;
+    cfg.sideband.reg_n_refs = liveness_cfg.sideband.reg_n_refs;
+    cfg.sideband.reg_n_sets = liveness_cfg.sideband.reg_n_sets;
+    cfg.sideband.reg_n_deaths = liveness_cfg.sideband.reg_n_deaths;
+    cfg.sideband.reg_live_length = liveness_cfg.sideband.reg_live_length;
+    cfg.sideband.reg_n_calls_crossed = liveness_cfg.sideband.reg_n_calls_crossed;
+    const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, liveness_cfg, mips_cfg);
+    return BuildSingleBlockLocalAllocModel(
+        0, &cfg, liveness_cfg, mips_cfg, summary.live_at_any_block_start, summary.pseudo_summaries,
+        summary.pseudo_modes, summary.float_pseudo_reg_classes, /*bump_caller_saves_refs=*/false);
+  };
+
+  auto combined_72_and_73 = [](const LocalBlockAllocModel& m) {
+    for (const LocalBlockQty& q : m.qtys) {
+      bool has72 = false;
+      bool has73 = false;
+      for (int mr : q.member_regs) {
+        if (mr == 72) has72 = true;
+        if (mr == 73) has73 = true;
+      }
+      if (has72 && has73) return true;
+    }
+    return false;
+  };
+
+  // Positive: properly paired inner `REG_LIBCALL .. REG_RETVAL` closes before
+  // outer `REG_RETVAL`, so `TryCombineNoConflictLibcall` combines `{r72, r73}`.
+  const std::optional<LocalBlockAllocModel> paired = run_nested(/*close_inner_libcall=*/true);
+  ASSERT_TRUE(paired.has_value());
+  EXPECT_TRUE(combined_72_and_73(*paired));
+
+  // Negative: an unpaired inner `REG_LIBCALL` hijacks the outer `REG_RETVAL`
+  // under LIFO pairing (`gcc_context.cc` / `optabs.c:2485-2526`), preventing
+  // outer `REG_NO_CONFLICT` combination of `{r72, r73}`.
+  const std::optional<LocalBlockAllocModel> unpaired = run_nested(/*close_inner_libcall=*/false);
+  ASSERT_TRUE(unpaired.has_value());
+  EXPECT_FALSE(combined_72_and_73(*unpaired));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

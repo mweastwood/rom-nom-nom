@@ -19,7 +19,7 @@
 #include "core/rtl_expr.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
-#include "lifter/sched_post_reload_projection.h"
+#include "lifter/sched_post_reload_bounds.h"
 
 namespace rom_nom_nom::lifter {
 namespace {

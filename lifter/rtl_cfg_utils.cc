@@ -813,4 +813,87 @@ std::optional<size_t> FindPostClobberDiSubregConsumerIndex(const RtlBasicBlock& 
   return std::nullopt;
 }
 
+bool RtlCfgsStructurallyEqual(const RtlControlFlowGraph& a, const RtlControlFlowGraph& b) {
+  if (a.pass != b.pass || a.rpo_blocks.size() != b.rpo_blocks.size() ||
+      a.has_explicit_trailing_void_return != b.has_explicit_trailing_void_return ||
+      a.local_alloc_pseudo_reg_count != b.local_alloc_pseudo_reg_count ||
+      a.global_alloc_pseudo_reg_count != b.global_alloc_pseudo_reg_count ||
+      a.sideband != b.sideband) {
+    return false;
+  }
+  for (size_t i = 0; i < a.rpo_blocks.size(); ++i) {
+    const RtlBasicBlock& ba = a.rpo_blocks[i];
+    const RtlBasicBlock& bb = b.rpo_blocks[i];
+    if (ba.id != bb.id || ba.start_vram != bb.start_vram || ba.end_vram != bb.end_vram ||
+        ba.instructions != bb.instructions || ba.successors != bb.successors ||
+        ba.predecessors != bb.predecessors || ba.addr_vec_targets != bb.addr_vec_targets ||
+        ba.has_label != bb.has_label || ba.has_trailing_barrier != bb.has_trailing_barrier ||
+        ba.has_unreachable_entry_label != bb.has_unreachable_entry_label ||
+        ba.rtl_insns.size() != bb.rtl_insns.size()) {
+      return false;
+    }
+    for (size_t j = 0; j < ba.rtl_insns.size(); ++j) {
+      const RtlInsn& ia = ba.rtl_insns[j];
+      const RtlInsn& ib = bb.rtl_insns[j];
+      if (ia.canonical_pattern != ib.canonical_pattern ||
+          ia.rtl_sexpr_pattern != ib.rtl_sexpr_pattern || ia.idiom_kind != ib.idiom_kind ||
+          ia.vram != ib.vram || ia.is_prologue_insn != ib.is_prologue_insn ||
+          ia.is_synthetic_rtl_expansion != ib.is_synthetic_rtl_expansion ||
+          ia.loop_note_kind != ib.loop_note_kind ||
+          ia.has_explicit_call_fusage != ib.has_explicit_call_fusage ||
+          ia.call_fusage != ib.call_fusage ||
+          ia.machine_instructions.size() != ib.machine_instructions.size()) {
+        return false;
+      }
+      for (size_t k = 0; k < ia.machine_instructions.size(); ++k) {
+        if (ia.machine_instructions[k].raw_word != ib.machine_instructions[k].raw_word ||
+            ia.machine_instructions[k].vram != ib.machine_instructions[k].vram ||
+            ia.machine_instructions[k].unscheduled_clobber_reg !=
+                ib.machine_instructions[k].unscheduled_clobber_reg ||
+            ia.machine_instructions[k].was_unscheduled_delay_slot !=
+                ib.machine_instructions[k].was_unscheduled_delay_slot) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+uint64_t FingerprintRtlCfg(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
+                           uint64_t salt) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  auto mix_str = [&](std::string_view s) {
+    mix(s.size());
+    for (unsigned char c : s) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+  };
+  mix(salt);
+  mix(static_cast<uint64_t>(cfg.pass));
+  mix(static_cast<uint64_t>(profile.optimize_level));
+  for (const std::string& f : profile.c_flags) {
+    mix_str(f);
+  }
+  mix(static_cast<uint64_t>(cfg.sideband.frame_pointer_needed));
+  mix(cfg.rpo_blocks.size());
+  for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
+    mix(static_cast<uint64_t>(blk.id));
+    mix(static_cast<uint64_t>(blk.start_vram));
+    mix(blk.instructions.size());
+    for (const std::string& s : blk.instructions) {
+      mix_str(s);
+    }
+    for (size_t succ : blk.successors) {
+      mix(static_cast<uint64_t>(succ));
+    }
+  }
+  return h;
+}
+
 }  // namespace rom_nom_nom::lifter

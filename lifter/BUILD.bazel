@@ -293,9 +293,9 @@ cc_library(
 )
 
 cc_library(
-    name = "sched_post_reload_projection",
-    srcs = ["sched_post_reload_projection.cc"],
-    hdrs = ["sched_post_reload_projection.h"],
+    name = "sched_post_reload_bounds",
+    srcs = ["sched_post_reload_bounds.cc"],
+    hdrs = ["sched_post_reload_bounds.h"],
     visibility = ["//visibility:public"],
     deps = [
         ":mips_reg_alloc_common",
@@ -308,6 +308,25 @@ cc_library(
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "sched_post_reload_bounds_test",
+    size = "small",
+    srcs = ["sched_post_reload_bounds_test.cc"],
+    deps = [
+        ":rtl_liveness",
+        ":sched_model",
+        ":sched_post_reload_bounds",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -331,7 +350,7 @@ cc_library(
         ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
-        ":sched_post_reload_projection",
+        ":sched_post_reload_bounds",
         ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
@@ -369,25 +388,6 @@ cc_test(
 )
 
 cc_test(
-    name = "sched_post_reload_projection_test",
-    size = "small",
-    srcs = ["sched_post_reload_projection_test.cc"],
-    deps = [
-        ":rtl_liveness",
-        ":sched_model",
-        ":sched_post_reload_projection",
-        "//core:rtl_cfg",
-        "//core:rtl_expr",
-        "@abseil-cpp//absl/container:btree",
-        "@abseil-cpp//absl/status:statusor",
-        "@abseil-cpp//absl/strings",
-        "@abseil-cpp//absl/types:span",
-        "@googletest//:gtest",
-        "@googletest//:gtest_main",
-    ],
-)
-
-cc_test(
     name = "sched_stage0_attribution_test",
     size = "small",
     srcs = ["sched_stage0_attribution_test.cc"],
@@ -399,7 +399,7 @@ cc_test(
         ":pipeline_search",
         ":rtl_liveness",
         ":sched_model",
-        ":sched_post_reload_projection",
+        ":sched_post_reload_bounds",
         ":sched_stage0_attribution",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
@@ -422,7 +422,7 @@ cc_library(
     deps = [
         ":rtl_liveness",
         ":sched_model",
-        ":sched_post_reload_projection",
+        ":sched_post_reload_bounds",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -462,7 +462,7 @@ cc_test(
         ":invert_schedule_block",
         ":pass06_sched1_pre_alloc",
         ":sched_model",
-        ":sched_post_reload_projection",
+        ":sched_post_reload_bounds",
         "//core:compiler_flags",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
@@ -586,6 +586,7 @@ cc_library(
         ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
+        ":sched_post_reload_bounds",
         ":sched_stage0_attribution",
         ":stack_frame_slot_classifier",
         "//core:compiler_flags",
@@ -1001,7 +1002,7 @@ cc_library(
         ":reorg_model",
         ":rtl_cfg_utils",
         ":sched_model",
-        ":sched_post_reload_projection",
+        ":sched_post_reload_bounds",
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
@@ -1051,8 +1052,7 @@ cc_library(
         ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
-        ":sched_post_reload_projection",
-        ":sched_stage0_attribution",
+        ":sched_post_reload_bounds",
         ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
@@ -1368,12 +1368,13 @@ cc_library(
     deps = [
         ":mips_idiom_utils",
         ":mips_reg_alloc_common",
+        ":pipeline_search",
         ":post_reload_noop_move_model",
         ":reconstruct_hard_reg_liveness",
         ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
-        ":sched_post_reload_projection",
+        ":sched_post_reload_bounds",
         ":stack_frame_slot_classifier",
         "//core:compiler_flags",
         "//core:rtl_cfg",
@@ -1393,7 +1394,9 @@ cc_test(
     deps = [
         ":invert_schedule_block",
         ":invert_update_flow_info",
+        ":pipeline_search",
         ":reconstruct_hard_reg_liveness",
+        ":stages_0_6_pipeline",
         "//core:compiler_flags",
         "//core:round_trip_test_cases",
         "//core:rtl_cfg",
@@ -1579,6 +1582,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_alter_reg",
         ":invert_reload",
         ":pass00_final_and_gas",
@@ -1733,6 +1737,7 @@ cc_test(
     linkstatic = True,
     shard_count = 32,
     deps = [
+        ":cumulative_lift_chain",
         ":invert_alter_reg",
         ":invert_global_alloc",
         ":invert_reload",
@@ -2139,6 +2144,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":invert_schedule_block",
+        ":local_alloc_model",
         ":mips_idiom_utils",
         ":mips_reg_alloc_common",
         ":pass00_final_and_gas",
@@ -2153,6 +2159,7 @@ cc_library(
         ":rtl_cfg_utils",
         ":rtl_liveness",
         ":sched_model",
+        ":sched_post_reload_bounds",
         ":sched_stage0_attribution",
         "//core:compiler_flags",
         "//core:rtl_cfg",
@@ -2164,7 +2171,7 @@ cc_library(
 
 cc_test(
     name = "stages_0_6_pipeline_test",
-    size = "small",
+    size = "medium",
     srcs = ["stages_0_6_pipeline_test.cc"],
     linkstatic = True,
     testonly = True,

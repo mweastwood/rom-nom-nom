@@ -446,5 +446,58 @@ TEST(RtlCfgUtilsTest, ExpressionsConflictAndSubtreeReferencesHardRegSubregWords)
   EXPECT_TRUE(ExpressionsConflict(set_w1, set_di));
 }
 
+TEST(RtlCfgUtilsTest, StructuralEqualityAndFingerprintTrackSidebandAndMachineInsnFields) {
+  RtlControlFlowGraph base;
+  base.pass = RtlPassKind::kSched2;
+  base.sideband.frame_size_bytes = 32;
+  base.sideband.frame_pointer_needed = false;
+  base.sideband.reg_renumber = {{72, 16}};
+  base.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+  RtlBasicBlock blk = MakeBlock(0, false, {"(set (reg:SI 2 v0) (reg:SI 4 a0))"}, {});
+  blk.SyncRtlInsnsFromInstructions();
+  ASSERT_EQ(blk.rtl_insns.size(), 1u);
+  auto& mi = blk.rtl_insns[0].machine_instructions.emplace_back();
+  mi.vram = 0x80000000;
+  mi.raw_word = 0x00801021;
+  mi.unscheduled_clobber_reg = std::nullopt;
+  mi.was_unscheduled_delay_slot = false;
+  base.rpo_blocks = {blk};
+
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const RtlControlFlowGraph copy = base;
+  EXPECT_TRUE(RtlCfgsStructurallyEqual(base, copy));
+  EXPECT_EQ(FingerprintRtlCfg(base, prof, 7), FingerprintRtlCfg(copy, prof, 7));
+  EXPECT_NE(FingerprintRtlCfg(base, prof, 7), FingerprintRtlCfg(base, prof, 8));
+
+  CompilationProfile prof_o1 = prof;
+  prof_o1.optimize_level = 1;
+  EXPECT_NE(FingerprintRtlCfg(base, prof, 0), FingerprintRtlCfg(base, prof_o1, 0));
+
+  RtlControlFlowGraph diff_fp = base;
+  diff_fp.sideband.frame_pointer_needed = true;
+  EXPECT_FALSE(RtlCfgsStructurallyEqual(base, diff_fp));
+  EXPECT_NE(FingerprintRtlCfg(base, prof), FingerprintRtlCfg(diff_fp, prof));
+
+  // Mutating `rtl_insns[0].machine_instructions` metadata, sideband fields, or
+  // block flags must break exact structural equality even when the fast
+  // pre-filter fingerprint matches.
+  RtlControlFlowGraph diff_clobber = base;
+  diff_clobber.rpo_blocks[0].rtl_insns[0].machine_instructions[0].unscheduled_clobber_reg =
+      Register::kV0;
+  EXPECT_FALSE(RtlCfgsStructurallyEqual(base, diff_clobber));
+
+  RtlControlFlowGraph diff_delay = base;
+  diff_delay.rpo_blocks[0].rtl_insns[0].machine_instructions[0].was_unscheduled_delay_slot = true;
+  EXPECT_FALSE(RtlCfgsStructurallyEqual(base, diff_delay));
+
+  RtlControlFlowGraph diff_sideband = base;
+  diff_sideband.sideband.reg_renumber[72] = 17;
+  EXPECT_FALSE(RtlCfgsStructurallyEqual(base, diff_sideband));
+
+  RtlControlFlowGraph diff_barrier = base;
+  diff_barrier.rpo_blocks[0].has_trailing_barrier = true;
+  EXPECT_FALSE(RtlCfgsStructurallyEqual(base, diff_barrier));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

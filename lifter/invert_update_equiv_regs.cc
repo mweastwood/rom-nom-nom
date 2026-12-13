@@ -1945,9 +1945,9 @@ struct Sched1AchievabilityState {
 // to a `sched1`-unachievable block.
 bool CandidatePreservesSched1Achievability(
     const RtlControlFlowGraph& out, const std::vector<std::vector<RtlPatternAndNotes>>& block_asts,
-    size_t b, const std::vector<RtlPatternAndNotes>& cand_asts, const CompilationProfile& profile,
-    bool runs_sched1, int sregno, int n_calls, int dregno, int d_n_calls,
-    Sched1AchievabilityState* state) {
+    size_t b, size_t copy_idx, const std::vector<RtlPatternAndNotes>& cand_asts,
+    const CompilationProfile& profile, bool runs_sched1, int sregno, int n_calls, int dregno,
+    int d_n_calls, Sched1AchievabilityState* state) {
   if (!runs_sched1) {
     return true;
   }
@@ -1981,9 +1981,6 @@ bool CandidatePreservesSched1Achievability(
     state->cur_block_achievable = IsBlockSched1Achievable(
         out.rpo_blocks[b], b, block_asts[b], state->facts, state->mm, state->live_at_end);
   }
-  if (!*state->cur_block_achievable) {
-    return true;
-  }
   sched_model::RegFacts cand_facts = state->facts;
   if (sregno >= kMipsFirstPseudoRegister && n_calls > 0) {
     cand_facts.reg_n_calls_crossed[sregno] += n_calls;
@@ -1991,8 +1988,74 @@ bool CandidatePreservesSched1Achievability(
   if (dregno >= kMipsFirstPseudoRegister && d_n_calls > 0) {
     cand_facts.reg_n_calls_crossed[dregno] -= d_n_calls;
   }
-  return IsBlockSched1Achievable(out.rpo_blocks[b], b, cand_asts, cand_facts, state->mm,
-                                 state->live_at_end);
+  if (*state->cur_block_achievable) {
+    return IsBlockSched1Achievable(out.rpo_blocks[b], b, cand_asts, cand_facts, state->mm,
+                                   state->live_at_end);
+  }
+  if (IsBlockSched1Achievable(out.rpo_blocks[b], b, cand_asts, cand_facts, state->mm,
+                              state->live_at_end)) {
+    return true;
+  }
+  // When the current block is not yet `kSched1`-achievable (e.g., before Stage 3
+  // guidance has finished converging), never speculatively rewrite a pseudo back
+  // to a hard register (`sregno < kMipsFirstPseudoRegister`) unless doing so
+  // directly restores `kSched1` achievability: extending a hard ABI/arg register
+  // live range across an unconverged block distorts `kSched1` dependencies and
+  // poisons Stage 6 guidance. For pseudo-to-pseudo copies, require a strict
+  // `kSched1` replay improvement without inverting `copy_idx` vs rewritten uses.
+  if (sregno < kMipsFirstPseudoRegister) {
+    return false;
+  }
+  auto eval_sched1 =
+      [&](const std::vector<RtlPatternAndNotes>& asts, const sched_model::RegFacts& f,
+          bool check_copy_before_uses) -> std::pair<bool, std::pair<size_t, size_t>> {
+    const RtlBasicBlock blk = FormatBlockFromAsts(out.rpo_blocks[b], asts);
+    const sched_model::ParsedSchedRegion reg =
+        sched_model::ParseBlockForSchedModel(blk, b, sched_model::Phase::kSched1);
+    if (!reg.valid || reg.sched_block.size() <= 1 || reg.has_mid_block_loop_barrier) {
+      return {true, {0, 0}};
+    }
+    const sched_model::DepGraph g =
+        sched_model::Analyze(reg.sched_block, f, state->mm, sched_model::Phase::kSched1);
+    const sched_model::detail::ForcedReplayResult fr = sched_model::detail::RunForcedReplay(
+        reg.sched_block, g, f, state->mm, sched_model::Phase::kSched1, state->live_at_end,
+        /*continue_on_conflict=*/true);
+    const sched_model::ScheduleResult sr = sched_model::Schedule(
+        reg.sched_block, g, f, state->mm, sched_model::Phase::kSched1, state->live_at_end);
+    size_t diffs = 0;
+    for (size_t i = 0; i < sr.order.size(); ++i) {
+      if (sr.order[i] != static_cast<int>(i)) ++diffs;
+    }
+    bool order_ok = true;
+    if (check_copy_before_uses && sr.order.size() == reg.sched_orig_indices.size()) {
+      absl::btree_map<size_t, size_t> sched_pos_by_orig;
+      for (size_t p = 0; p < sr.order.size(); ++p) {
+        const size_t si = static_cast<size_t>(sr.order[p]);
+        if (si < reg.sched_orig_indices.size()) {
+          sched_pos_by_orig[reg.sched_orig_indices[si]] = p;
+        }
+      }
+      if (const auto cit = sched_pos_by_orig.find(copy_idx); cit != sched_pos_by_orig.end()) {
+        for (size_t k = copy_idx + 1; k < cand_asts.size() && k < block_asts[b].size(); ++k) {
+          if (cand_asts[k].pattern != block_asts[b][k].pattern) {
+            if (const auto uit = sched_pos_by_orig.find(k);
+                uit != sched_pos_by_orig.end() && uit->second < cit->second) {
+              order_ok = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+    return {order_ok, {fr.had_conflict ? size_t{1} : size_t{0}, diffs}};
+  };
+  const auto [cand_order_ok, cand_score] = eval_sched1(cand_asts, cand_facts, true);
+  if (!cand_order_ok) {
+    return false;
+  }
+  const auto [cur_ok_unused, cur_score] = eval_sched1(block_asts[b], state->facts, false);
+  (void)cur_ok_unused;
+  return cand_score < cur_score;
 }
 
 struct Copy1SpanStep {
@@ -2196,8 +2259,9 @@ bool TryReverseCopy1DestDeath(RtlControlFlowGraph* out,
   InsertRegDeadNoteInAttachDeathsOrder(cand_asts[p_step.idx], std::move(moved_src_dead),
                                        &cand_asts[p_step.idx].reg_notes);
 
-  if (!CandidatePreservesSched1Achievability(*out, *block_asts, b, cand_asts, profile, runs_sched1,
-                                             sregno, n_calls, dregno, d_n_calls, sched1_state)) {
+  if (!CandidatePreservesSched1Achievability(*out, *block_asts, b, ii, cand_asts, profile,
+                                             runs_sched1, sregno, n_calls, dregno, d_n_calls,
+                                             sched1_state)) {
     return false;
   }
   asts = std::move(cand_asts);
@@ -2327,7 +2391,7 @@ void TryReverseCopy1NonDestDeath(RtlControlFlowGraph* out,
     (*out_cand)[ii].reg_notes.erase((*out_cand)[ii].reg_notes.begin() + dead_idx);
     InsertRegDeadNoteInAttachDeathsOrder((*out_cand)[p_idx], std::move(moved_src_dead),
                                          &(*out_cand)[p_idx].reg_notes);
-    return CandidatePreservesSched1Achievability(*out, *block_asts, b, *out_cand, profile,
+    return CandidatePreservesSched1Achievability(*out, *block_asts, b, ii, *out_cand, profile,
                                                  runs_sched1, sregno, cand.n_calls, dregno,
                                                  /*d_n_calls=*/0, sched1_state);
   };

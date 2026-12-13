@@ -220,6 +220,16 @@ bool HasRegDeadForRegno(const RtlPatternAndNotes& parsed, int regno);
 std::optional<size_t> FindPostClobberDiSubregConsumerIndex(const RtlBasicBlock& blk,
                                                            const RtlExpr& slot_pat);
 
+// Exact structural equality over an `RtlControlFlowGraph`, including sideband,
+// block metadata, `rtl_insns`, and `machine_instructions` fields (for exact
+// collision-free memoization across pipeline stages).
+bool RtlCfgsStructurallyEqual(const RtlControlFlowGraph& a, const RtlControlFlowGraph& b);
+
+// Deterministic 64-bit FNV-1a structural fingerprint of `(cfg, profile, salt)`
+// used as a fast pre-filter ahead of `RtlCfgsStructurallyEqual`.
+uint64_t FingerprintRtlCfg(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
+                           uint64_t salt = 0);
+
 }  // namespace rom_nom_nom::lifter
 
 #endif  // ROM_NOM_NOM_LIFTER_RTL_CFG_UTILS_H_

@@ -1792,7 +1792,33 @@ void FoldInheritedReloadInputMoves(const absl::flat_hash_map<int, int>& reg_renu
                      ex.datum.RegNo() == p_src.RegNo();
             });
         if (!already_dead) {
-          next.reg_notes.insert(next.reg_notes.begin(), n);
+          auto ins_it = next.reg_notes.begin();
+          if (next.pattern.op == RtlOp::kSet && next.pattern.children.size() >= 2) {
+            auto first_preorder = [&](int target_r) -> int {
+              int idx = 0;
+              int found = std::numeric_limits<int>::max();
+              next.pattern.children[1].Visit([&](const RtlExpr& node) {
+                if (node.op == RtlOp::kReg && !node.IsArgPointerReg()) {
+                  if (node.RegNo() == target_r && found == std::numeric_limits<int>::max()) {
+                    found = idx;
+                  }
+                  ++idx;
+                }
+              });
+              return found;
+            };
+            const int my_ord = first_preorder(p_src.RegNo());
+            ins_it = std::find_if(next.reg_notes.begin(), next.reg_notes.end(),
+                                  [&](const RtlRegNote& ex) {
+                                    if (ex.kind == RtlMachineMode::kRegEquiv) return false;
+                                    if (ex.kind != RtlMachineMode::kRegDead ||
+                                        ex.datum.op != RtlOp::kReg || ex.datum.IsArgPointerReg()) {
+                                      return true;
+                                    }
+                                    return first_preorder(ex.datum.RegNo()) > my_ord;
+                                  });
+          }
+          next.reg_notes.insert(ins_it, n);
         }
       }
     }
@@ -9174,8 +9200,9 @@ void InsertReconstructedEntryBlockEquivDefs(int opt_level,
   }
   auto is_leading_reg_arg_copy = [](const RtlPatternAndNotes& insn) {
     const RtlExpr& pat = insn.pattern;
-    if (pat.op != RtlOp::kSet || pat.children.size() != 2 || !pat.children[0].IsPseudoReg() ||
-        !pat.children[1].IsHardReg() || pat.children[1].IsArgPointerReg()) {
+    if (pat.op != RtlOp::kSet || pat.children.size() != 2 || !pat.children[0].IsReg() ||
+        pat.children[0].IsArgPointerReg() || !pat.children[1].IsHardReg() ||
+        pat.children[1].IsArgPointerReg()) {
       return false;
     }
     const int sr = pat.children[1].RegNo();
@@ -9408,7 +9435,44 @@ void AlignReconstructedEquivDefsForSched1(
       cand[static_cast<size_t>(pos)] = reg.sched_block[static_cast<size_t>(perm[pos])];
       cand[static_cast<size_t>(pos)].luid = pos;
     }
-    if (!sched_model::IsAchievable(cand, facts, mm, sched_model::Phase::kSched1, live_at_end)) {
+    bool accept_cand =
+        sched_model::IsAchievable(cand, facts, mm, sched_model::Phase::kSched1, live_at_end);
+    if (!accept_cand) {
+      // Even when a later unrelated instruction in the block still awaits
+      // Stage 3 `kSched1` guidance, move reconstructed `REG_EQUIV` defs to
+      // their `kSched1` slot when doing so resolves a leading conflict on a
+      // moved def (or advances the first conflict) and strictly reduces
+      // forward `kSched1` displacement so Stage 6 guidance targets real insns.
+      const sched_model::detail::ForcedReplayResult base_fr = sched_model::detail::RunForcedReplay(
+          reg.sched_block, g_s1, facts, mm, sched_model::Phase::kSched1, live_at_end,
+          /*continue_on_conflict=*/false);
+      const sched_model::DepGraph cand_g =
+          sched_model::Analyze(cand, facts, mm, sched_model::Phase::kSched1);
+      const sched_model::detail::ForcedReplayResult cand_fr = sched_model::detail::RunForcedReplay(
+          cand, cand_g, facts, mm, sched_model::Phase::kSched1, live_at_end,
+          /*continue_on_conflict=*/false);
+      const sched_model::ScheduleResult cand_sr =
+          sched_model::Schedule(cand, cand_g, facts, mm, sched_model::Phase::kSched1, live_at_end);
+      size_t base_diffs = 0;
+      for (int pos = 0; pos < m; ++pos) {
+        if (sr.order[static_cast<size_t>(pos)] != pos) ++base_diffs;
+      }
+      size_t cand_diffs = 0;
+      if (static_cast<int>(cand_sr.order.size()) == m) {
+        for (int pos = 0; pos < m; ++pos) {
+          if (cand_sr.order[static_cast<size_t>(pos)] != pos) ++cand_diffs;
+        }
+      } else {
+        cand_diffs = base_diffs;
+      }
+      const bool conflict_not_regressed =
+          !cand_fr.had_conflict ||
+          (base_fr.had_conflict && cand_fr.first_conflict_target >= base_fr.first_conflict_target);
+      if (cand_diffs < base_diffs && conflict_not_regressed) {
+        accept_cand = true;
+      }
+    }
+    if (!accept_cand) {
       continue;
     }
     const std::vector<std::string> orig_instrs = blk.instructions;
@@ -13748,6 +13812,13 @@ void FinalizePreReloadLivenessAndSideband(
                              .update_reg_notes = run_note_updates,
                              .infer_natural_loop_depth_if_no_notes = true,
                          });
+  // Mirrors `sched.c:2779-3018` (`attach_deaths_insn`): when `sched1` ran
+  // immediately before `local_alloc`, `.08.lreg` `REG_DEAD` notes follow
+  // `sched1` operand order rather than `flow.c`'s reverse-operand order.
+  if (run_note_updates && ParseProfileFlags(profile).RunsSched1()) {
+    CanonicalizeCfgLivenessNoteOrder(&liveness_cfg, profile, /*sched_note_order=*/true,
+                                     /*reload_completed=*/false);
+  }
   const uint64_t caller_save_missing_note_mask =
       has_caller_saves_call
           ? ComputeCallerSaveMissingNoteHardMask(*out, liveness_cfg, all_parsed_blocks, gp64, fp64)

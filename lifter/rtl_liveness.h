@@ -1,6 +1,7 @@
 #ifndef LIFTER_RTL_LIVENESS_H_
 #define LIFTER_RTL_LIVENESS_H_
 
+#include <cstdint>
 #include <vector>
 
 #include "core/rtl_cfg.h"
@@ -84,6 +85,22 @@ struct RtlLivenessOptions {
   // enclosing natural loops defined by dominator back-edges) so `reg_n_refs`
   // reflects natural loop nesting. No-op when explicit loop notes are present.
   bool infer_natural_loop_depth_if_no_notes = false;
+
+  // Optional pre-parsed per-block patterns/notes aligned 1:1 with
+  // `cfg->rpo_blocks[b].instructions`. When non-null, `ReconstructRtlLiveness`
+  // uses these ASTs directly instead of re-parsing instruction strings.
+  const std::vector<std::vector<RtlPatternAndNotes>>* pre_parsed_blocks = nullptr;
+
+  // Optional output buffers populated with the final post-liveness per-block
+  // ASTs (and per-insn parse-validity flags `0`/`1`) when `ReconstructRtlLiveness`
+  // completes, avoiding a redundant `ParsePatternAndNotes` pass by callers.
+  std::vector<std::vector<RtlPatternAndNotes>>* out_parsed_blocks = nullptr;
+  std::vector<std::vector<uint8_t>>* out_parsed_valid = nullptr;
+
+  // When `true`, skips formatting updated `REG_NOTES` back into
+  // `cfg->rpo_blocks[b].instructions` strings (useful for throwaway in-memory
+  // probes that consume `out_parsed_blocks` directly).
+  bool skip_instruction_string_formatting = false;
 };
 
 // Reconstructs GCC 2.7.2 dataflow liveness and `RtlSidebandState` flow

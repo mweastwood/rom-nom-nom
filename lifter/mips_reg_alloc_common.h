@@ -282,9 +282,11 @@ struct MipsCfgRegAllocSummary {
 // (instruction patterns + death notes) deterministically to populate per-pseudo
 // summaries, modes, pure-forward float `regclass.c` choices, and MD clobber
 // metadata shared by `local_alloc_model`, `global_alloc_model`, and Stage 4/5 lifters.
-MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(const RtlControlFlowGraph& out,
-                                                 const RtlControlFlowGraph& liveness_cfg,
-                                                 const MipsTargetConfig& mips_cfg);
+MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(
+    const RtlControlFlowGraph& out, const RtlControlFlowGraph& liveness_cfg,
+    const MipsTargetConfig& mips_cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>* pre_parsed_live_blocks = nullptr,
+    const std::vector<std::vector<uint8_t>>* pre_parsed_live_valid = nullptr);
 
 void CollectUsedPseudoRegsInExpr(const RtlExpr& expr, bool in_mem_addr,
                                  absl::btree_set<int>* used_pseudos,

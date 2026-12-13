@@ -120,9 +120,8 @@ CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x, RtlP
       MakeStages0To6PipelineSolver(chain.effective_profile, solver_target);
   PipelineSearchResult solved = solver.SolveFromStage0(input_x, search_options);
   chain.search_stats = solved.stats;
-
   if (!solved.ok && (solved.last_conflict.failing_stage != PipelineStage::kStage0FinalAndGas ||
-                     solved.last_conflict.reason.find("budget") != std::string::npos)) {
+                     solved.stats.budget_exhausted)) {
     // On search budget exhaustion or unresolvable schedule-replay conflict (not
     // a hard Stage 0 failure), fall back to the fast-path pipeline with replay
     // rejection disabled so callers still receive populated stage CFGs while
