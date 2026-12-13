@@ -22,31 +22,59 @@ reverse chronological order:
      (`final.c`, `reorg.c`, `jump.c`, `sched.c`, `global.c`, `reload1.c`,
      `local-alloc.c`, `combine.c`, `flow.c`, `cse.c`, `loop.c`, `stmt.c`,
      `expr.c`, and `config/mips/mips.md`) and hardware documentation.
-3. **Purely Static & Deterministic ($O(1)$ per Function)**:
+3. **Purely Static & Deterministic (Bounded Static Search Only)**:
    - `lifter/` must never spawn compiler subprocesses or perform compile-and-check
      search.
-4. **Google Style**:
+   - Multi-candidate cross-stage backtracking (`PipelineSolver` in
+     `lifter/pipeline_search.{h,cc}`) must remain purely static, bounded, and
+     strictly deterministic (using ordered `absl::btree_*` containers and
+     canonical tie-breaking; never iterating `flat_hash_*` / `unordered_*` in
+     order-dependent logic).
+4. **Google Style & Size Discipline**:
    - All lifter C++ code and emitted C identifiers must adhere to Google Style
      (`CamelCase` functions, `lower_snake_case` variables, `kCamelCase`
      constants/enums).
-5. **Strict Stage Isolation (Markov Property / No Side Channels)**:
+   - Keep all new and modified Track B production functions strictly `< 500`
+     raw lines with zero new `NOLINT` pragmas, and reuse shared RTL/CFG/MIPS
+     primitives (`rtl_match`, `rtl_cfg_utils`, `hard_reg_dataflow`,
+     `mips_idiom_utils`, `mips_opcode_table`, `mips_reg_alloc_common`) instead
+     of duplicating helpers across stages.
+5. **Strict Stage Isolation (Markov Property / No Side Channels or Cross-Stage Lookahead)**:
    - Stage 0 (`InverseFinalAndGasStage`) lifts the machine `ControlFlowGraph`
      into the `.12.dbr` `RtlControlFlowGraph`.
    - Stages 1 through 12 must operate **exclusively** as pure transformations
      `RtlControlFlowGraph -> RtlControlFlowGraph` on the output of the
-     immediately preceding stage. They must **never** read or mutate the raw
-     machine `ControlFlowGraph` (`context->Cfg()`) or pass side-channel hints
-     around intermediate RTL stages.
+     immediately preceding stage (plus their own local `StageAssignments` and
+     pass-agnostic `StageGuidance` when invoked via `PipelineSolver`). They must
+     **never** read or mutate the raw machine `ControlFlowGraph`
+     (`context->Cfg()`), pass side-channel hints around intermediate RTL stages,
+     or simulate downstream GCC passes inside an upstream stage.
+   - Cross-stage image-conformance ambiguities must be resolved via
+     `PipelineSolver` (`lifter/pipeline_search.{h,cc}`): each stage exposes
+     local ambiguity as factored, block-scoped `ChoicePoint`s + `ChoiceScope`s
+     with local provenance maps (`output_block_to_input_blocks`,
+     `output_insn_to_input_insn`, `output_insn_must_precede`), verifies its own
+     local GCC forward model (`lifter/<pass>_model.{h,cc}`), and emits minimal
+     `ConflictWitness`es (and optional pass-agnostic
+     `preferred_block_insn_orders`) on failure. `PipelineSolver` itself must
+     remain strictly Markovian and pass-agnostic (zero cross-stage CFG peeking,
+     zero pass-kind logic).
    - Stage 13 (`InverseRtlToCAstStage`) must synthesize the `CFunction` AST
      **exclusively** from Stage 12's recovered `.00.rtl` `RtlControlFlowGraph`
      (never bypassing `.00.rtl` via legacy direct machine-CFG lifting).
-6. **Strict Stage Responsibility (No Cross-Stage Bleeding or No-Op Stubs)**:
+6. **Strict Stage Responsibility (No Cross-Stage Bleeding, Lookahead Simulators, or No-Op Stubs)**:
    - Each stage $g_k$ must invert **only** the transformations performed by its
      corresponding GCC 2.7.2 pass $f_k$:
      - Do not implement another stage's responsibility early or late (e.g.,
        `InverseGregReloadStage` must only undo `global.c`/`reload1.c` hard
        register assignment, caller-save spills, and frame pointer elimination—never
        `combine`, `cse`, or `loop` transformations).
+     - Do not embed fake downstream pass projection simulators or cross-stage
+       lookahead inside an upstream stage (e.g., never project post-reload CFGs
+       forward through fake `reload`/`lreg`/`sched1` simulators in Stages 0–3,
+       and never add `combine` lookahead inside Stage 6 `sched1`). Let the
+       downstream stage's real local forward model emit a `ConflictWitness` to
+       `PipelineSolver` instead.
      - No stage may be left as a no-op pass-through when the corresponding GCC
        pass transforms the RTL.
 7. **Structured `RtlExpr` AST Manipulation & Zero Overspecialization / Heuristics**:
@@ -84,21 +112,24 @@ reverse chronological order:
      element-level inverse and the full stream/function-level transformation
      needed so its output matches the exact input domain of the upstream
      subfunction $f_{s,j-1}$.
-   - **Pre-Image Fidelity When $f_{s,j}$ Is Many-to-One**: When designing
-     $g_{s,j}(x_j)$, do not merely pick an arbitrary synthetic pre-image that
-     satisfies $f_{s,j}(g_{s,j}(x_j)) = x_j$ in isolation—ensure $g_{s,j}(x_j)$
-     produces a pre-image in the canonical structural form of $x_{j-1}$ (the
-     image of the preceding forward subfunction $f_{s,j-1}$, preserving block
-     layout, barrier placement, and sideband indexing) so upstream inverse
-     modules $g_{s,j-1}$ do not encounter out-of-distribution CFG/RTL shapes
-     when stitched together.
+   - **Pre-Image Fidelity & Factored Ambiguity When $f_{s,j}$ Is Many-to-One**:
+     When designing $g_{s,j}(x_j)$, do not merely pick an arbitrary synthetic
+     pre-image that satisfies $f_{s,j}(g_{s,j}(x_j)) = x_j$ in isolation—ensure
+     the fast-path default (`alt == 0`) produces a pre-image in the canonical
+     structural form of $x_{j-1}$ (preserving block layout, barrier placement,
+     and sideband indexing). Where genuine local ambiguity exists that only a
+     downstream stage's forward model can disambiguate, expose factored,
+     block-scoped `ChoicePoint`s (and/or accept pass-agnostic `StageGuidance`)
+     for `PipelineSolver` rather than guessing via cross-stage lookahead.
    - Never defer stream-level lifting, hazard-`nop` stripping, macro collapsing,
      epilogue extraction, or CFG reconstruction logic to a pass stitcher or hide
      it inside `gcc_harness/right_inverse_verifier.cc`.
    - Every pass stitcher (`lifter/pass00_...` through `lifter/pass13_...`) must
-     be a thin composition (~30–50 lines) that simply chains its constituent
+     be a thin composition (~30–80 lines) that simply chains its constituent
      `invert_<func>` functions in reverse compilation order with zero
-     pass-internal lifting logic or duplicated helpers.
+     pass-internal lifting logic or duplicated helpers. Multi-stage
+     `PipelineSolver` assembly lives in dedicated pipeline orchestration modules
+     (e.g., `lifter/stages_0_6_pipeline.{h,cc}` evolving through Stage 12).
 10. **Strict Module Isolation & Cumulative Stage Suffix Verification**:
    - Within each compilation stage $s$, implement and verify each constituent
      1-to-1 subfunction inverse (`lifter/invert_<func>.{h,cc}`) against its

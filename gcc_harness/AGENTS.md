@@ -2,15 +2,16 @@
 
 ## Purpose
 
-`gcc_harness/` provides a `testonly = True` in-process execution and verification harness for all 26 individual KMC GCC 2.7.2 (`cc1`) and GNU Binutils 2.6 (`as`) C functions $f_i$, together with a lossless bidirectional bridge between `RtlControlFlowGraph` (`//core:rtl_cfg`) and GCC's in-memory `rtx` instruction chain, an abstract `SubfunctionInverseProvider` interface (`subfunction_inverse_provider.h`), and a miniature synthetic self-test fixture `ToySubfunctionInverses` (`toy_subfunction_inverses.{h,cc}`).
+`gcc_harness/` provides a `testonly = True` in-process execution and verification harness for all 28 KMC GCC 2.7.2 (`cc1`) and GNU Binutils 2.6 (`as`) subfunctions $f_i$ (35 boundary transitions including multi-pass CSE/Sched/Jump/ThreadJumps instances), together with a lossless bidirectional bridge between `RtlControlFlowGraph` (`//core:rtl_cfg`) and GCC's in-memory `rtx` instruction chain, Bazel-cached forward corpus trace serialization (`trace_serializer.{h,cc}`, `shared_corpus_traces`), an abstract `SubfunctionInverseProvider` interface (`subfunction_inverse_provider.h`), and a miniature synthetic self-test fixture `ToySubfunctionInverses` (`toy_subfunction_inverses.{h,cc}`).
 
 ## Core Invariants
 
-1. **Mathematical Right-Inverse Law ($f_i(g_i(x)) = x$)**:
+1. **Mathematical Right-Inverse Law ($f_i(g_i(x)) = x$) & Live Replay Strictness**:
    - Forward compiler passes and helper functions $f_i: A \to B$ are frequently many-to-one (lossy).
    - Each inverse function $g_i: B \to A$ implementing `SubfunctionInverseProvider` is verified by starting from a valid target-domain artifact $x \in \operatorname{Im}(f_i) \subseteq B$, computing $y = g_i(x) \in A$, and executing the genuine GCC/GAS forward function $f_i(y)$ in-process via `FunctionHooks` to verify:
      $$f_i(g_i(x)) = x$$
    - Tests must **never** assert the left-inverse $g_i(f_i(x)) = x$ on lossy passes.
+   - Only redundant forward C-to-trace compilation (`shared_corpus_traces`) may be Bazel-cached (with strict input dependencies on `core/round_trip_test_cases.cc`, `gcc_harness/`, and `toolchain/libgcc272_harness.a`); right-inverse replay verification ($f_i(g_i(x)) = x$ and cumulative $F_{0..s}(G_{s..0}(x_0)) = x_0$) MUST remain 100% live in-process against real GCC/GAS.
 
 2. **1-to-1 Subfunction Granularity, `SubfunctionInverseProvider`, & Role of `ToySubfunctionInverses`**:
    - Every individual GCC 2.7.2 and Binutils 2.6 C function exposed in `FunctionHooks` has a corresponding 1-to-1 virtual inverse method in `SubfunctionInverseProvider` (`subfunction_inverse_provider.h`) and a 1-to-1 verifier method in `RightInverseVerifier` (`right_inverse_verifier.{h,cc}`).
