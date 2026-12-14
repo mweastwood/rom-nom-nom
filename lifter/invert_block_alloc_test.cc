@@ -12,11 +12,7 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
-#include "lifter/pass00_final_and_gas.h"
-#include "lifter/pass01_dbr_schedule.h"
-#include "lifter/pass02_jump2_cross_jump.h"
-#include "lifter/pass03_sched2_post_reload.h"
-#include "lifter/pass04_greg_reload.h"
+#include "lifter/cumulative_lift_chain.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -603,15 +599,10 @@ TEST_P(InvertBlockAllocRoundTripTest, StandaloneAndFreshStage0To4AcrossAll4172Ca
   EXPECT_GT(verified_count, 0) << "No kBlockAlloc snapshot captured for " << tc.test_name;
 
   // Fresh cumulative Stage 0..4 `.08.lreg` boundary check:
-  const RtlControlFlowGraph p0 = InvertFinalAndGasFunction(trace.stage0_input);
-  ASSERT_FALSE(p0.rpo_blocks.empty()) << tc.test_name;
-  const RtlControlFlowGraph p1 = InvertPass01DbrSchedule(p0, trace.stage0_input.profile);
-  ASSERT_FALSE(p1.rpo_blocks.empty()) << tc.test_name;
-  const RtlControlFlowGraph p2 = InvertPass02Jump2CrossJump(p1, trace.stage0_input.profile);
-  ASSERT_FALSE(p2.rpo_blocks.empty()) << tc.test_name;
-  const RtlControlFlowGraph p3 = InvertPass03Sched2PostReload(p2, trace.stage0_input.profile);
-  ASSERT_FALSE(p3.rpo_blocks.empty()) << tc.test_name;
-  const RtlControlFlowGraph p4 = InvertPass04GregReload(p3, trace.stage0_input.profile);
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kSched);
+  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kSched) failed at " << chain.failure_stage
+                          << " for " << tc.test_name;
+  const RtlControlFlowGraph& p4 = chain.stages.at(RtlPassKind::kLreg);
   ASSERT_FALSE(p4.rpo_blocks.empty()) << tc.test_name;
 
   ctx->BeginFunction("harness_fresh_block_alloc");

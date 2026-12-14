@@ -1522,7 +1522,7 @@ RightInverseResult RightInverseVerifier::VerifySuffixRightInverse(
   }
   if (target_rank <= PassPipelineRank(RtlPassKind::kFlow)) {
     if (opt_enabled) {
-      y = inverses_->InvertTryCombine(y);
+      y = inverses_->InvertTryCombine(y, effective_profile);
       if (y.rpo_blocks.empty()) return step_fail("InvertTryCombine");
     }
     y.pass = RtlPassKind::kFlow;
@@ -2150,9 +2150,12 @@ RightInverseResult RightInverseVerifier::VerifySubstRightInverse(
 
 RightInverseResult RightInverseVerifier::VerifyTryCombineRightInverse(
     const RtlControlFlowGraph& combine_cfg_x) const {
+  const CompilationProfile profile = hooks_->ActiveCompilationProfile();
   return VerifyRtlPassRightInverse(
       combine_cfg_x,
-      [this](const RtlControlFlowGraph& x) { return inverses_->InvertTryCombine(x); },
+      [this, &profile](const RtlControlFlowGraph& x) {
+        return inverses_->InvertTryCombine(x, profile);
+      },
       [](GccContext* ctx, FunctionHooks* hooks) {
         hooks->RunFlowAnalysis();
         for (Rtx insn = ctx->GetInsns(); insn != nullptr; insn = insn->fld[2].rtx) {
@@ -2167,10 +2170,17 @@ RightInverseResult RightInverseVerifier::VerifyTryCombineRightInverse(
 
 RightInverseResult RightInverseVerifier::VerifyCombineStageRightInverse(
     const RtlControlFlowGraph& combine_cfg_x) const {
+  const CompilationProfile profile = hooks_->ActiveCompilationProfile();
   return VerifyRtlPassRightInverse(
       combine_cfg_x,
-      [this](const RtlControlFlowGraph& x) { return inverses_->InvertTryCombine(x); },
-      [](GccContext* /*ctx*/, FunctionHooks* hooks) { hooks->RunCombineInstructions(); },
+      [this, &profile](const RtlControlFlowGraph& x) {
+        return inverses_->InvertTryCombine(x, profile);
+      },
+      [](GccContext* /*ctx*/, FunctionHooks* hooks) {
+        if (optimize > 0) {
+          hooks->RunCombineInstructions();
+        }
+      },
       RtlPassKind::kCombine);
 }
 
@@ -3058,7 +3068,7 @@ RightInverseResult RightInverseVerifier::VerifySubfunctionBoundaryRightInverse(
       break;
     }
     case SubfunctionId::kTryCombine:
-      cand_pre = inverses_->InvertTryCombine(snap.post_state);
+      cand_pre = inverses_->InvertTryCombine(snap.post_state, snap_profile);
       break;
     case SubfunctionId::kScheduleBlockSched1:
       cand_pre = inverses_->InvertScheduleBlock(snap.post_state, snap_profile);

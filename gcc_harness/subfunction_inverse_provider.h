@@ -327,6 +327,11 @@ class SubfunctionInverseProvider {
     return {};
   }
 
+  virtual RtlControlFlowGraph InvertTryCombine(const RtlControlFlowGraph& x,
+                                               const CompilationProfile& /*profile*/) const {
+    return InvertTryCombine(x);
+  }
+
   // ---------------------------------------------------------------------------
   // Stage 8: Flow & Life Analysis (`flow.c`)
   // ---------------------------------------------------------------------------
