@@ -4346,12 +4346,88 @@ long long di_df_loop_live_probe(const long long* xs, const double* ds, int n, do
     }
     const int written_r = slot_pn->pattern.SetDest().RegNo();
     const size_t opp_b = (blk.successors[0] == b + 1) ? blk.successors[0] : blk.successors[1];
-    auto lit = post_eager->sideband.basic_block_live_at_start.find(static_cast<int>(opp_b));
+    const auto lit = post_eager->sideband.basic_block_live_at_start.find(static_cast<int>(opp_b));
     if (lit != post_eager->sideband.basic_block_live_at_start.end()) {
       EXPECT_FALSE(lit->second.contains(written_r))
           << "Non-annulled stolen slot in bb " << b << " clobbers live reg " << written_r
           << " at opposite successor " << opp_b;
     }
+  }
+}
+
+TEST(GccHarnessTest, InvertTryCombineForwardsCompilationProfileAndGatesO0) {
+  class RecordingTryCombineProvider final : public SubfunctionInverseProvider {
+   public:
+    RtlControlFlowGraph InvertTryCombine(const RtlControlFlowGraph& x,
+                                         const CompilationProfile& profile) const override {
+      seen_profiles.push_back(profile);
+      RtlControlFlowGraph out = x;
+      out.pass = RtlPassKind::kFlow;
+      return out;
+    }
+
+    mutable std::vector<CompilationProfile> seen_profiles;
+  };
+
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  RecordingTryCombineProvider provider;
+  RightInverseVerifier verifier(&ctx, &hooks, &provider);
+
+  static constexpr std::string_view kSrc = R"c(
+int combine_profile_probe(const unsigned char* p, int x) {
+  return (int)p[0] + (x <= 10);
+}
+)c";
+
+  // 1. `-O2 -mips3`: both `VerifySubfunctionBoundaryRightInverse(kTryCombine)` and
+  //    `VerifyCombineStageRightInverse` forward the active `CompilationProfile`.
+  {
+    const std::vector<std::string> o2_flags = {"-O2", "-mips3"};
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "combine_profile_probe", o2_flags, "combine_prof_o2");
+    const SubfunctionBoundarySnapshot* snap = nullptr;
+    for (const SubfunctionBoundarySnapshot& s : trace.subfunction_snapshots) {
+      if (s.subfunction_id == SubfunctionId::kTryCombine) {
+        snap = &s;
+        break;
+      }
+    }
+    ASSERT_NE(snap, nullptr);
+    provider.seen_profiles.clear();
+    const RightInverseResult boundary_res = verifier.VerifySubfunctionBoundaryRightInverse(*snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    ASSERT_EQ(provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(provider.seen_profiles[0].optimize_level, 2);
+    EXPECT_EQ(provider.seen_profiles[0].c_flags, o2_flags);
+
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = o2_flags});
+    provider.seen_profiles.clear();
+    const RightInverseResult stage_res = verifier.VerifyCombineStageRightInverse(snap->post_state);
+    EXPECT_TRUE(stage_res.matches) << stage_res.diff_detail;
+    ASSERT_EQ(provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(provider.seen_profiles[0].optimize_level, 2);
+    EXPECT_EQ(provider.seen_profiles[0].c_flags, o2_flags);
+  }
+
+  // 2. `-O0 -mips1`: `VerifyCombineStageRightInverse` forwards `-O0` profile AND
+  //    gates `RunCombineInstructions()` on `optimize > 0` (`toplev.c:3003`),
+  //    preserving uncombined `-O0` RTL verbatim without running `combine`.
+  {
+    const std::vector<std::string> o0_flags = {"-O0", "-mips1"};
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "combine_profile_probe", o0_flags, "combine_prof_o0");
+    auto comb_it = trace.pass_snapshots.find(RtlPassKind::kCombine);
+    ASSERT_NE(comb_it, trace.pass_snapshots.end());
+
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 0, .c_flags = o0_flags});
+    provider.seen_profiles.clear();
+    const RightInverseResult o0_stage_res =
+        verifier.VerifyCombineStageRightInverse(comb_it->second);
+    EXPECT_TRUE(o0_stage_res.matches) << o0_stage_res.diff_detail;
+    ASSERT_EQ(provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(provider.seen_profiles[0].optimize_level, 0);
+    EXPECT_EQ(provider.seen_profiles[0].c_flags, o0_flags);
   }
 }
 
