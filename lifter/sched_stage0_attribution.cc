@@ -3893,6 +3893,138 @@ std::vector<std::vector<int>> BuildPureReaderTransferPrefOrders(
   return prefs;
 }
 
+// Mirrors `reload1.c:702, 2229, 4758-4766` (`last_spill_reg = -1`, ascending
+// call-used FP `spill_regs[]` first-use order), `sched.c:3764` (`sched2` with
+// `reload_completed == 1` preserves `REG_DEAD` notes untouched), and
+// `flow.c:2504-2529`: in entry block `B0`, if two independent first-use FP
+// output-reload producers `j < i` use spill FPRs `r1 > r2` (proving `sched2`
+// hoisted `j` ahead of `i`), any pure-reader `(REG_DEAD r)` attached by Stage 0
+// to the later insn `i` whose register `r` is also read by `j` belongs on `j`.
+void CollectEntryFpReloadRoundRobinDeadRepairs(const std::vector<Insn>& base_block,
+                                               absl::Span<const InsnRegReadDefDeaths> info,
+                                               const std::vector<std::vector<uint64_t>>& reach,
+                                               const PureSched2BlockCtx& ctx,
+                                               std::vector<PureReaderTransferSpec>* repairs) {
+  if (ctx.block_idx != 0 || repairs == nullptr) {
+    return;
+  }
+  const int expected_base = ctx.stack_bounds.frame_pointer_needed ? 30 : 29;
+  auto is_fp_reload_out_copy = [&](const Insn& insn, int fpr, RtlMachineMode mode) {
+    if (insn.kind != Insn::Kind::kInsn) return false;
+    const RtlExpr& pat = insn.pn.pattern;
+    if (!pat.IsSet() || pat.children.size() != 2 || !pat.SetSrc().IsHardReg() ||
+        pat.SetSrc().flags.integrated || pat.SetSrc().RegNo() != fpr || pat.SetSrc().mode != mode ||
+        pat.SetDest().mode != mode || HasRegDeadNoteCovering(insn.pn.reg_notes, fpr, ctx.mm)) {
+      return false;
+    }
+    const RtlExpr& dst = pat.SetDest();
+    if (dst.IsHardReg() && !dst.flags.integrated && dst.RegNo() >= 2 && dst.RegNo() < 32) {
+      return true;
+    }
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    return ctx.stack_bounds.valid && ctx.stack_bounds.has_stack_slot_access_info &&
+           ExtractStackBaseDispMem(dst, &base, &off, &sz) && base == expected_base &&
+           ctx.stack_bounds.stack_slot_load_offsets.contains(off) &&
+           !ctx.stack_bounds.caller_save_slot_offsets.contains(off) &&
+           off >= ctx.stack_bounds.min_valid_reload_spill_offset &&
+           (ctx.stack_bounds.callee_saved_area_offset < 0 ||
+            off < ctx.stack_bounds.callee_saved_area_offset);
+  };
+  struct EntryFpReloadProd {
+    int prod_idx = -1;
+    int fpr = -1;
+  };
+  std::vector<EntryFpReloadProd> prods;
+  absl::btree_set<int> touched_fprs;
+  for (int p = ctx.bounds.prologue_end; p < ctx.bounds.epilogue_begin; ++p) {
+    const Insn& insn = base_block[static_cast<size_t>(p)];
+    if (insn.kind == Insn::Kind::kInsn && insn.pn.pattern.IsSet() &&
+        insn.pn.pattern.children.size() == 2 && insn.pn.pattern.SetDest().IsHardReg() &&
+        !insn.pn.pattern.SetDest().flags.integrated) {
+      const RtlExpr& dst = insn.pn.pattern.SetDest();
+      const RtlExpr& src = insn.pn.pattern.SetSrc();
+      const int fpr = dst.RegNo();
+      if (fpr >= 32 && fpr < 52 &&
+          (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf) && !src.IsReg() &&
+          src.op != RtlOp::kMem && src.op != RtlOp::kConstDouble) {
+        const int nr = std::max(1, ctx.mm.HardRegNRegs(fpr, dst.mode));
+        bool fresh = true;
+        for (int w = 0; w < nr; ++w) {
+          if (touched_fprs.contains(fpr + w) || ctx.live_at_end_s2.contains(fpr + w)) {
+            fresh = false;
+          }
+        }
+        if (fresh) {
+          for (int k = p + 1; k < ctx.bounds.epilogue_begin; ++k) {
+            if (base_block[static_cast<size_t>(k)].kind == Insn::Kind::kCall ||
+                base_block[static_cast<size_t>(k)].kind == Insn::Kind::kJump) {
+              break;
+            }
+            bool k_touches = false;
+            for (int w = 0; w < nr; ++w) {
+              if (info[static_cast<size_t>(k)].reads.contains(fpr + w) ||
+                  info[static_cast<size_t>(k)].defs.contains(fpr + w)) {
+                k_touches = true;
+              }
+            }
+            if (!k_touches) continue;
+            if (is_fp_reload_out_copy(base_block[static_cast<size_t>(k)], fpr, dst.mode)) {
+              prods.push_back(EntryFpReloadProd{.prod_idx = p, .fpr = fpr});
+            }
+            break;
+          }
+        }
+      }
+    }
+    for (int r : info[static_cast<size_t>(p)].reads) {
+      if (r >= 32 && r < 64) touched_fprs.insert(r);
+    }
+    for (int r : info[static_cast<size_t>(p)].defs) {
+      if (r >= 32 && r < 64) touched_fprs.insert(r);
+    }
+  }
+  for (size_t a = 0; a < prods.size(); ++a) {
+    for (size_t b = a + 1; b < prods.size(); ++b) {
+      const int j = prods[a].prod_idx;
+      const int i = prods[b].prod_idx;
+      if (prods[b].fpr >= prods[a].fpr || CanReach(reach, j, i)) continue;
+      const auto& inotes = base_block[static_cast<size_t>(i)].pn.reg_notes;
+      for (size_t ni = 0; ni < inotes.size(); ++ni) {
+        const RtlRegNote& note = inotes[ni];
+        if (note.kind != RtlMachineMode::kRegDead || note.datum.op != RtlOp::kReg) continue;
+        const int r = note.datum.RegNo();
+        if (r < 2 || r >= 32 || r == 28 || r == 29 || r == 31) continue;
+        const int nr = std::max(1, ctx.mm.HardRegNRegs(r, note.datum.mode));
+        bool valid = true;
+        bool j_reads = false;
+        for (int w = 0; w < nr; ++w) {
+          if (info[static_cast<size_t>(i)].defs.contains(r + w) ||
+              info[static_cast<size_t>(j)].defs.contains(r + w) ||
+              info[static_cast<size_t>(j)].deaths.contains(r + w)) {
+            valid = false;
+          }
+          if (info[static_cast<size_t>(j)].reads.contains(r + w)) j_reads = true;
+        }
+        for (int k = j + 1; k < i && valid; ++k) {
+          for (int w = 0; w < nr; ++w) {
+            if (info[static_cast<size_t>(k)].defs.contains(r + w)) valid = false;
+          }
+        }
+        if (valid && j_reads) {
+          repairs->push_back(PureReaderTransferSpec{
+              .from_idx = i,
+              .to_idx = j,
+              .regno = r,
+              .note_idx = ni,
+              .note = note,
+          });
+        }
+      }
+    }
+  }
+}
+
 bool TryRepairCombineRegsPureReaderRegDeadConflictsPureSched2(
     const PureSched2BlockCtx& ctx, const std::vector<int>* orig_inv, std::vector<Insn>* base_block,
     absl::btree_set<int>* touched_sched_idxs, std::vector<int>* out_cand = nullptr) {
@@ -3969,6 +4101,9 @@ bool TryRepairCombineRegsPureReaderRegDeadConflictsPureSched2(
           });
         }
       }
+    }
+    if (repairs.empty()) {
+      CollectEntryFpReloadRoundRobinDeadRepairs(*base_block, info, reach, ctx, &repairs);
     }
     if (repairs.empty()) break;
 

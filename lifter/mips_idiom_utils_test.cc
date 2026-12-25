@@ -3888,7 +3888,7 @@ TEST(MipsIdiomUtilsTest,
   }
 
   // Positive 3 vs Negative 4 (`optabs.c:2445-2488`, `reload1.c:1917-1929, 2352,
-  // 2360, 2414, 5641`, `config/mips/mips.h:1192, 1344`):
+  // 2360, 2414, 5641`, `config/mips/mips.h:1189, 1296, 1737-1749`):
   // - An address-taken local frame slot (`(plus:SI (reg:SI 29 sp) (const_int
   //   40))` computed outside `MEM` into `$a0` or callee-saved `$30`/`$s8` when
   //   `!frame_pointer_needed`) existed as a `MEM` load before `sched1` (NOT a

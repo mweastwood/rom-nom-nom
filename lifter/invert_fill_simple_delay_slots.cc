@@ -572,6 +572,142 @@ size_t FindConditionChainInsertPos(const RtlControlFlowGraph& cfg, size_t b,
   return best_pos;
 }
 
+bool PatternsEqualForCrossJump(const RtlExpr& a, const RtlExpr& b) {
+  // Mirrors `jump.c:3899-4060` (`rtx_renumbered_equal_p`) on post-reload
+  // hard-reg patterns: compares opcode, mode, immediates, symbols, and
+  // children while ignoring RTL flags (`/s`, `/u`, `/v`, `/i`).
+  if (a.op != b.op) return false;
+  switch (a.op) {
+    case RtlOp::kPc:
+    case RtlOp::kCc0:
+    case RtlOp::kAddrVec:
+    case RtlOp::kAddrDiffVec:
+      return false;
+    case RtlOp::kConstInt:
+      return a.int_val == b.int_val;
+    case RtlOp::kLabelRef:
+    case RtlOp::kSymbolRef:
+      return a.str_val == b.str_val;
+    case RtlOp::kReg:
+      return a.mode == b.mode && a.int_val == b.int_val && a.str_val == b.str_val;
+    default:
+      break;
+  }
+  if (a.mode != b.mode || a.int_val != b.int_val || a.int_val_high != b.int_val_high ||
+      a.extra_ints != b.extra_ints || a.str_val != b.str_val ||
+      a.children.size() != b.children.size()) {
+    return false;
+  }
+  if ((a.op == RtlOp::kEq || a.op == RtlOp::kNe || a.op == RtlOp::kPlus || a.op == RtlOp::kMult ||
+       a.op == RtlOp::kAnd || a.op == RtlOp::kIor || a.op == RtlOp::kXor) &&
+      a.children.size() == 2) {
+    return (PatternsEqualForCrossJump(a.children[0], b.children[0]) &&
+            PatternsEqualForCrossJump(a.children[1], b.children[1])) ||
+           (PatternsEqualForCrossJump(a.children[0], b.children[1]) &&
+            PatternsEqualForCrossJump(a.children[1], b.children[0]));
+  }
+  for (size_t i = 0; i < a.children.size(); ++i) {
+    if (!PatternsEqualForCrossJump(a.children[i], b.children[i])) return false;
+  }
+  return true;
+}
+
+// Mirrors `jump.c:1969-1980, 2371-2534` (`find_cross_jump(e1, JUMP_LABEL(e1), 1)`):
+// returns true iff placing `slot_pn` at `cand_blk_pos` in `without_slot` ahead
+// of trailing simple unconditional jump `head_pat` (at `orig_head_blk`) in
+// block `jumper_b` leaves a cross-jumpable tail instruction matching the
+// fallthrough predecessor of `target_b`, which is outside `Im(jump2)`.
+bool ExposesCrossJumpableTailBeforeUncondJump(const RtlControlFlowGraph& cfg, size_t jumper_b,
+                                              const RtlExpr& head_pat,
+                                              const std::vector<std::string>& without_slot,
+                                              size_t cand_blk_pos, size_t orig_head_blk,
+                                              const RtlPatternAndNotes& slot_pn) {
+  if (jumper_b >= cfg.rpo_blocks.size() || !IsSimpleUncondJumpExpr(head_pat) ||
+      cfg.rpo_blocks[jumper_b].successors.size() != 1 || orig_head_blk == 0 ||
+      cand_blk_pos > orig_head_blk || orig_head_blk + 1 != without_slot.size()) {
+    return false;
+  }
+  const size_t target_b = cfg.rpo_blocks[jumper_b].successors[0];
+  if (target_b == 0 || target_b >= cfg.rpo_blocks.size() || target_b - 1 == jumper_b) {
+    return false;
+  }
+
+  auto block_falls_through_to = [&](size_t pred_b, size_t succ_b) -> bool {
+    const auto& pblk = cfg.rpo_blocks[pred_b];
+    if (std::find(pblk.successors.begin(), pblk.successors.end(), succ_b) ==
+        pblk.successors.end()) {
+      return false;
+    }
+    if (!pblk.instructions.empty()) {
+      auto last = ParsePatternAndNotes(pblk.instructions.back());
+      if (last.ok() && IsUncondJumpOrReturnOrTableJumpTopExpr(last->pattern)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!block_falls_through_to(target_b - 1, target_b)) {
+    return false;
+  }
+
+  // Lockstep backward scan (`jump.c:2387-2533`): `i1` walks candidate block
+  // `jumper_b` before `orig_head_blk`; `i2` walks fallthrough predecessors
+  // before `target_b` (skipping `NOTE` and intervening `CODE_LABEL`s).
+  size_t i1_cursor = orig_head_blk + 1;  // 1-past-end of [0 .. orig_head_blk] with slot inserted.
+  size_t i2_blk = target_b - 1;
+  size_t i2_cursor = cfg.rpo_blocks[i2_blk].instructions.size();
+
+  auto next_i1 = [&](RtlPatternAndNotes* out_pn) -> bool {
+    while (i1_cursor > 0) {
+      --i1_cursor;
+      if (i1_cursor == cand_blk_pos) {
+        if (slot_pn.pattern.op == RtlOp::kNote) continue;
+        *out_pn = slot_pn;
+        return true;
+      }
+      const size_t src_idx = (i1_cursor < cand_blk_pos) ? i1_cursor : (i1_cursor - 1);
+      auto parsed = ParsePatternAndNotes(without_slot[src_idx]);
+      if (!parsed.ok()) return false;
+      if (parsed->pattern.op == RtlOp::kNote) continue;
+      *out_pn = std::move(*parsed);
+      return true;
+    }
+    return false;
+  };
+  auto next_i2 = [&](RtlPatternAndNotes* out_pn) -> bool {
+    while (true) {
+      while (i2_cursor > 0) {
+        --i2_cursor;
+        auto parsed = ParsePatternAndNotes(cfg.rpo_blocks[i2_blk].instructions[i2_cursor]);
+        if (!parsed.ok()) return false;
+        if (parsed->pattern.op == RtlOp::kNote) continue;
+        *out_pn = std::move(*parsed);
+        return true;
+      }
+      if (i2_blk == 0 || i2_blk - 1 == jumper_b || !block_falls_through_to(i2_blk - 1, i2_blk)) {
+        return false;
+      }
+      --i2_blk;
+      i2_cursor = cfg.rpo_blocks[i2_blk].instructions.size();
+    }
+  };
+
+  while (true) {
+    RtlPatternAndNotes p1;
+    RtlPatternAndNotes p2;
+    if (!next_i1(&p1) || !next_i2(&p2)) return false;
+    if (IsAnyJumpOrReturnTopExpr(p1.pattern) || IsAnyJumpOrReturnTopExpr(p2.pattern) ||
+        IsCallPattern(p1.pattern) || IsCallPattern(p2.pattern) ||
+        p1.pattern.op == RtlOp::kSequence || p2.pattern.op == RtlOp::kSequence) {
+      return false;
+    }
+    if (!PatternsEqualForCrossJump(p1.pattern, p2.pattern)) return false;
+    if (p1.pattern.op != RtlOp::kUse && p1.pattern.op != RtlOp::kClobber) {
+      return true;
+    }
+  }
+}
+
 bool TargetFallthroughPredEndsWithSlotPat(const RtlControlFlowGraph& cfg, size_t jumper_b,
                                           size_t target_b, const RtlExpr& slot_pat) {
   if (target_b == 0 || target_b >= cfg.rpo_blocks.size() || target_b - 1 == jumper_b) {
@@ -2871,17 +3007,22 @@ bool SelectSchedAchievableDelaySlotPositions(
       const uint64_t cid =
           choice_id_prefix | (static_cast<uint64_t>(bidx) << 16) | static_cast<uint64_t>(site_ord);
       const size_t assigned_alt = LookupChoiceAssignment(assignments, cid);
-      // Fast path when no choices are being exported and base is already clean:
-      // skip enumerating alternative placements entirely.
-      if (out_choices == nullptr && assigned_alt == 0 && base_s2_direct && !base_has_hint) {
-        continue;
-      }
 
       std::vector<std::string> without_slot_strs = blk.instructions;
       without_slot_strs.erase(without_slot_strs.begin() + static_cast<ptrdiff_t>(site.slot_idx));
       const size_t orig_head_blk = site.head_idx - 1;
       const RtlPatternAndNotes& slot_pn = region.sched_block[static_cast<size_t>(slot_s)].pn;
       const RtlExpr& head_pat = region.sched_block[static_cast<size_t>(head_s)].pn.pattern;
+      const bool base_exposes_cross_jump = ExposesCrossJumpableTailBeforeUncondJump(
+          *cfg, bidx, head_pat, without_slot_strs, site.slot_idx, orig_head_blk, slot_pn);
+
+      // Fast path when no choices are being exported and base is already clean:
+      // skip enumerating alternative placements entirely.
+      if (out_choices == nullptr && assigned_alt == 0 && base_s2_direct && !base_has_hint &&
+          !base_exposes_cross_jump) {
+        continue;
+      }
+
       const MipsDelaySlotOptions delay_opts =
           MakeDelaySlotOptionsForSite(profile, site, head_pat, gp64, fp64);
 
@@ -2913,7 +3054,9 @@ bool SelectSchedAchievableDelaySlotPositions(
       std::vector<DelaySlotCandidate> legal_cands;
 
       int base_tier = 5;
-      if (base_s2_direct && !base_has_hint) {
+      if (base_exposes_cross_jump) {
+        base_tier = 6;
+      } else if (base_s2_direct && !base_has_hint) {
         base_tier = 0;
       } else if (base_s2_kind == Sched2AchieveKind::kViaInvisibleClobberAlign && !base_has_hint) {
         base_tier = 3;
@@ -2944,7 +3087,8 @@ bool SelectSchedAchievableDelaySlotPositions(
       });
 
       constexpr size_t kMaxSimpleDelaySlotAlternatives = 20;
-      const bool fast_count_only = (assigned_alt == 0 && base_s2_direct && !base_has_hint);
+      const bool fast_count_only =
+          (assigned_alt == 0 && base_s2_direct && !base_has_hint && !base_exposes_cross_jump);
 
       for (int cand_s : candidates) {
         if (fast_count_only && legal_cands.size() >= kMaxSimpleDelaySlotAlternatives) {
@@ -2980,6 +3124,14 @@ bool SelectSchedAchievableDelaySlotPositions(
           if (!CanBackwardSimpleDelayScanPickSlotAt(trial_without_slot, cand_blk_pos, orig_head_blk,
                                                     trial_slot_pn, head_pat, delay_opts,
                                                     allow_dead_overlap)) {
+            continue;
+          }
+          // Gate 1b (`jump.c:1969-1980, 2371-2534`): reject placements that
+          // expose a cross-jumpable tail instruction before a simple
+          // unconditional jump (`Im(jump2)` fixed-point invariant).
+          if (ExposesCrossJumpableTailBeforeUncondJump(*cfg, bidx, head_pat, trial_without_slot,
+                                                       cand_blk_pos, orig_head_blk,
+                                                       trial_slot_pn)) {
             continue;
           }
 

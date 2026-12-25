@@ -9886,6 +9886,8 @@ void FoldSpilledConstDoubleReloads(int opt_level, const MipsReloadFrameLayout& l
   };
 
   absl::btree_map<std::pair<size_t, ConstDoubleValKey>, int> key_to_pseudo;
+  absl::btree_map<int, absl::btree_set<size_t>> folded_cd_blocks;
+  absl::btree_set<int> folded_cd_orphan_pseudos;
   std::vector<std::pair<size_t, RtlPatternAndNotes>> preheader_inserts;
 
   for (size_t b = 0; b < all_parsed_blocks->size(); ++b) {
@@ -10037,8 +10039,26 @@ void FoldSpilledConstDoubleReloads(int opt_level, const MipsReloadFrameLayout& l
             p = it->second;
             need_def_insert = false;
           } else {
-            p = ++max_reg;
-            key_to_pseudo.emplace(cd_key, p);
+            // Mirrors `reload1.c:541-595, 1917-1929` and `cse.c`: when no
+            // orphan `REG_DEAD` exists in `.09.greg` (e.g. post-Stage-0 binary
+            // lifting), unify dominated non-loop rematerializations of the same
+            // `const_double` value into the dominating block's cross-block
+            // `REG_EQUIV` pseudo so `reg_basic_block[p] == REG_BLOCK_GLOBAL`
+            // (`local-alloc.c:472, 2092-2093`).
+            if (!preheader_b.has_value() && b < nb) {
+              for (const auto& [existing_key, existing_p] : key_to_pseudo) {
+                if (existing_key.second == match->val_key && existing_key.first < nb &&
+                    dom[b][existing_key.first] != 0) {
+                  p = existing_p;
+                  need_def_insert = false;
+                  break;
+                }
+              }
+            }
+            if (p < 0) {
+              p = ++max_reg;
+              key_to_pseudo.emplace(cd_key, p);
+            }
           }
         }
       }
@@ -10066,8 +10086,12 @@ void FoldSpilledConstDoubleReloads(int opt_level, const MipsReloadFrameLayout& l
         }
       }
       drop[i] = true;
-      if (target_note_pseudos != nullptr) {
-        target_note_pseudos->insert(p);
+      folded_cd_blocks[p].insert(b);
+      if (need_def_insert) {
+        folded_cd_blocks[p].insert(def_block);
+      }
+      if (orphan_pseudo >= 0 || claimed_orphan_def_block.contains(p)) {
+        folded_cd_orphan_pseudos.insert(p);
       }
       if (r_fpr >= kFirstPseudoRegister) {
         out->sideband.reg_renumber.erase(r_fpr);
@@ -10102,6 +10126,22 @@ void FoldSpilledConstDoubleReloads(int opt_level, const MipsReloadFrameLayout& l
       --ins_pos;
     }
     pre_insns.insert(pre_insns.begin() + static_cast<ptrdiff_t>(ins_pos), std::move(def_pn));
+  }
+  // Mirrors `reload1.c:569, 3948` and `local-alloc.c:472, 2092-2093`:
+  // `reload` preserves `REG_DEAD (reg:SF/DF p)` verbatim on unallocated
+  // `REG_EQUIV (const_double)` pseudos, while `local-alloc` (`find_free_reg`)
+  // requires every single-block pseudo (`reg_basic_block[p] >= 0`) to carry a
+  // `REG_DEAD` note. Register `p` in `target_note_pseudos` when either an
+  // orphan `REG_DEAD` existed in `.09.greg` or `p` is single-block; cross-block
+  // non-orphan pseudos (`reg_basic_block[p] == REG_BLOCK_GLOBAL`) skip
+  // `block_alloc` and keep note-less consumers across `reload` and `sched1`
+  // (`sched.c:3545-3625`).
+  if (target_note_pseudos != nullptr) {
+    for (const auto& [fp, blks] : folded_cd_blocks) {
+      if (folded_cd_orphan_pseudos.contains(fp) || blks.size() <= 1) {
+        target_note_pseudos->insert(fp);
+      }
+    }
   }
   if (max_existing_regno != nullptr) {
     *max_existing_regno = std::max(*max_existing_regno, max_reg);

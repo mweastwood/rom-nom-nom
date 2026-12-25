@@ -4951,5 +4951,146 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
   }
 }
 
+TEST(InvertFillSimpleDelaySlotsUnitTest,
+     RejectsDelaySlotPlacementExposingCrossJumpableTailBeforeUncondJumpPositiveAndNegative) {
+  // Mirrors `jump.c:1969-1980, 2371-2534, 3899-4060` (`find_cross_jump` +
+  // `rtx_renumbered_equal_p`): placing an unconditional jump's delay slot
+  // immediately before `j L2` when `B1` falls through to `L2` with an equal
+  // (modulo commutative operands / RTL flags) trailing instruction is outside
+  // `Im(jump2)`. Gate 1b rejects that position and hoists the delay slot above
+  // the preceding independent instruction (positives); when `B1`'s tail differs
+  // or `B1` does not fall through to `L2`, the delay slot remains immediately
+  // ahead of `j L2` (negatives).
+  const CompilationProfile mips1_o2{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"},
+  };
+
+  auto run_case = [&](const std::string& b1_tail, bool b1_falls_through) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[3] = {8, 9, 29, 31};
+    cfg.sideband.basic_block_live_at_start[4] = {4, 5, 6, 7, 29, 31};
+
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(set (pc) (if_then_else (eq:SI (reg:SI 6 a2) (const_int 0)) (label_ref L2) (pc)))",
+        },
+        {2, 1});
+    RtlBasicBlock b1 =
+        MakeBlock(1, false,
+                  {
+                      "(set (reg:SI 9 t1) (const_int 305419896))",
+                      "(sequence [(jump_insn (set (pc) (label_ref L3))) "
+                      "(insn (set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))))])",
+                  },
+                  {3});
+    b1.predecessors = {0};
+
+    std::vector<std::string> b2_insns = {
+        "(set (pc) (if_then_else (eq:SI (reg:SI 7 a3) (const_int 0)) (label_ref L4) (pc)))",
+        "(set (reg:SI 9 t1) (const_int 3))",
+        b1_tail,
+    };
+    if (!b1_falls_through) {
+      b2_insns.push_back("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+      b2_insns.push_back("(use (reg/i:SI 2 v0))");
+      b2_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    }
+    RtlBasicBlock b2 =
+        MakeBlock(2, true, std::move(b2_insns),
+                  b1_falls_through ? std::vector<size_t>{4, 3} : std::vector<size_t>{4});
+    b2.predecessors = {0};
+
+    RtlBasicBlock b3 = MakeBlock(3, true,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b3.predecessors = b1_falls_through ? std::vector<size_t>{1, 2, 4} : std::vector<size_t>{1, 4};
+
+    // Third predecessor `B4 -> B3` sets `$t0` differently so `B1`'s delay slot
+    // cannot be misattributed as target-stolen from `B3`.
+    RtlBasicBlock b4 = MakeBlock(4, true,
+                                 {
+                                     "(set (reg:SI 8 t0) (const_int 1))",
+                                     "(set (reg:SI 9 t1) (const_int 2))",
+                                     "(set (pc) (label_ref L3))",
+                                 },
+                                 {3});
+    b4.predecessors = {2};
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3), std::move(b4)};
+    return InvertFillSimpleDelaySlots(cfg, mips1_o2);
+  };
+
+  auto find_b1_positions = [](const RtlBasicBlock& b1) -> std::pair<int, int> {
+    int slot_pos = -1;
+    int li_pos = -1;
+    for (size_t i = 0; i < b1.instructions.size(); ++i) {
+      if (b1.instructions[i].find("(set (reg:SI 8 t0) (plus:SI") != std::string::npos) {
+        slot_pos = static_cast<int>(i);
+      }
+      if (b1.instructions[i].find("(set (reg:SI 9 t1) (const_int 305419896))") !=
+          std::string::npos) {
+        li_pos = static_cast<int>(i);
+      }
+    }
+    return {slot_pos, li_pos};
+  };
+
+  // Positive 1 (exact matching tail): hoists `(set $t0 (plus $a0 $a1))` ahead
+  // of `(set $t1 7)` so it does not expose a cross-jumpable tail before `j L3`.
+  {
+    const RtlControlFlowGraph pos =
+        run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                 /*b1_falls_through=*/true);
+    const auto [slot_pos, li_pos] = find_b1_positions(pos.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << pos.FormatSummary();
+    ASSERT_GE(li_pos, 0) << pos.FormatSummary();
+    EXPECT_LT(slot_pos, li_pos) << pos.FormatSummary();
+  }
+  // Positive 2 (commutative `plus:SI` + flag-insensitive matching in
+  // `PatternsEqualForCrossJump`): still hoists `(set $t0 (plus $a0 $a1))` ahead of `(set $t1 7)`.
+  {
+    const RtlControlFlowGraph pos_comm =
+        run_case("(set (reg/v:SI 8 t0) (plus:SI (reg:SI 5 a1) (reg:SI 4 a0)))",
+                 /*b1_falls_through=*/true);
+    const auto [slot_pos, li_pos] = find_b1_positions(pos_comm.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << pos_comm.FormatSummary();
+    ASSERT_GE(li_pos, 0) << pos_comm.FormatSummary();
+    EXPECT_LT(slot_pos, li_pos) << pos_comm.FormatSummary();
+  }
+  // Negative 1 (non-matching tail in fallthrough predecessor `B2`): delay slot
+  // remains immediately before `j L3` (after `(set $t1 7)`).
+  {
+    const RtlControlFlowGraph neg_diff =
+        run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 7 a3)))",
+                 /*b1_falls_through=*/true);
+    const auto [slot_pos, li_pos] = find_b1_positions(neg_diff.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << neg_diff.FormatSummary();
+    ASSERT_GE(li_pos, 0) << neg_diff.FormatSummary();
+    EXPECT_GT(slot_pos, li_pos) << neg_diff.FormatSummary();
+  }
+  // Negative 2 (`B2` ends with `(return)` and does not fall through to `B3`):
+  // delay slot remains immediately before `j L3` (after `(set $t1 7)`).
+  {
+    const RtlControlFlowGraph neg_nofall =
+        run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                 /*b1_falls_through=*/false);
+    const auto [slot_pos, li_pos] = find_b1_positions(neg_nofall.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << neg_nofall.FormatSummary();
+    ASSERT_GE(li_pos, 0) << neg_nofall.FormatSummary();
+    EXPECT_GT(slot_pos, li_pos) << neg_nofall.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

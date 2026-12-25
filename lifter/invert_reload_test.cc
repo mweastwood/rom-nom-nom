@@ -11321,7 +11321,7 @@ TEST(InvertReloadUnitTest,
 
 TEST(InvertReloadUnitTest,
      RestoreFindEquivRegInheritedMemEquivReloadsGuardsEarlyPosRotationPositiveAndNegative) {
-  // Mirrors `reload.c:4805-4920` (`find_equiv_reg`) and `function.c:3817-3833`:
+  // Mirrors `reload.c:5348-5696` (`find_equiv_reg`) and `function.c:3817-3833`:
   // - Positive (incoming-arg `REG_EQUIV (MEM)`, `base_off >= post_reload_tsize`):
   //   restoring the inherited address operand rotates the incoming-arg def to
   //   `early_pos` (right after leading reg-arg copies, ahead of unrelated local
@@ -11480,6 +11480,168 @@ TEST(InvertReloadUnitTest,
     ASSERT_LT(indirect_store_idx, lb0.instructions.size()) << lifted->FormatSummary();
     EXPECT_LT(local_store_idx, r85_def_idx) << lifted->FormatSummary();
     EXPECT_LT(r85_def_idx, copy_r74_idx) << lifted->FormatSummary();
+  }
+}
+
+TEST(InvertReloadUnitTest,
+     FoldSpilledConstDoubleReloadsCrossBlockNonOrphanDominationAndNoteGating) {
+  // Mirrors `reload1.c:541-595, 1917-1929`, `local-alloc.c:472, 2092-2093`,
+  // and `sched.c:3545-3625`:
+  // - Positive (dominated cross-block non-orphan): rematerialized
+  //   `(const_double:DF 1.0)` reloads in `B0` and dominated `B1` without orphan
+  //   `REG_DEAD` unify into a single cross-block `REG_EQUIV` pseudo defined in
+  //   `B0` (`reg_basic_block == REG_BLOCK_GLOBAL`), and `B1`'s consumer does NOT
+  //   receive a spurious `REG_DEAD` note.
+  // - Negative 1 (single-block non-orphan): rematerialization in `B0` only
+  //   keeps `blks.size() == 1` in `target_note_pseudos`, attaching `(REG_DEAD p)`
+  //   on its consumer for `local-alloc` (`find_free_reg`).
+  // - Negative 2 (non-dominating sibling blocks `B1`, `B2` with no load in `B0`):
+  //   `B1` does NOT dominate `B2`, so `B1` and `B2` get distinct `REG_EQUIV`
+  //   pseudos rather than unifying across non-dominating siblings.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto run_case = [&](bool load_in_b0, bool load_in_b1, bool load_in_b2) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.reg_renumber[72] = 52;  // `$f20`
+    cfg.sideband.reg_renumber[73] = 54;  // `$f22`
+    cfg.sideband.reg_renumber[74] = 4;   // `$a0`
+    cfg.sideband.basic_block_live_at_start[0] = {4, 52, 54, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {52, 54, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {52, 54, 29, 31};
+    cfg.rpo_blocks.resize(3);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1, 2};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))");
+    // Prove `$f14` (46) as a reload spill FPR via a stack spill slot `[sp+24]`.
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 72))");
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly("(set (reg:DF 73) (plus:DF (reg:DF 73) (reg:DF 46 $f14)))");
+    if (load_in_b0) {
+      b0.AddPatternOnly("(set (reg:DF 46 $f14) (const_double:DF (cc0) 0 1072693248))");
+      b0.AddPatternOnly("(set (reg:DF 72) (plus:DF (reg:DF 72) (reg:DF 46 $f14)))");
+    }
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 74) (const_int 0)) (label_ref L2) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 74) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = false;
+    b1.predecessors = {0};
+    if (load_in_b1) {
+      b1.AddPatternOnly("(set (reg:DF 46 $f14) (const_double:DF (cc0) 0 1072693248))");
+      b1.AddPatternOnly("(set (reg:DF 73) (plus:DF (reg:DF 73) (reg:DF 46 $f14)))");
+    }
+    b1.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 72) (reg:DF 73)))");
+    b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b1.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 64)))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    if (load_in_b2) {
+      b2.AddPatternOnly("(set (reg:DF 46 $f14) (const_double:DF (cc0) 0 1072693248))");
+      b2.AddPatternOnly("(set (reg:DF 73) (minus:DF (reg:DF 73) (reg:DF 46 $f14)))");
+    }
+    b2.AddPatternOnly("(set (reg/i:DF 32 $f0) (minus:DF (reg:DF 72) (reg:DF 73)))");
+    b2.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b2.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 64)))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    return InvertReload(cfg, o2_prof);
+  };
+
+  auto collect_cd_defs_and_consumers = [](const RtlControlFlowGraph& lifted) {
+    struct Info {
+      std::vector<std::pair<size_t, int>> defs;
+      std::vector<std::tuple<size_t, int, bool>> consumers;
+    } out;
+    absl::btree_set<int> cd_pseudos;
+    for (size_t b = 0; b < lifted.rpo_blocks.size(); ++b) {
+      for (const std::string& insn : lifted.rpo_blocks[b].instructions) {
+        auto pn = ParsePatternAndNotes(insn);
+        if (!pn.ok() || !pn->pattern.IsSet() || pn->pattern.children.size() != 2) continue;
+        const RtlExpr& dst = pn->pattern.SetDest();
+        const RtlExpr& src = pn->pattern.SetSrc();
+        if (dst.IsPseudoReg() && src.op == RtlOp::kConstDouble) {
+          out.defs.emplace_back(b, dst.RegNo());
+          cd_pseudos.insert(dst.RegNo());
+        }
+      }
+    }
+    for (size_t b = 0; b < lifted.rpo_blocks.size(); ++b) {
+      for (const std::string& insn : lifted.rpo_blocks[b].instructions) {
+        auto pn = ParsePatternAndNotes(insn);
+        if (!pn.ok() || !pn->pattern.IsSet() || pn->pattern.children.size() != 2) continue;
+        const RtlExpr& dst = pn->pattern.SetDest();
+        const RtlExpr& src = pn->pattern.SetSrc();
+        if (dst.IsPseudoReg() && (src.op == RtlOp::kPlus || src.op == RtlOp::kMinus) &&
+            src.children.size() == 2 && src.children[1].IsPseudoReg() &&
+            cd_pseudos.contains(src.children[1].RegNo())) {
+          const int p = src.children[1].RegNo();
+          const bool has_dead =
+              std::any_of(pn->reg_notes.begin(), pn->reg_notes.end(), [&](const RtlRegNote& n) {
+                return n.kind == RtlMachineMode::kRegDead && n.datum.IsPseudoReg() &&
+                       n.datum.RegNo() == p;
+              });
+          out.consumers.emplace_back(b, p, has_dead);
+        }
+      }
+    }
+    return out;
+  };
+
+  // Positive: dominated `B0` + `B1` unify into a single pseudo defined in `B0`,
+  // and neither `B0` nor `B1` attaches a spurious `REG_DEAD` on consumers.
+  {
+    const auto lifted = run_case(/*load_in_b0=*/true, /*load_in_b1=*/true, /*load_in_b2=*/false);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    const auto info = collect_cd_defs_and_consumers(*lifted);
+    ASSERT_EQ(info.defs.size(), 1u) << lifted->FormatSummary();
+    EXPECT_EQ(info.defs[0].first, 0u) << lifted->FormatSummary();
+    const int p = info.defs[0].second;
+    ASSERT_EQ(info.consumers.size(), 2u) << lifted->FormatSummary();
+    for (const auto& [cb, cp, has_dead] : info.consumers) {
+      EXPECT_EQ(cp, p) << lifted->FormatSummary();
+      EXPECT_FALSE(has_dead) << "block " << cb << "\n" << lifted->FormatSummary();
+    }
+  }
+
+  // Negative 1: single-block `B0` only keeps `p` in `target_note_pseudos`,
+  // attaching `(REG_DEAD p)` on its consumer in `B0`.
+  {
+    const auto lifted = run_case(/*load_in_b0=*/true, /*load_in_b1=*/false, /*load_in_b2=*/false);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    const auto info = collect_cd_defs_and_consumers(*lifted);
+    ASSERT_EQ(info.defs.size(), 1u) << lifted->FormatSummary();
+    ASSERT_EQ(info.consumers.size(), 1u) << lifted->FormatSummary();
+    EXPECT_EQ(std::get<1>(info.consumers[0]), info.defs[0].second) << lifted->FormatSummary();
+    EXPECT_TRUE(std::get<2>(info.consumers[0])) << lifted->FormatSummary();
+  }
+
+  // Negative 2: non-dominating siblings `B1` and `B2` (no load in `B0`) remain
+  // two distinct single-block pseudos (one per block), each with `(REG_DEAD p)`.
+  {
+    const auto lifted = run_case(/*load_in_b0=*/false, /*load_in_b1=*/true, /*load_in_b2=*/true);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    const auto info = collect_cd_defs_and_consumers(*lifted);
+    ASSERT_EQ(info.defs.size(), 2u) << lifted->FormatSummary();
+    EXPECT_NE(info.defs[0].second, info.defs[1].second) << lifted->FormatSummary();
+    ASSERT_EQ(info.consumers.size(), 2u) << lifted->FormatSummary();
+    EXPECT_TRUE(std::get<2>(info.consumers[0])) << lifted->FormatSummary();
+    EXPECT_TRUE(std::get<2>(info.consumers[1])) << lifted->FormatSummary();
   }
 }
 

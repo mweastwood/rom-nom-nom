@@ -14251,5 +14251,516 @@ TEST(SchedStage0AttributionTest,
             std::string::npos);
 }
 
+TEST(SchedStage0AttributionTest,
+     StripProvenSpillConstDeadNotesRequireFreeLowerFprPositiveAndNegative) {
+  // Mirrors `reload1.c:3445-3508, 5641-6130` + `local-alloc.c:2103-2182`:
+  // a function-wide proven FP spill reg `$f14` (`46`) never live across any
+  // non-entry block boundary holding a note-less `const_double` read-and-dead
+  // consumer chain in a call-free segment where a strictly lower caller-saved
+  // FPR (`32..51`) is untouched is a reload rematerialization without
+  // `REG_DEAD` (positive). Preserves `REG_DEAD` both when all lower caller-saved
+  // FPR pairs (`$f0..$f12`) are busy across the segment and when `$f14` is live
+  // across a block boundary (negatives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const std::vector<std::pair<int, int>> saved_fprs = {
+      {52, 80}, {54, 88}, {56, 96}, {58, 104}, {60, 112}, {62, 120},
+  };
+  auto run_case = [&](bool busy_lower_fprs, bool f14_live_across_boundary) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 128;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.saved_gpr_regnos = {31};
+    cfg.sideband.saved_fpr_regnos = {52, 54, 56, 58, 60, 62};
+    cfg.rpo_blocks.resize(f14_live_across_boundary ? 3 : 2);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -128)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 31 ra))");
+    for (const auto& [regno, off] : saved_fprs) {
+      b0.AddPatternOnly(absl::StrCat("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", off,
+                                     "))) (reg:DF ", regno, "))"));
+    }
+    // Prove `[sp+24]` as a reload spill slot and `$f14` (`46`) as a function-wide spill reg.
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 44 $f12))");
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly(
+        "(set (reg:DF 52 $f20) (plus:DF (reg:DF 46 $f14) (reg:DF 46 $f14))) "
+        "(expr_list:REG_DEAD (reg:DF 46 $f14) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    if (f14_live_across_boundary) {
+      b1.successors = {2};
+    }
+    if (busy_lower_fprs) {
+      for (int r : {32, 34, 36, 38, 40, 42, 44}) {
+        b1.AddPatternOnly(
+            absl::StrCat("(set (reg:DF ", r, ") (plus:DF (reg:DF ", r, ") (reg:DF 52 $f20)))"));
+      }
+    }
+    const size_t cons_idx = b1.instructions.size() + 1;
+    b1.AddPatternOnly("(set (reg:DF 46 $f14) (const_double:DF (cc0) 0 1072693248))");
+    b1.AddPatternOnly(
+        "(set (reg:DF 52 $f20) (plus:DF (reg:DF 52 $f20) (reg:DF 46 $f14))) "
+        "(expr_list:REG_DEAD (reg:DF 46 $f14) (nil))");
+    if (busy_lower_fprs) {
+      for (int r : {32, 34, 36, 38, 40, 42, 44}) {
+        b1.AddPatternOnly(
+            absl::StrCat("(set (reg:DF 52 $f20) (plus:DF (reg:DF 52 $f20) (reg:DF ", r, ")))"));
+      }
+    }
+    auto add_epilogue = [&](RtlBasicBlock& blk) {
+      for (const auto& [regno, off] : saved_fprs) {
+        blk.AddPatternOnly(absl::StrCat(
+            "(set (reg:DF ", regno, ") (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", off, "))))"));
+      }
+      blk.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))))");
+      blk.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 128)))");
+      blk.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      blk.SyncRtlInsnsFromInstructions();
+    };
+    if (f14_live_across_boundary) {
+      b1.AddPatternOnly("(set (reg:DF 46 $f14) (reg:DF 52 $f20))");
+      b1.SyncRtlInsnsFromInstructions();
+      auto& b2 = cfg.rpo_blocks[2];
+      b2.id = 2;
+      b2.has_label = true;
+      b2.predecessors = {1};
+      b2.AddPatternOnly("(set (reg/i:DF 32 $f0) (reg:DF 46 $f14))");
+      b2.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+      add_epilogue(b2);
+    } else {
+      b1.AddPatternOnly("(set (reg/i:DF 32 $f0) (reg:DF 52 $f20))");
+      b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+      add_epilogue(b1);
+    }
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_prof, /*strip_jump2_consumed_deaths=*/false);
+    return cfg.rpo_blocks[1].instructions[cons_idx];
+  };
+
+  EXPECT_EQ(run_case(/*busy_lower_fprs=*/false, /*f14_live_across_boundary=*/false)
+                .find("REG_DEAD (reg:DF 46 $f14)"),
+            std::string::npos);
+  EXPECT_NE(run_case(/*busy_lower_fprs=*/true, /*f14_live_across_boundary=*/false)
+                .find("REG_DEAD (reg:DF 46 $f14)"),
+            std::string::npos);
+  EXPECT_NE(run_case(/*busy_lower_fprs=*/false, /*f14_live_across_boundary=*/true)
+                .find("REG_DEAD (reg:DF 46 $f14)"),
+            std::string::npos);
+}
+
+TEST(SchedStage0AttributionTest,
+     NormalizeStage0SpillAndCallerSaveNotesLiveOutDirectSpillLoadPositiveAndNegative) {
+  // Mirrors `reload1.c:1968-1988, 3965-3971` + `flow.c:2506-2515`: a direct
+  // load `(set (reg:SF 40 $f8) (mem:SF (+ sp 24)))` of a dying spilled pseudo
+  // into a live-out allocated register entering a labeled successor attaches
+  // `(REG_DEAD (mem:SF (+ sp 24)))` directly on the load (positive). When the
+  // slot is still read in the successor OR when the successor is unlabeled
+  // (fallthrough where an inherited reload scratch could survive), no
+  // `REG_DEAD` is attached on the load (negatives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const std::vector<std::pair<int, int>> saved_fprs = {
+      {52, 80}, {54, 88}, {56, 96}, {58, 104}, {60, 112}, {62, 120},
+  };
+  auto run_case = [&](bool slot_live_in_b1, bool b1_has_label) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 128;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.saved_gpr_regnos = {31};
+    cfg.sideband.saved_fpr_regnos = {52, 54, 56, 58, 60, 62};
+    cfg.rpo_blocks.resize(2);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -128)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 31 ra))");
+    for (const auto& [regno, off] : saved_fprs) {
+      b0.AddPatternOnly(absl::StrCat("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", off,
+                                     "))) (reg:DF ", regno, "))"));
+    }
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 44 $f12))");
+    const size_t load_idx = b0.instructions.size();
+    b0.AddPatternOnly("(set (reg:DF 40 $f8) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = b1_has_label;
+    b1.predecessors = {0};
+    if (slot_live_in_b1) {
+      b1.AddPatternOnly("(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+      b1.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 40 $f8) (reg:DF 34 $f2)))");
+    } else {
+      b1.AddPatternOnly("(set (reg/i:DF 32 $f0) (reg:DF 40 $f8))");
+    }
+    b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    for (const auto& [regno, off] : saved_fprs) {
+      b1.AddPatternOnly(absl::StrCat("(set (reg:DF ", regno,
+                                     ") (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", off, "))))"));
+    }
+    b1.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))))");
+    b1.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 128)))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_prof, /*strip_jump2_consumed_deaths=*/false);
+    return cfg.rpo_blocks[0].instructions[load_idx];
+  };
+
+  EXPECT_NE(run_case(/*slot_live_in_b1=*/false, /*b1_has_label=*/true)
+                .find("REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24)))"),
+            std::string::npos);
+  EXPECT_EQ(run_case(/*slot_live_in_b1=*/true, /*b1_has_label=*/true).find("REG_DEAD"),
+            std::string::npos);
+  EXPECT_EQ(run_case(/*slot_live_in_b1=*/false, /*b1_has_label=*/false).find("REG_DEAD"),
+            std::string::npos);
+}
+
+TEST(SchedStage0AttributionTest,
+     NormalizeCrossBlockFallthroughFprInputReloadNotesInPlaceOrderPositiveAndNegative) {
+  // Mirrors `reload1.c:5641-6486` + `flow.c:2504-2532` + `sched.c:2840-2890`:
+  // when a cross-bank GPR-to-FPR input reload `(set (reg:SF 48 $f16) (reg:SF 16 s0))
+  // (REG_DEAD s0)` in `B0` is consumed in `B0` and falls through past a
+  // conditional branch to unlabeled `B1` whose consumer carries
+  // `(REG_DEAD $f2)(REG_DEAD $f16)`, `NormalizeCrossBlockFallthroughFprInputReloadNotes`
+  // replaces `(REG_DEAD $f16)` IN PLACE with `(REG_DEAD s0)` (preserving note
+  // order `(REG_DEAD $f2)(REG_DEAD s0)`) (positive). When `B1` has a label,
+  // cross-block fallthrough transfer does not fire (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-O2"}};
+  auto run_case = [&](bool b1_has_label) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks.resize(3);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1, 2};
+    b0.AddPatternOnly(
+        "(set (reg:SF 48 $f16) (reg:SF 16 s0)) (expr_list:REG_DEAD (reg:SF 16 s0) (nil))");
+    b0.AddPatternOnly("(set (reg:SF 36 $f4) (plus:SF (reg:SF 36 $f4) (reg:SF 48 $f16)))");
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = b1_has_label;
+    b1.predecessors = {0};
+    b1.AddPatternOnly(
+        "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 34 $f2) (reg:SF 48 $f16))) "
+        "(expr_list:REG_DEAD (reg:SF 34 $f2) (expr_list:REG_DEAD (reg:SF 48 $f16) (nil)))");
+    b1.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.AddPatternOnly("(set (reg/i:SF 32 $f0) (reg:SF 36 $f4))");
+    b2.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_prof, /*strip_jump2_consumed_deaths=*/false);
+    return std::make_pair(cfg.rpo_blocks[0].instructions[0], cfg.rpo_blocks[1].instructions[0]);
+  };
+
+  // Positive: `REG_DEAD $f16` at note index 1 is replaced in place by `REG_DEAD s0`,
+  // keeping `REG_DEAD $f2` before `REG_DEAD s0`.
+  {
+    const auto [b0_i0, b1_i0] = run_case(/*b1_has_label=*/false);
+    EXPECT_EQ(b0_i0.find("REG_DEAD"), std::string::npos) << b0_i0;
+    const size_t pos_f2 = b1_i0.find("REG_DEAD (reg:SF 34 $f2)");
+    const size_t pos_s0 = b1_i0.find("REG_DEAD (reg:SF 16 s0)");
+    ASSERT_NE(pos_f2, std::string::npos) << b1_i0;
+    ASSERT_NE(pos_s0, std::string::npos) << b1_i0;
+    EXPECT_LT(pos_f2, pos_s0) << b1_i0;
+    EXPECT_EQ(b1_i0.find("REG_DEAD (reg:SF 48 $f16)"), std::string::npos) << b1_i0;
+  }
+  // Negative: labeled `B1` blocks unlabeled-fallthrough transfer.
+  {
+    const auto [b0_i0, b1_i0] = run_case(/*b1_has_label=*/true);
+    EXPECT_NE(b0_i0.find("REG_DEAD (reg:SF 16 s0)"), std::string::npos) << b0_i0;
+    EXPECT_NE(b1_i0.find("REG_DEAD (reg:SF 48 $f16)"), std::string::npos) << b1_i0;
+  }
+}
+
+TEST(SchedStage0AttributionTest, SynthesizeStage0CrossBlockConstDoubleRegEquivPositiveAndNegative) {
+  // Mirrors `cse.c:6497-6505, 6923-6935`, `local-alloc.c:1019-1032, 1058-1064`,
+  // `reload1.c:517, 569, 3965-3971, 5641-6486`, and `reorg.c:3258-3760`:
+  // - Positive 1 (FPR): single-def cross-block `const_double:DF` in `$f30` with
+  //   explicit `(REG_DEAD $f30)` in `B1` synthesizes `(REG_EQUIV (const_double ...))`.
+  // - Positive 2 (GPR-to-FPR `mtc1` input reload): single-def cross-block
+  //   `const_double:DF` in `$22 s6`, reloaded via `(set $f10 $s6)` and killed on
+  //   consumer via `(REG_DEAD $s6)`, synthesizes `(REG_EQUIV (const_double ...))`.
+  // - Negative 1 (multi-def join): second predecessor also feeds `$f30` live-out
+  //   into `B1` -> no `REG_EQUIV`.
+  // - Negative 2 (note-less consumer): no explicit `REG_DEAD` on `B1` consumer
+  //   -> no `REG_EQUIV`.
+  // - Negative 3 (stolen delay-slot join duplication): another predecessor's
+  //   stolen `(insn/s ...)` delay slot duplicates `B1[0]` reading `$f30` -> no `REG_EQUIV`.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto run_fpr_case = [&](bool multi_def_join, bool explicit_dead, bool stolen_slot_dup) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks.resize((multi_def_join || stolen_slot_dup) ? 4 : 2);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors =
+        (multi_def_join || stolen_slot_dup) ? std::vector<size_t>{1, 2} : std::vector<size_t>{1};
+    b0.AddPatternOnly("(set (reg:DF 62 $f30) (const_double:DF (cc0) 0 1072693248))");
+    if (multi_def_join || stolen_slot_dup) {
+      b0.AddPatternOnly(
+          "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    }
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = multi_def_join ? std::vector<size_t>{0, 2} : std::vector<size_t>{0};
+    if (multi_def_join || stolen_slot_dup) {
+      b1.successors = {3};
+    }
+    b1.AddPatternOnly(explicit_dead
+                          ? "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 62 $f30))) "
+                            "(expr_list:REG_DEAD (reg:DF 62 $f30) (nil))"
+                          : "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 62 $f30)))");
+    if (multi_def_join || stolen_slot_dup) {
+      b1.AddPatternOnly("(set (pc) (label_ref L3))");
+    } else {
+      b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+      b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    }
+    b1.SyncRtlInsnsFromInstructions();
+
+    if (multi_def_join) {
+      auto& b2 = cfg.rpo_blocks[2];
+      b2.id = 2;
+      b2.has_label = true;
+      b2.predecessors = {0};
+      b2.successors = {1};
+      b2.AddPatternOnly("(set (reg:DF 62 $f30) (const_double:DF (cc0) 0 1073741824))");
+      b2.AddPatternOnly("(set (pc) (label_ref L1))");
+      b2.SyncRtlInsnsFromInstructions();
+
+      auto& b3 = cfg.rpo_blocks[3];
+      b3.id = 3;
+      b3.has_label = true;
+      b3.predecessors = {1};
+      b3.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+      b3.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      b3.SyncRtlInsnsFromInstructions();
+    } else if (stolen_slot_dup) {
+      auto& b2 = cfg.rpo_blocks[2];
+      b2.id = 2;
+      b2.has_label = true;
+      b2.predecessors = {0};
+      b2.successors = {3};
+      b2.AddPatternOnly("(set (reg:DF 62 $f30) (const_double:DF (cc0) 0 1073741824))");
+      b2.AddPatternOnly(
+          "(sequence[ (jump_insn (set (pc) (label_ref L3))) "
+          "(insn/s (set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 62 $f30))) "
+          "(expr_list:REG_DEAD (const_int 0) (nil))) ] )");
+      b2.SyncRtlInsnsFromInstructions();
+
+      auto& b3 = cfg.rpo_blocks[3];
+      b3.id = 3;
+      b3.has_label = true;
+      b3.predecessors = {1, 2};
+      b3.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+      b3.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      b3.SyncRtlInsnsFromInstructions();
+    }
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_prof);
+    return cfg.rpo_blocks[0].instructions[0];
+  };
+
+  EXPECT_NE(run_fpr_case(/*multi_def_join=*/false, /*explicit_dead=*/true,
+                         /*stolen_slot_dup=*/false)
+                .find("REG_EQUIV (const_double:DF (cc0) 0 1072693248)"),
+            std::string::npos);
+  EXPECT_EQ(run_fpr_case(/*multi_def_join=*/true, /*explicit_dead=*/true,
+                         /*stolen_slot_dup=*/false)
+                .find("REG_EQUIV"),
+            std::string::npos);
+  EXPECT_EQ(run_fpr_case(/*multi_def_join=*/false, /*explicit_dead=*/false,
+                         /*stolen_slot_dup=*/false)
+                .find("REG_EQUIV"),
+            std::string::npos);
+  EXPECT_EQ(run_fpr_case(/*multi_def_join=*/false, /*explicit_dead=*/true,
+                         /*stolen_slot_dup=*/true)
+                .find("REG_EQUIV"),
+            std::string::npos);
+
+  // Positive 2: GPR-resident DF `const_double` (`$22 s6`) reloaded via
+  // `(set (reg:DF 42 $f10) (reg:DF 22 s6))` with `(REG_DEAD (reg:DF 22 s6))`
+  // on the subsequent consumer of `$f10`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks.resize(2);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:DF 22 s6) (const_double:DF (cc0) 0 1072693248))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.AddPatternOnly("(set (reg:DF 42 $f10) (reg:DF 22 s6))");
+    b1.AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 42 $f10))) "
+        "(expr_list:REG_DEAD (reg:DF 22 s6) (nil))");
+    b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_prof);
+    EXPECT_NE(
+        cfg.rpo_blocks[0].instructions[0].find("REG_EQUIV (const_double:DF (cc0) 0 1072693248)"),
+        std::string::npos)
+        << cfg.rpo_blocks[0].instructions[0];
+  }
+}
+
+TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositiveAndNegative) {
+  // Mirrors `reload1.c:702, 2229, 4758-4766` + `sched.c:3764`: in entry block
+  // `B0` (`block_idx == 0`), when two independent FP output-reload producers
+  // `j < i` use spill FPRs `r1 ($f14) > r2 ($f10)` (with `j` hoisted ahead of
+  // `i` by `sched2`) and `i` carries a pure-reader `(REG_DEAD (reg:SI 4 a0))`
+  // while `j` also reads `$a0`, `ApplyStage2PureReaderChoices` transfers
+  // `(REG_DEAD a0)` from `i` to `j` on `alt = 0` (positive). In a non-entry
+  // block (`block_idx == 1`), the entry-block round-robin repair does not fire
+  // (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](bool in_entry_block) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks.resize(in_entry_block ? 2 : 3);
+
+    const size_t target_b = in_entry_block ? 0 : 1;
+    const size_t exit_b = in_entry_block ? 1 : 2;
+    if (!in_entry_block) {
+      auto& b0 = cfg.rpo_blocks[0];
+      b0.id = 0;
+      b0.successors = {1};
+      b0.AddPatternOnly("(set (reg:SI 8 t0) (const_int 1))");
+      b0.SyncRtlInsnsFromInstructions();
+    }
+
+    auto& bt = cfg.rpo_blocks[target_b];
+    bt.id = static_cast<int>(target_b);
+    bt.has_label = !in_entry_block;
+    if (!in_entry_block) {
+      bt.predecessors = {0};
+    }
+    bt.successors = {exit_b};
+    // Build the canonical pre-`sched2` order (`i` using `$f10` before `j` using
+    // `$f14` with `(REG_DEAD a0)` on `j`), schedule `bt` with `Phase::kSched2`
+    // so `j` (`div:DF` high latency) is hoisted ahead of `i` (`plus:SF`), and
+    // then move `(REG_DEAD a0)` onto `i` to mirror Stage 0's reverse liveness.
+    bt.AddPatternOnly("(set (reg:SF 42 $f10) (plus:SF (reg:SF 44 $f12) (mem:SF (reg:SI 4 a0))))");
+    bt.AddPatternOnly("(set (reg:SF 18 s2) (reg:SF 42 $f10))");
+    bt.AddPatternOnly(
+        "(set (reg:DF 46 $f14) "
+        "(div:DF (reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 8))))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    bt.AddPatternOnly("(set (reg:DF 16 s0) (reg:DF 46 $f14))");
+    bt.AddPatternOnly("(set (reg:SI 19 s3) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))");
+    bt.SyncRtlInsnsFromInstructions();
+
+    auto& be = cfg.rpo_blocks[exit_b];
+    be.id = static_cast<int>(exit_b);
+    be.has_label = true;
+    be.predecessors = {target_b};
+    be.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 19 s3) (reg:SI 18 s2)))");
+    be.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    be.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    be.SyncRtlInsnsFromInstructions();
+
+    const MachineModel mm = MachineModel::FromProfile(o2_prof);
+    const RegFacts facts = RegFacts::FromCfg(cfg, o2_prof, Phase::kSched2);
+    const ParsedSchedRegion pre_reg = ParseBlockForSchedModel(bt, target_b, Phase::kSched2);
+    EXPECT_TRUE(pre_reg.valid);
+    const DepGraph g = Analyze(pre_reg.sched_block, facts, mm, Phase::kSched2);
+    const absl::btree_set<int> live_end = {18, 19, 29, 31};
+    const ScheduleResult s2 = Schedule(pre_reg.sched_block, g, facts, mm, Phase::kSched2, live_end);
+    EXPECT_EQ(s2.order.size(), bt.instructions.size());
+    std::vector<std::string> sched_insns;
+    sched_insns.reserve(s2.order.size());
+    size_t j_idx = std::string::npos;
+    size_t i_idx = std::string::npos;
+    for (size_t pos = 0; pos < s2.order.size(); ++pos) {
+      std::string s = bt.instructions[static_cast<size_t>(s2.order[pos])];
+      if (s.find("(reg:DF 46 $f14)") != std::string::npos &&
+          s.find("div:DF") != std::string::npos) {
+        const size_t note_pos = s.find(" (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+        EXPECT_NE(note_pos, std::string::npos) << s;
+        if (note_pos != std::string::npos) {
+          s.erase(note_pos);
+        }
+        j_idx = pos;
+      } else if (s.find("(reg:SF 42 $f10)") != std::string::npos &&
+                 s.find("plus:SF") != std::string::npos) {
+        s += " (expr_list:REG_DEAD (reg:SI 4 a0) (nil))";
+        i_idx = pos;
+      }
+      sched_insns.push_back(std::move(s));
+    }
+    EXPECT_LT(j_idx, i_idx);
+    bt.instructions = std::move(sched_insns);
+    bt.SyncRtlInsnsFromInstructions();
+
+    ApplyStage2PureReaderChoices(&cfg, o2_prof, {}, /*out_choices=*/nullptr);
+    return std::make_pair(cfg.rpo_blocks[target_b].instructions[j_idx],
+                          cfg.rpo_blocks[target_b].instructions[i_idx]);
+  };
+
+  // Positive: in entry block `B0`, `(REG_DEAD (reg:SI 4 a0))` transfers from
+  // `i` (`$f10`) to `j` (`$f14`).
+  {
+    const auto [j_str, i_str] = run_case(/*in_entry_block=*/true);
+    EXPECT_NE(j_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << j_str;
+    EXPECT_EQ(i_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << i_str;
+  }
+  // Negative: in non-entry block `B1`, `(REG_DEAD (reg:SI 4 a0))` stays on `i`.
+  {
+    const auto [j_str, i_str] = run_case(/*in_entry_block=*/false);
+    EXPECT_EQ(j_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << j_str;
+    EXPECT_NE(i_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << i_str;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

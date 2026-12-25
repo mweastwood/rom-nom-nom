@@ -1603,6 +1603,185 @@ struct Stage0MemEquivContext {
   }
 };
 
+// Mirrors `cse.c:6497-6505, 6923-6935`, `local-alloc.c:1019-1032, 1058-1064`,
+// and `reload1.c:517, 569, 3965-3971, 5641-6130`: at `-O1+`, CSE attaches
+// `(REG_EQUAL (const_double ...))` on every single-set FP constant load or
+// 32-bit `VOIDmode` unsigned-highpart `const_double` load, and
+// `update_equiv_regs` promotes single-def pseudos (`reg_n_sets[r] == 1`) to
+// `(REG_EQUIV (const_double ...))` and doubles `reg_live_length`, whether the
+// pseudo is single-block or cross-block. Requiring a clean single-def reaching
+// live component with at least one explicit `(REG_DEAD r)` on a non-frame,
+// non-`USE`, non-call consumer distinguishes allocated cross-block pseudos from
+// multi-def pseudos, direct hard-reg return/arg defs, and note-less
+// `reload`-emitted rematerializations.
+bool IsSingleDefCrossBlockConstDoubleRegEquiv(const Stage0MemEquivContext& ctx, size_t s_def, int r,
+                                              RegMask reg_m, const RtlExpr& dst, const RtlExpr& src,
+                                              bool def_in_stolen_slot) {
+  if (def_in_stolen_slot || src.op != RtlOp::kConstDouble) return false;
+  const bool is_fp_const_double =
+      src.mode == dst.mode && (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf);
+  const bool is_si_void_const_double = !ctx.df.gp64 && dst.mode == RtlMachineMode::kSi &&
+                                       src.mode == RtlMachineMode::kNone && src.int_val < 0 &&
+                                       src.int_val_high == 0;
+  if (!is_fp_const_double && !is_si_void_const_double) return false;
+  const bool valid_fpr = r >= 32 && r < 64 && (ctx.df.fp64 || (r & 1) == 0) &&
+                         (!ctx.flags.flag_single_float || dst.mode == RtlMachineMode::kSf);
+  const bool valid_gpr =
+      ((r >= 2 && r <= 25) || (r == 30 && !ctx.layout.frame_pointer_needed)) &&
+      (dst.mode != RtlMachineMode::kDf || ctx.df.gp64 || ((r & 1) == 0 && r <= 24));
+  if (!valid_fpr && !valid_gpr) return false;
+
+  const size_t nb = ctx.cfg.rpo_blocks.size();
+  const auto& b_steps = ctx.blk_bp->steps;
+  const auto& b_esums = ctx.all_esums[ctx.b];
+  const size_t ns = b_steps.size();
+  if ((ctx.df.live_out[ctx.b] & reg_m) != reg_m) return false;
+  if (ctx.cfg.rpo_blocks[ctx.b].successors.empty() &&
+      ((ctx.df.live_at_exit & reg_m) != 0 ||
+       (ctx.df.uses_epilogue_delay_at_exit[ctx.b] && (ctx.df.epilogue_delay.uses & reg_m) != 0))) {
+    return false;
+  }
+  for (size_t k = s_def + 1; k < ns; ++k) {
+    if (b_steps[k].pn->pattern.op == RtlOp::kUse && (b_esums[k].uses & reg_m) != 0) return false;
+  }
+
+  absl::btree_set<size_t> visited;
+  absl::btree_set<size_t> pass_through;
+  std::vector<size_t> queue;
+  bool partial_or_back_to_def = false;
+  auto enqueue_succs = [&](size_t from_b) {
+    ForEachStage0CfgSucc(ctx.cfg.rpo_blocks[from_b], nb, [&](size_t succ) {
+      const RegMask in_m = ctx.df.live_in[succ] & reg_m;
+      if (in_m == 0) return;
+      if (in_m != reg_m || succ == ctx.b) {
+        partial_or_back_to_def = true;
+        return;
+      }
+      if (visited.insert(succ).second) {
+        queue.push_back(succ);
+      }
+    });
+  };
+  enqueue_succs(ctx.b);
+  if (partial_or_back_to_def || visited.empty()) return false;
+
+  bool saw_explicit_reg_dead = false;
+  for (size_t qi = 0; qi < queue.size(); ++qi) {
+    const size_t u = queue[qi];
+    const Stage0BlockParsed& ubp = ctx.BlockParsed(u);
+    const auto& ues = ctx.all_esums[u];
+    const size_t uns = ubp.steps.size();
+    // Reject when `u` is a `fill_eager_delay_slots` target/join block whose
+    // first step is duplicated in another block's stolen delay slot reading
+    // `reg_m` (`reorg.c:3258-3760`): once Stage 1 un-steals that delay slot,
+    // both predecessors reach `u` with `reg_m` live-in (multi-def).
+    if (!ubp.steps.empty() && ctx.cfg.rpo_blocks[u].successors.size() == 1) {
+      const size_t next_b = ctx.cfg.rpo_blocks[u].successors[0];
+      if (next_b < nb) {
+        const RtlExpr& u_first_pat = ubp.steps[0].pn->pattern;
+        for (size_t pb : ctx.block_preds[next_b]) {
+          const size_t pns = ctx.all_bp[pb].steps.size();
+          if (pb != u && pns >= 2 && ctx.all_bp[pb].steps[pns - 2].in_slot &&
+              ctx.IsStolenSlotIn(pb, pns - 2) && (ctx.all_esums[pb][pns - 2].uses & reg_m) != 0 &&
+              ctx.all_bp[pb].steps[pns - 2].pn->pattern == u_first_pat) {
+            return false;
+          }
+        }
+      }
+    }
+
+    size_t u_dead = uns;
+    bool u_bad = false;
+    ctx.FindUniqueDeathInBlock(u, 0, r, reg_m, &u_dead, &u_bad);
+    if (u_bad) {
+      // Mirrors `reload1.c:5641-6486`: when a GPR-resident FP pseudo (`r < 32`)
+      // is input-reloaded into an FPR scratch `(set (reg:M r2) (reg:M r))`,
+      // `reload` leaves `(REG_DEAD (reg:M r))` on the subsequent consumer of
+      // `r2` rather than on the cross-bank move itself.
+      bool cross_bank_dead_ok = false;
+      if (r < 32 && (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf)) {
+        for (size_t k = 0; k < uns; ++k) {
+          if (ctx.IsStolenSlotIn(u, k)) continue;
+          if (ues[k].is_call && (ues[k].uses & reg_m) != 0) break;
+          if ((ues[k].defs & reg_m) != 0) break;
+          if (ubp.steps[k].pn->pattern.op == RtlOp::kUse && (ues[k].uses & reg_m) != 0) break;
+          if ((ues[k].uses & reg_m) != 0 && (ctx.all_live_after[u][k] & reg_m) == 0) {
+            const RtlExpr& kpat = ubp.steps[k].pn->pattern;
+            if (kpat.IsSet() && kpat.SetDest().IsHardReg() && !kpat.SetDest().flags.integrated &&
+                kpat.SetDest().RegNo() >= 32 && kpat.SetDest().RegNo() < 64 &&
+                kpat.SetDest().mode == dst.mode && kpat.SetSrc().IsHardReg() &&
+                !kpat.SetSrc().IsArgPointerReg() && kpat.SetSrc().RegNo() == r &&
+                kpat.SetSrc().mode == dst.mode) {
+              const RegMask r2_m =
+                  HardRegBitMask(kpat.SetDest().RegNo(), dst.mode, ctx.df.gp64, ctx.df.fp64);
+              for (size_t m = k + 1; m < uns; ++m) {
+                if (ctx.IsStolenSlotIn(u, m)) continue;
+                if (ues[m].is_call) break;
+                if ((ues[m].uses & r2_m) != 0 && !ctx.IsPostUeqFrameStep(u, m) &&
+                    ubp.steps[m].pn->pattern.op != RtlOp::kUse &&
+                    HasRegNote(ubp.steps[m].pn->reg_notes, RtlMachineMode::kRegDead, r)) {
+                  cross_bank_dead_ok = true;
+                  saw_explicit_reg_dead = true;
+                  break;
+                }
+                if ((ues[m].defs & (r2_m | reg_m)) != 0) break;
+              }
+            }
+            break;
+          }
+        }
+      }
+      if (!cross_bank_dead_ok) return false;
+      continue;
+    }
+    const size_t scan_limit = (u_dead < uns) ? (u_dead + 1) : uns;
+    for (size_t k = 0; k < scan_limit; ++k) {
+      if (ubp.steps[k].pn->pattern.op == RtlOp::kUse && (ues[k].uses & reg_m) != 0) return false;
+    }
+    if (u_dead < uns) {
+      if (ctx.IsPostUeqFrameStep(u, u_dead) || ubp.steps[u_dead].pn->pattern.op == RtlOp::kUse ||
+          (ues[u_dead].uses & reg_m) == 0) {
+        return false;
+      }
+      const bool explicit_dead =
+          ubp.steps[u_dead].in_slot
+              ? (CountConstZeroRegDeadNotes(ubp.steps[u_dead].pn->reg_notes) > 0 ||
+                 HasRegNote(ubp.steps[u_dead].pn->reg_notes, RtlMachineMode::kRegDead, r))
+              : HasRegNote(ubp.steps[u_dead].pn->reg_notes, RtlMachineMode::kRegDead, r);
+      if (explicit_dead) {
+        saw_explicit_reg_dead = true;
+      }
+      continue;
+    }
+    if (ctx.cfg.rpo_blocks[u].successors.empty() &&
+        ((ctx.df.live_at_exit & reg_m) != 0 ||
+         (ctx.df.uses_epilogue_delay_at_exit[u] && (ctx.df.epilogue_delay.uses & reg_m) != 0))) {
+      return false;
+    }
+    const RegMask out_m = ctx.df.live_out[u] & reg_m;
+    if (out_m == reg_m) {
+      pass_through.insert(u);
+      enqueue_succs(u);
+      if (partial_or_back_to_def) return false;
+    } else if (out_m != 0) {
+      return false;
+    }
+  }
+
+  if (!saw_explicit_reg_dead) return false;
+  // Single-def reaching-definition check (`local-alloc.c:1021`): no block
+  // outside `{ctx.b} U pass_through` may feed `reg_m` live-out into any block
+  // of `visited`.
+  for (size_t u : visited) {
+    for (size_t pred : ctx.block_preds[u]) {
+      if ((ctx.df.live_out[pred] & reg_m) != 0 && pred != ctx.b && !pass_through.contains(pred)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 void TrySynthesizeStage0CrossBlockMemRegEquiv(const Stage0MemEquivContext& ctx, size_t s_def,
                                               size_t effective_init_s, RegMask effective_init_m,
                                               int r, RegMask reg_m, const RtlExpr& dst,
@@ -1790,6 +1969,12 @@ void TrySynthesizeStage0CrossBlockMemRegEquiv(const Stage0MemEquivContext& ctx, 
         }
       }
     }
+  }
+  // Case 1e: Cross-block single-def `const_double` load (`cse.c:6497-6505,
+  // 6923-6935`, `local-alloc.c:1019-1032, 1058-1064`).
+  if (effective_init_s == s_def && IsSingleDefCrossBlockConstDoubleRegEquiv(
+                                       ctx, s_def, r, reg_m, dst, src, def_in_stolen_slot)) {
+    ctx.PrependRegEquiv(s_def, src);
   }
 }
 
