@@ -2171,11 +2171,14 @@ RightInverseResult RightInverseVerifier::VerifyTryCombineRightInverse(
 RightInverseResult RightInverseVerifier::VerifyCombineStageRightInverse(
     const RtlControlFlowGraph& combine_cfg_x) const {
   const CompilationProfile profile = hooks_->ActiveCompilationProfile();
+  return VerifyCombineStageRightInverse(combine_cfg_x,
+                                        inverses_->InvertTryCombine(combine_cfg_x, profile));
+}
+
+RightInverseResult RightInverseVerifier::VerifyCombineStageRightInverse(
+    const RtlControlFlowGraph& combine_cfg_x, const RtlControlFlowGraph& lifted_flow) const {
   return VerifyRtlPassRightInverse(
-      combine_cfg_x,
-      [this, &profile](const RtlControlFlowGraph& x) {
-        return inverses_->InvertTryCombine(x, profile);
-      },
+      combine_cfg_x, [&lifted_flow](const RtlControlFlowGraph&) { return lifted_flow; },
       [](GccContext* /*ctx*/, FunctionHooks* hooks) {
         if (optimize > 0) {
           hooks->RunCombineInstructions();

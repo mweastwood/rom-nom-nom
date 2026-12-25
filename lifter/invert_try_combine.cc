@@ -162,7 +162,6 @@ struct CombineAnalysisContext {
   CombineTargetConfig cfg;
   int next_fresh_reg = kMipsFirstUserPseudoRegister;
   std::vector<int> phantom_pointer_pool;
-  absl::btree_set<int> target_pointer_regnos;
   absl::btree_set<int> used_pseudos;
   std::vector<std::vector<ParsedBlockInsn>> parsed_blocks;
   std::vector<std::vector<CombineValueState>> insn_states;
@@ -217,7 +216,6 @@ CombineAnalysisContext AnalyzeCombineContext(const RtlControlFlowGraph& combine_
   }
 
   for (int r : combine_cfg_x.sideband.pointer_regnos) {
-    ctx.target_pointer_regnos.insert(r);
     max_reg = std::max(max_reg, r + 1);
     if (r >= kMipsFirstUserPseudoRegister && !ctx.used_pseudos.contains(r)) {
       ctx.phantom_pointer_pool.push_back(r);
@@ -315,7 +313,6 @@ struct SplitTempAllocator {
   int next_fresh_reg = kMipsFirstUserPseudoRegister;
   const std::vector<int>* phantom_pool = nullptr;
   const absl::btree_set<int>* claimed_phantoms = nullptr;
-  const absl::btree_set<int>* target_pointer_regnos = nullptr;
 
   int PeekFresh(int offset) const { return next_fresh_reg + offset; }
 
@@ -336,19 +333,6 @@ struct SplitTempAllocator {
     return std::nullopt;
   }
 };
-
-bool IsPointerBaseReg(const RtlExpr& expr, const absl::btree_set<int>* ptr_regnos) {
-  if (expr.op != RtlOp::kReg) {
-    return false;
-  }
-  const int r = expr.RegNo();
-  // Initial `REGNO_POINTER_FLAG` hard/virtual registers (`emit-rtl.c:3268-3276`).
-  if (r == kStackPointerRegnum || r == kFramePointerRegnum || r == kArgPointerRegnum ||
-      (r >= kFirstPseudoRegister && r < kMipsFirstUserPseudoRegister)) {
-    return true;
-  }
-  return ptr_regnos != nullptr && ptr_regnos->contains(r);
-}
 
 // Families 1A/1B (sign/zero-extended loads) & Family 2 (compound memory address folds).
 void AddExtendAndMemSplits(const RtlExpr& dst, const RtlExpr& src, const CombineValueState& state,
@@ -481,23 +465,36 @@ void AddExtendAndMemSplits(const RtlExpr& dst, const RtlExpr& src, const Combine
     if (rhs.op == RtlOp::kSymbolRef || rhs.op == RtlOp::kConst) {
       const std::optional<int> p0 = alloc.PeekPhantom(0);
       const std::optional<int> p1 = alloc.PeekPhantom(1);
+      int t1 = 0;
+      int t2 = 0;
+      std::vector<int> used_phantoms;
       if (p0.has_value() && p1.has_value()) {
-        const RtlExpr t1_reg = RtlExpr::MakeReg(pm, *p0);
-        const RtlExpr t2_reg = RtlExpr::MakeReg(pm, *p1);
-        out->push_back(SplitCandidate{
-            .tier = 1,
-            .kind = 20,
-            .label = "mem_plus_sym",
-            .patterns =
-                {
-                    RtlExpr::MakeSet(t1_reg, rhs),
-                    RtlExpr::MakeSet(t2_reg, RtlExpr::MakeBinary(RtlOp::kPlus, pm, base, t1_reg)),
-                    make_i3(t2_reg),
-                },
-            .temp_pseudos = {*p0, *p1},
-            .used_phantom_ptrs = {*p0, *p1},
-        });
+        t1 = *p0;
+        t2 = *p1;
+        used_phantoms = {*p0, *p1};
+      } else if (p0.has_value()) {
+        t1 = *p0;
+        t2 = alloc.PeekFresh(0);
+        used_phantoms = {*p0};
+      } else {
+        t1 = alloc.PeekFresh(0);
+        t2 = alloc.PeekFresh(1);
       }
+      const RtlExpr t1_reg = RtlExpr::MakeReg(pm, t1);
+      const RtlExpr t2_reg = RtlExpr::MakeReg(pm, t2);
+      out->push_back(SplitCandidate{
+          .tier = 1,
+          .kind = 20,
+          .label = "mem_plus_sym",
+          .patterns =
+              {
+                  RtlExpr::MakeSet(t1_reg, rhs),
+                  RtlExpr::MakeSet(t2_reg, RtlExpr::MakeBinary(RtlOp::kPlus, pm, base, t1_reg)),
+                  make_i3(t2_reg),
+              },
+          .temp_pseudos = {t1, t2},
+          .used_phantom_ptrs = std::move(used_phantoms),
+      });
       return;
     }
 
@@ -510,13 +507,15 @@ void AddExtendAndMemSplits(const RtlExpr& dst, const RtlExpr& src, const Combine
         }
       }
       const std::optional<int> p0 = alloc.PeekPhantom(0);
-      if (!p0.has_value()) {
-        return;
-      }
       if (!IsSmallInt(rhs.int_val) || IsLargeInt(rhs.int_val)) {
         const int t1 = alloc.PeekFresh(0);
+        const int t2 = p0.has_value() ? *p0 : alloc.PeekFresh(1);
+        std::vector<int> used_phantoms;
+        if (p0.has_value()) {
+          used_phantoms.push_back(*p0);
+        }
         const RtlExpr t1_reg = RtlExpr::MakeReg(pm, t1);
-        const RtlExpr t2_reg = RtlExpr::MakeReg(pm, *p0);
+        const RtlExpr t2_reg = RtlExpr::MakeReg(pm, t2);
         out->push_back(SplitCandidate{
             .tier = 1,
             .kind = 21,
@@ -527,11 +526,16 @@ void AddExtendAndMemSplits(const RtlExpr& dst, const RtlExpr& src, const Combine
                     RtlExpr::MakeSet(t2_reg, RtlExpr::MakeBinary(RtlOp::kPlus, pm, base, t1_reg)),
                     make_i3(t2_reg),
                 },
-            .temp_pseudos = {t1, *p0},
-            .used_phantom_ptrs = {*p0},
+            .temp_pseudos = {t1, t2},
+            .used_phantom_ptrs = std::move(used_phantoms),
         });
       } else if (rhs.int_val != -32768) {
-        const RtlExpr t1_reg = RtlExpr::MakeReg(pm, *p0);
+        const int t1 = p0.has_value() ? *p0 : alloc.PeekFresh(0);
+        std::vector<int> used_phantoms;
+        if (p0.has_value()) {
+          used_phantoms.push_back(*p0);
+        }
+        const RtlExpr t1_reg = RtlExpr::MakeReg(pm, t1);
         out->push_back(SplitCandidate{
             .tier = 2,
             .kind = 22,
@@ -541,8 +545,8 @@ void AddExtendAndMemSplits(const RtlExpr& dst, const RtlExpr& src, const Combine
                     RtlExpr::MakeSet(t1_reg, RtlExpr::MakeBinary(RtlOp::kPlus, pm, base, rhs)),
                     make_i3(t1_reg),
                 },
-            .temp_pseudos = {*p0},
-            .used_phantom_ptrs = {*p0},
+            .temp_pseudos = {t1},
+            .used_phantom_ptrs = std::move(used_phantoms),
         });
       }
     }
@@ -554,122 +558,49 @@ void AddExtendAndMemSplits(const RtlExpr& dst, const RtlExpr& src, const Combine
   }
 }
 
-// Non-pointer `reg_scan` guard (`regclass.c:1805-1832`): when `combine` folded an
-// `alloca` alignment sequence `((sp + C + 7) >> 3) << 3` into `(set D (plus sp C))`
-// (or a non-pointer expression into a `reg_scan_mark_refs` pointer-propagation form),
-// `D` is NOT in `target_pointer_regnos`, so replaying directly would make `reg_scan`
-// spuriously set `REGNO_POINTER_FLAG(D)`.
-void AddPointerNonPropagationSplits(const RtlExpr& dst, const RtlExpr& src,
-                                    const CombineTargetConfig& cfg, const SplitTempAllocator& alloc,
-                                    std::vector<SplitCandidate>* out) {
-  // Verbatim `regclass.c:1805-1808`: `REG_USERVAR_P` (`dst.flags.volatil`) is never
-  // marked by `reg_scan_mark_refs`.
-  if (!dst.IsPseudoReg() || dst.flags.volatil || alloc.target_pointer_regnos == nullptr ||
-      alloc.target_pointer_regnos->contains(dst.RegNo())) {
+// Authentic 3-insn GCC `alloca` 8-byte alignment fold (`((sp + C + 7) >> 3) << 3 -> sp + C`).
+// Exposed as a Tier-2 choice (`alt == 0` unsplit, `alt == 1` expanded) decoupled from
+// `pointer_regnos`, preferring a phantom pointer pseudo when available and falling back to
+// fresh temporaries when the pool is empty. Gated on `ModeBitSize(m) <= 32`
+// (`combine.c:6825-6828`: 32-bit `HOST_BITS_PER_WIDE_INT`).
+void AddAllocaAlignSplit(const RtlExpr& dst, const RtlExpr& src, const SplitTempAllocator& alloc,
+                         std::vector<SplitCandidate>* out) {
+  if (!dst.IsPseudoReg() || dst.mode != RtlMachineMode::kSi || ModeBitSize(dst.mode) > 32) {
     return;
+  }
+  if (src.op != RtlOp::kPlus || src.children.size() != 2 || !IsStackPointerReg(src.children[0]) ||
+      src.children[1].op != RtlOp::kConstInt) {
+    return;
+  }
+  const int64_t offset = src.children[1].int_val;
+  if ((offset & 7) != 0 || offset < -32768 || offset > 32760) {
+    return;
+  }
+  const std::optional<int> p0 = alloc.PeekPhantom(0);
+  const int t0 = p0.has_value() ? *p0 : alloc.PeekFresh(0);
+  const int t1 = p0.has_value() ? alloc.PeekFresh(0) : alloc.PeekFresh(1);
+  std::vector<int> used_phantoms;
+  if (p0.has_value()) {
+    used_phantoms.push_back(*p0);
   }
   const RtlMachineMode m = dst.mode;
-  if (m != RtlMachineMode::kSi && !(m == RtlMachineMode::kDi && cfg.target_64bit)) {
-    return;
-  }
-  auto is_sym_const_lbl = [](const RtlExpr& e) {
-    return e.op == RtlOp::kConst || e.op == RtlOp::kSymbolRef || e.op == RtlOp::kLabelRef;
-  };
-
-  // Verbatim `regclass.c:1809-1815`: bare pointer `REG`, or `(plus|lo_sum ptr_reg const_int)`.
-  const RtlExpr* ptr_reg = nullptr;
-  const RtlExpr* offset_expr = nullptr;
-  RtlOp arith_op = RtlOp::kUnknown;
-  if (src.op == RtlOp::kReg && IsPointerBaseReg(src, alloc.target_pointer_regnos)) {
-    ptr_reg = &src;
-  } else if ((src.op == RtlOp::kPlus || src.op == RtlOp::kLoSum) && src.children.size() == 2 &&
-             src.children[1].op == RtlOp::kConstInt &&
-             IsPointerBaseReg(src.children[0], alloc.target_pointer_regnos)) {
-    ptr_reg = &src.children[0];
-    offset_expr = &src.children[1];
-    arith_op = src.op;
-  }
-
-  if (ptr_reg == nullptr) {
-    // Verbatim `regclass.c:1816-1827`: `CONST`/`SYMBOL_REF`/`LABEL_REF`, `HIGH(sym)`,
-    // or `(plus|lo_sum x sym)` — emit a phantom-backed `(xor p0 0)` barrier only if
-    // a phantom pointer is available in `target_pointer_regnos` (`xorsi3` /
-    // `TARGET_64BIT` `xordi3_immed` both pass direct `recog`).
-    const bool triggers_sym_ptr =
-        is_sym_const_lbl(src) ||
-        (src.op == RtlOp::kHigh && !src.children.empty() && is_sym_const_lbl(src.children[0])) ||
-        ((src.op == RtlOp::kPlus || src.op == RtlOp::kLoSum) && src.children.size() == 2 &&
-         is_sym_const_lbl(src.children[1]));
-    if (triggers_sym_ptr) {
-      if (const std::optional<int> p0 = alloc.PeekPhantom(0); p0.has_value()) {
-        const RtlExpr p0_reg = RtlExpr::MakeReg(m, *p0);
-        out->push_back(SplitCandidate{
-            .tier = 1,
-            .kind = 27,
-            .label = "sym_ptr_nonprop_xor0_barrier",
-            .patterns =
-                {
-                    RtlExpr::MakeSet(p0_reg, src),
-                    RtlExpr::MakeSet(
-                        dst, RtlExpr::MakeBinary(RtlOp::kXor, m, p0_reg, RtlExpr::MakeConstInt(0))),
-                },
-            .temp_pseudos = {*p0},
-            .used_phantom_ptrs = {*p0},
-        });
-      }
-    }
-    return;
-  }
-
-  // Authentic 3-insn GCC `alloca` 8-byte alignment fold (`((sp + C + 7) >> 3) << 3`).
-  // Gated on `ModeBitSize(m) <= 32` (`combine.c:6825-6828`: 32-bit `HOST_BITS_PER_WIDE_INT`).
-  if (ModeBitSize(m) <= 32 && arith_op == RtlOp::kPlus && ptr_reg->RegNo() == kStackPointerRegnum &&
-      offset_expr != nullptr && offset_expr->op == RtlOp::kConstInt &&
-      (offset_expr->int_val & 7) == 0 && offset_expr->int_val >= -32768 &&
-      offset_expr->int_val <= 32760) {
-    if (const std::optional<int> p0 = alloc.PeekPhantom(0); p0.has_value()) {
-      const int t1 = alloc.PeekFresh(0);
-      const RtlExpr p0_reg = RtlExpr::MakeReg(m, *p0);
-      const RtlExpr t1_reg = RtlExpr::MakeReg(m, t1);
-      out->push_back(SplitCandidate{
-          .tier = 1,
-          .kind = 25,
-          .label = "alloca_sp_align8_fold",
-          .patterns =
-              {
-                  RtlExpr::MakeSet(
-                      p0_reg, RtlExpr::MakeBinary(RtlOp::kPlus, m, *ptr_reg,
-                                                  RtlExpr::MakeConstInt(offset_expr->int_val + 7))),
-                  RtlExpr::MakeSet(t1_reg, RtlExpr::MakeBinary(RtlOp::kLshiftrt, m, p0_reg,
-                                                               RtlExpr::MakeConstInt(3))),
-                  RtlExpr::MakeSet(dst, RtlExpr::MakeBinary(RtlOp::kAshift, m, t1_reg,
-                                                            RtlExpr::MakeConstInt(3))),
-              },
-          .temp_pseudos = {*p0, t1},
-          .used_phantom_ptrs = {*p0},
-      });
-    }
-  }
-
-  // General 2-insn `reg_scan` non-propagation barrier: `(xor P 0)` is NOT propagated
-  // by `reg_scan_mark_refs` (`regclass.c:1805`), passes direct `recog` for both
-  // `SImode` (`xorsi3`) and `TARGET_64BIT` `DImode` (`xordi3_immed`), and folds
-  // back to `P` in `combine`.
-  const int t1 = alloc.PeekFresh(0);
+  const RtlExpr t0_reg = RtlExpr::MakeReg(m, t0);
   const RtlExpr t1_reg = RtlExpr::MakeReg(m, t1);
-  RtlExpr i3_src =
-      (offset_expr == nullptr) ? t1_reg : RtlExpr::MakeBinary(arith_op, m, t1_reg, *offset_expr);
   out->push_back(SplitCandidate{
-      .tier = 1,
-      .kind = 26,
-      .label = "ptr_nonprop_xor0_barrier",
+      .tier = 2,
+      .kind = 25,
+      .label = "alloca_sp_align8_fold",
       .patterns =
           {
+              RtlExpr::MakeSet(t0_reg, RtlExpr::MakeBinary(RtlOp::kPlus, m, src.children[0],
+                                                           RtlExpr::MakeConstInt(offset + 7))),
+              RtlExpr::MakeSet(t1_reg, RtlExpr::MakeBinary(RtlOp::kLshiftrt, m, t0_reg,
+                                                           RtlExpr::MakeConstInt(3))),
               RtlExpr::MakeSet(
-                  t1_reg, RtlExpr::MakeBinary(RtlOp::kXor, m, *ptr_reg, RtlExpr::MakeConstInt(0))),
-              RtlExpr::MakeSet(dst, std::move(i3_src)),
+                  dst, RtlExpr::MakeBinary(RtlOp::kAshift, m, t1_reg, RtlExpr::MakeConstInt(3))),
           },
-      .temp_pseudos = {t1},
+      .temp_pseudos = {t0, t1},
+      .used_phantom_ptrs = std::move(used_phantoms),
   });
 }
 
@@ -1145,7 +1076,7 @@ std::vector<SplitCandidate> EnumerateInsnSplitCandidates(const ParsedBlockInsn& 
     const RtlExpr& src = pat.SetSrc();
 
     AddExtendAndMemSplits(dst, src, state, cfg, alloc, &out);
-    AddPointerNonPropagationSplits(dst, src, cfg, alloc, &out);
+    AddAllocaAlignSplit(dst, src, alloc, &out);
     AddTarget64AndFpSplits(dst, src, cfg, alloc, &out);
     AddSccAndTier2Splits(dst, src, state, cfg, alloc, &out);
   }
@@ -1352,7 +1283,9 @@ void ReconstructPreCombineSideband(const RtlControlFlowGraph& combine_cfg_x,
   }
   for (int r : extra_set_regs) {
     max_reg = std::max(max_reg, r + 1);
-    out_cfg->sideband.reg_n_sets[r] += 1;
+    if (auto it = out_cfg->sideband.reg_n_sets.find(r); it != out_cfg->sideband.reg_n_sets.end()) {
+      it->second += 1;
+    }
   }
   out_cfg->sideband.max_regno = max_reg;
 }
@@ -1423,112 +1356,259 @@ bool CanHoistSeparatorAcross(const RtlExpr& sep_pat, size_t insert_pos, size_t o
   return true;
 }
 
+// If `actual_blk` and `expected_blk` are instruction-for-instruction identical
+// except for the relative ordering of `REG_DEAD` notes within one or more
+// instructions (same multiset of `REG_DEAD` notes), returns a map
+// `insn_idx -> actual_reg_dead_regnos`. Otherwise returns an empty map.
+absl::btree_map<size_t, std::vector<int>> ExtractDeadNoteOrderDiffForBlock(
+    const RtlBasicBlock& actual_blk, const RtlBasicBlock& expected_blk) {
+  absl::btree_map<size_t, std::vector<int>> diffs;
+  if (actual_blk.instructions.size() != expected_blk.instructions.size()) {
+    return diffs;
+  }
+  for (size_t i = 0; i < actual_blk.instructions.size(); ++i) {
+    if (actual_blk.instructions[i] == expected_blk.instructions[i]) {
+      continue;
+    }
+    auto pa = ParsePatternAndNotes(actual_blk.instructions[i]);
+    auto pe = ParsePatternAndNotes(expected_blk.instructions[i]);
+    if (!pa.ok() || !pe.ok() || pa->pattern != pe->pattern ||
+        pa->bracketed_notes != pe->bracketed_notes ||
+        pa->reg_notes.size() != pe->reg_notes.size()) {
+      return {};
+    }
+    std::vector<int> act_dead;
+    std::vector<int> exp_dead;
+    for (size_t ni = 0; ni < pa->reg_notes.size(); ++ni) {
+      const RtlRegNote& na = pa->reg_notes[ni];
+      const RtlRegNote& ne = pe->reg_notes[ni];
+      if (na.kind == RtlMachineMode::kRegDead && ne.kind == RtlMachineMode::kRegDead &&
+          na.list_op == ne.list_op && na.datum.IsReg() && ne.datum.IsReg()) {
+        act_dead.push_back(na.datum.RegNo());
+        exp_dead.push_back(ne.datum.RegNo());
+      } else if (na.kind != ne.kind || na.list_op != ne.list_op || na.datum != ne.datum) {
+        return {};
+      }
+    }
+    if (act_dead.size() < 2 || act_dead == exp_dead) {
+      return {};
+    }
+    std::vector<int> sa = act_dead;
+    std::vector<int> se = exp_dead;
+    std::sort(sa.begin(), sa.end());
+    std::sort(se.begin(), se.end());
+    if (sa != se) {
+      return {};
+    }
+    diffs[i] = std::move(act_dead);
+  }
+  return diffs;
+}
+
+struct DistributiveBitfieldMatch {
+  size_t k = 0;  // M: T = R & low_mask (or zero_extend(subreg R))
+  size_t u = 0;  // U: D = T | Y or T ^ Y (`combine.c:6752-6761`)
+  RtlMachineMode mode = RtlMachineMode::kSi;
+  RtlOp combine_op = RtlOp::kIor;
+  RtlExpr t_reg;
+  RtlExpr r_reg;
+  RtlExpr d_reg;
+  RtlExpr y_reg;
+  UHostWideInt low_mask = 0;
+  bool y_dies_at_u = false;
+};
+
+// Shared matcher for distributive bitfield-mask 2->3 `combine` output pairs
+// (`combine.c:1737-1885, 6752-6761` `apply_distributive_law` + `find_split_point`):
+//   M (`k`): `(set T (and R low_mask))` or `(set T (zero_extend (subreg R)))` with `REG_DEAD R`
+//   U (`u`): `(set D (ior|xor T Y))` with `REG_DEAD T`
+// Supports `SImode`, and `DImode` under `TARGET_64BIT`.
+std::optional<DistributiveBitfieldMatch> MatchDistributiveBitfieldPair(
+    size_t k, const std::vector<ParsedBlockInsn>& parsed, const CombineAnalysisContext& ctx) {
+  const size_t m = parsed.size();
+  if (k + 1 >= m || parsed[k].is_loop_note || !parsed[k].pn.pattern.IsSet()) {
+    return std::nullopt;
+  }
+  const RtlExpr& p_m = parsed[k].pn.pattern;
+  const RtlExpr& t_reg = p_m.SetDest();
+  const RtlMachineMode mode = t_reg.mode;
+  if (!t_reg.IsPseudoReg() ||
+      !(mode == RtlMachineMode::kSi || (mode == RtlMachineMode::kDi && ctx.cfg.target_64bit))) {
+    return std::nullopt;
+  }
+  const RtlExpr* r_ptr = nullptr;
+  UHostWideInt low_mask = 0;
+  const RtlExpr& m_src = p_m.SetSrc();
+  if (m_src.op == RtlOp::kAnd && m_src.mode == mode && m_src.children.size() == 2 &&
+      m_src.children[0].op == RtlOp::kReg && m_src.children[0].mode == mode &&
+      m_src.children[1].op == RtlOp::kConstInt && m_src.children[1].int_val > 0 &&
+      m_src.children[1].int_val <= 0xffff) {
+    r_ptr = &m_src.children[0];
+    low_mask = static_cast<UHostWideInt>(m_src.children[1].int_val);
+  } else if (m_src.op == RtlOp::kZeroExtend && m_src.mode == mode && m_src.children.size() == 1 &&
+             m_src.children[0].op == RtlOp::kSubreg && m_src.children[0].children.size() == 1 &&
+             m_src.children[0].children[0].op == RtlOp::kReg &&
+             m_src.children[0].children[0].mode == mode &&
+             (m_src.children[0].mode == RtlMachineMode::kQi ||
+              m_src.children[0].mode == RtlMachineMode::kHi)) {
+    r_ptr = &m_src.children[0].children[0];
+    low_mask = (m_src.children[0].mode == RtlMachineMode::kQi) ? 0xffU : 0xffffU;
+  }
+  if (r_ptr == nullptr || RtxEqualP(*r_ptr, t_reg)) {
+    return std::nullopt;
+  }
+  const RtlExpr& r_reg = *r_ptr;
+  bool r_dies_at_m = false;
+  for (const RtlRegNote& n : parsed[k].pn.reg_notes) {
+    if (n.kind == RtlMachineMode::kRegDead && RtxEqualP(n.datum, r_reg)) {
+      r_dies_at_m = true;
+      break;
+    }
+  }
+  if (!r_dies_at_m) {
+    return std::nullopt;
+  }
+
+  // Scan forward from `k + 1` to the unique consuming `U: D = T | Y` or `T ^ Y`
+  // where `T` dies (`combine.c:1737-1885`: `newi2pat` lands at `i2`'s slot `k`,
+  // `newi3pat` lands at `i3`'s slot `u`, preserving independent insns in `(k, u)`).
+  std::optional<size_t> found_u;
+  for (size_t cand_u = k + 1; cand_u < m; ++cand_u) {
+    if (parsed[cand_u].is_loop_note) {
+      continue;
+    }
+    const RtlExpr& pu = parsed[cand_u].pn.pattern;
+    if (pu.op == RtlOp::kCodeLabel || pu.op == RtlOp::kReturn || pu.IsCallPattern() ||
+        IsVolatileInsnP(pu) || (pu.IsSet() && pu.SetDest().op == RtlOp::kPc)) {
+      break;
+    }
+    if (RegReferencedP(t_reg, pu, ctx.cfg)) {
+      found_u = cand_u;
+      break;
+    }
+    if (RegSetP(t_reg, pu, ctx.cfg) || RegSetP(r_reg, pu, ctx.cfg) ||
+        RegReferencedP(r_reg, pu, ctx.cfg)) {
+      break;
+    }
+  }
+  if (!found_u.has_value()) {
+    return std::nullopt;
+  }
+  const size_t u = *found_u;
+  const RtlExpr& p_u = parsed[u].pn.pattern;
+  if (!p_u.IsSet()) {
+    return std::nullopt;
+  }
+  const RtlExpr& d_reg = p_u.SetDest();
+  const RtlExpr& u_src = p_u.SetSrc();
+  if (d_reg.op != RtlOp::kReg || d_reg.mode != mode ||
+      (u_src.op != RtlOp::kIor && u_src.op != RtlOp::kXor) || u_src.mode != mode ||
+      u_src.children.size() != 2) {
+    return std::nullopt;
+  }
+  const RtlExpr* y_ptr = nullptr;
+  if (RtxEqualP(u_src.children[0], t_reg) && u_src.children[1].op == RtlOp::kReg &&
+      u_src.children[1].mode == mode) {
+    y_ptr = &u_src.children[1];
+  } else if (RtxEqualP(u_src.children[1], t_reg) && u_src.children[0].op == RtlOp::kReg &&
+             u_src.children[0].mode == mode) {
+    y_ptr = &u_src.children[0];
+  }
+  if (y_ptr == nullptr || RtxEqualP(*y_ptr, t_reg) || RtxEqualP(*y_ptr, r_reg)) {
+    return std::nullopt;
+  }
+  const RtlExpr& y_reg = *y_ptr;
+  bool t_dies_at_u = false;
+  bool y_dies_at_u = false;
+  for (const RtlRegNote& n : parsed[u].pn.reg_notes) {
+    if (n.kind == RtlMachineMode::kRegDead && RtxEqualP(n.datum, t_reg)) {
+      t_dies_at_u = true;
+    } else if (n.kind == RtlMachineMode::kRegDead && RtxEqualP(n.datum, y_reg)) {
+      y_dies_at_u = true;
+    }
+  }
+  if (!t_dies_at_u) {
+    return std::nullopt;
+  }
+  return DistributiveBitfieldMatch{
+      .k = k,
+      .u = u,
+      .mode = mode,
+      .combine_op = u_src.op,
+      .t_reg = t_reg,
+      .r_reg = r_reg,
+      .d_reg = d_reg,
+      .y_reg = y_reg,
+      .low_mask = low_mask,
+      .y_dies_at_u = y_dies_at_u,
+  };
+}
+
 // Hazard #1 distributive bitfield-mask 2->3 inverse (`combine.c:apply_distributive_law`
-// + `find_split_point`): undoes a 3->2 split where `(R | Y) & (low_mask | high_mask)`
-// was split into `M: T = R & low_mask` (or `zero_extend(subreg R)`) followed by
-// `U: D = T | Y`, exposing `R` directly to an earlier wider mask `(set R (and R K1))`.
+// + `find_split_point` + `combine.c:6752-6761`): undoes a 3->2 split where
+// `(R op Y) & (low_mask | high_mask)` (`op` in `{IOR, XOR}`) was split into
+// `M: T = R & low_mask` (or `zero_extend(subreg R)`) followed by `U: D = T op Y`,
+// exposing `R` directly to an earlier wider mask `(set R (and R K1))`.
 bool TryResolveDistributiveBitfieldPair(
     size_t b, const RtlControlFlowGraph& combine_cfg_x, const CompilationProfile& profile,
     bool require_full_mode, const CombineAnalysisContext& ctx,
     const absl::btree_set<size_t>& before_bad_gran, const absl::btree_set<size_t>& before_bad_full,
     const std::vector<int>& other_blocks_temps, const std::vector<int>& other_blocks_extra_sets,
-    int next_fresh_reg, RtlControlFlowGraph* working, BlockBuildResult* out_blk_res) {
+    int next_fresh_reg, RtlControlFlowGraph* working, BlockBuildResult* out_blk_res,
+    absl::btree_map<size_t, std::vector<int>>* out_dead_note_orders = nullptr) {
   const std::vector<ParsedBlockInsn>& parsed = ctx.parsed_blocks[b];
   const size_t m = parsed.size();
   for (size_t k = 0; k + 1 < m; ++k) {
-    if (parsed[k].is_loop_note || parsed[k + 1].is_loop_note) {
+    const std::optional<DistributiveBitfieldMatch> match =
+        MatchDistributiveBitfieldPair(k, parsed, ctx);
+    if (!match.has_value()) {
       continue;
     }
-    const RtlExpr& p_m = parsed[k].pn.pattern;
-    const RtlExpr& p_u = parsed[k + 1].pn.pattern;
-    if (!p_m.IsSet() || !p_u.IsSet()) {
-      continue;
-    }
-    const RtlExpr& t_reg = p_m.SetDest();
-    if (!t_reg.IsPseudoReg() || t_reg.mode != RtlMachineMode::kSi) {
-      continue;
-    }
-    const RtlExpr* r_ptr = nullptr;
-    UHostWideInt low_mask = 0;
-    const RtlExpr& m_src = p_m.SetSrc();
-    if (m_src.op == RtlOp::kAnd && m_src.mode == RtlMachineMode::kSi &&
-        m_src.children.size() == 2 && m_src.children[0].op == RtlOp::kReg &&
-        m_src.children[0].mode == RtlMachineMode::kSi && m_src.children[1].op == RtlOp::kConstInt &&
-        m_src.children[1].int_val > 0 && m_src.children[1].int_val <= 0xffff) {
-      r_ptr = &m_src.children[0];
-      low_mask = static_cast<UHostWideInt>(m_src.children[1].int_val);
-    } else if (m_src.op == RtlOp::kZeroExtend && m_src.mode == RtlMachineMode::kSi &&
-               m_src.children.size() == 1 && m_src.children[0].op == RtlOp::kSubreg &&
-               m_src.children[0].children.size() == 1 &&
-               m_src.children[0].children[0].op == RtlOp::kReg &&
-               m_src.children[0].children[0].mode == RtlMachineMode::kSi &&
-               (m_src.children[0].mode == RtlMachineMode::kQi ||
-                m_src.children[0].mode == RtlMachineMode::kHi)) {
-      r_ptr = &m_src.children[0].children[0];
-      low_mask = (m_src.children[0].mode == RtlMachineMode::kQi) ? 0xffU : 0xffffU;
-    }
-    if (r_ptr == nullptr || RtxEqualP(*r_ptr, t_reg)) {
-      continue;
-    }
-    const RtlExpr& r_reg = *r_ptr;
-    bool r_dies_at_m = false;
-    for (const RtlRegNote& n : parsed[k].pn.reg_notes) {
-      if (n.kind == RtlMachineMode::kRegDead && RtxEqualP(n.datum, r_reg)) {
-        r_dies_at_m = true;
+    const size_t u = match->u;
+    const RtlMachineMode mode = match->mode;
+    const RtlExpr& t_reg = match->t_reg;
+    const RtlExpr& r_reg = match->r_reg;
+    const RtlExpr& d_reg = match->d_reg;
+    const RtlExpr& y_reg = match->y_reg;
+    const UHostWideInt low_mask = match->low_mask;
+    const bool y_dies_at_u = match->y_dies_at_u;
+
+    // `y_reg` must already be available at `k` (not defined/modified in `[k, u)`),
+    // and if `y_reg` dies at `u`, no intervening insn in `(k, u)` may read `y_reg`.
+    bool y_available_at_k = true;
+    for (size_t mid = k + 1; mid < u; ++mid) {
+      if (parsed[mid].is_loop_note) {
+        continue;
+      }
+      const RtlExpr& pm = parsed[mid].pn.pattern;
+      if (RegSetP(y_reg, pm, ctx.cfg) || (y_dies_at_u && RegReferencedP(y_reg, pm, ctx.cfg))) {
+        y_available_at_k = false;
         break;
       }
     }
-    if (!r_dies_at_m) {
+    if (!y_available_at_k) {
       continue;
     }
 
-    const RtlExpr& d_reg = p_u.SetDest();
-    const RtlExpr& u_src = p_u.SetSrc();
-    if (d_reg.op != RtlOp::kReg || d_reg.mode != RtlMachineMode::kSi || u_src.op != RtlOp::kIor ||
-        u_src.mode != RtlMachineMode::kSi || u_src.children.size() != 2) {
-      continue;
-    }
-    const RtlExpr* y_ptr = nullptr;
-    if (RtxEqualP(u_src.children[0], t_reg) && u_src.children[1].op == RtlOp::kReg &&
-        u_src.children[1].mode == RtlMachineMode::kSi) {
-      y_ptr = &u_src.children[1];
-    } else if (RtxEqualP(u_src.children[1], t_reg) && u_src.children[0].op == RtlOp::kReg &&
-               u_src.children[0].mode == RtlMachineMode::kSi) {
-      y_ptr = &u_src.children[0];
-    }
-    if (y_ptr == nullptr || RtxEqualP(*y_ptr, t_reg) || RtxEqualP(*y_ptr, r_reg)) {
-      continue;
-    }
-    const RtlExpr& y_reg = *y_ptr;
-    bool t_dies_at_u = false;
-    bool y_dies_at_u = false;
-    for (const RtlRegNote& n : parsed[k + 1].pn.reg_notes) {
-      if (n.kind == RtlMachineMode::kRegDead && RtxEqualP(n.datum, t_reg)) {
-        t_dies_at_u = true;
-      } else if (n.kind == RtlMachineMode::kRegDead && RtxEqualP(n.datum, y_reg)) {
-        y_dies_at_u = true;
-      }
-    }
-    if (!t_dies_at_u) {
-      continue;
-    }
-
-    const UHostWideInt nz_y =
-        ctx.insn_states[b][k].NonzeroBits(y_reg, RtlMachineMode::kSi, ctx.cfg);
+    const UHostWideInt mode_mask =
+        (mode == RtlMachineMode::kDi) ? ~UHostWideInt{0} : UHostWideInt{0xffffffffU};
+    const UHostWideInt nz_y = ctx.insn_states[b][k].NonzeroBits(y_reg, mode, ctx.cfg) & mode_mask;
     if (nz_y == 0 || (nz_y & low_mask) != 0) {
       continue;
     }
-    const UHostWideInt comb_u = low_mask | nz_y;
-    if (comb_u == 0xffffffffU || comb_u <= 0xffffU) {
+    const UHostWideInt comb_u = (low_mask | nz_y) & mode_mask;
+    if (comb_u == mode_mask || comb_u <= 0xffffU) {
       continue;
     }
-    const int64_t combined_mask = static_cast<int64_t>(static_cast<HostWideInt>(comb_u));
+    const int64_t combined_mask = (mode == RtlMachineMode::kDi)
+                                      ? static_cast<int64_t>(comb_u)
+                                      : static_cast<int64_t>(static_cast<int32_t>(comb_u));
 
-    const RtlExpr i1_pat = RtlExpr::MakeSet(
-        r_reg, RtlExpr::MakeBinary(RtlOp::kIor, RtlMachineMode::kSi, r_reg, y_reg));
+    const RtlExpr i1_pat =
+        RtlExpr::MakeSet(r_reg, RtlExpr::MakeBinary(match->combine_op, mode, r_reg, y_reg));
     const RtlExpr i2_pat = RtlExpr::MakeSet(t_reg, RtlExpr::MakeConstInt(combined_mask));
-    const RtlExpr i3_pat = RtlExpr::MakeSet(
-        d_reg, RtlExpr::MakeBinary(RtlOp::kAnd, RtlMachineMode::kSi, r_reg, t_reg));
+    const RtlExpr i3_pat =
+        RtlExpr::MakeSet(d_reg, RtlExpr::MakeBinary(RtlOp::kAnd, mode, r_reg, t_reg));
 
     std::vector<RtlRegNote> i1_notes;
     if (y_dies_at_u) {
@@ -1558,7 +1638,7 @@ bool TryResolveDistributiveBitfieldPair(
         .list_op = RtlOp::kExprList,
         .datum = t_reg,
     });
-    for (const RtlRegNote& n : parsed[k + 1].pn.reg_notes) {
+    for (const RtlRegNote& n : parsed[u].pn.reg_notes) {
       if (n.kind == RtlMachineMode::kRegDead &&
           (RtxEqualP(n.datum, t_reg) || RtxEqualP(n.datum, y_reg))) {
         continue;
@@ -1602,6 +1682,7 @@ bool TryResolveDistributiveBitfieldPair(
     br.block.instructions.clear();
     br.block.rtl_insns.clear();
     size_t i1_idx = 0;
+    size_t i2_idx = 0;
     for (size_t i = 0; i < m; ++i) {
       if (i == insert_i1_at) {
         i1_idx = br.block.instructions.size();
@@ -1609,15 +1690,15 @@ bool TryResolveDistributiveBitfieldPair(
         br.insn_prov.push_back(k);
       }
       if (i == k) {
-        const size_t i2_idx = br.block.instructions.size();
+        i2_idx = br.block.instructions.size();
         br.block.AddInsn(FormatSplitSubInsn(i2_pat, i2_notes));
         br.insn_prov.push_back(k);
+      } else if (i == u) {
         const size_t i3_idx = br.block.instructions.size();
         br.block.AddInsn(FormatSplitSubInsn(i3_pat, i3_notes));
-        br.insn_prov.push_back(k + 1);
+        br.insn_prov.push_back(u);
         br.must_precede.emplace_back(i1_idx, i3_idx);
         br.must_precede.emplace_back(i2_idx, i3_idx);
-        ++i;  // Skip `k + 1` (replaced by `i3`).
       } else {
         br.block.AddInsn(parsed[i].orig_insn);
         br.insn_prov.push_back(i);
@@ -1652,6 +1733,34 @@ bool TryResolveDistributiveBitfieldPair(
       *out_blk_res = std::move(br);
       return true;
     }
+    // Check whether replay matched block `b` identically except for `REG_DEAD`
+    // note ordering (`combine.c:2165-2210` `distribute_notes` prepends `i1`
+    // death notes ahead of `i3` death notes), so upstream Stage 6 can permute
+    // the already-present `REG_DEAD` multiset without altering any note.
+    if (out_dead_note_orders != nullptr && out_dead_note_orders->empty() &&
+        rg.mismatched_blocks.contains(b) && rg.pointer_regnos_match &&
+        std::includes(before_bad_gran.begin(), before_bad_gran.end(), rg.mismatched_blocks.begin(),
+                      rg.mismatched_blocks.end())) {
+      const combine_model::CombinePassResult pr_g =
+          combine_model::RunCombinePass(trial, profile, DispatchMode::kGranularPass);
+      if (b < pr_g.post_cfg.rpo_blocks.size()) {
+        absl::btree_map<size_t, std::vector<int>> g_diffs = ExtractDeadNoteOrderDiffForBlock(
+            pr_g.post_cfg.rpo_blocks[b], combine_cfg_x.rpo_blocks[b]);
+        bool match_full = !g_diffs.empty();
+        if (match_full && require_full_mode) {
+          const combine_model::CombinePassResult pr_f =
+              combine_model::RunCombinePass(trial, profile, DispatchMode::kGccCombineInstructions);
+          if (b >= pr_f.post_cfg.rpo_blocks.size() ||
+              ExtractDeadNoteOrderDiffForBlock(pr_f.post_cfg.rpo_blocks[b],
+                                               combine_cfg_x.rpo_blocks[b]) != g_diffs) {
+            match_full = false;
+          }
+        }
+        if (match_full) {
+          *out_dead_note_orders = std::move(g_diffs);
+        }
+      }
+    }
   }
   return false;
 }
@@ -1673,18 +1782,16 @@ void ApplyPinnedJumpMetadata(const PinnedJumpGuard& pg, RtlBasicBlock* blk) {
 // Hazard #1 / #2 resolver for a non-idempotent block `b`: tries single-insn
 // splits (re-binding `LOG_LINK`s), adjacency-separator hoisting (`[A, M, B]`),
 // and distributive bitfield-mask 2->3 un-splitting.
-bool TryResolveNonIdempotentBlock(size_t b, const RtlControlFlowGraph& combine_cfg_x,
-                                  const CompilationProfile& profile, bool require_full_mode,
-                                  const CombineAnalysisContext& ctx,
-                                  const std::vector<int>& other_blocks_temps,
-                                  const std::vector<int>& other_blocks_extra_sets,
-                                  const PinnedJumpGuard* pinned_jump, RtlControlFlowGraph* working,
-                                  BlockBuildResult* out_blk_res, int* next_fresh_reg,
-                                  absl::btree_set<int>* claimed_phantoms) {
+bool TryResolveNonIdempotentBlock(
+    size_t b, const RtlControlFlowGraph& combine_cfg_x, const CompilationProfile& profile,
+    bool require_full_mode, const CombineAnalysisContext& ctx,
+    const std::vector<int>& other_blocks_temps, const std::vector<int>& other_blocks_extra_sets,
+    const PinnedJumpGuard* pinned_jump, RtlControlFlowGraph* working, BlockBuildResult* out_blk_res,
+    int* next_fresh_reg, absl::btree_set<int>* claimed_phantoms,
+    absl::btree_map<size_t, std::vector<int>>* out_dead_note_orders = nullptr) {
   const std::vector<ParsedBlockInsn>& parsed = ctx.parsed_blocks[b];
   const size_t m = parsed.size();
-  const SplitTempAllocator alloc{*next_fresh_reg, &ctx.phantom_pointer_pool, claimed_phantoms,
-                                 &ctx.target_pointer_regnos};
+  const SplitTempAllocator alloc{*next_fresh_reg, &ctx.phantom_pointer_pool, claimed_phantoms};
 
   const absl::btree_set<size_t> before_bad_gran =
       VerifyCombineReplay(*working, combine_cfg_x, profile, DispatchMode::kGranularPass)
@@ -1714,7 +1821,7 @@ bool TryResolveNonIdempotentBlock(size_t b, const RtlControlFlowGraph& combine_c
   };
 
   // 1. Hazard #1: try splitting any single instruction in block `b` (Tier-1 or Tier-2)
-  //    to break an unintended fresh `LOG_LINK` or `reg_scan` pointer propagation.
+  //    to break an unintended fresh `LOG_LINK` or force `combine` onto the target form.
   for (size_t k = 0; k < m; ++k) {
     if (pinned_jump != nullptr && k == pinned_jump->insn_idx) {
       continue;
@@ -1753,10 +1860,20 @@ bool TryResolveNonIdempotentBlock(size_t b, const RtlControlFlowGraph& combine_c
     return false;
   }
 
+  std::vector<combine_model::CombineSuccessEvent> fresh_events = ctx.base_granular_replay.successes;
+  if (require_full_mode) {
+    fresh_events.insert(fresh_events.end(), ctx.base_full_replay.successes.begin(),
+                        ctx.base_full_replay.successes.end());
+  }
+
   // 2. Hazard #2: adjacency-separator hoisting (`[..., A, M, B, ..., C', ...]`).
-  for (const auto& ev : ctx.base_granular_replay.successes) {
+  absl::btree_set<std::pair<int, int>> tried_hoist_pairs;
+  for (const auto& ev : fresh_events) {
     if (ev.block_idx != b || ev.i2_orig_idx < 0 || ev.i3_orig_idx < 0 ||
         ev.i2_orig_idx >= ev.i3_orig_idx) {
+      continue;
+    }
+    if (!tried_hoist_pairs.insert({ev.i2_orig_idx, ev.i3_orig_idx}).second) {
       continue;
     }
     const size_t insert_pos = static_cast<size_t>(ev.i3_orig_idx);
@@ -1815,9 +1932,10 @@ bool TryResolveNonIdempotentBlock(size_t b, const RtlControlFlowGraph& combine_c
   }
 
   // 3. Distributive bitfield-mask 2->3 inverse (`(M, U) -> (I1, I2, I3)`).
-  if (TryResolveDistributiveBitfieldPair(
-          b, combine_cfg_x, profile, require_full_mode, ctx, before_bad_gran, before_bad_full,
-          other_blocks_temps, other_blocks_extra_sets, *next_fresh_reg, working, out_blk_res)) {
+  if (TryResolveDistributiveBitfieldPair(b, combine_cfg_x, profile, require_full_mode, ctx,
+                                         before_bad_gran, before_bad_full, other_blocks_temps,
+                                         other_blocks_extra_sets, *next_fresh_reg, working,
+                                         out_blk_res, out_dead_note_orders)) {
     return true;
   }
 
@@ -1828,11 +1946,6 @@ bool TryResolveNonIdempotentBlock(size_t b, const RtlControlFlowGraph& combine_c
   //    `(set Y rhs)` via `t1 = rhs; t2 = xor(t1, X); Y = xor(t2, X)` keeps `X` live
   //    at `i3` (blocking `(i2, i3)`) and cancels back to `(set Y rhs)` with
   //    `REG_DEAD X` restored onto `i3`.
-  std::vector<combine_model::CombineSuccessEvent> fresh_events = ctx.base_granular_replay.successes;
-  if (require_full_mode) {
-    fresh_events.insert(fresh_events.end(), ctx.base_full_replay.successes.begin(),
-                        ctx.base_full_replay.successes.end());
-  }
   for (const combine_model::CombineSuccessEvent& ev : fresh_events) {
     if (ev.block_idx != b || ev.i2_orig_idx < 0 || ev.i3_orig_idx < 0 ||
         ev.i2_orig_idx >= ev.i3_orig_idx || static_cast<size_t>(ev.i3_orig_idx) >= m) {
@@ -1871,9 +1984,15 @@ bool TryResolveNonIdempotentBlock(size_t b, const RtlControlFlowGraph& combine_c
       if (!CanSplitInstruction(parsed[k])) {
         continue;
       }
-      if (!pat.IsSet() || pat.SetDest().op != RtlOp::kReg || pat.SetDest().mode != x_reg.mode ||
-          pat.SetDest().RegNo() == x_reg.RegNo() || pat.SetSrc().IsCallPattern() ||
-          IsVolatileInsnP(pat)) {
+      const bool dest_is_matching_reg = pat.IsSet() && pat.SetDest().op == RtlOp::kReg &&
+                                        pat.SetDest().mode == x_reg.mode &&
+                                        pat.SetDest().RegNo() != x_reg.RegNo();
+      const bool dest_is_matching_subreg =
+          pat.IsSet() && pat.SetDest().IsSubreg() && !pat.SetDest().children.empty() &&
+          pat.SetDest().children[0].op == RtlOp::kReg && pat.SetDest().mode == x_reg.mode &&
+          pat.SetDest().children[0].RegNo() != x_reg.RegNo();
+      if (!pat.IsSet() || (!dest_is_matching_reg && !dest_is_matching_subreg) ||
+          pat.SetSrc().IsCallPattern() || IsVolatileInsnP(pat)) {
         continue;
       }
       bool has_nonconst_equal = false;
@@ -1984,6 +2103,533 @@ bool TryResolveNonIdempotentBlock(size_t b, const RtlControlFlowGraph& combine_c
     }
   }
   return false;
+}
+
+// Splices `repl_insns` in place of the contiguous provenance span of original
+// instruction `orig_k` in `base_br` (whether un-split or previously split by
+// Phase 2), remapping `insn_prov` and `must_precede` while preserving all
+// other instructions and splits in the same block.
+bool SpliceWidenedDefIntoBlock(const BlockBuildResult& base_br, size_t orig_k,
+                               const std::vector<RtlInsn>& repl_insns,
+                               const std::vector<int>& added_temps, int extra_set_reg,
+                               BlockBuildResult* out_br) {
+  if (repl_insns.empty() || base_br.insn_prov.size() != base_br.block.rtl_insns.size()) {
+    return false;
+  }
+  const size_t n_cur = base_br.block.rtl_insns.size();
+  size_t first_pos = n_cur;
+  size_t last_pos = n_cur;
+  size_t matches = 0;
+  for (size_t i = 0; i < n_cur; ++i) {
+    if (base_br.insn_prov[i].has_value() && *base_br.insn_prov[i] == orig_k) {
+      if (first_pos == n_cur) {
+        first_pos = i;
+      }
+      last_pos = i;
+      ++matches;
+    }
+  }
+  if (matches == 0 || first_pos >= n_cur || last_pos >= n_cur ||
+      (last_pos - first_pos + 1) != matches) {
+    return false;
+  }
+  BlockBuildResult br;
+  br.block = base_br.block;
+  br.block.instructions.clear();
+  br.block.rtl_insns.clear();
+  br.added_temps = base_br.added_temps;
+  br.used_phantoms = base_br.used_phantoms;
+  br.extra_set_regs = base_br.extra_set_regs;
+  for (size_t i = 0; i < first_pos; ++i) {
+    br.block.AddInsn(base_br.block.rtl_insns[i]);
+    br.insn_prov.push_back(base_br.insn_prov[i]);
+  }
+  const size_t repl_start = br.block.rtl_insns.size();
+  for (const RtlInsn& insn : repl_insns) {
+    br.block.AddInsn(insn);
+    br.insn_prov.push_back(orig_k);
+  }
+  const size_t repl_end = br.block.rtl_insns.size() - 1;
+  for (size_t i = last_pos + 1; i < n_cur; ++i) {
+    br.block.AddInsn(base_br.block.rtl_insns[i]);
+    br.insn_prov.push_back(base_br.insn_prov[i]);
+  }
+  const ptrdiff_t delta =
+      static_cast<ptrdiff_t>(repl_insns.size()) - static_cast<ptrdiff_t>(matches);
+  for (const auto& [u, v] : base_br.must_precede) {
+    const bool u_in = (u >= first_pos && u <= last_pos);
+    const bool v_in = (v >= first_pos && v <= last_pos);
+    if (u_in && v_in) {
+      continue;
+    }
+    const size_t nu = (u > last_pos) ? static_cast<size_t>(static_cast<ptrdiff_t>(u) + delta)
+                                     : (u_in ? repl_end : u);
+    const size_t nv = (v > last_pos) ? static_cast<size_t>(static_cast<ptrdiff_t>(v) + delta)
+                                     : (v_in ? repl_start : v);
+    if (nu != nv) {
+      br.must_precede.emplace_back(nu, nv);
+    }
+  }
+  for (size_t i = repl_start; i < repl_end; ++i) {
+    br.must_precede.emplace_back(i, i + 1);
+  }
+  br.added_temps.insert(br.added_temps.end(), added_temps.begin(), added_temps.end());
+  br.extra_set_regs.push_back(extra_set_reg);
+  *out_br = std::move(br);
+  return true;
+}
+
+// Resolves cross-block `set_nonzero_bits_and_sign_copies` / `reg_n_sets == 1`
+// (`combine.c:528-544, 718-789, 2302-2306, 7225-7238, 10032-10035, 10735`)
+// non-monotonicity in two complementary ways:
+//   1. Multi-set `(set R 0)` widening in another block `d != b`:
+//      `(set R C_mask); (set T (and R 0)) [REG_DEAD R]; (set R T) [REG_DEAD T]`.
+//   2. Dying cross-block consumer split inside failing block `b` itself: for
+//      `(set D (op R ...)) [REG_DEAD R]` where cross-block pseudo `R` dies at
+//      `k` (`R.mode == D.mode`), split into `(set R (op R ...)); (set D R)
+//      [REG_DEAD R]`. Because `i2dest_in_i2src == true` (`combine.c:2306`),
+//      re-combining `(s0, s1)` restores `(set D (op R ...)) [REG_DEAD R]`
+//      while keeping `reg_n_sets[R] >= 2`, clearing `reg_last_set_value[R]`
+//      (`combine.c:2302`), and widening `reg_sign_bit_copies[R]` in the
+//      pre-pass (`combine.c:718-789`) without touching any other block or
+//      emitting `(use R)`.
+bool TryResolveCrossBlockNonzeroMasks(
+    const RtlControlFlowGraph& combine_cfg_x, const CompilationProfile& profile,
+    const CombineAnalysisContext& ctx,
+    const std::vector<absl::btree_map<size_t, SplitCandidate>>& block_active_splits,
+    const absl::btree_map<size_t, PinnedJumpGuard>& pinned_jump_insns, int* next_fresh_reg,
+    RtlControlFlowGraph* cand_cfg, std::vector<BlockBuildResult>* built_blocks) {
+  const size_t n = combine_cfg_x.rpo_blocks.size();
+  const CombineReplayResult init_gran =
+      VerifyCombineReplay(*cand_cfg, combine_cfg_x, profile, DispatchMode::kGranularPass);
+  const CombineReplayResult init_full =
+      VerifyCombineReplay(*cand_cfg, combine_cfg_x, profile, DispatchMode::kGccCombineInstructions);
+  absl::btree_set<size_t> target_blocks = init_full.mismatched_blocks;
+  target_blocks.insert(init_gran.mismatched_blocks.begin(), init_gran.mismatched_blocks.end());
+  if (target_blocks.empty()) {
+    return false;
+  }
+
+  auto rebuild_sideband = [&](const std::vector<BlockBuildResult>& blocks, int next_reg,
+                              RtlControlFlowGraph* cfg) {
+    std::vector<int> all_temps;
+    std::vector<int> all_extras;
+    for (const BlockBuildResult& br : blocks) {
+      all_temps.insert(all_temps.end(), br.added_temps.begin(), br.added_temps.end());
+      all_extras.insert(all_extras.end(), br.extra_set_regs.begin(), br.extra_set_regs.end());
+    }
+    ReconstructPreCombineSideband(combine_cfg_x, all_temps, all_extras, next_reg, cfg);
+  };
+
+  static constexpr int64_t kMaskConsts[] = {-2, -1, 0x55550000};
+  bool any_changed = false;
+  absl::btree_set<size_t> cur_bad_gran = init_gran.mismatched_blocks;
+  absl::btree_set<size_t> cur_bad_full = init_full.mismatched_blocks;
+  absl::btree_set<size_t> modified_def_blocks;
+
+  // Compute cross-block pseudo definition counts directly from
+  // `ctx.parsed_blocks` (`combine.c:725-727`), since lifted
+  // `combine_cfg_x.sideband.reg_n_sets` may be sparse.
+  absl::btree_map<int, int> pseudo_def_count;
+  absl::btree_map<int, absl::btree_set<size_t>> pseudo_def_blocks;
+  for (size_t u = 0; u < n; ++u) {
+    for (const ParsedBlockInsn& slot : ctx.parsed_blocks[u]) {
+      if (slot.is_loop_note) {
+        continue;
+      }
+      const RtlExpr& p = slot.pn.pattern;
+      auto record_def = [&](const RtlExpr& e) {
+        if ((e.IsSet() || e.op == RtlOp::kClobber) && !e.children.empty()) {
+          const RtlExpr* dst = &e.children[0];
+          if (dst->op == RtlOp::kSubreg && !dst->children.empty()) {
+            dst = &dst->children[0];
+          }
+          if (dst->IsPseudoReg()) {
+            ++pseudo_def_count[dst->RegNo()];
+            pseudo_def_blocks[dst->RegNo()].insert(u);
+          }
+        }
+      };
+      if (p.op == RtlOp::kParallel) {
+        for (const RtlExpr& ch : p.children) {
+          record_def(ch);
+        }
+      } else {
+        record_def(p);
+      }
+    }
+  }
+
+  for (size_t b : target_blocks) {
+    if (!cur_bad_full.contains(b) && !cur_bad_gran.contains(b)) {
+      continue;
+    }
+    absl::btree_set<int> defined_in_b;
+    absl::btree_set<int> used_in_b;
+    for (const ParsedBlockInsn& slot : ctx.parsed_blocks[b]) {
+      if (slot.is_loop_note) {
+        continue;
+      }
+      const RtlExpr& p = slot.pn.pattern;
+      auto collect_def = [&](const RtlExpr& e) {
+        if (e.IsSet() && e.SetDest().IsPseudoReg()) {
+          defined_in_b.insert(e.SetDest().RegNo());
+        }
+      };
+      if (p.op == RtlOp::kParallel) {
+        for (const RtlExpr& ch : p.children) {
+          collect_def(ch);
+        }
+      } else {
+        collect_def(p);
+      }
+      p.Visit([&](const RtlExpr& node) {
+        if (node.IsPseudoReg() && RegReferencedP(node, p, ctx.cfg)) {
+          used_in_b.insert(node.RegNo());
+        }
+      });
+    }
+
+    // Strategy 1: Multi-set cross-block `(set R 0)` widening in `d != b`.
+    if (cur_bad_full.contains(b)) {
+      absl::btree_set<int> cand_pseudos;
+      for (int r : used_in_b) {
+        if (defined_in_b.contains(r)) {
+          continue;
+        }
+        const auto cnt_it = pseudo_def_count.find(r);
+        const auto blk_it = pseudo_def_blocks.find(r);
+        if (cnt_it != pseudo_def_count.end() && cnt_it->second > 1 &&
+            blk_it != pseudo_def_blocks.end() && blk_it->second.size() > 1) {
+          cand_pseudos.insert(r);
+        }
+      }
+
+      RtlControlFlowGraph tent_cfg = *cand_cfg;
+      std::vector<BlockBuildResult> tent_blocks = *built_blocks;
+      int tent_next_reg = *next_fresh_reg;
+      absl::btree_set<size_t> tent_modified_def_blocks = modified_def_blocks;
+      bool resolved_b = false;
+
+      for (int r : cand_pseudos) {
+        bool widened_r = false;
+        for (size_t d = 0; d < n && !widened_r; ++d) {
+          if (d == b || !block_active_splits[d].empty() || tent_modified_def_blocks.contains(d) ||
+              tent_blocks[d].block.instructions != combine_cfg_x.rpo_blocks[d].instructions) {
+            continue;
+          }
+          const auto pj_it = pinned_jump_insns.find(d);
+          const std::vector<ParsedBlockInsn>& d_parsed = ctx.parsed_blocks[d];
+          for (size_t k = 0; k < d_parsed.size() && !widened_r; ++k) {
+            if (pj_it != pinned_jump_insns.end() && k == pj_it->second.insn_idx) {
+              continue;
+            }
+            if (!CanSplitInstruction(d_parsed[k])) {
+              continue;
+            }
+            const RtlExpr& pat = d_parsed[k].pn.pattern;
+            if (!pat.IsSet() || !pat.SetDest().IsPseudoReg() || pat.SetDest().RegNo() != r) {
+              continue;
+            }
+            const RtlMachineMode mode = pat.SetDest().mode;
+            if (!(mode == RtlMachineMode::kSi ||
+                  (mode == RtlMachineMode::kDi && ctx.cfg.target_64bit))) {
+              continue;
+            }
+            if (pat.SetSrc().op != RtlOp::kConstInt || pat.SetSrc().int_val != 0) {
+              continue;
+            }
+            bool notes_ok = true;
+            std::vector<RtlRegNote> s2_notes;
+            for (const RtlRegNote& note : d_parsed[k].pn.reg_notes) {
+              if ((note.kind == RtlMachineMode::kRegEqual ||
+                   note.kind == RtlMachineMode::kRegEquiv) &&
+                  IsConstantDatum(note.datum)) {
+                s2_notes.push_back(note);
+              } else {
+                notes_ok = false;
+                break;
+              }
+            }
+            if (!notes_ok) {
+              continue;
+            }
+            std::reverse(s2_notes.begin(), s2_notes.end());
+
+            const int temp_regno = tent_next_reg;
+            const RtlExpr r_expr = pat.SetDest();
+            const RtlExpr t_expr = RtlExpr::MakeReg(mode, temp_regno);
+            const RtlExpr s1_pat = RtlExpr::MakeSet(
+                t_expr, RtlExpr::MakeBinary(RtlOp::kAnd, mode, r_expr, RtlExpr::MakeConstInt(0)));
+            const RtlExpr s2_pat = RtlExpr::MakeSet(r_expr, t_expr);
+            if (!IsDirectlyRecognizableInsn(s1_pat, ctx.cfg) ||
+                !IsDirectlyRecognizableInsn(s2_pat, ctx.cfg)) {
+              continue;
+            }
+            const std::vector<RtlRegNote> s1_notes = {RtlRegNote{
+                .kind = RtlMachineMode::kRegDead,
+                .list_op = RtlOp::kExprList,
+                .datum = r_expr,
+            }};
+            s2_notes.push_back(RtlRegNote{
+                .kind = RtlMachineMode::kRegDead,
+                .list_op = RtlOp::kExprList,
+                .datum = t_expr,
+            });
+
+            for (int64_t mask_val : kMaskConsts) {
+              const RtlExpr s0_pat = RtlExpr::MakeSet(r_expr, RtlExpr::MakeConstInt(mask_val));
+              if (!IsDirectlyRecognizableInsn(s0_pat, ctx.cfg)) {
+                continue;
+              }
+              const std::vector<RtlInsn> repl_insns = {
+                  FormatSplitSubInsn(s0_pat, /*notes=*/{}),
+                  FormatSplitSubInsn(s1_pat, s1_notes),
+                  FormatSplitSubInsn(s2_pat, s2_notes),
+              };
+              BlockBuildResult br;
+              if (!SpliceWidenedDefIntoBlock(tent_blocks[d], k, repl_insns, {temp_regno}, r, &br)) {
+                continue;
+              }
+              RtlControlFlowGraph trial = tent_cfg;
+              std::vector<BlockBuildResult> trial_blocks = tent_blocks;
+              trial_blocks[d] = std::move(br);
+              trial.rpo_blocks[d] = trial_blocks[d].block;
+              const int trial_next_reg = tent_next_reg + 1;
+              rebuild_sideband(trial_blocks, trial_next_reg, &trial);
+
+              const CombineReplayResult rg =
+                  VerifyCombineReplay(trial, combine_cfg_x, profile, DispatchMode::kGranularPass);
+              if (!rg.pointer_regnos_match || rg.mismatched_blocks.contains(d) ||
+                  !std::includes(cur_bad_gran.begin(), cur_bad_gran.end(),
+                                 rg.mismatched_blocks.begin(), rg.mismatched_blocks.end())) {
+                continue;
+              }
+              const CombineReplayResult rf = VerifyCombineReplay(
+                  trial, combine_cfg_x, profile, DispatchMode::kGccCombineInstructions);
+              if (!rf.pointer_regnos_match || rf.mismatched_blocks.contains(d) ||
+                  !std::includes(cur_bad_full.begin(), cur_bad_full.end(),
+                                 rf.mismatched_blocks.begin(), rf.mismatched_blocks.end())) {
+                continue;
+              }
+
+              tent_cfg = std::move(trial);
+              tent_blocks = std::move(trial_blocks);
+              tent_next_reg = trial_next_reg;
+              tent_modified_def_blocks.insert(d);
+              widened_r = true;
+              if (!rf.mismatched_blocks.contains(b) && !rg.mismatched_blocks.contains(b)) {
+                cur_bad_gran = rg.mismatched_blocks;
+                cur_bad_full = rf.mismatched_blocks;
+                resolved_b = true;
+              }
+              break;
+            }
+          }
+        }
+        if (resolved_b) {
+          break;
+        }
+      }
+
+      if (resolved_b) {
+        *cand_cfg = std::move(tent_cfg);
+        *built_blocks = std::move(tent_blocks);
+        *next_fresh_reg = tent_next_reg;
+        modified_def_blocks = std::move(tent_modified_def_blocks);
+        any_changed = true;
+        continue;
+      }
+    }
+
+    // Strategy 2: In-block dying cross-block consumer split
+    // (`(set D (op R ...)) [REG_DEAD R]` -> `(set R (op R ...)); (set D R) [REG_DEAD R]`,
+    // or with hoisted constant `(set T C); (set R (op R T)) [REG_DEAD T]; (set D R) [REG_DEAD R]`
+    // so `combine.c:2343` also widens `reg_sign_bit_copies[R]` under `kGranularPass`).
+    // Because `i2dest_in_i2src == true` (`combine.c:2306`), re-combining `(s0, s1)` restores
+    // `(set D (op R ...)) [REG_DEAD R]` while keeping `reg_n_sets[R] >= 2`, clearing
+    // `reg_last_set_value[R]` (`combine.c:2302`), and widening `reg_sign_bit_copies[R]`
+    // (`combine.c:718-789, 2343`) without altering any other block or emitting `(use R)`.
+    const auto pj_b = pinned_jump_insns.find(b);
+    const std::vector<ParsedBlockInsn>& b_parsed = ctx.parsed_blocks[b];
+    RtlControlFlowGraph tent_cfg = *cand_cfg;
+    std::vector<BlockBuildResult> tent_blocks = *built_blocks;
+    int tent_next_reg = *next_fresh_reg;
+    absl::btree_set<size_t> split_ks_in_b;
+    bool resolved_b = false;
+
+    for (size_t k = 0; k < b_parsed.size() && !resolved_b; ++k) {
+      if (block_active_splits[b].contains(k) || split_ks_in_b.contains(k) ||
+          (pj_b != pinned_jump_insns.end() && k == pj_b->second.insn_idx) ||
+          !CanSplitInstruction(b_parsed[k])) {
+        continue;
+      }
+      const RtlExpr& pat = b_parsed[k].pn.pattern;
+      if (!pat.IsSet() || !pat.SetDest().IsPseudoReg()) {
+        continue;
+      }
+      const RtlExpr d_expr = pat.SetDest();
+      const RtlMachineMode mode = d_expr.mode;
+      if (!(mode == RtlMachineMode::kSi || (mode == RtlMachineMode::kDi && ctx.cfg.target_64bit))) {
+        continue;
+      }
+      for (const RtlRegNote& dn : b_parsed[k].pn.reg_notes) {
+        if (dn.kind != RtlMachineMode::kRegDead || !dn.datum.IsPseudoReg() ||
+            dn.datum.mode != mode || dn.datum.RegNo() == d_expr.RegNo()) {
+          continue;
+        }
+        const int r = dn.datum.RegNo();
+        if (defined_in_b.contains(r) || !RegReferencedP(dn.datum, pat.SetSrc(), ctx.cfg)) {
+          continue;
+        }
+        const auto cnt_it = pseudo_def_count.find(r);
+        if (cnt_it == pseudo_def_count.end() || cnt_it->second < 1) {
+          continue;
+        }
+        std::vector<RtlRegNote> base_s0_notes;
+        std::vector<RtlRegNote> s1_notes;
+        bool notes_ok = true;
+        for (const RtlRegNote& note : b_parsed[k].pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegDead) {
+            if (note.datum.IsPseudoReg() && note.datum.RegNo() == r) {
+              s1_notes.push_back(note);
+            } else {
+              base_s0_notes.push_back(note);
+            }
+          } else if ((note.kind == RtlMachineMode::kRegEqual ||
+                      note.kind == RtlMachineMode::kRegEquiv) &&
+                     IsConstantDatum(note.datum)) {
+            s1_notes.push_back(note);
+          } else {
+            notes_ok = false;
+            break;
+          }
+        }
+        if (!notes_ok) {
+          continue;
+        }
+        // Mirrors `combine.c:2196-2204, 10970-10974` (`distribute_notes`
+        // prepends notes head-to-tail, reversing each distributed list once):
+        //  - 3-insn `(t0, s0, s1)`: `base_s0_notes` is reversed twice (`t0+s0`
+        //    then `s0'+s1`), so keep it unreversed; `s1_notes` is reversed once.
+        //  - 2-insn `(s0, s1)`: both `base_s0_notes` and `s1_notes` are reversed
+        //    once (`s0+s1`), so pre-reverse both.
+        std::vector<RtlRegNote> s1_notes_rev = s1_notes;
+        std::reverse(s1_notes_rev.begin(), s1_notes_rev.end());
+        std::vector<RtlRegNote> s0_notes_rev = base_s0_notes;
+        std::reverse(s0_notes_rev.begin(), s0_notes_rev.end());
+
+        const RtlExpr s1_pat = RtlExpr::MakeSet(d_expr, dn.datum);
+        if (!IsDirectlyRecognizableInsn(s1_pat, ctx.cfg)) {
+          continue;
+        }
+
+        // Build candidate replacements: (a) 3-insn hoisted-constant form when
+        // `SetSrc()` is `(op X (const_int C))` so `combine.c:2343` updates
+        // `reg_sign_bit_copies[R]` even in `kGranularPass`; (b) 2-insn form.
+        struct ConsumerSplitVariant {
+          std::vector<RtlInsn> repl_insns;
+          std::vector<int> added_temps;
+        };
+        std::vector<ConsumerSplitVariant> variants;
+        const RtlExpr& src = pat.SetSrc();
+        if (src.children.size() == 2 && src.children[1].op == RtlOp::kConstInt) {
+          const int temp_regno = tent_next_reg;
+          // Mirrors `config/mips/mips.md:3896-3910, 4121-4135, 4347-4361`:
+          // 64-bit `DImode` shift instructions take an `SImode` shift count.
+          const bool is_shift_op = (src.op == RtlOp::kAshift || src.op == RtlOp::kAshiftrt ||
+                                    src.op == RtlOp::kLshiftrt);
+          const RtlMachineMode t_mode = is_shift_op ? RtlMachineMode::kSi : mode;
+          const RtlExpr t_expr = RtlExpr::MakeReg(t_mode, temp_regno);
+          const RtlExpr t0_pat = RtlExpr::MakeSet(t_expr, src.children[1]);
+          const RtlExpr s0_reg_pat = RtlExpr::MakeSet(
+              dn.datum, RtlExpr::MakeBinary(src.op, src.mode, src.children[0], t_expr));
+          if (IsDirectlyRecognizableInsn(t0_pat, ctx.cfg) &&
+              IsDirectlyRecognizableInsn(s0_reg_pat, ctx.cfg)) {
+            std::vector<RtlRegNote> s0_reg_notes = base_s0_notes;
+            s0_reg_notes.push_back(RtlRegNote{
+                .kind = RtlMachineMode::kRegDead,
+                .list_op = RtlOp::kExprList,
+                .datum = t_expr,
+            });
+            variants.push_back(ConsumerSplitVariant{
+                .repl_insns =
+                    {
+                        FormatSplitSubInsn(t0_pat, /*notes=*/{}),
+                        FormatSplitSubInsn(s0_reg_pat, s0_reg_notes),
+                        FormatSplitSubInsn(s1_pat, s1_notes_rev),
+                    },
+                .added_temps = {temp_regno},
+            });
+          }
+        }
+        const RtlExpr s0_pat = RtlExpr::MakeSet(dn.datum, src);
+        if (IsDirectlyRecognizableInsn(s0_pat, ctx.cfg)) {
+          variants.push_back(ConsumerSplitVariant{
+              .repl_insns =
+                  {
+                      FormatSplitSubInsn(s0_pat, s0_notes_rev),
+                      FormatSplitSubInsn(s1_pat, s1_notes_rev),
+                  },
+              .added_temps = {},
+          });
+        }
+
+        bool accepted_k = false;
+        for (const ConsumerSplitVariant& var : variants) {
+          BlockBuildResult br;
+          if (!SpliceWidenedDefIntoBlock(tent_blocks[b], k, var.repl_insns, var.added_temps, r,
+                                         &br)) {
+            continue;
+          }
+          RtlControlFlowGraph trial = tent_cfg;
+          std::vector<BlockBuildResult> trial_blocks = tent_blocks;
+          trial_blocks[b] = std::move(br);
+          trial.rpo_blocks[b] = trial_blocks[b].block;
+          const int trial_next_reg = tent_next_reg + static_cast<int>(var.added_temps.size());
+          rebuild_sideband(trial_blocks, trial_next_reg, &trial);
+
+          const CombineReplayResult rg =
+              VerifyCombineReplay(trial, combine_cfg_x, profile, DispatchMode::kGranularPass);
+          if (!rg.pointer_regnos_match ||
+              !std::includes(cur_bad_gran.begin(), cur_bad_gran.end(), rg.mismatched_blocks.begin(),
+                             rg.mismatched_blocks.end())) {
+            continue;
+          }
+          const CombineReplayResult rf = VerifyCombineReplay(trial, combine_cfg_x, profile,
+                                                             DispatchMode::kGccCombineInstructions);
+          if (!rf.pointer_regnos_match ||
+              !std::includes(cur_bad_full.begin(), cur_bad_full.end(), rf.mismatched_blocks.begin(),
+                             rf.mismatched_blocks.end())) {
+            continue;
+          }
+
+          tent_cfg = std::move(trial);
+          tent_blocks = std::move(trial_blocks);
+          tent_next_reg = trial_next_reg;
+          split_ks_in_b.insert(k);
+          accepted_k = true;
+          if (!rf.mismatched_blocks.contains(b) && !rg.mismatched_blocks.contains(b)) {
+            cur_bad_gran = rg.mismatched_blocks;
+            cur_bad_full = rf.mismatched_blocks;
+            resolved_b = true;
+          }
+          break;
+        }
+        if (accepted_k) {
+          break;
+        }
+      }
+    }
+
+    if (resolved_b) {
+      *cand_cfg = std::move(tent_cfg);
+      *built_blocks = std::move(tent_blocks);
+      *next_fresh_reg = tent_next_reg;
+      any_changed = true;
+    }
+  }
+  return any_changed;
 }
 
 // Restores reachability of blocks orphaned when `combine` folded a conditional
@@ -2125,40 +2771,455 @@ absl::btree_set<int> FindCrossBlockSingleSetPseudosInBlock(size_t b, const RtlCo
   return blamed;
 }
 
-// Computes up to `kMaxOrderGuidancePerms` pass-agnostic valid permutations of
-// block `b` that eliminate an unintended adjacency combination `(A, B)`.
+struct MemAccessSummary {
+  bool known_base_offset = false;
+  int base_regno = -1;
+  int64_t offset = 0;
+  int64_t size = 0;
+};
+
+int64_t ByteSizeForReorderMemMode(RtlMachineMode mode) {
+  switch (mode) {
+    case RtlMachineMode::kQi:
+      return 1;
+    case RtlMachineMode::kHi:
+      return 2;
+    case RtlMachineMode::kSi:
+    case RtlMachineMode::kSf:
+      return 4;
+    case RtlMachineMode::kDi:
+    case RtlMachineMode::kDf:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+MemAccessSummary ExtractMemAccessSummary(const RtlExpr& mem_expr) {
+  MemAccessSummary access;
+  access.size = ByteSizeForReorderMemMode(mem_expr.mode);
+  if (access.size <= 0 || mem_expr.children.size() != 1) {
+    return access;
+  }
+  const RtlExpr& addr = mem_expr.children[0];
+  if (addr.IsReg()) {
+    access.known_base_offset = true;
+    access.base_regno = addr.IsArgPointerReg() ? 0 : addr.RegNo();
+    access.offset = 0;
+  } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsReg() &&
+             addr.children[1].IsConstInt()) {
+    access.known_base_offset = true;
+    access.base_regno = addr.children[0].IsArgPointerReg() ? 0 : addr.children[0].RegNo();
+    access.offset = addr.children[1].int_val;
+  }
+  return access;
+}
+
+// Conservative same-base constant-offset memory disambiguation mirroring
+// `sched.c:632-693` (`memrefs_conflict_p`).
+bool MemAccessesMayOverlap(const MemAccessSummary& x, const MemAccessSummary& y) {
+  if (x.known_base_offset && y.known_base_offset && x.size > 0 && y.size > 0 &&
+      x.base_regno == y.base_regno) {
+    return !(x.offset + x.size <= y.offset || y.offset + y.size <= x.offset);
+  }
+  return true;
+}
+
+struct InsnReorderSummary {
+  bool movable = true;
+  bool is_call = false;
+  bool reads_mem = false;
+  bool writes_mem = false;
+  std::vector<MemAccessSummary> mem_reads;
+  std::vector<MemAccessSummary> mem_writes;
+  absl::btree_set<int> read_regs;
+  absl::btree_set<int> write_regs;
+};
+
+void AddRegWordsForReorder(const RtlExpr& reg_expr, const CombineTargetConfig& cfg,
+                           absl::btree_set<int>* out_regs) {
+  if (!reg_expr.IsReg() || reg_expr.IsArgPointerReg()) {
+    return;
+  }
+  const int r = reg_expr.RegNo();
+  if (r < 0) {
+    return;
+  }
+  if (r >= kMipsFirstPseudoRegister) {
+    out_regs->insert(r);
+    return;
+  }
+  const int nregs =
+      std::max(1, MipsHardRegNregs(r, reg_expr.mode, cfg.target_64bit, cfg.target_float64));
+  for (int k = 0; k < nregs; ++k) {
+    out_regs->insert(r + k);
+  }
+}
+
+InsnReorderSummary SummarizeInsnForReorder(const ParsedBlockInsn& insn,
+                                           const CombineTargetConfig& cfg) {
+  InsnReorderSummary sum;
+  if (insn.is_loop_note) {
+    sum.movable = false;
+    return sum;
+  }
+  const RtlExpr& pat = insn.pn.pattern;
+  sum.is_call = pat.IsCallPattern();
+  if (sum.is_call || pat.op == RtlOp::kCodeLabel || pat.op == RtlOp::kBarrier ||
+      pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber || pat.op == RtlOp::kReturn ||
+      pat.op == RtlOp::kNote || IsVolatileInsnP(pat) ||
+      (pat.IsSet() && pat.SetDest().op == RtlOp::kPc)) {
+    sum.movable = false;
+  }
+  for (const RtlRegNote& note : insn.pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegLibcall || note.kind == RtlMachineMode::kRegRetval ||
+        note.kind == RtlMachineMode::kRegNoConflict) {
+      sum.movable = false;
+      break;
+    }
+  }
+  auto collect_reads = [&](const auto& self, const RtlExpr& e) -> void {
+    if (e.op == RtlOp::kMem) {
+      sum.reads_mem = true;
+      sum.mem_reads.push_back(ExtractMemAccessSummary(e));
+      for (const RtlExpr& ch : e.children) {
+        self(self, ch);
+      }
+      return;
+    }
+    if (e.IsReg()) {
+      AddRegWordsForReorder(e, cfg, &sum.read_regs);
+      return;
+    }
+    for (const RtlExpr& ch : e.children) {
+      self(self, ch);
+    }
+  };
+  auto collect_elem = [&](const RtlExpr& elem) {
+    if (elem.op == RtlOp::kSet && elem.children.size() == 2) {
+      const RtlExpr& dst = elem.children[0];
+      if (dst.op == RtlOp::kMem) {
+        sum.writes_mem = true;
+        sum.mem_writes.push_back(ExtractMemAccessSummary(dst));
+        for (const RtlExpr& ch : dst.children) {
+          collect_reads(collect_reads, ch);
+        }
+      } else if (dst.IsReg()) {
+        AddRegWordsForReorder(dst, cfg, &sum.write_regs);
+      } else if (dst.op == RtlOp::kSubreg && !dst.children.empty() && dst.children[0].IsReg()) {
+        AddRegWordsForReorder(dst.children[0], cfg, &sum.write_regs);
+        AddRegWordsForReorder(dst.children[0], cfg, &sum.read_regs);
+      } else {
+        collect_reads(collect_reads, dst);
+      }
+      collect_reads(collect_reads, elem.children[1]);
+    } else if (elem.op == RtlOp::kClobber && !elem.children.empty()) {
+      if (elem.children[0].IsReg()) {
+        AddRegWordsForReorder(elem.children[0], cfg, &sum.write_regs);
+      } else if (elem.children[0].op == RtlOp::kMem) {
+        sum.writes_mem = true;
+        sum.mem_writes.push_back(ExtractMemAccessSummary(elem.children[0]));
+        for (const RtlExpr& ch : elem.children[0].children) {
+          collect_reads(collect_reads, ch);
+        }
+      }
+    } else {
+      collect_reads(collect_reads, elem);
+    }
+  };
+  if (pat.op == RtlOp::kParallel) {
+    for (const RtlExpr& ch : pat.children) {
+      collect_elem(ch);
+    }
+  } else {
+    collect_elem(pat);
+  }
+  for (const RtlExpr& fu : insn.pn.call_fusage) {
+    if (fu.op == RtlOp::kUse && !fu.children.empty()) {
+      collect_reads(collect_reads, fu.children[0]);
+    } else if (fu.op == RtlOp::kClobber && !fu.children.empty() && fu.children[0].IsReg()) {
+      AddRegWordsForReorder(fu.children[0], cfg, &sum.write_regs);
+    }
+  }
+  return sum;
+}
+
+bool RegSetsOverlap(const absl::btree_set<int>& a, const absl::btree_set<int>& b) {
+  auto it_a = a.begin();
+  auto it_b = b.begin();
+  while (it_a != a.end() && it_b != b.end()) {
+    if (*it_a == *it_b) return true;
+    if (*it_a < *it_b) {
+      ++it_a;
+    } else {
+      ++it_b;
+    }
+  }
+  return false;
+}
+
+bool InsnsConflictForReorder(const InsnReorderSummary& a, const InsnReorderSummary& d) {
+  if (!a.movable || !d.movable || a.is_call || d.is_call) {
+    return true;
+  }
+  for (const MemAccessSummary& w : a.mem_writes) {
+    for (const MemAccessSummary& r : d.mem_reads) {
+      if (MemAccessesMayOverlap(w, r)) {
+        return true;
+      }
+    }
+    for (const MemAccessSummary& w2 : d.mem_writes) {
+      if (MemAccessesMayOverlap(w, w2)) {
+        return true;
+      }
+    }
+  }
+  for (const MemAccessSummary& w : d.mem_writes) {
+    for (const MemAccessSummary& r : a.mem_reads) {
+      if (MemAccessesMayOverlap(w, r)) {
+        return true;
+      }
+    }
+  }
+  return RegSetsOverlap(a.write_regs, d.read_regs) || RegSetsOverlap(a.write_regs, d.write_regs) ||
+         RegSetsOverlap(a.read_regs, d.write_regs);
+}
+
+bool CanMoveInsnBeforePos(const std::vector<InsnReorderSummary>& sums, size_t c,
+                          size_t insert_before) {
+  if (c >= sums.size() || insert_before > sums.size() || !sums[c].movable || sums[c].is_call) {
+    return false;
+  }
+  if (c < insert_before) {
+    for (size_t k = c + 1; k < insert_before; ++k) {
+      if (InsnsConflictForReorder(sums[c], sums[k])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (size_t k = insert_before; k < c; ++k) {
+    if (InsnsConflictForReorder(sums[k], sums[c])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<size_t> BuildMoveBeforePermutation(size_t m, size_t c, size_t insert_before) {
+  std::vector<size_t> order;
+  order.reserve(m);
+  for (size_t i = 0; i < m; ++i) {
+    if (i == c) {
+      continue;
+    }
+    if (i == insert_before) {
+      order.push_back(c);
+    }
+    order.push_back(i);
+  }
+  return order;
+}
+
+// Emits a dataflow-legal permutation hoisting `def_y` before `k` (or `def_r` /
+// `def_r`'s nearest dataflow producer) when a distributive bitfield
+// `(M: T = R & low_mask, ..., def_y: Y = ..., U: D = T op Y)` pair
+// (`combine.c:1737-1885, 6752-6761`) had `def_y` scheduled after `M` or `def_r`.
+void CollectDistributiveHoistOrdersForBlock(size_t b, const std::vector<ParsedBlockInsn>& parsed,
+                                            const std::vector<InsnReorderSummary>& sums,
+                                            const CombineAnalysisContext& ctx,
+                                            absl::btree_set<std::vector<size_t>>* seen_perms,
+                                            std::vector<std::vector<size_t>>* perms) {
+  const size_t m = parsed.size();
+  for (size_t k = 0; k + 2 < m && perms->size() < kMaxOrderGuidancePerms; ++k) {
+    const std::optional<DistributiveBitfieldMatch> match =
+        MatchDistributiveBitfieldPair(k, parsed, ctx);
+    if (!match.has_value()) {
+      continue;
+    }
+    const size_t u = match->u;
+    const RtlMachineMode mode = match->mode;
+    const RtlExpr& r_reg = match->r_reg;
+    const RtlExpr& y_reg = match->y_reg;
+    const UHostWideInt low_mask = match->low_mask;
+    const UHostWideInt mode_mask =
+        (mode == RtlMachineMode::kDi) ? ~UHostWideInt{0} : UHostWideInt{0xffffffffU};
+    const UHostWideInt nz_y = ctx.insn_states[b][u].NonzeroBits(y_reg, mode, ctx.cfg) & mode_mask;
+    const UHostWideInt comb_u = (low_mask | nz_y) & mode_mask;
+    if (nz_y == 0 || (nz_y & low_mask) != 0 || comb_u == mode_mask || comb_u <= 0xffffU) {
+      continue;
+    }
+    auto emit_hoist = [&](size_t from_pos, size_t before_pos) {
+      if (perms->size() >= kMaxOrderGuidancePerms || from_pos <= before_pos ||
+          !CanMoveInsnBeforePos(sums, from_pos, before_pos)) {
+        return;
+      }
+      std::vector<size_t> order = BuildMoveBeforePermutation(m, from_pos, before_pos);
+      if (seen_perms->insert(order).second) {
+        perms->push_back(std::move(order));
+      }
+    };
+    if (u > k + 1) {
+      std::optional<size_t> def_y;
+      bool single_def_y = true;
+      for (size_t mid = k + 1; mid < u; ++mid) {
+        if (parsed[mid].is_loop_note) {
+          continue;
+        }
+        if (RegSetP(y_reg, parsed[mid].pn.pattern, ctx.cfg)) {
+          if (def_y.has_value()) {
+            single_def_y = false;
+            break;
+          }
+          def_y = mid;
+        }
+      }
+      if (single_def_y && def_y.has_value()) {
+        emit_hoist(*def_y, k);
+      }
+    }
+    // Also hoist `def_y` ahead of `def_r` when `def_r < def_y < k` so
+    // `TryResolveDistributiveBitfieldPair` can place `I1: R = R op Y`
+    // immediately after `def_r` (`combine.c:10060-10072` `get_last_value`).
+    std::optional<size_t> def_r;
+    for (size_t i = k; i > 0; --i) {
+      const ParsedBlockInsn& prev = parsed[i - 1];
+      if (!prev.is_loop_note && prev.pn.pattern.IsSet() &&
+          RtxEqualP(prev.pn.pattern.SetDest(), r_reg)) {
+        def_r = i - 1;
+        break;
+      }
+    }
+    if (def_r.has_value() && *def_r + 1 < k) {
+      std::optional<size_t> def_y_early;
+      bool single_def_y = true;
+      for (size_t mid = *def_r + 1; mid < k; ++mid) {
+        if (parsed[mid].is_loop_note) {
+          continue;
+        }
+        if (RegSetP(y_reg, parsed[mid].pn.pattern, ctx.cfg)) {
+          if (def_y_early.has_value()) {
+            single_def_y = false;
+            break;
+          }
+          def_y_early = mid;
+        }
+      }
+      if (single_def_y && def_y_early.has_value()) {
+        // Derive hoist targets strictly from dataflow: the earliest slot
+        // `<= *def_r` to which `def_y_early` can legally move (immediately
+        // after `def_y_early`'s last in-block dataflow producer/conflict, where
+        // `sched1` marks `def_y_early` ready), plus `*def_r` itself.
+        std::vector<size_t> hoist_targets;
+        size_t earliest_ready_y = *def_r;
+        while (earliest_ready_y > 0 &&
+               CanMoveInsnBeforePos(sums, *def_y_early, earliest_ready_y - 1)) {
+          --earliest_ready_y;
+        }
+        if (earliest_ready_y < *def_r) {
+          hoist_targets.push_back(earliest_ready_y);
+        }
+        hoist_targets.push_back(*def_r);
+
+        // Check whether moving `def_y_early` before `def_r` leaves zero
+        // intervening insns between `def_r` and `k`: if so, `combine.c:812,914`
+        // (`all_adjacent`) would bypass `use_crosses_set_p` and collapse `def_r`
+        // into `newi2pat`. Pair the hoist with a nearby independent separator
+        // `sep > u` placed between `def_r` and `k` when legal.
+        const bool would_be_adjacent = (*def_r + 2 == k);
+        if (would_be_adjacent) {
+          for (size_t sep = u + 1; sep < m && perms->size() < kMaxOrderGuidancePerms; ++sep) {
+            if (parsed[sep].is_loop_note || !CanMoveInsnBeforePos(sums, sep, k)) {
+              continue;
+            }
+            for (size_t target_y : hoist_targets) {
+              if (perms->size() >= kMaxOrderGuidancePerms || *def_y_early <= target_y ||
+                  !CanMoveInsnBeforePos(sums, *def_y_early, target_y)) {
+                continue;
+              }
+              std::vector<size_t> order;
+              order.reserve(m);
+              for (size_t i = 0; i < m; ++i) {
+                if (i == *def_y_early || i == sep) continue;
+                if (i == target_y) order.push_back(*def_y_early);
+                if (i == k) order.push_back(sep);
+                order.push_back(i);
+              }
+              if (order.size() == m && seen_perms->insert(order).second) {
+                perms->push_back(std::move(order));
+              }
+            }
+            break;
+          }
+        }
+        for (size_t target_y : hoist_targets) {
+          emit_hoist(*def_y_early, target_y);
+        }
+      }
+    }
+  }
+}
+
+// Computes up to `kMaxOrderGuidancePerms` pass-agnostic dataflow-legal
+// permutations of block `b` that eliminate an unintended adjacency combination
+// `(A, B)` (`combine.c:1273-1292`) or hoist a late-scheduled `Y` definition
+// ahead of a distributive bitfield split (`combine.c:1737-1885`).
 std::vector<std::vector<size_t>> ComputePreferredOrdersForBlock(
     size_t b, const RtlControlFlowGraph& combine_cfg_x, const CompilationProfile& profile,
-    const CombineAnalysisContext& ctx) {
+    bool require_full_mode, const CombineAnalysisContext& ctx) {
   std::vector<std::vector<size_t>> perms;
   const std::vector<ParsedBlockInsn>& parsed = ctx.parsed_blocks[b];
   const size_t m = parsed.size();
   if (m < 3) {
     return perms;
   }
-  for (const auto& ev : ctx.base_granular_replay.successes) {
+  std::vector<InsnReorderSummary> sums;
+  sums.reserve(m);
+  for (size_t i = 0; i < m; ++i) {
+    sums.push_back(SummarizeInsnForReorder(parsed[i], ctx.cfg));
+  }
+  absl::btree_set<std::vector<size_t>> seen_perms;
+  CollectDistributiveHoistOrdersForBlock(b, parsed, sums, ctx, &seen_perms, &perms);
+
+  std::vector<combine_model::CombineSuccessEvent> events = ctx.base_granular_replay.successes;
+  if (require_full_mode) {
+    events.insert(events.end(), ctx.base_full_replay.successes.begin(),
+                  ctx.base_full_replay.successes.end());
+  }
+  absl::btree_set<std::pair<int, int>> seen_pairs;
+  for (const auto& ev : events) {
     if (ev.block_idx != b || ev.i2_orig_idx < 0 || ev.i3_orig_idx < 0 ||
         ev.i2_orig_idx >= ev.i3_orig_idx) {
       continue;
     }
+    if (!seen_pairs.insert({ev.i2_orig_idx, ev.i3_orig_idx}).second) {
+      continue;
+    }
+    const size_t pos_a = static_cast<size_t>(ev.i2_orig_idx);
     const size_t pos_b = static_cast<size_t>(ev.i3_orig_idx);
-    for (size_t c = 0; c < m && perms.size() < kMaxOrderGuidancePerms; ++c) {
-      if (c == static_cast<size_t>(ev.i2_orig_idx) || c == pos_b || parsed[c].is_loop_note ||
-          parsed[c].pn.pattern.IsCallPattern() || parsed[c].pn.pattern.op == RtlOp::kUse ||
-          (parsed[c].pn.pattern.IsSet() && parsed[c].pn.pattern.SetDest().op == RtlOp::kPc)) {
+    // Scan outward by proximity from `pos_b` with intra-block dataflow checks
+    // so valid separators near `(pos_a, pos_b)` are never starved by earlier
+    // illegal cross-call/dependent instructions.
+    std::vector<size_t> cand_cs;
+    cand_cs.reserve(m);
+    for (size_t dist = 1; dist < m; ++dist) {
+      if (pos_b >= dist) {
+        cand_cs.push_back(pos_b - dist);
+      }
+      if (pos_b + dist < m) {
+        cand_cs.push_back(pos_b + dist);
+      }
+    }
+    for (size_t c : cand_cs) {
+      if (perms.size() >= kMaxOrderGuidancePerms) {
+        break;
+      }
+      if (c == pos_a || c == pos_b || !CanMoveInsnBeforePos(sums, c, pos_b)) {
         continue;
       }
-      // Build permutation placing `c` immediately before `pos_b`.
-      std::vector<size_t> order;
-      order.reserve(m);
-      for (size_t i = 0; i < m; ++i) {
-        if (i == c) {
-          continue;
-        }
-        if (i == pos_b) {
-          order.push_back(c);
-        }
-        order.push_back(i);
+      std::vector<size_t> order = BuildMoveBeforePermutation(m, c, pos_b);
+      if (seen_perms.contains(order)) {
+        continue;
       }
       RtlControlFlowGraph trial = combine_cfg_x;
       trial.rpo_blocks[b].instructions.clear();
@@ -2166,10 +3227,34 @@ std::vector<std::vector<size_t>> ComputePreferredOrdersForBlock(
       for (size_t idx : order) {
         trial.rpo_blocks[b].AddInsn(parsed[idx].orig_insn);
       }
-      const CombineReplayResult r =
-          VerifyCombineReplay(trial, trial, profile, DispatchMode::kGranularPass);
-      if (r.exact_match) {
+      if (ReplayMatchesBothModes(trial, trial, profile, require_full_mode)) {
+        seen_perms.insert(order);
         perms.push_back(std::move(order));
+      }
+    }
+    // Also try hoisting a `MEM`-reading `pos_a` ahead of an earlier
+    // non-aliasing `MEM` store `s < pos_a` so `combine.c:917`
+    // (`use_crosses_set_p` / `mem_last_set`) blocks folding `pos_a` into
+    // `pos_b`.
+    if (sums[pos_a].reads_mem && !sums[pos_a].writes_mem && sums[pos_a].movable) {
+      for (size_t s = pos_a; s-- > 0 && perms.size() < kMaxOrderGuidancePerms;) {
+        if (!sums[s].writes_mem || !CanMoveInsnBeforePos(sums, pos_a, s)) {
+          continue;
+        }
+        std::vector<size_t> order = BuildMoveBeforePermutation(m, pos_a, s);
+        if (seen_perms.contains(order)) {
+          continue;
+        }
+        RtlControlFlowGraph trial = combine_cfg_x;
+        trial.rpo_blocks[b].instructions.clear();
+        trial.rpo_blocks[b].rtl_insns.clear();
+        for (size_t idx : order) {
+          trial.rpo_blocks[b].AddInsn(parsed[idx].orig_insn);
+        }
+        if (ReplayMatchesBothModes(trial, trial, profile, require_full_mode)) {
+          seen_perms.insert(order);
+          perms.push_back(std::move(order));
+        }
       }
     }
   }
@@ -2181,7 +3266,8 @@ std::vector<std::vector<size_t>> ComputePreferredOrdersForBlock(
 StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_cfg_x,
                                             const CompilationProfile& profile,
                                             const StageAssignments& assignments,
-                                            const StageGuidance& guidance) {
+                                            const StageGuidance& guidance,
+                                            bool require_both_dispatch_modes) {
   StageStepOutput out;
   if (const absl::Status valid = ValidateCombineInputCfg(combine_cfg_x); !valid.ok()) {
     out.ok = false;
@@ -2215,7 +3301,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
 
   const CombineAnalysisContext ctx = AnalyzeCombineContext(combine_cfg_x, profile);
   const bool require_full_mode =
-      ctx.base_full_replay.exact_match ||
+      require_both_dispatch_modes || ctx.base_full_replay.exact_match ||
       (!ctx.base_granular_replay.exact_match &&
        ctx.base_granular_replay.mismatched_blocks == ctx.base_full_replay.mismatched_blocks &&
        ctx.base_granular_replay.pointer_regnos_match == ctx.base_full_replay.pointer_regnos_match);
@@ -2232,8 +3318,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
     const bool suppress_choices = guidance.suppress_choice_blocks.contains(b);
     const std::vector<ParsedBlockInsn>& parsed = ctx.parsed_blocks[b];
     for (size_t k = 0; k < parsed.size(); ++k) {
-      const SplitTempAllocator alloc{next_fresh_reg, &ctx.phantom_pointer_pool, &claimed_phantoms,
-                                     &ctx.target_pointer_regnos};
+      const SplitTempAllocator alloc{next_fresh_reg, &ctx.phantom_pointer_pool, &claimed_phantoms};
       std::vector<SplitCandidate> cands =
           EnumerateInsnSplitCandidates(parsed[k], ctx.insn_states[b][k], ctx.cfg, alloc);
       if (cands.empty()) {
@@ -2345,6 +3430,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
   ReconstructPreCombineSideband(combine_cfg_x, all_added_temps, all_extra_sets, next_fresh_reg,
                                 &cand_cfg);
 
+  absl::btree_map<size_t, absl::btree_map<size_t, std::vector<int>>> dead_note_diffs_by_block;
   // Fast path: 1 replay call verifies the entire function!
   if (!ReplayMatchesBothModes(cand_cfg, combine_cfg_x, profile, require_full_mode)) {
     const CombineReplayResult batch_gran =
@@ -2359,15 +3445,6 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
       for (size_t b = 0; b < n; ++b) {
         if (!block_active_splits[b].empty()) {
           bad_blocks.insert(b);
-          continue;
-        }
-        for (const ParsedBlockInsn& slot : ctx.parsed_blocks[b]) {
-          if (!slot.is_loop_note && slot.pn.pattern.IsSet() &&
-              slot.pn.pattern.SetDest().IsPseudoReg() &&
-              !ctx.target_pointer_regnos.contains(slot.pn.pattern.SetDest().RegNo())) {
-            bad_blocks.insert(b);
-            break;
-          }
         }
       }
     }
@@ -2535,13 +3612,27 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
       if (needs_resolve) {
         const std::vector<int> other_temps = collect_temps_excluding(b);
         const std::vector<int> other_extra_sets = collect_extra_sets_excluding(b);
+        absl::btree_map<size_t, std::vector<int>> block_dead_diffs;
         if (TryResolveNonIdempotentBlock(b, combine_cfg_x, profile, require_full_mode, ctx,
                                          other_temps, other_extra_sets, pinned_jump, &cand_cfg,
-                                         &built_blocks[b], &next_fresh_reg, &claimed_phantoms)) {
+                                         &built_blocks[b], &next_fresh_reg, &claimed_phantoms,
+                                         &block_dead_diffs)) {
           rebuild_temps();
           rebuild_claimed_phantoms();
+        } else if (!block_dead_diffs.empty()) {
+          dead_note_diffs_by_block[b] = std::move(block_dead_diffs);
         }
       }
+    }
+
+    // Phase 3c: Cross-block `set_nonzero_bits_and_sign_copies` mask widening
+    // (`combine.c:528-544, 718-789`) when a residual `kGccCombineInstructions`
+    // mismatch is driven by a multi-set cross-block pseudo's pre-pass mask.
+    if (require_full_mode && TryResolveCrossBlockNonzeroMasks(
+                                 combine_cfg_x, profile, ctx, block_active_splits,
+                                 pinned_jump_insns, &next_fresh_reg, &cand_cfg, &built_blocks)) {
+      rebuild_temps();
+      rebuild_claimed_phantoms();
     }
   }
 
@@ -2557,22 +3648,35 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
         final_replay.mismatched_blocks.empty() ? 0 : *final_replay.mismatched_blocks.begin();
     out.ok = false;
     out.cfg = std::move(cand_cfg);
+    out.cfg.pass = RtlPassKind::kFlow;
     out.conflict.failing_stage = PipelineStage::kStage7Combine;
     out.conflict.blamed_blocks.insert(first_bad);
     // Populate `blamed_pseudos` ONLY for genuinely cross-block Hazard #3 drift
-    // (where `first_bad` itself had zero `combine_model` successes).
-    const bool block_had_success = std::any_of(
-        ctx.base_granular_replay.successes.begin(), ctx.base_granular_replay.successes.end(),
-        [&](const combine_model::CombineSuccessEvent& ev) { return ev.block_idx == first_bad; });
-    if (ctx.base_granular_replay.mismatched_blocks.contains(first_bad) && !block_had_success) {
+    // (where `first_bad` itself had zero `combine_model` successes across all
+    // required dispatch modes).
+    auto has_block_success = [&](const CombineReplayResult& rep) {
+      return std::any_of(
+          rep.successes.begin(), rep.successes.end(),
+          [&](const combine_model::CombineSuccessEvent& ev) { return ev.block_idx == first_bad; });
+    };
+    const bool block_had_success = has_block_success(ctx.base_granular_replay) ||
+                                   (require_full_mode && has_block_success(ctx.base_full_replay));
+    const bool base_mismatched =
+        ctx.base_granular_replay.mismatched_blocks.contains(first_bad) ||
+        (require_full_mode && ctx.base_full_replay.mismatched_blocks.contains(first_bad));
+    if (base_mismatched && !block_had_success) {
       out.conflict.blamed_pseudos =
           FindCrossBlockSingleSetPseudosInBlock(first_bad, combine_cfg_x, ctx);
     }
     out.conflict.reason = absl::StrCat("combine_model replay mismatch in block ", first_bad, ": ",
                                        final_replay.first_diff_detail);
+    if (const auto dit = dead_note_diffs_by_block.find(first_bad);
+        dit != dead_note_diffs_by_block.end() && !dit->second.empty()) {
+      out.conflict.preferred_block_dead_note_orders[first_bad] = dit->second;
+    }
     if (!guidance.skip_order_guidance_blocks.contains(first_bad)) {
       std::vector<std::vector<size_t>> orders =
-          ComputePreferredOrdersForBlock(first_bad, combine_cfg_x, profile, ctx);
+          ComputePreferredOrdersForBlock(first_bad, combine_cfg_x, profile, require_full_mode, ctx);
       if (!orders.empty()) {
         out.conflict.preferred_block_insn_orders[first_bad] = std::move(orders);
       }
@@ -2586,6 +3690,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
   }
   out.ok = true;
   out.cfg = std::move(cand_cfg);
+  out.cfg.pass = RtlPassKind::kFlow;
   return out;
 }
 

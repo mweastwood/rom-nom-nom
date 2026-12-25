@@ -2470,4 +2470,86 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(
   return res;
 }
 
+absl::btree_set<int> CollectDedicatedParallelClobberPseudos(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
+    bool require_single_unused) {
+  absl::btree_map<int, int> clobber_count;
+  absl::btree_set<int> disqualified;
+  for (const auto& blk : all_parsed_blocks) {
+    for (const RtlPatternAndNotes& pn : blk) {
+      for (const RtlExpr& fu : pn.call_fusage) {
+        fu.Visit([&](const RtlExpr& n) {
+          if (n.IsPseudoReg()) disqualified.insert(n.RegNo());
+        });
+      }
+      if (pn.pattern.op != RtlOp::kParallel || ExprContainsOp(pn.pattern, RtlOp::kCall)) {
+        pn.pattern.Visit([&](const RtlExpr& n) {
+          if (n.IsPseudoReg()) disqualified.insert(n.RegNo());
+        });
+        continue;
+      }
+      for (const RtlExpr& elem : pn.pattern.children) {
+        if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+            elem.children[0].IsPseudoReg()) {
+          const int r = elem.children[0].RegNo();
+          ++clobber_count[r];
+          if (require_single_unused && !HasRegUnusedNoteForRegno(pn.reg_notes, r)) {
+            disqualified.insert(r);
+          }
+        } else {
+          elem.Visit([&](const RtlExpr& n) {
+            if (n.IsPseudoReg()) disqualified.insert(n.RegNo());
+          });
+        }
+      }
+    }
+  }
+  absl::btree_set<int> result;
+  for (const auto& [r, cnt] : clobber_count) {
+    if (!disqualified.contains(r) && (!require_single_unused || cnt == 1)) {
+      result.insert(r);
+    }
+  }
+  return result;
+}
+
+bool IsDedicatedParallelClobberPseudo(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, int regno,
+    bool require_single_unused) {
+  int clobber_count = 0;
+  for (const auto& blk : all_parsed_blocks) {
+    for (const RtlPatternAndNotes& pn : blk) {
+      for (const RtlExpr& fu : pn.call_fusage) {
+        if (fu.ContainsReg(regno)) {
+          return false;
+        }
+      }
+      if (!pn.pattern.ContainsReg(regno)) {
+        continue;
+      }
+      if (pn.pattern.op != RtlOp::kParallel || ExprContainsOp(pn.pattern, RtlOp::kCall)) {
+        return false;
+      }
+      bool matched_in_insn = false;
+      for (const RtlExpr& elem : pn.pattern.children) {
+        if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+            elem.children[0].IsPseudoReg() && elem.children[0].RegNo() == regno) {
+          ++clobber_count;
+          matched_in_insn = true;
+        } else if (elem.ContainsReg(regno)) {
+          return false;
+        }
+      }
+      if (!matched_in_insn) {
+        return false;
+      }
+      if (require_single_unused &&
+          (clobber_count > 1 || !HasRegUnusedNoteForRegno(pn.reg_notes, regno))) {
+        return false;
+      }
+    }
+  }
+  return require_single_unused ? (clobber_count == 1) : (clobber_count > 0);
+}
+
 }  // namespace rom_nom_nom::lifter

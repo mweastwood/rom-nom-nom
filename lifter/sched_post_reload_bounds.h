@@ -152,13 +152,21 @@ std::optional<std::vector<int>> BuildInvertedRegDeadSeedOrderInBase(
     absl::Span<const Insn> base_block, int prologue_end, int epilogue_begin,
     const RegFacts& facts_s2, const MachineModel& mm,
     InvertedRegDeadSeedMode mode = InvertedRegDeadSeedMode::kHoistEarliest,
-    const absl::btree_set<int>& excluded_prologue_body_indices = {});
+    const absl::btree_set<int>& excluded_prologue_body_indices = {},
+    bool allow_outgoing_call_arg_copy = false);
 
 // Returns true iff any pure-reader body insn in `[prologue_end, epilogue_begin)`
 // carries `(REG_DEAD r)` for a hard register `r` that is still read by a later
 // body insn before `r` is redefined (`sched.c:3532-3610`).
 bool HasInvertedPureReaderRegDeadInBody(absl::Span<const Insn> block, int prologue_end,
-                                        int epilogue_begin, const MachineModel& mm);
+                                        int epilogue_begin, const MachineModel& mm,
+                                        bool allow_outgoing_call_arg_copy = false);
+
+// Returns true iff `block` already contains an outgoing ABI register-parameter
+// FPR->GPR move (`$a0..$a3`) carrying `(REG_DEAD r)` ahead of a pure FP reader
+// of `r` in `[prologue_end, epilogue_begin)`.
+bool HasInvertedOutgoingCallArgFprToGprCopyInBody(absl::Span<const Insn> block, int prologue_end,
+                                                  int epilogue_begin, const MachineModel& mm);
 
 // Collects every RPO block index where `replayed` fails to match `expected`'s
 // scheduled instruction sequence (and, when `check_reg_dead_on_non_jump` is
@@ -205,9 +213,13 @@ bool TryExtractPlainStackSlotOffset(const RtlExpr& addr, int64_t* off_out);
 bool PatternReadsHardRegSpan(const RtlExpr& pattern, int r, int nr, const MachineModel& mm);
 bool PatternDefinesHardRegSpan(const RtlExpr& pattern, int r, int nr, const MachineModel& mm);
 InsnRegReadDefDeaths CollectInsnRegReadDefDeaths(const Insn& insn, const MachineModel& mm);
+bool IsOutgoingCallArgFprToGprCopy(absl::Span<const Insn> block,
+                                   absl::Span<const int> order_in_block, int copy_pos, int read_pos,
+                                   int r, const MachineModel& mm);
 bool IsCrossClassFprToGprCopyReloadInheritedRead(absl::Span<const Insn> block,
                                                  absl::Span<const int> order_in_block, int copy_pos,
-                                                 int read_pos, int r, const MachineModel& mm);
+                                                 int read_pos, int r, const MachineModel& mm,
+                                                 bool allow_outgoing_call_arg_copy = false);
 bool IsSpillStoreCopyReloadInheritedRead(absl::Span<const Insn> block,
                                          absl::Span<const int> order_in_block, int store_pos,
                                          int copy_pos, int r, const MachineModel& mm);

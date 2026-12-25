@@ -65,6 +65,16 @@ enum class MipsRegClass : int {
   kAllRegs = 8,
 };
 
+// Mirrors `reload1.c:2941-2970` (`eliminate_regs`, `case SUBREG`): returns true
+// iff `a` and `b` are same-size cross-bank scalar modes (`SI <-> SF` or
+// `DI <-> DF`) that share the exact big-endian spill-slot offset.
+inline bool IsSameSizeScalarGpFpModePun(RtlMachineMode a, RtlMachineMode b) {
+  return (a == RtlMachineMode::kSi && b == RtlMachineMode::kSf) ||
+         (a == RtlMachineMode::kSf && b == RtlMachineMode::kSi) ||
+         (a == RtlMachineMode::kDi && b == RtlMachineMode::kDf) ||
+         (a == RtlMachineMode::kDf && b == RtlMachineMode::kDi);
+}
+
 // Fixed-width bitset of the 68 MIPS hard registers (`0 .. 67`), matching
 // GCC's `HARD_REG_SET` (`hard-reg-set.h`, `config/mips/mips.h:1179`).
 struct HardRegSet {
@@ -306,6 +316,26 @@ void CollectSingleRegMdOutputClasses(const RtlExpr& pat, const MipsTargetConfig&
 
 void CollectDiMultDestRegs(const RtlExpr& pat, absl::btree_set<int>* mult_di_dests,
                            bool* has_hard_non_hi_dest = nullptr);
+
+// Mirrors `config/mips/mips.md:386-405, 623-640, 1689-1704, 3703-3719,
+// 3930-3946, 4155-4171`, `flow.c:2024-2055`, `local-alloc.c:472-474`, and
+// `reload1.c:3493-3499, 6254-6262`: collects every pseudo register whose sole
+// occurrence(s) across ALL patterns and `call_fusage` in `all_parsed_blocks`
+// are bare `(clobber (reg:M p))` elements inside non-call `PARALLEL`s (never
+// appearing in any other operand of the same `PARALLEL`, any non-`PARALLEL`
+// insn, or any `call_fusage`). When `require_single_unused` is true, also
+// requires exactly one total occurrence across the CFG accompanied by
+// `(REG_UNUSED (reg:M p))`.
+absl::btree_set<int> CollectDedicatedParallelClobberPseudos(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
+    bool require_single_unused = false);
+
+// Single-pseudo query equivalent to
+// `CollectDedicatedParallelClobberPseudos(all_parsed_blocks,
+// require_single_unused).contains(regno)`.
+bool IsDedicatedParallelClobberPseudo(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, int regno,
+    bool require_single_unused = false);
 
 bool ExprContainsOp(const RtlExpr& root, RtlOp target_op);
 

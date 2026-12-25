@@ -1271,6 +1271,141 @@ TEST(SchedPostReloadBoundsTest, CrossClassFprToGprReloadInheritedReadAndSpillSto
     EXPECT_TRUE(BuildInvertedRegDeadSeedOrderInBase(blk, 0, static_cast<int>(blk.size()), facts, mm)
                     .has_value());
   }
+  // Negative 3 vs Positive 2 (`calls.c:1843-1908`, `local-alloc.c:703-857`,
+  // `reload1.c:5186-5258`, `config/mips/mips.h:1881-1886`):
+  // - When `(set (reg:DF 6 a2) (reg:DF 32 $f0)) (REG_DEAD $f0)` already
+  //   precedes the FP reader in `.13.sched2` and feeds a subsequent `CALL_INSN`
+  //   consuming `$a2`, `BuildInvertedRegDeadSeedOrderInBase` and default
+  //   `HasInvertedPureReaderRegDeadInBody` (`allow_outgoing_call_arg_copy = false`)
+  //   flag it as a `sched2`-hoisted outgoing call-arg copy (inverted `REG_DEAD`),
+  //   whereas `allow_outgoing_call_arg_copy = true` and `PreservesSched2OrderSafety`
+  //   on a `.13.sched2` block where the FP reader preceded the copy
+  //   (`base_pre_sched2 -> cand_flipped`) accept the `sched1`-hoisted
+  //   `optimize_reg_copy_1` + `choose_reload_regs` preimage.
+  // - When `CALL_INSN` has explicit `call_fusage` consuming only `$a0` (not `$a2`),
+  //   OR is a 0-arg call (`has_explicit_call_fusage == false`, empty `call_fusage`),
+  //   `$a2` is a short-lived non-call-arg GPR pseudo and reload inheritance holds
+  //   even with `allow_outgoing_call_arg_copy = false`.
+  // - Same behavior holds for `SFmode` (`(set (reg:SF 6 a2) (reg:SF 32 $f0))`)
+  //   when the call consumes `$a2` (positive) vs omits `$a2` (negative), and
+  //   rejects GPR spans extending outside `$a0..$a3` (e.g. `DFmode` at `r3`).
+  auto make_call_arg_copy_block = [](std::string_view mode, std::string_view gpr_reg,
+                                     std::vector<std::string_view> fusage) {
+    return std::vector<Insn>{
+        MakeInsn(absl::StrCat("(set (reg:", mode, " 32 $f0) (mem/u:", mode, " (reg:SI 5 a1)))"), 0),
+        MakeInsn(absl::StrCat("(set (reg:", mode, " ", gpr_reg, ") (reg:", mode,
+                              " 32 $f0)) (expr_list:REG_DEAD (reg:", mode, " 32 $f0) (nil))"),
+                 1),
+        MakeInsn(absl::StrCat("(set (reg:", mode, " 54 $f22) (plus:", mode, " (reg:", mode,
+                              " 54 $f22) (reg:", mode, " 32 $f0))) (expr_list:REG_DEAD (reg:", mode,
+                              " 54 $f22) (nil))"),
+                 2),
+        MakeInsn(absl::StrCat("(parallel[ (set (reg:", mode,
+                              " 32 $f0) (call (mem:SI (symbol_ref:SI (\"fn\"))) "
+                              "(const_int 24))) (clobber (reg:SI 31 ra)) ] )"),
+                 3, Insn::Kind::kCall, std::move(fusage)),
+        MakeInsn(absl::StrCat("(set (reg/i:", mode, " 32 $f0) (plus:", mode, " (reg:", mode,
+                              " 32 $f0) (reg:", mode, " 54 $f22))) (expr_list:REG_DEAD (reg:", mode,
+                              " 32 $f0) (expr_list:REG_DEAD (reg:", mode, " 54 $f22) (nil)))"),
+                 4),
+        MakeInsn(absl::StrCat("(use (reg/i:", mode, " 32 $f0))"), 5),
+    };
+  };
+  {
+    const std::vector<Insn> blk_arg =
+        make_call_arg_copy_block("DF", "6 a2", {"(use (reg:SI 4 a0))", "(use (reg:DF 6 a2))"});
+    const std::optional<std::vector<int>> seed = BuildInvertedRegDeadSeedOrderInBase(
+        blk_arg, 0, static_cast<int>(blk_arg.size()), facts, mm);
+    ASSERT_TRUE(seed.has_value());
+    const std::vector<int> expected_restored = {0, 2, 1, 3, 4, 5};
+    EXPECT_EQ(*seed, expected_restored);
+    EXPECT_FALSE(BuildInvertedRegDeadSeedOrderInBase(blk_arg, 0, static_cast<int>(blk_arg.size()),
+                                                     facts, mm,
+                                                     InvertedRegDeadSeedMode::kHoistEarliest,
+                                                     /*excluded_prologue_body_indices=*/{},
+                                                     /*allow_outgoing_call_arg_copy=*/true)
+                     .has_value());
+    EXPECT_TRUE(HasInvertedOutgoingCallArgFprToGprCopyInBody(blk_arg, 0,
+                                                             static_cast<int>(blk_arg.size()), mm));
+    EXPECT_TRUE(HasInvertedPureReaderRegDeadInBody(blk_arg, 0, static_cast<int>(blk_arg.size()), mm,
+                                                   /*allow_outgoing_call_arg_copy=*/false));
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk_arg, 0, static_cast<int>(blk_arg.size()),
+                                                    mm, /*allow_outgoing_call_arg_copy=*/true));
+    EXPECT_TRUE(PreservesSched2OrderSafety(blk_arg, expected_restored, 0, 6,
+                                           /*live_at_end=*/{32}, facts, mm,
+                                           /*allow_pure_reader_reg_dead_transfer=*/false));
+    const std::vector<Insn> base_pre_sched2 = {
+        blk_arg[0], blk_arg[2], blk_arg[1], blk_arg[3], blk_arg[4], blk_arg[5],
+    };
+    EXPECT_FALSE(HasInvertedOutgoingCallArgFprToGprCopyInBody(
+        base_pre_sched2, 0, static_cast<int>(base_pre_sched2.size()), mm));
+    const std::vector<int> cand_flipped = {0, 2, 1, 3, 4, 5};
+    EXPECT_TRUE(PreservesSched2OrderSafety(base_pre_sched2, cand_flipped, 0, 6,
+                                           /*live_at_end=*/{32}, facts, mm,
+                                           /*allow_pure_reader_reg_dead_transfer=*/false));
+  }
+  {
+    const std::vector<Insn> blk_non_arg =
+        make_call_arg_copy_block("DF", "6 a2", {"(use (reg:SI 4 a0))"});
+    EXPECT_FALSE(HasInvertedOutgoingCallArgFprToGprCopyInBody(
+        blk_non_arg, 0, static_cast<int>(blk_non_arg.size()), mm));
+    EXPECT_FALSE(BuildInvertedRegDeadSeedOrderInBase(
+                     blk_non_arg, 0, static_cast<int>(blk_non_arg.size()), facts, mm)
+                     .has_value());
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk_non_arg, 0,
+                                                    static_cast<int>(blk_non_arg.size()), mm,
+                                                    /*allow_outgoing_call_arg_copy=*/false));
+  }
+  {
+    // Negative: 0-arg call (`has_explicit_call_fusage == false`, empty
+    // `call_fusage`) must NOT classify `$a2` as an outgoing call arg.
+    const std::vector<Insn> blk_zero_arg = make_call_arg_copy_block("DF", "6 a2", {});
+    ASSERT_FALSE(blk_zero_arg[3].pn.has_explicit_call_fusage);
+    ASSERT_TRUE(blk_zero_arg[3].pn.call_fusage.empty());
+    EXPECT_FALSE(HasInvertedOutgoingCallArgFprToGprCopyInBody(
+        blk_zero_arg, 0, static_cast<int>(blk_zero_arg.size()), mm));
+    EXPECT_FALSE(BuildInvertedRegDeadSeedOrderInBase(
+                     blk_zero_arg, 0, static_cast<int>(blk_zero_arg.size()), facts, mm)
+                     .has_value());
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk_zero_arg, 0,
+                                                    static_cast<int>(blk_zero_arg.size()), mm,
+                                                    /*allow_outgoing_call_arg_copy=*/false));
+  }
+  {
+    // Positive (`SFmode`): `(set (reg:SF 6 a2) (reg:SF 32 $f0))` feeding a call
+    // with `(use (reg:SF 6 a2))` is classified as an outgoing call-arg copy.
+    const std::vector<Insn> blk_sf_pos =
+        make_call_arg_copy_block("SF", "6 a2", {"(use (reg:SI 4 a0))", "(use (reg:SF 6 a2))"});
+    const std::optional<std::vector<int>> seed = BuildInvertedRegDeadSeedOrderInBase(
+        blk_sf_pos, 0, static_cast<int>(blk_sf_pos.size()), facts, mm);
+    ASSERT_TRUE(seed.has_value());
+    const std::vector<int> expected_restored = {0, 2, 1, 3, 4, 5};
+    EXPECT_EQ(*seed, expected_restored);
+    EXPECT_TRUE(HasInvertedOutgoingCallArgFprToGprCopyInBody(
+        blk_sf_pos, 0, static_cast<int>(blk_sf_pos.size()), mm));
+    EXPECT_TRUE(HasInvertedPureReaderRegDeadInBody(blk_sf_pos, 0,
+                                                   static_cast<int>(blk_sf_pos.size()), mm,
+                                                   /*allow_outgoing_call_arg_copy=*/false));
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk_sf_pos, 0,
+                                                    static_cast<int>(blk_sf_pos.size()), mm,
+                                                    /*allow_outgoing_call_arg_copy=*/true));
+  }
+  {
+    // Negative (`SFmode` without `$a2` in `call_fusage`, plus `DFmode` spanning
+    // outside `$a0..$a3` via `r3..r4`).
+    const std::vector<Insn> blk_sf_neg =
+        make_call_arg_copy_block("SF", "6 a2", {"(use (reg:SI 4 a0))"});
+    EXPECT_FALSE(HasInvertedOutgoingCallArgFprToGprCopyInBody(
+        blk_sf_neg, 0, static_cast<int>(blk_sf_neg.size()), mm));
+    EXPECT_FALSE(BuildInvertedRegDeadSeedOrderInBase(blk_sf_neg, 0,
+                                                     static_cast<int>(blk_sf_neg.size()), facts, mm)
+                     .has_value());
+
+    const std::vector<Insn> blk_oob_span =
+        make_call_arg_copy_block("DF", "3 v1", {"(use (reg:SI 4 a0))", "(use (reg:DF 3 v1))"});
+    EXPECT_FALSE(HasInvertedOutgoingCallArgFprToGprCopyInBody(
+        blk_oob_span, 0, static_cast<int>(blk_oob_span.size()), mm));
+  }
 
   // Part 2 (`PreservesSched2OrderSafety` `cfg_copy_pairs` check):
   // A `sched2`-deferred `reload1.c:5641-6155` output reload spill store `(set

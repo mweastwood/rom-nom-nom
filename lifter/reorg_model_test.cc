@@ -1774,5 +1774,92 @@ TEST(ReorgModelTest, RecoverStage0TargetStealInStructDiamondSelfRmwPositiveAndNe
   }
 }
 
+TEST(ReorgModelTest, BackwardSimpleDelayScanModelsVerbatimVolatileOverwrite) {
+  // Mirrors `reorg.c:320, 625` (`mark_referenced_resources` and
+  // `mark_set_resources` execute `res->volatil = MEM_VOLATILE_P (x);`,
+  // assignment rather than `|=`) and `reorg.c:2903-2954`
+  // (`fill_simple_delay_slots` backward scan): scanning backward past a
+  // volatile store/load sets `set.volatil` / `needed.volatil = 1`, blocking
+  // earlier insns from filling the delay slot (negatives), whereas an even
+  // earlier non-volatile store/load overwrites that flag back to `0`,
+  // allowing an independent register-only insn before it to fill the slot
+  // (positives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const MipsDelaySlotOptions branch_opts =
+      MakeMipsDelaySlotOptions(o2_prof, MipsDelaySlotKind::kBranch);
+  const auto slot_pn = ParsePatternAndNotes("(set (reg:SI 10 t2) (const_int 0))");
+  const auto branch_pn = ParsePatternAndNotes(
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+  ASSERT_TRUE(slot_pn.ok() && branch_pn.ok());
+
+  // Positive 1 (`set.volatil` overwritten to 0 by non-volatile symbolic store):
+  // the symbolic store (`length == 2`) cannot fill the delay slot itself, yet
+  // clears `set.volatil` (`reorg.c:625`), letting `slot_pn` (`t2 = 0`) fill it.
+  const std::vector<std::string> set_overwrite_sym_without_slot = {
+      "(set (mem:SI (symbol_ref:SI (\"g_nonvol\"))) (reg:SI 8 t0))",
+      "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(set_overwrite_sym_without_slot, /*cand_idx=*/0,
+                                                   /*head_idx=*/2, *slot_pn, branch_pn->pattern,
+                                                   branch_opts));
+  // And in full block form, `HasBackwardSimpleDelaySlotCandidateBefore` sees
+  // `slot_pn` at index 0 as a backward candidate.
+  const RtlBasicBlock set_overwrite_full = MakeConstZeroTestBlock(
+      0, false,
+      {
+          "(set (reg:SI 10 t2) (const_int 0))",
+          "(set (mem:SI (symbol_ref:SI (\"g_nonvol\"))) (reg:SI 8 t0))",
+          "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+          "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+      },
+      {});
+  EXPECT_TRUE(HasBackwardSimpleDelaySlotCandidateBefore(set_overwrite_full, /*bearer_idx=*/3,
+                                                        branch_pn->pattern, branch_opts));
+
+  // Negative 1: without the non-volatile store clearing `set.volatil`,
+  // `set.volatil` remains 1 across the volatile store and blocks `slot_pn`.
+  const std::vector<std::string> set_vol_only_without_slot = {
+      "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(set_vol_only_without_slot, /*cand_idx=*/0,
+                                                    /*head_idx=*/1, *slot_pn, branch_pn->pattern,
+                                                    branch_opts));
+  const RtlBasicBlock set_vol_only_full = MakeConstZeroTestBlock(
+      0, false,
+      {
+          "(set (reg:SI 10 t2) (const_int 0))",
+          "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+          "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+      },
+      {});
+  EXPECT_FALSE(HasBackwardSimpleDelaySlotCandidateBefore(set_vol_only_full, /*bearer_idx=*/2,
+                                                         branch_pn->pattern, branch_opts));
+
+  // Positive 2 (`needed.volatil` overwritten to 0 by non-volatile load,
+  // `reorg.c:320`): intervening symbolic non-volatile load clears
+  // `needed.volatil` set by the volatile load.
+  const std::vector<std::string> ref_overwrite_without_slot = {
+      "(set (reg:SI 8 t0) (mem:SI (symbol_ref:SI (\"g_nonvol\"))))",
+      "(set (reg:SI 9 t1) (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(ref_overwrite_without_slot, /*cand_idx=*/0,
+                                                   /*head_idx=*/2, *slot_pn, branch_pn->pattern,
+                                                   branch_opts));
+
+  // Negative 2: without the non-volatile load clearing `needed.volatil`,
+  // `needed.volatil` stays 1 and blocks `slot_pn`.
+  const std::vector<std::string> ref_vol_only_without_slot = {
+      "(set (reg:SI 9 t1) (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(ref_vol_only_without_slot, /*cand_idx=*/0,
+                                                    /*head_idx=*/1, *slot_pn, branch_pn->pattern,
+                                                    branch_opts));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

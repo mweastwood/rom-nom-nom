@@ -17,6 +17,7 @@
 #include "core/rtl_expr.h"
 #include "lifter/global_alloc_model.h"
 #include "lifter/local_alloc_model.h"
+#include "lifter/mips_idiom_utils.h"
 #include "lifter/mips_reg_alloc_common.h"
 #include "lifter/rtl_cfg_utils.h"
 #include "lifter/rtl_liveness.h"
@@ -198,7 +199,8 @@ bool IsLeadingNoopSelfMoveForReg(const RtlPatternAndNotes& pn, int* out_hr,
   return IsMipsO32CallArgReg(*out_hr);
 }
 
-std::string MakeNoopSelfMoveInsn(int hr, RtlMachineMode mode, bool attach_reg_dead = true) {
+std::string MakeNoopSelfMoveInsn(int hr, RtlMachineMode mode, bool attach_reg_dead = true,
+                                 bool attach_reg_retval = false) {
   RtlPatternAndNotes pn;
   pn.pattern = RtlExpr::MakeSet(MakeGccHardReg(mode, hr), MakeGccHardReg(mode, hr));
   if (attach_reg_dead) {
@@ -206,6 +208,13 @@ std::string MakeNoopSelfMoveInsn(int hr, RtlMachineMode mode, bool attach_reg_de
         .kind = RtlMachineMode::kRegDead,
         .list_op = RtlOp::kExprList,
         .datum = MakeGccHardReg(mode, hr),
+    });
+  }
+  if (attach_reg_retval) {
+    pn.reg_notes.push_back(RtlRegNote{
+        .kind = RtlMachineMode::kRegRetval,
+        .list_op = RtlOp::kInsnList,
+        .datum = RtlExpr::MakeNil(),
     });
   }
   return FormatInsnWithoutCallFusage(pn);
@@ -2746,8 +2755,8 @@ void ApplyArgSelfMoveRestorePlan(RtlControlFlowGraph* cfg, const CompilationProf
 //    `config/mips/mips.h:2944-2946`).
 // ============================================================================
 
-void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg,
-                                        const CompilationProfile& profile) {
+void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                        bool allow_interblock_def_and_read = false) {
   const ParsedCfgContext ctx = BuildParsedCfgContext(*cfg, profile);
   const size_t n = cfg->rpo_blocks.size();
   if (!ctx.valid || n < 2) {
@@ -2760,23 +2769,35 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg,
     }
   }
   std::vector<HardRegSet> def_reaches_in(n);
+  std::vector<HardRegSet> def_and_read_reaches_in(n);
   bool changed = true;
   while (changed) {
     changed = false;
     for (size_t b = 0; b < n; ++b) {
       HardRegSet cur_entry = entry_unmodified_in[b];
       HardRegSet cur_def = def_reaches_in[b];
+      HardRegSet cur_def_and_read = def_and_read_reaches_in[b];
       for (size_t i = 0; i < ctx.parsed[b].size(); ++i) {
+        const RtlPatternAndNotes& pn = ctx.parsed[b][i];
         const InsnHardRegSummary& s = ctx.sums[b][i];
         int self_hr = -1;
         RtlMachineMode self_mode = RtlMachineMode::kNone;
-        if (!s.is_call && IsLeadingNoopSelfMoveForReg(ctx.parsed[b][i], &self_hr, &self_mode)) {
+        if (!s.is_call && IsLeadingNoopSelfMoveForReg(pn, &self_hr, &self_mode)) {
           continue;
         }
         cur_entry.AndCompl(s.written_regs);
         if (s.is_call) {
           cur_def.Clear();
+          cur_def_and_read.Clear();
         } else {
+          if (pn.pattern.op != RtlOp::kNote && pn.pattern.op != RtlOp::kUse &&
+              pn.pattern.op != RtlOp::kClobber) {
+            HardRegSet newly_read = s.read_regs;
+            newly_read.lo &= cur_def.lo;
+            newly_read.hi &= cur_def.hi;
+            cur_def_and_read.Ior(newly_read);
+          }
+          cur_def_and_read.AndCompl(s.written_regs);
           cur_def.Ior(s.written_regs);
         }
       }
@@ -2796,6 +2817,10 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg,
             def_reaches_in[succ].SetBit(hr);
             changed = true;
           }
+          if (cur_def_and_read.TestBit(hr) && !def_and_read_reaches_in[succ].TestBit(hr)) {
+            def_and_read_reaches_in[succ].SetBit(hr);
+            changed = true;
+          }
         }
       }
     }
@@ -2805,6 +2830,7 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg,
   for (size_t b = 1; b < n; ++b) {
     HardRegSet written_since_call;
     HardRegSet read_before_call_in_b;
+    HardRegSet self_move_since_call;
     std::vector<std::string> new_insns;
     std::vector<RtlInsn> new_rtl_insns;
     RtlBasicBlock& blk = cfg->rpo_blocks[b];
@@ -2815,17 +2841,26 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg,
     for (size_t i = 0; i < ctx.parsed[b].size(); ++i) {
       const RtlPatternAndNotes& pn = ctx.parsed[b][i];
       const InsnHardRegSummary& s = ctx.sums[b][i];
-      if (s.is_call && pn.has_explicit_call_fusage) {
+      const bool has_fusage =
+          pn.has_explicit_call_fusage ||
+          (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage);
+      const std::vector<RtlExpr>& fusage =
+          pn.has_explicit_call_fusage ? pn.call_fusage : blk.rtl_insns[i].call_fusage;
+      if (s.is_call && has_fusage) {
         std::vector<std::pair<int, RtlMachineMode>> call_self_moves;
-        for (const RtlExpr& item : pn.call_fusage) {
+        for (const RtlExpr& item : fusage) {
           if (item.op != RtlOp::kUse || item.children.empty() || !item.children[0].IsHardReg()) {
             continue;
           }
           const int hr = item.children[0].RegNo();
           const RtlMachineMode mode = item.children[0].mode;
+          const bool read_before_call =
+              read_before_call_in_b.TestBit(hr) ||
+              (allow_interblock_def_and_read && def_and_read_reaches_in[b].TestBit(hr));
           if (!IsMipsO32CallArgReg(hr) || written_since_call.TestBit(hr) ||
-              !BlockLiveInContains(*cfg, b, hr) || !def_reaches_in[b].TestBit(hr) ||
-              entry_unmodified_in[b].TestBit(hr) || !read_before_call_in_b.TestBit(hr)) {
+              self_move_since_call.TestBit(hr) || !BlockLiveInContains(*cfg, b, hr) ||
+              !def_reaches_in[b].TestBit(hr) || entry_unmodified_in[b].TestBit(hr) ||
+              !read_before_call) {
             continue;
           }
           call_self_moves.emplace_back(hr, mode);
@@ -2846,10 +2881,13 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg,
         }
         written_since_call.Clear();
         read_before_call_in_b.Clear();
+        self_move_since_call.Clear();
       } else {
         int self_hr = -1;
         RtlMachineMode self_mode = RtlMachineMode::kNone;
-        if (!IsLeadingNoopSelfMoveForReg(pn, &self_hr, &self_mode)) {
+        if (IsLeadingNoopSelfMoveForReg(pn, &self_hr, &self_mode)) {
+          self_move_since_call.SetBit(self_hr);
+        } else {
           HardRegSet unread_reads = s.read_regs;
           unread_reads.AndCompl(written_since_call);
           read_before_call_in_b.Ior(unread_reads);
@@ -2905,6 +2943,7 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
       size_t pos = 0;
       int hr = 2;
       RtlMachineMode mode = RtlMachineMode::kSi;
+      bool is_libcall = false;
     };
     std::vector<CallRetNoopInsert> insertions;
     for (size_t call_i = 0; call_i + 1 < m; ++call_i) {
@@ -3134,11 +3173,13 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
       if (already_has_self_move) {
         continue;
       }
+      const bool call_is_libcall = IsGcc272OptabsLibcallPattern(ctx.parsed[b][call_i].pattern);
       if (matched_higher_copy_chain && first_use_idx.has_value()) {
         insertions.push_back(CallRetNoopInsert{
             .pos = *first_use_idx,
             .hr = ret_hr,
             .mode = ret_mode,
+            .is_libcall = call_is_libcall,
         });
       } else if (matched) {
         size_t insert_pos = call_i + 1;
@@ -3161,6 +3202,7 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
             .pos = insert_pos,
             .hr = ret_hr,
             .mode = ret_mode,
+            .is_libcall = call_is_libcall,
         });
       }
     }
@@ -3177,7 +3219,10 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
     size_t ins_cur = 0;
     for (size_t i = 0; i < m; ++i) {
       while (ins_cur < insertions.size() && insertions[ins_cur].pos == i) {
-        std::string mv_s = MakeNoopSelfMoveInsn(insertions[ins_cur].hr, insertions[ins_cur].mode);
+        std::string mv_s =
+            MakeNoopSelfMoveInsn(insertions[ins_cur].hr, insertions[ins_cur].mode,
+                                 /*attach_reg_dead=*/true,
+                                 /*attach_reg_retval=*/insertions[ins_cur].is_libcall);
         RtlInsn rinsn;
         rinsn.canonical_pattern = mv_s;
         rinsn.is_synthetic_rtl_expansion = true;
@@ -3452,6 +3497,7 @@ void RestoreDeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile&
         cfg, profile, PlanArgSelfMoveRestores(ctx, /*check_sched2_multi_cycle=*/runs_sched2),
         /*skip_block_end=*/false, /*only_block_end=*/runs_sched2);
     if (!runs_sched2) {
+      RestorePreScheduleCallArgNoopMoves(cfg, profile, /*allow_interblock_def_and_read=*/true);
       RestoreNoConflictSignExtendNoopMoves(cfg, profile);
     }
     return;

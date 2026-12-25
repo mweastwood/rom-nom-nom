@@ -1825,6 +1825,374 @@ TEST_F(InvertUpdateEquivRegsTest, Copy1ReversalPreventsSpuriousMemEquivUnderSche
   }
 }
 
+TEST_F(InvertUpdateEquivRegsTest, InvertUpdateEquivRegsWithChoicesCopy1Alternatives) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips1", "-fno-schedule-insns"}};
+
+  auto run_update_equiv_forward = [&](const RtlControlFlowGraph& in_cfg) {
+    ctx->BeginFunction("copy1_choice_probe");
+    hooks->ApplyCompilationProfile(o2_prof);
+    return hooks
+        ->ExecuteSubfunctionBoundary(SubfunctionId::kUpdateEquivRegs, in_cfg, {},
+                                     o2_prof.optimize_level, o2_prof.c_flags)
+        .post_state;
+  };
+
+  // Positive: `pre_cfg` has two independent `optimize_reg_copy_1` sites
+  // (`r72 = a0; r73 = a0 + 1 (REG_DEAD a0); r76 = r72 + r73` and
+  //  `r74 = a1; r75 = a1 + 2 (REG_DEAD a1); r77 = r74 + r75`).
+  // After forward `update_equiv_regs`, `optimize_reg_copy_1` pulls `REG_DEAD`
+  // onto both copies and substitutes `r72`/`r74`. All 4 alternatives
+  // (`alt == 0` reverse both, `alt == 1` skip all, `alt == 2`/`3` skip one site)
+  // must emit the identical invariant 4-alternative `ChoicePoint` and replay
+  // identically under GCC `update_equiv_regs`.
+  {
+    RtlControlFlowGraph pre_cfg;
+    pre_cfg.pass = RtlPassKind::kSched;
+    pre_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    pre_cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}, {74, 1}, {75, 1}, {76, 1}, {77, 1}};
+    pre_cfg.sideband.reg_n_refs = {{72, 2}, {73, 2}, {74, 2}, {75, 2}, {76, 2}, {77, 2}};
+    pre_cfg.sideband.reg_n_deaths = {{72, 1}, {73, 1}, {74, 1}, {75, 1}, {76, 1}, {77, 1}};
+    pre_cfg.sideband.reg_live_length = {{72, 4}, {73, 3}, {74, 4}, {75, 3}, {76, 2}, {77, 2}};
+    pre_cfg.sideband.max_regno = 78;
+    pre_cfg.rpo_blocks.resize(1);
+    auto& b0 = pre_cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 74) (reg:SI 5 a1))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 75) (plus:SI (reg:SI 5 a1) (const_int 2))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 76) (plus:SI (reg:SI 72) (reg:SI 73))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 77) (plus:SI (reg:SI 74) (reg:SI 75))) "
+        "(expr_list:REG_DEAD (reg:SI 74) (expr_list:REG_DEAD (reg:SI 75) (nil)))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 76) (reg:SI 77))) "
+        "(expr_list:REG_DEAD (reg:SI 76) (expr_list:REG_DEAD (reg:SI 77) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    const RtlControlFlowGraph canonical_post = run_update_equiv_forward(pre_cfg);
+    ASSERT_NE(canonical_post.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 4 a0)"),
+              std::string::npos)
+        << canonical_post.FormatSummary();
+    ASSERT_NE(canonical_post.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 5 a1)"),
+              std::string::npos)
+        << canonical_post.FormatSummary();
+
+    std::vector<ChoicePoint> choices0;
+    const absl::StatusOr<RtlControlFlowGraph> alt0 =
+        InvertUpdateEquivRegsWithChoices(canonical_post, o2_prof, {}, &choices0);
+    ASSERT_TRUE(alt0.ok()) << alt0.status();
+    ASSERT_EQ(choices0.size(), 1u);
+    EXPECT_EQ(choices0[0].stage, PipelineStage::kStage5LregLocalAlloc);
+    EXPECT_EQ(choices0[0].debug_label, "stage5_copy1_b0");
+    EXPECT_EQ(choices0[0].scope.block_indices, (absl::btree_set<size_t>{0}));
+    EXPECT_EQ(choices0[0].num_alternatives, 4u);
+    // `alt == 0` reverses both copy sites (`REG_DEAD a0`/`a1` moved off copies).
+    EXPECT_EQ(alt0->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos);
+    EXPECT_EQ(alt0->rpo_blocks[0].instructions[2].find("REG_DEAD"), std::string::npos);
+
+    // `alt == 1` skips all non-forced copy sites while preserving `ChoicePoint`
+    // cardinality invariance.
+    StageAssignments asgn1;
+    asgn1[choices0[0].choice_id] = 1;
+    std::vector<ChoicePoint> choices1;
+    const absl::StatusOr<RtlControlFlowGraph> alt1 =
+        InvertUpdateEquivRegsWithChoices(canonical_post, o2_prof, asgn1, &choices1);
+    ASSERT_TRUE(alt1.ok()) << alt1.status();
+    ASSERT_EQ(choices1.size(), 1u);
+    EXPECT_EQ(choices1[0].choice_id, choices0[0].choice_id);
+    EXPECT_EQ(choices1[0].num_alternatives, 4u);
+    EXPECT_NE(alt1->rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 4 a0)"),
+              std::string::npos);
+    EXPECT_NE(alt1->rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 5 a1)"),
+              std::string::npos);
+
+    // `alt == 2` and `alt == 3` each skip exactly one copy site (reverse-scan
+    // order: site 0 is insn 2 `a1`, site 1 is insn 0 `a0`).
+    StageAssignments asgn2;
+    asgn2[choices0[0].choice_id] = 2;
+    const absl::StatusOr<RtlControlFlowGraph> alt2 =
+        InvertUpdateEquivRegsWithChoices(canonical_post, o2_prof, asgn2, nullptr);
+    ASSERT_TRUE(alt2.ok()) << alt2.status();
+    EXPECT_EQ(alt2->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos);
+    EXPECT_NE(alt2->rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 5 a1)"),
+              std::string::npos);
+
+    StageAssignments asgn3;
+    asgn3[choices0[0].choice_id] = 3;
+    const absl::StatusOr<RtlControlFlowGraph> alt3 =
+        InvertUpdateEquivRegsWithChoices(canonical_post, o2_prof, asgn3, nullptr);
+    ASSERT_TRUE(alt3.ok()) << alt3.status();
+    EXPECT_NE(alt3->rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 4 a0)"),
+              std::string::npos);
+    EXPECT_EQ(alt3->rpo_blocks[0].instructions[2].find("REG_DEAD"), std::string::npos);
+
+    // Every alternative must be an exact `update_equiv_regs` right-inverse.
+    for (const RtlControlFlowGraph* cand : {&*alt0, &*alt1, &*alt2, &*alt3}) {
+      const RtlControlFlowGraph replayed = run_update_equiv_forward(*cand);
+      const RtlCfgPassComparison cmp = replayed.CompareAgainst(canonical_post);
+      EXPECT_TRUE(cmp.MatchesExactly()) << cmp.mismatch_detail;
+    }
+  }
+
+  // Negative: a copy forced by `cur_has_spurious_mem_equiv` (leaving `REG_DEAD r72`
+  // on `(set r73 r72)` before an aliasing store would spuriously attach
+  // `REG_EQUIV (mem ...)` onto `r72`) must NOT be emitted as a skippable
+  // `stage5_copy1` choice and must still be reversed when `alt == 1` is forced.
+  {
+    RtlControlFlowGraph pre_cfg;
+    pre_cfg.pass = RtlPassKind::kSched;
+    pre_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+    pre_cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}, {74, 1}};
+    pre_cfg.sideband.reg_n_refs = {{72, 3}, {73, 2}, {74, 2}};
+    pre_cfg.sideband.reg_n_deaths = {{72, 1}, {73, 1}, {74, 1}};
+    pre_cfg.sideband.reg_live_length = {{72, 3}, {73, 2}, {74, 2}};
+    pre_cfg.sideband.max_regno = 75;
+    pre_cfg.rpo_blocks.resize(1);
+    auto& b0 = pre_cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (mem:SI (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (reg:SI 73) (reg:SI 72))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (reg:SI 5 a1)) (reg:SI 6 a2)) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 74) (plus:SI (reg:SI 72) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 74))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 74) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    const RtlControlFlowGraph post = run_update_equiv_forward(pre_cfg);
+    // `optimize_reg_copy_1` pulled `REG_DEAD r72` onto insn 1, while insn 0 has
+    // NO `REG_EQUIV (mem)` because the aliasing store at insn 2 intervened.
+    ASSERT_EQ(post.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos);
+    ASSERT_NE(post.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SI 72)"), std::string::npos);
+
+    std::vector<ChoicePoint> choices;
+    const absl::StatusOr<RtlControlFlowGraph> lifted =
+        InvertUpdateEquivRegsWithChoices(post, o2_prof, {}, &choices);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(lifted->rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SI 72)"),
+              std::string::npos);
+    const RtlControlFlowGraph replayed = run_update_equiv_forward(*lifted);
+    const RtlCfgPassComparison cmp = replayed.CompareAgainst(post);
+    EXPECT_TRUE(cmp.MatchesExactly()) << cmp.mismatch_detail;
+  }
+}
+
+TEST_F(InvertUpdateEquivRegsTest, ImplicitCallArgLivenessAndSched1RejectedCopy1Alternatives) {
+  const CompilationProfile o2_nosched{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips1", "-fno-schedule-insns"}};
+  const CompilationProfile o2_sched{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. `ImplicitCallUsesReg` (`calls.c:1994-2050`):
+  //    Positive: `(set (reg:DF 6 a2) (reg:DF 75)) (REG_DEAD r75)` followed by
+  //    `(set (reg:DF 76) (plus:DF (reg:DF 76) (reg:DF 6 a2)))` and a
+  //    `(call (mem ...) (const_int 16))` with no explicit `call_fusage` keeps
+  //    `a2:DF` live across the `plus:DF` (via implicit call arg use), enabling
+  //    `NonDestDeath` reversal of `a2 -> r75` at insn 1.
+  //    Negative: with `arg_bytes == 0` (`const_int 0`), `a2` is NOT implicitly
+  //    used by the call, so `IsRegLiveAfterInsnInBlock(..., 6, kDf)` is false
+  //    and `NonDestDeath` does NOT fire.
+  auto make_call_arg_cfg = [](int arg_bytes, bool explicit_empty_fusage) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 75, 76};
+    cfg.sideband.reg_n_sets = {{75, 1}, {76, 2}};
+    cfg.sideband.reg_n_refs = {{75, 2}, {76, 3}};
+    cfg.sideband.reg_n_deaths = {{75, 1}, {76, 1}};
+    cfg.sideband.reg_live_length = {{75, 4}, {76, 6}};
+    cfg.sideband.max_regno = 80;
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:DF 6 a2) (reg:DF 75)) (expr_list:REG_DEAD (reg:DF 75) (nil))");
+    b0.AddPatternOnly("(set (reg:DF 76) (plus:DF (reg:DF 76) (reg:DF 6 a2)))");
+    b0.AddPatternOnly(absl::StrCat(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int ",
+        arg_bytes, "))) (clobber (reg:SI 31 ra)) ] )"));
+    b0.AddPatternOnly(
+        "(set (mem:DF (reg:SI 2 v0)) (reg:DF 76)) (expr_list:REG_DEAD (reg:DF 76) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    if (explicit_empty_fusage) {
+      b0.rtl_insns[2].has_explicit_call_fusage = true;
+      b0.rtl_insns[2].call_fusage.clear();
+    }
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph pos_in =
+        make_call_arg_cfg(/*arg_bytes=*/16, /*explicit_empty_fusage=*/false);
+    const absl::StatusOr<RtlControlFlowGraph> pos_out =
+        InvertUpdateEquivRegsWithChoices(pos_in, o2_nosched, {}, nullptr);
+    ASSERT_TRUE(pos_out.ok()) << pos_out.status();
+    EXPECT_EQ(pos_out->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << pos_out->FormatSummary();
+    EXPECT_NE(pos_out->rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DF 75)"),
+              std::string::npos)
+        << pos_out->FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_zero_bytes =
+        make_call_arg_cfg(/*arg_bytes=*/0, /*explicit_empty_fusage=*/false);
+    const absl::StatusOr<RtlControlFlowGraph> neg_out =
+        InvertUpdateEquivRegsWithChoices(neg_zero_bytes, o2_nosched, {}, nullptr);
+    ASSERT_TRUE(neg_out.ok()) << neg_out.status();
+    EXPECT_NE(neg_out->rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DF 75)"),
+              std::string::npos)
+        << neg_out->FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_explicit_fusage =
+        make_call_arg_cfg(/*arg_bytes=*/16, /*explicit_empty_fusage=*/true);
+    const absl::StatusOr<RtlControlFlowGraph> neg_out =
+        InvertUpdateEquivRegsWithChoices(neg_explicit_fusage, o2_nosched, {}, nullptr);
+    ASSERT_TRUE(neg_out.ok()) << neg_out.status();
+    EXPECT_NE(neg_out->rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DF 75)"),
+              std::string::npos)
+        << neg_out->FormatSummary();
+  }
+
+  // 1b. O32 2-float call (`mips.c:2881-2882` `bias = 1` puts 2nd `SF` in `$f14` = 46):
+  //     Positive: `arg_bytes == 8` treats `$f14` as implicitly read, reversing `$f14 -> r75`.
+  //     Negative: `arg_bytes == 4` (single `SF` in `$f12`) does NOT treat `$f14` as read.
+  auto make_fp14_call_arg_cfg = [](int arg_bytes) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 75, 76};
+    cfg.sideband.reg_n_sets = {{75, 1}, {76, 2}};
+    cfg.sideband.reg_n_refs = {{75, 2}, {76, 3}};
+    cfg.sideband.reg_n_deaths = {{75, 1}, {76, 1}};
+    cfg.sideband.reg_live_length = {{75, 4}, {76, 6}};
+    cfg.sideband.max_regno = 80;
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SF 46 $f14) (reg:SF 75)) (expr_list:REG_DEAD (reg:SF 75) (nil))");
+    b0.AddPatternOnly("(set (reg:SF 76) (plus:SF (reg:SF 76) (reg:SF 46 $f14)))");
+    b0.AddPatternOnly(absl::StrCat(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee_ff\"))) (const_int ",
+        arg_bytes, "))) (clobber (reg:SI 31 ra)) ] )"));
+    b0.AddPatternOnly(
+        "(set (mem:SF (reg:SI 2 v0)) (reg:SF 76)) (expr_list:REG_DEAD (reg:SF 76) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    const absl::StatusOr<RtlControlFlowGraph> pos_ff = InvertUpdateEquivRegsWithChoices(
+        make_fp14_call_arg_cfg(/*arg_bytes=*/8), o2_nosched, {}, nullptr);
+    ASSERT_TRUE(pos_ff.ok()) << pos_ff.status();
+    EXPECT_EQ(pos_ff->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << pos_ff->FormatSummary();
+    EXPECT_NE(pos_ff->rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SF 75)"), std::string::npos)
+        << pos_ff->FormatSummary();
+
+    const absl::StatusOr<RtlControlFlowGraph> neg_f1 = InvertUpdateEquivRegsWithChoices(
+        make_fp14_call_arg_cfg(/*arg_bytes=*/4), o2_nosched, {}, nullptr);
+    ASSERT_TRUE(neg_f1.ok()) << neg_f1.status();
+    EXPECT_NE(neg_f1->rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SF 75)"), std::string::npos)
+        << neg_f1->FormatSummary();
+  }
+
+  // 1c. 64-bit ABI (`-mips3 -mabi=64`, `config/mips/abi64.h:84-102`): 5th GP arg
+  //     `$8` (`t0`, offset 32) is implicitly read when `arg_bytes == 40` (positive)
+  //     and NOT read when `arg_bytes == 32` or under O32 (negatives).
+  {
+    const CompilationProfile abi64_nosched{
+        .optimize_level = 2, .c_flags = {"-O2", "-mips3", "-mabi=64", "-fno-schedule-insns"}};
+    auto make_gp8_cfg = [](int arg_bytes) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kSched;
+      cfg.sideband.basic_block_live_at_start[0] = {29, 31, 75, 76};
+      cfg.sideband.reg_n_sets = {{75, 1}, {76, 2}};
+      cfg.sideband.reg_n_refs = {{75, 2}, {76, 3}};
+      cfg.sideband.reg_n_deaths = {{75, 1}, {76, 1}};
+      cfg.sideband.reg_live_length = {{75, 4}, {76, 6}};
+      cfg.sideband.max_regno = 80;
+      cfg.rpo_blocks.resize(1);
+      auto& b0 = cfg.rpo_blocks[0];
+      b0.id = 0;
+      b0.AddPatternOnly("(set (reg:DI 8 t0) (reg:DI 75)) (expr_list:REG_DEAD (reg:DI 75) (nil))");
+      b0.AddPatternOnly("(set (reg:DI 76) (plus:DI (reg:DI 76) (reg:DI 8 t0)))");
+      b0.AddPatternOnly(
+          absl::StrCat("(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI "
+                       "(\"callee_64\"))) (const_int ",
+                       arg_bytes, "))) (clobber (reg:SI 31 ra)) ] )"));
+      b0.AddPatternOnly(
+          "(set (mem:DI (reg:SI 2 v0)) (reg:DI 76)) (expr_list:REG_DEAD (reg:DI 76) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil)))");
+      b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+      b0.SyncRtlInsnsFromInstructions();
+      return cfg;
+    };
+    const absl::StatusOr<RtlControlFlowGraph> pos64 =
+        InvertUpdateEquivRegsWithChoices(make_gp8_cfg(40), abi64_nosched, {}, nullptr);
+    ASSERT_TRUE(pos64.ok()) << pos64.status();
+    EXPECT_EQ(pos64->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << pos64->FormatSummary();
+    EXPECT_NE(pos64->rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 75)"), std::string::npos)
+        << pos64->FormatSummary();
+
+    const absl::StatusOr<RtlControlFlowGraph> neg64 =
+        InvertUpdateEquivRegsWithChoices(make_gp8_cfg(32), abi64_nosched, {}, nullptr);
+    ASSERT_TRUE(neg64.ok()) << neg64.status();
+    EXPECT_NE(neg64->rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DI 75)"), std::string::npos)
+        << neg64->FormatSummary();
+  }
+
+  // 2. `sched1`-rejected `copy1` choice alternative (`local-alloc.c:755-839`):
+  //    Under `-O2` (`runs_sched1 = true`), reversing `(set a2 r75) (REG_DEAD r75)`
+  //    into `(set r76 (plus r76 a2))` breaks `kSched1` achievability on the
+  //    current `[copy, plus, call]` order (since `kSched1` prioritizes `plus`
+  //    ahead of `copy`). `alt = 0` must keep the copy un-reversed to preserve
+  //    `kSched1` achievability while advertising a `stage5_copy1_b0` force
+  //    alternative whose `alt = 1` reverses the copy so Stage 6 can guide
+  //    upstream instruction order.
+  {
+    const RtlControlFlowGraph sched_in =
+        make_call_arg_cfg(/*arg_bytes=*/16, /*explicit_empty_fusage=*/false);
+    std::vector<ChoicePoint> choices;
+    const absl::StatusOr<RtlControlFlowGraph> alt0 =
+        InvertUpdateEquivRegsWithChoices(sched_in, o2_sched, {}, &choices);
+    ASSERT_TRUE(alt0.ok()) << alt0.status();
+    EXPECT_NE(alt0->rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DF 75)"), std::string::npos)
+        << alt0->FormatSummary();
+    ASSERT_EQ(choices.size(), 1u);
+    EXPECT_EQ(choices[0].debug_label, "stage5_copy1_b0");
+    EXPECT_EQ(choices[0].num_alternatives, 2u);
+
+    StageAssignments asgn1;
+    asgn1[choices[0].choice_id] = 1;
+    std::vector<ChoicePoint> choices1;
+    const absl::StatusOr<RtlControlFlowGraph> alt1 =
+        InvertUpdateEquivRegsWithChoices(sched_in, o2_sched, asgn1, &choices1);
+    ASSERT_TRUE(alt1.ok()) << alt1.status();
+    ASSERT_EQ(choices1.size(), 1u);
+    EXPECT_EQ(choices1[0].num_alternatives, 2u);
+    EXPECT_EQ(alt1->rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << alt1->FormatSummary();
+    EXPECT_NE(alt1->rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DF 75)"), std::string::npos)
+        << alt1->FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertUpdateEquivRegsRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

@@ -877,6 +877,8 @@ TEST(GlobalAllocModelUnitTest, PreParsedCfgAndSummaryRecomputeMatchStringParsedP
   EXPECT_EQ(from_pre.reachable_blocks, from_str.reachable_blocks);
   EXPECT_EQ(from_pre.regs_ever_live, from_str.regs_ever_live);
   EXPECT_EQ(from_pre.non_move_read_pseudo_groups, from_str.non_move_read_pseudo_groups);
+  EXPECT_EQ(from_pre.non_move_read_pseudo_const_masks, from_str.non_move_read_pseudo_const_masks);
+  EXPECT_EQ(from_pre.const_int_equiv_values, from_str.const_int_equiv_values);
 
   const RtlControlFlowGraph empty_greg;
   const GlobalAllocModel m_str = BuildGlobalAllocModel(
@@ -905,6 +907,345 @@ TEST(GlobalAllocModelUnitTest, PreParsedCfgAndSummaryRecomputeMatchStringParsedP
   EXPECT_EQ(from_pre.regs_ever_live, from_mut_str.regs_ever_live);
   EXPECT_TRUE(from_pre.regs_ever_live.TestBit(6));
   EXPECT_EQ(from_pre.non_move_read_pseudo_groups, from_mut_str.non_move_read_pseudo_groups);
+}
+
+TEST(GlobalAllocModelUnitTest, IncrementalBlockRecomputeAndScoreOnlyScratchMatchBaseline) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(o2_prof));
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kLreg;
+  cfg.sideband.max_regno = 76;
+  RtlBasicBlock bb0;
+  bb0.id = 0;
+  bb0.successors = {1};
+  bb0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+  bb0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (reg:SI 5 a1)))");
+  bb0.AddPatternOnly("(set (reg:SI 74) (xor:SI (reg:SI 72) (reg:SI 73)))");
+  bb0.SyncRtlInsnsFromInstructions();
+
+  RtlBasicBlock bb1;
+  bb1.id = 1;
+  bb1.has_label = true;
+  bb1.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 74)))");
+  bb1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  bb1.SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks = {bb0, bb1};
+
+  ReconstructRtlLiveness(&cfg, o2_prof,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .apply_post_sched_and_equiv_live_length = true,
+                          .include_call_reg_notes = true});
+
+  const MipsCfgRegAllocSummary base_sum = AnalyzeCfgForMipsRegAlloc(cfg, cfg, mips_cfg);
+  ParsedGlobalAllocCfg inc_parsed =
+      ParseCfgForGlobalAllocModel(cfg, cfg, mips_cfg, base_sum.scratch_hard_regs);
+
+  // Positive 1: mutate block 0 in place and verify `RecomputeParsedGlobalAllocCfgBlock(0, ...)`
+  // matches a fresh full `ParseCfgForGlobalAllocModel` and `BuildGlobalAllocModel`.
+  const std::string mut_b0 = "(set (reg:SI 74) (plus:SI (reg:SI 72) (reg:SI 6 a2)))";
+  auto mut_b0_pn = ParsePatternAndNotes(mut_b0);
+  ASSERT_TRUE(mut_b0_pn.ok());
+  cfg.rpo_blocks[0].instructions[2] = mut_b0;
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  inc_parsed.blocks[0].out_insns[2] = *mut_b0_pn;
+  inc_parsed.blocks[0].live_insns[2] = *mut_b0_pn;
+  RecomputeParsedGlobalAllocCfgBlock(/*block_idx=*/0, mips_cfg, base_sum.scratch_hard_regs,
+                                     &inc_parsed);
+
+  const MipsCfgRegAllocSummary mut0_sum = AnalyzeCfgForMipsRegAlloc(cfg, cfg, mips_cfg);
+  const ParsedGlobalAllocCfg full_mut0 =
+      ParseCfgForGlobalAllocModel(cfg, cfg, mips_cfg, mut0_sum.scratch_hard_regs);
+  EXPECT_EQ(inc_parsed.regs_ever_live, full_mut0.regs_ever_live);
+  EXPECT_TRUE(inc_parsed.regs_ever_live.TestBit(6));
+  EXPECT_EQ(inc_parsed.non_move_read_pseudo_groups, full_mut0.non_move_read_pseudo_groups);
+  EXPECT_EQ(inc_parsed.non_move_read_pseudo_const_masks,
+            full_mut0.non_move_read_pseudo_const_masks);
+  EXPECT_EQ(inc_parsed.const_int_equiv_values, full_mut0.const_int_equiv_values);
+
+  // Negative 1: mutate block 1 to read `$7 a3`; recomputing only block 0 must NOT
+  // see `$7 a3`, whereas recomputing block 1 brings `inc_parsed` into exact parity.
+  const std::string mut_b1 = "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 74) (reg:SI 7 a3)))";
+  auto mut_b1_pn = ParsePatternAndNotes(mut_b1);
+  ASSERT_TRUE(mut_b1_pn.ok());
+  cfg.rpo_blocks[1].instructions[0] = mut_b1;
+  cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+  inc_parsed.blocks[1].out_insns[0] = *mut_b1_pn;
+  inc_parsed.blocks[1].live_insns[0] = *mut_b1_pn;
+  RecomputeParsedGlobalAllocCfgBlock(/*block_idx=*/0, mips_cfg, mut0_sum.scratch_hard_regs,
+                                     &inc_parsed);
+  EXPECT_FALSE(inc_parsed.regs_ever_live.TestBit(7));
+  RecomputeParsedGlobalAllocCfgBlock(/*block_idx=*/1, mips_cfg, mut0_sum.scratch_hard_regs,
+                                     &inc_parsed);
+  const MipsCfgRegAllocSummary mut1_sum = AnalyzeCfgForMipsRegAlloc(cfg, cfg, mips_cfg);
+  const ParsedGlobalAllocCfg full_mut1 =
+      ParseCfgForGlobalAllocModel(cfg, cfg, mips_cfg, mut1_sum.scratch_hard_regs);
+  EXPECT_TRUE(inc_parsed.regs_ever_live.TestBit(7));
+  EXPECT_EQ(inc_parsed.regs_ever_live, full_mut1.regs_ever_live);
+  EXPECT_EQ(inc_parsed.non_move_read_pseudo_groups, full_mut1.non_move_read_pseudo_groups);
+
+  // Positive 2: `SimulateGlobalAllocScoreOnly` with a reused `GlobalAllocSimScratch`
+  // must match `SimulateGlobalAlloc(..., scratch=nullptr)` across orders and reload modes.
+  RtlControlFlowGraph greg_cfg = cfg;
+  greg_cfg.sideband.reg_renumber = {{72, 4}, {73, 3}, {74, 2}};
+  const GlobalAllocModel m_inc = BuildGlobalAllocModel(
+      cfg, cfg, greg_cfg, mips_cfg, mut1_sum.pseudo_summaries, mut1_sum.pseudo_modes,
+      mut1_sum.float_pseudo_reg_classes, mut1_sum.scratch_hard_regs, &inc_parsed);
+  const GlobalAllocModel m_full = BuildGlobalAllocModel(
+      cfg, cfg, greg_cfg, mips_cfg, mut1_sum.pseudo_summaries, mut1_sum.pseudo_modes,
+      mut1_sum.float_pseudo_reg_classes, mut1_sum.scratch_hard_regs, /*parsed_cache=*/nullptr);
+  ASSERT_EQ(m_inc.max_allocno, m_full.max_allocno);
+  ASSERT_GT(m_inc.max_allocno, 1);
+
+  std::vector<int> fwd = SortAllocnoOrder(m_inc);
+  std::vector<int> rev(fwd.rbegin(), fwd.rend());
+  GlobalAllocSimScratch scratch;
+  for (bool sim_reload : {false, true}) {
+    for (const std::vector<int>& order : {fwd, rev}) {
+      const SimResult ref = SimulateGlobalAlloc(m_full, order, sim_reload, /*scratch=*/nullptr);
+      const SimResult cached = SimulateGlobalAlloc(m_inc, order, sim_reload, &scratch);
+      const std::pair<int, int> score_only =
+          SimulateGlobalAllocScoreOnly(m_inc, order, &scratch, sim_reload);
+      EXPECT_EQ(cached.allocno_hr, ref.allocno_hr);
+      EXPECT_EQ(cached.primary_mismatches, ref.primary_mismatches);
+      EXPECT_EQ(cached.secondary_mismatches, ref.secondary_mismatches);
+      EXPECT_EQ(score_only, std::make_pair(ref.primary_mismatches, ref.secondary_mismatches));
+    }
+  }
+}
+
+TEST(GlobalAllocModelUnitTest,
+     SimulateGlobalReloadCountsUnallocatedSpilledGprNeedPositiveAndNegative) {
+  // Mirrors `reload1.c:550-573, 1169-1225, 1611-1895`: an unallocated spilled
+  // non-FP GPR pseudo read in a non-move insn demands a `GR_REGS` reload reg
+  // (`max_gr_need >= 1`), evicting the lowest-use occupied call-used GPR when
+  // all call-used GPRs are busy; a small 16-bit `REG_EQUIV (const_int)` pseudo
+  // or an already-allocated GPR pseudo does NOT demand a reload reg.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(o2_prof));
+
+  enum class ReloadMode {
+    kUnallocatedSpilledGpr,
+    kSmallConstEquivPlus12,
+    kConstEquivPlus40000,
+    kConstEquivIor40000,
+    kConstEquivMult12,
+    kConstEquivStore12,
+    kConstEquivStore0,
+    kAllocatedGpr,
+  };
+  auto run_sim = [&](ReloadMode mode, bool count_unalloc_gpr) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    // Occupy all 25 allocatable GPRs (`2..25, 30`) with pseudos `72..96`,
+    // giving `$3` (`r72`, NOT in `regs_ever_live` / `bad_spill_regs`) the
+    // lowest ref count (`2`) so that when `max_gr_need >= 1`,
+    // `SimulateGlobalReloadMdAndGrSpills` must spill `$3` (`best_gr`) and evict
+    // `r72` (`hr == -1`), whereas with `max_gr_need == 0`, `r72` keeps `$3`.
+    const std::vector<int> all_gprs = {3,  2,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14,
+                                       15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30};
+    constexpr int kTestPseudo = 98;
+    cfg.sideband.max_regno = 100;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    // Initialize `kTestPseudo` in B0 with `REG_EQUIV (const_int C)` or a MEM load.
+    if (mode == ReloadMode::kSmallConstEquivPlus12 || mode == ReloadMode::kConstEquivMult12 ||
+        mode == ReloadMode::kConstEquivStore12) {
+      b0.AddPatternOnly(
+          absl::StrCat("(set (reg:SI ", kTestPseudo,
+                       ") (const_int 12)) (expr_list:REG_EQUIV (const_int 12) (nil))"));
+    } else if (mode == ReloadMode::kConstEquivPlus40000 ||
+               mode == ReloadMode::kConstEquivIor40000) {
+      b0.AddPatternOnly(
+          absl::StrCat("(set (reg:SI ", kTestPseudo,
+                       ") (const_int 40000)) (expr_list:REG_EQUIV (const_int 40000) (nil))"));
+    } else if (mode == ReloadMode::kConstEquivStore0) {
+      b0.AddPatternOnly(absl::StrCat("(set (reg:SI ", kTestPseudo,
+                                     ") (const_int 0)) (expr_list:REG_EQUIV (const_int 0) (nil))"));
+    } else {
+      b0.AddPatternOnly(absl::StrCat("(set (reg:SI ", kTestPseudo, ") (mem:SI (reg:SI 29 sp)))"));
+    }
+    for (size_t i = 0; i < all_gprs.size(); ++i) {
+      const int p = 72 + static_cast<int>(i);
+      b0.AddPatternOnly(absl::StrCat("(set (reg:SI ", p,
+                                     ") (mem:SI (plus:SI (reg:SI 29 sp) (const_int ",
+                                     4 * static_cast<int>(i + 1), "))))"));
+      const int reps = (i == 0) ? 0 : 4;
+      for (int r = 0; r < reps; ++r) {
+        b0.AddPatternOnly(
+            absl::StrCat("(set (reg:SI ", p, ") (plus:SI (reg:SI ", p, ") (const_int 1)))"));
+      }
+    }
+    // Include an unused local `MD_REGS` pseudo (`r97 -> lo=65`, never read in
+    // any non-move insn) so `has_any_md_activity == true` activates
+    // `SimulateGlobalReloadMdAndGrSpills` while `r97` itself adds 0 to `max_gr_need`.
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 97) (mult:SI (reg:SI 74) (reg:SI 75))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 97) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    // Consuming instruction in B1 tests exact MIPS operand constraints
+    // (`config/mips/mips.h:1507-1525`, `config/mips/mips.md`).
+    if (mode == ReloadMode::kConstEquivIor40000) {
+      b1.AddPatternOnly(
+          absl::StrCat("(set (reg:SI 73) (ior:SI (reg:SI 73) (reg:SI ", kTestPseudo, ")))"));
+    } else if (mode == ReloadMode::kConstEquivMult12) {
+      b1.AddPatternOnly(absl::StrCat(
+          "(parallel[ (set (reg:SI 73) (mult:SI (reg:SI 73) (reg:SI ", kTestPseudo,
+          "))) (clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )"));
+    } else if (mode == ReloadMode::kConstEquivStore12 || mode == ReloadMode::kConstEquivStore0) {
+      b1.AddPatternOnly(absl::StrCat(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 240))) (reg:SI ", kTestPseudo, "))"));
+    } else {
+      b1.AddPatternOnly(
+          absl::StrCat("(set (reg:SI 73) (plus:SI (reg:SI 73) (reg:SI ", kTestPseudo, ")))"));
+    }
+    for (size_t i = 0; i < all_gprs.size(); ++i) {
+      const int p = 72 + static_cast<int>(i);
+      b1.AddPatternOnly(absl::StrCat("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int ",
+                                     128 + 4 * static_cast<int>(i), "))) (reg:SI ", p, "))"));
+    }
+    b1.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    // Mark `$31 ra` live (`bad_spill_regs`) so zero unused GPRs remain and
+    // `SimulateGlobalReloadMdAndGrSpills` must spill `$3` (`r72`, lowest uses).
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+
+    ReconstructRtlLiveness(&cfg, o2_prof,
+                           {.reload_completed = false,
+                            .update_reg_notes = true,
+                            .apply_post_sched_and_equiv_live_length = true,
+                            .include_call_reg_notes = true});
+
+    for (size_t i = 0; i < all_gprs.size(); ++i) {
+      cfg.sideband.reg_renumber[72 + static_cast<int>(i)] = all_gprs[i];
+    }
+    cfg.sideband.reg_renumber[97] = kLoRegnum;
+    if (mode == ReloadMode::kAllocatedGpr) {
+      cfg.sideband.reg_renumber[kTestPseudo] = 30;
+    }
+    // Leave `r72` unallocated in lreg so `SimulateGlobalAlloc` assigns `$3`,
+    // then `SimulateGlobalReloadMdAndGrSpills` either spills `$3` (`-1`) or
+    // leaves `r72` on `$3`.
+    cfg.sideband.reg_renumber.erase(72);
+
+    RtlControlFlowGraph greg_cfg = cfg;
+    greg_cfg.sideband.reg_renumber.erase(97);
+    greg_cfg.sideband.reg_renumber[72] = 3;
+
+    const MipsCfgRegAllocSummary sum = AnalyzeCfgForMipsRegAlloc(cfg, cfg, mips_cfg);
+    GlobalAllocModel m =
+        BuildGlobalAllocModel(cfg, cfg, greg_cfg, mips_cfg, sum.pseudo_summaries, sum.pseudo_modes,
+                              sum.float_pseudo_reg_classes, sum.scratch_hard_regs);
+    m.count_unallocated_gpr_needs = count_unalloc_gpr;
+    if (mode != ReloadMode::kAllocatedGpr) {
+      const int atest = m.reg_allocno[kTestPseudo];
+      if (atest >= 0) {
+        for (int hr = 0; hr < kFirstPseudoRegister; ++hr) {
+          m.base_hard_reg_conflicts[atest].SetBit(hr);
+        }
+      }
+    }
+    const SimResult sim =
+        SimulateGlobalAlloc(m, SortAllocnoOrder(m), /*simulate_reload_spills=*/true);
+    const int a72 = m.reg_allocno[72];
+    EXPECT_GE(a72, 0);
+    return (a72 >= 0) ? sim.allocno_hr[a72] : -2;
+  };
+
+  // Positive 1: unallocated spilled GPR `r98` forces `max_gr_need >= 1` when
+  // `count_unallocated_gpr_needs` is enabled, spilling `$3` (`best_gr`, lowest
+  // ref count not in `bad_spill_regs`) and evicting `r72` (`-1`).
+  EXPECT_EQ(run_sim(ReloadMode::kUnallocatedSpilledGpr, /*count_unalloc_gpr=*/true), -1);
+
+  // Positive 2 (`'I'` violation): `REG_EQUIV (const_int 40000)` exceeds signed
+  // 16-bit `'I'` (`[-32768, 32767]`) in `plus:SI`, so it MUST still demand a
+  // `GR_REGS` reload register and evict `r72` (`-1`).
+  EXPECT_EQ(run_sim(ReloadMode::kConstEquivPlus40000, /*count_unalloc_gpr=*/true), -1);
+
+  // Positive 3 (`"d"` only in `mult:SI`): `REG_EQUIV (const_int 12)` in
+  // `mult:SI` MUST still demand a `GR_REGS` reload register (`-1`).
+  EXPECT_EQ(run_sim(ReloadMode::kConstEquivMult12, /*count_unalloc_gpr=*/true), -1);
+
+  // Positive 4 (`'J'` only in `MEM` store): `REG_EQUIV (const_int 12)` in a
+  // `MEM` store MUST still demand a `GR_REGS` reload register (`-1`).
+  EXPECT_EQ(run_sim(ReloadMode::kConstEquivStore12, /*count_unalloc_gpr=*/true), -1);
+
+  // Negative 1: `REG_EQUIV (const_int 12)` satisfies `'I'` in `plus:SI`, so
+  // `r72` keeps `$3`.
+  EXPECT_EQ(run_sim(ReloadMode::kSmallConstEquivPlus12, /*count_unalloc_gpr=*/true), 3);
+
+  // Negative 2: `REG_EQUIV (const_int 40000)` satisfies `'K'` (`[0, 65535]`) in
+  // `ior:SI`, so `r72` keeps `$3`.
+  EXPECT_EQ(run_sim(ReloadMode::kConstEquivIor40000, /*count_unalloc_gpr=*/true), 3);
+
+  // Negative 3: `REG_EQUIV (const_int 0)` satisfies `'J'` (`0`) in a `MEM`
+  // store, so `r72` keeps `$3`.
+  EXPECT_EQ(run_sim(ReloadMode::kConstEquivStore0, /*count_unalloc_gpr=*/true), 3);
+
+  // Negative 4: allocated GPR `r98` does NOT demand a reload GPR, so `r72`
+  // keeps `$3`.
+  EXPECT_EQ(run_sim(ReloadMode::kAllocatedGpr, /*count_unalloc_gpr=*/true), 3);
+
+  // Negative 5: pre-reload `kGlobalAlloc` mode (`count_unallocated_gpr_needs = false`)
+  // does NOT spill `$3` for unallocated GPR pseudos, so `r72` keeps `$3`.
+  EXPECT_EQ(run_sim(ReloadMode::kUnallocatedSpilledGpr, /*count_unalloc_gpr=*/false), 3);
+}
+
+TEST(GlobalAllocModelUnitTest,
+     ScratchClobberExclusionPreservesExplicitHardRegEverLivePositiveAndNegative) {
+  // Mirrors `flow.c:2046, 2443, 2485` (`mark_set_1`, `mark_used_regs`) and
+  // `local-alloc.c:1303-1363` (`scratch_list`): when a `PARALLEL` `movstrsi`
+  // clobbers both `$3` (`v1`) and `$4` (`a0`) as `local_alloc`-assigned
+  // `match_scratch` registers, `$3` (used nowhere else) must remain absent from
+  // `regs_ever_live` / `bad_spill_regs` (negative), whereas `$4` (also read as
+  // an explicit non-scratch hard register in another insn) must still be marked
+  // in `regs_ever_live` and `bad_spill_regs` (positive).
+  const CompilationProfile profile{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(profile));
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kLreg;
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].instructions = {
+      "(set (reg/i:SI 2 v0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+      "(set (reg:SI 72) (plus:SI (reg:SI 5 a1) (const_int 1)))",
+      "(set (mem:SI (reg:SI 29 sp)) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
+      "(parallel[ (set (mem:BLK (reg:SI 2 v0)) (mem:BLK (reg:SI 29 sp))) "
+      "(clobber (reg:SI 3 v1)) (clobber (reg:SI 4 a0)) "
+      "(use (const_int 8)) (use (const_int 4)) (use (const_int 0)) ] )",
+      "(use (reg/i:SI 2 v0))",
+  };
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  cfg.sideband.max_regno = 73;
+  ReconstructRtlLiveness(&cfg, profile, {.reload_completed = false, .update_reg_notes = true});
+
+  const MipsCfgRegAllocSummary sum = AnalyzeCfgForMipsRegAlloc(cfg, cfg, mips_cfg);
+  ASSERT_TRUE(sum.scratch_hard_regs.TestBit(3));
+  ASSERT_TRUE(sum.scratch_hard_regs.TestBit(4));
+
+  const ParsedGlobalAllocCfg parsed =
+      ParseCfgForGlobalAllocModel(cfg, cfg, mips_cfg, sum.scratch_hard_regs);
+  EXPECT_FALSE(parsed.regs_ever_live.TestBit(3));
+  EXPECT_TRUE(parsed.regs_ever_live.TestBit(4));
+  EXPECT_TRUE(parsed.regs_ever_live.TestBit(5));
+
+  const RtlControlFlowGraph empty_greg;
+  const GlobalAllocModel m =
+      BuildGlobalAllocModel(cfg, cfg, empty_greg, mips_cfg, sum.pseudo_summaries, sum.pseudo_modes,
+                            sum.float_pseudo_reg_classes, sum.scratch_hard_regs, &parsed);
+  EXPECT_FALSE(m.bad_spill_regs.TestBit(3));
+  EXPECT_TRUE(m.bad_spill_regs.TestBit(4));
 }
 
 }  // namespace

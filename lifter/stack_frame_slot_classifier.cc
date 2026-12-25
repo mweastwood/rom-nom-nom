@@ -1462,12 +1462,29 @@ struct PostReloadSpOffSummary {
   int64_t sz = 0;
   RtlMachineMode mode = RtlMachineMode::kNone;
   bool all_reg_moves = true;
+  bool all_reg_or_zero_moves = true;
   bool all_plain_or_use_accesses = true;
   bool all_spill_or_subreg_accesses = true;
+  bool has_cross_bank_mode_pun = false;
   int uniform_reg = -2;
   std::vector<std::pair<size_t, size_t>> store_locs;
   std::vector<std::pair<size_t, size_t>> load_locs;
 };
+
+bool IsSpillConstDoubleZero(const RtlExpr& x) {
+  if (x.op != RtlOp::kConstDouble) {
+    return false;
+  }
+  if (x.extra_ints.empty()) {
+    return x.int_val == 0 && x.int_val_high == 0;
+  }
+  for (int64_t w : x.extra_ints) {
+    if (w != 0) {
+      return false;
+    }
+  }
+  return true;
+}
 
 struct PostReloadSpScan {
   absl::btree_map<int64_t, PostReloadSpOffSummary> off_map;
@@ -1758,6 +1775,21 @@ PostReloadSpScan ScanPostReloadSpAccesses(
         }
         const bool is_simple_store = pat.IsSet() && &pat.SetDest() == &n &&
                                      pat.SetSrc().IsHardReg() && !pat.SetSrc().flags.integrated;
+        // Mirrors `config/mips/mips.md:3055-3066, 3278-3305, 3450-3456, 3498-3521`
+        // (`mov{qi,hi,si,di}` `"m" <- "J"` and `mov{sf,df}` `"R/m/o" <- "G"`) +
+        // `optabs.c:2485-2525` (`zero_extendsidi2`): MIPS stores `const_int 0` /
+        // `const_double 0.0` directly to a spilled pseudo's stack slot via `$0`
+        // (`sw $0, off($sp)`) without an output-reload register.
+        const bool is_int_zero_src =
+            pat.IsSet() && ((pat.SetSrc().IsConstInt() && pat.SetSrc().int_val == 0) ||
+                            (pat.SetSrc().IsHardReg() && pat.SetSrc().RegNo() == 0));
+        const bool is_const_zero_store =
+            pat.IsSet() && &pat.SetDest() == &n &&
+            (((n.mode == RtlMachineMode::kQi || n.mode == RtlMachineMode::kHi ||
+               n.mode == RtlMachineMode::kSi || n.mode == RtlMachineMode::kDi) &&
+              is_int_zero_src) ||
+             ((n.mode == RtlMachineMode::kSf || n.mode == RtlMachineMode::kDf) &&
+              (is_int_zero_src || IsSpillConstDoubleZero(pat.SetSrc()))));
         const bool is_simple_load = pat.IsSet() && &pat.SetSrc() == &n &&
                                     pat.SetDest().IsHardReg() && !pat.SetDest().flags.integrated;
         // Mirrors `reload1.c:2928-2970` (`eliminate_regs`, `case SUBREG`) and
@@ -1781,10 +1813,19 @@ PostReloadSpScan ScanPostReloadSpAccesses(
               !gp64 && off == bk &&
               ((sum.mode == RtlMachineMode::kDi && n.mode == RtlMachineMode::kSi) ||
                (sum.mode == RtlMachineMode::kSi && n.mode == RtlMachineMode::kDi));
+          const bool same_size_gp_fp =
+              sum.sz == sz && IsSameSizeScalarGpFpModePun(sum.mode, n.mode);
           if (same_off_di_si) {
             sum.mode = RtlMachineMode::kDi;
             sum.sz = kMipsSpillSlotBucketBytes;
             sum.all_reg_moves = false;
+            sum.all_reg_or_zero_moves = false;
+            sum.uniform_reg = -1;
+          } else if (same_size_gp_fp) {
+            // Mirrors `reload1.c:2941-2970`: same-size cross-bank scalar
+            // `SUBREG` (`SI <-> SF` / `DI <-> DF`) shares the exact big-endian
+            // spill-slot offset without invalidating the bucket.
+            sum.has_cross_bank_mode_pun = true;
             sum.uniform_reg = -1;
           } else {
             scan.invalidated_buckets.insert(bk);
@@ -1795,6 +1836,10 @@ PostReloadSpScan ScanPostReloadSpAccesses(
           sum.store_locs.emplace_back(b, i);
           const int r = pat.SetSrc().RegNo();
           sum.uniform_reg = (sum.uniform_reg == -2) ? r : (sum.uniform_reg == r ? r : -1);
+        } else if (is_const_zero_store) {
+          ++sum.n_stores;
+          sum.all_reg_moves = false;
+          sum.uniform_reg = -1;
         } else if (is_simple_load) {
           ++sum.n_loads;
           sum.load_locs.emplace_back(b, i);
@@ -1812,18 +1857,22 @@ PostReloadSpScan ScanPostReloadSpAccesses(
           sum.uniform_reg = -1;
         } else if (is_use_mem) {
           sum.all_reg_moves = false;
+          sum.all_reg_or_zero_moves = false;
         } else if (is_subword_ext_load) {
           ++sum.n_loads;
           sum.all_reg_moves = false;
+          sum.all_reg_or_zero_moves = false;
           sum.all_plain_or_use_accesses = false;
           sum.uniform_reg = -1;
         } else if (is_subreg_store) {
           ++sum.n_stores;
           sum.all_reg_moves = false;
+          sum.all_reg_or_zero_moves = false;
           sum.all_plain_or_use_accesses = false;
           sum.uniform_reg = -1;
         } else {
           sum.all_reg_moves = false;
+          sum.all_reg_or_zero_moves = false;
           sum.all_plain_or_use_accesses = false;
           sum.all_spill_or_subreg_accesses = false;
           scan.invalidated_buckets.insert(bk);
@@ -2508,7 +2557,7 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
       // (`lbu`/`lhu`/`lb`/`lh`), and `DI` slots at `bk + 0` may include word-0
       // `SImode` subreg stores/loads alongside `DImode` accesses.
       const bool valid_single_accesses =
-          sum.all_reg_moves ||
+          sum.all_reg_or_zero_moves ||
           ((sum.mode == RtlMachineMode::kQi || sum.mode == RtlMachineMode::kHi) &&
            sum.all_spill_or_subreg_accesses) ||
           (!gp64 && sum.mode == RtlMachineMode::kDi && sum.all_plain_or_use_accesses);
@@ -2545,8 +2594,12 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
     }
     const bool is_fp = (sum.mode == RtlMachineMode::kSf || sum.mode == RtlMachineMode::kDf);
     const bool is_di_gpr = (!gp64 && sum.mode == RtlMachineMode::kDi);
-    if (is_fp ? !pscan.all_saved_fprs_used
-              : (is_di_gpr ? !pscan.all_saved_gprs_16_23 : !pscan.all_saved_gprs_used)) {
+    if (sum.has_cross_bank_mode_pun) {
+      if (!pscan.all_saved_gprs_used && !pscan.all_saved_fprs_used) {
+        return false;
+      }
+    } else if (is_fp ? !pscan.all_saved_fprs_used
+                     : (is_di_gpr ? !pscan.all_saved_gprs_16_23 : !pscan.all_saved_gprs_used)) {
       return false;
     }
     out.proven_reload_spill_offsets.insert(wide_off);

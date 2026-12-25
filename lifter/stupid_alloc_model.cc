@@ -1596,7 +1596,7 @@ void CollectB0EntryParamCandidates(const TrialO0Model& model, int* hidden_sret_p
 }
 
 void InsertSolvedO0ScopeUseMarkers(const O0PrologueInfo& pinfo, const TrialO0Model& model,
-                                   const ScopeSolveResult& solved,
+                                   const ScopeSolveResult& solved, bool gp64, bool fp64,
                                    std::vector<std::vector<RtlPatternAndNotes>>* all_blocks) {
   size_t b0_prefix_orig_pos = (solved.b0_param_prefix_end < model.orig_idx[0].size())
                                   ? model.orig_idx[0][solved.b0_param_prefix_end]
@@ -1608,12 +1608,22 @@ void InsertSolvedO0ScopeUseMarkers(const O0PrologueInfo& pinfo, const TrialO0Mod
   for (int p : solved.ord.birth_locals) {
     const O0PseudoSuidSpan& sp = solved.tl.spans.at(p);
     const int hr = model.reg_renumber.at(p);
+    const int hr_nw = std::max(1, MipsHardRegNregs(hr, sp.mode, gp64, fp64));
     auto& blk = (*all_blocks)[sp.birth_b];
     const size_t min_i = (sp.birth_b == 0) ? pinfo.prologue_end : 0;
     size_t ins_i = model.orig_idx[sp.birth_b][sp.birth_i];
     while (ins_i > min_i && ins_i < blk.size()) {
       const RtlExpr& prev = blk[ins_i - 1].pattern;
-      if (!prev.IsSet() || !prev.SetDest().IsHardReg() || prev.SetDest().RegNo() == hr) {
+      bool prev_touches_hr = false;
+      prev.Visit([&](const RtlExpr& n) {
+        if (prev_touches_hr || !n.IsHardReg() || n.IsArgPointerReg()) return;
+        const int r = n.RegNo();
+        const int r_nw = std::max(1, MipsHardRegNregs(r, n.mode, gp64, fp64));
+        if (std::max(r, hr) < std::min(r + r_nw, hr + hr_nw)) {
+          prev_touches_hr = true;
+        }
+      });
+      if (!prev.IsSet() || !prev.SetDest().IsHardReg() || prev_touches_hr) {
         break;
       }
       const int scr = prev.SetDest().RegNo();
@@ -3022,6 +3032,17 @@ void TryReconstructO0DeletedDeadSrcSelfMoves(
     }
     const absl::btree_map<int, int> sim = SimulateO0StupidAlloc(
         gp64, fp64, solved->tl, model->reg_renumber, solved->scope_kinds, solved->ord);
+    std::vector<std::vector<int>> insn_suids(model->blocks.size());
+    {
+      int cur_suid = 1;
+      for (size_t b = 0; b < model->blocks.size(); ++b) {
+        if (b > 0) cur_suid += 2;
+        insn_suids[b].resize(model->blocks[b].size());
+        for (size_t i = 0; i < model->blocks[b].size(); ++i) {
+          insn_suids[b][i] = cur_suid++;
+        }
+      }
+    }
     struct Cand {
       size_t b = 0;
       size_t orig_i = 0;
@@ -3029,7 +3050,7 @@ void TryReconstructO0DeletedDeadSrcSelfMoves(
       RtlMachineMode q_mode = RtlMachineMode::kSi;
     };
     std::vector<Cand> cands;
-    absl::btree_set<std::pair<size_t, size_t>> seen_pos;
+    absl::btree_set<std::tuple<size_t, size_t, int>> seen_pos;
     for (const auto& entry : sim) {
       const int p = entry.first;
       const int got_hr = entry.second;
@@ -3044,53 +3065,93 @@ void TryReconstructO0DeletedDeadSrcSelfMoves(
           sp.birth_i >= model->blocks[sp.birth_b].size()) {
         continue;
       }
-      const RtlExpr& pat = model->blocks[sp.birth_b][sp.birth_i].pattern;
-      if (IsCallPattern(pat)) continue;
-      const RtlExpr* set_e =
-          pat.IsSet() ? &pat
-          : (pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet())
-              ? &pat.children[0]
-              : nullptr;
-      if (set_e == nullptr || !set_e->SetDest().IsPseudoReg() || set_e->SetDest().RegNo() != p ||
-          set_e->SetDest().flags.integrated) {
-        continue;
-      }
-      const size_t orig_i = model->orig_idx[sp.birth_b][sp.birth_i];
-      if (!seen_pos.insert({sp.birth_b, orig_i}).second) continue;
-      int matched_q_hr = -1;
-      RtlMachineMode matched_q_mode = RtlMachineMode::kSi;
-      set_e->SetSrc().Visit([&](const RtlExpr& n) {
-        if (matched_q_hr >= 0 || !n.IsPseudoReg() || n.RegNo() == p) return;
-        const int q = n.RegNo();
-        if (solved->scope_kinds.contains(q)) return;
-        auto qit = model->reg_renumber.find(q);
-        auto qsp_it = solved->tl.spans.find(q);
-        if (qit == model->reg_renumber.end() || qsp_it == solved->tl.spans.end() ||
-            qit->second < 0) {
-          return;
+      // Inspect `sp.birth_i` as well as any subsequent intra-block def `j` of
+      // `p` (e.g., an RMW def merged into `p`'s web because the deleted
+      // subword self-move of dying source `q` did not separate `p` and `q`).
+      for (size_t j = sp.birth_i; j < model->blocks[sp.birth_b].size(); ++j) {
+        const RtlExpr& pat = model->blocks[sp.birth_b][j].pattern;
+        if (IsCallPattern(pat)) continue;
+        const RtlExpr* set_e =
+            pat.IsSet() ? &pat
+            : (pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet())
+                ? &pat.children[0]
+                : nullptr;
+        if (set_e == nullptr || !set_e->SetDest().IsPseudoReg() || set_e->SetDest().RegNo() != p ||
+            set_e->SetDest().flags.integrated) {
+          continue;
         }
-        const int q_hr = qit->second;
-        const O0PseudoSuidSpan& qsp = qsp_it->second;
-        const int q_nw = std::max(1, MipsHardRegNregs(q_hr, qsp.mode, gp64, fp64));
-        const int p_nw = std::max(1, MipsHardRegNregs(got_hr, sp.mode, gp64, fp64));
-        if (std::max(q_hr, got_hr) < std::min(q_hr + q_nw, got_hr + p_nw) && qsp.dead == sp.born &&
-            qsp.born < sp.born - 1 && reg_class_of(q_hr) == reg_class_of(got_hr)) {
-          matched_q_hr = q_hr;
-          matched_q_mode = qsp.mode;
+        const int j_suid = (j == sp.birth_i) ? sp.born : insn_suids[sp.birth_b][j];
+        const size_t orig_i = model->orig_idx[sp.birth_b][j];
+        int matched_q_hr = -1;
+        RtlMachineMode matched_q_mode = RtlMachineMode::kSi;
+        set_e->SetSrc().Visit([&](const RtlExpr& n) {
+          if (matched_q_hr >= 0 || !n.IsPseudoReg() || n.RegNo() == p) return;
+          const int q = n.RegNo();
+          if (solved->scope_kinds.contains(q)) return;
+          auto qit = model->reg_renumber.find(q);
+          auto qsp_it = solved->tl.spans.find(q);
+          if (qit == model->reg_renumber.end() || qsp_it == solved->tl.spans.end() ||
+              qit->second < 0) {
+            return;
+          }
+          const int q_hr = qit->second;
+          const O0PseudoSuidSpan& qsp = qsp_it->second;
+          const int q_nw = std::max(1, MipsHardRegNregs(q_hr, qsp.mode, gp64, fp64));
+          const int p_nw = std::max(1, MipsHardRegNregs(got_hr, sp.mode, gp64, fp64));
+          if (std::max(q_hr, got_hr) < std::min(q_hr + q_nw, got_hr + p_nw) && qsp.dead == j_suid &&
+              qsp.born < j_suid - 1 && reg_class_of(q_hr) == reg_class_of(got_hr)) {
+            matched_q_hr = q_hr;
+            matched_q_mode = qsp.mode;
+          }
+        });
+        if (matched_q_hr < 0 || !seen_pos.insert({sp.birth_b, orig_i, matched_q_hr}).second) {
+          continue;
         }
-      });
-      if (matched_q_hr < 0) continue;
-      const auto& raw_blk = (*all_blocks)[sp.birth_b];
-      if (orig_i > 0 && raw_blk[orig_i - 1].pattern.IsSet() &&
-          raw_blk[orig_i - 1].pattern.SetDest().IsHardReg() &&
-          raw_blk[orig_i - 1].pattern.SetSrc().IsHardReg() &&
-          raw_blk[orig_i - 1].pattern.SetDest().RegNo() == matched_q_hr &&
-          raw_blk[orig_i - 1].pattern.SetSrc().RegNo() == matched_q_hr &&
-          raw_blk[orig_i - 1].pattern.SetDest().mode == matched_q_mode) {
-        continue;
+        const auto& raw_blk = (*all_blocks)[sp.birth_b];
+        if (orig_i > 0 && raw_blk[orig_i - 1].pattern.IsSet() &&
+            raw_blk[orig_i - 1].pattern.SetDest().IsHardReg() &&
+            raw_blk[orig_i - 1].pattern.SetSrc().IsHardReg() &&
+            raw_blk[orig_i - 1].pattern.SetDest().RegNo() == matched_q_hr &&
+            raw_blk[orig_i - 1].pattern.SetSrc().RegNo() == matched_q_hr &&
+            raw_blk[orig_i - 1].pattern.SetDest().mode == matched_q_mode) {
+          continue;
+        }
+        cands.push_back(Cand{
+            .b = sp.birth_b, .orig_i = orig_i, .q_hr = matched_q_hr, .q_mode = matched_q_mode});
       }
-      cands.push_back(
-          Cand{.b = sp.birth_b, .orig_i = orig_i, .q_hr = matched_q_hr, .q_mode = matched_q_mode});
+      // Dual case (`final.c:1800-1806`, `stupid.c:295-307`): if a deleted
+      // subword truncating self-move of `p` itself merged two `len = 2`
+      // pseudos into one span of `len >= 3`, `p` sorts ahead of a shorter
+      // overlapping pseudo in `got_hr` and steals `got_hr`. Probe splitting
+      // `p` at its interior `sp.birth_i + 2` boundary ahead of `p`'s use.
+      if (sp.dead - sp.born >= 3) {
+        const auto& mblk = model->blocks[sp.birth_b];
+        size_t first_use_i = mblk.size();
+        for (size_t k = sp.birth_i + 1; k < mblk.size(); ++k) {
+          if (mblk[k].pattern.ContainsReg(p)) {
+            first_use_i = k;
+            break;
+          }
+        }
+        if (first_use_i < mblk.size() && first_use_i >= sp.birth_i + 2) {
+          const int exp_hr = pit->second;
+          for (size_t k = sp.birth_i + 2; k <= first_use_i; ++k) {
+            const size_t orig_k = model->orig_idx[sp.birth_b][k];
+            if (!seen_pos.insert({sp.birth_b, orig_k, exp_hr}).second) continue;
+            const auto& raw_blk = (*all_blocks)[sp.birth_b];
+            if (orig_k > 0 && raw_blk[orig_k - 1].pattern.IsSet() &&
+                raw_blk[orig_k - 1].pattern.SetDest().IsHardReg() &&
+                raw_blk[orig_k - 1].pattern.SetSrc().IsHardReg() &&
+                raw_blk[orig_k - 1].pattern.SetDest().RegNo() == exp_hr &&
+                raw_blk[orig_k - 1].pattern.SetSrc().RegNo() == exp_hr &&
+                raw_blk[orig_k - 1].pattern.SetDest().mode == sp.mode) {
+              continue;
+            }
+            cands.push_back(
+                Cand{.b = sp.birth_b, .orig_i = orig_k, .q_hr = exp_hr, .q_mode = sp.mode});
+          }
+        }
+      }
     }
     bool improved = false;
     for (const Cand& c : cands) {
@@ -3112,6 +3173,117 @@ void TryReconstructO0DeletedDeadSrcSelfMoves(
     }
     if (!improved) break;
   }
+}
+
+// Re-picks unobservable 32-bit `ashldi3_internal2`/`ashrdi3_internal2`/
+// `lshrdi3_internal2` (`(INTVAL(op2) & 32) != 0`, `config/mips/mips.md:
+// 3756-3770, 3983-3996, 4208-4222`) pseudo-allocated scratch clobbers away from
+// entry-parameter and block-0 `obey_regdecls` scope registers so `stupid.c`
+// simulation preserves the real clobber pseudo's register-allocation blocking
+// effect instead of stripping it and hallucinating bogus `birth_locals` scopes.
+bool TryRepickO0UnobservableDiShiftClobbersForEntryScopes(
+    const RtlControlFlowGraph& cfg, const O0PrologueInfo& pinfo, bool gp64, bool fp64,
+    const TrialO0Model& model, const ScopeSolveResult& solved,
+    std::vector<std::vector<RtlPatternAndNotes>>* cand_blocks) {
+  if (gp64 || cand_blocks == nullptr || cand_blocks->empty()) {
+    return false;
+  }
+  uint64_t entry_b0_mask = 0;
+  std::vector<uint64_t> prior_block_birth_mask(cand_blocks->size(), 0);
+  auto pseudo_reg_mask = [&](int p) -> uint64_t {
+    auto rit = model.reg_renumber.find(p);
+    auto sit = solved.tl.spans.find(p);
+    if (rit == model.reg_renumber.end() || sit == solved.tl.spans.end()) return 0;
+    const int hr = rit->second;
+    if (hr < 0 || hr >= 64) return 0;
+    uint64_t m = 0;
+    const int nw = std::max(1, MipsHardRegNregs(hr, sit->second.mode, gp64, fp64));
+    for (int w = 0; w < nw && hr + w < 64; ++w) {
+      m |= (uint64_t{1} << (hr + w));
+    }
+    return m;
+  };
+  for (int p : solved.ord.entry_params) entry_b0_mask |= pseudo_reg_mask(p);
+  for (int p : solved.ord.b0_locals) entry_b0_mask |= pseudo_reg_mask(p);
+  std::vector<std::vector<std::pair<size_t, uint64_t>>> same_block_births(cand_blocks->size());
+  bool any_prior_birth = false;
+  for (int p : solved.ord.birth_locals) {
+    auto sit = solved.tl.spans.find(p);
+    if (sit == solved.tl.spans.end()) continue;
+    const uint64_t m = pseudo_reg_mask(p);
+    if (m == 0) continue;
+    const size_t bb = sit->second.birth_b;
+    if (bb < model.orig_idx.size() && sit->second.birth_i < model.orig_idx[bb].size()) {
+      same_block_births[bb].emplace_back(model.orig_idx[bb][sit->second.birth_i], m);
+      any_prior_birth = true;
+    }
+    for (size_t b = bb + 1; b < cand_blocks->size(); ++b) {
+      prior_block_birth_mask[b] |= m;
+      any_prior_birth = true;
+    }
+  }
+  if (entry_b0_mask == 0 && !any_prior_birth) {
+    return false;
+  }
+  auto match_shift_clobber = [](const RtlExpr& pat, int* out_scr, int* out_dst,
+                                int* out_src) -> bool {
+    if (pat.op != RtlOp::kParallel || pat.children.size() != 2 || !pat.children[0].IsSet() ||
+        pat.children[1].op != RtlOp::kClobber || pat.children[1].children.size() != 1 ||
+        !pat.children[1].children[0].IsHardReg() ||
+        pat.children[1].children[0].mode != RtlMachineMode::kSi) {
+      return false;
+    }
+    const RtlExpr& dst = pat.children[0].SetDest();
+    const RtlExpr& src = pat.children[0].SetSrc();
+    if (!dst.IsHardReg() || dst.mode != RtlMachineMode::kDi || src.mode != RtlMachineMode::kDi ||
+        (src.op != RtlOp::kAshift && src.op != RtlOp::kAshiftrt && src.op != RtlOp::kLshiftrt) ||
+        src.children.size() != 2 || !src.children[0].IsHardReg() ||
+        src.children[0].mode != RtlMachineMode::kDi || !src.children[1].IsConstInt() ||
+        (src.children[1].int_val & 32) == 0) {
+      return false;
+    }
+    *out_scr = pat.children[1].children[0].RegNo();
+    *out_dst = dst.RegNo();
+    *out_src = src.children[0].RegNo();
+    return true;
+  };
+  static constexpr int kCallerSavedGprOrder[] = {2,  3,  4,  5,  6,  7,  8,  9,
+                                                 10, 11, 12, 13, 14, 15, 24, 25};
+  bool any_changed = false;
+  const std::vector<uint64_t> live_out =
+      ComputeO0HardRegLiveInOut(cfg, *cand_blocks, gp64, fp64).second;
+  for (size_t b = 0; b < cand_blocks->size(); ++b) {
+    auto& blk = (*cand_blocks)[b];
+    const size_t start_i = (b == 0) ? pinfo.prologue_end : 0;
+    uint64_t live_after = live_out[b];
+    const uint64_t block_base_scope_mask = entry_b0_mask | prior_block_birth_mask[b];
+    if (block_base_scope_mask == 0 && same_block_births[b].empty()) continue;
+    for (size_t i = blk.size(); i-- > start_i;) {
+      uint64_t active_scope_mask = block_base_scope_mask;
+      for (const auto& [birth_orig_i, bm] : same_block_births[b]) {
+        if (birth_orig_i < i) {
+          active_scope_mask |= bm;
+        }
+      }
+      int scr = -1, dst_hr = -1, src_hr = -1;
+      if (active_scope_mask != 0 && match_shift_clobber(blk[i].pattern, &scr, &dst_hr, &src_hr) &&
+          scr >= 0 && scr < 64 && (scr == 1 || (active_scope_mask & (uint64_t{1} << scr)) != 0)) {
+        uint64_t forbidden = live_after | active_scope_mask;
+        for (int r : {dst_hr, dst_hr + 1, src_hr, src_hr + 1}) {
+          if (r >= 0 && r < 64) forbidden |= (uint64_t{1} << r);
+        }
+        for (int cand : kCallerSavedGprOrder) {
+          if ((forbidden & (uint64_t{1} << cand)) == 0) {
+            blk[i].pattern.children[1].children[0] = MakeGccHardReg(RtlMachineMode::kSi, cand);
+            any_changed = true;
+            break;
+          }
+        }
+      }
+      StepO0BackwardHardRegLivenessOnInsn(blk[i], gp64, fp64, &live_after);
+    }
+  }
+  return any_changed;
 }
 
 void ReconstructO0ObeyRegdeclsScopeUses(const RtlControlFlowGraph& cfg, const O0PrologueInfo& pinfo,
@@ -3136,12 +3308,35 @@ void ReconstructO0ObeyRegdeclsScopeUses(const RtlControlFlowGraph& cfg, const O0
       strip_unobservable_di_shifts = true;
     }
   }
+  if ((strip_unobservable_di_shifts || !solved.matched || !solved.ord.birth_locals.empty()) &&
+      !gp64) {
+    const int cur_errs =
+        solved.matched ? 0 : CountO0StupidAllocMismatches(gp64, fp64, model, solved);
+    std::vector<std::vector<RtlPatternAndNotes>> repicked_blocks = *all_blocks;
+    if (TryRepickO0UnobservableDiShiftClobbersForEntryScopes(cfg, pinfo, gp64, fp64, model, solved,
+                                                             &repicked_blocks)) {
+      TrialO0Model repicked_model = BuildTrialO0PseudoModelInternal(
+          cfg, pinfo, gp64, fp64, /*strip_unobservable_di_shifts=*/false, repicked_blocks);
+      ScopeSolveResult repicked_solved = SolveO0ScopesWithFallback(gp64, fp64, &repicked_model);
+      const bool strictly_better =
+          (repicked_solved.matched &&
+           (!solved.matched || repicked_solved.scope_kinds.size() < solved.scope_kinds.size())) ||
+          (!solved.matched &&
+           CountO0StupidAllocMismatches(gp64, fp64, repicked_model, repicked_solved) < cur_errs);
+      if (strictly_better) {
+        *all_blocks = std::move(repicked_blocks);
+        model = std::move(repicked_model);
+        solved = std::move(repicked_solved);
+        strip_unobservable_di_shifts = false;
+      }
+    }
+  }
   if (!solved.matched) {
     TryReconstructO0DeletedDeadSrcSelfMoves(cfg, pinfo, gp64, fp64, strip_unobservable_di_shifts,
                                             &model, &solved, all_blocks);
   }
   if (solved.scope_kinds.empty() && solved.hidden_sret_pseudo < 0) return;
-  InsertSolvedO0ScopeUseMarkers(pinfo, model, solved, all_blocks);
+  InsertSolvedO0ScopeUseMarkers(pinfo, model, solved, gp64, fp64, all_blocks);
   ReassignUnusedO0MovstrsiScratchClobbers(model, solved, gp64, fp64, all_blocks);
 }
 

@@ -8,12 +8,14 @@
 #include "core/rtl_cfg.h"
 #include "lifter/invert_schedule_block.h"
 #include "lifter/invert_update_flow_info.h"
-#include "lifter/sched_model.h"
 
 namespace rom_nom_nom::lifter {
 
-RtlControlFlowGraph InvertPass06Sched1PreAlloc(const RtlControlFlowGraph& sched1_cfg_x,
-                                               const CompilationProfile& profile) {
+RtlControlFlowGraph InvertPass06Sched1PreAllocWithChoices(const RtlControlFlowGraph& sched1_cfg_x,
+                                                          const CompilationProfile& profile,
+                                                          const StageAssignments& /*assignments*/,
+                                                          std::vector<ChoicePoint>* /*out_choices*/,
+                                                          const StageGuidance& guidance) {
   if (sched1_cfg_x.rpo_blocks.empty()) {
     return {};
   }
@@ -26,61 +28,29 @@ RtlControlFlowGraph InvertPass06Sched1PreAlloc(const RtlControlFlowGraph& sched1
   RtlControlFlowGraph cfg = sched1_cfg_x;
   cfg.pass = RtlPassKind::kSched;
   // Validates structure; unschedules only when `flags.RunsSched1()` (`toplev.c:3028`).
-  cfg = InvertScheduleBlock(cfg, profile);
+  cfg = InvertScheduleBlockWithChoices(cfg, profile, /*assignments=*/{}, /*out_choices=*/nullptr,
+                                       guidance);
   if (cfg.rpo_blocks.empty()) {
     return {};
   }
   if (flags.RunsSched1()) {
-    const RtlControlFlowGraph unsched_cfg = cfg;
-    // Exact reverse of `sched.c:4825-4854`: unschedule first, then invert `try_split` +
-    // `update_flow_info`, then restore pre-`sched1` `flow.c` liveness (`REG_DEAD`/`REG_UNUSED`
-    // and pre-sched register life statistics).
-    cfg = InvertUpdateFlowInfo(cfg);
+    // Exact reverse of `sched.c:4825-4854`: unschedule first, then invert
+    // `try_split` + `update_flow_info` with verified `kSched1` replay and
+    // restore pre-`sched1` `flow.c` liveness.
+    cfg = InvertUpdateFlowInfoForSched1Replay(cfg, sched1_cfg_x, profile);
     if (cfg.rpo_blocks.empty()) {
       return {};
-    }
-    RestorePreSched1FlowLiveness(&cfg, profile);
-
-    // Soundness guard (`sched.c:4825-4848`): if `InvertUpdateFlowInfo` folded a
-    // non-adjacent `large_int` split (`lui` + `ori`) across intervening insns
-    // and shifted `INSN_LUID` tie-breaks so forward `kSched1` replay no longer
-    // reproduces `sched1_cfg_x` on block `b`, revert block `b` to the verified
-    // pre-merge `unsched_cfg` block when that restores exact `kSched1` replay.
-    if (cfg.rpo_blocks.size() == sched1_cfg_x.rpo_blocks.size() &&
-        unsched_cfg.rpo_blocks.size() == sched1_cfg_x.rpo_blocks.size()) {
-      bool any_block_changed = false;
-      for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
-        if (cfg.rpo_blocks[b].instructions != unsched_cfg.rpo_blocks[b].instructions) {
-          any_block_changed = true;
-          break;
-        }
-      }
-      if (any_block_changed) {
-        const RtlControlFlowGraph replayed =
-            sched_model::RunScheduleInsns(cfg, profile, sched_model::Phase::kSched1);
-        bool any_reverted = false;
-        RtlControlFlowGraph candidate = cfg;
-        for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
-          if (b < replayed.rpo_blocks.size() &&
-              replayed.rpo_blocks[b].instructions != sched1_cfg_x.rpo_blocks[b].instructions &&
-              cfg.rpo_blocks[b].instructions != unsched_cfg.rpo_blocks[b].instructions) {
-            candidate.rpo_blocks[b] = unsched_cfg.rpo_blocks[b];
-            any_reverted = true;
-          }
-        }
-        if (any_reverted) {
-          RestorePreSched1FlowLiveness(&candidate, profile);
-          const RtlControlFlowGraph replayed_cand =
-              sched_model::RunScheduleInsns(candidate, profile, sched_model::Phase::kSched1);
-          if (replayed_cand.CompareAgainst(sched1_cfg_x).MatchesExactly()) {
-            cfg = std::move(candidate);
-          }
-        }
-      }
     }
   }
   cfg.pass = RtlPassKind::kCombine;
   return cfg;
+}
+
+RtlControlFlowGraph InvertPass06Sched1PreAlloc(const RtlControlFlowGraph& sched1_cfg_x,
+                                               const CompilationProfile& profile,
+                                               const StageGuidance& guidance) {
+  return InvertPass06Sched1PreAllocWithChoices(sched1_cfg_x, profile, /*assignments=*/{},
+                                               /*out_choices=*/nullptr, guidance);
 }
 
 }  // namespace rom_nom_nom::lifter

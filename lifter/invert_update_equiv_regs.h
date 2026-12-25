@@ -1,8 +1,11 @@
 #ifndef LIFTER_INVERT_UPDATE_EQUIV_REGS_H_
 #define LIFTER_INVERT_UPDATE_EQUIV_REGS_H_
 
+#include <vector>
+
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -29,6 +32,15 @@ absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGr
                                                           const CompilationProfile& profile);
 
 absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegs(const RtlControlFlowGraph& lreg_cfg);
+
+// Choice-aware entry point exposing the local many-to-one ambiguity of
+// `local-alloc.c:700-857, 1006-1016` (`optimize_reg_copy_1`): when a copy
+// `(set dest src) (REG_DEAD src)` does not trigger spurious `REG_EQUIV (MEM)`
+// attachment, both reversing `optimize_reg_copy_1` (`alt == 0`) and keeping
+// the copy untouched (`alt > 0`) are exact Stage 5 right-inverses.
+absl::StatusOr<RtlControlFlowGraph> InvertUpdateEquivRegsWithChoices(
+    const RtlControlFlowGraph& lreg_cfg, const CompilationProfile& profile,
+    const StageAssignments& assignments, std::vector<ChoicePoint>* out_choices);
 
 }  // namespace rom_nom_nom::lifter
 

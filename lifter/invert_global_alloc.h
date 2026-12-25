@@ -2,6 +2,7 @@
 #define ROM_NOM_NOM_LIFTER_INVERT_GLOBAL_ALLOC_H_
 
 #include <cstddef>
+#include <vector>
 
 #include "absl/container/btree_set.h"
 #include "absl/status/statusor.h"
@@ -9,12 +10,24 @@
 
 namespace rom_nom_nom::lifter {
 
+// One primary `global_alloc` replay mismatch (`global.c:614-678, 960-1071`)
+// recorded for downstream conflict-guided Stage 3 refinement.
+struct GlobalAllocMismatchSite {
+  int regno = -1;
+  int target_hr = -1;
+  int sim_hr = -1;
+  int nregs = 1;
+  absl::btree_set<size_t> blocks_referenced;
+};
+
 // Replay verification summary produced by `InvertGlobalAlloc` from its final
 // `SimulateGlobalAlloc` pass (`global.c:global_alloc`).
 struct GlobalAllocReplayReport {
   int primary_mismatches = 0;
   int secondary_mismatches = 0;
+  bool from_post_reload_replay = false;
   absl::btree_set<size_t> mismatched_blocks;
+  std::vector<GlobalAllocMismatchSite> mismatch_sites;
 };
 
 // Reverses `global.c:global_alloc` (`SubfunctionId::kGlobalAlloc`, or
@@ -42,6 +55,17 @@ absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(
     const RtlControlFlowGraph& greg_cfg, const CompilationProfile& profile,
     GlobalAllocReplayReport* replay_report = nullptr);
 absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph& greg_cfg);
+
+// Verifies that running `global.c:global_alloc` + `reload1.c` GR/MD
+// `spill_hard_reg` + `global.c:retry_global_alloc` on `lreg_cfg` reproduces
+// the post-`retry_global_alloc` GPR homes in `post_reload_greg_cfg`. When
+// `checked_pseudos` is non-null, only mismatches on pseudos in
+// `*checked_pseudos` are reported.
+void VerifyGlobalAllocPostReloadReplay(const RtlControlFlowGraph& lreg_cfg,
+                                       const RtlControlFlowGraph& post_reload_greg_cfg,
+                                       const CompilationProfile& profile,
+                                       GlobalAllocReplayReport* replay_report,
+                                       const absl::btree_set<int>* checked_pseudos = nullptr);
 
 namespace detail {
 // Alpha-renames hard-register-allocated pseudos into strict RPO birth order

@@ -1304,12 +1304,14 @@ InsnType MachineModel::TypeOf(const RtlPatternAndNotes& insn, Phase phase) const
     if (first.op == RtlOp::kSet && first.children.size() >= 2) {
       if (first.SetDest().op == RtlOp::kMem && first.SetDest().mode == RtlMachineMode::kBlk &&
           first.SetSrc().op == RtlOp::kMem && first.SetSrc().mode == RtlMachineMode::kBlk) {
-        // `movstrsi_internal3` (`mips.md:3662-3676`) has `(use (const_int 2))` and `type = store`.
-        for (const RtlExpr& ch : pat.children) {
-          if (ch.op == RtlOp::kUse && !ch.children.empty() &&
-              ch.children[0].op == RtlOp::kConstInt && ch.children[0].int_val == 2) {
-            return InsnType::kStore;
-          }
+        // `movstrsi_internal3` (`mips.md:3662-3676`) places `(use (const_int 2))`
+        // in the final `PARALLEL` element (`[7]`); `movstrsi_internal` /
+        // `movstrsi_internal2` (`mips.md:3587-3660`) put alignment in `[6]`
+        // (which may equal `2`) and split-kind `0`/`1` in `[7]` (`type = multi`).
+        const RtlExpr& kind_op = pat.children.back();
+        if (pat.children.size() >= 2 && kind_op.op == RtlOp::kUse && !kind_op.children.empty() &&
+            kind_op.children[0].op == RtlOp::kConstInt && kind_op.children[0].int_val == 2) {
+          return InsnType::kStore;
         }
         return InsnType::kMulti;
       }
@@ -2024,7 +2026,10 @@ class DepAnalyzer {
         n_(static_cast<int>(block.size())),
         max_reg_(std::max(kMipsFirstPseudoRegister, facts.max_reg_num)),
         reg_last_uses_(static_cast<size_t>(max_reg_)),
-        reg_last_sets_(static_cast<size_t>(max_reg_), -1) {
+        reg_last_sets_(static_cast<size_t>(max_reg_), -1),
+        link_stamp_(block.size(), 0),
+        link_pos_(block.size(), -1),
+        sched_before_next_call_stamp_(block.size(), 0) {
     owned_ptrs_.resize(block.size());
     for (size_t i = 0; i < block.size(); ++i) {
       owned_ptrs_[i] = &block[i];
@@ -2043,16 +2048,36 @@ class DepAnalyzer {
         n_(static_cast<int>(block_ptrs.size())),
         max_reg_(std::max(kMipsFirstPseudoRegister, facts.max_reg_num)),
         reg_last_uses_(static_cast<size_t>(max_reg_)),
-        reg_last_sets_(static_cast<size_t>(max_reg_), -1) {
+        reg_last_sets_(static_cast<size_t>(max_reg_), -1),
+        link_stamp_(block_ptrs.size(), 0),
+        link_pos_(block_ptrs.size(), -1),
+        sched_before_next_call_stamp_(block_ptrs.size(), 0) {
     graph_.log_links.resize(block_ptrs.size());
     graph_.sched_group_p.assign(block_ptrs.size(), false);
   }
 
   DepGraph Run() {
+    last_call_idx_ = -1;
+    for (int idx = n_ - 1; idx >= 0; --idx) {
+      if (InsnAt(idx).kind == Insn::Kind::kCall) {
+        last_call_idx_ = idx;
+        break;
+      }
+    }
     if (phase_ == Phase::kSched1) {
       SeedPreSched1FlowLogLinks();
     }
     for (int idx = 0; idx < n_; ++idx) {
+      cur_link_owner_ = idx;
+      ++cur_link_stamp_;
+      const auto& seeded = graph_.log_links[static_cast<size_t>(idx)];
+      for (size_t k = 0; k < seeded.size(); ++k) {
+        const int t = seeded[k].target;
+        if (t >= 0 && t < n_) {
+          link_stamp_[static_cast<size_t>(t)] = cur_link_stamp_;
+          link_pos_[static_cast<size_t>(t)] = static_cast<int>(k);
+        }
+      }
       const Insn& insn = InsnAt(idx);
       const bool has_loop_notes = !insn.leading_loop_notes.empty();
       if (insn.kind == Insn::Kind::kInsn || insn.kind == Insn::Kind::kJump) {
@@ -2090,10 +2115,12 @@ class DepAnalyzer {
         }
 
         // 2. Flush `sched_before_next_call` (`sched.c:2238-2244`).
-        for (int u : sched_before_next_call_) {
-          AddDependence(idx, u, DepKind::kAnti);
+        for (auto it = sched_before_next_call_.rbegin(); it != sched_before_next_call_.rend();
+             ++it) {
+          AddDependence(idx, *it, DepKind::kAnti);
         }
         sched_before_next_call_.clear();
+        ++cur_sched_before_next_call_stamp_;
 
         // 3. `sched_analyze_insn` BEFORE `last_function_call = insn` (`sched.c:2246`).
         AnalyzeInsn(insn.pn.pattern, idx, has_loop_notes);
@@ -2175,10 +2202,12 @@ class DepAnalyzer {
       }
     };
 
+    std::vector<int> dead_here;
+    std::vector<int> live_here;
     for (int idx = n_ - 1; idx >= 0; --idx) {
       const Insn& insn = InsnAt(idx);
-      std::vector<int> dead_here;
-      std::vector<int> live_here;
+      dead_here.clear();
+      live_here.clear();
 
       auto mark_set_1 = [&](const RtlExpr& x) {
         if (x.children.empty()) {
@@ -2236,7 +2265,7 @@ class DepAnalyzer {
         }
       }
 
-      std::function<void(const RtlExpr&)> mark_used = [&](const RtlExpr& x) {
+      auto mark_used = [&](const auto& self, const RtlExpr& x) -> void {
         switch (x.op) {
           case RtlOp::kLabelRef:
           case RtlOp::kSymbolRef:
@@ -2249,12 +2278,12 @@ class DepAnalyzer {
           case RtlOp::kClobber:
             if (!x.children.empty() && x.children[0].op == RtlOp::kMem &&
                 !x.children[0].children.empty()) {
-              mark_used(x.children[0].children[0]);
+              self(self, x.children[0].children[0]);
             }
             return;
           case RtlOp::kSubreg:
             if (!x.children.empty()) {
-              mark_used(x.children[0]);
+              self(self, x.children[0]);
             }
             return;
           case RtlOp::kReg: {
@@ -2283,9 +2312,9 @@ class DepAnalyzer {
             const RtlExpr* testreg = &x.children[0];
             if (testreg->op == RtlOp::kMem) {
               if (!testreg->children.empty()) {
-                mark_used(testreg->children[0]);
+                self(self, testreg->children[0]);
               }
-              mark_used(x.children[1]);
+              self(self, x.children[1]);
               return;
             }
             bool mark_dest = false;
@@ -2302,9 +2331,9 @@ class DepAnalyzer {
             }
             if (testreg->op == RtlOp::kReg && !testreg->IsArgPointerReg() && testreg->RegNo() > 0 &&
                 testreg->RegNo() != kMipsFramePointerRegno) {
-              mark_used(x.children[1]);
+              self(self, x.children[1]);
               if (mark_dest) {
-                mark_used(x.children[0]);
+                self(self, x.children[0]);
               }
               return;
             }
@@ -2315,20 +2344,20 @@ class DepAnalyzer {
         }
         if (IsVectorFormattedOp(x.op)) {
           for (const RtlExpr& ch : x.children) {
-            mark_used(ch);
+            self(self, ch);
           }
         } else {
           for (size_t i = x.children.size(); i > 0; --i) {
-            mark_used(x.children[i - 1]);
+            self(self, x.children[i - 1]);
           }
         }
       };
 
-      mark_used(pat);
+      mark_used(mark_used, pat);
       if (insn.kind == Insn::Kind::kCall) {
         for (const RtlExpr& fu : insn.pn.call_fusage) {
           if (fu.op == RtlOp::kUse && !fu.children.empty()) {
-            mark_used(fu.children[0]);
+            mark_used(mark_used, fu.children[0]);
           }
         }
         for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
@@ -2355,6 +2384,9 @@ class DepAnalyzer {
   }
 
   bool HasLink(int insn_idx, int elem_idx) const {
+    if (insn_idx == cur_link_owner_ && elem_idx >= 0 && elem_idx < n_) {
+      return link_stamp_[static_cast<size_t>(elem_idx)] == cur_link_stamp_;
+    }
     for (const Link& l : graph_.log_links[static_cast<size_t>(insn_idx)]) {
       if (l.target == elem_idx) {
         return true;
@@ -2379,6 +2411,19 @@ class DepAnalyzer {
       elem_idx = next;
     }
     auto& links = graph_.log_links[static_cast<size_t>(insn_idx)];
+    if (insn_idx == cur_link_owner_ && elem_idx >= 0 && elem_idx < n_) {
+      if (link_stamp_[static_cast<size_t>(elem_idx)] == cur_link_stamp_) {
+        Link& l = links[static_cast<size_t>(link_pos_[static_cast<size_t>(elem_idx)])];
+        if (static_cast<int>(dep_type) < static_cast<int>(l.kind)) {
+          l.kind = dep_type;
+        }
+        return;
+      }
+      link_stamp_[static_cast<size_t>(elem_idx)] = cur_link_stamp_;
+      link_pos_[static_cast<size_t>(elem_idx)] = static_cast<int>(links.size());
+      links.push_back(Link{.target = elem_idx, .kind = dep_type});
+      return;
+    }
     for (Link& l : links) {
       if (l.target == elem_idx) {
         if (static_cast<int>(dep_type) < static_cast<int>(l.kind)) {
@@ -2393,13 +2438,18 @@ class DepAnalyzer {
   }
 
   void AddSchedBeforeNextCall(int elem_idx) {
-    // Mirrors `add_dependence(sched_before_next_call, insn, REG_DEP_ANTI)` (prepend, dedupe).
-    for (int u : sched_before_next_call_) {
-      if (u == elem_idx) {
-        return;
-      }
+    // Mirrors `add_dependence(sched_before_next_call, insn, REG_DEP_ANTI)` (prepend, dedupe);
+    // stored in append order and flushed in reverse to match exact prepend order in O(1).
+    if (elem_idx < 0 || elem_idx >= n_) {
+      return;
     }
-    sched_before_next_call_.insert(sched_before_next_call_.begin(), elem_idx);
+    if (sched_before_next_call_stamp_[static_cast<size_t>(elem_idx)] ==
+        cur_sched_before_next_call_stamp_) {
+      return;
+    }
+    sched_before_next_call_stamp_[static_cast<size_t>(elem_idx)] =
+        cur_sched_before_next_call_stamp_;
+    sched_before_next_call_.push_back(elem_idx);
   }
 
   void FlushPendingLists(int insn_idx) {
@@ -2477,17 +2527,20 @@ class DepAnalyzer {
           AddDependence(insn_idx, reg_last_sets_[static_cast<size_t>(regno)], DepKind::kOutput);
         }
         reg_pending_sets_.push_back(regno);
-        if (phase_ == Phase::kSched1 && facts_.reg_known_equiv_p.contains(regno)) {
+        if (phase_ == Phase::kSched1 && !facts_.reg_known_equiv_p.empty() &&
+            facts_.reg_known_equiv_p.contains(regno)) {
           const auto kv = facts_.reg_known_value.find(regno);
           if (kv != facts_.reg_known_value.end() && kv->second.op == RtlOp::kMem &&
               !kv->second.children.empty()) {
             Analyze2(kv->second.children[0], insn_idx);
           }
         }
-        const auto cc_it = facts_.reg_n_calls_crossed.find(regno);
-        const int calls_crossed = (cc_it != facts_.reg_n_calls_crossed.end()) ? cc_it->second : 0;
-        if (calls_crossed == 0 && last_function_call_ >= 0) {
-          AddDependence(insn_idx, last_function_call_, DepKind::kAnti);
+        if (last_function_call_ >= 0) {
+          const auto cc_it = facts_.reg_n_calls_crossed.find(regno);
+          const int calls_crossed = (cc_it != facts_.reg_n_calls_crossed.end()) ? cc_it->second : 0;
+          if (calls_crossed == 0) {
+            AddDependence(insn_idx, last_function_call_, DepKind::kAnti);
+          }
         }
       }
     } else if (dest->op == RtlOp::kMem) {
@@ -2554,17 +2607,21 @@ class DepAnalyzer {
           if (reg_last_sets_[static_cast<size_t>(regno)] >= 0) {
             AddDependence(insn_idx, reg_last_sets_[static_cast<size_t>(regno)], DepKind::kTrue);
           }
-          if (phase_ == Phase::kSched1 && facts_.reg_known_equiv_p.contains(regno)) {
+          if (phase_ == Phase::kSched1 && !facts_.reg_known_equiv_p.empty() &&
+              facts_.reg_known_equiv_p.contains(regno)) {
             const auto kv = facts_.reg_known_value.find(regno);
             if (kv != facts_.reg_known_value.end() && kv->second.op == RtlOp::kMem &&
                 !kv->second.children.empty()) {
               Analyze2(kv->second.children[0], insn_idx);
             }
           }
-          const auto cc_it = facts_.reg_n_calls_crossed.find(regno);
-          const int calls_crossed = (cc_it != facts_.reg_n_calls_crossed.end()) ? cc_it->second : 0;
-          if (calls_crossed == 0) {
-            AddSchedBeforeNextCall(insn_idx);
+          if (insn_idx < last_call_idx_) {
+            const auto cc_it = facts_.reg_n_calls_crossed.find(regno);
+            const int calls_crossed =
+                (cc_it != facts_.reg_n_calls_crossed.end()) ? cc_it->second : 0;
+            if (calls_crossed == 0) {
+              AddSchedBeforeNextCall(insn_idx);
+            }
           }
         }
         return;
@@ -2724,6 +2781,13 @@ class DepAnalyzer {
   int max_reg_ = kMipsFirstPseudoRegister;
   std::vector<std::vector<int>> reg_last_uses_;
   std::vector<int> reg_last_sets_;
+  std::vector<uint32_t> link_stamp_;
+  std::vector<int> link_pos_;
+  std::vector<uint32_t> sched_before_next_call_stamp_;
+  int cur_link_owner_ = -1;
+  uint32_t cur_link_stamp_ = 0;
+  uint32_t cur_sched_before_next_call_stamp_ = 1;
+  int last_call_idx_ = -1;
   std::vector<int> reg_pending_sets_;
   bool reg_pending_sets_all_ = false;
   std::vector<std::pair<int, const RtlExpr*>> pending_reads_;
@@ -3734,9 +3798,216 @@ ForcedReplayResult RunForcedReplay(absl::Span<const Insn> block, const DepGraph&
   return ForcedReplayTracker(block, graph, facts, mm, phase, live_at_end).Run(continue_on_conflict);
 }
 
+// Mirrors `function.c:assign_parms` + `sched.c:3191-3215` +
+// `config/mips/mips.c:4891-5063`: in block 0, leading hard-reg-source incoming
+// parameter copies (`t = a0..a3 / $f12..$f14`, optionally wrapped in
+// `subreg`/`sign_extend`/`zero_extend`/`sign_extract`/`zero_extract`) are
+// emitted before every body insn and pinned ahead of `sched1`, so their
+// pre-`sched2` LUID is strictly smaller than any body `(clobber ...)` marker.
+std::vector<uint8_t> ComputeEntryParamCopyMaskForSched2(
+    absl::Span<const Insn> block, absl::Span<const uint8_t> is_invisible_clobber,
+    const MachineModel& mm) {
+  const int n = static_cast<int>(block.size());
+  std::vector<uint8_t> mask(static_cast<size_t>(n), 0);
+  std::vector<uint8_t> written(kMipsFirstPseudoRegister, 0);
+  auto is_sp_stack_addr = [](const RtlExpr& addr) {
+    if (addr.IsHardReg() && addr.RegNo() == kMipsStackPointerRegno) return true;
+    return addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+           addr.children[0].RegNo() == kMipsStackPointerRegno &&
+           addr.children[1].op == RtlOp::kConstInt;
+  };
+  auto mark_parallel_clobbers = [&](const RtlExpr& pat) {
+    if (pat.op != RtlOp::kParallel) {
+      return;
+    }
+    for (const RtlExpr& elem : pat.children) {
+      if (elem.op == RtlOp::kClobber && elem.children.size() == 1 && elem.children[0].IsHardReg()) {
+        const int cr = elem.children[0].RegNo();
+        if (cr >= 0 && cr < kMipsFirstPseudoRegister) {
+          const int c_nr = std::max(1, mm.HardRegNRegs(cr, elem.children[0].mode));
+          for (int w = 0; w < c_nr && cr + w < kMipsFirstPseudoRegister; ++w) {
+            written[static_cast<size_t>(cr + w)] = 1;
+          }
+        }
+      }
+    }
+  };
+  for (int i = 0; i < n; ++i) {
+    if (is_invisible_clobber[static_cast<size_t>(i)]) continue;
+    const RtlExpr& pat = block[static_cast<size_t>(i)].pn.pattern;
+    const RtlExpr* set = SingleSetOf(pat);
+    if (set == nullptr) break;
+    const RtlExpr& dst = set->SetDest();
+    const RtlExpr& src = set->SetSrc();
+    // Skip prologue `sp -= frame`, `fp = sp`, and callee-save stack stores.
+    if (dst.IsHardReg() && dst.RegNo() == kMipsStackPointerRegno) {
+      mark_parallel_clobbers(pat);
+      continue;
+    }
+    if (dst.IsHardReg() && dst.RegNo() == kMipsFramePointerRegno && src.IsHardReg() &&
+        src.RegNo() == kMipsStackPointerRegno) {
+      mark_parallel_clobbers(pat);
+      continue;
+    }
+    if (dst.op == RtlOp::kMem && !dst.children.empty() && is_sp_stack_addr(dst.children[0]) &&
+        src.IsHardReg()) {
+      const int sr = src.RegNo();
+      const bool is_callee_save =
+          (sr >= 16 && sr <= 23) || sr == 30 || sr == 31 || (sr >= 52 && sr <= 63);
+      if (is_callee_save) {
+        mark_parallel_clobbers(pat);
+        continue;
+      }
+    }
+    if (!dst.IsHardReg()) break;
+    const int dst_r = dst.RegNo();
+    if (dst_r <= 0 || dst_r == 28 || dst_r == kMipsStackPointerRegno || dst_r == 31 ||
+        dst_r >= kMipsFirstPseudoRegister) {
+      break;
+    }
+    const RtlExpr* unwrapped = &src;
+    while (!unwrapped->children.empty() &&
+           (unwrapped->op == RtlOp::kSubreg || unwrapped->op == RtlOp::kSignExtend ||
+            unwrapped->op == RtlOp::kZeroExtend || unwrapped->op == RtlOp::kSignExtract ||
+            unwrapped->op == RtlOp::kZeroExtract)) {
+      unwrapped = &unwrapped->children[0];
+    }
+    if (!unwrapped->IsHardReg()) break;
+    const int src_r = unwrapped->RegNo();
+    const bool is_o32_arg_reg = (src_r >= 4 && src_r <= 7) || (src_r >= 44 && src_r <= 47);
+    if (!is_o32_arg_reg || src_r == dst_r) break;
+    const int src_nr = std::max(1, mm.HardRegNRegs(src_r, unwrapped->mode));
+    bool src_clobbered = false;
+    for (int w = 0; w < src_nr && src_r + w < kMipsFirstPseudoRegister; ++w) {
+      if (written[static_cast<size_t>(src_r + w)]) src_clobbered = true;
+    }
+    if (src_clobbered) break;
+    mask[static_cast<size_t>(i)] = 1;
+    const int dst_nr = std::max(1, mm.HardRegNRegs(dst_r, dst.mode));
+    for (int w = 0; w < dst_nr && dst_r + w < kMipsFirstPseudoRegister; ++w) {
+      written[static_cast<size_t>(dst_r + w)] = 1;
+    }
+    mark_parallel_clobbers(pat);
+  }
+  return mask;
+}
+
+// Mirrors `optabs.c:2445-2488` (`emit_no_conflict_block`), `sched.c:1375-1388`
+// (`insn_cost`), `sched.c:2581-2605` (`schedule_insn` / `queue_insn`),
+// `config/mips/mips.md:153-159`, and `sched.c:2428` (`rank_for_schedule`
+// `INSN_LUID` tie-break): `optabs.c:2445-2488` emits a pre-`sched1` `MEM` load
+// `vis_idx` producing the `src_r` operand of `(clobber (reg:DI dh))`'s `SUBREG`
+// word writes ahead of `clob_idx` (`clob_idx > vis_idx` because
+// `ComputeClobberInsertPos` did not classify `vis_idx` as a `reload1.c:5641`
+// spill-slot reload). In backward `sched1` scheduling, `vis_idx` has load
+// latency `cost > 1` and queues in `insn_queue` while `clob_idx` has `cost == 1`
+// and can commit first in reverse order, keeping `LUID(vis_idx) < LUID(clob_idx)`
+// entering `sched2` so `rank_for_schedule` preserves `vis_idx` ahead of
+// `clob_idx` in `sched2` output.
+bool IsPreClobberExtendSrcLoadInsn(absl::Span<const Insn> block, int vis_idx, int clob_idx,
+                                   const MachineModel& mm) {
+  const int n = static_cast<int>(block.size());
+  if (vis_idx < 0 || clob_idx <= vis_idx || clob_idx >= n) {
+    return false;
+  }
+  const RtlExpr& cpat = block[static_cast<size_t>(clob_idx)].pn.pattern;
+  if (cpat.op != RtlOp::kClobber || cpat.children.size() != 1 || !cpat.children[0].IsHardReg() ||
+      cpat.children[0].mode != RtlMachineMode::kDi) {
+    return false;
+  }
+  const int dh = cpat.children[0].RegNo();
+  const int dl = dh + 1;
+  const RtlExpr* vset = SingleSetOf(block[static_cast<size_t>(vis_idx)].pn.pattern);
+  if (vset == nullptr || !vset->SetDest().IsHardReg() || vset->SetDest().IsArgPointerReg()) {
+    return false;
+  }
+  const RtlExpr* vsrc = &vset->SetSrc();
+  if ((vsrc->op == RtlOp::kSignExtend || vsrc->op == RtlOp::kZeroExtend) &&
+      vsrc->children.size() == 1) {
+    vsrc = &vsrc->children[0];
+  }
+  if (vsrc->op != RtlOp::kMem ||
+      mm.TypeOf(block[static_cast<size_t>(vis_idx)].pn, Phase::kSched2) != InsnType::kLoad) {
+    return false;
+  }
+  int src_r = vset->SetDest().RegNo();
+  if (src_r <= 0 || src_r >= kMipsFirstPseudoRegister ||
+      mm.HardRegNRegs(src_r, vset->SetDest().mode) != 1 || src_r == dh || src_r == dl) {
+    return false;
+  }
+  auto elem_writes_reg = [&](const RtlExpr& elem, int target_r, bool allow_dh_subreg) {
+    if ((elem.op != RtlOp::kSet && elem.op != RtlOp::kClobber) || elem.children.empty()) {
+      return false;
+    }
+    const RtlExpr& d = elem.children[0];
+    if (allow_dh_subreg && elem.op == RtlOp::kSet && d.op == RtlOp::kSubreg &&
+        d.mode == RtlMachineMode::kSi && !d.children.empty() && d.children[0].IsHardReg() &&
+        d.children[0].mode == RtlMachineMode::kDi && d.children[0].RegNo() == dh) {
+      return false;
+    }
+    const RtlExpr* cur = &d;
+    while ((cur->op == RtlOp::kSubreg || cur->op == RtlOp::kStrictLowPart ||
+            cur->op == RtlOp::kZeroExtract || cur->op == RtlOp::kSignExtract) &&
+           !cur->children.empty()) {
+      cur = &cur->children[0];
+    }
+    if (!cur->IsHardReg() || cur->IsArgPointerReg()) {
+      return false;
+    }
+    const int hr = cur->RegNo();
+    const int hnr = std::max(1, mm.HardRegNRegs(hr, cur->mode));
+    return hr <= target_r && target_r < hr + hnr;
+  };
+  auto pat_writes_reg = [&](const RtlExpr& pat, int target_r, bool allow_dh_subreg) {
+    if (pat.op == RtlOp::kParallel) {
+      return std::any_of(pat.children.begin(), pat.children.end(), [&](const RtlExpr& ch) {
+        return elem_writes_reg(ch, target_r, allow_dh_subreg);
+      });
+    }
+    return elem_writes_reg(pat, target_r, allow_dh_subreg);
+  };
+  for (int k = vis_idx + 1; k < n; ++k) {
+    if (k == clob_idx) {
+      continue;
+    }
+    const Insn& kin = block[static_cast<size_t>(k)];
+    if (kin.kind == Insn::Kind::kCall || kin.kind == Insn::Kind::kJump) {
+      return false;
+    }
+    const RtlExpr& kpat = kin.pn.pattern;
+    if (kpat.op == RtlOp::kSet && kpat.children.size() == 2 &&
+        kpat.SetDest().op == RtlOp::kSubreg && kpat.SetDest().mode == RtlMachineMode::kSi &&
+        !kpat.SetDest().children.empty() && kpat.SetDest().children[0].IsHardReg() &&
+        kpat.SetDest().children[0].mode == RtlMachineMode::kDi &&
+        kpat.SetDest().children[0].RegNo() == dh && kpat.SetSrc().ContainsReg(src_r)) {
+      return true;
+    }
+    if (kpat.op == RtlOp::kSet && kpat.children.size() == 2 && kpat.SetDest().IsHardReg() &&
+        !kpat.SetDest().IsArgPointerReg() && kpat.SetSrc().op == RtlOp::kAshift &&
+        kpat.SetSrc().children.size() == 2 && kpat.SetSrc().children[1].IsConstInt() &&
+        (kpat.SetSrc().children[1].int_val == 16 || kpat.SetSrc().children[1].int_val == 24) &&
+        kpat.SetSrc().children[0].ContainsReg(src_r)) {
+      const int sh_r = kpat.SetDest().RegNo();
+      if (sh_r > 0 && sh_r < kMipsFirstPseudoRegister && sh_r != dh && sh_r != dl) {
+        src_r = sh_r;
+        continue;
+      }
+    }
+    if (pat_writes_reg(kpat, src_r, /*allow_dh_subreg=*/false)) {
+      return false;
+    }
+    if (k > clob_idx && (pat_writes_reg(kpat, dh, /*allow_dh_subreg=*/true) ||
+                         pat_writes_reg(kpat, dl, /*allow_dh_subreg=*/true))) {
+      return false;
+    }
+  }
+  return false;
+}
+
 std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
     absl::Span<const Insn> block, absl::Span<const uint8_t> is_invisible_clobber,
-    const RegFacts& facts, const MachineModel& mm, const absl::btree_set<int>& live_at_end) {
+    const RegFacts& facts, const MachineModel& mm, const absl::btree_set<int>& live_at_end,
+    bool is_entry_block) {
   const int n = static_cast<int>(block.size());
   if (n == 0 || static_cast<int>(is_invisible_clobber.size()) != n) {
     return std::nullopt;
@@ -3848,8 +4119,14 @@ std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
     if (is_mem_invisible(i)) has_mem_invisible = true;
     if (is_noncall_bounded_reg_clobber(i)) has_noncall_bounded_reg_clobber = true;
   }
+  const std::vector<uint8_t> entry_param_mask =
+      is_entry_block ? ComputeEntryParamCopyMaskForSched2(block, is_invisible_clobber, mm)
+                     : std::vector<uint8_t>(static_cast<size_t>(n), 0);
+  const bool has_entry_param_copy =
+      std::any_of(entry_param_mask.begin(), entry_param_mask.end(), [](uint8_t v) { return v; });
   enum class LateInvisibleMode { kNone, kMemOnly, kBoundedAll, kAllInvisible };
-  auto run_align = [&](LateInvisibleMode late_mode) -> std::optional<std::vector<int>> {
+  auto run_align = [&](LateInvisibleMode late_mode,
+                       bool defer_entry_params) -> std::optional<std::vector<int>> {
     ListScheduler sched(block, graph, facts, mm, Phase::kSched2, live_at_end);
     std::vector<int> ready;
     sched.InitTailPinningAndPriorities(&ready);
@@ -3899,23 +4176,41 @@ std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
       // post-reload `LOG_LINKS` anti-deps) in `kNone`, falling back to
       // `kBoundedAll` and `kAllInvisible` only if needed for `kSched2`.
       int ready_late_invis = -1;
-      if (late_mode != LateInvisibleMode::kNone) {
-        const bool vis_is_sp_load = vis_in_group && is_sp_load_vis(vis_cursor);
-        for (int c : clobbers_in_group) {
+      const bool vis_is_sp_load = vis_in_group && is_sp_load_vis(vis_cursor);
+      for (int c : clobbers_in_group) {
+        if (c <= vis_cursor || sched.PotentialHazard(c) != max_ph) {
+          continue;
+        }
+        // Mirrors `optabs.c:2445-2488`, `sched.c:1375-1388, 1438, 1732,
+        // 2469-2548, 2581-2605`, and `config/mips/mips.md:153-159`: when `c`
+        // has a predecessor in `graph.log_links[c]` (so `c` is bounded at the
+        // same priority as `vis_cursor` rather than floating unconstrained at
+        // minimum `priority == 1` behind `birthing_insn_p`-promoted loads),
+        // `vis_cursor`'s `cost > 1` load queues in `insn_queue` while `c`
+        // (`cost == 1`) commits first in reverse order during `sched1`,
+        // keeping `LUID(vis_cursor) < LUID(c)` entering `sched2`.
+        if (vis_in_group && !graph.log_links[static_cast<size_t>(c)].empty() &&
+            IsPreClobberExtendSrcLoadInsn(block, vis_cursor, c, mm)) {
+          ready_late_invis = std::max(ready_late_invis, c);
+          continue;
+        }
+        if (late_mode != LateInvisibleMode::kNone) {
           const bool mem_late = is_mem_invisible(c) && !(vis_is_sp_load && has_call_only_deps(c));
           const bool allow_late = (late_mode == LateInvisibleMode::kAllInvisible) ||
                                   (late_mode == LateInvisibleMode::kMemOnly && mem_late) ||
                                   (late_mode == LateInvisibleMode::kBoundedAll &&
                                    (mem_late || is_noncall_bounded_reg_clobber(c)));
-          if (c > vis_cursor && sched.PotentialHazard(c) == max_ph && allow_late) {
+          if (allow_late) {
             ready_late_invis = std::max(ready_late_invis, c);
           }
         }
       }
 
       int chosen = -1;
-      const bool defer_sp_for_clobber = is_prologue_sp_alloc(vis_cursor) &&
-                                        !clobbers_in_group.empty() &&
+      const bool is_entry_prefix_vis = is_prologue_sp_alloc(vis_cursor) ||
+                                       (defer_entry_params && vis_cursor >= 0 && vis_cursor < n &&
+                                        entry_param_mask[static_cast<size_t>(vis_cursor)] != 0);
+      const bool defer_sp_for_clobber = is_entry_prefix_vis && !clobbers_in_group.empty() &&
                                         sched.PotentialHazard(vis_cursor) == 0;
       if (ready_late_invis >= 0) {
         chosen = ready_late_invis;
@@ -3940,7 +4235,8 @@ std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
                 std::any_of(sched.LogLinks(c).begin(), sched.LogLinks(c).end(), [&](const Link& l) {
                   return l.target >= 0 && l.target < n &&
                          !scheduled[static_cast<size_t>(l.target)] &&
-                         !is_invisible_clobber[static_cast<size_t>(l.target)];
+                         !is_invisible_clobber[static_cast<size_t>(l.target)] &&
+                         entry_param_mask[static_cast<size_t>(l.target)] == 0;
                 });
             if (!blocks_vis && c > chosen) {
               chosen = c;
@@ -3984,23 +4280,34 @@ std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
     }
     return new_order;
   };
+  auto run_align_prefer_entry =
+      [&](LateInvisibleMode late_mode) -> std::optional<std::vector<int>> {
+    if (has_entry_param_copy) {
+      if (auto res = run_align(late_mode, /*defer_entry_params=*/true); res.has_value()) {
+        return res;
+      }
+    }
+    return run_align(late_mode, /*defer_entry_params=*/false);
+  };
   if (has_mem_invisible) {
-    if (auto late_bounded = run_align(LateInvisibleMode::kBoundedAll); late_bounded.has_value()) {
+    if (auto late_bounded = run_align_prefer_entry(LateInvisibleMode::kBoundedAll);
+        late_bounded.has_value()) {
       return late_bounded;
     }
-    if (auto late_mem = run_align(LateInvisibleMode::kMemOnly); late_mem.has_value()) {
+    if (auto late_mem = run_align_prefer_entry(LateInvisibleMode::kMemOnly); late_mem.has_value()) {
       return late_mem;
     }
   }
-  if (auto early_all = run_align(LateInvisibleMode::kNone); early_all.has_value()) {
+  if (auto early_all = run_align_prefer_entry(LateInvisibleMode::kNone); early_all.has_value()) {
     return early_all;
   }
   if (!has_mem_invisible && has_noncall_bounded_reg_clobber) {
-    if (auto late_bounded = run_align(LateInvisibleMode::kBoundedAll); late_bounded.has_value()) {
+    if (auto late_bounded = run_align_prefer_entry(LateInvisibleMode::kBoundedAll);
+        late_bounded.has_value()) {
       return late_bounded;
     }
   }
-  return run_align(LateInvisibleMode::kAllInvisible);
+  return run_align_prefer_entry(LateInvisibleMode::kAllInvisible);
 }
 
 }  // namespace detail
@@ -4323,6 +4630,80 @@ void AttachBlock0PrefixFlowLinks(absl::Span<const Insn> prefix_insns,
 
 }  // namespace
 
+// Mirrors `calls.c:436-437, 2225-2236`, `optabs.c:2485-2526, 2554-2618`, and
+// `sched.c:2251-2257, 4803-4821`: tracks open `REG_LIBCALL`..`REG_RETVAL`
+// scopes distinguishing `emit_libcall_block` (`is_const_call = true`) from
+// `emit_no_conflict_block` (`is_const_call = false`, whose closing self-move
+// `REG_RETVAL` is deleted by `sched2` at `sched.c:4803-4821`).
+void UpdateConstCallAndLibcallStack(Insn* insn, std::vector<LibcallScopeEntry>* open_libcalls) {
+  if (insn == nullptr || open_libcalls == nullptr) {
+    return;
+  }
+  bool has_no_conflict = false;
+  int libcall_notes = 0;
+  int retval_notes = 0;
+  for (const RtlRegNote& note : insn->pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegNoConflict) {
+      has_no_conflict = true;
+    } else if (note.kind == RtlMachineMode::kRegLibcall) {
+      ++libcall_notes;
+    } else if (note.kind == RtlMachineMode::kRegRetval) {
+      ++retval_notes;
+    }
+  }
+  const bool is_no_conflict_opener = (insn->pn.pattern.op == RtlOp::kClobber) || has_no_conflict;
+  for (int k = 0; k < libcall_notes; ++k) {
+    open_libcalls->push_back(LibcallScopeEntry{.is_const_call = !is_no_conflict_opener});
+  }
+  const bool in_const_libcall =
+      std::any_of(open_libcalls->begin(), open_libcalls->end(),
+                  [](const LibcallScopeEntry& entry) { return entry.is_const_call; });
+  if (insn->kind == Insn::Kind::kCall) {
+    if (insn->pn.pattern.flags.unchanging || in_const_libcall) {
+      insn->is_const_call = true;
+    }
+    for (auto it = open_libcalls->rbegin(); it != open_libcalls->rend(); ++it) {
+      if (it->is_const_call && !it->saw_call) {
+        it->saw_call = true;
+        break;
+      }
+    }
+  }
+  if (retval_notes > 0 && !open_libcalls->empty()) {
+    const RtlExpr* single_set = SingleSetOf(insn->pn.pattern);
+    const bool is_no_conflict_closer =
+        has_no_conflict ||
+        (single_set != nullptr && RtxEqualP(single_set->SetSrc(), single_set->SetDest()));
+    const bool target_entry = !is_no_conflict_closer;
+    for (int k = 0; k < retval_notes && !open_libcalls->empty(); ++k) {
+      auto match_it = open_libcalls->end();
+      if (!has_no_conflict) {
+        for (auto it = open_libcalls->end(); it != open_libcalls->begin();) {
+          --it;
+          if (it->is_const_call && it->saw_call) {
+            match_it = it;
+            break;
+          }
+        }
+      }
+      if (match_it == open_libcalls->end()) {
+        for (auto it = open_libcalls->end(); it != open_libcalls->begin();) {
+          --it;
+          if (it->is_const_call == target_entry) {
+            match_it = it;
+            break;
+          }
+        }
+      }
+      if (match_it != open_libcalls->end()) {
+        open_libcalls->erase(match_it);
+      } else {
+        open_libcalls->pop_back();
+      }
+    }
+  }
+}
+
 RtlControlFlowGraph RunScheduleInsns(const RtlControlFlowGraph& in,
                                      const CompilationProfile& profile, Phase phase) {
   if (in.rpo_blocks.empty()) {
@@ -4362,6 +4743,8 @@ RtlControlFlowGraph RunScheduleInsns(const RtlControlFlowGraph& in,
 
   absl::btree_map<int, int> total_sched_live_length;
   absl::btree_map<int, int> total_sched_calls_crossed;
+
+  std::vector<LibcallScopeEntry> open_libcall_is_const_call;
 
   for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
     RtlBasicBlock& blk = out.rpo_blocks[b];
@@ -4408,6 +4791,7 @@ RtlControlFlowGraph RunScheduleInsns(const RtlControlFlowGraph& in,
       item.valid = true;
       item.insn.pn = std::move(*parsed);
       item.insn.kind = ClassifyInsnKind(item.insn.pn.pattern);
+      UpdateConstCallAndLibcallStack(&item.insn, &open_libcall_is_const_call);
       items.push_back(std::move(item));
     }
 
@@ -5245,8 +5629,8 @@ bool ExprHasPendingFlushBarrier(const RtlExpr& x) {
 }
 
 bool IsPendingFlushBarrier(const Insn& insn) {
-  return insn.kind == Insn::Kind::kCall || !insn.leading_loop_notes.empty() ||
-         ExprHasPendingFlushBarrier(insn.pn.pattern);
+  return (insn.kind == Insn::Kind::kCall && !insn.is_const_call) ||
+         !insn.leading_loop_notes.empty() || ExprHasPendingFlushBarrier(insn.pn.pattern);
 }
 
 // Mirrors `sched.c:1740, 1748` (`sched_analyze_1` / `flush_pending_lists`):
@@ -6192,20 +6576,91 @@ struct ConflictRefinementQueues {
   }
 
   void EnqueueCallBugRelaxations(const InvertBlockOrderContext& ctx,
-                                 const ConflictSearchState& base, int focus_insn) {
+                                 const ConflictSearchState& base, int focus_insn,
+                                 bool walk_priority_ancestors = false) {
     if (focus_insn < 0 || focus_insn >= ctx.n) {
       return;
     }
+    auto enqueue_edge = [&](int call_idx, int insn_idx) {
+      const std::pair<int, int> art_edge = {call_idx, insn_idx};
+      if (!base.dropped_dag_edges.contains(art_edge)) {
+        ConflictSearchState nxt = base;
+        nxt.dropped_dag_edges.insert(art_edge);
+        nxt.extra_edges.erase(art_edge);
+        nxt.extra_edges.insert({insn_idx, call_idx});
+        Enqueue(ctx, std::move(nxt));
+      }
+    };
     for (const Link& l : ctx.target_graph.log_links[static_cast<size_t>(focus_insn)]) {
       if (IsPureSched1704CallArtifactEdge(ctx.scheduled_block, ctx.target_graph, l.target,
                                           focus_insn, ctx.mm)) {
-        const std::pair<int, int> art_edge = {l.target, focus_insn};
-        if (!base.dropped_dag_edges.contains(art_edge)) {
-          ConflictSearchState nxt = base;
-          nxt.dropped_dag_edges.insert(art_edge);
-          nxt.extra_edges.erase(art_edge);
-          nxt.extra_edges.insert({focus_insn, l.target});
-          Enqueue(ctx, std::move(nxt));
+        enqueue_edge(l.target, focus_insn);
+      }
+    }
+    if (!walk_priority_ancestors) {
+      return;
+    }
+    // Walk critical-priority `LOG_LINKS` ancestors of `competitor`
+    // (`sched.c:1424-1500`): a pure `sched.c:1704` anti-edge `(c -> v)`
+    // (`cost == 1`) can strictly lower `priority(competitor)` only if `pri(c) > 1`
+    // and `(c -> v -> ... -> competitor)` lies on a tight maximum-priority path.
+    bool has_call_before_focus = false;
+    for (int i = 0; i < focus_insn; ++i) {
+      if (ctx.scheduled_block[static_cast<size_t>(i)].kind == Insn::Kind::kCall) {
+        has_call_before_focus = true;
+        break;
+      }
+    }
+    if (!has_call_before_focus) {
+      return;
+    }
+    const int lim = focus_insn + 1;
+    std::vector<uint8_t> rec(static_cast<size_t>(lim), 0);
+    std::vector<int> rcost(static_cast<size_t>(lim), 1);
+    std::vector<int> pri(static_cast<size_t>(lim), 1);
+    for (int i = 0; i < lim; ++i) {
+      rec[static_cast<size_t>(i)] = ctx.mm.IsRecognized(ctx.scheduled_block[i].pn) ? 1 : 0;
+      rcost[static_cast<size_t>(i)] =
+          rec[static_cast<size_t>(i)] != 0
+              ? std::max(1, ctx.mm.ResultReadyCost(ctx.scheduled_block[i].pn, ctx.phase))
+              : 1;
+      int p = 1;
+      for (const Link& l : ctx.target_graph.log_links[static_cast<size_t>(i)]) {
+        if (l.target < 0 || l.target >= i) continue;
+        const int c = (rec[static_cast<size_t>(i)] == 0 || l.kind != DepKind::kTrue)
+                          ? 1
+                          : rcost[static_cast<size_t>(l.target)];
+        p = std::max(p, pri[static_cast<size_t>(l.target)] + c - 1);
+      }
+      pri[static_cast<size_t>(i)] = p;
+    }
+    if (pri[static_cast<size_t>(focus_insn)] <= 1) {
+      return;
+    }
+    absl::btree_set<int> visited_anc;
+    std::deque<int> bfs;
+    visited_anc.insert(focus_insn);
+    bfs.push_back(focus_insn);
+    while (!bfs.empty()) {
+      const int cur = bfs.front();
+      bfs.pop_front();
+      const int p_cur = pri[static_cast<size_t>(cur)];
+      if (p_cur <= 1) continue;
+      for (const Link& l : ctx.target_graph.log_links[static_cast<size_t>(cur)]) {
+        if (l.target < 0 || l.target >= cur) continue;
+        const int c = (rec[static_cast<size_t>(cur)] == 0 || l.kind != DepKind::kTrue)
+                          ? 1
+                          : rcost[static_cast<size_t>(l.target)];
+        if (pri[static_cast<size_t>(l.target)] + c - 1 != p_cur) {
+          continue;
+        }
+        if (cur != focus_insn && pri[static_cast<size_t>(l.target)] > 1 &&
+            IsPureSched1704CallArtifactEdge(ctx.scheduled_block, ctx.target_graph, l.target, cur,
+                                            ctx.mm)) {
+          enqueue_edge(l.target, cur);
+        }
+        if (visited_anc.insert(l.target).second) {
+          bfs.push_back(l.target);
         }
       }
     }
@@ -6360,10 +6815,12 @@ void SeedConflictRefinementWorklists(const InvertBlockOrderContext& ctx,
     queues->Enqueue(ctx, std::move(st));
     ConflictSearchState base_replay{
         .extra_edges = replay_extra, .use_soft_adj = true, .use_pref_rank = true};
-    queues->EnqueueCallBugRelaxations(ctx, base_replay, phase3_outcome.competitor);
+    queues->EnqueueCallBugRelaxations(ctx, base_replay, phase3_outcome.competitor,
+                                      /*walk_priority_ancestors=*/true);
     queues->EnqueueCallBugRelaxations(ctx, base_replay, phase3_outcome.target);
     ConflictSearchState base_clean{.extra_edges = {}, .use_soft_adj = true, .use_pref_rank = true};
-    queues->EnqueueCallBugRelaxations(ctx, base_clean, phase3_outcome.competitor);
+    queues->EnqueueCallBugRelaxations(ctx, base_clean, phase3_outcome.competitor,
+                                      /*walk_priority_ancestors=*/true);
     queues->EnqueueCallBugRelaxations(ctx, base_clean, phase3_outcome.target);
   }
   if (phase3_outcome.dag_differs && ctx.total_pending_mem_ops > 32) {
@@ -6599,7 +7056,8 @@ std::optional<std::vector<int>> RunConflictDrivenRefinementBfs(
         queues.Enqueue(ctx, std::move(nxt));
       }
       EnqueuePrefixFlowLinkTransfers(ctx, cur, edges, cur_cand, outcome.competitor, &queues);
-      queues.EnqueueCallBugRelaxations(ctx, cur, outcome.competitor);
+      queues.EnqueueCallBugRelaxations(ctx, cur, outcome.competitor,
+                                       /*walk_priority_ancestors=*/true);
       queues.EnqueueCallBugRelaxations(ctx, cur, outcome.target);
     }
   }
@@ -7303,8 +7761,17 @@ void CollectCanonicalSched1SeedRanks(const DepGraph& g_s1, int m,
   out_ranks->push_back(std::move(crit_rank));
 }
 
+// Mirrors `sched.c:1425-1498, 2468-2549, 2578-2608`: in post-reload `sched2`
+// (`reload_completed == 1`), `adjust_priority` is disabled and `priority()`
+// accumulates top-down critical-path height, which can sink a high-height
+// consumer `c_p` of a multi-cycle producer `p` (such as `mult`/`div` or memory
+// load) below independent lower-height instructions. In bottom-up `sched1`
+// (`reload_completed == 0`), `LAUNCH_PRIORITY` (`0x7f000001`) schedules those
+// single-def live-out instructions before `c_p` reaches `p`, pulling `p`
+// downward unless `c_p`'s closure is hoisted back toward `p + link_cost - 1`.
 void CollectSunkConsumerHoistGuidance(absl::Span<const Insn> insns, const DepGraph& dg,
-                                      const ScheduleResult& sr, int max_hoists,
+                                      const MachineModel& mm, const ScheduleResult& sr,
+                                      int max_hoists,
                                       absl::btree_set<std::vector<int>>* seen_orders,
                                       std::vector<std::vector<int>>* out_hoists) {
   const int m = static_cast<int>(insns.size());
@@ -7315,22 +7782,42 @@ void CollectSunkConsumerHoistGuidance(absl::Span<const Insn> insns, const DepGra
       sched_pos[static_cast<size_t>(sr.order[static_cast<size_t>(pos)])] = pos;
     }
   }
+  std::vector<int> prod_ready(static_cast<size_t>(m), 1);
+  for (int i = 0; i < m; ++i) {
+    prod_ready[static_cast<size_t>(i)] =
+        std::max(1, mm.UnitOf(mm.TypeOf(insns[static_cast<size_t>(i)].pn, Phase::kSched1),
+                              mm.AttrModeOf(insns[static_cast<size_t>(i)].pn))
+                        .ready);
+  }
   std::vector<int> min_true_cons(static_cast<size_t>(m), -1);
+  std::vector<int> min_true_cost(static_cast<size_t>(m), 1);
   std::vector<int> min_any_cons(static_cast<size_t>(m), -1);
+  std::vector<int> min_any_cost(static_cast<size_t>(m), 1);
   for (int c = 0; c < m; ++c) {
+    const bool is_ctrl = (insns[static_cast<size_t>(c)].kind == Insn::Kind::kJump ||
+                          insns[static_cast<size_t>(c)].kind == Insn::Kind::kCall);
     for (const Link& lk : dg.log_links[static_cast<size_t>(c)]) {
       if (lk.target < 0 || lk.target >= c) continue;
-      if (min_any_cons[static_cast<size_t>(lk.target)] < 0) {
+      const int lk_cost =
+          (lk.kind == DepKind::kTrue) ? prod_ready[static_cast<size_t>(lk.target)] : 1;
+      if (!is_ctrl && min_any_cons[static_cast<size_t>(lk.target)] < 0) {
         min_any_cons[static_cast<size_t>(lk.target)] = c;
+        min_any_cost[static_cast<size_t>(lk.target)] = lk_cost;
       }
-      if (lk.kind == DepKind::kTrue && min_true_cons[static_cast<size_t>(lk.target)] < 0) {
+      if (!is_ctrl && lk.kind == DepKind::kTrue &&
+          min_true_cons[static_cast<size_t>(lk.target)] < 0) {
         min_true_cons[static_cast<size_t>(lk.target)] = c;
+        min_true_cost[static_cast<size_t>(lk.target)] = lk_cost;
       }
     }
   }
   int emitted = 0;
   auto emit = [&](int consumer, int target_pos) {
     if (emitted >= max_hoists || target_pos < 0 || target_pos >= consumer || consumer >= m) return;
+    if (insns[static_cast<size_t>(consumer)].kind == Insn::Kind::kJump ||
+        insns[static_cast<size_t>(consumer)].kind == Insn::Kind::kCall) {
+      return;
+    }
     std::vector<bool> in_closure(static_cast<size_t>(m), false);
     in_closure[static_cast<size_t>(consumer)] = true;
     for (int u = consumer; u > target_pos; --u) {
@@ -7359,12 +7846,23 @@ void CollectSunkConsumerHoistGuidance(absl::Span<const Insn> insns, const DepGra
       ++emitted;
     }
   };
-  for (int p = 0; p < m && emitted < max_hoists; ++p) {
+  struct CandidateProducer {
+    int p = -1;
+    int sp = -1;
+    int c_p = -1;
+    int link_cost = 1;
+    int g_min = -1;
+    int min_c_g = -1;
+  };
+  std::vector<CandidateProducer> cands;
+  for (int p = 0; p < m; ++p) {
     const int sp = sched_pos[static_cast<size_t>(p)];
     if (sp < 0) continue;
-    const int c_p = min_true_cons[static_cast<size_t>(p)] >= 0
-                        ? min_true_cons[static_cast<size_t>(p)]
-                        : min_any_cons[static_cast<size_t>(p)];
+    const bool has_true = min_true_cons[static_cast<size_t>(p)] >= 0;
+    const int c_p =
+        has_true ? min_true_cons[static_cast<size_t>(p)] : min_any_cons[static_cast<size_t>(p)];
+    const int link_cost =
+        has_true ? min_true_cost[static_cast<size_t>(p)] : min_any_cost[static_cast<size_t>(p)];
     if (c_p < 0) continue;
     int g_min = -1;
     int min_c_g = -1;
@@ -7378,11 +7876,41 @@ void CollectSunkConsumerHoistGuidance(absl::Span<const Insn> insns, const DepGra
       }
     }
     if (g_min < 0) continue;
-    if (min_c_g >= 0 && c_p > min_c_g) {
-      emit(c_p, min_c_g);
-      if (g_min > p && g_min < min_c_g) emit(c_p, g_min);
-    } else if (c_p > g_min) {
-      emit(c_p, g_min);
+    cands.push_back(CandidateProducer{
+        .p = p,
+        .sp = sp,
+        .c_p = c_p,
+        .link_cost = link_cost,
+        .g_min = g_min,
+        .min_c_g = min_c_g,
+    });
+  }
+  std::stable_sort(cands.begin(), cands.end(),
+                   [](const CandidateProducer& a, const CandidateProducer& b) {
+                     const bool a_lat = (a.sp > a.p && a.link_cost > 1);
+                     const bool b_lat = (b.sp > b.p && b.link_cost > 1);
+                     if (a_lat != b_lat) return a_lat;
+                     const int a_pull = std::max(0, a.sp - a.p);
+                     const int b_pull = std::max(0, b.sp - b.p);
+                     if (a_pull != b_pull) return a_pull > b_pull;
+                     return a.p < b.p;
+                   });
+  for (const CandidateProducer& cand : cands) {
+    if (emitted >= max_hoists) break;
+    if (cand.sp > cand.p && cand.link_cost > 1) {
+      const int min_pos = std::max(cand.p + 1, cand.g_min);
+      for (int delta : {-1, 0, -2, 1}) {
+        const int lat_pos = cand.p + cand.link_cost + delta;
+        if (lat_pos >= min_pos && lat_pos < cand.c_p) {
+          emit(cand.c_p, lat_pos);
+        }
+      }
+    }
+    if (cand.min_c_g >= 0 && cand.c_p > cand.min_c_g) {
+      emit(cand.c_p, cand.min_c_g);
+      if (cand.g_min > cand.p && cand.g_min < cand.min_c_g) emit(cand.c_p, cand.g_min);
+    } else if (cand.c_p > cand.g_min) {
+      emit(cand.c_p, cand.g_min);
     }
   }
 }
@@ -7871,6 +8399,294 @@ bool CollectConflictDrivenSched1InversionOrders(
   return found_target;
 }
 
+struct ScoredHoist {
+  GuidanceScore gs;
+  int s1_diffs = 0;
+  int first_diff = 0;
+  int discovery_idx = 0;
+  std::vector<int> ord;
+  std::optional<std::vector<int>> mapped_s1;
+  GuidanceScore mapped_gs;
+};
+
+// Mirrors `sched.c:636-669` (`memrefs_conflict_p`), `sched.c:852`
+// (`anti_dependence`), `reload1.c:2480-2960` (`eliminate_regs`), and
+// `config/mips/mips.h:1734-1750` (`ELIMINABLE_REGS` / `CAN_ELIMINATE`):
+// before `reload` (`Phase::kSched1`), distinct frame bases (`argp` = 0,
+// `$fp` = 30, `$sp` = 29) alias in `memrefs_conflict_p`, whereas after
+// `eliminate_regs` rewrites eliminable bases to a shared target base at
+// disjoint constant offsets, `Phase::kSched2` dissolves that anti-dependence
+// edge and can sink a low-priority store `s` past a cross-frame-base load `u`.
+// Generates pre-`sched1` hoist seeds placing `s` (and its non-cross-frame-base
+// predecessors) ahead of preceding cross-frame-base loads `u < s`.
+void CollectEliminatedFrameBaseStoreHoists(absl::Span<const Insn> insns, const DepGraph& dg,
+                                           const RegFacts& facts, const MachineModel& mm,
+                                           int max_hoists,
+                                           absl::btree_set<std::vector<int>>* seen_orders,
+                                           std::vector<std::vector<int>>* out_hoists) {
+  const int m = static_cast<int>(insns.size());
+  if (m <= 2 || max_hoists <= 0) {
+    return;
+  }
+  auto extract_frame_base_kind = [](const RtlExpr& mem, bool is_load) -> int {
+    if (mem.op != RtlOp::kMem || mem.flags.volatil || (is_load && mem.flags.unchanging) ||
+        mem.children.empty()) {
+      return 0;
+    }
+    const RtlExpr& addr = mem.children[0];
+    const RtlExpr* base = nullptr;
+    if (addr.op == RtlOp::kReg) {
+      base = &addr;
+    } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+               addr.children[0].op == RtlOp::kReg && addr.children[1].IsConstInt()) {
+      base = &addr.children[0];
+    }
+    if (base == nullptr) {
+      return 0;
+    }
+    if (base->IsArgPointerReg()) {
+      return 1;
+    }
+    if (base->RegNo() == kMipsFramePointerRegno) {
+      return 2;
+    }
+    if (base->RegNo() == kMipsStackPointerRegno) {
+      return 3;
+    }
+    return 0;
+  };
+  auto is_cross_frame_load_to_store_anti = [&](int u, int v) -> bool {
+    if (u < 0 || v <= u || v >= m) {
+      return false;
+    }
+    if (insns[static_cast<size_t>(u)].kind != Insn::Kind::kInsn ||
+        insns[static_cast<size_t>(v)].kind != Insn::Kind::kInsn) {
+      return false;
+    }
+    const RtlExpr* su = SingleSetOf(insns[static_cast<size_t>(u)].pn.pattern);
+    const RtlExpr* sv = SingleSetOf(insns[static_cast<size_t>(v)].pn.pattern);
+    if (su == nullptr || sv == nullptr || su->SetDest().op != RtlOp::kReg ||
+        su->SetDest().IsArgPointerReg()) {
+      return false;
+    }
+    const int bu = extract_frame_base_kind(su->SetSrc(), /*is_load=*/true);
+    const int bv = extract_frame_base_kind(sv->SetDest(), /*is_load=*/false);
+    // `config/mips/mips.h:1734-1750` (`ELIMINABLE_REGS` / `CAN_ELIMINATE`):
+    // when `frame_pointer_needed`, only `argp -> $fp` eliminates (`{1, 2}`);
+    // otherwise `argp`, `$fp`, and `$sp` all unify on `$sp` (`{1, 2, 3}`).
+    const bool pair_eliminates = facts.frame_pointer_needed
+                                     ? ((bu == 1 && bv == 2) || (bu == 2 && bv == 1))
+                                     : (bu != 0 && bv != 0 && bu != bv);
+    if (!pair_eliminates) {
+      return false;
+    }
+    const int ru = su->SetDest().RegNo();
+    const int ru_nr =
+        (ru < kMipsFirstPseudoRegister) ? std::max(1, mm.HardRegNRegs(ru, su->SetDest().mode)) : 1;
+    for (int w = 0; w < ru_nr; ++w) {
+      if (insns[static_cast<size_t>(v)].pn.pattern.ContainsReg(ru + w)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  int emitted = 0;
+  for (int s = 1; s < m && emitted < max_hoists; ++s) {
+    if (insns[static_cast<size_t>(s)].kind != Insn::Kind::kInsn) {
+      continue;
+    }
+    const RtlExpr* ss = SingleSetOf(insns[static_cast<size_t>(s)].pn.pattern);
+    if (ss == nullptr || extract_frame_base_kind(ss->SetDest(), /*is_load=*/false) == 0) {
+      continue;
+    }
+    std::vector<int> cross_loads;
+    for (const Link& lk : dg.log_links[static_cast<size_t>(s)]) {
+      if (lk.kind == DepKind::kAnti && lk.target >= 0 && lk.target < s &&
+          is_cross_frame_load_to_store_anti(lk.target, s)) {
+        cross_loads.push_back(lk.target);
+      }
+    }
+    if (cross_loads.empty()) {
+      continue;
+    }
+    std::sort(cross_loads.begin(), cross_loads.end(), std::greater<int>());
+    cross_loads.erase(std::unique(cross_loads.begin(), cross_loads.end()), cross_loads.end());
+    for (int target_pos : cross_loads) {
+      if (emitted >= max_hoists) {
+        break;
+      }
+      bool crossed_ctrl = false;
+      for (int k = target_pos; k < s; ++k) {
+        if (insns[static_cast<size_t>(k)].kind == Insn::Kind::kCall ||
+            insns[static_cast<size_t>(k)].kind == Insn::Kind::kJump) {
+          crossed_ctrl = true;
+          break;
+        }
+      }
+      if (crossed_ctrl) {
+        break;
+      }
+      std::vector<bool> in_closure(static_cast<size_t>(m), false);
+      in_closure[static_cast<size_t>(s)] = true;
+      for (int u = s; u > target_pos; --u) {
+        if (!in_closure[static_cast<size_t>(u)]) {
+          continue;
+        }
+        for (const Link& lk : dg.log_links[static_cast<size_t>(u)]) {
+          if (lk.target < target_pos || lk.target >= u) {
+            continue;
+          }
+          if (u == s && lk.kind == DepKind::kAnti &&
+              is_cross_frame_load_to_store_anti(lk.target, s)) {
+            continue;
+          }
+          in_closure[static_cast<size_t>(lk.target)] = true;
+        }
+      }
+      if (in_closure[static_cast<size_t>(target_pos)]) {
+        continue;
+      }
+      std::vector<int> hoist_in;
+      hoist_in.reserve(static_cast<size_t>(m));
+      for (int u = 0; u < target_pos; ++u) {
+        hoist_in.push_back(u);
+      }
+      for (int u = target_pos; u <= s; ++u) {
+        if (in_closure[static_cast<size_t>(u)]) {
+          hoist_in.push_back(u);
+        }
+      }
+      for (int u = target_pos; u <= s; ++u) {
+        if (!in_closure[static_cast<size_t>(u)]) {
+          hoist_in.push_back(u);
+        }
+      }
+      for (int u = s + 1; u < m; ++u) {
+        hoist_in.push_back(u);
+      }
+      if (seen_orders->insert(hoist_in).second) {
+        out_hoists->push_back(std::move(hoist_in));
+        ++emitted;
+      }
+    }
+  }
+}
+
+std::vector<ScoredHoist> EvaluateAndSortSunkConsumerHoists(
+    absl::Span<const Insn> insns, const DepGraph& target_graph, const ScheduleResult& base_res,
+    bool base_valid, const RegFacts& facts, const MachineModel& mm,
+    const absl::btree_set<int>& live_at_end, absl::Span<const std::pair<int, int>> must_precede,
+    absl::btree_set<std::vector<int>>* seen_orders,
+    std::vector<std::pair<GuidanceScore, std::vector<int>>>* scored_conflict, bool* solved_must,
+    int* base_s1_diffs_out, int* base_first_diff_out) {
+  const int n = static_cast<int>(insns.size());
+  std::vector<std::vector<int>> hoist_raw;
+  CollectSunkConsumerHoistGuidance(insns, target_graph, mm, base_res, /*max_hoists=*/8, seen_orders,
+                                   &hoist_raw);
+  const size_t sunk_hoist_count = hoist_raw.size();
+  CollectEliminatedFrameBaseStoreHoists(insns, target_graph, facts, mm, /*max_hoists=*/8,
+                                        seen_orders, &hoist_raw);
+  int base_s1_diffs = 0;
+  int base_first_diff = n;
+  if (base_valid && !hoist_raw.empty()) {
+    for (int k = 0; k < n; ++k) {
+      if (base_res.order[static_cast<size_t>(k)] != k) {
+        if (base_first_diff == n) base_first_diff = k;
+        ++base_s1_diffs;
+      }
+    }
+  }
+  *base_s1_diffs_out = base_s1_diffs;
+  *base_first_diff_out = base_first_diff;
+
+  std::vector<ScoredHoist> scored_hoists;
+  scored_hoists.reserve(hoist_raw.size());
+  const bool init_solved_must = *solved_must;
+  const int max_evals = init_solved_must ? 2 : 8;
+  int sunk_eval_count = 0;
+  int elim_eval_count = 0;
+  for (int hi = 0; hi < static_cast<int>(hoist_raw.size()); ++hi) {
+    const bool is_elim_hoist = static_cast<size_t>(hi) >= sunk_hoist_count;
+    if (!is_elim_hoist && sunk_eval_count >= max_evals) {
+      continue;
+    }
+    if (is_elim_hoist && elim_eval_count >= max_evals) {
+      break;
+    }
+    std::vector<int>& h_ord = hoist_raw[static_cast<size_t>(hi)];
+    const GuidanceScore h_gs = ScoreGuidanceOrder(h_ord, must_precede);
+    if (init_solved_must && h_gs.must_viol > 0) {
+      continue;
+    }
+    if (is_elim_hoist) {
+      ++elim_eval_count;
+    } else {
+      ++sunk_eval_count;
+    }
+    std::vector<Insn> h_insns;
+    h_insns.reserve(static_cast<size_t>(n));
+    for (int k = 0; k < n; ++k) {
+      Insn copy = insns[static_cast<size_t>(h_ord[static_cast<size_t>(k)])];
+      copy.luid = k;
+      h_insns.push_back(std::move(copy));
+    }
+    const DepGraph h_dg = Analyze(h_insns, facts, mm, Phase::kSched1);
+    const ScheduleResult h_res = Schedule(h_insns, h_dg, facts, mm, Phase::kSched1, live_at_end);
+    int h_s1_diffs = n;
+    int h_first_diff = 0;
+    std::optional<std::vector<int>> mapped_s1;
+    GuidanceScore mapped_gs;
+    if (static_cast<int>(h_res.order.size()) == n) {
+      h_s1_diffs = 0;
+      h_first_diff = n;
+      std::vector<int> mapped_h(static_cast<size_t>(n));
+      for (int k = 0; k < n; ++k) {
+        if (h_res.order[static_cast<size_t>(k)] != k) {
+          if (h_first_diff == n) h_first_diff = k;
+          ++h_s1_diffs;
+        }
+        mapped_h[static_cast<size_t>(k)] =
+            h_ord[static_cast<size_t>(h_res.order[static_cast<size_t>(k)])];
+      }
+      if (seen_orders->insert(mapped_h).second) {
+        mapped_gs = ScoreGuidanceOrder(mapped_h, must_precede);
+        mapped_s1 = mapped_h;
+        if (!must_precede.empty() && mapped_gs.must_viol == 0) {
+          *solved_must = true;
+          scored_conflict->emplace_back(mapped_gs, std::move(mapped_h));
+        }
+      }
+    }
+    scored_hoists.push_back(ScoredHoist{
+        .gs = h_gs,
+        .s1_diffs = h_s1_diffs,
+        .first_diff = h_first_diff,
+        .discovery_idx = hi,
+        .ord = std::move(h_ord),
+        .mapped_s1 = std::move(mapped_s1),
+        .mapped_gs = mapped_gs,
+    });
+  }
+  std::stable_sort(scored_hoists.begin(), scored_hoists.end(),
+                   [base_s1_diffs, base_first_diff](const ScoredHoist& a, const ScoredHoist& b) {
+                     if (a.gs.must_viol != b.gs.must_viol) return a.gs.must_viol < b.gs.must_viol;
+                     const bool a_exact = (a.s1_diffs == 0);
+                     const bool b_exact = (b.s1_diffs == 0);
+                     if (a_exact != b_exact) return a_exact;
+                     const bool a_adv = (a.first_diff > base_first_diff);
+                     const bool b_adv = (b.first_diff > base_first_diff);
+                     if (a_adv != b_adv) return a_adv;
+                     const bool a_red = (a.s1_diffs < base_s1_diffs);
+                     const bool b_red = (b.s1_diffs < base_s1_diffs);
+                     if (a_red != b_red) return a_red;
+                     if (a.first_diff != b.first_diff) return a.first_diff > b.first_diff;
+                     if (a.s1_diffs != b.s1_diffs) return a.s1_diffs < b.s1_diffs;
+                     return a.discovery_idx < b.discovery_idx;
+                   });
+  return scored_hoists;
+}
+
 std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
     absl::Span<const Insn> insns, const RegFacts& facts, const MachineModel& mm,
     const absl::btree_set<int>& live_at_end, int max_orders,
@@ -8085,85 +8901,11 @@ std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
   }
   run_tie_bfs(dag_edges, base_res, identity_rank, /*max_visits=*/12);
 
-  std::vector<std::vector<int>> hoist_raw;
-  if (!solved_must) {
-    CollectSunkConsumerHoistGuidance(insns, target_graph, base_res, /*max_hoists=*/6, &seen_orders,
-                                     &hoist_raw);
-  }
   int base_s1_diffs = 0;
   int base_first_diff = n;
-  if (base_valid && !hoist_raw.empty()) {
-    for (int k = 0; k < n; ++k) {
-      if (base_res.order[static_cast<size_t>(k)] != k) {
-        if (base_first_diff == n) base_first_diff = k;
-        ++base_s1_diffs;
-      }
-    }
-  }
-  struct ScoredHoist {
-    GuidanceScore gs;
-    int s1_diffs = 0;
-    int first_diff = 0;
-    int discovery_idx = 0;
-    std::vector<int> ord;
-  };
-  std::vector<ScoredHoist> scored_hoists;
-  scored_hoists.reserve(hoist_raw.size());
-  for (int hi = 0; hi < static_cast<int>(hoist_raw.size()); ++hi) {
-    std::vector<int>& h_ord = hoist_raw[static_cast<size_t>(hi)];
-    std::vector<Insn> h_insns;
-    h_insns.reserve(static_cast<size_t>(n));
-    for (int k = 0; k < n; ++k) {
-      Insn copy = insns[static_cast<size_t>(h_ord[static_cast<size_t>(k)])];
-      copy.luid = k;
-      h_insns.push_back(std::move(copy));
-    }
-    const DepGraph h_dg = Analyze(h_insns, facts, mm, Phase::kSched1);
-    const ScheduleResult h_res = Schedule(h_insns, h_dg, facts, mm, Phase::kSched1, live_at_end);
-    int h_s1_diffs = n;
-    int h_first_diff = 0;
-    if (static_cast<int>(h_res.order.size()) == n) {
-      h_s1_diffs = 0;
-      h_first_diff = n;
-      std::vector<int> mapped_h(static_cast<size_t>(n));
-      for (int k = 0; k < n; ++k) {
-        if (h_res.order[static_cast<size_t>(k)] != k) {
-          if (h_first_diff == n) h_first_diff = k;
-          ++h_s1_diffs;
-        }
-        mapped_h[static_cast<size_t>(k)] =
-            h_ord[static_cast<size_t>(h_res.order[static_cast<size_t>(k)])];
-      }
-      if (seen_orders.insert(mapped_h).second) {
-        const GuidanceScore msc = ScoreGuidanceOrder(mapped_h, must_precede);
-        if (!must_precede.empty() && msc.must_viol == 0) solved_must = true;
-        scored_conflict.emplace_back(msc, std::move(mapped_h));
-      }
-    }
-    scored_hoists.push_back(ScoredHoist{
-        .gs = ScoreGuidanceOrder(h_ord, must_precede),
-        .s1_diffs = h_s1_diffs,
-        .first_diff = h_first_diff,
-        .discovery_idx = hi,
-        .ord = std::move(h_ord),
-    });
-  }
-  std::stable_sort(scored_hoists.begin(), scored_hoists.end(),
-                   [base_s1_diffs, base_first_diff](const ScoredHoist& a, const ScoredHoist& b) {
-                     if (a.gs.must_viol != b.gs.must_viol) return a.gs.must_viol < b.gs.must_viol;
-                     const bool a_exact = (a.s1_diffs == 0);
-                     const bool b_exact = (b.s1_diffs == 0);
-                     if (a_exact != b_exact) return a_exact;
-                     const bool a_adv = (a.first_diff > base_first_diff);
-                     const bool b_adv = (b.first_diff > base_first_diff);
-                     if (a_adv != b_adv) return a_adv;
-                     const bool a_red = (a.s1_diffs < base_s1_diffs);
-                     const bool b_red = (b.s1_diffs < base_s1_diffs);
-                     if (a_red != b_red) return a_red;
-                     if (a.first_diff != b.first_diff) return a.first_diff > b.first_diff;
-                     if (a.s1_diffs != b.s1_diffs) return a.s1_diffs < b.s1_diffs;
-                     return a.discovery_idx < b.discovery_idx;
-                   });
+  const std::vector<ScoredHoist> scored_hoists = EvaluateAndSortSunkConsumerHoists(
+      insns, target_graph, base_res, base_valid, facts, mm, live_at_end, must_precede, &seen_orders,
+      &scored_conflict, &solved_must, &base_s1_diffs, &base_first_diff);
 
   auto cmp_by_viol = [](const auto& a, const auto& b) {
     return a.first.must_viol < b.first.must_viol;
@@ -8194,20 +8936,44 @@ std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
   for (size_t i = 0; i < priority_resolved.size() && i < 2; ++i) {
     push_unique(priority_resolved[i]);
   }
+  const int bfs_reserve = std::min<int>(3, static_cast<int>(scored_bfs.size()));
+  const int pre_bfs_cap = std::max<int>(5, max_orders - bfs_reserve);
   // 2. Zero-violation canonical `.combine` (`consumer_clustered`, DFS, ASAP,
   //    crit) seeds so un-sunk expression orders are never starved by local flips.
   for (const auto& [sc, ord] : scored_seeds) {
     if (sc.must_viol == 0) push_unique(ord);
   }
-  for (size_t i = 2; i < priority_resolved.size(); ++i) {
+  for (size_t i = 2; i < priority_resolved.size() && static_cast<int>(out.size()) < pre_bfs_cap;
+       ++i) {
     push_unique(priority_resolved[i]);
   }
   for (const auto& [sc, ord] : scored_conflict) {
+    if (static_cast<int>(out.size()) >= pre_bfs_cap) break;
     if (sc.must_viol == 0) push_unique(ord);
   }
-  // 3. Exact zero-violation `kSched1` fixed-point hoists.
+  // 3. Top zero-violation `kSched1`-achievable images (`mapped_s1`) and exact
+  //    `kSched1` fixed points (`s1_diffs == 0`) from sunk-consumer hoists
+  //    (`sched.c:1425-1498, 2578-2608`), after canonical seeds and bounded by
+  //    `pre_bfs_cap` so equal-priority tie-flip BFS (`bfs_reserve`) is never
+  //    starved.
+  const bool has_must_precede = !must_precede.empty();
+  const int early_mapped_cap = has_must_precede ? 3 : 1;
+  int early_mapped_hoists = 0;
   for (const ScoredHoist& sh : scored_hoists) {
-    if (sh.gs.must_viol == 0 && sh.s1_diffs == 0) push_unique(sh.ord);
+    if (early_mapped_hoists >= early_mapped_cap || static_cast<int>(out.size()) >= pre_bfs_cap) {
+      break;
+    }
+    if (sh.mapped_s1.has_value() && sh.mapped_gs.must_viol == 0) {
+      const size_t before = out.size();
+      push_unique(*sh.mapped_s1);
+      if (out.size() > before) ++early_mapped_hoists;
+    }
+    if (early_mapped_hoists < early_mapped_cap && static_cast<int>(out.size()) < pre_bfs_cap &&
+        sh.gs.must_viol == 0 && sh.s1_diffs == 0) {
+      const size_t before = out.size();
+      push_unique(sh.ord);
+      if (out.size() > before) ++early_mapped_hoists;
+    }
   }
   // 4. Ranked non-zero conflict climbs & canonical seeds (leaving room for
   //    local tie-flip BFS and sunk-consumer hoists).
@@ -8223,24 +8989,23 @@ std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
   }
   std::stable_sort(ranked_main.begin(), ranked_main.end(),
                    [](const auto& a, const auto& b) { return a.first < b.first; });
-  if (!ranked_main.empty()) {
+  if (!ranked_main.empty() && static_cast<int>(out.size()) < pre_bfs_cap) {
     push_unique(ranked_main[0].second);
   }
-  int early_hoists = 0;
-  if (!solved_must) {
-    for (const ScoredHoist& sh : scored_hoists) {
-      if (early_hoists >= 2) break;
-      if (sh.gs.must_viol == 0 &&
-          (sh.first_diff > base_first_diff || sh.s1_diffs < base_s1_diffs)) {
-        const size_t before = out.size();
-        push_unique(sh.ord);
-        if (out.size() > before) ++early_hoists;
-      }
+  const int early_raw_cap = has_must_precede ? 2 : 0;
+  constexpr int kMaxRawNonExactHoists = 4;
+  int raw_non_exact_hoists = 0;
+  for (const ScoredHoist& sh : scored_hoists) {
+    if (raw_non_exact_hoists >= early_raw_cap || static_cast<int>(out.size()) >= pre_bfs_cap) break;
+    if (sh.gs.must_viol == 0 && sh.s1_diffs > 0 &&
+        (sh.first_diff > base_first_diff || sh.s1_diffs < base_s1_diffs)) {
+      const size_t before = out.size();
+      push_unique(sh.ord);
+      if (out.size() > before) ++raw_non_exact_hoists;
     }
   }
-  const int hoist_reserve =
-      std::min<int>(2, std::max<int>(0, static_cast<int>(scored_hoists.size()) - early_hoists));
-  const int bfs_reserve = std::min<int>(4, static_cast<int>(scored_bfs.size()));
+  const int hoist_reserve = std::min<int>(
+      2, std::max<int>(0, static_cast<int>(scored_hoists.size()) - raw_non_exact_hoists));
   const int main_cap = std::max<int>(1, max_orders - bfs_reserve - hoist_reserve);
   for (const auto& [_, ord] : ranked_main) {
     if (static_cast<int>(out.size()) >= main_cap) break;
@@ -8251,9 +9016,24 @@ std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
     if (static_cast<int>(out.size()) >= bfs_cap) break;
     push_unique(ord);
   }
+  int trailing_mapped_hoists = 0;
   for (const ScoredHoist& sh : scored_hoists) {
     if (static_cast<int>(out.size()) >= max_orders) break;
-    push_unique(sh.ord);
+    if (sh.mapped_s1.has_value() && (!solved_must || sh.mapped_gs.must_viol == 0) &&
+        (has_must_precede || trailing_mapped_hoists < 1)) {
+      const size_t before = out.size();
+      push_unique(*sh.mapped_s1);
+      if (out.size() > before) ++trailing_mapped_hoists;
+    }
+    if (static_cast<int>(out.size()) >= max_orders) break;
+    if (solved_must && sh.gs.must_viol > 0) continue;
+    if (sh.s1_diffs == 0) {
+      push_unique(sh.ord);
+    } else if (raw_non_exact_hoists < kMaxRawNonExactHoists) {
+      const size_t before = out.size();
+      push_unique(sh.ord);
+      if (out.size() > before) ++raw_non_exact_hoists;
+    }
   }
   return out;
 }
@@ -8607,14 +9387,15 @@ bool TryExpandUnpairedNoConflictRetvalForSched1(absl::Span<const Insn> block, co
                        (src.children[1].int_val == 16 || src.children[1].int_val == 24)) {
               word1_idx = k;
               word1_src = src.children[0].RegNo();
+            } else if (src.op == RtlOp::kMem && src.mode == RtlMachineMode::kSi &&
+                       !src.flags.volatil) {
+              word1_idx = k;
             } else if ((src.op == RtlOp::kZeroExtend && src.mode == RtlMachineMode::kSi &&
                         src.children.size() == 1 &&
                         (src.children[0].op == RtlOp::kReg ||
                          (src.children[0].op == RtlOp::kMem && !src.children[0].flags.volatil)) &&
                         (src.children[0].mode == RtlMachineMode::kQi ||
                          src.children[0].mode == RtlMachineMode::kHi)) ||
-                       (src.op == RtlOp::kMem && src.mode == RtlMachineMode::kSi &&
-                        !src.flags.volatil) ||
                        (src.op == RtlOp::kAnd && src.mode == RtlMachineMode::kSi &&
                         src.children.size() == 2 && src.children[0].op == RtlOp::kReg &&
                         src.children[0].mode == RtlMachineMode::kSi &&
@@ -8651,15 +9432,20 @@ bool TryExpandUnpairedNoConflictRetvalForSched1(absl::Span<const Insn> block, co
       const bool is_reclobber =
           kpn.pattern.op == RtlOp::kClobber && kpn.pattern.children.size() == 1 &&
           kpn.pattern.children[0].op == RtlOp::kReg && kpn.pattern.children[0].RegNo() == target_r;
-      if (word1_idx >= 0 && word0_idx >= 0 &&
-          (is_reclobber || (kset != nullptr && kset->SetSrc().ContainsReg(target_r)))) {
+      if (is_reclobber || (word1_idx >= 0 && word0_idx >= 0 && kset != nullptr &&
+                           kset->SetSrc().ContainsReg(target_r))) {
         break;
       }
     }
+    // Mirrors `optabs.c:2485-2526` (`emit_no_conflict_block`) + `cse.c` /
+    // `combine.c`: inside an explicit `(clobber (reg:DI target_r))
+    // (REG_LIBCALL)` block, `sign_extend:DI` of a `QI`/`HI` subword may reuse
+    // CSE-split `SImode` registers (or stack-spill reloads) for `word1`
+    // (`(ashiftrt s_hi 16|24)`) and `word0` (`(ashiftrt s_hi 31)`), so
+    // `word0_src` need not equal `word1_src`.
     const bool disjoint_src_ok =
         !include_disjoint_extends || word0_is_zero ||
-        (!word1_is_zero_extend_only &&
-         (word1_src < 0 || word0_src == word1_src || word0_is_hoisted_reg));
+        (!word1_is_zero_extend_only && (word1_src < 0 || word0_src >= 0 || word0_is_hoisted_reg));
     if (!has_retval && word1_idx >= 0 && word0_idx >= 0 && disjoint_src_ok) {
       insertions.emplace_back(std::max(word1_idx, word0_idx) + 1, target_r);
     }
@@ -9032,8 +9818,342 @@ std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
   return order;
 }
 
-bool IsAchievable(absl::Span<const Insn> block, const RegFacts& facts, const MachineModel& mm,
-                  Phase phase, const absl::btree_set<int>& live_at_end) {
+namespace {
+
+uint64_t MixHash64(uint64_t h, uint64_t v) {
+  h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+  return h;
+}
+
+void HashRtlExpr(const RtlExpr& e, uint64_t* h) {
+  *h = MixHash64(*h, static_cast<uint64_t>(e.op));
+  *h = MixHash64(*h, static_cast<uint64_t>(e.mode));
+  *h = MixHash64(*h, static_cast<uint64_t>(e.int_val));
+  *h = MixHash64(*h, static_cast<uint64_t>(e.int_val_high));
+  const uint64_t fl = (e.flags.volatil ? 1ULL : 0ULL) | (e.flags.unchanging ? 2ULL : 0ULL) |
+                      (e.flags.in_struct ? 4ULL : 0ULL) | (e.flags.integrated ? 8ULL : 0ULL) |
+                      (e.flags.frame_related ? 16ULL : 0ULL);
+  *h = MixHash64(*h, fl);
+  for (unsigned char c : e.str_val) {
+    *h = MixHash64(*h, c);
+  }
+  for (unsigned char c : e.raw_mode) {
+    *h = MixHash64(*h, c);
+  }
+  *h = MixHash64(*h, e.children.size());
+  for (const RtlExpr& ch : e.children) {
+    HashRtlExpr(ch, h);
+  }
+}
+
+void HashPatternAndNotes(const RtlPatternAndNotes& pn, uint64_t* h) {
+  HashRtlExpr(pn.pattern, h);
+  *h = MixHash64(*h, pn.reg_notes.size());
+  for (const RtlRegNote& n : pn.reg_notes) {
+    *h = MixHash64(*h, static_cast<uint64_t>(n.kind));
+    *h = MixHash64(*h, static_cast<uint64_t>(n.list_op));
+    HashRtlExpr(n.datum, h);
+  }
+  *h = MixHash64(*h, pn.call_fusage.size());
+  for (const RtlExpr& fu : pn.call_fusage) {
+    HashRtlExpr(fu, h);
+  }
+  *h = MixHash64(*h,
+                 (pn.has_explicit_call_fusage ? 1ULL : 0ULL) | (pn.bracketed_notes ? 2ULL : 0ULL));
+}
+
+bool SamePrefixFlowLink(const Insn::PrefixFlowLink& a, const Insn::PrefixFlowLink& b) {
+  return a.prefix_idx == b.prefix_idx && a.def_reg == b.def_reg && a.pn == b.pn;
+}
+
+bool SameSchedInsn(const Insn& a, const Insn& b) {
+  if (a.luid != b.luid || a.kind != b.kind || a.is_const_call != b.is_const_call ||
+      a.setjmp_follows != b.setjmp_follows ||
+      a.created_by_sched1_split != b.created_by_sched1_split ||
+      a.leading_loop_notes != b.leading_loop_notes ||
+      a.prefix_flow_links.size() != b.prefix_flow_links.size() || a.pn != b.pn) {
+    return false;
+  }
+  for (size_t i = 0; i < a.prefix_flow_links.size(); ++i) {
+    if (!SamePrefixFlowLink(a.prefix_flow_links[i], b.prefix_flow_links[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct IsAchievableFactsKey {
+  Phase phase = Phase::kSched1;
+  MipsCpu cpu = MipsCpu::kR3000;
+  int mips_isa = 1;
+  bool target_64bit = false;
+  bool target_float64 = false;
+  bool frame_pointer_needed = false;
+  bool disable_pending_flush_cap = false;
+  int max_reg_num = kMipsFirstPseudoRegister;
+  std::vector<int> live_at_end;
+  std::vector<std::pair<int, int>> reg_n_sets;
+  std::vector<int> reg_crosses_call;
+  std::vector<std::pair<int, RtlExpr>> reg_known_value;
+  std::vector<int> reg_known_equiv_p;
+
+  bool operator==(const IsAchievableFactsKey& o) const {
+    return phase == o.phase && cpu == o.cpu && mips_isa == o.mips_isa &&
+           target_64bit == o.target_64bit && target_float64 == o.target_float64 &&
+           frame_pointer_needed == o.frame_pointer_needed &&
+           disable_pending_flush_cap == o.disable_pending_flush_cap &&
+           max_reg_num == o.max_reg_num && live_at_end == o.live_at_end &&
+           reg_n_sets == o.reg_n_sets && reg_crosses_call == o.reg_crosses_call &&
+           reg_known_equiv_p == o.reg_known_equiv_p && reg_known_value == o.reg_known_value;
+  }
+};
+
+IsAchievableFactsKey BuildIsAchievableFactsKey(absl::Span<const Insn> block, const RegFacts& facts,
+                                               const MachineModel& mm, Phase phase,
+                                               const absl::btree_set<int>& live_at_end,
+                                               bool disable_pending_flush_cap, uint64_t* hash_out) {
+  IsAchievableFactsKey key;
+  key.phase = phase;
+  key.cpu = mm.Cpu();
+  key.mips_isa = mm.MipsIsa();
+  key.target_64bit = mm.Target64Bit();
+  key.target_float64 = mm.TargetFloat64();
+  key.frame_pointer_needed = facts.frame_pointer_needed;
+  key.disable_pending_flush_cap = disable_pending_flush_cap;
+  // `ListScheduler::InitTailPinningAndPriorities` (`sched.c:3293-3377`) sets
+  // `insn_priority_[tail] = kTailPriority - facts.max_reg_num`, and
+  // `DepAnalyzer`/`ListScheduler` size register bitsets to
+  // `std::max(kMipsFirstPseudoRegister, facts.max_reg_num)`.
+  key.max_reg_num = std::max(kMipsFirstPseudoRegister, facts.max_reg_num);
+
+  std::vector<int> relevant_regs;
+  relevant_regs.reserve(kMipsFirstPseudoRegister + block.size() * 3);
+  for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+    relevant_regs.push_back(r);
+  }
+  auto visit_regs = [&](const RtlExpr& e, std::vector<int>* out_vec) {
+    e.Visit([&](const RtlExpr& n) {
+      if (n.op == RtlOp::kReg) {
+        const int r = n.IsArgPointerReg() ? detail::kMipsArgPointerRegno : n.RegNo();
+        if (r >= 0) {
+          out_vec->push_back(r);
+        }
+      }
+    });
+  };
+  for (const Insn& insn : block) {
+    visit_regs(insn.pn.pattern, &relevant_regs);
+    for (const RtlRegNote& n : insn.pn.reg_notes) {
+      visit_regs(n.datum, &relevant_regs);
+    }
+    for (const RtlExpr& fu : insn.pn.call_fusage) {
+      visit_regs(fu, &relevant_regs);
+    }
+    for (const Insn::PrefixFlowLink& pl : insn.prefix_flow_links) {
+      if (pl.def_reg >= 0) {
+        relevant_regs.push_back(pl.def_reg);
+      }
+      visit_regs(pl.pn.pattern, &relevant_regs);
+    }
+  }
+  std::sort(relevant_regs.begin(), relevant_regs.end());
+  relevant_regs.erase(std::unique(relevant_regs.begin(), relevant_regs.end()), relevant_regs.end());
+
+  if (!facts.reg_known_value.empty()) {
+    absl::btree_set<int> seen(relevant_regs.begin(), relevant_regs.end());
+    std::vector<int> worklist = relevant_regs;
+    std::vector<int> discovered;
+    while (!worklist.empty()) {
+      const int r = worklist.back();
+      worklist.pop_back();
+      if (r <= facts.max_reg_num) {
+        if (const auto it = facts.reg_known_value.find(r); it != facts.reg_known_value.end()) {
+          discovered.clear();
+          visit_regs(it->second, &discovered);
+          for (int nr : discovered) {
+            if (seen.insert(nr).second) {
+              relevant_regs.push_back(nr);
+              worklist.push_back(nr);
+            }
+          }
+        }
+      }
+    }
+    if (seen.size() != relevant_regs.size() ||
+        !std::is_sorted(relevant_regs.begin(), relevant_regs.end())) {
+      relevant_regs.assign(seen.begin(), seen.end());
+    }
+  }
+  for (int r : relevant_regs) {
+    if (!live_at_end.empty() && live_at_end.contains(r)) {
+      key.live_at_end.push_back(r);
+    }
+    if (const auto it = facts.reg_n_sets.find(r); it != facts.reg_n_sets.end() && it->second > 0) {
+      // `BirthingInsnP` checks `reg_n_sets == 1` (`sched.c:2492`);
+      // `TryExpandUnpairedNoConflictRetvalForSched1` adds `+1` (`0 -> 1`, `1 -> 2`).
+      key.reg_n_sets.emplace_back(r, std::min(it->second, 2));
+    }
+    if (!facts.reg_n_calls_crossed.empty()) {
+      if (const auto it = facts.reg_n_calls_crossed.find(r);
+          it != facts.reg_n_calls_crossed.end() && it->second > 0) {
+        key.reg_crosses_call.push_back(r);
+      }
+    }
+    if (!facts.reg_known_value.empty() && r <= facts.max_reg_num) {
+      if (const auto it = facts.reg_known_value.find(r); it != facts.reg_known_value.end()) {
+        key.reg_known_value.emplace_back(r, it->second);
+      }
+    }
+    if (!facts.reg_known_equiv_p.empty() && facts.reg_known_equiv_p.contains(r)) {
+      key.reg_known_equiv_p.push_back(r);
+    }
+  }
+
+  uint64_t h = 0xcbf29ce484222325ULL;
+  h = MixHash64(h, static_cast<uint64_t>(key.phase));
+  h = MixHash64(h, static_cast<uint64_t>(key.cpu));
+  h = MixHash64(h, static_cast<uint64_t>(key.mips_isa));
+  h = MixHash64(h, (key.target_64bit ? 1ULL : 0ULL) | (key.target_float64 ? 2ULL : 0ULL) |
+                       (key.frame_pointer_needed ? 4ULL : 0ULL) |
+                       (key.disable_pending_flush_cap ? 8ULL : 0ULL));
+  h = MixHash64(h, static_cast<uint64_t>(key.max_reg_num));
+  h = MixHash64(h, block.size());
+  for (const Insn& insn : block) {
+    HashPatternAndNotes(insn.pn, &h);
+    h = MixHash64(h, static_cast<uint64_t>(insn.luid));
+    h = MixHash64(h, static_cast<uint64_t>(insn.kind));
+    h = MixHash64(h, (insn.is_const_call ? 1ULL : 0ULL) | (insn.setjmp_follows ? 2ULL : 0ULL) |
+                         (insn.created_by_sched1_split ? 4ULL : 0ULL));
+    for (RtlLoopNoteKind lk : insn.leading_loop_notes) {
+      h = MixHash64(h, static_cast<uint64_t>(lk));
+    }
+    h = MixHash64(h, insn.prefix_flow_links.size());
+    for (const Insn::PrefixFlowLink& pl : insn.prefix_flow_links) {
+      h = MixHash64(h, static_cast<uint64_t>(pl.prefix_idx));
+      h = MixHash64(h, static_cast<uint64_t>(pl.def_reg));
+      HashPatternAndNotes(pl.pn, &h);
+    }
+  }
+  h = MixHash64(h, key.live_at_end.size());
+  for (int r : key.live_at_end) {
+    h = MixHash64(h, static_cast<uint64_t>(r));
+  }
+  for (const auto& [r, v] : key.reg_n_sets) {
+    h = MixHash64(h, (static_cast<uint64_t>(r) << 32) ^ static_cast<uint32_t>(v));
+  }
+  for (int r : key.reg_crosses_call) {
+    h = MixHash64(h, static_cast<uint64_t>(r) ^ 0x33cc33ccULL);
+  }
+  for (const auto& [r, expr] : key.reg_known_value) {
+    h = MixHash64(h, static_cast<uint64_t>(r));
+    HashRtlExpr(expr, &h);
+  }
+  for (int r : key.reg_known_equiv_p) {
+    h = MixHash64(h, static_cast<uint64_t>(r) ^ 0x55aa55aaULL);
+  }
+  *hash_out = h;
+  return key;
+}
+
+template <typename ValueT, bool kRequireSecondHit = false>
+struct ExactBlockMemoCache {
+  static constexpr size_t kNumSets = 1024;
+  static constexpr size_t kWays = 4;
+  static constexpr size_t kAdmissionSlots = 4096;
+  struct Entry {
+    bool valid = false;
+    uint64_t hash = 0;
+    ValueT value{};
+    IsAchievableFactsKey facts;
+    std::vector<Insn> block;
+  };
+  struct Set {
+    std::array<Entry, kWays> ways{};
+    size_t next_evict = 0;
+  };
+  std::array<Set, kNumSets> sets{};
+  std::array<uint64_t, kAdmissionSlots> seen_hashes{};
+
+  const ValueT* Lookup(uint64_t hash, absl::Span<const Insn> block,
+                       const IsAchievableFactsKey& facts) const {
+    const Set& s = sets[hash & (kNumSets - 1)];
+    for (const Entry& e : s.ways) {
+      if (!e.valid || e.hash != hash || e.block.size() != block.size() || !(e.facts == facts)) {
+        continue;
+      }
+      bool same = true;
+      for (size_t i = 0; i < block.size(); ++i) {
+        if (!SameSchedInsn(e.block[i], block[i])) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        return &e.value;
+      }
+    }
+    return nullptr;
+  }
+
+  void Insert(uint64_t hash, absl::Span<const Insn> block, IsAchievableFactsKey facts,
+              ValueT value) {
+    if constexpr (kRequireSecondHit) {
+      // Deterministic 2-hit admission avoids deep-copying large `Insn` ASTs
+      // into the memo table on one-off blocks that never repeat.
+      const uint64_t tag = (hash == 0) ? 1ULL : hash;
+      uint64_t& slot = seen_hashes[hash & (kAdmissionSlots - 1)];
+      if (slot != tag) {
+        slot = tag;
+        return;
+      }
+    }
+    Set& s = sets[hash & (kNumSets - 1)];
+    Entry* target = nullptr;
+    for (Entry& e : s.ways) {
+      if (!e.valid) {
+        target = &e;
+        break;
+      }
+    }
+    if (target == nullptr) {
+      target = &s.ways[s.next_evict];
+      s.next_evict = (s.next_evict + 1) & (kWays - 1);
+    }
+    target->valid = true;
+    target->hash = hash;
+    target->value = std::move(value);
+    target->facts = std::move(facts);
+    target->block.assign(block.begin(), block.end());
+  }
+
+  void Clear() {
+    for (Set& s : sets) {
+      for (Entry& e : s.ways) {
+        e.valid = false;
+        e.facts = {};
+        e.block.clear();
+        e.value = {};
+      }
+      s.next_evict = 0;
+    }
+    seen_hashes.fill(0);
+  }
+};
+
+ExactBlockMemoCache<bool, /*kRequireSecondHit=*/false>& ThreadLocalIsAchievableCache() {
+  thread_local ExactBlockMemoCache<bool, /*kRequireSecondHit=*/false> cache;
+  return cache;
+}
+
+ExactBlockMemoCache<detail::ForcedReplayResult, /*kRequireSecondHit=*/true>&
+ThreadLocalForcedReplayCache() {
+  thread_local ExactBlockMemoCache<detail::ForcedReplayResult, /*kRequireSecondHit=*/true> cache;
+  return cache;
+}
+
+bool ComputeIsAchievableUncached(absl::Span<const Insn> block, const RegFacts& facts,
+                                 const MachineModel& mm, Phase phase,
+                                 const absl::btree_set<int>& live_at_end) {
   auto check_expanded = [&](const std::vector<Insn>& expanded, const RegFacts& expanded_facts,
                             const std::vector<int>& exp_to_orig) -> bool {
     auto is_expanded_invertible = [&](absl::Span<const Insn> cand) -> bool {
@@ -9148,6 +10268,61 @@ bool IsAchievable(absl::Span<const Insn> block, const RegFacts& facts, const Mac
   return false;
 }
 
+}  // namespace
+
+void ClearIsAchievableCache() {
+  ThreadLocalIsAchievableCache().Clear();
+  ThreadLocalForcedReplayCache().Clear();
+}
+
+namespace detail {
+
+ForcedReplayResult AnalyzeAndRunForcedReplayCached(absl::Span<const Insn> block,
+                                                   const RegFacts& facts, const MachineModel& mm,
+                                                   Phase phase,
+                                                   const absl::btree_set<int>& live_at_end,
+                                                   bool disable_pending_flush_cap) {
+  auto compute = [&]() -> ForcedReplayResult {
+    const DepGraph g = disable_pending_flush_cap
+                           ? AnalyzeWithoutPendingListFlushCap(block, facts, mm, phase)
+                           : Analyze(block, facts, mm, phase);
+    return RunForcedReplay(block, g, facts, mm, phase, live_at_end,
+                           /*continue_on_conflict=*/false);
+  };
+  if (block.size() <= 4) {
+    return compute();
+  }
+  uint64_t hash = 0;
+  IsAchievableFactsKey facts_key = BuildIsAchievableFactsKey(block, facts, mm, phase, live_at_end,
+                                                             disable_pending_flush_cap, &hash);
+  auto& cache = ThreadLocalForcedReplayCache();
+  if (const ForcedReplayResult* hit = cache.Lookup(hash, block, facts_key); hit != nullptr) {
+    return *hit;
+  }
+  ForcedReplayResult res = compute();
+  cache.Insert(hash, block, std::move(facts_key), res);
+  return res;
+}
+
+}  // namespace detail
+
+bool IsAchievable(absl::Span<const Insn> block, const RegFacts& facts, const MachineModel& mm,
+                  Phase phase, const absl::btree_set<int>& live_at_end) {
+  if (block.size() <= 4) {
+    return ComputeIsAchievableUncached(block, facts, mm, phase, live_at_end);
+  }
+  uint64_t hash = 0;
+  IsAchievableFactsKey facts_key = BuildIsAchievableFactsKey(
+      block, facts, mm, phase, live_at_end, /*disable_pending_flush_cap=*/false, &hash);
+  auto& cache = ThreadLocalIsAchievableCache();
+  if (const bool* hit = cache.Lookup(hash, block, facts_key); hit != nullptr) {
+    return *hit;
+  }
+  const bool result = ComputeIsAchievableUncached(block, facts, mm, phase, live_at_end);
+  cache.Insert(hash, block, std::move(facts_key), result);
+  return result;
+}
+
 namespace {
 
 Insn::Kind ClassifyModelInsnKind(const RtlExpr& pat) {
@@ -9193,6 +10368,7 @@ ParsedSchedRegion ParseBlockForSchedModelImpl(
       (pre_parsed != nullptr && pre_parsed->size() == blk.instructions.size());
   std::vector<RawEntry> entries;
   entries.reserve(blk.instructions.size());
+  std::vector<LibcallScopeEntry> open_libcall_is_const_call;
   for (size_t i = 0; i < blk.instructions.size(); ++i) {
     RawEntry e;
     e.orig_idx = i;
@@ -9230,6 +10406,7 @@ ParsedSchedRegion ParseBlockForSchedModelImpl(
       e.insn.pn.call_fusage = blk.rtl_insns[i].call_fusage;
     }
     e.insn.kind = ClassifyModelInsnKind(e.insn.pn.pattern);
+    UpdateConstCallAndLibcallStack(&e.insn, &open_libcall_is_const_call);
     entries.push_back(std::move(e));
   }
 

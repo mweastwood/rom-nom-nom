@@ -36,6 +36,22 @@ void ApplyStage0VolatileBaseChoices(RtlControlFlowGraph* cfg, const CompilationP
                                     const StageAssignments& assignments,
                                     std::vector<ChoicePoint>* out_choices);
 
+// Stage 0 `.12.dbr` (post-`final.c`) `REG_LIBCALL`/`REG_RETVAL` note
+// attribution choices (`optabs.c`, `calls.c`): emits per-block `ChoicePoint`s
+// (`alt = 0` preserving the fast-path default) for `REG_LIBCALL`/`REG_RETVAL`
+// notes around compiler `__*` libcalls.
+void ApplyStage0FinalNoteChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                 const StageAssignments& assignments,
+                                 std::vector<ChoicePoint>* out_choices);
+
+// Stage 2 per-block `emit_no_conflict_block` `REG_NO_CONFLICT` note choices
+// (`optabs.c:2485-2526`, `local-alloc.c:2282-2312`; prefix `0x53320800 << 32`).
+// Owned uniformly at Stage 2 (after Stage 1 `reorg` delay-slot unpacking has
+// restored delay-slot-stolen `(subreg:SI (reg:DI dh) 0)` writes).
+void ApplyStage2NoConflictNotesChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                       const StageAssignments& assignments,
+                                       std::vector<ChoicePoint>* out_choices);
+
 // Stage 2 `.10.jump2` (post-`dbr`/post-`jump2`) acyclic global-to-global RMW
 // `birthing_insn_p` split factored choice generator (`flow.c:2506-2515`,
 // `global.c:950-1120`, `sched.c:2469-2501`): for each remaining acyclic

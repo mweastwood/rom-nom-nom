@@ -33,6 +33,8 @@
 #include "lifter/invert_relax_delay_slots.h"
 #include "lifter/invert_reload.h"
 #include "lifter/invert_schedule_block.h"
+#include "lifter/invert_simplify_rtx.h"
+#include "lifter/invert_subst.h"
 #include "lifter/invert_update_equiv_regs.h"
 #include "lifter/pass00_final_and_gas.h"
 #include "lifter/pass01_dbr_schedule.h"
@@ -41,6 +43,7 @@
 #include "lifter/pass04_greg_reload.h"
 #include "lifter/pass05_lreg_local_alloc.h"
 #include "lifter/pass06_sched1_pre_alloc.h"
+#include "lifter/pass07_combine.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
 #include "lifter/stage0_test_utils.h"
 
@@ -216,6 +219,23 @@ class ProductionCumulativeInverseProvider final : public SubfunctionInverseProvi
     absl::StatusOr<RtlControlFlowGraph> res = lifter::InvertUpdateEquivRegs(lreg_cfg_x, profile);
     return res.ok() ? *res : RtlControlFlowGraph{};
   }
+
+  std::string InvertSimplifyRtx(std::string_view simplified_rtx_x) const override {
+    return lifter::InvertSimplifyRtx(simplified_rtx_x);
+  }
+
+  SubstInverseSpec InvertSubst(std::string_view subst_rtx_x) const override {
+    return lifter::InvertSubst(subst_rtx_x);
+  }
+
+  RtlControlFlowGraph InvertTryCombine(const RtlControlFlowGraph& combine_cfg_x) const override {
+    return lifter::InvertPass07Combine(combine_cfg_x);
+  }
+
+  RtlControlFlowGraph InvertTryCombine(const RtlControlFlowGraph& combine_cfg_x,
+                                       const CompilationProfile& profile) const override {
+    return lifter::InvertPass07Combine(combine_cfg_x, profile);
+  }
 };
 
 struct SuffixBisectionResult {
@@ -224,14 +244,14 @@ struct SuffixBisectionResult {
 };
 
 // Invoked ONLY on suffix failure to pinpoint the earliest diverging stage
-// across `kDbr`, `kJump2`, `kSched2`, `kGreg`, `kLreg`, `kSched`, `kCombine`
-// without paying O(S^2) replay cost on passing corpus cases.
+// across `kDbr`, `kJump2`, `kSched2`, `kGreg`, `kLreg`, `kSched`, `kCombine`,
+// `kFlow` without paying O(S^2) replay cost on passing corpus cases.
 SuffixBisectionResult BisectCumulativeSuffixFailure(const RightInverseVerifier& verifier,
                                                     const Stage0FunctionInput& input_x,
                                                     const CumulativeLiftChain& chain) {
-  constexpr std::array<RtlPassKind, 7> kOrderedPasses = {
+  constexpr std::array<RtlPassKind, 8> kOrderedPasses = {
       RtlPassKind::kDbr,  RtlPassKind::kJump2, RtlPassKind::kSched2,  RtlPassKind::kGreg,
-      RtlPassKind::kLreg, RtlPassKind::kSched, RtlPassKind::kCombine,
+      RtlPassKind::kLreg, RtlPassKind::kSched, RtlPassKind::kCombine, RtlPassKind::kFlow,
   };
   SuffixBisectionResult out;
   for (RtlPassKind pass : kOrderedPasses) {
@@ -283,13 +303,12 @@ ProductionCumulativeInverseProvider* CumulativePipelineTest::provider = nullptr;
 RightInverseVerifier* CumulativePipelineTest::verifier = nullptr;
 
 TEST_F(CumulativePipelineTest, LiftCumulativeChainRejectsEmptyInput) {
-  const CumulativeLiftChain chain =
-      LiftCumulativeChain(Stage0FunctionInput{}, RtlPassKind::kCombine);
+  const CumulativeLiftChain chain = LiftCumulativeChain(Stage0FunctionInput{}, RtlPassKind::kFlow);
   EXPECT_FALSE(chain.Ok());
   EXPECT_EQ(chain.failure_stage, "Pass00 (kDbr)");
 }
 
-TEST_F(CumulativePipelineTest, CorruptedPass06AndIntermediateStagesPinpointedByBisection) {
+TEST_F(CumulativePipelineTest, CorruptedPass07AndIntermediateStagesPinpointedByBisection) {
   constexpr std::string_view kSrc = R"(
 int cumulative_bisect_probe(int a, int b) {
   int x = (a + b) ^ 0x5a;
@@ -309,27 +328,47 @@ int cumulative_bisect_probe(int a, int b) {
   ASSERT_FALSE(trace.stage0_input.machine_words.empty());
 
   const CumulativeLiftChain clean_chain =
-      LiftCumulativeChain(trace.stage0_input, RtlPassKind::kCombine);
+      LiftCumulativeChain(trace.stage0_input, RtlPassKind::kFlow);
   ASSERT_TRUE(clean_chain.Ok()) << clean_chain.failure_stage;
   ASSERT_TRUE(clean_chain.stages.contains(RtlPassKind::kCombine));
+  ASSERT_TRUE(clean_chain.stages.contains(RtlPassKind::kFlow));
 
   const RightInverseResult clean_res = verifier->VerifySuffixRightInverse(
-      RtlPassKind::kCombine, trace.stage0_input, clean_chain.stages.at(RtlPassKind::kCombine));
+      RtlPassKind::kFlow, trace.stage0_input, clean_chain.stages.at(RtlPassKind::kFlow));
   ASSERT_TRUE(clean_res.matches) << clean_res.diff_detail;
 
-  // Negative 1: Corrupt ONLY `kCombine` (`p6`); `VerifySuffixRightInverse` must
-  // reject it and `BisectCumulativeSuffixFailure` must pinpoint `kCombine`.
+  // Negative 1: Corrupt ONLY `kFlow` (`p7`); `VerifySuffixRightInverse(kFlow)`
+  // must reject it and `BisectCumulativeSuffixFailure` must pinpoint `kFlow`
+  // (after confirming `kDbr .. kCombine` all still match).
   {
     CumulativeLiftChain corrupted = clean_chain;
-    RtlControlFlowGraph& p6 = corrupted.stages.at(RtlPassKind::kCombine);
-    ASSERT_FALSE(p6.rpo_blocks.empty());
-    ASSERT_FALSE(p6.rpo_blocks[0].instructions.empty());
-    p6.rpo_blocks[0].instructions[0] = "(set (reg:SI 72) (const_int 12345))";
-    p6.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RtlControlFlowGraph& p7 = corrupted.stages.at(RtlPassKind::kFlow);
+    ASSERT_FALSE(p7.rpo_blocks.empty());
+    ASSERT_FALSE(p7.rpo_blocks[0].instructions.empty());
+    p7.rpo_blocks[0].instructions[0] = "(set (reg:SI 72) (const_int 12345))";
+    p7.rpo_blocks[0].SyncRtlInsnsFromInstructions();
 
     const RightInverseResult bad_res =
-        verifier->VerifySuffixRightInverse(RtlPassKind::kCombine, trace.stage0_input, p6);
+        verifier->VerifySuffixRightInverse(RtlPassKind::kFlow, trace.stage0_input, p7);
     EXPECT_FALSE(bad_res.matches);
+
+    const SuffixBisectionResult bisect =
+        BisectCumulativeSuffixFailure(*verifier, trace.stage0_input, corrupted);
+    ASSERT_TRUE(bisect.first_failing_pass.has_value()) << bisect.diagnostic;
+    EXPECT_EQ(*bisect.first_failing_pass, RtlPassKind::kFlow) << bisect.diagnostic;
+  }
+
+  // Negative 2: Corrupt BOTH `kCombine` (`p6`) and `kFlow` (`p7`); bisection
+  // must pinpoint `kCombine` ahead of `kFlow`.
+  {
+    CumulativeLiftChain corrupted = clean_chain;
+    for (RtlPassKind pass : {RtlPassKind::kCombine, RtlPassKind::kFlow}) {
+      RtlControlFlowGraph& cfg = corrupted.stages.at(pass);
+      ASSERT_FALSE(cfg.rpo_blocks.empty());
+      ASSERT_FALSE(cfg.rpo_blocks[0].instructions.empty());
+      cfg.rpo_blocks[0].instructions[0] = "(set (reg:SI 72) (const_int 12345))";
+      cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    }
 
     const SuffixBisectionResult bisect =
         BisectCumulativeSuffixFailure(*verifier, trace.stage0_input, corrupted);
@@ -337,11 +376,11 @@ int cumulative_bisect_probe(int a, int b) {
     EXPECT_EQ(*bisect.first_failing_pass, RtlPassKind::kCombine) << bisect.diagnostic;
   }
 
-  // Negative 2: Corrupt BOTH `kGreg` (Stage 3) and `kCombine` (Stage 6);
-  // bisection must report the earliest diverging stage (`kGreg`).
+  // Negative 3: Corrupt `kGreg` (Stage 3), `kCombine` (Stage 6), and `kFlow`
+  // (Stage 7); bisection must report the earliest diverging stage (`kGreg`).
   {
     CumulativeLiftChain corrupted = clean_chain;
-    for (RtlPassKind pass : {RtlPassKind::kGreg, RtlPassKind::kCombine}) {
+    for (RtlPassKind pass : {RtlPassKind::kGreg, RtlPassKind::kCombine, RtlPassKind::kFlow}) {
       RtlControlFlowGraph& cfg = corrupted.stages.at(pass);
       ASSERT_FALSE(cfg.rpo_blocks.empty());
       ASSERT_FALSE(cfg.rpo_blocks[0].instructions.empty());
@@ -359,7 +398,7 @@ int cumulative_bisect_probe(int a, int b) {
 class CumulativePipelineCorpusTest : public CumulativePipelineTest,
                                      public ::testing::WithParamInterface<RoundTripTestCase> {};
 
-TEST_P(CumulativePipelineCorpusTest, Stage0To6RelocatableAndLinkedRomPipeline) {
+TEST_P(CumulativePipelineCorpusTest, Stage0To7RelocatableAndLinkedRomPipeline) {
   const RoundTripTestCase& tc = GetParam();
   const absl::StatusOr<const FunctionCompilationTrace*> cached_trace =
       gcc_harness::GetCachedSharedCorpusTrace(tc.test_name);
@@ -371,8 +410,8 @@ TEST_P(CumulativePipelineCorpusTest, Stage0To6RelocatableAndLinkedRomPipeline) {
   verify_hooks->ApplyCompilationProfile(trace.stage0_input.profile);
   regclass_init();
 
-  // 1. Relocatable `.o` chain lifted ONCE in O(S).
-  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kCombine);
+  // 1. Relocatable `.o` chain lifted ONCE in O(S) through Stage 7 (`kFlow`).
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kFlow);
   ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain failed at " << chain.failure_stage << " for "
                           << tc.test_name;
 
@@ -388,6 +427,7 @@ TEST_P(CumulativePipelineCorpusTest, Stage0To6RelocatableAndLinkedRomPipeline) {
   const RtlControlFlowGraph& p4 = chain.stages.at(RtlPassKind::kLreg);
   const RtlControlFlowGraph& p5 = chain.stages.at(RtlPassKind::kSched);
   const RtlControlFlowGraph& p6 = chain.stages.at(RtlPassKind::kCombine);
+  const RtlControlFlowGraph& p7 = chain.stages.at(RtlPassKind::kFlow);
 
   // 2. O(1) per-stage fresh right-inverse checks on each active stage (matching
   //    `VerifySuffixRightInverse`'s exact active-stage gating).
@@ -457,15 +497,21 @@ TEST_P(CumulativePipelineCorpusTest, Stage0To6RelocatableAndLinkedRomPipeline) {
     EXPECT_TRUE(res.matches) << "Stage 6 (kSched) mismatch for " << tc.test_name << ":\n"
                              << res.diff_detail;
   }
+  if (opt_enabled) {
+    reset_for_stage("cum_stage7_combine");
+    const RightInverseResult res = verifier->VerifyCombineStageRightInverse(p6, p7);
+    EXPECT_TRUE(res.matches) << "Stage 7 (kCombine) mismatch for " << tc.test_name << ":\n"
+                             << res.diff_detail;
+  }
 
-  // 3. Single O(S) deepest-stage cumulative suffix check (Stages 6..0 -> `.o`),
+  // 3. Single O(S) deepest-stage cumulative suffix check (Stages 7..0 -> `.o`),
   //    with failure-only intermediate suffix bisection diagnostics.
   const RightInverseResult suffix_res =
-      verifier->VerifySuffixRightInverse(RtlPassKind::kCombine, trace.stage0_input, p6);
+      verifier->VerifySuffixRightInverse(RtlPassKind::kFlow, trace.stage0_input, p7);
   if (!suffix_res.matches) {
     const SuffixBisectionResult bisect =
         BisectCumulativeSuffixFailure(*verifier, trace.stage0_input, chain);
-    ADD_FAILURE() << "Stage 0..6 relocatable suffix mismatch for " << tc.test_name << ":\n"
+    ADD_FAILURE() << "Stage 0..7 relocatable suffix mismatch for " << tc.test_name << ":\n"
                   << suffix_res.diff_detail << "\nBisection:\n"
                   << bisect.diagnostic;
   }
@@ -474,17 +520,16 @@ TEST_P(CumulativePipelineCorpusTest, Stage0To6RelocatableAndLinkedRomPipeline) {
   //    or exact Stage 0 equivalence guard on non-distinct cases.
   const Stage0FunctionInput linked_stage0 = BakeLinkedRomStage0Input(trace.stage0_input);
   if (HasDistinctLinkedRomRepresentation(trace.stage0_input, linked_stage0)) {
-    const CumulativeLiftChain linked_chain =
-        LiftCumulativeChain(linked_stage0, RtlPassKind::kCombine);
+    const CumulativeLiftChain linked_chain = LiftCumulativeChain(linked_stage0, RtlPassKind::kFlow);
     ASSERT_TRUE(linked_chain.Ok()) << "Linked-ROM LiftCumulativeChain failed at "
                                    << linked_chain.failure_stage << " for " << tc.test_name;
-    const RtlControlFlowGraph& linked_p6 = linked_chain.stages.at(RtlPassKind::kCombine);
+    const RtlControlFlowGraph& linked_p7 = linked_chain.stages.at(RtlPassKind::kFlow);
     const RightInverseResult linked_suffix_res =
-        verifier->VerifySuffixRightInverse(RtlPassKind::kCombine, linked_stage0, linked_p6);
+        verifier->VerifySuffixRightInverse(RtlPassKind::kFlow, linked_stage0, linked_p7);
     if (!linked_suffix_res.matches) {
       const SuffixBisectionResult bisect =
           BisectCumulativeSuffixFailure(*verifier, linked_stage0, linked_chain);
-      ADD_FAILURE() << "Stage 0..6 linked-ROM suffix mismatch for " << tc.test_name << ":\n"
+      ADD_FAILURE() << "Stage 0..7 linked-ROM suffix mismatch for " << tc.test_name << ":\n"
                     << linked_suffix_res.diff_detail << "\nBisection:\n"
                     << bisect.diagnostic;
     }

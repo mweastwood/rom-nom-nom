@@ -257,11 +257,16 @@ TEST(RtlLivenessTest, PostReloadSubregMultiwordHardRegOverwriteDoesNotReadOldSub
   cfg.pass = RtlPassKind::kSched2;
   cfg.rpo_blocks.resize(1);
   cfg.rpo_blocks[0].id = 0;
-  // Post-reload `zero_extendsidi2` / `extendsidi2` write `(subreg:SI (reg:DI 8 t0) 0)`
-  // and `(subreg:SI (reg:DI 8 t0) 1)`, completely overwriting hard registers `$8` and
-  // `$9` without reading their prior values.
-  cfg.rpo_blocks[0].AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 0) (const_int 0))");
-  cfg.rpo_blocks[0].AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 4 a0))");
+  // Post-reload `zero_extendsidi2` / `extendsidi2` (`expr.c:967-985`,
+  // `optabs.c:2485-2525`) emit `REG_NO_CONFLICT` on `(subreg:SI (reg:DI 8 t0) 0)`
+  // and `(subreg:SI (reg:DI 8 t0) 1)`, completely overwriting hard registers `$8`
+  // and `$9` without reading their prior values.
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (subreg:SI (reg:DI 8 t0) 0) (const_int 0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 4 a0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
   cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (subreg:SI (reg:DI 8 t0) 1))");
   cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
 
@@ -1566,6 +1571,479 @@ TEST(RtlLivenessTest, PreParsedInputAndSkipFormattingMatchStringParsedPath) {
       EXPECT_EQ(out_valid[b][i], 1u);
       EXPECT_EQ(out_blocks[b][i].ToGccPrintRtlString(), str_cfg.rpo_blocks[b].instructions[i]);
     }
+  }
+}
+
+TEST(RtlLivenessTest,
+     PreSched2PartialOverwriteWideRegDeadAndStrictSubregLibcallPreservePositiveAndNegative) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. `flow.c:2506-2515` (`mark_used_regs`) + `sched.c:3764` (`attach_deaths`,
+  //    skipped when `reload_completed != 0`): under `reload_completed`, a 1-word
+  //    `SET` overwriting word 0 (`r`) of a dying 2-word `DI` input retains full
+  //    `(REG_DEAD (reg:DI r))` at both `-O1` and `-O2`, whereas overwriting
+  //    word 1 (`r + 1`) retains `(REG_DEAD (reg:DI r))` only when `!runs_sched2`
+  //    (`-O1`) and NOT under `runs_sched2` (`-O2`).
+  auto make_partial_overwrite_cfg = [](bool overwrite_word1) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DI 8 t0) (reg:DI 4 a0))");
+    if (overwrite_word1) {
+      cfg.rpo_blocks[0].AddPatternOnly(
+          "(set (reg:SI 9 t1) (plus:SI (subreg:SI (reg:DI 8 t0) 0) (const_int 1)))");
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 9 t1))");
+    } else {
+      cfg.rpo_blocks[0].AddPatternOnly(
+          "(set (reg:SI 8 t0) (plus:SI (subreg:SI (reg:DI 8 t0) 1) (const_int 1)))");
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+    }
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph w0_o1 = make_partial_overwrite_cfg(/*overwrite_word1=*/false);
+    ReconstructRtlLiveness(&w0_o1, o1_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(w0_o1.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << w0_o1.FormatSummary();
+
+    RtlControlFlowGraph w0_o2 = make_partial_overwrite_cfg(/*overwrite_word1=*/false);
+    ReconstructRtlLiveness(&w0_o2, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(w0_o2.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << w0_o2.FormatSummary();
+
+    RtlControlFlowGraph w1_o1 = make_partial_overwrite_cfg(/*overwrite_word1=*/true);
+    ReconstructRtlLiveness(&w1_o1, o1_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(w1_o1.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << w1_o1.FormatSummary();
+
+    RtlControlFlowGraph w1_o2 = make_partial_overwrite_cfg(/*overwrite_word1=*/true);
+    ReconstructRtlLiveness(&w1_o2, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_EQ(w1_o2.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << w1_o2.FormatSummary();
+  }
+
+  // 2. `flow.c:2360-2375, 2560-2585` (`ComputeReloadLibcallClobberPreserveMask`
+  //    + strict-subword unwritten-sibling liveness at `-O1` `reload_completed`):
+  //    a coalesced `REG_NO_CONFLICT` `sign_extend:DI` sequence starting with
+  //    `(clobber (reg:DI 4 a0)) [REG_LIBCALL]` preserves `a0` across the
+  //    clobber and attaches `(REG_DEAD (reg:SI 4 a0))` on the `ashiftrt`
+  //    (positive), whereas a non-`REG_NO_CONFLICT` clobber kills `a0` (negative).
+  auto make_libcall_clobber_cfg = [](bool with_no_conflict) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 6 a2) (const_int 3)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(clobber (reg:DI 4 a0)) (insn_list:REG_LIBCALL (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly(with_no_conflict
+                                         ? "(set (subreg:SI (reg:DI 4 a0) 1) (reg:SI 4 a0)) "
+                                           "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))"
+                                         : "(set (subreg:SI (reg:DI 4 a0) 1) (const_int 0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        with_no_conflict
+            ? "(set (subreg:SI (reg:DI 4 a0) 0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+              "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))"
+            : "(set (subreg:SI (reg:DI 4 a0) 0) (const_int 0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:DI 4 a0) (reg:DI 4 a0)) "
+        "(insn_list:REG_RETVAL (expr_list:REG_EQUAL (sign_extend:DI (reg:SI 4 a0)) (nil)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = make_libcall_clobber_cfg(/*with_no_conflict=*/true);
+    ReconstructRtlLiveness(&pos, o1_prof, {.reload_completed = true, .update_reg_notes = true});
+    // `a0` must NOT get `REG_UNUSED` at `B0[0]` (preserved across libcall clobber).
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_UNUSED"), std::string::npos)
+        << pos.FormatSummary();
+    RtlControlFlowGraph pos_no_notes = make_libcall_clobber_cfg(/*with_no_conflict=*/true);
+    ReconstructRtlLiveness(&pos_no_notes, o1_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(pos.sideband.basic_block_live_at_start,
+              pos_no_notes.sideband.basic_block_live_at_start);
+
+    RtlControlFlowGraph neg = make_libcall_clobber_cfg(/*with_no_conflict=*/false);
+    ReconstructRtlLiveness(&neg, o1_prof, {.reload_completed = true, .update_reg_notes = true});
+    // Without `REG_NO_CONFLICT`, `(clobber (reg:DI 4 a0))` kills `a0`, so
+    // `B0[0]` receives `(REG_UNUSED (reg:SI 4 a0))`.
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0].find("REG_UNUSED (reg:SI 4 a0)"), std::string::npos)
+        << neg.FormatSummary();
+    RtlControlFlowGraph neg_no_notes = make_libcall_clobber_cfg(/*with_no_conflict=*/false);
+    ReconstructRtlLiveness(&neg_no_notes, o1_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(neg.sideband.basic_block_live_at_start,
+              neg_no_notes.sideband.basic_block_live_at_start);
+  }
+
+  // 3. `flow.c:2560-2585` (`mark_used_regs` strict subword `SET`): under
+  //    `reload_completed && !runs_sched2` (`-O1`), `(set (subreg:SI (reg:DI 8 t0) 1)
+  //    (reg:SI 6 a2))` marks ONLY the unwritten sibling word `8 t0` live (even
+  //    when only word `9 t1` is read later, so `B0[0]` defining `8 t0` gets NO
+  //    `REG_UNUSED`, while `B0[1]` defining overwritten `9 t1` gets `REG_UNUSED`),
+  //    and liveness bitsets are identical for `update_reg_notes = true/false`;
+  //    under `runs_sched2` (`-O2`), unwritten sibling `8 t0` is NOT marked live
+  //    by the subword `SET`, so `B0[0]` receives `(REG_UNUSED (reg:SI 8 t0))`.
+  auto make_strict_subreg_cfg = []() {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 9 t1) (reg:SI 5 a1))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 6 a2))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 9 t1))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = make_strict_subreg_cfg();
+    ReconstructRtlLiveness(&pos, o1_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_UNUSED"), std::string::npos)
+        << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[1].find("REG_UNUSED (reg:SI 9 t1)"), std::string::npos)
+        << pos.FormatSummary();
+    RtlControlFlowGraph pos_no_notes = make_strict_subreg_cfg();
+    ReconstructRtlLiveness(&pos_no_notes, o1_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(pos.sideband.basic_block_live_at_start,
+              pos_no_notes.sideband.basic_block_live_at_start);
+
+    RtlControlFlowGraph neg = make_strict_subreg_cfg();
+    ReconstructRtlLiveness(&neg, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0].find("REG_UNUSED (reg:SI 8 t0)"), std::string::npos)
+        << neg.FormatSummary();
+    RtlControlFlowGraph neg_no_notes = make_strict_subreg_cfg();
+    ReconstructRtlLiveness(&neg_no_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(neg.sideband.basic_block_live_at_start,
+              neg_no_notes.sideband.basic_block_live_at_start);
+  }
+}
+
+TEST(RtlLivenessTest, PartialDiSubregAndCrossBankSfReloadPreserveLiveDiPairWords) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  // 1. Narrowing `(set (subreg:SI (reg:DI 6 a2) 0) ...)` preserves `$a2` liveness
+  //    when both words of `(6, 7)` are live and no `REG_NO_CONFLICT` is present
+  //    (positive), whereas adding `REG_NO_CONFLICT` kills word 0 normally (negative);
+  //    `update_reg_notes = false/true` remain liveness-invariant in both cases.
+  auto make_subreg_cfg = [&](bool with_no_conflict) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 6 a2) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 7 a3) (reg:SI 5 a1))");
+    cfg.rpo_blocks[0].AddPatternOnly(with_no_conflict
+                                         ? "(set (subreg:SI (reg:DI 6 a2) 0) (reg:SI 8 t0)) "
+                                           "(expr_list:REG_NO_CONFLICT (reg:SI 8 t0) (nil))"
+                                         : "(set (subreg:SI (reg:DI 6 a2) 0) (reg:SI 8 t0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 6 a2))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = make_subreg_cfg(/*with_no_conflict=*/false);
+    ReconstructRtlLiveness(&pos, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_UNUSED"), std::string::npos)
+        << pos.FormatSummary();
+    RtlControlFlowGraph pos_no_notes = make_subreg_cfg(/*with_no_conflict=*/false);
+    ReconstructRtlLiveness(&pos_no_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(pos.sideband.basic_block_live_at_start,
+              pos_no_notes.sideband.basic_block_live_at_start);
+
+    RtlControlFlowGraph neg = make_subreg_cfg(/*with_no_conflict=*/true);
+    ReconstructRtlLiveness(&neg, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0].find("REG_UNUSED (reg:SI 6 a2)"), std::string::npos)
+        << neg.FormatSummary();
+    RtlControlFlowGraph neg_no_notes = make_subreg_cfg(/*with_no_conflict=*/true);
+    ReconstructRtlLiveness(&neg_no_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(neg.sideband.basic_block_live_at_start,
+              neg_no_notes.sideband.basic_block_live_at_start);
+  }
+
+  // 2. Post-reload cross-bank `(set (reg:SF 6 a2) (reg:SF 32 $f0))` into a live
+  //    32-bit `DImode` GPR pair preserves `$a2` liveness (positive), whereas a
+  //    plain `SImode` destination kills `$a2` (negative), with `update_reg_notes`
+  //    parity across both.
+  auto make_cross_bank_cfg = [&](bool di_pair_consumer) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 6 a2) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 7 a3) (reg:SI 5 a1))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SF 6 a2) (reg:SF 32 $f0))");
+    if (di_pair_consumer) {
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 6 a2))");
+      cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:DI 2 v0))");
+    } else {
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 6 a2))");
+      cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    }
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = make_cross_bank_cfg(/*di_pair_consumer=*/true);
+    ReconstructRtlLiveness(&pos, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_UNUSED"), std::string::npos)
+        << pos.FormatSummary();
+    RtlControlFlowGraph pos_no_notes = make_cross_bank_cfg(/*di_pair_consumer=*/true);
+    ReconstructRtlLiveness(&pos_no_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(pos.sideband.basic_block_live_at_start,
+              pos_no_notes.sideband.basic_block_live_at_start);
+
+    RtlControlFlowGraph neg = make_cross_bank_cfg(/*di_pair_consumer=*/false);
+    ReconstructRtlLiveness(&neg, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0].find("REG_UNUSED (reg:SI 6 a2)"), std::string::npos)
+        << neg.FormatSummary();
+    RtlControlFlowGraph neg_no_notes = make_cross_bank_cfg(/*di_pair_consumer=*/false);
+    ReconstructRtlLiveness(&neg_no_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(neg.sideband.basic_block_live_at_start,
+              neg_no_notes.sideband.basic_block_live_at_start);
+  }
+
+  // 3. Cross-block entry `SUBREG` (`B0 -> B1`): the non-kill reset must run in
+  //    BOTH the fixed-point relaxation loop (`final_pass == false`) and
+  //    `final_pass == true`, independent of `update_reg_notes`, so B1's
+  //    `basic_block_live_at_start[1]` retains both words `(6, 7)` (positive)
+  //    and drops `6` when `REG_NO_CONFLICT` is present (negative).
+  auto make_cross_block_cfg = [&](bool with_no_conflict) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 6 a2) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 7 a3) (reg:SI 5 a1))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].AddPatternOnly(with_no_conflict
+                                         ? "(set (subreg:SI (reg:DI 6 a2) 0) (reg:SI 8 t0)) "
+                                           "(expr_list:REG_NO_CONFLICT (reg:SI 8 t0) (nil))"
+                                         : "(set (subreg:SI (reg:DI 6 a2) 0) (reg:SI 8 t0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 6 a2))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = make_cross_block_cfg(/*with_no_conflict=*/false);
+    ReconstructRtlLiveness(&pos, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    ASSERT_TRUE(pos.sideband.basic_block_live_at_start.contains(1));
+    EXPECT_TRUE(pos.sideband.basic_block_live_at_start.at(1).contains(6));
+    EXPECT_TRUE(pos.sideband.basic_block_live_at_start.at(1).contains(7));
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_UNUSED"), std::string::npos)
+        << pos.FormatSummary();
+    RtlControlFlowGraph pos_no_notes = make_cross_block_cfg(/*with_no_conflict=*/false);
+    ReconstructRtlLiveness(&pos_no_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(pos.sideband.basic_block_live_at_start,
+              pos_no_notes.sideband.basic_block_live_at_start);
+
+    RtlControlFlowGraph neg = make_cross_block_cfg(/*with_no_conflict=*/true);
+    ReconstructRtlLiveness(&neg, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    ASSERT_TRUE(neg.sideband.basic_block_live_at_start.contains(1));
+    EXPECT_FALSE(neg.sideband.basic_block_live_at_start.at(1).contains(6));
+    EXPECT_TRUE(neg.sideband.basic_block_live_at_start.at(1).contains(7));
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0].find("REG_UNUSED (reg:SI 6 a2)"), std::string::npos)
+        << neg.FormatSummary();
+    RtlControlFlowGraph neg_no_notes = make_cross_block_cfg(/*with_no_conflict=*/true);
+    ReconstructRtlLiveness(&neg_no_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = false});
+    EXPECT_EQ(neg.sideband.basic_block_live_at_start,
+              neg_no_notes.sideband.basic_block_live_at_start);
+  }
+
+  // 4. `SEQUENCE` delay-slot cross-bank `SFmode` output reload into a live
+  //    32-bit `DImode` GPR pair (`func_di_pairs` forwarded to sequence
+  //    `StepSingleInsnBackward` calls).
+  {
+    auto make_seq_cfg = [&](bool di_pair_consumer) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kDbr;
+      cfg.rpo_blocks.resize(2);
+      cfg.rpo_blocks[0].id = 0;
+      cfg.rpo_blocks[0].successors = {1};
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 6 a2) (reg:SI 4 a0))");
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 7 a3) (reg:SI 5 a1))");
+      cfg.rpo_blocks[0].AddPatternOnly(
+          "(sequence[ (jump_insn (set (pc) (label_ref L1))) "
+          "(insn (set (reg:SF 6 a2) (reg:SF 32 $f0))) ] )");
+      cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+      cfg.rpo_blocks[1].id = 1;
+      cfg.rpo_blocks[1].has_label = true;
+      cfg.rpo_blocks[1].predecessors = {0};
+      if (di_pair_consumer) {
+        cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 6 a2))");
+        cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:DI 2 v0))");
+      } else {
+        cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 6 a2))");
+        cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+      }
+      cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+      return cfg;
+    };
+    RtlControlFlowGraph pos = make_seq_cfg(/*di_pair_consumer=*/true);
+    ReconstructRtlLiveness(&pos, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_UNUSED"), std::string::npos)
+        << pos.FormatSummary();
+    RtlControlFlowGraph neg = make_seq_cfg(/*di_pair_consumer=*/false);
+    ReconstructRtlLiveness(&neg, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0].find("REG_UNUSED (reg:SI 6 a2)"), std::string::npos)
+        << neg.FormatSummary();
+  }
+
+  // 5. Negative (`live_di_pairs` vs unrelated function-wide `DImode` pair):
+  //    `(set (reg:SF 5 a1) (reg:SF 32 $f0))` preparing a float call argument
+  //    ahead of `(call ... (use (reg:SI 4 a0)) (use (reg:SF 5 a1)))` MUST still
+  //    kill `$a1` (5) even when `(reg:DI 4 a0)` appears in another block.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DI 4 a0) (mem:DI (reg:SI 16 s0)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (mem:DI (reg:SI 17 s1)) (reg:DI 4 a0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 4 a0) (reg:SI 16 s0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SF 5 a1) (reg:SF 32 $f0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(call (mem:QI (symbol_ref:SI (\"cb\"))) (const_int 16))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks[1].rtl_insns[2].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[1].rtl_insns[2].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4)),
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSf, 5)),
+    };
+
+    RtlControlFlowGraph with_notes = cfg;
+    ReconstructRtlLiveness(&with_notes, o2_prof,
+                           {.reload_completed = true, .update_reg_notes = true});
+    ASSERT_TRUE(with_notes.sideband.basic_block_live_at_start.contains(1));
+    EXPECT_FALSE(with_notes.sideband.basic_block_live_at_start.at(1).contains(5))
+        << with_notes.FormatSummary();
+
+    RtlControlFlowGraph ref = cfg;
+    RecomputePostReloadLiveAtStart(&ref, o2_prof);
+    EXPECT_EQ(with_notes.sideband.basic_block_live_at_start,
+              ref.sideband.basic_block_live_at_start);
+  }
+
+  // 6. Consecutive non-`REG_NO_CONFLICT` subword writes (`flow.c:1943-1958,
+  //    2599-2625`, `sched.c:2293-2325` `subreg_p = 1`) to both words of a live
+  //    `(reg:DI 8 t0)` without an enclosing `(clobber (reg:DI 8 t0))` must NOT
+  //    kill `$8/$9` or attach a spurious `REG_DEAD (reg:DI 8 t0)` to an earlier
+  //    read, whereas adding `REG_NO_CONFLICT` (`optabs.c:2485-2525`) DOES kill
+  //    both words.
+  {
+    auto make_two_word_subreg_cfg = [&](bool with_no_conflict) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kSched2;
+      cfg.rpo_blocks.resize(1);
+      cfg.rpo_blocks[0].id = 0;
+      const std::string nc =
+          with_no_conflict ? " (expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))" : "";
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 5 a1) (subreg:SI (reg:DI 8 t0) 1))");
+      cfg.rpo_blocks[0].AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 0) (reg:SI 4 a0))" + nc);
+      cfg.rpo_blocks[0].AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 5 a1))" + nc);
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+      cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:DI 2 v0))");
+      cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+      return cfg;
+    };
+    RtlControlFlowGraph no_nc = make_two_word_subreg_cfg(/*with_no_conflict=*/false);
+    ReconstructRtlLiveness(&no_nc, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_EQ(no_nc.rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << no_nc.FormatSummary();
+    RtlControlFlowGraph with_nc = make_two_word_subreg_cfg(/*with_no_conflict=*/true);
+    ReconstructRtlLiveness(&with_nc, o2_prof, {.reload_completed = true, .update_reg_notes = true});
+    EXPECT_NE(with_nc.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DI 8 t0)"),
+              std::string::npos)
+        << with_nc.FormatSummary();
+  }
+}
+
+TEST(RtlLivenessTest, MarkUsedRegsWideDeathOnSingleWordDestReuseRespectsSched2) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto run_reuse_case = [&](int dest_word_k, const CompilationProfile& prof,
+                            bool sibling_live_after) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    const std::string dst_reg = (dest_word_k == 0) ? "(reg:SI 8 t0)" : "(reg:SI 9 t1)";
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DI 8 t0) (mem:DI (reg:SI 4 a0)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set " + dst_reg + " (truncate:SI (reg:DI 8 t0)))");
+    if (sibling_live_after) {
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+      cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:DI 2 v0))");
+    } else {
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) " + dst_reg + ")");
+      cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    }
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    ReconstructRtlLiveness(&cfg, prof, {.reload_completed = true, .update_reg_notes = true});
+    return cfg.rpo_blocks[0].instructions[1];
+  };
+
+  // Positive (`k == 0`, `runs_sched2 == true`): retains full wide `REG_DEAD (reg:DI 8 t0)`.
+  {
+    const std::string insn = run_reuse_case(/*dest_word_k=*/0, o2_prof,
+                                            /*sibling_live_after=*/false);
+    EXPECT_NE(insn.find("REG_DEAD (reg:DI 8 t0)"), std::string::npos) << insn;
+  }
+
+  // Negative (`k == 1`, `runs_sched2 == true`): `sched2` does NOT retain full
+  // wide `REG_DEAD` on high-word reuse (`k == 1`); emits only narrow word-0 death.
+  {
+    const std::string insn = run_reuse_case(/*dest_word_k=*/1, o2_prof,
+                                            /*sibling_live_after=*/false);
+    EXPECT_EQ(insn.find("REG_DEAD (reg:DI 8 t0)"), std::string::npos) << insn;
+    EXPECT_NE(insn.find("REG_DEAD (reg:SI 8 t0)"), std::string::npos) << insn;
+  }
+
+  // Positive (`k == 1`, `runs_sched2 == false`): under `-O1`, `alter_reg`
+  // retains full wide `REG_DEAD (reg:DI 8 t0)` for both `k == 0` and `k == 1`.
+  {
+    const std::string insn = run_reuse_case(/*dest_word_k=*/1, o1_prof,
+                                            /*sibling_live_after=*/false);
+    EXPECT_NE(insn.find("REG_DEAD (reg:DI 8 t0)"), std::string::npos) << insn;
+  }
+
+  // Negative (`k == 0`, sibling word live after): emits NO `REG_DEAD`.
+  {
+    const std::string insn = run_reuse_case(/*dest_word_k=*/0, o2_prof,
+                                            /*sibling_live_after=*/true);
+    EXPECT_EQ(insn.find("REG_DEAD"), std::string::npos) << insn;
   }
 }
 

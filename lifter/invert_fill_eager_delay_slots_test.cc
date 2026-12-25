@@ -4065,5 +4065,234 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
   }
 }
 
+TEST(InvertFillEagerDelaySlotsUnitTest,
+     OwnFallthroughFallbackRestoresNotelessStackSpillProducerWhenTargetCannotFill) {
+  // Mirrors `reorg.c:3691-3714` (`fill_eager_delay_slots`): when a branch is
+  // predicted taken (`mostly_true_jump > 0`, e.g. backward/non-forward or
+  // equality-false vs `ne`), `B0` has no backward simple delay-slot candidate,
+  // `cond_target_b` (`B2`) cannot fill the delay slot (starts with a call),
+  // and `ft_blk` (`B1`) immediately consumes the delay-slot def in a note-less
+  // stack spill store, `InvertFillEagerDelaySlots` restores the delay-slot insn
+  // to the head of `B1` (positive). When `B2` has an eligible delay-slot insn
+  // OR `B1`'s stack store carries `REG_DEAD`, it does NOT move it into `B1`
+  // (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  auto run_case = [&](bool target_has_eligible_insn, bool ft_store_has_reg_dead) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    // Use `ne:SI ... (const_int 0)` forward jump (`mostly_true_jump` = 1) with
+    // a preceding 2-word `DImode` move in `B0` so `B0` is non-empty
+    // (`b_has_no_prior_insns == false`) and has no backward simple delay-slot
+    // candidate (`length == 2` is ineligible for MIPS branch delay slots).
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(set (reg:DI 16 s0) (reg:DI 6 a2))",
+            "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 5 a1) (const_int 0)) "
+            "(label_ref L2) (pc)))) "
+            "(insn (set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1))))])",
+        },
+        {2, 1});
+    const std::string ft_store =
+        ft_store_has_reg_dead
+            ? "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 8 t0)) "
+              "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))"
+            : "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 8 t0))";
+    RtlBasicBlock b1 = MakeBlock(1, false,
+                                 {
+                                     ft_store,
+                                     "(set (reg:SI 9 t1) (const_int 1))",
+                                 },
+                                 {2});
+    b1.predecessors = {0};
+
+    std::vector<std::string> b2_insns;
+    if (target_has_eligible_insn) {
+      b2_insns.push_back("(set (reg:SI 10 t2) (const_int 5))");
+    }
+    b2_insns.push_back(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b2_insns.push_back("(use (reg/i:SI 2 v0))");
+    b2_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    RtlBasicBlock b2 = MakeBlock(2, true, std::move(b2_insns), {});
+    b2.predecessors = {0, 1};
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return InvertFillEagerDelaySlots(cfg, o1_prof);
+  };
+
+  // Positive: target `B2` starts with a call (cannot fill) and `B1[0]` is a
+  // note-less stack spill store -> delay slot restored to `B1[0]`.
+  {
+    const RtlControlFlowGraph pos =
+        run_case(/*target_has_eligible_insn=*/false, /*ft_store_has_reg_dead=*/false);
+    ASSERT_EQ(pos.rpo_blocks.size(), 3u);
+    EXPECT_EQ(pos.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << pos.FormatSummary();
+    ASSERT_GE(pos.rpo_blocks[1].instructions.size(), 2u);
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0],
+              "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))")
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: target `B2` has an eligible delay-slot insn -> fallback does NOT fire.
+  {
+    const RtlControlFlowGraph neg_target =
+        run_case(/*target_has_eligible_insn=*/true, /*ft_store_has_reg_dead=*/false);
+    ASSERT_EQ(neg_target.rpo_blocks.size(), 3u);
+    EXPECT_NE(neg_target.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << neg_target.FormatSummary();
+  }
+
+  // Negative 2: `B1[0]` stack store carries `REG_DEAD` (not a note-less spill store).
+  {
+    const RtlControlFlowGraph neg_dead =
+        run_case(/*target_has_eligible_insn=*/false, /*ft_store_has_reg_dead=*/true);
+    ASSERT_EQ(neg_dead.rpo_blocks.size(), 3u);
+    EXPECT_NE(neg_dead.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << neg_dead.FormatSummary();
+  }
+
+  // Positive 2 & Negative 3 (pre-steal fallthrough entry liveness under `-mips1`,
+  // where `annul_false` is ineligible): a target insn defining `$4 a0` (in
+  // `slot_reads`) IS live at pre-steal `B1` entry so `B2` CANNOT fill non-annulled
+  // and fallback restores the slot to `B1[0]` (positive 2); a target insn defining
+  // `$8 t0` (in `slot_defs \ slot_reads`) is DEAD at pre-steal `B1` entry so `B2`
+  // CAN fill non-annulled and fallback does NOT fire (negative 3).
+  const CompilationProfile o1_mips1{.optimize_level = 1, .c_flags = {"-O1", "-mips1"}};
+  auto run_pre_steal_case = [&](const std::string& target_first_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(set (reg:DI 16 s0) (reg:DI 6 a2))",
+            "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 5 a1) (const_int 0)) "
+            "(label_ref L2) (pc)))) "
+            "(insn (set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1))))])",
+        },
+        {2, 1});
+    RtlBasicBlock b1 =
+        MakeBlock(1, false,
+                  {
+                      "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 8 t0))",
+                      "(set (reg:SI 9 t1) (const_int 1))",
+                  },
+                  {2});
+    b1.predecessors = {0};
+    RtlBasicBlock b2 =
+        MakeBlock(2, true,
+                  {
+                      target_first_insn,
+                      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+                      "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
+    b2.predecessors = {0, 1};
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return InvertFillEagerDelaySlots(cfg, o1_mips1);
+  };
+  {
+    const RtlControlFlowGraph pos_slot_read =
+        run_pre_steal_case("(set (reg:SI 4 a0) (const_int 7))");
+    ASSERT_EQ(pos_slot_read.rpo_blocks.size(), 3u);
+    EXPECT_EQ(pos_slot_read.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << pos_slot_read.FormatSummary();
+    EXPECT_EQ(pos_slot_read.rpo_blocks[1].instructions[0],
+              "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))")
+        << pos_slot_read.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_slot_def =
+        run_pre_steal_case("(set (reg:SI 8 t0) (const_int 7))");
+    ASSERT_EQ(neg_slot_def.rpo_blocks.size(), 3u);
+    EXPECT_NE(neg_slot_def.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << neg_slot_def.FormatSummary();
+  }
+}
+
+TEST(InvertFillEagerDelaySlotsTest, InvertsTargetLargeIntHiSlotStealPositiveAndNegative) {
+  // Mirrors `reorg.c:3470-3600` (`fill_slots_from_thread` eager target steal) +
+  // `config/mips/mips.md:3208-3221` (`movsi_internal` `large_int` `lui + ori`
+  // split): when a conditional branch with `mostly_true_jump > 0` has no prior
+  // simple delay-slot candidate, carries `lui` (`(set (reg:SI r) (const_int hi16))`)
+  // in its non-annulled delay slot, `r` is dead on `fallthrough_b`, and sole-pred
+  // `cond_target_b`'s first reference to `r` is the matching `ori`
+  // (`(set r (ior r lo16))`), `IsTargetLargeIntHiSlotSteal` unpacks `lui` back
+  // into `cond_target_b` (positive). When `r` is live on `fallthrough_b`
+  // (negative 1) or `cond_target_b` consumes `r` via `plus:SI` rather than `ior:SI`
+  // `lo16` (negative 2), the branch stays packed.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  auto run_case = [&](bool live_on_ft, const std::string& target_consumer) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+            "(label_ref L2) (pc)))) "
+            "(insn (set (reg:SI 2 v0) (const_int 131072)))])",
+        },
+        {2, 1});
+    RtlBasicBlock b1 =
+        MakeBlock(1, false,
+                  {
+                      live_on_ft ? "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))"
+                                 : "(set (reg/i:SI 2 v0) (reg:SI 5 a1))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
+    b1.predecessors = {0};
+    b1.has_trailing_barrier = true;
+    RtlBasicBlock b2 = MakeBlock(2, true,
+                                 {
+                                     "(set (reg:SI 9 t1) (mem:SI (reg:SI 5 a1)))",
+                                     target_consumer,
+                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 9 t1)))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b2.predecessors = {0};
+    b2.has_trailing_barrier = true;
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return InvertFillEagerDelaySlots(cfg, o2_mips1);
+  };
+
+  // Positive: `v0` dead on fallthrough `B1` and `B2[1]` is `ior:SI v0, 4096`.
+  {
+    const RtlControlFlowGraph pos = run_case(
+        /*live_on_ft=*/false, "(set (reg:SI 2 v0) (ior:SI (reg:SI 2 v0) (const_int 4096)))");
+    ASSERT_EQ(pos.rpo_blocks.size(), 3u);
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("(sequence"), std::string::npos)
+        << pos.FormatSummary();
+    ASSERT_GE(pos.rpo_blocks[2].instructions.size(), 2u);
+    EXPECT_EQ(pos.rpo_blocks[2].instructions[0], "(set (reg:SI 2 v0) (const_int 131072))")
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: `v0` live on fallthrough `B1` -> NOT a target-only `lui` steal.
+  {
+    const RtlControlFlowGraph neg_live = run_case(
+        /*live_on_ft=*/true, "(set (reg:SI 2 v0) (ior:SI (reg:SI 2 v0) (const_int 4096)))");
+    ASSERT_EQ(neg_live.rpo_blocks.size(), 3u);
+    EXPECT_NE(neg_live.rpo_blocks[0].instructions[0].find("(sequence"), std::string::npos)
+        << neg_live.FormatSummary();
+  }
+
+  // Negative 2: `B2[1]` uses `plus:SI` rather than `ior:SI` `lo16`.
+  {
+    const RtlControlFlowGraph neg_op = run_case(
+        /*live_on_ft=*/false, "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 4096)))");
+    ASSERT_EQ(neg_op.rpo_blocks.size(), 3u);
+    EXPECT_NE(neg_op.rpo_blocks[0].instructions[0].find("(sequence"), std::string::npos)
+        << neg_op.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

@@ -186,6 +186,8 @@ class RightInverseVerifier {
   // 18. `combine.c:try_combine` / `combine_instructions` right-inverse.
   RightInverseResult VerifyTryCombineRightInverse(const RtlControlFlowGraph& combine_cfg_x) const;
   RightInverseResult VerifyCombineStageRightInverse(const RtlControlFlowGraph& combine_cfg_x) const;
+  RightInverseResult VerifyCombineStageRightInverse(const RtlControlFlowGraph& combine_cfg_x,
+                                                    const RtlControlFlowGraph& lifted_flow) const;
 
   // ---------------------------------------------------------------------------
   // Stage 8: Dataflow & Life Analysis (`flow.c`)

@@ -1,7 +1,10 @@
 #ifndef LIFTER_PASS02_JUMP2_CROSS_JUMP_H_
 #define LIFTER_PASS02_JUMP2_CROSS_JUMP_H_
 
+#include <vector>
+
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
 #include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
@@ -22,6 +25,10 @@ RtlControlFlowGraph InvertPass02Jump2CrossJump(const RtlControlFlowGraph& jump2_
 RtlControlFlowGraph InvertPass02Jump2CrossJump(const RtlControlFlowGraph& jump2_cfg_x,
                                                const CompilationProfile& profile,
                                                BlockProvenance* out_provenance = nullptr);
+RtlControlFlowGraph InvertPass02Jump2CrossJumpWithChoices(
+    const RtlControlFlowGraph& jump2_cfg_x, const CompilationProfile& profile,
+    const StageAssignments& assignments, BlockProvenance* out_provenance = nullptr,
+    std::vector<ChoicePoint>* out_choices = nullptr);
 
 inline RtlControlFlowGraph InvertJump2CrossJump(const RtlControlFlowGraph& jump2_cfg_x) {
   return InvertPass02Jump2CrossJump(jump2_cfg_x);

@@ -13437,6 +13437,1136 @@ s32 BlindF3EntityTableUpdateSwapKernel(struct BlindF3Entity* entities,
 }
 )",
 },
+      // Step 39 Blind Held-Out Corpus (Checkpoint F3: 15 kernels x 7 profiles = 105 cases)
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39BitfieldMuxXorPacket",
+          .function_name = "BlindF3Step39BitfieldMuxXorPacket",
+          .original_c = R"(
+struct BlindF3Step39PacketHdr {
+    u32 mode : 3;
+    s32 bias : 9;
+    u32 tile : 6;
+    s32 delta : 11;
+    u32 parity : 3;
+    u16 flags : 5;
+    s16 pitch : 11;
+    char tag;
+    s8 s_ofs;
+    u8 u_ofs;
+    u8 pad;
+};
+
+u32 BlindF3Step39BitfieldMuxXorPacket(struct BlindF3Step39PacketHdr* pkts,
+                                      const u32* raw_words,
+                                      const u32* hdr_words,
+                                      const s32* raw_signed,
+                                      s32 count,
+                                      u32 key) {
+    s32 i;
+    s32 limit = count;
+    u32 acc = key;
+    if (limit < 0) {
+        limit = 0;
+    } else if (limit > 24) {
+        limit = 24;
+    }
+    for (i = 0; i < limit; i++) {
+        struct BlindF3Step39PacketHdr* p = &pkts[i];
+        u32 w = raw_words[i];
+        s32 s = (s32)(w ^ key);
+        u32 top_byte = hdr_words[i] >> 24;
+        s32 top_half = raw_signed[i] >> 16;
+        s32 ext10 = ((s & 0x3ff) ^ 0x200) - 0x200;
+        u32 blended_or = (w & 0x0f0f0f0fu) | (acc & 0xf0f0f0f0u);
+        u32 blended_xor = (w & 0x00ff00ffu) ^ (acc & 0x0f0f0f0fu);
+        u32 rot = (blended_or << 11) | (blended_or >> 21);
+        s32 sign_mask = s >> 31;
+        s32 neg_lt = -(s < 0);
+        u32 nonneg_bit = ((u32)s >> 31) ^ 1u;
+        s32 masked_asr = (s >> 5) & 0x7f;
+        s32 c_val = (s32)p->tag + (s32)p->s_ofs - (s32)p->u_ofs;
+        p->bias = (s32)(p->bias + (ext10 >> 3) + (top_half & 15));
+        p->delta = (s32)(p->delta - masked_asr + sign_mask);
+        p->tile = (u32)((p->tile + (top_byte & 63u)) & 63u);
+        p->parity = (u32)((p->parity ^ (nonneg_bit + (u32)(neg_lt & 3))) & 7u);
+        p->pitch = (s16)(p->pitch + (s16)(c_val & 31));
+        if (p->mode == 0u) {
+            p->flags = (u16)((p->flags | 0x05u) & 0x1fu);
+            acc = rot ^ blended_xor ^ (u32)p->bias;
+        } else if (p->bias < 0) {
+            p->flags = (u16)((p->flags ^ 0x0au) & 0x1fu);
+            p->mode = (u32)((p->mode + 1u) & 7u);
+            acc = (acc & 0x0000ffffu) | ((blended_xor ^ rot) & 0xffff0000u);
+        } else {
+            p->tag = (char)((p->tag + 3) & 0x7f);
+            p->s_ofs = (s8)(p->s_ofs - (s8)(p->delta & 15));
+            p->u_ofs = (u8)(p->u_ofs + (u8)(p->flags));
+            acc += (rot ^ (u32)p->delta ^ (u32)(s32)p->pitch);
+            if ((p->flags & 0x10u) != 0u && p->delta == 0) {
+                break;
+            }
+        }
+    }
+    return acc;
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39DistributiveConstArithCodec",
+          .function_name = "BlindF3Step39DistributiveConstArithCodec",
+          .original_c = R"(
+s32 BlindF3Step39DistributiveConstArithCodec(s32 a, s32 b, s32 c,
+                                             u32 ua, u32 ub,
+                                             s32* out_buf) {
+    s32 d0 = (a + 19) * 13;
+    s32 d1 = (a * 11) + (b * 11);
+    s32 d2 = (a * 7) + (b * 15) - (c * 24) + ((a ^ b) * 37) +
+             ((b + 3) * (-12)) + (c * 129);
+    s32 sp2_q = a / 8;
+    s32 sp2_r = b % 16;
+    u32 up2_q = ua / 32u;
+    u32 up2_r = ub % 64u;
+    u32 udiv_sh = ((ua & 0x0fffffffu) << 3) / 8u;
+    s32 snp_q0 = a / 3;
+    s32 snp_r0 = b % 5;
+    s32 snp_q1 = c / 10;
+    u32 unp_q0 = ua / 7u;
+    u32 unp_r0 = ub % 11u;
+    u32 unp_q1 = (ua + ub) / 100u;
+    s32 id_nor0 = ~(a | b);
+    s32 id_nor1 = (~b) & (~c);
+    s32 id_andnot = (~a) & c;
+    s32 id_xora = (a ^ b) & a;
+    s32 id_nxora = (~(b ^ c)) & b;
+    s32 id_andxor = (a & c) ^ c;
+    s32 id_xornn = (~a) ^ (~c);
+    s32 id_xorn1 = (~b) ^ c;
+    s32 id_xorc = (a ^ 0x5a5a) ^ 0x3c3c;
+    s32 id_negp = -(a + 1);
+    s32 id_negn = -(~b);
+    s32 id_subm = c - (c & -32);
+    s32 id_disj = (a & 1) + (a & 2);
+    s32 inv_cmp = 1 - (a < b);
+    s32 cond_add = (a < b) ? (c + 4) : c;
+    s32 cond_mul = (a < c) * b + (a >= c) * d0;
+    s32 le_zero = (((a - 1) | a) < 0) ? (b ^ 0x15) : (b + 7);
+    s32 lo = (a < b) ? a : b;
+    s32 hi = (b > c) ? b : c;
+    s32 clamped = d1;
+    u32 umin = (ua < ub) ? ua : ub;
+    u32 umax = (ua > ub) ? ua : ub;
+    s32 mix_id;
+    s32 mix_div;
+    if (clamped < lo) {
+        clamped = lo;
+    } else if (clamped > hi) {
+        clamped = hi;
+    }
+    mix_id = (id_nor0 ^ id_nor1) + (id_andnot - id_xora) +
+             (id_nxora ^ id_andxor) + (id_xornn + id_xorn1) +
+             (id_xorc ^ id_negp ^ id_negn) + id_subm + id_disj;
+    mix_div = (sp2_q + sp2_r + snp_q0 + snp_r0 + snp_q1) ^
+              (s32)(up2_q + up2_r + udiv_sh + unp_q0 + unp_r0 + unp_q1);
+    out_buf[0] = d0 + d1 + d2;
+    out_buf[1] = mix_id;
+    out_buf[2] = mix_div;
+    out_buf[3] = clamped + cond_add + cond_mul + le_zero + inv_cmp + (s32)(umax - umin);
+    return out_buf[0] ^ out_buf[1] ^ out_buf[2] ^ out_buf[3];
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39SubwordSignExtendShiftMaskFilter",
+          .function_name = "BlindF3Step39SubwordSignExtendShiftMaskFilter",
+          .original_c = R"(
+s32 BlindF3Step39SubwordSignExtendShiftMaskFilter(const char* c_in,
+                                                  const s8* s8_in,
+                                                  const u8* u8_in,
+                                                  const s16* s16_in,
+                                                  const u16* u16_in,
+                                                  const u32* w_in,
+                                                  s8* s8_out,
+                                                  u16* u16_out,
+                                                  s32 count) {
+    s32 i;
+    s32 n = count;
+    s32 acc = 0;
+    if (n < 0) {
+        n = 0;
+    } else if (n > 24) {
+        n = 24;
+    }
+    for (i = 0; i < n; i++) {
+        char ch = c_in[i];
+        s8 sb = s8_in[i];
+        u8 ub = u8_in[i];
+        s16 sh = s16_in[i];
+        u16 uh = u16_in[i];
+        u32 w = w_in[i];
+        s32 sw = (s32)w;
+        s32 s_shift_fold = ((s32)((u32)(s32)sh << 4)) >> 6;
+        u32 sign_of_asr = ((u32)(sw >> 5)) >> 31;
+        u32 var_sh = ((3u << (ub & 7u)) << 4);
+        u32 disj_sh = (((w & ~7u) + (u32)(ub & 7u)) >> 3);
+        s32 plus_sh = (s32)((u32)((s32)sb + 13) << 3);
+        s32 red_se8 = ((s32)(s8)sw) & 0x3f;
+        s32 red_se16 = ((s32)(s16)sw) & 0xff;
+        u32 not_shr = (~(w >> 4)) & 0x0fu;
+        u32 ior_shr = ((w >> 3) | 0x5u) & 0x1fu;
+        u32 xor_shr = ((w >> 5) ^ 0x3u) & 0x0fu;
+        s32 neg_lsb = (-sw) & 1;
+        s32 align_add = ((sw & ~15) + 19) & ~15;
+        s32 bit = (s32)(ub & 31u);
+        s32 delta = s_shift_fold + plus_sh + red_se8 + red_se16 + neg_lsb + (s32)ch;
+        if ((w & 0x80000000u) != 0u) {
+            delta += (s32)not_shr;
+        }
+        if ((w & 0x00040000u) != 0u) {
+            delta ^= (s32)ior_shr;
+        }
+        if ((w & 0x40u) == 0x40u) {
+            delta += (s32)xor_shr;
+        }
+        if ((s32)((u32)sw << 5) < 0) {
+            delta -= (s32)sign_of_asr;
+        }
+        if (((w & 0xffu) << 3) < 256u && ((1u << bit) & w) != 0u) {
+            delta += (s32)(var_sh & 0xfffu);
+        }
+        if (w >= 0x80000000u) {
+            delta += (s32)(disj_sh & 0xffu);
+        }
+        if ((w ^ (u32)acc) <= 0x7fffffffu) {
+            delta -= (s32)(uh & 0x3fu);
+        }
+        if ((u8)(ub - 32u) < 95u && (s16)(sh - 16) < 64) {
+            delta ^= (s32)uh;
+        }
+        if (~(s32)sh < ~(s32)sb || (((sw >> 31) - sw) < 0)) {
+            delta += align_add >> 4;
+        }
+        s8_out[i] = (s8)(delta & 0xff);
+        u16_out[i] = (u16)((u32)uh ^ (u32)(delta & 0xffff));
+        acc += delta + (s32)s8_out[i] + (s32)u16_out[i];
+    }
+    return acc;
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39Int64ShiftCarryComparePipeline",
+          .function_name = "BlindF3Step39Int64ShiftCarryComparePipeline",
+          .original_c = R"(
+s64 BlindF3Step39Int64ShiftCarryComparePipeline(s64 a, s64 b,
+                                                u64 ux, u64 uy,
+                                                s32 i32, u32 u32v,
+                                                s16 i16, u16 u16v,
+                                                s8 i8, u8 u8v,
+                                                s32 sh0, s32 sh1,
+                                                u32* out_flags) {
+    s32 s0 = sh0 & 63;
+    s32 s1 = sh1 & 63;
+    s32 s2 = (sh0 + sh1) & 63;
+    s64 ext_s = (s64)i32 + (s64)((u64)(s64)i16 << 16) + (s64)i8;
+    u64 ext_u = (u64)u32v + ((u64)u16v << 32) + (u64)u8v;
+    s64 doubled = a + a;
+    s64 carry_p = (a + b) + 19LL;
+    s64 carry_n = (b - a) - 25LL;
+    s64 carry_min = (a - 32768LL) + (100LL - b);
+    s64 sh_const = (s64)((u64)a << 5) ^ (s64)((u64)b << 32) ^
+                   (s64)((u64)a << 43) ^ (b >> 7) ^ (a >> 32) ^ (b >> 39);
+    u64 ush_const = ((ux >> 11) | (uy >> 32)) ^ (ux >> 45);
+    s64 sh_var = (s64)((u64)a << s0) ^ (b >> s1);
+    u64 ush_var = (ux << s1) ^ (uy >> s2);
+    s64 bit_ops = ~(a | b) ^ (~b & (s64)ux) ^ (-a);
+    u32 flags = 0u;
+    s64 acc = doubled + carry_p - carry_n + carry_min + ext_s;
+    if (a < b) { flags |= 0x001u; acc += sh_const; }
+    if (a <= b) { flags |= 0x002u; acc ^= bit_ops; }
+    if (a > b) { flags |= 0x004u; acc -= sh_var; }
+    if (a >= b) { flags |= 0x008u; acc += (s64)ext_u; }
+    if (a == b) { flags |= 0x010u; acc = ~acc; }
+    if (a != b) { flags |= 0x020u; acc += 1LL; }
+    if (ux < uy) { flags |= 0x040u; acc ^= (s64)ush_const; }
+    if (ux <= uy) { flags |= 0x080u; acc += (s64)ush_var; }
+    if (ux > uy) { flags |= 0x100u; acc -= (s64)(ux & uy); }
+    if (ux >= uy) { flags |= 0x200u; acc |= (s64)(ux ^ uy); }
+    if (ux == uy) { flags |= 0x400u; acc ^= 0x0000000500000003LL; }
+    if (ux != uy) { flags |= 0x800u; acc += (s64)(u32)(acc & 0xffffffffLL); }
+    *out_flags = flags ^ (u32)(u16)acc ^ (u32)(u8)(acc >> 32);
+    return acc;
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39Int64MulDivModLoopWithCalls",
+          .function_name = "BlindF3Step39Int64MulDivModLoopWithCalls",
+          .original_c = R"(
+extern s64 BlindF3Step39TelemetryHook(s64 sum, u64 tag, f64 rate,
+                                      s32 step, s32 mode, f32 gain);
+
+s64 BlindF3Step39Int64MulDivModLoopWithCalls(const s64* s_in, const u64* u_in,
+                                             const s32* divs, s64* s_out,
+                                             s32 count, f64 rate, f32 gain) {
+    s32 i;
+    s32 k;
+    s32 n = count;
+    s64 s_acc = 0x0000000100000013LL;
+    u64 u_acc = 0x0000000200000007ULL;
+    f64 d_acc = rate;
+    if (n < 1) {
+        n = 1;
+    } else if (n > 12) {
+        n = 12;
+    }
+    for (i = 0; i < n; i++) {
+        s64 sv = s_in[i];
+        u64 uv = u_in[i];
+        s64 sd = (s64)((divs[i & 7] & 0x3fff) | 3);
+        u64 ud = (u64)((u32)(divs[(i + 3) & 7] & 0x3fff) | 5u);
+        s64 sq = sv / sd;
+        s64 sr = sv % sd;
+        u64 uq = uv / ud;
+        u64 ur = uv % ud;
+        s64 prod = (sq + (s64)i) * (sr | 1LL);
+        u64 uprod = (uq ^ 0x55ULL) * (ur + 3ULL);
+        for (k = 0; k < 3; k++) {
+            s64 step_q = (prod >> (k + 1)) + (s64)((u64)(s64)divs[(i + k) & 7] << 4);
+            prod = prod + step_q - (s64)(uprod & 0xffffULL);
+            uprod = (uprod << 2) ^ (u64)sd;
+        }
+        s_acc += prod + (s64)uq;
+        u_acc ^= uprod + (u64)(sr & 0xffffffffLL);
+        if ((i & 3) == 1) {
+            f64 scaled = (f64)s_acc * 0.0001 + d_acc;
+            f32 approx = (f32)s_acc * 0.00025f + gain;
+            s64 hook = BlindF3Step39TelemetryHook(s_acc, u_acc, scaled, i,
+                                                  divs[i & 7], approx);
+            d_acc = scaled * 0.5 + (f64)(s32)(hook & 0x7fffLL);
+            s_acc = (s_acc ^ hook) + (s64)d_acc;
+        }
+        s_out[i] = s_acc ^ (s64)u_acc;
+    }
+    return s_acc + (s64)u_acc + (s64)((f32)d_acc * gain);
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39FpSpecialConstConversionsAndBranchTree",
+          .function_name = "BlindF3Step39FpSpecialConstConversionsAndBranchTree",
+          .original_c = R"(
+extern f64 sqrt(f64 x);
+extern f32 sqrtf(f32 x);
+extern f64 fabs(f64 x);
+extern f32 fabsf(f32 x);
+
+f64 BlindF3Step39FpSpecialConstConversionsAndBranchTree(const s32* in_i,
+                                                        const u32* in_u,
+                                                        const s64* in_q,
+                                                        f32 xf, f32 yf,
+                                                        f64 xd, f64 yd,
+                                                        s32* out_i,
+                                                        u32* out_u,
+                                                        s64* out_q,
+                                                        f32* out_f) {
+    f32 from_mem_sf = (f32)in_i[0];
+    f64 from_mem_df = (f64)in_i[1];
+    f32 from_u32_sf = (f32)in_u[0];
+    f64 from_u32_df = (f64)in_u[1];
+    f64 from_s64_df = (f64)in_q[0];
+    f32 id_f0 = (f32)((f64)xf);
+    f32 id_f1 = (f32)(-(f64)yf);
+    f32 id_f2 = (f32)fabs((f64)xf);
+    f32 sp_f = (xf + 0.0f) * 1.0f + (yf * -1.0f) + (id_f0 * 2.0f);
+    f64 sp_d = (xd + 0.0) * 1.0 + (yd * -1.0) + (-(xd - yd)) * 2.0;
+    f32 r_sf = sqrtf(xf * xf + yf * yf + 1.0f);
+    f64 r_df = sqrt(xd * xd + yd * yd + 1.0);
+    f32 abs_tern_f = (yf < 0.0f) ? -yf : yf;
+    f64 acc = sp_d + from_mem_df + from_u32_df * 0.001 + from_s64_df * 0.0001;
+    f32 facc = sp_f + from_mem_sf + from_u32_sf * 0.01f + id_f1 + id_f2;
+    if (xf < yf) {
+        if (xd <= yd) {
+            acc = acc + r_df * 2.0;
+            facc = facc - fabsf(xf - yf);
+        } else if (xd == yd) {
+            acc = -acc + 1.0;
+            facc = facc * -1.0f;
+        } else {
+            acc = acc / (fabs(yd) + 1.0);
+            facc = facc + r_sf;
+        }
+    } else if (xf == yf) {
+        if (xd != 0.0) {
+            acc = acc * 0.5 + fabs(xd);
+        } else {
+            acc = acc - 1.0;
+        }
+        facc = abs_tern_f + 2.0f;
+    } else {
+        if (xd >= yd) {
+            acc = (acc > 512.0) ? 512.0 : ((acc < -512.0) ? -512.0 : acc);
+        } else {
+            acc = acc - r_df;
+        }
+        if (facc <= 0.0f) {
+            facc = -facc + 1.0f;
+        }
+    }
+    out_i[0] = (s32)acc;
+    out_i[1] = (s32)facc;
+    out_u[0] = (u32)(fabs(acc) + 2.0);
+    out_u[1] = (u32)(fabsf(facc) + 1.0f);
+    out_q[0] = (s64)acc;
+    out_f[0] = facc;
+    out_f[1] = (f32)acc;
+    return acc + (f64)facc + (f64)out_i[0];
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39FpGpRegisterPressureSpillCrossBank",
+          .function_name = "BlindF3Step39FpGpRegisterPressureSpillCrossBank",
+          .original_c = R"(
+extern f64 sqrt(f64 x);
+extern s32 BlindF3Step39ImpulseResolve(s32 id, f64 energy, f32 impulse, s32 flags);
+
+union BlindF3Step39FloatBits {
+    f32 f;
+    u32 u;
+};
+
+f64 BlindF3Step39FpGpRegisterPressureSpillCrossBank(const f64* mat,
+                                                    const f32* vel,
+                                                    s32* state,
+                                                    f64* out_d,
+                                                    f32* out_f,
+                                                    s32 seed) {
+    f64 d0 = mat[0], d1 = mat[1], d2 = mat[2], d3 = mat[3];
+    f64 d4 = mat[4], d5 = mat[5], d6 = mat[6], d7 = mat[7];
+    f32 v0 = vel[0], v1 = vel[1], v2 = vel[2], v3 = vel[3];
+    s32 g0 = state[0], g1 = state[1], g2 = state[2], g3 = state[3];
+    s32 g4 = state[4], g5 = state[5];
+    s32 dv0 = (g4 & 63) + 3;
+    s32 dv1 = (g5 & 63) + 5;
+    s32 q0 = g0 / dv0;
+    s32 r0 = g1 % dv0;
+    s32 q1 = (g2 + seed) / dv1;
+    s32 r1 = (g3 - seed) % dv1;
+    f64 norm0 = sqrt(d0 * d0 + d1 * d1 + d2 * d2 + 1.0);
+    f64 norm1 = sqrt(d3 * d3 + d4 * d4 + d5 * d5 + 1.0);
+    f64 e0 = (d0 * d3 + d1 * d4 + d2 * d5) / norm0;
+    f64 e1 = (d6 * d7 - d1 * d2) / norm1;
+    union BlindF3Step39FloatBits fb0;
+    union BlindF3Step39FloatBits fb1;
+    u32 exp0;
+    u32 mant1;
+    s32 res0;
+    s32 res1;
+    fb0.f = v0 * v2 + v1 * 1.5f;
+    fb1.f = v1 * v3 - v0 * 0.5f;
+    exp0 = (fb0.u >> 23) & 0xffu;
+    mant1 = fb1.u & 0x007fffffu;
+    fb0.u ^= 0x80000000u;
+    res0 = BlindF3Step39ImpulseResolve(q0 ^ r0, e0 + e1, fb0.f, (s32)exp0);
+    res1 = BlindF3Step39ImpulseResolve(q1 + r1, norm0 - norm1, fb1.f + v3, res0);
+    state[0] = g0 + res0 + q0;
+    state[1] = g1 - res1 + r0;
+    state[2] = g2 ^ res0 ^ q1;
+    state[3] = g3 + res1 - r1;
+    state[4] = (s32)(exp0 ^ (mant1 & 0xfffu));
+    out_d[0] = d0 + d4 + e0 * 2.0 + (f64)res0;
+    out_d[1] = d1 + d5 + e1 * -1.0 + (f64)res1;
+    out_d[2] = d2 + d6 + norm0 + d3;
+    out_d[3] = d7 + norm1 + (f64)(g4 + g5);
+    out_f[0] = fb0.f + v0 + v2 + (f32)(q0 & 255);
+    out_f[1] = fb1.f + v1 + v3 + (f32)(r1 & 255);
+    return out_d[0] + out_d[1] + out_d[2] + out_d[3] +
+           (f64)(out_f[0] + out_f[1]) + (f64)(state[0] ^ state[2]);
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39DenseAndSparseSwitchJumpTreeCrossJump",
+          .function_name = "BlindF3Step39DenseAndSparseSwitchJumpTreeCrossJump",
+          .original_c = R"(
+struct BlindF3Step39SeqState {
+    s32 acc;
+    s32 pitch;
+    u32 mask;
+    s32 last_err;
+};
+
+extern s32 BlindF3Step39SeqEventCommit(s32 op, s32 acc, u32 mask);
+
+s32 BlindF3Step39DenseAndSparseSwitchJumpTreeCrossJump(const u8* ops,
+                                                       const s32* args,
+                                                       s32 count,
+                                                       s32 sparse_cmd,
+                                                       struct BlindF3Step39SeqState* st) {
+    s32 i = 0;
+    s32 n = count;
+    s32 acc = st->acc;
+    s32 pitch = st->pitch;
+    u32 mask = st->mask;
+    if (n < 0) {
+        n = 0;
+    } else if (n > 20) {
+        n = 20;
+    }
+    while (i < n) {
+        s32 op = (s32)ops[i];
+        s32 arg = args[i];
+        s32 r;
+        switch (op) {
+            case 0: acc += arg + 5; break;
+            case 1: acc = (acc ^ arg) + (pitch >> 2); break;
+            case 2: mask |= (u32)(arg & 0xff);
+            case 3:
+                pitch += (arg & 63) - 16;
+                acc -= pitch;
+                break;
+            case 4:
+                r = BlindF3Step39SeqEventCommit(op, acc + arg, mask ^ 0x33u);
+                st->last_err = r;
+                acc = (r * 3) ^ (s32)mask;
+                pitch += r & 15;
+                break;
+            case 5:
+                if (arg == 0) {
+                    i++;
+                    continue;
+                }
+                mask = (mask & 0xffff0000u) | ((u32)arg & 0x0000ffffu);
+                break;
+            case 6: acc ^= 0x55aa;
+            case 7:
+                mask ^= (u32)arg;
+                pitch = (pitch >> 1) + 7;
+                break;
+            case 8:
+                r = BlindF3Step39SeqEventCommit(op, acc + arg, mask ^ 0x33u);
+                st->last_err = r;
+                acc = (r * 3) ^ (s32)mask;
+                pitch += r & 15;
+                break;
+            case 9:
+                r = BlindF3Step39SeqEventCommit(op, acc + arg, mask ^ 0x33u);
+                st->last_err = r;
+                acc = (r * 3) ^ (s32)mask;
+                pitch += r & 15;
+                break;
+            default: acc = ~(acc | arg); break;
+        }
+        i++;
+    }
+    switch (sparse_cmd) {
+        case -1024:
+            st->acc = acc - 1024;
+            st->pitch = pitch + 4;
+            st->mask = mask ^ 0x11u;
+            return st->acc + st->pitch;
+        case -64:  acc = (acc >> 2) - 64; break;
+        case -3:   acc ^= pitch * 3; break;
+        case -2:   acc += (s32)(mask & 0xfffu); break;
+        case -1:   acc = -acc; break;
+        case 0:
+            st->acc = acc - 1024;
+            st->pitch = pitch + 4;
+            st->mask = mask ^ 0x11u;
+            return st->acc + st->pitch;
+        case 17:   pitch += acc & 31; break;
+        case 255:  mask |= 0xff00u; break;
+        case 1024: acc += 1024; break;
+        case 8192:
+            st->acc = acc - 1024;
+            st->pitch = pitch + 4;
+            st->mask = mask ^ 0x11u;
+            return st->acc + st->pitch;
+        default:   acc ^= sparse_cmd; break;
+    }
+    st->acc = acc;
+    st->pitch = pitch;
+    st->mask = mask;
+    return acc + pitch + (s32)(mask & 0xffffu);
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39NestedLoopHoistSignFillInvariant",
+          .function_name = "BlindF3Step39NestedLoopHoistSignFillInvariant",
+          .original_c = R"(
+struct BlindF3Step39FilterCfg {
+    s32 scale;
+    s32 bias;
+    u32 mask_a;
+    u32 mask_b;
+    s32 base_delta;
+    s16 min_clamp;
+    s16 max_clamp;
+    s8 kernel_w[4];
+};
+
+s64 BlindF3Step39NestedLoopHoistSignFillInvariant(const s16* grid,
+                                                  s16* out_grid,
+                                                  const struct BlindF3Step39FilterCfg* cfg,
+                                                  s32 rows,
+                                                  s32 cols) {
+    s32 r;
+    s32 c;
+    s32 k;
+    s32 nr = rows;
+    s32 nc = cols;
+    s64 total = 0LL;
+    u32 hash = 0x2468ace1u;
+    if (nr < 1) {
+        nr = 1;
+    } else if (nr > 4) {
+        nr = 4;
+    }
+    if (nc < 1) {
+        nc = 1;
+    } else if (nc > 3) {
+        nc = 3;
+    }
+    for (r = 0; r < nr; r++) {
+        const s16* row_in = grid + (r * 6);
+        s16* row_out = out_grid + (r * 6);
+        for (c = 0; c < nc; c++) {
+            s32 conv = cfg->bias;
+            s32 lo = (s32)cfg->min_clamp;
+            s32 hi = (s32)cfg->max_clamp;
+            s64 inv_delta = (s64)cfg->base_delta;
+            u32 mix_or;
+            u32 mix_xor;
+            for (k = 0; k < 4; k++) {
+                s32 sample = (s32)row_in[c + k];
+                s32 weight = (s32)cfg->kernel_w[k];
+                conv += ((sample + 7) * 5 + (weight * cfg->scale)) >> 2;
+                total += inv_delta + (s64)(sample * weight);
+                hash = ((hash ^ 0x5a3c9e17u) + (u32)(conv & 0xfff)) ^ 0x13579bdfu;
+            }
+            if (conv < lo) {
+                conv = lo;
+            } else if (conv > hi) {
+                conv = hi;
+            }
+            mix_or = ((u32)conv & cfg->mask_a) | (hash & cfg->mask_b);
+            mix_xor = ((u32)conv & 0x00ffu) ^ (hash & 0x0ff0u);
+            row_out[c] = (s16)((mix_or ^ mix_xor) & 0x7fffu);
+            total += (s64)row_out[c];
+        }
+    }
+    return total + (s64)(((s32)(hash & 0x7fffffffu) % 251) + ((s32)(hash >> 16) / 7));
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39VolatileMmioStructAliasBarrier",
+          .function_name = "BlindF3Step39VolatileMmioStructAliasBarrier",
+          .original_c = R"(
+struct BlindF3Step39DmaDev {
+    volatile u32 status;
+    volatile u32 cmd;
+    volatile u32 dma_addr;
+    volatile u32 dma_len;
+    volatile u32 irq_ack;
+    u16 queued;
+    s16 err_delta;
+    u8 state;
+    u8 retries;
+    u16 reserved;
+    u32 flags : 6;
+    s32 priority : 10;
+    u32 channel : 16;
+};
+
+extern s32 BlindF3Step39DmaNotify(u32 channel, s32 status_code, u32 csum);
+
+s32 BlindF3Step39VolatileMmioStructAliasBarrier(struct BlindF3Step39DmaDev* dev,
+                                                u32* words,
+                                                u16* halves,
+                                                u8* bytes,
+                                                s32 count,
+                                                s32 max_wait) {
+    s32 spins = 0;
+    s32 retry_cnt = 0;
+    s32 i;
+    s32 n = count;
+    s32 limit = max_wait;
+    u32 csum = 0u;
+    s32 err_code = 0;
+    if (limit < 1) {
+        limit = 1;
+    } else if (limit > 16) {
+        limit = 16;
+    }
+    if (n < 1) {
+        n = 1;
+    } else if (n > 12) {
+        n = 12;
+    }
+retry_wait:
+    while ((dev->status & 0x80000001u) != 0u) {
+        spins++;
+        if (spins >= limit) {
+            dev->retries = (u8)(dev->retries + 1u);
+            dev->err_delta = (s16)(dev->err_delta - 1);
+            retry_cnt++;
+            if (retry_cnt < 2) {
+                dev->irq_ack = 0x00000001u;
+                spins = 0;
+                goto retry_wait;
+            }
+            err_code = -1;
+            goto cleanup_exit;
+        }
+    }
+    dev->state = 1u;
+    dev->flags = (u32)((dev->flags | 0x09u) & 0x3fu);
+    dev->cmd = 0x00000020u | (dev->channel & 0xffu);
+    for (i = 0; i < n; i++) {
+        u32 w = words[i];
+        u16 h = halves[i];
+        u8 b = bytes[i];
+        u32 st_snap = dev->status;
+        words[i] = (w ^ 0xa55a0001u) + (u32)h;
+        halves[i] = (u16)((h ^ (u16)(st_snap & 0xffffu)) + (u16)b);
+        bytes[i] = (u8)((b + (u8)(words[i] & 0xffu)) ^ dev->state);
+        csum = (csum + words[i]) ^ (u32)halves[i] ^ (u32)bytes[i];
+        dev->queued = (u16)(dev->queued + 1u);
+        if ((st_snap & 0x00020000u) != 0u) {
+            dev->dma_addr = (u32)(i * 4);
+            dev->dma_len = (u32)((n - i) * 4);
+            dev->priority = (s32)(dev->priority + 1);
+        }
+    }
+    dev->cmd = 0x00000004u;
+    if ((dev->status & 0x00000010u) != 0u) {
+        err_code = -2;
+        dev->state = 3u;
+    } else {
+        dev->state = 2u;
+        dev->irq_ack = 0x000000ffu;
+    }
+cleanup_exit:
+    csum ^= (u32)BlindF3Step39DmaNotify(dev->channel, err_code, csum);
+    return (s32)(csum & 0x7fffffffu) + (s32)dev->queued + dev->priority + (s32)dev->err_delta;
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39UnionTypePunningEndianCodec",
+          .function_name = "BlindF3Step39UnionTypePunningEndianCodec",
+          .original_c = R"(
+union BlindF3Step39PunWord64 {
+    u8 b[8];
+    s8 sb[8];
+    u16 h[4];
+    s16 sh[4];
+    u32 w[2];
+    f32 f[2];
+    f64 d;
+    u64 q;
+};
+
+f64 BlindF3Step39UnionTypePunningEndianCodec(const union BlindF3Step39PunWord64* in_rec,
+                                             union BlindF3Step39PunWord64* out_rec,
+                                             s32 count,
+                                             s32 mode) {
+    s32 i;
+    s32 n = count;
+    u64 q_acc = 0x0102030405060708ULL;
+    f64 d_acc = 0.25;
+    if (n < 0) {
+        n = 0;
+    } else if (n > 12) {
+        n = 12;
+    }
+    for (i = 0; i < n; i++) {
+        union BlindF3Step39PunWord64 u = in_rec[i];
+        s32 kind = (mode + i) & 3;
+        switch (kind) {
+            case 0: {
+                u32 v0 = u.w[0];
+                u32 v1 = u.w[1];
+                u32 bswap0 = ((v0 & 0x000000ffu) << 24) |
+                             ((v0 & 0x0000ff00u) << 8) |
+                             ((v0 >> 8) & 0x0000ff00u) |
+                             (v0 >> 24);
+                u32 hrot1 = (v1 << 16) | (v1 >> 16);
+                u.w[0] = bswap0;
+                u.w[1] = hrot1;
+                q_acc ^= u.q + (u64)(s64)u.sb[0] + (u64)u.b[7];
+                break;
+            }
+            case 1: {
+                u32 bits = u.w[0];
+                u32 exp_field = (bits >> 23) & 0xffu;
+                u32 new_exp = ((exp_field + 1u) & 0x7fu) | 0x40u;
+                u.w[0] = (bits & 0x807fffffu) | (new_exp << 23);
+                u.f[1] = u.f[0] * 0.5f + (f32)u.sh[2];
+                d_acc += (f64)u.f[1];
+                q_acc += (u64)u.h[1];
+                break;
+            }
+            case 2: {
+                u8 t0 = u.b[0];
+                u8 t1 = u.b[1];
+                u.b[0] = u.b[7];
+                u.b[7] = t0;
+                u.b[1] = (u8)(((t1 & 0x0fu) << 4) | ((t1 >> 4) & 0x0fu));
+                u.sh[2] = (s16)(u.sh[2] + (s16)u.sb[3]);
+                u.q = (u.q << 7) | (u.q >> 57);
+                q_acc += u.q;
+                break;
+            }
+            default: {
+                u32 hi = u.w[0];
+                u32 lo = u.w[1];
+                u.w[0] = (lo & 0x000fffffu) | 0x3ff00000u;
+                u.w[1] = hi ^ 0x55aa55aau;
+                d_acc = (d_acc + u.d) * 0.5;
+                q_acc ^= (u64)(u32)((s32)u.sh[0] + (s32)u.sh[1]);
+                break;
+            }
+        }
+        out_rec[i] = u;
+    }
+    return d_acc + (f64)(s32)(q_acc ^ (q_acc >> 32));
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39DirectIndirectManyArgCallbackRouter",
+          .function_name = "BlindF3Step39DirectIndirectManyArgCallbackRouter",
+          .original_c = R"(
+typedef f64 (*BlindF3Step39PassFn)(s32 ctx, f32 x, f64 y, s64 stamp,
+                                   u16 flags, s8 layer, s32* out_code,
+                                   f32 scale);
+
+extern f64 BlindF3Step39PassAlpha(s32 ctx, f32 x, f64 y, s64 stamp,
+                                  u16 flags, s8 layer, s32* out_code, f32 scale);
+extern f64 BlindF3Step39PassBeta(s32 ctx, f32 x, f64 y, s64 stamp,
+                                 u16 flags, s8 layer, s32* out_code, f32 scale);
+extern f64 BlindF3Step39PassGamma(s32 ctx, f32 x, f64 y, s64 stamp,
+                                  u16 flags, s8 layer, s32* out_code, f32 scale);
+extern f64 BlindF3Step39PassDelta(s32 ctx, f32 x, f64 y, s64 stamp,
+                                  u16 flags, s8 layer, s32* out_code, f32 scale);
+extern s32 BlindF3Step39EvalFpFirst(f32 a, f32 b, s32 tag, f64 weight,
+                                    s64 stamp, u8 mode, s16 bias);
+
+struct BlindF3Step39RouterHooks {
+    BlindF3Step39PassFn primary;
+    BlindF3Step39PassFn fallback;
+    s32 base_ctx;
+    s16 bias;
+    u8 mode;
+    s8 layer;
+};
+
+static const BlindF3Step39PassFn kBf3s39PassTable[4] = {
+    BlindF3Step39PassAlpha,
+    BlindF3Step39PassBeta,
+    BlindF3Step39PassGamma,
+    BlindF3Step39PassDelta
+};
+
+f64 BlindF3Step39DirectIndirectManyArgCallbackRouter(const struct BlindF3Step39RouterHooks* hooks,
+                                                     s32 sel, f32 x, f32 scale,
+                                                     f64 y, s64 stamp,
+                                                     u16 flags, s32* out_codes) {
+    s32 i;
+    s32 code_tmp = 0;
+    s32 ctx = hooks->base_ctx ^ sel;
+    s8 layer = hooks->layer;
+    u8 mode = hooks->mode;
+    s16 bias = hooks->bias;
+    f64 total = y * 0.5;
+    s64 cur_stamp = stamp;
+    s32 pre = BlindF3Step39EvalFpFirst(x, scale, ctx, y, cur_stamp, mode, bias);
+    out_codes[0] = pre;
+    for (i = 0; i < 3; i++) {
+        BlindF3Step39PassFn fn = kBf3s39PassTable[(sel + i) & 3];
+        f64 r = fn(ctx + i, x + (f32)i, total, cur_stamp,
+                   (u16)(flags ^ (u16)i), (s8)(layer + i), &code_tmp, scale);
+        out_codes[i + 1] = code_tmp;
+        total += r;
+        cur_stamp += (s64)code_tmp + 17LL;
+    }
+    if (hooks->primary != 0 && total > 0.0) {
+        total += hooks->primary(ctx, x * 2.0f, total, cur_stamp,
+                                flags, layer, &code_tmp, scale * 0.5f);
+        out_codes[4] = code_tmp;
+    } else if (hooks->fallback != 0) {
+        total -= hooks->fallback(ctx ^ 1, -x, y, cur_stamp - 5LL,
+                                 (u16)(flags | 1u), layer, &code_tmp, scale);
+        out_codes[4] = code_tmp;
+    } else {
+        out_codes[4] = BlindF3Step39EvalFpFirst(scale, x, pre, total,
+                                                cur_stamp, mode, bias);
+    }
+    return total + (f64)out_codes[4] + (f64)(s32)(cur_stamp & 0xffffLL);
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39LargeStructHugeOffsetAndSmallDataGp",
+          .function_name = "BlindF3Step39LargeStructHugeOffsetAndSmallDataGp",
+          .original_c = R"(
+struct BlindF3Step39WorldArena {
+    u8 tiles[16400];
+    s16 heights[8400];
+    s32 tail_tick;
+    s16 tail_bias;
+    u8 tail_mode;
+    s8 tail_trim;
+    f32 tail_gain;
+    f64 tail_energy;
+    s64 tail_hash;
+};
+
+extern s32 g_bf3s39_gp_tick;
+extern s16 g_bf3s39_gp_bias;
+extern u8 g_bf3s39_gp_mask;
+extern s32 g_bf3s39_big_lut[48];
+s64 g_bf3s39_gp_epoch;
+static s32 s_bf3s39_gp_acc = 41;
+static f64 s_bf3s39_gp_scale = 0.75;
+static const s16 kBf3s39LargeWeights[24] = {
+    12, -7, 19, 5, -11, 23, 3, -15,
+    29, -4, 17, 8, -21, 14, 6, -9,
+    31, -2, 13, 10, -18, 25, 1, -6
+};
+
+f64 BlindF3Step39LargeStructHugeOffsetAndSmallDataGp(struct BlindF3Step39WorldArena* dst,
+                                                     const struct BlindF3Step39WorldArena* src,
+                                                     s32 idx,
+                                                     f32 gain_delta) {
+    s32 k = idx & 7;
+    const s32* lut_mid = &g_bf3s39_big_lut[24];
+    const s16* wt_mid = &kBf3s39LargeWeights[12];
+    s32 neg_lut = lut_mid[-5] + lut_mid[k - 8];
+    s32 pos_lut = g_bf3s39_big_lut[k + 12];
+    s32 wt_sum = (s32)wt_mid[-3] + (s32)wt_mid[k - 6] + (s32)kBf3s39LargeWeights[k + 8];
+    s32 base_tick = src->tail_tick + g_bf3s39_gp_tick + s_bf3s39_gp_acc;
+    s32 sub_mix = (s32)src->tail_bias + (s32)src->tail_mode + (s32)src->tail_trim +
+                  (s32)g_bf3s39_gp_bias;
+    f32 new_gain = src->tail_gain + gain_delta;
+    f64 new_energy = src->tail_energy * s_bf3s39_gp_scale + (f64)new_gain;
+    s64 new_hash = (src->tail_hash ^ g_bf3s39_gp_epoch) + (s64)(neg_lut + pos_lut);
+    s32 i;
+    for (i = 0; i < 4; i++) {
+        u8 t = src->tiles[(k * 4) + i];
+        s16 h = src->heights[4096 + k + i];
+        dst->tiles[(k * 4) + i] = (u8)((t ^ g_bf3s39_gp_mask) + (u8)i);
+        dst->heights[4096 + k + i] = (s16)(h + (s16)(wt_sum & 63));
+        base_tick += (s32)t + (s32)h;
+    }
+    s_bf3s39_gp_acc = (base_tick ^ sub_mix) + wt_sum;
+    g_bf3s39_gp_epoch += (s64)(s_bf3s39_gp_acc & 0xfff);
+    dst->tail_tick = base_tick + neg_lut;
+    dst->tail_bias = (s16)(src->tail_bias + (s16)(pos_lut & 255));
+    dst->tail_mode = (u8)((src->tail_mode + 1u) & 15u);
+    dst->tail_trim = (s8)(src->tail_trim - (s8)(k & 7));
+    dst->tail_gain = new_gain;
+    dst->tail_energy = new_energy + (f64)(sub_mix & 255);
+    dst->tail_hash = new_hash + (s64)s_bf3s39_gp_acc;
+    return dst->tail_energy + (f64)dst->tail_gain +
+           (f64)(s32)(dst->tail_hash ^ (dst->tail_hash >> 32));
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39BitfieldStructCopyAndStateMachine",
+          .function_name = "BlindF3Step39BitfieldStructCopyAndStateMachine",
+          .original_c = R"(
+struct BlindF3Step39Chunk13 {
+    u8 b[13];
+};
+
+struct BlindF3Step39Frame22 {
+    s16 h[11];
+};
+
+struct BlindF3Step39SectorHdr {
+    u32 version : 3;
+    s32 offset_delta : 13;
+    u32 crc_nib : 4;
+    s32 gain : 8;
+    u32 active : 1;
+    u32 locked : 1;
+    u32 dirty : 2;
+};
+
+extern s32 BlindF3Step39SectorProbe(const struct BlindF3Step39Chunk13* c, s32 attempt);
+extern s32 BlindF3Step39SectorCommit(const struct BlindF3Step39Frame22* f, u32 crc);
+
+s32 BlindF3Step39BitfieldStructCopyAndStateMachine(struct BlindF3Step39Chunk13* dst13,
+                                                   const struct BlindF3Step39Chunk13* src13,
+                                                   struct BlindF3Step39Frame22* dst22,
+                                                   const struct BlindF3Step39Frame22* src22,
+                                                   struct BlindF3Step39SectorHdr* hdr,
+                                                   s32 seed) {
+    struct BlindF3Step39Chunk13 local13;
+    struct BlindF3Step39Frame22 local22;
+    s32 attempt = 0;
+    s32 probe_rc;
+    u32 crc = (u32)seed;
+    s32 result = 0;
+    local13 = *src13;
+    local22 = *src22;
+    if (hdr->active == 0u) {
+        hdr->dirty = 1u;
+        hdr->gain = (s32)(hdr->gain - 3);
+        *dst13 = local13;
+        return hdr->offset_delta - (s32)hdr->version;
+    }
+state_retry:
+    probe_rc = BlindF3Step39SectorProbe(&local13, attempt);
+    if (probe_rc < 0) {
+        attempt++;
+        local13.b[attempt & 7] ^= (u8)(seed & 0xff);
+        hdr->offset_delta = (s32)(hdr->offset_delta + (probe_rc / 6));
+        if (attempt < 3 && hdr->locked == 0u) {
+            goto state_retry;
+        }
+        goto state_abort;
+    }
+    crc = ((crc & 0x0f0f0f0fu) ^ ((u32)probe_rc & 0x33333333u)) |
+          (((u32)local13.b[0] << 8) & 0x0000ff00u);
+    local22.h[0] = (s16)(local22.h[0] + (s16)(probe_rc % 13));
+    local22.h[10] = (s16)(local22.h[10] ^ (s16)(hdr->gain));
+    if ((crc & 0x00010000u) != 0u && hdr->offset_delta < 0) {
+        hdr->dirty = 2u;
+        goto state_abort;
+    }
+    hdr->crc_nib = (u32)((crc ^ (crc >> 12)) & 0x0fu);
+    hdr->version = (u32)((hdr->version + 1u) & 7u);
+    hdr->dirty = 0u;
+    *dst13 = local13;
+    *dst22 = local22;
+    result = BlindF3Step39SectorCommit(dst22, crc);
+    if (result < 0) {
+        goto state_abort;
+    }
+    return result + (s32)hdr->crc_nib + hdr->offset_delta + (s32)dst22->h[5];
+state_abort:
+    hdr->locked = 1u;
+    hdr->gain = (s32)(hdr->gain + 1);
+    *dst13 = local13;
+    *dst22 = local22;
+    return -((s32)hdr->version + (s32)hdr->dirty + (s32)local13.b[12]);
+}
+)",
+      },
+      RoundTripTestCase{
+          .test_name = "BlindF3Step39HybridDspGeometryMicroKernel",
+          .function_name = "BlindF3Step39HybridDspGeometryMicroKernel",
+          .original_c = R"(
+extern f64 sqrt(f64 x);
+extern f32 fabsf(f32 x);
+
+typedef s32 (*BlindF3Step39LodHookFn)(s32 lod, f32 dist, f64 energy,
+                                      s64 accum, u32 mask, s16 pan, s8 bias);
+
+struct BlindF3Step39VoiceNode {
+    u32 flags : 5;
+    s32 bias : 11;
+    u32 lod : 4;
+    s32 pan : 12;
+    s16 pos[3];
+    char label;
+    u8 weight;
+    s32 gain_raw;
+    f32 radius;
+    f64 energy;
+};
+
+static s32 s_bf3s39_frame_seq = 7;
+static const s16 kBf3s39LodCurve[16] = {
+    256, 240, 224, 204, 184, 162, 140, 118,
+    96, 76, 58, 42, 28, 18, 10, 4
+};
+
+f64 BlindF3Step39HybridDspGeometryMicroKernel(struct BlindF3Step39VoiceNode* nodes,
+                                              s32 count,
+                                              volatile u32* hw_trace,
+                                              BlindF3Step39LodHookFn on_lod,
+                                              u32 mask_seed) {
+    s32 i;
+    s32 n = count;
+    s64 q_acc = 0x0000000100000005LL;
+    f64 d_total = 0.0;
+    u32 mix_mask = mask_seed;
+    if (n < 1) {
+        n = 1;
+    } else if (n > 8) {
+        n = 8;
+    }
+    s_bf3s39_frame_seq += 1;
+    for (i = 0; i < n; i++) {
+        struct BlindF3Step39VoiceNode* v = &nodes[i];
+        f64 gx = (f64)v->pos[0];
+        f64 gy = (f64)v->pos[1];
+        f64 gz = (f64)v->pos[2];
+        f64 dist = sqrt(gx * gx + gy * gy + gz * gz + 1.0);
+        f32 fdist = fabsf((f32)dist - v->radius * 1.0f) + 0.25f;
+        f64 gain_d = (f64)v->gain_raw * 0.0625 + v->energy * 2.0 + 0.0;
+        u32 u_dist = (u32)(dist + 1.0);
+        u32 m_xor = (mix_mask & 0x0f0f0f0fu) ^ (u_dist & 0xf0f0f0f0u);
+        u32 m_or = (mix_mask & 0x00ff00ffu) | (u_dist & 0xff00ff00u);
+        s32 nor_tag = ~((s32)v->weight | (s32)v->label);
+        s32 step_i = (v->pan / 3) + (v->bias % 12) + ((s32)v->pos[0] / 8) +
+                     (s32)(u_dist % 16u);
+        s32 lod_idx = (s32)(v->lod & 15u);
+        s32 curve_w = (s32)kBf3s39LodCurve[lod_idx];
+        q_acc += (s64)((u64)(s64)step_i << 7) - (q_acc >> 35) +
+                 (s64)(curve_w * (s32)v->weight);
+        switch (v->flags & 7u) {
+            case 0:
+                v->pan = (s32)(v->pan + (step_i & 31));
+                d_total += gain_d * 0.5;
+                break;
+            case 1:
+                v->bias = (s32)(v->bias - (nor_tag & 15));
+                d_total -= (f64)(fdist * -1.0f);
+                break;
+            case 2:
+                v->lod = (u32)((v->lod + 1u) & 15u);
+                if (on_lod != 0) {
+                    step_i += on_lod(lod_idx, fdist, gain_d, q_acc, m_xor,
+                                     (s16)v->pan, (s8)(v->bias & 0x7f));
+                }
+                *hw_trace = m_xor ^ (u32)step_i;
+                d_total += gain_d + (f64)step_i;
+                break;
+            case 3:
+                if (q_acc < 0LL) {
+                    q_acc = -q_acc;
+                }
+                d_total += (f64)(s32)(q_acc & 0x7fffLL);
+                break;
+            case 4:
+                v->lod = (u32)((v->lod + 2u) & 15u);
+                if (on_lod != 0) {
+                    step_i += on_lod(lod_idx, fdist, gain_d, q_acc, m_xor,
+                                     (s16)v->pan, (s8)(v->bias & 0x7f));
+                }
+                *hw_trace = m_xor ^ (u32)step_i;
+                d_total += gain_d + (f64)step_i;
+                break;
+            default:
+                *hw_trace = m_or ^ (u32)s_bf3s39_frame_seq;
+                d_total += dist * 0.25;
+                break;
+        }
+        v->energy = gain_d * 0.5 + (f64)fdist;
+        mix_mask = (m_xor + m_or) ^ (u32)nor_tag;
+    }
+    return d_total + (f64)(s32)(q_acc ^ (q_acc >> 32)) + (f64)(s32)(mix_mask & 0xfffu);
+}
+)",
+      },
   };
   return *k_cases;
 }

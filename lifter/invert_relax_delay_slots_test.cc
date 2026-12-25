@@ -3201,6 +3201,359 @@ TEST(InvertRelaxDelaySlotsTest, RestoreRedundantTargetInsnUncondSeqNonVolatileMe
   }
 }
 
+TEST(InvertRelaxDelaySlotsTest,
+     RestoresRedundantSkippedStackLoadSuffixAndOwnThreadFpReloadPositiveAndNegative) {
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  // 1. `RestoreRedundantSkippedTargetSuffix` (`reorg.c:2053, 3349-3370, 3903-3915`):
+  //    when `B0` loads `[sp+100]` into `$11 t3` and jumps over unlabeled `B1`
+  //    to `B2` while `B1` ends with the redundant load `(set (reg:SI 11 t3)
+  //    (mem:SI (+ sp 100)))`, moves that suffix back to head of `B2` (positive).
+  //    When `B1` loads a different offset `[sp+104]` (negative), `B2` is untouched.
+  auto make_suffix_cfg = [](int64_t tail_off) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 11 t3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 100))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 1)))");
+    cfg.rpo_blocks[1].AddPatternOnly(absl::StrCat(
+        "(set (reg:SI 11 t3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int ", tail_off, "))))"));
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0, 1};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 5 a1) (reg:SI 11 t3)))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertRelaxDelaySlots(make_suffix_cfg(100), o1_prof);
+    ASSERT_EQ(pos.rpo_blocks.size(), 3u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[2].instructions[0], "(const_int 100)"))
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions.size(), 1u) << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertRelaxDelaySlots(make_suffix_cfg(104), o1_prof);
+    ASSERT_EQ(neg.rpo_blocks.size(), 3u) << neg.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(neg.rpo_blocks[2].instructions[0], "(const_int 104)"))
+        << neg.FormatSummary();
+  }
+
+  // 1b. `RestoreRedundantSkippedTargetSuffix` leading-`NOTE` + multi-word
+  //     `DFmode` span check: inserts restored load AFTER a leading `NOTE` in
+  //     `tgt_blk` keeping `rtl_insns` aligned (positive), and stops before an
+  //     earlier `SFmode` `$f7` load overlapped by a later `DFmode` `$f6/$f7`
+  //     load in the same suffix (negative).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SF 39 $f7) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 100))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:DF 38 $f6) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 1)))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SF 39 $f7) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 100))))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:DF 38 $f6) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0, 1};
+    cfg.rpo_blocks[2].AddPatternOnly("(note NOTE_INSN_LOOP_CONT)");
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 38 $f6)))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    const RtlControlFlowGraph res = InvertRelaxDelaySlots(cfg, o1_prof);
+    ASSERT_EQ(res.rpo_blocks.size(), 3u) << res.FormatSummary();
+    ASSERT_GE(res.rpo_blocks[2].instructions.size(), 5u) << res.FormatSummary();
+    EXPECT_EQ(res.rpo_blocks[2].rtl_insns.size(), res.rpo_blocks[2].instructions.size());
+    EXPECT_TRUE(absl::StrContains(res.rpo_blocks[2].instructions[0], "NOTE_INSN_LOOP_CONT"))
+        << res.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(res.rpo_blocks[2].instructions[1], "(reg:DF 38 $f6)"))
+        << res.FormatSummary();
+    // Overlapped `(reg:SF 39 $f7)` load must NOT be moved alongside `(reg:DF 38 $f6)`.
+    EXPECT_EQ(res.rpo_blocks[1].instructions.size(), 2u) << res.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(res.rpo_blocks[1].instructions[1], "(reg:SF 39 $f7)"))
+        << res.FormatSummary();
+  }
+
+  // 2. `RestoreDeletedOwnThreadRedundantFpReloadAtTarget` (`reorg.c:3901-3915`
+  //    + `reload1.c:3445-3508`): restores a deleted cross-bank GPR->FPR reload
+  //    `(set (reg:SF 38 $f6) (reg:SF 16 s0))` at single-pred `target_b` (positive),
+  //    but refuses when `target_b` has `>= 2` predecessors (negative).
+  auto make_fp_target_cfg = [](bool extra_pred_to_target) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SF 38 $f6) (reg:SF 17 s1))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SF 54 $f22) (plus:SF (reg:SF 54 $f22) (reg:SF 38 $f6)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SF 38 $f6) (reg:SF 16 s0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:CC_FP 67 $fcr31) (lt:CC_FP (reg:SF 52 $f20) (reg:SF 38 $f6)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:CC_FP (reg:CC_FP 67 $fcr31) "
+        "(const_int 0)) (label_ref L2) (pc))) (expr_list:REG_DEAD (reg:CC_FP 67 $fcr31) (nil))) "
+        "(insn (set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 1))))])");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    if (extra_pred_to_target) {
+      cfg.rpo_blocks[1].successors = {2};
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:SF 52 $f20) (plus:SF (reg:SF 52 $f20) (reg:SF 38 $f6)))");
+      cfg.rpo_blocks[1].AddPatternOnly("(set (pc) (label_ref L2))");
+    } else {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg/i:SF 32 $f0) (minus:SF (reg:SF 52 $f20) (reg:SF 38 $f6))) "
+          "(expr_list:REG_DEAD (reg:SF 38 $f6) (nil))");
+      cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SF 32 $f0))");
+      cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    }
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors =
+        extra_pred_to_target ? std::vector<size_t>{0, 1} : std::vector<size_t>{0};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 52 $f20) (reg:SF 38 $f6))) "
+        "(expr_list:REG_DEAD (reg:SF 38 $f6) (nil))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertRelaxDelaySlots(make_fp_target_cfg(false), o1_prof);
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[2].instructions[0],
+                                  "(set (reg:SF 38 $f6) (reg:SF 16 s0))"))
+        << pos.FormatSummary();
+    const RtlControlFlowGraph neg = InvertRelaxDelaySlots(make_fp_target_cfg(true), o1_prof);
+    EXPECT_FALSE(absl::StrContains(neg.rpo_blocks[2].instructions[0],
+                                   "(set (reg:SF 38 $f6) (reg:SF 16 s0))"))
+        << neg.FormatSummary();
+  }
+}
+
+TEST(InvertRelaxDelaySlotsTest, RetractedSkippedTargetSpillLoadWithUseMarkerNormalizesDeadNotes) {
+  // Mirrors `reorg.c:3903-3915` + `reload1.c:2362-2371, 2928-2934`:
+  // when `RestoreRedundantSkippedTargetSuffix` retracts a `(use (mem:DI sp+96))`
+  // + `(set (reg:SI 9 t1) (mem:SI sp+96))` pair back to the head of `target_b`,
+  // `NormalizeRetractedSpillLoadDeadNotes` strips stale `(REG_DEAD t1)` on the
+  // consumer in `target_b` when `[sp+96]` remains live after it, upgrades it to
+  // `(REG_DEAD (mem:DI sp+96))` when `[sp+96]` dies there, and leaves
+  // `(REG_DEAD t1)` untouched when no `(use (mem ...))` marker is present.
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  auto make_cfg = [](bool with_use_marker, bool read_slot_again_in_b2) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 80;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 104))))");
+    if (with_use_marker) {
+      cfg.rpo_blocks[0].AddPatternOnly("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    }
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 8 t0) (reg:SI 9 t1)) (label_ref L2) (pc)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 2 v0) (const_int 1))");
+    if (with_use_marker) {
+      cfg.rpo_blocks[1].AddPatternOnly("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    }
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0, 1};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 9 t1))) "
+        "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))");
+    if (read_slot_again_in_b2) {
+      cfg.rpo_blocks[2].AddPatternOnly(
+          "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 100))))");
+      cfg.rpo_blocks[2].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))");
+    }
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive 1 (live slot): `(use (mem:DI sp+96))` + `lw t1, 96(sp)` retract to
+  // `B2[0..1]`, and stale `(REG_DEAD t1)` on `B2`'s consumer is stripped because
+  // `sp+100` (inside `[96..104)`) is read later in `B2`.
+  {
+    const RtlControlFlowGraph live_res = InvertRelaxDelaySlots(
+        make_cfg(/*with_use_marker=*/true, /*read_slot_again_in_b2=*/true), o1_prof);
+    ASSERT_GE(live_res.rpo_blocks[2].instructions.size(), 3u) << live_res.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(live_res.rpo_blocks[2].instructions[0], "(use (mem:DI"))
+        << live_res.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(live_res.rpo_blocks[2].instructions[1], "(set (reg:SI 9 t1)"))
+        << live_res.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(live_res.rpo_blocks[2].instructions[2], "REG_DEAD"))
+        << live_res.FormatSummary();
+  }
+
+  // Positive 2 (dying slot): without a later read of `[96..104)`, `(REG_DEAD t1)`
+  // upgrades to `(REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))`.
+  {
+    const RtlControlFlowGraph dead_res = InvertRelaxDelaySlots(
+        make_cfg(/*with_use_marker=*/true, /*read_slot_again_in_b2=*/false), o1_prof);
+    ASSERT_GE(dead_res.rpo_blocks[2].instructions.size(), 3u) << dead_res.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(dead_res.rpo_blocks[2].instructions[2],
+                                  "REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96)))"))
+        << dead_res.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(dead_res.rpo_blocks[2].instructions[2], "REG_DEAD (reg:SI 9"))
+        << dead_res.FormatSummary();
+  }
+
+  // Negative (no `(use (mem ...))` marker): non-spill retracted load keeps its
+  // original `(REG_DEAD (reg:SI 9 t1))`.
+  {
+    const RtlControlFlowGraph neg = InvertRelaxDelaySlots(
+        make_cfg(/*with_use_marker=*/false, /*read_slot_again_in_b2=*/false), o1_prof);
+    bool found_consumer = false;
+    for (const std::string& insn : neg.rpo_blocks[2].instructions) {
+      if (absl::StrContains(insn, "(plus:SI (reg:SI 2 v0) (reg:SI 9 t1))")) {
+        found_consumer = true;
+        EXPECT_TRUE(absl::StrContains(insn, "REG_DEAD (reg:SI 9 t1)")) << neg.FormatSummary();
+      }
+    }
+    EXPECT_TRUE(found_consumer) << neg.FormatSummary();
+  }
+}
+
+TEST(InvertRelaxDelaySlotsTest,
+     RetractedSpillLoadNormalizationHandlesDiSubregOverwriteDedupAndSequenceSlot) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  // 1. Multi-word `DImode` load + `SUBREG` overwrite stops the forward scan
+  //    (negative): `(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 4 a0))` overwrites
+  //    word 1 of `8:9`, so a later `(REG_DEAD (reg:DI 8 t0))` is NOT upgraded.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 80;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 2 v0) (const_int 1))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0, 1};
+    cfg.rpo_blocks[2].AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 4 a0))");
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg/i:DI 2 v0) (reg:DI 8 t0)) (expr_list:REG_DEAD (reg:DI 8 t0) (nil))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    const RtlControlFlowGraph res = InvertRelaxDelaySlots(cfg, o1_prof);
+    bool found_ret_copy = false;
+    for (const std::string& insn : res.rpo_blocks[2].instructions) {
+      if (absl::StrContains(insn, "(set (reg/i:DI 2 v0) (reg:DI 8 t0))")) {
+        found_ret_copy = true;
+        EXPECT_TRUE(absl::StrContains(insn, "REG_DEAD (reg:DI 8 t0)")) << res.FormatSummary();
+        EXPECT_FALSE(absl::StrContains(insn, "REG_DEAD (mem:DI")) << res.FormatSummary();
+      }
+    }
+    EXPECT_TRUE(found_ret_copy) << res.FormatSummary();
+  }
+
+  // 2. Duplicate `REG_DEAD (mem ...)` deduplication + `SEQUENCE` delay slot
+  //    (`children[1]`): when the consumer already carries `(REG_DEAD (mem:DI sp+96))`
+  //    alongside `(REG_DEAD (reg:SI 9 t1))`, `(REG_DEAD t1)` is erased without
+  //    duplicating `(mem:DI sp+96)`; and when the consumer sits in `children[1]`
+  //    of `(sequence [(jump_insn ...) (insn ...)])`, `children[1]` is normalized.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 80;
+    cfg.rpo_blocks.resize(4);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 2 v0) (const_int 1))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 96))))");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0, 1};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (label_ref L3))) "
+        "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 9 t1))) "
+        "(expr_list:REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96))) "
+        "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))))])");
+    cfg.rpo_blocks[2].has_trailing_barrier = true;
+
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].predecessors = {2};
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    const RtlControlFlowGraph res = InvertRelaxDelaySlots(cfg, o1_prof);
+    const std::string& seq_insn = res.rpo_blocks[2].instructions.back();
+    EXPECT_FALSE(absl::StrContains(seq_insn, "REG_DEAD (reg:SI 9 t1)")) << res.FormatSummary();
+    const std::string mem_dead = "REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 96)))";
+    const size_t first_pos = seq_insn.find(mem_dead);
+    ASSERT_NE(first_pos, std::string::npos) << res.FormatSummary();
+    EXPECT_EQ(seq_insn.find(mem_dead, first_pos + 1), std::string::npos) << res.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, RelaxDelaySlotsCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

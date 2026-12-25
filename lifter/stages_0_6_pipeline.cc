@@ -1,7 +1,6 @@
 #include "lifter/stages_0_6_pipeline.h"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -28,6 +27,7 @@
 #include "lifter/pass04_greg_reload.h"
 #include "lifter/pass05_lreg_local_alloc.h"
 #include "lifter/pass06_sched1_pre_alloc.h"
+#include "lifter/pass07_combine.h"
 #include "lifter/pipeline_search.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
 #include "lifter/rtl_cfg_utils.h"
@@ -527,11 +527,19 @@ std::vector<std::vector<size_t>> BuildSched1GuidancePermutations(
     }
     const std::vector<std::vector<int>> orders = sched_model::detail::CollectSched1GuidanceOrders(
         reg.sched_block, facts, mm, live_at_end, /*max_orders=*/16, must_precede);
+    // Preserve `sched.c:3191-3215` block-0 leading hard-reg-source parameter
+    // copies ahead of `reg.sched_block` so Stage 3 guidance never leaves them
+    // unranked and sinks them behind an earlier-ranked body instruction.
+    const size_t pinned_prefix_end =
+        (block_idx == 0 && !reg.sched_orig_indices.empty()) ? reg.sched_orig_indices.front() : 0;
     order_perms.reserve(orders.size());
     for (const std::vector<int>& ord : orders) {
       if (ord.size() != reg.sched_block.size()) continue;
       std::vector<size_t> perm;
-      perm.reserve(ord.size());
+      perm.reserve(pinned_prefix_end + ord.size());
+      for (size_t pre = 0; pre < pinned_prefix_end; ++pre) {
+        perm.push_back(pre);
+      }
       for (int idx : ord) {
         perm.push_back(reg.sched_orig_indices[static_cast<size_t>(idx)]);
       }
@@ -567,13 +575,1325 @@ std::vector<std::vector<size_t>> BuildSched1GuidancePermutations(
   return perms;
 }
 
-// Checks `local-alloc.c:block_alloc` forward replay on every block of `.lreg`
-// input `lreg_cfg` against its `sideband.reg_renumber`; returns `(block, mis)`
-// for the first block with mismatched local pseudo allocations, or `nullopt`.
-std::optional<std::pair<size_t, int>> FindFirstLocalAllocReplayMismatchBlock(
+int CountLocalAllocBlockMismatches(
+    const RtlBasicBlock& blk, const LocalBlockAllocModel& model,
+    absl::btree_map<int, int>* sim_hr_out,
+    absl::btree_map<std::pair<size_t, size_t>, int>* sim_scratch_hr_out) {
+  absl::btree_map<std::pair<size_t, size_t>, int> local_scratch;
+  auto* scratch_ptr = (sim_scratch_hr_out != nullptr) ? sim_scratch_hr_out : &local_scratch;
+  int mis = SimulateLocalBlockAlloc(model, /*custom_pass2_order=*/nullptr, sim_hr_out, scratch_ptr);
+  for (const auto& [loc, got_hr] : *scratch_ptr) {
+    const auto [insn_idx, child_idx] = loc;
+    if (insn_idx >= blk.instructions.size()) continue;
+    auto pn = ParsePatternAndNotes(blk.instructions[insn_idx]);
+    if (!pn.ok() || pn->pattern.op != RtlOp::kParallel ||
+        child_idx >= pn->pattern.children.size()) {
+      continue;
+    }
+    const RtlExpr& clob = pn->pattern.children[child_idx];
+    if (clob.op == RtlOp::kClobber && clob.children.size() == 1 && clob.children[0].IsHardReg()) {
+      const int exp_hr = clob.children[0].RegNo();
+      if (exp_hr >= 0 && exp_hr < 64 && got_hr != exp_hr) {
+        ++mis;
+      }
+    }
+  }
+  return mis;
+}
+
+struct BlockLocalAllocTrialResult {
+  int mis = 0;
+  std::optional<LocalBlockAllocModel> model;
+  absl::btree_map<int, int> sim_hr;
+  absl::btree_map<std::pair<size_t, size_t>, int> sim_scratch_hr;
+  RtlBasicBlock updated_blk;
+};
+
+// Evaluates block-`b` `local_alloc` replay for candidate intra-block
+// instruction permutations without copying or re-analyzing other blocks in the
+// CFG. Reuses the invariant CFG-wide `MipsCfgRegAllocSummary` and updates
+// block-`b` `REG_DEAD` notes and block-local `reg_live_length` via a minimal
+// 1-or-2-block liveness pass anchored to block `b`'s exact live-out set.
+class LocalAllocBlockTrialEvaluator {
+ public:
+  LocalAllocBlockTrialEvaluator(const RtlControlFlowGraph& lreg_cfg,
+                                const RtlControlFlowGraph& base_liveness_cfg, size_t b,
+                                const MipsTargetConfig& mips_cfg,
+                                const MipsCfgRegAllocSummary& summary,
+                                const std::vector<int>& eligible_pseudos,
+                                const CompilationProfile& profile)
+      : b_(b),
+        mips_cfg_(mips_cfg),
+        summary_(summary),
+        eligible_pseudos_(eligible_pseudos),
+        profile_(profile) {
+    probe_.pass = lreg_cfg.pass;
+    probe_.sideband = lreg_cfg.sideband;
+    probe_.rpo_blocks.resize(b + 1);
+    liveness_view_.pass = base_liveness_cfg.pass;
+    liveness_view_.sideband = base_liveness_cfg.sideband;
+    liveness_view_.rpo_blocks.resize(b + 1);
+
+    absl::btree_set<int> live_out_regs;
+    const RtlBasicBlock& orig_blk = base_liveness_cfg.rpo_blocks[b];
+    auto add_succ_live_in = [&](size_t succ) {
+      if (const auto it = base_liveness_cfg.sideband.basic_block_live_at_start.find(succ);
+          it != base_liveness_cfg.sideband.basic_block_live_at_start.end()) {
+        live_out_regs.insert(it->second.begin(), it->second.end());
+      }
+    };
+    for (size_t succ : orig_blk.successors) add_succ_live_in(succ);
+    for (size_t succ : orig_blk.addr_vec_targets) add_succ_live_in(succ);
+    // When block `b` has no explicit CFG successors (e.g., an exit block or an
+    // isolated block probe), preserve registers that remain live at the end of
+    // `lreg_cfg.rpo_blocks[b]` (not killed by `REG_DEAD`/`REG_UNUSED` or a call
+    // clobber and not block-local `eligible_pseudos`) so `ReconstructRtlLiveness`
+    // on `mini_live` does not invent spurious `REG_DEAD` notes on live-out regs.
+    if (orig_blk.successors.empty() && orig_blk.addr_vec_targets.empty()) {
+      const absl::btree_set<int> local_pseudos(eligible_pseudos.begin(), eligible_pseudos.end());
+      absl::btree_set<int> live_end;
+      if (const auto it = lreg_cfg.sideband.basic_block_live_at_start.find(b);
+          it != lreg_cfg.sideband.basic_block_live_at_start.end()) {
+        for (int r : it->second) {
+          if (!local_pseudos.contains(r)) live_end.insert(r);
+        }
+      }
+      const HardRegSet call_used = CallUsedRegSet(mips_cfg);
+      auto mutate_span = [&](int r, RtlMachineMode mode, bool insert) {
+        if (r < 0 || local_pseudos.contains(r)) return;
+        const int nw =
+            (r < kFirstPseudoRegister)
+                ? std::max(1, MipsHardRegNregs(r, mode, mips_cfg.gp_64bit, mips_cfg.float_64bit))
+                : 1;
+        for (int w = 0; w < nw; ++w) {
+          if (insert) {
+            live_end.insert(r + w);
+          } else {
+            live_end.erase(r + w);
+          }
+        }
+      };
+      for (const std::string& insn_str : lreg_cfg.rpo_blocks[b].instructions) {
+        auto pn = ParsePatternAndNotes(insn_str);
+        if (!pn.ok()) continue;
+        if (ContainsCallInExpr(pn->pattern)) {
+          for (int hr = 0; hr < kFirstPseudoRegister; ++hr) {
+            if (call_used.TestBit(hr)) live_end.erase(hr);
+          }
+        }
+        for (const RtlRegNote& note : pn->reg_notes) {
+          if (note.kind == RtlMachineMode::kRegDead && note.datum.IsReg() &&
+              !note.datum.IsArgPointerReg()) {
+            mutate_span(note.datum.RegNo(), note.datum.mode, /*insert=*/false);
+          }
+        }
+        auto mark_defs = [&](const auto& self, const RtlExpr& e) -> void {
+          if (e.op == RtlOp::kSet && e.children.size() == 2) {
+            const RtlExpr* d = &e.SetDest();
+            while (!d->children.empty() &&
+                   (d->op == RtlOp::kSubreg || d->op == RtlOp::kStrictLowPart ||
+                    d->op == RtlOp::kZeroExtract || d->op == RtlOp::kSignExtract)) {
+              d = &d->children[0];
+            }
+            if (d->IsReg() && !d->IsArgPointerReg()) {
+              mutate_span(d->RegNo(), d->mode, /*insert=*/true);
+            }
+            return;
+          }
+          if (e.op == RtlOp::kParallel) {
+            for (const RtlExpr& ch : e.children) self(self, ch);
+          }
+        };
+        mark_defs(mark_defs, pn->pattern);
+        for (const RtlRegNote& note : pn->reg_notes) {
+          if (note.kind == RtlMachineMode::kRegUnused && note.datum.IsReg() &&
+              !note.datum.IsArgPointerReg()) {
+            mutate_span(note.datum.RegNo(), note.datum.mode, /*insert=*/false);
+          }
+        }
+      }
+      live_out_regs.insert(live_end.begin(), live_end.end());
+    }
+
+    sink_blk_.id = 1;
+    sink_blk_.has_label = true;
+    sink_blk_.predecessors = {0};
+    for (int r : live_out_regs) {
+      RtlMachineMode mode = RtlMachineMode::kSi;
+      if (r < 32) {
+        mode = mips_cfg.gp_64bit ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+      } else if (r < 64) {
+        mode = mips_cfg.float_64bit ? RtlMachineMode::kDf : RtlMachineMode::kSf;
+      } else if (r >= kFirstPseudoRegister) {
+        if (const auto mit = summary.pseudo_modes.find(r); mit != summary.pseudo_modes.end()) {
+          mode = mit->second.mode;
+        }
+      }
+      sink_blk_.instructions.push_back(RtlExpr::MakeUse(RtlExpr::MakeReg(mode, r)).ToSexprString());
+    }
+    sink_blk_.SyncRtlInsnsFromInstructions();
+    has_sink_ = !sink_blk_.instructions.empty();
+  }
+
+  BlockLocalAllocTrialResult Evaluate(const RtlBasicBlock& trial_blk) {
+    BlockLocalAllocTrialResult res;
+    if (probe_.sideband.reg_renumber.empty()) return res;
+
+    RtlControlFlowGraph mini_live;
+    mini_live.pass = probe_.pass;
+    mini_live.sideband.max_regno = probe_.sideband.max_regno;
+    mini_live.sideband.frame_pointer_needed = probe_.sideband.frame_pointer_needed;
+    mini_live.sideband.is_leaf_function = probe_.sideband.is_leaf_function;
+    mini_live.rpo_blocks.reserve(has_sink_ ? 2 : 1);
+    mini_live.rpo_blocks.push_back(trial_blk);
+    mini_live.rpo_blocks[0].id = 0;
+    mini_live.rpo_blocks[0].predecessors.clear();
+    mini_live.rpo_blocks[0].addr_vec_targets.clear();
+    if (has_sink_) {
+      mini_live.rpo_blocks[0].successors = {1};
+      mini_live.rpo_blocks.push_back(sink_blk_);
+    } else {
+      mini_live.rpo_blocks[0].successors.clear();
+    }
+    ReconstructRtlLiveness(&mini_live, profile_,
+                           {.reload_completed = false,
+                            .update_reg_notes = true,
+                            .preserve_phantom_pseudos = true,
+                            .include_call_reg_notes = true});
+
+    RtlBasicBlock updated = trial_blk;
+    updated.instructions = std::move(mini_live.rpo_blocks[0].instructions);
+    updated.rtl_insns = std::move(mini_live.rpo_blocks[0].rtl_insns);
+    // `ParseBlockInsnsForLocalAlloc` reads non-call `REG_DEAD` notes from
+    // `probe_.rpo_blocks[b_]` and call notes from `liveness_view_.rpo_blocks[b_]`.
+    // Keep both synced to `updated` so reordered readers see fresh `REG_DEAD`
+    // notes in single- and multi-step guidance trials.
+    liveness_view_.rpo_blocks[b_] = updated;
+    probe_.rpo_blocks[b_] = updated;
+    for (int p : eligible_pseudos_) {
+      if (const auto lit = mini_live.sideband.reg_live_length.find(p);
+          lit != mini_live.sideband.reg_live_length.end()) {
+        probe_.sideband.reg_live_length[p] = lit->second;
+      }
+    }
+    res.model = BuildSingleBlockLocalAllocModel(
+        b_, &probe_, liveness_view_, mips_cfg_, summary_.live_at_any_block_start,
+        summary_.pseudo_summaries, summary_.pseudo_modes, summary_.float_pseudo_reg_classes,
+        /*bump_caller_saves_refs=*/false, /*include_scratch_only_blocks=*/true);
+    res.updated_blk = std::move(updated);
+    if (!res.model.has_value()) return res;
+    res.mis = CountLocalAllocBlockMismatches(probe_.rpo_blocks[b_], *res.model, &res.sim_hr,
+                                             &res.sim_scratch_hr);
+    return res;
+  }
+
+  const RtlSidebandState& Sideband() const { return probe_.sideband; }
+
+ private:
+  size_t b_ = 0;
+  const MipsTargetConfig& mips_cfg_;
+  const MipsCfgRegAllocSummary& summary_;
+  const std::vector<int>& eligible_pseudos_;
+  const CompilationProfile& profile_;
+  RtlControlFlowGraph probe_;
+  RtlControlFlowGraph liveness_view_;
+  RtlBasicBlock sink_blk_;
+  bool has_sink_ = false;
+};
+
+struct RankedLocalAllocPerm {
+  int mis = 0;
+  int priority = 0;
+  size_t pos = 0;
+  std::vector<size_t> perm;
+};
+
+struct BlockGuidanceDepModel {
+  std::vector<RtlPatternAndNotes> pns;
+  std::vector<absl::btree_set<int>> reads;
+  std::vector<absl::btree_set<int>> writes;
+  std::vector<absl::btree_set<int>> dead_hregs;
+  std::vector<bool> is_call_or_ctrl;
+  std::vector<bool> has_mem_read;
+  std::vector<bool> has_mem_write;
+  std::vector<bool> has_volatile_mem;
+
+  bool InsnsConflict(size_t u, size_t v) const {
+    auto sets_overlap = [](const absl::btree_set<int>& a, const absl::btree_set<int>& b_set) {
+      for (int x : a) {
+        if (b_set.contains(x)) return true;
+      }
+      return false;
+    };
+    if (sets_overlap(writes[u], reads[v]) || sets_overlap(writes[u], writes[v]) ||
+        sets_overlap(reads[u], writes[v])) {
+      return true;
+    }
+    if (has_mem_write[u] && (has_mem_read[v] || has_mem_write[v])) return true;
+    if (has_mem_read[u] && has_mem_write[v]) return true;
+    if (has_volatile_mem[u] && (has_mem_read[v] || has_mem_write[v])) return true;
+    if (has_volatile_mem[v] && (has_mem_read[u] || has_mem_write[u])) return true;
+    return false;
+  }
+};
+
+std::optional<BlockGuidanceDepModel> ExtractBlockGuidanceDepModel(
+    const RtlBasicBlock& blk, const RtlSidebandState& sideband, const MipsTargetConfig& mips_cfg) {
+  const auto& reg_renumber = sideband.reg_renumber;
+  const size_t n = blk.instructions.size();
+  BlockGuidanceDepModel dm;
+  dm.pns.reserve(n);
+  for (const std::string& insn_str : blk.instructions) {
+    auto parsed = ParsePatternAndNotes(insn_str);
+    if (!parsed.ok()) return std::nullopt;
+    dm.pns.push_back(std::move(*parsed));
+  }
+  const bool gp64 = mips_cfg.gp_64bit;
+  const bool fp64 = mips_cfg.float_64bit;
+  auto add_reg_with_optional_subreg = [&](int r, RtlMachineMode inner_mode,
+                                          const RtlExpr* outer_subreg, absl::btree_set<int>* dst) {
+    if (r < 0) return;
+    if (r < kFirstPseudoRegister) {
+      const int nw = std::max(1, MipsHardRegNregs(r, inner_mode, gp64, fp64));
+      for (int w = 0; w < nw; ++w) dst->insert(r + w);
+      if (outer_subreg != nullptr) {
+        const int sub_r = r + static_cast<int>(outer_subreg->int_val);
+        if (sub_r >= 0 && sub_r < kFirstPseudoRegister) {
+          const int sub_nw = std::max(1, MipsHardRegNregs(sub_r, outer_subreg->mode, gp64, fp64));
+          for (int w = 0; w < sub_nw; ++w) dst->insert(sub_r + w);
+        }
+      }
+      return;
+    }
+    dst->insert(r);
+    if (const auto it = reg_renumber.find(r);
+        it != reg_renumber.end() && it->second >= 0 && it->second < kFirstPseudoRegister) {
+      const int hr = it->second;
+      int nw = std::max(1, MipsHardRegNregs(hr, inner_mode, gp64, fp64));
+      if (outer_subreg != nullptr) {
+        nw = std::max(nw, MipsHardRegNregs(hr, outer_subreg->mode, gp64, fp64));
+      }
+      for (int w = 0; w < nw; ++w) dst->insert(hr + w);
+    }
+  };
+  auto add_hard_reg_span = [&](int r, RtlMachineMode mode, absl::btree_set<int>* dst) {
+    if (r < 0) return;
+    int hr = r;
+    if (hr >= kFirstPseudoRegister) {
+      const auto it = reg_renumber.find(hr);
+      if (it == reg_renumber.end() || it->second < 0 || it->second >= kFirstPseudoRegister) {
+        return;
+      }
+      hr = it->second;
+    }
+    const int nw = std::max(1, MipsHardRegNregs(hr, mode, gp64, fp64));
+    for (int w = 0; w < nw; ++w) dst->insert(hr + w);
+  };
+  auto is_trap_if = [](const RtlExpr& e) {
+    return e.op == RtlOp::kUnknown && e.raw_op == "trap_if";
+  };
+
+  dm.reads.resize(n);
+  dm.writes.resize(n);
+  dm.dead_hregs.resize(n);
+  dm.is_call_or_ctrl.assign(n, false);
+  dm.has_mem_read.assign(n, false);
+  dm.has_mem_write.assign(n, false);
+  dm.has_volatile_mem.assign(n, false);
+  for (size_t i = 0; i < n; ++i) {
+    const RtlExpr& pat = dm.pns[i].pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kCodeLabel || pat.op == RtlOp::kBarrier ||
+        pat.op == RtlOp::kAddrVec || pat.op == RtlOp::kAddrDiffVec || ContainsCallInExpr(pat) ||
+        IsAnyJumpOrReturnTopExpr(pat)) {
+      dm.is_call_or_ctrl[i] = true;
+    }
+    auto walk = [&](const auto& self, const RtlExpr& e, bool in_dst) -> void {
+      // Mirrors `sched.c:1943-1985` (`sched_analyze_2`): volatile/traditional
+      // asms, `UNSPEC_VOLATILE`, and `TRAP_IF` act as full scheduling barriers;
+      // non-volatile `ASM_OPERANDS` walk only non-`ASM_INPUT` input operands.
+      if (e.op == RtlOp::kUnspecVolatile || e.op == RtlOp::kAsmInput || is_trap_if(e)) {
+        dm.is_call_or_ctrl[i] = true;
+        return;
+      }
+      if (e.op == RtlOp::kAsmOperands) {
+        if (e.flags.volatil) dm.is_call_or_ctrl[i] = true;
+        for (const RtlExpr& ch : e.children) {
+          if (ch.op != RtlOp::kAsmInput) self(self, ch, /*in_dst=*/false);
+        }
+        return;
+      }
+      // Mirrors `sched.c:1669-1679` (`sched_analyze_1`): unwrap `STRICT_LOW_PART`,
+      // `SUBREG`, `ZERO_EXTRACT`, and `SIGN_EXTRACT` destinations to the underlying
+      // `MEM` or `REG`, reading extract bit-pos/width operands and treating partial
+      // destination writes as read-modify-write.
+      auto analyze_dest = [&](const RtlExpr& raw_dest) {
+        const RtlExpr* dest = &raw_dest;
+        const RtlExpr* outer_subreg = nullptr;
+        bool saw_partial_wrap = false;
+        while (!dest->children.empty() &&
+               (dest->op == RtlOp::kStrictLowPart || dest->op == RtlOp::kSubreg ||
+                dest->op == RtlOp::kZeroExtract || dest->op == RtlOp::kSignExtract)) {
+          if (dest->op == RtlOp::kZeroExtract || dest->op == RtlOp::kSignExtract) {
+            if (dest->children.size() > 1) self(self, dest->children[1], /*in_dst=*/false);
+            if (dest->children.size() > 2) self(self, dest->children[2], /*in_dst=*/false);
+            saw_partial_wrap = true;
+          } else if (dest->op == RtlOp::kStrictLowPart) {
+            saw_partial_wrap = true;
+          } else {
+            if (outer_subreg == nullptr ||
+                MipsModeByteSize(dest->mode) > MipsModeByteSize(outer_subreg->mode)) {
+              outer_subreg = dest;
+            }
+            if (dest->children[0].IsReg() &&
+                MipsModeByteSize(dest->mode) < MipsModeByteSize(dest->children[0].mode)) {
+              saw_partial_wrap = true;
+            }
+          }
+          dest = &dest->children[0];
+        }
+        if (dest->op == RtlOp::kMem) {
+          dm.has_mem_write[i] = true;
+          if (saw_partial_wrap) dm.has_mem_read[i] = true;
+          if (dest->flags.volatil) dm.has_volatile_mem[i] = true;
+          for (const RtlExpr& ch : dest->children) self(self, ch, /*in_dst=*/false);
+        } else if (dest->op == RtlOp::kReg && !dest->IsArgPointerReg()) {
+          add_reg_with_optional_subreg(dest->RegNo(), dest->mode, outer_subreg, &dm.writes[i]);
+          if (saw_partial_wrap) {
+            add_reg_with_optional_subreg(dest->RegNo(), dest->mode, outer_subreg, &dm.reads[i]);
+          }
+        } else if (dest->op != RtlOp::kPc) {
+          self(self, *dest, /*in_dst=*/true);
+        }
+      };
+      if (e.op == RtlOp::kSet && e.children.size() == 2) {
+        analyze_dest(e.SetDest());
+        self(self, e.SetSrc(), /*in_dst=*/false);
+        return;
+      }
+      if (e.op == RtlOp::kClobber && !e.children.empty()) {
+        analyze_dest(e.children[0]);
+        return;
+      }
+      if (e.op == RtlOp::kMem) {
+        dm.has_mem_read[i] = true;
+        if (e.flags.volatil) dm.has_volatile_mem[i] = true;
+        for (const RtlExpr& ch : e.children) self(self, ch, /*in_dst=*/false);
+        return;
+      }
+      if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
+          !e.children[0].IsArgPointerReg()) {
+        add_reg_with_optional_subreg(e.children[0].RegNo(), e.children[0].mode, &e,
+                                     in_dst ? &dm.writes[i] : &dm.reads[i]);
+        return;
+      }
+      if (e.op == RtlOp::kReg && !e.IsArgPointerReg()) {
+        add_reg_with_optional_subreg(e.RegNo(), e.mode, /*outer_subreg=*/nullptr,
+                                     in_dst ? &dm.writes[i] : &dm.reads[i]);
+        return;
+      }
+      for (const RtlExpr& ch : e.children) self(self, ch, in_dst);
+    };
+    walk(walk, pat, /*in_dst=*/false);
+    if (i < blk.rtl_insns.size()) {
+      for (const RtlExpr& fu : blk.rtl_insns[i].call_fusage) {
+        if (fu.op == RtlOp::kUse) walk(walk, fu, /*in_dst=*/false);
+      }
+    }
+    for (const RtlRegNote& note : dm.pns[i].reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsReg() &&
+          !note.datum.IsArgPointerReg()) {
+        add_hard_reg_span(note.datum.RegNo(), note.datum.mode, &dm.dead_hregs[i]);
+      }
+    }
+  }
+  return dm;
+}
+
+struct LocalAllocGuidanceFrontier {
+  int mis = 0;
+  int non_regressing = 0;
+  int site_fixed = 0;
+  int advanced_up = 0;
+  int new_got_hr = -1;
+  int priority = 0;
+  size_t pos = 0;
+  std::vector<size_t> composed_perm;
+  RtlBasicBlock blk;
+  LocalBlockAllocModel model;
+  absl::btree_map<int, int> sim_hr;
+  absl::btree_map<std::pair<size_t, size_t>, int> sim_scratch_hr;
+};
+
+struct LocalAllocMismatchSite {
+  size_t site_idx = 0;
+  size_t death_idx = 0;
+  int blocked_hr = -1;
+  int exp_hr = -1;
+  int blocked_nw = 1;
+  int scratch_child = -1;
+  int pseudo = -1;
+
+  bool operator<(const LocalAllocMismatchSite& o) const {
+    return std::tie(site_idx, death_idx, blocked_hr, exp_hr, blocked_nw, scratch_child, pseudo) <
+           std::tie(o.site_idx, o.death_idx, o.blocked_hr, o.exp_hr, o.blocked_nw, o.scratch_child,
+                    o.pseudo);
+  }
+};
+
+void CollectLocalAllocMismatchSites(
+    const BlockGuidanceDepModel& dm, const LocalBlockAllocModel& model,
+    const absl::btree_map<int, int>& sim_hr,
+    const absl::btree_map<std::pair<size_t, size_t>, int>& sim_scratch_hr,
+    absl::btree_set<LocalAllocMismatchSite>* mismatch_sites,
+    absl::btree_map<int, std::pair<size_t, size_t>>* pseudo_span) {
+  const size_t n = dm.pns.size();
+  const bool gp64 = model.mips_cfg.gp_64bit;
+  const bool fp64 = model.mips_cfg.float_64bit;
+  absl::btree_map<int, RegModeInfo> pseudo_mode;
+  absl::btree_map<std::pair<size_t, size_t>, RegModeInfo> scratch_mode;
+  for (const LocalBlockQty& q : model.qtys) {
+    if (q.first_reg < kFirstPseudoRegister) {
+      if (q.scratch_insn_idx >= 0) {
+        scratch_mode[{static_cast<size_t>(q.scratch_insn_idx), q.scratch_child_idx}] = q.mode;
+      }
+    } else {
+      for (int m : q.member_regs) pseudo_mode[m] = q.mode;
+    }
+  }
+  for (const auto& [loc, got_hr] : sim_scratch_hr) {
+    const auto [insn_idx, child_idx] = loc;
+    if (insn_idx >= n || got_hr < 0 || got_hr >= 64) continue;
+    const RtlExpr& pat = dm.pns[insn_idx].pattern;
+    if (pat.op != RtlOp::kParallel || child_idx >= pat.children.size()) continue;
+    const RtlExpr& clob = pat.children[child_idx];
+    if (clob.op == RtlOp::kClobber && clob.children.size() == 1 && clob.children[0].IsHardReg()) {
+      const int exp_hr = clob.children[0].RegNo();
+      if (exp_hr >= 0 && exp_hr < 64 && got_hr != exp_hr) {
+        int blocked_nw = std::max(1, MipsHardRegNregs(got_hr, clob.children[0].mode, gp64, fp64));
+        if (const auto mit = scratch_mode.find(loc); mit != scratch_mode.end()) {
+          blocked_nw = std::max(1, HardRegnoNregs(got_hr, mit->second, model.mips_cfg));
+        }
+        mismatch_sites->insert(LocalAllocMismatchSite{
+            .site_idx = insn_idx,
+            .death_idx = insn_idx,
+            .blocked_hr = got_hr,
+            .exp_hr = exp_hr,
+            .blocked_nw = blocked_nw,
+            .scratch_child = static_cast<int>(child_idx),
+            .pseudo = -1,
+        });
+      }
+    }
+  }
+  for (int p : model.eligible_pseudos) {
+    size_t first_i = n;
+    size_t last_i = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (dm.writes[i].contains(p) || dm.reads[i].contains(p)) {
+        if (first_i == n) first_i = i;
+        last_i = i;
+      }
+    }
+    if (first_i < n) (*pseudo_span)[p] = {first_i, last_i};
+  }
+  for (int p : model.eligible_pseudos) {
+    const auto sit = sim_hr.find(p);
+    const auto tit = model.target_hr_by_pseudo.find(p);
+    const auto sp_it = pseudo_span->find(p);
+    if (sit == sim_hr.end() || tit == model.target_hr_by_pseudo.end() ||
+        sp_it == pseudo_span->end()) {
+      continue;
+    }
+    if (sit->second >= 0 && sit->second < 64 && tit->second >= 0 && sit->second != tit->second) {
+      int blocked_nw = 1;
+      if (const auto mit = pseudo_mode.find(p); mit != pseudo_mode.end()) {
+        blocked_nw = std::max(1, HardRegnoNregs(sit->second, mit->second, model.mips_cfg));
+      }
+      mismatch_sites->insert(LocalAllocMismatchSite{
+          .site_idx = sp_it->second.first,
+          .death_idx = sp_it->second.second,
+          .blocked_hr = sit->second,
+          .exp_hr = tit->second,
+          .blocked_nw = blocked_nw,
+          .scratch_child = -1,
+          .pseudo = p,
+      });
+    }
+  }
+}
+
+template <typename EvalStepFn>
+void TryLocalAllocGuidanceDirectionA(const LocalAllocMismatchSite& site,
+                                     const BlockGuidanceDepModel& dm,
+                                     const RtlSidebandState& sideband,
+                                     const MipsTargetConfig& mips_cfg, int depth,
+                                     bool allow_extended, bool needs_block_lower,
+                                     const bool& found_zero_mis, const int& eval_budget,
+                                     EvalStepFn&& evaluate_step) {
+  const auto& reg_renumber = sideband.reg_renumber;
+  const size_t n = dm.pns.size();
+  const size_t site_idx = site.site_idx;
+  const int blocked_hr = site.blocked_hr;
+  const int blocked_nw = site.blocked_nw;
+  const bool gp64 = mips_cfg.gp_64bit;
+  const bool fp64 = mips_cfg.float_64bit;
+  const int max_gpr_arg = gp64 ? 11 : 7;
+  const int max_fpr_arg = gp64 ? 51 : 47;
+
+  // Direction A: hoist a `sched2`-delayed setup (`k > site_idx`) whose
+  // destination hard-reg (or, in extended mode, renumbered pseudo) span
+  // overlaps an unblocked word of `[blocked_hr, blocked_hr + blocked_nw)`.
+  // Track per-word blockers so a non-hoistable setup or read/write on one word
+  // of a multi-word (`DImode`/`DFmode`) span does not prevent hoisting a
+  // delayed setup on the sibling word.
+  const uint32_t all_words_mask =
+      (blocked_nw >= 32) ? ~uint32_t{0} : ((uint32_t{1} << blocked_nw) - uint32_t{1});
+  uint32_t stopped_words = 0;
+  for (size_t k = site_idx + 1;
+       k < n && !found_zero_mis && eval_budget > 0 && stopped_words != all_words_mask; ++k) {
+    if (dm.is_call_or_ctrl[k]) break;
+    const RtlExpr& kpat = dm.pns[k].pattern;
+    bool is_hr_setup = false;
+    bool is_bare_hr_setup = false;
+    uint32_t setup_word_mask = 0;
+    if (kpat.IsSet() && kpat.children.size() == 2 && kpat.SetDest().IsReg() &&
+        !kpat.SetDest().IsArgPointerReg() && !dm.has_mem_write[k] && !dm.has_volatile_mem[k]) {
+      int dr = kpat.SetDest().RegNo();
+      if (dr < kFirstPseudoRegister) {
+        is_bare_hr_setup = true;
+      } else if (allow_extended && needs_block_lower) {
+        const auto rit = reg_renumber.find(dr);
+        dr = (rit != reg_renumber.end() && rit->second >= 0 && rit->second < kFirstPseudoRegister)
+                 ? rit->second
+                 : -1;
+      } else {
+        dr = -1;
+      }
+      if (dr >= 0 && dr < kFirstPseudoRegister) {
+        const int dnw = std::max(1, MipsHardRegNregs(dr, kpat.SetDest().mode, gp64, fp64));
+        for (int w = 0; w < blocked_nw; ++w) {
+          const int hr_w = blocked_hr + w;
+          if (hr_w >= dr && hr_w < dr + dnw) {
+            setup_word_mask |= (uint32_t{1} << w);
+          }
+        }
+        is_hr_setup = ((setup_word_mask & ~stopped_words) != 0);
+      }
+    }
+    if (is_hr_setup) {
+      bool can_hoist_to_site = true;
+      for (size_t j = site_idx; j < k; ++j) {
+        if (dm.is_call_or_ctrl[j] || dm.InsnsConflict(j, k)) {
+          can_hoist_to_site = false;
+          break;
+        }
+      }
+      if (can_hoist_to_site) {
+        size_t earliest_pos = site_idx;
+        while (earliest_pos > 0) {
+          const size_t prev = earliest_pos - 1;
+          if (dm.is_call_or_ctrl[prev] || dm.InsnsConflict(prev, k)) break;
+          --earliest_pos;
+        }
+        std::vector<std::pair<size_t, int>> cand_positions;
+        cand_positions.emplace_back(site_idx, 0);
+        for (size_t j = earliest_pos; j < site_idx; ++j) {
+          const RtlExpr& jpat = dm.pns[j].pattern;
+          if (jpat.IsSet() && jpat.children.size() == 2 && jpat.SetDest().IsHardReg() &&
+              !jpat.SetDest().IsArgPointerReg()) {
+            const int jr = jpat.SetDest().RegNo();
+            if ((jr >= 4 && jr <= max_gpr_arg) || (jr >= 44 && jr <= max_fpr_arg)) {
+              cand_positions.emplace_back(j, 1);
+              cand_positions.emplace_back(j + 1, 1);
+            }
+          }
+        }
+        if (earliest_pos < site_idx) {
+          cand_positions.emplace_back(earliest_pos, 2);
+        }
+        absl::btree_set<size_t> tried_pos;
+        for (const auto& [pos, prio] : cand_positions) {
+          if (!tried_pos.insert(pos).second) continue;
+          std::vector<size_t> step_perm;
+          step_perm.reserve(n);
+          for (size_t i = 0; i < pos; ++i) step_perm.push_back(i);
+          step_perm.push_back(k);
+          for (size_t i = pos; i < n; ++i) {
+            if (i != k) step_perm.push_back(i);
+          }
+          evaluate_step(site, step_perm, prio, pos,
+                        /*allow_partial_rank=*/(depth == 0 && is_bare_hr_setup));
+        }
+      }
+      stopped_words |= setup_word_mask;
+    }
+    for (int w = 0; w < blocked_nw; ++w) {
+      if (dm.reads[k].contains(blocked_hr + w) || dm.writes[k].contains(blocked_hr + w)) {
+        stopped_words |= (uint32_t{1} << w);
+      }
+    }
+  }
+}
+
+template <typename EvalStepFn>
+void TryLocalAllocGuidanceDirectionB(const LocalAllocMismatchSite& site,
+                                     const BlockGuidanceDepModel& dm, const bool& found_zero_mis,
+                                     const int& eval_budget, EvalStepFn&& evaluate_step) {
+  const size_t n = dm.pns.size();
+  const size_t site_idx = site.site_idx;
+  const int blocked_hr = site.blocked_hr;
+  const int blocked_nw = site.blocked_nw;
+  auto overlaps_blocked = [&](const absl::btree_set<int>& reg_set) {
+    for (int w = 0; w < blocked_nw; ++w) {
+      if (reg_set.contains(blocked_hr + w)) return true;
+    }
+    return false;
+  };
+  // Direction B: sink a `sched2`-hoisted `REG_DEAD` (`k < site_idx`) killing
+  // a hard register (or renumbered pseudo) overlapping
+  // `[blocked_hr, blocked_hr + blocked_nw)` — along with its minimal forward
+  // dependency closure within `[k, site_idx)` — past `site_idx` so pre-`sched2`
+  // interference is restored.
+  for (size_t rev = site_idx; rev > 0 && !found_zero_mis && eval_budget > 0; --rev) {
+    const size_t k = rev - 1;
+    if (dm.is_call_or_ctrl[k]) break;
+    if (overlaps_blocked(dm.dead_hregs[k])) {
+      std::vector<bool> in_closure(site_idx - k, false);
+      in_closure[0] = true;
+      bool can_sink = true;
+      for (size_t j = k + 1; j <= site_idx && can_sink; ++j) {
+        bool dep = false;
+        for (size_t u = k; u < j; ++u) {
+          if (in_closure[u - k] && dm.InsnsConflict(u, j)) {
+            dep = true;
+            break;
+          }
+        }
+        if (!dep) continue;
+        if (j == site_idx || dm.is_call_or_ctrl[j]) {
+          can_sink = false;
+          break;
+        }
+        in_closure[j - k] = true;
+      }
+      if (can_sink) {
+        std::vector<size_t> closure;
+        for (size_t u = k; u < site_idx; ++u) {
+          if (in_closure[u - k]) closure.push_back(u);
+        }
+        size_t latest_pos = site_idx + 1;
+        while (latest_pos < n && !dm.is_call_or_ctrl[latest_pos]) {
+          bool blocked_here = false;
+          for (size_t u : closure) {
+            if (dm.InsnsConflict(u, latest_pos)) {
+              blocked_here = true;
+              break;
+            }
+          }
+          if (blocked_here) break;
+          ++latest_pos;
+        }
+        auto emit_sink = [&](size_t insert_before, int prio) {
+          std::vector<size_t> step_perm;
+          step_perm.reserve(n);
+          for (size_t i = 0; i < insert_before; ++i) {
+            if (i >= k && i < site_idx && in_closure[i - k]) continue;
+            step_perm.push_back(i);
+          }
+          for (size_t u : closure) step_perm.push_back(u);
+          for (size_t i = insert_before; i < n; ++i) step_perm.push_back(i);
+          evaluate_step(site, step_perm, prio, insert_before, /*allow_partial_rank=*/false);
+        };
+        emit_sink(site_idx + 1, /*prio=*/0);
+        if (latest_pos > site_idx + 1) {
+          emit_sink(latest_pos, /*prio=*/2);
+        }
+      }
+      break;
+    }
+    if (overlaps_blocked(dm.writes[k])) break;
+  }
+}
+
+template <typename EvalStepFn>
+void TryLocalAllocGuidanceDirectionC(
+    const LocalAllocMismatchSite& site, const BlockGuidanceDepModel& dm,
+    const LocalBlockAllocModel& model, const absl::btree_map<int, int>& sim_hr,
+    const absl::btree_map<int, std::pair<size_t, size_t>>& pseudo_span,
+    EvalStepFn&& evaluate_step) {
+  const size_t n = dm.pns.size();
+  // Direction C (`local-alloc.c:1598-1623` `qty_compare_1`): when an
+  // overlapping mismatched local pseudo `other_p` took `site.exp_hr` ahead of
+  // `site.pseudo` because `sched2` altered their relative `[birth, death]`
+  // spans, try minimal 1-step span adjustments (widening `other_p` by sinking
+  // `other_death` / hoisting `other_birth`, or narrowing `site.pseudo` by
+  // hoisting `site_death` / sinking `site_birth`).
+  auto try_shift_single = [&](size_t idx, size_t insert_before, int prio) {
+    if (idx >= n || insert_before > n || insert_before == idx || insert_before == idx + 1) {
+      return;
+    }
+    if (dm.is_call_or_ctrl[idx]) return;
+    if (insert_before < idx) {
+      for (size_t j = insert_before; j < idx; ++j) {
+        if (dm.is_call_or_ctrl[j] || dm.InsnsConflict(j, idx)) return;
+      }
+      std::vector<size_t> step_perm;
+      step_perm.reserve(n);
+      for (size_t i = 0; i < insert_before; ++i) step_perm.push_back(i);
+      step_perm.push_back(idx);
+      for (size_t i = insert_before; i < n; ++i) {
+        if (i != idx) step_perm.push_back(i);
+      }
+      evaluate_step(site, step_perm, prio, insert_before, /*allow_partial_rank=*/false);
+    } else {
+      for (size_t j = idx + 1; j < insert_before; ++j) {
+        if (dm.is_call_or_ctrl[j] || dm.InsnsConflict(idx, j)) return;
+      }
+      std::vector<size_t> step_perm;
+      step_perm.reserve(n);
+      for (size_t i = 0; i < insert_before; ++i) {
+        if (i != idx) step_perm.push_back(i);
+      }
+      step_perm.push_back(idx);
+      for (size_t i = insert_before; i < n; ++i) step_perm.push_back(i);
+      evaluate_step(site, step_perm, prio, insert_before, /*allow_partial_rank=*/false);
+    }
+  };
+  // Mirrors `local-alloc.c:1598-1623` (`qty_compare_1`): priorities and
+  // overlaps are computed over combined quantities (`LocalBlockQty`), not
+  // individual member pseudos.
+  absl::btree_map<int, std::pair<size_t, size_t>> qty_span;
+  for (const LocalBlockQty& q : model.qtys) {
+    size_t q_first = n;
+    size_t q_last = 0;
+    for (int m : q.member_regs) {
+      if (const auto sit = pseudo_span.find(m); sit != pseudo_span.end()) {
+        q_first = std::min(q_first, sit->second.first);
+        q_last = std::max(q_last, sit->second.second);
+      }
+    }
+    if (q_first < n) {
+      for (int m : q.member_regs) {
+        qty_span[m] = {q_first, q_last};
+      }
+    }
+  }
+  const auto site_qsp_it = qty_span.find(site.pseudo);
+  const size_t sb = (site_qsp_it != qty_span.end()) ? site_qsp_it->second.first : site.site_idx;
+  const size_t sd = (site_qsp_it != qty_span.end()) ? site_qsp_it->second.second : site.death_idx;
+  auto is_reg_libcall_clobber = [&](size_t idx) -> bool {
+    const RtlPatternAndNotes& pn = dm.pns[idx];
+    return pn.pattern.op == RtlOp::kClobber && pn.pattern.children.size() == 1 &&
+           pn.pattern.children[0].IsReg() &&
+           std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(),
+                       [](const RtlRegNote& rn) { return rn.kind == RtlMachineMode::kRegLibcall; });
+  };
+  for (int other_p : model.eligible_pseudos) {
+    if (other_p == site.pseudo) continue;
+    const auto oit = sim_hr.find(other_p);
+    const auto osp = qty_span.find(other_p);
+    if (oit == sim_hr.end() || osp == qty_span.end() || oit->second != site.exp_hr) {
+      continue;
+    }
+    const auto otit = model.target_hr_by_pseudo.find(other_p);
+    if (otit != model.target_hr_by_pseudo.end() && otit->second == site.exp_hr) {
+      continue;
+    }
+    const auto [ob, od] = osp->second;
+    if (od < sb || ob > sd) continue;
+    if (od + 2 <= n) try_shift_single(od, od + 2, /*prio=*/1);
+    if (ob > 0) try_shift_single(ob, ob - 1, /*prio=*/1);
+    if (sd > 0) try_shift_single(sd, sd - 1, /*prio=*/1);
+    if (sb + 2 <= n) try_shift_single(sb, sb + 2, /*prio=*/1);
+    // Also test a 2-slot span widening across an adjacent `REG_RETVAL`
+    // self-move + defining insn (`optabs.c:2485-2526`, `local-alloc.c:1277`).
+    if (ob >= 2) try_shift_single(ob, ob - 2, dm.has_mem_read[ob] ? /*prio=*/1 : /*prio=*/2);
+    if (od + 3 <= n) try_shift_single(od, od + 3, /*prio=*/2);
+    // Exact `local-alloc.c:1277-1305` (`qty_compare_1`) span crossover moves:
+    // when `other_p` starts strictly after `site.pseudo` (`ob > sb`), hoisting
+    // `ob` ahead of `sb` (e.g. a dependency-free `REG_LIBCALL` `(clobber ...)`
+    // that `sched2` interleaved after `sb`) widens `other_p`'s span past
+    // `site.pseudo`'s in a single step; symmetrically test sinking `sb` past
+    // `ob` (or toward its first consumer when `sb` is a `sched2`-hoisted load),
+    // sinking `od` past `sd`, and hoisting `sd` before `od`.
+    if (ob > sb) {
+      // Mirrors `sched.c:2385-2429` (`rank_for_schedule` LUID tie-breaker):
+      // when `ob` is a `REG_LIBCALL` `(clobber ...)` preceded in `(sb, ob)` by
+      // sibling `REG_LIBCALL` clobbers not immediately pinned to a load of
+      // their reg, hoist the entire sibling group together ahead of `sb` to
+      // preserve their relative `sched2` LUID order.
+      if (is_reg_libcall_clobber(ob)) {
+        std::vector<size_t> clob_group;
+        absl::btree_set<size_t> clob_set;
+        for (size_t k = sb + 1; k <= ob; ++k) {
+          if (!is_reg_libcall_clobber(k) || dm.is_call_or_ctrl[k]) continue;
+          bool pinned_to_early_load = false;
+          if (k < ob) {
+            for (size_t m = k + 1; m < ob; ++m) {
+              if (dm.InsnsConflict(k, m)) {
+                pinned_to_early_load = dm.has_mem_read[m];
+                break;
+              }
+            }
+          }
+          if (pinned_to_early_load) continue;
+          bool can_hoist = true;
+          for (size_t j = sb; j < k; ++j) {
+            if (clob_set.contains(j)) continue;
+            if (dm.is_call_or_ctrl[j] || dm.InsnsConflict(j, k)) {
+              can_hoist = false;
+              break;
+            }
+          }
+          if (can_hoist) {
+            clob_group.push_back(k);
+            clob_set.insert(k);
+          }
+        }
+        if (clob_group.size() > 1 && clob_set.contains(ob)) {
+          std::vector<size_t> step_perm;
+          step_perm.reserve(n);
+          for (size_t i = 0; i < sb; ++i) step_perm.push_back(i);
+          for (size_t k : clob_group) step_perm.push_back(k);
+          for (size_t i = sb; i < n; ++i) {
+            if (!clob_set.contains(i)) step_perm.push_back(i);
+          }
+          evaluate_step(site, step_perm, /*prio=*/1, sb, /*allow_partial_rank=*/false);
+        }
+      }
+      try_shift_single(ob, sb, /*prio=*/2);
+      size_t earliest_ob = ob;
+      while (earliest_ob > 0 && !dm.is_call_or_ctrl[earliest_ob - 1] &&
+             !dm.InsnsConflict(earliest_ob - 1, ob)) {
+        --earliest_ob;
+      }
+      if (earliest_ob < sb) {
+        try_shift_single(ob, earliest_ob, /*prio=*/3);
+      }
+      if (ob + 1 <= n) {
+        try_shift_single(sb, ob + 1, /*prio=*/2);
+      }
+      if (dm.has_mem_read[sb] && !dm.has_mem_write[sb] && !dm.has_volatile_mem[sb]) {
+        size_t latest_sb = sb + 1;
+        while (latest_sb < n && !dm.is_call_or_ctrl[latest_sb] &&
+               !dm.InsnsConflict(sb, latest_sb)) {
+          ++latest_sb;
+        }
+        if (latest_sb > sb + 2) {
+          // Exact `local-alloc.c:1277-1305` (`qty_compare_1`) tie-break sink:
+          // compute the minimal sink position for `sb` so `site`'s combined
+          // quantity span matches `other_p`'s combined quantity span (breaking
+          // ties by earlier birth without over-shortening `site`).
+          const size_t other_q_span = (od > ob) ? (od - ob) : 1;
+          if (sd > other_q_span) {
+            const size_t target_sb = std::min(latest_sb, sd - other_q_span);
+            if (target_sb > sb + 1) {
+              try_shift_single(sb, target_sb, /*prio=*/1);
+            }
+            if (target_sb + 1 <= latest_sb && target_sb + 1 > sb + 1) {
+              try_shift_single(sb, target_sb + 1, /*prio=*/1);
+            }
+            if (target_sb > sb + 2) {
+              try_shift_single(sb, target_sb - 1, /*prio=*/1);
+            }
+          }
+          try_shift_single(sb, latest_sb, /*prio=*/2);
+          if (latest_sb >= sb + 4) {
+            try_shift_single(sb, latest_sb - 2, /*prio=*/2);
+          }
+        }
+      }
+    }
+    if (od < sd) {
+      if (sd + 1 <= n) {
+        try_shift_single(od, sd + 1, /*prio=*/2);
+      }
+      try_shift_single(sd, od, /*prio=*/2);
+    }
+  }
+}
+
+void ExpandSingleStepLocalAllocGuidance(
+    const RtlBasicBlock& blk, int base_mis, int cur_mis, int depth,
+    const std::vector<size_t>& cur_perm, const LocalBlockAllocModel& model,
+    const absl::btree_map<int, int>& sim_hr,
+    const absl::btree_map<std::pair<size_t, size_t>, int>& sim_scratch_hr,
+    LocalAllocBlockTrialEvaluator* evaluator, int* eval_budget,
+    absl::btree_set<std::vector<size_t>>* seen_perms, std::vector<RankedLocalAllocPerm>* ranked,
+    std::optional<LocalAllocGuidanceFrontier>* best_frontier) {
+  const size_t n = blk.instructions.size();
+  if (n < 2 || *eval_budget <= 0) return;
+  const RtlSidebandState& sideband = evaluator->Sideband();
+  const std::optional<BlockGuidanceDepModel> dm_opt =
+      ExtractBlockGuidanceDepModel(blk, sideband, model.mips_cfg);
+  if (!dm_opt.has_value()) return;
+  const BlockGuidanceDepModel& dm = *dm_opt;
+
+  absl::btree_set<LocalAllocMismatchSite> mismatch_sites;
+  absl::btree_map<int, std::pair<size_t, size_t>> pseudo_span;
+  CollectLocalAllocMismatchSites(dm, model, sim_hr, sim_scratch_hr, &mismatch_sites, &pseudo_span);
+
+  bool found_zero_mis = false;
+  auto evaluate_step = [&](const LocalAllocMismatchSite& site, const std::vector<size_t>& step_perm,
+                           int prio, size_t pos, bool allow_partial_rank) {
+    if (found_zero_mis || *eval_budget <= 0) return;
+    std::vector<size_t> composed(n);
+    for (size_t i = 0; i < n; ++i) composed[i] = cur_perm[step_perm[i]];
+    if (!seen_perms->insert(composed).second) return;
+    --(*eval_budget);
+    RtlBasicBlock tblk = blk;
+    const bool synced = (tblk.rtl_insns.size() == n);
+    std::vector<std::string> new_insns;
+    std::vector<RtlInsn> new_rtl;
+    new_insns.reserve(n);
+    if (synced) new_rtl.reserve(n);
+    for (size_t idx : step_perm) {
+      new_insns.push_back(blk.instructions[idx]);
+      if (synced) new_rtl.push_back(blk.rtl_insns[idx]);
+    }
+    tblk.instructions = std::move(new_insns);
+    if (synced) tblk.rtl_insns = std::move(new_rtl);
+    BlockLocalAllocTrialResult trial = evaluator->Evaluate(tblk);
+    if (trial.model.has_value() &&
+        (trial.mis == 0 || (allow_partial_rank && trial.mis < base_mis))) {
+      ranked->push_back(RankedLocalAllocPerm{
+          .mis = trial.mis,
+          .priority = prio,
+          .pos = pos,
+          .perm = composed,
+      });
+      if (trial.mis == 0) {
+        found_zero_mis = true;
+        return;
+      }
+    }
+    if (best_frontier != nullptr && trial.model.has_value() && trial.mis > 0) {
+      int new_got_hr = -1;
+      if (site.scratch_child >= 0) {
+        size_t new_site_idx = n;
+        for (size_t i = 0; i < n; ++i) {
+          if (step_perm[i] == site.site_idx) {
+            new_site_idx = i;
+            break;
+          }
+        }
+        if (const auto it =
+                trial.sim_scratch_hr.find({new_site_idx, static_cast<size_t>(site.scratch_child)});
+            it != trial.sim_scratch_hr.end()) {
+          new_got_hr = it->second;
+        }
+      } else if (site.pseudo >= 0) {
+        if (const auto it = trial.sim_hr.find(site.pseudo); it != trial.sim_hr.end()) {
+          new_got_hr = it->second;
+        }
+      }
+      const bool non_reg = (trial.mis <= cur_mis);
+      const bool fixed_site = (new_got_hr >= 0 && new_got_hr == site.exp_hr);
+      // Admit either a non-regressing step that shifts the blocked reg or a
+      // step that completely resolves the target site while causing at most a
+      // 2-pseudo `qty_compare_1` collateral tie-break flip (`local-alloc.c:1277`).
+      if (new_got_hr >= 0 && new_got_hr != site.blocked_hr &&
+          (non_reg || (fixed_site && trial.mis <= base_mis + 2))) {
+        const int adv_up = (new_got_hr > site.blocked_hr) ? 1 : 0;
+        const int nr_i = non_reg ? 1 : 0;
+        const int sf_i = fixed_site ? 1 : 0;
+        const bool better =
+            !best_frontier->has_value() ||
+            std::make_tuple(nr_i, sf_i, -trial.mis, adv_up, new_got_hr, -prio) >
+                std::make_tuple((*best_frontier)->non_regressing, (*best_frontier)->site_fixed,
+                                -(*best_frontier)->mis, (*best_frontier)->advanced_up,
+                                (*best_frontier)->new_got_hr, -(*best_frontier)->priority);
+        if (better) {
+          *best_frontier = LocalAllocGuidanceFrontier{
+              .mis = trial.mis,
+              .non_regressing = nr_i,
+              .site_fixed = sf_i,
+              .advanced_up = adv_up,
+              .new_got_hr = new_got_hr,
+              .priority = prio,
+              .pos = pos,
+              .composed_perm = std::move(composed),
+              .blk = std::move(trial.updated_blk),
+              .model = std::move(*trial.model),
+              .sim_hr = std::move(trial.sim_hr),
+              .sim_scratch_hr = std::move(trial.sim_scratch_hr),
+          };
+        }
+      }
+    }
+  };
+
+  // Extended `sched2`-inversion moves (pseudo-renumbered Direction A, Direction
+  // B backward sinking, Direction C `qty_compare_1` span tie-breaking, and
+  // multi-step frontier refinement) target focused intra-block schedule shifts
+  // (`base_mis <= 4`) and only emit into `ranked` when they reach `mis == 0` so
+  // large blocks with upstream Stage 2/3 conflicts never burn solver guidance
+  // rounds on partial-reduction permutations.
+  const bool allow_extended = (base_mis <= 4);
+  // A single `local-alloc.c:1277-1305` (`qty_compare_1`) priority steal can
+  // cascade across all overlapping block-local quantities (`base_mis <= 16`).
+  // Direction C still requires `trial.mis == 0` (`allow_partial_rank == false`)
+  // so it never emits partial permutations or wastes solver rounds.
+  const bool allow_direction_c = allow_extended || (base_mis <= 16);
+  auto same_reg_bank = [](int a, int b_reg) {
+    return (a >= 0 && a < 32 && b_reg >= 0 && b_reg < 32) ||
+           (a >= 32 && a < 64 && b_reg >= 32 && b_reg < 64);
+  };
+
+  for (const LocalAllocMismatchSite& site : mismatch_sites) {
+    if (found_zero_mis || *eval_budget <= 0) break;
+    // When refining a cascaded `qty_compare_1` mismatch (`base_mis > 4`),
+    // descend immediately once a strictly-improving site-fixing frontier is
+    // found so remaining eval budget is reserved for the next independent
+    // inversion rather than spent on downstream cascaded sites.
+    if (!allow_extended && best_frontier != nullptr && best_frontier->has_value() &&
+        (*best_frontier)->site_fixed != 0 && (*best_frontier)->mis < cur_mis) {
+      break;
+    }
+    // Mirrors `local-alloc.c:2158-2182` (`find_free_reg` natural ascending scan
+    // on MIPS where `REG_ALLOC_ORDER` is undefined): blocking `blocked_hr` can
+    // push allocation toward `site.exp_hr` only when `blocked_hr < site.exp_hr`
+    // in the same register bank.
+    const bool needs_block_lower =
+        same_reg_bank(site.blocked_hr, site.exp_hr) && site.blocked_hr < site.exp_hr;
+    if (depth == 0 || needs_block_lower) {
+      TryLocalAllocGuidanceDirectionA(site, dm, sideband, model.mips_cfg, depth, allow_extended,
+                                      needs_block_lower, found_zero_mis, *eval_budget,
+                                      evaluate_step);
+    }
+    if (allow_extended && needs_block_lower) {
+      TryLocalAllocGuidanceDirectionB(site, dm, found_zero_mis, *eval_budget, evaluate_step);
+    }
+    if (allow_direction_c && site.pseudo >= 0 && site.exp_hr >= 0) {
+      TryLocalAllocGuidanceDirectionC(site, dm, model, sim_hr, pseudo_span, evaluate_step);
+    }
+  }
+}
+
+// Mirrors `local-alloc.c:1435-1565, 2073-2217` (`block_alloc` / `find_free_reg`)
+// and `sched.c:2385-2429`: when a `match_scratch` or block-local pseudo
+// allocates an erroneously free hard register span `[got_hr, got_hr + nregs)`
+// at `site_idx` because `sched2` either (a) delayed an independent setup
+// overlapping that span past `site_idx` or (b) hoisted one or more instructions
+// carrying `(REG_DEAD r)` overlapping lower hard registers before `site_idx`,
+// synthesizes and locally verifies single- and multi-step hoisting/sinking
+// permutations for Stage 3 guidance.
+std::vector<std::vector<size_t>> BuildLocalAllocGuidancePermutations(
+    const RtlControlFlowGraph& lreg_cfg, const RtlControlFlowGraph& base_liveness_cfg, size_t b,
+    int base_mis, const MipsTargetConfig& mips_cfg, const MipsCfgRegAllocSummary& summary,
+    const LocalBlockAllocModel& model, const absl::btree_map<int, int>& sim_hr,
+    const absl::btree_map<std::pair<size_t, size_t>, int>& sim_scratch_hr,
+    const CompilationProfile& profile) {
+  std::vector<std::vector<size_t>> out;
+  if (b >= lreg_cfg.rpo_blocks.size() || base_mis <= 0) return out;
+  const size_t n = lreg_cfg.rpo_blocks[b].instructions.size();
+  if (n < 2) return out;
+
+  LocalAllocBlockTrialEvaluator evaluator(lreg_cfg, base_liveness_cfg, b, mips_cfg, summary,
+                                          model.eligible_pseudos, profile);
+  std::vector<RankedLocalAllocPerm> ranked;
+  absl::btree_set<std::vector<size_t>> seen_perms;
+  std::vector<size_t> cur_perm(n);
+  for (size_t i = 0; i < n; ++i) cur_perm[i] = i;
+  seen_perms.insert(cur_perm);
+
+  constexpr int kMaxGuidanceEvals = 32;
+  int eval_budget = (base_mis > 4 && base_mis <= 16) ? 48 : kMaxGuidanceEvals;
+  const int max_depth = (base_mis <= 4) ? 4 : (base_mis <= 16 ? 3 : 1);
+  std::optional<LocalAllocGuidanceFrontier> frontier;
+  ExpandSingleStepLocalAllocGuidance(lreg_cfg.rpo_blocks[b], base_mis, base_mis, /*depth=*/0,
+                                     cur_perm, model, sim_hr, sim_scratch_hr, &evaluator,
+                                     &eval_budget, &seen_perms, &ranked,
+                                     (max_depth > 1) ? &frontier : nullptr);
+  auto has_zero_mis = [&]() {
+    return std::any_of(ranked.begin(), ranked.end(),
+                       [](const RankedLocalAllocPerm& rp) { return rp.mis == 0; });
+  };
+  for (int depth = 1;
+       depth < max_depth && eval_budget > 0 && frontier.has_value() && !has_zero_mis(); ++depth) {
+    LocalAllocGuidanceFrontier cur = std::move(*frontier);
+    frontier.reset();
+    ExpandSingleStepLocalAllocGuidance(cur.blk, base_mis, cur.mis, depth, cur.composed_perm,
+                                       cur.model, cur.sim_hr, cur.sim_scratch_hr, &evaluator,
+                                       &eval_budget, &seen_perms, &ranked, &frontier);
+  }
+
+  std::stable_sort(ranked.begin(), ranked.end(),
+                   [](const RankedLocalAllocPerm& a, const RankedLocalAllocPerm& b_item) {
+                     if (a.mis != b_item.mis) return a.mis < b_item.mis;
+                     if (a.priority != b_item.priority) return a.priority < b_item.priority;
+                     return a.pos < b_item.pos;
+                   });
+  const bool restrict_to_zero = !ranked.empty() && ranked.front().mis == 0;
+  constexpr size_t kMaxLocalAllocGuidanceOrders = 8;
+  for (size_t i = 0; i < ranked.size() && out.size() < kMaxLocalAllocGuidanceOrders; ++i) {
+    if (restrict_to_zero && ranked[i].mis != 0) break;
+    out.push_back(std::move(ranked[i].perm));
+  }
+  return out;
+}
+
+// Derives per-block `local-alloc.c:2073-2217` (`find_free_reg`) must-precede
+// overlap constraints on a `.lreg` block: when a Pass-2 local quantity `q` (no
+// `phys_copy_sugg`/`phys_sugg`) receives hard register `hr` strictly after an
+// otherwise legal lower-numbered hard register `h < hr` (`REG_ALLOC_ORDER` is
+// undefined on MIPS -> natural ascending scan `0 .. kFirstPseudoRegister - 1`)
+// that is free in `base_regs_live_at` across `[q.birth, q.death)` and blocked
+// solely by a single overlapping local quantity `q2`, any pre-`local_alloc`
+// schedule must preserve the overlap between `q` and `q2` (`b_2 < d_q` when
+// `b_q < b_2 < d_q`, and `b_q < d_2` when `b_q < d_2 < d_q`).
+std::vector<std::pair<size_t, size_t>> BuildLocalAllocOverlapMustPrecedeForBlock(
+    const RtlBasicBlock& blk, const LocalBlockAllocModel& model,
+    const absl::btree_map<int, int>& sim_hr,
+    const absl::btree_map<std::pair<size_t, size_t>, int>& sim_scratch_hr) {
+  std::vector<size_t> insn_num_to_blk_idx;
+  insn_num_to_blk_idx.push_back(0);
+  if (blk.has_label) {
+    insn_num_to_blk_idx.push_back(0);
+  }
+  for (size_t i = 0; i < blk.instructions.size(); ++i) {
+    auto pn = ParsePatternAndNotes(blk.instructions[i]);
+    if (pn.ok() && pn->pattern.op == RtlOp::kNote) {
+      continue;
+    }
+    insn_num_to_blk_idx.push_back(i);
+  }
+  auto tick_to_blk_idx = [&](int tick) -> std::optional<size_t> {
+    if (tick < 2) {
+      return std::nullopt;
+    }
+    const size_t num = static_cast<size_t>(tick / 2);
+    if (num >= insn_num_to_blk_idx.size() || (blk.has_label && num == 1)) {
+      return std::nullopt;
+    }
+    return insn_num_to_blk_idx[num];
+  };
+
+  struct AllocQtySpan {
+    int qty_idx = -1;
+    bool is_scratch = false;
+    int hr = -1;
+    int nregs = 1;
+    int birth_tick = -1;
+    int death_tick = -1;
+    std::optional<size_t> birth_idx;
+    std::optional<size_t> death_idx;
+  };
+  std::vector<AllocQtySpan> spans;
+  spans.reserve(model.qtys.size());
+  for (size_t qi = 0; qi < model.qtys.size(); ++qi) {
+    const LocalBlockQty& q = model.qtys[qi];
+    AllocQtySpan sp;
+    sp.qty_idx = static_cast<int>(qi);
+    sp.is_scratch = (q.first_reg < kFirstPseudoRegister);
+    sp.birth_tick = q.birth;
+    sp.death_tick = q.death;
+    sp.birth_idx = tick_to_blk_idx(q.birth);
+    sp.death_idx = tick_to_blk_idx(q.death);
+    if (!sp.is_scratch) {
+      if (const auto it = sim_hr.find(q.first_reg); it != sim_hr.end() && it->second >= 0) {
+        sp.hr = it->second;
+        sp.nregs = std::max(1, HardRegnoNregs(sp.hr, q.mode, model.mips_cfg));
+      }
+    } else if (q.scratch_insn_idx >= 0) {
+      const auto it =
+          sim_scratch_hr.find({static_cast<size_t>(q.scratch_insn_idx), q.scratch_child_idx});
+      if (it != sim_scratch_hr.end() && it->second >= 0) {
+        sp.hr = it->second;
+        sp.nregs = std::max(1, HardRegnoNregs(sp.hr, q.mode, model.mips_cfg));
+      }
+    }
+    spans.push_back(sp);
+  }
+
+  absl::btree_set<std::pair<size_t, size_t>> edges;
+  for (const AllocQtySpan& sp : spans) {
+    if (sp.is_scratch || sp.hr <= 0 || !sp.birth_idx.has_value() || !sp.death_idx.has_value() ||
+        *sp.birth_idx >= *sp.death_idx) {
+      continue;
+    }
+    const LocalBlockQty& q = model.qtys[static_cast<size_t>(sp.qty_idx)];
+    if (q.num_copy_sugg > 0 || q.num_sugg > 0) {
+      continue;
+    }
+    const HardRegSet min_cls_regs = RegClassContents(q.min_class);
+    const HardRegSet cls_regs =
+        min_cls_regs.TestBit(sp.hr)
+            ? min_cls_regs
+            : (q.alt_class != MipsRegClass::kNoRegs ? RegClassContents(q.alt_class) : min_cls_regs);
+    const bool used_call_clob = (q.calls_crossed != 0 && model.call_used_regs.TestBit(sp.hr));
+    HardRegSet base_used = used_call_clob
+                               ? model.call_fixed_regs
+                               : (q.calls_crossed == 0 ? model.fixed_regs : model.call_used_regs);
+    base_used.IorCompl(cls_regs);
+    base_used.SetBit(kArgPointerRegnum);
+    base_used.SetBit(kFramePointerRegnum);
+    const int hi_tick = std::min(sp.death_tick, static_cast<int>(model.base_regs_live_at.size()));
+    for (int t = std::max(0, sp.birth_tick); t < hi_tick; ++t) {
+      base_used.Ior(model.base_regs_live_at[static_cast<size_t>(t)]);
+    }
+
+    for (int h = 0; h < sp.hr; ++h) {
+      if (!HardRegnoModeOk(h, q.mode, model.mips_cfg)) {
+        continue;
+      }
+      const int hn = std::max(1, HardRegnoNregs(h, q.mode, model.mips_cfg));
+      if (h + hn > kFirstPseudoRegister) {
+        continue;
+      }
+      bool h_free_in_base = true;
+      for (int k = 0; k < hn; ++k) {
+        if (base_used.TestBit(h + k)) {
+          h_free_in_base = false;
+          break;
+        }
+      }
+      if (!h_free_in_base) {
+        continue;
+      }
+      const AllocQtySpan* unique_blocker = nullptr;
+      bool multiple_or_scratch = false;
+      for (const AllocQtySpan& other : spans) {
+        if (other.qty_idx == sp.qty_idx || other.hr < 0 || other.birth_tick < 0 ||
+            other.death_tick <= other.birth_tick) {
+          continue;
+        }
+        if (!(other.birth_tick < sp.death_tick && sp.birth_tick < other.death_tick)) {
+          continue;
+        }
+        if (!(other.hr < h + hn && h < other.hr + other.nregs)) {
+          continue;
+        }
+        if (other.is_scratch || unique_blocker != nullptr) {
+          multiple_or_scratch = true;
+          break;
+        }
+        unique_blocker = &other;
+      }
+      if (multiple_or_scratch || unique_blocker == nullptr ||
+          !unique_blocker->birth_idx.has_value() || !unique_blocker->death_idx.has_value()) {
+        continue;
+      }
+      const size_t b_q = *sp.birth_idx;
+      const size_t d_q = *sp.death_idx;
+      const size_t b_2 = *unique_blocker->birth_idx;
+      const size_t d_2 = *unique_blocker->death_idx;
+      if (b_q < b_2 && b_2 < d_q) {
+        edges.insert({b_2, d_q});
+      }
+      if (b_q < d_2 && d_2 < d_q) {
+        edges.insert({b_q, d_2});
+      }
+    }
+  }
+  return std::vector<std::pair<size_t, size_t>>(edges.begin(), edges.end());
+}
+
+stages_0_6_internal::LocalAllocReplayCheckResult CheckLocalAllocReplayAndExtractMustPrecedeImpl(
     const RtlControlFlowGraph& lreg_cfg, const CompilationProfile& profile) {
+  stages_0_6_internal::LocalAllocReplayCheckResult out;
   if (lreg_cfg.sideband.reg_renumber.empty()) {
-    return std::nullopt;
+    return out;
   }
   RtlControlFlowGraph probe = lreg_cfg;
   RtlControlFlowGraph liveness_cfg = lreg_cfg;
@@ -585,6 +1905,7 @@ std::optional<std::pair<size_t, int>> FindFirstLocalAllocReplayMismatchBlock(
                           .include_call_reg_notes = true});
   const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(profile));
   const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(probe, liveness_cfg, mips_cfg);
+  out.must_precede.resize(probe.rpo_blocks.size());
   for (size_t b = 0; b < probe.rpo_blocks.size(); ++b) {
     std::optional<LocalBlockAllocModel> model = BuildSingleBlockLocalAllocModel(
         b, &probe, liveness_cfg, mips_cfg, summary.live_at_any_block_start,
@@ -593,42 +1914,145 @@ std::optional<std::pair<size_t, int>> FindFirstLocalAllocReplayMismatchBlock(
     if (!model.has_value()) {
       continue;
     }
+    absl::btree_map<int, int> sim_hr;
     absl::btree_map<std::pair<size_t, size_t>, int> sim_scratch_hr;
-    int mis = SimulateLocalBlockAlloc(*model, /*custom_pass2_order=*/nullptr,
-                                      /*sim_hr_out=*/nullptr, &sim_scratch_hr);
-    for (const auto& [loc, got_hr] : sim_scratch_hr) {
-      const auto [insn_idx, child_idx] = loc;
-      if (insn_idx >= probe.rpo_blocks[b].instructions.size()) continue;
-      auto pn = ParsePatternAndNotes(probe.rpo_blocks[b].instructions[insn_idx]);
-      if (!pn.ok() || pn->pattern.op != RtlOp::kParallel ||
-          child_idx >= pn->pattern.children.size()) {
+    const int mis =
+        CountLocalAllocBlockMismatches(probe.rpo_blocks[b], *model, &sim_hr, &sim_scratch_hr);
+    if (mis > 0) {
+      stages_0_6_internal::LocalAllocReplayMismatch result;
+      result.block = b;
+      result.mismatches = static_cast<size_t>(mis);
+      result.guidance_perms =
+          BuildLocalAllocGuidancePermutations(lreg_cfg, liveness_cfg, b, mis, mips_cfg, summary,
+                                              *model, sim_hr, sim_scratch_hr, profile);
+      out.mismatch = std::move(result);
+      out.must_precede.clear();
+      return out;
+    }
+    out.must_precede[b] = BuildLocalAllocOverlapMustPrecedeForBlock(probe.rpo_blocks[b], *model,
+                                                                    sim_hr, sim_scratch_hr);
+  }
+  return out;
+}
+
+// Maps each instruction `o` in `out_cfg.rpo_blocks[b]` back to its unique
+// originating index in `in_cfg.rpo_blocks[b]` (exact string match first, then
+// stripped pattern S-expression ignoring `REG_NOTES`), preserving exact length
+// `out_cfg.rpo_blocks[b].instructions.size()` with `std::nullopt` for unmatched
+// or re-merged instructions.
+std::vector<std::vector<std::optional<size_t>>> BuildExactLengthInsnProvenance(
+    const RtlControlFlowGraph& in_cfg, const RtlControlFlowGraph& out_cfg) {
+  const size_t num_blocks = out_cfg.rpo_blocks.size();
+  std::vector<std::vector<std::optional<size_t>>> prov(num_blocks);
+  for (size_t b = 0; b < num_blocks; ++b) {
+    const auto& out_insns = out_cfg.rpo_blocks[b].instructions;
+    prov[b].assign(out_insns.size(), std::nullopt);
+    if (b >= in_cfg.rpo_blocks.size()) {
+      continue;
+    }
+    const auto& in_insns = in_cfg.rpo_blocks[b].instructions;
+    if (in_insns == out_insns) {
+      for (size_t k = 0; k < out_insns.size(); ++k) {
+        prov[b][k] = k;
+      }
+      continue;
+    }
+    absl::btree_map<std::string, std::vector<size_t>> exact_buckets;
+    absl::btree_map<std::string, std::vector<size_t>> pat_buckets;
+    for (size_t i = 0; i < in_insns.size(); ++i) {
+      exact_buckets[in_insns[i]].push_back(i);
+      auto p = ParsePatternAndNotes(in_insns[i]);
+      const std::string pat = p.ok() ? p->pattern.ToSexprString() : in_insns[i];
+      pat_buckets[pat].push_back(i);
+    }
+    std::vector<bool> used(in_insns.size(), false);
+    absl::btree_map<std::string, size_t> exact_cur;
+    absl::btree_map<std::string, size_t> pat_cur;
+    for (size_t o = 0; o < out_insns.size(); ++o) {
+      const auto it = exact_buckets.find(out_insns[o]);
+      if (it == exact_buckets.end()) continue;
+      size_t& cur = exact_cur[out_insns[o]];
+      while (cur < it->second.size() && used[it->second[cur]]) ++cur;
+      if (cur < it->second.size()) {
+        const size_t idx = it->second[cur++];
+        used[idx] = true;
+        prov[b][o] = idx;
+      }
+    }
+    for (size_t o = 0; o < out_insns.size(); ++o) {
+      if (prov[b][o].has_value()) continue;
+      auto p = ParsePatternAndNotes(out_insns[o]);
+      const std::string pat = p.ok() ? p->pattern.ToSexprString() : out_insns[o];
+      const auto it = pat_buckets.find(pat);
+      if (it == pat_buckets.end()) continue;
+      size_t& cur = pat_cur[pat];
+      while (cur < it->second.size() && used[it->second[cur]]) ++cur;
+      if (cur < it->second.size()) {
+        const size_t idx = it->second[cur++];
+        used[idx] = true;
+        prov[b][o] = idx;
+      }
+    }
+    // Map re-merged 32-bit `large_int` constants `(set (reg R) (const_int C))`
+    // (`sched.c:4825-4854`, `config/mips/mips.md:3208-3221` `try_split` inverse)
+    // back to their originating `lui` instruction `(set (reg R) (const_int hi))`
+    // in `in_insns`.
+    for (size_t o = 0; o < out_insns.size(); ++o) {
+      if (prov[b][o].has_value()) continue;
+      auto p = ParsePatternAndNotes(out_insns[o]);
+      if (!p.ok() || !p->pattern.IsSet() || !p->pattern.SetDest().IsReg() ||
+          !p->pattern.SetSrc().IsConstInt()) {
         continue;
       }
-      const RtlExpr& clob = pn->pattern.children[child_idx];
-      if (clob.op == RtlOp::kClobber && clob.children.size() == 1 && clob.children[0].IsHardReg()) {
-        const int exp_hr = clob.children[0].RegNo();
-        if (exp_hr >= 0 && exp_hr < 64 && got_hr != exp_hr) {
-          ++mis;
-        }
+      const int64_t val = p->pattern.SetSrc().int_val;
+      if ((val >= -32768 && val <= 65535) || (val & 0xffff) == 0 ||
+          val != static_cast<int32_t>(val)) {
+        continue;
+      }
+      const int64_t hi_val =
+          static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(val) & 0xffff0000U));
+      const RtlExpr hi_pat = RtlExpr::MakeSet(p->pattern.SetDest(), RtlExpr::MakeConstInt(hi_val));
+      const std::string hi_key = hi_pat.ToSexprString();
+      const auto it = pat_buckets.find(hi_key);
+      if (it == pat_buckets.end()) continue;
+      size_t& cur = pat_cur[hi_key];
+      while (cur < it->second.size() && used[it->second[cur]]) ++cur;
+      if (cur < it->second.size()) {
+        const size_t idx = it->second[cur++];
+        used[idx] = true;
+        prov[b][o] = idx;
       }
     }
-    if (mis > 0) {
-      return std::make_pair(b, mis);
-    }
   }
-  return std::nullopt;
+  return prov;
 }
 
 uint64_t FingerprintStage6Input(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
-                                bool sched1_enabled, bool verify_sched_replay,
-                                const StageGuidance& guidance) {
-  uint64_t h = FingerprintRtlCfg(
-      cfg, profile,
-      static_cast<uint64_t>(sched1_enabled) | (static_cast<uint64_t>(verify_sched_replay) << 1));
+                                const StageAssignments& assignments, bool sched1_enabled,
+                                bool verify_sched_replay, bool track_insn_provenance,
+                                bool emit_stage6_choices, const StageGuidance& guidance) {
+  uint64_t h = FingerprintRtlCfg(cfg, profile,
+                                 static_cast<uint64_t>(sched1_enabled) |
+                                     (static_cast<uint64_t>(verify_sched_replay) << 1) |
+                                     (static_cast<uint64_t>(track_insn_provenance) << 2) |
+                                     (static_cast<uint64_t>(emit_stage6_choices) << 3));
   auto mix = [&](uint64_t v) {
     h ^= v;
     h *= 1099511628211ULL;
   };
+  for (const auto& [cid, alt] : assignments) {
+    mix(cid);
+    mix(static_cast<uint64_t>(alt));
+  }
+  mix(0xa24baed4963ee407ULL);
+  for (const auto& [b, order] : guidance.preferred_input_insn_order) {
+    mix(static_cast<uint64_t>(b));
+    mix(order.size());
+    for (size_t idx : order) {
+      mix(static_cast<uint64_t>(idx));
+    }
+  }
+  mix(0x9e3779b97f4a7c15ULL);
   for (const auto& [b, edges] : guidance.input_insn_must_precede) {
     mix(static_cast<uint64_t>(b));
     mix(edges.size());
@@ -640,45 +2064,214 @@ uint64_t FingerprintStage6Input(const RtlControlFlowGraph& cfg, const Compilatio
   for (size_t sb : guidance.skip_order_guidance_blocks) {
     mix(static_cast<uint64_t>(sb));
   }
+  mix(0xd6e8feb86659fd93ULL);
+  for (const auto& [b, insn_map] : guidance.preferred_output_dead_note_orders) {
+    mix(static_cast<uint64_t>(b));
+    mix(insn_map.size());
+    for (const auto& [idx, regs] : insn_map) {
+      mix(static_cast<uint64_t>(idx));
+      mix(regs.size());
+      for (int r : regs) {
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(r)));
+      }
+    }
+  }
   return h;
 }
 
-StageStepOutput EvaluateStage6Sched1Cached(const RtlControlFlowGraph& in,
-                                           const CompilationProfile& profile, bool sched1_enabled,
-                                           bool verify_sched_replay,
-                                           const StageGuidance& guidance) {
-  struct Stage6MemoEntry {
-    bool valid = false;
-    uint64_t fingerprint = 0;
-    bool sched1_enabled = false;
-    bool verify_sched_replay = false;
-    CompilationProfile profile;
-    RtlControlFlowGraph in_cfg;
-    absl::btree_map<size_t, std::vector<std::pair<size_t, size_t>>> must_precede;
-    absl::btree_set<size_t> skip_guidance;
-    StageStepOutput out_step;
-  };
-  constexpr size_t kStage6MemoRingSize = 256;
-  struct Stage6MemoRing {
-    std::array<Stage6MemoEntry, kStage6MemoRingSize> slots;
-    size_t next_slot = 0;
-  };
-  thread_local Stage6MemoRing cache_ring;
-  const uint64_t fp =
-      FingerprintStage6Input(in, profile, sched1_enabled, verify_sched_replay, guidance);
-  for (size_t s = 0; s < kStage6MemoRingSize; ++s) {
-    const Stage6MemoEntry& entry = cache_ring.slots[s];
-    if (entry.valid && entry.fingerprint == fp && entry.sched1_enabled == sched1_enabled &&
-        entry.verify_sched_replay == verify_sched_replay && entry.profile == profile &&
-        entry.must_precede == guidance.input_insn_must_precede &&
-        entry.skip_guidance == guidance.skip_order_guidance_blocks &&
-        RtlCfgsStructurallyEqual(entry.in_cfg, in)) {
-      return entry.out_step;
+// Reorders only the existing `REG_DEAD` multiset on instructed outputs of a
+// stage (never adding, removing, or editing any note) when a downstream stage
+// reports a pure `REG_DEAD` note-order discrepancy.
+void ApplyPreferredOutputDeadNoteOrders(RtlControlFlowGraph* cfg, const StageGuidance& guidance) {
+  if (cfg == nullptr || guidance.preferred_output_dead_note_orders.empty()) {
+    return;
+  }
+  for (const auto& [b, insn_map] : guidance.preferred_output_dead_note_orders) {
+    if (b >= cfg->rpo_blocks.size()) {
+      continue;
+    }
+    RtlBasicBlock& blk = cfg->rpo_blocks[b];
+    if (blk.rtl_insns.size() != blk.instructions.size()) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    for (const auto& [idx, desired_regs] : insn_map) {
+      if (idx >= blk.instructions.size() || desired_regs.size() < 2) {
+        continue;
+      }
+      auto parsed = ParsePatternAndNotes(blk.instructions[idx]);
+      if (!parsed.ok()) {
+        continue;
+      }
+      std::vector<size_t> dead_positions;
+      std::vector<int> existing_regs;
+      for (size_t ni = 0; ni < parsed->reg_notes.size(); ++ni) {
+        if (parsed->reg_notes[ni].kind == RtlMachineMode::kRegDead &&
+            parsed->reg_notes[ni].datum.IsReg()) {
+          dead_positions.push_back(ni);
+          existing_regs.push_back(parsed->reg_notes[ni].datum.RegNo());
+        }
+      }
+      if (dead_positions.size() != desired_regs.size() || existing_regs == desired_regs) {
+        continue;
+      }
+      std::vector<int> sorted_existing = existing_regs;
+      std::vector<int> sorted_desired = desired_regs;
+      std::sort(sorted_existing.begin(), sorted_existing.end());
+      std::sort(sorted_desired.begin(), sorted_desired.end());
+      if (sorted_existing != sorted_desired) {
+        continue;
+      }
+      std::vector<bool> used(dead_positions.size(), false);
+      std::vector<RtlRegNote> reordered;
+      reordered.reserve(dead_positions.size());
+      for (int target_r : desired_regs) {
+        for (size_t k = 0; k < dead_positions.size(); ++k) {
+          if (!used[k] && existing_regs[k] == target_r) {
+            used[k] = true;
+            reordered.push_back(parsed->reg_notes[dead_positions[k]]);
+            break;
+          }
+        }
+      }
+      if (reordered.size() != dead_positions.size()) {
+        continue;
+      }
+      for (size_t k = 0; k < dead_positions.size(); ++k) {
+        parsed->reg_notes[dead_positions[k]] = std::move(reordered[k]);
+      }
+      std::string formatted = FormatGccPrintRtlPatternAndNotes(
+          parsed->pattern, parsed->reg_notes, parsed->bracketed_notes, parsed->call_fusage);
+      blk.instructions[idx] = formatted;
+      if (idx < blk.rtl_insns.size()) {
+        blk.rtl_insns[idx].canonical_pattern = std::move(formatted);
+      }
+    }
+  }
+}
+
+// Stages 1..7 in `lifter/` read only `optimize_level` and `c_flags` (matching
+// `FingerprintRtlCfg`); `gp_symbol_sizes` is consumed only by `gcc_harness`
+// forward verification.
+bool StageProfileFlagsEqual(const CompilationProfile& a, const CompilationProfile& b) {
+  return a.optimize_level == b.optimize_level && a.c_flags == b.c_flags;
+}
+
+thread_local uint64_t g_stage_memo_generation = 0;
+
+// Bounded FIFO thread-local memoization cache with deterministic `btree_map`
+// fingerprint bucket lookup and exact-equality verification by callers.
+template <typename Entry, size_t kCapacity>
+class BoundedFingerprintMemo {
+ public:
+  template <typename Pred>
+  const Entry* Find(uint64_t fp, Pred&& pred) {
+    MaybeReset();
+    const auto it = buckets_.find(fp);
+    if (it == buckets_.end()) {
+      return nullptr;
+    }
+    for (size_t idx : it->second) {
+      if (pred(slots_[idx])) {
+        return &slots_[idx];
+      }
+    }
+    return nullptr;
+  }
+
+  void Insert(uint64_t fp, Entry entry) {
+    MaybeReset();
+    entry.fingerprint = fp;
+    size_t idx = 0;
+    if (slots_.size() < kCapacity) {
+      idx = slots_.size();
+      slots_.push_back(std::move(entry));
+    } else {
+      idx = next_slot_;
+      next_slot_ = (next_slot_ + 1) % kCapacity;
+      const uint64_t old_fp = slots_[idx].fingerprint;
+      if (const auto old_it = buckets_.find(old_fp); old_it != buckets_.end()) {
+        auto& vec = old_it->second;
+        vec.erase(std::remove(vec.begin(), vec.end(), idx), vec.end());
+        if (vec.empty()) {
+          buckets_.erase(old_it);
+        }
+      }
+      slots_[idx] = std::move(entry);
+    }
+    buckets_[fp].push_back(idx);
+  }
+
+ private:
+  void MaybeReset() {
+    if (generation_ != g_stage_memo_generation) {
+      slots_.clear();
+      buckets_.clear();
+      next_slot_ = 0;
+      generation_ = g_stage_memo_generation;
     }
   }
 
+  uint64_t generation_ = 0;
+  std::vector<Entry> slots_;
+  size_t next_slot_ = 0;
+  absl::btree_map<uint64_t, std::vector<size_t>> buckets_;
+};
+
+constexpr size_t kStageMemoCapacity = 2048;
+
+StageStepOutput EvaluateStage6Sched1Cached(const RtlControlFlowGraph& in,
+                                           const CompilationProfile& profile,
+                                           const StageAssignments& assignments, bool sched1_enabled,
+                                           bool verify_sched_replay, bool track_insn_provenance,
+                                           bool emit_stage6_choices,
+                                           const StageGuidance& guidance) {
+  struct Stage6MemoEntry {
+    uint64_t fingerprint = 0;
+    bool sched1_enabled = false;
+    bool verify_sched_replay = false;
+    bool track_insn_provenance = false;
+    bool emit_stage6_choices = false;
+    CompilationProfile profile;
+    StageAssignments assignments;
+    RtlControlFlowGraph in_cfg;
+    absl::btree_map<size_t, std::vector<size_t>> preferred_orders;
+    absl::btree_map<size_t, std::vector<std::pair<size_t, size_t>>> must_precede;
+    absl::btree_set<size_t> skip_guidance;
+    absl::btree_map<size_t, absl::btree_map<size_t, std::vector<int>>> preferred_dead_notes;
+    StageStepOutput out_step;
+  };
+  thread_local BoundedFingerprintMemo<Stage6MemoEntry, kStageMemoCapacity> cache;
+  const uint64_t fp =
+      FingerprintStage6Input(in, profile, assignments, sched1_enabled, verify_sched_replay,
+                             track_insn_provenance, emit_stage6_choices, guidance);
+  if (const Stage6MemoEntry* hit = cache.Find(
+          fp,
+          [&](const Stage6MemoEntry& entry) {
+            return entry.sched1_enabled == sched1_enabled &&
+                   entry.verify_sched_replay == verify_sched_replay &&
+                   entry.track_insn_provenance == track_insn_provenance &&
+                   entry.emit_stage6_choices == emit_stage6_choices &&
+                   StageProfileFlagsEqual(entry.profile, profile) &&
+                   entry.assignments == assignments &&
+                   entry.preferred_orders == guidance.preferred_input_insn_order &&
+                   entry.must_precede == guidance.input_insn_must_precede &&
+                   entry.skip_guidance == guidance.skip_order_guidance_blocks &&
+                   entry.preferred_dead_notes == guidance.preferred_output_dead_note_orders &&
+                   RtlCfgsStructurallyEqual(entry.in_cfg, in);
+          });
+      hit != nullptr) {
+    return hit->out_step;
+  }
+
   StageStepOutput step;
-  RtlControlFlowGraph y = sched1_enabled ? InvertPass06Sched1PreAlloc(in, profile) : in;
+  RtlControlFlowGraph y =
+      sched1_enabled ? InvertPass06Sched1PreAllocWithChoices(
+                           in, profile, emit_stage6_choices ? assignments : StageAssignments{},
+                           emit_stage6_choices ? &step.choice_points : nullptr, guidance)
+                     : in;
+  if (!y.rpo_blocks.empty()) {
+    ApplyPreferredOutputDeadNoteOrders(&y, guidance);
+  }
   if (y.rpo_blocks.empty()) {
     step.ok = false;
     step.conflict.failing_stage = PipelineStage::kStage6Sched1PreAlloc;
@@ -708,26 +2301,116 @@ StageStepOutput EvaluateStage6Sched1Cached(const RtlControlFlowGraph& in,
                        mismatched.size(), " total mismatched blocks)");
     } else {
       y.pass = RtlPassKind::kCombine;
+      if (track_insn_provenance) {
+        step.output_block_to_input_blocks = MakeIdentityBlockProvenance(y.rpo_blocks.size());
+        step.output_insn_to_input_insn = BuildExactLengthInsnProvenance(in, y);
+      }
       step.ok = true;
       step.cfg = std::move(y);
     }
   } else {
     y.pass = RtlPassKind::kCombine;
+    if (track_insn_provenance) {
+      step.output_block_to_input_blocks = MakeIdentityBlockProvenance(y.rpo_blocks.size());
+      step.output_insn_to_input_insn = BuildExactLengthInsnProvenance(in, y);
+    }
     step.ok = true;
     step.cfg = std::move(y);
   }
 
-  Stage6MemoEntry& slot = cache_ring.slots[cache_ring.next_slot];
-  cache_ring.next_slot = (cache_ring.next_slot + 1) % kStage6MemoRingSize;
-  slot.valid = true;
-  slot.fingerprint = fp;
+  Stage6MemoEntry slot;
   slot.sched1_enabled = sched1_enabled;
   slot.verify_sched_replay = verify_sched_replay;
+  slot.track_insn_provenance = track_insn_provenance;
+  slot.emit_stage6_choices = emit_stage6_choices;
   slot.profile = profile;
+  slot.assignments = assignments;
   slot.in_cfg = in;
+  slot.preferred_orders = guidance.preferred_input_insn_order;
   slot.must_precede = guidance.input_insn_must_precede;
   slot.skip_guidance = guidance.skip_order_guidance_blocks;
+  slot.preferred_dead_notes = guidance.preferred_output_dead_note_orders;
   slot.out_step = step;
+  cache.Insert(fp, std::move(slot));
+  return step;
+}
+
+uint64_t FingerprintStage7Input(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
+                                const StageAssignments& assignments, bool opt_enabled,
+                                bool verify_combine_replay, const StageGuidance& guidance) {
+  const uint64_t flags_salt =
+      static_cast<uint64_t>(opt_enabled) | (static_cast<uint64_t>(verify_combine_replay) << 1);
+  uint64_t h = FingerprintRtlCfg(cfg, profile, flags_salt);
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  for (const auto& [cid, alt] : assignments) {
+    mix(cid);
+    mix(static_cast<uint64_t>(alt));
+  }
+  for (size_t sb : guidance.suppress_choice_blocks) {
+    mix(static_cast<uint64_t>(sb));
+  }
+  mix(0x9e3779b97f4a7c15ULL);
+  for (size_t sb : guidance.skip_order_guidance_blocks) {
+    mix(static_cast<uint64_t>(sb));
+  }
+  return h;
+}
+
+StageStepOutput EvaluateStage7CombineCached(const RtlControlFlowGraph& in,
+                                            const CompilationProfile& profile,
+                                            const StageAssignments& assignments, bool opt_enabled,
+                                            bool verify_combine_replay,
+                                            const StageGuidance& guidance) {
+  struct Stage7MemoEntry {
+    uint64_t fingerprint = 0;
+    bool opt_enabled = false;
+    bool verify_combine_replay = false;
+    CompilationProfile profile;
+    StageAssignments assignments;
+    absl::btree_set<size_t> suppress_choice_blocks;
+    absl::btree_set<size_t> skip_order_guidance_blocks;
+    RtlControlFlowGraph in_cfg;
+    StageStepOutput out_step;
+  };
+  thread_local BoundedFingerprintMemo<Stage7MemoEntry, kStageMemoCapacity> cache;
+  const uint64_t fp = FingerprintStage7Input(in, profile, assignments, opt_enabled,
+                                             verify_combine_replay, guidance);
+  if (const Stage7MemoEntry* hit = cache.Find(
+          fp,
+          [&](const Stage7MemoEntry& entry) {
+            return entry.opt_enabled == opt_enabled &&
+                   entry.verify_combine_replay == verify_combine_replay &&
+                   StageProfileFlagsEqual(entry.profile, profile) &&
+                   entry.assignments == assignments &&
+                   entry.suppress_choice_blocks == guidance.suppress_choice_blocks &&
+                   entry.skip_order_guidance_blocks == guidance.skip_order_guidance_blocks &&
+                   RtlCfgsStructurallyEqual(entry.in_cfg, in);
+          });
+      hit != nullptr) {
+    return hit->out_step;
+  }
+
+  StageStepOutput step = InvertPass07CombineWithChoices(in, profile, assignments, guidance,
+                                                        /*require_both_dispatch_modes=*/true);
+  if (!step.ok && !verify_combine_replay && !step.cfg.rpo_blocks.empty()) {
+    step.cfg.pass = RtlPassKind::kFlow;
+    step.ok = true;
+    step.conflict = {};
+  }
+
+  Stage7MemoEntry slot;
+  slot.opt_enabled = opt_enabled;
+  slot.verify_combine_replay = verify_combine_replay;
+  slot.profile = profile;
+  slot.assignments = assignments;
+  slot.suppress_choice_blocks = guidance.suppress_choice_blocks;
+  slot.skip_order_guidance_blocks = guidance.skip_order_guidance_blocks;
+  slot.in_cfg = in;
+  slot.out_step = step;
+  cache.Insert(fp, std::move(slot));
   return step;
 }
 
@@ -753,6 +2436,66 @@ uint64_t FingerprintStage2Input(const RtlControlFlowGraph& cfg, const Compilatio
   return h;
 }
 
+StageStepOutput EvaluateStage1DbrCached(const RtlControlFlowGraph& in,
+                                        const CompilationProfile& profile,
+                                        const StageAssignments& assignments, bool dbr_enabled) {
+  if (!dbr_enabled) {
+    StageStepOutput step;
+    step.cfg = in;
+    if (step.cfg.rpo_blocks.empty()) {
+      step.ok = false;
+      step.conflict.failing_stage = PipelineStage::kStage1DbrSchedule;
+      step.conflict.is_global_conflict = true;
+      step.conflict.reason = "Pass01 (kJump2) failed";
+      return step;
+    }
+    step.cfg.pass = RtlPassKind::kJump2;
+    step.ok = true;
+    return step;
+  }
+  struct Stage1MemoEntry {
+    uint64_t fingerprint = 0;
+    CompilationProfile profile;
+    StageAssignments assignments;
+    RtlControlFlowGraph in_cfg;
+    StageStepOutput out_step;
+  };
+  thread_local BoundedFingerprintMemo<Stage1MemoEntry, kStageMemoCapacity> cache;
+  const uint64_t fp = FingerprintStage2Input(in, profile, assignments, /*opt_enabled=*/true,
+                                             /*sched1_enabled=*/false, /*sched2_enabled=*/false,
+                                             /*emit_stage2_attr_choices=*/false,
+                                             /*emit_stage3_and_birthing_choices=*/false);
+  if (const Stage1MemoEntry* hit = cache.Find(fp,
+                                              [&](const Stage1MemoEntry& entry) {
+                                                return entry.assignments == assignments &&
+                                                       StageProfileFlagsEqual(entry.profile,
+                                                                              profile) &&
+                                                       RtlCfgsStructurallyEqual(entry.in_cfg, in);
+                                              });
+      hit != nullptr) {
+    return hit->out_step;
+  }
+
+  StageStepOutput step = InvertPass01DbrScheduleWithChoices(in, profile, assignments);
+  if (step.ok && !step.cfg.rpo_blocks.empty()) {
+    step.cfg.pass = RtlPassKind::kJump2;
+  } else {
+    step.ok = false;
+    step.conflict.failing_stage = PipelineStage::kStage1DbrSchedule;
+    if (step.conflict.reason.empty()) {
+      step.conflict.reason = "Pass01 (kJump2) failed";
+    }
+  }
+
+  Stage1MemoEntry slot;
+  slot.profile = profile;
+  slot.assignments = assignments;
+  slot.in_cfg = in;
+  slot.out_step = step;
+  cache.Insert(fp, std::move(slot));
+  return step;
+}
+
 StageStepOutput EvaluateStage2Jump2Cached(const RtlControlFlowGraph& in,
                                           const CompilationProfile& profile,
                                           const StageAssignments& assignments, bool opt_enabled,
@@ -760,7 +2503,6 @@ StageStepOutput EvaluateStage2Jump2Cached(const RtlControlFlowGraph& in,
                                           bool emit_stage2_attr_choices,
                                           bool emit_stage3_and_birthing_choices) {
   struct Stage2MemoEntry {
-    bool valid = false;
     uint64_t fingerprint = 0;
     bool opt_enabled = false;
     bool sched1_enabled = false;
@@ -772,30 +2514,32 @@ StageStepOutput EvaluateStage2Jump2Cached(const RtlControlFlowGraph& in,
     RtlControlFlowGraph in_cfg;
     StageStepOutput out_step;
   };
-  constexpr size_t kStage2MemoRingSize = 256;
-  struct Stage2MemoRing {
-    std::array<Stage2MemoEntry, kStage2MemoRingSize> slots;
-    size_t next_slot = 0;
-  };
-  thread_local Stage2MemoRing cache_ring;
+  thread_local BoundedFingerprintMemo<Stage2MemoEntry, kStageMemoCapacity> cache;
   const uint64_t fp =
       FingerprintStage2Input(in, profile, assignments, opt_enabled, sched1_enabled, sched2_enabled,
                              emit_stage2_attr_choices, emit_stage3_and_birthing_choices);
-  for (size_t s = 0; s < kStage2MemoRingSize; ++s) {
-    const Stage2MemoEntry& entry = cache_ring.slots[s];
-    if (entry.valid && entry.fingerprint == fp && entry.opt_enabled == opt_enabled &&
-        entry.sched1_enabled == sched1_enabled && entry.sched2_enabled == sched2_enabled &&
-        entry.emit_stage2_attr_choices == emit_stage2_attr_choices &&
-        entry.emit_stage3_and_birthing_choices == emit_stage3_and_birthing_choices &&
-        entry.assignments == assignments && entry.profile == profile &&
-        RtlCfgsStructurallyEqual(entry.in_cfg, in)) {
-      return entry.out_step;
-    }
+  if (const Stage2MemoEntry* hit = cache.Find(
+          fp,
+          [&](const Stage2MemoEntry& entry) {
+            return entry.opt_enabled == opt_enabled && entry.sched1_enabled == sched1_enabled &&
+                   entry.sched2_enabled == sched2_enabled &&
+                   entry.emit_stage2_attr_choices == emit_stage2_attr_choices &&
+                   entry.emit_stage3_and_birthing_choices == emit_stage3_and_birthing_choices &&
+                   entry.assignments == assignments &&
+                   StageProfileFlagsEqual(entry.profile, profile) &&
+                   RtlCfgsStructurallyEqual(entry.in_cfg, in);
+          });
+      hit != nullptr) {
+    return hit->out_step;
   }
 
   StageStepOutput step;
   BlockProvenance prov;
-  RtlControlFlowGraph y = opt_enabled ? InvertPass02Jump2CrossJump(in, profile, &prov) : in;
+  RtlControlFlowGraph y = opt_enabled
+                              ? InvertPass02Jump2CrossJumpWithChoices(
+                                    in, profile, assignments, &prov,
+                                    emit_stage2_attr_choices ? &step.choice_points : nullptr)
+                              : in;
   if (y.rpo_blocks.empty()) {
     step.ok = false;
     step.conflict.failing_stage = PipelineStage::kStage2Jump2CrossJump;
@@ -818,6 +2562,13 @@ StageStepOutput EvaluateStage2Jump2Cached(const RtlControlFlowGraph& in,
           emit_stage2_attr_choices ? &step.choice_points : nullptr);
       CanonicalizeCfgLivenessNoteOrder(&y, profile, /*sched_note_order=*/true,
                                        /*reload_completed=*/true);
+    } else if (opt_enabled && emit_stage2_attr_choices) {
+      // At `-O1` (where `sched1`/`sched2` are disabled), `final.c:2542-2543` +
+      // `mips.md:2190-2249` still erase `(zero_extend:SI (subreg:QI|HI ...))`
+      // to `andi 255|65535`, and `optabs.c:2485-2526` `REG_NO_CONFLICT` blocks
+      // are complete post-`dbr`; emit Stage 2 choices without the `sched2` gate.
+      sched_model::ApplyStage2NoConflictNotesChoices(&y, profile, assignments, &step.choice_points);
+      sched_model::ApplyStage2SubwordAndiChoices(&y, profile, assignments, &step.choice_points);
     }
     if (sched1_enabled) {
       sched_model::ApplyStage2BirthingSplitChoices(
@@ -829,10 +2580,7 @@ StageStepOutput EvaluateStage2Jump2Cached(const RtlControlFlowGraph& in,
     step.output_block_to_input_blocks = std::move(prov);
   }
 
-  Stage2MemoEntry& slot = cache_ring.slots[cache_ring.next_slot];
-  cache_ring.next_slot = (cache_ring.next_slot + 1) % kStage2MemoRingSize;
-  slot.valid = true;
-  slot.fingerprint = fp;
+  Stage2MemoEntry slot;
   slot.opt_enabled = opt_enabled;
   slot.sched1_enabled = sched1_enabled;
   slot.sched2_enabled = sched2_enabled;
@@ -842,6 +2590,7 @@ StageStepOutput EvaluateStage2Jump2Cached(const RtlControlFlowGraph& in,
   slot.assignments = assignments;
   slot.in_cfg = in;
   slot.out_step = step;
+  cache.Insert(fp, std::move(slot));
   return step;
 }
 
@@ -855,7 +2604,7 @@ StageStepOutput MakeStage3Failure(std::string reason) {
 }
 
 struct Stage3StepMemoEntry {
-  bool valid = false;
+  uint64_t fingerprint = 0;
   CompilationProfile profile;
   bool verify = false;
   bool emit = false;
@@ -866,6 +2615,13 @@ struct Stage3StepMemoEntry {
   RtlControlFlowGraph sched2_in;
   RtlControlFlowGraph after_unsched;
   StageStepOutput out;
+};
+
+struct Stage3LiveMemoEntry {
+  uint64_t fingerprint = 0;
+  CompilationProfile profile;
+  RtlControlFlowGraph live_input;
+  RtlControlFlowGraph live_cfg;
 };
 
 bool GuidanceHasSynthRetvalTokens(const StageGuidance& guidance) {
@@ -904,7 +2660,6 @@ uint64_t FingerprintStage3OuterInput(const RtlControlFlowGraph& cfg,
 }
 
 struct Stage3OuterMemoEntry {
-  bool valid = false;
   uint64_t fingerprint = 0;
   CompilationProfile profile;
   bool verify = false;
@@ -916,28 +2671,235 @@ struct Stage3OuterMemoEntry {
   StageStepOutput out;
 };
 
-struct Stage3OuterMemoRing {
-  static constexpr size_t kOuterRingSize = 512;
-  std::array<Stage3OuterMemoEntry, kOuterRingSize> slots;
-  size_t next_slot = 0;
-};
+// Mirrors `global.c:614-678, 960-1071` (`global_conflicts`, `find_reg`) +
+// `sched.c:2385-2429`: when `sched2` hoisted a `REG_DEAD sim_hr` above
+// `target_hr`'s birth (or delayed a setup of `sim_hr` past `target_hr`'s
+// live range) in `.09.greg` block `b`, emit ranked Stage 3 guidance
+// permutations restoring the pre-`sched2` interference between `sim_hr` and
+// `target_hr`.
+std::vector<std::vector<size_t>> BuildGlobalAllocGuidancePermutations(
+    const RtlControlFlowGraph& greg_cfg, size_t b,
+    const std::vector<GlobalAllocMismatchSite>& sites, const CompilationProfile& profile) {
+  if (b >= greg_cfg.rpo_blocks.size() || sites.empty()) {
+    return {};
+  }
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(profile));
+  const RtlSidebandState empty_sideband;
+  const std::optional<BlockGuidanceDepModel> dm_opt =
+      ExtractBlockGuidanceDepModel(greg_cfg.rpo_blocks[b], empty_sideband, mips_cfg);
+  if (!dm_opt.has_value()) {
+    return {};
+  }
+  const BlockGuidanceDepModel& dm = *dm_opt;
+  const size_t n = dm.pns.size();
+  if (n <= 2) {
+    return {};
+  }
 
-struct Stage3PostSchedMemo {
-  static constexpr size_t kStepRingSize = 64;
-  bool has_live = false;
-  CompilationProfile live_profile;
-  RtlControlFlowGraph live_input;
-  RtlControlFlowGraph live_cfg;
+  struct RankedPerm {
+    int prio = 0;
+    size_t site_idx = 0;
+    size_t pos = 0;
+    std::vector<size_t> perm;
+  };
+  std::vector<RankedPerm> ranked;
+  absl::btree_set<std::vector<size_t>> seen_perms;
+  const bool found_zero_mis = false;
+  int eval_budget = 64;
+  auto record_step = [&](const LocalAllocMismatchSite& site, const std::vector<size_t>& step_perm,
+                         int prio, size_t pos, bool /*allow_partial_rank*/) {
+    if (eval_budget <= 0 || step_perm.size() != n) return;
+    if (!seen_perms.insert(step_perm).second) return;
+    --eval_budget;
+    ranked.push_back(RankedPerm{
+        .prio = prio,
+        .site_idx = site.site_idx,
+        .pos = pos,
+        .perm = step_perm,
+    });
+  };
+  auto overlaps_span = [](const absl::btree_set<int>& reg_set, int base_hr, int nw) {
+    for (int w = 0; w < nw; ++w) {
+      if (reg_set.contains(base_hr + w)) return true;
+    }
+    return false;
+  };
 
-  Stage3StepMemoEntry step_ring[kStepRingSize];
-  size_t next_slot = 0;
-};
+  auto emit_sink_with_hoisted_siblings = [&](size_t site_idx, int blocked_hr, int blocked_nw,
+                                             bool allow_singleton_closure) {
+    for (size_t rev = site_idx; rev > 0 && eval_budget > 0; --rev) {
+      const size_t k = rev - 1;
+      if (dm.is_call_or_ctrl[k]) break;
+      if (!overlaps_span(dm.dead_hregs[k], blocked_hr, blocked_nw)) {
+        if (overlaps_span(dm.writes[k], blocked_hr, blocked_nw)) break;
+        continue;
+      }
+      const size_t span_len = site_idx - k + 1;
+      std::vector<bool> in_back(span_len, false);
+      in_back[site_idx - k] = true;
+      for (size_t j = site_idx; j > k; --j) {
+        const size_t idx = j - 1;
+        if (dm.is_call_or_ctrl[idx]) {
+          in_back[idx - k] = true;
+          continue;
+        }
+        for (size_t u = idx + 1; u <= site_idx; ++u) {
+          if (in_back[u - k] && dm.InsnsConflict(idx, u)) {
+            in_back[idx - k] = true;
+            break;
+          }
+        }
+      }
+      if (in_back[0]) break;
+
+      // Collect two LUID-order-preserving sibling closures for `k`:
+      // (1) `k`'s forward closure plus independent leaf siblings in `(k, site_idx)`
+      //     that `sched2` (`rank_for_schedule`) tie-broke after `k` by LUID;
+      // (2) the full complement of `site_idx`'s backward dependency closure.
+      std::vector<bool> sink_leaves(site_idx - k, false);
+      sink_leaves[0] = true;
+      for (size_t j = k + 1; j < site_idx; ++j) {
+        if (in_back[j - k]) continue;
+        bool dep_from_sink = false;
+        bool dep_from_kept = false;
+        for (size_t u = k; u < j; ++u) {
+          if (!dm.InsnsConflict(u, j)) continue;
+          if (sink_leaves[u - k]) {
+            dep_from_sink = true;
+          } else {
+            dep_from_kept = true;
+          }
+        }
+        if (dep_from_sink) {
+          sink_leaves[j - k] = true;
+          continue;
+        }
+        if (dep_from_kept || dm.has_mem_write[j] || dm.has_volatile_mem[j]) continue;
+        bool has_fwd_dep = false;
+        for (size_t u = j + 1; u <= site_idx; ++u) {
+          if (dm.InsnsConflict(j, u)) {
+            has_fwd_dep = true;
+            break;
+          }
+        }
+        if (!has_fwd_dep) sink_leaves[j - k] = true;
+      }
+      std::vector<bool> sink_all(site_idx - k, false);
+      for (size_t j = k; j < site_idx; ++j) {
+        sink_all[j - k] = !in_back[j - k];
+      }
+      const LocalAllocMismatchSite dummy_site{.site_idx = site_idx};
+      const size_t min_closure_size = allow_singleton_closure ? 1u : 2u;
+      for (const auto& mask_and_prio :
+           {std::make_pair(&sink_leaves, 0), std::make_pair(&sink_all, 1)}) {
+        const std::vector<bool>* mask = mask_and_prio.first;
+        const int base_prio = mask_and_prio.second;
+        std::vector<size_t> closure;
+        for (size_t u = k; u < site_idx; ++u) {
+          if ((*mask)[u - k]) closure.push_back(u);
+        }
+        if (closure.size() < min_closure_size) continue;
+        size_t latest_pos = site_idx + 1;
+        while (latest_pos < n && !dm.is_call_or_ctrl[latest_pos]) {
+          bool blocked_here = false;
+          for (size_t u : closure) {
+            if (dm.InsnsConflict(u, latest_pos)) {
+              blocked_here = true;
+              break;
+            }
+          }
+          if (blocked_here) break;
+          ++latest_pos;
+        }
+        auto emit_at = [&](size_t insert_before, int prio) {
+          std::vector<size_t> step_perm;
+          step_perm.reserve(n);
+          for (size_t idx = 0; idx < insert_before; ++idx) {
+            if (idx >= k && idx < site_idx && (*mask)[idx - k]) continue;
+            step_perm.push_back(idx);
+          }
+          for (size_t u : closure) step_perm.push_back(u);
+          for (size_t idx = insert_before; idx < n; ++idx) step_perm.push_back(idx);
+          record_step(dummy_site, step_perm, prio, insert_before, /*allow_partial_rank=*/false);
+        };
+        emit_at(site_idx + 1, base_prio);
+        if (latest_pos > site_idx + 1) {
+          emit_at(latest_pos, base_prio + 1);
+        }
+      }
+      break;
+    }
+  };
+
+  for (const GlobalAllocMismatchSite& ms : sites) {
+    if (!ms.blocks_referenced.contains(b) || ms.target_hr < 0 || ms.sim_hr < 0 ||
+        ms.sim_hr == ms.target_hr) {
+      continue;
+    }
+    const int nw = std::max(1, ms.nregs);
+    for (size_t i = 0; i < n && eval_budget > 0; ++i) {
+      if (dm.is_call_or_ctrl[i]) continue;
+      if (overlaps_span(dm.writes[i], ms.target_hr, nw)) {
+        const LocalAllocMismatchSite site{
+            .site_idx = i,
+            .death_idx = i,
+            .blocked_hr = ms.sim_hr,
+            .exp_hr = ms.target_hr,
+            .blocked_nw = nw,
+            .pseudo = ms.regno,
+        };
+        emit_sink_with_hoisted_siblings(i, ms.sim_hr, nw, /*allow_singleton_closure=*/false);
+        TryLocalAllocGuidanceDirectionB(site, dm, found_zero_mis, eval_budget, record_step);
+        TryLocalAllocGuidanceDirectionA(site, dm, empty_sideband, mips_cfg, /*depth=*/0,
+                                        /*allow_extended=*/false, /*needs_block_lower=*/false,
+                                        found_zero_mis, eval_budget, record_step);
+      }
+      if (overlaps_span(dm.dead_hregs[i], ms.target_hr, nw)) {
+        const LocalAllocMismatchSite site{
+            .site_idx = i,
+            .death_idx = i,
+            .blocked_hr = ms.sim_hr,
+            .exp_hr = ms.target_hr,
+            .blocked_nw = nw,
+            .pseudo = ms.regno,
+        };
+        // Mirrors `global.c:594-607` (`allocno_compare` `allocno_live_length`):
+        // when `sched2` hoisted `sim_hr`'s killing consumer `k < i` ahead of
+        // `target_hr`'s killing consumer `i`, sinking `k` (or `k` to its
+        // consumer `latest_pos`) restores `target_hr`'s shorter pre-`sched2`
+        // live length.
+        emit_sink_with_hoisted_siblings(i, ms.sim_hr, nw, /*allow_singleton_closure=*/true);
+        TryLocalAllocGuidanceDirectionB(site, dm, found_zero_mis, eval_budget, record_step);
+        TryLocalAllocGuidanceDirectionA(site, dm, empty_sideband, mips_cfg, /*depth=*/0,
+                                        /*allow_extended=*/false, /*needs_block_lower=*/false,
+                                        found_zero_mis, eval_budget, record_step);
+      }
+      if (overlaps_span(dm.dead_hregs[i], ms.sim_hr, nw)) {
+        // Symmetric `global.c:594-607` (`allocno_compare`) + `reload1.c:3497`
+        // (`retry_global_alloc`) case: when `sched2` hoisted `target_hr`'s
+        // killing consumer `k < i` ahead of `sim_hr`'s killing consumer `i`
+        // (making `target_hr`'s pseudo appear shorter-lived so it stole the
+        // primary `MD_REGS` slot and was relocated to `sim_hr`), sinking `k`
+        // past `i` restores `target_hr`'s longer pre-`sched2` live length.
+        emit_sink_with_hoisted_siblings(i, ms.target_hr, nw, /*allow_singleton_closure=*/true);
+      }
+    }
+  }
+  std::stable_sort(ranked.begin(), ranked.end(), [](const RankedPerm& a, const RankedPerm& b_item) {
+    return std::tie(a.prio, a.site_idx, a.pos) < std::tie(b_item.prio, b_item.site_idx, b_item.pos);
+  });
+  constexpr size_t kMaxGlobalAllocGuidanceOrders = 8;
+  std::vector<std::vector<size_t>> out;
+  for (size_t i = 0; i < ranked.size() && out.size() < kMaxGlobalAllocGuidanceOrders; ++i) {
+    out.push_back(std::move(ranked[i].perm));
+  }
+  return out;
+}
 
 StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
                                          const CompilationProfile& profile, bool opt_enabled,
                                          bool verify_alloc_replay, bool track_insn_provenance) {
   struct Stage4MemoEntry {
-    bool valid = false;
     uint64_t fingerprint = 0;
     bool opt_enabled = false;
     bool verify_alloc_replay = false;
@@ -946,25 +2908,23 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     RtlControlFlowGraph in_cfg;
     StageStepOutput out_step;
   };
-  constexpr size_t kStage4MemoRingSize = 512;
-  struct Stage4MemoRing {
-    std::array<Stage4MemoEntry, kStage4MemoRingSize> slots;
-    size_t next_slot = 0;
-  };
-  thread_local Stage4MemoRing cache_ring;
+  thread_local BoundedFingerprintMemo<Stage4MemoEntry, kStageMemoCapacity> cache;
   static const StageAssignments empty_assign;
   const uint64_t fp =
       FingerprintStage2Input(in, profile, empty_assign, opt_enabled, verify_alloc_replay,
                              track_insn_provenance, /*emit_stage2_attr_choices=*/false,
                              /*emit_stage3_and_birthing_choices=*/false);
-  for (size_t s = 0; s < kStage4MemoRingSize; ++s) {
-    const Stage4MemoEntry& entry = cache_ring.slots[s];
-    if (entry.valid && entry.fingerprint == fp && entry.opt_enabled == opt_enabled &&
-        entry.verify_alloc_replay == verify_alloc_replay &&
-        entry.track_insn_provenance == track_insn_provenance && entry.profile == profile &&
-        RtlCfgsStructurallyEqual(entry.in_cfg, in)) {
-      return entry.out_step;
-    }
+  if (const Stage4MemoEntry* hit =
+          cache.Find(fp,
+                     [&](const Stage4MemoEntry& entry) {
+                       return entry.opt_enabled == opt_enabled &&
+                              entry.verify_alloc_replay == verify_alloc_replay &&
+                              entry.track_insn_provenance == track_insn_provenance &&
+                              StageProfileFlagsEqual(entry.profile, profile) &&
+                              RtlCfgsStructurallyEqual(entry.in_cfg, in);
+                     });
+      hit != nullptr) {
+    return hit->out_step;
   }
 
   StageStepOutput step;
@@ -981,6 +2941,46 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     step.conflict.failing_stage = PipelineStage::kStage4GregReload;
     if (!global_report.mismatched_blocks.empty()) {
       step.conflict.blamed_blocks = std::move(global_report.mismatched_blocks);
+      // Mirrors `flow.c:1679-1686` and `global.c:364-398, 587-608` (`global_alloc`
+      // live-length computation and `allocno_compare` priority ordering): widen
+      // single-block Stage 3 live-length guidance (`kMaxGuidedGlobalBlocks = 1`)
+      // to `primary_mismatches == 2` when both pseudos received hard registers
+      // (`sim_hr >= 0`) in a direct cross-eviction pair (`s0.target_hr`
+      // overlaps `s1.sim_hr` or `s0.sim_hr` overlaps `s1.target_hr`) and both
+      // pseudos are referenced in the guided block `b`.
+      auto spans_overlap = [](int a_hr, int a_n, int b_hr, int b_n) {
+        return a_hr >= 0 && b_hr >= 0 && a_hr < b_hr + b_n && b_hr < a_hr + a_n;
+      };
+      const bool coupled_two_mismatch_pair =
+          global_report.mismatch_sites.size() == 2 && ([&]() {
+            const GlobalAllocMismatchSite& s0 = global_report.mismatch_sites[0];
+            const GlobalAllocMismatchSite& s1 = global_report.mismatch_sites[1];
+            return s0.sim_hr >= 0 && s1.sim_hr >= 0 &&
+                   (spans_overlap(s0.target_hr, s0.nregs, s1.sim_hr, s1.nregs) ||
+                    spans_overlap(s0.sim_hr, s0.nregs, s1.target_hr, s1.nregs));
+          })();
+      const int max_guided_global_mismatches = coupled_two_mismatch_pair ? 2 : 1;
+      constexpr size_t kMaxGuidedGlobalBlocks = 1;
+      if (ParseProfileFlags(profile).RunsSched2() &&
+          global_report.primary_mismatches <= max_guided_global_mismatches) {
+        for (size_t b : step.conflict.blamed_blocks) {
+          if (step.conflict.preferred_block_insn_orders.size() >= kMaxGuidedGlobalBlocks) {
+            break;
+          }
+          if (global_report.primary_mismatches == 2 &&
+              std::any_of(global_report.mismatch_sites.begin(), global_report.mismatch_sites.end(),
+                          [b](const GlobalAllocMismatchSite& ms) {
+                            return !ms.blocks_referenced.contains(b);
+                          })) {
+            continue;
+          }
+          std::vector<std::vector<size_t>> perms =
+              BuildGlobalAllocGuidancePermutations(in, b, global_report.mismatch_sites, profile);
+          if (!perms.empty()) {
+            step.conflict.preferred_block_insn_orders[b] = std::move(perms);
+          }
+        }
+      }
     } else {
       step.conflict.is_global_conflict = true;
     }
@@ -996,100 +2996,168 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     step.cfg = std::move(y);
   }
 
-  Stage4MemoEntry& slot = cache_ring.slots[cache_ring.next_slot];
-  cache_ring.next_slot = (cache_ring.next_slot + 1) % kStage4MemoRingSize;
-  slot.valid = true;
-  slot.fingerprint = fp;
+  Stage4MemoEntry slot;
   slot.opt_enabled = opt_enabled;
   slot.verify_alloc_replay = verify_alloc_replay;
   slot.track_insn_provenance = track_insn_provenance;
   slot.profile = profile;
   slot.in_cfg = in;
   slot.out_step = step;
+  cache.Insert(fp, std::move(slot));
   return step;
 }
 
 StageStepOutput EvaluateStage5LregCached(const RtlControlFlowGraph& in,
-                                         const CompilationProfile& profile, bool opt_enabled,
-                                         bool verify_alloc_replay, bool track_insn_provenance) {
+                                         const CompilationProfile& profile,
+                                         const StageAssignments& assignments, bool opt_enabled,
+                                         bool verify_alloc_replay, bool track_insn_provenance,
+                                         bool emit_stage5_choices) {
   struct Stage5MemoEntry {
-    bool valid = false;
     uint64_t fingerprint = 0;
     bool opt_enabled = false;
     bool verify_alloc_replay = false;
     bool track_insn_provenance = false;
+    bool emit_stage5_choices = false;
     CompilationProfile profile;
+    StageAssignments assignments;
     RtlControlFlowGraph in_cfg;
     StageStepOutput out_step;
   };
-  constexpr size_t kStage5MemoRingSize = 256;
-  struct Stage5MemoRing {
-    std::array<Stage5MemoEntry, kStage5MemoRingSize> slots;
-    size_t next_slot = 0;
-  };
-  thread_local Stage5MemoRing cache_ring;
-  static const StageAssignments empty_assign;
+  thread_local BoundedFingerprintMemo<Stage5MemoEntry, kStageMemoCapacity> cache;
   const uint64_t fp =
-      FingerprintStage2Input(in, profile, empty_assign, opt_enabled, verify_alloc_replay,
-                             track_insn_provenance, /*emit_stage2_attr_choices=*/false,
+      FingerprintStage2Input(in, profile, assignments, opt_enabled, verify_alloc_replay,
+                             track_insn_provenance, emit_stage5_choices,
                              /*emit_stage3_and_birthing_choices=*/false);
-  for (size_t s = 0; s < kStage5MemoRingSize; ++s) {
-    const Stage5MemoEntry& entry = cache_ring.slots[s];
-    if (entry.valid && entry.fingerprint == fp && entry.opt_enabled == opt_enabled &&
-        entry.verify_alloc_replay == verify_alloc_replay &&
-        entry.track_insn_provenance == track_insn_provenance && entry.profile == profile &&
-        RtlCfgsStructurallyEqual(entry.in_cfg, in)) {
-      return entry.out_step;
-    }
+  if (const Stage5MemoEntry* hit =
+          cache.Find(fp,
+                     [&](const Stage5MemoEntry& entry) {
+                       return entry.opt_enabled == opt_enabled &&
+                              entry.verify_alloc_replay == verify_alloc_replay &&
+                              entry.track_insn_provenance == track_insn_provenance &&
+                              entry.emit_stage5_choices == emit_stage5_choices &&
+                              entry.assignments == assignments &&
+                              StageProfileFlagsEqual(entry.profile, profile) &&
+                              RtlCfgsStructurallyEqual(entry.in_cfg, in);
+                     });
+      hit != nullptr) {
+    return hit->out_step;
   }
 
   StageStepOutput step;
-  RtlControlFlowGraph y = opt_enabled ? InvertPass05LregLocalAlloc(in, profile) : in;
+  stages_0_6_internal::LocalAllocReplayCheckResult alloc_check;
+  if (opt_enabled && verify_alloc_replay) {
+    struct BlockAllocReplayMemoEntry {
+      uint64_t fingerprint = 0;
+      CompilationProfile profile;
+      RtlControlFlowGraph in_cfg;
+      stages_0_6_internal::LocalAllocReplayCheckResult check;
+    };
+    thread_local BoundedFingerprintMemo<BlockAllocReplayMemoEntry, kStageMemoCapacity> replay_cache;
+    const uint64_t rfp =
+        FingerprintStage2Input(in, profile, /*assignments=*/{}, /*opt_enabled=*/true,
+                               /*verify_alloc_replay=*/true, /*track_insn_provenance=*/false,
+                               /*emit_stage5_choices=*/false,
+                               /*emit_stage3_and_birthing_choices=*/false);
+    if (const BlockAllocReplayMemoEntry* rhit =
+            replay_cache.Find(rfp,
+                              [&](const BlockAllocReplayMemoEntry& e) {
+                                return StageProfileFlagsEqual(e.profile, profile) &&
+                                       RtlCfgsStructurallyEqual(e.in_cfg, in);
+                              });
+        rhit != nullptr) {
+      alloc_check = rhit->check;
+    } else {
+      alloc_check = CheckLocalAllocReplayAndExtractMustPrecedeImpl(in, profile);
+      BlockAllocReplayMemoEntry rslot;
+      rslot.profile = profile;
+      rslot.in_cfg = in;
+      rslot.check = alloc_check;
+      replay_cache.Insert(rfp, std::move(rslot));
+    }
+    if (alloc_check.mismatch.has_value()) {
+      const stages_0_6_internal::LocalAllocReplayMismatch& bad = *alloc_check.mismatch;
+      step.ok = false;
+      step.conflict.failing_stage = PipelineStage::kStage5LregLocalAlloc;
+      step.conflict.blamed_blocks = {bad.block};
+      if (!bad.guidance_perms.empty()) {
+        step.conflict.preferred_block_insn_orders[bad.block] = bad.guidance_perms;
+      }
+      step.conflict.reason = absl::StrCat("Pass05 (kLreg) block_alloc replay mismatch (block ",
+                                          bad.block, ", ", bad.mismatches, " mismatched pseudos)");
+      Stage5MemoEntry slot;
+      slot.opt_enabled = opt_enabled;
+      slot.verify_alloc_replay = verify_alloc_replay;
+      slot.track_insn_provenance = track_insn_provenance;
+      slot.emit_stage5_choices = emit_stage5_choices;
+      slot.profile = profile;
+      slot.assignments = assignments;
+      slot.in_cfg = in;
+      slot.out_step = step;
+      cache.Insert(fp, std::move(slot));
+      return step;
+    }
+  }
+  std::vector<ChoicePoint>* choices_out = emit_stage5_choices ? &step.choice_points : nullptr;
+  RtlControlFlowGraph y =
+      opt_enabled ? InvertPass05LregLocalAllocWithChoices(in, profile, assignments, choices_out)
+                  : in;
   if (y.rpo_blocks.empty()) {
     step.ok = false;
     step.conflict.failing_stage = PipelineStage::kStage5LregLocalAlloc;
     step.conflict.is_global_conflict = true;
     step.conflict.reason = "Pass05 (kSched) failed";
-  } else if (opt_enabled && verify_alloc_replay) {
-    if (const auto bad = FindFirstLocalAllocReplayMismatchBlock(in, profile); bad.has_value()) {
-      step.ok = false;
-      step.conflict.failing_stage = PipelineStage::kStage5LregLocalAlloc;
-      step.conflict.blamed_blocks = {bad->first};
-      step.conflict.reason = absl::StrCat("Pass05 (kLreg) block_alloc replay mismatch (block ",
-                                          bad->first, ", ", bad->second, " mismatched pseudos)");
-    } else {
-      y.pass = RtlPassKind::kSched;
-      if (track_insn_provenance) {
-        step.output_insn_to_input_insn =
-            BuildMonotonicInsnProvenance(in, y, /*use_reg_renumber=*/false);
-      }
-      step.ok = true;
-      step.cfg = std::move(y);
-    }
   } else {
     y.pass = RtlPassKind::kSched;
     if (track_insn_provenance) {
       step.output_insn_to_input_insn =
           BuildMonotonicInsnProvenance(in, y, /*use_reg_renumber=*/false);
+      if (!alloc_check.must_precede.empty() &&
+          alloc_check.must_precede.size() == y.rpo_blocks.size()) {
+        step.output_insn_must_precede.resize(y.rpo_blocks.size());
+        for (size_t b = 0; b < y.rpo_blocks.size(); ++b) {
+          if (alloc_check.must_precede[b].empty() || b >= step.output_insn_to_input_insn.size()) {
+            continue;
+          }
+          absl::btree_map<size_t, size_t> in_to_out;
+          for (size_t out_i = 0; out_i < step.output_insn_to_input_insn[b].size(); ++out_i) {
+            if (step.output_insn_to_input_insn[b][out_i].has_value()) {
+              in_to_out.try_emplace(*step.output_insn_to_input_insn[b][out_i], out_i);
+            }
+          }
+          for (const auto& [in_u, in_v] : alloc_check.must_precede[b]) {
+            const auto iu = in_to_out.find(in_u);
+            const auto iv = in_to_out.find(in_v);
+            if (iu != in_to_out.end() && iv != in_to_out.end() && iu->second != iv->second) {
+              step.output_insn_must_precede[b].emplace_back(iu->second, iv->second);
+            }
+          }
+        }
+      }
     }
     step.ok = true;
     step.cfg = std::move(y);
   }
 
-  Stage5MemoEntry& slot = cache_ring.slots[cache_ring.next_slot];
-  cache_ring.next_slot = (cache_ring.next_slot + 1) % kStage5MemoRingSize;
-  slot.valid = true;
-  slot.fingerprint = fp;
+  Stage5MemoEntry slot;
   slot.opt_enabled = opt_enabled;
   slot.verify_alloc_replay = verify_alloc_replay;
   slot.track_insn_provenance = track_insn_provenance;
+  slot.emit_stage5_choices = emit_stage5_choices;
   slot.profile = profile;
+  slot.assignments = assignments;
   slot.in_cfg = in;
   slot.out_step = step;
+  cache.Insert(fp, std::move(slot));
   return step;
 }
 
 }  // namespace
+
+void ClearStages0To6MemoCaches() {
+  ++g_stage_memo_generation;
+  ClearStage3PerBlockMemoCaches();
+  sched_model::ClearIsAchievableCache();
+}
 
 StageStepOutput EvaluateStages0To6Stage3Step(const RtlControlFlowGraph& sched2_cfg_x,
                                              const CompilationProfile& profile,
@@ -1099,24 +3167,23 @@ StageStepOutput EvaluateStages0To6Stage3Step(const RtlControlFlowGraph& sched2_c
   if (sched2_cfg_x.rpo_blocks.empty()) {
     return MakeStage3Failure("Pass03 (kGreg) received empty CFG");
   }
-  thread_local Stage3OuterMemoRing outer_ring;
+  thread_local BoundedFingerprintMemo<Stage3OuterMemoEntry, kStageMemoCapacity> outer_cache;
   const uint64_t outer_fp = FingerprintStage3OuterInput(
       sched2_cfg_x, profile, assignments, verify_sched_replay, emit_stage3_choices, guidance);
-  for (size_t s = 0; s < Stage3OuterMemoRing::kOuterRingSize; ++s) {
-    const Stage3OuterMemoEntry& e = outer_ring.slots[s];
-    if (e.valid && e.fingerprint == outer_fp && e.verify == verify_sched_replay &&
-        e.emit == emit_stage3_choices && e.assignments == assignments && e.profile == profile &&
-        e.preferred_orders == guidance.preferred_input_insn_order &&
-        e.suppress_choice_blocks == guidance.suppress_choice_blocks &&
-        RtlCfgsStructurallyEqual(e.sched2_in, sched2_cfg_x)) {
-      return e.out;
-    }
+  if (const Stage3OuterMemoEntry* hit = outer_cache.Find(
+          outer_fp,
+          [&](const Stage3OuterMemoEntry& e) {
+            return e.verify == verify_sched_replay && e.emit == emit_stage3_choices &&
+                   e.assignments == assignments && StageProfileFlagsEqual(e.profile, profile) &&
+                   e.preferred_orders == guidance.preferred_input_insn_order &&
+                   e.suppress_choice_blocks == guidance.suppress_choice_blocks &&
+                   RtlCfgsStructurallyEqual(e.sched2_in, sched2_cfg_x);
+          });
+      hit != nullptr) {
+    return hit->out;
   }
   auto store_outer = [&](StageStepOutput out_step) -> StageStepOutput {
-    Stage3OuterMemoEntry& slot = outer_ring.slots[outer_ring.next_slot];
-    outer_ring.next_slot = (outer_ring.next_slot + 1) % Stage3OuterMemoRing::kOuterRingSize;
-    slot.valid = true;
-    slot.fingerprint = outer_fp;
+    Stage3OuterMemoEntry slot;
     slot.profile = profile;
     slot.verify = verify_sched_replay;
     slot.emit = emit_stage3_choices;
@@ -1125,41 +3192,59 @@ StageStepOutput EvaluateStages0To6Stage3Step(const RtlControlFlowGraph& sched2_c
     slot.suppress_choice_blocks = guidance.suppress_choice_blocks;
     slot.sched2_in = sched2_cfg_x;
     slot.out = out_step;
+    outer_cache.Insert(outer_fp, std::move(slot));
     return out_step;
   };
   const ParsedCompilerFlags flags = ParseProfileFlags(profile);
   const bool runs_sched2 = flags.RunsSched2();
 
-  thread_local Stage3PostSchedMemo memo;
+  constexpr size_t kStage3AuxMemoCapacity = 256;
+  thread_local BoundedFingerprintMemo<Stage3LiveMemoEntry, kStage3AuxMemoCapacity> live_cache;
+  thread_local BoundedFingerprintMemo<Stage3StepMemoEntry, kStage3AuxMemoCapacity> step_cache;
   StageStepOutput step;
   std::vector<ChoicePoint>* choices_out = emit_stage3_choices ? &step.choice_points : nullptr;
   RtlControlFlowGraph cfg;
-  if (memo.has_live && memo.live_profile == profile &&
-      RtlCfgsStructurallyEqual(memo.live_input, sched2_cfg_x)) {
-    cfg = memo.live_cfg;
+  const uint64_t live_fp = FingerprintRtlCfg(sched2_cfg_x, profile, /*salt=*/0);
+  if (const Stage3LiveMemoEntry* lhit =
+          live_cache.Find(live_fp,
+                          [&](const Stage3LiveMemoEntry& e) {
+                            return StageProfileFlagsEqual(e.profile, profile) &&
+                                   RtlCfgsStructurallyEqual(e.live_input, sched2_cfg_x);
+                          });
+      lhit != nullptr) {
+    cfg = lhit->live_cfg;
   } else {
     cfg = sched2_cfg_x;
     ReconstructRtlLiveness(&cfg, profile, {.reload_completed = true, .update_reg_notes = false});
-    memo.has_live = true;
-    memo.live_profile = profile;
-    memo.live_input = sched2_cfg_x;
-    memo.live_cfg = cfg;
+    Stage3LiveMemoEntry lslot;
+    lslot.profile = profile;
+    lslot.live_input = sched2_cfg_x;
+    lslot.live_cfg = cfg;
+    live_cache.Insert(live_fp, std::move(lslot));
   }
   const bool has_synth_guidance = GuidanceHasSynthRetvalTokens(guidance);
+  uint64_t step_fp = 0;
   if (runs_sched2) {
     cfg = InvertScheduleBlockWithChoices(cfg, profile, assignments, choices_out, guidance);
     if (cfg.rpo_blocks.empty()) {
       return store_outer(MakeStage3Failure("Pass03 InvertScheduleBlock failed"));
     }
-    for (const Stage3StepMemoEntry& e : memo.step_ring) {
-      if (e.valid && e.verify == verify_sched_replay && e.emit == emit_stage3_choices &&
-          e.has_synth_guidance == has_synth_guidance && e.assignments == assignments &&
-          e.profile == profile && e.suppress_choice_blocks == guidance.suppress_choice_blocks &&
-          (!has_synth_guidance || e.synth_guidance_orders == guidance.preferred_input_insn_order) &&
-          RtlCfgsStructurallyEqual(e.sched2_in, sched2_cfg_x) &&
-          RtlCfgsStructurallyEqual(e.after_unsched, cfg)) {
-        return store_outer(e.out);
-      }
+    step_fp = FingerprintRtlCfg(cfg, profile,
+                                outer_fp ^ (static_cast<uint64_t>(has_synth_guidance) << 2));
+    if (const Stage3StepMemoEntry* shit = step_cache.Find(
+            step_fp,
+            [&](const Stage3StepMemoEntry& e) {
+              return e.verify == verify_sched_replay && e.emit == emit_stage3_choices &&
+                     e.has_synth_guidance == has_synth_guidance && e.assignments == assignments &&
+                     StageProfileFlagsEqual(e.profile, profile) &&
+                     e.suppress_choice_blocks == guidance.suppress_choice_blocks &&
+                     (!has_synth_guidance ||
+                      e.synth_guidance_orders == guidance.preferred_input_insn_order) &&
+                     RtlCfgsStructurallyEqual(e.sched2_in, sched2_cfg_x) &&
+                     RtlCfgsStructurallyEqual(e.after_unsched, cfg);
+            });
+        shit != nullptr) {
+      return store_outer(shit->out);
     }
   }
   const RtlControlFlowGraph after_unsched_snapshot = runs_sched2 ? cfg : RtlControlFlowGraph{};
@@ -1209,9 +3294,7 @@ StageStepOutput EvaluateStages0To6Stage3Step(const RtlControlFlowGraph& sched2_c
   }
   step.cfg = std::move(cfg);
   if (runs_sched2) {
-    Stage3StepMemoEntry& slot = memo.step_ring[memo.next_slot];
-    memo.next_slot = (memo.next_slot + 1) % Stage3PostSchedMemo::kStepRingSize;
-    slot.valid = true;
+    Stage3StepMemoEntry slot;
     slot.profile = profile;
     slot.verify = verify_sched_replay;
     slot.emit = emit_stage3_choices;
@@ -1219,13 +3302,12 @@ StageStepOutput EvaluateStages0To6Stage3Step(const RtlControlFlowGraph& sched2_c
     slot.assignments = assignments;
     if (has_synth_guidance) {
       slot.synth_guidance_orders = guidance.preferred_input_insn_order;
-    } else {
-      slot.synth_guidance_orders.clear();
     }
     slot.suppress_choice_blocks = guidance.suppress_choice_blocks;
     slot.sched2_in = sched2_cfg_x;
     slot.after_unsched = after_unsched_snapshot;
     slot.out = step;
+    step_cache.Insert(step_fp, std::move(slot));
   }
   return store_outer(std::move(step));
 }
@@ -1241,10 +3323,14 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
   const bool verify_sched_replay = options.verify_sched_replay;
   const bool verify_sched2_replay = verify_sched_replay && options.verify_sched2_replay;
   const bool verify_alloc_replay = verify_sched_replay && options.verify_alloc_replay;
+  const bool verify_combine_replay = verify_sched_replay && options.verify_combine_replay;
   const int start_rank = StagePassRank(options.start_pass);
   const int target_rank = StagePassRank(target_pass);
 
-  auto stage0 = MakeStage0Adapter([profile, sched1_enabled, sched2_enabled](
+  const bool emit_stage0_final_note_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
+
+  auto stage0 = MakeStage0Adapter([profile, opt_enabled, sched1_enabled, sched2_enabled,
+                                   emit_stage0_final_note_choices](
                                       const Stage0FunctionInput& input,
                                       const StageAssignments& assignments) -> StageStepOutput {
     StageStepOutput step;
@@ -1267,13 +3353,16 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
     if (sched1_enabled || sched2_enabled) {
       sched_model::ApplyStage0VolatileBaseChoices(&y, profile, assignments, &step.choice_points);
     }
+    if (opt_enabled && emit_stage0_final_note_choices) {
+      sched_model::ApplyStage0FinalNoteChoices(&y, profile, assignments, &step.choice_points);
+    }
     step.ok = true;
     step.cfg = std::move(y);
     return step;
   });
 
   std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
-  stages.reserve(6);
+  stages.reserve(7);
 
   if (start_rank >= StagePassRank(RtlPassKind::kDbr) &&
       target_rank <= StagePassRank(RtlPassKind::kJump2)) {
@@ -1281,37 +3370,16 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
         PipelineStage::kStage1DbrSchedule,
         [profile, dbr_enabled](const RtlControlFlowGraph& in,
                                const StageAssignments& assignments) -> StageStepOutput {
-          if (!dbr_enabled) {
-            StageStepOutput step;
-            step.cfg = in;
-            if (step.cfg.rpo_blocks.empty()) {
-              step.ok = false;
-              step.conflict.failing_stage = PipelineStage::kStage1DbrSchedule;
-              step.conflict.is_global_conflict = true;
-              step.conflict.reason = "Pass01 (kJump2) failed";
-              return step;
-            }
-            step.cfg.pass = RtlPassKind::kJump2;
-            step.ok = true;
-            return step;
-          }
-          StageStepOutput step = InvertPass01DbrScheduleWithChoices(in, profile, assignments);
-          if (step.ok && !step.cfg.rpo_blocks.empty()) {
-            step.cfg.pass = RtlPassKind::kJump2;
-          } else {
-            step.ok = false;
-            step.conflict.failing_stage = PipelineStage::kStage1DbrSchedule;
-            if (step.conflict.reason.empty()) {
-              step.conflict.reason = "Pass01 (kJump2) failed";
-            }
-          }
-          return step;
+          return EvaluateStage1DbrCached(in, profile, assignments, dbr_enabled);
         }));
   }
 
   const bool emit_stage2_attr_choices = (target_rank <= StagePassRank(RtlPassKind::kGreg));
   const bool emit_stage3_and_birthing_choices = (target_rank <= StagePassRank(RtlPassKind::kLreg));
-  const bool track_insn_provenance = (target_rank <= StagePassRank(RtlPassKind::kCombine));
+  const bool emit_stage5_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
+  const bool emit_stage6_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
+  const bool track_insn_provenance = (target_rank <= StagePassRank(RtlPassKind::kSched));
+  const bool track_stage6_insn_provenance = (target_rank <= StagePassRank(RtlPassKind::kFlow));
 
   if (start_rank >= StagePassRank(RtlPassKind::kJump2) &&
       target_rank <= StagePassRank(RtlPassKind::kSched2)) {
@@ -1354,28 +3422,77 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
       target_rank <= StagePassRank(RtlPassKind::kSched)) {
     stages.push_back(MakePipelineStageAdapter(
         PipelineStage::kStage5LregLocalAlloc,
-        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance](
-            const RtlControlFlowGraph& in,
-            const StageAssignments& /*assignments*/) -> StageStepOutput {
-          return EvaluateStage5LregCached(in, profile, opt_enabled, verify_alloc_replay,
-                                          track_insn_provenance);
+        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance, emit_stage5_choices](
+            const RtlControlFlowGraph& in, const StageAssignments& assignments) -> StageStepOutput {
+          return EvaluateStage5LregCached(in, profile, assignments, opt_enabled,
+                                          verify_alloc_replay, track_insn_provenance,
+                                          emit_stage5_choices);
         }));
   }
 
   if (start_rank >= StagePassRank(RtlPassKind::kSched) &&
       target_rank <= StagePassRank(RtlPassKind::kCombine)) {
+    const bool stage6_accepts_order_refinement =
+        sched1_enabled && target_rank < StagePassRank(RtlPassKind::kCombine);
     stages.push_back(MakeGuidedPipelineStageAdapter(
         PipelineStage::kStage6Sched1PreAlloc,
-        [profile, sched1_enabled, verify_sched_replay](
-            const RtlControlFlowGraph& in, const StageAssignments& /*assignments*/,
+        [profile, sched1_enabled, verify_sched_replay, track_stage6_insn_provenance,
+         emit_stage6_choices](const RtlControlFlowGraph& in, const StageAssignments& assignments,
+                              const StageGuidance& guidance) -> StageStepOutput {
+          return EvaluateStage6Sched1Cached(in, profile, assignments, sched1_enabled,
+                                            verify_sched_replay, track_stage6_insn_provenance,
+                                            emit_stage6_choices, guidance);
+        },
+        /*accepts_order_refinement=*/stage6_accepts_order_refinement));
+  }
+
+  if (start_rank >= StagePassRank(RtlPassKind::kCombine) &&
+      target_rank <= StagePassRank(RtlPassKind::kFlow)) {
+    stages.push_back(MakeGuidedPipelineStageAdapter(
+        PipelineStage::kStage7Combine,
+        [profile, opt_enabled, verify_combine_replay](
+            const RtlControlFlowGraph& in, const StageAssignments& assignments,
             const StageGuidance& guidance) -> StageStepOutput {
-          return EvaluateStage6Sched1Cached(in, profile, sched1_enabled, verify_sched_replay,
-                                            guidance);
+          return EvaluateStage7CombineCached(in, profile, assignments, opt_enabled,
+                                             verify_combine_replay, guidance);
         },
         /*accepts_order_refinement=*/false));
   }
 
   return PipelineSolver(std::move(stage0), std::move(stages));
 }
+
+namespace stages_0_6_internal {
+
+std::vector<std::pair<size_t, size_t>> BuildLocalAllocOverlapMustPrecedeForBlock(
+    const RtlBasicBlock& blk, const LocalBlockAllocModel& model,
+    const absl::btree_map<int, int>& sim_hr,
+    const absl::btree_map<std::pair<size_t, size_t>, int>& sim_scratch_hr) {
+  return ::rom_nom_nom::lifter::BuildLocalAllocOverlapMustPrecedeForBlock(blk, model, sim_hr,
+                                                                          sim_scratch_hr);
+}
+
+LocalAllocReplayCheckResult CheckLocalAllocReplayAndExtractMustPrecede(
+    const RtlControlFlowGraph& lreg_cfg, const CompilationProfile& profile) {
+  return ::rom_nom_nom::lifter::CheckLocalAllocReplayAndExtractMustPrecedeImpl(lreg_cfg, profile);
+}
+
+void ApplyPreferredOutputDeadNoteOrders(RtlControlFlowGraph* cfg, const StageGuidance& guidance) {
+  ::rom_nom_nom::lifter::ApplyPreferredOutputDeadNoteOrders(cfg, guidance);
+}
+
+std::vector<std::vector<size_t>> BuildGlobalAllocGuidanceForSingleMismatchSite(
+    const RtlControlFlowGraph& greg_cfg, size_t b, int regno, int target_hr, int sim_hr, int nregs,
+    const CompilationProfile& profile) {
+  GlobalAllocMismatchSite site;
+  site.regno = regno;
+  site.target_hr = target_hr;
+  site.sim_hr = sim_hr;
+  site.nregs = nregs;
+  site.blocks_referenced.insert(b);
+  return ::rom_nom_nom::lifter::BuildGlobalAllocGuidancePermutations(greg_cfg, b, {site}, profile);
+}
+
+}  // namespace stages_0_6_internal
 
 }  // namespace rom_nom_nom::lifter

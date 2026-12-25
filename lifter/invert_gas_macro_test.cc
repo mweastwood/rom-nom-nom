@@ -1015,6 +1015,90 @@ TEST(InvertGasMacroTest, Gp32ZeroHalfDiLiPairCollapsePositiveAndNegative) {
   hooks.ApplyCompilationProfile(CompilationProfile{});
 }
 
+TEST(InvertGasMacroTest, LinkedRomSignedSymbolOffsetLoadAddressPositiveAndNegative) {
+  const CompilationProfile o2_g8{.optimize_level = 2,
+                                 .c_flags = {"-O2", "-G", "8", "-mips2", "-mcpu=r4000"}};
+  auto lift_linked = [&](std::vector<uint32_t> words,
+                         absl::flat_hash_map<uint32_t, std::string> vram_to_symbol) {
+    Stage0FunctionInput in;
+    in.base_vram = 0x80020000u;
+    in.gp_vram = 0x80038000u;
+    in.machine_words = words;
+    in.vram_to_symbol = std::move(vram_to_symbol);
+    in.profile = o2_g8;
+    std::vector<lifter::AsmItem> items;
+    EXPECT_TRUE(lifter::InvertGasAppendInsnToItems(words, &items));
+    std::vector<Stage0ResolvedJumpTable> jts;
+    std::vector<Stage0ConstantPoolEntry> cp;
+    return lifter::CollapseGasMacrosAndFlattenLines(items, in, /*word_to_label=*/{}, &jts, &cp);
+  };
+
+  // Positive (`tc-mips.c:2294-2320` `load_address`): linked-ROM `lui $2, 0x8003;
+  // addiu $2, $2, 0x0fc0` (`0x80030fc0 = g_tail - 64`) resolves against nearby
+  // data symbol `g_tail` at `0x80031000` into `la $2,g_tail-64`.
+  {
+    const std::vector<uint32_t> words = {
+        0x3c028003u,  // lui $2, 0x8003
+        0x24420fc0u,  // addiu $2, $2, 0x0fc0
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    const std::vector<std::string> lines =
+        lift_linked(words, {{0x80031000u, "g_tail"}, {0x80040000u, "HelperFn"}});
+    bool found_la = false;
+    std::string joined;
+    for (const std::string& line : lines) {
+      joined += line + "\n";
+      if (line == "la $2,g_tail-64") {
+        found_la = true;
+      }
+    }
+    EXPECT_TRUE(found_la) << joined;
+  }
+
+  // Negative 1 (`tc-mips.c:2171-2177` `load_register`, `mips.md:3208-3221`):
+  // `lui $2, 0x8003; ori $2, $2, 0x0fc0` is a 32-bit integer constant and must
+  // NOT resolve to `g_tail-64`.
+  {
+    const std::vector<uint32_t> words = {
+        0x3c028003u,  // lui $2, 0x8003
+        0x34420fc0u,  // ori $2, $2, 0x0fc0
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    const std::vector<std::string> lines = lift_linked(words, {{0x80031000u, "g_tail"}});
+    for (const std::string& line : lines) {
+      EXPECT_EQ(line.find("g_tail"), std::string::npos) << line;
+    }
+  }
+
+  // Negative 2: `Rt != Rs` (`addiu $3, $2, 0x0fc0`) or a nearby `jal` call target
+  // symbol must NOT resolve via the signed symbol-offset pass.
+  {
+    const std::vector<uint32_t> diff_rt = {
+        0x3c028003u,  // lui $2, 0x8003
+        0x24430fc0u,  // addiu $3, $2, 0x0fc0
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    for (const std::string& line : lift_linked(diff_rt, {{0x80031000u, "g_tail"}})) {
+      EXPECT_EQ(line.find("g_tail"), std::string::npos) << line;
+    }
+
+    const std::vector<uint32_t> call_sym = {
+        0x0c00c400u,  // jal 0x80031000
+        0x00000000u,  // nop
+        0x3c028003u,  // lui $2, 0x8003
+        0x24420fc0u,  // addiu $2, $2, 0x0fc0
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    for (const std::string& line : lift_linked(call_sym, {{0x80031000u, "CalleeFn"}})) {
+      EXPECT_EQ(line.find("CalleeFn-"), std::string::npos) << line;
+    }
+  }
+}
+
 class InvertGasMacroRoundTripCorpusTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {

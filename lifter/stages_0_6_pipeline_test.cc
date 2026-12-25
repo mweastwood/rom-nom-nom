@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "core/rtl_cfg.h"
 #include "gcc_harness/function_hooks.h"
 #include "gcc_harness/gcc_context.h"
@@ -13,6 +14,8 @@
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
 #include "lifter/cumulative_lift_chain.h"
+#include "lifter/local_alloc_model.h"
+#include "lifter/mips_reg_alloc_common.h"
 #include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter {
@@ -80,6 +83,16 @@ int stages06_probe(int a, int b, int n) {
       {PipelineStage::kStage5LregLocalAlloc, RtlPassKind::kSched},
       {PipelineStage::kStage6Sched1PreAlloc, RtlPassKind::kCombine},
   }};
+  constexpr std::array<std::pair<PipelineStage, RtlPassKind>, 8> kStage0To7Pass = {{
+      {PipelineStage::kStage0FinalAndGas, RtlPassKind::kDbr},
+      {PipelineStage::kStage1DbrSchedule, RtlPassKind::kJump2},
+      {PipelineStage::kStage2Jump2CrossJump, RtlPassKind::kSched2},
+      {PipelineStage::kStage3Sched2PostReload, RtlPassKind::kGreg},
+      {PipelineStage::kStage4GregReload, RtlPassKind::kLreg},
+      {PipelineStage::kStage5LregLocalAlloc, RtlPassKind::kSched},
+      {PipelineStage::kStage6Sched1PreAlloc, RtlPassKind::kCombine},
+      {PipelineStage::kStage7Combine, RtlPassKind::kFlow},
+  }};
 
   struct FlagProfileCase {
     std::string label;
@@ -137,6 +150,27 @@ int stages06_probe(int a, int b, int n) {
     EXPECT_EQ(from_dbr.stats.stage_evals, 6u);
     EXPECT_TRUE(from_dbr.final_cfg.CompareAgainst(seq_final).MatchesExactly());
     EXPECT_EQ(from_dbr.final_cfg.sideband, seq_final.sideband);
+
+    // Extending target to `RtlPassKind::kFlow` runs all 8 stages (Stages 0..7).
+    const CumulativeLiftChain flow_chain =
+        LiftCumulativeChain(trace.stage0_input, RtlPassKind::kFlow);
+    ASSERT_TRUE(flow_chain.Ok()) << flow_chain.failure_stage;
+    const PipelineSolver flow_solver =
+        MakeStages0To6PipelineSolver(flow_chain.effective_profile, RtlPassKind::kFlow);
+    const PipelineSearchResult flow_solved = flow_solver.SolveFromStage0(trace.stage0_input);
+    ASSERT_TRUE(flow_solved.ok) << flow_solved.last_conflict.reason;
+    EXPECT_EQ(flow_solved.stats.backtracks, 0u);
+    EXPECT_EQ(flow_solved.stats.stage_evals, 8u);
+    EXPECT_EQ(flow_solved.final_cfg.pass, RtlPassKind::kFlow);
+    for (const auto& [stage, pass] : kStage0To7Pass) {
+      ASSERT_TRUE(flow_solved.stage_cfgs.contains(stage));
+      const RtlControlFlowGraph& got = flow_solved.stage_cfgs.at(stage);
+      const RtlControlFlowGraph& exp = flow_chain.stages.at(pass);
+      EXPECT_TRUE(got.CompareAgainst(exp).MatchesExactly())
+          << "stage=" << PipelineStageName(stage) << ": "
+          << got.CompareAgainst(exp).mismatch_detail;
+      EXPECT_EQ(got.sideband, exp.sideband);
+    }
   }
 }
 
@@ -154,7 +188,7 @@ int stages06_prefix_probe(int a, int b) {
       CompileTrace(kSrc, "stages06_prefix_probe", /*opt_level=*/2);
   ASSERT_FALSE(trace.stage0_input.machine_words.empty());
 
-  constexpr std::array<std::pair<RtlPassKind, size_t>, 7> kTargets = {{
+  constexpr std::array<std::pair<RtlPassKind, size_t>, 8> kTargets = {{
       {RtlPassKind::kDbr, 1},
       {RtlPassKind::kJump2, 2},
       {RtlPassKind::kSched2, 3},
@@ -162,6 +196,7 @@ int stages06_prefix_probe(int a, int b) {
       {RtlPassKind::kLreg, 5},
       {RtlPassKind::kSched, 6},
       {RtlPassKind::kCombine, 7},
+      {RtlPassKind::kFlow, 8},
   }};
   for (const auto& [target_pass, expected_stages] : kTargets) {
     SCOPED_TRACE(static_cast<int>(target_pass));
@@ -546,6 +581,1042 @@ TEST_F(Stages0To6PipelineTest, Stage3MemoPreservesChoicePointsAfterSuppressedBlo
   const ChoicePoint* b0_cp = find_b0_preimage_choice(step_unsuppressed);
   ASSERT_NE(b0_cp, nullptr);
   EXPECT_GT(b0_cp->num_alternatives, 1u);
+}
+
+TEST_F(Stages0To6PipelineTest, BacktracksStage1ChoiceOnStage7CombineConflictWitness) {
+  // `.12.dbr` CFG where Stage 1's fast-path `alt == 0` places the un-filled
+  // delay-slot `(set (reg:HI 4 a0) (mem:HI (reg:SI 6 a2)))` AFTER
+  // `[v1 = a0 + 1; v1 = v1 + 2; v0 += v1]`, leaving `(v1 = a0 + 1, v1 = v1 + 2)`
+  // adjacent and combinable in Stage 7 (`v1 = a0 + 3`), while the `HImode` load
+  // blocks Stage 7's local non-idempotency guards. Stage 7's `combine_model`
+  // therefore emits a `ConflictWitness` on block 1 with order guidance;
+  // `PipelineSolver` propagates the witness back through Stage 6's exact-length
+  // provenance (`BuildExactLengthInsnProvenance`) and backtracks Stage 1 to hoist
+  // `(set (reg:HI 4 a0) (mem:HI (reg:SI 6 a2)))` between `v1 = a0 + 1` and
+  // `v1 = v1 + 2`, blocking the combination (`combine.c:1158`).
+  auto make_blk = [](uint32_t id, bool has_label, std::vector<std::string> insns,
+                     std::vector<size_t> succs) {
+    RtlBasicBlock blk;
+    blk.id = id;
+    blk.has_label = has_label;
+    blk.instructions = std::move(insns);
+    blk.SyncRtlInsnsFromInstructions();
+    blk.successors = std::move(succs);
+    return blk;
+  };
+  RtlControlFlowGraph dbr_cfg;
+  dbr_cfg.pass = RtlPassKind::kDbr;
+  dbr_cfg.sideband.is_leaf_function = true;
+  dbr_cfg.rpo_blocks = {
+      make_blk(0, false, {"(set (reg/i:SI 2 v0) (const_int 0))"}, {1}),
+      make_blk(1, true,
+               {
+                   "(set (reg:SI 3 v1) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+                   "(set (reg:SI 3 v1) (plus:SI (reg:SI 3 v1) (const_int 2)))",
+                   "(set (reg/i:SI 2 v0) (plus:SI (reg/i:SI 2 v0) (reg:SI 3 v1)))",
+                   "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg/i:SI 2 v0) "
+                   "(const_int 0)) (label_ref L0) (pc)))) "
+                   "(insn (set (reg:HI 4 a0) (mem:HI (reg:SI 6 a2))))])",
+               },
+               {1, 2}),
+      make_blk(2, false,
+               {
+                   "(use (reg/i:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+               },
+               {}),
+  };
+
+  // Positive: `-O2 -fno-schedule-insns -mips1` runs Stage 1 (`dbr`), Stage 3
+  // (`sched2`), and Stage 7 (`combine`) while skipping `sched1` (exercising
+  // Stage 6's identity provenance when `!sched1_enabled`), and Stage 7's
+  // `ConflictWitness` drives backtracking to Stage 1 (`backtracks > 0`).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-fno-schedule-insns", "-mips1"}};
+  const PipelineSearchResult solved_o2 =
+      MakeStages0To6PipelineSolver(o2_prof, RtlPassKind::kFlow).SolveFromCfg(dbr_cfg);
+  ASSERT_TRUE(solved_o2.ok) << solved_o2.last_conflict.reason;
+  EXPECT_GT(solved_o2.stats.backtracks, 0u);
+  EXPECT_EQ(solved_o2.final_cfg.pass, RtlPassKind::kFlow);
+  const RtlBasicBlock& s1_b1 =
+      solved_o2.stage_cfgs.at(PipelineStage::kStage1DbrSchedule).rpo_blocks[1];
+  ASSERT_EQ(s1_b1.instructions.size(), 5u);
+  // Delay-slot `a0 = mem(a2)` was hoisted between `v1 = a0 + 1` and `v1 = v1 + 2`.
+  EXPECT_EQ(s1_b1.instructions[0], "(set (reg:SI 3 v1) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+  EXPECT_EQ(s1_b1.instructions[1], "(set (reg:HI 4 a0) (mem:HI (reg:SI 6 a2)))");
+  EXPECT_EQ(s1_b1.instructions[2], "(set (reg:SI 3 v1) (plus:SI (reg:SI 3 v1) (const_int 2)))");
+
+  // Negative 1: disabling `verify_combine_replay` accepts Stage 1's `alt == 0` with 0 backtracks.
+  const PipelineSearchResult no_verify =
+      MakeStages0To6PipelineSolver(o2_prof, RtlPassKind::kFlow, {.verify_combine_replay = false})
+          .SolveFromCfg(dbr_cfg);
+  ASSERT_TRUE(no_verify.ok) << no_verify.last_conflict.reason;
+  EXPECT_EQ(no_verify.stats.backtracks, 0u);
+  EXPECT_EQ(no_verify.final_cfg.pass, RtlPassKind::kFlow);
+
+  // Negative 2: unresolvable `.06.combine` directly at `start_pass = kCombine` returns
+  // `ok == false` with `failing_stage == kStage7Combine` and `blamed_blocks == {0}`.
+  RtlControlFlowGraph unresolvable_combine;
+  unresolvable_combine.pass = RtlPassKind::kCombine;
+  unresolvable_combine.sideband.max_regno = 80;
+  unresolvable_combine.sideband.basic_block_live_at_start[0] = {4};
+  unresolvable_combine.rpo_blocks.resize(1);
+  unresolvable_combine.rpo_blocks[0].id = 0;
+  unresolvable_combine.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+  unresolvable_combine.rpo_blocks[0].AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (const_int 2))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+  unresolvable_combine.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+  const PipelineSearchResult failed_s7 =
+      MakeStages0To6PipelineSolver(o2_prof, RtlPassKind::kFlow,
+                                   {.start_pass = RtlPassKind::kCombine})
+          .SolveFromCfg(unresolvable_combine);
+  EXPECT_FALSE(failed_s7.ok);
+  EXPECT_EQ(failed_s7.last_conflict.failing_stage, PipelineStage::kStage7Combine);
+  EXPECT_EQ(failed_s7.last_conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
+}
+
+TEST_F(Stages0To6PipelineTest,
+       BacktracksStage5Copy1AndStage0FinalNoteChoicesOnStage7CombineConflict) {
+  // 1. Positive Stage 5 backtracking: synthetic `.08.lreg` block where
+  //    `r72 = a0 (REG_DEAD a0); r73 = xor(r72, a1); r74 = ior(r72, a2) (REG_DEAD r72); v0 = r73 +
+  //    r74`:
+  //    - `alt == 0` reverses `optimize_reg_copy_1` (`NonDestDeath`), moving
+  //      `REG_DEAD a0` onto `r73 = xor(a0, a1)` and leaving single-use
+  //      `r72 = a0` consumed solely by `r74 = ior(r72, a2) (REG_DEAD r72)`.
+  //      `combine` then links `r74 -> r72` and folds `r72 = a0` into `r74`
+  //      (outside `Im(combine)`).
+  //    - `alt == 1` skips reversing `optimize_reg_copy_1`, leaving `r72` with
+  //      two independent uses (`r73`, `r74`), so `LOG_LINKS` attaches only to
+  //      `r73` where `r72` is still live — a fixed point of `combine`.
+  const CompilationProfile o2_nosched_prof{.optimize_level = 2,
+                                           .c_flags = {"-O2", "-fno-schedule-insns", "-mips1"}};
+  RtlControlFlowGraph pre_lreg_cfg;
+  pre_lreg_cfg.pass = RtlPassKind::kCombine;
+  pre_lreg_cfg.sideband.is_leaf_function = true;
+  pre_lreg_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+  pre_lreg_cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}, {74, 1}};
+  pre_lreg_cfg.sideband.reg_n_refs = {{72, 3}, {73, 2}, {74, 2}};
+  pre_lreg_cfg.sideband.reg_n_deaths = {{72, 1}, {73, 1}, {74, 1}};
+  pre_lreg_cfg.sideband.reg_live_length = {{72, 3}, {73, 3}, {74, 2}};
+  pre_lreg_cfg.sideband.max_regno = 75;
+  pre_lreg_cfg.rpo_blocks.resize(1);
+  auto& b0 = pre_lreg_cfg.rpo_blocks[0];
+  b0.id = 0;
+  b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+  b0.AddPatternOnly(
+      "(set (reg:SI 73) (xor:SI (reg:SI 72) (reg:SI 5 a1))) "
+      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+  b0.AddPatternOnly(
+      "(set (reg:SI 74) (ior:SI (reg:SI 72) (reg:SI 6 a2))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))");
+  b0.AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 74))) "
+      "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 74) (nil)))");
+  b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  b0.SyncRtlInsnsFromInstructions();
+
+  gcc_ctx->BeginFunction("stage5_copy1_backtrack_probe");
+  hooks->ApplyCompilationProfile(o2_nosched_prof);
+  regclass_init();
+  const RtlControlFlowGraph lreg_cfg =
+      hooks
+          ->ExecuteSubfunctionBoundary(gcc_harness::SubfunctionId::kBlockAlloc, pre_lreg_cfg, {},
+                                       o2_nosched_prof.optimize_level, o2_nosched_prof.c_flags)
+          .post_state;
+
+  const PipelineSearchResult solved_s5 =
+      MakeStages0To6PipelineSolver(o2_nosched_prof, RtlPassKind::kFlow,
+                                   {.start_pass = RtlPassKind::kLreg})
+          .SolveFromCfg(lreg_cfg);
+  ASSERT_TRUE(solved_s5.ok) << solved_s5.last_conflict.reason;
+  EXPECT_GT(solved_s5.stats.backtracks, 0u);
+  EXPECT_EQ(solved_s5.final_cfg.pass, RtlPassKind::kFlow);
+  const RtlBasicBlock& s5_b0 =
+      solved_s5.stage_cfgs.at(PipelineStage::kStage5LregLocalAlloc).rpo_blocks[0];
+  EXPECT_NE(s5_b0.instructions[0].find("REG_DEAD (reg:SI 4 a0)"), std::string::npos)
+      << solved_s5.stage_cfgs.at(PipelineStage::kStage5LregLocalAlloc).FormatSummary();
+
+  // Negative 1: without Stage 7 combine replay verification, `alt == 0` is
+  // accepted with 0 backtracks.
+  const PipelineSearchResult no_verify_s5 =
+      MakeStages0To6PipelineSolver(
+          o2_nosched_prof, RtlPassKind::kFlow,
+          {.verify_combine_replay = false, .start_pass = RtlPassKind::kLreg})
+          .SolveFromCfg(lreg_cfg);
+  ASSERT_TRUE(no_verify_s5.ok) << no_verify_s5.last_conflict.reason;
+  EXPECT_EQ(no_verify_s5.stats.backtracks, 0u);
+
+  // 2. Positive Stage 0..7 end-to-end libcall + `no_conflict` suffix replay:
+  //    verify clean-room 64-bit `__divdi3`/`__moddi3` and `sign_extend:DI`
+  //    functions lift cleanly from Stage 0 to `.05.flow` and replay bit-exact
+  //    through GCC Stages 7..0 (`VerifySuffixRightInverse`), while `-O0`
+  //    completes with 0 backtracks.
+  constexpr std::string_view kLibcallProbeSrc = R"(
+long long libcall_end_to_end_probe(long long a, long long b) {
+  long long q = a / b;
+  long long r = a % b;
+  return (q ^ r) + a;
+}
+)";
+  gcc_harness::RightInverseVerifier verifier(gcc_ctx, hooks, nullptr);
+  for (int opt_level : {2, 0}) {
+    const FunctionCompilationTrace lc_trace =
+        CompileTrace(kLibcallProbeSrc, "libcall_end_to_end_probe", opt_level);
+    ASSERT_FALSE(lc_trace.stage0_input.machine_words.empty());
+    const PipelineSearchResult lc_solved =
+        MakeStages0To6PipelineSolver(lc_trace.stage0_input.profile, RtlPassKind::kFlow)
+            .SolveFromStage0(lc_trace.stage0_input);
+    ASSERT_TRUE(lc_solved.ok) << "opt_level=" << opt_level << ": "
+                              << lc_solved.last_conflict.reason;
+    if (opt_level == 0) {
+      EXPECT_EQ(lc_solved.stats.backtracks, 0u);
+    }
+    const gcc_harness::RightInverseResult lc_replay = verifier.VerifySuffixRightInverse(
+        RtlPassKind::kFlow, lc_trace.stage0_input, lc_solved.final_cfg);
+    EXPECT_TRUE(lc_replay.matches) << "opt_level=" << opt_level << ": " << lc_replay.diff_detail;
+  }
+}
+
+TEST_F(Stages0To6PipelineTest, StageMemoCachesColdVsWarmAndInvalidation) {
+  constexpr std::string_view kSrc = R"(
+int stage_memo_probe(int a, int b, int c) {
+  int acc = a * 3 + b;
+  if (c > 0) {
+    acc ^= (b << 2) + c;
+  } else {
+    acc += (a >> 1) - c;
+  }
+  return acc + (a ^ b);
+}
+)";
+  const FunctionCompilationTrace trace = CompileTrace(kSrc, "stage_memo_probe", /*opt_level=*/2);
+  ASSERT_FALSE(trace.stage0_input.machine_words.empty());
+  const CompilationProfile base_profile = trace.stage0_input.profile;
+
+  // 1. Positive: cold vs warm end-to-end Stage 0..7 parity across all stage caches
+  //    (Stage 1..7 `BoundedFingerprintMemo` tables).
+  ClearStages0To6MemoCaches();
+  const PipelineSearchResult cold = MakeStages0To6PipelineSolver(base_profile, RtlPassKind::kFlow)
+                                        .SolveFromStage0(trace.stage0_input);
+  ASSERT_TRUE(cold.ok) << cold.last_conflict.reason;
+
+  const PipelineSearchResult warm = MakeStages0To6PipelineSolver(base_profile, RtlPassKind::kFlow)
+                                        .SolveFromStage0(trace.stage0_input);
+  ASSERT_TRUE(warm.ok) << warm.last_conflict.reason;
+  EXPECT_EQ(warm.chosen_assignments, cold.chosen_assignments);
+  EXPECT_EQ(warm.final_cfg.FormatSummary(), cold.final_cfg.FormatSummary());
+  ASSERT_EQ(warm.stage_cfgs.size(), cold.stage_cfgs.size());
+  for (const auto& [stage, cold_cfg] : cold.stage_cfgs) {
+    ASSERT_TRUE(warm.stage_cfgs.contains(stage));
+    EXPECT_EQ(warm.stage_cfgs.at(stage).FormatSummary(), cold_cfg.FormatSummary());
+  }
+
+  // 2. Positive: `gp_symbol_sizes` is unused by Stages 1..7 (`StageProfileFlagsEqual`);
+  //    warm solve with different `gp_symbol_sizes` matches cold solve bit-for-bit.
+  CompilationProfile gp_profile = base_profile;
+  gp_profile.gp_symbol_sizes["s_unused_gp_sym"] = 4u;
+  const PipelineSearchResult warm_gp = MakeStages0To6PipelineSolver(gp_profile, RtlPassKind::kFlow)
+                                           .SolveFromStage0(trace.stage0_input);
+  ASSERT_TRUE(warm_gp.ok) << warm_gp.last_conflict.reason;
+  ClearStages0To6MemoCaches();
+  const PipelineSearchResult cold_gp = MakeStages0To6PipelineSolver(gp_profile, RtlPassKind::kFlow)
+                                           .SolveFromStage0(trace.stage0_input);
+  ASSERT_TRUE(cold_gp.ok) << cold_gp.last_conflict.reason;
+  EXPECT_EQ(warm_gp.final_cfg.FormatSummary(), cold_gp.final_cfg.FormatSummary());
+  EXPECT_EQ(warm_gp.final_cfg.FormatSummary(), cold.final_cfg.FormatSummary());
+
+  // 3. Negative: invalidation on compiler-flag change, input CFG mutation, and
+  //    `StageGuidance` mutation on `EvaluateStages0To6Stage3Step`.
+  const RtlControlFlowGraph& sched2_in = cold.stage_cfgs.at(PipelineStage::kStage2Jump2CrossJump);
+  ClearStages0To6MemoCaches();
+  const StageStepOutput s3_o2 = EvaluateStages0To6Stage3Step(
+      sched2_in, base_profile, /*assignments=*/{}, /*verify_sched_replay=*/true,
+      /*emit_stage3_choices=*/true);
+  ASSERT_TRUE(s3_o2.ok) << s3_o2.conflict.reason;
+
+  // 3a. Flag change (`-fno-schedule-insns2` disables sched2): must not return stale `-O2` entry.
+  CompilationProfile no_sched2_profile = base_profile;
+  no_sched2_profile.c_flags.push_back("-fno-schedule-insns2");
+  const StageStepOutput s3_nosched_warm = EvaluateStages0To6Stage3Step(
+      sched2_in, no_sched2_profile, /*assignments=*/{}, /*verify_sched_replay=*/true,
+      /*emit_stage3_choices=*/true);
+  ClearStages0To6MemoCaches();
+  const StageStepOutput s3_nosched_cold = EvaluateStages0To6Stage3Step(
+      sched2_in, no_sched2_profile, /*assignments=*/{}, /*verify_sched_replay=*/true,
+      /*emit_stage3_choices=*/true);
+  EXPECT_EQ(s3_nosched_warm.ok, s3_nosched_cold.ok);
+  EXPECT_EQ(s3_nosched_warm.cfg.FormatSummary(), s3_nosched_cold.cfg.FormatSummary());
+  EXPECT_EQ(s3_nosched_warm.output_insn_must_precede.empty(),
+            s3_nosched_cold.output_insn_must_precede.empty());
+  EXPECT_TRUE(s3_nosched_warm.output_insn_must_precede.empty());
+
+  // 3b. Input CFG mutation: prime cache on `sched2_in`, mutate an instruction, verify fresh miss.
+  ClearStages0To6MemoCaches();
+  const StageStepOutput s3_orig = EvaluateStages0To6Stage3Step(
+      sched2_in, base_profile, /*assignments=*/{}, /*verify_sched_replay=*/false,
+      /*emit_stage3_choices=*/true);
+  ASSERT_TRUE(s3_orig.ok);
+  RtlControlFlowGraph mutated_in = sched2_in;
+  ASSERT_FALSE(mutated_in.rpo_blocks.empty());
+  mutated_in.rpo_blocks[0].AddPatternOnly("(use (reg:SI 2 v0))");
+  mutated_in.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  const StageStepOutput s3_mut_warm = EvaluateStages0To6Stage3Step(
+      mutated_in, base_profile, /*assignments=*/{}, /*verify_sched_replay=*/false,
+      /*emit_stage3_choices=*/true);
+  ClearStages0To6MemoCaches();
+  const StageStepOutput s3_mut_cold = EvaluateStages0To6Stage3Step(
+      mutated_in, base_profile, /*assignments=*/{}, /*verify_sched_replay=*/false,
+      /*emit_stage3_choices=*/true);
+  EXPECT_EQ(s3_mut_warm.ok, s3_mut_cold.ok);
+  EXPECT_EQ(s3_mut_warm.cfg.FormatSummary(), s3_mut_cold.cfg.FormatSummary());
+  EXPECT_NE(s3_mut_warm.cfg.FormatSummary(), s3_orig.cfg.FormatSummary());
+
+  // 3c. Guidance mutation (`suppress_choice_blocks`): warm must match fresh cold call.
+  ClearStages0To6MemoCaches();
+  (void)EvaluateStages0To6Stage3Step(sched2_in, base_profile, /*assignments=*/{},
+                                     /*verify_sched_replay=*/false,
+                                     /*emit_stage3_choices=*/true);
+  StageGuidance suppress_all;
+  for (size_t b = 0; b < sched2_in.rpo_blocks.size(); ++b) {
+    suppress_all.suppress_choice_blocks.insert(b);
+  }
+  const StageStepOutput s3_sup_warm = EvaluateStages0To6Stage3Step(
+      sched2_in, base_profile, /*assignments=*/{}, /*verify_sched_replay=*/false,
+      /*emit_stage3_choices=*/true, suppress_all);
+  ClearStages0To6MemoCaches();
+  const StageStepOutput s3_sup_cold = EvaluateStages0To6Stage3Step(
+      sched2_in, base_profile, /*assignments=*/{}, /*verify_sched_replay=*/false,
+      /*emit_stage3_choices=*/true, suppress_all);
+  EXPECT_EQ(s3_sup_warm.ok, s3_sup_cold.ok);
+  EXPECT_EQ(s3_sup_warm.cfg.FormatSummary(), s3_sup_cold.cfg.FormatSummary());
+  EXPECT_EQ(s3_sup_warm.choice_points.size(), s3_sup_cold.choice_points.size());
+}
+
+TEST_F(Stages0To6PipelineTest, LocalAllocOverlapMustPrecedeAndBlock0PinnedPrefix) {
+  // 1. Direct positive + negative tests of
+  //    `BuildLocalAllocOverlapMustPrecedeForBlock` (`local-alloc.c:2073-2217`):
+  //    - Positive: a non-suggested local qty `q0` (`r80`, assigned `$v1=3`,
+  //      span `[insn 1, insn 4]`) whose lower hard reg `$v0=2` is blocked
+  //      solely by a single non-scratch overlapping local qty `q1` (`r81`,
+  //      assigned `$v0=2`, span `[insn 2, insn 3]`) emits the exact overlap
+  //      edges `{(1, 3), (2, 4)}`.
+  //    - Negatives: (i) suggested qty (`num_sugg > 0`), (ii) scratch blocker
+  //      (`first_reg < kFirstPseudoRegister`), and (iii) two overlapping
+  //      blockers covering `$v0=2` each emit zero spurious `must_precede` edges.
+  {
+    RtlBasicBlock blk;
+    blk.id = 1;
+    blk.instructions = {
+        "(set (reg:SI 79) (reg:SI 4 a0))",
+        "(set (reg:SI 80) (plus:SI (reg:SI 79) (const_int 1)))",
+        "(set (reg:SI 81) (plus:SI (reg:SI 79) (const_int 2)))",
+        "(set (reg:SI 82) (plus:SI (reg:SI 81) (const_int 3)))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 80) (reg:SI 82)))",
+    };
+    blk.SyncRtlInsnsFromInstructions();
+
+    auto make_base_model = []() {
+      LocalBlockAllocModel m;
+      m.fixed_regs.SetBit(0);
+      m.fixed_regs.SetBit(1);
+      m.base_regs_live_at.resize(12);
+      LocalBlockQty q0;
+      q0.qty_id = 0;
+      q0.first_reg = 80;
+      q0.member_regs = {80};
+      q0.mode = RegModeInfo{.mode = RtlMachineMode::kSi};
+      q0.birth = 4;   // insn_num 2 -> blk idx 1
+      q0.death = 10;  // insn_num 5 -> blk idx 4
+      q0.min_class = MipsRegClass::kGrRegs;
+
+      LocalBlockQty q1;
+      q1.qty_id = 1;
+      q1.first_reg = 81;
+      q1.member_regs = {81};
+      q1.mode = RegModeInfo{.mode = RtlMachineMode::kSi};
+      q1.birth = 6;  // insn_num 3 -> blk idx 2
+      q1.death = 8;  // insn_num 4 -> blk idx 3
+      q1.min_class = MipsRegClass::kGrRegs;
+      m.qtys = {q0, q1};
+      return m;
+    };
+
+    const absl::btree_map<int, int> sim_hr = {{80, 3}, {81, 2}};
+    const absl::btree_map<std::pair<size_t, size_t>, int> empty_scratch;
+
+    // Positive: unique non-scratch overlapping blocker -> exact edges `(1, 3), (2, 4)`.
+    {
+      const LocalBlockAllocModel m = make_base_model();
+      const std::vector<std::pair<size_t, size_t>> edges =
+          stages_0_6_internal::BuildLocalAllocOverlapMustPrecedeForBlock(blk, m, sim_hr,
+                                                                         empty_scratch);
+      const std::vector<std::pair<size_t, size_t>> expected = {{1, 3}, {2, 4}};
+      EXPECT_EQ(edges, expected);
+    }
+
+    // Negative 1: suggested quantity (`num_sugg > 0`) emits zero edges.
+    {
+      LocalBlockAllocModel m = make_base_model();
+      m.qtys[0].num_sugg = 1;
+      EXPECT_TRUE(stages_0_6_internal::BuildLocalAllocOverlapMustPrecedeForBlock(blk, m, sim_hr,
+                                                                                 empty_scratch)
+                      .empty());
+    }
+
+    // Negative 2: scratch blocker (`first_reg == -1`) emits zero edges.
+    {
+      LocalBlockAllocModel m = make_base_model();
+      m.qtys[1].first_reg = -1;
+      m.qtys[1].scratch_insn_idx = 2;
+      m.qtys[1].scratch_child_idx = 1;
+      const absl::btree_map<std::pair<size_t, size_t>, int> scratch_hr = {{{2, 1}, 2}};
+      EXPECT_TRUE(stages_0_6_internal::BuildLocalAllocOverlapMustPrecedeForBlock(blk, m, {{80, 3}},
+                                                                                 scratch_hr)
+                      .empty());
+    }
+
+    // Negative 3: 2+ overlapping blockers covering `$v0=2` emit zero edges.
+    {
+      LocalBlockAllocModel m = make_base_model();
+      LocalBlockQty q2 = m.qtys[1];
+      q2.qty_id = 2;
+      q2.first_reg = 82;
+      q2.member_regs = {82};
+      q2.birth = 4;
+      q2.death = 8;
+      m.qtys.push_back(q2);
+      const absl::btree_map<int, int> two_blockers_hr = {{80, 3}, {81, 2}, {82, 2}};
+      EXPECT_TRUE(stages_0_6_internal::BuildLocalAllocOverlapMustPrecedeForBlock(
+                      blk, m, two_blockers_hr, empty_scratch)
+                      .empty());
+    }
+  }
+
+  // 2. Direct positive + negative test of
+  //    `CheckLocalAllocReplayAndExtractMustPrecede` (`local-alloc.c:1435-1565`):
+  //    when `sched2` delays an independent hard-reg setup `(set (reg:SI 2 v0) ...)`
+  //    past local pseudo `r80` (which expects `$v1=3`), Stage 5 detects the
+  //    mismatch and synthesizes a hoisting guidance permutation that eliminates
+  //    the local-alloc mismatch cleanly (`1 -> 0` mismatches).
+  {
+    const CompilationProfile o2_prof{.optimize_level = 2,
+                                     .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+    RtlControlFlowGraph lreg_cfg;
+    lreg_cfg.pass = RtlPassKind::kLreg;
+    lreg_cfg.sideband.max_regno = 81;
+    lreg_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6};
+    lreg_cfg.sideband.reg_n_refs[80] = 2;
+    lreg_cfg.sideband.reg_n_sets[80] = 1;
+    lreg_cfg.sideband.reg_n_deaths[80] = 1;
+    lreg_cfg.sideband.reg_live_length[80] = 2;
+    lreg_cfg.sideband.reg_n_calls_crossed[80] = 0;
+    lreg_cfg.sideband.reg_renumber = {{80, 3}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 5)))",
+        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 80)) "
+        "(expr_list:REG_DEAD (reg:SI 80) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 9))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    lreg_cfg.rpo_blocks = {std::move(b0)};
+
+    const stages_0_6_internal::LocalAllocReplayCheckResult bad_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(lreg_cfg, o2_prof);
+    ASSERT_TRUE(bad_check.mismatch.has_value());
+    EXPECT_EQ(bad_check.mismatch->block, 0u);
+    EXPECT_EQ(bad_check.mismatch->mismatches, 1u);
+    ASSERT_FALSE(bad_check.mismatch->guidance_perms.empty());
+
+    // Apply the first Stage-5 guidance permutation and confirm mismatches drop to 0.
+    const std::vector<size_t>& perm = bad_check.mismatch->guidance_perms[0];
+    ASSERT_EQ(perm.size(), lreg_cfg.rpo_blocks[0].instructions.size());
+    RtlControlFlowGraph reordered = lreg_cfg;
+    for (size_t i = 0; i < perm.size(); ++i) {
+      reordered.rpo_blocks[0].instructions[i] = lreg_cfg.rpo_blocks[0].instructions[perm[i]];
+    }
+    reordered.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const stages_0_6_internal::LocalAllocReplayCheckResult fixed_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(reordered, o2_prof);
+    EXPECT_FALSE(fixed_check.mismatch.has_value());
+  }
+
+  // 3. Live-GCC end-to-end contrast (`-O2 -mips1` vs `-O0`).
+  constexpr std::string_view kSrc = R"(
+int overlap_and_prefix_probe(int a, int b, int c, int d, int *out) {
+  int x0 = (a ^ 0x1357) + b;
+  int x1 = (b ^ 0x2468) + c;
+  int x2 = (c ^ 0x3579) + d;
+  int x3 = (d ^ 0x468a) + a;
+  int y0 = x0 * 3 + x2;
+  int y1 = x1 * 5 + x3;
+  out[0] = y0 ^ x1;
+  out[1] = y1 ^ x0;
+  return (y0 + y1) ^ (x2 + x3);
+}
+)";
+  const FunctionCompilationTrace o2_trace =
+      CompileTrace(kSrc, "overlap_and_prefix_probe", /*opt_level=*/2,
+                   {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"});
+  ASSERT_FALSE(o2_trace.stage0_input.machine_words.empty());
+  const PipelineSearchResult o2_res =
+      MakeStages0To6PipelineSolver(o2_trace.stage0_input.profile, RtlPassKind::kCombine)
+          .SolveFromStage0(o2_trace.stage0_input);
+  EXPECT_TRUE(o2_res.ok) << o2_res.last_conflict.reason;
+  ASSERT_TRUE(o2_res.stage_cfgs.contains(PipelineStage::kStage5LregLocalAlloc));
+  ASSERT_TRUE(o2_res.stage_cfgs.contains(PipelineStage::kStage6Sched1PreAlloc));
+
+  const FunctionCompilationTrace o0_trace =
+      CompileTrace(kSrc, "overlap_and_prefix_probe", /*opt_level=*/0, {"-O0", "-mips2"});
+  ASSERT_FALSE(o0_trace.stage0_input.machine_words.empty());
+  const PipelineSearchResult o0_res =
+      MakeStages0To6PipelineSolver(o0_trace.stage0_input.profile, RtlPassKind::kCombine)
+          .SolveFromStage0(o0_trace.stage0_input);
+  EXPECT_TRUE(o0_res.ok) << o0_res.last_conflict.reason;
+  EXPECT_EQ(o0_res.stats.backtracks, 0u);
+}
+
+TEST_F(Stages0To6PipelineTest, LocalAllocGuidanceBackwardSinkMultiWordScratchPositiveAndNegative) {
+  // Mirrors `local-alloc.c:1277-1305, 1435-1565, 2073-2217` +
+  // `sched.c:2385-2429`:
+  // 1. Positive (Direction B backward sink on multi-word `DF` scratch clobber):
+  //    when `sched2` hoists an independent dying consumer of `$f8:$f9`
+  //    (`(REG_DEAD (reg:DF 40 $f8))`) BEFORE a `fix:SI` instruction whose
+  //    `(clobber (reg:DF 44 $f12))` expects `$f12` (because `$f8:$f9` was still
+  //    live across `fix:SI` in pre-`sched2` order), Stage 5 detects the
+  //    multi-word scratch mismatch (`got = 40`, `exp = 44`) and synthesizes a
+  //    backward-sink permutation moving the dying consumer past `fix:SI`,
+  //    reducing mismatches `1 -> 0`.
+  // 2. Negative: when `fix:SI` depends directly on the result of the hoisted
+  //    consumer (so sinking it past `fix:SI` violates a true data dependency),
+  //    no invalid permutation is emitted (or guidance preserves all true deps).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto make_cfg = [](bool true_dep_blocks_sink) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 85;
+    cfg.sideband.basic_block_live_at_start[0] = {4,  5,  32, 33, 34, 35, 36,
+                                                 37, 38, 39, 40, 41, 42, 43};
+    cfg.sideband.reg_n_refs[80] = 2;
+    cfg.sideband.reg_n_sets[80] = 1;
+    cfg.sideband.reg_n_deaths[80] = 1;
+    cfg.sideband.reg_live_length[80] = 2;
+    cfg.sideband.reg_n_calls_crossed[80] = 0;
+    cfg.sideband.reg_n_refs[81] = 2;
+    cfg.sideband.reg_n_sets[81] = 1;
+    cfg.sideband.reg_n_deaths[81] = 1;
+    cfg.sideband.reg_live_length[81] = 2;
+    cfg.sideband.reg_n_calls_crossed[81] = 0;
+    cfg.sideband.reg_renumber = {{81, 2}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    if (true_dep_blocks_sink) {
+      b0.instructions = {
+          "(set (reg:DF 46 $f14) (plus:DF (reg:DF 40 $f8) (reg:DF 32 $f0))) "
+          "(expr_list:REG_DEAD (reg:DF 40 $f8) (nil))",
+          "(parallel[ (set (reg:SI 81) (fix:SI (reg:DF 46 $f14))) (clobber (reg:SI 3 v1)) "
+          "(clobber (reg:DF 44 $f12)) ] ) (expr_list:REG_DEAD (reg:DF 46 $f14) "
+          "(expr_list:REG_UNUSED (reg:SI 3 v1) (expr_list:REG_UNUSED (reg:DF 44 $f12) (nil))))",
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 81) (reg:SI 4 a0))) "
+          "(expr_list:REG_DEAD (reg:SI 81) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+          "(use (reg/i:SI 2 v0))",
+      };
+    } else {
+      b0.instructions = {
+          "(set (reg:DF 46 $f14) (plus:DF (reg:DF 40 $f8) (reg:DF 32 $f0))) "
+          "(expr_list:REG_DEAD (reg:DF 40 $f8) (nil))",
+          "(parallel[ (set (reg:SI 81) (fix:SI (reg:DF 34 $f2))) (clobber (reg:SI 3 v1)) "
+          "(clobber (reg:DF 44 $f12)) ] ) "
+          "(expr_list:REG_UNUSED (reg:SI 3 v1) (expr_list:REG_UNUSED (reg:DF 44 $f12) (nil)))",
+          "(set (mem:DF (reg:SI 5 a1)) (reg:DF 46 $f14)) "
+          "(expr_list:REG_DEAD (reg:DF 46 $f14) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 81) (reg:SI 4 a0))) "
+          "(expr_list:REG_DEAD (reg:SI 81) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+          "(use (reg/i:SI 2 v0))",
+      };
+    }
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return cfg;
+  };
+
+  // Positive: independent dying `$f8` consumer is sunk past `fix:SI`, reducing
+  // the multi-word `DF` scratch clobber mismatch (`$f8` vs `$f12`) to 0.
+  {
+    const RtlControlFlowGraph pos_cfg = make_cfg(/*true_dep_blocks_sink=*/false);
+    const stages_0_6_internal::LocalAllocReplayCheckResult bad_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(pos_cfg, o2_prof);
+    ASSERT_TRUE(bad_check.mismatch.has_value());
+    EXPECT_EQ(bad_check.mismatch->block, 0u);
+    EXPECT_GE(bad_check.mismatch->mismatches, 1u);
+    ASSERT_FALSE(bad_check.mismatch->guidance_perms.empty());
+
+    const std::vector<size_t>& perm = bad_check.mismatch->guidance_perms[0];
+    ASSERT_EQ(perm.size(), pos_cfg.rpo_blocks[0].instructions.size());
+    RtlControlFlowGraph reordered = pos_cfg;
+    for (size_t i = 0; i < perm.size(); ++i) {
+      reordered.rpo_blocks[0].instructions[i] = pos_cfg.rpo_blocks[0].instructions[perm[i]];
+    }
+    reordered.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const stages_0_6_internal::LocalAllocReplayCheckResult fixed_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(reordered, o2_prof);
+    EXPECT_FALSE(fixed_check.mismatch.has_value());
+  }
+
+  // Negative 1: true data dependency (`reg:DF 46 $f14` feeds `fix:SI`) prevents
+  // sinking insn 0 past insn 1, so no invalid permutation reordering 0 after 1
+  // is emitted.
+  {
+    const RtlControlFlowGraph neg_cfg = make_cfg(/*true_dep_blocks_sink=*/true);
+    const stages_0_6_internal::LocalAllocReplayCheckResult neg_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(neg_cfg, o2_prof);
+    ASSERT_TRUE(neg_check.mismatch.has_value());
+    for (const auto& perm : neg_check.mismatch->guidance_perms) {
+      auto it0 = std::find(perm.begin(), perm.end(), 0u);
+      auto it1 = std::find(perm.begin(), perm.end(), 1u);
+      ASSERT_NE(it0, perm.end());
+      ASSERT_NE(it1, perm.end());
+      EXPECT_LT(it0, it1);
+    }
+  }
+
+  // Negative 2 (`local-alloc.c:2158-2182` ascending `find_free_reg` monotonicity):
+  // when `blocked_hr > exp_hr` (scratch receives `$f12` (44) while target is
+  // lower `$f8` (40)), blocking `$f12` cannot reach lower `$f8`, so Direction B
+  // does not emit any guidance permutation.
+  {
+    RtlControlFlowGraph hi_cfg = make_cfg(/*true_dep_blocks_sink=*/false);
+    hi_cfg.rpo_blocks[0].instructions[0] =
+        "(set (reg:DF 46 $f14) (plus:DF (reg:DF 44 $f12) (reg:DF 32 $f0))) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))";
+    hi_cfg.rpo_blocks[0].instructions[1] =
+        "(parallel[ (set (reg:SI 81) (fix:SI (reg:DF 34 $f2))) (clobber (reg:SI 3 v1)) "
+        "(clobber (reg:DF 40 $f8)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 3 v1) (expr_list:REG_UNUSED (reg:DF 40 $f8) (nil)))";
+    hi_cfg.rpo_blocks[0].instructions[2] =
+        "(set (mem:DF (reg:SI 5 a1)) (plus:DF (reg:DF 46 $f14) (reg:DF 40 $f8))) "
+        "(expr_list:REG_DEAD (reg:DF 46 $f14) (expr_list:REG_DEAD (reg:DF 40 $f8) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))))";
+    hi_cfg.sideband.basic_block_live_at_start[0] = {4,  5,  32, 33, 34, 35, 36, 37,
+                                                    38, 39, 40, 41, 42, 43, 44, 45};
+    hi_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const stages_0_6_internal::LocalAllocReplayCheckResult hi_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(hi_cfg, o2_prof);
+    ASSERT_TRUE(hi_check.mismatch.has_value());
+    EXPECT_TRUE(hi_check.mismatch->guidance_perms.empty());
+  }
+}
+
+TEST_F(Stages0To6PipelineTest, LocalAllocGuidanceFreshNotesExtendedDirAAndDirCPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto apply_perm = [](const RtlControlFlowGraph& cfg, const std::vector<size_t>& perm) {
+    RtlControlFlowGraph reordered = cfg;
+    for (size_t i = 0; i < perm.size(); ++i) {
+      reordered.rpo_blocks[0].instructions[i] = cfg.rpo_blocks[0].instructions[perm[i]];
+    }
+    reordered.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return reordered;
+  };
+
+  // 1. Fresh `REG_DEAD` recomputation on reordered readers + multi-step
+  //    `depth >= 1` frontier (`LocalAllocBlockTrialEvaluator::Evaluate`):
+  //    (a) Reordered readers: insn 0 kills `$f8` and also reads `$f10`; insn 1
+  //        kills `$f10`. Sinking insn 0 past `fix:SI` (insn 2) makes insn 0 the
+  //        new last reader of `$f10`, so fresh liveness moves `(REG_DEAD $f10)`
+  //        off insn 1 onto insn 0 (after `fix:SI`), resolving `mis` 1 -> 0 in a
+  //        single step (`[1, 2, 0, ...]`).
+  //    (b) Multi-step `depth >= 1` frontier: insn 0 kills `$f8` and independent
+  //        insn 1 kills `$f10`, requiring depth 0 (sink insn 0, advancing scratch
+  //        `$f8 -> $f10`) followed by depth 1 (sink insn 1, advancing `$f10 -> $f12`)
+  //        using the updated `best_frontier->blk` to reach `mis == 0`.
+  for (bool two_step_frontier : {false, true}) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 85;
+    cfg.sideband.basic_block_live_at_start[0] = {4,  5,  6,  32, 33, 34, 35, 36,
+                                                 37, 38, 39, 40, 41, 42, 43};
+    cfg.sideband.reg_n_refs[81] = 2;
+    cfg.sideband.reg_n_sets[81] = 1;
+    cfg.sideband.reg_n_deaths[81] = 1;
+    cfg.sideband.reg_live_length[81] = 2;
+    cfg.sideband.reg_n_calls_crossed[81] = 0;
+    cfg.sideband.reg_renumber = {{81, 2}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        two_step_frontier ? "(set (reg:DF 46 $f14) (plus:DF (reg:DF 40 $f8) (reg:DF 32 $f0))) "
+                            "(expr_list:REG_DEAD (reg:DF 40 $f8) (nil))"
+                          : "(set (reg:DF 46 $f14) (plus:DF (reg:DF 40 $f8) (reg:DF 42 $f10))) "
+                            "(expr_list:REG_DEAD (reg:DF 40 $f8) (nil))",
+        "(set (reg:DF 48 $f16) (mult:DF (reg:DF 42 $f10) (reg:DF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:DF 42 $f10) (nil))",
+        "(parallel[ (set (reg:SI 81) (fix:SI (reg:DF 34 $f2))) (clobber (reg:SI 3 v1)) "
+        "(clobber (reg:DF 44 $f12)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 3 v1) (expr_list:REG_UNUSED (reg:DF 44 $f12) (nil)))",
+        "(set (mem:DF (reg:SI 5 a1)) (reg:DF 46 $f14)) "
+        "(expr_list:REG_DEAD (reg:DF 46 $f14) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+        "(set (mem:DF (reg:SI 6 a2)) (reg:DF 48 $f16)) "
+        "(expr_list:REG_DEAD (reg:DF 48 $f16) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 81) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 81) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+
+    const stages_0_6_internal::LocalAllocReplayCheckResult bad_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(bad_check.mismatch.has_value());
+    ASSERT_FALSE(bad_check.mismatch->guidance_perms.empty());
+    const std::vector<size_t>& perm = bad_check.mismatch->guidance_perms[0];
+    if (!two_step_frontier) {
+      // Single-step sink of insn 0 past insn 2 (`[1, 2, 0, ...]`) suffices once
+      // fresh liveness relocates `(REG_DEAD $f10)` off insn 1 onto insn 0.
+      EXPECT_EQ(perm[0], 1u);
+      EXPECT_EQ(perm[1], 2u);
+      EXPECT_EQ(perm[2], 0u);
+    } else {
+      // Multi-step frontier sinks both insn 0 and insn 1 past insn 2 (`fix:SI`).
+      EXPECT_EQ(perm[0], 2u);
+    }
+    RtlControlFlowGraph reordered = apply_perm(cfg, perm);
+    if (!two_step_frontier) {
+      // Reflect post-permutation liveness relocation of `(REG_DEAD $f10)` from
+      // old insn 1 (now at idx 0) onto old insn 0 (now at idx 2).
+      reordered.rpo_blocks[0].instructions[0] =
+          "(set (reg:DF 48 $f16) (mult:DF (reg:DF 42 $f10) (reg:DF 34 $f2)))";
+      reordered.rpo_blocks[0].instructions[2] =
+          "(set (reg:DF 46 $f14) (plus:DF (reg:DF 40 $f8) (reg:DF 42 $f10))) "
+          "(expr_list:REG_DEAD (reg:DF 40 $f8) (expr_list:REG_DEAD (reg:DF 42 $f10) (nil)))";
+      reordered.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    }
+    const stages_0_6_internal::LocalAllocReplayCheckResult fixed_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(reordered, o2_prof);
+    EXPECT_FALSE(fixed_check.mismatch.has_value());
+  }
+
+  // 2. Direction A extended (renumbered pseudo setup hoist) + negative
+  //    `unspec_volatile` scheduling barrier (`sched.c:1945-1971`):
+  //    Local pseudo `r80` (`target = $v1=3`) gets `$v0=2` because an
+  //    independent setup of pseudo `r81` (`reg_renumber[81] = 2`, live across
+  //    the rest of the block) was delayed past `r80`. Direction A extended
+  //    hoists `r81`'s def ahead of `r80` (`mis` 1 -> 0); inserting an
+  //    `unspec_volatile` barrier between `r80` and `r81` blocks the hoist.
+  for (bool insert_volatile_barrier : {false, true}) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 85;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6};
+    cfg.sideband.reg_n_refs[80] = 2;
+    cfg.sideband.reg_n_sets[80] = 1;
+    cfg.sideband.reg_n_deaths[80] = 1;
+    cfg.sideband.reg_live_length[80] = 2;
+    cfg.sideband.reg_n_calls_crossed[80] = 0;
+    cfg.sideband.reg_n_refs[81] = 2;
+    cfg.sideband.reg_n_sets[81] = 1;
+    cfg.sideband.reg_n_deaths[81] = 1;
+    cfg.sideband.reg_live_length[81] = 2;
+    cfg.sideband.reg_n_calls_crossed[81] = 0;
+    cfg.sideband.reg_renumber = {{80, 3}, {81, 2}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 5)))",
+        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 80)) "
+        "(expr_list:REG_DEAD (reg:SI 80) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))",
+    };
+    if (insert_volatile_barrier) {
+      b0.instructions.push_back("(unspec_volatile [ (const_int 0) ] 0)");
+    }
+    b0.instructions.push_back(
+        "(set (reg:SI 81) (plus:SI (reg:SI 5 a1) (const_int 9))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b0.instructions.push_back(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 81) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 81) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil)))");
+    b0.instructions.push_back("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+
+    const stages_0_6_internal::LocalAllocReplayCheckResult check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(check.mismatch.has_value());
+    if (insert_volatile_barrier) {
+      EXPECT_TRUE(check.mismatch->guidance_perms.empty());
+    } else {
+      ASSERT_FALSE(check.mismatch->guidance_perms.empty());
+      const RtlControlFlowGraph reordered = apply_perm(cfg, check.mismatch->guidance_perms[0]);
+      const stages_0_6_internal::LocalAllocReplayCheckResult fixed =
+          stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(reordered, o2_prof);
+      EXPECT_FALSE(fixed.mismatch.has_value());
+    }
+  }
+
+  // 3. Direction C (`local-alloc.c:1277-1305` `qty_compare_1` 1-step span
+  //    adjustment): overlapping Pass-2 local pseudos `r80` (`target = 2`, span
+  //    `[0, 3]`) and `r81` (`target = 3`, span `[1, 2]`) swap assignments
+  //    because `r81` has a shorter span (`mis == 2`). Writing their dying
+  //    results into cross-block pseudos `r82`/`r83` ensures neither gets a
+  //    Pass-1 hard-reg suggestion (`phys_sugg`). Direction C shifts one
+  //    boundary insn by 1 step (`[0, 1, 3, 2, ...]`), restoring `r80 -> 2`,
+  //    `r81 -> 3` (`mis == 0`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 85;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5};
+    cfg.sideband.basic_block_live_at_start[1] = {82, 83};
+    for (int p : {80, 81, 82, 83}) {
+      cfg.sideband.reg_n_refs[p] = 2;
+      cfg.sideband.reg_n_sets[p] = 1;
+      cfg.sideband.reg_n_deaths[p] = 1;
+      cfg.sideband.reg_live_length[p] = 2;
+      cfg.sideband.reg_n_calls_crossed[p] = 0;
+    }
+    cfg.sideband.reg_renumber = {{80, 2}, {81, 3}, {82, 8}, {83, 9}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        "(set (reg:SI 81) (plus:SI (reg:SI 5 a1) (const_int 2)))",
+        "(set (reg:SI 82) (xor:SI (reg:SI 81) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 81) (nil))",
+        "(set (reg:SI 83) (xor:SI (reg:SI 80) (const_int 5))) "
+        "(expr_list:REG_DEAD (reg:SI 80) (nil))",
+        "(set (reg:SI 82) (plus:SI (reg:SI 82) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+        "(set (reg:SI 83) (plus:SI (reg:SI 83) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 82) (reg:SI 83))) "
+        "(expr_list:REG_DEAD (reg:SI 82) (expr_list:REG_DEAD (reg:SI 83) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+
+    const stages_0_6_internal::LocalAllocReplayCheckResult bad_check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(bad_check.mismatch.has_value());
+    EXPECT_EQ(bad_check.mismatch->mismatches, 2u);
+    ASSERT_FALSE(bad_check.mismatch->guidance_perms.empty());
+    const RtlControlFlowGraph reordered = apply_perm(cfg, bad_check.mismatch->guidance_perms[0]);
+    const stages_0_6_internal::LocalAllocReplayCheckResult fixed =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(reordered, o2_prof);
+    EXPECT_FALSE(fixed.mismatch.has_value());
+  }
+}
+
+TEST(Stages06PipelineTest,
+     LocalAllocDirectionCCombinedQtySpanAndSiblingClobberGroupHoistPositiveAndNegative) {
+  // Mirrors `local-alloc.c:1277-1305` (`qty_compare_1` over combined
+  // `LocalBlockQty` spans) and `sched.c:2385-2429` (order-preserving sibling
+  // `REG_LIBCALL` clobber-group hoist):
+  // - Positive: two overlapping combined `LocalBlockQty` chains (`r80`+`r81`
+  //   with `target = $2`, birth at a load `idx 0`, and `r82`+`r83` with
+  //   `target = $3`, birth at `idx 2`) have inverted `qty_compare_1` order
+  //   because `r80`'s load was hoisted too early; Direction C computes the exact
+  //   combined-qty tie-break load sink and reduces mismatches to 0.
+  // - Negative: inserting an `unspec_volatile` scheduling barrier between the
+  //   birth load and the overlapping quantity prevents any legal Direction C
+  //   move from reaching `mis == 0`, so `guidance_perms` stays empty.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto apply_perm = [](const RtlControlFlowGraph& in, const std::vector<size_t>& perm) {
+    RtlControlFlowGraph out = in;
+    std::vector<std::string> reordered;
+    reordered.reserve(perm.size());
+    for (size_t idx : perm) {
+      reordered.push_back(in.rpo_blocks[0].instructions[idx]);
+    }
+    out.rpo_blocks[0].instructions = std::move(reordered);
+    out.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return out;
+  };
+
+  for (bool insert_barrier : {false, true}) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 90;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6};
+    cfg.sideband.basic_block_live_at_start[1] = {86, 87};
+    for (int p : {80, 81, 82, 83, 86, 87}) {
+      cfg.sideband.reg_n_refs[p] = 2;
+      cfg.sideband.reg_n_sets[p] = 1;
+      cfg.sideband.reg_n_deaths[p] = 1;
+      cfg.sideband.reg_live_length[p] = 3;
+      cfg.sideband.reg_n_calls_crossed[p] = 0;
+    }
+    // Combined qty `{80, 81}` expects `$2`; combined qty `{82, 83}` expects `$3`.
+    cfg.sideband.reg_renumber = {
+        {80, 2}, {81, 2}, {82, 3}, {83, 3}, {86, 8}, {87, 9},
+    };
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    // `r80` born at a hoisted load (`idx 0`), combined into `r81` (`idx 4`)
+    // dying at `idx 7`; `r82` born at `idx 2`, combined into `r83` (`idx 3`)
+    // dying at `idx 6`. Initial combined spans: `{80,81}` = `[0,7]` (len 7) vs
+    // `{82,83}` = `[2,6]` (len 4) -> `local_alloc` gives `$2` to `{82,83}` and
+    // `$3` to `{80,81}` (`mismatches == 4`). Sinking the load `idx 0` shrinks
+    // `{80,81}` below `{82,83}` and restores `{80,81} -> $2, {82,83} -> $3`.
+    b0.instructions.push_back("(set (reg:SI 80) (mem:SI (reg:SI 6 a2)))");
+    if (insert_barrier) {
+      b0.instructions.push_back("(unspec_volatile [ (const_int 0) ] 0)");
+    }
+    b0.instructions.push_back("(set (reg:SI 86) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.instructions.push_back("(set (reg:SI 82) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    b0.instructions.push_back(
+        "(set (reg:SI 83) (reg:SI 82)) (expr_list:REG_DEAD (reg:SI 82) (nil))");
+    b0.instructions.push_back(
+        "(set (reg:SI 81) (reg:SI 80)) (expr_list:REG_DEAD (reg:SI 80) (nil))");
+    b0.instructions.push_back("(set (reg:SI 87) (plus:SI (reg:SI 4 a0) (const_int 3)))");
+    b0.instructions.push_back(
+        "(set (reg:SI 86) (xor:SI (reg:SI 86) (reg:SI 83))) "
+        "(expr_list:REG_DEAD (reg:SI 83) (nil))");
+    b0.instructions.push_back(
+        "(set (reg:SI 87) (xor:SI (reg:SI 87) (reg:SI 81))) "
+        "(expr_list:REG_DEAD (reg:SI 81) (nil))");
+    // Keep `$4, $5, $6` live past both quantities so neither gets a Pass-1
+    // `qty_phys_sugg` (`local-alloc.c:1277-1305` pure Pass-2 competition).
+    b0.instructions.push_back(
+        "(set (reg:SI 86) (plus:SI (reg:SI 86) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.instructions.push_back(
+        "(set (reg:SI 87) (plus:SI (reg:SI 87) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b0.instructions.push_back(
+        "(set (reg:SI 86) (xor:SI (reg:SI 86) (reg:SI 6 a2))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 86) (reg:SI 87))) "
+        "(expr_list:REG_DEAD (reg:SI 86) (expr_list:REG_DEAD (reg:SI 87) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+
+    const stages_0_6_internal::LocalAllocReplayCheckResult check =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(check.mismatch.has_value());
+    EXPECT_EQ(check.mismatch->mismatches, 4u);
+    if (insert_barrier) {
+      EXPECT_TRUE(check.mismatch->guidance_perms.empty());
+    } else {
+      ASSERT_FALSE(check.mismatch->guidance_perms.empty());
+      const RtlControlFlowGraph reordered = apply_perm(cfg, check.mismatch->guidance_perms[0]);
+      const stages_0_6_internal::LocalAllocReplayCheckResult fixed =
+          stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(reordered, o2_prof);
+      EXPECT_FALSE(fixed.mismatch.has_value());
+    }
+  }
+}
+
+TEST_F(Stages0To6PipelineTest,
+       ApplyPreferredOutputDeadNoteOrdersPreservesCallFusagePositiveAndNegative) {
+  // Positive: reordering the `REG_DEAD` multiset on a `CALL_INSN` carrying
+  // inline `call_fusage` updates only the `REG_DEAD` note order while
+  // preserving `call_fusage` verbatim.
+  const std::string call_with_fusage =
+      "(call (mem:SI (symbol_ref:SI \"helper\")) (const_int 0)) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))) "
+      "(expr_list (use (reg:SI 4 a0)) (expr_list (use (reg:SI 5 a1)) (nil)))";
+  auto parsed_init = ParsePatternAndNotes(call_with_fusage);
+  ASSERT_TRUE(parsed_init.ok()) << parsed_init.status();
+  ASSERT_EQ(parsed_init->call_fusage.size(), 2u);
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCombine;
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].instructions = {call_with_fusage};
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+  StageGuidance g_pos;
+  g_pos.preferred_output_dead_note_orders[0][0] = {5, 4};
+  stages_0_6_internal::ApplyPreferredOutputDeadNoteOrders(&cfg, g_pos);
+
+  auto parsed_after = ParsePatternAndNotes(cfg.rpo_blocks[0].instructions[0]);
+  ASSERT_TRUE(parsed_after.ok()) << parsed_after.status();
+  ASSERT_EQ(parsed_after->reg_notes.size(), 2u);
+  EXPECT_EQ(parsed_after->reg_notes[0].datum.RegNo(), 5);
+  EXPECT_EQ(parsed_after->reg_notes[1].datum.RegNo(), 4);
+  EXPECT_EQ(parsed_after->call_fusage, parsed_init->call_fusage)
+      << cfg.rpo_blocks[0].instructions[0];
+
+  // Negative: a mismatched desired multiset `{6, 4}` must leave the instruction
+  // completely untouched (never adding, deleting, or editing notes).
+  const std::string before_neg = cfg.rpo_blocks[0].instructions[0];
+  StageGuidance g_neg;
+  g_neg.preferred_output_dead_note_orders[0][0] = {6, 4};
+  stages_0_6_internal::ApplyPreferredOutputDeadNoteOrders(&cfg, g_neg);
+  EXPECT_EQ(cfg.rpo_blocks[0].instructions[0], before_neg);
+}
+
+TEST_F(Stages0To6PipelineTest, BuildGlobalAllocGuidanceSymmetricDeathSinkingPositiveAndNegative) {
+  // Mirrors `global.c:594-607` (`allocno_compare` `allocno_live_length`) +
+  // `reload1.c:3497` (`retry_global_alloc`): when `sched2` hoisted `target_hr`'s
+  // (`$17 s1`) killing consumer `k = 1` ahead of `sim_hr`'s (`$16 s0`) killing
+  // consumer `i = 2`, symmetric death-site sinking emits a guidance permutation
+  // sinking `1` past `2` (`{0, 2, 1, 3}`); if `2` writes `$8 t0` read by `1`
+  // (a data-dependency conflict), sinking `1` past `2` is rejected.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  auto make_cfg = [&](bool conflict_blocks_sink) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 9 t1) (plus:SI (reg:SI 17 s1) (reg:SI 8 t0))) "
+        "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))");
+    b0.AddPatternOnly(conflict_blocks_sink
+                          ? "(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (const_int 3))) "
+                            "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))"
+                          : "(set (reg:SI 10 t2) (plus:SI (reg:SI 16 s0) (const_int 3))) "
+                            "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 9 t1) (reg:SI 8 t0)))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return cfg;
+  };
+
+  const std::vector<std::vector<size_t>> pos_perms =
+      stages_0_6_internal::BuildGlobalAllocGuidanceForSingleMismatchSite(
+          make_cfg(/*conflict_blocks_sink=*/false), /*b=*/0, /*regno=*/80, /*target_hr=*/17,
+          /*sim_hr=*/16, /*nregs=*/1, o2_prof);
+  const std::vector<size_t> expected_sink = {0, 2, 1, 3};
+  EXPECT_NE(std::find(pos_perms.begin(), pos_perms.end(), expected_sink), pos_perms.end());
+
+  const std::vector<std::vector<size_t>> neg_perms =
+      stages_0_6_internal::BuildGlobalAllocGuidanceForSingleMismatchSite(
+          make_cfg(/*conflict_blocks_sink=*/true), /*b=*/0, /*regno=*/80, /*target_hr=*/17,
+          /*sim_hr=*/16, /*nregs=*/1, o2_prof);
+  EXPECT_EQ(std::find(neg_perms.begin(), neg_perms.end(), expected_sink), neg_perms.end());
 }
 
 }  // namespace

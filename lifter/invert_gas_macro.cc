@@ -2400,6 +2400,79 @@ std::vector<Stage0Relocation> CollectAndEmitLinkedRomRelocations(
     }
   }
 
+  // Third pass for unresolved linked-ROM `la $r, sym+addend` pairs with signed
+  // offsets (`addend < 0` or unsized `addend > 0`): per `tc-mips.c:2171-2177`
+  // (`load_register`) and `config/mips/mips.md:3208-3221` (`movsi` `large_int`),
+  // 32-bit integer constants materialize via `lui + ori`, whereas
+  // `tc-mips.c:2294-2320` (`load_address`) emits `lui $r, %hi(sym+addend);
+  // addiu/daddiu $r, $r, %lo(sym+addend)` (`Rt == Rs`) for symbol addresses
+  // with nonzero addends (including negative offsets on `-G 8` globals).
+  absl::btree_set<uint32_t> non_data_sym_vrams;
+  if (stage0_input.base_vram != 0u) {
+    non_data_sym_vrams.insert(stage0_input.base_vram);
+    const uint32_t fn_end_vram = stage0_input.base_vram + static_cast<uint32_t>(num_words) * 4u;
+    for (size_t w_idx = 0; w_idx < num_words; ++w_idx) {
+      const uint32_t w = words[w_idx];
+      const uint32_t op = Opcode(w);
+      if (op == 0x03u || op == 0x02u) {
+        const uint32_t delay_pc_vram =
+            stage0_input.base_vram + static_cast<uint32_t>(w_idx + 1) * 4u;
+        const uint32_t target_vram = (delay_pc_vram & 0xf0000000u) | ((w & 0x03ffffffu) << 2);
+        if (op == 0x03u || target_vram < stage0_input.base_vram || target_vram >= fn_end_vram) {
+          non_data_sym_vrams.insert(target_vram);
+        }
+      }
+    }
+  }
+  for (const auto& [jt_vram, _] : sym_index.vram_to_jt_indices) {
+    non_data_sym_vrams.insert(jt_vram);
+  }
+  for (const Stage0ConstantPoolEntry& cp : stage0_input.constant_pool) {
+    if (cp.entry_vram != 0u) {
+      non_data_sym_vrams.insert(cp.entry_vram);
+    }
+  }
+  for (CandidateAccess& cand : candidates) {
+    if (cand.resolved || cand.is_mem || cand.is_gp_rel) {
+      continue;
+    }
+    const uint32_t w = words[cand.word_index];
+    if (Rt(w) != Rs(w) || Simm16(w) == 0) {
+      continue;
+    }
+    bool found_sym = false;
+    uint32_t best_vram = 0u;
+    int64_t best_delta = 0;
+    int64_t best_abs_delta = 0;
+    std::string best_name;
+    for (const auto& [sym_vram, sym_name] : stage0_input.vram_to_symbol) {
+      if (sym_name.empty() || non_data_sym_vrams.contains(sym_vram)) {
+        continue;
+      }
+      const int64_t delta = static_cast<int64_t>(cand.full_addr) - static_cast<int64_t>(sym_vram);
+      const int64_t abs_delta = delta < 0 ? -delta : delta;
+      if (delta == 0 || abs_delta > 0x7fff) {
+        continue;
+      }
+      if (!found_sym || abs_delta < best_abs_delta ||
+          (abs_delta == best_abs_delta && sym_vram < best_vram)) {
+        found_sym = true;
+        best_vram = sym_vram;
+        best_delta = delta;
+        best_abs_delta = abs_delta;
+        best_name = sym_name;
+      }
+    }
+    if (found_sym) {
+      cand.resolved = true;
+      cand.target = LinkedRomSymTarget{
+          .symbol_name = std::move(best_name),
+          .addend = best_delta,
+          .is_literal_sec = false,
+      };
+    }
+  }
+
   struct LuiUser {
     size_t word_index = 0;
     LinkedRomSymTarget target;

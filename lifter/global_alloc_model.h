@@ -1,6 +1,7 @@
 #ifndef ROM_NOM_NOM_LIFTER_GLOBAL_ALLOC_MODEL_H_
 #define ROM_NOM_NOM_LIFTER_GLOBAL_ALLOC_MODEL_H_
 
+#include <array>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -61,20 +62,66 @@ struct GlobalAllocModel {
   std::vector<std::vector<BlockMdPseudoNeed>> block_md_pseudos;
   std::vector<HardRegSet> block_hard_md_needs;
   std::vector<std::vector<int>> non_move_read_pseudo_groups;
+  // Parallel per-use bitmask of MIPS `CONST_OK_FOR_LETTER_P` immediate
+  // intervals (`config/mips/mips.h:1507-1525`, `config/mips/mips.md`) accepted
+  // at each read operand in `non_move_read_pseudo_groups`:
+  //   bit 0 (`0x01`): `c == 0` (`'J'`)
+  //   bit 1 (`0x02`): `c in [1, 32767]`
+  //   bit 2 (`0x04`): `c in [-32768, -1]` (`'I'` = `0x07`)
+  //   bit 3 (`0x08`): `c in [32768, 65535]` (`'K'` = `0x0b`)
+  //   bit 4 (`0x10`): `c < -32768 || c > 65535` (direct `movsi`/`movdi` reg RHS)
+  std::vector<std::vector<uint8_t>> non_move_read_pseudo_const_masks;
+  // Maps pseudos carrying `(REG_EQUIV (const_int C))` (`reload1.c:550-573`) to
+  // their exact constant value `C` for per-use constraint verification.
+  absl::btree_map<int, int64_t> const_int_equiv_values;
+  // When true (post-reload `retry_global_alloc` verification), count
+  // unallocated non-FP/non-FPCC spilled GPR operands toward `max_gr_need`
+  // alongside `MD_REGS` operands (`reload1.c:1169-1225`).
+  bool count_unallocated_gpr_needs = false;
   // Asymmetric conflict table `conflicts[i * max_allocno + j]` matching
-  // `CONFLICTP(i, j)` (`global.c:123`).
+  // `CONFLICTP(i, j)` (`global.c:123`), with compact 64-bit bitmatrix
+  // `conflict_bits` populated by `BuildGlobalAllocModel` for O(words) conflict
+  // recording and `prune_preferences` intersections.
   std::vector<uint8_t> conflicts;
+  int conflict_words = 0;
+  std::vector<uint64_t> conflict_bits;
   // Precomputed symmetric conflict adjacency (`ConflictP(i, j) || ConflictP(j, i)`),
-  // per-allocno `HARD_REGNO_MODE_OK` masks, and fast-path flags for
-  // `SimulateGlobalAlloc` hot loops.
+  // per-allocno `HARD_REGNO_MODE_OK` masks, order-invariant pre-pruned
+  // preference sets (`global.c:845-859`), invariant `find_reg` base masks, and
+  // fast-path flags for `SimulateGlobalAlloc` hot loops.
   std::vector<std::vector<int>> sym_conflict_neighbors;
   std::vector<HardRegSet> allocno_mode_ok;
   std::vector<uint8_t> allocno_uniform_nregs_1;
+  std::vector<HardRegSet> pruned_hard_reg_preferences;
+  std::vector<HardRegSet> pruned_hard_reg_copy_preferences;
+  std::vector<HardRegSet> pruned_hard_reg_full_preferences;
+  std::vector<HardRegSet> allocno_pref_base_used;
+  std::vector<uint8_t> allocno_has_pruned_full_pref;
+  std::vector<int> local_renumbered_pseudos;
+  // Unallocated pseudos with `reg_n_refs[p] != 0` and `reg_live_length[p] == -1`
+  // skipped at `global.c:388`, tracked so partition-invariant lower bounds
+  // account for `TryJointMultiRegLocalEviction` resurrection or unsuppression.
+  std::vector<int> suppressed_negative_live_pseudos;
+  bool pruned_prefs_ready = false;
+  bool any_pruned_full_pref = false;
   bool has_any_local_reg = false;
   bool has_any_md_activity = false;
 
-  bool ConflictP(int i, int j) const { return conflicts[i * max_allocno + j] != 0; }
-  void SetConflict(int i, int j) { conflicts[i * max_allocno + j] = 1; }
+  bool ConflictP(int i, int j) const {
+    if (conflict_words > 0) {
+      return (conflict_bits[static_cast<size_t>(i) * conflict_words + (j >> 6)] &
+              (uint64_t{1} << (j & 63))) != 0;
+    }
+    return conflicts[i * max_allocno + j] != 0;
+  }
+  void SetConflict(int i, int j) {
+    if (conflict_words > 0) {
+      conflict_bits[static_cast<size_t>(i) * conflict_words + (j >> 6)] |=
+          (uint64_t{1} << (j & 63));
+      return;
+    }
+    conflicts[i * max_allocno + j] = 1;
+  }
 };
 
 struct SimResult {
@@ -95,7 +142,71 @@ struct GlobalAllocSimScratch {
   std::vector<HardRegSet> hard_reg_full_preferences;
   std::vector<HardRegSet> regs_someone_prefers;
   std::vector<int> nonempty_pref_pos;
+  std::vector<uint64_t> nonempty_pref_bits;
   std::vector<int> allocno_hr;
+};
+
+// Precompiled invariant per-instruction event tape derived solely from
+// `ParsedGlobalAllocCfg::blocks` and `mips_cfg`, eliminating repeated AST
+// traversals (`NoteStores`, `SingleSet`, `RegOverlapMentionedP`, MD scans, and
+// `alloca` scans) across repeated `BuildGlobalAllocModel` calls.
+struct CompiledGlobalAllocTape {
+  struct RegEvent {
+    int regno = -1;
+    uint16_t mode_idx = 0;
+  };
+  struct StoreEvent {
+    int regno = -1;
+    uint16_t mode_idx = 0;
+    int pref_src_regno = -1;
+    uint16_t pref_src_mode_idx = 0;
+    int16_t pref_offset = 0;
+    uint8_t pref_copy = 0;
+    uint8_t is_clobber = 0;
+  };
+  struct InsnSlice {
+    uint32_t clobber_begin = 0;
+    uint32_t clobber_end = 0;
+    uint32_t reg_dead_begin = 0;
+    uint32_t reg_dead_end = 0;
+    uint32_t store_begin = 0;
+    uint32_t store_end = 0;
+    uint32_t par_out_death_begin = 0;
+    uint32_t par_out_death_end = 0;
+    uint32_t unused_death_begin = 0;
+    uint32_t unused_death_end = 0;
+    uint8_t touches_md_non_call = 0;
+  };
+  struct ExpandPrefPair {
+    int dst_regno = -1;
+    int dead_regno = -1;
+    uint8_t is_copy = 0;
+  };
+  struct ModeInfo {
+    RegModeInfo mode;
+    HardRegSet mode_ok;
+    uint8_t uniform_nregs_1 = 1;
+    std::array<uint8_t, kFirstPseudoRegister> nregs_by_hr{};
+  };
+  struct BlockTape {
+    std::vector<InsnSlice> insns;
+    std::vector<RegEvent> clobbers;
+    std::vector<RegEvent> reg_deads;
+    std::vector<StoreEvent> stores;
+    std::vector<RegEvent> par_out_deaths;
+    std::vector<RegEvent> unused_deaths;
+    std::vector<ExpandPrefPair> expand_pref_pairs;
+    HardRegSet hard_md_needs;
+    std::vector<BlockMdPseudoNeed> md_pseudos;
+    bool has_any_md_insn = false;
+    bool calls_alloca = false;
+  };
+
+  bool valid = false;
+  bool calls_alloca = false;
+  MipsTargetConfig mips_cfg;
+  std::vector<ModeInfo> mode_table;
+  std::vector<BlockTape> blocks;
 };
 
 // Pre-parsed CFG instruction representation cached across repeated
@@ -107,11 +218,28 @@ struct ParsedGlobalAllocCfg {
     std::vector<bool> out_valid;
     std::vector<RtlPatternAndNotes> live_insns;
     std::vector<bool> live_valid;
+    HardRegSet block_regs_ever_live;
+    std::vector<std::vector<int>> block_non_move_read_pseudo_groups;
+    std::vector<std::vector<uint8_t>> block_non_move_read_pseudo_const_masks;
+    absl::btree_map<int, int64_t> block_const_int_equiv_values;
   };
   std::vector<BlockInsns> blocks;
   std::vector<uint8_t> reachable_blocks;
   HardRegSet regs_ever_live;
   std::vector<std::vector<int>> non_move_read_pseudo_groups;
+  // Parallel per-use bitmask of MIPS `CONST_OK_FOR_LETTER_P` immediate
+  // intervals (`config/mips/mips.h:1507-1525`, `config/mips/mips.md`) accepted
+  // at each read operand in `non_move_read_pseudo_groups`:
+  //   bit 0 (`0x01`): `c == 0` (`'J'`)
+  //   bit 1 (`0x02`): `c in [1, 32767]`
+  //   bit 2 (`0x04`): `c in [-32768, -1]` (`'I'` = `0x07`)
+  //   bit 3 (`0x08`): `c in [32768, 65535]` (`'K'` = `0x0b`)
+  //   bit 4 (`0x10`): `c < -32768 || c > 65535` (direct `movsi`/`movdi` reg RHS)
+  std::vector<std::vector<uint8_t>> non_move_read_pseudo_const_masks;
+  // Maps pseudos carrying `(REG_EQUIV (const_int C))` (`reload1.c:550-573`) to
+  // their exact constant value `C` for per-use constraint verification.
+  absl::btree_map<int, int64_t> const_int_equiv_values;
+  CompiledGlobalAllocTape compiled_tape;
 };
 
 ParsedGlobalAllocCfg ParseCfgForGlobalAllocModel(const RtlControlFlowGraph& out,
@@ -130,10 +258,22 @@ ParsedGlobalAllocCfg BuildParsedGlobalAllocCfgFromPreParsed(
 
 // Recomputes `regs_ever_live` and `non_move_read_pseudo_groups` on an already-
 // parsed `ParsedGlobalAllocCfg` after in-place AST mutations that preserve CFG
-// reachability.
+// reachability. When `compile_tape` is false, invalidates `compiled_tape`
+// without recompiling the whole CFG (useful when callers may not invoke
+// `BuildGlobalAllocModel` on the mutated cache).
 void RecomputeParsedGlobalAllocCfgSummaries(const MipsTargetConfig& mips_cfg,
                                             const HardRegSet& scratch_hard_regs,
-                                            ParsedGlobalAllocCfg* parsed_cfg);
+                                            ParsedGlobalAllocCfg* parsed_cfg,
+                                            bool compile_tape = true);
+
+// Incrementally recomputes block `block_idx`'s `regs_ever_live`,
+// `non_move_read_pseudo_groups`, and (when `compiled_tape` is valid for
+// `mips_cfg`) `compiled_tape.blocks[block_idx]` after an in-place mutation
+// restricted to block `block_idx`, yielding bit-identical summaries and tape
+// to `RecomputeParsedGlobalAllocCfgSummaries` in O(|insns in block_idx|).
+void RecomputeParsedGlobalAllocCfgBlock(size_t block_idx, const MipsTargetConfig& mips_cfg,
+                                        const HardRegSet& scratch_hard_regs,
+                                        ParsedGlobalAllocCfg* parsed_cfg);
 
 // Simulates GCC 2.7.2 `global.c:834-886` (`prune_preferences`) +
 // `global.c:904-1195` (`find_reg`, scanning hard registers in natural MIPS

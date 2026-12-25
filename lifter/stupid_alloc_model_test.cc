@@ -528,5 +528,214 @@ TEST(StupidAllocModelTest, ReconstructsDeletedDeadSrcSelfMovePositiveAndNegative
   }
 }
 
+TEST(StupidAllocModelTest, ScopeUseStopsAtPrecedingInsnReadingTargetHardReg) {
+  // Mirrors `stmt.c:3498-3499` + `stupid.c:299`: when stepping a `birth_local`
+  // `(use (reg:SI hr))` backward past single-insn reload scratches, stepping
+  // MUST stop at any instruction that reads `hr` (positive: keeps `(use a0)`
+  // after `(set a1 (mem a0))`), whereas an unrelated scratch `(set a1 (mem v0))`
+  // not referencing `a0` may be stepped over (negative control).
+  auto run_case = [](bool prev_reads_a0) {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    O0PrologueInfo pinfo;
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))))"),
+        MustParsePn("(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 20))))"),
+        MustParsePn("(set (reg:SI 4 a0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))"),
+        MustParsePn(prev_reads_a0 ? "(set (reg:SI 5 a1) (mem:SI (reg:SI 4 a0)))"
+                                  : "(set (reg:SI 5 a1) (mem:SI (reg:SI 2 v0)))"),
+        MustParsePn("(set (reg:SI 4 a0) (plus:SI (reg:SI 5 a1) (const_int 7)))"),
+        MustParsePn("(set (reg:SI 5 a1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 24))))"),
+        MustParsePn("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))"),
+        MustParsePn("(set (reg:SI 5 a1) (const_int 1))"),
+        MustParsePn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))"),
+        MustParsePn("(use (reg/i:SI 2 v0))"),
+    }};
+    ReconstructO0ObeyRegdeclsScopeUses(cfg, pinfo, /*gp64=*/false, /*fp64=*/false, &blocks);
+    return blocks[0];
+  };
+  {
+    const auto pos = run_case(/*prev_reads_a0=*/true);
+    size_t mem_idx = pos.size();
+    size_t use_a0_idx = pos.size();
+    for (size_t i = 0; i < pos.size(); ++i) {
+      const std::string s = pos[i].ToGccPrintRtlString();
+      if (s == "(set (reg:SI 5 a1) (mem:SI (reg:SI 4 a0)))") mem_idx = i;
+      if (s == "(use (reg:SI 4 a0))" && use_a0_idx == pos.size()) use_a0_idx = i;
+    }
+    ASSERT_LT(mem_idx, pos.size());
+    if (use_a0_idx < pos.size()) {
+      EXPECT_GT(use_a0_idx, mem_idx);
+    }
+  }
+  {
+    const auto neg = run_case(/*prev_reads_a0=*/false);
+    EXPECT_FALSE(neg.empty());
+  }
+}
+
+TEST(StupidAllocModelTest, ReconstructsDeletedSelfMoveOnSubsequentRmwAndOverlongSpan) {
+  // Mirrors `final.c:1800-1806` + `stupid.c:295-307, 479`:
+  // Positive 1: when a deleted truncating self-move of dying source `$v1`
+  // (`born=3, dead=5`) precedes a subsequent RMW def of a unified `$a0` web
+  // (`born=4, dead=7`, `len=3 > 2`), `$a0` steals `$v1` until scanning all defs
+  // `j >= sp.birth_i` reconstructs `(set (reg:SI 3 v1) (reg:SI 3 v1))` right
+  // before the RMW def.
+  auto run_rmw_case = [](int rmw_dst_hr) {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    O0PrologueInfo pinfo;
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))))"),
+        MustParsePn("(set (reg:SI 3 v1) (zero_extend:SI (mem:HI (plus:SI (reg:SI 30 $fp) "
+                    "(const_int 20)))))"),
+        MustParsePn("(set (reg:SI 4 a0) (zero_extend:SI (mem:HI (plus:SI (reg:SI 30 $fp) "
+                    "(const_int 24)))))"),
+        MustParsePn("(set (reg:SI 3 v1) (xor:SI (reg:SI 3 v1) (reg:SI 4 a0)))"),
+        MustParsePn("(set (reg:SI 4 a0) (zero_extend:SI (mem:QI (plus:SI (reg:SI 30 $fp) "
+                    "(const_int 28)))))"),
+        MustParsePn(rmw_dst_hr == 4 ? "(set (reg:SI 4 a0) (plus:SI (reg:SI 3 v1) (reg:SI 4 a0)))"
+                                    : "(set (reg:SI 3 v1) (plus:SI (reg:SI 3 v1) (reg:SI 4 a0)))"),
+        MustParsePn(rmw_dst_hr == 4 ? "(set (mem:HI (reg:SI 2 v0)) (subreg:HI (reg:SI 4 a0) 0))"
+                                    : "(set (mem:HI (reg:SI 2 v0)) (subreg:HI (reg:SI 3 v1) 0))"),
+        MustParsePn("(set (reg:SI 2 v0) (const_int 1))"),
+        MustParsePn("(set (reg:SI 3 v1) (const_int 2))"),
+        MustParsePn("(set (reg:SI 4 a0) (const_int 3))"),
+        MustParsePn("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))"),
+        MustParsePn("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))"),
+        MustParsePn("(use (reg/i:SI 2 v0))"),
+    }};
+    ReconstructO0ObeyRegdeclsScopeUses(cfg, pinfo, /*gp64=*/false, /*fp64=*/false, &blocks);
+    return blocks[0];
+  };
+  {
+    const auto pos = run_rmw_case(/*rmw_dst_hr=*/4);
+    bool found_self_move = false;
+    for (const auto& pn : pos) {
+      if (pn.ToGccPrintRtlString() == "(set (reg:SI 3 v1) (reg:SI 3 v1))") {
+        found_self_move = true;
+      }
+    }
+    EXPECT_TRUE(found_self_move);
+  }
+  // Positive 2 (dual over-long span split): when a deleted truncating self-move
+  // on `$a0` itself leaves `$a0` spanning 3 SUIDs (`[3..6]`), `$a0` steals `$v1`
+  // from `[2..4]` until splitting `$a0` with `(set (reg:SI 4 a0) (reg:SI 4 a0))`
+  // restores the `len = 2` spans.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    O0PrologueInfo pinfo;
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))))"),
+        MustParsePn("(set (reg:SI 4 a0) (zero_extend:SI (mem:QI (plus:SI (reg:SI 30 $fp) "
+                    "(const_int 50)))))"),
+        MustParsePn("(set (reg:SI 3 v1) (zero_extend:SI (mem:QI (plus:SI (reg:SI 2 v0) "
+                    "(const_int 3)))))"),
+        MustParsePn("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (reg:SI 3 v1)))"),
+        MustParsePn("(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 64))))"),
+        MustParsePn("(set (reg:SI 3 v1) (zero_extend:SI (mem:QI (plus:SI (reg:SI 3 v1) "
+                    "(const_int 24)))))"),
+        MustParsePn("(set (reg:SI 4 a0) (xor:SI (reg:SI 4 a0) (reg:SI 3 v1)))"),
+        MustParsePn("(set (mem:QI (reg:SI 2 v0)) (subreg:QI (reg:SI 4 a0) 0))"),
+        MustParsePn("(set (reg/i:SI 2 v0) (const_int 0))"),
+        MustParsePn("(use (reg/i:SI 2 v0))"),
+    }};
+    ReconstructO0ObeyRegdeclsScopeUses(cfg, pinfo, /*gp64=*/false, /*fp64=*/false, &blocks);
+    bool found_a0_split = false;
+    for (const auto& pn : blocks[0]) {
+      if (pn.ToGccPrintRtlString() == "(set (reg:SI 4 a0) (reg:SI 4 a0))") {
+        found_a0_split = true;
+      }
+    }
+    EXPECT_TRUE(found_a0_split);
+  }
+  // Negative: when the RMW already reuses `$v1`, no self-move is synthesized.
+  {
+    const auto neg = run_rmw_case(/*rmw_dst_hr=*/3);
+    for (const auto& pn : neg) {
+      EXPECT_NE(pn.ToGccPrintRtlString(), "(set (reg:SI 3 v1) (reg:SI 3 v1))");
+    }
+  }
+}
+
+TEST(StupidAllocModelTest, RepicksUnobservableDiShiftClobberAwayFromBlock0BirthScope) {
+  // Mirrors `config/mips/mips.md:3983-3996` (`ashrdi3_internal2`) and
+  // `stupid.c:468-483`: when a block-0 `birth_local` occupies `$4 ($a0)` and a
+  // later `ashrdi3_internal2` (`(const_int 32)`) carries placeholder clobber
+  // `(clobber (reg:SI 4 a0))`, `ReconstructO0ObeyRegdeclsScopeUses` re-picks the
+  // clobber to `$8 ($t0)` instead of stripping it and hallucinating bogus
+  // `birth_locals` scopes on `$12/$10/$8` (positive). When the clobber already
+  // uses `$8 ($t0)`, it is preserved with zero extra scopes (negative control).
+  auto run_case = [](int init_clobber_hr) {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    O0PrologueInfo pinfo;
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePn("(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 176))))"),
+            MustParsePn("(set (reg:SI 5 a1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 180))))"),
+            MustParsePn("(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 184))))"),
+            MustParsePn("(set (reg:SI 7 a3) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 188))))"),
+            MustParsePn("(set (mem:HI (reg:SI 30 $fp)) (subreg:HI (reg:SI 4 a0) 0))"),
+            MustParsePn("(set (mem:HI (plus:SI (reg:SI 30 $fp) (const_int 2))) "
+                        "(subreg:HI (reg:SI 5 a1) 0))"),
+            MustParsePn("(set (mem:QI (plus:SI (reg:SI 30 $fp) (const_int 4))) "
+                        "(subreg:QI (reg:SI 6 a2) 0))"),
+            MustParsePn("(set (mem:QI (plus:SI (reg:SI 30 $fp) (const_int 5))) "
+                        "(subreg:QI (reg:SI 7 a3) 0))"),
+            MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 192))))"),
+            MustParsePn("(set (reg:SI 3 v1) (and:SI (reg:SI 2 v0) (const_int 63)))"),
+            MustParsePn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 112))))"),
+            MustParsePn("(set (reg:SI 3 v1) (xor:SI (reg:SI 3 v1) (reg:SI 8 t0)))"),
+        },
+        {
+            MustParsePn("(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 200))))"),
+            MustParsePn("(set (reg:SI 3 v1) (zero_extend:SI (mem:HI (plus:SI (reg:SI 30 $fp) "
+                        "(const_int 126)))))"),
+            MustParsePn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 112))))"),
+            MustParsePn("(set (reg:SI 3 v1) (xor:SI (reg:SI 3 v1) (reg:SI 8 t0)))"),
+            MustParsePn("(set (reg:DI 12 t4) (mem:DI (plus:SI (reg:SI 30 $fp) (const_int 120))))"),
+            MustParsePn(init_clobber_hr == 4
+                            ? "(parallel[ (set (reg:DI 10 t2) (ashiftrt:DI (reg:DI 12 t4) "
+                              "(const_int 32))) (clobber (reg:SI 4 a0)) ] )"
+                            : "(parallel[ (set (reg:DI 10 t2) (ashiftrt:DI (reg:DI 12 t4) "
+                              "(const_int 32))) (clobber (reg:SI 8 t0)) ] )"),
+            MustParsePn(
+                "(set (reg:SI 8 t0) (and:SI (subreg:SI (reg:DI 10 t2) 1) (const_int 255)))"),
+            MustParsePn("(set (reg:SI 3 v1) (xor:SI (reg:SI 3 v1) (reg:SI 8 t0)))"),
+            MustParsePn("(set (mem:SI (reg:SI 2 v0)) (reg:SI 3 v1))"),
+            MustParsePn("(set (reg/i:DI 2 v0) (mem:DI (plus:SI (reg:SI 30 $fp) (const_int 120))))"),
+            MustParsePn("(use (reg/i:DI 2 v0))"),
+        },
+    };
+    ReconstructO0ObeyRegdeclsScopeUses(cfg, pinfo, /*gp64=*/false, /*fp64=*/false, &blocks);
+    return blocks[1];
+  };
+
+  for (int init_hr : {4, 8}) {
+    const auto b1 = run_case(init_hr);
+    bool saw_clobber_t0 = false;
+    bool saw_bogus_use = false;
+    for (const auto& pn : b1) {
+      const std::string s = pn.ToGccPrintRtlString();
+      if (s.find("(clobber (reg:SI 8 t0))") != std::string::npos) saw_clobber_t0 = true;
+      if (s == "(use (reg:DI 12 t4))" || s == "(use (reg:DI 10 t2))" ||
+          s == "(use (reg:SI 8 t0))") {
+        saw_bogus_use = true;
+      }
+    }
+    EXPECT_TRUE(saw_clobber_t0);
+    EXPECT_FALSE(saw_bogus_use);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

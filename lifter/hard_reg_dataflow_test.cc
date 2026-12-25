@@ -335,16 +335,19 @@ TEST(HardRegDataflowTest, LoopIvArgDefConsumedByLoopExitCompareDoesNotLeakIntoCa
 
 TEST(HardRegDataflowTest,
      ReconstructMissingCallFusageInvalidatesPendingCallerSaveOnPreCallOverwrite) {
-  // Mirrors `caller-save.c:455-463, 536-543`: when `$a3` (`7`) stores to stack
-  // slot `[sp+20]` and is then overwritten before `call 1` (`Step`), `[sp+20]`
-  // is a reload spill slot rather than a caller-save of `$a3` across `call 1`,
-  // so reloading `$a3` from `[sp+20]` after `call 1` and consuming it before
-  // `call 2` (`Step`) must NOT synthesize `(use (reg:SI 7 a3))` or close `$a2`
-  // (`6`) into `call 2`'s `call_fusage` (positive). Conversely, when `$a3` is
-  // NOT overwritten between storing `[sp+20]` and `call 1`, restoring `$a3`
-  // from `[sp+20]` after `call 1` preserves `$a3` as a live value across
-  // `call 2` when passed (negative).
-  auto make_cfg = [](bool overwrite_a3_before_call1) {
+  // Mirrors `caller-save.c:455-463, 536-543` and `config/mips/mips.c:2790-2945`:
+  // when `$a3` (`7`) stores to stack slot `[sp+20]` and is then overwritten
+  // before `call 1` (`Step1`), `[sp+20]` is a reload spill slot rather than a
+  // caller-save of `$a3` across `call 1`, so reloading `$a3` from `[sp+20]`
+  // after `call 1` and consuming it before `call 2` (`Step2`) must NOT
+  // synthesize `(use (reg:SI 7 a3))` or close an addr-scratch `$a2` (`6`, read
+  // only inside `MEM`) into `call 2`'s `call_fusage` (positive). Conversely,
+  // when `$a3` is NOT overwritten between storing `[sp+20]` and `call 1`,
+  // restoring `$a3` from `[sp+20]` after `call 1` keeps `$a3` valid so
+  // `CloseO32ArgPrefix` closes addr-scratch `$a2` and preserves both `$a2` and
+  // `$a3` on `call 2` (negative); when `$a2` is absent altogether, O32 drops
+  // the already-consumed `$a3`.
+  auto make_cfg = [](bool overwrite_a3_before_call1, bool include_addr_scratch_a2) {
     RtlBasicBlock b0;
     b0.instructions = {
         "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -48)))",
@@ -368,15 +371,26 @@ TEST(HardRegDataflowTest,
             "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
             "(set (reg:SI 7 a3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))",
             "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 7 a3) (const_int 36))))",
-            "(set (reg:SI 4 a0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))",
-            "(set (reg:SI 5 a1) (reg:SI 16 s0))",
-            "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Step2\"))) "
-            "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
-            "(set (reg/i:SI 2 v0) (reg:SI 2 v0))",
-            "(use (reg/i:SI 2 v0))",
-            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
         });
-    RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0});
+    if (include_addr_scratch_a2) {
+      b0.instructions.push_back("(set (reg:SI 6 a2) (plus:SI (reg:SI 16 s0) (const_int 16)))");
+      b0.instructions.push_back("(set (reg:SI 8 t0) (mem:SI (reg:SI 6 a2)))");
+    }
+    b0.successors = {1};
+
+    RtlBasicBlock b1;
+    b1.has_label = true;
+    b1.instructions = {
+        include_addr_scratch_a2 ? "(set (reg:SI 5 a1) (plus:SI (reg:SI 16 s0) (reg:SI 8 t0)))"
+                                : "(set (reg:SI 5 a1) (reg:SI 16 s0))",
+        "(set (reg:SI 4 a0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1)))",
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Step2\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+        "(set (reg/i:SI 2 v0) (reg:SI 2 v0))",
+        "(use (reg/i:SI 2 v0))",
+        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+    };
+    RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0, b1});
     cfg.sideband.frame_pointer_needed = false;
     cfg.sideband.frame_size_bytes = 48;
     cfg.sideband.outgoing_args_size = 16;
@@ -388,16 +402,11 @@ TEST(HardRegDataflowTest,
   };
   auto call2_fusage_regs = [](const RtlControlFlowGraph& cfg) {
     std::vector<int> regs;
-    const auto& rinsns = cfg.rpo_blocks[0].rtl_insns;
-    int call_seen = 0;
-    for (const RtlInsn& insn : rinsns) {
+    for (const RtlInsn& insn : cfg.rpo_blocks[1].rtl_insns) {
       if (insn.has_explicit_call_fusage) {
-        ++call_seen;
-        if (call_seen == 2) {
-          for (const RtlExpr& item : insn.call_fusage) {
-            if (item.op == RtlOp::kUse && !item.children.empty() && item.children[0].IsReg()) {
-              regs.push_back(item.children[0].RegNo());
-            }
+        for (const RtlExpr& item : insn.call_fusage) {
+          if (item.op == RtlOp::kUse && !item.children.empty() && item.children[0].IsReg()) {
+            regs.push_back(item.children[0].RegNo());
           }
         }
       }
@@ -406,8 +415,10 @@ TEST(HardRegDataflowTest,
   };
 
   // Positive: overwriting `$a3` before call 1 invalidates `(sp+20, $a3)` as a
-  // caller-save, so call 2 gets only `{$a0, $a1}` (neither `$a2` nor `$a3`).
-  RtlControlFlowGraph pos = make_cfg(/*overwrite_a3_before_call1=*/true);
+  // caller-save, so call 2 gets only `{$a0, $a1}` (neither `$a3` nor
+  // addr-scratch `$a2` is closed into `call_fusage`).
+  RtlControlFlowGraph pos =
+      make_cfg(/*overwrite_a3_before_call1=*/true, /*include_addr_scratch_a2=*/true);
   ReconstructMissingCallFusage(&pos, o2_mips1);
   EXPECT_THAT(call2_fusage_regs(pos), Contains(4));
   EXPECT_THAT(call2_fusage_regs(pos), Contains(5));
@@ -415,10 +426,23 @@ TEST(HardRegDataflowTest,
   EXPECT_THAT(call2_fusage_regs(pos), Not(Contains(7)));
 
   // Negative: without overwriting `$a3` before call 1, `(sp+20, $a3)` remains a
-  // caller-save restore after call 1, so `$a3` is NOT treated as reload scratch.
-  RtlControlFlowGraph neg = make_cfg(/*overwrite_a3_before_call1=*/false);
+  // caller-save restore after call 1, so `$a3` is NOT treated as reload scratch
+  // and `CloseO32ArgPrefix` closes addr-scratch `$a2` into call 2's `call_fusage`.
+  RtlControlFlowGraph neg =
+      make_cfg(/*overwrite_a3_before_call1=*/false, /*include_addr_scratch_a2=*/true);
   ReconstructMissingCallFusage(&neg, o2_mips1);
+  EXPECT_THAT(call2_fusage_regs(neg), Contains(4));
+  EXPECT_THAT(call2_fusage_regs(neg), Contains(5));
+  EXPECT_THAT(call2_fusage_regs(neg), Contains(6));
   EXPECT_THAT(call2_fusage_regs(neg), Contains(7));
+
+  // O32 word-2 guard (`config/mips/mips.c:2790-2945`): without `$a2`, an
+  // already-consumed `$a3` cannot occupy word 3 alone and is dropped.
+  RtlControlFlowGraph no_a2 =
+      make_cfg(/*overwrite_a3_before_call1=*/false, /*include_addr_scratch_a2=*/false);
+  ReconstructMissingCallFusage(&no_a2, o2_mips1);
+  EXPECT_THAT(call2_fusage_regs(no_a2), Not(Contains(6)));
+  EXPECT_THAT(call2_fusage_regs(no_a2), Not(Contains(7)));
 }
 
 TEST(HardRegDataflowTest, ReconstructMissingCallFusageClobbersOddHalfOfOverwrittenDiArgPair) {
@@ -863,6 +887,228 @@ TEST(HardRegDataflowTest, EntryFirstCallInfersUnmodifiedIncomingArgSkippedByMatc
                         /*independent_read=*/true));
   EXPECT_FALSE(run_case(o1, /*supply_a1=*/true, /*use_lower_anchor=*/true,
                         /*independent_read=*/false, /*use_adddi3_parallel=*/true));
+}
+
+TEST(HardRegDataflowTest, NonKillPartialMultiWordWriteMaskAndCollectDiGprPairsPositiveAndNegative) {
+  RtlBasicBlock b0;
+  b0.instructions = {
+      "(set (reg:DI 8 t0) (mem:DI (reg:SI 4 a0)))",
+      "(sequence[ (jump_insn (set (pc) (label_ref L1))) "
+      "(insn (set (reg:SF 8 t0) (reg:SF 32 $f0))) ] )",
+  };
+  RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0});
+  cfg.sideband.epilogue_delay_pattern = "(set (reg:DI 16 s0) (reg:DI 8 t0))";
+
+  const uint32_t pairs = CollectDiGprPairsInCfg(cfg, /*gp64=*/false);
+  EXPECT_EQ(pairs, (uint32_t{1} << 4) | (uint32_t{1} << 8));
+  EXPECT_EQ(CollectDiGprPairsInCfg(cfg, /*gp64=*/true), 0u);
+
+  const HardRegMask both_8_9 = (HardRegMask{1} << 8) | (HardRegMask{1} << 9);
+  const HardRegMask only_9 = HardRegMask{1} << 9;
+
+  // Narrowing SUBREG without REG_NO_CONFLICT preserves word 0 when both live.
+  auto subreg_pn = ParsePatternAndNotes("(set (subreg:SI (reg:DI 8 t0) 0) (reg:SI 10 t2))");
+  ASSERT_TRUE(subreg_pn.ok());
+  EXPECT_EQ(
+      NonKillPartialMultiWordWriteMask(*subreg_pn, /*gp64=*/false, /*fp64=*/false, pairs, both_8_9),
+      HardRegMask{1} << 8);
+  EXPECT_EQ(
+      NonKillPartialMultiWordWriteMask(*subreg_pn, /*gp64=*/false, /*fp64=*/false, pairs, only_9),
+      HardRegMask{0});
+
+  // Narrowing SUBREG WITH REG_NO_CONFLICT kills word 0 normally (negative).
+  auto nc_pn = ParsePatternAndNotes(
+      "(set (subreg:SI (reg:DI 8 t0) 0) (reg:SI 10 t2)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 10 t2) (nil))");
+  ASSERT_TRUE(nc_pn.ok());
+  EXPECT_EQ(
+      NonKillPartialMultiWordWriteMask(*nc_pn, /*gp64=*/false, /*fp64=*/false, pairs, both_8_9),
+      HardRegMask{0});
+
+  // Cross-bank SFmode GPR<-FPR reload preserves word 0 only when pair is in
+  // `func_di_pairs` and both words are live (positive vs negative).
+  auto sf_pn = ParsePatternAndNotes("(set (reg:SF 8 t0) (reg:SF 32 $f0))");
+  ASSERT_TRUE(sf_pn.ok());
+  EXPECT_EQ(
+      NonKillPartialMultiWordWriteMask(*sf_pn, /*gp64=*/false, /*fp64=*/false, pairs, both_8_9),
+      HardRegMask{1} << 8);
+  EXPECT_EQ(NonKillPartialMultiWordWriteMask(*sf_pn, /*gp64=*/false, /*fp64=*/false,
+                                             /*func_di_pairs=*/0, both_8_9),
+            HardRegMask{0});
+  EXPECT_EQ(NonKillPartialMultiWordWriteMask(*sf_pn, /*gp64=*/false, /*fp64=*/false, pairs, only_9),
+            HardRegMask{0});
+}
+
+TEST(HardRegDataflowTest,
+     FprGprCallArgExclusivityCmpScratchAndRegisterOnlyCallFusagePositiveAndNegative) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  // 1. `config/mips/mips.c:2790-2945` (`function_arg`): local unread `$f12`/`$f14`
+  //    argument setup in `B1` dominates a speculative inter-block `$a0` write from
+  //    `B0` (positive: `$a0` excluded, `$f12`/`$f14` + `$a2` retained), and
+  //    `ApplyMissingCallFusageFromDataflow` (`calls.c:1847-1907` `use_reg`) emits
+  //    only `(use (reg ...))` entries—never `(use (mem ...))` for outgoing stack
+  //    stores `[sp+16]`.
+  {
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))",
+        "(set (reg:SI 4 a0) (plus:SI (reg:SI 16 s0) (const_int 1)))",
+    };
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.instructions = {
+        "(set (reg:SF 44 $f12) (reg:SF 52 $f20))",
+        "(set (reg:SF 46 $f14) (reg:SF 54 $f22))",
+        "(set (reg:SI 6 a2) (reg:SI 17 s1))",
+        // Consumed `slt` comparison scratch in `$a3` (`ClassifyCmpScratchArgDef`)
+        // must NOT leak `$a3` into `arg_fusage_uses`.
+        "(set (reg:SI 7 a3) (lt:SI (reg:SI 16 s0) (const_int 3)))",
+        "(set (reg:SI 18 s2) (plus:SI (reg:SI 18 s2) (reg:SI 7 a3)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 18 s2))",
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"fp_lead_fn\"))) "
+        "(const_int 20))) (clobber (reg:SI 31 ra)) ] )",
+        "(set (reg/i:SI 2 v0) (reg:SI 2 v0))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0, b1});
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 20;
+    cfg.sideband.saved_gpr_regnos = {31};
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2);
+    const HardRegMask call_uses = df.block_summaries[1][6].single.arg_fusage_uses;
+    EXPECT_NE(call_uses & (HardRegMask{1} << 44), 0u);
+    EXPECT_NE(call_uses & (HardRegMask{1} << 46), 0u);
+    EXPECT_NE(call_uses & (HardRegMask{1} << 6), 0u);
+    EXPECT_EQ(call_uses & (HardRegMask{1} << 4), 0u);
+    EXPECT_EQ(call_uses & (HardRegMask{1} << 7), 0u);
+
+    ApplyMissingCallFusageFromDataflow(df, &cfg);
+    ASSERT_EQ(cfg.rpo_blocks[1].rtl_insns.size(), cfg.rpo_blocks[1].instructions.size());
+    EXPECT_TRUE(cfg.rpo_blocks[1].rtl_insns[6].has_explicit_call_fusage);
+    for (const RtlExpr& fu : cfg.rpo_blocks[1].rtl_insns[6].call_fusage) {
+      ASSERT_EQ(fu.op, RtlOp::kUse);
+      ASSERT_EQ(fu.children.size(), 1u);
+      EXPECT_EQ(fu.children[0].op, RtlOp::kReg) << fu.ToSexprString();
+    }
+  }
+
+  // 2. Reverse direction + unread `$a3` negative guard: local unread `$a0` setup
+  //    in `B1` dominates an inter-block `$f12`/`$f14` write from `B0`, and an
+  //    unread explicit write to `$a3` is preserved (not pruned as consumed).
+  {
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))",
+        "(set (reg:SF 44 $f12) (reg:SF 52 $f20))",
+        "(set (reg:SF 46 $f14) (reg:SF 54 $f22))",
+    };
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.instructions = {
+        "(set (reg:SI 4 a0) (plus:SI (reg:SI 16 s0) (const_int 1)))",
+        "(set (reg:SI 5 a1) (reg:SI 17 s1))",
+        "(set (reg:SI 6 a2) (reg:SI 18 s2))",
+        "(set (reg:SI 7 a3) (lt:SI (reg:SI 16 s0) (const_int 3)))",
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"gp_lead_fn\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+        "(set (reg/i:SI 2 v0) (reg:SI 2 v0))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0, b1});
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.saved_gpr_regnos = {31};
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2);
+    const HardRegMask call_uses = df.block_summaries[1][4].single.arg_fusage_uses;
+    EXPECT_NE(call_uses & (HardRegMask{1} << 4), 0u);
+    EXPECT_NE(call_uses & (HardRegMask{1} << 5), 0u);
+    EXPECT_NE(call_uses & (HardRegMask{1} << 6), 0u);
+    EXPECT_NE(call_uses & (HardRegMask{1} << 7), 0u);
+    EXPECT_EQ(call_uses & (HardRegMask{1} << 44), 0u);
+    EXPECT_EQ(call_uses & (HardRegMask{1} << 46), 0u);
+  }
+
+  // 3. `StepArgElem` (`consumed_cmp_scratch`) + `CloseO32ArgPrefix`: when a
+  //    boolean relational result in `$a0` is consumed by a non-copy ALU
+  //    `$a1 = s2 + $a0` and `$a1` is passed to `call`, `$a0` remains in
+  //    `*must_valid` so `CloseO32ArgPrefix` retains `{$a0, $a1}` (positive);
+  //    when consumed into `$s2` with no trailing `$a1..$a3` argument, `$a0` is
+  //    cleared from `*may_explicit` and omitted from `call_uses` (negative).
+  {
+    auto run_cmp_in_a0 = [&](bool pass_a1) {
+      RtlBasicBlock b0;
+      b0.id = 0;
+      b0.instructions = {
+          "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))",
+          "(set (reg:SI 4 a0) (lt:SI (reg:SI 16 s0) (const_int 3)))",
+          pass_a1 ? "(set (reg:SI 5 a1) (plus:SI (reg:SI 18 s2) (reg:SI 4 a0)))"
+                  : "(set (reg:SI 18 s2) (plus:SI (reg:SI 18 s2) (reg:SI 4 a0)))",
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"cmp_prefix_fn\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+          "(use (reg/i:SI 2 v0))",
+      };
+      RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0});
+      cfg.sideband.is_leaf_function = false;
+      cfg.sideband.frame_size_bytes = 32;
+      cfg.sideband.saved_gpr_regnos = {31};
+      return RunHardRegDataflow(cfg, &o2).block_summaries[0][4].single.arg_fusage_uses;
+    };
+    const HardRegMask pos_uses = run_cmp_in_a0(/*pass_a1=*/true);
+    EXPECT_NE(pos_uses & (HardRegMask{1} << 4), 0u);
+    EXPECT_NE(pos_uses & (HardRegMask{1} << 5), 0u);
+    const HardRegMask neg_uses = run_cmp_in_a0(/*pass_a1=*/false);
+    EXPECT_EQ(neg_uses & (HardRegMask{1} << 4), 0u);
+  }
+
+  // 4. `ResolveMipsFprGprCallArgExclusivity` (`mips.h:1633`, `mips.c:2889-2902`):
+  //    inter-block `DFmode` `$f12:$f13` (`B0`, tier 1) conflicts with word 1
+  //    (`$a1`) even when `$a0` is unset, so local `$a1` (`B1`, tier 2) excludes
+  //    `$f12:$f13` (positive); by contrast, 1-word `SFmode` `$f12` (`B0`) does
+  //    not conflict with word 1 `$a1`, preserving legal `{$f12, $a1}` (negative).
+  {
+    auto run_f12_vs_a1 = [&](bool f12_is_df) {
+      RtlBasicBlock b0;
+      b0.id = 0;
+      b0.successors = {1};
+      b0.instructions = {
+          "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))",
+          f12_is_df ? "(set (reg:DF 44 $f12) (reg:DF 52 $f20))"
+                    : "(set (reg:SF 44 $f12) (reg:SF 52 $f20))",
+      };
+      RtlBasicBlock b1;
+      b1.id = 1;
+      b1.has_label = true;
+      b1.instructions = {
+          "(set (reg:SI 5 a1) (reg:SI 17 s1))",
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"f12_a1_fn\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+          "(use (reg/i:SI 2 v0))",
+      };
+      RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0, b1});
+      cfg.sideband.is_leaf_function = false;
+      cfg.sideband.frame_size_bytes = 32;
+      cfg.sideband.saved_gpr_regnos = {31};
+      return RunHardRegDataflow(cfg, &o2).block_summaries[1][1].single.arg_fusage_uses;
+    };
+    const HardRegMask df_uses = run_f12_vs_a1(/*f12_is_df=*/true);
+    EXPECT_NE(df_uses & (HardRegMask{1} << 5), 0u);
+    EXPECT_EQ(df_uses & ((HardRegMask{1} << 44) | (HardRegMask{1} << 45)), 0u);
+    const HardRegMask sf_uses = run_f12_vs_a1(/*f12_is_df=*/false);
+    EXPECT_NE(sf_uses & (HardRegMask{1} << 44), 0u);
+    EXPECT_NE(sf_uses & (HardRegMask{1} << 5), 0u);
+  }
 }
 
 }  // namespace

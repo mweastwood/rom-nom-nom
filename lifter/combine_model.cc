@@ -2509,17 +2509,12 @@ CombinePassResult RunCombinePass(const RtlControlFlowGraph& pre_cfg,
     return result;
   }
 
-  // `restore_reg_data(head)` + `reg_scan(head, num_regs, 0)` run before
-  // `combine` in both entry points (`function_hooks.cc:4332-4335, 4382-4385`).
-  const absl::btree_set<int> pre_ptrs(pre_cfg.sideband.pointer_regnos.begin(),
-                                      pre_cfg.sideband.pointer_regnos.end());
-  const absl::btree_set<int> post_ptrs =
-      SimulateRegScanPointerRegnos(pre_cfg, /*include_restore_reg_data=*/true);
-  for (int r : post_ptrs) {
-    if (!pre_ptrs.contains(r)) {
-      result.added_pointer_regnos.insert(r);
-    }
-  }
+  // Per `toplev.c:3003-3004`, GCC 2.7.2 never invokes `reg_scan` in Stage 7
+  // (`combine_instructions`), and MIPS does not define
+  // `POINTERS_EXTEND_UNSIGNED`, so `combine` preserves
+  // `pre_cfg.sideband.pointer_regnos` verbatim.
+  const absl::btree_set<int> post_ptrs(pre_cfg.sideband.pointer_regnos.begin(),
+                                       pre_cfg.sideband.pointer_regnos.end());
 
   CombineStream stream;
   CombineValueState state;

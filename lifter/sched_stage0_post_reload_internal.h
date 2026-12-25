@@ -105,6 +105,8 @@ bool IsLiveGprCrossBankFprReloadStep(const std::vector<Stage0StepRef>& steps,
 // `optimize_skip` (`reorg.c:1143-1213, 2961-2969`), epilogue `(return)` slots,
 // and GAS-reordered `-Wa,-O1/-O2` slots CAN hold volatile `MEM`s and are NOT
 // collected.
+absl::btree_set<std::pair<int, int64_t>> CollectNonAnnulledDelaySlotMemBaseOffsets(
+    const RtlControlFlowGraph& cfg, bool gas_reorders_insns);
 absl::btree_set<int> CollectNonAnnulledDelaySlotMemBaseRegs(const RtlControlFlowGraph& cfg,
                                                             bool gas_reorders_insns);
 
@@ -128,13 +130,21 @@ HardRegMask CollectStage0NonDummyBlockSpillLoadRegs(
 bool HasStage0EarlierSameBlockDef(const std::vector<Stage0StepRef>& steps,
                                   const std::vector<HardRegElemSummary>& esums, size_t step_idx,
                                   HardRegMask mask);
+bool IsStage0DeleteOutputReloadSpillRmw(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
+    const std::vector<Stage0StepRef>& steps, const std::vector<HardRegElemSummary>& esums,
+    const std::vector<HardRegMask>& live_after_step, size_t rmw_step, int scr, RtlMachineMode mode,
+    HardRegMask scr_m, HardRegMask block_non_dummy_spill_load_regs,
+    HardRegMask func_non_dummy_spill_load_regs);
+bool Stage0InsnReadsHardRegDiPair(const RtlExpr& pat, int pair_base);
 
 void AttachStage0SplitLocalToGlobalRmwRegDeadNotes(
     const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
     const CompilationProfile& profile, size_t b, const std::vector<Stage0BlockParsed>& all_bp,
     const std::vector<HardRegElemSummary>& esums, const std::vector<HardRegMask>& live_after_step,
     const absl::btree_set<int64_t>& caller_save_offsets,
-    const absl::btree_set<int64_t>& proven_spill_offsets, Stage0BlockParsed* blk_parsed);
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    HardRegMask func_non_dummy_spill_load_regs, Stage0BlockParsed* blk_parsed);
 
 Stage0MemEquivLayout ComputeStage0MemEquivLayout(
     const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,

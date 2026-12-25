@@ -1,7 +1,10 @@
 #ifndef LIFTER_PASS05_LREG_LOCAL_ALLOC_H_
 #define LIFTER_PASS05_LREG_LOCAL_ALLOC_H_
 
+#include <vector>
+
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -22,6 +25,13 @@ namespace rom_nom_nom::lifter {
 RtlControlFlowGraph InvertPass05LregLocalAlloc(const RtlControlFlowGraph& lreg_cfg_x,
                                                const CompilationProfile& profile = {
                                                    .optimize_level = 2, .c_flags = {"-O2"}});
+
+// Choice-aware Stage 5 entry point forwarding `assignments`/`out_choices` to
+// `InvertUpdateEquivRegsWithChoices` (`local-alloc.c:700-857`).
+RtlControlFlowGraph InvertPass05LregLocalAllocWithChoices(const RtlControlFlowGraph& lreg_cfg_x,
+                                                          const CompilationProfile& profile,
+                                                          const StageAssignments& assignments,
+                                                          std::vector<ChoicePoint>* out_choices);
 
 inline RtlControlFlowGraph InvertLregLocalAlloc(const RtlControlFlowGraph& lreg_cfg_x,
                                                 const CompilationProfile& profile = {

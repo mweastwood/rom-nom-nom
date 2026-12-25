@@ -629,8 +629,12 @@ bool CheckConditionalTargetStealI3(const RtlControlFlowGraph& cfg,
         break;
       }
     }
+    const RtlExpr& slot_src = isum.slot_pn.pattern.SetSrc();
+    const bool slot_is_reg_copy =
+        slot_src.IsReg() ||
+        (slot_src.IsSubreg() && slot_src.children.size() == 1 && slot_src.children[0].IsReg());
     if (!cfg.rpo_blocks[target_b].successors.empty() && isum.slot_pn.pattern.SetDest().IsReg() &&
-        !isum.slot_pn.pattern.SetSrc().IsConstInt() && !isum.slot_pn.pattern.SetSrc().IsReg()) {
+        !slot_src.IsConstInt() && !slot_is_reg_copy) {
       bool prior_or_ft_defs = false;
       for (size_t bi = 0; bi + 1 < sums[b].size(); ++bi) {
         const TargetStealInsn& bs = sums[b][bi];

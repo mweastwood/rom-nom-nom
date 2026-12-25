@@ -34,8 +34,8 @@ std::vector<MipsHardRegSet> ComputeBlockHardRegLiveAfter(
     const RtlControlFlowGraph& cfg, size_t b, const std::vector<RtlPatternAndNotes>& insns,
     bool gp64, bool fp64,
     const std::optional<RtlPatternAndNotes>* epilogue_delay_override = nullptr,
-    bool compute_live_in_when_sideband_empty = false,
-    bool include_unannotated_call_arg_uses = true) {
+    bool compute_live_in_when_sideband_empty = false, bool include_unannotated_call_arg_uses = true,
+    const std::vector<MipsHardRegSet>* live_in_override = nullptr) {
   MipsHardRegSet cur_live;
   const auto& blk = cfg.rpo_blocks[b];
   if (blk.successors.empty()) {
@@ -60,6 +60,12 @@ std::vector<MipsHardRegSet> ComputeBlockHardRegLiveAfter(
         CollectHardRegDefsAndUses(ep->pattern, gp64, fp64, &ep_defs, &ep_uses);
         cur_live.AndNot(ep_defs);
         cur_live.Or(ep_uses);
+      }
+    }
+  } else if (live_in_override != nullptr) {
+    for (size_t succ : blk.successors) {
+      if (succ < live_in_override->size()) {
+        cur_live.Or((*live_in_override)[succ]);
       }
     }
   } else if (!cfg.sideband.basic_block_live_at_start.empty()) {
@@ -477,6 +483,97 @@ bool IsGp32EpilogueCalleeRestoreLoad(bool is_exit_blk, int base_reg, int hi_reg,
          off0 + 4 < frame_size && !IsGp32PairReadLaterInBlock(insns, after_idx, hi_reg);
 }
 
+// On big-endian MIPS32 (`WORDS_BIG_ENDIAN == 1`, `config/mips/mips.h:168`),
+// truncating `(reg:DI hi_reg)` to `HImode`/`QImode` reads the low word
+// `hi_reg + 1` (`emit-rtl.c:gen_lowpart`), never the high word `hi_reg`. If
+// `hi_reg` is directly stored as `HImode`/`QImode` before redefinition, the
+// two adjacent `lw` instructions are independent `SImode`-promoted narrow
+// values (e.g. `-O0` incoming stack parameters in `function.c:assign_parms`),
+// not a `DImode` `movdi` load.
+bool IsGp32HiWordConsumedBySubwordStore(absl::Span<const RtlPatternAndNotes> insns,
+                                        size_t start_idx, int hi_reg) {
+  if (hi_reg < 0 || hi_reg >= 32) {
+    return false;
+  }
+  auto is_hi_subword_store = [hi_reg](const RtlExpr& pat) -> bool {
+    if (!pat.IsSet() || !pat.SetDest().IsMem() ||
+        (pat.SetDest().mode != RtlMachineMode::kHi && pat.SetDest().mode != RtlMachineMode::kQi)) {
+      return false;
+    }
+    const RtlExpr& src = pat.SetSrc();
+    if (src.IsHardReg() && !src.IsArgPointerReg() && src.RegNo() == hi_reg &&
+        src.mode == pat.SetDest().mode) {
+      return true;
+    }
+    return src.op == RtlOp::kSubreg && src.mode == pat.SetDest().mode && src.int_val == 0 &&
+           src.children.size() == 1 && src.children[0].IsHardReg() &&
+           !src.children[0].IsArgPointerReg() && src.children[0].RegNo() == hi_reg &&
+           src.children[0].mode == RtlMachineMode::kSi;
+  };
+  auto step = [&](const RtlExpr& e, const RtlPatternAndNotes& note_src, bool is_call,
+                  bool* killed) -> bool {
+    if (is_hi_subword_store(e)) {
+      return true;
+    }
+    MipsHardRegSet defs, uses;
+    CollectHardRegDefsAndUses(e, /*gp64=*/false, /*fp64=*/false, &defs, &uses);
+    if (is_call || ContainsCallInExpr(e)) {
+      ApplyCallClobbersAndUses(note_src, /*gp64=*/false, /*fp64=*/false, &defs, &uses,
+                               /*include_unannotated_call_arg_uses=*/false);
+    }
+    if (defs.Test(hi_reg)) {
+      *killed = true;
+    }
+    return false;
+  };
+  for (size_t k = start_idx; k < insns.size(); ++k) {
+    const RtlExpr& pat = insns[k].pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kBarrier || pat.op == RtlOp::kCodeLabel) {
+      continue;
+    }
+    bool killed = false;
+    if (pat.op == RtlOp::kSequence && pat.children.size() >= 2) {
+      const bool is_call_seq =
+          pat.children[0].op == RtlOp::kCallInsn ||
+          (!pat.children[0].children.empty() && ContainsCallInExpr(pat.children[0].children[0]));
+      if (is_call_seq) {
+        // Mirrors MIPS call-delay execution order and
+        // `ComputeBlockHardRegLiveAfter:96-115`: delay slot (`children[1]`)
+        // executes before the call (`children[0]`).
+        if (!pat.children[1].children.empty() &&
+            step(pat.children[1].children[0], insns[k], /*is_call=*/false, &killed)) {
+          return true;
+        }
+        if (killed) return false;
+        if (!pat.children[0].children.empty()) {
+          auto sub0 = RtlPatternAndNotes::FromSequenceSubInsn(pat.children[0]);
+          const RtlPatternAndNotes& call_src =
+              (sub0.ok() && sub0->has_explicit_call_fusage) ? *sub0 : insns[k];
+          if (step(pat.children[0].children[0], call_src, /*is_call=*/true, &killed)) {
+            return true;
+          }
+          if (killed) return false;
+        }
+      } else {
+        if (!pat.children[0].children.empty() &&
+            step(pat.children[0].children[0], insns[k], /*is_call=*/false, &killed)) {
+          return true;
+        }
+        if (killed) return false;
+        if (!pat.children[1].children.empty() &&
+            step(pat.children[1].children[0], insns[k], /*is_call=*/false, &killed)) {
+          return true;
+        }
+        if (killed) return false;
+      }
+    } else {
+      if (step(pat, insns[k], /*is_call=*/false, &killed)) return true;
+      if (killed) return false;
+    }
+  }
+  return false;
+}
+
 bool ExtractGp32FrameMemOffset(const RtlExpr& mem, int* base_out, int64_t* off_out) {
   if (!mem.IsMem() || mem.children.size() != 1 || mem.flags.volatil || mem.flags.in_struct) {
     return false;
@@ -793,12 +890,15 @@ void CollectCompareDiamondDiPairs(const std::vector<std::vector<RtlPatternAndNot
   }
 }
 
+// Collects genuine `DImode` storage witnesses (`(reg:DI ...)` / `(mem:DI ...)`),
+// excluding internal `DImode` intermediate arithmetic inside 32-bit
+// `smulsi3_highpart` / `umulsi3_highpart` (`config/mips/mips.md:994-1049`).
 void CollectExistingDiEvenRegs(const std::vector<std::vector<RtlPatternAndNotes>>& blocks,
                                absl::btree_set<int>* out_di_even_regs, bool* out_has_any_di) {
   for (const auto& blk : blocks) {
     for (const auto& pn : blk) {
       pn.pattern.Visit([&](const RtlExpr& n) {
-        if (n.mode == RtlMachineMode::kDi) {
+        if (n.mode == RtlMachineMode::kDi && (n.IsReg() || n.IsMem())) {
           *out_has_any_di = true;
           if (n.IsReg() && IsValidGp32DiPair(n.RegNo())) {
             out_di_even_regs->insert(n.RegNo());
@@ -1057,7 +1157,22 @@ bool TryFoldDiShift2InsnAt(size_t i, const std::vector<MipsHardRegSet>& live_aft
     forbidden.Set(src_hi);
     forbidden.Set(src_hi + 1);
     MarkForwardOverlapExtendsidi2PartnerRegsForbidden(*insns, i + 1, live_after[i + 1], &forbidden);
-    const int scratch = PickDeadCallerSavedGpr(live_after[i + 1], forbidden);
+    int scratch = PickDeadCallerSavedGpr(live_after[i + 1], forbidden);
+    if (scratch < 2) {
+      // `ashldi3_internal2`, `ashrdi3_internal2`, and `lshrdi3_internal2`
+      // (`config/mips/mips.md:3756-3760, 3983-3987, 4208-4212`) declare
+      // operand 3 `(clobber (match_operand:SI 3 "register_operand" "=d"))`
+      // without earlyclobber (`&`), so `local-alloc.c:1032-1047` /
+      // `global.c:838-849` / `reload` allow operand 3 to reuse a dead input
+      // word (`src_hi` or `src_hi + 1`) when all other caller-saved GPRs are
+      // live after the shift.
+      MipsHardRegSet dst_only_forbidden;
+      dst_only_forbidden.Set(dst_hi);
+      dst_only_forbidden.Set(dst_hi + 1);
+      MarkForwardOverlapExtendsidi2PartnerRegsForbidden(*insns, i + 1, live_after[i + 1],
+                                                        &dst_only_forbidden);
+      scratch = PickDeadCallerSavedGpr(live_after[i + 1], dst_only_forbidden);
+    }
     if (scratch < 2) {
       return false;
     }
@@ -1115,12 +1230,11 @@ bool TryFoldDiShift2InsnAt(size_t i, const std::vector<MipsHardRegSet>& live_aft
   return false;
 }
 
-bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t b,
-                                         bool mark_newly_folded_sentinel,
-                                         std::vector<RtlPatternAndNotes>* insns,
-                                         bool compute_live_in_when_sideband_empty,
-                                         bool require_explicit_di_subreg,
-                                         bool* out_folded_bare_si) {
+bool TryFoldGp32DiMultiInsnIdiomsInBlock(
+    const RtlControlFlowGraph& cfg, size_t b, bool mark_newly_folded_sentinel,
+    std::vector<RtlPatternAndNotes>* insns, bool compute_live_in_when_sideband_empty,
+    bool require_explicit_di_subreg, bool* out_folded_bare_si,
+    const std::vector<MipsHardRegSet>* scratch_live_in_override) {
   bool changed = false;
   if (out_folded_bare_si != nullptr) {
     *out_folded_bare_si = false;
@@ -1136,10 +1250,10 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
   // sequence and never live into an unannotated `CALL_INSN` unless explicitly
   // referenced in `call_fusage`.
   auto recompute_live_after_scratch = [&]() {
-    return ComputeBlockHardRegLiveAfter(cfg, b, *insns, /*gp64=*/false, /*fp64=*/false,
-                                        /*epilogue_delay_override=*/nullptr,
-                                        compute_live_in_when_sideband_empty,
-                                        /*include_unannotated_call_arg_uses=*/false);
+    return ComputeBlockHardRegLiveAfter(
+        cfg, b, *insns, /*gp64=*/false, /*fp64=*/false,
+        /*epilogue_delay_override=*/nullptr, compute_live_in_when_sideband_empty,
+        /*include_unannotated_call_arg_uses=*/false, scratch_live_in_override);
   };
   std::vector<MipsHardRegSet> live_after = recompute_live_after();
   std::vector<MipsHardRegSet> live_after_scratch = recompute_live_after_scratch();
@@ -1400,6 +1514,94 @@ bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t 
   return changed;
 }
 
+// Mirrors `config/mips/mips.c:1368-1402` (`mips_move_2words`) and
+// `config/mips/mips.md:3037-3059` (`movdi_internal`, which has no splitter for
+// `const_double`): returns true if scanning forward from `start_idx` in `insns`
+// encounters a plain `SImode` read of `d_hi` or `d_lo` before any `DImode` read
+// (or call consuming arg pair `$a0:$a1`/`$a2:$a3`), or kills both halves without
+// any `DImode` read.
+bool PairConsumedAsPlainSiInBlock(const std::vector<RtlPatternAndNotes>& insns, size_t start_idx,
+                                  int d_hi, int d_lo) {
+  bool hi_live = true;
+  bool lo_live = true;
+  for (size_t k = start_idx; k < insns.size() && (hi_live || lo_live); ++k) {
+    bool saw_di_read = false;
+    bool saw_si_read = false;
+    bool saw_call = false;
+    bool def_hi = false;
+    bool def_lo = false;
+    auto inspect_read = [&](const RtlExpr& expr) {
+      expr.Visit([&](const RtlExpr& n) {
+        if (n.op == RtlOp::kCall) {
+          saw_call = true;
+        }
+        if (!n.IsReg() || n.IsArgPointerReg()) return;
+        const int r = n.RegNo();
+        if (n.mode == RtlMachineMode::kDi && r == d_hi) {
+          saw_di_read = true;
+        } else if (n.mode == RtlMachineMode::kSi &&
+                   ((hi_live && r == d_hi) || (lo_live && r == d_lo))) {
+          saw_si_read = true;
+        }
+      });
+    };
+    auto inspect_elem = [&](const auto& self, const RtlExpr& e) -> void {
+      if (e.op == RtlOp::kNote) return;
+      if (e.op == RtlOp::kParallel) {
+        for (const RtlExpr& ch : e.children) self(self, ch);
+        return;
+      }
+      if (e.op == RtlOp::kSequence) {
+        for (const RtlExpr& sub : e.children) {
+          if (!sub.children.empty()) self(self, sub.children[0]);
+        }
+        return;
+      }
+      if (e.IsSet() && e.children.size() == 2) {
+        inspect_read(e.SetSrc());
+        const RtlExpr& dst = e.SetDest();
+        if (dst.IsMem()) {
+          inspect_read(dst);
+        } else if (dst.IsReg() && !dst.IsArgPointerReg()) {
+          const int dr = dst.RegNo();
+          if (dr == d_hi) def_hi = true;
+          if (dr == d_lo || (dst.mode == RtlMachineMode::kDi && dr == d_hi)) def_lo = true;
+        } else if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsReg() &&
+                   !dst.children[0].IsArgPointerReg()) {
+          const int dr = dst.children[0].RegNo() + static_cast<int>(dst.int_val);
+          if (dr == d_hi) def_hi = true;
+          if (dr == d_lo) def_lo = true;
+        } else {
+          inspect_read(dst);
+        }
+        return;
+      }
+      if (e.op == RtlOp::kClobber && !e.children.empty()) {
+        const RtlExpr& c = e.children[0];
+        if (c.IsReg() && !c.IsArgPointerReg()) {
+          const int cr = c.RegNo();
+          if (cr == d_hi) def_hi = true;
+          if (cr == d_lo || (c.mode == RtlMachineMode::kDi && cr == d_hi)) def_lo = true;
+        } else if (c.IsMem()) {
+          inspect_read(c);
+        }
+        return;
+      }
+      inspect_read(e);
+    };
+    inspect_elem(inspect_elem, insns[k].pattern);
+    if (saw_di_read) return false;
+    if (saw_call) {
+      if (d_hi == 4 || d_hi == 6) return false;
+      if (d_hi < 16 || d_hi == 24) return true;
+    }
+    if (saw_si_read) return true;
+    if (def_hi) hi_live = false;
+    if (def_lo) lo_live = false;
+  }
+  return !hi_live && !lo_live;
+}
+
 bool FoldGp32DiConstLoadsAndExitUse(const absl::btree_set<int>& compare_di_pairs,
                                     const MipsWitnessedDiFoldOptions& options,
                                     std::vector<std::vector<RtlPatternAndNotes>>* blocks,
@@ -1476,19 +1678,25 @@ bool FoldGp32DiConstLoadsAndExitUse(const absl::btree_set<int>& compare_di_pairs
           parse_si_const_half(insns, i + len0, &d_lo, &lo_val, &len1, &split1) &&
           d_lo == d_hi + 1) {
         const size_t total_len = len0 + len1;
-        // Guard against folding two unrelated 32-bit constants in `$2`/`$3` if the
-        // very next instruction reads `d_hi` or `d_lo` in `SImode` outside a 64-bit compare.
-        if (i + total_len < insns.size() && !compare_di_pairs.contains(d_hi)) {
-          bool next_reads_si = false;
-          insns[i + total_len].pattern.Visit([&](const RtlExpr& n) {
-            if (n.IsReg() && n.mode == RtlMachineMode::kSi &&
-                (n.RegNo() == d_hi || n.RegNo() == d_lo)) {
-              next_reads_si = true;
-            }
+        // Mirrors `config/mips/mips.md:3037-3059, 3208-3221`: `movdi_internal`
+        // has no splitter for `const_double`, so a split `lui + ori` carrying
+        // `REG_EQUAL` originated from `movsi_internal` `large_int` splitting
+        // rather than `mips_move_2words`.
+        auto has_reg_equal = [](const RtlPatternAndNotes& pn) {
+          return std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [](const RtlRegNote& note) {
+            return note.kind == RtlMachineMode::kRegEqual;
           });
-          if (next_reads_si) {
-            continue;
-          }
+        };
+        if ((split0 && has_reg_equal(insns[i + len0 - 1])) ||
+            (split1 && has_reg_equal(insns[i + total_len - 1]))) {
+          continue;
+        }
+        // Guard against folding two unrelated 32-bit constants in `(d_hi, d_lo)`
+        // when any later in-block consumer reads `d_hi` or `d_lo` in plain
+        // `SImode` before a `DImode` use (outside a 64-bit compare).
+        if (i + total_len < insns.size() && !compare_di_pairs.contains(d_hi) &&
+            PairConsumedAsPlainSiInBlock(insns, i + total_len, d_hi, d_lo)) {
+          continue;
         }
         const RtlFlags dst_flags = insns[i].pattern.SetDest().flags;
         RtlExpr src_const = (hi_val == 0 && lo_val == 0)
@@ -1682,10 +1890,12 @@ bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size
             }
             const bool is_epilogue_callee_restore = IsGp32EpilogueCalleeRestoreLoad(
                 is_exit_blk, base_reg, fold_d_hi, off0, frame_size, insns, i + 2);
+            const bool hi_subword_store =
+                IsGp32HiWordConsumedBySubwordStore(insns, i + 2, fold_d_hi);
             const bool aligned_frame_off = (base_reg != 29 && base_reg != 30) || (off0 % 8) == 0;
             const bool is_caller_save_pair = caller_save_pair_slots.contains({base_reg, off0});
-            if (fold_d_hi != -1 && !is_epilogue_callee_restore && aligned_frame_off &&
-                !is_caller_save_pair) {
+            if (fold_d_hi != -1 && !is_epilogue_callee_restore && !hi_subword_store &&
+                aligned_frame_off && !is_caller_save_pair) {
               insns[i] = MakeFoldedInsn(
                   RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDi, fold_d_hi, dst_flags),
                                    RtlExpr::MakeMem(RtlMachineMode::kDi, std::move(fold_addr0))),
@@ -1774,8 +1984,10 @@ bool TryFoldGp32DiWitnessedIdioms(const RtlControlFlowGraph& cfg, int frame_size
                         const bool is_epilogue_restore = IsGp32EpilogueCalleeRestoreLoad(
                             q_is_exit_blk, qbase, fold_qr, qload_off, frame_size, (*blocks)[qb],
                             qi + 2);
-                        if (fold_qr != -1 && !is_epilogue_restore && qbase == base_reg &&
-                            qload_off == off0) {
+                        const bool hi_subword_store =
+                            IsGp32HiWordConsumedBySubwordStore((*blocks)[qb], qi + 2, fold_qr);
+                        if (fold_qr != -1 && !is_epilogue_restore && !hi_subword_store &&
+                            qbase == base_reg && qload_off == off0) {
                           saw_di_slot = true;
                           break;
                         }
@@ -2807,6 +3019,123 @@ bool TryFoldMovstrsiBlockMovesInBlock(const RtlControlFlowGraph& cfg, size_t b,
   return changed;
 }
 
+RtlExpr MakeDfConstZero() {
+  RtlExpr cd;
+  cd.op = RtlOp::kConstDouble;
+  cd.mode = RtlMachineMode::kDf;
+  RtlExpr cc0;
+  cc0.op = RtlOp::kCc0;
+  cd.children = {std::move(cc0)};
+  cd.int_val = 0;
+  cd.int_val_high = 0;
+  return cd;
+}
+
+bool ExprReadsDfGprPair(const RtlExpr& expr, int r0) {
+  bool found = false;
+  auto scan_read = [&](const RtlExpr& e) {
+    e.Visit([&](const RtlExpr& n) {
+      if (!found && n.op == RtlOp::kReg && !n.IsArgPointerReg() && n.mode == RtlMachineMode::kDf &&
+          n.RegNo() == r0) {
+        found = true;
+      }
+    });
+  };
+  auto scan_stmt = [&](const RtlExpr& stmt) {
+    if (stmt.IsSet()) {
+      scan_read(stmt.SetSrc());
+      if (stmt.SetDest().IsMem() && !stmt.SetDest().children.empty()) {
+        scan_read(stmt.SetDest().children[0]);
+      }
+    } else if (stmt.op != RtlOp::kClobber) {
+      scan_read(stmt);
+    }
+  };
+  if (expr.IsParallel()) {
+    for (const RtlExpr& ch : expr.children) scan_stmt(ch);
+  } else {
+    scan_stmt(expr);
+  }
+  return found;
+}
+
+// Returns true iff GPR pair `(r0, r0+1)` defined immediately before
+// `(start_b, start_i)` reaches an explicit `(reg:DF r0)` read along some CFG
+// path without first being read in non-`DF` mode, overwritten, or clobbered.
+bool HasReachingDfGprPairRead(const RtlControlFlowGraph& cfg,
+                              const std::vector<std::vector<RtlPatternAndNotes>>& blocks,
+                              size_t start_b, size_t start_i, int r0) {
+  const bool call_clobbers_pair = (r0 < 16 || r0 > 22);
+  auto check_step = [&](const RtlPatternAndNotes& pn) -> int {
+    const RtlExpr& pat = pn.pattern;
+    if (pat.op == RtlOp::kNote || pat.op == RtlOp::kCodeLabel || pat.op == RtlOp::kBarrier) {
+      return 0;
+    }
+    if (ExprReadsDfGprPair(pat, r0)) return 1;
+    if (ContainsCallInExpr(pat)) {
+      for (const RtlExpr& fu : pn.call_fusage) {
+        if (fu.op == RtlOp::kUse && !fu.children.empty() && fu.children[0].IsHardReg() &&
+            fu.children[0].mode == RtlMachineMode::kDf && fu.children[0].RegNo() == r0) {
+          return 1;
+        }
+      }
+      return call_clobbers_pair ? -1 : 0;
+    }
+    MipsHardRegSet defs, uses;
+    CollectHardRegDefsAndUses(pat, /*gp64=*/false, /*fp64=*/false, &defs, &uses);
+    if (uses.Test(r0) || uses.Test(r0 + 1) || defs.Test(r0) || defs.Test(r0 + 1)) {
+      return -1;
+    }
+    return 0;
+  };
+  auto check_insn = [&](const RtlPatternAndNotes& pn) -> int {
+    if (pn.pattern.op == RtlOp::kSequence && pn.pattern.children.size() == 2) {
+      auto head_pn = RtlPatternAndNotes::FromSequenceSubInsn(pn.pattern.children[0]);
+      auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(pn.pattern.children[1]);
+      if (!head_pn.ok() || !slot_pn.ok()) return -1;
+      const bool is_call_seq = (pn.pattern.children[0].op == RtlOp::kCallInsn);
+      if (is_call_seq && !head_pn->has_explicit_call_fusage && pn.has_explicit_call_fusage) {
+        head_pn->has_explicit_call_fusage = true;
+        head_pn->call_fusage = pn.call_fusage;
+      }
+      const int r1 = check_step(is_call_seq ? *slot_pn : *head_pn);
+      if (r1 != 0) return r1;
+      return check_step(is_call_seq ? *head_pn : *slot_pn);
+    }
+    return check_step(pn);
+  };
+  auto scan_block = [&](size_t b, size_t from_i) -> int {
+    for (size_t k = from_i; k < blocks[b].size(); ++k) {
+      const int res = check_insn(blocks[b][k]);
+      if (res != 0) return res;
+    }
+    return 0;
+  };
+
+  const int local_res = scan_block(start_b, start_i);
+  if (local_res != 0) return local_res > 0;
+
+  std::vector<size_t> worklist;
+  absl::btree_set<size_t> visited;
+  auto push_succs = [&](size_t u) {
+    if (u >= cfg.rpo_blocks.size()) return;
+    for (size_t v : cfg.rpo_blocks[u].successors) {
+      if (v < blocks.size() && visited.insert(v).second) worklist.push_back(v);
+    }
+    for (size_t v : cfg.rpo_blocks[u].addr_vec_targets) {
+      if (v < blocks.size() && visited.insert(v).second) worklist.push_back(v);
+    }
+  };
+  push_succs(start_b);
+  for (size_t wi = 0; wi < worklist.size(); ++wi) {
+    const size_t u = worklist[wi];
+    const int res = scan_block(u, 0);
+    if (res > 0) return true;
+    if (res == 0) push_succs(u);
+  }
+  return false;
+}
+
 bool TryFoldGp32DfInGprPairMoves(const RtlControlFlowGraph& cfg, int frame_size,
                                  const absl::btree_set<int>& compare_di_pairs,
                                  const absl::btree_set<int>& existing_di_regs,
@@ -2919,6 +3248,49 @@ bool TryFoldGp32DfInGprPairMoves(const RtlControlFlowGraph& cfg, int frame_size,
       MipsHardRegSet uses;
       CollectHardRegDefsAndUses(insns[i].pattern, /*gp64=*/false, /*fp64=*/false, &defs, &uses);
       defined_so_far.Or(defs);
+    }
+  }
+
+  // Pass 2: fold `movdf_internal1` alt 8 (`config/mips/mips.md:3497-3509`,
+  // `config/mips/mips.c:1358-1414`):
+  //   - `move %0,$0 ; move %D0,$0` -> `(set (reg:DF r0) (const_double:DF (cc0) 0 0))`
+  //   - `move %0,%1 ; move %D0,%D1` -> `(set (reg:DF r0) (reg:DF s0))`
+  // strictly gated on `HasReachingDfGprPairRead` so unrelated `SImode` pairs
+  // sharing the same even/odd GPRs are never folded.
+  for (size_t b = 0; b < blocks->size(); ++b) {
+    auto& insns = (*blocks)[b];
+    for (size_t i = 0; i + 1 < insns.size(); ++i) {
+      if (!insns[i].pattern.IsSet() || !insns[i + 1].pattern.IsSet()) continue;
+      const RtlExpr& p0 = insns[i].pattern;
+      const RtlExpr& p1 = insns[i + 1].pattern;
+      int r0 = -1;
+      int r1 = -1;
+      if (!IsPlainSiGpr(p0.SetDest(), &r0) || !IsPlainSiGpr(p1.SetDest(), &r1) ||
+          !df_gpr_pairs.contains(r0) || r1 != r0 + 1) {
+        continue;
+      }
+      if (p0.SetSrc().IsConstInt() && p0.SetSrc().IntVal() == 0 && p1.SetSrc().IsConstInt() &&
+          p1.SetSrc().IntVal() == 0 && HasReachingDfGprPairRead(cfg, *blocks, b, i + 2, r0)) {
+        insns[i] = MakeFoldedInsn(
+            RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDf, r0, p0.SetDest().flags),
+                             MakeDfConstZero()),
+            mark_newly_folded_sentinel);
+        insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
+        changed = true;
+        continue;
+      }
+      int s0 = -1;
+      int s1 = -1;
+      if (IsPlainSiGpr(p0.SetSrc(), &s0) && IsPlainSiGpr(p1.SetSrc(), &s1) &&
+          IsValidGp32DiPair(s0) && s1 == s0 + 1 && s0 != r0 &&
+          HasReachingDfGprPairRead(cfg, *blocks, b, i + 2, r0)) {
+        insns[i] = MakeFoldedInsn(
+            RtlExpr::MakeSet(RtlExpr::MakeReg(RtlMachineMode::kDf, r0, p0.SetDest().flags),
+                             RtlExpr::MakeReg(RtlMachineMode::kDf, s0, p0.SetSrc().flags)),
+            mark_newly_folded_sentinel);
+        insns.erase(insns.begin() + static_cast<ptrdiff_t>(i + 1));
+        changed = true;
+      }
     }
   }
   return changed;

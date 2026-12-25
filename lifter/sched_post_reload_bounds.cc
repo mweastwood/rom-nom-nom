@@ -37,6 +37,7 @@ using detail::HasStoreEquivInvalidatorMovedIntoWindow;
 using detail::InsnRegReadDefDeaths;
 using detail::IsAbiCallInterfaceHardReg;
 using detail::IsCrossClassFprToGprCopyReloadInheritedRead;
+using detail::IsOutgoingCallArgFprToGprCopy;
 using detail::IsPureSched1704CallArtifactEdge;
 using detail::IsSpillStoreCopyReloadInheritedRead;
 using detail::kMipsArgPointerRegno;
@@ -2949,9 +2950,65 @@ InsnRegReadDefDeaths CollectInsnRegReadDefDeaths(const Insn& insn, const Machine
   return out;
 }
 
+bool IsOutgoingCallArgFprToGprCopy(absl::Span<const Insn> block,
+                                   absl::Span<const int> order_in_block, int copy_pos, int read_pos,
+                                   int r, const MachineModel& mm) {
+  if (copy_pos < 0 || read_pos <= copy_pos || read_pos >= static_cast<int>(order_in_block.size())) {
+    return false;
+  }
+  const Insn& copy_insn = block[static_cast<size_t>(order_in_block[static_cast<size_t>(copy_pos)])];
+  const RtlExpr* cs = SingleSetOf(copy_insn.pn.pattern);
+  if (cs == nullptr || cs->SetDest().op != RtlOp::kReg || cs->SetSrc().op != RtlOp::kReg ||
+      cs->SetDest().IsArgPointerReg() || cs->SetSrc().IsArgPointerReg() ||
+      cs->SetDest().mode != cs->SetSrc().mode ||
+      (cs->SetDest().mode != RtlMachineMode::kSF && cs->SetDest().mode != RtlMachineMode::kDF)) {
+    return false;
+  }
+  const int r_gpr = cs->SetDest().RegNo();
+  const int r_fpr = cs->SetSrc().RegNo();
+  if (r_gpr < 0 || r_gpr >= kMipsFpRegFirst || r_fpr < kMipsFpRegFirst ||
+      r_fpr >= kMipsFirstPseudoRegister) {
+    return false;
+  }
+  const int fpr_nr = std::max(1, mm.HardRegNRegs(r_fpr, cs->SetSrc().mode));
+  if (r < r_fpr || r >= r_fpr + fpr_nr) {
+    return false;
+  }
+  const int gpr_nr = std::max(1, mm.HardRegNRegs(r_gpr, cs->SetDest().mode));
+  if (r_gpr < kMipsArgRegFirst || r_gpr + gpr_nr - 1 > kMipsArgRegLast) {
+    return false;
+  }
+  for (int p = copy_pos + 1; p <= read_pos; ++p) {
+    const Insn& mid = block[static_cast<size_t>(order_in_block[static_cast<size_t>(p)])];
+    if (mid.kind == Insn::Kind::kCall || InsnDefinesHardRegSpan(mid, r_gpr, gpr_nr, mm) ||
+        (p < read_pos && InsnDefinesHardRegSpan(mid, r_fpr, fpr_nr, mm))) {
+      return false;
+    }
+  }
+  const int n_ord = static_cast<int>(order_in_block.size());
+  for (int p = read_pos + 1; p < n_ord; ++p) {
+    const Insn& after = block[static_cast<size_t>(order_in_block[static_cast<size_t>(p)])];
+    if (after.kind == Insn::Kind::kCall) {
+      if (PatternReadsHardRegSpan(after.pn.pattern, r_gpr, gpr_nr, mm)) {
+        return true;
+      }
+      const bool fusage_uses_gpr = std::any_of(
+          after.pn.call_fusage.begin(), after.pn.call_fusage.end(), [&](const RtlExpr& fu) {
+            return fu.op == RtlOp::kUse && PatternReadsHardRegSpan(fu, r_gpr, gpr_nr, mm);
+          });
+      return fusage_uses_gpr;
+    }
+    if (after.kind == Insn::Kind::kJump || InsnDefinesHardRegSpan(after, r_gpr, gpr_nr, mm)) {
+      break;
+    }
+  }
+  return false;
+}
+
 bool IsCrossClassFprToGprCopyReloadInheritedRead(absl::Span<const Insn> block,
                                                  absl::Span<const int> order_in_block, int copy_pos,
-                                                 int read_pos, int r, const MachineModel& mm) {
+                                                 int read_pos, int r, const MachineModel& mm,
+                                                 bool allow_outgoing_call_arg_copy) {
   if (copy_pos < 0 || read_pos <= copy_pos || read_pos >= static_cast<int>(order_in_block.size())) {
     return false;
   }
@@ -2986,7 +3043,18 @@ bool IsCrossClassFprToGprCopyReloadInheritedRead(absl::Span<const Insn> block,
       return false;
     }
   }
-  return true;
+  // Per `calls.c:1843-1908` (`expand_call`) and `config/mips/mips.h:1881-1886,
+  // 1915` (`GP_ARG_FIRST..GP_ARG_LAST`), when `copy_insn` already precedes
+  // `read_insn` in `.13.sched2` (`!allow_outgoing_call_arg_copy`), an outgoing
+  // ABI register-parameter move into `$a0..$a3` (`4..7`) carrying `(REG_DEAD r)`
+  // is a `sched2`-hoisted outgoing call-arg copy whose `REG_DEAD` must be
+  // un-inverted; whereas when `read_insn` preceded `copy_insn` in `.13.sched2`
+  // and `sched1` had hoisted `copy_insn` ahead of `read_insn`
+  // (`allow_outgoing_call_arg_copy`, `local-alloc.c:703-857`
+  // `optimize_reg_copy_1` + `reload1.c:5186-5258` `choose_reload_regs`),
+  // `reload()` inheritance holds.
+  return allow_outgoing_call_arg_copy ||
+         !IsOutgoingCallArgFprToGprCopy(block, order_in_block, copy_pos, read_pos, r, mm);
 }
 
 bool IsSpillStoreCopyReloadInheritedRead(absl::Span<const Insn> block,
@@ -4750,7 +4818,8 @@ bool PreservesSched2OrderSafety(absl::Span<const Insn> base_block,
           if (!allow_pure_reader_reg_dead_transfer && !is_spill_copy_reload &&
               !IsCrossClassFprToGprCopyReloadInheritedRead(
                   base_block, cand_in_base, pos_in_cand[static_cast<size_t>(i)],
-                  pos_in_cand[static_cast<size_t>(j)], r, mm)) {
+                  pos_in_cand[static_cast<size_t>(j)], r, mm,
+                  /*allow_outgoing_call_arg_copy=*/true)) {
             return false;
           }
         } else if (!allow_pure_reader_reg_dead_transfer) {
@@ -4844,7 +4913,7 @@ bool PreservesSched2OrderSafety(absl::Span<const Insn> base_block,
 std::optional<std::vector<int>> BuildInvertedRegDeadSeedOrderInBase(
     absl::Span<const Insn> base_block, int prologue_end, int epilogue_begin,
     const RegFacts& facts_s2, const MachineModel& mm, InvertedRegDeadSeedMode mode,
-    const absl::btree_set<int>& excluded_prologue_body_indices) {
+    const absl::btree_set<int>& excluded_prologue_body_indices, bool allow_outgoing_call_arg_copy) {
   const int n = static_cast<int>(base_block.size());
   if (epilogue_begin - prologue_end <= 1) {
     return std::nullopt;
@@ -4904,8 +4973,8 @@ std::optional<std::vector<int>> BuildInvertedRegDeadSeedOrderInBase(
         }
         if (j_insn.kind != Insn::Kind::kCall && j_insn.pn.pattern.op != RtlOp::kUse &&
             InsnReadsHardRegSpan(j_insn, r, nr, mm)) {
-          if (IsCrossClassFprToGprCopyReloadInheritedRead(base_block, identity_order, i, j, r,
-                                                          mm) ||
+          if (IsCrossClassFprToGprCopyReloadInheritedRead(base_block, identity_order, i, j, r, mm,
+                                                          allow_outgoing_call_arg_copy) ||
               IsSpillStoreCopyReloadInheritedRead(base_block, identity_order, i, j, r, mm)) {
             continue;
           }
@@ -5234,7 +5303,8 @@ std::optional<std::vector<int>> BuildInvertedRegDeadSeedOrderInBase(
 }
 
 bool HasInvertedPureReaderRegDeadInBody(absl::Span<const Insn> block, int prologue_end,
-                                        int epilogue_begin, const MachineModel& mm) {
+                                        int epilogue_begin, const MachineModel& mm,
+                                        bool allow_outgoing_call_arg_copy) {
   const int begin = std::max(0, prologue_end);
   const int end = std::min(static_cast<int>(block.size()), epilogue_begin);
   std::vector<int> identity_order(block.size());
@@ -5297,8 +5367,8 @@ bool HasInvertedPureReaderRegDeadInBody(absl::Span<const Insn> block, int prolog
             }
           }
           if (has_live_read &&
-              !IsCrossClassFprToGprCopyReloadInheritedRead(block, identity_order, i, j, dead_r,
-                                                           mm) &&
+              !IsCrossClassFprToGprCopyReloadInheritedRead(block, identity_order, i, j, dead_r, mm,
+                                                           allow_outgoing_call_arg_copy) &&
               !IsSpillStoreCopyReloadInheritedRead(block, identity_order, i, j, dead_r, mm)) {
             return true;
           }
@@ -5313,6 +5383,53 @@ bool HasInvertedPureReaderRegDeadInBody(absl::Span<const Insn> block, int prolog
           }
         }
         if (remaining_mask == 0) {
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool HasInvertedOutgoingCallArgFprToGprCopyInBody(absl::Span<const Insn> block, int prologue_end,
+                                                  int epilogue_begin, const MachineModel& mm) {
+  const int begin = std::max(0, prologue_end);
+  const int end = std::min(static_cast<int>(block.size()), epilogue_begin);
+  std::vector<int> identity_order(block.size());
+  for (size_t idx = 0; idx < block.size(); ++idx) {
+    identity_order[idx] = static_cast<int>(idx);
+  }
+  for (int i = begin; i < end; ++i) {
+    const Insn& insn = block[static_cast<size_t>(i)];
+    if (insn.kind != Insn::Kind::kInsn || insn.pn.reg_notes.empty()) {
+      continue;
+    }
+    for (const RtlRegNote& note : insn.pn.reg_notes) {
+      if (note.kind != RtlMachineMode::kRegDead || !note.datum.IsHardReg()) {
+        continue;
+      }
+      const int dead_r = note.datum.RegNo();
+      if (dead_r < kMipsFpRegFirst || dead_r >= kMipsFirstPseudoRegister) {
+        continue;
+      }
+      const int nregs = std::max(1, mm.HardRegNRegs(dead_r, note.datum.mode));
+      if (InsnDefinesHardRegSpan(insn, dead_r, nregs, mm)) {
+        continue;
+      }
+      for (int j = i + 1; j < end; ++j) {
+        const Insn& j_insn = block[static_cast<size_t>(j)];
+        if (j_insn.pn.pattern.op == RtlOp::kUse || j_insn.pn.pattern.op == RtlOp::kNote) {
+          continue;
+        }
+        if (j_insn.kind != Insn::Kind::kCall && j_insn.pn.pattern.op != RtlOp::kClobber &&
+            InsnReadsHardRegSpan(j_insn, dead_r, nregs, mm) &&
+            IsCrossClassFprToGprCopyReloadInheritedRead(block, identity_order, i, j, dead_r, mm,
+                                                        /*allow_outgoing_call_arg_copy=*/true) &&
+            IsOutgoingCallArgFprToGprCopy(block, identity_order, i, j, dead_r, mm)) {
+          return true;
+        }
+        if (InsnDefinesHardRegSpan(j_insn, dead_r, nregs, mm) ||
+            (j_insn.kind == Insn::Kind::kCall && mm.CallUsed(dead_r))) {
           break;
         }
       }
