@@ -12755,7 +12755,8 @@ TEST_F(InvertScheduleBlockTest, RestoreRoundRobinFpReloadGroupOrderSpillStorePos
     EXPECT_TRUE(verifier_.VerifySubfunctionBoundaryRightInverse(fwd).matches)
         << pos.FormatSummary();
   }
-  // Negative: non-spill store destination `(mem:SF (reg:SI 5 a1))` does not rotate.
+  // Negative: non-spill stack slot `(mem:SF (plus:SI (reg:SI 29 sp) (const_int 16)))`
+  // does not rotate.
   {
     const auto fwd = run_case(/*f10_stores_to_spill_slot=*/false);
     ASSERT_LT(find_pos(fwd.post_state.rpo_blocks[0], "(set (reg:SF 46 $f14)"),
@@ -13017,13 +13018,14 @@ TEST_F(InvertScheduleBlockTest,
 }
 
 TEST_F(InvertScheduleBlockTest, ReuniteSplitInputReloadsIncomingArgRmwPositiveAndNegative) {
-  // Mirrors `reload1.c:5276-5356, 5641-6130, 6475-6486`: when real GCC `sched2`
-  // on `-mips1` splits an incoming-arg reload `(set (reg:SF 42 $f10) (mem:SF (+ sp 88)))`
-  // away from its RMW consumer `(set (reg:SF 42 $f10) (plus:SF (reg:SF 42 $f10) (reg:SF 44 $f12)))`
-  // (no `REG_DEAD $f10`) by inserting an independent `plus:SF $f2` into its
-  // `-mips1` `fpload` delay slot, `ReuniteSplitInputReloadsIfVerified` reunites
-  // the incoming-arg reload immediately before its RMW consumer and passes
-  // live-GCC right-inverse replay (positive). When the RMW consumer carries
+  // Mirrors `reload.c:1490-1560` + `reload1.c:5276-5356, 5641-6130, 6475-6486`:
+  // when real GCC `sched2` on `-mips1` splits an incoming-arg reload
+  // `(set (reg:SF 42 $f10) (mem:SF (+ sp 96)))` away from its RMW consumer
+  // `(set (reg:SF 42 $f10) (neg:SF (reg:SF 42 $f10)))` (no `REG_DEAD $f10`) by
+  // inserting the independent `$t0` integer chain between them,
+  // `ReuniteSplitInputReloadsIfVerified` reunites the incoming-arg reload
+  // immediately before its RMW consumer and passes live-GCC right-inverse
+  // replay (positive). When the RMW consumer carries
   // `(REG_DEAD (reg:SF 42 $f10))`, the reload is not a note-less input reload
   // and stays separated (negative).
   const CompilationProfile mips1_o2{
@@ -13077,7 +13079,7 @@ TEST_F(InvertScheduleBlockTest, ReuniteSplitInputReloadsIncomingArgRmwPositiveAn
   };
 
   // Positive: real GCC `sched2` splits `l.s $f10, 96($sp)` from `neg.s $f10`
-  // with `div.s $f2`; `InvertScheduleBlock` reunites them and passes replay.
+  // with the `$t0` chain; `InvertScheduleBlock` reunites them and passes replay.
   {
     const auto fwd = run_case(/*rmw_has_reg_dead=*/false);
     ASSERT_LT(

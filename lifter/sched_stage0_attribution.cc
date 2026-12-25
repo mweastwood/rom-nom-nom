@@ -3551,6 +3551,7 @@ struct PureSched2BlockCtx {
   const RegFacts& facts_s2;
   const MachineModel& mm;
   const absl::btree_set<int>& live_at_end_s2;
+  const absl::btree_set<int>& prior_used_fprs;
   absl::Span<const AdjacentPair> reload_adjacent;
 };
 
@@ -3893,19 +3894,44 @@ std::vector<std::vector<int>> BuildPureReaderTransferPrefOrders(
   return prefs;
 }
 
+void CollectBlockUsedFprs(const RtlBasicBlock& blk, const MachineModel& mm,
+                          absl::btree_set<int>* out_fprs) {
+  auto record_fprs = [&](const RtlExpr& expr) {
+    expr.Visit([&](const RtlExpr& n) {
+      if (!n.IsHardReg()) return;
+      const int r = n.RegNo();
+      if (r < 32 || r >= 64) return;
+      const int nr = std::max(1, mm.HardRegNRegs(r, n.mode));
+      for (int w = 0; w < nr && r + w < 64; ++w) {
+        out_fprs->insert(r + w);
+      }
+    });
+  };
+  for (const std::string& raw : blk.instructions) {
+    auto pn = ParsePatternAndNotes(raw);
+    if (!pn.ok() || pn->pattern.op == RtlOp::kNote) continue;
+    record_fprs(pn->pattern);
+    for (const RtlExpr& fu : pn->call_fusage) {
+      record_fprs(fu);
+    }
+  }
+}
+
 // Mirrors `reload1.c:702, 2229, 4758-4766` (`last_spill_reg = -1`, ascending
-// call-used FP `spill_regs[]` first-use order), `sched.c:3764` (`sched2` with
-// `reload_completed == 1` preserves `REG_DEAD` notes untouched), and
-// `flow.c:2504-2529`: in entry block `B0`, if two independent first-use FP
-// output-reload producers `j < i` use spill FPRs `r1 > r2` (proving `sched2`
-// hoisted `j` ahead of `i`), any pure-reader `(REG_DEAD r)` attached by Stage 0
-// to the later insn `i` whose register `r` is also read by `j` belongs on `j`.
+// call-used FP `spill_regs[]` first-use order), `config/mips/mips.h:1186-1193`
+// (`FIXED_REGISTERS`), `sched.c:3764` (`sched2` with `reload_completed == 1`
+// preserves `REG_DEAD` notes untouched), and `flow.c:2504-2529`: if two
+// independent first-use FP output-reload producers `j < i` use spill FPRs
+// `r1 > r2` (never touched in any earlier block `0 .. block_idx - 1` or earlier
+// in this block, proving `sched2` hoisted `j` ahead of `i`), any pure-reader
+// `(REG_DEAD r)` attached by Stage 0 to the later insn `i` whose allocatable
+// register `r` is also read by `j` belongs on `j`.
 void CollectEntryFpReloadRoundRobinDeadRepairs(const std::vector<Insn>& base_block,
                                                absl::Span<const InsnRegReadDefDeaths> info,
                                                const std::vector<std::vector<uint64_t>>& reach,
                                                const PureSched2BlockCtx& ctx,
                                                std::vector<PureReaderTransferSpec>* repairs) {
-  if (ctx.block_idx != 0 || repairs == nullptr) {
+  if (repairs == nullptr) {
     return;
   }
   const int expected_base = ctx.stack_bounds.frame_pointer_needed ? 30 : 29;
@@ -3936,7 +3962,7 @@ void CollectEntryFpReloadRoundRobinDeadRepairs(const std::vector<Insn>& base_blo
     int fpr = -1;
   };
   std::vector<EntryFpReloadProd> prods;
-  absl::btree_set<int> touched_fprs;
+  absl::btree_set<int> touched_fprs = ctx.prior_used_fprs;
   for (int p = ctx.bounds.prologue_end; p < ctx.bounds.epilogue_begin; ++p) {
     const Insn& insn = base_block[static_cast<size_t>(p)];
     if (insn.kind == Insn::Kind::kInsn && insn.pn.pattern.IsSet() &&
@@ -3994,7 +4020,10 @@ void CollectEntryFpReloadRoundRobinDeadRepairs(const std::vector<Insn>& base_blo
         const RtlRegNote& note = inotes[ni];
         if (note.kind != RtlMachineMode::kRegDead || note.datum.op != RtlOp::kReg) continue;
         const int r = note.datum.RegNo();
-        if (r < 2 || r >= 32 || r == 28 || r == 29 || r == 31) continue;
+        const bool is_alloc_gpr =
+            (r >= 2 && r <= 25) || (r == 30 && !ctx.stack_bounds.frame_pointer_needed);
+        const bool is_alloc_fpr = (r >= 32 && r <= 63);
+        if (!is_alloc_gpr && !is_alloc_fpr) continue;
         const int nr = std::max(1, ctx.mm.HardRegNRegs(r, note.datum.mode));
         bool valid = true;
         bool j_reads = false;
@@ -5009,9 +5038,10 @@ std::vector<PureReaderTransferSpec> CollectPureReaderTransferSpecsForBlock(
 std::vector<RtlBasicBlock> EnumerateStage2PureReaderCandidatesForBlock(
     const RtlBasicBlock& orig_blk, size_t b, const RegFacts& facts_s2, const MachineModel& mm,
     const PostReloadStackBounds& stack_bounds, const absl::btree_set<int>& live_at_end_s2,
-    const absl::btree_set<size_t>& split_rmw_orig_idxs, const std::vector<int>* orig_inv = nullptr,
-    size_t max_alts = kMaxStage2PureReaderAlts, bool alt0_only = false,
-    size_t* first_step3_idx_out = nullptr, size_t* first_step3_plain_idx_out = nullptr) {
+    const absl::btree_set<int>& prior_used_fprs, const absl::btree_set<size_t>& split_rmw_orig_idxs,
+    const std::vector<int>* orig_inv = nullptr, size_t max_alts = kMaxStage2PureReaderAlts,
+    bool alt0_only = false, size_t* first_step3_idx_out = nullptr,
+    size_t* first_step3_plain_idx_out = nullptr) {
   std::vector<RtlBasicBlock> out;
   if (BlockHasSequenceInsn(orig_blk)) {
     out.push_back(orig_blk);
@@ -5046,6 +5076,7 @@ std::vector<RtlBasicBlock> EnumerateStage2PureReaderCandidatesForBlock(
       .facts_s2 = facts_s2,
       .mm = mm,
       .live_at_end_s2 = live_at_end_s2,
+      .prior_used_fprs = prior_used_fprs,
       .reload_adjacent = reload_adjacent,
   };
 
@@ -5521,7 +5552,7 @@ struct Stage2AlPrEntry {
 std::vector<Stage2AlPrEntry> BuildStage2AlPrEntries(
     const RtlControlFlowGraph& base_cfg, size_t b, absl::Span<const RtlBasicBlock> al_cands,
     const RegFacts& facts_s2, const MachineModel& mm, const PostReloadStackBounds& stack_bounds,
-    const absl::btree_set<int>& live_end,
+    const absl::btree_set<int>& live_end, const absl::btree_set<int>& prior_used_fprs,
     const std::function<void(RtlControlFlowGraph*)>& on_alias_update) {
   std::vector<Stage2AlPrEntry> entries;
   const absl::btree_set<size_t> empty_set;
@@ -5532,7 +5563,7 @@ std::vector<Stage2AlPrEntry> BuildStage2AlPrEntries(
     size_t al_step3_idx = std::string::npos;
     size_t al_step3_plain_idx = std::string::npos;
     std::vector<RtlBasicBlock> al_pr = EnumerateStage2PureReaderCandidatesForBlock(
-        scratch.rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end, empty_set,
+        scratch.rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end, prior_used_fprs, empty_set,
         /*orig_inv=*/nullptr, /*max_alts=*/12, /*alt0_only=*/false, &al_step3_idx,
         &al_step3_plain_idx);
     std::vector<size_t> order;
@@ -5557,7 +5588,7 @@ std::vector<Stage2AlPrEntry> BuildStage2AlPrEntries(
 std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
     const RtlControlFlowGraph& base_cfg, size_t b, const RegFacts& facts_s2, const MachineModel& mm,
     const PostReloadStackBounds& stack_bounds, const CfgReadOnlySymbolInfo& ro_syms,
-    const absl::btree_set<int>& live_end,
+    const absl::btree_set<int>& live_end, const absl::btree_set<int>& prior_used_fprs,
     const std::function<void(RtlControlFlowGraph*)>& on_alias_update) {
   const RtlBasicBlock& orig_blk = base_cfg.rpo_blocks[b];
   std::vector<Stage2BlockCandidate> out;
@@ -5581,7 +5612,7 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
   size_t first_step3_idx = std::string::npos;
   size_t first_step3_plain_idx = std::string::npos;
   std::vector<RtlBasicBlock> pr_cands = EnumerateStage2PureReaderCandidatesForBlock(
-      orig_blk, b, facts_s2, mm, stack_bounds, live_end, empty_set, orig_inv_ptr,
+      orig_blk, b, facts_s2, mm, stack_bounds, live_end, prior_used_fprs, empty_set, orig_inv_ptr,
       /*max_alts=*/12, /*alt0_only=*/false, &first_step3_idx, &first_step3_plain_idx);
   const RtlBasicBlock& alt0_blk = pr_cands.empty() ? orig_blk : pr_cands[0];
   const bool alt0_repaired = (alt0_blk.instructions != orig_blk.instructions);
@@ -5633,8 +5664,9 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
       orig_blk, b, facts_s2, mm, stack_bounds, ro_syms, live_end, orig_inv_ptr, /*max_alts=*/8);
   std::vector<CombineRmwCandidate> rm_cands = EnumerateStage2CombineRmwCandidatesForBlock(
       orig_blk, b, facts_s2, mm, stack_bounds, live_end, empty_set, orig_inv_ptr, /*max_alts=*/7);
-  std::vector<Stage2AlPrEntry> al_pr_entries = BuildStage2AlPrEntries(
-      base_cfg, b, al_cands, facts_s2, mm, stack_bounds, live_end, on_alias_update);
+  std::vector<Stage2AlPrEntry> al_pr_entries =
+      BuildStage2AlPrEntries(base_cfg, b, al_cands, facts_s2, mm, stack_bounds, live_end,
+                             prior_used_fprs, on_alias_update);
 
   // Round-robin front: emit each family's #1 candidate first (plus `S2PR`'s
   // tightest Step-3 transfer and `S2AL -> S2PR`'s #1) so no single family's
@@ -5925,7 +5957,7 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
     scratch.rpo_blocks[b] = rm_cands[ri].blk;
     if (on_alias_update) on_alias_update(&scratch);
     std::vector<RtlBasicBlock> rm_pr = EnumerateStage2PureReaderCandidatesForBlock(
-        scratch.rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end,
+        scratch.rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end, prior_used_fprs,
         rm_cands[ri].split_orig_idxs, orig_inv_ptr, /*max_alts=*/3, /*alt0_only=*/false);
     for (size_t i = 0; i < rm_pr.size(); ++i) {
       if (rm_pr[i].instructions != rm_cands[ri].blk.instructions) {
@@ -5968,8 +6000,8 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
                 std::move(cd_rm[i].split_orig_idxs));
     }
     std::vector<RtlBasicBlock> cd_pr = EnumerateStage2PureReaderCandidatesForBlock(
-        cd_cands[1], b, facts_s2, mm, stack_bounds, live_end, empty_set, cd_inv_ptr,
-        /*max_alts=*/4, /*alt0_only=*/false);
+        cd_cands[1], b, facts_s2, mm, stack_bounds, live_end, prior_used_fprs, empty_set,
+        cd_inv_ptr, /*max_alts=*/4, /*alt0_only=*/false);
     for (size_t i = 0; i < cd_pr.size(); ++i) {
       if (cd_pr[i].instructions != cd_cands[1].instructions) {
         push_cand(std::move(cd_pr[i]), /*needs_alias=*/false, /*preserve_after=*/true);
@@ -6968,13 +7000,14 @@ void ApplyStage2PureReaderChoices(
   const PostReloadStackBounds stack_bounds = ComputePostReloadStackBounds(*cfg, mm, &live_cfg);
   const absl::btree_set<size_t> empty_splits;
 
+  absl::btree_set<int> ever_used_fprs;
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
     const absl::btree_set<int> live_end = CollectLiveAtEndForBlock(live_cfg, b);
     const auto sit = split_rmw_orig_idxs.find(b);
     const absl::btree_set<size_t>& splits =
         (sit != split_rmw_orig_idxs.end()) ? sit->second : empty_splits;
     std::vector<RtlBasicBlock> cands = EnumerateStage2PureReaderCandidatesForBlock(
-        cfg->rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end, splits);
+        cfg->rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end, ever_used_fprs, splits);
     const uint64_t cid = kStage2PureReaderChoicePrefix | static_cast<uint64_t>(b);
     if (cands.size() > 1 && out_choices != nullptr) {
       out_choices->push_back(ChoicePoint{
@@ -6989,6 +7022,7 @@ void ApplyStage2PureReaderChoices(
     if (alt < cands.size()) {
       cfg->rpo_blocks[b] = std::move(cands[alt]);
     }
+    CollectBlockUsedFprs(cfg->rpo_blocks[b], mm, &ever_used_fprs);
   }
 }
 
@@ -7009,14 +7043,16 @@ void ApplyStage2Sched2AttributionChoices(
     const RegFacts facts_s2 = RegFacts::FromCfg(live_cfg, profile, Phase::kSched2);
     const PostReloadStackBounds stack_bounds = ComputePostReloadStackBounds(*cfg, mm, &live_cfg);
     const absl::btree_set<size_t> empty_splits;
+    absl::btree_set<int> ever_used_fprs;
     for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
       const absl::btree_set<int> live_end = CollectLiveAtEndForBlock(live_cfg, b);
       std::vector<RtlBasicBlock> cands = EnumerateStage2PureReaderCandidatesForBlock(
-          cfg->rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end, empty_splits,
+          cfg->rpo_blocks[b], b, facts_s2, mm, stack_bounds, live_end, ever_used_fprs, empty_splits,
           /*orig_inv=*/nullptr, /*max_alts=*/1, /*alt0_only=*/true);
       if (!cands.empty()) {
         cfg->rpo_blocks[b] = std::move(cands[0]);
       }
+      CollectBlockUsedFprs(cfg->rpo_blocks[b], mm, &ever_used_fprs);
     }
     return;
   }
@@ -7060,10 +7096,12 @@ void ApplyStage2Sched2AttributionChoices(
     const PostReloadStackBounds stack_bounds = ComputePostReloadStackBounds(*cfg, mm, &live_cfg);
     const CfgReadOnlySymbolInfo ro_syms = CollectCfgReadOnlyStaticSymbols(*cfg, mm);
 
+    absl::btree_set<int> ever_used_fprs;
     for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
       const absl::btree_set<int> live_end = CollectLiveAtEndForBlock(live_cfg, b);
       cache.per_block_cands[b] = BuildUnifiedStage2CandidatesForBlock(
-          *cfg, b, facts_s2, mm, stack_bounds, ro_syms, live_end, on_alias_update);
+          *cfg, b, facts_s2, mm, stack_bounds, ro_syms, live_end, ever_used_fprs, on_alias_update);
+      CollectBlockUsedFprs(cfg->rpo_blocks[b], mm, &ever_used_fprs);
     }
   }
   const Stage2AttrMemoEntry& cache = cache_ring.slots[cache_slot];

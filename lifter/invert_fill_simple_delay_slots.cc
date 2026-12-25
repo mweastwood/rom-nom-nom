@@ -573,9 +573,35 @@ size_t FindConditionChainInsertPos(const RtlControlFlowGraph& cfg, size_t b,
 }
 
 bool PatternsEqualForCrossJump(const RtlExpr& a, const RtlExpr& b) {
-  // Mirrors `jump.c:3899-4060` (`rtx_renumbered_equal_p`) on post-reload
-  // hard-reg patterns: compares opcode, mode, immediates, symbols, and
-  // children while ignoring RTL flags (`/s`, `/u`, `/v`, `/i`).
+  // Mirrors `jump.c:3899-4060` (`rtx_renumbered_equal_p`) + `varasm.c:2000-2003,
+  // 2065` + `rtl.def:662-665` on post-reload hard-reg patterns: compares
+  // opcode, mode, immediates, symbols, and children while ignoring RTL flags
+  // (`/s`, `/u`, `/v`, `/i`) and display register names.
+  auto extract_reg_or_subreg = [](const RtlExpr& e, int64_t* reg_out, int64_t* word_out,
+                                  bool* is_argp_out) -> bool {
+    if (e.op == RtlOp::kReg) {
+      *reg_out = e.int_val;
+      *word_out = 0;
+      *is_argp_out = e.IsArgPointerReg();
+      return true;
+    }
+    if (e.op == RtlOp::kSubreg && e.children.size() == 1 && e.children[0].op == RtlOp::kReg) {
+      *reg_out = e.children[0].int_val;
+      *word_out = e.int_val;
+      *is_argp_out = e.children[0].IsArgPointerReg();
+      return true;
+    }
+    return false;
+  };
+  int64_t reg_a = -1, reg_b = -1, word_a = 0, word_b = 0;
+  bool argp_a = false, argp_b = false;
+  if (extract_reg_or_subreg(a, &reg_a, &word_a, &argp_a) &&
+      extract_reg_or_subreg(b, &reg_b, &word_b, &argp_b)) {
+    // Mirrors `jump.c:3909-3963`: on post-reload hard registers
+    // (`reg_renumber[hard_reg] == -1`), `(subreg:M (reg ...) 0)` and
+    // `(reg:M ...)` with the same mode and register number are equivalent.
+    return a.mode == b.mode && argp_a == argp_b && reg_a >= 0 && reg_a == reg_b && word_a == word_b;
+  }
   if (a.op != b.op) return false;
   switch (a.op) {
     case RtlOp::kPc:
@@ -585,11 +611,24 @@ bool PatternsEqualForCrossJump(const RtlExpr& a, const RtlExpr& b) {
       return false;
     case RtlOp::kConstInt:
       return a.int_val == b.int_val;
-    case RtlOp::kLabelRef:
+    case RtlOp::kConstDouble:
+      // Mirrors `jump.c:3906` + `varasm.c:2000-2003, 2065`: `CONST_DOUBLE`s
+      // are interned by `(mode, word payload)` so identical constants match by
+      // pointer equality without recursing into `CONST_DOUBLE_MEM` (`(cc0)`).
+      return a.mode == b.mode && a.int_val == b.int_val && a.int_val_high == b.int_val_high &&
+             a.extra_ints == b.extra_ints;
+    case RtlOp::kLabelRef: {
+      if (a.int_val != b.int_val || a.str_val != b.str_val ||
+          a.children.size() != b.children.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < a.children.size(); ++i) {
+        if (!PatternsEqualForCrossJump(a.children[i], b.children[i])) return false;
+      }
+      return true;
+    }
     case RtlOp::kSymbolRef:
       return a.str_val == b.str_val;
-    case RtlOp::kReg:
-      return a.mode == b.mode && a.int_val == b.int_val && a.str_val == b.str_val;
     default:
       break;
   }
@@ -599,7 +638,8 @@ bool PatternsEqualForCrossJump(const RtlExpr& a, const RtlExpr& b) {
     return false;
   }
   if ((a.op == RtlOp::kEq || a.op == RtlOp::kNe || a.op == RtlOp::kPlus || a.op == RtlOp::kMult ||
-       a.op == RtlOp::kAnd || a.op == RtlOp::kIor || a.op == RtlOp::kXor) &&
+       a.op == RtlOp::kAnd || a.op == RtlOp::kIor || a.op == RtlOp::kXor || a.op == RtlOp::kSmin ||
+       a.op == RtlOp::kSmax || a.op == RtlOp::kUmin || a.op == RtlOp::kUmax) &&
       a.children.size() == 2) {
     return (PatternsEqualForCrossJump(a.children[0], b.children[0]) &&
             PatternsEqualForCrossJump(a.children[1], b.children[1])) ||
@@ -634,6 +674,9 @@ bool ExposesCrossJumpableTailBeforeUncondJump(const RtlControlFlowGraph& cfg, si
 
   auto block_falls_through_to = [&](size_t pred_b, size_t succ_b) -> bool {
     const auto& pblk = cfg.rpo_blocks[pred_b];
+    if (pblk.has_trailing_barrier) {
+      return false;
+    }
     if (std::find(pblk.successors.begin(), pblk.successors.end(), succ_b) ==
         pblk.successors.end()) {
       return false;

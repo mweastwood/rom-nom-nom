@@ -13071,7 +13071,13 @@ TEST(SchedStage0AttributionTest,
     b4.id = 4;
     b4.has_label = true;
     b4.predecessors = {3};
-    b4.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 16 s0))");
+    // Keep spill slots `[sp+36]` and `[sp+44]` live past `B3` so `B1[0]` and
+    // `B2[0]` model non-dying spilled-base reload loads rather than dying
+    // copies into an allocated cross-block register.
+    b4.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
+    b4.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))");
+    b4.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))");
+    b4.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 8 t0)))");
     b4.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))))");
     b4.AddPatternOnly("(set (reg:SI 30 fp) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))))");
     b4.AddPatternOnly("(set (reg:SI 23 s7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 84))))");
@@ -14427,6 +14433,101 @@ TEST(SchedStage0AttributionTest,
             std::string::npos);
   EXPECT_EQ(run_case(/*slot_live_in_b1=*/false, /*b1_has_label=*/false).find("REG_DEAD"),
             std::string::npos);
+
+  // Multi-predecessor join (`jump.c:2371-2534` + `reload1.c:5641-6486`):
+  // - Positive (same-offset cross-jumped spill reload): both `B1` and `B2`
+  //   reload `$f8` from `[sp+24]` into labeled join `B3` where `$f8` dies ->
+  //   `IsCrossJumpSplitSpillReloadIntoSucc` suppresses direct `(REG_DEAD [sp+24])`
+  //   on both loads so `B3`'s merged consumer carries `(REG_DEAD [sp+24])`.
+  // - Negative (distinct-offset allocated cross-block reg): `B1` loads `[sp+24]`
+  //   and `B2` loads `[sp+32]` into `$f8` -> `IsCrossJumpSplitSpillReloadIntoSucc`
+  //   returns false and each arm preserves its own direct `(REG_DEAD [sp+off])`.
+  auto run_diamond_case = [&](bool same_spill_slot) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 128;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.saved_gpr_regnos = {31};
+    cfg.sideband.saved_fpr_regnos = {52, 54, 56, 58, 60, 62};
+    cfg.rpo_blocks.resize(4);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1, 2};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -128)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 31 ra))");
+    for (const auto& [regno, off] : saved_fprs) {
+      b0.AddPatternOnly(absl::StrCat("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", off,
+                                     "))) (reg:DF ", regno, "))"));
+    }
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 44 $f12))");
+    if (!same_spill_slot) {
+      b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DF 48 $f16))");
+    }
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {3};
+    b1.AddPatternOnly("(set (reg:DF 40 $f8) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b1.AddPatternOnly("(set (pc) (label_ref L3))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    b2.AddPatternOnly(
+        same_spill_slot ? "(set (reg:DF 40 $f8) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))"
+                        : "(set (reg:DF 40 $f8) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    auto& b3 = cfg.rpo_blocks[3];
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 40 $f8) (reg:DF 44 $f12))) "
+        "(expr_list:REG_DEAD (reg:DF 40 $f8) (nil))");
+    b3.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    for (const auto& [regno, off] : saved_fprs) {
+      b3.AddPatternOnly(absl::StrCat("(set (reg:DF ", regno,
+                                     ") (mem:DF (plus:SI (reg:SI 29 sp) (const_int ", off, "))))"));
+    }
+    b3.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))))");
+    b3.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 128)))");
+    b3.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b3.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_prof, /*strip_jump2_consumed_deaths=*/false);
+    return std::tuple<std::string, std::string, std::string>(cfg.rpo_blocks[1].instructions[0],
+                                                             cfg.rpo_blocks[2].instructions[0],
+                                                             cfg.rpo_blocks[3].instructions[0]);
+  };
+
+  {
+    const auto [b1_ld, b2_ld, b3_use] = run_diamond_case(/*same_spill_slot=*/true);
+    EXPECT_EQ(b1_ld.find("REG_DEAD"), std::string::npos) << b1_ld;
+    EXPECT_EQ(b2_ld.find("REG_DEAD"), std::string::npos) << b2_ld;
+    EXPECT_NE(b3_use.find("REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24)))"),
+              std::string::npos)
+        << b3_use;
+  }
+  {
+    const auto [b1_ld, b2_ld, b3_use] = run_diamond_case(/*same_spill_slot=*/false);
+    EXPECT_NE(b1_ld.find("REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24)))"),
+              std::string::npos)
+        << b1_ld;
+    EXPECT_NE(b2_ld.find("REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32)))"),
+              std::string::npos)
+        << b2_ld;
+    EXPECT_EQ(b3_use.find("REG_DEAD (mem:DF"), std::string::npos) << b3_use;
+  }
 }
 
 TEST(SchedStage0AttributionTest,
@@ -14653,17 +14754,21 @@ TEST(SchedStage0AttributionTest, SynthesizeStage0CrossBlockConstDoubleRegEquivPo
 }
 
 TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositiveAndNegative) {
-  // Mirrors `reload1.c:702, 2229, 4758-4766` + `sched.c:3764`: in entry block
-  // `B0` (`block_idx == 0`), when two independent FP output-reload producers
-  // `j < i` use spill FPRs `r1 ($f14) > r2 ($f10)` (with `j` hoisted ahead of
-  // `i` by `sched2`) and `i` carries a pure-reader `(REG_DEAD (reg:SI 4 a0))`
-  // while `j` also reads `$a0`, `ApplyStage2PureReaderChoices` transfers
-  // `(REG_DEAD a0)` from `i` to `j` on `alt = 0` (positive). In a non-entry
-  // block (`block_idx == 1`), the entry-block round-robin repair does not fire
-  // (negative).
+  // Mirrors `reload1.c:702, 2229, 4758-4766` + `config/mips/mips.h:1186-1193` +
+  // `sched.c:3764`: when two independent first-use FP output-reload producers
+  // `j < i` use spill FPRs `r1 ($f14) > r2 ($f10)` (neither touched earlier in
+  // the function, with `j` hoisted ahead of `i` by `sched2`) and `i` carries a
+  // pure-reader `(REG_DEAD r)` for an allocatable GPR or FPR also read by `j`,
+  // `ApplyStage2PureReaderChoices` transfers `(REG_DEAD r)` from `i` to `j` on
+  // `alt = 0`:
+  // - Positive 1 (`B0`, GPR `$a0`): transfers `(REG_DEAD (reg:SI 4 a0))`.
+  // - Positive 2 (`B1` with no prior FPR use in `B0`, FPR `$f18`): transfers
+  //   `(REG_DEAD (reg:DF 50 $f18))`.
+  // - Negative (`B1` where prior block `B0` already touched `$f10`): prior-block
+  //   FPR use blocks first-use repair, so `(REG_DEAD (reg:SI 4 a0))` stays on `i`.
   const CompilationProfile o2_prof{.optimize_level = 2,
                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
-  auto run_case = [&](bool in_entry_block) {
+  auto run_case = [&](bool in_entry_block, bool b0_touches_f10, bool transfer_fpr_dead) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kSched2;
     cfg.sideband.is_leaf_function = true;
@@ -14675,10 +14780,14 @@ TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositi
       auto& b0 = cfg.rpo_blocks[0];
       b0.id = 0;
       b0.successors = {1};
-      b0.AddPatternOnly("(set (reg:SI 8 t0) (const_int 1))");
+      b0.AddPatternOnly(b0_touches_f10 ? "(set (reg:SF 42 $f10) (reg:SF 44 $f12))"
+                                       : "(set (reg:SI 8 t0) (const_int 1))");
       b0.SyncRtlInsnsFromInstructions();
     }
 
+    const std::string dead_note_str = transfer_fpr_dead
+                                          ? "(expr_list:REG_DEAD (reg:DF 50 $f18) (nil))"
+                                          : "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))";
     auto& bt = cfg.rpo_blocks[target_b];
     bt.id = static_cast<int>(target_b);
     bt.has_label = !in_entry_block;
@@ -14687,24 +14796,35 @@ TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositi
     }
     bt.successors = {exit_b};
     // Build the canonical pre-`sched2` order (`i` using `$f10` before `j` using
-    // `$f14` with `(REG_DEAD a0)` on `j`), schedule `bt` with `Phase::kSched2`
-    // so `j` (`div:DF` high latency) is hoisted ahead of `i` (`plus:SF`), and
-    // then move `(REG_DEAD a0)` onto `i` to mirror Stage 0's reverse liveness.
-    bt.AddPatternOnly("(set (reg:SF 42 $f10) (plus:SF (reg:SF 44 $f12) (mem:SF (reg:SI 4 a0))))");
-    bt.AddPatternOnly("(set (reg:SF 18 s2) (reg:SF 42 $f10))");
-    bt.AddPatternOnly(
-        "(set (reg:DF 46 $f14) "
-        "(div:DF (reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 8))))) "
-        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
-    bt.AddPatternOnly("(set (reg:DF 16 s0) (reg:DF 46 $f14))");
-    bt.AddPatternOnly("(set (reg:SI 19 s3) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))");
+    // `$f14` with `REG_DEAD` on `j`), schedule `bt` with `Phase::kSched2` so
+    // `j` (`div:DF` high latency) is hoisted ahead of `i` (`plus`), and then
+    // move `REG_DEAD` onto `i` to mirror Stage 0's reverse liveness.
+    if (transfer_fpr_dead) {
+      bt.AddPatternOnly("(set (reg:DF 42 $f10) (plus:DF (reg:DF 50 $f18) (mem:DF (reg:SI 4 a0))))");
+      bt.AddPatternOnly("(set (reg:DF 18 s2) (reg:DF 42 $f10))");
+      bt.AddPatternOnly(
+          absl::StrCat("(set (reg:DF 46 $f14) "
+                       "(div:DF (reg:DF 50 $f18) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 8))))) ",
+                       dead_note_str));
+      bt.AddPatternOnly("(set (reg:DF 16 s0) (reg:DF 46 $f14))");
+      bt.AddPatternOnly("(set (reg:SI 20 s4) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))");
+    } else {
+      bt.AddPatternOnly("(set (reg:SF 42 $f10) (plus:SF (reg:SF 44 $f12) (mem:SF (reg:SI 4 a0))))");
+      bt.AddPatternOnly("(set (reg:SF 18 s2) (reg:SF 42 $f10))");
+      bt.AddPatternOnly(
+          absl::StrCat("(set (reg:DF 46 $f14) "
+                       "(div:DF (reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 8))))) ",
+                       dead_note_str));
+      bt.AddPatternOnly("(set (reg:DF 16 s0) (reg:DF 46 $f14))");
+      bt.AddPatternOnly("(set (reg:SI 20 s4) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))");
+    }
     bt.SyncRtlInsnsFromInstructions();
 
     auto& be = cfg.rpo_blocks[exit_b];
     be.id = static_cast<int>(exit_b);
     be.has_label = true;
     be.predecessors = {target_b};
-    be.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 19 s3) (reg:SI 18 s2)))");
+    be.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 20 s4) (reg:SI 18 s2)))");
     be.AddPatternOnly("(use (reg/i:SI 2 v0))");
     be.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
     be.SyncRtlInsnsFromInstructions();
@@ -14714,26 +14834,28 @@ TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositi
     const ParsedSchedRegion pre_reg = ParseBlockForSchedModel(bt, target_b, Phase::kSched2);
     EXPECT_TRUE(pre_reg.valid);
     const DepGraph g = Analyze(pre_reg.sched_block, facts, mm, Phase::kSched2);
-    const absl::btree_set<int> live_end = {18, 19, 29, 31};
+    const absl::btree_set<int> live_end = {18, 20, 29, 31};
     const ScheduleResult s2 = Schedule(pre_reg.sched_block, g, facts, mm, Phase::kSched2, live_end);
     EXPECT_EQ(s2.order.size(), bt.instructions.size());
     std::vector<std::string> sched_insns;
     sched_insns.reserve(s2.order.size());
     size_t j_idx = std::string::npos;
     size_t i_idx = std::string::npos;
+    const std::string space_note = absl::StrCat(" ", dead_note_str);
     for (size_t pos = 0; pos < s2.order.size(); ++pos) {
       std::string s = bt.instructions[static_cast<size_t>(s2.order[pos])];
       if (s.find("(reg:DF 46 $f14)") != std::string::npos &&
           s.find("div:DF") != std::string::npos) {
-        const size_t note_pos = s.find(" (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+        const size_t note_pos = s.find(space_note);
         EXPECT_NE(note_pos, std::string::npos) << s;
         if (note_pos != std::string::npos) {
           s.erase(note_pos);
         }
         j_idx = pos;
-      } else if (s.find("(reg:SF 42 $f10)") != std::string::npos &&
-                 s.find("plus:SF") != std::string::npos) {
-        s += " (expr_list:REG_DEAD (reg:SI 4 a0) (nil))";
+      } else if ((s.find("(reg:SF 42 $f10)") != std::string::npos ||
+                  s.find("(reg:DF 42 $f10)") != std::string::npos) &&
+                 s.find("plus:") != std::string::npos) {
+        s += space_note;
         i_idx = pos;
       }
       sched_insns.push_back(std::move(s));
@@ -14747,16 +14869,26 @@ TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositi
                           cfg.rpo_blocks[target_b].instructions[i_idx]);
   };
 
-  // Positive: in entry block `B0`, `(REG_DEAD (reg:SI 4 a0))` transfers from
-  // `i` (`$f10`) to `j` (`$f14`).
+  // Positive 1: in entry block `B0`, GPR `(REG_DEAD (reg:SI 4 a0))` transfers
+  // from `i` (`$f10`) to `j` (`$f14`).
   {
-    const auto [j_str, i_str] = run_case(/*in_entry_block=*/true);
+    const auto [j_str, i_str] =
+        run_case(/*in_entry_block=*/true, /*b0_touches_f10=*/false, /*transfer_fpr_dead=*/false);
     EXPECT_NE(j_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << j_str;
     EXPECT_EQ(i_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << i_str;
   }
-  // Negative: in non-entry block `B1`, `(REG_DEAD (reg:SI 4 a0))` stays on `i`.
+  // Positive 2: in non-entry block `B1` where no prior block touched `$f10` or
+  // `$f14`, allocatable FPR `(REG_DEAD (reg:DF 50 $f18))` transfers from `i` to `j`.
   {
-    const auto [j_str, i_str] = run_case(/*in_entry_block=*/false);
+    const auto [j_str, i_str] =
+        run_case(/*in_entry_block=*/false, /*b0_touches_f10=*/false, /*transfer_fpr_dead=*/true);
+    EXPECT_NE(j_str.find("REG_DEAD (reg:DF 50 $f18)"), std::string::npos) << j_str;
+    EXPECT_EQ(i_str.find("REG_DEAD (reg:DF 50 $f18)"), std::string::npos) << i_str;
+  }
+  // Negative: when prior block `B0` already touched `$f10`, `(REG_DEAD a0)` stays on `i`.
+  {
+    const auto [j_str, i_str] =
+        run_case(/*in_entry_block=*/false, /*b0_touches_f10=*/true, /*transfer_fpr_dead=*/false);
     EXPECT_EQ(j_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << j_str;
     EXPECT_NE(i_str.find("REG_DEAD (reg:SI 4 a0)"), std::string::npos) << i_str;
   }

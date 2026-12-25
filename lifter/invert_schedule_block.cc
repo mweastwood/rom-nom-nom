@@ -2432,7 +2432,8 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
         if (cfg_proven_fp_spill_regs.contains(r) && !use_pinned_regs.contains(r)) {
           const bool is_proven_in_reload =
               (src.IsHardReg() && src.mode == dst.mode &&
-               ((src.RegNo() >= 16 && src.RegNo() <= 23) || src.RegNo() == kMipsFpRegno)) ||
+               ((src.RegNo() >= 16 && src.RegNo() <= 23) ||
+                (src.RegNo() == kMipsFpRegno && !cfg.sideband.frame_pointer_needed))) ||
               (ExtractStackBaseDispMem(src, &base, &off, &sz) && base == expected_base_fp &&
                ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64).has_value());
           if (is_proven_in_reload) {
@@ -2697,22 +2698,28 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
         }
         const bool has_md_scratch_wrap =
             HasSpilledMdScratchClobber(insns[idx].parsed.pattern, has_spilled_hi, has_spilled_lo);
-        // `reload1.c:4757-4870, 5186-5258, 5411`: a pure reader OR an
-        // inherited read-modify-write reload (reading a spill reg already live
-        // from an earlier reload group with no preceding `in_reload`, even with
-        // a matching output reload) inherits via `reg_last_reload_reg[]`
-        // without calling `allocate_reload_reg`, so `last_spill_reg` does not
-        // advance.
+        // `reload.c:1490-1560` + `reload1.c:3938, 4757-4870, 5186-5258, 5411`:
+        // a pure reader OR an inherited read-modify-write reload (reading a
+        // spill reg already live from an earlier reload group with no preceding
+        // `in_reload`, even with a matching output reload) inherits via
+        // `reg_last_reload_reg[]` without calling `allocate_reload_reg`, so
+        // `last_spill_reg` does not advance.
         const bool is_pure_reader =
             (cur == idx + 1 && SetsAreDisjoint(insns[idx].write_regs, t_regs));
         const bool is_inherited_rmw_reload =
-            (is_fp_bank && t_regs.size() == 1 && insns[idx].read_regs.contains(*t_regs.begin()) &&
+            (t_regs.size() == 1 && insns[idx].read_regs.contains(*t_regs.begin()) &&
              live_spill_regs.contains(*t_regs.begin()) &&
              !dangling_in_reload_regs.contains(*t_regs.begin()));
         if (is_pure_reader || is_inherited_rmw_reload) {
           if (has_md_scratch_wrap) {
             groups.push_back(ReloadGroup{
                 .start = idx, .end = cur, .fpr = -2, .first_in_fpr = -1, .last_out_fpr = r_hi});
+          }
+          if (cur == idx + 1 && !SetsAreDisjoint(insns[idx].write_regs, t_regs)) {
+            // Mirrors `reload1.c:3938` (`forget_old_reloads_1`): an inherited
+            // RMW writing `*t_regs.begin()` without a matching output spill
+            // store invalidates the cached reload register.
+            live_spill_regs.erase(*t_regs.begin());
           }
           idx = cur;
           continue;
@@ -8718,16 +8725,13 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
           kind == SplitInputReloadKind::kCrossBankMtc1 ||
           kind == SplitInputReloadKind::kInheritedSpillCopy ||
           kind == SplitInputReloadKind::kConstDouble) {
-        // Mirrors `reload1.c:5276-5356, 5641-6130`: accept either a single
-        // dying consumer or an inherited read-only chain ending at `last_u`
-        // without `(REG_DEAD rel_r)` (or, for `kCrossBankMtc1` /
-        // `kIncomingArg`, a single overwriting consumer without
-        // `(REG_DEAD rel_r)`).
+        // Mirrors `reload.c:1490-1560` + `reload1.c:5276-5356, 5641-6130`:
+        // accept either a single dying consumer, an inherited read-only chain
+        // ending at `last_u` without `(REG_DEAD rel_r)`, or a single
+        // overwriting `combine_reloads` consumer without `(REG_DEAD rel_r)`.
         int last_u = -1;
         if (!SetsAreDisjoint(info.writes[static_cast<size_t>(cons)], rel_words)) {
-          if ((kind == SplitInputReloadKind::kCrossBankMtc1 ||
-               kind == SplitInputReloadKind::kIncomingArg) &&
-              !insn_has_reg_dead_overlapping(cur_seq[static_cast<size_t>(cons)], rel_r, rel_mode)) {
+          if (!insn_has_reg_dead_overlapping(cur_seq[static_cast<size_t>(cons)], rel_r, rel_mode)) {
             last_u = cons;
           }
         } else {

@@ -4966,14 +4966,18 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
       .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"},
   };
 
-  auto run_case = [&](const std::string& b1_tail, bool b1_falls_through) {
+  auto run_case = [&](const std::string& b1_tail, bool b1_falls_through,
+                      const std::string& b1_slot_insn =
+                          "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                      const std::string& b3_consumer =
+                          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))") {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kDbr;
     cfg.sideband.is_leaf_function = true;
     cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
     cfg.sideband.basic_block_live_at_start[1] = {4, 5, 6, 7, 29, 31};
     cfg.sideband.basic_block_live_at_start[2] = {4, 5, 6, 7, 29, 31};
-    cfg.sideband.basic_block_live_at_start[3] = {8, 9, 29, 31};
+    cfg.sideband.basic_block_live_at_start[3] = {8, 9, 34, 29, 31};
     cfg.sideband.basic_block_live_at_start[4] = {4, 5, 6, 7, 29, 31};
 
     RtlBasicBlock b0 = MakeBlock(
@@ -4986,8 +4990,8 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
         MakeBlock(1, false,
                   {
                       "(set (reg:SI 9 t1) (const_int 305419896))",
-                      "(sequence [(jump_insn (set (pc) (label_ref L3))) "
-                      "(insn (set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))))])",
+                      absl::StrCat("(sequence [(jump_insn (set (pc) (label_ref L3))) (insn ",
+                                   b1_slot_insn, ")])"),
                   },
                   {3});
     b1.predecessors = {0};
@@ -5009,7 +5013,7 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
 
     RtlBasicBlock b3 = MakeBlock(3, true,
                                  {
-                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))",
+                                     b3_consumer,
                                      "(use (reg/i:SI 2 v0))",
                                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
                                  },
@@ -5031,11 +5035,13 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
     return InvertFillSimpleDelaySlots(cfg, mips1_o2);
   };
 
-  auto find_b1_positions = [](const RtlBasicBlock& b1) -> std::pair<int, int> {
+  auto find_b1_positions = [](const RtlBasicBlock& b1,
+                              std::string_view slot_needle =
+                                  "(set (reg:SI 8 t0) (plus:SI") -> std::pair<int, int> {
     int slot_pos = -1;
     int li_pos = -1;
     for (size_t i = 0; i < b1.instructions.size(); ++i) {
-      if (b1.instructions[i].find("(set (reg:SI 8 t0) (plus:SI") != std::string::npos) {
+      if (b1.instructions[i].find(slot_needle) != std::string::npos) {
         slot_pos = static_cast<int>(i);
       }
       if (b1.instructions[i].find("(set (reg:SI 9 t1) (const_int 305419896))") !=
@@ -5047,7 +5053,7 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
   };
 
   // Positive 1 (exact matching tail): hoists `(set $t0 (plus $a0 $a1))` ahead
-  // of `(set $t1 7)` so it does not expose a cross-jumpable tail before `j L3`.
+  // of `(set $t1 305419896)` so it does not expose a cross-jumpable tail before `j L3`.
   {
     const RtlControlFlowGraph pos =
         run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
@@ -5057,19 +5063,32 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
     ASSERT_GE(li_pos, 0) << pos.FormatSummary();
     EXPECT_LT(slot_pos, li_pos) << pos.FormatSummary();
   }
-  // Positive 2 (commutative `plus:SI` + flag-insensitive matching in
-  // `PatternsEqualForCrossJump`): still hoists `(set $t0 (plus $a0 $a1))` ahead of `(set $t1 7)`.
+  // Positive 2 (commutative `plus:SI` + flag-insensitive + subreg-0 matching in
+  // `PatternsEqualForCrossJump`): still hoists `(set $t0 (plus $a0 $a1))` ahead of `$t1`.
   {
     const RtlControlFlowGraph pos_comm =
-        run_case("(set (reg/v:SI 8 t0) (plus:SI (reg:SI 5 a1) (reg:SI 4 a0)))",
+        run_case("(set (subreg:SI (reg/v:DI 8) 0) (plus:SI (reg:SI 5 a1) (reg:SI 4 a0)))",
                  /*b1_falls_through=*/true);
     const auto [slot_pos, li_pos] = find_b1_positions(pos_comm.rpo_blocks[1]);
     ASSERT_GE(slot_pos, 0) << pos_comm.FormatSummary();
     ASSERT_GE(li_pos, 0) << pos_comm.FormatSummary();
     EXPECT_LT(slot_pos, li_pos) << pos_comm.FormatSummary();
   }
+  // Positive 3 (`(const_double:SF (cc0) 0 0)` matches itself without failing on
+  // `CONST_DOUBLE_MEM`'s `(cc0)` per `jump.c:3906` + `varasm.c:2000-2003, 2065`):
+  // hoists `(set $f2 (const_double:SF (cc0) 0 0))` ahead of `$t1`.
+  {
+    const std::string cd_insn = "(set (reg:SF 34 $f2) (const_double:SF (cc0) 0 0))";
+    const RtlControlFlowGraph pos_cd =
+        run_case(cd_insn, /*b1_falls_through=*/true, cd_insn,
+                 "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 34 $f2) (reg:SF 34 $f2)))");
+    const auto [slot_pos, li_pos] = find_b1_positions(pos_cd.rpo_blocks[1], "const_double:SF");
+    ASSERT_GE(slot_pos, 0) << pos_cd.FormatSummary();
+    ASSERT_GE(li_pos, 0) << pos_cd.FormatSummary();
+    EXPECT_LT(slot_pos, li_pos) << pos_cd.FormatSummary();
+  }
   // Negative 1 (non-matching tail in fallthrough predecessor `B2`): delay slot
-  // remains immediately before `j L3` (after `(set $t1 7)`).
+  // remains immediately before `j L3` (after `(set $t1 305419896)`).
   {
     const RtlControlFlowGraph neg_diff =
         run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 7 a3)))",
@@ -5080,7 +5099,7 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
     EXPECT_GT(slot_pos, li_pos) << neg_diff.FormatSummary();
   }
   // Negative 2 (`B2` ends with `(return)` and does not fall through to `B3`):
-  // delay slot remains immediately before `j L3` (after `(set $t1 7)`).
+  // delay slot remains immediately before `j L3` (after `(set $t1 305419896)`).
   {
     const RtlControlFlowGraph neg_nofall =
         run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
@@ -5089,6 +5108,17 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
     ASSERT_GE(slot_pos, 0) << neg_nofall.FormatSummary();
     ASSERT_GE(li_pos, 0) << neg_nofall.FormatSummary();
     EXPECT_GT(slot_pos, li_pos) << neg_nofall.FormatSummary();
+  }
+  // Negative 3 (distinct numeric `(label_ref 3)` vs `(label_ref 4)`): must NOT
+  // falsely compare equal, so delay slot remains immediately before `j L3`.
+  {
+    const RtlControlFlowGraph neg_lref = run_case(
+        "(set (reg:SI 8 t0) (lo_sum:SI (reg:SI 4 a0) (label_ref 4)))", /*b1_falls_through=*/true,
+        "(set (reg:SI 8 t0) (lo_sum:SI (reg:SI 4 a0) (label_ref 3)))");
+    const auto [slot_pos, li_pos] = find_b1_positions(neg_lref.rpo_blocks[1], "lo_sum:SI");
+    ASSERT_GE(slot_pos, 0) << neg_lref.FormatSummary();
+    ASSERT_GE(li_pos, 0) << neg_lref.FormatSummary();
+    EXPECT_GT(slot_pos, li_pos) << neg_lref.FormatSummary();
   }
 }
 

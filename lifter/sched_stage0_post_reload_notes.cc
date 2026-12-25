@@ -2290,14 +2290,48 @@ const RtlExpr& ResolveWideSpillDeadMem(
   return read_mem;
 }
 
+// Builds reverse-execution step order along CFG edge `p -> succ`, placing a
+// non-call `SEQUENCE` delay slot after its branch head (and omitting an
+// annulled branch-likely slot on the pure fallthrough edge).
+std::vector<size_t> BuildStage0EdgeReverseSteps(
+    const RtlControlFlowGraph& cfg, const std::vector<Stage0BlockParsed>& all_bp,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums, size_t p, size_t succ) {
+  const auto& psteps = all_bp[p].steps;
+  const size_t nsp = psteps.size();
+  const auto& succs = cfg.rpo_blocks[p].successors;
+  const bool pure_ft = succ == p + 1 && std::any_of(succs.begin(), succs.end(),
+                                                    [p](size_t sb) { return sb != p + 1; });
+  std::vector<size_t> order;
+  order.reserve(nsp);
+  for (size_t rev = nsp; rev > 0; --rev) {
+    const size_t s = rev - 1;
+    if (!psteps[s].in_slot && rev >= 2 && psteps[s - 1].in_slot &&
+        psteps[s - 1].insn_idx == psteps[s].insn_idx && !all_esums[p][s].is_call) {
+      const size_t slot_s = s - 1;
+      const bool annulled_slot =
+          all_bp[p].seq_slot_wraps[psteps[slot_s].insn_idx].flags.in_struct &&
+          all_bp[p].seq_head_wraps[psteps[s].insn_idx].flags.unchanging;
+      if (!(annulled_slot && pure_ft)) {
+        order.push_back(slot_s);
+      }
+      order.push_back(s);
+      --rev;
+      continue;
+    }
+    order.push_back(s);
+  }
+  return order;
+}
+
 // Mirrors `jump.c:2371-2534` (`do_cross_jump`) + `reload1.c:5641-6486`
 // (`emit_reload_insns`): returns true when `succ` is a multi-predecessor join
 // where `scr` dies within `succ` and every predecessor of `succ` defines `scr`
-// via a proven spill-slot load, indicating an input reload left behind in each
-// arm when `do_cross_jump` merged the trailing consumer into `succ`.
+// via a proven spill-slot load from the same `wide_off`, indicating an input
+// reload left behind in each arm when `do_cross_jump` merged the trailing
+// consumer into `succ`.
 bool IsCrossJumpSplitSpillReloadIntoSucc(
     const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, size_t succ, int scr,
-    RegMask scr_m, const absl::btree_set<int64_t>& proven_spill_offsets,
+    RegMask scr_m, int64_t wide_off, const absl::btree_set<int64_t>& proven_spill_offsets,
     const std::vector<Stage0BlockParsed>& all_bp,
     const std::vector<std::vector<HardRegElemSummary>>& all_esums) {
   const size_t nb = cfg.rpo_blocks.size();
@@ -2320,9 +2354,9 @@ bool IsCrossJumpSplitSpillReloadIntoSucc(
     if (p >= all_bp.size() || p >= all_esums.size()) return false;
     const auto& psteps = all_bp[p].steps;
     const auto& pesums = all_esums[p];
+    const std::vector<size_t> p_rev = BuildStage0EdgeReverseSteps(cfg, all_bp, all_esums, p, succ);
     bool found_spill_load = false;
-    for (size_t rev = psteps.size(); rev > 0; --rev) {
-      const size_t k = rev - 1;
+    for (size_t k : p_rev) {
       if (pesums[k].is_call) return false;
       if ((pesums[k].defs & scr_m) == 0) continue;
       const RtlExpr& pat = psteps[k].pn->pattern;
@@ -2330,7 +2364,7 @@ bool IsCrossJumpSplitSpillReloadIntoSucc(
       bool pext = false;
       if (pat.IsSet() && pat.SetDest().IsReg() && pat.SetDest().RegNo() == scr &&
           ExtractStage0SpillReadMem(pat.SetSrc(), &poff, &psz, &pext) != nullptr && !pext &&
-          ResolveProvenBigEndianSpillOffset(poff, psz, proven_spill_offsets, df.gp64).has_value()) {
+          ResolveProvenBigEndianSpillOffset(poff, psz, proven_spill_offsets, df.gp64) == wide_off) {
         found_spill_load = true;
       }
       break;
@@ -2427,12 +2461,13 @@ void NormalizeStage0SpillAndCallerSaveNotes(
         if (rblk.successors.empty() && rblk.addr_vec_targets.empty()) {
           const RegMask ret_m =
               (RegMask{1} << 2) | (RegMask{1} << 3) | (RegMask{1} << 32) | (RegMask{1} << 33);
-          live_into_labeled_succ_or_exit = (scr_m & ret_m) != 0;
+          live_into_labeled_succ_or_exit =
+              (df.live_at_exit & scr_m) == scr_m && (scr_m & ret_m) == scr_m;
         } else {
           ForEachStage0CfgSucc(rblk, cfg.rpo_blocks.size(), [&](size_t succ) {
             if (cfg.rpo_blocks[succ].has_label && succ < df.live_in.size() &&
                 (df.live_in[succ] & scr_m) == scr_m &&
-                !IsCrossJumpSplitSpillReloadIntoSucc(cfg, df, succ, scr, scr_m,
+                !IsCrossJumpSplitSpillReloadIntoSucc(cfg, df, succ, scr, scr_m, off,
                                                      proven_spill_offsets, all_bp, all_esums)) {
               live_into_labeled_succ_or_exit = true;
             }
@@ -3214,34 +3249,8 @@ void NormalizeCrossBlockMultiPredSpillLoadDeadNotes(
     });
   }
 
-  // Build reverse-execution step order along edge `p -> succ`, placing a
-  // non-call `SEQUENCE` delay slot after its branch head (and omitting an
-  // annulled branch-likely slot on the pure fallthrough edge).
   auto build_edge_reverse_steps = [&](size_t p, size_t succ) -> std::vector<size_t> {
-    const auto& psteps = bp[p].steps;
-    const size_t nsp = psteps.size();
-    const auto& succs = cfg.rpo_blocks[p].successors;
-    const bool pure_ft = succ == p + 1 && std::any_of(succs.begin(), succs.end(),
-                                                      [p](size_t sb) { return sb != p + 1; });
-    std::vector<size_t> order;
-    order.reserve(nsp);
-    for (size_t rev = nsp; rev > 0; --rev) {
-      const size_t s = rev - 1;
-      if (!psteps[s].in_slot && rev >= 2 && psteps[s - 1].in_slot &&
-          psteps[s - 1].insn_idx == psteps[s].insn_idx && !all_esums[p][s].is_call) {
-        const size_t slot_s = s - 1;
-        const bool annulled_slot = bp[p].seq_slot_wraps[psteps[slot_s].insn_idx].flags.in_struct &&
-                                   bp[p].seq_head_wraps[psteps[s].insn_idx].flags.unchanging;
-        if (!(annulled_slot && pure_ft)) {
-          order.push_back(slot_s);
-        }
-        order.push_back(s);
-        --rev;
-        continue;
-      }
-      order.push_back(s);
-    }
-    return order;
+    return BuildStage0EdgeReverseSteps(cfg, bp, all_esums, p, succ);
   };
 
   struct PredSpillCand {
