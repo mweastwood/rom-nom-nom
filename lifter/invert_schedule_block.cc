@@ -2765,18 +2765,21 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
   return any_modified;
 }
 
-// Mirrors `reload1.c:2229, 3716-3721, 4757-4868` (`reload_as_needed`,
-// `compare_spill_regs`, `allocate_reload_reg`): at block 0 entry
-// (`last_spill_reg = -1`), GCC allocates GPR reload spill registers circularly
-// across the sorted function-wide `spill_regs[]` list, respecting
-// `HARD_REGNO_MODE_OK` alignment and consecutive multi-word (`DImode`) spans.
-// When `n_spills >= 3` and `sched2` reorders independent block-0 spill groups
-// out of exact round-robin order, restore the unique round-robin order verified
-// against exact `kSched2` replay.
+// Mirrors `reload1.c:702, 2229, 2271, 3716-3721, 3773-3778, 4757-4868`
+// (`reload`, `new_spill_reg`, `compare_spill_regs`, `reload_as_needed`,
+// `allocate_reload_reg`): at block 0 entry (`last_spill_reg = -1`), GCC
+// allocates GPR reload spill registers circularly across the sorted
+// function-wide `spill_regs[]` list (ordered `GPR < FPR < MD`,
+// `config/mips/mips.h:1217-1238`), respecting `HARD_REGNO_MODE_OK` alignment
+// and consecutive multi-word (`DImode`) spans. When `n_spills >= 2` and
+// `sched2` reorders independent block-0 spill groups out of exact round-robin
+// order (before any call/jump or intervening FP/MD spill wrap-around), restore
+// the unique round-robin order verified against exact `kSched2` replay.
 template <typename VerifyFn>
 bool RestoreEntryBlockMultiRegGprRoundRobinOrder(
     const RtlControlFlowGraph& cfg, bool gp64, bool fp64,
-    const absl::btree_set<int64_t>& proven_spill_offsets, const absl::btree_set<int>& use_pinned,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const absl::btree_set<int>& cfg_proven_fp_spill_regs, const absl::btree_set<int>& use_pinned,
     const sched_model::RegFacts& facts_s2, const sched_model::MachineModel& mm,
     const VerifyFn& verify_cand, std::vector<ParsedBlockInsn>* insns_ptr) {
   auto& insns = *insns_ptr;
@@ -2786,19 +2789,34 @@ bool RestoreEntryBlockMultiRegGprRoundRobinOrder(
   const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
   const B0PrologueGprSaves b0_prol =
       ScanB0PrologueGprSaves(cfg, /*b=*/0, insns, proven_spill_offsets, gp64, fp64);
-  absl::btree_set<int> func_live_boundary = b0_prol.saved_regs;
-  func_live_boundary.insert(use_pinned.begin(), use_pinned.end());
-  for (size_t bk = 1; bk < cfg.rpo_blocks.size(); ++bk) {
+  auto add_block_live_start = [&](size_t bk, absl::btree_set<int>* dst) {
     if (const auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(bk));
         it != cfg.sideband.basic_block_live_at_start.end()) {
-      func_live_boundary.insert(it->second.begin(), it->second.end());
+      dst->insert(it->second.begin(), it->second.end());
     }
+  };
+  absl::btree_set<int> b0_live_out;
+  for (size_t succ : cfg.rpo_blocks[0].successors) add_block_live_start(succ, &b0_live_out);
+  for (size_t succ : cfg.rpo_blocks[0].addr_vec_targets) add_block_live_start(succ, &b0_live_out);
+  if (cfg.rpo_blocks[0].successors.empty() && cfg.rpo_blocks[0].addr_vec_targets.empty()) {
+    b0_live_out.insert(2);
+    b0_live_out.insert(3);
+  }
+  // Do NOT seed `func_live_boundary` with `b0_prol.saved_regs`: callee-saved
+  // GPRs chosen as reload spill regs (`reload1.c:2271`) are saved in B0's
+  // prologue and therefore excluded from B0's live-in by
+  // `CollectBlockLiveBoundary`.
+  absl::btree_set<int> func_live_boundary;
+  func_live_boundary.insert(use_pinned.begin(), use_pinned.end());
+  for (size_t bk = 1; bk < cfg.rpo_blocks.size(); ++bk) {
+    add_block_live_start(bk, &func_live_boundary);
   }
   const absl::btree_set<int> b0_live_boundary =
       CollectBlockLiveBoundary(cfg, /*b=*/0, b0_prol.saved_regs, 2, 3);
   func_live_boundary.insert(b0_live_boundary.begin(), b0_live_boundary.end());
 
   absl::btree_set<int> spill_words;
+  absl::btree_set<int> fp_spill_words = cfg_proven_fp_spill_regs;
   for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
     std::vector<ParsedBlockInsn> b_insns;
     b_insns.reserve(blk.instructions.size());
@@ -2821,7 +2839,11 @@ bool RestoreEntryBlockMultiRegGprRoundRobinOrder(
       const int r = pat.SetDest().RegNo();
       const bool valid_gpr =
           (r >= 2 && r <= 25) || (r == kMipsFpRegno && !cfg.sideband.frame_pointer_needed);
-      if (!valid_gpr || pat.SetSrc().flags.in_struct || pat.SetSrc().flags.unchanging) continue;
+      const bool valid_fpr = (r >= kMipsFirstFpr && r <= kMipsLastFpr);
+      if ((!valid_gpr && !valid_fpr) || pat.SetSrc().flags.in_struct ||
+          pat.SetSrc().flags.unchanging) {
+        continue;
+      }
       int base = -1;
       int64_t off = 0, sz = 0;
       if (!ExtractStackBaseDispMem(pat.SetSrc(), &base, &off, &sz) || base != expected_base ||
@@ -2831,6 +2853,10 @@ bool RestoreEntryBlockMultiRegGprRoundRobinOrder(
       absl::btree_set<int> words;
       InsertRegSpan(r, pat.SetDest().mode, gp64, fp64, &words);
       if (!SetsAreDisjoint(words, func_live_boundary)) continue;
+      if (valid_fpr) {
+        fp_spill_words.insert(words.begin(), words.end());
+        continue;
+      }
       // Exclude call-argument loads (no non-call reader before call/jump/redef)
       // and `find_dummy_reload` loads (overwritten without spill writeback).
       bool non_dummy_consumer = false;
@@ -2871,9 +2897,12 @@ bool RestoreEntryBlockMultiRegGprRoundRobinOrder(
       }
     }
   }
-  if (spill_words.size() < 3) {
+  if (spill_words.size() < 2) {
     return false;
   }
+  bool has_spilled_hi = false;
+  bool has_spilled_lo = false;
+  DetectSpilledMdRegs(cfg, /*b=*/0, insns, &has_spilled_hi, &has_spilled_lo);
   const std::vector<int> sorted_spills(spill_words.begin(), spill_words.end());
   const int n_spills = static_cast<int>(sorted_spills.size());
   auto expected_next = [&](int last_idx, int nw, const absl::btree_set<int>& busy_regs) -> int {
@@ -2912,6 +2941,22 @@ bool RestoreEntryBlockMultiRegGprRoundRobinOrder(
     while (idx < insns.size()) {
       const RtlExpr& pat = insns[idx].parsed.pattern;
       if (ContainsCallInExpr(pat) || IsJumpOrReturnExpr(pat)) break;
+      // Mirrors `reload1.c:3716-3721, 3775, 4757-4768, 4860` and
+      // `config/mips/mips.h:1217-1238`: `spill_regs[]` is one sorted array
+      // (`GPR < FPR < MD`), so an intervening FP (`32..63`) or `HI`/`LO`
+      // (`64..65`) spill reload sets `last_spill_reg >= n_gpr_spills` and
+      // wraps the next GPR reload back to `sorted_spills[0]`. Stop the B0
+      // entry-prefix scan so post-wrap GPR groups are never misordered.
+      const bool is_md_spill_reload =
+          IsReloadMdOutputMove(insns[idx].parsed) ||
+          HasSpilledMdScratchClobber(pat, has_spilled_hi, has_spilled_lo);
+      const bool is_fp_spill_reload =
+          !SetsAreDisjoint(insns[idx].write_regs, fp_spill_words) ||
+          (pat.IsSet() && pat.children.size() == 2 && pat.SetSrc().IsHardReg() &&
+           !pat.SetSrc().flags.integrated && pat.SetSrc().RegNo() >= kMipsFirstFpr &&
+           pat.SetSrc().RegNo() <= kMipsLastFpr && is_proven_spill_mem(pat.SetDest()) &&
+           !HasRegDeadNoteFor(insns[idx], pat.SetSrc().RegNo()));
+      if (is_md_spill_reload || is_fp_spill_reload) break;
       const bool touches_spill = !SetsAreDisjoint(insns[idx].read_regs, spill_words) ||
                                  !SetsAreDisjoint(insns[idx].write_regs, spill_words);
       if (!touches_spill) {
@@ -2952,11 +2997,12 @@ bool RestoreEntryBlockMultiRegGprRoundRobinOrder(
     }
     if (groups.size() < 2) break;
     const std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
-    // Compute intra-block live-before sets so `expected_next` skips spill
-    // registers currently holding a live value at `groups[gi].start`
-    // (`reload1.c:4757-4868`, `choose_reload_regs`).
+    // Compute intra-block live-before sets from `b0_live_out` (NOT
+    // `b0_live_boundary`, which includes `live_in[0]`) so `expected_next`
+    // skips spill registers currently holding a live value at
+    // `groups[gi].start` (`reload1.c:4757-4868`, `choose_reload_regs`).
     std::vector<absl::btree_set<int>> live_before(insns.size());
-    absl::btree_set<int> cur_live = b0_live_boundary;
+    absl::btree_set<int> cur_live = b0_live_out;
     for (size_t k = insns.size(); k > 0; --k) {
       const size_t i = k - 1;
       for (int w : insns[i].write_regs) cur_live.erase(w);
@@ -11921,16 +11967,23 @@ void RestoreNestedUnpairedRegLibcallRetvals(RtlControlFlowGraph* out,
     }
   }
   std::vector<bool> later_block_has_call(num_blocks, false);
+  std::vector<bool> later_block_has_retval(num_blocks, false);
   bool seen_later_call = false;
+  bool seen_later_retval = false;
   for (size_t rev = num_blocks; rev > 0; --rev) {
     const size_t b = rev - 1;
     later_block_has_call[b] = seen_later_call;
+    later_block_has_retval[b] = seen_later_retval;
     if (block_has_call[b]) seen_later_call = true;
+    if (block_has_retval[b]) seen_later_retval = true;
   }
 
   const sched_model::RegFacts empty_facts;
   for (size_t b = 0; b < num_blocks; ++b) {
-    if (!block_has_call[b] && !block_has_retval[b] && !later_block_has_call[b]) continue;
+    if (!block_has_call[b] && !block_has_retval[b] && !later_block_has_call[b] &&
+        !later_block_has_retval[b]) {
+      continue;
+    }
     RtlBasicBlock& blk = out->rpo_blocks[b];
     const sched_model::ParsedSchedRegion region =
         sched_model::ParseBlockForSchedModel(blk, b, sched_model::Phase::kSched2);
@@ -11986,8 +12039,9 @@ void RestoreNestedUnpairedRegLibcallRetvals(RtlControlFlowGraph* out,
     }
 
     // Keep insertions whose corresponding unpaired `REG_LIBCALL` clobber is
-    // nested inside a paired `(lc_i, rv_i)` OR followed by any `CALL_INSN`
-    // later in block `b` or in any subsequent block.
+    // nested inside a paired `(lc_i, rv_i)` OR followed by any `CALL_INSN`,
+    // any unmatched intra-block `REG_RETVAL`, or any subsequent-block
+    // `REG_RETVAL` (`gcc_context.cc:3427-3450`).
     std::vector<std::pair<size_t, std::string>> insertions;
     int last_orig = -1;
     for (size_t ei = 0; ei < expanded.size(); ++ei) {
@@ -12012,8 +12066,27 @@ void RestoreNestedUnpairedRegLibcallRetvals(RtlControlFlowGraph* out,
         }
       }
       if (lc_orig < 0) continue;
-      bool needs_close =
-          later_block_has_call[b] || later_in_block_has_call[static_cast<size_t>(last_orig)];
+      bool has_later_unmatched_in_block_retval = false;
+      int local_open = 0;
+      for (size_t k = static_cast<size_t>(last_orig) + 1; k < sn; ++k) {
+        for (const RtlRegNote& rn : region.sched_block[k].pn.reg_notes) {
+          if (rn.list_op != RtlOp::kInsnList) continue;
+          if (rn.kind == RtlMachineMode::kRegLibcall) {
+            ++local_open;
+          } else if (rn.kind == RtlMachineMode::kRegRetval) {
+            if (local_open > 0) {
+              --local_open;
+            } else {
+              has_later_unmatched_in_block_retval = true;
+              break;
+            }
+          }
+        }
+        if (has_later_unmatched_in_block_retval) break;
+      }
+      bool needs_close = later_block_has_call[b] || later_block_has_retval[b] ||
+                         later_in_block_has_call[static_cast<size_t>(last_orig)] ||
+                         has_later_unmatched_in_block_retval;
       for (const auto& [pi, pj] : paired_ranges) {
         if (static_cast<size_t>(lc_orig) > pi && static_cast<size_t>(last_orig) < pj) {
           needs_close = true;
@@ -12461,8 +12534,20 @@ bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg,
     }
     return true;
   };
-  auto extract_input_reload = [&](size_t idx, int64_t* out_key, int* out_reg,
-                                  RtlMachineMode* out_mode, bool* out_is_mtc1) {
+  enum class InputReloadKind {
+    kStackSpill,
+    kMtc1,
+    kConstDouble,
+    kGprConst,
+  };
+  struct InputReloadInfo {
+    InputReloadKind kind = InputReloadKind::kStackSpill;
+    int64_t key = 0;
+    int reg = -1;
+    RtlMachineMode mode = RtlMachineMode::kNone;
+    bool is_mtc1 = false;
+  };
+  auto extract_input_reload = [&](size_t idx, InputReloadInfo* out_info) {
     const RtlExpr& pat = insns[idx].parsed.pattern;
     if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated ||
         !insns[idx].parsed.reg_notes.empty()) {
@@ -12474,10 +12559,11 @@ bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg,
     if (!proven_spill_offsets.empty() && ExtractStackBaseDispMem(pat.SetSrc(), &base, &off, &sz) &&
         base == expected_base && !pat.SetSrc().flags.in_struct && !pat.SetSrc().flags.unchanging &&
         proven_spill_offsets.contains(off)) {
-      *out_key = off;
-      *out_reg = r;
-      *out_mode = pat.SetDest().mode;
-      *out_is_mtc1 = false;
+      *out_info = InputReloadInfo{.kind = InputReloadKind::kStackSpill,
+                                  .key = off,
+                                  .reg = r,
+                                  .mode = pat.SetDest().mode,
+                                  .is_mtc1 = false};
       return true;
     }
     if (r >= kMipsFirstFpr && r <= kMipsLastFpr && mm.CallUsed(r) &&
@@ -12485,31 +12571,38 @@ bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg,
         pat.SetSrc().IsHardReg() && pat.SetSrc().mode == pat.SetDest().mode &&
         ((pat.SetSrc().RegNo() >= 2 && pat.SetSrc().RegNo() <= 25) ||
          pat.SetSrc().RegNo() == kMipsFpRegno)) {
-      *out_key = -(static_cast<int64_t>(pat.SetSrc().RegNo()) + 1);
-      *out_reg = r;
-      *out_mode = pat.SetDest().mode;
-      *out_is_mtc1 = true;
+      *out_info = InputReloadInfo{.kind = InputReloadKind::kMtc1,
+                                  .key = static_cast<int64_t>(pat.SetSrc().RegNo()),
+                                  .reg = r,
+                                  .mode = pat.SetDest().mode,
+                                  .is_mtc1 = true};
       return true;
     }
     if (r >= kMipsFirstFpr && r <= kMipsLastFpr && mm.CallUsed(r) &&
         (pat.SetDest().mode == RtlMachineMode::kSf || pat.SetDest().mode == RtlMachineMode::kDf) &&
         pat.SetSrc().op == RtlOp::kConstDouble) {
-      *out_key = -10000 - static_cast<int64_t>(idx);
-      *out_reg = r;
-      *out_mode = pat.SetDest().mode;
-      *out_is_mtc1 = true;
+      *out_info = InputReloadInfo{.kind = InputReloadKind::kConstDouble,
+                                  .key = static_cast<int64_t>(idx),
+                                  .reg = r,
+                                  .mode = pat.SetDest().mode,
+                                  .is_mtc1 = true};
       return true;
     }
-    // Mirrors `reload1.c:569, 6475-6486` (`emit_reload_insns`): a note-less
-    // rematerialized constant/symbol input reload into a call-used GPR is
-    // emitted in consumer operand order alongside sibling spill-slot reloads.
-    if (r >= 2 && r <= 25 && mm.CallUsed(r) &&
+    // Mirrors `reload1.c:569, 2271, 6475-6486` (`new_spill_reg`,
+    // `emit_reload_insns`) + `config/mips/mips.h:1186-1193`: a note-less
+    // rematerialized constant/symbol input reload into any allocatable GPR
+    // (`$2..$25`, or `$30` when `!frame_pointer_needed`) is emitted in consumer
+    // operand order alongside sibling spill-slot reloads.
+    const bool allocatable_gpr =
+        (r >= 2 && r <= 25) || (r == kMipsFpRegno && !live_cfg.sideband.frame_pointer_needed);
+    if (allocatable_gpr &&
         (pat.SetSrc().IsConstInt() || pat.SetSrc().op == RtlOp::kSymbolRef ||
          pat.SetSrc().op == RtlOp::kLabelRef || pat.SetSrc().op == RtlOp::kConst)) {
-      *out_key = -20000 - static_cast<int64_t>(idx);
-      *out_reg = r;
-      *out_mode = pat.SetDest().mode;
-      *out_is_mtc1 = false;
+      *out_info = InputReloadInfo{.kind = InputReloadKind::kGprConst,
+                                  .key = static_cast<int64_t>(idx),
+                                  .reg = r,
+                                  .mode = pat.SetDest().mode,
+                                  .is_mtc1 = false};
       return true;
     }
     return false;
@@ -12517,17 +12610,14 @@ bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg,
 
   bool any_changed = false;
   for (size_t i = 0; i + 2 < insns.size(); ++i) {
-    int64_t off0 = 0, off1 = 0;
-    int r0 = -1, r1 = -1;
-    RtlMachineMode m0 = RtlMachineMode::kNone, m1 = RtlMachineMode::kNone;
-    bool mtc0 = false, mtc1 = false;
-    if (!extract_input_reload(i, &off0, &r0, &m0, &mtc0) ||
-        !extract_input_reload(i + 1, &off1, &r1, &m1, &mtc1) || off0 == off1) {
+    InputReloadInfo info0, info1;
+    if (!extract_input_reload(i, &info0) || !extract_input_reload(i + 1, &info1) ||
+        (info0.kind == info1.kind && info0.key == info1.key)) {
       continue;
     }
     absl::btree_set<int> w0, w1;
-    InsertRegSpan(r0, m0, gp64, fp64, &w0);
-    InsertRegSpan(r1, m1, gp64, fp64, &w1);
+    InsertRegSpan(info0.reg, info0.mode, gp64, fp64, &w0);
+    InsertRegSpan(info1.reg, info1.mode, gp64, fp64, &w1);
     if (!SetsAreDisjoint(w0, w1)) {
       continue;
     }
@@ -12544,17 +12634,21 @@ bool RestoreAdjacentInputReloadOperandOrder(const RtlControlFlowGraph& live_cfg,
     if (!SetsAreDisjoint(insns[i + 2].write_regs, w0)) {
       continue;
     }
-    // A rematerialized constant/symbol GPR input reload (`off <= -20000`) never
+    // A rematerialized constant/symbol GPR input reload (`kGprConst`) never
     // carries `(REG_DEAD r)` on its consumer in MIPS GCC 2.7.2 (`reload1.c:569,
-    // 6105-6130`).
-    if ((off0 <= -20000 && HasRegDeadNoteFor(insns[i + 2], r0)) ||
-        (off1 <= -20000 && HasRegDeadNoteFor(insns[i + 2], r1))) {
+    // 6105-6130`). When `i + 1` is `kGprConst`, also require `insns[i + 2]` not
+    // to overwrite `w1`: otherwise an ordinary RMW destination omits `REG_DEAD`
+    // in `flow.c` while `is_dead_after` treats `w1` as killed.
+    if ((info0.kind == InputReloadKind::kGprConst && HasRegDeadNoteFor(insns[i + 2], info0.reg)) ||
+        (info1.kind == InputReloadKind::kGprConst &&
+         (HasRegDeadNoteFor(insns[i + 2], info1.reg) ||
+          !SetsAreDisjoint(insns[i + 2].write_regs, w1)))) {
       continue;
     }
-    const bool ok0 =
-        is_dead_after(i + 2, w0) || (mtc0 && !SetsAreDisjoint(insns[i + 2].write_regs, w1));
-    const bool ok1 =
-        is_dead_after(i + 2, w1) || (mtc1 && !SetsAreDisjoint(insns[i + 2].write_regs, w0));
+    const bool ok0 = is_dead_after(i + 2, w0) ||
+                     (info0.is_mtc1 && !SetsAreDisjoint(insns[i + 2].write_regs, w1));
+    const bool ok1 = is_dead_after(i + 2, w1) ||
+                     (info1.is_mtc1 && !SetsAreDisjoint(insns[i + 2].write_regs, w0));
     if (!ok0 || !ok1) {
       continue;
     }
@@ -15404,8 +15498,8 @@ void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
     }
     if (b == 0 && !two_reg_spill_only &&
         RestoreEntryBlockMultiRegGprRoundRobinOrder(
-            live_cfg, gp64, fp64, frame_slots.proven_reload_spill_offsets, use_pinned_regs,
-            facts_s2, mm,
+            live_cfg, gp64, fp64, frame_slots.proven_reload_spill_offsets, cfg_proven_fp_spill_regs,
+            use_pinned_regs, facts_s2, mm,
             [&](const std::vector<ParsedBlockInsn>& cand) {
               return build_and_verify_s2(cand, nullptr);
             },

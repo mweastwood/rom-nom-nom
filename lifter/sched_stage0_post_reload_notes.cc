@@ -6130,7 +6130,7 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
         func_non_dummy_spill_load_regs & (cs_gpr_mask | caller_gpr_mask);
     if (func_non_dummy_spill_gprs != 0) {
       for (size_t b = 0; b < nb; ++b) {
-        if ((block_non_dummy_spill_load_regs[b] & (cs_gpr_mask | caller_gpr_mask)) == 0) {
+        if ((block_non_dummy_spill_load_regs[b] & func_non_dummy_spill_gprs) == 0) {
           continue;
         }
         stage0_internal::StripProvenSpillConstDeadNotes(

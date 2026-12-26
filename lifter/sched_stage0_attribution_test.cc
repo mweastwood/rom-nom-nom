@@ -14897,7 +14897,7 @@ TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositi
 TEST(SchedStage0AttributionTest,
      StripProvenSpillConstDeadNotesPartialGprOverlapPositiveAndNegative) {
   const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
-  auto run_case = [&](bool spill_load_in_b1) -> std::string {
+  auto run_case = [&](bool spill_load_in_b1, bool boundary_global_load_in_b1) -> std::string {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kSched2;
     cfg.sideband.frame_pointer_needed = false;
@@ -14916,6 +14916,9 @@ TEST(SchedStage0AttributionTest,
       b0.AddPatternOnly("(set (reg:SI 24 t8) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
       b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 24 t8) (reg:SI 5 a1)))");
     }
+    if (boundary_global_load_in_b1) {
+      b0.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 4 a0) (const_int 2)))");
+    }
     b0.AddPatternOnly("(set (reg:DI 14 t6) (mem:DI (reg:SI 5 a1)))");
     b0.SyncRtlInsnsFromInstructions();
 
@@ -14926,6 +14929,13 @@ TEST(SchedStage0AttributionTest,
     if (spill_load_in_b1) {
       b1.AddPatternOnly("(set (reg:SI 24 t8) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
       b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 24 t8) (reg:SI 5 a1)))");
+    } else if (boundary_global_load_in_b1) {
+      // `$16 s0` is live-in to B1 (a boundary-live global pseudo), then
+      // reloaded from `[sp+36]` and read before dying in B1: B1 has NO real
+      // `func_non_dummy_spill_gprs` reload (`basic_block_needs[GR_REGS][1] == 0`).
+      b1.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 16 s0) (const_int 1)))");
+      b1.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
+      b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (reg:SI 9 t1)))");
     }
     b1.AddPatternOnly("(set (reg:DI 24 t8) (const_int 1))");
     const size_t ior_idx = b1.instructions.size();
@@ -14945,11 +14955,21 @@ TEST(SchedStage0AttributionTest,
 
   // Positive (`reload1.c:3445-3508`): B1 has a non-dummy GPR spill load on `$24`,
   // so partial overlap on `(reg:DI 24 t8)` strips `(REG_DEAD (reg:DI 24 t8))`.
-  EXPECT_EQ(run_case(/*spill_load_in_b1=*/true).find("REG_DEAD (reg:DI 24 t8)"), std::string::npos);
+  EXPECT_EQ(run_case(/*spill_load_in_b1=*/true, /*boundary_global_load_in_b1=*/false)
+                .find("REG_DEAD (reg:DI 24 t8)"),
+            std::string::npos);
 
-  // Negative: when only B0 has the spill load and B1 has no non-dummy GPR spill
-  // load, B1's `(REG_DEAD (reg:DI 24 t8))` is preserved.
-  EXPECT_NE(run_case(/*spill_load_in_b1=*/false).find("REG_DEAD (reg:DI 24 t8)"),
+  // Negative 1: when only B0 has the spill load and B1 has no non-dummy GPR
+  // spill load, B1's `(REG_DEAD (reg:DI 24 t8))` is preserved.
+  EXPECT_NE(run_case(/*spill_load_in_b1=*/false, /*boundary_global_load_in_b1=*/false)
+                .find("REG_DEAD (reg:DI 24 t8)"),
+            std::string::npos);
+
+  // Negative 2: when B1's only spill-slot load targets boundary-live global
+  // pseudo `$16 s0` (excluded from `func_non_dummy_spill_gprs`), B1's
+  // `(REG_DEAD (reg:DI 24 t8))` is preserved.
+  EXPECT_NE(run_case(/*spill_load_in_b1=*/false, /*boundary_global_load_in_b1=*/true)
+                .find("REG_DEAD (reg:DI 24 t8)"),
             std::string::npos);
 }
 
@@ -14993,6 +15013,41 @@ TEST(SchedStage0AttributionTest, Stage2NoConflictNotesDelaySlotSubInsnAndRedefin
     EXPECT_NE(cfg.rpo_blocks[0].instructions[3].find("REG_NO_CONFLICT (reg:SI 2 v0)"),
               std::string::npos)
         << cfg.rpo_blocks[0].instructions[3];
+  }
+
+  // Negative (`rtl.h:290` `INSN_FROM_TARGET_P`): a target-stolen `(insn/s ...)`
+  // delay slot on a `JUMP_INSN` `SEQUENCE` must NOT be matched as part of B0's
+  // `emit_no_conflict_block`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(2);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(clobber (reg:DI 18 s2)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (ior:SI (reg:SI 4 a0) (const_int 5)))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 18 s2) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 5 a1) (const_int 0)) "
+        "(label_ref 1) (pc)))) "
+        "(insn/s (set (subreg:SI (reg:DI 18 s2) 0) (const_int 0)))])");
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    std::vector<ChoicePoint> choices;
+    RtlControlFlowGraph probe = cfg;
+    ApplyStage2NoConflictNotesChoices(&probe, o2_prof, {}, &choices);
+    auto nc_it = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+      return cp.debug_label.find("s2_noconflict_notes") != std::string::npos;
+    });
+    EXPECT_EQ(nc_it, choices.end()) << probe.FormatSummary();
   }
 
   // Negative (`local-alloc.c:2306-2308`): when `hi` does not mention `src_reg`

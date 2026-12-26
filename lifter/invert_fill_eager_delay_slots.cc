@@ -2026,14 +2026,16 @@ bool IsTargetLargeIntHiSlotSteal(const RtlControlFlowGraph& out,
   return false;
 }
 
-// Mirrors `reorg.c:3300, 3316-3388` (`fill_slots_from_thread`: `try_split`) +
-// `config/mips/mips.md:453-480, 679-704` (`adddi3_internal_1` /
-// `subdi3_internal` big-endian `define_split`): on GP32 (`!gp64`), when
+// Mirrors `reorg.c:595-597, 3300, 3316-3388` (`fill_slots_from_thread`:
+// `try_split`) + `config/mips/mips.md:453-480, 679-704` (`adddi3_internal_1` /
+// `subdi3_internal` big-endian reg+reg `define_split`): on GP32 (`!gp64`), when
 // `fill_slots_from_thread` scans forward into owned `fallthrough_b` past
 // delay-ineligible / trapping non-conflicting insns, splits a 4-insn `adddi3`
 // or `subdi3` `PARALLEL` in place, and steals its first word into `b`'s
 // non-annulled conditional branch delay slot, unpack `b` and recombine all 4
-// words back into the `DImode` `PARALLEL` at `fallthrough_b`.
+// words back into the `DImode` `PARALLEL` at `fallthrough_b`. (3-insn
+// `small_int > 0` sibling splits at `mips.md:519-540, 743-764` take a
+// `CONST_INT` operand and are not matched here.)
 bool TryRecombineGp32SplitDiAddSubFallthroughSteal(RtlControlFlowGraph* out_ptr, size_t b,
                                                    size_t fallthrough_b, size_t cond_target_b,
                                                    const RtlPatternAndNotes& jump_pat_notes,
@@ -2045,10 +2047,14 @@ bool TryRecombineGp32SplitDiAddSubFallthroughSteal(RtlControlFlowGraph* out_ptr,
   RtlBasicBlock& ft_blk = out.rpo_blocks[fallthrough_b];
   const bool fp64 = mm.TargetFloat64();
 
-  auto word_reg = [](const RtlExpr& e, RtlFlags* flags_out = nullptr) -> int {
+  // `config/mips/mips.h:1186-1193, 1241` + `config/mips/mips.c:3445-3446`:
+  // `$30` (`$fp`) is an allocatable `GP_REG_P` `SImode` register when
+  // `!frame_pointer_needed`, whereas `DImode` pairs require even alignment
+  // `<= 24` because `$31` (`$ra`) is fixed.
+  auto word_reg = [&](const RtlExpr& e, RtlFlags* flags_out = nullptr) -> int {
     if (e.IsHardReg() && e.mode == RtlMachineMode::kSi) {
       const int r = e.RegNo();
-      if (r >= 2 && r <= 25) {
+      if ((r >= 2 && r <= 25) || (r == 30 && !out.sideband.frame_pointer_needed)) {
         if (flags_out != nullptr) *flags_out = e.flags;
         return r;
       }
@@ -2136,19 +2142,19 @@ bool TryRecombineGp32SplitDiAddSubFallthroughSteal(RtlControlFlowGraph* out_ptr,
       const int r3_d = word_reg(p3.SetDest(), &f_r3_d);
       const int r3_a = word_reg(p3.SetSrc().children[0], &f_r3_a);
       const int r3_b = word_reg(p3.SetSrc().children[1], &f_r3_b);
-      if (tmp < 0 || tmp == d_hi || tmp == d_lo || r1_a != d_lo || (r1_b != r0_a && r1_b != r0_b) ||
-          r2_d != d_hi || !valid_pair(s1_hi, s1_hi + 1) || !valid_pair(s2_hi, s2_hi + 1) ||
-          (d_hi == s1_hi && d_hi == s2_hi) ||
-          !((r0_a == s1_hi + 1 && r0_b == s2_hi + 1) || (r0_a == s2_hi + 1 && r0_b == s1_hi + 1)) ||
-          r3_d != d_hi || !((r3_a == d_hi && r3_b == tmp) || (r3_a == tmp && r3_b == d_hi))) {
+      // Enforce exact `config/mips/mips.md:453-480` operand correspondence:
+      // `p0: d_lo = s1_lo + s2_lo`, `p1: tmp = ltu(d_lo, s2_lo)`,
+      // `p2: d_hi = s1_hi + s2_hi`, `p3: d_hi = d_hi + tmp`.
+      if (tmp < 0 || tmp == d_hi || tmp == d_lo || r1_a != d_lo || r2_d != d_hi ||
+          !valid_pair(s1_hi, s1_hi + 1) || !valid_pair(s2_hi, s2_hi + 1) ||
+          (d_hi == s1_hi && d_hi == s2_hi) || r0_a != s1_hi + 1 || r0_b != s2_hi + 1 ||
+          r1_b != s2_hi + 1 || r3_d != d_hi || r3_a != d_hi || r3_b != tmp) {
         continue;
       }
-      d_flags = merge_flags(f_r0_d, merge_flags(f_r2_d, f_r3_d));
-      s1_flags = merge_flags(f_s1_hi, (r0_a == s1_hi + 1) ? f_r0_a : f_r0_b);
-      s2_flags = merge_flags(f_s2_hi, (r0_b == s2_hi + 1) ? f_r0_b : f_r0_a);
-      if (r1_b == s1_hi + 1) s1_flags = merge_flags(s1_flags, f_r1_b);
-      if (r1_b == s2_hi + 1) s2_flags = merge_flags(s2_flags, f_r1_b);
-      tmp_flags = merge_flags(f_tmp1, (r3_a == tmp) ? f_r3_a : f_r3_b);
+      d_flags = merge_flags(f_r0_d, merge_flags(f_r2_d, merge_flags(f_r3_d, f_r3_a)));
+      s1_flags = merge_flags(f_s1_hi, f_r0_a);
+      s2_flags = merge_flags(f_s2_hi, merge_flags(f_r0_b, f_r1_b));
+      tmp_flags = merge_flags(f_tmp1, f_r3_b);
     } else {
       tmp = r0_d;
       if (p1.SetSrc().op != RtlOp::kMinus || p1.SetSrc().children.size() != 2 ||
@@ -2176,6 +2182,17 @@ bool TryRecombineGp32SplitDiAddSubFallthroughSteal(RtlControlFlowGraph* out_ptr,
       s1_flags = merge_flags(f_s1_hi, merge_flags(f_r0_a, f_r1_a));
       s2_flags = merge_flags(f_s2_hi, merge_flags(f_r0_b, f_r1_b));
       tmp_flags = merge_flags(f_r0_d, f_r3_b);
+    }
+
+    // Mirrors `reorg.c:595-597, 3375-3380`: for `ai > 0`,
+    // `fill_slots_from_thread` checks `!insn_sets_resource_p(trial,
+    // &opposite_needed, 1)` on the unsplit `PARALLEL` (`{d_hi, d_hi + 1, tmp}`)
+    // before `try_split`.
+    if (ai > 0) {
+      const int unsplit_defs[3] = {d_hi, d_hi + 1, tmp};
+      if (IsAnyRegLiveAtBlockEntry(out, unsplit_defs, cond_target_b)) {
+        continue;
+      }
     }
 
     // Verify zero RAW/WAR/WAW conflict against intervening insns `active[0..ai)`

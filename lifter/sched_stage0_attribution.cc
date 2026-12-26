@@ -5378,7 +5378,7 @@ std::vector<RtlBasicBlock> EnumerateStage2PureReaderCandidatesForBlock(
 }
 
 // Counts pre-existing top-level `REG_LIBCALL` / `REG_RETVAL` LIFO depth across
-// blocks `0..b-1`, mirroring `gcc_context.cc:3393-3416` (`open_libcalls`).
+// blocks `0..b-1`, mirroring `gcc_context.cc:3427-3450` (`open_libcalls`).
 int CountPreexistingOpenLibcallsBeforeBlock(const RtlControlFlowGraph& cfg, size_t b) {
   int open = 0;
   for (size_t i = 0; i < b && i < cfg.rpo_blocks.size(); ++i) {
@@ -5403,7 +5403,7 @@ int CountPreexistingOpenLibcallsBeforeBlock(const RtlControlFlowGraph& cfg, size
 
 // Builds a block with compiler `optabs.c` libcall `REG_LIBCALL` / `REG_RETVAL`
 // notes attached (`optabs.c:2554-2618`, `jump.c:432-497, 3393-3456`,
-// `reorg.c:553, 2948`, `gcc_context.cc:3393-3416`), preserving LIFO
+// `reorg.c:553, 2948`, `gcc_context.cc:3427-3450`), preserving LIFO
 // `open_libcalls` balance against pre-existing and peer libcall notes. Returns
 // `std::nullopt` when no eligible libcall is annotated or `verify_sched2` fails.
 std::optional<RtlBasicBlock> BuildLibcallNotesCandidateForBlock(
@@ -5801,7 +5801,8 @@ std::optional<RtlBasicBlock> BuildStage2NoConflictNotesCandidateForBlock(
       if (kp.op == RtlOp::kSequence) {
         if (kp.children.size() == 2 &&
             (kp.children[0].op == RtlOp::kCallInsn ||
-             (kp.children[0].op == RtlOp::kJumpInsn && !kp.children[0].flags.unchanging))) {
+             (kp.children[0].op == RtlOp::kJumpInsn && !kp.children[0].flags.unchanging &&
+              !kp.children[1].flags.in_struct))) {
           if (auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(kp.children[1]);
               slot_pn.ok()) {
             try_match_subreg_write(k, *slot_pn, /*in_slot=*/true);
@@ -6156,7 +6157,7 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
     push_cand(rm_cands[1].blk, /*needs_alias=*/true, /*preserve_after=*/false,
               rm_cands[1].split_orig_idxs);
   }
-  // `REG_LIBCALL`/`REG_RETVAL` notes (`optabs.c:2362-2383`) are orthogonal to
+  // `REG_LIBCALL`/`REG_RETVAL` notes (`optabs.c:2554-2618`) are orthogonal to
   // memory-alias, subword-narrowing, RMW, `const_double`, and `REG_NO_CONFLICT`
   // Stage 2 attributions; compose `S2LC` onto the Tier-1 front candidates when
   // this block has an unannotated optabs libcall.
