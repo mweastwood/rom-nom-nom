@@ -1923,7 +1923,8 @@ void StepSinglePatternForward(const RtlExpr& pat, const std::vector<RtlRegNote>&
                               const absl::flat_hash_map<const RtlExpr*, int>& expr_to_occ,
                               WebCollector* collector, InsnNoteContext* out_note_ctx,
                               bool is_o0_scope_start_use = false,
-                              bool suppress_exit_use_pin = false) {
+                              bool suppress_exit_use_pin = false,
+                              bool allow_mtc1_int_float_pun = false) {
   std::vector<int> read_occs;
   std::vector<int> write_occs;
   if (out_note_ctx != nullptr) {
@@ -2075,12 +2076,14 @@ void StepSinglePatternForward(const RtlExpr& pat, const std::vector<RtlRegNote>&
     }
     StepSetDestReads(pat.children[0], gp64, fp64, state, expr_to_occ, collector, &read_occs);
     if (!handled_punned_gpr_src) {
-      // Bare un-unfolded `mtc1` `(set (reg:SF|DF fpr) (reg:SF|DF gpr))` without
-      // an active DI pair must keep its mode mismatch pinned rather than
-      // unifying with a reaching `SImode`/`DImode` GPR (unfolded FP-ALU uses
-      // and `mfc1` defs handle union-punned `SI`/`SF` and `DI`/`DF` GPR webs).
+      // Bare un-unfolded `mtc1`/`dmtc1` `(set (reg:SF|DF fpr) (reg:SF|DF gpr))`
+      // without an active `DI` pair keeps its mode mismatch pinned unless
+      // `allow_mtc1_int_float_pun` proves an integer-mode `REG_DEAD` for the
+      // `SUBREG`-punned GPR source on the reload move or its first consumer
+      // (`reload.c:1010-1026`, `reload1.c:2309-2326, 5704-5707`,
+      // `final.c:2095-2107`).
       StepExprReads(pat.children[1], gp64, fp64, state, expr_to_occ, collector, &read_occs,
-                    /*allow_int_float_pun=*/!is_bare_mtc1_move);
+                    /*allow_int_float_pun=*/!is_bare_mtc1_move || allow_mtc1_int_float_pun);
     }
     if (collector != nullptr && collector->is_optimized &&
         collector->stored_to_spill_slot != nullptr && collector->reload_spill_offsets != nullptr &&
@@ -15423,6 +15426,80 @@ bool HasLaterCrossClassReloadInheritedFprRead(const std::vector<RtlPatternAndNot
   return false;
 }
 
+// Mirrors `reload.c:1010-1026` (`push_reload`), `reload1.c:2309-2326,
+// 5704-5707` (`alter_reg` / `emit_reload_insns`), and `final.c:2095-2107`
+// (`alter_subreg`): returns true when `blk[i]` is a bare `mtc1`/`dmtc1` input
+// reload `(set (reg:SF|DF fpr) (reg:SF|DF gpr))` of a union-punned
+// `(subreg:SF|DF (reg:SI|DI p) 0)` carrying no float-mode `(REG_DEAD (reg:SF|DF
+// gpr))` while either `blk[i]` or its first consuming insn in `blk` carries
+// the matching integer-mode `(REG_DEAD (reg:SI|DI gpr))`.
+bool IsMtc1SubregInputReloadWithIntDead(const std::vector<RtlPatternAndNotes>& blk, size_t i,
+                                        bool gp64, bool fp64) {
+  const RtlPatternAndNotes& pn = blk[i];
+  if (!pn.pattern.IsSet() || !pn.pattern.SetDest().IsHardReg() ||
+      !pn.pattern.SetSrc().IsHardReg() || pn.pattern.SetDest().IsArgPointerReg() ||
+      pn.pattern.SetSrc().IsArgPointerReg() ||
+      pn.pattern.SetDest().mode != pn.pattern.SetSrc().mode ||
+      (pn.pattern.SetDest().mode != RtlMachineMode::kSF &&
+       pn.pattern.SetDest().mode != RtlMachineMode::kDF)) {
+    return false;
+  }
+  const int r_fpr = pn.pattern.SetDest().RegNo();
+  const int r_gpr = pn.pattern.SetSrc().RegNo();
+  if (r_fpr < 32 || r_fpr >= 64 || !((r_gpr >= 2 && r_gpr <= 25) || r_gpr == kFramePointerRegno)) {
+    return false;
+  }
+  const RtlMachineMode float_mode = pn.pattern.SetSrc().mode;
+  const RtlMachineMode int_mode =
+      (float_mode == RtlMachineMode::kSF) ? RtlMachineMode::kSI : RtlMachineMode::kDI;
+  auto has_dead = [&](const RtlPatternAndNotes& insn, RtlMachineMode mode) {
+    return std::any_of(insn.reg_notes.begin(), insn.reg_notes.end(), [&](const RtlRegNote& n) {
+      return n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() &&
+             n.datum.RegNo() == r_gpr && n.datum.mode == mode;
+    });
+  };
+  if (has_dead(pn, float_mode)) {
+    return false;
+  }
+  if (has_dead(pn, int_mode)) {
+    return true;
+  }
+  const int gpr_span = std::max(1, MipsHardRegNregs(r_gpr, float_mode, gp64, fp64));
+  const int fpr_span = std::max(1, MipsHardRegNregs(r_fpr, float_mode, gp64, fp64));
+  for (size_t m = i + 1; m < blk.size(); ++m) {
+    const RtlExpr& mpat = blk[m].pattern;
+    if (ContainsCallOp(mpat) || mpat.op == RtlOp::kSequence ||
+        (mpat.IsSet() && mpat.SetDest().op == RtlOp::kPc)) {
+      return false;
+    }
+    bool reads_fpr = false;
+    if (mpat.IsSet()) {
+      for (int w = 0; w < fpr_span; ++w) {
+        if (mpat.SetSrc().ContainsReg(r_fpr + w)) {
+          reads_fpr = true;
+          break;
+        }
+      }
+    }
+    if (reads_fpr) {
+      return has_dead(blk[m], int_mode);
+    }
+    std::array<bool, kFirstPseudoRegister> written{};
+    CollectWrittenHardRegWordsInPattern(mpat, gp64, fp64, &written);
+    for (int w = 0; w < gpr_span; ++w) {
+      if (r_gpr + w < kFirstPseudoRegister && written[r_gpr + w]) {
+        return false;
+      }
+    }
+    for (int w = 0; w < fpr_span; ++w) {
+      if (r_fpr + w < kFirstPseudoRegister && written[r_fpr + w]) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
 struct ParsedAlterRegInput {
   std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks;
   std::optional<RtlPatternAndNotes> epilogue_delay_parsed;
@@ -15876,11 +15953,14 @@ void StepInsnOrSequenceForAlterReg(const ParsedAlterRegInput& in,
         }
       }
     }
+    const bool allow_mtc1_int_float_pun =
+        in.compiler_flags.opt_level > 0 &&
+        IsMtc1SubregInputReloadWithIntDead(in.parsed_blocks[b], i, in.gp64, in.fp64);
     StepSinglePatternForward(pn.pattern, pn.reg_notes, kill_dead_hard_regs, fusage,
                              in.is_exit_tail[b][i], has_libcall_note, *open_libcall_clobbers,
                              in.gp64, in.fp64, state, tbl.occs, tbl.expr_to_occ, collector,
                              top_note_ctx, effective_scope_start_use,
-                             tbl.suppress_exit_use_pin[b][i]);
+                             tbl.suppress_exit_use_pin[b][i], allow_mtc1_int_float_pun);
     bool is_o0_di_self_move_after_init = false;
     if (in.compiler_flags.opt_level == 0 && i > 0 && pn.pattern.op == RtlOp::kSet &&
         pn.pattern.children.size() == 2 && pn.pattern.children[0].IsHardReg() &&

@@ -3082,11 +3082,84 @@ bool IsSpillStoreCopyReloadInheritedRead(absl::Span<const Insn> block,
     return false;
   }
   const RtlExpr* cs = SingleSetOf(copy_insn.pn.pattern);
-  if (cs == nullptr || cs->SetDest().op != RtlOp::kReg || cs->SetSrc().op != RtlOp::kReg ||
-      cs->SetDest().IsArgPointerReg() || cs->SetSrc().IsArgPointerReg() ||
-      cs->SetDest().flags.integrated || cs->SetDest().mode != st->key.mode ||
-      cs->SetSrc().mode != st->key.mode || cs->SetSrc().RegNo() != src_r) {
-    return false;
+  const bool is_reg_copy_to_scratch =
+      cs != nullptr && cs->SetDest().op == RtlOp::kReg && cs->SetSrc().op == RtlOp::kReg &&
+      !cs->SetDest().IsArgPointerReg() && !cs->SetSrc().IsArgPointerReg() &&
+      !cs->SetDest().flags.integrated && cs->SetDest().mode == st->key.mode &&
+      cs->SetSrc().mode == st->key.mode && cs->SetSrc().RegNo() == src_r;
+  if (!is_reg_copy_to_scratch) {
+    // Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
+    // `emit_reload_insns` -> `find_equiv_reg`) + `config/mips/mips.h:1790-1812`
+    // (`FUNCTION_VALUE_REGNO_P`): a call return-value copy store into a spilled
+    // pseudo's stack slot `(set (mem:M [sp/fp+off]) (reg:M src_r))` keeps
+    // `(REG_DEAD (reg:M src_r))` from `.08.lreg`, while subsequent same-block
+    // reads of that spilled pseudo before `src_r` or the slot is overwritten
+    // directly inherit `src_r` without a separate reg-to-reg copy or `REG_DEAD`.
+    const bool is_call_ret_reg = (src_r == 2 || src_r == 3 || src_r == 32 || src_r == 34);
+    if (!is_call_ret_reg || copy_insn.kind != Insn::Kind::kInsn ||
+        copy_insn.pn.pattern.op == RtlOp::kUse || copy_insn.pn.pattern.op == RtlOp::kClobber) {
+      return false;
+    }
+    bool store_has_exact_dead = false;
+    for (const RtlRegNote& note : store_insn.pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
+          note.datum.RegNo() == src_r && note.datum.mode == st->key.mode) {
+        store_has_exact_dead = true;
+        break;
+      }
+    }
+    if (!store_has_exact_dead) {
+      return false;
+    }
+    for (const RtlRegNote& note : copy_insn.pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg()) {
+        const int nr = note.datum.RegNo();
+        const int nnr = std::max(1, mm.HardRegNRegs(nr, note.datum.mode));
+        if (nr < src_r + src_nr && src_r < nr + nnr) {
+          return false;
+        }
+      }
+    }
+    bool defined_by_prior_call = false;
+    for (int p = store_pos - 1; p >= 0; --p) {
+      const Insn& prev = block[static_cast<size_t>(order_in_block[static_cast<size_t>(p)])];
+      if (prev.kind == Insn::Kind::kCall) {
+        defined_by_prior_call = true;
+        break;
+      }
+      if (InsnDefinesHardRegSpan(prev, src_r, src_nr, mm)) {
+        return false;
+      }
+    }
+    if (!defined_by_prior_call) {
+      return false;
+    }
+    for (int p = store_pos + 1; p < copy_pos; ++p) {
+      const Insn& mid = block[static_cast<size_t>(order_in_block[static_cast<size_t>(p)])];
+      if (mid.kind == Insn::Kind::kCall || InsnDefinesHardRegSpan(mid, src_r, src_nr, mm)) {
+        return false;
+      }
+      if (const std::optional<StackSlotAccess> ma =
+              TryParsePlainStackSlotMove(mid, /*allow_fp_base=*/true);
+          ma.has_value() && ma->is_store && ma->key.base_regno == st->key.base_regno &&
+          ma->key.offset == st->key.offset) {
+        return false;
+      }
+    }
+    // Confirm the stored stack slot is actually read back in `block` (proving a
+    // spilled-pseudo slot rather than a write-only outgoing call-arg store).
+    bool slot_read_later = false;
+    for (int p = store_pos + 1; p < static_cast<int>(order_in_block.size()); ++p) {
+      const Insn& later = block[static_cast<size_t>(order_in_block[static_cast<size_t>(p)])];
+      if (const std::optional<StackSlotAccess> la =
+              TryParsePlainStackSlotMove(later, /*allow_fp_base=*/true);
+          la.has_value() && !la->is_store && la->key.base_regno == st->key.base_regno &&
+          la->key.offset == st->key.offset) {
+        slot_read_later = true;
+        break;
+      }
+    }
+    return slot_read_later;
   }
   const int rel_r = cs->SetDest().RegNo();
   if (rel_r == src_r || rel_r < 2 || rel_r >= kMipsFirstPseudoRegister || !mm.CallUsed(rel_r) ||

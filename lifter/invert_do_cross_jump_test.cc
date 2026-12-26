@@ -5190,6 +5190,76 @@ TEST_F(InvertDoCrossJumpTest, RestoreConsumedDeathPrefersPostCallDyingReadOverEa
   }
 }
 
+TEST_F(InvertDoCrossJumpTest, RestoreConsumedDeathMultiSetParallelUnusedWriteCoveringRegPosAndNeg) {
+  // Mirrors `flow.c:2504-2534` (`mark_used_regs` / `dead_or_set_p`),
+  // `local-alloc.c:1211-1300`, `reload1.c:2309-2326` (`alter_reg`), and
+  // `jump.c:452-458` (`remove_death`):
+  // 1. Positive: in a multi-`SET` `divmodsi4` `PARALLEL` reading `a2` (`6`)
+  //    and writing `a2` in an unused `mod` `SET` covered by `(REG_UNUSED (reg:SI 6 a2))`,
+  //    a subsequent move overwriting `a2` restores `(REG_DEAD (reg:SI 6 a2))`
+  //    onto the `divmodsi4` `PARALLEL` (rather than skipping past it).
+  // 2. Negative: when the `mod` `SET` writing `a2` is NOT covered by
+  //    `(REG_UNUSED (reg:SI 6 a2))`, the `PARALLEL` is a live definition of
+  //    `a2` and must NOT receive `(REG_DEAD (reg:SI 6 a2))`.
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+
+  auto build_cfg = [](bool mod_write_is_unused) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 16, 29, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 6 a2) (const_int 1)))");
+    b0.AddPatternOnly(
+        mod_write_is_unused
+            ? "(parallel[ (set (reg:SI 8 t0) (div:SI (reg:SI 6 a2) (reg:SI 5 a1))) "
+              "(set (reg:SI 6 a2) (mod:SI (reg:SI 6 a2) (reg:SI 5 a1))) "
+              "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] ) "
+              "(expr_list:REG_UNUSED (reg:SI 6 a2) "
+              "(expr_list:REG_UNUSED (reg:SI 65 lo) "
+              "(expr_list:REG_UNUSED (reg:SI 64 hi) "
+              "(expr_list:REG_UNUSED (reg:SI 66 accum) (nil)))))"
+            : "(parallel[ (set (reg:SI 8 t0) (div:SI (reg:SI 6 a2) (reg:SI 5 a1))) "
+              "(set (reg:SI 6 a2) (mod:SI (reg:SI 6 a2) (reg:SI 5 a1))) "
+              "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] ) "
+              "(expr_list:REG_UNUSED (reg:SI 65 lo) "
+              "(expr_list:REG_UNUSED (reg:SI 64 hi) "
+              "(expr_list:REG_UNUSED (reg:SI 66 accum) (nil))))");
+    b0.AddPatternOnly("(set (reg:SI 6 a2) (reg:SI 16 s0))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2))) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 6 a2) "
+        "(nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph lifted =
+        InvertDoCrossJump(build_cfg(/*mod_write_is_unused=*/true), mips1_o2);
+    ASSERT_GT(lifted.rpo_blocks[0].instructions.size(), 2u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 6 a2)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SI 6 a2)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  {
+    const RtlControlFlowGraph lifted =
+        InvertDoCrossJump(build_cfg(/*mod_write_is_unused=*/false), mips1_o2);
+    ASSERT_GT(lifted.rpo_blocks[0].instructions.size(), 2u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SI 6 a2)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, DoCrossJumpCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

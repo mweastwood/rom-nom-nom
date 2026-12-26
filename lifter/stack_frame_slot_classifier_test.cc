@@ -1495,5 +1495,63 @@ TEST(StackFrameSlotClassifierTest, AcceptsSingleOffsetSiSfDfDirectZeroSpillStore
   }
 }
 
+TEST(StackFrameSlotClassifierTest, AcceptsCrossBankModePunSpillSlotWithEliminateRegsUseMem) {
+  // Mirrors `reload1.c:2910-2970` (`eliminate_regs` on same-size cross-bank
+  // `SUBREG` of a spilled pseudo):
+  // 1. Positive: a single-offset `SI`/`SF` mode-punned spill slot `[sp+44]`
+  //    carrying `reload1.c:2932`'s `(use (mem:SI [sp+44]))` is classified as a
+  //    proven reload spill slot and does NOT prematurely halt the contiguous
+  //    downward bucket scan for lower spill slots (`[sp+36]`).
+  // 2. Negative: a single-mode `SImode` slot `[sp+44]` (no cross-bank pun)
+  //    with `(use (mem:SI [sp+44]))` is NOT accepted as a plain single-offset
+  //    spill slot.
+  auto make_cfg = []() {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    cfg.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+    cfg.rpo_blocks.resize(1);
+    return cfg;
+  };
+
+  // Positive: `SI` store + `(use (mem:SI [sp+44]))` + `SF` load at `[sp+44]`,
+  // followed by lower bucket `[sp+36]`.
+  {
+    const RtlControlFlowGraph cfg = make_cfg();
+    const std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))"),
+        MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 16 s0))"),
+        MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 2 v0))"),
+        MustParsePn("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))"),
+        MustParsePn("(set (reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))))"),
+        MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 8 t0))"),
+        MustParsePn("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))"),
+    }};
+    const PostReloadFrameSlotClassification cls =
+        ClassifyPostReloadFrameSlots(cfg, blocks, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_TRUE(cls.proven_reload_spill_offsets.contains(44));
+    EXPECT_TRUE(cls.proven_reload_spill_offsets.contains(36));
+  }
+
+  // Negative: single-mode `SImode` slot `[sp+44]` with `(use (mem:SI [sp+44]))`
+  // (no cross-bank pun) must NOT be accepted.
+  {
+    const RtlControlFlowGraph cfg = make_cfg();
+    const std::vector<std::vector<RtlPatternAndNotes>> blocks = {{
+        MustParsePn("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))"),
+        MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 16 s0))"),
+        MustParsePn("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 2 v0))"),
+        MustParsePn("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))"),
+        MustParsePn("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))"),
+    }};
+    const PostReloadFrameSlotClassification cls =
+        ClassifyPostReloadFrameSlots(cfg, blocks, /*gp64=*/false, /*fp64=*/false);
+    EXPECT_FALSE(cls.proven_reload_spill_offsets.contains(44));
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

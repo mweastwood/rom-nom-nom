@@ -2363,46 +2363,25 @@ bool TryApplyTwoRegRoundRobinGroupStep(
     }
     // Symmetric `reload1.c:3716-3721, 3773-3778, 4757-4768, 4860` cross-bank
     // (`MD` / other-bank spill) wrap cases:
-    // (a) `(..., r_lo, r_lo, ..., WRAP...)`: two consecutive `r_lo` groups need
-    //     an intervening cross-bank wrap barrier; try sinking `g1` past an
-    //     adjacent wrap run or hoisting a subsequent wrap run ahead of `g1`.
+    // (a) `(..., r_lo, r_lo, WRAP...)`: two consecutive `r_lo` groups adjacent
+    //     to a cross-bank wrap barrier; sink `g1` past the adjacent wrap run.
     // (b) `(..., r_hi|WRAP, r_lo, WRAP..., r_hi)`: an `r_hi` group immediately
     //     follows a wrap barrier because `sched2` hoisted the intervening
     //     1-reg `r_lo` group ahead of that wrap barrier run.
-    if (prev_fpr == r_lo && is_single_word_r_lo_group(g1)) {
-      if (gi + 1 < groups.size() && is_wrap_barrier(groups[gi + 1])) {
-        size_t md_last = gi + 1;
-        while (md_last + 1 < groups.size() && is_wrap_barrier(groups[md_last + 1])) {
-          ++md_last;
-        }
-        // Try sinking `g1` past the full contiguous wrap run first so we do not
-        // split an alternating other-bank round-robin pair with a cross-bank
-        // wrap barrier (`reload1.c:4757-4768, 4860`).
-        for (size_t mj = md_last + 1; mj-- > gi + 1;) {
-          if (TrySinkRoundRobinGroupPast(g1.start, g1.end, groups[mj].start, groups[mj].end,
-                                         has_dep, verify_cand, &insns, nullptr, &group_occupied)) {
-            return true;
-          }
-        }
+    if (prev_fpr == r_lo && is_single_word_r_lo_group(g1) && gi + 1 < groups.size() &&
+        is_wrap_barrier(groups[gi + 1])) {
+      size_t md_last = gi + 1;
+      while (md_last + 1 < groups.size() && is_wrap_barrier(groups[md_last + 1])) {
+        ++md_last;
       }
-      for (size_t mj = gi + 1; mj < groups.size(); ++mj) {
-        if (groups[mj].fpr < 0 && !is_wrap_barrier(groups[mj]) && groups[mj].first_in_fpr < 0) {
-          break;  // Stop at call/jump barrier.
+      // Try sinking `g1` past the full contiguous wrap run first so we do not
+      // split an alternating other-bank round-robin pair with a cross-bank
+      // wrap barrier (`reload1.c:4757-4768, 4860`).
+      for (size_t mj = md_last + 1; mj-- > gi + 1;) {
+        if (TrySinkRoundRobinGroupPast(g1.start, g1.end, groups[mj].start, groups[mj].end, has_dep,
+                                       verify_cand, &insns, nullptr, &group_occupied)) {
+          return true;
         }
-        if (!is_wrap_barrier(groups[mj])) continue;
-        size_t mj_last = mj;
-        while (mj_last + 1 < groups.size() && is_wrap_barrier(groups[mj_last + 1]) &&
-               groups[mj_last + 1].is_cross_bank_wrap == groups[mj].is_cross_bank_wrap) {
-          ++mj_last;
-        }
-        for (size_t end_j = mj_last + 1; end_j > mj; --end_j) {
-          if (TryHoistRoundRobinGroupWithDepClosure(g1.start, g1.end, groups[mj].start,
-                                                    groups[end_j - 1].end, gp64, fp64, has_dep,
-                                                    verify_cand, &insns)) {
-            return true;
-          }
-        }
-        mj = mj_last;
       }
     }
     if (prev_fpr == r_hi && g1.fpr == r_hi && gi >= 2 && is_wrap_barrier(groups[gi - 1])) {
@@ -2450,6 +2429,32 @@ bool TryApplyTwoRegRoundRobinGroupStep(
       if (TrySinkRoundRobinGroupPast(g1.start, g1.end, g2.start, g2.end, has_dep, verify_cand,
                                      &insns)) {
         return true;
+      }
+    }
+    // Fallback for `(..., r_lo, r_lo, ..., WRAP...)` (`reload1.c:4757-4768,
+    // 4860`): only after local adjacent same-bank repair (`single_pair_violation`)
+    // did not apply or could not legally swap `(g1, g2)`, hoist a subsequent
+    // cross-bank wrap run ahead of `g1` so minimal-displacement same-bank
+    // alternation takes priority over displacing distant other-bank groups.
+    if (prev_fpr == r_lo && is_single_word_r_lo_group(g1)) {
+      for (size_t mj = gi + 1; mj < groups.size(); ++mj) {
+        if (groups[mj].fpr < 0 && !is_wrap_barrier(groups[mj]) && groups[mj].first_in_fpr < 0) {
+          break;  // Stop at call/jump barrier.
+        }
+        if (!is_wrap_barrier(groups[mj])) continue;
+        size_t mj_last = mj;
+        while (mj_last + 1 < groups.size() && is_wrap_barrier(groups[mj_last + 1]) &&
+               groups[mj_last + 1].is_cross_bank_wrap == groups[mj].is_cross_bank_wrap) {
+          ++mj_last;
+        }
+        for (size_t end_j = mj_last + 1; end_j > mj; --end_j) {
+          if (TryHoistRoundRobinGroupWithDepClosure(g1.start, g1.end, groups[mj].start,
+                                                    groups[end_j - 1].end, gp64, fp64, has_dep,
+                                                    verify_cand, &insns)) {
+            return true;
+          }
+        }
+        mj = mj_last;
       }
     }
     prev_fpr = g1.fpr;
@@ -15592,6 +15597,241 @@ bool RestoreDisplacedLiveOutCalleeSavedLeafOrder(
   return any_changed;
 }
 
+// Mirrors `reload1.c:2910-2970` (`eliminate_regs` on non-paradoxical `SUBREG`
+// of a spilled pseudo): GCC emits `(use (mem [base+off]))` immediately before
+// the reload/consumer reading that spill bucket. When `sched2` (or an earlier
+// round-robin move) separates `(use (mem))` at `u` from its matching reload
+// starting at `r > u + 1`, reunite them by hoisting the reload group right
+// after `u` (preserving `u`'s `LUID` before the intervening gap) or falling
+// back to sinking `u` immediately before `r`, verified against exact `kSched2`.
+template <typename VerifyFn>
+bool ReuniteSeparatedUseMemSpillReloads(const RtlControlFlowGraph& cfg, bool gp64, bool fp64,
+                                        const absl::btree_set<int64_t>& proven_spill_offsets,
+                                        const sched_model::RegFacts& facts_s2,
+                                        const sched_model::MachineModel& mm,
+                                        const VerifyFn& verify_cand,
+                                        std::vector<ParsedBlockInsn>* insns_ptr) {
+  auto& insns = *insns_ptr;
+  if (proven_spill_offsets.empty() || insns.size() < 3) {
+    return false;
+  }
+  const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
+  auto extract_wide_spill_off = [&](const RtlExpr& expr) -> std::optional<int64_t> {
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (ExtractStackBaseDispMem(expr, &base, &off, &sz) && base == expected_base) {
+      return ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64);
+    }
+    return std::nullopt;
+  };
+  auto expr_reads_wide_spill = [&](const RtlExpr& expr, int64_t target_wide) -> bool {
+    bool found = false;
+    expr.Visit([&](const RtlExpr& n) {
+      if (found || n.op != RtlOp::kMem) return;
+      if (const auto w = extract_wide_spill_off(n); w.has_value() && *w == target_wide) {
+        found = true;
+      }
+    });
+    return found;
+  };
+  bool any_modified = false;
+  for (int iter = 0; iter < 16; ++iter) {
+    const std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
+    bool step_applied = false;
+    for (size_t u = 0; u + 2 < insns.size(); ++u) {
+      const RtlExpr& upat = insns[u].parsed.pattern;
+      if (upat.op != RtlOp::kUse || upat.children.size() != 1) continue;
+      const std::optional<int64_t> use_wide = extract_wide_spill_off(upat.children[0]);
+      if (!use_wide.has_value()) continue;
+      size_t r = insns.size();
+      for (size_t k = u + 1; k < insns.size(); ++k) {
+        const RtlExpr& kpat = insns[k].parsed.pattern;
+        if (ContainsCallInExpr(kpat) || IsJumpOrReturnExpr(kpat)) break;
+        if (kpat.op == RtlOp::kUse && kpat.children.size() == 1) {
+          if (const auto w = extract_wide_spill_off(kpat.children[0]);
+              w.has_value() && *w == *use_wide) {
+            break;
+          }
+          continue;
+        }
+        if (kpat.IsSet() && kpat.children.size() == 2) {
+          if (const auto dw = extract_wide_spill_off(kpat.SetDest());
+              dw.has_value() && *dw == *use_wide) {
+            break;
+          }
+          if (expr_reads_wide_spill(kpat.SetSrc(), *use_wide)) {
+            r = k;
+            break;
+          }
+        } else if (expr_reads_wide_spill(kpat, *use_wide)) {
+          r = k;
+          break;
+        }
+      }
+      if (r >= insns.size() || r == u + 1) continue;
+      // Include the immediately following consumer of an input reload at `r`
+      // so we keep `[reload, consumer]` contiguous when hoisting back after `u`.
+      size_t group_end = r + 1;
+      const RtlExpr& rpat = insns[r].parsed.pattern;
+      if (rpat.IsSet() && rpat.children.size() == 2 && rpat.SetDest().IsHardReg() &&
+          !rpat.SetDest().flags.integrated) {
+        const int rel_r = rpat.SetDest().RegNo();
+        size_t cur = r + 1;
+        while (cur < insns.size() && insns[cur].parsed.pattern.IsSet() &&
+               insns[cur].parsed.pattern.children.size() == 2 &&
+               insns[cur].parsed.pattern.SetDest().IsHardReg() &&
+               insns[cur].parsed.pattern.SetDest().RegNo() != rel_r &&
+               !insns[cur].read_regs.contains(rel_r) &&
+               (extract_wide_spill_off(insns[cur].parsed.pattern.SetSrc()).has_value() ||
+                (insns[cur].parsed.pattern.SetSrc().IsHardReg() &&
+                 insns[cur].parsed.pattern.SetSrc().mode ==
+                     insns[cur].parsed.pattern.SetDest().mode))) {
+          ++cur;
+        }
+        if (cur < insns.size() && !ContainsCallInExpr(insns[cur].parsed.pattern) &&
+            !IsJumpOrReturnExpr(insns[cur].parsed.pattern) &&
+            insns[cur].read_regs.contains(rel_r)) {
+          group_end = cur + 1;
+        }
+      }
+      if (group_end > r + 1 &&
+          TryHoistRoundRobinGroupWithDepClosure(u + 1, r, r, group_end, gp64, fp64, has_dep,
+                                                verify_cand, &insns)) {
+        step_applied = true;
+        break;
+      }
+      if (TryHoistRoundRobinGroupWithDepClosure(u + 1, r, r, r + 1, gp64, fp64, has_dep,
+                                                verify_cand, &insns)) {
+        step_applied = true;
+        break;
+      }
+      bool sink_legal = true;
+      for (size_t m = u + 1; m < r; ++m) {
+        if (has_dep[u][m]) {
+          sink_legal = false;
+          break;
+        }
+      }
+      if (sink_legal) {
+        std::vector<ParsedBlockInsn> cand = insns;
+        std::rotate(cand.begin() + static_cast<std::ptrdiff_t>(u),
+                    cand.begin() + static_cast<std::ptrdiff_t>(u + 1),
+                    cand.begin() + static_cast<std::ptrdiff_t>(r));
+        if (verify_cand(cand)) {
+          insns = std::move(cand);
+          step_applied = true;
+          break;
+        }
+      }
+    }
+    if (!step_applied) break;
+    any_modified = true;
+  }
+  return any_modified;
+}
+
+// Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
+// `emit_reload_insns` -> `find_equiv_reg`) + `config/mips/mips.h:1790-1812`
+// (`FUNCTION_VALUE_REGNO_P`) + `sched.c`: when a call return-value spill store
+// `(set (mem:M [sp/fp+off]) (reg:M src_r)) (REG_DEAD (reg:M src_r))` had its
+// value directly inherited by a subsequent same-block consumer `first_inh`,
+// neither insn modifies `src_r`, so `sched2` can hoist `first_inh` ahead of
+// the spill store. Hoist the spill store back ahead of `first_inh` when legal
+// and verified against exact `kSched2` replay so Stage 4's direct-copy
+// inheritance reversal sees the spill store before its inherited consumers.
+template <typename VerifyFn>
+bool RestoreSunkCallRetSpillStoreBeforeInheritedRead(
+    const RtlControlFlowGraph& cfg, bool gp64, bool fp64,
+    const absl::btree_set<int64_t>& proven_spill_offsets, const sched_model::RegFacts& facts_s2,
+    const sched_model::MachineModel& mm, const VerifyFn& verify_cand,
+    std::vector<ParsedBlockInsn>* insns_ptr) {
+  auto& insns = *insns_ptr;
+  if (proven_spill_offsets.empty() || insns.size() < 3) {
+    return false;
+  }
+  const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
+  auto extract_wide_spill_off = [&](const RtlExpr& expr) -> std::optional<int64_t> {
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (ExtractStackBaseDispMem(expr, &base, &off, &sz) && base == expected_base) {
+      return ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64);
+    }
+    return std::nullopt;
+  };
+  bool any_modified = false;
+  for (int iter = 0; iter < 16; ++iter) {
+    const std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
+    bool step_applied = false;
+    for (size_t st = 2; st < insns.size(); ++st) {
+      const RtlExpr& pat = insns[st].parsed.pattern;
+      if (!pat.IsSet() || pat.children.size() != 2 || !pat.SetSrc().IsHardReg() ||
+          pat.SetSrc().flags.integrated) {
+        continue;
+      }
+      const int src_r = pat.SetSrc().RegNo();
+      const bool is_call_ret_reg = (src_r == 2 || src_r == 3 || src_r == 32 || src_r == 34);
+      if (!is_call_ret_reg) continue;
+      const RtlMachineMode smode = pat.SetSrc().mode;
+      const std::optional<int64_t> wide_off = extract_wide_spill_off(pat.SetDest());
+      if (!wide_off.has_value()) continue;
+      bool has_exact_dead = false;
+      for (const RtlRegNote& note : insns[st].parsed.reg_notes) {
+        if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
+            note.datum.RegNo() == src_r && note.datum.mode == smode) {
+          has_exact_dead = true;
+          break;
+        }
+      }
+      if (!has_exact_dead) continue;
+      absl::btree_set<int> src_words;
+      InsertRegSpan(src_r, smode, gp64, fp64, &src_words);
+      bool found_call_def = false;
+      size_t first_inh = st;
+      for (size_t rev = st; rev > 0; --rev) {
+        const size_t k = rev - 1;
+        const RtlExpr& kpat = insns[k].parsed.pattern;
+        if (ContainsCallInExpr(kpat)) {
+          found_call_def = true;
+          break;
+        }
+        if (IsJumpOrReturnExpr(kpat) || !SetsAreDisjoint(insns[k].write_regs, src_words)) {
+          break;
+        }
+        if (kpat.IsSet() && kpat.children.size() == 2 &&
+            extract_wide_spill_off(kpat.SetDest()) == wide_off) {
+          break;
+        }
+        if (kpat.op != RtlOp::kUse && kpat.op != RtlOp::kClobber &&
+            !SetsAreDisjoint(insns[k].read_regs, src_words) &&
+            !HasRegDeadNoteFor(insns[k], src_r)) {
+          first_inh = k;
+        }
+      }
+      if (!found_call_def || first_inh >= st) continue;
+      bool hoist_legal = true;
+      for (size_t a = first_inh; a < st; ++a) {
+        if (has_dep[a][st]) {
+          hoist_legal = false;
+          break;
+        }
+      }
+      if (!hoist_legal) continue;
+      std::vector<ParsedBlockInsn> cand = insns;
+      std::rotate(cand.begin() + static_cast<std::ptrdiff_t>(first_inh),
+                  cand.begin() + static_cast<std::ptrdiff_t>(st),
+                  cand.begin() + static_cast<std::ptrdiff_t>(st + 1));
+      if (verify_cand(cand)) {
+        insns = std::move(cand);
+        step_applied = true;
+        break;
+      }
+    }
+    if (!step_applied) break;
+    any_modified = true;
+  }
+  return any_modified;
+}
+
 void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
                                    const RtlControlFlowGraph& scheduled_cfg,
                                    const CompilationProfile& profile, bool gp64, bool fp64,
@@ -15862,6 +16102,32 @@ void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
           blk = std::move(cand_blk);
           block_modified = true;
         }
+      }
+    }
+    if (!frame_slots.proven_reload_spill_offsets.empty() &&
+        ReuniteSeparatedUseMemSpillReloads(
+            live_cfg, gp64, fp64, frame_slots.proven_reload_spill_offsets, facts_s2, mm,
+            [&](const std::vector<ParsedBlockInsn>& cand) {
+              return build_and_verify_s2(cand, nullptr);
+            },
+            &parsed_insns)) {
+      RtlBasicBlock cand_blk;
+      if (build_and_verify_s2(parsed_insns, &cand_blk)) {
+        blk = std::move(cand_blk);
+        block_modified = true;
+      }
+    }
+    if (!frame_slots.proven_reload_spill_offsets.empty() &&
+        RestoreSunkCallRetSpillStoreBeforeInheritedRead(
+            live_cfg, gp64, fp64, frame_slots.proven_reload_spill_offsets, facts_s2, mm,
+            [&](const std::vector<ParsedBlockInsn>& cand) {
+              return build_and_verify_s2(cand, nullptr);
+            },
+            &parsed_insns)) {
+      RtlBasicBlock cand_blk;
+      if (build_and_verify_s2(parsed_insns, &cand_blk)) {
+        blk = std::move(cand_blk);
+        block_modified = true;
       }
     }
     if (b == 0 && !two_reg_spill_only &&

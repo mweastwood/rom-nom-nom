@@ -13864,6 +13864,199 @@ TEST_F(InvertScheduleBlockTest,
   }
 }
 
+TEST_F(InvertScheduleBlockTest,
+       RoundRobinLocalSameBankSwapPrecedesDistantWrapAndUseMemReunionAndCallRetStoreHoist) {
+  // Mirrors `reload1.c:2910-2970, 4757-4860, 5276-5356` + `sched.c`:
+  // 1. Positive (same-bank local swap precedence over distant cross-bank wrap):
+  //    In `($f14 [sp+24], $f14 [sp+32], $f16 [sp+40], $t0 [sp+48], $t1 [sp+52])`,
+  //    `TryApplyTwoRegRoundRobinGroupStep` prefers the minimal-displacement
+  //    adjacent same-bank swap `($f16 [sp+40], $f14 [sp+32])` ahead of
+  //    `($t0, $t1)` rather than hoisting `$t0, $t1` ahead of `$f14 [sp+32]`,
+  //    preserving exact `kScheduleBlockSched2` right-inverse.
+  // 2. Positive (`ReuniteSeparatedUseMemSpillReloads`): when `sched2` separates
+  //    `(use (mem:SI [sp+44]))` from `(set (reg:SF 40 $f8) (mem:SF [sp+44]))`,
+  //    `InvertScheduleBlock` reunites `(use (mem:SI [sp+44]))` immediately
+  //    before its matching spill reload while preserving exact `kSched2`.
+  // 3. Positive + Negative (`RestoreSunkCallRetSpillStoreBeforeInheritedRead`):
+  //    when `sched2` hoists an inherited `div:DF` reader of `$f0` ahead of
+  //    call-return spill store `s.d $f0, 40($sp) (REG_DEAD $f0)`, Stage 3
+  //    hoists the spill store back ahead of `div:DF`; negatively, when `$f0`
+  //    was NOT defined by a preceding `CALL_INSN`, the store is not hoisted
+  //    ahead of an earlier reader.
+  const CompilationProfile o2_r4000{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  auto find_pos = [](const RtlBasicBlock& blk, std::string_view sub) {
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      if (blk.instructions[i].find(sub) != std::string::npos) {
+        return i;
+      }
+    }
+    return blk.instructions.size();
+  };
+
+  // Subtest 1: same-bank `($f14, $f16)` local swap takes priority over distant
+  // `($t0, $t1)` cross-bank wrap hoist under `InvertScheduleBlock`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched2;
+    pre.sideband.frame_size_bytes = 128;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.frame_pointer_needed = false;
+    pre.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    pre.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 16, 17, 29, 31, 52, 54, 56};
+    pre.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -128)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 124))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))) (reg:SI 16 s0))");
+    // Store proven spill slots `[sp+24, 32, 40]` (FP) and `[sp+48, 56]` (GPR).
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem/u:DF (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 46 $f14))");
+    b0.AddPatternOnly("(set (reg:DF 48 $f16) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 8))))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DF 48 $f16))");
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 16))))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DF 46 $f14))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 8 t0))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 9 t1))");
+    // Sequence with `prev=$f14 [24]`, `g1=$f14 [32]`, `g2=$f16 [40]`, followed
+    // by cross-bank GPR wrap `t0 [52]`, `t1 [60]`.
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly("(set (reg:DF 52 $f20) (plus:DF (reg:DF 52 $f20) (reg:DF 46 $f14)))");
+    b0.AddPatternOnly("(set (reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))))");
+    b0.AddPatternOnly("(set (reg:DF 56 $f24) (plus:DF (reg:DF 56 $f24) (reg:DF 48 $f16)))");
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))))");
+    b0.AddPatternOnly("(set (reg:DF 54 $f22) (plus:DF (reg:DF 54 $f22) (reg:DF 46 $f14)))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 8 t0)))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 9 t1)))");
+    b0.AddPatternOnly("(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))");
+    b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 52 $f20) (reg:DF 54 $f22)))");
+    b0.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 56 $f24)))");
+    b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 124))))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))))");
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 128)))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_r4000.c_flags);
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_r4000);
+    hooks_.ApplyCompilationProfile(o2_r4000);
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const size_t p_f16 = find_pos(lifted.rpo_blocks[0],
+                                  "(reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40");
+    const size_t p_f14 = find_pos(lifted.rpo_blocks[0],
+                                  "(reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32");
+    const size_t p_t0 = find_pos(lifted.rpo_blocks[0],
+                                 "(reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52");
+    EXPECT_LT(p_f16, p_f14) << lifted.FormatSummary();
+    EXPECT_LT(p_f14, p_t0) << lifted.FormatSummary();
+  }
+
+  // Subtest 2: `(use (mem:SI [sp+108]))` separated by `sched2` from its
+  // cross-bank `SFmode` spill load `[sp+108]` is reunited adjacent before the
+  // load while passing exact live GCC `VerifySubfunctionBoundaryRightInverse`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched2;
+    pre.sideband.frame_size_bytes = 200;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.frame_pointer_needed = false;
+    pre.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    pre.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 16, 29, 31};
+    pre.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (xor:SI (reg:SI 16 s0) (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108))) (reg:SI 2 v0))");
+    b0.AddPatternOnly("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108))))");
+    b0.AddPatternOnly("(set (reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 108))))");
+    b0.AddPatternOnly("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SF 40 $f8))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (lshiftrt:SI (reg:SI 16 s0) (const_int 23)))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (and:SI (reg:SI 16 s0) (const_int 255)))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_mips1.c_flags);
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const size_t p_use =
+        find_pos(lifted.rpo_blocks[0], "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108");
+    const size_t p_ld = find_pos(lifted.rpo_blocks[0],
+                                 "(reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 108");
+    ASSERT_LT(p_use, lifted.rpo_blocks[0].instructions.size());
+    EXPECT_EQ(p_use + 1, p_ld) << lifted.FormatSummary();
+  }
+
+  // Subtest 3 (Positive + Negative): call-return spill store `s.d $f0, 104($sp)`
+  // hoisted back ahead of reload-inherited `div:DF` reader when `$f0` came from
+  // a preceding `CALL_INSN`, but NOT when `$f0` came from a non-call ALU op.
+  auto run_call_ret_hoist = [&](bool defined_by_call) {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched2;
+    pre.sideband.frame_size_bytes = 200;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.frame_pointer_needed = false;
+    pre.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    pre.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+    pre.sideband.basic_block_live_at_start[0] = {29, 31, 44, 52, 54};
+    pre.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    if (defined_by_call) {
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI "
+          "(\"sqrt\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    } else {
+      b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 52 $f20) (reg:DF 52 $f20)))");
+    }
+    b0.AddPatternOnly("(set (reg:DF 54 $f22) (div:DF (reg:DF 54 $f22) (reg:DF 32 $f0)))");
+    b0.AddPatternOnly(
+        "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 104))) (reg:DF 32 $f0)) "
+        "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))");
+    b0.AddPatternOnly("(set (reg:DF 42 $f10) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 104))))");
+    b0.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 54 $f22) (reg:DF 42 $f10)))");
+    b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_mips1.c_flags);
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    return lifted;
+  };
+
+  const RtlControlFlowGraph pos_hoist = run_call_ret_hoist(/*defined_by_call=*/true);
+  EXPECT_LT(find_pos(pos_hoist.rpo_blocks[0], "(const_int 104))) (reg:DF 32 $f0)"),
+            find_pos(pos_hoist.rpo_blocks[0], "(div:DF (reg:DF 54 $f22) (reg:DF 32 $f0))"))
+      << pos_hoist.FormatSummary();
+
+  const RtlControlFlowGraph neg_hoist = run_call_ret_hoist(/*defined_by_call=*/false);
+  EXPECT_GT(find_pos(neg_hoist.rpo_blocks[0], "(const_int 104))) (reg:DF 32 $f0)"),
+            find_pos(neg_hoist.rpo_blocks[0], "(div:DF (reg:DF 54 $f22) (reg:DF 32 $f0))"))
+      << neg_hoist.FormatSummary();
+}
+
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

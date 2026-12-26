@@ -2364,5 +2364,61 @@ TEST(SchedPostReloadBoundsTest, HasInvertedPureReaderRegDeadInBodyPositiveAndNeg
   }
 }
 
+TEST(SchedPostReloadBoundsTest, DirectCallReturnSpillStoreReloadInheritedReadPositiveAndNegative) {
+  // Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
+  // `emit_reload_insns` -> `find_equiv_reg`) + `config/mips/mips.h:1790-1812`
+  // (`FUNCTION_VALUE_REGNO_P`):
+  // 1. Positive: a `CALL_INSN` return-value (`$f0`) stored to stack slot
+  //    `[sp+40]` with `(REG_DEAD (reg:DF 32 $f0))`, directly read by a later
+  //    `div:DF` without `(REG_DEAD $f0)`, with `[sp+40]` read back later in
+  //    the block, is recognized as reload-inherited (NOT an inverted `REG_DEAD`).
+  // 2. Negative 1: when `[sp+40]` is NEVER read back (e.g., write-only
+  //    outgoing call-arg store), the later `$f0` read IS flagged as inverted.
+  // 3. Negative 2: when `$f0` is defined by a non-call ALU op instead of a
+  //    `CALL_INSN`, the later `$f0` read IS flagged as inverted.
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_mips1);
+
+  auto make_blk = [](bool defined_by_call, bool has_later_slot_load) {
+    std::vector<Insn> blk;
+    if (defined_by_call) {
+      blk.push_back(
+          MakeInsn("(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI "
+                   "(\"sqrt\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                   0, Insn::Kind::kCall));
+    } else {
+      blk.push_back(
+          MakeInsn("(set (reg:DF 32 $f0) (plus:DF (reg:DF 52 $f20) (reg:DF 52 $f20)))", 0));
+    }
+    blk.push_back(
+        MakeInsn("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DF 32 $f0)) "
+                 "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))",
+                 1));
+    blk.push_back(
+        MakeInsn("(set (reg:DF 54 $f22) (div:DF (reg:DF 54 $f22) (reg:DF 32 $f0))) "
+                 "(expr_list:REG_DEAD (reg:DF 54 $f22) (nil))",
+                 2));
+    if (has_later_slot_load) {
+      blk.push_back(
+          MakeInsn("(set (reg:DF 42 $f10) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))))", 3));
+    }
+    return blk;
+  };
+
+  {
+    const std::vector<Insn> blk = make_blk(/*defined_by_call=*/true, /*has_later_slot_load=*/true);
+    EXPECT_FALSE(HasInvertedPureReaderRegDeadInBody(blk, 0, static_cast<int>(blk.size()), mm));
+  }
+  {
+    const std::vector<Insn> blk = make_blk(/*defined_by_call=*/true, /*has_later_slot_load=*/false);
+    EXPECT_TRUE(HasInvertedPureReaderRegDeadInBody(blk, 0, static_cast<int>(blk.size()), mm));
+  }
+  {
+    const std::vector<Insn> blk = make_blk(/*defined_by_call=*/false, /*has_later_slot_load=*/true);
+    EXPECT_TRUE(HasInvertedPureReaderRegDeadInBody(blk, 0, static_cast<int>(blk.size()), mm));
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

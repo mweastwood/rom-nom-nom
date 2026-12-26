@@ -739,6 +739,75 @@ bool IsBlockMoveParallelClobberingReg(const RtlExpr& ppat, int dreg) {
   return false;
 }
 
+// Mirrors `flow.c:2504-2534` (`mark_used_regs` / `dead_or_set_p`),
+// `local-alloc.c:1211-1300`, `reload1.c:2309-2326` (`alter_reg`), and
+// `jump.c:452-458` (`remove_death`): in a multi-`SET` `PARALLEL` (e.g.,
+// `divmodsi4` / `udivmodsi4`), a dying input pseudo `P_in` and an unused
+// output pseudo `P_out` can share the same hard register `dreg`, so `flow`
+// emits BOTH `(REG_DEAD dreg)` and `(REG_UNUSED dreg)` on the `PARALLEL`.
+// When `jump2` strips `(REG_DEAD dreg)` on a subsequent move overwriting
+// `dreg`, `(REG_UNUSED dreg)` remains and proves every write overlapping
+// `dreg` in this multi-`SET` `PARALLEL` is an unused output rather than a
+// live RMW definition.
+bool IsMultiSetParallelWithUnusedWriteCoveringReg(const RtlPatternAndNotes& pn, int dreg,
+                                                  const MachineModel& mm) {
+  const RtlExpr& ppat = pn.pattern;
+  if (!ppat.IsParallel() || ppat.children.size() < 2) {
+    return false;
+  }
+  absl::btree_set<int> unused_regs;
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegUnused && note.datum.IsHardReg()) {
+      const int nr = note.datum.RegNo();
+      const int nregs = std::max(1, mm.HardRegNRegs(nr, note.datum.mode));
+      for (int w = 0; w < nregs; ++w) {
+        unused_regs.insert(nr + w);
+      }
+    }
+  }
+  if (unused_regs.empty()) {
+    return false;
+  }
+  int set_count = 0;
+  bool writes_dreg_via_set = false;
+  for (const RtlExpr& elem : ppat.children) {
+    if (elem.op == RtlOp::kClobber && elem.children.size() == 1) {
+      const RtlExpr& clob = (elem.children[0].IsSubreg() && !elem.children[0].children.empty())
+                                ? elem.children[0].children[0]
+                                : elem.children[0];
+      if (clob.IsHardReg()) {
+        const int cr = clob.RegNo();
+        const int cnregs = std::max(1, mm.HardRegNRegs(cr, clob.mode));
+        if (dreg >= cr && dreg < cr + cnregs) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (!elem.IsSet() || elem.children.size() != 2) {
+      continue;
+    }
+    ++set_count;
+    const RtlExpr& dst = (elem.SetDest().IsSubreg() && !elem.SetDest().children.empty())
+                             ? elem.SetDest().children[0]
+                             : elem.SetDest();
+    if (!dst.IsHardReg()) {
+      continue;
+    }
+    const int wr = dst.RegNo();
+    const int wnregs = std::max(1, mm.HardRegNRegs(wr, dst.mode));
+    if (dreg >= wr && dreg < wr + wnregs) {
+      writes_dreg_via_set = true;
+      for (int w = 0; w < wnregs; ++w) {
+        if (!unused_regs.contains(wr + w)) {
+          return false;
+        }
+      }
+    }
+  }
+  return set_count >= 2 && writes_dreg_via_set;
+}
+
 // Mirrors `reload1.c:6487-6493` (`emit_reload_insns`): matches a 32-bit
 // earlyclobber `DImode` GPR `PARALLEL` whose output reload move is `(set dreg sreg)`.
 bool TryMatchEarlyclobberDiProducer(const RtlExpr& ppat, int dreg, int sreg, RtlExpr* out_reg) {
@@ -1663,6 +1732,7 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
         !p_entry.access.is_call && ppat.op != RtlOp::kUse && ppat.op != RtlOp::kClobber &&
         prev_reads_dreg &&
         (!prev_writes_dreg || IsBlockMoveParallelClobberingReg(ppat, dreg) ||
+         IsMultiSetParallelWithUnusedWriteCoveringReg(p_entry.parsed, dreg, mm) ||
          is_dying_output_reload_rmw) &&
         !is_reload_split_rmw && !is_reload_output_spill_store &&
         !is_reload_spill_scratch_consumer && !is_cross_bank_fpr_output_reload &&

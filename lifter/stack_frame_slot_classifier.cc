@@ -2551,16 +2551,20 @@ PostReloadFrameSlotClassification ClassifyPostReloadFrameSlots(
     const PostReloadSpOffSummary& sum = scan.off_map.at(wide_off);
     bool has_sub_load = false;
     if (offs.size() == 1) {
-      // Mirrors `reload1.c:2309-2420` (`alter_reg`) + `config/mips/mips.md:
-      // 3364-3435` (`movqi_internal2`/`movhi_internal2`): inherent `QI`/`HI`
-      // reload slots at `bk + (8 - sz)` may be read via `zero_extend`/`sign_extend`
-      // (`lbu`/`lhu`/`lb`/`lh`), and `DI` slots at `bk + 0` may include word-0
-      // `SImode` subreg stores/loads alongside `DImode` accesses.
+      // Mirrors `reload1.c:2309-2420, 2910-2970` (`alter_reg`,
+      // `eliminate_regs`) + `config/mips/mips.md:3364-3435`
+      // (`movqi_internal2`/`movhi_internal2`): inherent `QI`/`HI` reload slots
+      // at `bk + (8 - sz)` may be read via `zero_extend`/`sign_extend`
+      // (`lbu`/`lhu`/`lb`/`lh`), `DI` slots at `bk + 0` may include word-0
+      // `SImode` subreg accesses with `(use (mem))`, and same-size cross-bank
+      // `SUBREG` (`SI <-> SF` / `DI <-> DF`) slots share the exact big-endian
+      // offset while carrying `reload1.c:2932`'s `(use (mem))`.
       const bool valid_single_accesses =
           sum.all_reg_or_zero_moves ||
           ((sum.mode == RtlMachineMode::kQi || sum.mode == RtlMachineMode::kHi) &&
            sum.all_spill_or_subreg_accesses) ||
-          (!gp64 && sum.mode == RtlMachineMode::kDi && sum.all_plain_or_use_accesses);
+          (((!gp64 && sum.mode == RtlMachineMode::kDi) || sum.has_cross_bank_mode_pun) &&
+           sum.all_plain_or_use_accesses);
       const bool write_only_inherited_ok =
           options.allow_write_only_inherited_output_reloads && sum.n_loads == 0 &&
           sum.all_reg_moves && wide_off >= write_only_outgoing_floor &&
