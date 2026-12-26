@@ -5377,6 +5377,357 @@ std::vector<RtlBasicBlock> EnumerateStage2PureReaderCandidatesForBlock(
   return out;
 }
 
+// Counts pre-existing top-level `REG_LIBCALL` / `REG_RETVAL` LIFO depth across
+// blocks `0..b-1`, mirroring `gcc_context.cc:3393-3416` (`open_libcalls`).
+int CountPreexistingOpenLibcallsBeforeBlock(const RtlControlFlowGraph& cfg, size_t b) {
+  int open = 0;
+  for (size_t i = 0; i < b && i < cfg.rpo_blocks.size(); ++i) {
+    for (const std::string& raw : cfg.rpo_blocks[i].instructions) {
+      auto p = ParsePatternAndNotes(raw);
+      if (!p.ok() || p->pattern.op == RtlOp::kCodeLabel || p->pattern.op == RtlOp::kBarrier ||
+          p->pattern.op == RtlOp::kNote) {
+        continue;
+      }
+      for (const RtlRegNote& note : p->reg_notes) {
+        if (note.list_op != RtlOp::kInsnList) continue;
+        if (note.kind == RtlMachineMode::kRegLibcall) {
+          ++open;
+        } else if (note.kind == RtlMachineMode::kRegRetval && open > 0) {
+          --open;
+        }
+      }
+    }
+  }
+  return open;
+}
+
+// Builds a block with compiler `optabs.c` libcall `REG_LIBCALL` / `REG_RETVAL`
+// notes attached (`optabs.c:2554-2618`, `jump.c:432-497, 3393-3456`,
+// `reorg.c:553, 2948`, `gcc_context.cc:3393-3416`), preserving LIFO
+// `open_libcalls` balance against pre-existing and peer libcall notes. Returns
+// `std::nullopt` when no eligible libcall is annotated or `verify_sched2` fails.
+std::optional<RtlBasicBlock> BuildLibcallNotesCandidateForBlock(
+    const RtlBasicBlock& orig_blk, size_t b, const MachineModel& mm,
+    int preexisting_open_libcalls_in, int* out_open_libcalls_after, const RegFacts* facts_s2,
+    const absl::btree_set<int>* live_at_end_s2, const std::vector<int>* orig_inv,
+    bool verify_sched2) {
+  const size_t n = orig_blk.instructions.size();
+  int preexisting_open_libcalls = preexisting_open_libcalls_in;
+  if (n == 0) {
+    if (out_open_libcalls_after != nullptr) *out_open_libcalls_after = preexisting_open_libcalls;
+    return std::nullopt;
+  }
+
+  auto extract_libcall_ret = [](const RtlExpr& pat, int* out_ret_hr,
+                                RtlMachineMode* out_ret_mode) -> bool {
+    bool is_libcall = false;
+    int ret_hr = -1;
+    RtlMachineMode ret_mode = RtlMachineMode::kNone;
+    pat.Visit([&](const RtlExpr& e) {
+      if (e.op == RtlOp::kSet && e.children.size() == 2 && e.SetDest().IsHardReg() &&
+          e.SetSrc().op == RtlOp::kCall && !e.SetSrc().children.empty() &&
+          e.SetSrc().children[0].op == RtlOp::kMem && !e.SetSrc().children[0].children.empty() &&
+          e.SetSrc().children[0].children[0].op == RtlOp::kSymbolRef) {
+        const std::string& sym = e.SetSrc().children[0].children[0].str_val;
+        if (IsGcc272OptabsLibcallSymbol(sym)) {
+          is_libcall = true;
+          ret_hr = e.SetDest().RegNo();
+          ret_mode = e.SetDest().mode;
+        }
+      }
+    });
+    if (!is_libcall || (ret_hr != 2 && ret_hr != 32)) return false;
+    *out_ret_hr = ret_hr;
+    *out_ret_mode = ret_mode;
+    return true;
+  };
+  auto has_note_kind = [](const std::vector<RtlRegNote>& notes, RtlMachineMode kind) {
+    return std::any_of(notes.begin(), notes.end(),
+                       [kind](const RtlRegNote& note) { return note.kind == kind; });
+  };
+  auto extract_reg_word_range = [&mm](const RtlExpr& raw, int* out_start, int* out_nregs) -> bool {
+    if (raw.op == RtlOp::kSubreg && raw.children.size() == 1 && raw.children[0].IsHardReg() &&
+        !raw.children[0].IsArgPointerReg()) {
+      const int start = raw.children[0].RegNo() + static_cast<int>(raw.int_val);
+      *out_start = start;
+      *out_nregs = std::max(1, mm.HardRegNRegs(start, raw.mode));
+      return true;
+    }
+    if (raw.IsHardReg() && !raw.IsArgPointerReg()) {
+      const int start = raw.RegNo();
+      *out_start = start;
+      *out_nregs = std::max(1, mm.HardRegNRegs(start, raw.mode));
+      return true;
+    }
+    return false;
+  };
+  auto is_abi_arg_word = [](int r) { return (r >= 4 && r <= 7) || (r >= 44 && r <= 47); };
+  auto is_abi_arg_setup = [&](const RtlExpr& pat) {
+    if (!pat.IsSet()) return false;
+    int start = -1, nregs = 0;
+    if (!extract_reg_word_range(pat.SetDest(), &start, &nregs)) return false;
+    for (int w = start; w < start + nregs; ++w) {
+      if (!is_abi_arg_word(w)) return false;
+    }
+    return true;
+  };
+  auto writes_any_abi_arg_reg = [&](const RtlExpr& pat) {
+    bool writes = false;
+    auto check_stmt = [&](const RtlExpr& st) {
+      if ((st.op == RtlOp::kSet || st.op == RtlOp::kClobber) && !st.children.empty()) {
+        int start = -1, nregs = 0;
+        if (extract_reg_word_range(st.children[0], &start, &nregs)) {
+          for (int w = start; w < start + nregs; ++w) {
+            if (is_abi_arg_word(w)) writes = true;
+          }
+        }
+      }
+    };
+    if (pat.IsParallel()) {
+      for (const RtlExpr& ch : pat.children) check_stmt(ch);
+    } else {
+      check_stmt(pat);
+    }
+    return writes;
+  };
+  auto format_and_sync = [](RtlBasicBlock* blk, size_t idx, const RtlPatternAndNotes& pn) {
+    std::string formatted = FormatGccPrintRtlPatternAndNotes(
+        pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
+    blk->instructions[idx] = formatted;
+    if (idx < blk->rtl_insns.size()) {
+      blk->rtl_insns[idx].canonical_pattern = std::move(formatted);
+    }
+  };
+
+  std::vector<std::optional<RtlPatternAndNotes>> parsed(n);
+  std::vector<int> preexisting_open_libcalls_at(n, preexisting_open_libcalls);
+  for (size_t i = 0; i < n; ++i) {
+    preexisting_open_libcalls_at[i] = preexisting_open_libcalls;
+    if (auto p = ParsePatternAndNotes(orig_blk.instructions[i]); p.ok()) {
+      if (p->pattern.op != RtlOp::kCodeLabel && p->pattern.op != RtlOp::kBarrier &&
+          p->pattern.op != RtlOp::kNote) {
+        for (const RtlRegNote& note : p->reg_notes) {
+          if (note.list_op != RtlOp::kInsnList) continue;
+          if (note.kind == RtlMachineMode::kRegLibcall) {
+            ++preexisting_open_libcalls;
+          } else if (note.kind == RtlMachineMode::kRegRetval && preexisting_open_libcalls > 0) {
+            --preexisting_open_libcalls;
+          }
+        }
+      }
+      parsed[i] = *std::move(p);
+    }
+  }
+  if (out_open_libcalls_after != nullptr) {
+    *out_open_libcalls_after = preexisting_open_libcalls;
+  }
+
+  struct LibcallSpan {
+    std::optional<size_t> arg_start_idx;
+    bool arg_in_delay_slot = false;
+    size_t call_idx = 0;
+    size_t retval_idx = 0;
+  };
+  std::vector<LibcallSpan> libcalls;
+  for (size_t i = 0; i < n; ++i) {
+    if (!parsed[i].has_value() ||
+        has_note_kind(parsed[i]->reg_notes, RtlMachineMode::kRegLibcall) ||
+        has_note_kind(parsed[i]->reg_notes, RtlMachineMode::kRegRetval)) {
+      continue;
+    }
+    int ret_hr = -1;
+    RtlMachineMode ret_mode = RtlMachineMode::kNone;
+    bool matched_call = false;
+    if (parsed[i]->pattern.op == RtlOp::kSequence && !parsed[i]->pattern.children.empty()) {
+      if (auto sp0 = RtlPatternAndNotes::FromSequenceSubInsn(parsed[i]->pattern.children[0]);
+          sp0.ok()) {
+        matched_call = extract_libcall_ret(sp0->pattern, &ret_hr, &ret_mode);
+      }
+    } else {
+      matched_call = extract_libcall_ret(parsed[i]->pattern, &ret_hr, &ret_mode);
+    }
+    if (!matched_call) continue;
+
+    std::optional<size_t> retval_idx;
+    const size_t scan_end = std::min(n, i + 4);
+    for (size_t j = i + 1; j < scan_end; ++j) {
+      if (!parsed[j].has_value() ||
+          has_note_kind(parsed[j]->reg_notes, RtlMachineMode::kRegLibcall) ||
+          has_note_kind(parsed[j]->reg_notes, RtlMachineMode::kRegRetval)) {
+        break;
+      }
+      const RtlExpr& jp = parsed[j]->pattern;
+      if (jp.op == RtlOp::kSequence || jp.op == RtlOp::kCodeLabel || jp.IsCallPattern() ||
+          jp.op == RtlOp::kReturn || (jp.IsSet() && jp.SetDest().op == RtlOp::kPc)) {
+        break;
+      }
+      if (jp.IsSet() && jp.SetDest().IsHardReg() && !jp.SetDest().IsArgPointerReg() &&
+          jp.SetDest().RegNo() != kMipsStackPointerRegno &&
+          jp.SetDest().RegNo() != kMipsFramePointerRegno && jp.SetSrc().IsHardReg() &&
+          jp.SetSrc().RegNo() == ret_hr && jp.SetDest().mode == ret_mode &&
+          jp.SetSrc().mode == ret_mode) {
+        retval_idx = j;
+        break;
+      }
+      if (jp.IsSet() && jp.SetDest().IsHardReg() && jp.SetDest().RegNo() == ret_hr) {
+        break;
+      }
+    }
+    if (!retval_idx.has_value()) continue;
+
+    std::optional<size_t> arg_start;
+    bool arg_in_delay_slot = false;
+    absl::btree_set<int> seen_arg_words;
+    if (parsed[i]->pattern.op == RtlOp::kSequence && parsed[i]->pattern.children.size() >= 2) {
+      if (auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(parsed[i]->pattern.children[1]);
+          slot_pn.ok() && is_abi_arg_setup(slot_pn->pattern)) {
+        int start = -1, nregs = 0;
+        if (extract_reg_word_range(slot_pn->pattern.SetDest(), &start, &nregs)) {
+          for (int w = start; w < start + nregs; ++w) seen_arg_words.insert(w);
+        }
+      }
+    }
+    size_t skipped_non_arg = 0;
+    constexpr size_t kMaxLibcallPreArgNonArgGap = 3;
+    for (size_t k = i; k > 0; --k) {
+      const size_t prev = k - 1;
+      if (!parsed[prev].has_value() ||
+          has_note_kind(parsed[prev]->reg_notes, RtlMachineMode::kRegLibcall) ||
+          has_note_kind(parsed[prev]->reg_notes, RtlMachineMode::kRegRetval)) {
+        break;
+      }
+      const RtlExpr& pp = parsed[prev]->pattern;
+      if (pp.op == RtlOp::kSequence || pp.op == RtlOp::kCodeLabel || pp.IsCallPattern() ||
+          pp.op == RtlOp::kReturn || (pp.IsSet() && pp.SetDest().op == RtlOp::kPc)) {
+        break;
+      }
+      if (is_abi_arg_setup(pp)) {
+        int start = -1, nregs = 0;
+        if (!extract_reg_word_range(pp.SetDest(), &start, &nregs)) break;
+        bool overlaps_seen = false;
+        for (int w = start; w < start + nregs; ++w) {
+          if (seen_arg_words.contains(w)) {
+            overlaps_seen = true;
+            break;
+          }
+        }
+        if (overlaps_seen) break;
+        for (int w = start; w < start + nregs; ++w) seen_arg_words.insert(w);
+        arg_start = prev;
+        continue;
+      }
+      // Mirrors `sched.c` + `reorg.c:2932`: `sched2` or a `reorg` delay-slot
+      // split can interleave independent non-arg instructions between a
+      // libcall's argument-setup moves or before the `CALL_INSN`.
+      if (skipped_non_arg < kMaxLibcallPreArgNonArgGap && !writes_any_abi_arg_reg(pp)) {
+        for (const RtlRegNote& rn : parsed[prev]->reg_notes) {
+          if (rn.kind == RtlMachineMode::kRegDead) {
+            int dstart = -1, dnregs = 0;
+            if (extract_reg_word_range(rn.datum, &dstart, &dnregs)) {
+              for (int w = dstart; w < dstart + dnregs; ++w) {
+                if (is_abi_arg_word(w)) seen_arg_words.insert(w);
+              }
+            }
+          }
+        }
+        ++skipped_non_arg;
+        continue;
+      }
+      break;
+    }
+    if (!arg_start.has_value() && parsed[i]->pattern.op == RtlOp::kSequence &&
+        parsed[i]->pattern.children.size() >= 2) {
+      if (auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(parsed[i]->pattern.children[1]);
+          slot_pn.ok() && is_abi_arg_setup(slot_pn->pattern) &&
+          !has_note_kind(slot_pn->reg_notes, RtlMachineMode::kRegLibcall) &&
+          !has_note_kind(slot_pn->reg_notes, RtlMachineMode::kRegRetval)) {
+        arg_start = i;
+        arg_in_delay_slot = true;
+      }
+    }
+    if ((!arg_start.has_value() || arg_in_delay_slot) &&
+        preexisting_open_libcalls_at[*retval_idx] > 0) {
+      continue;
+    }
+    libcalls.push_back(LibcallSpan{.arg_start_idx = arg_start,
+                                   .arg_in_delay_slot = arg_in_delay_slot,
+                                   .call_idx = i,
+                                   .retval_idx = *retval_idx});
+  }
+  if (libcalls.empty()) return std::nullopt;
+
+  RtlBasicBlock cand_blk = orig_blk;
+  if (cand_blk.rtl_insns.size() != n) {
+    cand_blk.SyncRtlInsnsFromInstructions();
+  }
+  bool modified = false;
+  for (size_t li = 0; li < libcalls.size(); ++li) {
+    const LibcallSpan& lc = libcalls[li];
+    if ((!lc.arg_start_idx.has_value() || lc.arg_in_delay_slot) &&
+        preexisting_open_libcalls_at[lc.retval_idx] > 0) {
+      continue;
+    }
+    bool retval_crossed = false;
+    for (size_t lj = 0; lj < libcalls.size(); ++lj) {
+      if (lj == li || !libcalls[lj].arg_start_idx.has_value()) continue;
+      const size_t other_start = *libcalls[lj].arg_start_idx;
+      if (other_start <= lc.retval_idx && lc.retval_idx < libcalls[lj].retval_idx) {
+        retval_crossed = true;
+        break;
+      }
+    }
+    if (retval_crossed) continue;
+    if (has_note_kind(parsed[lc.retval_idx]->reg_notes, RtlMachineMode::kRegRetval)) {
+      continue;
+    }
+    if (lc.arg_start_idx.has_value()) {
+      const size_t aidx = *lc.arg_start_idx;
+      if (lc.arg_in_delay_slot) {
+        RtlExpr& slot_expr = parsed[aidx]->pattern.children[1];
+        auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot_expr);
+        if (!slot_pn.ok() || has_note_kind(slot_pn->reg_notes, RtlMachineMode::kRegLibcall)) {
+          continue;
+        }
+        slot_pn->reg_notes.push_back(RtlRegNote{
+            .kind = RtlMachineMode::kRegLibcall,
+            .list_op = RtlOp::kInsnList,
+            .datum = RtlExpr::MakeNil(),
+        });
+        slot_expr = RtlExpr::MakeInsnWrapper(slot_expr.op, slot_expr.flags, *slot_pn);
+        format_and_sync(&cand_blk, aidx, *parsed[aidx]);
+      } else {
+        if (has_note_kind(parsed[aidx]->reg_notes, RtlMachineMode::kRegLibcall)) {
+          continue;
+        }
+        parsed[aidx]->reg_notes.push_back(RtlRegNote{
+            .kind = RtlMachineMode::kRegLibcall,
+            .list_op = RtlOp::kInsnList,
+            .datum = RtlExpr::MakeNil(),
+        });
+        format_and_sync(&cand_blk, aidx, *parsed[aidx]);
+      }
+    }
+    parsed[lc.retval_idx]->reg_notes.push_back(RtlRegNote{
+        .kind = RtlMachineMode::kRegRetval,
+        .list_op = RtlOp::kInsnList,
+        .datum = RtlExpr::MakeNil(),
+    });
+    format_and_sync(&cand_blk, lc.retval_idx, *parsed[lc.retval_idx]);
+    modified = true;
+  }
+  if (!modified) return std::nullopt;
+  if (verify_sched2 && facts_s2 != nullptr && live_at_end_s2 != nullptr &&
+      !BlockHasSequenceInsn(cand_blk)) {
+    const ParsedSchedRegion cand_reg = ParseBlockForSchedModel(cand_blk, b, Phase::kSched2);
+    if (cand_reg.valid && !cand_reg.has_mid_block_loop_barrier && cand_reg.sched_block.size() > 1 &&
+        !IsSched2AchievableFast(cand_reg.sched_block, orig_inv, b, *facts_s2, mm,
+                                *live_at_end_s2)) {
+      return std::nullopt;
+    }
+  }
+  return cand_blk;
+}
+
 // Builds a block with `REG_NO_CONFLICT` notes attached to all
 // `emit_no_conflict_block` `(clobber (reg:DI dh)) (REG_LIBCALL)` word-write
 // pairs (`optabs.c:2485-2526`, `local-alloc.c:2282-2312`), permitting
@@ -5400,6 +5751,8 @@ std::optional<RtlBasicBlock> BuildStage2NoConflictNotesCandidateForBlock(
   struct NoConflictSite {
     size_t lo_idx = 0;
     size_t hi_idx = 0;
+    bool lo_in_slot = false;
+    bool hi_in_slot = false;
     RtlExpr src_reg;
   };
   std::vector<NoConflictSite> nc_sites;
@@ -5414,17 +5767,54 @@ std::optional<RtlBasicBlock> BuildStage2NoConflictNotesCandidateForBlock(
     const int dh = cp.children[0].RegNo();
     std::optional<size_t> lo_idx;
     std::optional<size_t> hi_idx;
+    bool lo_in_slot = false;
+    bool hi_in_slot = false;
     RtlExpr src_reg;
+    auto try_match_subreg_write = [&](size_t k, const RtlPatternAndNotes& kpn, bool in_slot) {
+      const RtlExpr& kp = kpn.pattern;
+      if (kp.IsSet() && kp.SetDest().op == RtlOp::kSubreg &&
+          kp.SetDest().mode == RtlMachineMode::kSi && kp.SetDest().children.size() == 1 &&
+          kp.SetDest().children[0].IsHardReg() &&
+          kp.SetDest().children[0].mode == RtlMachineMode::kDi &&
+          kp.SetDest().children[0].RegNo() == dh) {
+        if (kp.SetDest().int_val == 1 && !lo_idx.has_value() &&
+            !has_note_kind(kpn.reg_notes, RtlMachineMode::kRegNoConflict) &&
+            kp.SetSrc().IsHardReg() && kp.SetSrc().mode == RtlMachineMode::kSi &&
+            kp.SetSrc().RegNo() != dh + 1) {
+          lo_idx = k;
+          lo_in_slot = in_slot;
+          src_reg = kp.SetSrc();
+        } else if (kp.SetDest().int_val == 0 && !hi_idx.has_value() &&
+                   !has_note_kind(kpn.reg_notes, RtlMachineMode::kRegNoConflict)) {
+          hi_idx = k;
+          hi_in_slot = in_slot;
+        }
+      }
+    };
     for (size_t k = c + 1; k < n; ++k) {
       if (!parsed[k].has_value()) break;
       const RtlExpr& kp = parsed[k]->pattern;
+      // Mirrors `reorg.c:2948` (`fill_simple_delay_slots`): a word write of an
+      // `emit_no_conflict_block` may sit in the delay slot of a following
+      // `CALL_INSN` or non-annulled `JUMP_INSN` `SEQUENCE` (`children[1]`) and
+      // unpacks back before the call/branch in Stage 1.
+      if (kp.op == RtlOp::kSequence) {
+        if (kp.children.size() == 2 &&
+            (kp.children[0].op == RtlOp::kCallInsn ||
+             (kp.children[0].op == RtlOp::kJumpInsn && !kp.children[0].flags.unchanging))) {
+          if (auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(kp.children[1]);
+              slot_pn.ok()) {
+            try_match_subreg_write(k, *slot_pn, /*in_slot=*/true);
+          }
+        }
+        break;
+      }
       const bool closes_this_or_non_di_retval =
           has_note_kind(parsed[k]->reg_notes, RtlMachineMode::kRegRetval) &&
           (!kp.IsSet() || !kp.SetDest().IsHardReg() || kp.SetDest().mode != RtlMachineMode::kDi ||
            kp.SetDest().RegNo() == dh || (kp.SetSrc().IsHardReg() && kp.SetSrc().RegNo() == dh));
-      if (kp.op == RtlOp::kSequence || kp.op == RtlOp::kCodeLabel || kp.IsCallPattern() ||
-          kp.op == RtlOp::kReturn || (kp.IsSet() && kp.SetDest().op == RtlOp::kPc) ||
-          closes_this_or_non_di_retval) {
+      if (kp.op == RtlOp::kCodeLabel || kp.IsCallPattern() || kp.op == RtlOp::kReturn ||
+          (kp.IsSet() && kp.SetDest().op == RtlOp::kPc) || closes_this_or_non_di_retval) {
         break;
       }
       // Per `optabs.c:2485-2525` (`emit_no_conflict_block`), a later
@@ -5434,22 +5824,7 @@ std::optional<RtlBasicBlock> BuildStage2NoConflictNotesCandidateForBlock(
           kp.children[0].mode == RtlMachineMode::kDi && kp.children[0].RegNo() == dh) {
         break;
       }
-      if (kp.IsSet() && kp.SetDest().op == RtlOp::kSubreg &&
-          kp.SetDest().mode == RtlMachineMode::kSi && kp.SetDest().children.size() == 1 &&
-          kp.SetDest().children[0].IsHardReg() &&
-          kp.SetDest().children[0].mode == RtlMachineMode::kDi &&
-          kp.SetDest().children[0].RegNo() == dh) {
-        if (kp.SetDest().int_val == 1 && !lo_idx.has_value() &&
-            !has_note_kind(parsed[k]->reg_notes, RtlMachineMode::kRegNoConflict) &&
-            kp.SetSrc().IsHardReg() && kp.SetSrc().mode == RtlMachineMode::kSi &&
-            kp.SetSrc().RegNo() != dh + 1) {
-          lo_idx = k;
-          src_reg = kp.SetSrc();
-        } else if (kp.SetDest().int_val == 0 && !hi_idx.has_value() &&
-                   !has_note_kind(parsed[k]->reg_notes, RtlMachineMode::kRegNoConflict)) {
-          hi_idx = k;
-        }
-      }
+      try_match_subreg_write(k, *parsed[k], /*in_slot=*/false);
       if (lo_idx.has_value() && hi_idx.has_value()) break;
     }
     if (lo_idx.has_value() && hi_idx.has_value()) {
@@ -5462,9 +5837,13 @@ std::optional<RtlBasicBlock> BuildStage2NoConflictNotesCandidateForBlock(
       // in the same block defines `src` (`combine.c:922-923`).
       const int src_hr = src_reg.RegNo();
       bool src_observable = (src_hr == dh);
+      auto has_dead_on_site = [&](size_t idx, bool in_slot) -> bool {
+        if (!in_slot) return HasRegDeadNoteCovering(parsed[idx]->reg_notes, src_hr, *mm);
+        auto sp = RtlPatternAndNotes::FromSequenceSubInsn(parsed[idx]->pattern.children[1]);
+        return sp.ok() && HasRegDeadNoteCovering(sp->reg_notes, src_hr, *mm);
+      };
       if (!src_observable && mm != nullptr) {
-        if (HasRegDeadNoteCovering(parsed[*lo_idx]->reg_notes, src_hr, *mm) ||
-            HasRegDeadNoteCovering(parsed[*hi_idx]->reg_notes, src_hr, *mm)) {
+        if (has_dead_on_site(*lo_idx, lo_in_slot) || has_dead_on_site(*hi_idx, hi_in_slot)) {
           src_observable = true;
         }
       }
@@ -5482,8 +5861,11 @@ std::optional<RtlBasicBlock> BuildStage2NoConflictNotesCandidateForBlock(
         }
       }
       if (src_observable) {
-        nc_sites.push_back(
-            NoConflictSite{.lo_idx = *lo_idx, .hi_idx = *hi_idx, .src_reg = std::move(src_reg)});
+        nc_sites.push_back(NoConflictSite{.lo_idx = *lo_idx,
+                                          .hi_idx = *hi_idx,
+                                          .lo_in_slot = lo_in_slot,
+                                          .hi_in_slot = hi_in_slot,
+                                          .src_reg = std::move(src_reg)});
       }
     }
   }
@@ -5496,22 +5878,68 @@ std::optional<RtlBasicBlock> BuildStage2NoConflictNotesCandidateForBlock(
   }
   bool modified = false;
   for (const NoConflictSite& site : nc_sites) {
-    for (size_t idx : {site.lo_idx, site.hi_idx}) {
-      if (!has_note_kind(parsed[idx]->reg_notes, RtlMachineMode::kRegNoConflict)) {
+    const int src_hr = site.src_reg.RegNo();
+    const RtlExpr hi_pat =
+        site.hi_in_slot
+            ? RtlPatternAndNotes::FromSequenceSubInsn(parsed[site.hi_idx]->pattern.children[1])
+                  ->pattern
+            : parsed[site.hi_idx]->pattern;
+    // Mirrors `optabs.c:2485-2526` + `local-alloc.c:2306-2308` (`no_conflict_p`):
+    // when `hi_idx` does not mention `src_reg` (e.g. `zero_extendsidi2`
+    // `(const_int 0)`) and `src_reg` was redefined between `lo_idx` and
+    // `hi_idx` after `sched1`/`sched2` interleaved unrelated instructions,
+    // attaching `(REG_NO_CONFLICT src_reg)` onto `hi_idx` would bind to the
+    // unrelated redefined pseudo rather than `lo_idx`'s source.
+    bool skip_hi_nc = false;
+    if (mm != nullptr && !hi_pat.ContainsReg(src_hr)) {
+      const size_t lo_pos = std::min(site.lo_idx, site.hi_idx);
+      const size_t hi_pos = std::max(site.lo_idx, site.hi_idx);
+      for (size_t j = lo_pos + 1; j < hi_pos; ++j) {
+        if (!parsed[j].has_value()) continue;
+        absl::btree_set<int> fdefs;
+        absl::btree_set<int> pdefs;
+        CollectHardRegDefSpans(parsed[j]->pattern, *mm, &fdefs, &pdefs);
+        if (fdefs.contains(src_hr) || pdefs.contains(src_hr)) {
+          skip_hi_nc = true;
+          break;
+        }
+      }
+    }
+    const std::pair<size_t, bool> targets[2] = {{site.lo_idx, site.lo_in_slot},
+                                                {site.hi_idx, site.hi_in_slot}};
+    for (size_t ti = 0; ti < 2; ++ti) {
+      if (ti == 1 && skip_hi_nc) continue;
+      const auto& [idx, in_slot] = targets[ti];
+      if (in_slot) {
+        RtlExpr& slot_expr = parsed[idx]->pattern.children[1];
+        auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot_expr);
+        if (!slot_pn.ok() || has_note_kind(slot_pn->reg_notes, RtlMachineMode::kRegNoConflict)) {
+          continue;
+        }
+        slot_pn->reg_notes.push_back(RtlRegNote{
+            .kind = RtlMachineMode::kRegNoConflict,
+            .list_op = RtlOp::kExprList,
+            .datum = site.src_reg,
+        });
+        slot_expr = RtlExpr::MakeInsnWrapper(slot_expr.op, slot_expr.flags, *slot_pn);
+      } else {
+        if (has_note_kind(parsed[idx]->reg_notes, RtlMachineMode::kRegNoConflict)) {
+          continue;
+        }
         parsed[idx]->reg_notes.push_back(RtlRegNote{
             .kind = RtlMachineMode::kRegNoConflict,
             .list_op = RtlOp::kExprList,
             .datum = site.src_reg,
         });
-        std::string formatted = FormatGccPrintRtlPatternAndNotes(
-            parsed[idx]->pattern, parsed[idx]->reg_notes, parsed[idx]->bracketed_notes,
-            /*call_fusage=*/{});
-        cand_blk.instructions[idx] = formatted;
-        if (idx < cand_blk.rtl_insns.size()) {
-          cand_blk.rtl_insns[idx].canonical_pattern = std::move(formatted);
-        }
-        modified = true;
       }
+      std::string formatted = FormatGccPrintRtlPatternAndNotes(
+          parsed[idx]->pattern, parsed[idx]->reg_notes, parsed[idx]->bracketed_notes,
+          /*call_fusage=*/{});
+      cand_blk.instructions[idx] = formatted;
+      if (idx < cand_blk.rtl_insns.size()) {
+        cand_blk.rtl_insns[idx].canonical_pattern = std::move(formatted);
+      }
+      modified = true;
     }
   }
   if (!modified) {
@@ -5636,11 +6064,23 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
     push_cand(orig_blk, /*needs_alias=*/false, /*preserve_after=*/true);
   }
 
-  // Tier 1/2 candidate enumeration across all six families (`S2CD`, `S2NC`,
+  // Tier 1/2 candidate enumeration across all families (`S2CD`, `S2LC`, `S2NC`,
   // `S2SW`, `S2RR`, `S2PR`, `S2AL`, `S2RM`) plus `S2AL -> S2PR`.
   std::vector<RtlBasicBlock> cd_cands;
+  std::optional<RtlBasicBlock> alt0_lc;
+  std::optional<RtlBasicBlock> orig_lc;
   std::optional<RtlBasicBlock> alt0_nc;
   std::optional<RtlBasicBlock> orig_nc;
+  const int open_libcalls_before_b = CountPreexistingOpenLibcallsBeforeBlock(base_cfg, b);
+  if (alt0_repaired) {
+    alt0_lc = BuildLibcallNotesCandidateForBlock(alt0_blk, b, mm, open_libcalls_before_b,
+                                                 /*out_open_libcalls_after=*/nullptr, &facts_s2,
+                                                 &live_end, orig_inv_ptr, /*verify_sched2=*/true);
+  }
+  orig_lc = BuildLibcallNotesCandidateForBlock(orig_blk, b, mm, open_libcalls_before_b,
+                                               /*out_open_libcalls_after=*/nullptr, &facts_s2,
+                                               &live_end, orig_inv_ptr, /*verify_sched2=*/true);
+  const bool has_lc = alt0_lc.has_value() || orig_lc.has_value();
   if (!mm.Target64Bit()) {
     cd_cands = EnumerateStage2ConstDoubleCandidatesForBlock(orig_blk, b, facts_s2, mm, live_end,
                                                             /*max_alts=*/4);
@@ -5678,6 +6118,18 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
   if (cd_cands.size() > 1) {
     push_cand(cd_cands[1], /*needs_alias=*/false, /*preserve_after=*/false);
   }
+  if (alt0_lc.has_value()) {
+    push_cand(std::move(*alt0_lc), /*needs_alias=*/false, /*preserve_after=*/true);
+  }
+  if (orig_lc.has_value()) {
+    push_cand(std::move(*orig_lc), /*needs_alias=*/false, /*preserve_after=*/false);
+  }
+  if (alt0_nc.has_value()) {
+    push_cand(std::move(*alt0_nc), /*needs_alias=*/false, /*preserve_after=*/true);
+  }
+  if (orig_nc.has_value()) {
+    push_cand(std::move(*orig_nc), /*needs_alias=*/false, /*preserve_after=*/false);
+  }
   if (al_cands.size() > 1) {
     push_cand(al_cands[1], /*needs_alias=*/true, /*preserve_after=*/false);
   }
@@ -5690,12 +6142,6 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
   }
   if (first_step3_idx < pr_cands.size() && first_step3_idx > 1) {
     push_cand(pr_cands[first_step3_idx], /*needs_alias=*/false, /*preserve_after=*/true);
-  }
-  if (alt0_nc.has_value()) {
-    push_cand(std::move(*alt0_nc), /*needs_alias=*/false, /*preserve_after=*/true);
-  }
-  if (orig_nc.has_value()) {
-    push_cand(std::move(*orig_nc), /*needs_alias=*/false, /*preserve_after=*/false);
   }
   if (alt0_sw.size() > 1) {
     push_cand(alt0_sw[1], /*needs_alias=*/false, /*preserve_after=*/true);
@@ -5710,8 +6156,29 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
     push_cand(rm_cands[1].blk, /*needs_alias=*/true, /*preserve_after=*/false,
               rm_cands[1].split_orig_idxs);
   }
+  // `REG_LIBCALL`/`REG_RETVAL` notes (`optabs.c:2362-2383`) are orthogonal to
+  // memory-alias, subword-narrowing, RMW, `const_double`, and `REG_NO_CONFLICT`
+  // Stage 2 attributions; compose `S2LC` onto the Tier-1 front candidates when
+  // this block has an unannotated optabs libcall.
+  auto compose_lc_over_range = [&](size_t begin_idx, size_t end_idx) {
+    if (!has_lc) return;
+    for (size_t ti = begin_idx; ti < end_idx && out.size() < kMaxStage2UnifiedAltsPerBlock; ++ti) {
+      const bool needs_alias = out[ti].needs_alias_update;
+      const bool preserve_after = out[ti].preserve_after_alias_update;
+      const absl::btree_set<size_t> split_orig = out[ti].split_rmw_orig_idxs;
+      if (auto composed = BuildLibcallNotesCandidateForBlock(
+              out[ti].blk, b, mm, open_libcalls_before_b, /*out_open_libcalls_after=*/nullptr,
+              &facts_s2, &live_end, orig_inv_ptr, /*verify_sched2=*/true);
+          composed.has_value()) {
+        push_cand(std::move(*composed), needs_alias, preserve_after, split_orig);
+      }
+    }
+  };
+  const size_t tier1_end = out.size();
+  compose_lc_over_range(1, std::min<size_t>(tier1_end, 6));
 
   // Round 2: remaining Tier 1/2 front entries per family.
+  const size_t round2_begin = out.size();
   for (size_t i = 2; i < cd_cands.size(); ++i) {
     push_cand(cd_cands[i], /*needs_alias=*/false, /*preserve_after=*/false);
   }
@@ -5740,6 +6207,7 @@ std::vector<Stage2BlockCandidate> BuildUnifiedStage2CandidatesForBlock(
     push_cand(rm_cands[i].blk, /*needs_alias=*/true, /*preserve_after=*/false,
               rm_cands[i].split_orig_idxs);
   }
+  compose_lc_over_range(round2_begin, std::min<size_t>(out.size(), round2_begin + 3));
   // Interleave top `S2PR -> S2SW` (`pi <= 2, max_alts = 2`), `S2PR -> S2RM`
   // (`pi = 1, j <= 2`), and `S2PR + S2RR` (`pi = 1, ri <= 2`) cross-family
   // pairs right after the Tier 2 per-family front so high-pressure blocks
@@ -6428,344 +6896,25 @@ void ApplyStage0FinalNoteChoices(RtlControlFlowGraph* cfg, const CompilationProf
   const MachineModel mm = MachineModel::FromProfile(profile);
 
   constexpr uint64_t kStage0LibcallNotesChoicePrefix = uint64_t{0x53306100u} << 32;
-
-  auto extract_libcall_ret = [](const RtlExpr& pat, int* out_ret_hr,
-                                RtlMachineMode* out_ret_mode) -> bool {
-    bool is_libcall = false;
-    int ret_hr = -1;
-    RtlMachineMode ret_mode = RtlMachineMode::kNone;
-    pat.Visit([&](const RtlExpr& e) {
-      if (e.op == RtlOp::kSet && e.children.size() == 2 && e.SetDest().IsHardReg() &&
-          e.SetSrc().op == RtlOp::kCall && !e.SetSrc().children.empty() &&
-          e.SetSrc().children[0].op == RtlOp::kMem && !e.SetSrc().children[0].children.empty() &&
-          e.SetSrc().children[0].children[0].op == RtlOp::kSymbolRef) {
-        const std::string& sym = e.SetSrc().children[0].children[0].str_val;
-        if (IsGcc272OptabsLibcallSymbol(sym)) {
-          is_libcall = true;
-          ret_hr = e.SetDest().RegNo();
-          ret_mode = e.SetDest().mode;
-        }
-      }
-    });
-    if (!is_libcall || (ret_hr != 2 && ret_hr != 32)) return false;
-    *out_ret_hr = ret_hr;
-    *out_ret_mode = ret_mode;
-    return true;
-  };
-
-  auto has_note_kind = [](const std::vector<RtlRegNote>& notes, RtlMachineMode kind) {
-    return std::any_of(notes.begin(), notes.end(),
-                       [kind](const RtlRegNote& n) { return n.kind == kind; });
-  };
-
-  auto extract_reg_word_range = [&mm](const RtlExpr& raw, int* out_start, int* out_nregs) -> bool {
-    if (raw.op == RtlOp::kSubreg && raw.children.size() == 1 && raw.children[0].IsHardReg() &&
-        !raw.children[0].IsArgPointerReg()) {
-      const int start = raw.children[0].RegNo() + static_cast<int>(raw.int_val);
-      *out_start = start;
-      *out_nregs = std::max(1, mm.HardRegNRegs(start, raw.mode));
-      return true;
-    }
-    if (raw.IsHardReg() && !raw.IsArgPointerReg()) {
-      const int start = raw.RegNo();
-      *out_start = start;
-      *out_nregs = std::max(1, mm.HardRegNRegs(start, raw.mode));
-      return true;
-    }
-    return false;
-  };
-
-  auto is_abi_arg_word = [](int r) { return (r >= 4 && r <= 7) || (r >= 44 && r <= 47); };
-
-  auto is_abi_arg_setup = [&](const RtlExpr& pat) {
-    if (!pat.IsSet()) return false;
-    int start = -1, nregs = 0;
-    if (!extract_reg_word_range(pat.SetDest(), &start, &nregs)) return false;
-    for (int w = start; w < start + nregs; ++w) {
-      if (!is_abi_arg_word(w)) return false;
-    }
-    return true;
-  };
-
-  auto format_and_sync = [](RtlBasicBlock* blk, size_t idx, const RtlPatternAndNotes& pn) {
-    std::string formatted = FormatGccPrintRtlPatternAndNotes(
-        pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
-    blk->instructions[idx] = formatted;
-    if (idx < blk->rtl_insns.size()) {
-      blk->rtl_insns[idx].canonical_pattern = std::move(formatted);
-    }
-  };
-
-  // Mirror `gcc_context.cc:3393-3416` (`open_libcalls` LIFO stack) across
-  // blocks `0..b` for pre-existing top-level `REG_LIBCALL` / `REG_RETVAL` notes
-  // so an unpaired `REG_RETVAL` never pops an enclosing or hoisted pre-existing
-  // `REG_LIBCALL` (e.g. `emit_no_conflict_block` `(clobber (reg:DI ...))`).
   int preexisting_open_libcalls = 0;
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
-    RtlBasicBlock& blk = cfg->rpo_blocks[b];
-    const size_t n = blk.instructions.size();
-    if (n == 0) continue;
-    if (blk.rtl_insns.size() != n) {
-      blk.SyncRtlInsnsFromInstructions();
+    std::optional<RtlBasicBlock> cand = BuildLibcallNotesCandidateForBlock(
+        cfg->rpo_blocks[b], b, mm, preexisting_open_libcalls, &preexisting_open_libcalls,
+        /*facts_s2=*/nullptr, /*live_at_end_s2=*/nullptr, /*orig_inv=*/nullptr,
+        /*verify_sched2=*/false);
+    if (!cand.has_value()) continue;
+    const uint64_t cid = kStage0LibcallNotesChoicePrefix | static_cast<uint64_t>(b);
+    if (out_choices != nullptr) {
+      out_choices->push_back(ChoicePoint{
+          .stage = PipelineStage::kStage0FinalAndGas,
+          .choice_id = cid,
+          .scope = ChoiceScope{.block_indices = {b}},
+          .num_alternatives = 2,
+          .debug_label = absl::StrCat("s0_libcall_notes_b", b),
+      });
     }
-    std::vector<std::optional<RtlPatternAndNotes>> parsed(n);
-    std::vector<int> preexisting_open_libcalls_at(n, preexisting_open_libcalls);
-    for (size_t i = 0; i < n; ++i) {
-      preexisting_open_libcalls_at[i] = preexisting_open_libcalls;
-      if (auto p = ParsePatternAndNotes(blk.instructions[i]); p.ok()) {
-        if (p->pattern.op != RtlOp::kCodeLabel && p->pattern.op != RtlOp::kBarrier &&
-            p->pattern.op != RtlOp::kNote) {
-          for (const RtlRegNote& note : p->reg_notes) {
-            if (note.list_op != RtlOp::kInsnList) continue;
-            if (note.kind == RtlMachineMode::kRegLibcall) {
-              ++preexisting_open_libcalls;
-            } else if (note.kind == RtlMachineMode::kRegRetval && preexisting_open_libcalls > 0) {
-              --preexisting_open_libcalls;
-            }
-          }
-        }
-        parsed[i] = *std::move(p);
-      }
-    }
-
-    // 1. Compiler `optabs.c` libcall `REG_LIBCALL` / `REG_RETVAL`
-    //    (`optabs.c:2554-2618`, `jump.c:432-497, 3393-3456`, `reorg.c:553, 2948`,
-    //    `gcc_context.cc:3393-3416`).
-    struct LibcallSpan {
-      std::optional<size_t> arg_start_idx;
-      bool arg_in_delay_slot = false;
-      size_t call_idx = 0;
-      size_t retval_idx = 0;
-    };
-    std::vector<LibcallSpan> libcalls;
-    for (size_t i = 0; i < n; ++i) {
-      if (!parsed[i].has_value() ||
-          has_note_kind(parsed[i]->reg_notes, RtlMachineMode::kRegLibcall) ||
-          has_note_kind(parsed[i]->reg_notes, RtlMachineMode::kRegRetval)) {
-        continue;
-      }
-      int ret_hr = -1;
-      RtlMachineMode ret_mode = RtlMachineMode::kNone;
-      bool matched_call = false;
-      if (parsed[i]->pattern.op == RtlOp::kSequence && !parsed[i]->pattern.children.empty()) {
-        if (auto sp0 = RtlPatternAndNotes::FromSequenceSubInsn(parsed[i]->pattern.children[0]);
-            sp0.ok()) {
-          matched_call = extract_libcall_ret(sp0->pattern, &ret_hr, &ret_mode);
-        }
-      } else {
-        matched_call = extract_libcall_ret(parsed[i]->pattern, &ret_hr, &ret_mode);
-      }
-      if (!matched_call) continue;
-
-      std::optional<size_t> retval_idx;
-      const size_t scan_end = std::min(n, i + 4);
-      for (size_t j = i + 1; j < scan_end; ++j) {
-        if (!parsed[j].has_value() ||
-            has_note_kind(parsed[j]->reg_notes, RtlMachineMode::kRegLibcall) ||
-            has_note_kind(parsed[j]->reg_notes, RtlMachineMode::kRegRetval)) {
-          break;
-        }
-        const RtlExpr& jp = parsed[j]->pattern;
-        if (jp.op == RtlOp::kSequence || jp.op == RtlOp::kCodeLabel || jp.IsCallPattern() ||
-            jp.op == RtlOp::kReturn || (jp.IsSet() && jp.SetDest().op == RtlOp::kPc)) {
-          break;
-        }
-        if (jp.IsSet() && jp.SetDest().IsHardReg() && !jp.SetDest().IsArgPointerReg() &&
-            jp.SetDest().RegNo() != kMipsStackPointerRegno &&
-            jp.SetDest().RegNo() != kMipsFramePointerRegno && jp.SetSrc().IsHardReg() &&
-            jp.SetSrc().RegNo() == ret_hr && jp.SetDest().mode == ret_mode &&
-            jp.SetSrc().mode == ret_mode) {
-          retval_idx = j;
-          break;
-        }
-        if (jp.IsSet() && jp.SetDest().IsHardReg() && jp.SetDest().RegNo() == ret_hr) {
-          break;
-        }
-      }
-      if (!retval_idx.has_value()) continue;
-
-      std::optional<size_t> arg_start;
-      bool arg_in_delay_slot = false;
-      absl::btree_set<int> seen_arg_words;
-      if (parsed[i]->pattern.op == RtlOp::kSequence && parsed[i]->pattern.children.size() >= 2) {
-        if (auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(parsed[i]->pattern.children[1]);
-            slot_pn.ok() && is_abi_arg_setup(slot_pn->pattern)) {
-          int start = -1, nregs = 0;
-          if (extract_reg_word_range(slot_pn->pattern.SetDest(), &start, &nregs)) {
-            for (int w = start; w < start + nregs; ++w) seen_arg_words.insert(w);
-          }
-        }
-      }
-      auto writes_any_abi_arg_reg = [&](const RtlExpr& pat) {
-        bool writes = false;
-        auto check_stmt = [&](const RtlExpr& st) {
-          if ((st.op == RtlOp::kSet || st.op == RtlOp::kClobber) && !st.children.empty()) {
-            int start = -1, nregs = 0;
-            if (extract_reg_word_range(st.children[0], &start, &nregs)) {
-              for (int w = start; w < start + nregs; ++w) {
-                if (is_abi_arg_word(w)) writes = true;
-              }
-            }
-          }
-        };
-        if (pat.IsParallel()) {
-          for (const RtlExpr& ch : pat.children) check_stmt(ch);
-        } else {
-          check_stmt(pat);
-        }
-        return writes;
-      };
-      size_t skipped_non_arg = 0;
-      constexpr size_t kMaxLibcallPreArgNonArgGap = 3;
-      for (size_t k = i; k > 0; --k) {
-        const size_t prev = k - 1;
-        if (!parsed[prev].has_value() ||
-            has_note_kind(parsed[prev]->reg_notes, RtlMachineMode::kRegLibcall) ||
-            has_note_kind(parsed[prev]->reg_notes, RtlMachineMode::kRegRetval)) {
-          break;
-        }
-        const RtlExpr& pp = parsed[prev]->pattern;
-        if (pp.op == RtlOp::kSequence || pp.op == RtlOp::kCodeLabel || pp.IsCallPattern() ||
-            pp.op == RtlOp::kReturn || (pp.IsSet() && pp.SetDest().op == RtlOp::kPc)) {
-          break;
-        }
-        if (is_abi_arg_setup(pp)) {
-          int start = -1, nregs = 0;
-          if (!extract_reg_word_range(pp.SetDest(), &start, &nregs)) break;
-          bool overlaps_seen = false;
-          for (int w = start; w < start + nregs; ++w) {
-            if (seen_arg_words.contains(w)) {
-              overlaps_seen = true;
-              break;
-            }
-          }
-          if (overlaps_seen) {
-            break;
-          }
-          for (int w = start; w < start + nregs; ++w) seen_arg_words.insert(w);
-          arg_start = prev;
-          continue;
-        }
-        // Mirrors `sched.c` + `reorg.c:2932`: `sched2` or a `reorg` delay-slot
-        // split can interleave independent non-arg instructions between a
-        // libcall's argument-setup moves or before the `CALL_INSN`.
-        if (skipped_non_arg < kMaxLibcallPreArgNonArgGap && !writes_any_abi_arg_reg(pp)) {
-          for (const RtlRegNote& rn : parsed[prev]->reg_notes) {
-            if (rn.kind == RtlMachineMode::kRegDead) {
-              int dstart = -1, dnregs = 0;
-              if (extract_reg_word_range(rn.datum, &dstart, &dnregs)) {
-                for (int w = dstart; w < dstart + dnregs; ++w) {
-                  if (is_abi_arg_word(w)) seen_arg_words.insert(w);
-                }
-              }
-            }
-          }
-          ++skipped_non_arg;
-          continue;
-        }
-        break;
-      }
-      // Per `reorg.c:553, 2948` (`emit_delay_sequence` / `fill_simple_delay_slots`),
-      // when `reorg` moves a libcall's sole argument-setup `INSN` into the call's
-      // own delay slot (`(sequence [call_insn, arg_setup_insn])`), `REG_LIBCALL`
-      // travels on `sequence.children[1]` and unpacks ahead of the call in Stage 1.
-      if (!arg_start.has_value() && parsed[i]->pattern.op == RtlOp::kSequence &&
-          parsed[i]->pattern.children.size() >= 2) {
-        if (auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(parsed[i]->pattern.children[1]);
-            slot_pn.ok() && is_abi_arg_setup(slot_pn->pattern) &&
-            !has_note_kind(slot_pn->reg_notes, RtlMachineMode::kRegLibcall) &&
-            !has_note_kind(slot_pn->reg_notes, RtlMachineMode::kRegRetval)) {
-          arg_start = i;
-          arg_in_delay_slot = true;
-        }
-      }
-      // Note (`jump.c:432-497, 3393-3456`, `gcc_context.cc:3414-3416`): `jump2`
-      // may delete the redundant `REG_LIBCALL` argument-setup move when the ABI
-      // arg reg already holds the incoming value, leaving only `REG_RETVAL` on
-      // `retval_idx` in `.12.dbr`. Never emit a dangling `REG_LIBCALL` without
-      // `REG_RETVAL`, and never emit an unpaired top-level `REG_RETVAL` (either
-      // arg-elided or delay-slot `REG_LIBCALL`) while any pre-existing or new
-      // top-level `REG_LIBCALL` is open on `open_libcalls`.
-      if ((!arg_start.has_value() || arg_in_delay_slot) &&
-          preexisting_open_libcalls_at[*retval_idx] > 0) {
-        continue;
-      }
-      libcalls.push_back(LibcallSpan{.arg_start_idx = arg_start,
-                                     .arg_in_delay_slot = arg_in_delay_slot,
-                                     .call_idx = i,
-                                     .retval_idx = *retval_idx});
-    }
-    if (!libcalls.empty()) {
-      const uint64_t cid = kStage0LibcallNotesChoicePrefix | static_cast<uint64_t>(b);
-      if (out_choices != nullptr) {
-        out_choices->push_back(ChoicePoint{
-            .stage = PipelineStage::kStage0FinalAndGas,
-            .choice_id = cid,
-            .scope = ChoiceScope{.block_indices = {b}},
-            .num_alternatives = 2,
-            .debug_label = absl::StrCat("s0_libcall_notes_b", b),
-        });
-      }
-      if (LookupStage2ChoiceAlt(assignments, cid) == 1) {
-        // Ensure LIFO `REG_LIBCALL` <-> `REG_RETVAL` pairing never crosses
-        // another libcall's span (e.g. when a prior call's return copy was
-        // sunk inside a subsequent libcall's arg setup) and never pops an
-        // enclosing pre-existing `REG_LIBCALL` or leaves an unbalanced entry
-        // on `open_libcalls`.
-        for (size_t li = 0; li < libcalls.size(); ++li) {
-          const LibcallSpan& lc = libcalls[li];
-          if ((!lc.arg_start_idx.has_value() || lc.arg_in_delay_slot) &&
-              preexisting_open_libcalls_at[lc.retval_idx] > 0) {
-            continue;
-          }
-          bool retval_crossed = false;
-          for (size_t lj = 0; lj < libcalls.size(); ++lj) {
-            if (lj == li || !libcalls[lj].arg_start_idx.has_value()) continue;
-            const size_t other_start = *libcalls[lj].arg_start_idx;
-            if (other_start <= lc.retval_idx && lc.retval_idx < libcalls[lj].retval_idx) {
-              retval_crossed = true;
-              break;
-            }
-          }
-          if (retval_crossed) continue;
-          if (has_note_kind(parsed[lc.retval_idx]->reg_notes, RtlMachineMode::kRegRetval)) {
-            continue;
-          }
-          if (lc.arg_start_idx.has_value()) {
-            const size_t aidx = *lc.arg_start_idx;
-            if (lc.arg_in_delay_slot) {
-              RtlExpr& slot_expr = parsed[aidx]->pattern.children[1];
-              auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(slot_expr);
-              if (!slot_pn.ok() || has_note_kind(slot_pn->reg_notes, RtlMachineMode::kRegLibcall)) {
-                continue;
-              }
-              slot_pn->reg_notes.push_back(RtlRegNote{
-                  .kind = RtlMachineMode::kRegLibcall,
-                  .list_op = RtlOp::kInsnList,
-                  .datum = RtlExpr::MakeNil(),
-              });
-              slot_expr = RtlExpr::MakeInsnWrapper(slot_expr.op, slot_expr.flags, *slot_pn);
-              format_and_sync(&blk, aidx, *parsed[aidx]);
-            } else {
-              if (has_note_kind(parsed[aidx]->reg_notes, RtlMachineMode::kRegLibcall)) {
-                continue;
-              }
-              parsed[aidx]->reg_notes.push_back(RtlRegNote{
-                  .kind = RtlMachineMode::kRegLibcall,
-                  .list_op = RtlOp::kInsnList,
-                  .datum = RtlExpr::MakeNil(),
-              });
-              format_and_sync(&blk, aidx, *parsed[aidx]);
-            }
-          }
-          parsed[lc.retval_idx]->reg_notes.push_back(RtlRegNote{
-              .kind = RtlMachineMode::kRegRetval,
-              .list_op = RtlOp::kInsnList,
-              .datum = RtlExpr::MakeNil(),
-          });
-          format_and_sync(&blk, lc.retval_idx, *parsed[lc.retval_idx]);
-        }
-      }
+    if (LookupStage2ChoiceAlt(assignments, cid) == 1) {
+      cfg->rpo_blocks[b] = std::move(*cand);
     }
   }
 }

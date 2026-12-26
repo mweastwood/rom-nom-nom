@@ -5128,6 +5128,68 @@ TEST_F(InvertDoCrossJumpTest, RestoreConsumedDeathSkipsNarrowingSubregAndCrossBa
   }
 }
 
+TEST_F(InvertDoCrossJumpTest, RestoreConsumedDeathPrefersPostCallDyingReadOverEarlierCallArgDead) {
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-mcpu=r3000"}};
+
+  auto build_cfg = [](bool has_post_call_dying_read) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    std::vector<std::string> insns;
+    insns.push_back("(set (reg:DI 6 a2) (reg:DI 16 s0))");
+    insns.push_back(
+        "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__umoddi3\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )");
+    if (has_post_call_dying_read) {
+      insns.push_back("(set (reg:DI 6 a2) (ior:DI (reg:DI 14 t6) (reg:DI 24 t8)))");
+      insns.push_back(
+          "(parallel[ (set (reg:SI 65 lo) (mult:SI (subreg:SI (reg:DI 6 a2) 1) "
+          "(reg:SI 20 s4))) (clobber (reg:SI 64 hi)) ] )");
+    } else {
+      insns.push_back("(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (const_int 1)))");
+    }
+    insns.push_back(
+        "(set (reg:SI 6 a2) (reg:SI 65 lo)) "
+        "(expr_list:REG_DEAD (reg:SI 65 lo) (nil))");
+    insns.push_back(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    insns.push_back("(use (reg/i:SI 2 v0))");
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, std::move(insns), {})};
+    cfg.rpo_blocks[0].rtl_insns[1].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[0].rtl_insns[1].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kDi, 6)),
+    };
+    cfg.sideband.basic_block_live_at_start[0] = {14, 15, 16, 17, 20, 24, 25, 29, 31};
+    return cfg;
+  };
+
+  // Positive (`flow.c:1599-1604`, `jump.c:452-458`): when a post-call redefined
+  // `(reg:DI 6 a2)` dies at the `mult` before `(set (reg:SI 6 a2) lo)`, restore
+  // `(REG_DEAD (reg:DI 6 a2))` onto the `mult` rather than consuming the earlier
+  // `CALL_INSN`'s `call_arg_dead_regnos`.
+  {
+    const RtlControlFlowGraph lifted =
+        InvertDoCrossJump(build_cfg(/*has_post_call_dying_read=*/true), mips1_o2);
+    ASSERT_GT(lifted.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[3].find("REG_DEAD (reg:DI 6 a2)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Negative: without a post-call dying read of `a2`, `(set a2 lo)` consumes
+  // the `CALL_INSN`'s `call_arg_dead_regnos` without fabricating `REG_DEAD` on
+  // the unrelated intervening instruction.
+  {
+    const RtlControlFlowGraph lifted =
+        InvertDoCrossJump(build_cfg(/*has_post_call_dying_read=*/false), mips1_o2);
+    ASSERT_GT(lifted.rpo_blocks[0].instructions.size(), 2u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[2].find("REG_DEAD"), std::string::npos)
+        << lifted.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, DoCrossJumpCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

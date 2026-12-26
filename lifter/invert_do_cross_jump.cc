@@ -1495,7 +1495,26 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
     if (auto it = std::find(p_entry.call_arg_dead_regnos.begin(),
                             p_entry.call_arg_dead_regnos.end(), dreg);
         it != p_entry.call_arg_dead_regnos.end()) {
-      p_entry.call_arg_dead_regnos.erase(it);
+      // Mirrors `flow.c:1599-1604` + `jump.c:452-458`: if a proven post-call
+      // dying read (`earlyclobber_prod_idx` or `general_dying_read_idx`) of a
+      // redefined ABI arg register `dreg` lies between this `CALL_INSN` and
+      // `idx`, `remove_death` stripped that nearer `REG_DEAD` and broke before
+      // reaching this `CALL_INSN`.
+      if (earlyclobber_prod_idx.has_value() || general_dying_read_idx.has_value()) {
+        const size_t restore_idx =
+            earlyclobber_prod_idx.has_value()
+                ? *earlyclobber_prod_idx
+                : RedirectCrossBankReloadDeadTarget(cfg, insns, *general_dying_read_idx, idx, dreg,
+                                                    mm, call_used);
+        const RtlExpr& restore_reg =
+            earlyclobber_prod_idx.has_value() ? earlyclobber_prod_reg : general_dying_read_reg;
+        InsertRestoredRegDeadInOperandOrder(&insns[restore_idx], dreg, restore_reg, mm,
+                                            earlyclobber_prod_idx.has_value(),
+                                            /*skip_if_mem_dead=*/!earlyclobber_prod_idx.has_value(),
+                                            /*record_as_original=*/false);
+      } else {
+        p_entry.call_arg_dead_regnos.erase(it);
+      }
       matched_any_dead = true;
       break;
     }

@@ -14894,5 +14894,222 @@ TEST(SchedStage0AttributionTest, CollectEntryFpReloadRoundRobinDeadRepairsPositi
   }
 }
 
+TEST(SchedStage0AttributionTest,
+     StripProvenSpillConstDeadNotesPartialGprOverlapPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto run_case = [&](bool spill_load_in_b1) -> std::string {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 88;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    cfg.rpo_blocks.resize(2);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -88)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 4 a0))");
+    if (!spill_load_in_b1) {
+      b0.AddPatternOnly("(set (reg:SI 24 t8) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
+      b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 24 t8) (reg:SI 5 a1)))");
+    }
+    b0.AddPatternOnly("(set (reg:DI 14 t6) (mem:DI (reg:SI 5 a1)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    if (spill_load_in_b1) {
+      b1.AddPatternOnly("(set (reg:SI 24 t8) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
+      b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 24 t8) (reg:SI 5 a1)))");
+    }
+    b1.AddPatternOnly("(set (reg:DI 24 t8) (const_int 1))");
+    const size_t ior_idx = b1.instructions.size();
+    b1.AddPatternOnly(
+        "(set (reg:DI 6 a2) (ior:DI (reg:DI 14 t6) (reg:DI 24 t8))) "
+        "(expr_list:REG_DEAD (reg:DI 24 t8) (nil))");
+    b1.AddPatternOnly("(set (mem:DI (reg:SI 5 a1)) (reg:DI 6 a2))");
+    b1.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_prof, /*strip_jump2_consumed_deaths=*/false);
+    return cfg.rpo_blocks[1].instructions[ior_idx];
+  };
+
+  // Positive (`reload1.c:3445-3508`): B1 has a non-dummy GPR spill load on `$24`,
+  // so partial overlap on `(reg:DI 24 t8)` strips `(REG_DEAD (reg:DI 24 t8))`.
+  EXPECT_EQ(run_case(/*spill_load_in_b1=*/true).find("REG_DEAD (reg:DI 24 t8)"), std::string::npos);
+
+  // Negative: when only B0 has the spill load and B1 has no non-dummy GPR spill
+  // load, B1's `(REG_DEAD (reg:DI 24 t8))` is preserved.
+  EXPECT_NE(run_case(/*spill_load_in_b1=*/false).find("REG_DEAD (reg:DI 24 t8)"),
+            std::string::npos);
+}
+
+TEST(SchedStage0AttributionTest, Stage2NoConflictNotesDelaySlotSubInsnAndRedefinedSrcGuard) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Positive (`reorg.c:2948`): `hi` subreg write in a `CALL_INSN` `SEQUENCE`
+  // delay slot receives `(REG_NO_CONFLICT (reg:SI 2 v0))` alongside `lo`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(clobber (reg:DI 18 s2)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (ior:SI (reg:SI 4 a0) (const_int 5)))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 18 s2) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly(
+        "(sequence [(call_insn (parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI "
+        "(\"helper\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
+        "(insn (set (subreg:SI (reg:DI 18 s2) 0) (const_int 0)))])");
+    b0.AddPatternOnly("(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL (nil))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    std::vector<ChoicePoint> choices;
+    RtlControlFlowGraph probe = cfg;
+    ApplyStage2NoConflictNotesChoices(&probe, o2_prof, {}, &choices);
+    auto nc_it = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+      return cp.debug_label.find("s2_noconflict_notes") != std::string::npos;
+    });
+    ASSERT_NE(nc_it, choices.end()) << probe.FormatSummary();
+    StageAssignments asgn;
+    asgn[nc_it->choice_id] = 1;
+    ApplyStage2NoConflictNotesChoices(&cfg, o2_prof, asgn, nullptr);
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[2].find("REG_NO_CONFLICT (reg:SI 2 v0)"),
+              std::string::npos)
+        << cfg.rpo_blocks[0].instructions[2];
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[3].find("REG_NO_CONFLICT (reg:SI 2 v0)"),
+              std::string::npos)
+        << cfg.rpo_blocks[0].instructions[3];
+  }
+
+  // Negative (`local-alloc.c:2306-2308`): when `hi` does not mention `src_reg`
+  // (`$2`) and an intervening instruction redefines `$2` between `lo` and `hi`,
+  // `REG_NO_CONFLICT` is attached to `lo` but skipped on `hi`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(clobber (reg:DI 22 s6)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (ior:SI (reg:SI 4 a0) (const_int 3)))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 22 s6) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 7)))");
+    b0.AddPatternOnly("(set (subreg:SI (reg:DI 22 s6) 0) (const_int 0))");
+    b0.AddPatternOnly("(set (reg:DI 22 s6) (reg:DI 22 s6)) (insn_list:REG_RETVAL (nil))");
+    b0.AddPatternOnly("(set (mem:DI (reg:SI 6 a2)) (reg:DI 22 s6))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    std::vector<ChoicePoint> choices;
+    RtlControlFlowGraph probe = cfg;
+    ApplyStage2Sched2AttributionChoices(&probe, o2_prof, {}, /*on_alias_update=*/{}, &choices);
+    ASSERT_FALSE(choices.empty());
+    bool found_lo_only_nc = false;
+    for (size_t alt = 1; alt < choices[0].num_alternatives; ++alt) {
+      RtlControlFlowGraph cand = cfg;
+      StageAssignments asgn{{choices[0].choice_id, alt}};
+      ApplyStage2Sched2AttributionChoices(&cand, o2_prof, asgn, /*on_alias_update=*/{}, nullptr);
+      const bool lo_has_nc = cand.rpo_blocks[0].instructions[2].find(
+                                 "REG_NO_CONFLICT (reg:SI 2 v0)") != std::string::npos;
+      const bool hi_has_nc = cand.rpo_blocks[0].instructions[4].find(
+                                 "REG_NO_CONFLICT (reg:SI 2 v0)") != std::string::npos;
+      if (lo_has_nc && !hi_has_nc) {
+        found_lo_only_nc = true;
+        break;
+      }
+      EXPECT_FALSE(hi_has_nc) << "Must never attach REG_NO_CONFLICT across redefined src_reg:\n"
+                              << cand.FormatSummary();
+    }
+    EXPECT_TRUE(found_lo_only_nc);
+  }
+}
+
+TEST(SchedStage0AttributionTest, Stage2UnifiedCandidatesLibcallFrontAndOrthogonalComposition) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto build_cfg = [](const std::string& callee) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:DI 4 a0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))))");
+    b0.AddPatternOnly("(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI (\"" + callee +
+                      "\"))) (const_int 0))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly(
+        "(set (reg:DF 52 $f20) (reg:DF 32 $f0)) "
+        "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (and:SI (reg:SI 8 t0) (const_int 255)))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    b0.AddPatternOnly("(set (mem:DF (reg:SI 17 s1)) (reg:DF 52 $f20))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive (`optabs.c:2362-2383`): `__floatdidf` exposes both standalone `S2LC`
+  // and composed `(S2SW + S2LC)` within the front alternatives (`alt < 8`).
+  {
+    const RtlControlFlowGraph cfg = build_cfg("__floatdidf");
+    std::vector<ChoicePoint> choices;
+    RtlControlFlowGraph probe = cfg;
+    ApplyStage2Sched2AttributionChoices(&probe, o2_prof, {}, /*on_alias_update=*/{}, &choices);
+    ASSERT_FALSE(choices.empty());
+    bool found_standalone_lc = false;
+    bool found_composed_sw_lc = false;
+    const size_t limit = std::min<size_t>(choices[0].num_alternatives, 8);
+    for (size_t alt = 1; alt < limit; ++alt) {
+      RtlControlFlowGraph cand = cfg;
+      StageAssignments asgn{{choices[0].choice_id, alt}};
+      ApplyStage2Sched2AttributionChoices(&cand, o2_prof, asgn, /*on_alias_update=*/{}, nullptr);
+      const bool has_lc =
+          cand.rpo_blocks[0].instructions[0].find("REG_LIBCALL") != std::string::npos &&
+          cand.rpo_blocks[0].instructions[2].find("REG_RETVAL") != std::string::npos;
+      const bool has_sw = cand.rpo_blocks[0].instructions[4].find(
+                              "(zero_extend:SI (reg:QI 8 t0))") != std::string::npos;
+      if (has_lc && !has_sw) found_standalone_lc = true;
+      if (has_lc && has_sw) found_composed_sw_lc = true;
+    }
+    EXPECT_TRUE(found_standalone_lc);
+    EXPECT_TRUE(found_composed_sw_lc);
+  }
+
+  // Negative: a user function call never receives `REG_LIBCALL` / `REG_RETVAL`.
+  {
+    const RtlControlFlowGraph cfg = build_cfg("UserHelper");
+    std::vector<ChoicePoint> choices;
+    RtlControlFlowGraph probe = cfg;
+    ApplyStage2Sched2AttributionChoices(&probe, o2_prof, {}, /*on_alias_update=*/{}, &choices);
+    if (!choices.empty()) {
+      for (size_t alt = 0; alt < choices[0].num_alternatives; ++alt) {
+        RtlControlFlowGraph cand = cfg;
+        StageAssignments asgn{{choices[0].choice_id, alt}};
+        ApplyStage2Sched2AttributionChoices(&cand, o2_prof, asgn, /*on_alias_update=*/{}, nullptr);
+        EXPECT_EQ(cand.rpo_blocks[0].instructions[0].find("REG_LIBCALL"), std::string::npos);
+        EXPECT_EQ(cand.rpo_blocks[0].instructions[2].find("REG_RETVAL"), std::string::npos);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

@@ -11645,6 +11645,107 @@ TEST(InvertReloadUnitTest,
   }
 }
 
+TEST(InvertReloadUnitTest,
+     HoistsLoopInvariantConstThroughNestedLoopsToOutermostDominatingPreheaderAndGuardsMultiEntry) {
+  // Mirrors `loop.c:433-438` (`loop_optimize` innermost-to-outermost): an inner
+  // loop constant rematerialized in B2 hoists all the way to the outermost SCC's
+  // unique dominating external preheader B0 (positive), whereas an irreducible
+  // second external entry into the SCC suppresses hoisting (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  auto run_case = [&](bool add_second_external_entry) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.max_regno = 76;
+    cfg.sideband.reg_renumber = {{72, 16}, {73, 17}, {74, 18}, {75, 20}};
+    cfg.rpo_blocks.resize(7);
+    for (size_t i = 0; i < cfg.rpo_blocks.size(); ++i) {
+      cfg.rpo_blocks[i].id = static_cast<uint32_t>(i);
+    }
+
+    // B0: function entry -> {B6, B1} (keeps non-entry preheader B1 distinct from B0).
+    cfg.rpo_blocks[0].successors = {6, 1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L4) (pc)))");
+
+    // B1: unique dominating external preheader of outermost SCC {B2, B3, B4}.
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 16 s0) (const_int 0))");
+
+    // B2: outer loop header -> B3 (inner loop).
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {1, 4};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 17 s1) (const_int 0))");
+
+    // B3: inner loop body with self back-edge B3 -> B3 and exit B3 -> B4.
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].predecessors =
+        add_second_external_entry ? std::vector<size_t>{2, 3, 6} : std::vector<size_t>{2, 3};
+    cfg.rpo_blocks[3].successors = {3, 4};
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg:SI 14 t6) (symbol_ref:SI (\"g_tbl\")))");
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (reg:SI 20 s4) (plus:SI (reg:SI 20 s4) (reg:SI 14 t6)))");
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (const_int 1)))");
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (pc) (if_then_else (lt:SI (reg:SI 17 s1) (const_int 3)) "
+        "(label_ref L1) (pc)))");
+
+    // B4: outer latch -> B2 or exit -> B5.
+    cfg.rpo_blocks[4].predecessors = {3};
+    cfg.rpo_blocks[4].successors = {2, 5};
+    cfg.rpo_blocks[4].AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (const_int 1)))");
+    cfg.rpo_blocks[4].AddPatternOnly(
+        "(set (pc) (if_then_else (lt:SI (reg:SI 16 s0) (const_int 4)) "
+        "(label_ref L0) (pc)))");
+
+    // B5: exit.
+    cfg.rpo_blocks[5].has_label = true;
+    cfg.rpo_blocks[5].predecessors =
+        add_second_external_entry ? std::vector<size_t>{4} : std::vector<size_t>{4, 6};
+    cfg.rpo_blocks[5].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 20 s4))");
+    cfg.rpo_blocks[5].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[5].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    // B6: alternate branch from B0 — either exits to B5 (single-entry SCC)
+    // or enters B3 directly (multi-entry irreducible SCC).
+    cfg.rpo_blocks[6].has_label = true;
+    cfg.rpo_blocks[6].predecessors = {0};
+    cfg.rpo_blocks[6].successors =
+        add_second_external_entry ? std::vector<size_t>{3} : std::vector<size_t>{5};
+    cfg.rpo_blocks[6].AddPatternOnly("(set (reg:SI 17 s1) (const_int 1))");
+    cfg.rpo_blocks[6].AddPatternOnly(add_second_external_entry ? "(set (pc) (label_ref L1))"
+                                                               : "(set (pc) (label_ref L2))");
+    return InvertReload(cfg, o2_prof);
+  };
+
+  // Positive: hoisted `REG_EQUIV (symbol_ref "g_tbl")` lands in B1 (outermost
+  // unique dominating preheader of {B2, B3, B4}) rather than remaining in B3.
+  {
+    const auto lifted = run_case(/*add_second_external_entry=*/false);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    bool b1_has_sym = false;
+    for (const std::string& s : lifted->rpo_blocks[1].instructions) {
+      if (s.find("(symbol_ref:SI (\"g_tbl\"))") != std::string::npos) b1_has_sym = true;
+    }
+    EXPECT_TRUE(b1_has_sym) << lifted->FormatSummary();
+  }
+
+  // Negative: with second external entry B6 -> B3, {B2, B3, B4} has no unique
+  // dominating preheader, so `(symbol_ref:SI ("g_tbl"))` does NOT hoist to B1.
+  {
+    const auto lifted = run_case(/*add_second_external_entry=*/true);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    for (const std::string& s : lifted->rpo_blocks[1].instructions) {
+      EXPECT_EQ(s.find("(symbol_ref:SI (\"g_tbl\"))"), std::string::npos)
+          << lifted->FormatSummary();
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertReloadCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

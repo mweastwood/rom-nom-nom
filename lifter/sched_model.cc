@@ -9432,8 +9432,8 @@ bool TryExpandUnpairedNoConflictRetvalForSched1(absl::Span<const Insn> block, co
       const bool is_reclobber =
           kpn.pattern.op == RtlOp::kClobber && kpn.pattern.children.size() == 1 &&
           kpn.pattern.children[0].op == RtlOp::kReg && kpn.pattern.children[0].RegNo() == target_r;
-      if (is_reclobber || (word1_idx >= 0 && word0_idx >= 0 && kset != nullptr &&
-                           kset->SetSrc().ContainsReg(target_r))) {
+      if (is_reclobber || (word1_idx >= 0 && word0_idx >= 0 && k != word1_idx && k != word0_idx &&
+                           kset != nullptr && kset->SetSrc().ContainsReg(target_r))) {
         break;
       }
     }

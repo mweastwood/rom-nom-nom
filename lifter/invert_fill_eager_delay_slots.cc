@@ -2026,6 +2026,262 @@ bool IsTargetLargeIntHiSlotSteal(const RtlControlFlowGraph& out,
   return false;
 }
 
+// Mirrors `reorg.c:3300, 3316-3388` (`fill_slots_from_thread`: `try_split`) +
+// `config/mips/mips.md:453-480, 679-704` (`adddi3_internal_1` /
+// `subdi3_internal` big-endian `define_split`): on GP32 (`!gp64`), when
+// `fill_slots_from_thread` scans forward into owned `fallthrough_b` past
+// delay-ineligible / trapping non-conflicting insns, splits a 4-insn `adddi3`
+// or `subdi3` `PARALLEL` in place, and steals its first word into `b`'s
+// non-annulled conditional branch delay slot, unpack `b` and recombine all 4
+// words back into the `DImode` `PARALLEL` at `fallthrough_b`.
+bool TryRecombineGp32SplitDiAddSubFallthroughSteal(RtlControlFlowGraph* out_ptr, size_t b,
+                                                   size_t fallthrough_b, size_t cond_target_b,
+                                                   const RtlPatternAndNotes& jump_pat_notes,
+                                                   const RtlPatternAndNotes& slot_pat_notes,
+                                                   const sched_model::MachineModel& mm,
+                                                   const CompilationProfile& profile) {
+  RtlControlFlowGraph& out = *out_ptr;
+  RtlBasicBlock& blk = out.rpo_blocks[b];
+  RtlBasicBlock& ft_blk = out.rpo_blocks[fallthrough_b];
+  const bool fp64 = mm.TargetFloat64();
+
+  auto word_reg = [](const RtlExpr& e, RtlFlags* flags_out = nullptr) -> int {
+    if (e.IsHardReg() && e.mode == RtlMachineMode::kSi) {
+      const int r = e.RegNo();
+      if (r >= 2 && r <= 25) {
+        if (flags_out != nullptr) *flags_out = e.flags;
+        return r;
+      }
+      return -1;
+    }
+    if (e.IsSubreg() && e.mode == RtlMachineMode::kSi && e.children.size() == 1 &&
+        e.children[0].IsHardReg() && e.children[0].mode == RtlMachineMode::kDi &&
+        (e.int_val == 0 || e.int_val == 1)) {
+      const int base = e.children[0].RegNo();
+      if (base >= 2 && base <= 24 && (base & 1) == 0) {
+        if (flags_out != nullptr) *flags_out = e.children[0].flags;
+        return base + static_cast<int>(e.int_val);
+      }
+      return -1;
+    }
+    return -1;
+  };
+  auto merge_flags = [](const RtlFlags& a, const RtlFlags& b) {
+    RtlFlags f = a;
+    f.volatil = a.volatil || b.volatil;
+    f.integrated = a.integrated || b.integrated;
+    return f;
+  };
+  auto valid_pair = [](int hi, int lo) { return hi >= 2 && hi <= 24 && !(hi & 1) && lo == hi + 1; };
+
+  const RtlExpr& sp = slot_pat_notes.pattern;
+  if (!sp.IsSet() || sp.children.size() != 2) return false;
+  const RtlExpr& s_src = sp.SetSrc();
+  const bool is_add = (s_src.op == RtlOp::kPlus && s_src.children.size() == 2);
+  const bool is_sub = (s_src.op == RtlOp::kLtu && s_src.children.size() == 2);
+  if (!is_add && !is_sub) return false;
+  RtlFlags f_r0_d, f_r0_a, f_r0_b;
+  const int r0_d = word_reg(sp.SetDest(), &f_r0_d);
+  const int r0_a = word_reg(s_src.children[0], &f_r0_a);
+  const int r0_b = word_reg(s_src.children[1], &f_r0_b);
+  if (r0_d < 0 || r0_a < 0 || r0_b < 0) return false;
+  if (is_add && !valid_pair(r0_d - 1, r0_d)) return false;
+
+  struct ActiveInsn {
+    size_t idx = 0;
+    RtlPatternAndNotes pn;
+    MipsHardRegSet defs;
+    MipsHardRegSet uses;
+  };
+  std::vector<ActiveInsn> active;
+  for (size_t fi = 0; fi < ft_blk.instructions.size(); ++fi) {
+    auto fp = ParsePatternAndNotes(ft_blk.instructions[fi]);
+    if (!fp.ok()) break;
+    if (!IsRealActiveInsn(fp->pattern)) continue;
+    if (fp->pattern.op == RtlOp::kSequence || IsAnyJumpOrReturnTopExpr(fp->pattern) ||
+        ContainsCallInExpr(fp->pattern)) {
+      break;
+    }
+    MipsHardRegSet d, u;
+    CollectBlockInsnHardRegRw(ft_blk, fi, *fp, /*gp64=*/false, fp64, &d, &u);
+    active.push_back(ActiveInsn{.idx = fi, .pn = std::move(*fp), .defs = d, .uses = u});
+  }
+  if (active.size() < 3) return false;
+
+  const MipsDelaySlotOptions branch_opts =
+      MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kBranch);
+  for (size_t ai = 0; ai + 2 < active.size(); ++ai) {
+    const RtlExpr& p1 = active[ai].pn.pattern;
+    const RtlExpr& p2 = active[ai + 1].pn.pattern;
+    const RtlExpr& p3 = active[ai + 2].pn.pattern;
+    if (!p1.IsSet() || !p2.IsSet() || !p3.IsSet()) continue;
+
+    int d_hi = -1, s1_hi = -1, s2_hi = -1, tmp = -1;
+    RtlFlags d_flags, s1_flags, s2_flags, tmp_flags;
+    if (is_add) {
+      d_hi = r0_d - 1;
+      const int d_lo = r0_d;
+      if (p1.SetSrc().op != RtlOp::kLtu || p1.SetSrc().children.size() != 2 ||
+          p2.SetSrc().op != RtlOp::kPlus || p2.SetSrc().children.size() != 2 ||
+          p3.SetSrc().op != RtlOp::kPlus || p3.SetSrc().children.size() != 2) {
+        continue;
+      }
+      RtlFlags f_tmp1, f_r1_a, f_r1_b, f_r2_d, f_s1_hi, f_s2_hi, f_r3_d, f_r3_a, f_r3_b;
+      tmp = word_reg(p1.SetDest(), &f_tmp1);
+      const int r1_a = word_reg(p1.SetSrc().children[0], &f_r1_a);
+      const int r1_b = word_reg(p1.SetSrc().children[1], &f_r1_b);
+      const int r2_d = word_reg(p2.SetDest(), &f_r2_d);
+      s1_hi = word_reg(p2.SetSrc().children[0], &f_s1_hi);
+      s2_hi = word_reg(p2.SetSrc().children[1], &f_s2_hi);
+      const int r3_d = word_reg(p3.SetDest(), &f_r3_d);
+      const int r3_a = word_reg(p3.SetSrc().children[0], &f_r3_a);
+      const int r3_b = word_reg(p3.SetSrc().children[1], &f_r3_b);
+      if (tmp < 0 || tmp == d_hi || tmp == d_lo || r1_a != d_lo || (r1_b != r0_a && r1_b != r0_b) ||
+          r2_d != d_hi || !valid_pair(s1_hi, s1_hi + 1) || !valid_pair(s2_hi, s2_hi + 1) ||
+          (d_hi == s1_hi && d_hi == s2_hi) ||
+          !((r0_a == s1_hi + 1 && r0_b == s2_hi + 1) || (r0_a == s2_hi + 1 && r0_b == s1_hi + 1)) ||
+          r3_d != d_hi || !((r3_a == d_hi && r3_b == tmp) || (r3_a == tmp && r3_b == d_hi))) {
+        continue;
+      }
+      d_flags = merge_flags(f_r0_d, merge_flags(f_r2_d, f_r3_d));
+      s1_flags = merge_flags(f_s1_hi, (r0_a == s1_hi + 1) ? f_r0_a : f_r0_b);
+      s2_flags = merge_flags(f_s2_hi, (r0_b == s2_hi + 1) ? f_r0_b : f_r0_a);
+      if (r1_b == s1_hi + 1) s1_flags = merge_flags(s1_flags, f_r1_b);
+      if (r1_b == s2_hi + 1) s2_flags = merge_flags(s2_flags, f_r1_b);
+      tmp_flags = merge_flags(f_tmp1, (r3_a == tmp) ? f_r3_a : f_r3_b);
+    } else {
+      tmp = r0_d;
+      if (p1.SetSrc().op != RtlOp::kMinus || p1.SetSrc().children.size() != 2 ||
+          p2.SetSrc().op != RtlOp::kMinus || p2.SetSrc().children.size() != 2 ||
+          p3.SetSrc().op != RtlOp::kMinus || p3.SetSrc().children.size() != 2) {
+        continue;
+      }
+      RtlFlags f_d_lo, f_r1_a, f_r1_b, f_r2_d, f_s1_hi, f_s2_hi, f_r3_d, f_r3_a, f_r3_b;
+      const int d_lo = word_reg(p1.SetDest(), &f_d_lo);
+      d_hi = d_lo - 1;
+      const int r1_a = word_reg(p1.SetSrc().children[0], &f_r1_a);
+      const int r1_b = word_reg(p1.SetSrc().children[1], &f_r1_b);
+      const int r2_d = word_reg(p2.SetDest(), &f_r2_d);
+      s1_hi = word_reg(p2.SetSrc().children[0], &f_s1_hi);
+      s2_hi = word_reg(p2.SetSrc().children[1], &f_s2_hi);
+      const int r3_d = word_reg(p3.SetDest(), &f_r3_d);
+      const int r3_a = word_reg(p3.SetSrc().children[0], &f_r3_a);
+      const int r3_b = word_reg(p3.SetSrc().children[1], &f_r3_b);
+      if (!valid_pair(d_hi, d_lo) || tmp == d_hi || tmp == d_lo || r1_a != r0_a || r1_b != r0_b ||
+          r2_d != d_hi || !valid_pair(s1_hi, s1_hi + 1) || !valid_pair(s2_hi, s2_hi + 1) ||
+          r0_a != s1_hi + 1 || r0_b != s2_hi + 1 || r3_d != d_hi || r3_a != d_hi || r3_b != tmp) {
+        continue;
+      }
+      d_flags = merge_flags(f_d_lo, merge_flags(f_r2_d, merge_flags(f_r3_d, f_r3_a)));
+      s1_flags = merge_flags(f_s1_hi, merge_flags(f_r0_a, f_r1_a));
+      s2_flags = merge_flags(f_s2_hi, merge_flags(f_r0_b, f_r1_b));
+      tmp_flags = merge_flags(f_r0_d, f_r3_b);
+    }
+
+    // Verify zero RAW/WAR/WAW conflict against intervening insns `active[0..ai)`
+    // and verify `reorg.c:3316-3388` would skip each intervening insn.
+    MipsHardRegSet op_defs, op_uses;
+    op_defs.Set(d_hi);
+    op_defs.Set(d_hi + 1);
+    op_defs.Set(tmp);
+    op_uses.Set(s1_hi);
+    op_uses.Set(s1_hi + 1);
+    op_uses.Set(s2_hi);
+    op_uses.Set(s2_hi + 1);
+    auto sets_overlap = [](const MipsHardRegSet& a, const MipsHardRegSet& b) {
+      return ((a.lo & b.lo) != 0) || ((a.hi & b.hi) != 0);
+    };
+    bool prefix_ok = true;
+    MipsHardRegSet seen_defs, seen_uses;
+    for (size_t k = 0; k < ai; ++k) {
+      if (sets_overlap(active[k].defs, op_defs) || sets_overlap(active[k].uses, op_defs) ||
+          sets_overlap(active[k].defs, op_uses)) {
+        prefix_ok = false;
+        break;
+      }
+      const bool blocked_by_earlier = sets_overlap(active[k].defs, seen_defs) ||
+                                      sets_overlap(active[k].uses, seen_defs) ||
+                                      sets_overlap(active[k].defs, seen_uses);
+      std::vector<int> k_defs_vec;
+      for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+        if (active[k].defs.Test(r)) k_defs_vec.push_back(r);
+      }
+      const bool skipped_by_reorg =
+          blocked_by_earlier ||
+          ExprHasMemOrVolatile(active[k].pn.pattern, /*ignore_reg_uservar=*/true) ||
+          !IsEligibleForMipsDelaySlot(active[k].pn.pattern, branch_opts) ||
+          IsAnyRegLiveAtBlockEntry(out, k_defs_vec, cond_target_b);
+      if (!skipped_by_reorg) {
+        prefix_ok = false;
+        break;
+      }
+      seen_defs.Or(active[k].defs);
+      seen_uses.Or(active[k].uses);
+    }
+    if (!prefix_ok) continue;
+
+    const size_t end_idx = active[ai + 2].idx;
+    auto is_word_dead_after_end = [&](int r) -> bool {
+      for (size_t fi = end_idx + 1; fi < ft_blk.instructions.size(); ++fi) {
+        auto np = ParsePatternAndNotes(ft_blk.instructions[fi]);
+        if (!np.ok() || IsLoopHeaderNote(np->pattern)) continue;
+        MipsHardRegSet d, u;
+        CollectBlockInsnHardRegRw(ft_blk, fi, *np, /*gp64=*/false, fp64, &d, &u);
+        if (u.Test(r)) return false;
+        if (d.Test(r)) return true;
+      }
+      for (const auto* succs : {&ft_blk.successors, &ft_blk.addr_vec_targets}) {
+        for (size_t succ : *succs) {
+          if (IsAnyRegLiveAtBlockEntry(out, absl::MakeConstSpan(&r, 1), succ)) return false;
+        }
+      }
+      return true;
+    };
+    if (!is_word_dead_after_end(tmp)) continue;
+
+    RtlPatternAndNotes combined;
+    combined.pattern = RtlExpr::MakeParallel({
+        RtlExpr::MakeSet(
+            RtlExpr::MakeReg(RtlMachineMode::kDi, d_hi, d_flags),
+            RtlExpr::MakeBinary(is_add ? RtlOp::kPlus : RtlOp::kMinus, RtlMachineMode::kDi,
+                                RtlExpr::MakeReg(RtlMachineMode::kDi, s1_hi, s1_flags),
+                                RtlExpr::MakeReg(RtlMachineMode::kDi, s2_hi, s2_flags))),
+        RtlExpr::MakeClobber(RtlExpr::MakeReg(RtlMachineMode::kSi, tmp, tmp_flags)),
+    });
+    const std::vector<std::pair<int, RtlFlags>> src_pairs =
+        (s1_hi == s2_hi)
+            ? std::vector<std::pair<int, RtlFlags>>{{s1_hi, merge_flags(s1_flags, s2_flags)}}
+            : std::vector<std::pair<int, RtlFlags>>{{s1_hi, s1_flags}, {s2_hi, s2_flags}};
+    for (const auto& [sr, sf] : src_pairs) {
+      if (sr == d_hi) continue;
+      const bool dead0 = is_word_dead_after_end(sr);
+      const bool dead1 = is_word_dead_after_end(sr + 1);
+      if (dead0 && dead1) {
+        combined.reg_notes.push_back(RtlRegNote{RtlMachineMode::kRegDead, RtlOp::kExprList,
+                                                RtlExpr::MakeReg(RtlMachineMode::kDi, sr, sf)});
+      } else if (dead0 || dead1) {
+        combined.reg_notes.push_back(
+            RtlRegNote{RtlMachineMode::kRegDead, RtlOp::kExprList,
+                       RtlExpr::MakeReg(RtlMachineMode::kSi, dead0 ? sr : (sr + 1), sf)});
+      }
+    }
+    combined.reg_notes.push_back(RtlRegNote{RtlMachineMode::kRegUnused, RtlOp::kExprList,
+                                            RtlExpr::MakeReg(RtlMachineMode::kSi, tmp, tmp_flags)});
+
+    std::vector<RtlPatternAndNotes> pair = {jump_pat_notes, std::move(combined)};
+    TransferStrandedRegDeadToMovedInsn(&pair, /*first_passed=*/0, /*moved_pos=*/1, mm);
+    blk.instructions.back() = pair[0].ToGccPrintRtlString();
+    ft_blk.instructions[active[ai].idx] = pair[1].ToGccPrintRtlString();
+    ft_blk.instructions.erase(ft_blk.instructions.begin() +
+                              static_cast<ptrdiff_t>(active[ai + 2].idx));
+    ft_blk.instructions.erase(ft_blk.instructions.begin() +
+                              static_cast<ptrdiff_t>(active[ai + 1].idx));
+    ft_blk.SyncRtlInsnsFromInstructions();
+    return true;
+  }
+  return false;
+}
+
 // Mirrors `reorg.c:3300, 3380` (`fill_slots_from_thread`: `try_split`) +
 // `config/mips/mips.md:1781, 1876, 1934, 1979, 3050` (`one_cmpldi2`, `anddi3`,
 // `iordi3`, `xordi3`, `movdi_internal`): on GP32 (`!gp64`), when an unfilled
@@ -2048,6 +2304,10 @@ bool TryRecombineGp32SplitDiFallthroughSteal(RtlControlFlowGraph* out_ptr, size_
       IsAnyRegLiveAtBlockEntry(out, slot_defs, cond_target_b) || !slot_pat_notes.pattern.IsSet() ||
       BlockHasPriorSimpleDelaySlotCandidate(out.rpo_blocks[b], jump_pat_notes.pattern)) {
     return false;
+  }
+  if (TryRecombineGp32SplitDiAddSubFallthroughSteal(out_ptr, b, fallthrough_b, cond_target_b,
+                                                    jump_pat_notes, slot_pat_notes, mm, profile)) {
+    return true;
   }
   RtlBasicBlock& blk = out.rpo_blocks[b];
   RtlBasicBlock& ft_blk = out.rpo_blocks[fallthrough_b];
@@ -6100,6 +6360,54 @@ void ClearRefutedSpeculativeOppositeLiveMarkers(RtlControlFlowGraph* out_ptr,
   }
 }
 
+// Mirrors `optabs.c:2487-2523`, `final.c:1548-1550`, `sched.c:2373-2704`:
+// blocks whose final `SEQUENCE` is unpacked by `InvertFillEagerDelaySlots`
+// (e.g. via `TryRecombineGp32SplitDiAddSubFallthroughSteal`) will not be
+// touched again by `InvertFillSimpleDelaySlots`; realign their invisible
+// `!gp64` `no_conflict` `CLOBBER`/`USE` markers once all `SEQUENCE`s in the
+// block are gone.
+void RealignUnpackedEagerNoConflictClobbers(const RtlControlFlowGraph& input_cfg,
+                                            const BlockProvenance& prov,
+                                            const CompilationProfile& profile,
+                                            RtlControlFlowGraph* out_ptr) {
+  const ParsedCompilerFlags flags = ParseProfileFlags(profile);
+  if (!flags.RunsSched2() || out_ptr == nullptr) return;
+  bool gp64 = false;
+  bool fp64 = false;
+  DetectMipsRegisterWidthFlags(*out_ptr, &profile, &gp64, &fp64);
+  if (gp64) return;
+  auto block_has_sequence = [](const RtlBasicBlock& blk) {
+    for (const std::string& raw : blk.instructions) {
+      auto parsed = ParsePatternAndNotes(raw);
+      if (parsed.ok() && parsed->pattern.op == RtlOp::kSequence) return true;
+    }
+    return false;
+  };
+  std::vector<bool> input_has_seq(input_cfg.rpo_blocks.size(), false);
+  for (size_t i = 0; i < input_cfg.rpo_blocks.size(); ++i) {
+    input_has_seq[i] = block_has_sequence(input_cfg.rpo_blocks[i]);
+  }
+  absl::btree_set<size_t> realign_blocks;
+  for (size_t b = 0; b < out_ptr->rpo_blocks.size(); ++b) {
+    if (block_has_sequence(out_ptr->rpo_blocks[b])) continue;
+    bool came_from_seq = false;
+    if (b < prov.size()) {
+      for (size_t in_b : prov[b]) {
+        if (in_b < input_has_seq.size() && input_has_seq[in_b]) {
+          came_from_seq = true;
+          break;
+        }
+      }
+    }
+    if (came_from_seq) {
+      realign_blocks.insert(b);
+    }
+  }
+  if (!realign_blocks.empty()) {
+    RealignNoConflictClobbersForSched2(out_ptr, gp64, fp64, &profile, &realign_blocks);
+  }
+}
+
 }  // namespace
 
 RtlControlFlowGraph InvertFillEagerDelaySlotsWithChoices(const RtlControlFlowGraph& dbr_eager_cfg_x,
@@ -6312,6 +6620,7 @@ RtlControlFlowGraph InvertFillEagerDelaySlotsWithChoices(const RtlControlFlowGra
   ClearRefutedSpeculativeOppositeLiveMarkers(&out, stolen_sites, profile);
   SelectSchedAchievableEagerStolenPositions(&out, stolen_sites, profile, assignments,
                                             choice_id_prefix, out_choices);
+  RealignUnpackedEagerNoConflictClobbers(dbr_eager_cfg_x, prov, profile, &out);
   const auto final_preds = BuildPredecessors(out);
   for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
     out.rpo_blocks[b].id = static_cast<uint32_t>(b);

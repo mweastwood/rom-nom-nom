@@ -11301,54 +11301,89 @@ void UnallocateOrphanDeleteOutputReloadPseudos(
   }
 }
 
-// Returns true if block `b` belongs to a CFG cycle (reachable from itself via
-// `successors` / `addr_vec_targets`), and if a unique forward preheader `p < b`
-// exists whose end is safe to insert a hoisted `REG_EQUIV` definition before
-// its terminator, sets `*out_preheader = p`.
+// Mirrors `loop.c:433-438` (`loop_optimize` scanning nested loops innermost to
+// outermost so loop-invariant constants hoist out of every enclosing loop):
+// returns true if block `b` belongs to a CFG cycle (strongly connected
+// component with a self-reachable path via `successors` / `addr_vec_targets`),
+// and if that outermost SCC has a single external entry predecessor `p` (strictly
+// dominating the SCC via normal `successors` edges, never `addr_vec_targets`)
+// whose end is safe to insert a hoisted `REG_EQUIV` definition before its
+// terminator, sets `*out_preheader = p`.
 bool IsBlockInCfgCycle(const std::vector<RtlBasicBlock>& rpo_blocks, size_t b,
                        const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
                        std::optional<size_t>* out_preheader) {
   if (out_preheader != nullptr) *out_preheader = std::nullopt;
   const size_t n = rpo_blocks.size();
   if (b >= n) return false;
-  auto has_cycle_avoiding = [&](std::optional<size_t> skip) -> bool {
-    std::vector<uint8_t> vis(n, 0);
-    std::vector<size_t> q;
-    auto push = [&](size_t u) {
-      for (size_t s : rpo_blocks[u].successors) {
-        if (s < n && s != skip && !vis[s]) {
-          vis[s] = 1;
-          q.push_back(s);
-        }
+  std::vector<uint8_t> fwd_vis(n, 0);
+  std::vector<size_t> q;
+  auto push_fwd = [&](size_t u) {
+    for (size_t s : rpo_blocks[u].successors) {
+      if (s < n && !fwd_vis[s]) {
+        fwd_vis[s] = 1;
+        q.push_back(s);
       }
-      for (size_t s : rpo_blocks[u].addr_vec_targets) {
-        if (s < n && s != skip && !vis[s]) {
-          vis[s] = 1;
-          q.push_back(s);
-        }
-      }
-    };
-    push(b);
-    for (size_t head = 0; head < q.size(); ++head) {
-      if (q[head] == b) return true;
-      push(q[head]);
     }
-    return false;
+    for (size_t s : rpo_blocks[u].addr_vec_targets) {
+      if (s < n && !fwd_vis[s]) {
+        fwd_vis[s] = 1;
+        q.push_back(s);
+      }
+    }
   };
-  if (!has_cycle_avoiding(std::nullopt)) return false;
+  push_fwd(b);
+  bool in_cycle = false;
+  for (size_t head = 0; head < q.size(); ++head) {
+    if (q[head] == b) in_cycle = true;
+    push_fwd(q[head]);
+  }
+  if (!in_cycle) return false;
   if (out_preheader == nullptr || b == 0) return true;
-  std::optional<size_t> pre_b;
-  for (size_t p = 0; p < n; ++p) {
-    const auto& ptbl = rpo_blocks[p].addr_vec_targets;
-    if (std::find(ptbl.begin(), ptbl.end(), b) != ptbl.end()) return true;
-    if (p >= b) continue;
-    const auto& psuccs = rpo_blocks[p].successors;
-    if (std::find(psuccs.begin(), psuccs.end(), b) != psuccs.end()) {
-      if (pre_b.has_value()) return true;
-      pre_b = p;
+
+  std::vector<std::vector<size_t>> rev_edges(n);
+  for (size_t u = 0; u < n; ++u) {
+    for (size_t s : rpo_blocks[u].successors) {
+      if (s < n) rev_edges[s].push_back(u);
+    }
+    for (size_t s : rpo_blocks[u].addr_vec_targets) {
+      if (s < n) rev_edges[s].push_back(u);
     }
   }
-  if (!pre_b.has_value() || *pre_b >= all_parsed_blocks.size() || !has_cycle_avoiding(*pre_b)) {
+  std::vector<uint8_t> bwd_vis(n, 0);
+  q.clear();
+  bwd_vis[b] = 1;
+  q.push_back(b);
+  for (size_t head = 0; head < q.size(); ++head) {
+    for (size_t p : rev_edges[q[head]]) {
+      if (!bwd_vis[p]) {
+        bwd_vis[p] = 1;
+        q.push_back(p);
+      }
+    }
+  }
+  std::vector<uint8_t> in_scc(n, 0);
+  for (size_t u = 0; u < n; ++u) {
+    if (fwd_vis[u] && bwd_vis[u]) in_scc[u] = 1;
+  }
+  if (in_scc[0]) return true;
+
+  std::optional<size_t> pre_b;
+  std::optional<size_t> entry_h;
+  for (size_t p = 0; p < n; ++p) {
+    if (in_scc[p]) continue;
+    for (size_t s : rpo_blocks[p].addr_vec_targets) {
+      if (s < n && in_scc[s]) return true;
+    }
+    for (size_t s : rpo_blocks[p].successors) {
+      if (s >= n || !in_scc[s]) continue;
+      if (p >= s) return true;
+      if (pre_b.has_value() && *pre_b != p) return true;
+      if (entry_h.has_value() && *entry_h != s) return true;
+      pre_b = p;
+      entry_h = s;
+    }
+  }
+  if (!pre_b.has_value() || *pre_b >= all_parsed_blocks.size()) {
     return true;
   }
   const auto& pre_insns = all_parsed_blocks[*pre_b];

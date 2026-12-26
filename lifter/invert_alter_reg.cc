@@ -2358,14 +2358,20 @@ void RewriteNoteDatumExpr(RtlExpr* expr, RtlMachineMode note_kind, bool gp64, bo
     } else if (note_kind == RtlMachineMode::kRegNoConflict) {
       pseudo =
           LookupNotePseudoFromOccList(sig, note_ctx.read_occs, occs, uf, pinned_occ, comp_stats);
-      if (active_libcall_scope != nullptr &&
-          (pseudo < kFirstPseudoRegister || pseudo == active_libcall_scope->target_pseudo)) {
-        pseudo = LookupNotePseudoFromReach(*expr, gp64, fp64, active_libcall_scope->pre_reach, occs,
-                                           uf, pinned_occ, comp_stats);
-      }
-      if (pseudo < kFirstPseudoRegister) {
-        pseudo = LookupNotePseudoFromReach(*expr, gp64, fp64, note_ctx.pre_reach, occs, uf,
-                                           pinned_occ, comp_stats);
+      if (pseudo < kFirstPseudoRegister ||
+          (active_libcall_scope != nullptr && pseudo == active_libcall_scope->target_pseudo)) {
+        const int cur_reach_pseudo = LookupNotePseudoFromReach(
+            *expr, gp64, fp64, note_ctx.pre_reach, occs, uf, pinned_occ, comp_stats);
+        if (cur_reach_pseudo >= kFirstPseudoRegister &&
+            (active_libcall_scope == nullptr ||
+             cur_reach_pseudo != active_libcall_scope->target_pseudo)) {
+          pseudo = cur_reach_pseudo;
+        } else if (active_libcall_scope != nullptr) {
+          pseudo = LookupNotePseudoFromReach(*expr, gp64, fp64, active_libcall_scope->pre_reach,
+                                             occs, uf, pinned_occ, comp_stats);
+        } else {
+          pseudo = cur_reach_pseudo;
+        }
       }
     } else {
       pseudo =

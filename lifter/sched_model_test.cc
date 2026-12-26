@@ -2363,6 +2363,32 @@ TEST(SchedModelTest, ExpandUnpairedDisjointExtendRetvalForSched1PositiveAndNegat
   EXPECT_FALSE(detail::TryExpandUnpairedNoConflictRetvalForSched1(
       paired.sched_block, facts, &exp_insns, &exp_facts, &exp_to_orig,
       /*include_disjoint_extends=*/true));
+
+  // Negative 3: when `REG_NO_CONFLICT` allocates `src == target_r` (e.g.,
+  // `reg:DI 4 a0` reading `reg:SI 4 a0`), `word0` reading `target_r` must NOT
+  // terminate the scan before inspecting the already-present `REG_RETVAL` at
+  // `word0 + 1`.
+  {
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(clobber (reg:DI 4 a0)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 4 a0) 1) (reg:SI 4 a0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 4 a0) 0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil)))");
+    b0.AddPatternOnly(
+        "(set (reg:DI 4 a0) (reg:DI 4 a0)) "
+        "(insn_list:REG_RETVAL (expr_list:REG_EQUAL (sign_extend:DI (reg:SI 4 a0)) (nil)))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 4 a0))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    const ParsedSchedRegion overlap_paired = ParseBlockForSchedModel(b0, 0, Phase::kSched2);
+    ASSERT_TRUE(overlap_paired.valid);
+    EXPECT_FALSE(detail::TryExpandUnpairedNoConflictRetvalForSched1(
+        overlap_paired.sched_block, facts, &exp_insns, &exp_facts, &exp_to_orig,
+        /*include_disjoint_extends=*/true));
+  }
 }
 
 TEST(SchedModelTest, ExpandUnpairedDisjointExtendRetvalWidenedLowWordForms) {

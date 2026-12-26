@@ -3516,14 +3516,12 @@ HardRegMask CollectStage0RematerializedCalleeSavedFpSpillRegs(
 // caller-saved FPR is completely untouched across the entire call-free segment
 // containing `[s .. last_u]` (invariant under `sched2` reordering) so surviving
 // `local_alloc` pseudos (`reload1.c:3471-3490`) are never stripped.
-void StripProvenSpillConstDeadNotes(const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
-                                    size_t b, RegMask block_spill_regs,
-                                    const std::vector<HardRegElemSummary>& esums,
-                                    const std::vector<RegMask>& live_after_step,
-                                    Stage0BlockParsed* blk_parsed,
-                                    bool require_free_lower_gpr = false,
-                                    bool sym_const_only = false,
-                                    bool require_free_lower_fpr = false) {
+void StripProvenSpillConstDeadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, size_t b,
+    RegMask block_spill_regs, const std::vector<HardRegElemSummary>& esums,
+    const std::vector<RegMask>& live_after_step, Stage0BlockParsed* blk_parsed,
+    bool require_free_lower_gpr = false, bool sym_const_only = false,
+    bool require_free_lower_fpr = false, bool allow_partial_gpr_overlap = false) {
   if (block_spill_regs == 0) return;
   auto& steps = blk_parsed->steps;
   const size_t ns = steps.size();
@@ -3615,8 +3613,9 @@ void StripProvenSpillConstDeadNotes(const RtlControlFlowGraph& cfg, const HardRe
         ((regno >= 2 && regno <= 25) || (regno == 30 && !cfg.sideband.frame_pointer_needed));
     if (!is_fp_const && !is_gpr_const) continue;
     const RegMask reg_m = HardRegBitMask(regno, mode, df.gp64, df.fp64);
-    const bool proven_spill =
-        is_fp_const ? ((block_spill_regs & reg_m) != 0) : ((block_spill_regs & reg_m) == reg_m);
+    const bool proven_spill = (is_fp_const || allow_partial_gpr_overlap)
+                                  ? ((block_spill_regs & reg_m) != 0)
+                                  : ((block_spill_regs & reg_m) == reg_m);
     if (!proven_spill || (live_boundary & reg_m) != 0) continue;
     size_t last_u = ns;
     bool all_pure_consumers = true;
@@ -6017,15 +6016,17 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
                 *cfg, df, caller_save_offsets, effective_spill_offsets, all_esums, bp)
           : std::vector<stage0_internal::Stage0TargetStolenSpillStoreSite>{};
   RegMask func_non_dummy_spill_load_regs = 0;
+  std::vector<RegMask> block_non_dummy_spill_load_regs(nb, 0);
   if (flags.opt_level > 0 && !effective_spill_offsets.empty()) {
     std::vector<RegMask> eff_live_in = df.live_in;
     for (const auto& site : target_stolen_spill_sites) {
       if (site.b < eff_live_in.size()) eff_live_in[site.b] &= ~site.scr_m;
     }
     for (size_t b = 0; b < nb; ++b) {
-      func_non_dummy_spill_load_regs |= stage0_internal::CollectStage0NonDummyBlockSpillLoadRegs(
+      block_non_dummy_spill_load_regs[b] = stage0_internal::CollectStage0NonDummyBlockSpillLoadRegs(
           df, b, found_b0_sp, b0_sp_step, prologue_save_steps, bp[b].steps, all_esums[b],
           all_live_after[b], caller_save_offsets, effective_spill_offsets);
+      func_non_dummy_spill_load_regs |= block_non_dummy_spill_load_regs[b];
     }
     for (size_t b = 0; b < nb; ++b) {
       RegMask eff_live_out = df.can_exit[b] ? df.live_at_exit : RegMask{0};
@@ -6115,6 +6116,27 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
         } else {
           func_non_boundary_spill_gprs &= ~(df.live_in[b] | df.live_out[b]);
         }
+      }
+    }
+    // Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) + `reload1.c:569,
+    // 6105-6130` (`emit_reload_insns`): in any block `b` that already needed a
+    // non-dummy GPR reload spill (`basic_block_needs[GR_REGS][b] > 0`),
+    // `spill_hard_reg(r)` evicted every pseudo whose register range overlapped
+    // any function-wide non-dummy spill GPR `r` (including multi-word `DImode`
+    // pairs where only one word was loaded in `b`). Any note-less GPR constant
+    // load on a non-boundary register overlapping `func_non_dummy_spill_gprs`
+    // in `b` is therefore a reload rematerialization without `REG_DEAD`.
+    const RegMask func_non_dummy_spill_gprs =
+        func_non_dummy_spill_load_regs & (cs_gpr_mask | caller_gpr_mask);
+    if (func_non_dummy_spill_gprs != 0) {
+      for (size_t b = 0; b < nb; ++b) {
+        if ((block_non_dummy_spill_load_regs[b] & (cs_gpr_mask | caller_gpr_mask)) == 0) {
+          continue;
+        }
+        stage0_internal::StripProvenSpillConstDeadNotes(
+            *cfg, df, b, func_non_dummy_spill_gprs, all_esums[b], all_live_after[b], &bp[b],
+            /*require_free_lower_gpr=*/false, /*sym_const_only=*/false,
+            /*require_free_lower_fpr=*/false, /*allow_partial_gpr_overlap=*/true);
       }
     }
     if (!flags.RunsSched2()) {

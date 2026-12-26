@@ -11169,6 +11169,99 @@ TEST(InvertAlterRegUnitTest, CrossBlockHardReg30MemOffsetDisambiguatesUneliminat
       << ptr_out.FormatSummary();
 }
 
+TEST_F(InvertAlterRegTest,
+       RewriteNoConflictNotePrefersCloserPostClobberReachAndFallsBackWhenTargetOverlaps) {
+  const CompilationProfile o2_prof{2, {"-O2", "-mips2", "-mcpu=r4000"}, {}};
+
+  // Positive (`optabs.c:2485-2526`, `local-alloc.c:2282-2312`): when
+  // `(clobber (reg:DI 18 s2)) (REG_LIBCALL)` is hoisted above the producer of
+  // `src = $2` (`cur_reach_pseudo != target_pseudo`), `hi`'s
+  // `(REG_NO_CONFLICT (reg:SI 2 v0))` (which does not read `$2` in its pattern)
+  // must rewrite to the post-clobber `$2` pseudo rather than an earlier
+  // pre-clobber `$2` pseudo.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly("(clobber (reg:DI 18 s2)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (ior:SI (reg:SI 6 a2) (const_int 5)))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 18 s2) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil)))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 18 s2) 0) (const_int 0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly("(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL (nil))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 18 s2))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_prof, 72);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    auto p_def_new = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[3]);
+    auto p_hi = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[5]);
+    ASSERT_TRUE(p_def_new.ok() && p_hi.ok());
+    ASSERT_TRUE(p_def_new->pattern.IsSet() && p_def_new->pattern.SetDest().IsReg());
+    const int post_clobber_pseudo = p_def_new->pattern.SetDest().RegNo();
+    int hi_nc_reg = -1;
+    for (const RtlRegNote& rn : p_hi->reg_notes) {
+      if (rn.kind == RtlMachineMode::kRegNoConflict && rn.datum.IsReg()) {
+        hi_nc_reg = rn.datum.RegNo();
+      }
+    }
+    EXPECT_EQ(hi_nc_reg, post_clobber_pseudo) << lifted.FormatSummary();
+  }
+
+  // Negative (`src == dh`, `cur_reach_pseudo == target_pseudo`): when `src`
+  // overlaps `dh` (`$2` inside `(clobber (reg:DI 2 v0))`), `hi`'s
+  // `(REG_NO_CONFLICT (reg:SI 2 v0))` falls back to `active_libcall_scope->pre_reach`
+  // (the pre-clobber `$2` pseudo) instead of self-referencing `target_pseudo`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 3)))");
+    b0.AddPatternOnly("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 2 v0) 0) (const_int 0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly("(set (reg:DI 2 v0) (reg:DI 2 v0)) (insn_list:REG_RETVAL (nil))");
+    b0.AddPatternOnly("(set (mem:DI (reg:SI 5 a1)) (reg:DI 2 v0))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_prof, 72);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    auto p_pre = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[0]);
+    auto p_clob = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[1]);
+    auto p_hi = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[3]);
+    ASSERT_TRUE(p_pre.ok() && p_clob.ok() && p_hi.ok());
+    const int pre_pseudo = p_pre->pattern.SetDest().RegNo();
+    const int target_pseudo = p_clob->pattern.children[0].RegNo();
+    ASSERT_NE(pre_pseudo, target_pseudo) << lifted.FormatSummary();
+    int hi_nc_reg = -1;
+    for (const RtlRegNote& rn : p_hi->reg_notes) {
+      if (rn.kind == RtlMachineMode::kRegNoConflict && rn.datum.IsReg()) {
+        hi_nc_reg = rn.datum.RegNo();
+      }
+    }
+    EXPECT_EQ(hi_nc_reg, pre_pseudo) << lifted.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertAlterRegCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {
