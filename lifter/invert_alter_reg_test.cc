@@ -11262,6 +11262,130 @@ TEST_F(InvertAlterRegTest,
   }
 }
 
+TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
+  // Mirrors `final.c:2095-2107` (`alter_subreg`), `reload1.c:2309-2326`
+  // (`alter_reg`), and `reload.c:4533, 5055`: a same-size `SImode`/`SFmode`
+  // union-punned GPR web (including `$30 $fp` under `!frame_pointer_needed`)
+  // unifies into a single `SImode` pseudo `p` with `(subreg:SF (reg:SI p) 0)`
+  // at `SFmode` occurrences and `(REG_DEAD (reg:SI p))` on its dying consumer
+  // (positive). A pure `SFmode` GPR web without `SImode` occurrences never
+  // wraps in `(subreg:SF (reg:SI ...))` (negative 1), and a different-size
+  // `DImode`/`SFmode` pair is never unified (negative 2).
+  const CompilationProfile o2_mips1{2, {"-O2", "-mips1", "-mcpu=r4000", "-Wa,-O2"}, {}};
+  hooks_.ApplyCompilationProfile(o2_mips1);
+
+  // Positive: `$30 $fp` defined in `SFmode`, read in `SImode` (`and:SI`) and
+  // dying in `SFmode` (`plus:SF` carrying `(REG_DEAD (reg:SI 30 $fp))`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 36 $f4) (minus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (reg:SF 30 $fp) (reg:SF 36 $f4)) (expr_list:REG_DEAD (reg:SF 36 $f4) (nil))",
+                "(set (reg:SI 2 v0) (and:SI (reg:SI 30 $fp) (const_int 4095)))",
+                "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0)) "
+                "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 30 $fp))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 30 $fp) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    auto p_def = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[1]);
+    auto p_and = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[2]);
+    auto p_add = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[4]);
+    ASSERT_TRUE(p_def.ok() && p_and.ok() && p_add.ok());
+
+    ASSERT_EQ(p_def->pattern.SetDest().op, RtlOp::kSubreg) << lifted.FormatSummary();
+    ASSERT_EQ(p_def->pattern.SetDest().mode, RtlMachineMode::kSf) << lifted.FormatSummary();
+    ASSERT_EQ(p_def->pattern.SetDest().children.size(), 1u);
+    const RtlExpr& def_inner = p_def->pattern.SetDest().children[0];
+    ASSERT_TRUE(def_inner.IsPseudoReg()) << lifted.FormatSummary();
+    EXPECT_EQ(def_inner.mode, RtlMachineMode::kSi) << lifted.FormatSummary();
+    const int pun_pseudo = def_inner.RegNo();
+
+    // `and:SI` reads `(reg:SI pun_pseudo)` directly.
+    ASSERT_EQ(p_and->pattern.SetSrc().children.size(), 2u);
+    EXPECT_TRUE(p_and->pattern.SetSrc().children[0].IsPseudoReg()) << lifted.FormatSummary();
+    EXPECT_EQ(p_and->pattern.SetSrc().children[0].RegNo(), pun_pseudo) << lifted.FormatSummary();
+    EXPECT_EQ(p_and->pattern.SetSrc().children[0].mode, RtlMachineMode::kSi)
+        << lifted.FormatSummary();
+
+    // `plus:SF` reads `(subreg:SF (reg:SI pun_pseudo) 0)` and carries `(REG_DEAD (reg:SI p))`.
+    ASSERT_EQ(p_add->pattern.SetSrc().children.size(), 2u);
+    const RtlExpr& add_rhs = p_add->pattern.SetSrc().children[1];
+    ASSERT_EQ(add_rhs.op, RtlOp::kSubreg) << lifted.FormatSummary();
+    ASSERT_EQ(add_rhs.children.size(), 1u);
+    EXPECT_EQ(add_rhs.children[0].RegNo(), pun_pseudo) << lifted.FormatSummary();
+    bool saw_si_dead = false;
+    for (const RtlRegNote& rn : p_add->reg_notes) {
+      if (rn.kind == RtlMachineMode::kRegDead && rn.datum.IsPseudoReg() &&
+          rn.datum.RegNo() == pun_pseudo && rn.datum.mode == RtlMachineMode::kSi) {
+        saw_si_dead = true;
+      }
+    }
+    EXPECT_TRUE(saw_si_dead) << lifted.FormatSummary();
+  }
+
+  // Negative 1: pure `SFmode` GPR web on `$16 s0` (no `SImode` read/def) never
+  // wraps in `(subreg:SF (reg:SI ...))`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 46};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 16 s0) (reg:SF 44 $f12))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 16 s0) (reg:SF 46 $f14))) "
+                "(expr_list:REG_DEAD (reg:SF 16 s0) (expr_list:REG_DEAD (reg:SF 46 $f14) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    EXPECT_EQ(lifted.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Negative 2: mismatched `DImode`/`SFmode` pair on `$16 s0` is NOT unified
+  // by `IsSameSizeGprSiSfPunPair` (`DImode` != `SImode`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:DI 16 s0) (mem:DI (reg:SI 4 a0)))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 16 s0) (reg:SF 44 $f12))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (nil))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    EXPECT_EQ(lifted.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertAlterRegCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

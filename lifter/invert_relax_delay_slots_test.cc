@@ -3554,6 +3554,97 @@ TEST(InvertRelaxDelaySlotsTest,
   }
 }
 
+TEST(InvertRelaxDelaySlotsTest,
+     BareCondJumpInversionSuppressedWhenFallthroughMoveConsumedPredRegDead) {
+  // Mirrors `jump.c:427-463` (`remove_death` backward scan stopping at
+  // `CODE_LABEL`) + `reorg.c:3788-3819`: when unlabeled `fallthrough_b` (`B1`)
+  // has a reg-to-reg move `(set (reg:DF 56 $f24) (reg:DF 32 $f0))` and `B0` has
+  // a provably dying non-reload read of `$f24` missing `(REG_DEAD $f24)`
+  // (positive), `B1` must have been unlabeled during `jump2`, so
+  // `RestoreBareInvertedCondJumpAroundUncondJump` must NOT insert a trampoline
+  // or label `B1`. When `B0` retains `(REG_DEAD $f24)` (negative 1) or `B1`
+  // has no move setting `$f24` (negative 2), inversion still fires.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto make_cfg = [](bool pred_has_f24_dead, bool ft_has_mov_f24) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(3);
+
+    // B0: add.d $f12, $f0, $f24 ; sqrt.d $f24, $f12 ; c.eq.d $f24, $f24 ; bc1t L2
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        pred_has_f24_dead
+            ? "(set (reg:DF 44 $f12) (plus:DF (reg:DF 32 $f0) (reg:DF 56 $f24))) "
+              "(expr_list:REG_DEAD (reg:DF 32 $f0) (expr_list:REG_DEAD (reg:DF 56 $f24) (nil)))"
+            : "(set (reg:DF 44 $f12) (plus:DF (reg:DF 32 $f0) (reg:DF 56 $f24))) "
+              "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:DF 56 $f24) (sqrt:DF (reg:DF 44 $f12)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:CC_FP 67 $fcr31) (eq:CC_FP (reg:DF 56 $f24) (reg:DF 56 $f24)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (ne:CC_FP (reg:CC_FP 67 $fcr31) (const_int 0)) "
+        "(label_ref L2) (pc))) (expr_list:REG_DEAD (reg:CC_FP 67 $fcr31) (nil))");
+
+    // B1 (unlabeled): jal sqrt ; [mov.d $f24, $f0]
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = false;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI (\"sqrt\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    if (ft_has_mov_f24) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:DF 56 $f24) (reg:DF 32 $f0)) (expr_list:REG_DEAD (reg:DF 32 $f0) (nil))");
+    }
+
+    // B2 (L2): starts with length-2 `l.d` (ineligible for delay slot) + a
+    // `SEQUENCE` return so `cfg_has_any_sequence == true`.
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {0, 1};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(sequence[ (jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg:DF 32 $f0) (plus:DF (reg:DF 56 $f24) (reg:DF 46 $f14)))) ] )");
+    return cfg;
+  };
+
+  // Positive: missing `(REG_DEAD $f24)` in B0 + `mov.d $f24, $f0` in B1
+  // suppresses trampoline synthesis and leaves B1 unlabeled.
+  {
+    const RtlControlFlowGraph pos = InvertRelaxDelaySlots(
+        make_cfg(/*pred_has_f24_dead=*/false, /*ft_has_mov_f24=*/true), o2_prof);
+    ASSERT_EQ(pos.rpo_blocks.size(), 3u) << pos.FormatSummary();
+    EXPECT_FALSE(pos.rpo_blocks[1].has_label) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[0].instructions.back(), "(ne:CC_FP"))
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: B0 still carries `(REG_DEAD $f24)`, so B1's move could NOT have
+  // scanned across an unlabeled boundary -> inversion still fires.
+  {
+    const RtlControlFlowGraph neg_dead = InvertRelaxDelaySlots(
+        make_cfg(/*pred_has_f24_dead=*/true, /*ft_has_mov_f24=*/true), o2_prof);
+    ASSERT_EQ(neg_dead.rpo_blocks.size(), 4u) << neg_dead.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_dead.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
+        << neg_dead.FormatSummary();
+  }
+
+  // Negative 2: B1 has no move writing `$f24` -> inversion still fires.
+  {
+    const RtlControlFlowGraph neg_no_mv = InvertRelaxDelaySlots(
+        make_cfg(/*pred_has_f24_dead=*/false, /*ft_has_mov_f24=*/false), o2_prof);
+    ASSERT_EQ(neg_no_mv.rpo_blocks.size(), 4u) << neg_no_mv.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_no_mv.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
+        << neg_no_mv.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, RelaxDelaySlotsCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

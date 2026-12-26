@@ -1419,6 +1419,21 @@ absl::btree_set<int> CollectBlockProvenFpSpillRegs(
     const absl::btree_set<int>& use_pinned_regs, bool gp64, bool fp64) {
   const absl::btree_set<int> live_boundary = CollectBlockLiveBoundary(cfg, b, {}, 32, 33);
   const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
+  // Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) + `reload.c:1313, 1624-1740`
+  // (`find_dummy_reload`): in a block needing `FP_REGS` spills, every pseudo
+  // overlapping a true FP spill register is evicted, so an FPR carrying
+  // `(REG_DEAD r)` in `insns` is an allocated pseudo (whose dying reg may be
+  // reused by `find_dummy_reload` for a cross-bank output reload), never in
+  // `spill_regs[]`.
+  absl::btree_set<int> reg_dead_fprs;
+  for (const ParsedBlockInsn& insn : insns) {
+    for (const RtlRegNote& note : insn.parsed.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
+          !note.datum.IsArgPointerReg() && note.datum.RegNo() >= 32 && note.datum.RegNo() < 64) {
+        InsertRegSpan(note.datum.RegNo(), note.datum.mode, gp64, fp64, &reg_dead_fprs);
+      }
+    }
+  }
   absl::btree_set<int> proven;
   auto maybe_add = [&](int r, RtlMachineMode mode) {
     if (r < 32 || r >= 64 || use_pinned_regs.contains(r)) {
@@ -1450,12 +1465,13 @@ absl::btree_set<int> CollectBlockProvenFpSpillRegs(
       }
     } else if (src.IsHardReg() && !src.flags.integrated && src.RegNo() >= 32 && src.RegNo() < 64 &&
                (src.mode == RtlMachineMode::kSf || src.mode == RtlMachineMode::kDf)) {
-      // Do NOT add `src` from a stack spill store alone: `reload1.c:4712` may
-      // reuse a dying allocated pseudo's hard register for an output reload
+      // Do NOT add `src` from a stack spill store alone (or from a dying
+      // allocated pseudo reused via `find_dummy_reload`): `reload.c:1624-1740`
+      // may reuse a dying allocated pseudo's hard register for an output reload
       // without spilling `src` via `spill_hard_reg`.
       if (dst.IsHardReg() && !dst.flags.integrated && dst.mode == src.mode &&
           ((dst.RegNo() >= 16 && dst.RegNo() <= 23) || dst.RegNo() == 30) &&
-          !HasRegDeadNoteFor(insn, src.RegNo())) {
+          !HasRegDeadNoteFor(insn, src.RegNo()) && !reg_dead_fprs.contains(src.RegNo())) {
         maybe_add(src.RegNo(), src.mode);
       }
     }
@@ -1987,6 +2003,7 @@ struct RoundRobinReloadGroup {
   int first_in_fpr = -1;
   int last_out_fpr = -1;
   bool is_md_barrier = false;
+  bool is_cross_bank_wrap = false;
 };
 
 // When pairwise swaps cannot cross a multi-cycle load-delay tie-breaker on a
@@ -2136,14 +2153,101 @@ bool TryInterleaveTwoRegRoundRobinRun(const std::vector<RoundRobinReloadGroup>& 
 
 // Executes one verified pairwise or `MD`-barrier-wrap repair step on `groups`
 // (`reload1.c:3716-3721, 3773-3778, 4757-4771, 4795-4835, 4860, 5186-5258`).
+// Hoists `[move_start, move_end)` (together with its minimal backward
+// dependence + pure-reader `REG_DEAD` closure inside `[stay_end, move_start)`)
+// immediately ahead of `[target_start, stay_end)` when legal and verified
+// against exact `kSched2` replay.
+template <typename VerifyFn>
+bool TryHoistRoundRobinGroupWithDepClosure(size_t target_start, size_t stay_end, size_t move_start,
+                                           size_t move_end, bool gp64, bool fp64,
+                                           const std::vector<std::vector<bool>>& has_dep,
+                                           const VerifyFn& verify_cand,
+                                           std::vector<ParsedBlockInsn>* insns_ptr) {
+  auto& insns = *insns_ptr;
+  if (target_start >= stay_end || stay_end > move_start || move_start >= move_end ||
+      move_end > insns.size()) {
+    return false;
+  }
+  const size_t span = move_end - target_start;
+  std::vector<absl::btree_set<int>> pure_dead_words(span);
+  for (size_t k = target_start; k < move_end; ++k) {
+    for (const RtlRegNote& n : insns[k].parsed.reg_notes) {
+      if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() && !n.datum.IsArgPointerReg()) {
+        absl::btree_set<int> words;
+        InsertRegSpan(n.datum.RegNo(), n.datum.mode, gp64, fp64, &words);
+        for (int w : words) {
+          if (!insns[k].write_regs.contains(w)) {
+            pure_dead_words[k - target_start].insert(w);
+          }
+        }
+      }
+    }
+  }
+  auto has_pure_dead_dep = [&](size_t a, size_t m) -> bool {
+    const absl::btree_set<int>& m_dead = pure_dead_words[m - target_start];
+    if (m_dead.empty() || SetsAreDisjoint(insns[a].read_regs, m_dead)) {
+      return false;
+    }
+    for (int w : m_dead) {
+      if (!insns[a].read_regs.contains(w)) continue;
+      bool killed = false;
+      for (size_t mid = a + 1; mid < m; ++mid) {
+        if (insns[mid].write_regs.contains(w)) {
+          killed = true;
+          break;
+        }
+      }
+      if (!killed) return true;
+    }
+    return false;
+  };
+
+  std::vector<bool> in_move(span, false);
+  for (size_t k = move_start; k < move_end; ++k) in_move[k - target_start] = true;
+  for (size_t k = move_start; k > stay_end; --k) {
+    const size_t pos = k - 1;
+    for (size_t m = pos + 1; m < move_end; ++m) {
+      if (in_move[m - target_start] && (has_dep[pos][m] || has_pure_dead_dep(pos, m))) {
+        in_move[pos - target_start] = true;
+        break;
+      }
+    }
+  }
+  for (size_t a = target_start; a < move_end; ++a) {
+    if (in_move[a - target_start]) continue;
+    for (size_t m = a + 1; m < move_end; ++m) {
+      if (in_move[m - target_start] && (has_dep[a][m] || has_pure_dead_dep(a, m))) {
+        return false;
+      }
+    }
+  }
+  std::vector<ParsedBlockInsn> cand = insns;
+  std::vector<ParsedBlockInsn> moved;
+  std::vector<ParsedBlockInsn> stayed;
+  moved.reserve(span);
+  stayed.reserve(span);
+  for (size_t k = target_start; k < move_end; ++k) {
+    (in_move[k - target_start] ? moved : stayed).push_back(cand[k]);
+  }
+  size_t dst = target_start;
+  for (auto& x : moved) cand[dst++] = std::move(x);
+  for (auto& x : stayed) cand[dst++] = std::move(x);
+  if (!verify_cand(cand)) {
+    return false;
+  }
+  insns = std::move(cand);
+  return true;
+}
+
 template <typename MatchInReloadFn, typename MatchOutReloadFn, typename TouchedSpillRegsFn,
           typename VerifyFn>
 bool TryApplyTwoRegRoundRobinGroupStep(
-    size_t body_start, const absl::btree_set<int>& spill_regs, bool gp64, bool fp64,
-    const sched_model::MachineModel& mm, const std::vector<RoundRobinReloadGroup>& groups,
-    const std::vector<std::vector<bool>>& has_dep, const MatchInReloadFn& match_in_reload,
-    const MatchOutReloadFn& match_out_reload, const TouchedSpillRegsFn& touched_spill_regs,
-    const VerifyFn& verify_cand, std::vector<ParsedBlockInsn>* insns_ptr) {
+    size_t body_start, bool is_fp_bank, const absl::btree_set<int>& spill_regs, bool gp64,
+    bool fp64, const sched_model::MachineModel& mm,
+    const std::vector<RoundRobinReloadGroup>& groups, const std::vector<std::vector<bool>>& has_dep,
+    const MatchInReloadFn& match_in_reload, const MatchOutReloadFn& match_out_reload,
+    const TouchedSpillRegsFn& touched_spill_regs, const VerifyFn& verify_cand,
+    std::vector<ParsedBlockInsn>* insns_ptr) {
   auto& insns = *insns_ptr;
   using ReloadGroup = RoundRobinReloadGroup;
   const int r_lo = *spill_regs.begin();
@@ -2155,14 +2259,22 @@ bool TryApplyTwoRegRoundRobinGroupStep(
       group_occupied[k] = true;
     }
   }
+  auto is_wrap_barrier = [](const ReloadGroup& g) -> bool {
+    return g.is_md_barrier || g.is_cross_bank_wrap;
+  };
   auto is_single_word_r_lo_group = [&](const ReloadGroup& g) -> bool {
     if (g.fpr != r_lo || g.start >= g.end || g.end > insns.size()) return false;
+    // Mirrors `reload1.c:4731, 4757`: a single-reload FP group (`last_reload == 1`)
+    // has `force_group == 0` even for `DFmode` (`reload_nregs == 2` under `-mfp32`)
+    // and therefore uses round-robin `i = last_spill_reg`.
     if (match_in_reload(insns[g.start]) == r_lo &&
-        MipsHardRegNregs(r_lo, insns[g.start].parsed.pattern.SetDest().mode, gp64, fp64) == 1) {
+        (is_fp_bank ||
+         MipsHardRegNregs(r_lo, insns[g.start].parsed.pattern.SetDest().mode, gp64, fp64) == 1)) {
       return true;
     }
     return match_out_reload(insns[g.end - 1]) == r_lo &&
-           MipsHardRegNregs(r_lo, insns[g.end - 1].parsed.pattern.SetSrc().mode, gp64, fp64) == 1;
+           (is_fp_bank ||
+            MipsHardRegNregs(r_lo, insns[g.end - 1].parsed.pattern.SetSrc().mode, gp64, fp64) == 1);
   };
 
   int prev_fpr = -1;
@@ -2215,60 +2327,83 @@ bool TryApplyTwoRegRoundRobinGroupStep(
         }
       }
     }
-    if (g1.is_md_barrier && gi + 2 < groups.size()) {
+    if (is_wrap_barrier(g1) && gi + 2 < groups.size()) {
       const ReloadGroup& g_lo1 = groups[gi + 1];
       const ReloadGroup& g_lo2 = groups[gi + 2];
       // Mirrors `reload1.c:4757-4771, 4795-4835, 4860`: a single-reg `r_lo`
       // reload (`force_group == 0`) immediately following another `r_lo` group
-      // requires an intervening `MD` (`hi`/`lo`) barrier to wrap
-      // `last_spill_reg` back to `r_lo`; sink a preceding hoisted `MD` pair
+      // requires an intervening cross-bank (`MD` / other-bank spill) barrier to
+      // wrap `last_spill_reg` back to `r_lo`; sink a preceding hoisted barrier
       // past `g_lo1` when verified.
       size_t sunk_start = 0;
       if (g_lo1.fpr == r_lo && is_single_word_r_lo_group(g_lo2) &&
           TrySinkRoundRobinGroupPast(g1.start, g1.end, g_lo1.start, g_lo1.end, has_dep, verify_cand,
                                      &insns, &sunk_start, &group_occupied)) {
-        const size_t md_len = g1.end - g1.start;
-        RefillSunkMdLatencyGap(
-            body_start, sunk_start, sunk_start + md_len, spill_regs, mm,
-            [&](const ParsedBlockInsn& insn) {
-              return match_in_reload(insn) >= 0 || match_out_reload(insn) >= 0;
-            },
-            verify_cand, &insns);
+        if (g1.is_md_barrier) {
+          const size_t md_len = g1.end - g1.start;
+          RefillSunkMdLatencyGap(
+              body_start, sunk_start, sunk_start + md_len, spill_regs, mm,
+              [&](const ParsedBlockInsn& insn) {
+                return match_in_reload(insn) >= 0 || match_out_reload(insn) >= 0;
+              },
+              verify_cand, &insns);
+        }
         return true;
       }
     }
     if (g1.fpr < 0) {
-      prev_fpr = g1.last_out_fpr;
+      if (g1.last_out_fpr != -2) {
+        prev_fpr = g1.last_out_fpr;
+      }
       continue;
     }
-    // Symmetric `reload1.c:3716-3721, 3773-3778, 4757-4768, 4860` `MD`-wrap
-    // cases:
-    // (a) `(..., r_lo, r_lo, MD...)`: `sched2` hoisted the second 1-reg `r_lo`
-    //     group `g1` ahead of one or more subsequent `MD` wrap barriers;
-    // (b) `(..., r_hi|MD, r_lo, MD..., r_hi)`: an `r_hi` group immediately
-    //     follows an `MD` wrap barrier because `sched2` hoisted the intervening
-    //     1-reg `r_lo` group ahead of that `MD` barrier run.
-    if (prev_fpr == r_lo && is_single_word_r_lo_group(g1) && gi + 1 < groups.size() &&
-        groups[gi + 1].is_md_barrier) {
-      size_t md_last = gi + 1;
-      while (md_last + 1 < groups.size() && groups[md_last + 1].is_md_barrier) {
-        ++md_last;
-      }
-      if (md_last + 1 < groups.size() && groups[md_last + 1].fpr == r_hi &&
-          TrySinkRoundRobinGroupPast(g1.start, g1.end, groups[md_last].start, groups[md_last].end,
-                                     has_dep, verify_cand, &insns, nullptr, &group_occupied)) {
-        return true;
-      }
-      for (size_t mj = gi + 1; mj <= md_last; ++mj) {
-        if (TrySinkRoundRobinGroupPast(g1.start, g1.end, groups[mj].start, groups[mj].end, has_dep,
-                                       verify_cand, &insns, nullptr, &group_occupied)) {
-          return true;
+    // Symmetric `reload1.c:3716-3721, 3773-3778, 4757-4768, 4860` cross-bank
+    // (`MD` / other-bank spill) wrap cases:
+    // (a) `(..., r_lo, r_lo, ..., WRAP...)`: two consecutive `r_lo` groups need
+    //     an intervening cross-bank wrap barrier; try sinking `g1` past an
+    //     adjacent wrap run or hoisting a subsequent wrap run ahead of `g1`.
+    // (b) `(..., r_hi|WRAP, r_lo, WRAP..., r_hi)`: an `r_hi` group immediately
+    //     follows a wrap barrier because `sched2` hoisted the intervening
+    //     1-reg `r_lo` group ahead of that wrap barrier run.
+    if (prev_fpr == r_lo && is_single_word_r_lo_group(g1)) {
+      if (gi + 1 < groups.size() && is_wrap_barrier(groups[gi + 1])) {
+        size_t md_last = gi + 1;
+        while (md_last + 1 < groups.size() && is_wrap_barrier(groups[md_last + 1])) {
+          ++md_last;
+        }
+        // Try sinking `g1` past the full contiguous wrap run first so we do not
+        // split an alternating other-bank round-robin pair with a cross-bank
+        // wrap barrier (`reload1.c:4757-4768, 4860`).
+        for (size_t mj = md_last + 1; mj-- > gi + 1;) {
+          if (TrySinkRoundRobinGroupPast(g1.start, g1.end, groups[mj].start, groups[mj].end,
+                                         has_dep, verify_cand, &insns, nullptr, &group_occupied)) {
+            return true;
+          }
         }
       }
+      for (size_t mj = gi + 1; mj < groups.size(); ++mj) {
+        if (groups[mj].fpr < 0 && !is_wrap_barrier(groups[mj]) && groups[mj].first_in_fpr < 0) {
+          break;  // Stop at call/jump barrier.
+        }
+        if (!is_wrap_barrier(groups[mj])) continue;
+        size_t mj_last = mj;
+        while (mj_last + 1 < groups.size() && is_wrap_barrier(groups[mj_last + 1]) &&
+               groups[mj_last + 1].is_cross_bank_wrap == groups[mj].is_cross_bank_wrap) {
+          ++mj_last;
+        }
+        for (size_t end_j = mj_last + 1; end_j > mj; --end_j) {
+          if (TryHoistRoundRobinGroupWithDepClosure(g1.start, g1.end, groups[mj].start,
+                                                    groups[end_j - 1].end, gp64, fp64, has_dep,
+                                                    verify_cand, &insns)) {
+            return true;
+          }
+        }
+        mj = mj_last;
+      }
     }
-    if (prev_fpr == r_hi && g1.fpr == r_hi && gi >= 2 && groups[gi - 1].is_md_barrier) {
+    if (prev_fpr == r_hi && g1.fpr == r_hi && gi >= 2 && is_wrap_barrier(groups[gi - 1])) {
       size_t md_first = gi - 1;
-      while (md_first > 0 && groups[md_first - 1].is_md_barrier) {
+      while (md_first > 0 && is_wrap_barrier(groups[md_first - 1])) {
         --md_first;
       }
       if (md_first >= 1 && is_single_word_r_lo_group(groups[md_first - 1])) {
@@ -2303,41 +2438,9 @@ bool TryApplyTwoRegRoundRobinGroupStep(
     if (single_pair_violation || leading_pair_violation || single_before_two_reg_violation) {
       // Direction 1: hoist `g2` (with minimal backward dep closure inside
       // `[g1.end, g2.end)`) ahead of `g1`.
-      std::vector<bool> in_move(g2.end - g1.start, false);
-      for (size_t k = g2.start; k < g2.end; ++k) in_move[k - g1.start] = true;
-      for (size_t k = g2.start; k > g1.end; --k) {
-        const size_t pos = k - 1;
-        for (size_t m = pos + 1; m < g2.end; ++m) {
-          if (in_move[m - g1.start] && has_dep[pos][m]) {
-            in_move[pos - g1.start] = true;
-            break;
-          }
-        }
-      }
-      bool legal = true;
-      for (size_t a = g1.start; a < g2.end && legal; ++a) {
-        if (in_move[a - g1.start]) continue;
-        for (size_t m = a + 1; m < g2.end; ++m) {
-          if (in_move[m - g1.start] && has_dep[a][m]) {
-            legal = false;
-            break;
-          }
-        }
-      }
-      if (legal) {
-        std::vector<ParsedBlockInsn> cand = insns;
-        std::vector<ParsedBlockInsn> moved;
-        std::vector<ParsedBlockInsn> stayed;
-        for (size_t k = g1.start; k < g2.end; ++k) {
-          (in_move[k - g1.start] ? moved : stayed).push_back(cand[k]);
-        }
-        size_t dst = g1.start;
-        for (auto& x : moved) cand[dst++] = std::move(x);
-        for (auto& x : stayed) cand[dst++] = std::move(x);
-        if (verify_cand(cand)) {
-          insns = std::move(cand);
-          return true;
-        }
+      if (TryHoistRoundRobinGroupWithDepClosure(g1.start, g1.end, g2.start, g2.end, gp64, fp64,
+                                                has_dep, verify_cand, &insns)) {
+        return true;
       }
       // Direction 2: sink `g1` immediately after `g2`.
       if (TrySinkRoundRobinGroupPast(g1.start, g1.end, g2.start, g2.end, has_dep, verify_cand,
@@ -2348,6 +2451,201 @@ bool TryApplyTwoRegRoundRobinGroupStep(
     prev_fpr = g1.fpr;
   }
   return false;
+}
+
+// Mirrors `reload1.c:3716-3721, 3773-3778, 4757-4868` +
+// `config/mips/mips.h:1217-1238` (`GP_REG_LAST < FP_REG_FIRST < MD_REG_FIRST`):
+// returns the exclusive end index `> idx` of an other-bank (`FP_REGS` when
+// `!current_is_fp_bank`, `GR_REGS` when `current_is_fp_bank`) spill-register
+// reload group starting at `idx`, or `0` if `insns[idx]` does not start one.
+size_t TryMatchOtherBankSpillWrapGroup(const std::vector<ParsedBlockInsn>& insns, size_t idx,
+                                       bool current_is_fp_bank,
+                                       const absl::btree_set<int>& other_spill_regs,
+                                       const absl::btree_set<int64_t>& proven_spill_offsets,
+                                       int expected_base, bool gp64) {
+  if (other_spill_regs.empty() || idx >= insns.size()) return 0;
+  const bool other_is_fp = !current_is_fp_bank;
+  auto match_other_in = [&](const ParsedBlockInsn& insn) -> int {
+    const RtlExpr& pat = insn.parsed.pattern;
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated) return -1;
+    const int r = pat.SetDest().RegNo();
+    if (!other_spill_regs.contains(r)) return -1;
+    const RtlExpr& src = pat.SetSrc();
+    if (other_is_fp && src.op == RtlOp::kConstDouble) return r;
+    if (!other_is_fp && src.op == RtlOp::kConstInt && insn.parsed.reg_notes.empty()) return r;
+    if (other_is_fp && src.IsHardReg() && src.RegNo() >= 2 && src.RegNo() < 32 &&
+        src.mode == pat.SetDest().mode) {
+      return r;
+    }
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (ExtractStackBaseDispMem(src, &base, &off, &sz) && base == expected_base &&
+        ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64).has_value()) {
+      return r;
+    }
+    return -1;
+  };
+  auto match_other_out = [&](const ParsedBlockInsn& insn) -> int {
+    const RtlExpr& pat = insn.parsed.pattern;
+    if (!pat.IsSet() || !pat.SetSrc().IsHardReg() || pat.SetSrc().flags.integrated) return -1;
+    const int r = pat.SetSrc().RegNo();
+    if (!other_spill_regs.contains(r) || HasRegDeadNoteFor(insn, r)) return -1;
+    const RtlExpr& dst = pat.SetDest();
+    if (other_is_fp && dst.IsHardReg() && dst.RegNo() >= 2 && dst.RegNo() < 32 &&
+        dst.mode == pat.SetSrc().mode) {
+      return r;
+    }
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (ExtractStackBaseDispMem(dst, &base, &off, &sz) && base == expected_base &&
+        ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64).has_value()) {
+      return r;
+    }
+    return -1;
+  };
+  const int in_r = match_other_in(insns[idx]);
+  if (in_r >= 0) {
+    absl::btree_set<int> regs{in_r};
+    size_t cur = idx + 1;
+    while (cur < insns.size()) {
+      const int nr = match_other_in(insns[cur]);
+      if (nr < 0 || regs.contains(nr)) break;
+      regs.insert(nr);
+      ++cur;
+    }
+    if (cur < insns.size() && !ContainsCallInExpr(insns[cur].parsed.pattern) &&
+        !IsJumpOrReturnExpr(insns[cur].parsed.pattern)) {
+      bool touches = false;
+      for (int r : regs) {
+        if (insns[cur].read_regs.contains(r) || insns[cur].write_regs.contains(r)) {
+          touches = true;
+          break;
+        }
+      }
+      if (touches) {
+        ++cur;
+        if (cur < insns.size() && regs.contains(match_other_out(insns[cur]))) {
+          ++cur;
+        }
+        return cur;
+      }
+    }
+    return 0;
+  }
+  if (idx + 1 < insns.size()) {
+    const int out_r = match_other_out(insns[idx + 1]);
+    if (out_r >= 0 && insns[idx].write_regs.contains(out_r) &&
+        !ContainsCallInExpr(insns[idx].parsed.pattern) &&
+        !IsJumpOrReturnExpr(insns[idx].parsed.pattern)) {
+      return idx + 2;
+    }
+  }
+  return 0;
+}
+
+// Mirrors `reload1.c:3445-3508, 3965-3971, 5186-5258`: `spill_regs[]` is
+// function-wide and `reg_reloaded_contents[]` survives unlabeled fallthrough
+// boundaries while resetting at every `CODE_LABEL`. Augment a block's proven FP
+// spill registers with function-wide proven FP spill registers used in input
+// reloads or output spill stores here when disjoint from boundary liveness and
+// `USE`-pinned registers.
+void AugmentBlockFpSpillRegsFromCfg(const RtlControlFlowGraph& cfg, size_t b,
+                                    const std::vector<ParsedBlockInsn>& insns,
+                                    const absl::btree_set<int64_t>& proven_spill_offsets,
+                                    const absl::btree_set<int>& cfg_proven_fp_spill_regs,
+                                    const absl::btree_set<int>& use_pinned_regs, bool gp64,
+                                    bool fp64, absl::btree_set<int>* spill_regs) {
+  if (spill_regs->size() >= 2 || cfg_proven_fp_spill_regs.empty()) {
+    return;
+  }
+  const absl::btree_set<int> live_boundary = CollectBlockLiveBoundary(cfg, b, {}, 32, 33);
+  absl::btree_set<int> strict_boundary;
+  auto add_live_start = [&](size_t idx) {
+    if (auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(idx));
+        it != cfg.sideband.basic_block_live_at_start.end()) {
+      strict_boundary.insert(it->second.begin(), it->second.end());
+    }
+  };
+  add_live_start(b);
+  for (size_t succ : cfg.rpo_blocks[b].successors) {
+    if (succ < cfg.rpo_blocks.size() && cfg.rpo_blocks[succ].has_label) {
+      add_live_start(succ);
+    }
+  }
+  for (size_t succ : cfg.rpo_blocks[b].addr_vec_targets) {
+    add_live_start(succ);
+  }
+  if (cfg.rpo_blocks[b].successors.empty() && cfg.rpo_blocks[b].addr_vec_targets.empty()) {
+    strict_boundary.insert(32);
+    strict_boundary.insert(33);
+  }
+  const int expected_base_fp = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
+  for (const ParsedBlockInsn& insn : insns) {
+    const RtlExpr& pat = insn.parsed.pattern;
+    if (!pat.IsSet() || pat.children.size() != 2) continue;
+    const RtlExpr& dst = pat.SetDest();
+    const RtlExpr& src = pat.SetSrc();
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (src.IsHardReg() && !src.flags.integrated) {
+      const int r = src.RegNo();
+      if (cfg_proven_fp_spill_regs.contains(r) && !use_pinned_regs.contains(r) &&
+          !HasRegDeadNoteFor(insn, r) && ExtractStackBaseDispMem(dst, &base, &off, &sz) &&
+          base == expected_base_fp &&
+          ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64).has_value()) {
+        absl::btree_set<int> words;
+        InsertRegSpan(r, src.mode, gp64, fp64, &words);
+        if (SetsAreDisjoint(words, live_boundary)) {
+          spill_regs->insert(r);
+        }
+      }
+    }
+    if (dst.IsHardReg() && !dst.flags.integrated &&
+        (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf)) {
+      const int r = dst.RegNo();
+      if (cfg_proven_fp_spill_regs.contains(r) && !use_pinned_regs.contains(r)) {
+        const bool is_proven_in_reload =
+            (src.IsHardReg() && src.mode == dst.mode &&
+             ((src.RegNo() >= 16 && src.RegNo() <= 23) ||
+              (src.RegNo() == kMipsFpRegno && !cfg.sideband.frame_pointer_needed))) ||
+            (ExtractStackBaseDispMem(src, &base, &off, &sz) && base == expected_base_fp &&
+             ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64).has_value());
+        if (is_proven_in_reload) {
+          absl::btree_set<int> words;
+          InsertRegSpan(r, dst.mode, gp64, fp64, &words);
+          if (SetsAreDisjoint(words, strict_boundary)) {
+            spill_regs->insert(r);
+          }
+        }
+      }
+    }
+  }
+}
+
+absl::btree_set<int> CollectOtherBankSpillRegs(const RtlControlFlowGraph& cfg, size_t b,
+                                               const std::vector<ParsedBlockInsn>& insns,
+                                               bool is_fp_bank,
+                                               const absl::btree_set<int64_t>& proven_spill_offsets,
+                                               const absl::btree_set<int>& cfg_proven_fp_spill_regs,
+                                               const absl::btree_set<int>& use_pinned_regs,
+                                               bool gp64, bool fp64) {
+  absl::btree_set<int> other_spill_regs =
+      is_fp_bank ? CollectBlockProvenGprSpillRegs(cfg, b, insns, proven_spill_offsets,
+                                                  use_pinned_regs, gp64, fp64)
+                 : CollectBlockProvenFpSpillRegs(cfg, b, insns, proven_spill_offsets,
+                                                 use_pinned_regs, gp64, fp64);
+  if (!is_fp_bank && !cfg_proven_fp_spill_regs.empty()) {
+    const absl::btree_set<int> fp_live_boundary = CollectBlockLiveBoundary(cfg, b, {}, 32, 33);
+    for (int r : cfg_proven_fp_spill_regs) {
+      if (use_pinned_regs.contains(r)) continue;
+      absl::btree_set<int> words;
+      InsertRegSpan(r, RtlMachineMode::kDf, gp64, fp64, &words);
+      if (SetsAreDisjoint(words, fp_live_boundary)) {
+        other_spill_regs.insert(r);
+      }
+    }
+  }
+  return other_spill_regs;
 }
 
 template <typename VerifyFn>
@@ -2376,82 +2674,29 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
                                                  use_pinned_regs, gp64, fp64)
                  : CollectBlockProvenGprSpillRegs(cfg, b, insns, proven_spill_offsets,
                                                   use_pinned_regs, gp64, fp64);
-  if (is_fp_bank && spill_regs.size() < 2 && !cfg_proven_fp_spill_regs.empty()) {
-    // `reload1.c:3445-3508` shares `spill_regs[]` function-wide (spilling every
-    // pseudo overlapping a spill reg across all blocks), and
-    // `reload1.c:3965-3971, 5186-5258` preserves `reg_reloaded_contents[]`
-    // across unlabeled fallthrough block boundaries while invalidating it at
-    // every `CODE_LABEL`. Include a function-wide proven FP spill register used
-    // in this block's input reloads or output spill stores when it is not
-    // live-in at `b`, not live-in at any labeled successor, and not `USE`-pinned.
-    const absl::btree_set<int> live_boundary = CollectBlockLiveBoundary(cfg, b, {}, 32, 33);
-    absl::btree_set<int> strict_boundary;
-    auto add_live_start = [&](size_t idx) {
-      if (auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(idx));
-          it != cfg.sideband.basic_block_live_at_start.end()) {
-        strict_boundary.insert(it->second.begin(), it->second.end());
-      }
-    };
-    add_live_start(b);
-    for (size_t succ : cfg.rpo_blocks[b].successors) {
-      if (succ < cfg.rpo_blocks.size() && cfg.rpo_blocks[succ].has_label) {
-        add_live_start(succ);
-      }
-    }
-    for (size_t succ : cfg.rpo_blocks[b].addr_vec_targets) {
-      add_live_start(succ);
-    }
-    if (cfg.rpo_blocks[b].successors.empty() && cfg.rpo_blocks[b].addr_vec_targets.empty()) {
-      strict_boundary.insert(32);
-      strict_boundary.insert(33);
-    }
-    const int expected_base_fp = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
-    for (const ParsedBlockInsn& insn : insns) {
-      const RtlExpr& pat = insn.parsed.pattern;
-      if (!pat.IsSet() || pat.children.size() != 2) continue;
-      const RtlExpr& dst = pat.SetDest();
-      const RtlExpr& src = pat.SetSrc();
-      int base = -1;
-      int64_t off = 0, sz = 0;
-      if (src.IsHardReg() && !src.flags.integrated) {
-        const int r = src.RegNo();
-        if (cfg_proven_fp_spill_regs.contains(r) && !use_pinned_regs.contains(r) &&
-            !HasRegDeadNoteFor(insn, r) && ExtractStackBaseDispMem(dst, &base, &off, &sz) &&
-            base == expected_base_fp &&
-            ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64).has_value()) {
-          absl::btree_set<int> words;
-          InsertRegSpan(r, src.mode, gp64, fp64, &words);
-          if (SetsAreDisjoint(words, live_boundary)) {
-            spill_regs.insert(r);
-          }
-        }
-      }
-      if (dst.IsHardReg() && !dst.flags.integrated &&
-          (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf)) {
-        const int r = dst.RegNo();
-        if (cfg_proven_fp_spill_regs.contains(r) && !use_pinned_regs.contains(r)) {
-          const bool is_proven_in_reload =
-              (src.IsHardReg() && src.mode == dst.mode &&
-               ((src.RegNo() >= 16 && src.RegNo() <= 23) ||
-                (src.RegNo() == kMipsFpRegno && !cfg.sideband.frame_pointer_needed))) ||
-              (ExtractStackBaseDispMem(src, &base, &off, &sz) && base == expected_base_fp &&
-               ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64).has_value());
-          if (is_proven_in_reload) {
-            absl::btree_set<int> words;
-            InsertRegSpan(r, dst.mode, gp64, fp64, &words);
-            if (SetsAreDisjoint(words, strict_boundary)) {
-              spill_regs.insert(r);
-            }
-          }
-        }
-      }
-    }
+  if (is_fp_bank) {
+    AugmentBlockFpSpillRegsFromCfg(cfg, b, insns, proven_spill_offsets, cfg_proven_fp_spill_regs,
+                                   use_pinned_regs, gp64, fp64, &spill_regs);
   }
   if (spill_regs.size() != 2) {
     return false;
   }
+  const absl::btree_set<int> other_spill_regs =
+      CollectOtherBankSpillRegs(cfg, b, insns, is_fp_bank, proven_spill_offsets,
+                                cfg_proven_fp_spill_regs, use_pinned_regs, gp64, fp64);
   const int r_hi = *spill_regs.rbegin();
   const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
+  auto extract_spill_slot_off = [&](const RtlExpr& mem) -> int64_t {
+    int base = -1;
+    int64_t off = 0, sz = 0;
+    if (ExtractStackBaseDispMem(mem, &base, &off, &sz) && base == expected_base) {
+      if (const auto wide = ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, gp64);
+          wide.has_value()) {
+        return *wide;
+      }
+    }
+    return -1;
+  };
   auto match_in_reload = [&](const ParsedBlockInsn& insn) -> int {
     const RtlExpr& pat = insn.parsed.pattern;
     if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated) {
@@ -2534,12 +2779,23 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
     };
     size_t idx = body_start;
     absl::btree_set<int> live_spill_regs;
+    absl::btree_map<int, int64_t> live_spill_slot_off;
     absl::btree_set<int> dangling_in_reload_regs;
     while (idx < insns.size()) {
-      if (ContainsCallInExpr(insns[idx].parsed.pattern) ||
-          IsJumpOrReturnExpr(insns[idx].parsed.pattern)) {
-        groups.push_back(ReloadGroup{.start = idx, .end = idx + 1, .fpr = -2});
+      const bool is_call = ContainsCallInExpr(insns[idx].parsed.pattern);
+      if (is_call || IsJumpOrReturnExpr(insns[idx].parsed.pattern)) {
+        // Mirrors `reload1.c:2229, 4757`: `CALL_INSN` clobbers call-used
+        // reload inheritance (`live_spill_regs`) but preserves `last_spill_reg`
+        // across the call (encoded as `last_out_fpr = -2` when no spill reg was
+        // touched or left dangling).
+        const int call_last_out =
+            (is_call && dangling_in_reload_regs.empty() && touched_spill_regs(insns[idx]).empty())
+                ? -2
+                : -1;
+        groups.push_back(
+            ReloadGroup{.start = idx, .end = idx + 1, .fpr = -2, .last_out_fpr = call_last_out});
         live_spill_regs.clear();
+        live_spill_slot_off.clear();
         dangling_in_reload_regs.clear();
         ++idx;
         continue;
@@ -2650,7 +2906,21 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
             });
             for (int r : used_regs) {
               live_spill_regs.insert(r);
+              live_spill_slot_off[r] = -1;
               dangling_in_reload_regs.erase(r);
+            }
+            for (size_t k = g_start; k < cons_pos; ++k) {
+              const int kr = match_in_reload(insns[k]);
+              if (kr >= 0) {
+                live_spill_slot_off[kr] = extract_spill_slot_off(insns[k].parsed.pattern.SetSrc());
+              }
+            }
+            if (cur > cons_pos + 1) {
+              const int out_r = match_out_reload(insns[cur - 1]);
+              if (out_r >= 0) {
+                live_spill_slot_off[out_r] =
+                    extract_spill_slot_off(insns[cur - 1].parsed.pattern.SetDest());
+              }
             }
             idx = cur;
             continue;
@@ -2666,10 +2936,10 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
         // `spill_regs[]` strictly ascending by hard reg number),
         // `config/mips/mips.h:1217-1238` (`GP_REG_LAST < FP_REG_FIRST <
         // MD_REG_FIRST`), and `reload1.c:4757-4768, 4860`: a reload-inserted
-        // `HI`/`LO` (`64`/`65`) MD output reload or spilled MD scratch clobber
-        // sets `last_spill_reg = spill_reg_order[64/65]` past all
-        // `GR_REGS`/`FP_REGS` entries in `spill_regs[]`, so the next bank spill
-        // allocation wraps around to `r_lo` (equivalent to `prev_fpr = r_hi`).
+        // `HI`/`LO` (`64`/`65`) MD output reload, spilled MD scratch clobber,
+        // or other-bank (`FP_REGS`/`GR_REGS`) spill reload sets `last_spill_reg`
+        // outside `[r_lo, r_hi]`, so the next allocation in this bank wraps to
+        // `r_lo` (equivalent to `prev_fpr = r_hi`).
         const RtlExpr& pat = insns[idx].parsed.pattern;
         if (IsReloadMdOutputMove(insns[idx].parsed)) {
           size_t md_start = idx;
@@ -2682,6 +2952,18 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
           push_md_wrap(md_start, idx + 1, /*is_bar=*/true);
         } else if (HasSpilledMdScratchClobber(pat, has_spilled_hi, has_spilled_lo)) {
           push_md_wrap(idx, idx + 1, /*is_bar=*/false);
+        } else if (const size_t ob_end =
+                       TryMatchOtherBankSpillWrapGroup(insns, idx, is_fp_bank, other_spill_regs,
+                                                       proven_spill_offsets, expected_base, gp64);
+                   ob_end > idx) {
+          groups.push_back(ReloadGroup{.start = idx,
+                                       .end = ob_end,
+                                       .fpr = -2,
+                                       .first_in_fpr = -1,
+                                       .last_out_fpr = r_hi,
+                                       .is_cross_bank_wrap = true});
+          idx = ob_end;
+          continue;
         }
         ++idx;
         continue;
@@ -2690,26 +2972,39 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
         size_t g_start = idx;
         size_t cur = idx + 1;
         absl::btree_set<int> used_regs = t_regs;
+        int64_t out_slot_off = -1;
         if (cur < insns.size()) {
           const int out_r = match_out_reload(insns[cur]);
           if (out_r >= 0 && used_regs.contains(out_r)) {
+            out_slot_off = extract_spill_slot_off(insns[cur].parsed.pattern.SetDest());
             ++cur;
           }
         }
         const bool has_md_scratch_wrap =
             HasSpilledMdScratchClobber(insns[idx].parsed.pattern, has_spilled_hi, has_spilled_lo);
-        // `reload.c:1490-1560` + `reload1.c:3938, 4757-4870, 5186-5258, 5411`:
-        // a pure reader OR an inherited read-modify-write reload (reading a
-        // spill reg already live from an earlier reload group with no preceding
-        // `in_reload`, even with a matching output reload) inherits via
+        // `reload.c:1451-1559` (`combine_reloads`) + `reload1.c:3938,
+        // 4757-4870, 5186-5258, 5411`: a pure reader OR an inherited
+        // read-modify-write reload (reading a spill reg already live from an
+        // earlier reload group with no preceding `in_reload`) inherits via
         // `reg_last_reload_reg[]` without calling `allocate_reload_reg`, so
-        // `last_spill_reg` does not advance.
+        // `last_spill_reg` does not advance. On single-`SET` insns,
+        // `combine_reloads` folds `RELOAD_FOR_INPUT` + `RELOAD_FOR_OUTPUT`
+        // into one `RELOAD_OTHER` reload even when targeting a different spill
+        // slot; multi-`SET` `PARALLEL` insns (e.g. `divmodsi4` with multiple
+        // output reloads) skip `combine_reloads` (`reload.c:1454`), so an
+        // output store to a different spill slot allocates a fresh reload reg.
         const bool is_pure_reader =
             (cur == idx + 1 && SetsAreDisjoint(insns[idx].write_regs, t_regs));
+        bool same_out_slot = (cur == idx + 1) || !insns[idx].parsed.pattern.IsParallel();
+        if (!same_out_slot && t_regs.size() == 1) {
+          const auto sit = live_spill_slot_off.find(*t_regs.begin());
+          same_out_slot = (out_slot_off < 0) ||
+                          (sit != live_spill_slot_off.end() && sit->second == out_slot_off);
+        }
         const bool is_inherited_rmw_reload =
             (t_regs.size() == 1 && insns[idx].read_regs.contains(*t_regs.begin()) &&
              live_spill_regs.contains(*t_regs.begin()) &&
-             !dangling_in_reload_regs.contains(*t_regs.begin()));
+             !dangling_in_reload_regs.contains(*t_regs.begin()) && same_out_slot);
         if (is_pure_reader || is_inherited_rmw_reload) {
           if (has_md_scratch_wrap) {
             groups.push_back(ReloadGroup{
@@ -2720,6 +3015,7 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
             // RMW writing `*t_regs.begin()` without a matching output spill
             // store invalidates the cached reload register.
             live_spill_regs.erase(*t_regs.begin());
+            live_spill_slot_off.erase(*t_regs.begin());
           }
           idx = cur;
           continue;
@@ -2740,6 +3036,7 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
         });
         for (int r : used_regs) {
           live_spill_regs.insert(r);
+          live_spill_slot_off[r] = (cur == idx + 2) ? out_slot_off : -1;
           dangling_in_reload_regs.erase(r);
         }
         idx = cur;
@@ -2750,8 +3047,8 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
 
     const std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
     const bool applied = TryApplyTwoRegRoundRobinGroupStep(
-        body_start, spill_regs, gp64, fp64, mm, groups, has_dep, match_in_reload, match_out_reload,
-        touched_spill_regs, verify_cand, &insns);
+        body_start, is_fp_bank, spill_regs, gp64, fp64, mm, groups, has_dep, match_in_reload,
+        match_out_reload, touched_spill_regs, verify_cand, &insns);
     if (applied) {
       any_modified = true;
       continue;
@@ -9265,6 +9562,51 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
   }
 }
 
+// Partitions `(prod, st)` by `info.reach` (`AnalyzeWithoutPendingListFlushCap`
+// transitive closure) into independent insns `I` and `prod`'s transitive
+// dependent cone `D`, returning `[0..prod) + I + [prod] + [st..unit_end) + D +
+// [unit_end..n)` when `I` and `D` are both non-empty and no `d in D` must
+// precede `[st..unit_end)`. Mirrors `reload1.c:6490, 6583` (`emit_reload_insns`)
+// + `sched.c:1740-1748` (`pending_lists_length > 32`): when `sched2` hoists
+// `prod` and its dependent chain `D` ahead of independent work `I` while
+// sinking `prod`'s output spill store `st` behind `I` (especially when `st`
+// triggers a pending-list flush after `I`), hoisting `st` alone shifts the flush
+// boundary ahead of `I`, whereas sinking `[prod, st, D]` behind `I` restores
+// the exact pre-`sched2` partition.
+std::optional<std::vector<int>> BuildSinkProdWithDepChainOrder(const PostReloadBlockSchedInfo& info,
+                                                               int n, int prod, int st,
+                                                               int unit_end) {
+  if (info.n != n || info.n > 512 || prod < 0 || prod + 1 >= st || unit_end <= st || unit_end > n) {
+    return std::nullopt;
+  }
+  std::vector<int> indep;
+  std::vector<int> dep;
+  for (int k = prod + 1; k < st; ++k) {
+    if (info.reach[static_cast<size_t>(prod)][static_cast<size_t>(k)]) {
+      for (int u = st; u < unit_end; ++u) {
+        if (info.reach[static_cast<size_t>(k)][static_cast<size_t>(u)]) {
+          return std::nullopt;
+        }
+      }
+      dep.push_back(k);
+    } else {
+      indep.push_back(k);
+    }
+  }
+  if (indep.empty() || dep.empty()) {
+    return std::nullopt;
+  }
+  std::vector<int> cand;
+  cand.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < prod; ++i) cand.push_back(i);
+  for (int i : indep) cand.push_back(i);
+  cand.push_back(prod);
+  for (int i = st; i < unit_end; ++i) cand.push_back(i);
+  for (int i : dep) cand.push_back(i);
+  for (int i = unit_end; i < n; ++i) cand.push_back(i);
+  return cand;
+}
+
 // Mirrors `reload1.c:6490, 6583` (`emit_reload_insns`): when a proven
 // spill-slot output reload store `st` is separated from its producer `prod`,
 // reunites `st` immediately after `prod` (or sinks `prod` immediately before
@@ -9286,6 +9628,8 @@ void ReuniteSplitOutputSpillReloadsIfVerified(
   std::vector<int> cur_in_base(static_cast<size_t>(n));
   std::iota(cur_in_base.begin(), cur_in_base.end(), 0);
   std::vector<sched_model::Insn> cur_seq = v.base_region.sched_block;
+  absl::btree_set<std::vector<int>> visited_orders;
+  visited_orders.insert(cur_in_base);
   bool changed = false;
 
   auto try_candidate_order = [&](const std::vector<int>& cand_in_cur) -> bool {
@@ -9299,10 +9643,14 @@ void ReuniteSplitOutputSpillReloadsIfVerified(
       insn.luid = pos;
       cand_seq.push_back(std::move(insn));
     }
+    if (visited_orders.contains(cand_in_base)) {
+      return false;
+    }
     const absl::btree_set<int> cand_excl = v.FindExcludedPrologue(cand_seq);
     if (!v.IsOrderSafe(cand_in_base, cand_excl) || !v.ReplaysSched2Target(cand_seq)) {
       return false;
     }
+    visited_orders.insert(cand_in_base);
     cur_in_base = std::move(cand_in_base);
     cur_seq = std::move(cand_seq);
     changed = true;
@@ -9440,7 +9788,8 @@ void ReuniteSplitOutputSpillReloadsIfVerified(
     return true;
   };
 
-  for (int iter = 0; iter < 4; ++iter) {
+  const int max_iters = std::min(32, std::max(4, epilogue_begin - prologue_end));
+  for (int iter = 0; iter < max_iters; ++iter) {
     bool iter_progress = false;
     const PostReloadBlockSchedInfo info = BuildPostReloadBlockSchedInfo(
         cur_seq, b, facts_s2, mm, v.live_at_end_s2, is_exit_block, fp_needed);
@@ -9572,6 +9921,13 @@ void ReuniteSplitOutputSpillReloadsIfVerified(
         std::iota(cand.begin(), cand.end(), 0);
         std::rotate(cand.begin() + prod, cand.begin() + prod + 1, cand.begin() + st);
         moved = try_candidate_order(cand);
+      }
+      if (!moved) {
+        if (const std::optional<std::vector<int>> dep_cand =
+                BuildSinkProdWithDepChainOrder(info, n, prod, st, unit_end);
+            dep_cand.has_value()) {
+          moved = try_candidate_order(*dep_cand);
+        }
       }
       if (!moved) {
         // When sinking `prod` past `(prod, st)` would cross an instruction `k`

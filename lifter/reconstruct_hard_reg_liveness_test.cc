@@ -5149,5 +5149,89 @@ TEST(ReconstructHardRegLivenessTest, CrossBankSfOutputReloadPreservesLiveDiPairO
   }
 }
 
+TEST(ReconstructHardRegLivenessTest, FprInputReloadTransfersSiModeDeadNoteForUnionPunnedGprOnly) {
+  // Mirrors `stor-layout.c:893-925`, `flow.c:2464-2534`, `reload1.c:2309-2326`,
+  // `final.c:2095-2107`: when a cross-bank `mtc1` input reload transfers
+  // `(REG_DEAD gpr)` onto its dying FP consumer, the note carries `SImode` iff
+  // `gpr` is defined or read in `SImode` within the reaching live range
+  // (positives: same-block `SImode` read after `mfc1`, cross-block `SImode`
+  // def), and keeps `SFmode` when `gpr` is purely `SFmode` after its def even
+  // if an earlier killed live range of `gpr` used `SImode` (negative).
+  const CompilationProfile o2_prof = MakeProfile(2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"});
+
+  // Positive 1: same-block `SImode` read after `mfc1` def.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SF 18 s2) (reg:SF 44 $f12))",
+                      "(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095)))",
+                      "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0))",
+                      "(set (reg:SF 48 $f16) (reg:SF 18 s2))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[0].instructions[4];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SI 18 s2)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SF 18 s2)"), std::string::npos) << fp_add;
+  }
+
+  // Positive 2: cross-block `SImode` def in predecessor reaching `mtc1` in `B1`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 19 s3) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                  },
+                  {1}),
+        MakeBlock(1, true,
+                  {
+                      "(set (reg:SF 48 $f16) (reg:SF 19 s3))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    cfg.rpo_blocks[1].predecessors = {0};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[1].instructions[1];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SI 19 s3)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SF 19 s3)"), std::string::npos) << fp_add;
+  }
+
+  // Negative: pure `SFmode` live range after an earlier killed `SImode` use of `$s2`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 18 s2) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+                      "(set (mem:SI (reg:SI 4 a0)) (reg:SI 18 s2))",
+                      "(set (reg:SF 18 s2) (reg:SF 44 $f12))",
+                      "(set (reg:SF 48 $f16) (reg:SF 18 s2))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[0].instructions[4];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SF 18 s2)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SI 18 s2)"), std::string::npos) << fp_add;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

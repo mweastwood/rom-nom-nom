@@ -13681,6 +13681,111 @@ TEST_F(InvertScheduleBlockTest,
   }
 }
 
+TEST_F(InvertScheduleBlockTest,
+       CrossBankSpillWrapBarrierAndDummyReloadExclusionRestoreRoundRobinOrder) {
+  // Mirrors `reload1.c:3445-3508, 3716-3721, 4757-4860`, `reload.c:1313,
+  // 1624-1740`, and `config/mips/mips.h:1217-1238`:
+  // 1. A `find_dummy_reload` output spill store carrying `(REG_DEAD $f0)` must
+  //    be excluded from `CollectBlockProvenFpSpillRegs` so the true 2-reg FP
+  //    spill bank `{$f14, $f16}` is recognized; and a cross-bank FP wrap run
+  //    (`$f14`, `$f16`) resets the GPR round-robin pointer so consecutive `$t0`
+  //    groups sink cleanly past the entire FP wrap run without splitting
+  //    `($f14, $f16)` (positive), preserving exact `kScheduleBlockSched2`
+  //    right-inverse.
+  // 2. Negative: when `$f0` is stored WITHOUT `(REG_DEAD $f0)`, the block has
+  //    3 proven FP spill regs (`$f0, $f14, $f16`) and the 2-reg FP bank does not
+  //    mis-fire, while still maintaining exact `kScheduleBlockSched2` right-inverse.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto find_pos = [](const RtlBasicBlock& blk, std::string_view sub) {
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      if (blk.instructions[i].find(sub) != std::string::npos) {
+        return i;
+      }
+    }
+    return blk.instructions.size();
+  };
+
+  auto run_case = [&](bool f0_spill_has_dead_note) {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched2;
+    pre.sideband.frame_size_bytes = 96;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.frame_pointer_needed = false;
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 16, 29, 31, 52};
+    pre.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    // Prologue frame setup so `[sp+24..64]` are recognized as reload spill slots.
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (const_int 96)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:SI 16 s0))");
+    // GPR spill group 1 (`$t0`) + group 2 (`$t1`) + group 3 (`$t0`).
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (reg:SI 16 s0)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 8 t0))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 16 s0) (const_int 4))))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 9 t1))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 16 s0) (const_int 8))))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 8 t0))");
+    // Contiguous 2-reg FP wrap run (`$f14`, `$f16`) resetting GPR round-robin to `$t0`.
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem/u:DF (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DF 46 $f14))");
+    b0.AddPatternOnly("(set (reg:DF 48 $f16) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 8))))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:DF 48 $f16))");
+    // Subsequent `$t0` spill group after the FP wrap run.
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 16 s0) (const_int 12))))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 8 t0))");
+    // Dummy-reload `$f0` spill store (carries `REG_DEAD $f0` in positive case).
+    b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 52 $f20) (reg:DF 52 $f20)))");
+    b0.AddPatternOnly(
+        f0_spill_has_dead_note
+            ? "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:DF 32 $f0)) "
+              "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))"
+            : "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:DF 32 $f0))");
+    // Read back all spill slots so every slot is a proven reload spill slot.
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 8 t0)))");
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 9 t1)))");
+    b0.AddPatternOnly("(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))");
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))))");
+    b0.AddPatternOnly("(set (reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 48))))");
+    b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 46 $f14) (reg:DF 48 $f16)))");
+    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 56))))");
+    b0.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 46 $f14)))");
+    b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))))");
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_prof.c_flags);
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_prof);
+    hooks_.ApplyCompilationProfile(o2_prof);
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    return lifted;
+  };
+
+  const RtlControlFlowGraph pos = run_case(/*f0_spill_has_dead_note=*/true);
+  ASSERT_EQ(pos.rpo_blocks.size(), 1u);
+  // Both contiguous FP wrap stores (`[sp+40]`, `[sp+48]`) remain reunited with
+  // their loads and precede the post-wrap `[sp+36]` `$t0` spill store.
+  const size_t pos_fp40 = find_pos(pos.rpo_blocks[0], "(const_int 40))) (reg:DF 46 $f14)");
+  const size_t pos_fp48 = find_pos(pos.rpo_blocks[0], "(const_int 48))) (reg:DF 48 $f16)");
+  const size_t pos_sp36 = find_pos(pos.rpo_blocks[0], "(const_int 36))) (reg:SI 8 t0)");
+  EXPECT_LT(pos_fp40, pos_fp48) << pos.FormatSummary();
+  EXPECT_LT(pos_fp48, pos_sp36) << pos.FormatSummary();
+
+  const RtlControlFlowGraph neg = run_case(/*f0_spill_has_dead_note=*/false);
+  ASSERT_EQ(neg.rpo_blocks.size(), 1u);
+}
+
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

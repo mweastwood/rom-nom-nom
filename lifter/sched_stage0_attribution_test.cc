@@ -15166,5 +15166,255 @@ TEST(SchedStage0AttributionTest, Stage2UnifiedCandidatesLibcallFrontAndOrthogona
   }
 }
 
+TEST(SchedStage0AttributionTest,
+     PropagateProvenUnchangingPtrRegVersionsPropagatesAndGuardsWritesVolatileAndSymbols) {
+  // Mirrors `expr.c:4586, 4886`, `emit-rtl.c:1319`, `sched.c:828, 852`:
+  // once one load from an unmodified, never-written-through, non-symbol-derived,
+  // non-stack-derived general pointer register carries `/u` (`MEM_UNCHANGING_P`),
+  // sibling non-volatile loads from the same register version receive `/u`
+  // (positive); writing through the pointer, volatile loads, or symbol-derived
+  // pointers suppress propagation (negatives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](bool write_through_ptr, bool volatile_second_load, bool symbol_derived_ptr) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    if (symbol_derived_ptr) {
+      b0.AddPatternOnly("(set (reg:SI 16 s0) (symbol_ref:SI (\"kTable\")))");
+    }
+    b0.AddPatternOnly("(set (reg:DF 32 $f0) (mem/u:DF (reg:SI 16 s0)))");
+    if (write_through_ptr) {
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 16 s0) (const_int 16))) (reg:SI 5 a1))");
+    }
+    const size_t target_idx = b0.instructions.size();
+    b0.AddPatternOnly(
+        volatile_second_load
+            ? "(set (reg:DF 34 $f2) (mem/v:DF (plus:SI (reg:SI 16 s0) (const_int 8))))"
+            : "(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 16 s0) (const_int 8))))");
+    b0.AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:DF 32 $f0) (expr_list:REG_DEAD (reg:DF 34 $f2) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&cfg, o2_prof);
+    return b0.instructions[target_idx];
+  };
+
+  // Positive: unmodified non-volatile pointer propagates `/u` to sibling load.
+  const std::string pos = run_case(/*write_through_ptr=*/false, /*volatile_second_load=*/false,
+                                   /*symbol_derived_ptr=*/false);
+  EXPECT_NE(pos.find("mem/u:DF"), std::string::npos) << pos;
+
+  // Negative 1: writing through `$s0` blocks `/u` propagation.
+  const std::string neg_write = run_case(/*write_through_ptr=*/true, /*volatile_second_load=*/false,
+                                         /*symbol_derived_ptr=*/false);
+  EXPECT_EQ(neg_write.find("mem/u:DF"), std::string::npos) << neg_write;
+
+  // Negative 2: volatile load never acquires `/u`.
+  const std::string neg_vol = run_case(/*write_through_ptr=*/false, /*volatile_second_load=*/true,
+                                       /*symbol_derived_ptr=*/false);
+  EXPECT_EQ(neg_vol.find("/u"), std::string::npos) << neg_vol;
+
+  // Negative 3: symbol-derived pointer does not propagate `/u`.
+  const std::string neg_sym = run_case(/*write_through_ptr=*/false, /*volatile_second_load=*/false,
+                                       /*symbol_derived_ptr=*/true);
+  EXPECT_EQ(neg_sym.find("mem/u:DF"), std::string::npos) << neg_sym;
+}
+
+TEST(SchedStage0AttributionTest,
+     ReconstructReloadSubregSpillMemUsesHandlesCallBoundedMultiCallBlock) {
+  // Mirrors `reload1.c:2910-2970` + `sched.c:2223-2261`: in a multi-call block
+  // where a stack spill slot written in `SImode` is reloaded via a mode-punned
+  // `SFmode` `SUBREG` inside a call-bounded segment, call-bounded placement
+  // inserts `(use (mem:SI (+ sp off)))` (positive); same-mode `SImode` reload
+  // needs no `(use (mem ...))` marker (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips1", "-mcpu=r4000"}};
+  auto run_case = [&](bool pun_sf_reload) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 24;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    // Segment 0: prologue + call `First` with an un-hoisted Stage 1 delay slot
+    // (breaking whole-block `kSched2` achievability so the call-bounded
+    // fallback `FindCallBoundedSched2ReloadSubregUsePlacements` handles segment 1).
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -80)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))) (reg:SI 30 $fp))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 68))) (reg:SI 23 s7))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))) (reg:SI 22 s6))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 21 s5))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 20 s4))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 19 s3))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 18 s2))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 17 s1))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 16 s0))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 16 s0) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b0.AddPatternOnly(
+        "(sequence[ (call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI "
+        "(\"First\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 1)))) ] )");
+    // Segment 1 (between `First` and `Second`): spill `v0` to `[sp+28]` and
+    // reload in `SFmode` (positive) or same `SImode` (negative).
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    if (pun_sf_reload) {
+      b0.AddPatternOnly("(set (reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 28))))");
+      b0.AddPatternOnly("(set (mem:SF (reg:SI 16 s0)) (reg:SF 40 $f8))");
+    } else {
+      b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+      b0.AddPatternOnly("(set (mem:SI (reg:SI 16 s0)) (reg:SI 8 t0))");
+    }
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Second\"))) (const_int "
+        "16))) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    // Segment 2: full-width `SImode` reload of `[sp+28]` + epilogue.
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 8 t0))) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))))");
+    b0.AddPatternOnly("(set (reg:SI 30 $fp) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))))");
+    b0.AddPatternOnly("(set (reg:SI 23 s7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 68))))");
+    b0.AddPatternOnly("(set (reg:SI 22 s6) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))))");
+    b0.AddPatternOnly("(set (reg:SI 21 s5) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))))");
+    b0.AddPatternOnly("(set (reg:SI 20 s4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))))");
+    b0.AddPatternOnly("(set (reg:SI 19 s3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))))");
+    b0.AddPatternOnly("(set (reg:SI 18 s2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))))");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))))");
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 80)))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    ReconstructStage0ReloadSubregSpillMemUses(&cfg, o2_prof);
+    return cfg.rpo_blocks[0].instructions;
+  };
+
+  const std::vector<std::string> pos = run_case(/*pun_sf_reload=*/true);
+  const bool pos_has_use = std::any_of(pos.begin(), pos.end(), [](const std::string& insn) {
+    return insn.find("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))") != std::string::npos;
+  });
+  EXPECT_TRUE(pos_has_use);
+
+  const std::vector<std::string> neg = run_case(/*pun_sf_reload=*/false);
+  const bool neg_has_use = std::any_of(neg.begin(), neg.end(), [](const std::string& insn) {
+    return insn.find("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))") != std::string::npos;
+  });
+  EXPECT_FALSE(neg_has_use);
+}
+
+TEST(SchedStage0AttributionTest,
+     PureReaderTransferRedirectsCrossBankMtc1ToSoleDyingFpConsumerOnly) {
+  // Mirrors `reload1.c:2515, 5641-6639` + `flow.c:2506`: when `sched2` flips a
+  // pure-reader GPR consumer `(and:SI $s2 4095)` past a note-less cross-bank
+  // `mtc1` `(set (reg:SF $f16) (reg:SF $s2))`, transferring `(REG_DEAD $s2)`
+  // onto the `mtc1` redirects onto `$f16`'s sole dying FP consumer `add.s`
+  // (positive). When `$f16` stays live into a second FP consumer (negative),
+  // no redirect onto the first FP consumer occurs.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](bool fpr_stays_live_after_add) {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kJump2;
+    pre.sideband.basic_block_live_at_start[0] = {16, 17, 18, 29, 31, 46};
+    pre.rpo_blocks.resize(1);
+    RtlBasicBlock& pre_b0 = pre.rpo_blocks[0];
+    pre_b0.id = 0;
+    // Pre-`sched2` order: `and:SI` reads `$s2` before `mtc1` + `add.s` (which
+    // originally carried `(REG_DEAD (reg:SI 18 s2))`). The longer FP latency
+    // chain (`mtc1 -> add.s -> mult.s`) causes `sched2` to hoist `mtc1` ahead
+    // of `and:SI`, leaving Stage 0 with `(REG_DEAD $s2)` on `and:SI`.
+    pre_b0.AddPatternOnly("(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095)))");
+    pre_b0.AddPatternOnly("(set (reg:SF 48 $f16) (reg:SF 18 s2))");
+    pre_b0.AddPatternOnly(
+        "(set (reg:SF 38 $f6) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16))) "
+        "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+    if (fpr_stays_live_after_add) {
+      pre_b0.AddPatternOnly("(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) (reg:SF 48 $f16)))");
+    } else {
+      pre_b0.AddPatternOnly("(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) (reg:SF 46 $f14)))");
+    }
+    pre_b0.AddPatternOnly("(set (reg/i:SF 32 $f0) (mult:SF (reg:SF 38 $f6) (reg:SF 38 $f6)))");
+    pre_b0.AddPatternOnly(
+        "(set (mem:SI (reg:SI 16 s0)) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    pre_b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    pre_b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    pre_b0.SyncRtlInsnsFromInstructions();
+
+    const MachineModel mm = MachineModel::FromProfile(o2_prof);
+    const RegFacts facts_s2 = RegFacts::FromCfg(pre, o2_prof, Phase::kSched2);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(pre_b0, 0, Phase::kSched2);
+    EXPECT_TRUE(reg.valid);
+    const DepGraph graph = Analyze(reg.sched_block, facts_s2, mm, Phase::kSched2);
+    const ScheduleResult sr =
+        Schedule(reg.sched_block, graph, facts_s2, mm, Phase::kSched2, {29, 31, 32});
+
+    // Build the Stage 0 post-`sched2` observation where `REG_DEAD $s2` sits on
+    // the post-`sched2` last reader (`and:SI`) instead of `add.s`.
+    RtlControlFlowGraph obs = pre;
+    obs.rpo_blocks[0].instructions.clear();
+    for (int pos : sr.order) {
+      std::string insn = pre_b0.instructions[reg.sched_orig_indices[static_cast<size_t>(pos)]];
+      if (insn.find("(plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16))") != std::string::npos) {
+        insn = "(set (reg:SF 38 $f6) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))";
+      } else if (insn.find("(and:SI (reg:SI 18 s2) (const_int 4095))") != std::string::npos) {
+        insn =
+            "(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095))) "
+            "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))";
+      }
+      obs.rpo_blocks[0].instructions.push_back(std::move(insn));
+    }
+    obs.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    std::vector<ChoicePoint> choices;
+    RtlControlFlowGraph probe = obs;
+    ApplyStage2PureReaderChoices(&probe, o2_prof, {}, &choices);
+    bool redirected_to_add = false;
+    auto check_cfg = [&](const RtlControlFlowGraph& cand) {
+      bool mtc_has_dead = false;
+      bool add_has_dead = false;
+      for (const std::string& insn : cand.rpo_blocks[0].instructions) {
+        if (insn.find("(set (reg:SF 48 $f16) (reg:SF 18 s2))") != std::string::npos &&
+            insn.find("REG_DEAD") != std::string::npos) {
+          mtc_has_dead = true;
+        }
+        if (insn.find("(plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16))") != std::string::npos &&
+            insn.find("REG_DEAD (reg:SI 18 s2)") != std::string::npos) {
+          add_has_dead = true;
+        }
+      }
+      if (!mtc_has_dead && add_has_dead) {
+        redirected_to_add = true;
+      }
+    };
+    check_cfg(probe);
+    for (const ChoicePoint& cp : choices) {
+      for (size_t alt = 1; alt < cp.num_alternatives; ++alt) {
+        RtlControlFlowGraph cand = obs;
+        ApplyStage2PureReaderChoices(&cand, o2_prof, {{cp.choice_id, alt}}, nullptr);
+        check_cfg(cand);
+      }
+    }
+    return redirected_to_add;
+  };
+
+  EXPECT_TRUE(run_case(/*fpr_stays_live_after_add=*/false));
+  EXPECT_FALSE(run_case(/*fpr_stays_live_after_add=*/true));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

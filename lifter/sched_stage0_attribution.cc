@@ -3595,6 +3595,76 @@ bool PassesStage3InvertedRegDeadSoundness(const std::vector<Insn>& cand_trial_ba
   return false;
 }
 
+// Mirrors `reload1.c:2515, 5641-6639`: when a pure-reader `(REG_DEAD gpr)`
+// transfer targets a note-less reload-synthesized cross-bank GPR->FPR (`mtc1`)
+// input reload `(set (reg:SF|DF fpr) (reg:SF|DF gpr))` into a call-used FPR
+// (`32..51`), return its sole dying non-move/non-store FP consumer in
+// `base_block` (verified to follow `mtc1_idx` in `cand_perm`) so `(REG_DEAD
+// gpr)` attaches onto the reloaded FP consumer rather than `mtc1`.
+int FindCrossBankMtc1SoleDyingFpConsumer(const std::vector<Insn>& base_block,
+                                         absl::Span<const InsnRegReadDefDeaths> info, int mtc1_idx,
+                                         int gpr, const RtlRegNote& dead_note,
+                                         const std::vector<int>& pos_in_cand,
+                                         const PureSched2BlockCtx& ctx) {
+  const Insn& mi = base_block[static_cast<size_t>(mtc1_idx)];
+  if (mi.kind != Insn::Kind::kInsn || !mi.pn.reg_notes.empty()) return -1;
+  const RtlExpr& pat = mi.pn.pattern;
+  if (!pat.IsSet() || pat.children.size() != 2 || !pat.SetDest().IsHardReg() ||
+      pat.SetDest().flags.integrated || !pat.SetSrc().IsHardReg() ||
+      pat.SetSrc().IsArgPointerReg() || pat.SetDest().mode != pat.SetSrc().mode ||
+      (pat.SetDest().mode != RtlMachineMode::kSf && pat.SetDest().mode != RtlMachineMode::kDf)) {
+    return -1;
+  }
+  const int fpr = pat.SetDest().RegNo();
+  if (fpr < 32 || fpr >= 52 || !ctx.mm.CallUsed(fpr) || pat.SetSrc().RegNo() != gpr || gpr < 2 ||
+      gpr >= 32) {
+    return -1;
+  }
+  const int fpr_nr = std::max(1, ctx.mm.HardRegNRegs(fpr, pat.SetDest().mode));
+  const int gpr_nr = std::max(1, ctx.mm.HardRegNRegs(gpr, dead_note.datum.mode));
+  auto intersects_span = [](const absl::btree_set<int>& regs, int base, int nr) {
+    for (int w = 0; w < nr; ++w) {
+      if (regs.contains(base + w)) return true;
+    }
+    return false;
+  };
+  for (int k = mtc1_idx + 1; k < ctx.bounds.epilogue_begin; ++k) {
+    const Insn& ki = base_block[static_cast<size_t>(k)];
+    if (ki.kind == Insn::Kind::kCall || ki.kind == Insn::Kind::kJump) break;
+    if (intersects_span(info[static_cast<size_t>(k)].reads, fpr, fpr_nr)) {
+      const RtlExpr& cpat = ki.pn.pattern;
+      if (ki.kind != Insn::Kind::kInsn || !cpat.IsSet() || cpat.children.size() != 2 ||
+          cpat.SetSrc().IsReg() || cpat.SetSrc().IsMem() || cpat.SetDest().IsMem() ||
+          cpat.op == RtlOp::kUse || cpat.op == RtlOp::kClobber) {
+        return -1;
+      }
+      if (intersects_span(info[static_cast<size_t>(k)].defs, gpr, gpr_nr) ||
+          intersects_span(info[static_cast<size_t>(k)].deaths, gpr, gpr_nr) ||
+          pos_in_cand[static_cast<size_t>(mtc1_idx)] >= pos_in_cand[static_cast<size_t>(k)]) {
+        return -1;
+      }
+      // Verify `fpr` dies at `k` (overwritten at `k` or never read again before
+      // overwrite/call/exit).
+      for (int w = 0; w < fpr_nr; ++w) {
+        if (info[static_cast<size_t>(k)].defs.contains(fpr + w)) continue;
+        bool killed = false;
+        for (int m = k + 1; m < ctx.bounds.epilogue_begin; ++m) {
+          if (info[static_cast<size_t>(m)].reads.contains(fpr + w)) return -1;
+          if (info[static_cast<size_t>(m)].defs.contains(fpr + w) ||
+              base_block[static_cast<size_t>(m)].kind == Insn::Kind::kCall) {
+            killed = true;
+            break;
+          }
+        }
+        if (!killed && ctx.live_at_end_s2.contains(fpr + w)) return -1;
+      }
+      return k;
+    }
+    if (intersects_span(info[static_cast<size_t>(k)].defs, fpr, fpr_nr)) break;
+  }
+  return -1;
+}
+
 bool VerifyPureReaderTransfersPureSched2(
     const std::vector<Insn>& base_block, absl::Span<const InsnRegReadDefDeaths> info,
     absl::Span<const PureReaderTransferSpec> transfers, const std::vector<int>& cand_perm,
@@ -3610,6 +3680,7 @@ bool VerifyPureReaderTransfersPureSched2(
   std::vector<Insn> cand_trial_base = base_block;
   std::vector<std::pair<int, RtlRegNote>> dead_targets;
   std::vector<std::pair<int, int>> resolved_insn_regs;
+  absl::btree_set<int> back_transfer_targets;
   absl::btree_set<int> touched;
   bool any_back_transfer = false;
 
@@ -3648,12 +3719,18 @@ bool VerifyPureReaderTransfersPureSched2(
     if (fit == fnotes.end()) return false;
     const RtlRegNote moved = *fit;
     fnotes.erase(fit);
-    cand_trial_base[static_cast<size_t>(t.to_idx)].pn.reg_notes.push_back(moved);
-    dead_targets.emplace_back(t.to_idx, moved);
-    resolved_insn_regs.emplace_back(t.to_idx, t.regno);
+    const int fp_cons = FindCrossBankMtc1SoleDyingFpConsumer(cand_trial_base, info, t.to_idx,
+                                                             t.regno, moved, pos_in_cand, ctx);
+    const int dead_target_idx = (fp_cons >= 0) ? fp_cons : t.to_idx;
+    cand_trial_base[static_cast<size_t>(dead_target_idx)].pn.reg_notes.push_back(moved);
+    dead_targets.emplace_back(dead_target_idx, moved);
+    resolved_insn_regs.emplace_back(dead_target_idx, t.regno);
     touched.insert(t.from_idx);
-    touched.insert(t.to_idx);
-    if (t.to_idx < t.from_idx) any_back_transfer = true;
+    touched.insert(dead_target_idx);
+    if (dead_target_idx < t.from_idx) {
+      any_back_transfer = true;
+      back_transfer_targets.insert(dead_target_idx);
+    }
   }
 
   std::vector<Insn> trial_cand;
@@ -3666,10 +3743,6 @@ bool VerifyPureReaderTransfersPureSched2(
   std::vector<int> equiv_perm = cand_perm;
   std::vector<Insn> equiv_seq = trial_cand;
   if (hoist_consumers_for_equiv && (any_back_transfer || !ctx.split_rmw_sched_ids.empty())) {
-    absl::btree_set<int> back_transfer_targets;
-    for (const PureReaderTransferSpec& t : transfers) {
-      if (t.to_idx < t.from_idx) back_transfer_targets.insert(t.to_idx);
-    }
     HoistInvertedLoadConsumersBeforeAddrDeath(cand_trial_base, ctx.bounds, ctx.excluded_prol,
                                               ctx.facts_s2, ctx.mm, ctx.live_at_end_s2,
                                               ctx.reload_adjacent, back_transfer_targets,

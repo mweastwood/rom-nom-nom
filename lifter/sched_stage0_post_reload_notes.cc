@@ -270,12 +270,113 @@ void NormalizeStage0MdOutputReloadNotes(const RtlControlFlowGraph& cfg,
   }
 }
 
-void NormalizeStage0FprInputReloadNotes(const RtlControlFlowGraph& cfg,
-                                        const HardRegDataflowResult& df, size_t b,
-                                        const std::vector<HardRegElemSummary>& esums,
-                                        const std::vector<RegMask>& live_after_step,
-                                        std::vector<Stage0BlockParsed>* bp_ptr,
-                                        RegMask* out_proven_fp_spill_regs) {
+std::vector<size_t> BuildStage0ForwardExecOrder(const std::vector<Stage0StepRef>& steps,
+                                                const std::vector<HardRegElemSummary>& esums);
+
+// Mirrors `stor-layout.c:893-925` (`UNION_TYPE` scalar integer `TYPE_MODE`),
+// `flow.c:2464-2534` (`mark_used_regs` attaches `REG_DEAD` on `SUBREG_REG(x)`),
+// and `reload1.c:2309-2326` (`alter_reg`) + `final.c:2095-2107` (`alter_subreg`):
+// when a cross-bank `mtc1` input reload `(set (reg:SF/DF fpr) (reg:SF/DF gpr))`
+// reads a union-punned GPR pseudo `(subreg:SF (reg:SI p) 0)` (or `DF`/`DI`),
+// the transferred `REG_DEAD` note on the FP consumer carries the underlying
+// integer pseudo mode (`SImode`/`DImode`) rather than the `SUBREG` float mode.
+// Scan backward through the reaching live range of `gpr_r` (stopping at any
+// definition/call clobber of `gpr_r`, after inspecting that definition itself)
+// and return `SImode`/`DImode` iff `gpr_r` is defined or read in that mode.
+RtlMachineMode ResolveStage0FprInputReloadGprDeadMode(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
+    const std::vector<Stage0BlockParsed>& bp,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums, size_t b, size_t mtc_step,
+    int gpr_r, RtlMachineMode src_mode) {
+  if (gpr_r < 2 || gpr_r >= 32 ||
+      (src_mode != RtlMachineMode::kSf && src_mode != RtlMachineMode::kDf)) {
+    return src_mode;
+  }
+  const RtlMachineMode pun_int_mode =
+      (src_mode == RtlMachineMode::kSf) ? RtlMachineMode::kSi : RtlMachineMode::kDi;
+  const RegMask gpr_m = HardRegBitMask(gpr_r, src_mode, df.gp64, df.fp64);
+  auto mentions_pun_int_reg = [&](const RtlExpr& pat) -> bool {
+    bool found = false;
+    auto walk = [&](auto& self, const RtlExpr& e) -> void {
+      if (found || e.op == RtlOp::kClobber) return;
+      if (e.IsHardReg() && !e.IsArgPointerReg() && e.RegNo() == gpr_r && e.mode == pun_int_mode) {
+        found = true;
+        return;
+      }
+      for (const RtlExpr& ch : e.children) self(self, ch);
+    };
+    walk(walk, pat);
+    return found;
+  };
+  auto scan_block_backward = [&](size_t blk_i, std::optional<size_t> before_step,
+                                 bool* reached_entry) -> bool {
+    *reached_entry = false;
+    const std::vector<size_t> fwd = BuildStage0ForwardExecOrder(bp[blk_i].steps, all_esums[blk_i]);
+    size_t stop_pos = fwd.size();
+    if (before_step.has_value()) {
+      for (size_t i = 0; i < fwd.size(); ++i) {
+        if (fwd[i] == *before_step) {
+          stop_pos = i;
+          break;
+        }
+      }
+    }
+    for (size_t pos = stop_pos; pos > 0; --pos) {
+      const size_t k = fwd[pos - 1];
+      if (mentions_pun_int_reg(bp[blk_i].steps[k].pn->pattern)) {
+        return true;
+      }
+      if ((all_esums[blk_i][k].defs & gpr_m) != 0) {
+        return false;
+      }
+    }
+    *reached_entry = true;
+    return false;
+  };
+
+  bool reached_entry = false;
+  if (scan_block_backward(b, mtc_step, &reached_entry)) {
+    return pun_int_mode;
+  }
+  if (!reached_entry || (df.live_in[b] & gpr_m) == 0) {
+    return src_mode;
+  }
+  const size_t nb = cfg.rpo_blocks.size();
+  std::vector<std::vector<size_t>> preds(nb);
+  for (size_t src_b = 0; src_b < nb; ++src_b) {
+    ForEachStage0CfgSucc(cfg.rpo_blocks[src_b], nb, [&](size_t succ) {
+      if (std::find(preds[succ].begin(), preds[succ].end(), src_b) == preds[succ].end()) {
+        preds[succ].push_back(src_b);
+      }
+    });
+  }
+  absl::btree_set<size_t> visited;
+  std::vector<size_t> worklist;
+  for (size_t p : preds[b]) {
+    if (visited.insert(p).second) worklist.push_back(p);
+  }
+  while (!worklist.empty()) {
+    const size_t cur_b = worklist.back();
+    worklist.pop_back();
+    bool pred_reached_entry = false;
+    if (scan_block_backward(cur_b, std::nullopt, &pred_reached_entry)) {
+      return pun_int_mode;
+    }
+    if (pred_reached_entry && (df.live_in[cur_b] & gpr_m) != 0) {
+      for (size_t p : preds[cur_b]) {
+        if (visited.insert(p).second) worklist.push_back(p);
+      }
+    }
+  }
+  return src_mode;
+}
+
+void NormalizeStage0FprInputReloadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, size_t b,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<RegMask>& live_after_step, std::vector<Stage0BlockParsed>* bp_ptr,
+    RegMask* out_proven_fp_spill_regs) {
+  const auto& esums = all_esums[b];
   auto& bp = *bp_ptr;
   auto& steps = bp[b].steps;
   const size_t ns = steps.size();
@@ -457,10 +558,13 @@ void NormalizeStage0FprInputReloadNotes(const RtlControlFlowGraph& cfg,
             break;
           }
         }
+        RtlExpr gpr_dead_datum = pin.SetSrc();
+        gpr_dead_datum.mode = ResolveStage0FprInputReloadGprDeadMode(cfg, df, bp, all_esums, b, s,
+                                                                     gpr_r, pin.SetSrc().mode);
         fp_notes.insert(ins_it, RtlRegNote{
                                     .kind = RtlMachineMode::kRegDead,
                                     .list_op = RtlOp::kExprList,
-                                    .datum = pin.SetSrc(),
+                                    .datum = std::move(gpr_dead_datum),
                                 });
         fp_replaced_gpr_ords[fp_s].emplace_back(gpr_r, fpr_ord);
         bp[b].dirty[steps[fp_s].insn_idx] = true;
@@ -2961,11 +3065,13 @@ void NormalizeCrossBlockFallthroughFprInputReloadNotes(
       // Replace `(REG_DEAD fpr_r)` in place when present instead of erasing and
       // prepending at `notes.begin()`.
       bool replaced_in_place = false;
+      const RtlMachineMode gpr_dead_mode = ResolveStage0FprInputReloadGprDeadMode(
+          cfg, df, bp, all_esums, b, s, gpr_r, pin.SetSrc().mode);
       if (can_attach_gpr_dead) {
         for (RtlRegNote& n : notes) {
           if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() &&
               !n.datum.IsArgPointerReg() && n.datum.RegNo() == fpr_r) {
-            n.datum = MakeGccHardReg(pin.SetSrc().mode, gpr_r);
+            n.datum = MakeGccHardReg(gpr_dead_mode, gpr_r);
             bp[last_b].dirty[bp[last_b].steps[last_k].insn_idx] = true;
             replaced_in_place = true;
             break;
@@ -2977,7 +3083,7 @@ void NormalizeCrossBlockFallthroughFprInputReloadNotes(
         notes.insert(notes.begin(), RtlRegNote{
                                         .kind = RtlMachineMode::kRegDead,
                                         .list_op = RtlOp::kExprList,
-                                        .datum = MakeGccHardReg(pin.SetSrc().mode, gpr_r),
+                                        .datum = MakeGccHardReg(gpr_dead_mode, gpr_r),
                                     });
         bp[last_b].dirty[bp[last_b].steps[last_k].insn_idx] = true;
       }
@@ -6058,8 +6164,8 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
     RegMask block_spill_regs = 0;
     stage0_internal::NormalizeStage0MdOutputReloadNotes(*cfg, df, flags.opt_level > 0, b, esums,
                                                         live_after_step, block_use_regs, &bp);
-    stage0_internal::NormalizeStage0FprInputReloadNotes(*cfg, df, b, esums, live_after_step, &bp,
-                                                        &block_spill_regs);
+    stage0_internal::NormalizeStage0FprInputReloadNotes(*cfg, df, b, all_esums, live_after_step,
+                                                        &bp, &block_spill_regs);
     stage0_internal::NormalizeStage0FprOutputReloadNotes(
         *cfg, df, flags.RunsSched2(), b, esums, live_after_step, prologue_save_steps,
         proven_spill_offsets, &bp, &block_spill_regs);
