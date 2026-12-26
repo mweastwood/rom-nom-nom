@@ -5150,13 +5150,16 @@ TEST(ReconstructHardRegLivenessTest, CrossBankSfOutputReloadPreservesLiveDiPairO
 }
 
 TEST(ReconstructHardRegLivenessTest, FprInputReloadTransfersSiModeDeadNoteForUnionPunnedGprOnly) {
-  // Mirrors `stor-layout.c:893-925`, `flow.c:2464-2534`, `reload1.c:2309-2326`,
-  // `final.c:2095-2107`: when a cross-bank `mtc1` input reload transfers
-  // `(REG_DEAD gpr)` onto its dying FP consumer, the note carries `SImode` iff
-  // `gpr` is defined or read in `SImode` within the reaching live range
-  // (positives: same-block `SImode` read after `mfc1`, cross-block `SImode`
-  // def), and keeps `SFmode` when `gpr` is purely `SFmode` after its def even
-  // if an earlier killed live range of `gpr` used `SImode` (negative).
+  // Mirrors `stor-layout.c:893-925`, `flow.c:2387-2405, 2504-2534`,
+  // `reload1.c:2309-2326`, `final.c:2095-2107`: when a cross-bank `mtc1` input
+  // reload transfers `(REG_DEAD gpr)` onto its dying FP consumer, the note
+  // carries `SImode` iff `gpr` is defined or read in `SImode` within the
+  // reaching live range (positives: same-block `SImode` read after `mfc1`,
+  // cross-block `SImode` def), and keeps `SFmode` when `gpr` is purely `SFmode`
+  // after its def even if an earlier killed live range of `gpr` used `SImode`
+  // (negative 1) or the defining `SFmode` load itself reads a dying `SImode`
+  // base address in `gpr` (`(set (reg:SF 18 s2) (mem:SF (reg:SI 18 s2)))`,
+  // negative 2).
   const CompilationProfile o2_prof = MakeProfile(2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"});
 
   // Positive 1: same-block `SImode` read after `mfc1` def.
@@ -5209,7 +5212,7 @@ TEST(ReconstructHardRegLivenessTest, FprInputReloadTransfersSiModeDeadNoteForUni
     EXPECT_EQ(fp_add.find("REG_DEAD (reg:SF 19 s3)"), std::string::npos) << fp_add;
   }
 
-  // Negative: pure `SFmode` live range after an earlier killed `SImode` use of `$s2`.
+  // Negative 1: pure `SFmode` live range after an earlier killed `SImode` use of `$s2`.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kDbr;
@@ -5228,6 +5231,29 @@ TEST(ReconstructHardRegLivenessTest, FprInputReloadTransfersSiModeDeadNoteForUni
                   {})};
     ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
     const std::string& fp_add = cfg.rpo_blocks[0].instructions[4];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SF 18 s2)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SI 18 s2)"), std::string::npos) << fp_add;
+  }
+
+  // Negative 2: defining `SFmode` load overwriting its own `SImode` address
+  // base (`(set (reg:SF 18 s2) (mem:SF (reg:SI 18 s2)))`) must NOT mis-tag the
+  // fresh `SFmode` live range as `SImode`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SF 18 s2) (mem:SF (reg:SI 18 s2)))",
+                      "(set (reg:SF 48 $f16) (reg:SF 18 s2))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[0].instructions[2];
     EXPECT_NE(fp_add.find("REG_DEAD (reg:SF 18 s2)"), std::string::npos) << fp_add;
     EXPECT_EQ(fp_add.find("REG_DEAD (reg:SI 18 s2)"), std::string::npos) << fp_add;
   }

@@ -3643,6 +3643,54 @@ TEST(InvertRelaxDelaySlotsTest,
     EXPECT_TRUE(absl::StrContains(neg_no_mv.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
         << neg_no_mv.FormatSummary();
   }
+
+  // Negative 3 (`jump.c:455`, `rtlanal.c:1229-1249`): `B1` has a `DFmode` move
+  // setting `$f24` (`56`), while `B0` only has a dying `SFmode` read of `$f25`
+  // (`57`, upper word `dreg + 1` != base `dreg = 56`). `find_regno_note(...,
+  // REG_DEAD, 56)` never matches `(REG_DEAD (reg:SF 57 $f25))`, so inversion
+  // MUST still fire and MUST NOT falsely suppress.
+  {
+    RtlControlFlowGraph cfg = make_cfg(/*pred_has_f24_dead=*/false, /*ft_has_mov_f24=*/true);
+    cfg.rpo_blocks[0].instructions[0] =
+        "(set (reg:SF 44 $f12) (plus:SF (reg:SF 32 $f0) (reg:SF 57 $f25))) "
+        "(expr_list:REG_DEAD (reg:SF 32 $f0) (expr_list:REG_DEAD (reg:SF 57 $f25) (nil)))";
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const RtlControlFlowGraph neg_hi_word = InvertRelaxDelaySlots(cfg, o2_prof);
+    ASSERT_EQ(neg_hi_word.rpo_blocks.size(), 4u) << neg_hi_word.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_hi_word.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
+        << neg_hi_word.FormatSummary();
+  }
+
+  // Negative 4: `B0` defines `$f24` via a reload load carrying an address
+  // `REG_DEAD` note or via an output-reloaded spill-reg ALU def stored to a
+  // stack spill slot (both reload defs never get `REG_DEAD` on consumers) ->
+  // inversion MUST still fire.
+  {
+    RtlControlFlowGraph cfg_addr_dead =
+        make_cfg(/*pred_has_f24_dead=*/false, /*ft_has_mov_f24=*/true);
+    cfg_addr_dead.rpo_blocks[0].instructions.insert(
+        cfg_addr_dead.rpo_blocks[0].instructions.begin(),
+        "(set (reg:DF 56 $f24) (mem:DF (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    cfg_addr_dead.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const RtlControlFlowGraph res_addr = InvertRelaxDelaySlots(cfg_addr_dead, o2_prof);
+    ASSERT_EQ(res_addr.rpo_blocks.size(), 4u) << res_addr.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(res_addr.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
+        << res_addr.FormatSummary();
+
+    RtlControlFlowGraph cfg_out_reload =
+        make_cfg(/*pred_has_f24_dead=*/false, /*ft_has_mov_f24=*/true);
+    cfg_out_reload.rpo_blocks[0].instructions[0] =
+        "(set (reg:DF 56 $f24) (plus:DF (reg:DF 32 $f0) (reg:DF 46 $f14)))";
+    cfg_out_reload.rpo_blocks[0].instructions.insert(
+        cfg_out_reload.rpo_blocks[0].instructions.begin() + 1,
+        "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DF 56 $f24))");
+    cfg_out_reload.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const RtlControlFlowGraph res_out = InvertRelaxDelaySlots(cfg_out_reload, o2_prof);
+    ASSERT_EQ(res_out.rpo_blocks.size(), 4u) << res_out.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(res_out.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
+        << res_out.FormatSummary();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, RelaxDelaySlotsCorpusTest,

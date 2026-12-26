@@ -13683,18 +13683,23 @@ TEST_F(InvertScheduleBlockTest,
 
 TEST_F(InvertScheduleBlockTest,
        CrossBankSpillWrapBarrierAndDummyReloadExclusionRestoreRoundRobinOrder) {
-  // Mirrors `reload1.c:3445-3508, 3716-3721, 4757-4860`, `reload.c:1313,
-  // 1624-1740`, and `config/mips/mips.h:1217-1238`:
-  // 1. A `find_dummy_reload` output spill store carrying `(REG_DEAD $f0)` must
-  //    be excluded from `CollectBlockProvenFpSpillRegs` so the true 2-reg FP
-  //    spill bank `{$f14, $f16}` is recognized; and a cross-bank FP wrap run
-  //    (`$f14`, `$f16`) resets the GPR round-robin pointer so consecutive `$t0`
-  //    groups sink cleanly past the entire FP wrap run without splitting
-  //    `($f14, $f16)` (positive), preserving exact `kScheduleBlockSched2`
-  //    right-inverse.
-  // 2. Negative: when `$f0` is stored WITHOUT `(REG_DEAD $f0)`, the block has
-  //    3 proven FP spill regs (`$f0, $f14, $f16`) and the 2-reg FP bank does not
-  //    mis-fire, while still maintaining exact `kScheduleBlockSched2` right-inverse.
+  // Mirrors `reload1.c:3445-3508, 3716-3721, 3975-3981, 4757-4860`,
+  // `reload.c:1313, 1451-1457, 1624-1740`, and `config/mips/mips.h:1217-1238`:
+  // 1. A non-pinned, non-boundary FPR (`$f12` = 44) copied to a callee-saved
+  //    GPR via `mfc1` `(set (reg:DF 18 s2) (reg:DF 44 $f12))` MUST be excluded
+  //    from `CollectBlockProvenFpSpillRegs` whenever an earlier instruction in
+  //    the block carries a `REG_DEAD` note overlapping its register span
+  //    (`{44, 45}`, tested for both full `DFmode` `$f12` and upper-word
+  //    `SFmode` `$f13`), leaving the true 2-reg FP spill bank `{$f14, $f16}`
+  //    so `RestoreRoundRobinTwoRegSpillOrder` restores alternating
+  //    `($f14, $f16, $f14)` round-robin order (positive) AND the contiguous FP
+  //    wrap run resets the GPR round-robin pointer (`$t0` sinks cleanly past
+  //    the wrap run).
+  // 2. Negative: without any overlapping `REG_DEAD` note on `$f12`/`$f13`,
+  //    `mfc1` adds `$f12` into `proven_fp_spill_regs` (`{$f12, $f14, $f16}`,
+  //    size 3 != 2), so the 2-reg FP round-robin pass does NOT reorder the FP
+  //    groups — producing a strictly distinct FP order from `pos` while still
+  //    maintaining exact `kScheduleBlockSched2` right-inverse.
   const CompilationProfile o2_prof{.optimize_level = 2,
                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
   auto find_pos = [](const RtlBasicBlock& blk, std::string_view sub) {
@@ -13706,43 +13711,131 @@ TEST_F(InvertScheduleBlockTest,
     return blk.instructions.size();
   };
 
-  auto run_case = [&](bool f0_spill_has_dead_note) {
+  enum class F12DeadMode { kFullDf, kUpperWordSf, kNone };
+  auto run_dummy_reload_case = [&](F12DeadMode dead_mode) {
     RtlControlFlowGraph pre;
     pre.pass = RtlPassKind::kSched2;
-    pre.sideband.frame_size_bytes = 96;
+    pre.sideband.frame_size_bytes = 24;
     pre.sideband.outgoing_args_size = 16;
     pre.sideband.frame_pointer_needed = false;
-    pre.sideband.basic_block_live_at_start[0] = {4, 5, 16, 29, 31, 52};
+    pre.sideband.basic_block_live_at_start[0] = {4, 16, 29, 31};
+    pre.sideband.basic_block_live_at_start[1] = {4, 16, 29, 31, 52, 54, 56, 58, 60, 62};
+    pre.rpo_blocks.resize(2);
+    // B0: use all 6 callee-saved FP pairs (`$f20..$f30`) so
+    // `thread_prologue_and_epilogue_insns` saves all of them above the 24-byte
+    // local spill frame (`[sp+16]`, `[sp+24]`, `[sp+32]`), proving all three
+    // buckets as FP reload spill slots (`stack_frame_slot_classifier.cc`).
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:DF 52 $f20) (mem/u:DF (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (reg:DF 54 $f22) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 8))))");
+    b0.AddPatternOnly("(set (reg:DF 56 $f24) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 16))))");
+    b0.AddPatternOnly("(set (reg:DF 58 $f26) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 24))))");
+    b0.AddPatternOnly("(set (reg:DF 60 $f28) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 32))))");
+    b0.AddPatternOnly("(set (reg:DF 62 $f30) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 40))))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DF 52 $f20))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 54 $f22))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DF 56 $f24))");
+
+    // B1: contains the early `$f12`/`$f13` use (controlling `reg_dead_fprs`),
+    // the cross-bank `mfc1` dummy-reload `(set (reg:DF 18 s2) (reg:DF 44 $f12))`,
+    // and three FP reload groups where Group 3 (`[sp+24]`, `$f14`) feeds
+    // 36-cycle `div:DF` so `sched2` schedules `[sp+16]($f14) < [sp+24]($f14) <
+    // [sp+32]($f16)`.
+    RtlBasicBlock& b1 = pre.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    if (dead_mode == F12DeadMode::kUpperWordSf) {
+      b1.AddPatternOnly("(set (reg:SF 45 $f13) (mem/u:SF (plus:SI (reg:SI 4 a0) (const_int 48))))");
+      b1.AddPatternOnly(
+          "(set (reg:SF 36 $f4) (plus:SF (reg:SF 45 $f13) (reg:SF 45 $f13))) "
+          "(expr_list:REG_DEAD (reg:SF 45 $f13) (nil))");
+    } else {
+      b1.AddPatternOnly("(set (reg:DF 44 $f12) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 48))))");
+      b1.AddPatternOnly(dead_mode == F12DeadMode::kFullDf
+                            ? "(set (reg:DF 36 $f4) (plus:DF (reg:DF 52 $f20) (reg:DF 44 $f12))) "
+                              "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))"
+                            : "(set (reg:DF 36 $f4) (plus:DF (reg:DF 52 $f20) (reg:DF 44 $f12)))");
+    }
+    b1.AddPatternOnly("(set (reg:DF 44 $f12) (plus:DF (reg:DF 58 $f26) (reg:DF 60 $f28)))");
+    b1.AddPatternOnly("(set (reg:DF 18 s2) (reg:DF 44 $f12))");
+    b1.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 16 s0) (const_int 24))) (reg:DF 18 s2))");
+    b1.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))))");
+    b1.AddPatternOnly("(set (reg:DF 38 $f6) (plus:DF (reg:DF 46 $f14) (reg:DF 52 $f20)))");
+    b1.AddPatternOnly("(set (reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))))");
+    b1.AddPatternOnly("(set (reg:DF 40 $f8) (plus:DF (reg:DF 48 $f16) (reg:DF 62 $f30)))");
+    b1.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b1.AddPatternOnly("(set (reg:DF 42 $f10) (div:DF (reg:DF 46 $f14) (reg:DF 54 $f22)))");
+    b1.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 38 $f6) (reg:DF 40 $f8)))");
+    b1.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 42 $f10)))");
+    b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_prof.c_flags);
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_prof);
+    hooks_.ApplyCompilationProfile(o2_prof);
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySched2StageRightInverse(fwd.post_state);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    return lifted;
+  };
+
+  for (F12DeadMode pos_mode : {F12DeadMode::kFullDf, F12DeadMode::kUpperWordSf}) {
+    const RtlControlFlowGraph pos = run_dummy_reload_case(pos_mode);
+    ASSERT_EQ(pos.rpo_blocks.size(), 2u);
+    // True 2-reg FP bank `{$f14, $f16}` restores alternating round-robin order
+    // `[sp+16]($f14) < [sp+32]($f16) < [sp+24]($f14)`.
+    const size_t pos_fp16 = find_pos(
+        pos.rpo_blocks[1], "(reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16)");
+    const size_t pos_fp24 = find_pos(
+        pos.rpo_blocks[1], "(reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24)");
+    const size_t pos_fp32 = find_pos(
+        pos.rpo_blocks[1], "(reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32)");
+    EXPECT_LT(pos_fp16, pos_fp32) << pos.FormatSummary();
+    EXPECT_LT(pos_fp32, pos_fp24) << pos.FormatSummary();
+  }
+
+  // Negative: with NO `REG_DEAD` overlapping `$f12`/`$f13`, `$f12` enters
+  // `proven_fp_spill_regs` (3 regs != 2), so the 2-reg FP round-robin pass does
+  // NOT swap `[sp+32]($f16)` ahead of `[sp+24]($f14)`.
+  const RtlControlFlowGraph neg = run_dummy_reload_case(F12DeadMode::kNone);
+  ASSERT_EQ(neg.rpo_blocks.size(), 2u);
+  const size_t neg_fp16 = find_pos(
+      neg.rpo_blocks[1], "(reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16)");
+  const size_t neg_fp24 = find_pos(
+      neg.rpo_blocks[1], "(reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24)");
+  const size_t neg_fp32 = find_pos(
+      neg.rpo_blocks[1], "(reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32)");
+  EXPECT_LT(neg_fp16, neg_fp24) << neg.FormatSummary();
+  EXPECT_LT(neg_fp24, neg_fp32) << neg.FormatSummary();
+
+  // Part 2: Cross-bank contiguous FP wrap run (`$f14`, `$f16`) resets the GPR
+  // round-robin pointer so post-wrap `[sp+36]` `$t0` stays after both FP wrap
+  // stores without splitting `($f14, $f16)`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched2;
+    pre.sideband.frame_size_bytes = 64;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.frame_pointer_needed = false;
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 16, 29, 31};
     pre.rpo_blocks.resize(1);
     RtlBasicBlock& b0 = pre.rpo_blocks[0];
     b0.id = 0;
-    // Prologue frame setup so `[sp+24..64]` are recognized as reload spill slots.
-    b0.AddPatternOnly("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (const_int 96)))");
-    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))) (reg:SI 31 ra))");
-    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:SI 16 s0))");
-    // GPR spill group 1 (`$t0`) + group 2 (`$t1`) + group 3 (`$t0`).
     b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (reg:SI 16 s0)))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 8 t0))");
     b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 16 s0) (const_int 4))))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 9 t1))");
     b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 16 s0) (const_int 8))))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 8 t0))");
-    // Contiguous 2-reg FP wrap run (`$f14`, `$f16`) resetting GPR round-robin to `$t0`.
     b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem/u:DF (reg:SI 4 a0)))");
     b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DF 46 $f14))");
     b0.AddPatternOnly("(set (reg:DF 48 $f16) (mem/u:DF (plus:SI (reg:SI 4 a0) (const_int 8))))");
     b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:DF 48 $f16))");
-    // Subsequent `$t0` spill group after the FP wrap run.
     b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 16 s0) (const_int 12))))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 8 t0))");
-    // Dummy-reload `$f0` spill store (carries `REG_DEAD $f0` in positive case).
-    b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 52 $f20) (reg:DF 52 $f20)))");
-    b0.AddPatternOnly(
-        f0_spill_has_dead_note
-            ? "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:DF 32 $f0)) "
-              "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))"
-            : "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:DF 32 $f0))");
-    // Read back all spill slots so every slot is a proven reload spill slot.
     b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
     b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
     b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))");
@@ -13753,14 +13846,8 @@ TEST_F(InvertScheduleBlockTest,
     b0.AddPatternOnly("(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))");
     b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 40))))");
     b0.AddPatternOnly("(set (reg:DF 48 $f16) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 48))))");
-    b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 46 $f14) (reg:DF 48 $f16)))");
-    b0.AddPatternOnly("(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 56))))");
-    b0.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 46 $f14)))");
+    b0.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 46 $f14) (reg:DF 48 $f16)))");
     b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
-    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))))");
-    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))))");
-    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
-    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
 
     const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
         gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_prof.c_flags);
@@ -13769,21 +13856,12 @@ TEST_F(InvertScheduleBlockTest,
     const gcc_harness::RightInverseResult res =
         verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
     EXPECT_TRUE(res.matches) << res.diff_detail;
-    return lifted;
-  };
-
-  const RtlControlFlowGraph pos = run_case(/*f0_spill_has_dead_note=*/true);
-  ASSERT_EQ(pos.rpo_blocks.size(), 1u);
-  // Both contiguous FP wrap stores (`[sp+40]`, `[sp+48]`) remain reunited with
-  // their loads and precede the post-wrap `[sp+36]` `$t0` spill store.
-  const size_t pos_fp40 = find_pos(pos.rpo_blocks[0], "(const_int 40))) (reg:DF 46 $f14)");
-  const size_t pos_fp48 = find_pos(pos.rpo_blocks[0], "(const_int 48))) (reg:DF 48 $f16)");
-  const size_t pos_sp36 = find_pos(pos.rpo_blocks[0], "(const_int 36))) (reg:SI 8 t0)");
-  EXPECT_LT(pos_fp40, pos_fp48) << pos.FormatSummary();
-  EXPECT_LT(pos_fp48, pos_sp36) << pos.FormatSummary();
-
-  const RtlControlFlowGraph neg = run_case(/*f0_spill_has_dead_note=*/false);
-  ASSERT_EQ(neg.rpo_blocks.size(), 1u);
+    const size_t wrap_fp40 = find_pos(lifted.rpo_blocks[0], "(const_int 40))) (reg:DF 46 $f14)");
+    const size_t wrap_fp48 = find_pos(lifted.rpo_blocks[0], "(const_int 48))) (reg:DF 48 $f16)");
+    const size_t wrap_sp36 = find_pos(lifted.rpo_blocks[0], "(const_int 36))) (reg:SI 8 t0)");
+    EXPECT_LT(wrap_fp40, wrap_fp48) << lifted.FormatSummary();
+    EXPECT_LT(wrap_fp48, wrap_sp36) << lifted.FormatSummary();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,

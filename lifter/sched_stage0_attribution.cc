@@ -3595,15 +3595,18 @@ bool PassesStage3InvertedRegDeadSoundness(const std::vector<Insn>& cand_trial_ba
   return false;
 }
 
-// Mirrors `reload1.c:2515, 5641-6639`: when a pure-reader `(REG_DEAD gpr)`
-// transfer targets a note-less reload-synthesized cross-bank GPR->FPR (`mtc1`)
-// input reload `(set (reg:SF|DF fpr) (reg:SF|DF gpr))` into a call-used FPR
-// (`32..51`), return its sole dying non-move/non-store FP consumer in
-// `base_block` (verified to follow `mtc1_idx` in `cand_perm`) so `(REG_DEAD
-// gpr)` attaches onto the reloaded FP consumer rather than `mtc1`.
+// Mirrors `flow.c:2506-2534` and `reload1.c:5641-6494`: when a pure-reader
+// `(REG_DEAD gpr)` transfer targets a note-less reload-synthesized cross-bank
+// GPR->FPR (`mtc1`) input reload `(set (reg:SF|DF fpr) (reg:SF|DF gpr))` into
+// an FP spill register (`32..63`), return its sole dying non-move/non-store
+// single-`SET` (or single-`SET` `PARALLEL`) FP consumer in `base_block`
+// (verified to follow `mtc1_idx` in `cand_perm` with no intervening `gpr` or
+// `fpr` def in either order) so `(REG_DEAD gpr)` attaches onto the reloaded FP
+// consumer rather than `mtc1`.
 int FindCrossBankMtc1SoleDyingFpConsumer(const std::vector<Insn>& base_block,
                                          absl::Span<const InsnRegReadDefDeaths> info, int mtc1_idx,
                                          int gpr, const RtlRegNote& dead_note,
+                                         const std::vector<int>& cand_perm,
                                          const std::vector<int>& pos_in_cand,
                                          const PureSched2BlockCtx& ctx) {
   const Insn& mi = base_block[static_cast<size_t>(mtc1_idx)];
@@ -3616,8 +3619,7 @@ int FindCrossBankMtc1SoleDyingFpConsumer(const std::vector<Insn>& base_block,
     return -1;
   }
   const int fpr = pat.SetDest().RegNo();
-  if (fpr < 32 || fpr >= 52 || !ctx.mm.CallUsed(fpr) || pat.SetSrc().RegNo() != gpr || gpr < 2 ||
-      gpr >= 32) {
+  if (fpr < 32 || fpr >= 64 || pat.SetSrc().RegNo() != gpr || gpr < 2 || gpr >= 32) {
     return -1;
   }
   const int fpr_nr = std::max(1, ctx.mm.HardRegNRegs(fpr, pat.SetDest().mode));
@@ -3632,10 +3634,9 @@ int FindCrossBankMtc1SoleDyingFpConsumer(const std::vector<Insn>& base_block,
     const Insn& ki = base_block[static_cast<size_t>(k)];
     if (ki.kind == Insn::Kind::kCall || ki.kind == Insn::Kind::kJump) break;
     if (intersects_span(info[static_cast<size_t>(k)].reads, fpr, fpr_nr)) {
-      const RtlExpr& cpat = ki.pn.pattern;
-      if (ki.kind != Insn::Kind::kInsn || !cpat.IsSet() || cpat.children.size() != 2 ||
-          cpat.SetSrc().IsReg() || cpat.SetSrc().IsMem() || cpat.SetDest().IsMem() ||
-          cpat.op == RtlOp::kUse || cpat.op == RtlOp::kClobber) {
+      const RtlExpr* cset = SingleSetOf(ki.pn.pattern);
+      if (ki.kind != Insn::Kind::kInsn || cset == nullptr || cset->children.size() != 2 ||
+          cset->SetSrc().IsReg() || cset->SetSrc().IsMem() || cset->SetDest().IsMem()) {
         return -1;
       }
       if (intersects_span(info[static_cast<size_t>(k)].defs, gpr, gpr_nr) ||
@@ -3643,15 +3644,24 @@ int FindCrossBankMtc1SoleDyingFpConsumer(const std::vector<Insn>& base_block,
           pos_in_cand[static_cast<size_t>(mtc1_idx)] >= pos_in_cand[static_cast<size_t>(k)]) {
         return -1;
       }
+      for (int p = pos_in_cand[static_cast<size_t>(mtc1_idx)] + 1;
+           p < pos_in_cand[static_cast<size_t>(k)]; ++p) {
+        const int mid = cand_perm[static_cast<size_t>(p)];
+        if (intersects_span(info[static_cast<size_t>(mid)].defs, gpr, gpr_nr) ||
+            intersects_span(info[static_cast<size_t>(mid)].defs, fpr, fpr_nr)) {
+          return -1;
+        }
+      }
       // Verify `fpr` dies at `k` (overwritten at `k` or never read again before
-      // overwrite/call/exit).
+      // overwrite/call-clobber/exit).
       for (int w = 0; w < fpr_nr; ++w) {
         if (info[static_cast<size_t>(k)].defs.contains(fpr + w)) continue;
         bool killed = false;
         for (int m = k + 1; m < ctx.bounds.epilogue_begin; ++m) {
           if (info[static_cast<size_t>(m)].reads.contains(fpr + w)) return -1;
           if (info[static_cast<size_t>(m)].defs.contains(fpr + w) ||
-              base_block[static_cast<size_t>(m)].kind == Insn::Kind::kCall) {
+              (base_block[static_cast<size_t>(m)].kind == Insn::Kind::kCall &&
+               ctx.mm.CallUsed(fpr + w))) {
             killed = true;
             break;
           }
@@ -3660,7 +3670,10 @@ int FindCrossBankMtc1SoleDyingFpConsumer(const std::vector<Insn>& base_block,
       }
       return k;
     }
-    if (intersects_span(info[static_cast<size_t>(k)].defs, fpr, fpr_nr)) break;
+    if (intersects_span(info[static_cast<size_t>(k)].defs, fpr, fpr_nr) ||
+        intersects_span(info[static_cast<size_t>(k)].defs, gpr, gpr_nr)) {
+      break;
+    }
   }
   return -1;
 }
@@ -3719,9 +3732,27 @@ bool VerifyPureReaderTransfersPureSched2(
     if (fit == fnotes.end()) return false;
     const RtlRegNote moved = *fit;
     fnotes.erase(fit);
-    const int fp_cons = FindCrossBankMtc1SoleDyingFpConsumer(cand_trial_base, info, t.to_idx,
-                                                             t.regno, moved, pos_in_cand, ctx);
+    const int fp_cons = FindCrossBankMtc1SoleDyingFpConsumer(
+        cand_trial_base, info, t.to_idx, t.regno, moved, cand_perm, pos_in_cand, ctx);
     const int dead_target_idx = (fp_cons >= 0) ? fp_cons : t.to_idx;
+    if (fp_cons >= 0) {
+      const RtlExpr& mtc_dst = cand_trial_base[static_cast<size_t>(t.to_idx)].pn.pattern.SetDest();
+      const int fpr = mtc_dst.RegNo();
+      const int fpr_nr = std::max(1, ctx.mm.HardRegNRegs(fpr, mtc_dst.mode));
+      auto& knotes = cand_trial_base[static_cast<size_t>(fp_cons)].pn.reg_notes;
+      knotes.erase(std::remove_if(knotes.begin(), knotes.end(),
+                                  [&](const RtlRegNote& n) {
+                                    if (n.kind != RtlMachineMode::kRegDead ||
+                                        !n.datum.IsHardReg() || n.datum.IsArgPointerReg()) {
+                                      return false;
+                                    }
+                                    const int nr = n.datum.RegNo();
+                                    const int nspan =
+                                        std::max(1, ctx.mm.HardRegNRegs(nr, n.datum.mode));
+                                    return nr < fpr + fpr_nr && fpr < nr + nspan;
+                                  }),
+                   knotes.end());
+    }
     cand_trial_base[static_cast<size_t>(dead_target_idx)].pn.reg_notes.push_back(moved);
     dead_targets.emplace_back(dead_target_idx, moved);
     resolved_insn_regs.emplace_back(dead_target_idx, t.regno);

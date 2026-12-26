@@ -1471,8 +1471,12 @@ absl::btree_set<int> CollectBlockProvenFpSpillRegs(
       // without spilling `src` via `spill_hard_reg`.
       if (dst.IsHardReg() && !dst.flags.integrated && dst.mode == src.mode &&
           ((dst.RegNo() >= 16 && dst.RegNo() <= 23) || dst.RegNo() == 30) &&
-          !HasRegDeadNoteFor(insn, src.RegNo()) && !reg_dead_fprs.contains(src.RegNo())) {
-        maybe_add(src.RegNo(), src.mode);
+          !HasRegDeadNoteFor(insn, src.RegNo())) {
+        absl::btree_set<int> src_span;
+        InsertRegSpan(src.RegNo(), src.mode, gp64, fp64, &src_span);
+        if (SetsAreDisjoint(src_span, reg_dead_fprs)) {
+          maybe_add(src.RegNo(), src.mode);
+        }
       }
     }
   }
@@ -2784,10 +2788,10 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
     while (idx < insns.size()) {
       const bool is_call = ContainsCallInExpr(insns[idx].parsed.pattern);
       if (is_call || IsJumpOrReturnExpr(insns[idx].parsed.pattern)) {
-        // Mirrors `reload1.c:2229, 4757`: `CALL_INSN` clobbers call-used
-        // reload inheritance (`live_spill_regs`) but preserves `last_spill_reg`
-        // across the call (encoded as `last_out_fpr = -2` when no spill reg was
-        // touched or left dangling).
+        // Mirrors `reload1.c:3975-3981, 4757, 4860`: `CALL_INSN` clobbers
+        // call-used reload inheritance (`live_spill_regs`) but preserves
+        // `last_spill_reg` across the call (encoded as `last_out_fpr = -2` when
+        // no spill reg was touched or left dangling).
         const int call_last_out =
             (is_call && dangling_in_reload_regs.empty() && touched_spill_regs(insns[idx]).empty())
                 ? -2
@@ -2991,11 +2995,19 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
         // `combine_reloads` folds `RELOAD_FOR_INPUT` + `RELOAD_FOR_OUTPUT`
         // into one `RELOAD_OTHER` reload even when targeting a different spill
         // slot; multi-`SET` `PARALLEL` insns (e.g. `divmodsi4` with multiple
-        // output reloads) skip `combine_reloads` (`reload.c:1454`), so an
+        // output reloads) skip `combine_reloads` (`reload.c:1451-1457`), so an
         // output store to a different spill slot allocates a fresh reload reg.
+        auto is_multi_set_parallel = [](const RtlExpr& pat) {
+          if (!pat.IsParallel()) return false;
+          size_t count_sets = 0;
+          for (const RtlExpr& ch : pat.children) {
+            if (ch.IsSet() && ++count_sets >= 2) return true;
+          }
+          return false;
+        };
         const bool is_pure_reader =
             (cur == idx + 1 && SetsAreDisjoint(insns[idx].write_regs, t_regs));
-        bool same_out_slot = (cur == idx + 1) || !insns[idx].parsed.pattern.IsParallel();
+        bool same_out_slot = (cur == idx + 1) || !is_multi_set_parallel(insns[idx].parsed.pattern);
         if (!same_out_slot && t_regs.size() == 1) {
           const auto sit = live_spill_slot_off.find(*t_regs.begin());
           same_out_slot = (out_slot_off < 0) ||

@@ -887,14 +887,16 @@ bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b
   auto span_overlaps = [](int r1, int n1, int r2, int n2) -> bool {
     return r1 < r2 + n2 && r2 < r1 + n1;
   };
-  auto has_reg_dead_overlapping = [&](const RtlPatternAndNotes& pn, int dreg, int dspan) -> bool {
+  auto has_reg_dead_covering_base = [&](const RtlPatternAndNotes& pn, int dreg) -> bool {
+    // Mirrors `jump.c:455` / `rtlanal.c:1229-1249` (`find_regno_note(trial,
+    // REG_DEAD, dreg)`): matches only a `REG_DEAD` note covering base `dreg`.
     for (const RtlRegNote& n : pn.reg_notes) {
       if (n.kind != RtlMachineMode::kRegDead || !n.datum.IsHardReg() || n.datum.IsArgPointerReg()) {
         continue;
       }
       const int nr = n.datum.RegNo();
       const int nspan = std::max(1, MipsHardRegNregs(nr, n.datum.mode, gp64, fp64));
-      if (span_overlaps(nr, nspan, dreg, dspan)) return true;
+      if (nr <= dreg && dreg < nr + nspan) return true;
     }
     return false;
   };
@@ -940,15 +942,94 @@ bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b
       handle_elem(pat);
     }
   };
-  auto is_unnoted_reload_load = [](const RtlPatternAndNotes& pn, int dreg) -> bool {
-    if (!pn.reg_notes.empty() || !pn.pattern.IsSet() || pn.pattern.children.size() != 2) {
-      return false;
+  auto single_set_of = [](const RtlExpr& pat) -> const RtlExpr* {
+    if (pat.IsSet() && pat.children.size() == 2) return &pat;
+    if (!pat.IsParallel()) return nullptr;
+    const RtlExpr* found = nullptr;
+    for (const RtlExpr& ch : pat.children) {
+      if (ch.IsSet() && ch.children.size() == 2) {
+        if (found != nullptr) return nullptr;
+        found = &ch;
+      }
     }
-    const RtlExpr& dst = pn.pattern.SetDest();
-    const RtlExpr& src = pn.pattern.SetSrc();
-    if (!dst.IsHardReg() || dst.IsArgPointerReg() || dst.RegNo() != dreg) return false;
-    return src.op == RtlOp::kMem || src.IsHardReg() || src.IsConstInt() ||
-           src.op == RtlOp::kConstDouble;
+    return found;
+  };
+  auto is_stack_slot_mem = [](const RtlExpr& mem) -> bool {
+    if (mem.op != RtlOp::kMem || mem.children.size() != 1) return false;
+    const RtlExpr& addr = mem.children[0];
+    if (addr.IsHardReg() && !addr.IsArgPointerReg()) {
+      return addr.RegNo() == 29 || addr.RegNo() == 30;
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+        !addr.children[0].IsArgPointerReg() && addr.children[1].IsConstInt()) {
+      return addr.children[0].RegNo() == 29 || addr.children[0].RegNo() == 30;
+    }
+    return false;
+  };
+  auto reg_covers_base = [&](const RtlExpr& reg, int dreg) -> bool {
+    if (!reg.IsHardReg() || reg.IsArgPointerReg()) return false;
+    const int r = reg.RegNo();
+    const int rspan = std::max(1, MipsHardRegNregs(r, reg.mode, gp64, fp64));
+    return r <= dreg && dreg < r + rspan;
+  };
+  auto is_reload_spill_def = [&](const std::vector<RtlPatternAndNotes>& steps, size_t def_idx,
+                                 int dreg) -> bool {
+    const RtlPatternAndNotes& pn = steps[def_idx];
+    const RtlExpr* set_pat = single_set_of(pn.pattern);
+    if (set_pat == nullptr) return false;
+    const RtlExpr& dst = set_pat->SetDest();
+    const RtlExpr& src = set_pat->SetSrc();
+    if (!reg_covers_base(dst, dreg) || dst.flags.integrated || dst.flags.volatil) return false;
+    // 1. Reload load (allowing address `REG_DEAD` or `REG_EQUAL`/`REG_EQUIV`
+    //    notes on the loaded `MEM`) or note-less reload move / constant load.
+    if (pn.pattern.IsSet()) {
+      if (src.op == RtlOp::kMem) {
+        absl::btree_set<int> addr_reads;
+        absl::btree_set<int> addr_writes;
+        collect_read_write_regs(src, &addr_reads, &addr_writes);
+        const bool notes_ok =
+            std::all_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& n) {
+              if (n.kind == RtlMachineMode::kRegEqual || n.kind == RtlMachineMode::kRegEquiv) {
+                return true;
+              }
+              return n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() &&
+                     !n.datum.IsArgPointerReg() && addr_reads.contains(n.datum.RegNo());
+            });
+        if (notes_ok) return true;
+      } else if (pn.reg_notes.empty() &&
+                 (src.IsHardReg() || src.IsConstInt() || src.op == RtlOp::kConstDouble)) {
+        return true;
+      }
+    }
+    // 2. Output-reloaded spill-reg ALU def (`reload1.c:emit_reload_insns`):
+    //    first consumer of `dreg` before any redef/call/jump is a stack-slot
+    //    spill store or cross-bank output reload move lacking `REG_DEAD dreg`.
+    for (size_t k = def_idx + 1; k < steps.size(); ++k) {
+      const RtlPatternAndNotes& kpn = steps[k];
+      if (ContainsCallInExpr(kpn.pattern) || IsAnyJumpOrReturnTopExpr(kpn.pattern)) break;
+      absl::btree_set<int> kreads, kwrites;
+      collect_read_write_regs(kpn.pattern, &kreads, &kwrites);
+      if (kreads.contains(dreg)) {
+        if (kpn.pattern.IsSet() && kpn.pattern.children.size() == 2 &&
+            !has_reg_dead_covering_base(kpn, dreg)) {
+          const RtlExpr& odst = kpn.pattern.SetDest();
+          const RtlExpr& osrc = kpn.pattern.SetSrc();
+          if (reg_covers_base(osrc, dreg) && !osrc.flags.integrated) {
+            if (is_stack_slot_mem(odst)) return true;
+            if (odst.IsHardReg() && !odst.IsArgPointerReg() && !odst.flags.integrated &&
+                odst.mode == osrc.mode &&
+                (odst.mode == RtlMachineMode::kSf || odst.mode == RtlMachineMode::kDf) &&
+                osrc.RegNo() >= 32 && osrc.RegNo() < 64 &&
+                ((odst.RegNo() >= 2 && odst.RegNo() <= 25) || odst.RegNo() == 30)) {
+              return true;
+            }
+          }
+        }
+        break;
+      }
+      if (kwrites.contains(dreg)) break;
+    }
+    return false;
   };
   auto is_reg_to_reg_move_to = [&](const RtlExpr& pat, int dreg, int dspan) -> bool {
     if (!pat.IsSet() || pat.children.size() != 2 || IsAnyJumpOrReturnTopExpr(pat) ||
@@ -983,12 +1064,17 @@ bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b
     }
     const int dreg = dst.RegNo();
     const int sreg = src.RegNo();
-    if (dreg == sreg || dreg <= 0 || dreg == 28 || dreg == 29 || dreg == 31) continue;
+    // Mirrors `flow.c:2427-2446`: `$sp`, fixed `$fp` (`frame_pointer_needed`),
+    // `$gp`, `$ra`, and `$zero` do not receive normal `REG_DEAD` notes.
+    if (dreg == sreg || dreg <= 0 || dreg == 28 || dreg == 29 || dreg == 31 ||
+        (dreg == 30 && out.sideband.frame_pointer_needed)) {
+      continue;
+    }
     const int dspan = std::max(1, MipsHardRegNregs(dreg, dst.mode, gp64, fp64));
 
     bool stopped_in_ft = false;
     for (size_t k = fi; k > 0; --k) {
-      if (has_reg_dead_overlapping(ft_steps[k - 1], dreg, dspan)) {
+      if (has_reg_dead_covering_base(ft_steps[k - 1], dreg)) {
         stopped_in_ft = true;
         break;
       }
@@ -1001,7 +1087,7 @@ bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b
     for (size_t bi = b_steps.size(); bi > 0; --bi) {
       const size_t idx = bi - 1;
       const RtlPatternAndNotes& step = b_steps[idx];
-      if (has_reg_dead_overlapping(step, dreg, dspan)) {
+      if (has_reg_dead_covering_base(step, dreg)) {
         break;
       }
       if (is_reg_to_reg_move_to(step.pattern, dreg, dspan)) {
@@ -1010,24 +1096,15 @@ bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b
       absl::btree_set<int> reads;
       absl::btree_set<int> writes;
       collect_read_write_regs(step.pattern, &reads, &writes);
-      bool reads_any = false;
-      bool writes_any = false;
-      bool writes_all = true;
-      for (int w = 0; w < dspan; ++w) {
-        if (reads.contains(dreg + w)) reads_any = true;
-        if (writes.contains(dreg + w)) {
-          writes_any = true;
-        } else {
-          writes_all = false;
-        }
-      }
+      const bool reads_base = reads.contains(dreg);
+      const bool writes_base = writes.contains(dreg);
       const bool is_real_non_ctrl =
           !ContainsCallInExpr(step.pattern) && !IsAnyJumpOrReturnTopExpr(step.pattern) &&
           step.pattern.op != RtlOp::kUse && step.pattern.op != RtlOp::kClobber &&
           step.pattern.op != RtlOp::kNote;
-      if (is_real_non_ctrl && reads_any && !writes_any && overwritten_after && !read_after &&
+      if (is_real_non_ctrl && reads_base && !writes_base && overwritten_after && !read_after &&
           !intra_b_move_to_dreg) {
-        bool defined_by_unnoted_reload = false;
+        bool defined_by_reload_spill = false;
         for (size_t prev = idx; prev > 0; --prev) {
           const RtlPatternAndNotes& pstep = b_steps[prev - 1];
           if (ContainsCallInExpr(pstep.pattern) || IsAnyJumpOrReturnTopExpr(pstep.pattern)) {
@@ -1035,25 +1112,21 @@ bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b
           }
           absl::btree_set<int> preads, pwrites;
           collect_read_write_regs(pstep.pattern, &preads, &pwrites);
-          bool pwrites_any = false;
-          for (int w = 0; w < dspan; ++w) {
-            if (pwrites.contains(dreg + w)) pwrites_any = true;
-          }
-          if (pwrites_any) {
-            if (is_unnoted_reload_load(pstep, dreg)) {
-              defined_by_unnoted_reload = true;
+          if (pwrites.contains(dreg)) {
+            if (is_reload_spill_def(b_steps, prev - 1, dreg)) {
+              defined_by_reload_spill = true;
             }
             break;
           }
         }
-        if (!defined_by_unnoted_reload) {
+        if (!defined_by_reload_spill) {
           return true;
         }
       }
-      if (writes_all && !reads_any && !is_unnoted_reload_load(step, dreg)) {
+      if (writes_base && !reads_base && !is_reload_spill_def(b_steps, idx, dreg)) {
         overwritten_after = true;
         read_after = false;
-      } else if (reads_any) {
+      } else if (reads_base) {
         read_after = true;
       }
     }

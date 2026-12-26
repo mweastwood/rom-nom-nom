@@ -2653,6 +2653,28 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
                      is_trackable_ptr_reg(rhs.children[0].RegNo(), sp_derived, sym_derived)) {
             derived_dst = dst;
             derived_orig = get_origins(rhs.children[0].RegNo());
+          } else if (rhs.op == RtlOp::kPlus && rhs.children.size() == 2 &&
+                     rhs.children[0].IsHardReg() && !rhs.children[0].IsArgPointerReg() &&
+                     rhs.children[1].IsHardReg() && !rhs.children[1].IsArgPointerReg()) {
+            const int r0 = rhs.children[0].RegNo();
+            const int r1 = rhs.children[1].RegNo();
+            if (!sp_derived.contains(r0) && !sp_derived.contains(r1)) {
+              const bool t0 =
+                  is_trackable_ptr_reg(r0, sp_derived, sym_derived) && !const_regs.contains(r0);
+              const bool t1 =
+                  is_trackable_ptr_reg(r1, sp_derived, sym_derived) && !const_regs.contains(r1);
+              if (t0 || t1) {
+                derived_dst = dst;
+                if (t0) {
+                  const absl::btree_set<PtrVer> o0 = get_origins(r0);
+                  derived_orig.insert(o0.begin(), o0.end());
+                }
+                if (t1) {
+                  const absl::btree_set<PtrVer> o1 = get_origins(r1);
+                  derived_orig.insert(o1.begin(), o1.end());
+                }
+              }
+            }
           }
         }
       }
@@ -3577,7 +3599,7 @@ FindCallBoundedSched2ReloadSubregUsePlacements(const ParsedSchedRegion& reg,
   size_t seg_start = 0;
   for (size_t i = 0; i < n_reg; ++i) {
     const Insn& insn = reg.sched_block[i];
-    if (insn.kind == Insn::Kind::kCall && !insn.pn.pattern.flags.unchanging) {
+    if (insn.kind == Insn::Kind::kCall && !insn.is_const_call) {
       segments.emplace_back(seg_start, i + 1);
       seg_start = i + 1;
     }

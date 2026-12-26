@@ -274,15 +274,16 @@ std::vector<size_t> BuildStage0ForwardExecOrder(const std::vector<Stage0StepRef>
                                                 const std::vector<HardRegElemSummary>& esums);
 
 // Mirrors `stor-layout.c:893-925` (`UNION_TYPE` scalar integer `TYPE_MODE`),
-// `flow.c:2464-2534` (`mark_used_regs` attaches `REG_DEAD` on `SUBREG_REG(x)`),
-// and `reload1.c:2309-2326` (`alter_reg`) + `final.c:2095-2107` (`alter_subreg`):
-// when a cross-bank `mtc1` input reload `(set (reg:SF/DF fpr) (reg:SF/DF gpr))`
-// reads a union-punned GPR pseudo `(subreg:SF (reg:SI p) 0)` (or `DF`/`DI`),
-// the transferred `REG_DEAD` note on the FP consumer carries the underlying
-// integer pseudo mode (`SImode`/`DImode`) rather than the `SUBREG` float mode.
-// Scan backward through the reaching live range of `gpr_r` (stopping at any
-// definition/call clobber of `gpr_r`, after inspecting that definition itself)
-// and return `SImode`/`DImode` iff `gpr_r` is defined or read in that mode.
+// `flow.c:2387-2405, 2504-2534` (`mark_used_regs` unwraps `SUBREG_REG(x)` and
+// attaches `REG_DEAD` on it), and `reload1.c:2309-2326` (`alter_reg`) +
+// `final.c:2095-2107` (`alter_subreg`): when a cross-bank `mtc1` input reload
+// `(set (reg:SF/DF fpr) (reg:SF/DF gpr))` reads a union-punned GPR pseudo
+// `(subreg:SF (reg:SI p) 0)` (or `DF`/`DI`), the transferred `REG_DEAD` note on
+// the FP consumer carries the underlying integer pseudo mode (`SImode`/`DImode`)
+// rather than the `SUBREG` float mode. Scan backward through the reaching live
+// range of `gpr_r` (stopping at any definition/call clobber of `gpr_r`,
+// inspecting only written `SET` destination(s) on a defining step) and return
+// `SImode`/`DImode` iff `gpr_r` is defined or read in that mode.
 RtlMachineMode ResolveStage0FprInputReloadGprDeadMode(
     const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
     const std::vector<Stage0BlockParsed>& bp,
@@ -295,6 +296,21 @@ RtlMachineMode ResolveStage0FprInputReloadGprDeadMode(
   const RtlMachineMode pun_int_mode =
       (src_mode == RtlMachineMode::kSf) ? RtlMachineMode::kSi : RtlMachineMode::kDi;
   const RegMask gpr_m = HardRegBitMask(gpr_r, src_mode, df.gp64, df.fp64);
+  auto sets_pun_int_reg = [&](const RtlExpr& pat) -> bool {
+    auto check_elem = [&](const RtlExpr& elem) -> bool {
+      if (!elem.IsSet() || elem.children.size() != 2) return false;
+      const RtlExpr& dst = elem.SetDest();
+      return dst.IsHardReg() && !dst.IsArgPointerReg() && dst.RegNo() == gpr_r &&
+             dst.mode == pun_int_mode;
+    };
+    if (pat.IsParallel()) {
+      for (const RtlExpr& ch : pat.children) {
+        if (check_elem(ch)) return true;
+      }
+      return false;
+    }
+    return check_elem(pat);
+  };
   auto mentions_pun_int_reg = [&](const RtlExpr& pat) -> bool {
     bool found = false;
     auto walk = [&](auto& self, const RtlExpr& e) -> void {
@@ -323,11 +339,12 @@ RtlMachineMode ResolveStage0FprInputReloadGprDeadMode(
     }
     for (size_t pos = stop_pos; pos > 0; --pos) {
       const size_t k = fwd[pos - 1];
-      if (mentions_pun_int_reg(bp[blk_i].steps[k].pn->pattern)) {
-        return true;
-      }
+      const RtlExpr& pat = bp[blk_i].steps[k].pn->pattern;
       if ((all_esums[blk_i][k].defs & gpr_m) != 0) {
-        return false;
+        return sets_pun_int_reg(pat);
+      }
+      if (mentions_pun_int_reg(pat)) {
+        return true;
       }
     }
     *reached_entry = true;

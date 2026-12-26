@@ -11263,19 +11263,32 @@ TEST_F(InvertAlterRegTest,
 }
 
 TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
-  // Mirrors `final.c:2095-2107` (`alter_subreg`), `reload1.c:2309-2326`
-  // (`alter_reg`), and `reload.c:4533, 5055`: a same-size `SImode`/`SFmode`
-  // union-punned GPR web (including `$30 $fp` under `!frame_pointer_needed`)
-  // unifies into a single `SImode` pseudo `p` with `(subreg:SF (reg:SI p) 0)`
-  // at `SFmode` occurrences and `(REG_DEAD (reg:SI p))` on its dying consumer
-  // (positive). A pure `SFmode` GPR web without `SImode` occurrences never
-  // wraps in `(subreg:SF (reg:SI ...))` (negative 1), and a different-size
-  // `DImode`/`SFmode` pair is never unified (negative 2).
-  const CompilationProfile o2_mips1{2, {"-O2", "-mips1", "-mcpu=r4000", "-Wa,-O2"}, {}};
-  hooks_.ApplyCompilationProfile(o2_mips1);
+  // Mirrors `stor-layout.c:893-925`, `config/mips/mips.h:1255-1258, 2914-2929`,
+  // `config/mips/mips.c:3445-3446`, `regclass.c:958-976`,
+  // `reload.c:1010-1026`, `reload1.c:2309-2326, 5704-5707`, and
+  // `final.c:2095-2107`:
+  // 1. Positive (valid post-reload MIPS RTL): a same-size `SImode`/`SFmode`
+  //    union-punned GPR web on `$30 $fp` (under `!frame_pointer_needed`)
+  //    unifies into one `SImode` pseudo `p` with `(subreg:SF (reg:SI p) 0)` at
+  //    `SFmode` pattern operands and inside `REG_EQUAL` FP subexpressions, and
+  //    bare `(reg:SI p)` at `SImode` operands and top-level `REG_DEAD` notes,
+  //    verified via live GCC `VerifyGlobalReloadStageRightInverse` and
+  //    `VerifyAlterRegRightInverse`.
+  // 2. `-mips1` / `!mem_move_cost_6` (`PinNonMemMoveCost6GprFloatWebs`): a pure
+  //    `SFmode` GPR web feeding `mtc1 -> add.s` stays pinned as a hard reg,
+  //    while a union-punned `SI`/`SF` web still lifts.
+  // 3. Negative (mixed-`volatil` transitive merge guard): `/v:SI` and `:SI`
+  //    occurrences reaching through unflagged `:SF` stay pinned rather than
+  //    merging into one pseudo component.
+  // 4. Negative (pure `SFmode` GPR web under `mem_move_cost_6`) and Negative 5
+  //    (mismatched `DImode`/`SFmode` pair) never wrap in `(subreg:SF (reg:SI))`
+  //    and pass `VerifyAlterRegRightInverse`.
+  const CompilationProfile o2_r4000{2, {"-O2", "-mips1", "-mcpu=r4000", "-Wa,-O2"}, {}};
+  hooks_.ApplyCompilationProfile(o2_r4000);
 
-  // Positive: `$30 $fp` defined in `SFmode`, read in `SImode` (`and:SI`) and
-  // dying in `SFmode` (`plus:SF` carrying `(REG_DEAD (reg:SI 30 $fp))`).
+  // Positive 1: valid post-reload MIPS RTL (`sub.s` -> `mfc1` into `$30 $fp` ->
+  // `and:SI` -> `sw` -> `mtc1` into `$f16` -> `add.s` carrying `REG_DEAD` and
+  // `REG_EQUAL` FP subexpression), plus live GCC right-inverse verification.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
@@ -11286,23 +11299,26 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
         .instructions =
             {
                 "(set (reg:SF 36 $f4) (minus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
-                "(set (reg:SF 30 $fp) (reg:SF 36 $f4)) (expr_list:REG_DEAD (reg:SF 36 $f4) (nil))",
+                "(set (reg:SF 30 $fp) (reg:SF 36 $f4))",
                 "(set (reg:SI 2 v0) (and:SI (reg:SI 30 $fp) (const_int 4095)))",
                 "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0)) "
                 "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
-                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 30 $fp))) "
-                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 30 $fp) (nil)))",
+                "(set (reg:SF 48 $f16) (reg:SF 30 $fp))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 48 $f16))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 30 $fp) "
+                "(expr_list:REG_EQUAL (plus:SF (reg:SF 44 $f12) (reg:SF 30 $fp)) (nil))))",
                 "(use (reg/i:SF 32 $f0))",
             },
     });
     SyncAllBlocks(&cfg);
 
-    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_r4000, 72);
     ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
     auto p_def = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[1]);
     auto p_and = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[2]);
-    auto p_add = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[4]);
-    ASSERT_TRUE(p_def.ok() && p_and.ok() && p_add.ok());
+    auto p_mtc = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[4]);
+    auto p_add = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[5]);
+    ASSERT_TRUE(p_def.ok() && p_and.ok() && p_mtc.ok() && p_add.ok());
 
     ASSERT_EQ(p_def->pattern.SetDest().op, RtlOp::kSubreg) << lifted.FormatSummary();
     ASSERT_EQ(p_def->pattern.SetDest().mode, RtlMachineMode::kSf) << lifted.FormatSummary();
@@ -11319,24 +11335,206 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
     EXPECT_EQ(p_and->pattern.SetSrc().children[0].mode, RtlMachineMode::kSi)
         << lifted.FormatSummary();
 
-    // `plus:SF` reads `(subreg:SF (reg:SI pun_pseudo) 0)` and carries `(REG_DEAD (reg:SI p))`.
-    ASSERT_EQ(p_add->pattern.SetSrc().children.size(), 2u);
-    const RtlExpr& add_rhs = p_add->pattern.SetSrc().children[1];
-    ASSERT_EQ(add_rhs.op, RtlOp::kSubreg) << lifted.FormatSummary();
-    ASSERT_EQ(add_rhs.children.size(), 1u);
-    EXPECT_EQ(add_rhs.children[0].RegNo(), pun_pseudo) << lifted.FormatSummary();
+    // `mtc1` reads `(subreg:SF (reg:SI pun_pseudo) 0)`.
+    ASSERT_EQ(p_mtc->pattern.SetSrc().op, RtlOp::kSubreg) << lifted.FormatSummary();
+    ASSERT_EQ(p_mtc->pattern.SetSrc().mode, RtlMachineMode::kSf) << lifted.FormatSummary();
+    ASSERT_EQ(p_mtc->pattern.SetSrc().children.size(), 1u);
+    EXPECT_EQ(p_mtc->pattern.SetSrc().children[0].RegNo(), pun_pseudo) << lifted.FormatSummary();
+
+    // `add.s` carries top-level `(REG_DEAD (reg:SI p))` AND mode-valid
+    // `REG_EQUAL (plus:SF (reg:SF 44 $f12) (subreg:SF (reg:SI p) 0))`.
     bool saw_si_dead = false;
+    bool saw_subreg_equal = false;
     for (const RtlRegNote& rn : p_add->reg_notes) {
       if (rn.kind == RtlMachineMode::kRegDead && rn.datum.IsPseudoReg() &&
           rn.datum.RegNo() == pun_pseudo && rn.datum.mode == RtlMachineMode::kSi) {
         saw_si_dead = true;
       }
+      if (rn.kind == RtlMachineMode::kRegEqual && rn.datum.op == RtlOp::kPlus &&
+          rn.datum.mode == RtlMachineMode::kSf && rn.datum.children.size() == 2 &&
+          rn.datum.children[1].op == RtlOp::kSubreg &&
+          rn.datum.children[1].mode == RtlMachineMode::kSf &&
+          rn.datum.children[1].children.size() == 1 &&
+          rn.datum.children[1].children[0].IsPseudoReg() &&
+          rn.datum.children[1].children[0].RegNo() == pun_pseudo &&
+          rn.datum.children[1].children[0].mode == RtlMachineMode::kSi) {
+        saw_subreg_equal = true;
+      }
     }
     EXPECT_TRUE(saw_si_dead) << lifted.FormatSummary();
+    EXPECT_TRUE(saw_subreg_equal) << lifted.FormatSummary();
+
+    // Live GCC `global_alloc + reload` round-trip on the unfolded pre-reload
+    // union-punned CFG proves `reload.c:1010-1026` produces valid post-reload
+    // RTL with bare `(reg:SF 3 v1)` on `mfc1` + `(reg:SI 3 v1)` on `and:SI` and
+    // `(REG_DEAD (reg:SI 3 v1))` on `add.s`, which `InvertAlterReg` lifts to
+    // `(subreg:SF (reg:SI p) 0)`.
+    RtlControlFlowGraph pre_global;
+    pre_global.pass = RtlPassKind::kLreg;
+    pre_global.sideband.frame_pointer_needed = false;
+    pre_global.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    pre_global.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (subreg:SF (reg:SI 72) 0) (minus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (reg:SI 73) (and:SI (reg:SI 72) (const_int 4095)))",
+                "(set (mem:SI (reg:SI 4 a0)) (reg:SI 73)) "
+                "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (subreg:SF (reg:SI 72) 0))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 72) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    pre_global.sideband.max_regno = 74;
+    pre_global.sideband.reg_renumber = {{72, -1}, {73, 2}};
+    pre_global.sideband.reg_n_refs = {{72, 3}, {73, 2}};
+    pre_global.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    pre_global.sideband.reg_n_deaths = {{72, 1}, {73, 1}};
+    pre_global.sideband.reg_live_length = {{72, 4}, {73, 2}};
+    SyncAllBlocks(&pre_global);
+
+    RtlControlFlowGraph expected_greg;
+    expected_greg.pass = RtlPassKind::kGreg;
+    expected_greg.sideband.frame_pointer_needed = false;
+    expected_greg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    expected_greg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 34 $f2) (minus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (reg:SF 3 v1) (reg:SF 34 $f2))",
+                "(set (reg:SI 2 v0) (and:SI (reg:SI 3 v1) (const_int 4095)))",
+                "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0)) "
+                "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 34 $f2))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 3 v1) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&expected_greg);
+    const RightInverseResult stage_res =
+        verifier_.VerifyGlobalReloadStageRightInverse(expected_greg, pre_global);
+    EXPECT_TRUE(stage_res.matches) << stage_res.diff_detail;
+    const RtlControlFlowGraph fwd_lifted = InvertAlterReg(expected_greg, o2_r4000, 72);
+    EXPECT_NE(fwd_lifted.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
+        << fwd_lifted.FormatSummary();
+
+    // Direct `VerifyAlterRegRightInverse` on a non-reloaded `(subreg:SF (reg:SI
+    // 30 $fp) 0)` post-`alter_reg` CFG.
+    RtlControlFlowGraph subreg_cfg;
+    subreg_cfg.pass = RtlPassKind::kGreg;
+    subreg_cfg.sideband.frame_pointer_needed = false;
+    subreg_cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44};
+    subreg_cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (subreg:SF (reg:SI 30 $fp) 0) (reg:SF 44 $f12))",
+                "(set (reg:SI 2 v0) (and:SI (reg:SI 30 $fp) (const_int 4095))) "
+                "(expr_list:REG_DEAD (reg:SI 30 $fp) (nil))",
+                "(set (reg/i:SI 2 v0) (reg:SI 2 v0))",
+                "(use (reg/i:SI 2 v0))",
+            },
+    });
+    SyncAllBlocks(&subreg_cfg);
+    const RightInverseResult alter_res = verifier_.VerifyAlterRegRightInverse(subreg_cfg);
+    EXPECT_TRUE(alter_res.matches) << alter_res.diff_detail;
   }
 
-  // Negative 1: pure `SFmode` GPR web on `$16 s0` (no `SImode` read/def) never
-  // wraps in `(subreg:SF (reg:SI ...))`.
+  // Case 2: `-mips1` / `!mem_move_cost_6` (R3000) exercises
+  // `PinNonMemMoveCost6GprFloatWebs`: pure `SFmode` GPR web feeding `mtc1 ->
+  // add.s` MUST stay pinned as hard reg `$16 s0` (passing
+  // `VerifyAlterRegRightInverse`), whereas a union-punned `SI`/`SF` web on
+  // `$16 s0` is NOT pinned and lifts to `(subreg:SF (reg:SI p) 0)`.
+  {
+    const CompilationProfile o2_r3000{2, {"-O2", "-mips1"}, {}};
+    hooks_.ApplyCompilationProfile(o2_r3000);
+
+    RtlControlFlowGraph pure_sf_cfg;
+    pure_sf_cfg.pass = RtlPassKind::kGreg;
+    pure_sf_cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 46};
+    pure_sf_cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 16 s0) (reg:SF 44 $f12))",
+                "(set (reg:SF 48 $f16) (reg:SF 16 s0))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 48 $f16) (reg:SF 46 $f14))) "
+                "(expr_list:REG_DEAD (reg:SF 16 s0) (expr_list:REG_DEAD (reg:SF 46 $f14) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&pure_sf_cfg);
+    const RtlControlFlowGraph pinned_sf = InvertAlterReg(pure_sf_cfg, o2_r3000, 72);
+    for (const auto& [pseudo, hr] : pinned_sf.sideband.reg_renumber) {
+      EXPECT_NE(hr, 16) << "Expected pure SF GPR web pinned under -mips1 (R3000): "
+                        << pinned_sf.FormatSummary();
+    }
+    const RightInverseResult r3k_res = verifier_.VerifyAlterRegRightInverse(pure_sf_cfg);
+    EXPECT_TRUE(r3k_res.matches) << r3k_res.diff_detail;
+
+    RtlControlFlowGraph pun_sf_cfg;
+    pun_sf_cfg.pass = RtlPassKind::kGreg;
+    pun_sf_cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    pun_sf_cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 16 s0) (reg:SF 44 $f12))",
+                "(set (reg:SI 2 v0) (and:SI (reg:SI 16 s0) (const_int 4095)))",
+                "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0)) "
+                "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+                "(set (reg:SF 48 $f16) (reg:SF 16 s0))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 48 $f16) (reg:SF 46 $f14))) "
+                "(expr_list:REG_DEAD (reg:SI 16 s0) (expr_list:REG_DEAD (reg:SF 46 $f14) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&pun_sf_cfg);
+    const RtlControlFlowGraph lifted_pun = InvertAlterReg(pun_sf_cfg, o2_r3000, 72);
+    EXPECT_NE(lifted_pun.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
+        << lifted_pun.FormatSummary();
+
+    hooks_.ApplyCompilationProfile(o2_r4000);
+  }
+
+  // Negative 1 (mixed-`volatil` transitive merge guard): an unflagged `SFmode`
+  // def on `$18 s2` reaching both non-`/v` `(reg:SI 18 s2)` and `/v`
+  // `(reg/v:SI 18 s2)` MUST stay pinned rather than merging conflicting
+  // `REG_USERVAR_P` flags into one pseudo component.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 18 s2) (reg:SF 44 $f12))",
+                "(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095)))",
+                "(set (reg:SI 3 v1) (ior:SI (reg/v:SI 18 s2) (const_int 1))) "
+                "(expr_list:REG_DEAD (reg/v:SI 18 s2) (nil))",
+                "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+                "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                "(use (reg/i:SI 2 v0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_r4000, 72);
+    for (const auto& [pseudo, hr] : lifted.sideband.reg_renumber) {
+      EXPECT_NE(hr, 18) << "Mixed-volatil SI/SF component must stay pinned: "
+                        << lifted.FormatSummary();
+    }
+    EXPECT_EQ(lifted.FormatSummary().find("(subreg:SF (reg"), std::string::npos)
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Negative 2: pure `SFmode` GPR web on `$16 s0` (no `SImode` read/def) under
+  // `mem_move_cost_6` never wraps in `(subreg:SF (reg:SI ...))`.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
@@ -11346,22 +11544,23 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
         .instructions =
             {
                 "(set (reg:SF 16 s0) (reg:SF 44 $f12))",
-                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 16 s0) (reg:SF 46 $f14))) "
+                "(set (reg:SF 48 $f16) (reg:SF 16 s0))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 48 $f16) (reg:SF 46 $f14))) "
                 "(expr_list:REG_DEAD (reg:SF 16 s0) (expr_list:REG_DEAD (reg:SF 46 $f14) (nil)))",
                 "(use (reg/i:SF 32 $f0))",
             },
     });
     SyncAllBlocks(&cfg);
 
-    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_r4000, 72);
     EXPECT_EQ(lifted.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
         << lifted.FormatSummary();
     const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
     EXPECT_TRUE(res.matches) << res.diff_detail;
   }
 
-  // Negative 2: mismatched `DImode`/`SFmode` pair on `$16 s0` is NOT unified
-  // by `IsSameSizeGprSiSfPunPair` (`DImode` != `SImode`).
+  // Negative 3: mismatched `DImode`/`SFmode` pair on `$16 s0` is NOT unified
+  // by `IsSameSizeGprIntFloatPunPair` (`DImode` != `SImode`).
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
@@ -11371,14 +11570,15 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
         .instructions =
             {
                 "(set (reg:DI 16 s0) (mem:DI (reg:SI 4 a0)))",
-                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 16 s0) (reg:SF 44 $f12))) "
+                "(set (reg:SF 48 $f16) (reg:SF 16 s0))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 48 $f16) (reg:SF 44 $f12))) "
                 "(expr_list:REG_DEAD (reg:SF 44 $f12) (nil))",
                 "(use (reg/i:SF 32 $f0))",
             },
     });
     SyncAllBlocks(&cfg);
 
-    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_r4000, 72);
     EXPECT_EQ(lifted.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
         << lifted.FormatSummary();
     const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);

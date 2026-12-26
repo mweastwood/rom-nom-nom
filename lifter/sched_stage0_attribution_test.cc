@@ -15172,11 +15172,12 @@ TEST(SchedStage0AttributionTest,
   // once one load from an unmodified, never-written-through, non-symbol-derived,
   // non-stack-derived general pointer register carries `/u` (`MEM_UNCHANGING_P`),
   // sibling non-volatile loads from the same register version receive `/u`
-  // (positive); writing through the pointer, volatile loads, or symbol-derived
-  // pointers suppress propagation (negatives).
+  // (positive); writing through the pointer (directly or via `ptr + idx`),
+  // volatile loads, or symbol-derived pointers suppress propagation (negatives).
   const CompilationProfile o2_prof{.optimize_level = 2,
                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
-  auto run_case = [&](bool write_through_ptr, bool volatile_second_load, bool symbol_derived_ptr) {
+  auto run_case = [&](bool write_through_ptr, bool write_through_indexed_ptr,
+                      bool volatile_second_load, bool symbol_derived_ptr) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kDbr;
     cfg.rpo_blocks.resize(1);
@@ -15188,6 +15189,10 @@ TEST(SchedStage0AttributionTest,
     b0.AddPatternOnly("(set (reg:DF 32 $f0) (mem/u:DF (reg:SI 16 s0)))");
     if (write_through_ptr) {
       b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 16 s0) (const_int 16))) (reg:SI 5 a1))");
+    }
+    if (write_through_indexed_ptr) {
+      b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (reg:SI 5 a1)))");
+      b0.AddPatternOnly("(set (mem:SI (reg:SI 8 t0)) (reg:SI 6 a2))");
     }
     const size_t target_idx = b0.instructions.size();
     b0.AddPatternOnly(
@@ -15205,23 +15210,33 @@ TEST(SchedStage0AttributionTest,
   };
 
   // Positive: unmodified non-volatile pointer propagates `/u` to sibling load.
-  const std::string pos = run_case(/*write_through_ptr=*/false, /*volatile_second_load=*/false,
-                                   /*symbol_derived_ptr=*/false);
+  const std::string pos = run_case(/*write_through_ptr=*/false, /*write_through_indexed_ptr=*/false,
+                                   /*volatile_second_load=*/false, /*symbol_derived_ptr=*/false);
   EXPECT_NE(pos.find("mem/u:DF"), std::string::npos) << pos;
 
-  // Negative 1: writing through `$s0` blocks `/u` propagation.
-  const std::string neg_write = run_case(/*write_through_ptr=*/true, /*volatile_second_load=*/false,
-                                         /*symbol_derived_ptr=*/false);
+  // Negative 1: writing through `$s0` directly blocks `/u` propagation.
+  const std::string neg_write =
+      run_case(/*write_through_ptr=*/true, /*write_through_indexed_ptr=*/false,
+               /*volatile_second_load=*/false, /*symbol_derived_ptr=*/false);
   EXPECT_EQ(neg_write.find("mem/u:DF"), std::string::npos) << neg_write;
 
-  // Negative 2: volatile load never acquires `/u`.
-  const std::string neg_vol = run_case(/*write_through_ptr=*/false, /*volatile_second_load=*/true,
-                                       /*symbol_derived_ptr=*/false);
+  // Negative 2: writing through `*(ptr + idx)` (`reg + reg` `PLUS`) taints `$s0`
+  // and blocks `/u` propagation.
+  const std::string neg_idx_write =
+      run_case(/*write_through_ptr=*/false, /*write_through_indexed_ptr=*/true,
+               /*volatile_second_load=*/false, /*symbol_derived_ptr=*/false);
+  EXPECT_EQ(neg_idx_write.find("mem/u:DF"), std::string::npos) << neg_idx_write;
+
+  // Negative 3: volatile load never acquires `/u`.
+  const std::string neg_vol =
+      run_case(/*write_through_ptr=*/false, /*write_through_indexed_ptr=*/false,
+               /*volatile_second_load=*/true, /*symbol_derived_ptr=*/false);
   EXPECT_EQ(neg_vol.find("/u"), std::string::npos) << neg_vol;
 
-  // Negative 3: symbol-derived pointer does not propagate `/u`.
-  const std::string neg_sym = run_case(/*write_through_ptr=*/false, /*volatile_second_load=*/false,
-                                       /*symbol_derived_ptr=*/true);
+  // Negative 4: symbol-derived pointer does not propagate `/u`.
+  const std::string neg_sym =
+      run_case(/*write_through_ptr=*/false, /*write_through_indexed_ptr=*/false,
+               /*volatile_second_load=*/false, /*symbol_derived_ptr=*/true);
   EXPECT_EQ(neg_sym.find("mem/u:DF"), std::string::npos) << neg_sym;
 }
 
@@ -15231,10 +15246,12 @@ TEST(SchedStage0AttributionTest,
   // where a stack spill slot written in `SImode` is reloaded via a mode-punned
   // `SFmode` `SUBREG` inside a call-bounded segment, call-bounded placement
   // inserts `(use (mem:SI (+ sp off)))` (positive); same-mode `SImode` reload
-  // needs no `(use (mem ...))` marker (negative).
+  // needs no `(use (mem ...))` marker (negative 1), and a const libcall
+  // (`in_const_libcall`, `sched.c:2251`) is NOT treated as a
+  // `flush_pending_lists` split barrier (negative 2).
   const CompilationProfile o2_prof{.optimize_level = 2,
                                    .c_flags = {"-O2", "-mips1", "-mcpu=r4000"}};
-  auto run_case = [&](bool pun_sf_reload) {
+  auto run_case = [&](bool pun_sf_reload, bool const_libcall_only) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kDbr;
     cfg.sideband.frame_size_bytes = 24;
@@ -15259,14 +15276,25 @@ TEST(SchedStage0AttributionTest,
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 18 s2))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 17 s1))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 16 s0))");
-    b0.AddPatternOnly(
-        "(set (reg:SI 16 s0) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
-    b0.AddPatternOnly(
-        "(sequence[ (call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI "
-        "(\"First\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
-        "(insn (set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 1)))) ] )");
+    if (const_libcall_only) {
+      b0.AddPatternOnly(
+          "(set (reg:SI 16 s0) (reg:SI 5 a1)) "
+          "(expr_list:REG_DEAD (reg:SI 5 a1) (insn_list:REG_LIBCALL (nil)))");
+      b0.AddPatternOnly(
+          "(sequence[ (call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI "
+          "(\"__mulsi3\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
+          "(insn (set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 1)))) ] )");
+      b0.AddPatternOnly("(set (reg:SI 17 s1) (reg:SI 2 v0)) (insn_list:REG_RETVAL (nil))");
+    } else {
+      b0.AddPatternOnly(
+          "(set (reg:SI 16 s0) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+      b0.AddPatternOnly(
+          "(sequence[ (call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI "
+          "(\"First\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )) "
+          "(insn (set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int 1)))) ] )");
+    }
     // Segment 1 (between `First` and `Second`): spill `v0` to `[sp+28]` and
-    // reload in `SFmode` (positive) or same `SImode` (negative).
+    // reload in `SFmode` (positive) or same `SImode` (negative 1).
     b0.AddPatternOnly(
         "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 2 v0)) "
         "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
@@ -15277,10 +15305,12 @@ TEST(SchedStage0AttributionTest,
       b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
       b0.AddPatternOnly("(set (mem:SI (reg:SI 16 s0)) (reg:SI 8 t0))");
     }
-    b0.AddPatternOnly(
-        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Second\"))) (const_int "
-        "16))) "
-        "(clobber (reg:SI 31 ra)) ] )");
+    if (!const_libcall_only) {
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Second\"))) (const_int "
+          "16))) "
+          "(clobber (reg:SI 31 ra)) ] )");
+    }
     // Segment 2: full-width `SImode` reload of `[sp+28]` + epilogue.
     b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
     b0.AddPatternOnly(
@@ -15304,55 +15334,75 @@ TEST(SchedStage0AttributionTest,
     return cfg.rpo_blocks[0].instructions;
   };
 
-  const std::vector<std::string> pos = run_case(/*pun_sf_reload=*/true);
-  const bool pos_has_use = std::any_of(pos.begin(), pos.end(), [](const std::string& insn) {
-    return insn.find("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))") != std::string::npos;
-  });
-  EXPECT_TRUE(pos_has_use);
-
-  const std::vector<std::string> neg = run_case(/*pun_sf_reload=*/false);
-  const bool neg_has_use = std::any_of(neg.begin(), neg.end(), [](const std::string& insn) {
-    return insn.find("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))") != std::string::npos;
-  });
-  EXPECT_FALSE(neg_has_use);
+  auto has_use28 = [](const std::vector<std::string>& insns) {
+    return std::any_of(insns.begin(), insns.end(), [](const std::string& insn) {
+      return insn.find("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))") !=
+             std::string::npos;
+    });
+  };
+  EXPECT_TRUE(has_use28(run_case(/*pun_sf_reload=*/true, /*const_libcall_only=*/false)));
+  EXPECT_FALSE(has_use28(run_case(/*pun_sf_reload=*/false, /*const_libcall_only=*/false)));
+  EXPECT_FALSE(has_use28(run_case(/*pun_sf_reload=*/true, /*const_libcall_only=*/true)));
 }
 
 TEST(SchedStage0AttributionTest,
      PureReaderTransferRedirectsCrossBankMtc1ToSoleDyingFpConsumerOnly) {
-  // Mirrors `reload1.c:2515, 5641-6639` + `flow.c:2506`: when `sched2` flips a
+  // Mirrors `flow.c:2506-2534` and `reload1.c:5641-6494`: when `sched2` flips a
   // pure-reader GPR consumer `(and:SI $s2 4095)` past a note-less cross-bank
-  // `mtc1` `(set (reg:SF $f16) (reg:SF $s2))`, transferring `(REG_DEAD $s2)`
-  // onto the `mtc1` redirects onto `$f16`'s sole dying FP consumer `add.s`
-  // (positive). When `$f16` stays live into a second FP consumer (negative),
-  // no redirect onto the first FP consumer occurs.
+  // `mtc1` `(set (reg:SF fpr) (reg:SF $s2))`, transferring `(REG_DEAD $s2)`
+  // onto the `mtc1` redirects onto `fpr`'s sole dying single-`SET` (or
+  // single-`SET` `PARALLEL`) FP consumer (including callee-saved FP spill regs,
+  // stripping any stale `(REG_DEAD fpr)`). When `fpr` stays live into a second
+  // FP consumer (negative 1) or an intervening instruction defines `$s2`
+  // between `mtc1` and the FP consumer (negative 2), no redirect occurs.
   const CompilationProfile o2_prof{.optimize_level = 2,
                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
-  auto run_case = [&](bool fpr_stays_live_after_add) {
+  auto run_case = [&](bool fpr_stays_live_after_add, bool intervening_gpr_def,
+                      bool callee_saved_parallel_consumer) {
     RtlControlFlowGraph pre;
     pre.pass = RtlPassKind::kJump2;
     pre.sideband.basic_block_live_at_start[0] = {16, 17, 18, 29, 31, 46};
     pre.rpo_blocks.resize(1);
     RtlBasicBlock& pre_b0 = pre.rpo_blocks[0];
     pre_b0.id = 0;
-    // Pre-`sched2` order: `and:SI` reads `$s2` before `mtc1` + `add.s` (which
-    // originally carried `(REG_DEAD (reg:SI 18 s2))`). The longer FP latency
-    // chain (`mtc1 -> add.s -> mult.s`) causes `sched2` to hoist `mtc1` ahead
-    // of `and:SI`, leaving Stage 0 with `(REG_DEAD $s2)` on `and:SI`.
+    const std::string fpr_str =
+        callee_saved_parallel_consumer ? "(reg:SF 52 $f20)" : "(reg:SF 48 $f16)";
+    // Pre-`sched2` order: `and:SI` reads `$s2` before `mtc1` + FP consumer
+    // (which originally carried `(REG_DEAD (reg:SI 18 s2))`).
     pre_b0.AddPatternOnly("(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095)))");
-    pre_b0.AddPatternOnly("(set (reg:SF 48 $f16) (reg:SF 18 s2))");
-    pre_b0.AddPatternOnly(
-        "(set (reg:SF 38 $f6) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16))) "
-        "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
-    if (fpr_stays_live_after_add) {
-      pre_b0.AddPatternOnly("(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) (reg:SF 48 $f16)))");
+    pre_b0.AddPatternOnly("(set " + fpr_str + " (reg:SF 18 s2))");
+    if (callee_saved_parallel_consumer) {
+      pre_b0.AddPatternOnly("(parallel[ (set (reg:SI 3 v1) (fix:SI " + fpr_str +
+                            ")) (clobber (reg:SI 8 t0)) (clobber (reg:SF 36 $f4)) ] ) "
+                            "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+      pre_b0.AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+          "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))");
+      pre_b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+      pre_b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
     } else {
-      pre_b0.AddPatternOnly("(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) (reg:SF 46 $f14)))");
+      if (intervening_gpr_def) {
+        pre_b0.AddPatternOnly("(set (reg:SI 18 s2) (const_int 7))");
+      }
+      pre_b0.AddPatternOnly("(set (reg:SF 38 $f6) (plus:SF (reg:SF 46 $f14) " + fpr_str +
+                            ")) "
+                            "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+      if (fpr_stays_live_after_add) {
+        pre_b0.AddPatternOnly("(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) " + fpr_str + "))");
+      } else {
+        pre_b0.AddPatternOnly("(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) (reg:SF 46 $f14)))");
+      }
+      pre_b0.AddPatternOnly("(set (reg/i:SF 32 $f0) (mult:SF (reg:SF 38 $f6) (reg:SF 38 $f6)))");
+      if (intervening_gpr_def) {
+        pre_b0.AddPatternOnly(
+            "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 18 s2))) "
+            "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))");
+      }
+      pre_b0.AddPatternOnly(
+          "(set (mem:SI (reg:SI 16 s0)) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+      pre_b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+      pre_b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
     }
-    pre_b0.AddPatternOnly("(set (reg/i:SF 32 $f0) (mult:SF (reg:SF 38 $f6) (reg:SF 38 $f6)))");
-    pre_b0.AddPatternOnly(
-        "(set (mem:SI (reg:SI 16 s0)) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
-    pre_b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
-    pre_b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
     pre_b0.SyncRtlInsnsFromInstructions();
 
     const MachineModel mm = MachineModel::FromProfile(o2_prof);
@@ -15360,17 +15410,28 @@ TEST(SchedStage0AttributionTest,
     const ParsedSchedRegion reg = ParseBlockForSchedModel(pre_b0, 0, Phase::kSched2);
     EXPECT_TRUE(reg.valid);
     const DepGraph graph = Analyze(reg.sched_block, facts_s2, mm, Phase::kSched2);
+    const absl::btree_set<int> live_end = callee_saved_parallel_consumer
+                                              ? absl::btree_set<int>{2, 29, 31}
+                                              : absl::btree_set<int>{29, 31, 32};
     const ScheduleResult sr =
-        Schedule(reg.sched_block, graph, facts_s2, mm, Phase::kSched2, {29, 31, 32});
+        Schedule(reg.sched_block, graph, facts_s2, mm, Phase::kSched2, live_end);
 
     // Build the Stage 0 post-`sched2` observation where `REG_DEAD $s2` sits on
-    // the post-`sched2` last reader (`and:SI`) instead of `add.s`.
+    // the post-`sched2` last reader (`and:SI`) instead of the FP consumer (and
+    // for the `PARALLEL` case, attach a stale `(REG_DEAD $f20)` to verify
+    // stripping).
     RtlControlFlowGraph obs = pre;
     obs.rpo_blocks[0].instructions.clear();
     for (int pos : sr.order) {
       std::string insn = pre_b0.instructions[reg.sched_orig_indices[static_cast<size_t>(pos)]];
-      if (insn.find("(plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16))") != std::string::npos) {
-        insn = "(set (reg:SF 38 $f6) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))";
+      if (callee_saved_parallel_consumer && insn.find("(fix:SI ") != std::string::npos) {
+        insn = "(parallel[ (set (reg:SI 3 v1) (fix:SI " + fpr_str +
+               ")) (clobber (reg:SI 8 t0)) (clobber (reg:SF 36 $f4)) ] ) "
+               "(expr_list:REG_DEAD " +
+               fpr_str + " (nil))";
+      } else if (!callee_saved_parallel_consumer &&
+                 insn.find("(plus:SF (reg:SF 46 $f14) " + fpr_str + ")") != std::string::npos) {
+        insn = "(set (reg:SF 38 $f6) (plus:SF (reg:SF 46 $f14) " + fpr_str + "))";
       } else if (insn.find("(and:SI (reg:SI 18 s2) (const_int 4095))") != std::string::npos) {
         insn =
             "(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095))) "
@@ -15383,22 +15444,31 @@ TEST(SchedStage0AttributionTest,
     std::vector<ChoicePoint> choices;
     RtlControlFlowGraph probe = obs;
     ApplyStage2PureReaderChoices(&probe, o2_prof, {}, &choices);
-    bool redirected_to_add = false;
+    bool redirected_to_cons = false;
     auto check_cfg = [&](const RtlControlFlowGraph& cand) {
       bool mtc_has_dead = false;
-      bool add_has_dead = false;
+      bool cons_has_gpr_dead = false;
+      bool cons_has_stale_fpr_dead = false;
       for (const std::string& insn : cand.rpo_blocks[0].instructions) {
-        if (insn.find("(set (reg:SF 48 $f16) (reg:SF 18 s2))") != std::string::npos &&
+        if (insn.find("(set " + fpr_str + " (reg:SF 18 s2))") != std::string::npos &&
             insn.find("REG_DEAD") != std::string::npos) {
           mtc_has_dead = true;
         }
-        if (insn.find("(plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16))") != std::string::npos &&
-            insn.find("REG_DEAD (reg:SI 18 s2)") != std::string::npos) {
-          add_has_dead = true;
+        const bool is_cons =
+            callee_saved_parallel_consumer
+                ? (insn.find("(fix:SI " + fpr_str + ")") != std::string::npos)
+                : (insn.find("(plus:SF (reg:SF 46 $f14) " + fpr_str + ")") != std::string::npos);
+        if (is_cons) {
+          if (insn.find("REG_DEAD (reg:SI 18 s2)") != std::string::npos) {
+            cons_has_gpr_dead = true;
+          }
+          if (insn.find("REG_DEAD " + fpr_str) != std::string::npos) {
+            cons_has_stale_fpr_dead = true;
+          }
         }
       }
-      if (!mtc_has_dead && add_has_dead) {
-        redirected_to_add = true;
+      if (!mtc_has_dead && cons_has_gpr_dead && !cons_has_stale_fpr_dead) {
+        redirected_to_cons = true;
       }
     };
     check_cfg(probe);
@@ -15409,11 +15479,17 @@ TEST(SchedStage0AttributionTest,
         check_cfg(cand);
       }
     }
-    return redirected_to_add;
+    return redirected_to_cons;
   };
 
-  EXPECT_TRUE(run_case(/*fpr_stays_live_after_add=*/false));
-  EXPECT_FALSE(run_case(/*fpr_stays_live_after_add=*/true));
+  EXPECT_TRUE(run_case(/*fpr_stays_live_after_add=*/false, /*intervening_gpr_def=*/false,
+                       /*callee_saved_parallel_consumer=*/false));
+  EXPECT_TRUE(run_case(/*fpr_stays_live_after_add=*/false, /*intervening_gpr_def=*/false,
+                       /*callee_saved_parallel_consumer=*/true));
+  EXPECT_FALSE(run_case(/*fpr_stays_live_after_add=*/true, /*intervening_gpr_def=*/false,
+                        /*callee_saved_parallel_consumer=*/false));
+  EXPECT_FALSE(run_case(/*fpr_stays_live_after_add=*/false, /*intervening_gpr_def=*/true,
+                        /*callee_saved_parallel_consumer=*/false));
 }
 
 }  // namespace
