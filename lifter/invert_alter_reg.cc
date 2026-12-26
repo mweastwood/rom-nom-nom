@@ -15427,14 +15427,15 @@ bool HasLaterCrossClassReloadInheritedFprRead(const std::vector<RtlPatternAndNot
 }
 
 // Mirrors `reload.c:1010-1026` (`push_reload`), `reload1.c:2309-2326,
-// 5704-5707` (`alter_reg` / `emit_reload_insns`), and `final.c:2095-2107`
-// (`alter_subreg`): returns true when `blk[i]` is a bare `mtc1`/`dmtc1` input
-// reload `(set (reg:SF|DF fpr) (reg:SF|DF gpr))` of a union-punned
+// 5704-5707` (`alter_reg` / `emit_reload_insns`), `final.c:2095-2107`
+// (`alter_subreg`), and `config/mips/mips.md:2485-2575` (`fix_trunc*`
+// `PARALLEL` FP consumers): returns true when `blk[i]` is a bare `mtc1`/`dmtc1`
+// input reload `(set (reg:SF|DF fpr) (reg:SF|DF gpr))` of a union-punned
 // `(subreg:SF|DF (reg:SI|DI p) 0)` carrying no float-mode `(REG_DEAD (reg:SF|DF
 // gpr))` while either `blk[i]` or its first consuming insn in `blk` carries
 // the matching integer-mode `(REG_DEAD (reg:SI|DI gpr))`.
 bool IsMtc1SubregInputReloadWithIntDead(const std::vector<RtlPatternAndNotes>& blk, size_t i,
-                                        bool gp64, bool fp64) {
+                                        bool gp64, bool fp64, bool fp_is_fixed) {
   const RtlPatternAndNotes& pn = blk[i];
   if (!pn.pattern.IsSet() || !pn.pattern.SetDest().IsHardReg() ||
       !pn.pattern.SetSrc().IsHardReg() || pn.pattern.SetDest().IsArgPointerReg() ||
@@ -15446,7 +15447,8 @@ bool IsMtc1SubregInputReloadWithIntDead(const std::vector<RtlPatternAndNotes>& b
   }
   const int r_fpr = pn.pattern.SetDest().RegNo();
   const int r_gpr = pn.pattern.SetSrc().RegNo();
-  if (r_fpr < 32 || r_fpr >= 64 || !((r_gpr >= 2 && r_gpr <= 25) || r_gpr == kFramePointerRegno)) {
+  if (r_fpr < 32 || r_fpr >= 64 ||
+      !((r_gpr >= 2 && r_gpr <= 25) || (!fp_is_fixed && r_gpr == kFramePointerRegno))) {
     return false;
   }
   const RtlMachineMode float_mode = pn.pattern.SetSrc().mode;
@@ -15466,18 +15468,33 @@ bool IsMtc1SubregInputReloadWithIntDead(const std::vector<RtlPatternAndNotes>& b
   }
   const int gpr_span = std::max(1, MipsHardRegNregs(r_gpr, float_mode, gp64, fp64));
   const int fpr_span = std::max(1, MipsHardRegNregs(r_fpr, float_mode, gp64, fp64));
+  auto set_reads_fpr = [&](const RtlExpr& s) -> bool {
+    if (!s.IsSet()) {
+      return false;
+    }
+    for (int w = 0; w < fpr_span; ++w) {
+      if (s.SetSrc().ContainsReg(r_fpr + w)) {
+        return true;
+      }
+    }
+    return false;
+  };
   for (size_t m = i + 1; m < blk.size(); ++m) {
     const RtlExpr& mpat = blk[m].pattern;
-    if (ContainsCallOp(mpat) || mpat.op == RtlOp::kSequence ||
+    if (ContainsCallOp(mpat) || mpat.op == RtlOp::kSequence || mpat.op == RtlOp::kReturn ||
         (mpat.IsSet() && mpat.SetDest().op == RtlOp::kPc)) {
       return false;
     }
     bool reads_fpr = false;
     if (mpat.IsSet()) {
-      for (int w = 0; w < fpr_span; ++w) {
-        if (mpat.SetSrc().ContainsReg(r_fpr + w)) {
+      reads_fpr = set_reads_fpr(mpat);
+    } else if (mpat.op == RtlOp::kParallel) {
+      for (const RtlExpr& sub : mpat.children) {
+        if (sub.op == RtlOp::kReturn || (sub.IsSet() && sub.SetDest().op == RtlOp::kPc)) {
+          return false;
+        }
+        if (set_reads_fpr(sub)) {
           reads_fpr = true;
-          break;
         }
       }
     }
@@ -15955,7 +15972,8 @@ void StepInsnOrSequenceForAlterReg(const ParsedAlterRegInput& in,
     }
     const bool allow_mtc1_int_float_pun =
         in.compiler_flags.opt_level > 0 &&
-        IsMtc1SubregInputReloadWithIntDead(in.parsed_blocks[b], i, in.gp64, in.fp64);
+        IsMtc1SubregInputReloadWithIntDead(in.parsed_blocks[b], i, in.gp64, in.fp64,
+                                           in.fp_is_fixed);
     StepSinglePatternForward(pn.pattern, pn.reg_notes, kill_dead_hard_regs, fusage,
                              in.is_exit_tail[b][i], has_libcall_note, *open_libcall_clobbers,
                              in.gp64, in.fp64, state, tbl.occs, tbl.expr_to_occ, collector,

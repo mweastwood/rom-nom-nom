@@ -15694,29 +15694,84 @@ bool ReuniteSeparatedUseMemSpillReloads(const RtlControlFlowGraph& cfg, bool gp6
           group_end = cur + 1;
         }
       }
+      // Mirrors `reload1.c:2932-2933, 6475-6485` (`eliminate_regs` +
+      // `emit_reload_insns`): `(use (mem))` is emitted before the consuming
+      // insn `consumer = group_end - 1` prior to `emit_reload_insns` inserting
+      // all input reloads for `consumer`, so sibling input reloads of
+      // `consumer` legitimately precede `r` right after `u`. Keep `u` ahead of
+      // any contiguous sibling input reloads `[sink_target, r)` of `consumer`.
+      size_t sink_target = r;
+      if (group_end > r + 1) {
+        const size_t consumer = group_end - 1;
+        while (sink_target > u + 1) {
+          const RtlExpr& prev_pat = insns[sink_target - 1].parsed.pattern;
+          const bool is_sibling_use = prev_pat.op == RtlOp::kUse && prev_pat.children.size() == 1 &&
+                                      extract_wide_spill_off(prev_pat.children[0]).has_value();
+          const bool is_sibling_reload =
+              prev_pat.IsSet() && prev_pat.children.size() == 2 && prev_pat.SetDest().IsHardReg() &&
+              !prev_pat.SetDest().flags.integrated &&
+              insns[consumer].read_regs.contains(prev_pat.SetDest().RegNo());
+          if (!is_sibling_use && !is_sibling_reload) {
+            break;
+          }
+          --sink_target;
+        }
+        if (sink_target == u + 1) {
+          continue;
+        }
+      }
       if (group_end > r + 1 &&
-          TryHoistRoundRobinGroupWithDepClosure(u + 1, r, r, group_end, gp64, fp64, has_dep,
-                                                verify_cand, &insns)) {
+          TryHoistRoundRobinGroupWithDepClosure(u + 1, sink_target, sink_target, group_end, gp64,
+                                                fp64, has_dep, verify_cand, &insns)) {
         step_applied = true;
         break;
       }
-      if (TryHoistRoundRobinGroupWithDepClosure(u + 1, r, r, r + 1, gp64, fp64, has_dep,
-                                                verify_cand, &insns)) {
+      if (sink_target == r && TryHoistRoundRobinGroupWithDepClosure(u + 1, r, r, r + 1, gp64, fp64,
+                                                                    has_dep, verify_cand, &insns)) {
         step_applied = true;
         break;
       }
-      bool sink_legal = true;
-      for (size_t m = u + 1; m < r; ++m) {
-        if (has_dep[u][m]) {
+      // Mirrors `sched.c:1899-1941, 2040-2041`: `(use (mem [base+off]))` is
+      // analyzed by `sched2` as a memory read + read of `base` (not a generic
+      // scheduling barrier), so check its real control/base/memory hazards
+      // against `insns[u+1..sink_target-1]` instead of
+      // `BuildSched2HazardMatrix`'s conservative `kUse` barrier bit.
+      int use_base = -1;
+      int64_t use_off = 0, use_sz = 0;
+      bool sink_legal = !upat.children[0].flags.volatil &&
+                        ExtractStackBaseDispMem(upat.children[0], &use_base, &use_off, &use_sz) &&
+                        use_base == expected_base;
+      for (size_t m = u + 1; sink_legal && m < sink_target; ++m) {
+        const RtlExpr& mpat = insns[m].parsed.pattern;
+        const RtlOp mop = mpat.op;
+        if (insns[m].has_side_effects || mop == RtlOp::kCodeLabel || mop == RtlOp::kBarrier ||
+            mop == RtlOp::kAddrVec || mop == RtlOp::kAddrDiffVec || mop == RtlOp::kNote ||
+            mop == RtlOp::kUse || mop == RtlOp::kClobber || mop == RtlOp::kSequence ||
+            mop == RtlOp::kAsmOperands || mop == RtlOp::kUnspecVolatile ||
+            ContainsCallInExpr(mpat) || IsJumpOrReturnExpr(mpat) ||
+            insns[m].write_regs.contains(expected_base)) {
           sink_legal = false;
           break;
+        }
+        if (insns[m].writes_mem) {
+          int m_base = -1;
+          int64_t m_off = 0, m_sz = 0;
+          const bool is_disjoint_stack_store =
+              mpat.IsSet() && mpat.children.size() == 2 &&
+              ExtractStackBaseDispMem(mpat.SetDest(), &m_base, &m_off, &m_sz) &&
+              m_base == expected_base && !(m_off < use_off + use_sz && use_off < m_off + m_sz) &&
+              extract_wide_spill_off(mpat.SetDest()) != use_wide;
+          if (!is_disjoint_stack_store) {
+            sink_legal = false;
+            break;
+          }
         }
       }
       if (sink_legal) {
         std::vector<ParsedBlockInsn> cand = insns;
         std::rotate(cand.begin() + static_cast<std::ptrdiff_t>(u),
                     cand.begin() + static_cast<std::ptrdiff_t>(u + 1),
-                    cand.begin() + static_cast<std::ptrdiff_t>(r));
+                    cand.begin() + static_cast<std::ptrdiff_t>(sink_target));
         if (verify_cand(cand)) {
           insns = std::move(cand);
           step_applied = true;
@@ -15731,14 +15786,15 @@ bool ReuniteSeparatedUseMemSpillReloads(const RtlControlFlowGraph& cfg, bool gp6
 }
 
 // Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
-// `emit_reload_insns` -> `find_equiv_reg`) + `config/mips/mips.h:1790-1812`
-// (`FUNCTION_VALUE_REGNO_P`) + `sched.c`: when a call return-value spill store
-// `(set (mem:M [sp/fp+off]) (reg:M src_r)) (REG_DEAD (reg:M src_r))` had its
-// value directly inherited by a subsequent same-block consumer `first_inh`,
-// neither insn modifies `src_r`, so `sched2` can hoist `first_inh` ahead of
-// the spill store. Hoist the spill store back ahead of `first_inh` when legal
-// and verified against exact `kSched2` replay so Stage 4's direct-copy
-// inheritance reversal sees the spill store before its inherited consumers.
+// `emit_reload_insns` -> `find_equiv_reg`) + `config/mips/mips.h:1891-1911`
+// (`LIBCALL_VALUE` / `FUNCTION_VALUE_REGNO_P`) + `sched.c`: when a call
+// return-value spill store `(set (mem:M [sp/fp+off]) (reg:M src_r)) (REG_DEAD
+// (reg:M src_r))` had its value directly inherited by a subsequent same-block
+// consumer `first_inh`, neither insn modifies `src_r`, so `sched2` can hoist
+// `first_inh` ahead of the spill store. Hoist the spill store back ahead of
+// `first_inh` when legal and verified against exact `kSched2` replay so Stage
+// 4's direct-copy inheritance reversal sees the spill store before its
+// inherited consumers.
 template <typename VerifyFn>
 bool RestoreSunkCallRetSpillStoreBeforeInheritedRead(
     const RtlControlFlowGraph& cfg, bool gp64, bool fp64,
@@ -15791,7 +15847,7 @@ bool RestoreSunkCallRetSpillStoreBeforeInheritedRead(
         const size_t k = rev - 1;
         const RtlExpr& kpat = insns[k].parsed.pattern;
         if (ContainsCallInExpr(kpat)) {
-          found_call_def = true;
+          found_call_def = !SetsAreDisjoint(insns[k].write_regs, src_words);
           break;
         }
         if (IsJumpOrReturnExpr(kpat) || !SetsAreDisjoint(insns[k].write_regs, src_words)) {

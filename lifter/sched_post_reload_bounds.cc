@@ -3089,12 +3089,13 @@ bool IsSpillStoreCopyReloadInheritedRead(absl::Span<const Insn> block,
       cs->SetSrc().mode == st->key.mode && cs->SetSrc().RegNo() == src_r;
   if (!is_reg_copy_to_scratch) {
     // Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
-    // `emit_reload_insns` -> `find_equiv_reg`) + `config/mips/mips.h:1790-1812`
-    // (`FUNCTION_VALUE_REGNO_P`): a call return-value copy store into a spilled
-    // pseudo's stack slot `(set (mem:M [sp/fp+off]) (reg:M src_r))` keeps
-    // `(REG_DEAD (reg:M src_r))` from `.08.lreg`, while subsequent same-block
-    // reads of that spilled pseudo before `src_r` or the slot is overwritten
-    // directly inherit `src_r` without a separate reg-to-reg copy or `REG_DEAD`.
+    // `emit_reload_insns` -> `find_equiv_reg`) + `config/mips/mips.h:1891-1911`
+    // (`LIBCALL_VALUE` / `FUNCTION_VALUE_REGNO_P`): a call return-value copy
+    // store into a spilled pseudo's stack slot `(set (mem:M [sp/fp+off]) (reg:M
+    // src_r))` keeps `(REG_DEAD (reg:M src_r))` from `.08.lreg`, while
+    // subsequent same-block reads of that spilled pseudo before `src_r` or the
+    // slot is overwritten directly inherit `src_r` without a separate
+    // reg-to-reg copy or `REG_DEAD`.
     const bool is_call_ret_reg = (src_r == 2 || src_r == 3 || src_r == 32 || src_r == 34);
     if (!is_call_ret_reg || copy_insn.kind != Insn::Kind::kInsn ||
         copy_insn.pn.pattern.op == RtlOp::kUse || copy_insn.pn.pattern.op == RtlOp::kClobber) {
@@ -3124,7 +3125,7 @@ bool IsSpillStoreCopyReloadInheritedRead(absl::Span<const Insn> block,
     for (int p = store_pos - 1; p >= 0; --p) {
       const Insn& prev = block[static_cast<size_t>(order_in_block[static_cast<size_t>(p)])];
       if (prev.kind == Insn::Kind::kCall) {
-        defined_by_prior_call = true;
+        defined_by_prior_call = InsnDefinesHardRegSpan(prev, src_r, src_nr, mm);
         break;
       }
       if (InsnDefinesHardRegSpan(prev, src_r, src_nr, mm)) {

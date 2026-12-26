@@ -15540,10 +15540,10 @@ TEST(SchedStage0AttributionTest,
   // `combine_regs`), `sched.c:2468-2548` (`birthing_insn_p` /
   // `adjust_priority`), and `config/mips/mips.h:1203-1210`
   // (`CALL_USED_REGISTERS`):
-  // 1. Positive: a single-block CFG with prologue-saved callee-saved `s0` &
+  // 1. Positive: a 3-block CFG with prologue-saved callee-saved `s0` &
   //    `s1` born before a `CALL_INSN`, updated via post-call RMW chains,
   //    stored to memory, and epilogue-restored emits ONE unified per-block
-  //    `ChoicePoint` (`s2_intra_birthing_rmw_b0`); `alt 0` leaves both RMW
+  //    `ChoicePoint` (`s2_intra_birthing_rmw_b1`); `alt 0` leaves both RMW
   //    chains un-split, while `alt 1` attaches `(REG_DEAD s0)` & `(REG_DEAD s1)`
   //    and synthesizes `(REG_EQUIV mem)` onto the dying RMWs.
   // 2. Negative 1 (non-call-crossing): without an intervening `CALL_INSN`
@@ -15735,19 +15735,27 @@ TEST(SchedStage0AttributionTest,
 TEST(SchedStage0AttributionTest,
      OutOfUnsignedImmConstSiBitwiseDyingSpillStoreBeforeCallPositiveAndNegative) {
   // Mirrors `config/mips/mips.h:1507-1508` (`SMALL_INT_UNSIGNED` = `0..65535`),
-  // `config/mips/mips.c:364-386` (`uns_arith_operand`),
-  // `config/mips/mips.md:1901-1957` (`iorsi3`/`xorsi3`), and
-  // `optabs.c:expand_binop`:
-  // 1. Positive: out-of-`SMALL_INT_UNSIGNED` `const_int -2147483648` loaded
-  //    into call-used `v0`, consumed by `xor:SI` into `v0`, output-reloaded
-  //    to a proven spill slot `[sp+44]` before a clobbering `CALL_INSN`,
-  //    attaches `(REG_DEAD (reg:SI 2 v0))` onto the `xor:SI`.
-  // 2. Negative 1: in-range `const_int 255` (`0..65535`) does NOT attach
-  //    `(REG_DEAD v0)`.
-  // 3. Negative 2: storing `v0` to a non-spill user memory address instead of
-  //    a proven spill slot does NOT attach `(REG_DEAD v0)`.
+  // `config/mips/mips.c:364-372` (`uns_arith_operand`),
+  // `config/mips/mips.md:1889-2000` (`anddi3_internal1`, `iorsi3`, `iordi3`,
+  // `xorsi3`, `xordi3_immed`), and `optabs.c:expand_binop`:
+  // 1. Positive (`SImode`): out-of-`SMALL_INT_UNSIGNED` `const_int -2147483648`
+  //    loaded into call-used `v0`, consumed by `xor:SI` into `v0`,
+  //    output-reloaded to a proven spill slot `[sp+44]` before a clobbering
+  //    `CALL_INSN`, attaches `(REG_DEAD (reg:SI 2 v0))` onto the `xor:SI`.
+  // 2. Negative 1 (`SImode`): in-range `const_int 255` (`0..65535`) does NOT
+  //    attach `(REG_DEAD v0)`.
+  // 3. Negative 2 (`SImode`): storing `v0` to a non-spill user memory address
+  //    instead of a proven spill slot does NOT attach `(REG_DEAD v0)`.
+  // 4. `DImode` (`gp64` `-mips3` vs `!gp64` `-mips1`): under `-mips3`,
+  //    `xordi3_immed` accepts `'K'` (`0..65535`), so `const_int 255` does NOT
+  //    attach `(REG_DEAD (reg:DI 2 v0))`, whereas `const_int 70000` (out of
+  //    `'K'`) and `iordi3` (`const_int 255`, no `'K'` pattern) DO attach it;
+  //    under `!gp64` (`-mips1`), `xordi3` has no `'K'` pattern so even
+  //    `const_int 255` attaches `(REG_DEAD (reg:DI 2 v0))`.
   const CompilationProfile o2_prof{.optimize_level = 2,
                                    .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"}};
+  const CompilationProfile o2_mips3{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips3", "-funsigned-char", "-Wa,-O2"}};
 
   auto run_case = [&](int64_t const_val, bool store_to_proven_spill) -> std::string {
     RtlControlFlowGraph cfg;
@@ -15807,6 +15815,59 @@ TEST(SchedStage0AttributionTest,
     return cfg.rpo_blocks[0].instructions[xor_idx];
   };
 
+  auto run_di_case = [&](const CompilationProfile& prof, std::string_view op_name,
+                         int64_t const_val) -> std::string {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 84))) (reg:SI 30 $fp))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))) (reg:SI 23 s7))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 22 s6))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))) (reg:SI 21 s5))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 68))) (reg:SI 20 s4))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))) (reg:SI 19 s3))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 18 s2))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 17 s1))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (reg:DI 16 s0) (reg:DI 4 a0))");
+    b0.AddPatternOnly("(set (reg:DI 2 v0) (const_int " + std::to_string(const_val) + "))");
+    const size_t op_idx = b0.instructions.size();
+    b0.AddPatternOnly(
+        absl::StrCat("(set (reg:DI 2 v0) (", op_name, ":DI (reg:DI 16 s0) (reg:DI 2 v0)))"));
+    b0.AddPatternOnly("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DI 2 v0))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI "
+        "(\"callee_fn\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (plus:DI (reg:DI 2 v0) (reg:DI 8 t0)))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))))");
+    b0.AddPatternOnly("(set (reg:SI 30 $fp) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 84))))");
+    b0.AddPatternOnly("(set (reg:SI 23 s7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))))");
+    b0.AddPatternOnly("(set (reg:SI 22 s6) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))))");
+    b0.AddPatternOnly("(set (reg:SI 21 s5) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))))");
+    b0.AddPatternOnly("(set (reg:SI 20 s4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 68))))");
+    b0.AddPatternOnly("(set (reg:SI 19 s3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))))");
+    b0.AddPatternOnly("(set (reg:SI 18 s2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))))");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 52))))");
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &prof);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, prof, /*strip_jump2_consumed_deaths=*/false);
+    return cfg.rpo_blocks[0].instructions[op_idx];
+  };
+
   const std::string pos = run_case(-2147483648LL, /*store_to_proven_spill=*/true);
   EXPECT_NE(pos.find("REG_DEAD (reg:SI 2 v0)"), std::string::npos) << pos;
 
@@ -15815,6 +15876,19 @@ TEST(SchedStage0AttributionTest,
 
   const std::string neg_non_spill = run_case(-2147483648LL, /*store_to_proven_spill=*/false);
   EXPECT_EQ(neg_non_spill.find("REG_DEAD (reg:SI 2 v0)"), std::string::npos) << neg_non_spill;
+
+  const std::string di_gp64_xor_in_k = run_di_case(o2_mips3, "xor", 255);
+  EXPECT_EQ(di_gp64_xor_in_k.find("REG_DEAD (reg:DI 2 v0)"), std::string::npos) << di_gp64_xor_in_k;
+
+  const std::string di_gp64_xor_out_k = run_di_case(o2_mips3, "xor", 70000);
+  EXPECT_NE(di_gp64_xor_out_k.find("REG_DEAD (reg:DI 2 v0)"), std::string::npos)
+      << di_gp64_xor_out_k;
+
+  const std::string di_gp64_ior_in_k = run_di_case(o2_mips3, "ior", 255);
+  EXPECT_NE(di_gp64_ior_in_k.find("REG_DEAD (reg:DI 2 v0)"), std::string::npos) << di_gp64_ior_in_k;
+
+  const std::string di_gp32_xor_in_k = run_di_case(o2_prof, "xor", 255);
+  EXPECT_NE(di_gp32_xor_in_k.find("REG_DEAD (reg:DI 2 v0)"), std::string::npos) << di_gp32_xor_in_k;
 }
 
 }  // namespace

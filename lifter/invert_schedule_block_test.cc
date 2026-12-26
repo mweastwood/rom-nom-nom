@@ -14004,10 +14004,118 @@ TEST_F(InvertScheduleBlockTest,
     EXPECT_EQ(p_use + 1, p_ld) << lifted.FormatSummary();
   }
 
-  // Subtest 3 (Positive + Negative): call-return spill store `s.d $f0, 104($sp)`
-  // hoisted back ahead of reload-inherited `div:DF` reader when `$f0` came from
-  // a preceding `CALL_INSN`, but NOT when `$f0` came from a non-call ALU op.
-  auto run_call_ret_hoist = [&](bool defined_by_call) {
+  // Subtest 2b (`ReuniteSeparatedUseMemSpillReloads` sink-`u`-before-`r`
+  // fallback): when `sched2` separates `(use (mem:SI [sp+108]))` from its
+  // cross-bank reload `(set (reg:SF 40 $f8) (mem:SF [sp+108]))` across an
+  // intervening disjoint stack store `(set (mem:SF [sp+24]) (reg:SF 40 $f8))`
+  // that reads `$f8`, hoisting the reload ahead of that store is blocked by the
+  // `$f8` anti-dependence, so Stage 3 falls back to sinking `(use (mem:SI
+  // [sp+108]))` immediately before the reload while passing exact live GCC
+  // `VerifySubfunctionBoundaryRightInverse`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched2;
+    pre.sideband.frame_size_bytes = 200;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.frame_pointer_needed = false;
+    pre.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    pre.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 16, 17, 29, 31};
+    pre.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (xor:SI (reg:SI 16 s0) (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108))) (reg:SI 8 t0))");
+    b0.AddPatternOnly("(set (reg:SF 40 $f8) (mem:SF (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (reg:SI 10 t2) (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))))");
+    b0.AddPatternOnly("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SF 40 $f8))");
+    b0.AddPatternOnly("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108))))");
+    b0.AddPatternOnly("(set (reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 108))))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 10 t2) (const_int 1)))");
+    b0.AddPatternOnly("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SF 40 $f8))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_mips1.c_flags);
+    const size_t post_use = find_pos(fwd.post_state.rpo_blocks[0],
+                                     "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108");
+    const size_t post_mid =
+        find_pos(fwd.post_state.rpo_blocks[0], "(const_int 24))) (reg:SF 40 $f8)");
+    const size_t post_ld =
+        find_pos(fwd.post_state.rpo_blocks[0],
+                 "(reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 108");
+    ASSERT_LT(post_use, post_mid) << fwd.post_state.FormatSummary();
+    ASSERT_LT(post_mid, post_ld) << fwd.post_state.FormatSummary();
+
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const size_t p_mid = find_pos(lifted.rpo_blocks[0], "(const_int 24))) (reg:SF 40 $f8)");
+    const size_t p_use =
+        find_pos(lifted.rpo_blocks[0], "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108");
+    const size_t p_ld = find_pos(lifted.rpo_blocks[0],
+                                 "(reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 108");
+    ASSERT_LT(p_use, lifted.rpo_blocks[0].instructions.size());
+    EXPECT_LT(p_mid, p_use) << lifted.FormatSummary();
+    EXPECT_EQ(p_use + 1, p_ld) << lifted.FormatSummary();
+  }
+
+  // Subtest 2c (`ReuniteSeparatedUseMemSpillReloads` negative sibling-reload
+  // guard): per `reload1.c:2932-2933, 6475-6485`, `(use (mem:SI [sp+108]))`
+  // emitted before a 2-operand `plus:SF` precedes ALL sibling input reloads of
+  // that `plus:SF` (`$f8 <- [sp+100]`, `$f10 <- [sp+108]`). Stage 3 must NOT
+  // sink `(use (mem:SI [sp+108]))` past sibling reload `$f8 <- [sp+100]`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kSched2;
+    pre.sideband.frame_size_bytes = 200;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.frame_pointer_needed = false;
+    pre.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    pre.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+    pre.sideband.basic_block_live_at_start[0] = {4, 16, 29, 31, 44};
+    pre.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 100))) (reg:SF 44 $f12))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (xor:SI (reg:SI 16 s0) (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108))) (reg:SI 8 t0))");
+    b0.AddPatternOnly("(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108))))");
+    b0.AddPatternOnly("(set (reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 100))))");
+    b0.AddPatternOnly("(set (reg:SF 42 $f10) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 108))))");
+    b0.AddPatternOnly("(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 40 $f8) (reg:SF 42 $f10)))");
+    b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_mips1.c_flags);
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+    const size_t p_use =
+        find_pos(lifted.rpo_blocks[0], "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 108");
+    const size_t p_sib = find_pos(lifted.rpo_blocks[0],
+                                  "(reg:SF 40 $f8) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 100");
+    const size_t p_ld = find_pos(lifted.rpo_blocks[0],
+                                 "(reg:SF 42 $f10) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 108");
+    ASSERT_LT(p_use, lifted.rpo_blocks[0].instructions.size());
+    EXPECT_LT(p_use, p_sib) << lifted.FormatSummary();
+    EXPECT_LT(p_sib, p_ld) << lifted.FormatSummary();
+  }
+
+  // Subtest 3 (Positive + Negatives): call-return spill store `s.d $f0,
+  // 104($sp)` hoisted back ahead of reload-inherited `div:DF` reader when `$f0`
+  // came from a preceding `CALL_INSN` defining `$f0`, but NOT when `$f0` came
+  // from a non-call ALU op or a preceding `CALL_INSN` returning a GPR (`v0`).
+  enum class CallDefKind { kFpRetCall, kNonCallAlu, kGprRetCall };
+  auto run_call_ret_hoist = [&](CallDefKind kind) {
     RtlControlFlowGraph pre;
     pre.pass = RtlPassKind::kSched2;
     pre.sideband.frame_size_bytes = 200;
@@ -14019,10 +14127,14 @@ TEST_F(InvertScheduleBlockTest,
     pre.rpo_blocks.resize(1);
     RtlBasicBlock& b0 = pre.rpo_blocks[0];
     b0.id = 0;
-    if (defined_by_call) {
+    if (kind == CallDefKind::kFpRetCall) {
       b0.AddPatternOnly(
           "(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI "
           "(\"sqrt\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    } else if (kind == CallDefKind::kGprRetCall) {
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI "
+          "(\"helper_int\"))) (const_int 16))) (clobber (reg:SI 31 ra)) ] )");
     } else {
       b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 52 $f20) (reg:DF 52 $f20)))");
     }
@@ -14046,15 +14158,20 @@ TEST_F(InvertScheduleBlockTest,
     return lifted;
   };
 
-  const RtlControlFlowGraph pos_hoist = run_call_ret_hoist(/*defined_by_call=*/true);
+  const RtlControlFlowGraph pos_hoist = run_call_ret_hoist(CallDefKind::kFpRetCall);
   EXPECT_LT(find_pos(pos_hoist.rpo_blocks[0], "(const_int 104))) (reg:DF 32 $f0)"),
             find_pos(pos_hoist.rpo_blocks[0], "(div:DF (reg:DF 54 $f22) (reg:DF 32 $f0))"))
       << pos_hoist.FormatSummary();
 
-  const RtlControlFlowGraph neg_hoist = run_call_ret_hoist(/*defined_by_call=*/false);
+  const RtlControlFlowGraph neg_hoist = run_call_ret_hoist(CallDefKind::kNonCallAlu);
   EXPECT_GT(find_pos(neg_hoist.rpo_blocks[0], "(const_int 104))) (reg:DF 32 $f0)"),
             find_pos(neg_hoist.rpo_blocks[0], "(div:DF (reg:DF 54 $f22) (reg:DF 32 $f0))"))
       << neg_hoist.FormatSummary();
+
+  const RtlControlFlowGraph neg_gpr_call = run_call_ret_hoist(CallDefKind::kGprRetCall);
+  EXPECT_GT(find_pos(neg_gpr_call.rpo_blocks[0], "(const_int 104))) (reg:DF 32 $f0)"),
+            find_pos(neg_gpr_call.rpo_blocks[0], "(div:DF (reg:DF 54 $f22) (reg:DF 32 $f0))"))
+      << neg_gpr_call.FormatSummary();
 }
 
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,

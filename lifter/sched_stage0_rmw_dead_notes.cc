@@ -1405,13 +1405,14 @@ bool IsStage0SignExtendShiftPair(bool gp64, RtlMachineMode dst_mode, const RtlEx
 }
 
 // Mirrors `config/mips/mips.h:1507-1508` (`SMALL_INT_UNSIGNED` = `0..65535`),
-// `config/mips/mips.c:364-386` (`uns_arith_operand`),
-// `config/mips/mips.md:613-621, 1846-1971` (`subsi3_internal`, `andsi3`,
-// `iorsi3`, `xorsi3`, `anddi3`/`iordi3`/`xordi3`), and `optabs.c:expand_binop`:
-// returns true when `def_src` is a non-zero `const_int` that MIPS cannot encode
-// as an immediate operand in `rhs`, so GCC materializes it into a fresh pseudo
-// that dies (`REG_DEAD`) at the consuming op.
-bool IsOutOfImmConstOpForMipsRmw(int hr, RtlMachineMode dst_mode, const RtlExpr& def_src,
+// `config/mips/mips.c:364-372` (`uns_arith_operand`),
+// `config/mips/mips.md:613-621, 1846-2000` (`subsi3_internal`, `andsi3`,
+// `anddi3_internal1`, `iorsi3`, `iordi3`, `xorsi3`, `xordi3_immed`), and
+// `optabs.c:expand_binop`: returns true when `def_src` is a non-zero
+// `const_int` that MIPS cannot encode as an immediate operand in `rhs`, so GCC
+// materializes it into a fresh pseudo that dies (`REG_DEAD`) at the consuming
+// op.
+bool IsOutOfImmConstOpForMipsRmw(bool gp64, int hr, RtlMachineMode dst_mode, const RtlExpr& def_src,
                                  const RtlExpr& rhs) {
   if (!def_src.IsConstInt() || def_src.int_val == 0) {
     return false;
@@ -1421,7 +1422,8 @@ bool IsOutOfImmConstOpForMipsRmw(int hr, RtlMachineMode dst_mode, const RtlExpr&
                             rhs.children[1].IsHardReg();
   const bool is_di_bitwise =
       dst_mode == RtlMachineMode::kDi &&
-      (rhs.op == RtlOp::kAnd || rhs.op == RtlOp::kIor || rhs.op == RtlOp::kXor);
+      (rhs.op == RtlOp::kAnd || rhs.op == RtlOp::kIor || rhs.op == RtlOp::kXor) &&
+      (!gp64 || rhs.op == RtlOp::kIor || def_src.int_val < 0 || def_src.int_val > 65535);
   const bool is_out_of_uns_imm_si_bitwise =
       dst_mode == RtlMachineMode::kSi &&
       (rhs.op == RtlOp::kAnd || rhs.op == RtlOp::kIor || rhs.op == RtlOp::kXor) &&
@@ -1754,16 +1756,17 @@ size_t FindStage0LocalScratchDefStep(const Stage0RmwCtx& ctx, size_t s, int hr, 
           (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf);
       // Mirrors `optabs.c:expand_binop`, `flow.c:2506-2515`,
       // `config/mips/mips.h:1507-1508` (`SMALL_INT_UNSIGNED`),
-      // `config/mips/mips.c:364-386` (`uns_arith_operand`), and
-      // `config/mips/mips.md:613-621, 1846-1971`: a non-zero constant forced
+      // `config/mips/mips.c:364-372` (`uns_arith_operand`), and
+      // `config/mips/mips.md:613-621, 1846-2000`: a non-zero constant forced
       // into a fresh pseudo for `and`/`ashift`, out-of-`SMALL_INT_UNSIGNED`
       // `SImode` `ior`/`xor`, the LHS of `subsi3_internal` (`"dJ"` has no
-      // non-zero immediate), or register-only `DImode` `and`/`ior`/`xor` dies
-      // (`REG_DEAD`) at the consuming op.
+      // non-zero immediate), or register-only `DImode` bitwise ops (`iordi3`,
+      // `!gp64`, or out-of-`'K'` `anddi3`/`xordi3`) dies (`REG_DEAD`) at the
+      // consuming op.
       const bool is_non_zero_const_mask_or_shift =
           pss->SetSrc().IsConstInt() && pss->SetSrc().int_val != 0 &&
           (rhs.op == RtlOp::kAnd || rhs.op == RtlOp::kAshift ||
-           IsOutOfImmConstOpForMipsRmw(hr, dst.mode, pss->SetSrc(), rhs));
+           IsOutOfImmConstOpForMipsRmw(ctx.df.gp64, hr, dst.mode, pss->SetSrc(), rhs));
       const bool is_rotate_rmw_step =
           IsStage0RotateShiftIorStep(ctx, ctx.b, p, s, hr, dst.mode, pss->SetSrc(), rhs);
       if ((IsStage0ConstantReloadSrc(pss->SetSrc()) && !is_fp_const_pool_load &&
@@ -2119,7 +2122,7 @@ bool TryAttachStage0LoadOrLocalScratchDeadNote(const Stage0RmwCtx& ctx, size_t s
       rhs.children[0].children[0].RegNo() == hr;
   const bool def_is_out_of_imm_const_op =
       !is_callee_saved_hr && def_ss != nullptr &&
-      IsOutOfImmConstOpForMipsRmw(hr, dst.mode, def_ss->SetSrc(), rhs);
+      IsOutOfImmConstOpForMipsRmw(ctx.df.gp64, hr, dst.mode, def_ss->SetSrc(), rhs);
   if (!VerifyStage0LocalScratchForwardKill(
           ctx, s, hr, hr_m, is_callee_saved_hr, is_call_delay_slot, def_is_mem_load,
           def_is_fp_const_pool, def_is_fp_conv_op, def_is_cross_bank_mode_pun_copy,
@@ -3793,7 +3796,7 @@ struct Stage0IntraBlockBirthingChain {
   std::vector<RtlExpr> read_reg_exprs;
 };
 
-// Mirrors `local-alloc.c:556-625, 1240-1300, 1722-1886` (`update_equiv_regs`,
+// Mirrors `local-alloc.c:984-1001, 1240-1300, 1722-1886` (`update_equiv_regs`,
 // `block_alloc`, `combine_regs`) + `sched.c:2468-2548` (`birthing_insn_p` /
 // `adjust_priority`) + `config/mips/mips.h:1203-1210` (`CALL_USED_REGISTERS`):
 // when a block-local call-crossing pseudo is tied via `combine_regs` to one or
