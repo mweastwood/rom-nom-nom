@@ -954,15 +954,16 @@ bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b
     }
     return found;
   };
-  auto is_stack_slot_mem = [](const RtlExpr& mem) -> bool {
+  auto is_stack_slot_mem = [fp_needed =
+                                out.sideband.frame_pointer_needed](const RtlExpr& mem) -> bool {
     if (mem.op != RtlOp::kMem || mem.children.size() != 1) return false;
     const RtlExpr& addr = mem.children[0];
     if (addr.IsHardReg() && !addr.IsArgPointerReg()) {
-      return addr.RegNo() == 29 || addr.RegNo() == 30;
+      return addr.RegNo() == 29 || (fp_needed && addr.RegNo() == 30);
     }
     if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
         !addr.children[0].IsArgPointerReg() && addr.children[1].IsConstInt()) {
-      return addr.children[0].RegNo() == 29 || addr.children[0].RegNo() == 30;
+      return addr.children[0].RegNo() == 29 || (fp_needed && addr.children[0].RegNo() == 30);
     }
     return false;
   };

@@ -2599,9 +2599,10 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
       continue;
     }
 
-    // Pass 1: track per-register SSA pointer versions, origins, proven `/u`
-    // reads, volatile reads, and any writes through a version or its derived
-    // copies.
+    // Pass 1: track per-register SSA pointer versions, unambiguous `/u`
+    // provenance origins (`reg` and `reg + const_int` only), conservative
+    // taint origins (including `reg + reg`), proven `/u` reads, volatile reads,
+    // and any writes through a version or its derived copies.
     absl::btree_set<int> sp_derived = {29};
     if (frame_pointer_needed) sp_derived.insert(30);
     absl::btree_set<int> const_regs;
@@ -2609,6 +2610,8 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
     absl::btree_map<int, int> reg_ver;
     absl::btree_map<int, absl::btree_set<PtrVer>> ptr_origins;
     absl::btree_map<PtrVer, absl::btree_set<PtrVer>> ver_origins;
+    absl::btree_map<int, absl::btree_set<PtrVer>> taint_origins;
+    absl::btree_map<PtrVer, absl::btree_set<PtrVer>> ver_taint_origins;
     absl::btree_set<PtrVer> proven_u_vers;
     absl::btree_set<PtrVer> written_vers;
     absl::btree_set<PtrVer> volatile_vers;
@@ -2622,10 +2625,19 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
       }
       return {cur_v};
     };
+    auto get_taint_origins = [&](int r) -> absl::btree_set<PtrVer> {
+      const PtrVer cur_v{r, reg_ver[r]};
+      if (const auto it = taint_origins.find(r); it != taint_origins.end() && !it->second.empty()) {
+        return it->second;
+      }
+      return {cur_v};
+    };
     auto update_ptr_state = [&](const Stage0PreReorgExecStep& st) {
       const RtlExpr& pat = st.pn->pattern;
-      int derived_dst = -1;
-      absl::btree_set<PtrVer> derived_orig;
+      int derived_ptr_dst = -1;
+      absl::btree_set<PtrVer> derived_ptr_orig;
+      int derived_taint_dst = -1;
+      absl::btree_set<PtrVer> derived_taint_orig;
       bool dst_is_sym = false;
       if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.SetDest().IsHardReg() &&
           !pat.SetDest().IsArgPointerReg()) {
@@ -2645,17 +2657,24 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
             dst_is_sym = true;
           } else if (rhs.IsHardReg() && !rhs.IsArgPointerReg() &&
                      is_trackable_ptr_reg(rhs.RegNo(), sp_derived, sym_derived)) {
-            derived_dst = dst;
-            derived_orig = get_origins(rhs.RegNo());
+            derived_ptr_dst = dst;
+            derived_ptr_orig = get_origins(rhs.RegNo());
+            derived_taint_dst = dst;
+            derived_taint_orig = get_taint_origins(rhs.RegNo());
           } else if (rhs.op == RtlOp::kPlus && rhs.children.size() == 2 &&
                      rhs.children[0].IsHardReg() && !rhs.children[0].IsArgPointerReg() &&
                      rhs.children[1].IsConstInt() &&
                      is_trackable_ptr_reg(rhs.children[0].RegNo(), sp_derived, sym_derived)) {
-            derived_dst = dst;
-            derived_orig = get_origins(rhs.children[0].RegNo());
+            derived_ptr_dst = dst;
+            derived_ptr_orig = get_origins(rhs.children[0].RegNo());
+            derived_taint_dst = dst;
+            derived_taint_orig = get_taint_origins(rhs.children[0].RegNo());
           } else if (rhs.op == RtlOp::kPlus && rhs.children.size() == 2 &&
                      rhs.children[0].IsHardReg() && !rhs.children[0].IsArgPointerReg() &&
                      rhs.children[1].IsHardReg() && !rhs.children[1].IsArgPointerReg()) {
+            // Ambiguous `reg + reg`: record ONLY in `taint_origins` so stores
+            // and volatile reads taint both operands while `proven_u_vers`
+            // never back-propagates onto an index register.
             const int r0 = rhs.children[0].RegNo();
             const int r1 = rhs.children[1].RegNo();
             if (!sp_derived.contains(r0) && !sp_derived.contains(r1)) {
@@ -2664,14 +2683,14 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
               const bool t1 =
                   is_trackable_ptr_reg(r1, sp_derived, sym_derived) && !const_regs.contains(r1);
               if (t0 || t1) {
-                derived_dst = dst;
+                derived_taint_dst = dst;
                 if (t0) {
-                  const absl::btree_set<PtrVer> o0 = get_origins(r0);
-                  derived_orig.insert(o0.begin(), o0.end());
+                  const absl::btree_set<PtrVer> o0 = get_taint_origins(r0);
+                  derived_taint_orig.insert(o0.begin(), o0.end());
                 }
                 if (t1) {
-                  const absl::btree_set<PtrVer> o1 = get_origins(r1);
-                  derived_orig.insert(o1.begin(), o1.end());
+                  const absl::btree_set<PtrVer> o1 = get_taint_origins(r1);
+                  derived_taint_orig.insert(o1.begin(), o1.end());
                 }
               }
             }
@@ -2683,6 +2702,7 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
           if (mm.CallUsed(r)) {
             ++reg_ver[r];
             ptr_origins.erase(r);
+            taint_origins.erase(r);
             sym_derived.erase(r);
             b0_dead_regs.erase(r);
           }
@@ -2692,17 +2712,26 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
           if (w >= 1 && w < 32) {
             ++reg_ver[w];
             ptr_origins.erase(w);
+            taint_origins.erase(w);
             sym_derived.erase(w);
             b0_dead_regs.erase(w);
           }
         }
         if (dst_is_sym && pat.SetDest().IsHardReg()) {
           sym_derived.insert(pat.SetDest().RegNo());
-        } else if (derived_dst >= 1 && derived_dst < 32) {
-          const PtrVer new_v{derived_dst, reg_ver[derived_dst]};
-          derived_orig.insert(new_v);
-          ptr_origins[derived_dst] = derived_orig;
-          ver_origins[new_v].insert(derived_orig.begin(), derived_orig.end());
+        } else {
+          if (derived_ptr_dst >= 1 && derived_ptr_dst < 32) {
+            const PtrVer new_v{derived_ptr_dst, reg_ver[derived_ptr_dst]};
+            derived_ptr_orig.insert(new_v);
+            ptr_origins[derived_ptr_dst] = derived_ptr_orig;
+            ver_origins[new_v].insert(derived_ptr_orig.begin(), derived_ptr_orig.end());
+          }
+          if (derived_taint_dst >= 1 && derived_taint_dst < 32) {
+            const PtrVer new_v{derived_taint_dst, reg_ver[derived_taint_dst]};
+            derived_taint_orig.insert(new_v);
+            taint_origins[derived_taint_dst] = derived_taint_orig;
+            ver_taint_origins[new_v].insert(derived_taint_orig.begin(), derived_taint_orig.end());
+          }
         }
       }
       if (b == 0) {
@@ -2722,10 +2751,12 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
         if (is_trackable_ptr_reg(breg, sp_derived, sym_derived)) {
           const PtrVer key{breg, reg_ver[breg]};
           const absl::btree_set<PtrVer> origs = get_origins(breg);
+          const absl::btree_set<PtrVer> taint_origs = get_taint_origins(breg);
           ver_origins[key].insert(origs.begin(), origs.end());
+          ver_taint_origins[key].insert(taint_origs.begin(), taint_origs.end());
           if (expr.flags.volatil) {
             volatile_vers.insert(key);
-            volatile_vers.insert(origs.begin(), origs.end());
+            volatile_vers.insert(taint_origs.begin(), taint_origs.end());
           } else if (expr.flags.unchanging) {
             proven_u_vers.insert(key);
             proven_u_vers.insert(origs.begin(), origs.end());
@@ -2747,9 +2778,9 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
           if (w_breg >= 1 && w_breg < 32 && w_breg != 28 && w_breg != 31 &&
               !sp_derived.contains(w_breg)) {
             const PtrVer key{w_breg, reg_ver[w_breg]};
-            const absl::btree_set<PtrVer> origs = get_origins(w_breg);
+            const absl::btree_set<PtrVer> taint_origs = get_taint_origins(w_breg);
             written_vers.insert(key);
-            written_vers.insert(origs.begin(), origs.end());
+            written_vers.insert(taint_origs.begin(), taint_origs.end());
           }
           scan_reads(scan_reads, stmt.SetDest().children[0]);
         }
@@ -2773,7 +2804,7 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
     }
 
     absl::btree_set<PtrVer> eligible_vers;
-    auto check_ver_eligible = [&](const PtrVer& key) -> bool {
+    auto check_ver_eligible = [&](const PtrVer& key, bool allow_taint_origin_proven) -> bool {
       if (written_vers.contains(key) || volatile_vers.contains(key)) {
         return false;
       }
@@ -2788,40 +2819,77 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
           }
         }
       }
+      if (const auto tit = ver_taint_origins.find(key); tit != ver_taint_origins.end()) {
+        for (const PtrVer& torig : tit->second) {
+          if (written_vers.contains(torig) || volatile_vers.contains(torig)) {
+            return false;
+          }
+          if (allow_taint_origin_proven && proven_u_vers.contains(torig)) {
+            has_proven = true;
+          }
+        }
+      }
       return has_proven;
     };
     for (const PtrVer& key : candidate_non_u_vers) {
-      if (check_ver_eligible(key)) {
+      if (check_ver_eligible(key, /*allow_taint_origin_proven=*/true)) {
         eligible_vers.insert(key);
       }
     }
     if (b == 0 && cfg->rpo_blocks.size() > 1) {
       uint64_t b0_live_out_mask = 0;
+      uint64_t b0_unambiguous_mask = 0;
       for (int r = 1; r < 32; ++r) {
         if (r == 28 || r == 29 || r == 31 || (r == 30 && frame_pointer_needed) ||
             b0_dead_regs.contains(r) || sp_derived.contains(r) || sym_derived.contains(r)) {
           continue;
         }
         const PtrVer exit_v{r, reg_ver[r]};
-        if (check_ver_eligible(exit_v)) {
+        if (check_ver_eligible(exit_v, /*allow_taint_origin_proven=*/true)) {
           b0_live_out_mask |= (uint64_t{1} << r);
+          if (check_ver_eligible(exit_v, /*allow_taint_origin_proven=*/false)) {
+            b0_unambiguous_mask |= (uint64_t{1} << r);
+          }
         }
       }
       if (b0_live_out_mask != 0) {
         const uint64_t tainted_mask = RunUnchangingPtrRegsAcrossCfgFixpoint(
             cfg, b0_live_out_mask, frame_pointer_needed, gp64, fp64, mm, /*apply_flags=*/false);
+        absl::btree_set<PtrVer> cfg_tainted_vers;
         for (int r = 1; r < 32; ++r) {
           const uint64_t bit = uint64_t{1} << r;
-          if ((b0_live_out_mask & bit) == 0) continue;
+          if ((b0_live_out_mask & bit) == 0 || (tainted_mask & bit) == 0) continue;
           const PtrVer exit_v{r, reg_ver[r]};
-          if ((tainted_mask & bit) != 0) {
-            eligible_vers.erase(exit_v);
-            if (const auto oit = ver_origins.find(exit_v); oit != ver_origins.end()) {
-              for (const PtrVer& orig : oit->second) {
-                eligible_vers.erase(orig);
-              }
+          cfg_tainted_vers.insert(exit_v);
+          if (const auto oit = ver_origins.find(exit_v); oit != ver_origins.end()) {
+            cfg_tainted_vers.insert(oit->second.begin(), oit->second.end());
+          }
+          if (const auto tit = ver_taint_origins.find(exit_v); tit != ver_taint_origins.end()) {
+            cfg_tainted_vers.insert(tit->second.begin(), tit->second.end());
+          }
+        }
+        auto has_cfg_tainted_origin = [&](const PtrVer& v) -> bool {
+          if (cfg_tainted_vers.contains(v)) return true;
+          if (const auto tit = ver_taint_origins.find(v); tit != ver_taint_origins.end()) {
+            for (const PtrVer& torig : tit->second) {
+              if (cfg_tainted_vers.contains(torig)) return true;
             }
-          } else {
+          }
+          return false;
+        };
+        if (!cfg_tainted_vers.empty()) {
+          for (auto it = eligible_vers.begin(); it != eligible_vers.end();) {
+            if (has_cfg_tainted_origin(*it)) {
+              it = eligible_vers.erase(it);
+            } else {
+              ++it;
+            }
+          }
+        }
+        for (int r = 1; r < 32; ++r) {
+          const uint64_t bit = uint64_t{1} << r;
+          if ((b0_unambiguous_mask & bit) == 0 || (tainted_mask & bit) != 0) continue;
+          if (!has_cfg_tainted_origin({r, reg_ver[r]})) {
             b0_exit_unchanging_regs.insert(r);
           }
         }
@@ -2839,6 +2907,7 @@ void PropagateProvenUnchangingPtrRegVersions(RtlControlFlowGraph* cfg,
     sym_derived.clear();
     reg_ver.clear();
     ptr_origins.clear();
+    taint_origins.clear();
     bool blk_changed = false;
 
     auto mark_reads = [&](auto& self, RtlExpr* expr) -> bool {

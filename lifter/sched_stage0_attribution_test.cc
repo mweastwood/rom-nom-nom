@@ -15238,6 +15238,48 @@ TEST(SchedStage0AttributionTest,
       run_case(/*write_through_ptr=*/false, /*write_through_indexed_ptr=*/false,
                /*volatile_second_load=*/false, /*symbol_derived_ptr=*/true);
   EXPECT_EQ(neg_sym.find("mem/u:DF"), std::string::npos) << neg_sym;
+
+  // Negative 5: ambiguous `reg + reg` (`t0 = s0 + a1; mem/u (t0)`) must never
+  // back-propagate `proven_u_vers` onto shared index register `$a1`, so
+  // `t1 = s1 + a1; mem (t1)` in B0 does not acquire `/u` and `$a1` does not
+  // leak into `b0_exit_unchanging_regs` across blocks into B1.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(2);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (reg:SF 32 $f0) (mem/u:SF (reg:SI 8 t0)))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 17 s1) (reg:SI 5 a1)))");
+    const size_t b0_t1_load_idx = b0.instructions.size();
+    b0.AddPatternOnly("(set (reg:SF 34 $f2) (mem:SF (reg:SI 9 t1)))");
+    b0.AddPatternOnly("(set (reg:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 34 $f2)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.AddPatternOnly("(set (reg:SI 10 t2) (plus:SI (reg:SI 18 s2) (reg:SI 5 a1)))");
+    const size_t b1_t2_load_idx = b1.instructions.size();
+    b1.AddPatternOnly("(set (reg:SF 36 $f4) (mem:SF (reg:SI 10 t2)))");
+    const size_t b1_a1_load_idx = b1.instructions.size();
+    b1.AddPatternOnly("(set (reg:SF 38 $f6) (mem:SF (reg:SI 5 a1)))");
+    b1.AddPatternOnly("(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 36 $f4)))");
+    b1.AddPatternOnly("(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 38 $f6)))");
+    b1.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    AttributeStage0PreEquivMemAliasAndVolatileFlags(&cfg, o2_prof);
+    EXPECT_EQ(b0.instructions[b0_t1_load_idx].find("mem/u:SF"), std::string::npos)
+        << b0.instructions[b0_t1_load_idx];
+    EXPECT_EQ(b1.instructions[b1_t2_load_idx].find("mem/u:SF"), std::string::npos)
+        << b1.instructions[b1_t2_load_idx];
+    EXPECT_EQ(b1.instructions[b1_a1_load_idx].find("mem/u:SF"), std::string::npos)
+        << b1.instructions[b1_a1_load_idx];
+  }
 }
 
 TEST(SchedStage0AttributionTest,

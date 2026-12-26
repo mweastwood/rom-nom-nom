@@ -3690,6 +3690,31 @@ TEST(InvertRelaxDelaySlotsTest,
     ASSERT_EQ(res_out.rpo_blocks.size(), 4u) << res_out.FormatSummary();
     EXPECT_TRUE(absl::StrContains(res_out.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
         << res_out.FormatSummary();
+
+    // `$30 ($fp)` counts as a stack spill slot ONLY when `frame_pointer_needed`
+    // is true (`reload1.c:1513-1519`, `config/mips/mips.h:1296, 1734-1737`):
+    // when `!frame_pointer_needed`, `$30` is an allocatable GPR, so storing
+    // `$f24` via `$30` without `REG_DEAD` still suppresses inversion.
+    RtlControlFlowGraph cfg_fp_slot =
+        make_cfg(/*pred_has_f24_dead=*/false, /*ft_has_mov_f24=*/true);
+    cfg_fp_slot.rpo_blocks[0].instructions[0] =
+        "(set (reg:DF 56 $f24) (plus:DF (reg:DF 32 $f0) (reg:DF 46 $f14)))";
+    cfg_fp_slot.rpo_blocks[0].instructions.insert(
+        cfg_fp_slot.rpo_blocks[0].instructions.begin() + 1,
+        "(set (mem:DF (plus:SI (reg:SI 30 $fp) (const_int 40))) (reg:DF 56 $f24))");
+    cfg_fp_slot.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg_fp_slot.sideband.frame_pointer_needed = false;
+    const RtlControlFlowGraph res_alloc_r30 = InvertRelaxDelaySlots(cfg_fp_slot, o2_prof);
+    ASSERT_EQ(res_alloc_r30.rpo_blocks.size(), 3u) << res_alloc_r30.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(res_alloc_r30.rpo_blocks[0].instructions.back(), "(ne:CC_FP"))
+        << res_alloc_r30.FormatSummary();
+
+    cfg_fp_slot.sideband.frame_pointer_needed = true;
+    const RtlControlFlowGraph res_fixed_fp = InvertRelaxDelaySlots(cfg_fp_slot, o2_prof);
+    ASSERT_EQ(res_fixed_fp.rpo_blocks.size(), 4u) << res_fixed_fp.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(res_fixed_fp.rpo_blocks[0].instructions.back(), "(eq:CC_FP"))
+        << res_fixed_fp.FormatSummary();
   }
 }
 
