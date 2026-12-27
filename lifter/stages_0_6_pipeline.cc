@@ -2226,10 +2226,14 @@ bool VerifySched1ReplaySidebandMatchImpl(const RtlControlFlowGraph& in,
   // O(|pseudos|) that replaying `kSched1` does not silently flip a pseudo's
   // `reg_n_sets == 1` predicate or clear a positive `reg_n_calls_crossed` count
   // in a way that alters downstream `update_equiv_regs` / `global_alloc`.
-  // (Positive `reg_live_length` is NOT compared for strict equality here because
-  // `flow.c` and `sched.c:2181-2330` compute distinct live-length metrics;
-  // Stage 4 `InvertGlobalAlloc` enforces `sched1` `reg_live_length` lock-in
-  // directly under `runs_sched1`.)
+  // (`in_cc == 0 && rep_cc > 0` is intentionally NOT rejected here: under
+  // `sched.c:4949-4964`, a `REG_BLOCK_GLOBAL` callee-saved pseudo hoisted
+  // before a call by `sched1` legitimately retains `rep_cc > 0` even when Stage 4
+  // did not need to synthesize stale `in_cc > 0`, and Stage 6 does not inspect
+  // Stage 4 `reg_renumber`. Positive `reg_live_length` is also not compared for
+  // strict equality here because `flow.c` and `sched.c:2181-2330` compute
+  // distinct live-length metrics; Stage 4 `InvertGlobalAlloc` enforces `sched1`
+  // `reg_live_length` lock-in directly under `runs_sched1`.)
   absl::btree_set<int> clobbered_pseudos;
   std::string clobber_kind;
   for (const auto& [r, in_sets] : in.sideband.reg_n_sets) {

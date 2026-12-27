@@ -2574,41 +2574,50 @@ TEST_F(InvertGlobalAllocTest,
     return cfg;
   };
 
+  const CompilationProfile o2_no_sched1{.optimize_level = 2,
+                                        .c_flags = {"-O2", "-fno-schedule-insns"}};
+
   // Positive 1 (`lo_idx == 0 < max_spill_hard_regs[0] == 2` with 1 spilled `DF`
-  // pseudo): fallback scales `r74`'s `reg_live_length` so
-  // `hard_reg_n_uses[50] >= hard_reg_n_uses[44]` and `kGlobalAlloc` preserves
-  // `{73 -> 44, 74 -> 50}`.
+  // pseudo):
+  // - Under `-O2 -fno-schedule-insns` (`!runs_sched1`), `BumpInvertedGlobalReloadPairs`
+  //   scales `r74`'s `reg_live_length` so `hard_reg_n_uses[50] >= hard_reg_n_uses[44]`
+  //   and `kGlobalAlloc` preserves `{73 -> 44, 74 -> 50}`.
+  // - Under `-O2` (`runs_sched1`, `sched.c:4915-4947`), `BumpInvertedGlobalReloadPairs`
+  //   NEVER falls back to scaling positive CFG `reg_live_length[74]` regardless of
+  //   whether `report_out` is null or non-null, so BOTH calls return bit-identical
+  //   `reg_n_refs`/`reg_live_length` and survive real GCC
+  //   `kScheduleBlockSched1 -> kGlobalAlloc` with `{73 -> 44, 74 -> 50}`.
   {
     const RtlControlFlowGraph greg = build_zero_free_strict_fp_cfg(
         /*bump_lowest_use=*/true, /*two_spilled_df_in_one_insn=*/false);
-    const absl::StatusOr<RtlControlFlowGraph> lifted = InvertGlobalAlloc(greg, o2_sched1);
-    ASSERT_TRUE(lifted.ok()) << lifted.status();
-    EXPECT_GE(lifted->sideband.reg_n_refs.at(74), lifted->sideband.reg_n_refs.at(73));
+    const absl::StatusOr<RtlControlFlowGraph> lifted_no_s1 = InvertGlobalAlloc(greg, o2_no_sched1);
+    ASSERT_TRUE(lifted_no_s1.ok()) << lifted_no_s1.status();
+    EXPECT_GE(lifted_no_s1->sideband.reg_n_refs.at(74), lifted_no_s1->sideband.reg_n_refs.at(73));
     ctx->BeginFunction("verify_zero_free_lowest_use_pos");
-    hooks->ApplyCompilationProfile(o2_sched1);
+    hooks->ApplyCompilationProfile(o2_no_sched1);
     regclass_init();
-    const SubfunctionBoundarySnapshot after_global = hooks->ExecuteSubfunctionBoundary(
-        SubfunctionId::kGlobalAlloc, *lifted, {}, o2_sched1.optimize_level, o2_sched1.c_flags);
+    const SubfunctionBoundarySnapshot after_global =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kGlobalAlloc, *lifted_no_s1, {},
+                                          o2_no_sched1.optimize_level, o2_no_sched1.c_flags);
     EXPECT_EQ(after_global.post_state.sideband.reg_renumber.at(73), 44);
     EXPECT_EQ(after_global.post_state.sideband.reg_renumber.at(74), 50);
 
-    // Negative (`report_out != nullptr` -> `require_exact_zero == true` under
-    // `runs_sched1`, `sched.c:4915-4947`): `BumpInvertedGlobalReloadPairs` MUST
-    // NOT fall back to scaling positive CFG `reg_live_length[74]`, so `r74`'s
-    // live length stays strictly below the unguarded scaled value and survives
-    // real GCC `kScheduleBlockSched1 -> kGlobalAlloc` with `{73 -> 44, 74 -> 50}`.
+    const absl::StatusOr<RtlControlFlowGraph> lifted_s1 = InvertGlobalAlloc(greg, o2_sched1);
+    ASSERT_TRUE(lifted_s1.ok()) << lifted_s1.status();
     GlobalAllocReplayReport rep;
-    const absl::StatusOr<RtlControlFlowGraph> lifted_exact =
+    const absl::StatusOr<RtlControlFlowGraph> lifted_s1_rep =
         InvertGlobalAlloc(greg, o2_sched1, &rep);
-    ASSERT_TRUE(lifted_exact.ok()) << lifted_exact.status();
+    ASSERT_TRUE(lifted_s1_rep.ok()) << lifted_s1_rep.status();
     EXPECT_EQ(rep.primary_mismatches, 0);
-    EXPECT_LT(lifted_exact->sideband.reg_live_length.at(74),
-              lifted->sideband.reg_live_length.at(74));
+    EXPECT_EQ(lifted_s1->sideband.reg_n_refs, lifted_s1_rep->sideband.reg_n_refs);
+    EXPECT_EQ(lifted_s1->sideband.reg_live_length, lifted_s1_rep->sideband.reg_live_length);
+    EXPECT_LT(lifted_s1->sideband.reg_live_length.at(74),
+              lifted_no_s1->sideband.reg_live_length.at(74));
     ctx->BeginFunction("verify_zero_free_lowest_use_sched1_exact");
     hooks->ApplyCompilationProfile(o2_sched1);
     regclass_init();
     const SubfunctionBoundarySnapshot after_sched1 =
-        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kScheduleBlockSched1, *lifted_exact, {},
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kScheduleBlockSched1, *lifted_s1, {},
                                           o2_sched1.optimize_level, o2_sched1.c_flags);
     const SubfunctionBoundarySnapshot after_sched1_global =
         hooks->ExecuteSubfunctionBoundary(SubfunctionId::kGlobalAlloc, after_sched1.post_state, {},
@@ -2641,40 +2650,43 @@ TEST_F(InvertGlobalAllocTest,
     EXPECT_EQ(after_global.post_state.sideband.reg_renumber.at(74), 50);
   }
 
-  // Positive 2 (proportionality: 2 spilled `DF` pseudos `r95` + `r96` in a
-  // single insn raise `max_spill_hard_regs[0]` from `2` to `4`, so `$f12` at
-  // `lo_idx == 2 < 4` now triggers fallback and preserves `uses[50] >= uses[44]`).
+  // Positive 2 (2 spilled `DF` pseudos `r95` + `r96` in a single insn raise
+  // `max_spill_hard_regs[0]` from `2` to `4`):
+  // - Under `-O2 -fno-schedule-insns`, scaling `r74` preserves `uses[50] >= uses[44]`.
+  // - Under `-O2` (`runs_sched1`), `reg_live_length[74]` stays strictly locked
+  //   (identical with or without `report_out`) and survives real GCC
+  //   `kScheduleBlockSched1 -> kGlobalAlloc` with `{73 -> 44, 74 -> 50}`.
   {
     const RtlControlFlowGraph greg = build_zero_free_strict_fp_cfg(
         /*bump_lowest_use=*/false, /*two_spilled_df_in_one_insn=*/true);
-    const absl::StatusOr<RtlControlFlowGraph> lifted = InvertGlobalAlloc(greg, o2_sched1);
-    ASSERT_TRUE(lifted.ok()) << lifted.status();
-    EXPECT_GE(lifted->sideband.reg_n_refs.at(74), lifted->sideband.reg_n_refs.at(73));
+    const absl::StatusOr<RtlControlFlowGraph> lifted_no_s1 = InvertGlobalAlloc(greg, o2_no_sched1);
+    ASSERT_TRUE(lifted_no_s1.ok()) << lifted_no_s1.status();
+    EXPECT_GE(lifted_no_s1->sideband.reg_n_refs.at(74), lifted_no_s1->sideband.reg_n_refs.at(73));
     ctx->BeginFunction("verify_zero_free_two_spilled_df_prop");
-    hooks->ApplyCompilationProfile(o2_sched1);
+    hooks->ApplyCompilationProfile(o2_no_sched1);
     regclass_init();
-    const SubfunctionBoundarySnapshot after_global = hooks->ExecuteSubfunctionBoundary(
-        SubfunctionId::kGlobalAlloc, *lifted, {}, o2_sched1.optimize_level, o2_sched1.c_flags);
+    const SubfunctionBoundarySnapshot after_global =
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kGlobalAlloc, *lifted_no_s1, {},
+                                          o2_no_sched1.optimize_level, o2_no_sched1.c_flags);
     EXPECT_EQ(after_global.post_state.sideband.reg_renumber.at(73), 44);
     EXPECT_EQ(after_global.post_state.sideband.reg_renumber.at(74), 50);
 
-    // Negative (`report_out != nullptr` -> `require_exact_zero == true` under
-    // `runs_sched1`, `sched.c:4915-4947`): `BumpInvertedGlobalReloadPairs` MUST
-    // NOT fall back to scaling positive CFG `reg_live_length[74]`, so `r74`'s
-    // live length stays strictly below the unguarded scaled value and survives
-    // real GCC `kScheduleBlockSched1 -> kGlobalAlloc` with `{73 -> 44, 74 -> 50}`.
+    const absl::StatusOr<RtlControlFlowGraph> lifted_s1 = InvertGlobalAlloc(greg, o2_sched1);
+    ASSERT_TRUE(lifted_s1.ok()) << lifted_s1.status();
     GlobalAllocReplayReport rep;
-    const absl::StatusOr<RtlControlFlowGraph> lifted_exact =
+    const absl::StatusOr<RtlControlFlowGraph> lifted_s1_rep =
         InvertGlobalAlloc(greg, o2_sched1, &rep);
-    ASSERT_TRUE(lifted_exact.ok()) << lifted_exact.status();
+    ASSERT_TRUE(lifted_s1_rep.ok()) << lifted_s1_rep.status();
     EXPECT_EQ(rep.primary_mismatches, 0);
-    EXPECT_LT(lifted_exact->sideband.reg_live_length.at(74),
-              lifted->sideband.reg_live_length.at(74));
-    ctx->BeginFunction("verify_zero_free_lowest_use_sched1_exact");
+    EXPECT_EQ(lifted_s1->sideband.reg_n_refs, lifted_s1_rep->sideband.reg_n_refs);
+    EXPECT_EQ(lifted_s1->sideband.reg_live_length, lifted_s1_rep->sideband.reg_live_length);
+    EXPECT_LT(lifted_s1->sideband.reg_live_length.at(74),
+              lifted_no_s1->sideband.reg_live_length.at(74));
+    ctx->BeginFunction("verify_zero_free_two_spilled_df_sched1_exact");
     hooks->ApplyCompilationProfile(o2_sched1);
     regclass_init();
     const SubfunctionBoundarySnapshot after_sched1 =
-        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kScheduleBlockSched1, *lifted_exact, {},
+        hooks->ExecuteSubfunctionBoundary(SubfunctionId::kScheduleBlockSched1, *lifted_s1, {},
                                           o2_sched1.optimize_level, o2_sched1.c_flags);
     const SubfunctionBoundarySnapshot after_sched1_global =
         hooks->ExecuteSubfunctionBoundary(SubfunctionId::kGlobalAlloc, after_sched1.post_state, {},
@@ -5178,29 +5190,47 @@ TEST_F(InvertGlobalAllocTest, MultiSetRegEquivNotDoubledAndMdOnlyScratchExcluded
 
     // (c) Negative contrast (`force_prefix_reinversion = true`): bumping `p74`
     // (`$s2`, 10 refs) forces `retry_reconcile` to bump `p73` (`$s1`) above `$s2`,
-    // re-inverting the strict prefix -> Tier 2 rolls back and falls through to
-    // Tier 3 (scaling `reg_live_length`), while still reproducing every target
-    // hard reg in live GCC `kGlobalAlloc`.
+    // re-inverting the strict prefix -> under `-O2 -mips1` (`runs_sched1`,
+    // `sched.c:4915-4947`), Tier 2 rolls back and `BumpInvertedGlobalReloadPairs`
+    // MUST NOT scale positive CFG `reg_live_length[74]` (identically for both
+    // `report_out == nullptr` and `&rep`), whereas under `-O2 -mips1
+    // -fno-schedule-insns` (`!runs_sched1`), `reg_live_length[74]` scales cleanly.
     const RtlControlFlowGraph rb_cfg =
         build_strict_prefix_cfg(ScratchKind::kGrScratch, /*force_prefix_reinversion=*/true);
     const absl::StatusOr<RtlControlFlowGraph> rb_lifted = InvertGlobalAlloc(rb_cfg, o2_mips1);
     ASSERT_TRUE(rb_lifted.ok()) << rb_lifted.status();
+    GlobalAllocReplayReport rb_rep;
+    const absl::StatusOr<RtlControlFlowGraph> rb_lifted_rep =
+        InvertGlobalAlloc(rb_cfg, o2_mips1, &rb_rep);
+    ASSERT_TRUE(rb_lifted_rep.ok()) << rb_lifted_rep.status();
+    EXPECT_EQ(rb_rep.primary_mismatches, 0);
+    EXPECT_EQ(rb_lifted->sideband.reg_n_refs, rb_lifted_rep->sideband.reg_n_refs);
+    EXPECT_EQ(rb_lifted->sideband.reg_live_length, rb_lifted_rep->sideband.reg_live_length);
     EXPECT_GT(rb_lifted->sideband.reg_n_refs.at(74), 10);
-    EXPECT_GT(rb_lifted->sideband.reg_live_length.at(74),
+    EXPECT_EQ(rb_lifted->sideband.reg_live_length.at(74),
+              md_lifted->sideband.reg_live_length.at(74));
+
+    const CompilationProfile o2_mips1_no_s1{.optimize_level = 2,
+                                            .c_flags = {"-O2", "-mips1", "-fno-schedule-insns"}};
+    const absl::StatusOr<RtlControlFlowGraph> rb_lifted_no_s1 =
+        InvertGlobalAlloc(rb_cfg, o2_mips1_no_s1);
+    ASSERT_TRUE(rb_lifted_no_s1.ok()) << rb_lifted_no_s1.status();
+    EXPECT_NE(rb_lifted_no_s1->sideband.reg_live_length.at(74),
               md_lifted->sideband.reg_live_length.at(74));
 
     auto ctx = std::make_unique<gcc_harness::GccContext>();
     auto hooks = std::make_unique<gcc_harness::FunctionHooks>(ctx.get());
-    for (const auto& [name, lifted] :
-         std::vector<std::pair<const char*, const RtlControlFlowGraph*>>{
-             {"md_only_scratch", &*md_lifted},
-             {"gr_scratch_tier2_pos", &*gr_lifted},
-             {"gr_scratch_tier2_rollback", &*rb_lifted}}) {
+    for (const auto& [name, lifted, prof] :
+         std::vector<std::tuple<const char*, const RtlControlFlowGraph*, CompilationProfile>>{
+             {"md_only_scratch", &*md_lifted, o2_mips1},
+             {"gr_scratch_tier2_pos", &*gr_lifted, o2_mips1},
+             {"gr_scratch_tier2_rollback", &*rb_lifted, o2_mips1},
+             {"gr_scratch_no_sched1_scale", &*rb_lifted_no_s1, o2_mips1_no_s1}}) {
       ctx->BeginFunction(name);
-      hooks->ApplyCompilationProfile(o2_mips1);
+      hooks->ApplyCompilationProfile(prof);
       regclass_init();
       const SubfunctionBoundarySnapshot snap = hooks->ExecuteSubfunctionBoundary(
-          SubfunctionId::kGlobalAlloc, *lifted, {}, o2_mips1.optimize_level, o2_mips1.c_flags);
+          SubfunctionId::kGlobalAlloc, *lifted, {}, prof.optimize_level, prof.c_flags);
       EXPECT_EQ(snap.post_state.sideband.reg_renumber.at(72), 16) << name;
       EXPECT_EQ(snap.post_state.sideband.reg_renumber.at(73), 17) << name;
       EXPECT_EQ(snap.post_state.sideband.reg_renumber.at(74), 18) << name;

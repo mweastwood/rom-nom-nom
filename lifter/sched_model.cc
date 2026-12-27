@@ -1629,7 +1629,11 @@ RegFacts BuildRegFactsFromFlowCfg(
     const auto live_it = flow_cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
     if (live_it != flow_cfg.sideband.basic_block_live_at_start.end()) {
       for (int r : live_it->second) {
-        if (b > 0) {
+        // Mirrors `flow.c:1200-1204`: pseudos live at entry of block 0 (as well
+        // as registers live across block boundaries `b > 0`) receive
+        // `reg_basic_block[r] = REG_BLOCK_GLOBAL`, so `sched.c:4962-4964` never
+        // clears a positive `reg_n_calls_crossed[r]` to zero.
+        if (b > 0 || r >= kMipsFirstPseudoRegister) {
           facts.reg_block_global.insert(r);
         }
       }

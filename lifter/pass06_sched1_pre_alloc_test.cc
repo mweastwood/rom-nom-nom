@@ -701,45 +701,83 @@ TEST_F(Pass06Sched1PreAllocTest, GuidedPreimageOrderRefinementPositiveAndNegativ
 TEST_F(Pass06Sched1PreAllocTest, InvertPass06Sched1PreAllocRevertsInvalidLargeIntMergeCleanly) {
   const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
 
-  // Positive: non-adjacent `lui` / `r76=a0+1` / `r77=r76+2` / `ori` where
-  // BOTH merged placements (`ori` slot -> `r76` beats `lui` on LUID, and `lui`
-  // slot -> `ori` beats `r77` on LUID) fail `kSched1` replay, whereas reverting
-  // to the un-merged 6-insn block restores exact `kSched1` replay.
+  // Positive: non-adjacent `lui` / `r76=a0+1` / `r77=r76+2` / `ori` in B2 where
+  // `r76` and `r77` are also set in B0 (`reg_n_sets[75] == reg_n_sets[76] ==
+  // reg_n_sets[77] == 2`, so none of `ori`/`r76`/`r77` is `birthing_insn_p`,
+  // `sched.c:2469-2493`): BOTH merged placements (`ori` slot -> `r76` beats
+  // `lui` on LUID, and `lui` slot -> `r77` beats `ori` on LUID) fail `kSched1`
+  // replay, whereas reverting to the un-merged 5-insn B2 restores exact
+  // `kSched1` replay AND `reg_n_sets[75] == 2`.
   // `InvertPass06Sched1PreAllocWithChoices` must unconditionally revert to the
-  // verified 6-insn block and emit ZERO invalid `ChoicePoint`s.
+  // verified un-merged block and emit ZERO invalid `ChoicePoint`s.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kSched;
     cfg.sideband.max_regno = 78;
     cfg.sideband.reg_n_sets[75] = 2;
-    cfg.sideband.reg_n_sets[76] = 1;
-    cfg.sideband.reg_n_sets[77] = 1;
-    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
-    cfg.rpo_blocks.resize(1);
+    cfg.sideband.reg_n_sets[76] = 2;
+    cfg.sideband.reg_n_sets[77] = 2;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31, 76, 77};
+    cfg.sideband.basic_block_live_at_start[2] = {4, 29, 31};
+    cfg.sideband.basic_block_live_at_start[3] = {2, 29, 31};
+    cfg.rpo_blocks.resize(4);
+
     auto& b0 = cfg.rpo_blocks[0];
     b0.id = 0;
-    b0.AddPatternOnly("(set (reg:SI 75) (const_int 305397760))");
+    b0.successors = {2, 1};
+    b0.AddPatternOnly("(set (reg:SI 76) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg:SI 77) (reg:SI 5 a1))");
     b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) (label_ref L0) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {3};
+    b1.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 76) (reg:SI 77))) "
+        "(expr_list:REG_DEAD (reg:SI 76) (expr_list:REG_DEAD (reg:SI 77) (nil)))");
+    b1.AddPatternOnly("(set (pc) (label_ref L1))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    b2.AddPatternOnly("(set (reg:SI 75) (const_int 305397760))");
+    b2.AddPatternOnly(
         "(set (reg:SI 76) (plus:SI (reg:SI 4 a0) (const_int 1))) "
         "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
-    b0.AddPatternOnly(
+    b2.AddPatternOnly(
         "(set (reg:SI 77) (plus:SI (reg:SI 76) (const_int 2))) "
         "(expr_list:REG_DEAD (reg:SI 76) (nil))");
-    b0.AddPatternOnly(
+    b2.AddPatternOnly(
         "(set (reg:SI 75) (ior:SI (reg:SI 75) (const_int 22136))) "
         "(expr_list:REG_EQUAL (const_int 305419896) (nil))");
-    b0.AddPatternOnly(
+    b2.AddPatternOnly(
         "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 77) (reg:SI 75))) "
         "(expr_list:REG_DEAD (reg:SI 77) (expr_list:REG_DEAD (reg:SI 75) (nil)))");
-    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
-    b0.SyncRtlInsnsFromInstructions();
+    b2.SyncRtlInsnsFromInstructions();
+
+    auto& b3 = cfg.rpo_blocks[3];
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b3.SyncRtlInsnsFromInstructions();
 
     std::vector<ChoicePoint> choices;
     const RtlControlFlowGraph out =
         InvertPass06Sched1PreAllocWithChoices(cfg, o2_prof, {}, &choices);
-    ASSERT_EQ(out.BlockCount(), 1u);
+    ASSERT_EQ(out.BlockCount(), 4u);
     EXPECT_TRUE(choices.empty());
-    EXPECT_EQ(out.rpo_blocks[0].instructions.size(), 6u);
+    EXPECT_EQ(out.rpo_blocks[2].instructions.size(), 5u);
+    ASSERT_TRUE(out.sideband.reg_n_sets.contains(75));
+    EXPECT_EQ(out.sideband.reg_n_sets.at(75), 2);
     verify_ctx->BeginFunction("p06_revert_invalid_merge");
     verify_hooks->ApplyCompilationProfile(o2_prof);
     regclass_init();

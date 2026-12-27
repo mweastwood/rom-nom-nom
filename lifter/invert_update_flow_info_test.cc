@@ -100,7 +100,7 @@ TEST(InvertUpdateFlowInfoTest, ForSched1ReplayRestoresRegNSetsOnRevertedBlocksOn
   ASSERT_TRUE(out.sideband.reg_n_sets.contains(72));
   EXPECT_EQ(out.sideband.reg_n_sets.at(72), 1);
 
-  // Negative: B1 reverted to unmerged `lui` + `ori` (6 insns) -> `reg_n_sets[73]`
+  // Negative: B1 reverted to unmerged `lui` + `ori` (7 insns) -> `reg_n_sets[73]`
   // MUST be restored to `2` (not left at `1`!).
   ASSERT_EQ(out.rpo_blocks[1].instructions.size(), b1.instructions.size());
   ASSERT_TRUE(out.sideband.reg_n_sets.contains(73));

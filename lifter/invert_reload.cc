@@ -8028,6 +8028,9 @@ void FoldFprInputConstraintReloadsInBlock(
         if (overwritten_by_op) {
           last_overwritten = true;
           closed = (r_fpr < kFirstPseudoRegister || pseudo_reads_covered >= local_pseudo_uses);
+          if (!closed) {
+            hit_conflict = true;
+          }
           break;
         }
         if (r_fpr < kFirstPseudoRegister) {
@@ -8106,7 +8109,7 @@ void FoldFprInputConstraintReloadsInBlock(
         break;
       }
     }
-    if (!closed && !hit_conflict && opt_level > 0 &&
+    if (!closed && !hit_conflict && !last_overwritten && opt_level > 0 &&
         ((r_fpr < kFirstPseudoRegister && in_insn.reg_notes.empty()) ||
          is_multi_block_fallthrough_scratch)) {
       closed = ScanCrossBlockFprInputConsumers(

@@ -5316,7 +5316,7 @@ void RestoreMonotoneAllocnoOrderWithLockedLength(const ReloadOrderContext& rctx,
 void BumpInvertedGlobalReloadPairs(const ReloadOrderContext& rctx,
                                    const std::array<bool, 2>& class_exhausted,
                                    const std::array<bool, 2>& strict_reload_order,
-                                   RtlControlFlowGraph* dst_out, bool require_exact_zero = false) {
+                                   RtlControlFlowGraph* dst_out) {
   const auto in_cls = [](int cls, int r) {
     return cls == 0 ? (r >= kFirstFprRegnum && r <= kLastFprRegnum)
                     : (r >= 2 && r < kFirstFprRegnum);
@@ -5568,12 +5568,8 @@ void BumpInvertedGlobalReloadPairs(const ReloadOrderContext& rctx,
                              /*only_zero_free_strict=*/false,
                              /*retry_reconcile_locked_len=*/false) &&
       rctx.mips_cfg.runs_sched1 && (zero_free_strict_classes[0] || zero_free_strict_classes[1])) {
-    if (!try_bump_global_pairs(/*allow_cfg_live_len_scale=*/false, /*only_zero_free_strict=*/true,
-                               /*retry_reconcile_locked_len=*/true) &&
-        !require_exact_zero) {
-      try_bump_global_pairs(/*allow_cfg_live_len_scale=*/true, /*only_zero_free_strict=*/true,
-                            /*retry_reconcile_locked_len=*/false);
-    }
+    try_bump_global_pairs(/*allow_cfg_live_len_scale=*/false, /*only_zero_free_strict=*/true,
+                          /*retry_reconcile_locked_len=*/true);
   }
 }
 
@@ -5766,8 +5762,7 @@ bool BumpInvertedLocalReloadRegs(const ReloadOrderContext& rctx,
 // as an even-aligned 2-reg group start `(hr, hr + 1)` (`reload1.c:1708-1726`)
 // or as a single-register spill (`reload1.c:1809-1875`).
 void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
-                                        RtlControlFlowGraph* dst_out,
-                                        bool require_exact_zero = false) {
+                                        RtlControlFlowGraph* dst_out) {
   if (rctx.base_greg_cfg.sideband.spill_slots.empty()) {
     return;
   }
@@ -6055,8 +6050,7 @@ void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
   };
   if (!try_enforce(/*allow_cfg_live_len_scale=*/!rctx.mips_cfg.runs_sched1,
                    /*retry_reconcile=*/false)) {
-    if (!try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true) &&
-        (!rctx.mips_cfg.runs_sched1 || !require_exact_zero)) {
+    if (!try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true)) {
       try_enforce(/*allow_cfg_live_len_scale=*/true, /*retry_reconcile=*/true);
     }
   }
@@ -6071,7 +6065,7 @@ void PreserveReloadHardRegUseOrderAcrossPhases(
     const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
     const HardRegSet& scratch_hard_regs, const std::array<bool, 2>& class_exhausted,
     const std::array<bool, 2>& strict_reload_order,
-    const ParsedGlobalAllocCfg* parsed_cache = nullptr, bool require_exact_zero = false) {
+    const ParsedGlobalAllocCfg* parsed_cache = nullptr) {
   if (!class_exhausted[0] && !class_exhausted[1] && base_greg_cfg.sideband.spill_slots.empty()) {
     return;
   }
@@ -6290,15 +6284,11 @@ void PreserveReloadHardRegUseOrderAcrossPhases(
       VerifyOrRollbackGlobalAllocRefs(rctx, dst_out, saved_refs, saved_lens);
       return dst_out->sideband.reg_n_refs != saved_refs;
     };
-    if (!try_local_scale(/*allow_cfg_live_len_scale=*/!mips_cfg.runs_sched1) &&
-        mips_cfg.runs_sched1 && !require_exact_zero) {
-      try_local_scale(/*allow_cfg_live_len_scale=*/true);
-    }
+    try_local_scale(/*allow_cfg_live_len_scale=*/!mips_cfg.runs_sched1);
   }
 
-  BumpInvertedGlobalReloadPairs(rctx, class_exhausted, strict_reload_order, dst_out,
-                                require_exact_zero);
-  EnforceSpillSlotReloadHardRegOrder(rctx, dst_out, require_exact_zero);
+  BumpInvertedGlobalReloadPairs(rctx, class_exhausted, strict_reload_order, dst_out);
+  EnforceSpillSlotReloadHardRegOrder(rctx, dst_out);
 }
 
 void ReconcileLocalBlockAllocPriorities(
@@ -10517,7 +10507,7 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
   PreserveReloadHardRegUseOrderAcrossPhases(
       dst_out, liveness_cfg, orig_reg_n_refs, base_greg_cfg, mips_cfg, live_at_any_block_start,
       pseudo_summaries, pseudo_modes, float_pseudo_reg_classes, scratch_hard_regs, class_exhausted,
-      strict_reload_order, &parsed_cfg, require_exact_zero);
+      strict_reload_order, &parsed_cfg);
   if (final_score_out != nullptr || report_out != nullptr || unavoidable_score_out != nullptr) {
     const GlobalAllocModel fin_m = BuildGlobalAllocModel(
         *dst_out, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries, pseudo_modes,

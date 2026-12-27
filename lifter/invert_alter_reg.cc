@@ -7976,18 +7976,6 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
                 if (mp.op == RtlOp::kNote) {
                   continue;
                 }
-                if (src_hard_regs.lo != 0) {
-                  bool reads_src_hr = false;
-                  bool writes_full_src_hr = false;
-                  uint64_t written_src_hr = 0;
-                  CheckInsnHardRegReadWrite(mp, src_hard_regs.lo, out.sideband.reg_renumber, gp64,
-                                            fp64, &reads_src_hr, &writes_full_src_hr,
-                                            &written_src_hr);
-                  if (written_src_hr != 0) {
-                    src_clobbered = true;
-                    break;
-                  }
-                }
                 auto check_write = [&](const RtlExpr& raw_dst) {
                   const RtlExpr* dst = &raw_dst;
                   while (dst->op == RtlOp::kSubreg || dst->op == RtlOp::kStrictLowPart ||
@@ -8005,7 +7993,7 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
                       src_clobbered = true;
                       return;
                     }
-                    if (src_hard_regs.hi != 0) {
+                    if (!src_hard_regs.IsEmpty()) {
                       const auto rit = out.sideband.reg_renumber.find(dst->RegNo());
                       if (rit != out.sideband.reg_renumber.end() && rit->second >= 0) {
                         const int nregs =
@@ -8018,7 +8006,7 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
                         }
                       }
                     }
-                  } else if (src_hard_regs.hi != 0) {
+                  } else if (!src_hard_regs.IsEmpty()) {
                     const int nregs =
                         std::max(1, MipsHardRegNregs(dst->RegNo(), dst->mode, gp64, fp64));
                     for (int w = 0; w < nregs && dst->RegNo() + w < kFirstPseudoRegister; ++w) {
@@ -8041,6 +8029,21 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
                   }
                 } else if (mp.op == RtlOp::kClobber && !mp.children.empty()) {
                   check_write(mp.children[0]);
+                }
+                if (!src_clobbered && !src_hard_regs.IsEmpty() && ContainsCallOp(mp)) {
+                  for (int r = 0; r < kFirstPseudoRegister; ++r) {
+                    if (IsCallUsedHardReg(r) && src_hard_regs.TestBit(r)) {
+                      src_clobbered = true;
+                      break;
+                    }
+                  }
+                  if (!src_clobbered) {
+                    for (const RtlExpr& fu : blk[mid].call_fusage) {
+                      if (fu.op == RtlOp::kClobber && !fu.children.empty()) {
+                        check_write(fu.children[0]);
+                      }
+                    }
+                  }
                 }
               }
             }

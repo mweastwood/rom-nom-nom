@@ -13753,6 +13753,70 @@ TEST_F(InvertAlterRegTest, PropagatedPunNSetsAndInheritedFprOutputReloadCallFusa
   }
 }
 
+TEST_F(InvertAlterRegTest, FoldReloadScratchesStep2WrappedDestClobberBelow64PositiveAndNegative) {
+  // Mirrors `reload1.c:5186-5258`: Step 2 of `FoldReloadScratchesInSimBlock`
+  // must reject folding a demoted input reload `(set (reg:SF 32 $f0) (reg:SF 4 a0))`
+  // across an intervening `< 64` wrapped-dest write `(set (subreg:QI (reg:SI 4 a0) 0) ...)`
+  // (or `strict_low_part` / `zero_extract`), while still folding when the
+  // intervening wrapped-dest write targets an unrelated hard register (`5 a1`).
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  auto build_cfg = [](bool clobber_a0_subreg) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31, 44, 46};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 32 $f0) (reg:SF 4 a0))",
+                "(set (reg:SF 34 $f2) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                clobber_a0_subreg
+                    ? "(set (strict_low_part (subreg:QI (reg:SI 4 a0) 0)) (const_int 1))"
+                    : "(set (strict_low_part (subreg:QI (reg:SI 5 a1) 0)) (const_int 1))",
+                "(set (reg:SF 36 $f4) (neg:SF (reg:SF 32 $f0)))",
+                "(set (mem:SF (symbol_ref:SI (\"sink_f4\"))) (reg:SF 36 $f4)) "
+                "(expr_list:REG_DEAD (reg:SF 36 $f4) (nil))",
+                "(set (mem:SF (symbol_ref:SI (\"sink_f2\"))) (reg:SF 34 $f2)) "
+                "(expr_list:REG_DEAD (reg:SF 34 $f2) (nil))",
+                "(set (mem:SI (symbol_ref:SI (\"sink_a0\"))) (reg:SI 4 a0)) "
+                "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                "(set (mem:SI (symbol_ref:SI (\"sink_a1\"))) (reg:SI 5 a1)) "
+                "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SF 46 $f14) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+    return cfg;
+  };
+
+  // Positive: intervening `strict_low_part`/`subreg` writes `$5 a1` (`!= 4 a0`),
+  // so Step 2 folds `$f0` into insn 3 and frees `$f0` across `$f2` (insn 1),
+  // causing `local_alloc` to prefer `$f0` and demote `$f2` to raw hard reg `34`.
+  const RtlControlFlowGraph pos =
+      InvertAlterReg(build_cfg(/*clobber_a0_subreg=*/false), o2_mips1, 72);
+  auto pos_f2 = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[1]);
+  ASSERT_TRUE(pos_f2.ok());
+  EXPECT_TRUE(pos_f2->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+  EXPECT_EQ(pos_f2->pattern.SetDest().RegNo(), 34) << pos.FormatSummary();
+
+  // Negative: intervening `strict_low_part`/`subreg` writes `$4 a0` (`< 64`),
+  // clobbering `src_hard_regs` (`{4}`), so Step 2 MUST refuse to fold `$f0`;
+  // `$f0` stays live across insn 1 and `$f2` stays a pseudo (`reg_renumber == 34`).
+  const RtlControlFlowGraph neg =
+      InvertAlterReg(build_cfg(/*clobber_a0_subreg=*/true), o2_mips1, 72);
+  auto neg_f2 = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[1]);
+  ASSERT_TRUE(neg_f2.ok());
+  ASSERT_TRUE(neg_f2->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+  EXPECT_EQ(neg.sideband.reg_renumber.at(neg_f2->pattern.SetDest().RegNo()), 34)
+      << neg.FormatSummary();
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertAlterRegCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

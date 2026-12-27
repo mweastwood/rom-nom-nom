@@ -12132,6 +12132,77 @@ TEST_F(InvertReloadTest, ReconstructsAlteredSiSfGprSubregAcrossMfc1Mtc1ParallelF
   }
 }
 
+TEST_F(InvertReloadTest, FoldFprInputConstraintReloadStopsCrossBlockScanAfterOverwrite) {
+  // Mirrors `reload1.c:3965-3981, 5186-5258`: when a multi-block FPR scratch
+  // pseudo `r73` (`reg_renumber[73] == 34 $f2`, `def_count == 1`, `use_count == 2`
+  // across `B0 -> B1`) is overwritten on its B0 consumer (`overwritten_by_op == true`
+  // with `pseudo_reads_covered == 1 < 2 == local_pseudo_uses`),
+  // `FoldFprInputConstraintReloadsInBlock` MUST NOT fall through to
+  // `ScanCrossBlockFprInputConsumers` past the overwrite.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  auto build_cfg = [](bool overwrite_f2_in_b0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31, 44};
+    cfg.sideband.basic_block_live_at_start[1] = {16, 29, 31, 34, 44};
+    cfg.sideband.reg_renumber = {{72, 16}, {73, 34}};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 3}};
+    cfg.sideband.max_regno = 74;
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SF 72) (mem:SF (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (reg:SF 73) (reg:SF 72))");
+    b0.AddPatternOnly(overwrite_f2_in_b0
+                          ? "(set (reg:SF 34 $f2) (plus:SF (reg:SF 73) (reg:SF 44 $f12)))"
+                          : "(set (reg:SF 36 $f4) (plus:SF (reg:SF 73) (reg:SF 44 $f12)))");
+    b0.AddPatternOnly(overwrite_f2_in_b0
+                          ? "(set (mem:SF (symbol_ref:SI (\"sink_b0\"))) (reg:SF 34 $f2))"
+                          : "(set (mem:SF (symbol_ref:SI (\"sink_b0\"))) (reg:SF 36 $f4))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.AddPatternOnly(
+        "(set (reg/i:SF 32 $f0) (mult:SF (reg:SF 73) (reg:SF 44 $f12))) "
+        "(expr_list:REG_DEAD (reg:SF 73) (expr_list:REG_DEAD (reg:SF 44 $f12) (nil)))");
+    b1.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  auto has_r73_reload_def = [](const RtlControlFlowGraph& cfg) {
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      const auto pn = ParsePatternAndNotes(insn);
+      if (pn.ok() && pn->pattern.IsSet() && pn->pattern.SetDest().IsPseudoReg() &&
+          pn->pattern.SetDest().RegNo() == 73) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Positive: B0 consumer writes `$f4` (`!= $f2`), so cross-block fallthrough
+  // scan legitimately covers B1's consumer and folds the `(set r73 r72)` reload.
+  const auto pos = InvertReload(build_cfg(/*overwrite_f2_in_b0=*/false), o2_prof);
+  ASSERT_TRUE(pos.ok()) << pos.status();
+  EXPECT_FALSE(has_r73_reload_def(*pos)) << pos->FormatSummary();
+
+  // Negative: B0 consumer overwrites `$f2` (`34`, same hard reg as `r73`), so
+  // cross-block scan MUST NOT continue into B1 past the overwrite and the
+  // `(set r73 r72)` reload MUST remain unfolded.
+  const auto neg = InvertReload(build_cfg(/*overwrite_f2_in_b0=*/true), o2_prof);
+  ASSERT_TRUE(neg.ok()) << neg.status();
+  EXPECT_TRUE(has_r73_reload_def(*neg)) << neg->FormatSummary();
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertReloadCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

@@ -5092,7 +5092,7 @@ TEST(SchedModelTest, SchedNoteSetAndDeadOrSetUseWordSizeNotByteSize) {
   const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
 
   // Positive: `(set (subreg:QI (reg:SI 72) 0) ...)` kills `r72` at insn 1, so
-  // `r72` is NOT live across insn 0 (`reg_live_length[72] == 1`).
+  // `r72` is NOT live across insn 0 (`reg_live_length[72] == 2`).
   int pos_live_length = -1;
   {
     RtlControlFlowGraph cfg;
@@ -5147,6 +5147,48 @@ TEST(SchedModelTest, SchedNoteSetAndDeadOrSetUseWordSizeNotByteSize) {
     ASSERT_TRUE(out.sideband.reg_live_length.contains(72));
     EXPECT_EQ(out.sideband.reg_live_length.at(72), 3);
   }
+}
+
+TEST(SchedModelTest, EntryLivePseudoInBlock0PreservesCallsCrossedUnderSched1) {
+  // Mirrors `flow.c:1200-1204` + `sched.c:4962-4964`: a pseudo live at entry of
+  // basic block 0 gets `reg_basic_block[r] = REG_BLOCK_GLOBAL`, so `sched1`
+  // must NOT zero its positive `reg_n_calls_crossed` when `sched_reg_n_calls_crossed`
+  // is 0; by contrast, a block-0-defined pseudo (`reg_basic_block[r] == 0`)
+  // MUST have its `reg_n_calls_crossed` cleared to 0 when it crosses no call.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCombine;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 72};
+  cfg.sideband.reg_n_sets = {{73, 1}};
+  cfg.sideband.reg_n_refs = {{72, 1}, {73, 2}};
+  cfg.sideband.reg_live_length = {{72, 2}, {73, 2}};
+  cfg.sideband.reg_n_calls_crossed = {{72, 1}, {73, 1}};
+  cfg.sideband.max_regno = 74;
+
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+  b0.AddPatternOnly(
+      "(set (reg:SI 4 a0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+  b0.AddPatternOnly(
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Callee\"))) (const_int 16))) "
+      "(clobber (reg:SI 31 ra)) ] )");
+  b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  b0.SyncRtlInsnsFromInstructions();
+  b0.rtl_insns[2].has_explicit_call_fusage = true;
+  b0.rtl_insns[2].call_fusage = {RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4))};
+  cfg.rpo_blocks = {b0};
+
+  const RtlControlFlowGraph out = RunScheduleInsns(cfg, o2_mips1, Phase::kSched1);
+  // Positive: entry-live pseudo 72 (`REG_BLOCK_GLOBAL`) preserves `reg_n_calls_crossed == 1`.
+  ASSERT_TRUE(out.sideband.reg_n_calls_crossed.contains(72));
+  EXPECT_EQ(out.sideband.reg_n_calls_crossed.at(72), 1);
+  // Negative: block-0-local pseudo 73 (`reg_basic_block == 0`) is cleared to 0.
+  const int cc73 =
+      out.sideband.reg_n_calls_crossed.contains(73) ? out.sideband.reg_n_calls_crossed.at(73) : 0;
+  EXPECT_EQ(cc73, 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
