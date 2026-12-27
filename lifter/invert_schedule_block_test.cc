@@ -14263,15 +14263,18 @@ TEST_F(InvertScheduleBlockTest,
 TEST_F(InvertScheduleBlockTest,
        ReuniteSplitInputReloadSiblingSpanAndFprBarrierSkipPositiveAndNegative) {
   // Mirrors `reload1.c:6475-6486` (`emit_reload_insns` sibling input-reload
-  // contiguity) and `local-alloc.c:2158-2182` + `reload1.c:4757-4768` (un-noted
-  // stack-slot reload-load skipped by `RestoreMissingLowerHardRegBarriers`):
-  // - Positive (Sibling span hoist): when a 2-input-reload consumer has reload1
-  //   split earlier and reload2 immediately preceding `cons`, hoisting
-  //   `[sibling_lo, cons + 1)` reunites BOTH reloads immediately before `cons`
-  //   while preserving exact `kSched2` replay.
-  // - Negative (Un-noted reload-load skipped as barrier target): an un-noted
-  //   spill load into `$f8` is NOT treated as a `local-alloc` pseudo needing
-  //   artificial `$f0..$f6` lower-FP barriers.
+  // contiguity) and `sched.c:2385-2429` (`FixInvertedRegDeadAndB0ArgsPureSched2`
+  // direct `pref` ordering):
+  // - Positive (Sibling span hoist): when `sched2` splits a 2-input-reload
+  //   consumer by moving a `mult` overwriting `$a0` (`mid`, which has a
+  //   register anti-dependence from cross-bank `mtc1` `ld0` reading `$a0`)
+  //   between `ld0` and `ld1`/`add`, `try_sink_input_reload` is blocked by
+  //   `ld0 -> mid` so `try_hoist_span(sibling_lo, cons + 1)` hoists `[ld1, add]`
+  //   ahead of `mid` immediately after `ld0` while preserving exact `kSched2`
+  //   replay.
+  // - Positive & Negative (`FixInvertedRegDeadAndB0ArgsPureSched2` direct
+  //   `pref`): a displaced block-0 entry arg copy `s4 = a1` hoists ahead of an
+  //   independent load (Positive), and stays after when dependent (Negative).
   const CompilationProfile o2_mips1{.optimize_level = 2,
                                     .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
   auto find_pos = [](const RtlBasicBlock& blk, std::string_view needle) -> size_t {
@@ -14281,51 +14284,83 @@ TEST_F(InvertScheduleBlockTest,
     return blk.instructions.size();
   };
 
-  // Positive: split 2-input-reload consumer (`t0 = sp[32]`, independent op,
-  // `t1 = sp[36]`, `v0 = t0 + t1`) reunites `[t0, t1, v0]` contiguously.
+  // Positive: `sched2` interleaves a high-priority `a0 = a0 + a1; mul; mflo`
+  // chain (`mid`, anti-dependent on cross-bank `mtc1` `ld0` reading `$a0`)
+  // between `ld0` (`$f4 = $a0`) and sibling input reload `ld1` (`$f2 = $t1`) /
+  // `add` (`$f4 + $f2`). Because `ld0 -> mid` is a register anti-dependence on
+  // `$a0`, sinking `ld0` past `mid` is illegal; `ReuniteSplitInputReload` must
+  // exercise its `try_hoist_span(sibling_lo, cons + 1)` fallback to hoist
+  // `[ld1, add]` ahead of `mid`.
   {
     RtlControlFlowGraph pre;
     pre.pass = RtlPassKind::kSched2;
-    pre.sideband.frame_size_bytes = 96;
+    pre.sideband.frame_size_bytes = 64;
     pre.sideband.outgoing_args_size = 16;
     pre.sideband.frame_pointer_needed = false;
-    pre.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
-    pre.rpo_blocks.resize(1);
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+    pre.sideband.basic_block_live_at_start[1] = {4, 5, 6, 7, 9, 29, 31};
+    pre.rpo_blocks.resize(2);
     RtlBasicBlock& b0 = pre.rpo_blocks[0];
     b0.id = 0;
-    b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
-    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:SI 8 t0))");
-    b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 5 a1) (const_int 2)))");
-    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 9 t1))");
-    b0.AddPatternOnly("(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))))");
-    b0.AddPatternOnly("(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
-    b0.AddPatternOnly(
-        "(set (reg:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1))) "
-        "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))) "
-        "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (nil)))");
-    b0.AddPatternOnly(
-        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 4 a0)) "
-        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))");
-    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1)))");
-    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
-    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 5 a1) (const_int 3)))");
     b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = pre.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.AddPatternOnly("(set (reg:SF 36 $f4) (reg:SF 4 a0))");
+    b1.AddPatternOnly("(set (reg:SF 34 $f2) (reg:SF 9 t1))");
+    b1.AddPatternOnly("(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 36 $f4) (reg:SF 34 $f2)))");
+    // Anti-dependent on `ld0` via `$a0` (`4`), feeding a valid `-mips1`
+    // `mulsi3_internal` chain so `sched2` schedules
+    // `[ld0, mid, mul, mflo, ld1, add, store]`.
+    b1.AddPatternOnly(
+        "(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 7 a3))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 7 a3) "
+        "(expr_list:REG_UNUSED (reg:SI 64 hi) (expr_list:REG_UNUSED (reg:SI 66 accum) (nil)))))");
+    b1.AddPatternOnly(
+        "(set (reg:SI 8 t0) (reg:SI 65 lo)) (expr_list:REG_DEAD (reg:SI 65 lo) (nil))");
+    b1.AddPatternOnly(
+        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 8 t0)) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))");
+    b1.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
 
     const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
         gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_mips1.c_flags);
+    // Explicitly verify `fwd.post_state` splits `ld0` from `ld1`/`add` with
+    // `mid` (`a0 = a0 + a1`) interleaved in between.
+    const size_t post_ld0 = find_pos(fwd.post_state.rpo_blocks[1], "(reg:SF 36 $f4) (reg:SF 4 a0)");
+    const size_t post_mid =
+        find_pos(fwd.post_state.rpo_blocks[1], "(plus:SI (reg:SI 4 a0) (reg:SI 5 a1))");
+    const size_t post_ld1 = find_pos(fwd.post_state.rpo_blocks[1], "(reg:SF 34 $f2) (reg:SF 9 t1)");
+    const size_t post_add =
+        find_pos(fwd.post_state.rpo_blocks[1], "(plus:SF (reg:SF 36 $f4) (reg:SF 34 $f2))");
+    ASSERT_LT(post_ld0, post_mid) << fwd.post_state.FormatSummary();
+    ASSERT_LT(post_mid, post_ld1) << fwd.post_state.FormatSummary();
+    ASSERT_EQ(post_ld1 + 1, post_add) << fwd.post_state.FormatSummary();
+
     const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
     hooks_.ApplyCompilationProfile(o2_mips1);
     const gcc_harness::RightInverseResult res =
         verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
     EXPECT_TRUE(res.matches) << res.diff_detail;
-    const size_t p_ld0 = find_pos(lifted.rpo_blocks[0],
-                                  "(reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32");
-    const size_t p_ld1 = find_pos(lifted.rpo_blocks[0],
-                                  "(reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36");
-    const size_t p_add = find_pos(lifted.rpo_blocks[0], "(plus:SI (reg:SI 8 t0) (reg:SI 9 t1))");
-    ASSERT_LT(p_add, lifted.rpo_blocks[0].instructions.size());
+    const size_t p_ld0 = find_pos(lifted.rpo_blocks[1], "(reg:SF 36 $f4) (reg:SF 4 a0)");
+    const size_t p_mid = find_pos(lifted.rpo_blocks[1], "(plus:SI (reg:SI 4 a0) (reg:SI 5 a1))");
+    const size_t p_ld1 = find_pos(lifted.rpo_blocks[1], "(reg:SF 34 $f2) (reg:SF 9 t1)");
+    const size_t p_add =
+        find_pos(lifted.rpo_blocks[1], "(plus:SF (reg:SF 36 $f4) (reg:SF 34 $f2))");
+    ASSERT_LT(p_add, lifted.rpo_blocks[1].instructions.size());
+    EXPECT_EQ(p_ld0 + 1, p_ld1) << lifted.FormatSummary();
     EXPECT_EQ(p_ld1 + 1, p_add) << lifted.FormatSummary();
-    EXPECT_EQ(p_ld0 + 2, p_add) << lifted.FormatSummary();
+    EXPECT_LT(p_add, p_mid) << lifted.FormatSummary();
   }
 
   // Negative & Positive (`FixInvertedRegDeadAndB0ArgsPureSched2` direct `pref`):
@@ -14383,16 +14418,18 @@ TEST_F(InvertScheduleBlockTest,
 TEST_F(InvertScheduleBlockTest,
        RestoreMissingLowerHardRegBarriersFprAndUnNotedSpillLoadSkipPositiveAndNegative) {
   // Mirrors `local-alloc.c:2158-2182` (`find_free_reg` ascending scan),
+  // `local-alloc.c:1598-1623` (`qty_compare_1` birth-order tie break),
   // `config/mips/mips.c:3448-3453` (`mips_hard_regno_mode_ok` FP step 2 in
   // `!TARGET_FLOAT64`), and `reload1.c:4757-4768` (un-noted stack-slot reload
   // loads skipped):
-  // - Positive: when `sched2` sinks an earlier `$f0` (`hr=32`) def past a `$f2`
-  //   (`hr=34`) def (leaving `$f2` without a live `$f0` barrier),
-  //   `RestoreMissingLowerHardRegBarriersIfVerified` hoists the `$f0` def back
-  //   ahead of `$f2` while preserving exact `kSched2` replay.
-  // - Negative: when `$f2` (`hr=34`) is an un-noted stack-slot reload input
-  //   load (not a `local-alloc` pseudo), it is skipped and does NOT disturb the
-  //   post-`sched2` order of an unrelated `$f0` def.
+  // - Positive: in `fwd.post_state`, `$f2` (`hr=34`, ALU def) is born AND dies
+  //   strictly before an unrelated `$f0` (`hr=32`) def, leaving `busy[$f0] == 0`
+  //   across `$f2`'s entire lifetime; `RestoreMissingLowerHardRegBarriersIfVerified`
+  //   hoists the `$f0` def ahead of `$f2` while preserving exact `kSched2` replay.
+  // - Negative: identical `fwd.post_state` where `$f2` dies strictly before the
+  //   unrelated `$f0` def, EXCEPT `$f2` is born from an un-noted stack-slot
+  //   reload load `(set (reg:DF 34 $f2) (mem:DF [sp+32]))`: skipped as a
+  //   `reload1.c` spill reg so the unrelated `$f0` def stays AFTER `$f2`'s death.
   const CompilationProfile o2_mips1{.optimize_level = 2,
                                     .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
   auto find_pos = [](const RtlBasicBlock& blk, std::string_view needle) -> size_t {
@@ -14408,38 +14445,68 @@ TEST_F(InvertScheduleBlockTest,
     pre.sideband.frame_size_bytes = 96;
     pre.sideband.outgoing_args_size = 16;
     pre.sideband.frame_pointer_needed = false;
-    pre.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
-    pre.rpo_blocks.resize(1);
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31, 44, 46};
+    pre.sideband.basic_block_live_at_start[1] = {4, 5, 6, 29, 31, 44, 46};
+    pre.rpo_blocks.resize(2);
+    // Keep the prologue stack adjustment in `b0` so `b1` has `prologue_end == 0`.
     RtlBasicBlock& b0 = pre.rpo_blocks[0];
     b0.id = 0;
-    if (f2_is_unnoted_spill_load) {
-      b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DF 46 $f14))");
-      b0.AddPatternOnly("(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))))");
-      b0.AddPatternOnly(
-          "(set (reg:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 44 $f12))) "
-          "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))");
-      b0.AddPatternOnly(
-          "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 34 $f2))) "
-          "(expr_list:REG_DEAD (reg:DF 32 $f0) "
-          "(expr_list:REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (nil)))");
-    } else {
-      // Pre-sched2: `$f0` is born before `$f2` (justifying `local_alloc`
-      // assigning `$f2`), while `sched2` schedules the `$f2` mult ahead of `$f0`
-      // add when `$f2` has higher latency or earlier ready rank.
-      b0.AddPatternOnly("(set (reg:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))");
-      b0.AddPatternOnly(
-          "(set (reg:DF 34 $f2) (mult:DF (reg:DF 44 $f12) (reg:DF 46 $f14))) "
-          "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:DF 46 $f14) (nil)))");
-      b0.AddPatternOnly(
-          "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 34 $f2))) "
-          "(expr_list:REG_DEAD (reg:DF 32 $f0) (expr_list:REG_DEAD (reg:DF 34 $f2) (nil)))");
-    }
-    b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
-    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 7 a3) (plus:SI (reg:SI 4 a0) (const_int 1)))");
     b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = pre.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    // Unrelated low-priority `$f0` (`hr=32`) def placed BEFORE `$f2` in `pre`,
+    // so `sched2` sinks `$f0` past `$f2`'s entire high-priority `div:DF` chain
+    // (with an independent GPR `mult:SI` filling `$f2`'s latency gap).
+    b1.AddPatternOnly(
+        "(set (reg:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 44 $f12))) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))");
+    if (f2_is_unnoted_spill_load) {
+      b1.AddPatternOnly("(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))))");
+    } else {
+      b1.AddPatternOnly("(set (reg:DF 34 $f2) (plus:DF (reg:DF 46 $f14) (reg:DF 46 $f14)))");
+    }
+    // `$f2` dies here (`div:DF`, high priority) strictly BEFORE `$f0` is born
+    // in `fwd.post_state`.
+    b1.AddPatternOnly(
+        "(set (reg:DF 36 $f4) (div:DF (reg:DF 34 $f2) (reg:DF 46 $f14))) "
+        "(expr_list:REG_DEAD (reg:DF 34 $f2) (expr_list:REG_DEAD (reg:DF 46 $f14) (nil)))");
+    // Independent valid `-mips1` `mulsi3_internal` filler with higher priority
+    // than `$f0 = plus:DF` so `sched2` schedules
+    // `[f2_def, mult, f2_death (div:DF), f0_def, mflo, st, final]`.
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) "
+        "(expr_list:REG_UNUSED (reg:SI 64 hi) (expr_list:REG_UNUSED (reg:SI 66 accum) (nil)))))");
+    b1.AddPatternOnly(
+        "(set (reg:SI 8 t0) (reg:SI 65 lo)) (expr_list:REG_DEAD (reg:SI 65 lo) (nil))");
+    b1.AddPatternOnly(
+        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 8 t0)) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))");
+    b1.AddPatternOnly(
+        "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 36 $f4) (reg:DF 32 $f0))) "
+        "(expr_list:REG_DEAD (reg:DF 36 $f4) (expr_list:REG_DEAD (reg:DF 32 $f0) (nil)))");
+    b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
 
     const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
         gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_mips1.c_flags);
+    // Explicitly assert `fwd.post_state` kills `$f2` BEFORE `$f0` is born so
+    // `busy[$f0] == 0` across `$f2`'s entire lifetime.
+    const std::string_view f2_def_needle =
+        f2_is_unnoted_spill_load ? "(reg:DF 34 $f2) (mem:DF" : "(reg:DF 34 $f2) (plus:DF";
+    const size_t post_f2_def = find_pos(fwd.post_state.rpo_blocks[1], f2_def_needle);
+    const size_t post_f2_death = find_pos(fwd.post_state.rpo_blocks[1], "(div:DF (reg:DF 34 $f2)");
+    const size_t post_f0_def = find_pos(fwd.post_state.rpo_blocks[1], "(reg:DF 32 $f0) (plus:DF");
+    EXPECT_LT(post_f2_def, post_f2_death) << fwd.post_state.FormatSummary();
+    EXPECT_LT(post_f2_death, post_f0_def) << fwd.post_state.FormatSummary();
+
     const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
     hooks_.ApplyCompilationProfile(o2_mips1);
     const gcc_harness::RightInverseResult res =
@@ -14448,19 +14515,19 @@ TEST_F(InvertScheduleBlockTest,
     return lifted;
   };
 
-  // Positive: `$f0` (`plus:DF`) is restored ahead of `$f2` (`mult:DF`) so `$f2`
-  // has an active lower `$f0` barrier at birth.
+  // Positive: `$f0` (`plus:DF`) is restored ahead of `$f2` (`plus:DF`) so `$f2`
+  // has an active lower `$f0` barrier at birth and `$f0` wins birth-order tie.
   const RtlControlFlowGraph pos = run_fpr_barrier_case(/*f2_is_unnoted_spill_load=*/false);
-  EXPECT_LT(find_pos(pos.rpo_blocks[0], "(reg:DF 32 $f0) (plus:DF"),
-            find_pos(pos.rpo_blocks[0], "(reg:DF 34 $f2) (mult:DF"))
+  EXPECT_LT(find_pos(pos.rpo_blocks[1], "(reg:DF 32 $f0) (plus:DF"),
+            find_pos(pos.rpo_blocks[1], "(reg:DF 34 $f2) (plus:DF"))
       << pos.FormatSummary();
 
-  // Negative: un-noted stack-slot reload load into `$f2` keeps exact `kSched2`
-  // replay and stays paired with its spill-load position (does NOT get treated
-  // as a `local-alloc` pseudo requiring `$f0` barrier hoisting).
+  // Negative: un-noted stack-slot reload load into `$f2` is skipped by the
+  // `reload1.c:4757-4768` guard, leaving the UNRELATED `$f0` (`plus:DF`) def
+  // strictly AFTER `$f2`'s death (`div:DF`).
   const RtlControlFlowGraph neg = run_fpr_barrier_case(/*f2_is_unnoted_spill_load=*/true);
-  EXPECT_LT(find_pos(neg.rpo_blocks[0], "(reg:DF 34 $f2) (mem:DF"),
-            find_pos(neg.rpo_blocks[0], "(reg/i:DF 32 $f0) (plus:DF"))
+  EXPECT_LT(find_pos(neg.rpo_blocks[1], "(div:DF (reg:DF 34 $f2)"),
+            find_pos(neg.rpo_blocks[1], "(reg:DF 32 $f0) (plus:DF"))
       << neg.FormatSummary();
 }
 

@@ -11094,33 +11094,49 @@ void RestoreMissingLowerHardRegBarriersIfVerified(
               --next_lo_begin;
             }
           }
-          if (q.in_fp &&
-              !SplitsAdjacentReloadPairAtBoundary(cur_seq, q.birth_seq, prologue_end,
-                                                  epilogue_begin, {next_lo}, mm, stack_bounds)) {
-            // Hoisting `next_lo` ahead of `q.birth_seq` restores both the overlap
-            // barrier and `local-alloc.c:1600-1625` birth-order tie breaking.
+          const bool next_lo_unused = std::any_of(
+              cur_seq[static_cast<size_t>(next_lo)].pn.reg_notes.begin(),
+              cur_seq[static_cast<size_t>(next_lo)].pn.reg_notes.end(), [&](const RtlRegNote& rn) {
+                if (rn.kind != RtlMachineMode::kRegUnused || !rn.datum.IsHardReg()) return false;
+                const int ur = rn.datum.RegNo();
+                const int unw = std::max(1, mm.HardRegNRegs(ur, rn.datum.mode));
+                return ur < lo + q.nregs && lo < ur + unw;
+              });
+          auto try_hoist_birth = [&]() -> bool {
+            absl::btree_set<int> moved_next_lo;
+            for (int idx = next_lo_begin; idx <= next_lo; ++idx) {
+              moved_next_lo.insert(idx);
+            }
+            if (SplitsAdjacentReloadPairAtBoundary(cur_seq, q.birth_seq, prologue_end,
+                                                   epilogue_begin, moved_next_lo, mm,
+                                                   stack_bounds)) {
+              return false;
+            }
+            // Hoisting `[next_lo_begin, next_lo]` ahead of `q.birth_seq` restores
+            // both the overlap barrier and `local-alloc.c:1598-1623` birth-order
+            // tie breaking while keeping any adjacent input reload atomic.
             std::vector<int> cand_hoist_birth(static_cast<size_t>(n));
             std::iota(cand_hoist_birth.begin(), cand_hoist_birth.end(), 0);
-            std::rotate(cand_hoist_birth.begin() + q.birth_seq, cand_hoist_birth.begin() + next_lo,
+            std::rotate(cand_hoist_birth.begin() + q.birth_seq,
+                        cand_hoist_birth.begin() + next_lo_begin,
                         cand_hoist_birth.begin() + next_lo + 1);
-            if (try_order(cand_hoist_birth)) {
-              made_progress = true;
-              break;
-            }
-          }
-          std::vector<int> cand_sink(static_cast<size_t>(n));
-          std::iota(cand_sink.begin(), cand_sink.end(), 0);
-          std::rotate(cand_sink.begin() + q.death_seq, cand_sink.begin() + death_unit_end,
-                      cand_sink.begin() + next_lo + 1);
-          if (try_order(cand_sink)) {
-            made_progress = true;
-            break;
-          }
-          std::vector<int> cand_hoist(static_cast<size_t>(n));
-          std::iota(cand_hoist.begin(), cand_hoist.end(), 0);
-          std::rotate(cand_hoist.begin() + q.death_seq, cand_hoist.begin() + next_lo_begin,
-                      cand_hoist.begin() + next_lo + 1);
-          if (try_order(cand_hoist)) {
+            return try_order(cand_hoist_birth);
+          };
+          auto try_sink_death = [&]() -> bool {
+            std::vector<int> cand_sink(static_cast<size_t>(n));
+            std::iota(cand_sink.begin(), cand_sink.end(), 0);
+            std::rotate(cand_sink.begin() + q.death_seq, cand_sink.begin() + death_unit_end,
+                        cand_sink.begin() + next_lo + 1);
+            return try_order(cand_sink);
+          };
+          auto try_hoist_death = [&]() -> bool {
+            std::vector<int> cand_hoist(static_cast<size_t>(n));
+            std::iota(cand_hoist.begin(), cand_hoist.end(), 0);
+            std::rotate(cand_hoist.begin() + q.death_seq, cand_hoist.begin() + next_lo_begin,
+                        cand_hoist.begin() + next_lo + 1);
+            return try_order(cand_hoist);
+          };
+          if ((!next_lo_unused && try_hoist_birth()) || try_sink_death() || try_hoist_death()) {
             made_progress = true;
             break;
           }
@@ -11154,8 +11170,12 @@ void RestoreMissingLowerHardRegBarriersIfVerified(
               --birth_unit_begin;
             }
           }
+          absl::btree_set<int> moved_birth_unit;
+          for (int idx = birth_unit_begin; idx <= q.birth_seq; ++idx) {
+            moved_birth_unit.insert(idx);
+          }
           if (!SplitsAdjacentReloadPairAtBoundary(cur_seq, prev_dead_lo, prologue_end,
-                                                  epilogue_begin, {birth_unit_begin}, mm,
+                                                  epilogue_begin, moved_birth_unit, mm,
                                                   stack_bounds)) {
             std::vector<int> cand_hoist_q(static_cast<size_t>(n));
             std::iota(cand_hoist_q.begin(), cand_hoist_q.end(), 0);

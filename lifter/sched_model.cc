@@ -8367,7 +8367,7 @@ bool CollectConflictDrivenSched1InversionOrders(
     absl::btree_set<absl::btree_set<std::pair<int, int>>> visited;
     visited.insert({});
     for (int step = 0; step < kMaxSteps; ++step) {
-      if (s1_inversion_mode && !first_resolved.empty() &&
+      if (s1_inversion_mode && cur.resolved_first &&
           steps_since_first_resolved >= kMaxExtraMultiInvSteps) {
         break;
       }
@@ -8442,7 +8442,7 @@ bool CollectConflictDrivenSched1InversionOrders(
       }
       if (found_target || !has_best) break;
       cur = std::move(best);
-      if (s1_inversion_mode && !first_resolved.empty()) {
+      if (s1_inversion_mode && cur.resolved_first) {
         ++steps_since_first_resolved;
       }
       if (cur.score.must_viol == 0 && cur.score.dist == 0) break;

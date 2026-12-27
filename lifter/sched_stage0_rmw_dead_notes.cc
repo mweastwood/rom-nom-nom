@@ -3809,16 +3809,9 @@ void CollectStage0IntraBlockCalleeSavedBirthingChainsInBlock(
     const Stage0RmwCtx& ctx, std::vector<Stage0IntraBlockBirthingChain>* out_chains) {
   const auto& steps = ctx.blk_parsed->steps;
   const size_t ns = steps.size();
-  bool has_cfg_pred = false;
-  for (size_t pb = 0; pb < ctx.cfg.rpo_blocks.size() && !has_cfg_pred; ++pb) {
-    for (int succ : ctx.cfg.rpo_blocks[pb].successors) {
-      if (succ >= 0 && static_cast<size_t>(succ) == ctx.b) {
-        has_cfg_pred = true;
-        break;
-      }
-    }
-  }
-  const bool has_cfg_succ = !ctx.cfg.rpo_blocks[ctx.b].successors.empty();
+  const bool has_cfg_pred = !ctx.block_preds[ctx.b].empty();
+  const bool has_cfg_succ = !ctx.cfg.rpo_blocks[ctx.b].successors.empty() ||
+                            !ctx.cfg.rpo_blocks[ctx.b].addr_vec_targets.empty();
   const HardRegMask block_spill_load_regs = CollectStage0NonDummyBlockSpillLoadRegs(
       ctx.df, ctx.b, /*found_b0_sp=*/false, /*b0_sp_step=*/0, /*prologue_save_steps=*/{}, steps,
       ctx.esums, ctx.live_after_step, ctx.caller_save_offsets, ctx.proven_spill_offsets);
