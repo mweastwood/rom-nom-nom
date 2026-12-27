@@ -3334,14 +3334,21 @@ TEST_F(InvertReloadTest, EnforcesRegEquivConflictAndCrossBlockDeadAndDiOverlapAn
 }
 
 TEST_F(InvertReloadTest, CrossBankFprInputReloadInvalidatesOnPartialOverlapNarrowingWrite) {
-  // Mirrors `reload1.c:4036-4050` (`forget_old_reloads_1`): a narrowing
-  // `SFmode` write to `$f0` (reg 32) partially overlaps a live `DFmode`
-  // cross-bank input reload in `$f0:$f1` (regs 32..33) and must invalidate
-  // inheritance across that write (positive), whereas a disjoint `SFmode` write
-  // to `$f4` (reg 36) preserves `$f0:$f1` so the second `DFmode` consumer still
-  // folds back to the source GPR pair (negative/contrast).
+  // Mirrors `reload1.c:4010-4050` (`forget_old_reloads_1`): when insn `[2]`
+  // itself consumes `(reg:DF 32 $f0)` via a narrowing `SFmode` write to `$f0`
+  // (either `(reg:SF 75)` or `(subreg:SF (reg:DF 75) 0)` with `75` in `$f0`),
+  // `PatternOverwrittenFprWordMaskForInputReload` returns `mask = 0b01`:
+  // - Positive (`f1_still_live = true`): un-overwritten `$f1` (33) is still
+  //   live at `[3]`, blocking the fold and keeping `[0]` intact.
+  // - Complement (`f1_still_live = false`): `$f1` is dead after `[2]`, so `[2]`
+  //   folds to `(float_truncate:SF (reg:DF 72))` and `[0]` is deleted.
+  // - Negative/contrast A (`disjoint $f4` write): `mask = 0`, so both `[2]` and
+  //   `[3]` fold back to `(reg:DF 72)` and `[0]` is deleted.
+  // - Negative/contrast B (`subreg:SF (reg:DF 75) 0` dest overlapping `$f0`
+  //   with `$f1` still live): `UnwrapRegOrSubregOperand` yields `mask = 0b01`,
+  //   blocking the fold and keeping `[0]` intact.
   const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
-  auto make_cfg = [](bool overlap_f0) {
+  auto make_cfg = [](bool overlap_f0, bool f1_still_live, bool use_subreg_dest) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
     cfg.sideband.frame_pointer_needed = false;
@@ -3353,11 +3360,13 @@ TEST_F(InvertReloadTest, CrossBankFprInputReloadInvalidatesOnPartialOverlapNarro
         {72, 16}, {73, 34}, {74, 38}, {75, overlap_f0 ? 32 : 36}, {76, 40}};
     RtlBasicBlock b0;
     b0.id = 0;
+    const std::string narrow_dst = use_subreg_dest ? "(subreg:SF (reg:DF 75) 0)" : "(reg:SF 75)";
     b0.instructions = {
         "(set (reg:DF 32 $f0) (reg:DF 72))",
         "(set (reg:DF 74) (plus:DF (reg:DF 32 $f0) (reg:DF 73)))",
-        "(set (reg:SF 75) (float_truncate:SF (reg:DF 73)))",
-        "(set (reg:DF 76) (minus:DF (reg:DF 32 $f0) (reg:DF 74)))",
+        "(set " + narrow_dst + " (float_truncate:SF (reg:DF 32 $f0)))",
+        f1_still_live ? "(set (reg:DF 76) (minus:DF (reg:DF 32 $f0) (reg:DF 74)))"
+                      : "(set (reg:DF 76) (minus:DF (reg:DF 74) (reg:DF 73)))",
         "(set (reg/i:DF 32 $f0) (reg:DF 76))",
         "(use (reg/i:DF 32 $f0))",
     };
@@ -3366,21 +3375,48 @@ TEST_F(InvertReloadTest, CrossBankFprInputReloadInvalidatesOnPartialOverlapNarro
     return cfg;
   };
 
-  const absl::StatusOr<RtlControlFlowGraph> pos =
-      InvertReload(make_cfg(/*overlap_f0=*/true), o2_prof);
-  ASSERT_TRUE(pos.ok()) << pos.status();
-  // Because `75` (`$f0`, SFmode) partially overwrote `$f0:$f1`, the second
-  // consumer `(minus:DF (reg:DF 32 $f0) ...)` must NOT be folded into `(reg:DF 72)`.
-  EXPECT_NE(pos->FormatSummary().find("(minus:DF (reg:DF 32 $f0)"), std::string::npos)
-      << pos->FormatSummary();
+  // Positive: `$f0` overwritten by `(reg:SF 75)` while `$f1` stays live at `[3]`.
+  {
+    const absl::StatusOr<RtlControlFlowGraph> pos = InvertReload(
+        make_cfg(/*overlap_f0=*/true, /*f1_still_live=*/true, /*use_subreg_dest=*/false), o2_prof);
+    ASSERT_TRUE(pos.ok()) << pos.status();
+    const std::string s = pos->FormatSummary();
+    EXPECT_NE(s.find("(set (reg:DF 32 $f0) (reg:DF 72))"), std::string::npos) << s;
+    EXPECT_NE(s.find("(float_truncate:SF (reg:DF 32 $f0))"), std::string::npos) << s;
+    EXPECT_NE(s.find("(minus:DF (reg:DF 32 $f0)"), std::string::npos) << s;
+  }
 
-  const absl::StatusOr<RtlControlFlowGraph> neg =
-      InvertReload(make_cfg(/*overlap_f0=*/false), o2_prof);
-  ASSERT_TRUE(neg.ok()) << neg.status();
-  // With disjoint `75` (`$f4`), `$f0:$f1` survives intact so both consumers fold
-  // back to `(reg:DF 72)`.
-  EXPECT_NE(neg->FormatSummary().find("(minus:DF (reg:DF 72)"), std::string::npos)
-      << neg->FormatSummary();
+  // Complement: `$f0` overwritten by `(reg:SF 75)` and `$f1` is dead after `[2]`.
+  {
+    const absl::StatusOr<RtlControlFlowGraph> comp = InvertReload(
+        make_cfg(/*overlap_f0=*/true, /*f1_still_live=*/false, /*use_subreg_dest=*/false), o2_prof);
+    ASSERT_TRUE(comp.ok()) << comp.status();
+    const std::string s = comp->FormatSummary();
+    EXPECT_EQ(s.find("(set (reg:DF 32 $f0) (reg:DF 72))"), std::string::npos) << s;
+    EXPECT_NE(s.find("(float_truncate:SF (reg:DF 72))"), std::string::npos) << s;
+  }
+
+  // Negative/contrast A: disjoint `$f4` write preserves `$f0:$f1` across `[2]` and `[3]`.
+  {
+    const absl::StatusOr<RtlControlFlowGraph> neg_disjoint = InvertReload(
+        make_cfg(/*overlap_f0=*/false, /*f1_still_live=*/true, /*use_subreg_dest=*/false), o2_prof);
+    ASSERT_TRUE(neg_disjoint.ok()) << neg_disjoint.status();
+    const std::string s = neg_disjoint->FormatSummary();
+    EXPECT_EQ(s.find("(set (reg:DF 32 $f0) (reg:DF 72))"), std::string::npos) << s;
+    EXPECT_NE(s.find("(float_truncate:SF (reg:DF 72))"), std::string::npos) << s;
+    EXPECT_NE(s.find("(minus:DF (reg:DF 72)"), std::string::npos) << s;
+  }
+
+  // Negative/contrast B: `(subreg:SF (reg:DF 75) 0)` overlapping `$f0` with `$f1` live blocks fold.
+  {
+    const absl::StatusOr<RtlControlFlowGraph> pos_subreg = InvertReload(
+        make_cfg(/*overlap_f0=*/true, /*f1_still_live=*/true, /*use_subreg_dest=*/true), o2_prof);
+    ASSERT_TRUE(pos_subreg.ok()) << pos_subreg.status();
+    const std::string s = pos_subreg->FormatSummary();
+    EXPECT_NE(s.find("(set (reg:DF 32 $f0) (reg:DF 72))"), std::string::npos) << s;
+    EXPECT_NE(s.find("(float_truncate:SF (reg:DF 32 $f0))"), std::string::npos) << s;
+    EXPECT_NE(s.find("(minus:DF (reg:DF 32 $f0)"), std::string::npos) << s;
+  }
 }
 
 TEST_F(InvertReloadTest, AttachDisjointNarrowerLocalSpillUsesFreeGapBeforeRotating) {

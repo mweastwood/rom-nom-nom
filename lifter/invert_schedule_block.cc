@@ -1546,22 +1546,91 @@ B0PrologueGprSaves ScanB0PrologueGprSaves(
   return res;
 }
 
+// Mirrors `reload1.c:3445-3508, 3965-3971, 5641-6150` (`spill_hard_reg`,
+// `reload_as_needed`, `emit_reload_insns`): returns true iff a stack load into
+// `words` at `b_insns[k]` has a genuine intra-block non-call/non-use/non-clobber
+// reader before any redefinition or call and does not escape live into a labeled
+// successor block (which excludes global-pseudo home copies from spill slots).
+bool IsIntraBlockGprSpillWitnessLoad(const RtlControlFlowGraph& cfg, size_t src_b,
+                                     absl::Span<const ParsedBlockInsn> b_insns, size_t k,
+                                     const absl::btree_set<int>& words) {
+  bool has_reader = false;
+  bool redefined_after = false;
+  for (size_t u = k + 1; u < b_insns.size(); ++u) {
+    const RtlExpr& upat = b_insns[u].parsed.pattern;
+    if (ContainsCallInExpr(upat)) {
+      break;
+    }
+    if (upat.op != RtlOp::kUse && upat.op != RtlOp::kClobber &&
+        !SetsAreDisjoint(b_insns[u].read_regs, words)) {
+      has_reader = true;
+    }
+    if (!SetsAreDisjoint(b_insns[u].write_regs, words)) {
+      redefined_after = true;
+      break;
+    }
+  }
+  if (!has_reader) {
+    return false;
+  }
+  if (!redefined_after && src_b < cfg.rpo_blocks.size()) {
+    auto escapes_labeled_succ = [&](size_t succ) {
+      if (succ >= cfg.rpo_blocks.size() || !cfg.rpo_blocks[succ].has_label) {
+        return false;
+      }
+      const auto it = cfg.sideband.basic_block_live_at_start.find(static_cast<int>(succ));
+      if (it == cfg.sideband.basic_block_live_at_start.end()) {
+        return false;
+      }
+      return std::any_of(it->second.begin(), it->second.end(),
+                         [&](int live_r) { return words.contains(live_r); });
+    };
+    for (size_t succ : cfg.rpo_blocks[src_b].successors) {
+      if (escapes_labeled_succ(succ)) return false;
+    }
+    for (size_t succ : cfg.rpo_blocks[src_b].addr_vec_targets) {
+      if (escapes_labeled_succ(succ)) return false;
+    }
+  }
+  return true;
+}
+
 // Collects `GR_REGS` hard registers proven to act as `reload` spill registers
 // in block `b` (`reload1.c:3445-3508` `spill_hard_reg`): GPRs loaded from a
-// `proven_reload_spill_offsets` slot somewhere in `cfg`, disjoint from `b`'s
-// live boundary and `USE`-pinned registers, and referenced in `insns`.
+// `proven_reload_spill_offsets` slot as an intra-block reload witness somewhere
+// in `cfg`, disjoint from `b`'s live boundary and `USE`-pinned registers, and
+// referenced in `insns`.
 absl::btree_set<int> CollectBlockProvenGprSpillRegs(
     const RtlControlFlowGraph& cfg, size_t b, const std::vector<ParsedBlockInsn>& insns,
     const absl::btree_set<int64_t>& proven_reload_spill_offsets,
     const absl::btree_set<int>& use_pinned_regs, bool gp64, bool fp64) {
   const int expected_base = cfg.sideband.frame_pointer_needed ? kMipsFpRegno : kMipsSpRegno;
   absl::btree_map<int, absl::btree_set<int>> cfg_gpr_spill_words;
-  for (const RtlBasicBlock& blk : cfg.rpo_blocks) {
-    for (const std::string& raw : blk.instructions) {
-      auto pn = ParsePatternAndNotes(raw);
-      if (!pn.ok() || !pn->pattern.IsSet() || pn->pattern.children.size() != 2) continue;
-      const RtlExpr& dst = pn->pattern.SetDest();
-      const RtlExpr& src = pn->pattern.SetSrc();
+  for (size_t src_b = 0; src_b < cfg.rpo_blocks.size(); ++src_b) {
+    const RtlBasicBlock& blk = cfg.rpo_blocks[src_b];
+    std::vector<ParsedBlockInsn> parsed_blk;
+    absl::Span<const ParsedBlockInsn> b_span;
+    if (src_b == b) {
+      b_span = insns;
+    } else {
+      parsed_blk.reserve(blk.instructions.size());
+      bool ok = true;
+      for (const std::string& raw : blk.instructions) {
+        auto pn = ParsePatternAndNotes(raw);
+        if (!pn.ok()) {
+          ok = false;
+          break;
+        }
+        parsed_blk.push_back(BuildParsedBlockInsn(std::move(*pn), gp64, fp64));
+      }
+      if (!ok) continue;
+      b_span = parsed_blk;
+    }
+    for (size_t k = 0; k < b_span.size(); ++k) {
+      const RtlExpr& pat = b_span[k].parsed.pattern;
+      if (!pat.IsSet() || pat.children.size() != 2) continue;
+      const RtlExpr& dst = pat.SetDest();
+      const RtlExpr& src = pat.SetSrc();
       if (!dst.IsHardReg() || dst.flags.integrated) continue;
       const int r = dst.RegNo();
       const bool valid_gpr =
@@ -1572,7 +1641,11 @@ absl::btree_set<int> CollectBlockProvenGprSpillRegs(
       if (ExtractStackBaseDispMem(src, &base, &off, &sz) && base == expected_base &&
           ResolveProvenBigEndianSpillOffset(off, sz, proven_reload_spill_offsets, gp64)
               .has_value()) {
-        InsertRegSpan(r, dst.mode, gp64, fp64, &cfg_gpr_spill_words[r]);
+        absl::btree_set<int> words;
+        InsertRegSpan(r, dst.mode, gp64, fp64, &words);
+        if (IsIntraBlockGprSpillWitnessLoad(cfg, src_b, b_span, k, words)) {
+          cfg_gpr_spill_words[r].insert(words.begin(), words.end());
+        }
       }
     }
   }
@@ -1938,8 +2011,11 @@ bool IsReloadMdOutputMove(const RtlPatternAndNotes& pn, int* md_reg_out = nullpt
 }
 
 // Detects whether `64 hi` or `65 lo` is in `reload1.c`'s function-wide
-// `spill_regs[]` via reload-inserted `(set dst (reg 64/65))` moves lacking
-// `(REG_DEAD 64/65)` (`reload1.c:5641`).
+// `spill_regs[]` with non-group (`SImode`) `basic_block_needs` via
+// reload-inserted `(set dst (reg:SI 64/65))` moves lacking `(REG_DEAD 64/65)`
+// (`reload1.c:3513-3525, 5641`; `DImode` `mulsidi3` uses `group_size == 2` and
+// does not set `basic_block_needs`, so `spill_hard_reg` preserves `SImode`
+// `match_scratch` `HI`/`LO` clobbers).
 void DetectSpilledMdRegs(const RtlControlFlowGraph& cfg, size_t b,
                          absl::Span<const ParsedBlockInsn> insns, bool* has_spilled_hi,
                          bool* has_spilled_lo) {
@@ -4402,6 +4478,68 @@ bool IsValidProvenSpillInputReloadConsumer(const PostReloadBlockSchedInfo& info,
   return true;
 }
 
+// Collects GPRs (`2..25`) loaded from a proven reload spill slot inside
+// `block[body_lo..body_hi)` (`reload1.c:517-524, 5641-6130`).
+absl::btree_set<int> CollectBlockProvenGprSpillLoadRegs(
+    absl::Span<const sched_model::Insn> block, int body_lo, int body_hi, int expected_base,
+    const PostReloadFrameSlotClassification& frame_slots, bool gp64) {
+  absl::btree_set<int> regs;
+  for (int i = body_lo; i < body_hi; ++i) {
+    if (block[static_cast<size_t>(i)].kind != sched_model::Insn::Kind::kInsn) continue;
+    const RtlExpr& p = block[static_cast<size_t>(i)].pn.pattern;
+    int b_base = -1;
+    int64_t b_off = 0, b_sz = 0;
+    if (p.IsSet() && p.SetDest().IsHardReg() && !p.SetDest().flags.integrated &&
+        p.SetDest().RegNo() >= 2 && p.SetDest().RegNo() <= 25 &&
+        ExtractStackBaseDispMem(p.SetSrc(), &b_base, &b_off, &b_sz) && b_base == expected_base &&
+        !p.SetSrc().flags.in_struct && !p.SetSrc().flags.unchanging &&
+        !frame_slots.caller_save_offsets.contains(b_off) &&
+        ResolveProvenBigEndianSpillOffset(b_off, b_sz, frame_slots.proven_reload_spill_offsets,
+                                          gp64)
+            .has_value()) {
+      regs.insert(p.SetDest().RegNo());
+    }
+  }
+  return regs;
+}
+
+// Mirrors `reload1.c:517-524, 5186-5258, 5641-6130`: returns true iff an input
+// reload into `[rel_r, rel_r + nr)` consumed at `cons` either dies after `cons`
+// without `(REG_DEAD rel_r)` or is inherited by subsequent read-only consumers
+// in `(cons, body_hi)` and dies after its last consumer `last_u` with no
+// intervening call, jump, write to `rel_words`, or `(REG_DEAD rel_r)`.
+bool IsInheritedReadOnlyInputReloadChainDead(const PostReloadBlockSchedInfo& info,
+                                             absl::Span<const sched_model::Insn> block, int cons,
+                                             int body_hi, int rel_r, RtlMachineMode rel_mode,
+                                             const absl::btree_set<int>& rel_words,
+                                             const sched_model::MachineModel& mm) {
+  if (HasRegDeadCoveringSpan(block[static_cast<size_t>(cons)].pn, rel_r, rel_mode, mm)) {
+    return false;
+  }
+  if (IsHardRegSpanDeadAfter(info, block, cons, rel_r, rel_mode, mm)) {
+    return true;
+  }
+  if (!SetsAreDisjoint(info.writes[static_cast<size_t>(cons)], rel_words)) {
+    return false;
+  }
+  for (int k = cons + 1; k < body_hi; ++k) {
+    if (block[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kCall ||
+        block[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kJump ||
+        !SetsAreDisjoint(info.writes[static_cast<size_t>(k)], rel_words)) {
+      return false;
+    }
+    if (!SetsAreDisjoint(info.reads[static_cast<size_t>(k)], rel_words)) {
+      if (HasRegDeadCoveringSpan(block[static_cast<size_t>(k)].pn, rel_r, rel_mode, mm)) {
+        return false;
+      }
+      if (IsHardRegSpanDeadAfter(info, block, k, rel_r, rel_mode, mm)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 void CollectPostReloadReloadPreferences(
     absl::Span<const sched_model::Insn> block, const PostReloadBlockSchedInfo& info,
     const PostReloadFrameSlotClassification& frame_slots, const absl::btree_set<int>& hoisted_prol,
@@ -4555,23 +4693,8 @@ void CollectPostReloadReloadPreferences(
 
   // 4. Input reloads feeding a unique consumer & operand-preorder canonicalization
   //    (`reload1.c:6475-6482`).
-  absl::btree_set<int> block_proven_gpr_spills;
-  for (int i = body_lo; i < body_hi; ++i) {
-    if (block[static_cast<size_t>(i)].kind != sched_model::Insn::Kind::kInsn) continue;
-    const RtlExpr& p = block[static_cast<size_t>(i)].pn.pattern;
-    int b_base = -1;
-    int64_t b_off = 0, b_sz = 0;
-    if (p.IsSet() && p.SetDest().IsHardReg() && !p.SetDest().flags.integrated &&
-        p.SetDest().RegNo() >= 2 && p.SetDest().RegNo() <= 25 &&
-        ExtractStackBaseDispMem(p.SetSrc(), &b_base, &b_off, &b_sz) && b_base == expected_base &&
-        !p.SetSrc().flags.in_struct && !p.SetSrc().flags.unchanging &&
-        !frame_slots.caller_save_offsets.contains(b_off) &&
-        ResolveProvenBigEndianSpillOffset(b_off, b_sz, frame_slots.proven_reload_spill_offsets,
-                                          mm.Target64Bit())
-            .has_value()) {
-      block_proven_gpr_spills.insert(p.SetDest().RegNo());
-    }
-  }
+  const absl::btree_set<int> block_proven_gpr_spills = CollectBlockProvenGprSpillLoadRegs(
+      block, body_lo, body_hi, expected_base, frame_slots, mm.Target64Bit());
   struct InputReloadItem {
     int idx = -1;
     int reg = -1;
@@ -4770,7 +4893,8 @@ void CollectPostReloadReloadPreferences(
     if (is_cd_load && ((!cons_writes_rel && !dead_after) || cons_has_dead)) {
       continue;
     }
-    if (is_ci_spill_load && (!dead_after || cons_has_dead)) {
+    if (is_ci_spill_load && !IsInheritedReadOnlyInputReloadChainDead(
+                                info, block, cons, body_hi, rel_r, rel_mode, rel_words, mm)) {
       continue;
     }
     if (is_inherited_copy_reload && (cons <= inherited_copy_store_idx || !dead_after)) {
@@ -9202,6 +9326,7 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
     kCrossBankMtc1,
     kInheritedSpillCopy,
     kConstDouble,
+    kConstIntSpill,
   };
 
   std::vector<int> identity_order(static_cast<size_t>(n));
@@ -9221,6 +9346,8 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
       }
     }
   }
+  const absl::btree_set<int> block_proven_gpr_spills = CollectBlockProvenGprSpillLoadRegs(
+      cur_seq, prologue_end, epilogue_begin, expected_base, effective_slots, mm.Target64Bit());
 
   auto match_proven_input_reload = [&](int idx, int* out_reg, RtlMachineMode* out_mode,
                                        int64_t* out_wide_off, int64_t* out_sub_sz,
@@ -9295,6 +9422,17 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
       *out_wide_off = 0;
       *out_sub_sz = 0;
       *out_kind = SplitInputReloadKind::kConstDouble;
+      return true;
+    }
+    // Mirrors `reload1.c:517-524, 5641-6130`: rematerialized `const_int` input
+    // reload into a proven GPR spill register without notes.
+    if (insn.pn.reg_notes.empty() && rel_r >= 2 && rel_r <= 25 &&
+        pat.SetSrc().op == RtlOp::kConstInt && block_proven_gpr_spills.contains(rel_r)) {
+      *out_reg = rel_r;
+      *out_mode = pat.SetDest().mode;
+      *out_wide_off = 0;
+      *out_sub_sz = 0;
+      *out_kind = SplitInputReloadKind::kConstIntSpill;
       return true;
     }
     // Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
@@ -9382,10 +9520,15 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
           continue;
         }
       }
-      if (kind == SplitInputReloadKind::kIncomingArg ||
-          kind == SplitInputReloadKind::kCrossBankMtc1 ||
-          kind == SplitInputReloadKind::kInheritedSpillCopy ||
-          kind == SplitInputReloadKind::kConstDouble) {
+      if (kind == SplitInputReloadKind::kConstIntSpill) {
+        if (!IsInheritedReadOnlyInputReloadChainDead(info, cur_seq, cons, epilogue_begin, rel_r,
+                                                     rel_mode, rel_words, mm)) {
+          continue;
+        }
+      } else if (kind == SplitInputReloadKind::kIncomingArg ||
+                 kind == SplitInputReloadKind::kCrossBankMtc1 ||
+                 kind == SplitInputReloadKind::kInheritedSpillCopy ||
+                 kind == SplitInputReloadKind::kConstDouble) {
         // Mirrors `reload.c:1490-1560` + `reload1.c:5276-5356, 5641-6130`:
         // accept either a single dying consumer, an inherited read-only chain
         // ending at `last_u` without `(REG_DEAD rel_r)`, or a single

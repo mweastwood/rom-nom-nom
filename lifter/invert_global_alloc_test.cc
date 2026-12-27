@@ -6586,6 +6586,168 @@ TEST_F(InvertGlobalAllocTest,
   }
 }
 
+// Mirrors `sched.c:4915-4947`, `global.c:594-601`, and `reload1.c:3606-3712`:
+// under `-O2` (`runs_sched1 = true`), when a low-`n_refs` `FloorLog2(n_refs)`
+// cliff blocks locked-length monotone order restoration in
+// `EnforceSpillSlotReloadHardRegOrder`, uniform power-of-2 `reg_n_refs` scaling
+// (Tier-2b) resolves the spill-order inversion without mutating locked positive
+// `reg_live_length` entries; when no spill inversion exists, refs are untouched;
+// and when `len(kept) < len(spilled)` leaves no locked-length solution, Tier-3
+// live-length scaling still enforces the spill reload order.
+TEST_F(InvertGlobalAllocTest, EnforceSpillSlotReloadOrderUsesPowerOfTwoRefScaleAndPreservesTier3) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto make_three_pseudo_cfg = [&](bool with_spill_slots) {
+    RtlControlFlowGraph greg_cfg;
+    greg_cfg.pass = RtlPassKind::kGreg;
+    greg_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+    greg_cfg.sideband.basic_block_live_at_start[1] = {5, 6, 29, 31, 73, 75};
+    greg_cfg.sideband.basic_block_live_at_start[2] = {5, 6, 29, 31, 74, 75};
+
+    // B0: defines `p75` (`$17`, kept) and `p73` (`$16`, spilled), then calls.
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+
+    // B1: `p73` dies before `p74` (`$16`, spilled) is born, so `p73` and `p74`
+    // share `$16` (`uses[$16] = 2 + 2 = 4`) while both conflict with `p75`
+    // (`$17`, `uses[$17] = 3`).
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    b1.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 73)) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 8))) (reg:SI 75))");
+    b1.AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 6 a2) (const_int 3)))");
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee2\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    // B2: `p74` and `p75` die.
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 12))) (reg:SI 74)) "
+        "(expr_list:REG_DEAD (reg:SI 74) (nil))");
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 75)) (expr_list:REG_DEAD (reg:SI 75) (nil))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    greg_cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    greg_cfg.sideband.reg_renumber = {{73, 16}, {74, 16}, {75, 17}};
+    if (with_spill_slots) {
+      greg_cfg.sideband.spill_slots.push_back(
+          RtlSpillSlotInfo{.frame_offset = 16, .byte_size = 4, .recovered_pseudo_regno = 73});
+      greg_cfg.sideband.spill_slots.push_back(
+          RtlSpillSlotInfo{.frame_offset = 20, .byte_size = 4, .recovered_pseudo_regno = 74});
+    }
+    return greg_cfg;
+  };
+
+  // Negative 1 (baseline without `spill_slots`): `reg_n_refs` stays unscaled
+  // (`{73: 2, 74: 2, 75: 3}`) and natural CFG `sched_reg_live_length` is
+  // `{73: 3, 74: 3, 75: 9}` (`prio(73)=prio(74)=1*2*1000/3=666`,
+  // `prio(75)=1*3*1000/9=333`).
+  const absl::StatusOr<RtlControlFlowGraph> baseline =
+      InvertGlobalAlloc(make_three_pseudo_cfg(/*with_spill_slots=*/false), o2_prof);
+  ASSERT_TRUE(baseline.ok()) << baseline.status();
+  EXPECT_EQ(baseline->sideband.reg_n_refs.at(73), 2);
+  EXPECT_EQ(baseline->sideband.reg_n_refs.at(74), 2);
+  EXPECT_EQ(baseline->sideband.reg_n_refs.at(75), 3);
+  ASSERT_EQ(baseline->sideband.reg_live_length.at(73), 3);
+  ASSERT_EQ(baseline->sideband.reg_live_length.at(74), 3);
+  ASSERT_EQ(baseline->sideband.reg_live_length.at(75), 9);
+
+  // Positive: with `$16` spilled (`73`, `74`), bumping `75: 3->4` at
+  // `ref_scale=1` hits the `FloorLog2` cliff (`2*4*1000/9=888 > 666`), whereas
+  // Tier-2b (`ref_scale=2`) gives `prio(73)=prio(74)=2*4*1000/3=2666` vs
+  // `prio(75)=3*8*1000/9=2666` (tie broken by allocno index), enforcing
+  // `uses[$17] >= uses[$16]` while leaving every locked CFG `reg_live_length`
+  // untouched.
+  {
+    const absl::StatusOr<RtlControlFlowGraph> lreg =
+        InvertGlobalAlloc(make_three_pseudo_cfg(/*with_spill_slots=*/true), o2_prof);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(lreg->sideband.reg_live_length.at(73), baseline->sideband.reg_live_length.at(73));
+    EXPECT_EQ(lreg->sideband.reg_live_length.at(74), baseline->sideband.reg_live_length.at(74));
+    EXPECT_EQ(lreg->sideband.reg_live_length.at(75), baseline->sideband.reg_live_length.at(75));
+    EXPECT_EQ(lreg->sideband.reg_n_refs.at(73), 4);
+    EXPECT_EQ(lreg->sideband.reg_n_refs.at(74), 4);
+    EXPECT_EQ(lreg->sideband.reg_n_refs.at(75), 8);
+    EXPECT_GE(lreg->sideband.reg_n_refs.at(75),
+              lreg->sideband.reg_n_refs.at(73) + lreg->sideband.reg_n_refs.at(74));
+  }
+
+  // Negative 2 (Tier-3 fallback): when `len(kept) < len(spilled)` (`5 < 6`)
+  // and `p73` (`$16`, spilled, `refs=4`) must outrank `p75` (`$17`, kept,
+  // `refs=2`), NO locked-length `ref_scale` satisfies `uses[$17] >= uses[$16]`
+  // with `prio(73) > prio(75)`. Tier-3 live-length scaling must still succeed.
+  {
+    auto make_tier3_cfg = [&](bool with_spill_slots) {
+      RtlControlFlowGraph greg_cfg;
+      greg_cfg.pass = RtlPassKind::kGreg;
+      greg_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+      greg_cfg.sideband.basic_block_live_at_start[1] = {5, 29, 31, 73, 75};
+
+      RtlBasicBlock b0;
+      b0.id = 0;
+      b0.successors = {1};
+      b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+      b0.AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 73))");
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 8))) (reg:SI 73))");
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+      b0.SyncRtlInsnsFromInstructions();
+
+      RtlBasicBlock b1;
+      b1.id = 1;
+      b1.has_label = true;
+      b1.predecessors = {0};
+      b1.AddPatternOnly(
+          "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 16))) (reg:SI 75)) "
+          "(expr_list:REG_DEAD (reg:SI 75) (nil))");
+      b1.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73)) (expr_list:REG_DEAD (reg:SI 73) (nil))");
+      b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+      b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      b1.SyncRtlInsnsFromInstructions();
+
+      greg_cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+      greg_cfg.sideband.reg_renumber = {{73, 16}, {75, 17}};
+      if (with_spill_slots) {
+        greg_cfg.sideband.spill_slots.push_back(
+            RtlSpillSlotInfo{.frame_offset = 16, .byte_size = 4, .recovered_pseudo_regno = 73});
+      }
+      return greg_cfg;
+    };
+
+    const absl::StatusOr<RtlControlFlowGraph> base_t3 =
+        InvertGlobalAlloc(make_tier3_cfg(/*with_spill_slots=*/false), o2_prof);
+    ASSERT_TRUE(base_t3.ok()) << base_t3.status();
+    ASSERT_LT(base_t3->sideband.reg_live_length.at(75), base_t3->sideband.reg_live_length.at(73));
+
+    const absl::StatusOr<RtlControlFlowGraph> lreg =
+        InvertGlobalAlloc(make_tier3_cfg(/*with_spill_slots=*/true), o2_prof);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_GE(lreg->sideband.reg_n_refs.at(75), lreg->sideband.reg_n_refs.at(73));
+    EXPECT_GT(lreg->sideband.reg_live_length.at(75), base_t3->sideband.reg_live_length.at(75));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllCases, InvertGlobalAllocCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

@@ -154,6 +154,38 @@ int PickDeadCallerSavedGpr(const MipsHardRegSet& live_after, const MipsHardRegSe
   return -1;
 }
 
+// Mirrors `local-alloc.c:1266-1296` (`combine_regs`): returns true iff `regno`
+// appears as a register/subreg operand in `expr` outside any `MEM` address
+// subtree (MIPS has no `"p"` address-operand constraints, so `MEM` base regs
+// never trigger `combine_regs`).
+bool ExprUsesRegOutsideMem(const RtlExpr& expr, int regno) {
+  if (expr.op == RtlOp::kMem) {
+    return false;
+  }
+  if (expr.op == RtlOp::kSubreg && expr.children.size() == 1 &&
+      expr.children[0].op == RtlOp::kReg && !expr.children[0].IsArgPointerReg()) {
+    const int base = expr.children[0].RegNo();
+    const int sub_r = base + static_cast<int>(expr.int_val);
+    const int nregs =
+        std::max(1, HardRegModeSpan(sub_r, expr.mode, /*gp64=*/false, /*fp64=*/false));
+    return regno >= sub_r && regno < sub_r + nregs;
+  }
+  if (expr.op == RtlOp::kReg) {
+    if (expr.IsArgPointerReg()) {
+      return false;
+    }
+    const int base = expr.RegNo();
+    const int nregs = std::max(1, HardRegModeSpan(base, expr.mode, /*gp64=*/false, /*fp64=*/false));
+    return regno >= base && regno < base + nregs;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (ExprUsesRegOutsideMem(ch, regno)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Per `optabs.c:2485-2525` (`emit_no_conflict_block`) and `local-alloc.c:1317-1352`
 // (`combine_regs`), when a live single-word GPR `src` later feeds an overlapping
 // `extendsidi2` (`move dl, src; sra dh, src, 31` with `dh == src || dl == src`),
@@ -206,16 +238,27 @@ void MarkForwardOverlapExtendsidi2PartnerRegsForbidden(absl::Span<const RtlPatte
     if (ContainsCallInExpr(pat)) {
       ApplyCallClobbersAndUses(insns[k], /*gp64=*/false, /*fp64=*/false, &defs, &uses);
     } else {
-      // Mirrors `local-alloc.c:1211-1297, 1855-1880` (`combine_regs`): a
-      // non-earlyclobber single-set `SImode` RMW instruction `(set (reg:SI r) ...r...)`
-      // ties the dying `SImode` input on `r` to the output on `r` in the same
-      // quantity, preserving `r`'s chain into a later overlapping `extendsidi2`.
+      // Mirrors `local-alloc.c:1211-1297, 1855-1880` (`combine_regs`) and
+      // `config/mips/mips.md:1285-1308, 1335-1358` (`divmodsi4`/`udivmodsi4`):
+      // a non-earlyclobber `SImode` RMW instruction tying a dying register
+      // input (never a `MEM` base pointer) to `recog_operand[0]` (`children[0]`
+      // dest on `PARALLEL`) preserves `dst_r`'s quantity chain into a later
+      // overlapping `extendsidi2`.
       const RtlExpr* sset = nullptr;
       if (pat.IsSet()) {
         sset = &pat;
       } else if (pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet()) {
+        size_t clobber_start = 1;
+        if (pat.children.size() >= 2 && pat.children[1].IsSet()) {
+          const RtlOp op0 = pat.children[0].SetSrc().op;
+          const RtlOp op1 = pat.children[1].SetSrc().op;
+          if ((op0 == RtlOp::kDiv && op1 == RtlOp::kMod) ||
+              (op0 == RtlOp::kUdiv && op1 == RtlOp::kUmod)) {
+            clobber_start = 2;
+          }
+        }
         bool only_clobbers_rest = true;
-        for (size_t ci = 1; ci < pat.children.size(); ++ci) {
+        for (size_t ci = clobber_start; ci < pat.children.size(); ++ci) {
           if (pat.children[ci].op != RtlOp::kClobber) {
             only_clobbers_rest = false;
             break;
@@ -228,7 +271,7 @@ void MarkForwardOverlapExtendsidi2PartnerRegsForbidden(absl::Span<const RtlPatte
       int dst_r = -1;
       if (sset != nullptr && IsPlainSiGpr(sset->SetDest(), &dst_r) &&
           sset->SetSrc().op != RtlOp::kFfs && sset->SetSrc().op != RtlOp::kUnspec &&
-          still_live.Test(dst_r) && uses.Test(dst_r)) {
+          still_live.Test(dst_r) && ExprUsesRegOutsideMem(sset->SetSrc(), dst_r)) {
         defs.Clear(dst_r);
       }
     }

@@ -7746,9 +7746,10 @@ const RtlExpr* GetFprOnlyConsumerSet(const RtlExpr& pat) {
   return GetFprOnlyConsumerSet(const_cast<RtlExpr*>(&pat));
 }
 
-// Mirrors `reload1.c:4036-4050` (`forget_old_reloads_1`): returns the bitmask of
-// word offsets `w in [0, nw)` within `[fpr_hr, fpr_hr + nw)` written by `cset`
-// or clobbered by `pat`. Any non-zero mask invalidates reload inheritance past
+// Mirrors `reload1.c:4010-4050` (`forget_old_reloads_1`): returns the bitmask
+// of word offsets `w in [0, nw)` within `[fpr_hr, fpr_hr + nw)` written by
+// `cset` (unwrapping `SUBREG` destinations per `reload1.c:4020-4029`) or
+// clobbered by `pat`. Any non-zero mask invalidates reload inheritance past
 // this insn; only bits NOT in the mask can remain live from the reload.
 uint32_t PatternOverwrittenFprWordMaskForInputReload(
     const RtlExpr& pat, const RtlExpr& cset, int fpr_hr, int nw,
@@ -7761,22 +7762,19 @@ uint32_t PatternOverwrittenFprWordMaskForInputReload(
       }
     }
   };
-  if (cset.children[0].op == RtlOp::kReg && !cset.children[0].IsArgPointerReg()) {
-    const int dhr = EffectiveHardReg(cset.children[0].RegNo(), reg_renumber);
-    if (dhr >= 0) {
-      const int dnw = std::max(1, MipsHardRegNregs(dhr, cset.children[0].mode, gp64, fp64));
-      mark_range(dhr, dnw);
-    }
+  if (const std::optional<UnwrappedRegOperand> dst =
+          UnwrapRegOrSubregOperand(cset.children[0], reg_renumber, gp64, fp64);
+      dst.has_value() && dst->eff_hr >= 0) {
+    mark_range(dst->eff_hr, dst->eff_nw);
   }
   if (pat.op == RtlOp::kParallel) {
     for (size_t k = 1; k < pat.children.size(); ++k) {
       const RtlExpr& cl = pat.children[k];
-      if (cl.op == RtlOp::kClobber && !cl.children.empty() && cl.children[0].op == RtlOp::kReg &&
-          !cl.children[0].IsArgPointerReg()) {
-        const int chr = EffectiveHardReg(cl.children[0].RegNo(), reg_renumber);
-        if (chr >= 0) {
-          const int cnw = std::max(1, MipsHardRegNregs(chr, cl.children[0].mode, gp64, fp64));
-          mark_range(chr, cnw);
+      if (cl.op == RtlOp::kClobber && !cl.children.empty()) {
+        if (const std::optional<UnwrappedRegOperand> cl_info =
+                UnwrapRegOrSubregOperand(cl.children[0], reg_renumber, gp64, fp64);
+            cl_info.has_value() && cl_info->eff_hr >= 0) {
+          mark_range(cl_info->eff_hr, cl_info->eff_nw);
         }
       }
     }

@@ -4013,15 +4013,27 @@ TEST(MipsIdiomUtilsTest,
 }
 
 TEST(MipsIdiomUtilsTest, DiShift2ClobberSkipsExtendsidi2PartnerAcrossInPlaceSiRmw) {
-  // Mirrors `local-alloc.c:1211-1297, 1317-1352, 1855-1880` (`combine_regs`):
+  // Mirrors `local-alloc.c:1211-1297, 1317-1352, 1855-1880` (`combine_regs`)
+  // and `config/mips/mips.md:1285-1308, 1335-1358` (`divmodsi4`/`udivmodsi4`):
   // when `6 (a2)` is live across an unobservable `ashrdi3_internal2` (`amt >= 32`),
-  // undergoes an in-place non-earlyclobber `SImode` RMW (`6 = mult(6, 2)`), and
-  // then feeds an overlapping `extendsidi2` (`move 7, 6; sra 6, 6, 31`), `6` and
-  // `7` occupy the same widened `DImode` quantity across the shift so the shift's
-  // clobber must skip `7` and pick `8` (positive). When `6` is overwritten from
-  // an unrelated register before `extendsidi2`, the `combine_regs` chain breaks
-  // and `7` is free to be picked as the shift clobber (negative).
-  auto run_case = [](bool in_place_rmw) {
+  // undergoes an in-place non-earlyclobber `SImode` register-operand RMW
+  // (`mulsi3` or `divmodsi4` `recog_operand[0]`), and then feeds an overlapping
+  // `extendsidi2` (`move 7, 6; sra 6, 6, 31`), `6` and `7` occupy the same
+  // widened `DImode` quantity across the shift so the shift's clobber must skip
+  // `7` and pick `8` (positives). When `6` is overwritten from an unrelated
+  // register, from a `MEM` pointer load (`local-alloc.c:1266-1296` never fires
+  // on `MEM` base pointers), or only in `divmodsi4`'s second `SET` arm
+  // (`recog_operand[3]`), the `combine_regs` chain breaks and `7` is free to be
+  // picked as the shift clobber (negatives).
+  enum class MidKind {
+    kMulsi3Rmw,
+    kDivmodsi4Op0Rmw,
+    kUnrelatedOverwrite,
+    kMemPtrLoad,
+    kSignExtendMemPtrLoad,
+    kDivmodsi4Op3Only,
+  };
+  auto run_case = [](MidKind kind) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kDbr;
     RtlBasicBlock b0;
@@ -4029,13 +4041,35 @@ TEST(MipsIdiomUtilsTest, DiShift2ClobberSkipsExtendsidi2PartnerAcrossInPlaceSiRm
     b0.instructions = {
         "(set (reg:SI 3 v1) (ashiftrt:SI (reg:SI 4 a0) (const_int 3)))",
         "(set (reg:SI 2 v0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))",
-        in_place_rmw
-            ? "(parallel[ (set (reg:SI 6 a2) (mult:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
-              "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )"
-            : "(set (reg:SI 9 t1) (plus:SI (reg:SI 6 a2) (reg:SI 2 v0)))",
     };
-    if (!in_place_rmw) {
-      b0.instructions.push_back("(set (reg:SI 6 a2) (plus:SI (reg:SI 9 t1) (const_int 1)))");
+    switch (kind) {
+      case MidKind::kMulsi3Rmw:
+        b0.instructions.push_back(
+            "(parallel[ (set (reg:SI 6 a2) (mult:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )");
+        break;
+      case MidKind::kDivmodsi4Op0Rmw:
+        b0.instructions.push_back(
+            "(parallel[ (set (reg:SI 6 a2) (div:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(set (reg:SI 9 t1) (mod:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+        break;
+      case MidKind::kUnrelatedOverwrite:
+        b0.instructions.push_back("(set (reg:SI 9 t1) (plus:SI (reg:SI 6 a2) (reg:SI 2 v0)))");
+        b0.instructions.push_back("(set (reg:SI 6 a2) (plus:SI (reg:SI 9 t1) (const_int 1)))");
+        break;
+      case MidKind::kMemPtrLoad:
+        b0.instructions.push_back("(set (reg:SI 6 a2) (mem:SI (reg:SI 6 a2)))");
+        break;
+      case MidKind::kSignExtendMemPtrLoad:
+        b0.instructions.push_back("(set (reg:SI 6 a2) (sign_extend:SI (mem:HI (reg:SI 6 a2))))");
+        break;
+      case MidKind::kDivmodsi4Op3Only:
+        b0.instructions.push_back(
+            "(parallel[ (set (reg:SI 9 t1) (div:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(set (reg:SI 6 a2) (mod:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+        break;
     }
     b0.instructions.push_back("(set (reg:SI 7 a3) (reg:SI 6 a2))");
     b0.instructions.push_back("(set (reg:SI 6 a2) (ashiftrt:SI (reg:SI 7 a3) (const_int 31)))");
@@ -4056,13 +4090,18 @@ TEST(MipsIdiomUtilsTest, DiShift2ClobberSkipsExtendsidi2PartnerAcrossInPlaceSiRm
     return insns[0].ToGccPrintRtlString();
   };
 
-  const std::string pos = run_case(/*in_place_rmw=*/true);
-  EXPECT_TRUE(absl::StrContains(pos, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << pos;
-  EXPECT_TRUE(absl::StrContains(pos, "(clobber (reg:SI 8 t0))")) << pos;
+  for (MidKind pos_kind : {MidKind::kMulsi3Rmw, MidKind::kDivmodsi4Op0Rmw}) {
+    const std::string pos = run_case(pos_kind);
+    EXPECT_TRUE(absl::StrContains(pos, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << pos;
+    EXPECT_TRUE(absl::StrContains(pos, "(clobber (reg:SI 8 t0))")) << pos;
+  }
 
-  const std::string neg = run_case(/*in_place_rmw=*/false);
-  EXPECT_TRUE(absl::StrContains(neg, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << neg;
-  EXPECT_TRUE(absl::StrContains(neg, "(clobber (reg:SI 7 a3))")) << neg;
+  for (MidKind neg_kind : {MidKind::kUnrelatedOverwrite, MidKind::kMemPtrLoad,
+                           MidKind::kSignExtendMemPtrLoad, MidKind::kDivmodsi4Op3Only}) {
+    const std::string neg = run_case(neg_kind);
+    EXPECT_TRUE(absl::StrContains(neg, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << neg;
+    EXPECT_TRUE(absl::StrContains(neg, "(clobber (reg:SI 7 a3))")) << neg;
+  }
 }
 
 }  // namespace

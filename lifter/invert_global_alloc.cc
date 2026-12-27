@@ -5930,10 +5930,36 @@ void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
   };
   const absl::btree_set<int> equiv_doubled =
       CollectRegEquivDoubledPseudos(*dst_out, rctx.parsed_cache);
-  auto try_enforce = [&](bool allow_cfg_live_len_scale, bool retry_reconcile) -> bool {
+  auto try_enforce = [&](bool allow_cfg_live_len_scale, bool retry_reconcile,
+                         int ref_scale = 1) -> bool {
     dst_out->sideband.reg_n_refs = saved_refs;
     dst_out->sideband.reg_live_length = saved_lens;
-    std::array<int, kFirstPseudoRegister> cur_uses = init_uses;
+    if (ref_scale > 1) {
+      for (auto& [p, refs] : dst_out->sideband.reg_n_refs) {
+        if (p < kFirstPseudoRegister || refs <= 0) continue;
+        if (equiv_doubled.contains(p) && refs == 2) continue;
+        const auto cc_it = dst_out->sideband.reg_n_calls_crossed.find(p);
+        const int cc = (cc_it != dst_out->sideband.reg_n_calls_crossed.end()) ? cc_it->second : 0;
+        if (rctx.mips_cfg.caller_saves && cc > 0 && refs <= 4 * cc) {
+          const auto hr_it = rctx.base_greg_cfg.sideband.reg_renumber.find(p);
+          if (hr_it != rctx.base_greg_cfg.sideband.reg_renumber.end() && hr_it->second >= 0 &&
+              hr_it->second < kFirstPseudoRegister && call_used.TestBit(hr_it->second)) {
+            continue;
+          }
+        }
+        if (refs > 4096 / ref_scale) {
+          dst_out->sideband.reg_n_refs = saved_refs;
+          dst_out->sideband.reg_live_length = saved_lens;
+          return false;
+        }
+        refs *= ref_scale;
+      }
+    }
+    std::array<int, kFirstPseudoRegister> cur_uses =
+        (ref_scale > 1)
+            ? ComputeHardRegUsesFromRefs(rctx.base_greg_cfg, dst_out->sideband.reg_n_refs,
+                                         rctx.pseudo_modes, rctx.mips_cfg)
+            : init_uses;
     bool bumped_any = false;
     for (int iter = 0; iter < 8; ++iter) {
       bool iter_changed = false;
@@ -6048,9 +6074,25 @@ void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
     }
     return true;
   };
+  // Under `flag_schedule_insns` (`sched.c:4915-4947`), `sched1` unconditionally
+  // overwrites every positive CFG `reg_live_length` entry with
+  // `sched_reg_live_length`. Before falling back to live-length scaling, try
+  // uniform power-of-2 `reg_n_refs` scaling (`ref_scale in {2, 4, 8, 16}`),
+  // which shifts `FloorLog2(n_refs)` (`global.c:594-601`) uniformly (`+k`) to
+  // smooth low-`n_refs` priority cliffs while preserving `reload1.c:3606-3712`
+  // order and leaving all positive CFG `reg_live_length` entries untouched.
   if (!try_enforce(/*allow_cfg_live_len_scale=*/!rctx.mips_cfg.runs_sched1,
                    /*retry_reconcile=*/false)) {
-    if (!try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true)) {
+    bool enforced = try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true);
+    if (!enforced && rctx.mips_cfg.runs_sched1) {
+      for (int ref_scale : {2, 4, 8, 16}) {
+        if (try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true, ref_scale)) {
+          enforced = true;
+          break;
+        }
+      }
+    }
+    if (!enforced) {
       try_enforce(/*allow_cfg_live_len_scale=*/true, /*retry_reconcile=*/true);
     }
   }
