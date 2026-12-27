@@ -6993,13 +6993,13 @@ bool RewriteHardRegReadsInPattern(int hr, RtlMachineMode mode, const RtlExpr& re
   return changed;
 }
 
-// Checks whether `pat` (single `SET`, `CLOBBER`, `USE`, `PARALLEL`, or other
+// Checks whether `pat` (single `SET`, `CLOBBER`, `PARALLEL`, or other
 // pattern) reads any hard register overlapping `mask` and/or fully
 // overwrites/clobbers `mask`, without misclassifying pure register `SET_DEST`
-// or `CLOBBER` targets in `PARALLEL`s (e.g. `divmodsi4`/`udivmodsi4` or void
-// `CALL_INSN` `(parallel [(call ...) (clobber (reg 31))])`) as reads.
-// Mirrors `flow.c:1916-1927` (`mark_set_regs`) and `sched.c:2026-2041`
-// (`sched_analyze_insn`).
+// or `CLOBBER` targets in `PARALLEL`s (e.g. `divmodsi4`/`udivmodsi4`, void
+// `CALL_INSN`, or `(parallel [(asm_operands ...) (clobber (reg ...))])`) as
+// reads. Mirrors `flow.c:1916-1927` (`mark_set_regs`), `flow.c:2369-2675`
+// (`mark_used_regs`), and `sched.c:2026-2041` (`sched_analyze_insn`).
 template <typename RegRenumberMap>
 void CheckInsnHardRegReadWrite(const RtlExpr& pat, uint64_t mask,
                                const RegRenumberMap& reg_renumber, bool gp64, bool fp64,
@@ -7039,23 +7039,16 @@ void CheckInsnHardRegReadWrite(const RtlExpr& pat, uint64_t mask,
     if (st.IsSet()) {
       inspect_dest(st.SetDest());
       visit_reads(st.SetSrc());
-    } else if (st.op == RtlOp::kUse || st.op == RtlOp::kCall) {
-      visit_reads(st);
     } else if (st.op == RtlOp::kClobber && !st.children.empty()) {
       inspect_dest(st.children[0]);
+    } else {
+      visit_reads(st);
     }
   };
-  if (pat.IsSet() || pat.op == RtlOp::kClobber || pat.op == RtlOp::kUse) {
-    handle_stmt(pat);
-  } else if (pat.IsParallel() &&
-             std::all_of(pat.children.begin(), pat.children.end(), [](const RtlExpr& ch) {
-               return ch.IsSet() || ch.op == RtlOp::kClobber || ch.op == RtlOp::kUse ||
-                      ch.op == RtlOp::kCall;
-             })) {
+  if (pat.IsParallel()) {
     for (const RtlExpr& ch : pat.children) handle_stmt(ch);
   } else {
-    visit_reads(pat);
-    return;
+    handle_stmt(pat);
   }
   *writes_full_out = mask != 0 && (wmask & mask) == mask;
   if (written_mask_out != nullptr) *written_mask_out = (wmask & mask);
@@ -7121,6 +7114,19 @@ struct SpillSlotProjectionRef {
   int64_t wide_off = -1;
 };
 
+struct BlockLiveOutMasks {
+  uint64_t raw_and_exit_mask = 0;
+  absl::btree_map<int, uint64_t> pseudo_masks;
+
+  uint64_t MaskExcludingPseudo(int exclude_pseudo = -1) const {
+    uint64_t m = raw_and_exit_mask;
+    for (const auto& [p, pmask] : pseudo_masks) {
+      if (p != exclude_pseudo) m |= pmask;
+    }
+    return m;
+  }
+};
+
 // Finds the unique `SET` in a single-`SET` or multi-`SET` `PARALLEL` pattern
 // whose `SET_DEST` is register `(regno, mode, is_pseudo)`. Returns `nullptr`
 // if zero or multiple `SET`s match, or if another `SET_DEST`/`CLOBBER` in a
@@ -7176,7 +7182,7 @@ void ProjectReloadSpillSlotsInSimBlock(
     const RtlControlFlowGraph& out, int spill_base,
     const absl::btree_map<int64_t, SpillSlotProjectionRef>& spill_slot_by_offset,
     const absl::btree_map<int, int>& pseudo_mention_count,
-    const std::vector<uint64_t>* block_scratch_masks, bool gp64, bool fp64,
+    const std::vector<uint64_t>* block_scratch_masks, uint64_t live_out_mask, bool gp64, bool fp64,
     std::vector<RtlPatternAndNotes>* blk_ptr) {
   if (spill_slot_by_offset.empty()) {
     return;
@@ -7513,8 +7519,8 @@ void ProjectReloadSpillSlotsInSimBlock(
     }
     bool can_fold = true;
     std::vector<size_t> inherited_reads;
-    if (HardRegUsedLaterBeforeDef(blk, k + 1, scr_hr, smode, out.sideband.reg_renumber, gp64,
-                                  fp64)) {
+    if (HardRegUsedLaterBeforeDef(blk, k + 1, scr_hr, smode, out.sideband.reg_renumber, gp64, fp64,
+                                  live_out_mask)) {
       bool killed_in_block = false;
       bool all_reads_marked_scratch = true;
       for (size_t u = k + 1; u < m; ++u) {
@@ -7524,7 +7530,8 @@ void ProjectReloadSpillSlotsInSimBlock(
         }
         if (up.op == RtlOp::kUse || up.op == RtlOp::kSequence ||
             (up.IsSet() && up.SetDest().op == RtlOp::kPc)) {
-          if (!inherited_reads.empty() && all_reads_marked_scratch) {
+          if (!inherited_reads.empty() && all_reads_marked_scratch &&
+              (scr_mask & live_out_mask) == 0) {
             killed_in_block = true;
           } else {
             can_fold = false;
@@ -7563,7 +7570,8 @@ void ProjectReloadSpillSlotsInSimBlock(
           break;
         }
       }
-      if (can_fold && !killed_in_block && !inherited_reads.empty() && all_reads_marked_scratch) {
+      if (can_fold && !killed_in_block && !inherited_reads.empty() && all_reads_marked_scratch &&
+          (scr_mask & live_out_mask) == 0) {
         killed_in_block = true;
       }
       if (!killed_in_block) {
@@ -7610,7 +7618,7 @@ void ProjectReloadSpillSlotsInSimBlock(
 // 4174-4205`).
 void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
                                    const std::vector<uint64_t>* block_scratch_masks,
-                                   uint64_t live_out_mask, bool gp64, bool fp64,
+                                   const BlockLiveOutMasks& live_out, bool gp64, bool fp64,
                                    std::vector<RtlPatternAndNotes>* blk_ptr) {
   auto& blk = *blk_ptr;
   const size_t m = blk.size();
@@ -7742,7 +7750,8 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
     }
     for (const auto& [k, hr_mode] : folded_def_insns) {
       if (!HardRegUsedLaterBeforeDef(blk, k + 1, hr_mode.first, hr_mode.second,
-                                     out.sideband.reg_renumber, gp64, fp64, live_out_mask)) {
+                                     out.sideband.reg_renumber, gp64, fp64,
+                                     live_out.MaskExcludingPseudo())) {
         blk[k] = make_deleted();
       }
     }
@@ -7763,7 +7772,7 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
     const int gpr = pat.SetDest().RegNo();
     if (blk[i + 1].pattern.ContainsReg(gpr) &&
         !HardRegUsedLaterBeforeDef(blk, i + 2, gpr, pat.SetDest().mode, out.sideband.reg_renumber,
-                                   gp64, fp64)) {
+                                   gp64, fp64, live_out.MaskExcludingPseudo())) {
       RewriteHardRegReadsInPattern(gpr, pat.SetDest().mode, pat.SetSrc(), &blk[i + 1].pattern);
       blk[i] = make_deleted();
     }
@@ -7897,7 +7906,7 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
             !HasRegDeadOrUnusedNoteForReg(blk[u], fpr, /*include_unused=*/true) &&
             (full_redef_at_u ||
              !HardRegUsedLaterBeforeDef(blk, u + 1, fpr, dmode, out.sideband.reg_renumber, gp64,
-                                        fp64, live_out_mask))) {
+                                        fp64, live_out.MaskExcludingPseudo()))) {
           const RtlExpr src_expr = pat.SetSrc();
           if (RewriteHardRegReadsInPattern(fpr, dmode, src_expr, &blk[u].pattern)) {
             if (inner_src->IsPseudoReg() &&
@@ -7979,8 +7988,10 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
               npat.SetDest().mode == RtlMachineMode::kDI && npat.SetSrc().IsHardReg() &&
               !npat.SetSrc().IsArgPointerReg() && npat.SetSrc().RegNo() == dst_hr &&
               npat.SetSrc().mode == RtlMachineMode::kDI &&
-              !HardRegUsedLaterBeforeDef(blk, i + 2, dst_hr, RtlMachineMode::kDI,
-                                         out.sideband.reg_renumber, gp64, fp64)) {
+              !HardRegUsedLaterBeforeDef(
+                  blk, i + 2, dst_hr, RtlMachineMode::kDI, out.sideband.reg_renumber, gp64, fp64,
+                  live_out.MaskExcludingPseudo(npat.SetDest().IsPseudoReg() ? npat.SetDest().RegNo()
+                                                                            : -1))) {
             blk[i].pattern.children[0].children[0] = npat.SetDest();
             blk[i + 1] = make_deleted();
             continue;
@@ -8002,16 +8013,10 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
     }
     const int dst_r = npat.SetDest().RegNo();
     const bool dst_is_gpr_or_pseudo = (dst_r >= kFirstPseudoRegister) || (dst_r >= 2 && dst_r < 32);
-    uint64_t step4b_live_out = live_out_mask;
-    if (npat.SetDest().IsPseudoReg()) {
-      const auto rit = out.sideband.reg_renumber.find(dst_r);
-      if (rit != out.sideband.reg_renumber.end() && rit->second == fpr) {
-        step4b_live_out &= ~HardRegSpanMask64(rit->second, npat.SetDest().mode, gp64, fp64);
-      }
-    }
     if (dst_is_gpr_or_pseudo &&
-        !HardRegUsedLaterBeforeDef(blk, i + 2, fpr, pat.SetDest().mode, out.sideband.reg_renumber,
-                                   gp64, fp64, step4b_live_out)) {
+        !HardRegUsedLaterBeforeDef(
+            blk, i + 2, fpr, pat.SetDest().mode, out.sideband.reg_renumber, gp64, fp64,
+            live_out.MaskExcludingPseudo(npat.SetDest().IsPseudoReg() ? dst_r : -1))) {
       blk[i].pattern.children[0] = npat.SetDest();
       blk[i + 1] = make_deleted();
     }
@@ -8131,7 +8136,7 @@ void ProjectPostReloadArtifactsOntoSimBlocks(
 
   for (size_t b = 0; b < sim_blocks->size(); ++b) {
     auto& blk = (*sim_blocks)[b];
-    uint64_t live_out_mask = 0;
+    BlockLiveOutMasks live_out;
     if (b < out.rpo_blocks.size()) {
       const RtlBasicBlock& rblk = out.rpo_blocks[b];
       auto add_live_in = [&](size_t target) {
@@ -8139,14 +8144,14 @@ void ProjectPostReloadArtifactsOntoSimBlocks(
         if (it == out.sideband.basic_block_live_at_start.end()) return;
         for (int r : it->second) {
           if (r >= 0 && r < 64) {
-            live_out_mask |= (uint64_t{1} << r);
+            live_out.raw_and_exit_mask |= (uint64_t{1} << r);
           } else if (r >= kFirstPseudoRegister) {
             if (const auto rit = out.sideband.reg_renumber.find(r);
                 rit != out.sideband.reg_renumber.end() && rit->second >= 0 && rit->second < 64) {
               const auto mit = pseudo_modes.find(r);
               const RtlMachineMode pmode =
                   (mit != pseudo_modes.end()) ? mit->second : RtlMachineMode::kSi;
-              live_out_mask |= HardRegSpanMask64(rit->second, pmode, gp64, fp64);
+              live_out.pseudo_masks[r] |= HardRegSpanMask64(rit->second, pmode, gp64, fp64);
             }
           }
         }
@@ -8158,7 +8163,7 @@ void ProjectPostReloadArtifactsOntoSimBlocks(
         add_live_in(target);
       }
       if (rblk.successors.empty() && rblk.addr_vec_targets.empty()) {
-        live_out_mask |= exit_live_mask;
+        live_out.raw_and_exit_mask |= exit_live_mask;
       }
     }
     // 0. Strip post-alloc `caller-save` save/restore insns (`caller-save.c`,
@@ -8178,9 +8183,10 @@ void ProjectPostReloadArtifactsOntoSimBlocks(
     const std::vector<uint64_t>* block_masks =
         (b < demoted_reload_scratch_masks.size()) ? &demoted_reload_scratch_masks[b] : nullptr;
     ProjectReloadSpillSlotsInSimBlock(out, spill_base, spill_slot_by_offset, pseudo_mention_count,
-                                      block_masks, gp64, fp64, &blk);
+                                      block_masks, live_out.MaskExcludingPseudo(), gp64, fp64,
+                                      &blk);
     // 2–4. Fold remaining non-spill input/output reload scratches.
-    FoldReloadScratchesInSimBlock(out, block_masks, live_out_mask, gp64, fp64, &blk);
+    FoldReloadScratchesInSimBlock(out, block_masks, live_out, gp64, fp64, &blk);
   }
 
   // 5. Split reused single-block reload spill slots (`reload1.c:2352-2358`):
