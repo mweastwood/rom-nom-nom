@@ -8510,12 +8510,24 @@ void CollectLocalAllocQtyInfo(const std::vector<sched_model::Insn>& seq, int pro
                                              rn.datum.RegNo() == rw.dh;
                                     });
       if (rw.dh >= 0) {
+        // Mirrors `local-alloc.c:1773-1774` (`combine_regs`: cannot combine into
+        // `sreg` when `reg_qty[sreg] == -1`, e.g., non-local/spilled output) and
+        // `reload1.c:6489-6493` (`emit_reload_insns` output reload spill store).
+        bool is_spilled_output = false;
+        if (sidx + 1 < epilogue_begin &&
+            sched_model::IsAdjacentReloadContiguityPair(insn, seq[static_cast<size_t>(sidx + 1)],
+                                                        mm, stack_bounds)) {
+          const auto next_slot = sched_model::detail::TryParsePlainStackSlotMove(
+              seq[static_cast<size_t>(sidx + 1)], stack_bounds.frame_pointer_needed);
+          is_spilled_output = next_slot.has_value() && next_slot->is_store;
+        }
         const int cur_q = active[static_cast<size_t>(rw.dh)];
         const bool continues_cur_q =
             !rw.dc && cur_q >= 0 && qtys[static_cast<size_t>(cur_q)].hr == rw.dh &&
             (rw.dsub || (rw.r_cnt[static_cast<size_t>(rw.dh)] > 0 &&
-                         (!kills_dh || (rw.dnr == qtys[static_cast<size_t>(cur_q)].nregs &&
-                                        IsDirectRegOperandOfSetSrc(insn.pn.pattern, rw.dh)))));
+                         (!kills_dh ||
+                          (!is_spilled_output && rw.dnr == qtys[static_cast<size_t>(cur_q)].nregs &&
+                           IsDirectRegOperandOfSetSrc(insn.pn.pattern, rw.dh)))));
         if (continues_cur_q) {
           LocalQtyEstimate& q = qtys[static_cast<size_t>(cur_q)];
           q.n_refs += 1;
@@ -8536,7 +8548,7 @@ void CollectLocalAllocQtyInfo(const std::vector<sched_model::Insn>& seq, int pro
             q.clobber_birth = rw.dc;
             q.is_di_libcall = rw.dc && has_libcall && rw.dnr == 2;
             q.in_fp = (rw.dh >= 32);
-            q.is_pseudo = is_pseudo_def(ci, sidx);
+            q.is_pseudo = is_pseudo_def(ci, sidx) && !is_spilled_output;
             if (!rw.dc && insn.pn.pattern.IsSet() && insn.pn.pattern.children.size() == 2 &&
                 insn.pn.pattern.SetSrc().IsHardReg()) {
               const int sr = insn.pn.pattern.SetSrc().RegNo();
@@ -8580,8 +8592,16 @@ void CollectLocalAllocQtyInfo(const std::vector<sched_model::Insn>& seq, int pro
       }
     }
   }
-  for (LocalQtyEstimate& q : qtys) {
-    if (q.death_ci >= 0 &&
+  for (size_t qi = 0; qi < qtys.size(); ++qi) {
+    LocalQtyEstimate& q = qtys[qi];
+    bool still_active_at_end = false;
+    for (int w = 0; w < q.nregs && q.hr + w < 64; ++w) {
+      if (active[static_cast<size_t>(q.hr + w)] == static_cast<int>(qi)) {
+        still_active_at_end = true;
+        break;
+      }
+    }
+    if (still_active_at_end && q.death_ci >= 0 &&
         (live_after[static_cast<size_t>(q.death_ci)] & LocalAllocRegMask64(q.hr, q.nregs)) != 0) {
       q.live_out = true;
     }
@@ -8598,7 +8618,7 @@ bool HasUntouchedLowerCallUsedReg(int hr, int nregs, bool in_fp, uint64_t block_
                                   const sched_model::MachineModel& mm) {
   const int lo_begin = in_fp ? kMipsFirstFpr : 2;
   const int lo_limit = mm.CallUsed(hr) ? hr : (in_fp ? (kMipsLastFpr + 1) : 26);
-  const int step = in_fp ? 2 : std::max(1, nregs);
+  const int step = in_fp ? (mm.TargetFloat64() ? 1 : 2) : std::max(1, nregs);
   for (int r2 = lo_begin; r2 + nregs <= lo_limit; r2 += step) {
     if (r2 >= 64) break;
     bool all_call_used = true;
@@ -9521,12 +9541,18 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
         std::rotate(cand.begin() + unit_lo, cand.begin() + i + 1, cand.begin() + cons);
         return try_candidate_order(cand, /*check_order_safety=*/true);
       };
+      auto try_hoist_span = [&](int lo, int hi) -> bool {
+        std::vector<int> cand(static_cast<size_t>(n));
+        std::iota(cand.begin(), cand.end(), 0);
+        std::rotate(cand.begin() + i + 1, cand.begin() + lo, cand.begin() + hi);
+        return try_candidate_order(cand, /*check_order_safety=*/true);
+      };
+      int cons_end = cons + 1;
       bool moved = false;
       if (cons_is_mem_store) {
         moved = try_sink_input_reload();
       }
       if (!moved && cur_seq[static_cast<size_t>(cons)].kind == sched_model::Insn::Kind::kInsn) {
-        int cons_end = cons + 1;
         if (cons_end < epilogue_begin &&
             !SetsAreDisjoint(info.writes[static_cast<size_t>(cons)], rel_words)) {
           const RtlExpr& out_p = cur_seq[static_cast<size_t>(cons_end)].pn.pattern;
@@ -9551,20 +9577,28 @@ void ReuniteSplitInputReloadsIfVerified(RtlBasicBlock* out_blk, const RtlBasicBl
           }
         }
         if (cons_end > cons + 1) {
-          std::vector<int> cand(static_cast<size_t>(n));
-          std::iota(cand.begin(), cand.end(), 0);
-          std::rotate(cand.begin() + i + 1, cand.begin() + cons, cand.begin() + cons_end);
-          moved = try_candidate_order(cand, /*check_order_safety=*/true);
+          moved = try_hoist_span(cons, cons_end);
         }
         if (!moved) {
-          std::vector<int> cand(static_cast<size_t>(n));
-          std::iota(cand.begin(), cand.end(), 0);
-          std::rotate(cand.begin() + i + 1, cand.begin() + cons, cand.begin() + cons + 1);
-          moved = try_candidate_order(cand, /*check_order_safety=*/true);
+          moved = try_hoist_span(cons, cons + 1);
         }
       }
       if (!moved && !cons_is_mem_store) {
         moved = try_sink_input_reload();
+      }
+      // Mirrors `reload1.c:6475-6486` (`emit_reload_insns`): when neither
+      // hoisting `cons` alone nor sinking `i` succeeds because `cons` has
+      // contiguous sibling input reloads `[sibling_lo, cons)` immediately
+      // before it, hoist `[sibling_lo, cons_end)` together after `i` so true
+      // dependencies on sibling input reloads are preserved.
+      if (!moved && sibling_lo < cons &&
+          cur_seq[static_cast<size_t>(cons)].kind == sched_model::Insn::Kind::kInsn) {
+        if (cons_end > cons + 1) {
+          moved = try_hoist_span(sibling_lo, cons_end);
+        }
+        if (!moved) {
+          moved = try_hoist_span(sibling_lo, cons + 1);
+        }
       }
       if (moved) {
         iter_progress = true;
@@ -10635,13 +10669,63 @@ void FixInvertedRegDeadAndB0ArgsPureSched2(RtlBasicBlock* out_blk, const RtlBasi
           allow_guided_call_arg_copy_reload);
       const std::vector<int> pref =
           BuildHoistBlock0EntryArgPrefInBase(base_region, bounds, excl, displaced);
-      if (const std::optional<std::vector<int>> cand = TryInvertWithPrefInBase(
-              base_region, target_region, bounds, b, mm, facts_s2, stack_bounds, live_at_end_s2,
-              base_to_target, target_to_base, pref, reload_adjacent, /*check_safety=*/true,
-              /*require_no_inverted_reg_dead=*/base_clean, /*repair_inverted_reg_dead=*/false,
-              allow_guided_call_arg_copy_reload);
-          cand.has_value()) {
-        ApplyReorderedSchedRegion(out_blk, base_region, *cand);
+      auto try_direct_pref = [&](const std::vector<int>& cand_pref) -> bool {
+        const int n = static_cast<int>(base_region.sched_block.size());
+        if (static_cast<int>(cand_pref.size()) != n) return false;
+        std::vector<sched_model::Insn> pref_seq;
+        pref_seq.reserve(static_cast<size_t>(n));
+        for (int pos = 0; pos < n; ++pos) {
+          sched_model::Insn insn =
+              base_region.sched_block[static_cast<size_t>(cand_pref[static_cast<size_t>(pos)])];
+          insn.luid = pos;
+          pref_seq.push_back(std::move(insn));
+        }
+        const sched_model::PostReloadBodyBounds pref_bounds =
+            sched_model::FindPostReloadBodyBounds(pref_seq, b);
+        const absl::btree_set<int> pref_excl =
+            sched_model::FindInterleavedPrologueSaveBodyIndices(pref_seq, pref_bounds, b, mm);
+        sched_model::ParsedSchedRegion pref_reg = base_region;
+        pref_reg.sched_block = pref_seq;
+        if ((!base_clean || !sched_model::HasInvertedPureReaderRegDeadInBody(
+                                pref_seq, pref_bounds.prologue_end, pref_bounds.epilogue_begin, mm,
+                                allow_guided_call_arg_copy_reload)) &&
+            sched_model::PreservesSched2OrderSafety(
+                base_region.sched_block, cand_pref, bounds.prologue_end, bounds.epilogue_begin,
+                live_at_end_s2, facts_s2, mm, /*allow_pure_reader_reg_dead_transfer=*/false,
+                stack_bounds, pref_excl) &&
+            BlockReplaysSched2Target(pref_reg, target_region, facts_s2, mm, live_at_end_s2)) {
+          ApplyReorderedSchedRegion(out_blk, base_region, cand_pref);
+          return true;
+        }
+        return false;
+      };
+      if (!try_direct_pref(pref)) {
+        bool hoisted_any = false;
+        if (const std::optional<std::vector<int>> cand = TryInvertWithPrefInBase(
+                base_region, target_region, bounds, b, mm, facts_s2, stack_bounds, live_at_end_s2,
+                base_to_target, target_to_base, pref, reload_adjacent, /*check_safety=*/true,
+                /*require_no_inverted_reg_dead=*/base_clean, /*repair_inverted_reg_dead=*/false,
+                allow_guided_call_arg_copy_reload);
+            cand.has_value()) {
+          for (int rel : displaced) {
+            const int orig_idx = bounds.prologue_end + rel;
+            const auto it = std::find(cand->begin(), cand->end(), orig_idx);
+            if (it != cand->end() && (it - cand->begin()) < orig_idx) {
+              hoisted_any = true;
+              break;
+            }
+          }
+          if (hoisted_any) {
+            ApplyReorderedSchedRegion(out_blk, base_region, *cand);
+          }
+        }
+        if (!hoisted_any && displaced.size() > 1) {
+          for (int rel : displaced) {
+            const std::vector<int> single_pref =
+                BuildHoistBlock0EntryArgPrefInBase(base_region, bounds, excl, {rel});
+            if (try_direct_pref(single_pref)) break;
+          }
+        }
       }
     }
   }
@@ -10910,11 +10994,44 @@ void RestoreMissingLowerHardRegBarriersIfVerified(
       }
     }
     bool made_progress = false;
+    auto reg_span_all_call_used = [&](int base_r, int nregs) -> bool {
+      if (base_r < 0 || base_r + nregs > 64) return false;
+      for (int w = 0; w < nregs; ++w) {
+        if (!mm.CallUsed(base_r + w)) return false;
+      }
+      return true;
+    };
+    auto set_intersects_span = [](const absl::btree_set<int>& regs, int base_r, int nregs) -> bool {
+      for (int w = 0; w < nregs; ++w) {
+        if (regs.contains(base_r + w)) return true;
+      }
+      return false;
+    };
     for (const LocalQtyEstimate& q : qtys) {
-      if (!q.is_pseudo || q.crosses_call || q.live_out || q.is_di_libcall || q.nregs != 1 ||
-          q.in_fp || q.hr < 3 || q.hr > 25 || !mm.CallUsed(q.hr) || q.copy_sugg_cnt > 0 ||
-          q.birth_ci < 0 || q.death_ci <= q.birth_ci ||
+      // Mirrors `local-alloc.c:2158-2182` (`find_free_reg` ascending scan),
+      // `config/mips/mips.h:1203-1210, 1255-1258` (`CALL_USED_REGISTERS`,
+      // `HARD_REGNO_NREGS`), and `config/mips/mips.c:3448-3453`
+      // (`mips_hard_regno_mode_ok` even-FPR alignment when `!TARGET_FLOAT64`).
+      const bool valid_gpr = !q.in_fp && q.nregs == 1 && q.hr >= 3 && q.hr <= 25;
+      const bool valid_fpr =
+          q.in_fp && q.hr > kMipsFirstFpr && q.hr <= 51 &&
+          (mm.TargetFloat64() ? (q.nregs == 1)
+                              : (((q.hr & 1) == 0) && (q.nregs == 1 || q.nregs == 2)));
+      if (!q.is_pseudo || q.crosses_call || q.live_out || q.is_di_libcall ||
+          (!valid_gpr && !valid_fpr) || !reg_span_all_call_used(q.hr, q.nregs) ||
+          q.copy_sugg_cnt > 0 || q.birth_ci < 0 || q.death_ci <= q.birth_ci ||
           HasUntouchedLowerCallUsedReg(q.hr, q.nregs, q.in_fp, part_a_touched_mask, mm)) {
+        continue;
+      }
+      // Mirrors `reload1.c:4757-4768` (`choose_reload_regs`): an un-noted stack-slot
+      // load `(set hr (mem [sp/fp+off]))` is an input reload allocated from
+      // `spill_regs`, not a `local-alloc.c:find_free_reg` pseudo quantity.
+      if (const auto birth_slot = sched_model::detail::TryParsePlainStackSlotMove(
+              cur_seq[static_cast<size_t>(q.birth_seq)], stack_bounds.frame_pointer_needed);
+          birth_slot.has_value() && !birth_slot->is_store &&
+          std::none_of(cur_seq[static_cast<size_t>(q.birth_seq)].pn.reg_notes.begin(),
+                       cur_seq[static_cast<size_t>(q.birth_seq)].pn.reg_notes.end(),
+                       [](const RtlRegNote& rn) { return rn.kind == RtlMachineMode::kRegEquiv; })) {
         continue;
       }
       uint64_t busy = 0;
@@ -10928,8 +11045,13 @@ void RestoreMissingLowerHardRegBarriersIfVerified(
           busy |= LocalAllocRegMask64(o.hr, o.nregs);
         }
       }
-      for (int lo = 2; lo < q.hr; ++lo) {
-        if (!mm.CallUsed(lo) || ((busy >> lo) & uint64_t{1}) != 0) continue;
+      const int lo_begin = q.in_fp ? kMipsFirstFpr : 2;
+      const int lo_step = q.in_fp ? (mm.TargetFloat64() ? 1 : 2) : 1;
+      for (int lo = lo_begin; lo + q.nregs <= q.hr; lo += lo_step) {
+        if (!reg_span_all_call_used(lo, q.nregs) ||
+            (busy & LocalAllocRegMask64(lo, q.nregs)) != 0) {
+          continue;
+        }
         // Look for a nearby def of `lo` right after `q.death_seq`.
         int next_lo = -1;
         const int search_end = std::min(epilogue_begin, q.death_seq + 7);
@@ -10941,27 +11063,110 @@ void RestoreMissingLowerHardRegBarriersIfVerified(
           if (cur_seq[static_cast<size_t>(k)].pn.pattern.op == RtlOp::kClobber) {
             continue;
           }
-          if (insn_info[static_cast<size_t>(k)].defs.contains(lo)) {
+          if (set_intersects_span(insn_info[static_cast<size_t>(k)].defs, lo, q.nregs)) {
             next_lo = k;
             break;
           }
         }
-        if (next_lo < 0) continue;
-        std::vector<int> cand_sink(static_cast<size_t>(n));
-        std::iota(cand_sink.begin(), cand_sink.end(), 0);
-        std::rotate(cand_sink.begin() + q.death_seq, cand_sink.begin() + q.death_seq + 1,
-                    cand_sink.begin() + next_lo + 1);
-        if (try_order(cand_sink)) {
-          made_progress = true;
-          break;
+        if (next_lo >= 0) {
+          // Mirrors `reload1.c:6475-6493` (`emit_reload_insns`): keep an
+          // immediately attached input reload load or output reload spill store
+          // atomic with its host instruction when restoring the overlap barrier.
+          int death_unit_end = q.death_seq + 1;
+          if (death_unit_end < next_lo &&
+              sched_model::IsAdjacentReloadContiguityPair(
+                  cur_seq[static_cast<size_t>(q.death_seq)],
+                  cur_seq[static_cast<size_t>(death_unit_end)], mm, stack_bounds)) {
+            const auto next_slot = sched_model::detail::TryParsePlainStackSlotMove(
+                cur_seq[static_cast<size_t>(death_unit_end)], stack_bounds.frame_pointer_needed);
+            if (next_slot.has_value() && next_slot->is_store) {
+              ++death_unit_end;
+            }
+          }
+          int next_lo_begin = next_lo;
+          if (next_lo_begin > q.death_seq + 1 &&
+              sched_model::IsAdjacentReloadContiguityPair(
+                  cur_seq[static_cast<size_t>(next_lo_begin - 1)],
+                  cur_seq[static_cast<size_t>(next_lo)], mm, stack_bounds)) {
+            const auto prev_slot = sched_model::detail::TryParsePlainStackSlotMove(
+                cur_seq[static_cast<size_t>(next_lo_begin - 1)], stack_bounds.frame_pointer_needed);
+            if (prev_slot.has_value() && !prev_slot->is_store) {
+              --next_lo_begin;
+            }
+          }
+          if (q.in_fp &&
+              !SplitsAdjacentReloadPairAtBoundary(cur_seq, q.birth_seq, prologue_end,
+                                                  epilogue_begin, {next_lo}, mm, stack_bounds)) {
+            // Hoisting `next_lo` ahead of `q.birth_seq` restores both the overlap
+            // barrier and `local-alloc.c:1600-1625` birth-order tie breaking.
+            std::vector<int> cand_hoist_birth(static_cast<size_t>(n));
+            std::iota(cand_hoist_birth.begin(), cand_hoist_birth.end(), 0);
+            std::rotate(cand_hoist_birth.begin() + q.birth_seq, cand_hoist_birth.begin() + next_lo,
+                        cand_hoist_birth.begin() + next_lo + 1);
+            if (try_order(cand_hoist_birth)) {
+              made_progress = true;
+              break;
+            }
+          }
+          std::vector<int> cand_sink(static_cast<size_t>(n));
+          std::iota(cand_sink.begin(), cand_sink.end(), 0);
+          std::rotate(cand_sink.begin() + q.death_seq, cand_sink.begin() + death_unit_end,
+                      cand_sink.begin() + next_lo + 1);
+          if (try_order(cand_sink)) {
+            made_progress = true;
+            break;
+          }
+          std::vector<int> cand_hoist(static_cast<size_t>(n));
+          std::iota(cand_hoist.begin(), cand_hoist.end(), 0);
+          std::rotate(cand_hoist.begin() + q.death_seq, cand_hoist.begin() + next_lo_begin,
+                      cand_hoist.begin() + next_lo + 1);
+          if (try_order(cand_hoist)) {
+            made_progress = true;
+            break;
+          }
         }
-        std::vector<int> cand_hoist(static_cast<size_t>(n));
-        std::iota(cand_hoist.begin(), cand_hoist.end(), 0);
-        std::rotate(cand_hoist.begin() + q.death_seq, cand_hoist.begin() + next_lo,
-                    cand_hoist.begin() + next_lo + 1);
-        if (try_order(cand_hoist)) {
-          made_progress = true;
-          break;
+        // Symmetric check: look for a nearby `(REG_DEAD lo)` right before
+        // `q.birth_seq` with no intervening def/call/jump, and hoist `q.birth_seq`
+        // before `prev_dead_lo` so `q` overlaps `lo`.
+        int prev_dead_lo = -1;
+        const int search_start = std::max(prologue_end, q.birth_seq - 6);
+        for (int k = q.birth_seq - 1; k >= search_start; --k) {
+          if (cur_seq[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kCall ||
+              cur_seq[static_cast<size_t>(k)].kind == sched_model::Insn::Kind::kJump ||
+              set_intersects_span(insn_info[static_cast<size_t>(k)].defs, lo, q.nregs)) {
+            break;
+          }
+          if (set_intersects_span(insn_info[static_cast<size_t>(k)].deaths, lo, q.nregs)) {
+            prev_dead_lo = k;
+            break;
+          }
+        }
+        if (prev_dead_lo >= 0) {
+          int birth_unit_begin = q.birth_seq;
+          if (birth_unit_begin > prev_dead_lo + 1 &&
+              sched_model::IsAdjacentReloadContiguityPair(
+                  cur_seq[static_cast<size_t>(birth_unit_begin - 1)],
+                  cur_seq[static_cast<size_t>(q.birth_seq)], mm, stack_bounds)) {
+            const auto prev_slot = sched_model::detail::TryParsePlainStackSlotMove(
+                cur_seq[static_cast<size_t>(birth_unit_begin - 1)],
+                stack_bounds.frame_pointer_needed);
+            if (prev_slot.has_value() && !prev_slot->is_store) {
+              --birth_unit_begin;
+            }
+          }
+          if (!SplitsAdjacentReloadPairAtBoundary(cur_seq, prev_dead_lo, prologue_end,
+                                                  epilogue_begin, {birth_unit_begin}, mm,
+                                                  stack_bounds)) {
+            std::vector<int> cand_hoist_q(static_cast<size_t>(n));
+            std::iota(cand_hoist_q.begin(), cand_hoist_q.end(), 0);
+            std::rotate(cand_hoist_q.begin() + prev_dead_lo,
+                        cand_hoist_q.begin() + birth_unit_begin,
+                        cand_hoist_q.begin() + q.birth_seq + 1);
+            if (try_order(cand_hoist_q)) {
+              made_progress = true;
+              break;
+            }
+          }
         }
       }
       if (made_progress) break;
@@ -11937,27 +12142,50 @@ std::optional<RtlBasicBlock> TryApplyInputOrderGuidanceForBlock(
           glue_adj = true;
         }
       }
+      auto is_remat_const_double_reload = [&](int idx) -> bool {
+        return is_reload_input(idx) &&
+               canonical_reg.sched_block[static_cast<size_t>(idx)].pn.pattern.IsSet() &&
+               canonical_reg.sched_block[static_cast<size_t>(idx)].pn.pattern.SetSrc().op ==
+                   RtlOp::kConstDouble;
+      };
       bool glue_in = false;
-      if (!glue_adj && is_reload_input(hi) && !rank_by_base.contains(hi)) {
+      const bool hi_is_remat_const_double_reload = is_remat_const_double_reload(hi);
+      if (!glue_adj && is_reload_input(hi) &&
+          (!rank_by_base.contains(hi) || hi_is_remat_const_double_reload)) {
         const auto hi_info = sched_model::detail::CollectInsnRegReadDefDeaths(
             canonical_reg.sched_block[static_cast<size_t>(hi)], mm);
         const auto nx_info = sched_model::detail::CollectInsnRegReadDefDeaths(
             canonical_reg.sched_block[static_cast<size_t>(hi + 1)], mm);
-        if (IsSubregSpillMemUseInsn(canonical_reg.sched_block[static_cast<size_t>(hi)]) ||
-            !SetsAreDisjoint(hi_info.defs, nx_info.reads) ||
-            (next_unranked && is_reload_input(hi + 1))) {
+        if (!SetsAreDisjoint(hi_info.defs, nx_info.reads) ||
+            (!rank_by_base.contains(hi) &&
+             (IsSubregSpillMemUseInsn(canonical_reg.sched_block[static_cast<size_t>(hi)]) ||
+              (next_unranked && is_reload_input(hi + 1))))) {
           glue_in = true;
         }
       }
       if (!glue_adj && !glue_in) break;
       ++hi;
     }
-    int best_r = -1;
+    // Mirrors `reload1.c:566-583, 1917-1929, 6478-6486`: when a rematerialized
+    // `const_double` input reload is glued ahead of its primary consumer insn
+    // in `[lo, hi]`, rank the cluster by its non-remat consumer insn rather
+    // than the rematerialized reload's earlier pre-reload init rank.
+    int primary_best_r = -1;
+    int any_best_r = -1;
     for (int k = lo; k <= hi; ++k) {
       if (const auto it = rank_by_base.find(k); it != rank_by_base.end()) {
-        if (best_r < 0 || it->second < best_r) best_r = it->second;
+        if (any_best_r < 0 || it->second < any_best_r) any_best_r = it->second;
+        const bool is_remat_cd =
+            is_reload_input(k) &&
+            canonical_reg.sched_block[static_cast<size_t>(k)].pn.pattern.IsSet() &&
+            canonical_reg.sched_block[static_cast<size_t>(k)].pn.pattern.SetSrc().op ==
+                RtlOp::kConstDouble;
+        if (!is_remat_cd && (primary_best_r < 0 || it->second < primary_best_r)) {
+          primary_best_r = it->second;
+        }
       }
     }
+    const int best_r = (primary_best_r >= 0) ? primary_best_r : any_best_r;
     clusters.push_back(BodyCluster{
         .lo = lo,
         .hi = hi,

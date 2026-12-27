@@ -4969,6 +4969,119 @@ TEST(SchedModelTest, CollectSched1GuidanceOrdersHoistsEliminatedFrameBaseStorePo
   }
 }
 
+TEST(SchedModelTest, CollectSched1GuidanceOrdersJointMultiInversionResolutionPositiveAndNegative) {
+  // Mirrors `sched.c:2385-2433, 3144-3345` (`rank_for_schedule` /
+  // `schedule_block`): when a block contains two independent equal-priority
+  // `Phase::kSched1` LUID inversions, `CollectSched1GuidanceOrders` climbs past
+  // the first resolved inversion to emit a joint order resolving both
+  // inversions in one round (Positive), while still preserving single-inversion
+  // resolution and respecting true data dependencies when the second pair has a
+  // true dependence (Negative).
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_mips1);
+
+  auto run_case = [&](bool second_site_true_dep) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.max_regno = 120;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    // Site 1 (indices 0..5): `r80` (0) -> `r82` (2) -> store 5, and `r81` (1)
+    // -> `r83` (3) -> store 4, so `Schedule(kSched1)` sees equal-priority
+    // stores (4, 5) inverted relative to (0, 1) and emits an inversion in
+    // `[0..5]`.
+    b0.AddPatternOnly("(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg:SI 81) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 82) (plus:SI (reg:SI 80) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 80) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 83) (plus:SI (reg:SI 81) (const_int 4))) "
+        "(expr_list:REG_DEAD (reg:SI 81) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 0))) (reg:SI 83)) "
+        "(expr_list:REG_DEAD (reg:SI 83) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) (reg:SI 82)) "
+        "(expr_list:REG_DEAD (reg:SI 82) (nil))");
+    // Site 2 (indices 6..11), independent of Site 1 (uses `a3` base):
+    b0.AddPatternOnly("(set (reg:SI 90) (plus:SI (reg:SI 4 a0) (const_int 11)))");
+    if (second_site_true_dep) {
+      b0.AddPatternOnly("(set (reg:SI 91) (plus:SI (reg:SI 90) (const_int 12)))");
+    } else {
+      b0.AddPatternOnly("(set (reg:SI 91) (plus:SI (reg:SI 5 a1) (const_int 12)))");
+    }
+    b0.AddPatternOnly(
+        "(set (reg:SI 92) (plus:SI (reg:SI 90) (const_int 13))) "
+        "(expr_list:REG_DEAD (reg:SI 90) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 93) (plus:SI (reg:SI 91) (const_int 14))) "
+        "(expr_list:REG_DEAD (reg:SI 91) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 7 a3) (const_int 0))) (reg:SI 93)) "
+        "(expr_list:REG_DEAD (reg:SI 93) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 7 a3) (const_int 4))) (reg:SI 92)) "
+        "(expr_list:REG_DEAD (reg:SI 92) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const absl::btree_set<int> live_end = {29, 31};
+    ReconstructRtlLiveness(&cfg, o2_mips1);
+    const RegFacts facts = RegFacts::FromCfg(cfg, o2_mips1, Phase::kSched1);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(cfg.rpo_blocks[0], 0, Phase::kSched1);
+    const DepGraph dg = Analyze(reg.sched_block, facts, mm, Phase::kSched1);
+    const ScheduleResult base_res =
+        Schedule(reg.sched_block, dg, facts, mm, Phase::kSched1, live_end);
+    const std::vector<std::vector<int>> orders = detail::CollectSched1GuidanceOrders(
+        reg.sched_block, facts, mm, live_end, /*max_orders=*/16);
+    return std::make_pair(base_res.order, orders);
+  };
+
+  auto pos_in = [](const std::vector<int>& ord, int x) -> int {
+    const auto it = std::find(ord.begin(), ord.end(), x);
+    return (it == ord.end()) ? -1 : static_cast<int>(it - ord.begin());
+  };
+
+  // Positive: verify both Site 1 (`[0..5]`) and Site 2 (`[6..11]`) have
+  // inversions in `pos_base`, and `CollectSched1GuidanceOrders` emits a single
+  // guidance order resolving BOTH sites simultaneously.
+  const auto [pos_base, pos_orders] = run_case(/*second_site_true_dep=*/false);
+  ASSERT_FALSE(pos_orders.empty());
+  std::optional<std::pair<int, int>> site1_inv;
+  std::optional<std::pair<int, int>> site2_inv;
+  for (int i = 0; i < static_cast<int>(pos_base.size()); ++i) {
+    for (int j = i + 1; j < static_cast<int>(pos_base.size()); ++j) {
+      const int u = pos_base[static_cast<size_t>(j)];
+      const int v = pos_base[static_cast<size_t>(i)];
+      if (u < v) {
+        if (!site1_inv.has_value() && u >= 0 && v <= 5) site1_inv = {u, v};
+        if (!site2_inv.has_value() && u >= 6 && v <= 11) site2_inv = {u, v};
+      }
+    }
+  }
+  ASSERT_TRUE(site1_inv.has_value());
+  ASSERT_TRUE(site2_inv.has_value());
+  bool found_joint = false;
+  for (const std::vector<int>& ord : pos_orders) {
+    if (pos_in(ord, site1_inv->first) < pos_in(ord, site1_inv->second) &&
+        pos_in(ord, site2_inv->first) < pos_in(ord, site2_inv->second)) {
+      found_joint = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_joint);
+
+  // Negative: when Site 2 has a true data dependence `6 -> 7` (`r90 -> r91`),
+  // every returned guidance order MUST preserve `6` before `7`!
+  const auto [neg_base, neg_orders] = run_case(/*second_site_true_dep=*/true);
+  ASSERT_FALSE(neg_orders.empty());
+  for (const std::vector<int>& ord : neg_orders) {
+    EXPECT_LT(pos_in(ord, 6), pos_in(ord, 7));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

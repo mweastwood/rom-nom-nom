@@ -8279,10 +8279,8 @@ bool CollectConflictDrivenSched1InversionOrders(
     std::vector<int> mapped;
     GuidanceScore score;
     int chain_cost = 0;
-  };
-  auto climb_key = [](const EvalState& st) {
-    return std::tuple<int, int, int, int>(st.score.must_viol, st.chain_cost,
-                                          st.score.neg_first_viol_step, st.score.dist);
+    bool resolved_first = false;
+    int resolved_seed_invs = 0;
   };
   auto build_mapped = [&](const ScheduleResult& r, absl::Span<const int> in_to_orig) {
     std::vector<int> mapped(static_cast<size_t>(m));
@@ -8301,9 +8299,14 @@ bool CollectConflictDrivenSched1InversionOrders(
       base_st.res, base_st.input_to_orig, consumers_of, insn_units, m, must_precede);
   if (base_st.score.must_viol == 0 && base_st.score.dist == 0) return true;
 
+  // Mirrors `sched.c:2385-2433, 3144-3345` (`rank_for_schedule` /
+  // `schedule_block`): a block can contain multiple independent equal-priority
+  // LUID inversions in `Phase::kSched1`. Track all seed inversions reported by
+  // `CollectSched1OrderInversions` (`max_per_dir = 2`, at most 4 pairs) so the
+  // hill-climb resolves multiple independent inversions jointly in one round
+  // while retaining partial-resolution fallbacks if not all can be resolved.
   const bool s1_inversion_mode = (base_st.score.must_viol == 0);
-  int seed_inv_u = -1;
-  int seed_inv_v = -1;
+  std::vector<std::pair<int, int>> seed_invs;
   if (s1_inversion_mode) {
     std::vector<int> base_step(static_cast<size_t>(m), -1);
     for (int s = 0; s < static_cast<int>(base_st.res.trace.size()); ++s) {
@@ -8311,21 +8314,63 @@ bool CollectConflictDrivenSched1InversionOrders(
           base_st.res.trace[static_cast<size_t>(s)].chosen)])] = s;
     }
     const auto invs =
-        CollectSched1OrderInversions(base_st.res, base_st.input_to_orig, base_step, m, 1);
-    if (!invs.empty()) {
-      seed_inv_u = std::get<2>(invs[0]);
-      seed_inv_v = std::get<3>(invs[0]);
+        CollectSched1OrderInversions(base_st.res, base_st.input_to_orig, base_step, m, 2);
+    seed_invs.reserve(invs.size());
+    for (const auto& [su, sv, u, v] : invs) {
+      seed_invs.emplace_back(u, v);
     }
   }
+  auto count_resolved_seed_invs = [&](absl::Span<const int> mapped,
+                                      bool* resolved_first_out) -> int {
+    if (resolved_first_out != nullptr) *resolved_first_out = false;
+    if (!s1_inversion_mode || seed_invs.empty()) return 0;
+    std::vector<int> pos_of(static_cast<size_t>(m), -1);
+    for (int pos = 0; pos < m; ++pos) {
+      if (mapped[static_cast<size_t>(pos)] >= 0 && mapped[static_cast<size_t>(pos)] < m) {
+        pos_of[static_cast<size_t>(mapped[static_cast<size_t>(pos)])] = pos;
+      }
+    }
+    int resolved = 0;
+    for (size_t idx = 0; idx < seed_invs.size(); ++idx) {
+      const auto [u, v] = seed_invs[idx];
+      const int pu = pos_of[static_cast<size_t>(u)];
+      const int pv = pos_of[static_cast<size_t>(v)];
+      if (pu >= 0 && pv >= 0 && pu < pv) {
+        ++resolved;
+        if (idx == 0 && resolved_first_out != nullptr) *resolved_first_out = true;
+      }
+    }
+    return resolved;
+  };
+  // Climb strictly on `(must_viol, chain_cost, neg_first_viol_step, dist)`
+  // until the primary seed inversion `seed_invs[0]` (`resolved_first`) is
+  // resolved, and only prioritize joint `-resolved_seed_invs` once
+  // `resolved_first` is achieved so later independent inversions never hijack
+  // the critical-chain climb for the first inversion.
+  auto climb_key = [&](const EvalState& st) {
+    const int joint_inv_rank =
+        (s1_inversion_mode && st.resolved_first) ? -st.resolved_seed_invs : 0;
+    return std::tuple<int, int, int, int, int>(st.score.must_viol, joint_inv_rank, st.chain_cost,
+                                               st.score.neg_first_viol_step, st.score.dist);
+  };
 
   bool found_target = false;
+  std::vector<std::vector<int>> full_resolved;
+  std::vector<std::vector<int>> first_resolved;
+  std::vector<std::pair<int, std::vector<int>>> partial_resolved;
   constexpr int kMaxSteps = 16;
+  constexpr int kMaxExtraMultiInvSteps = 2;
   for (const bool include_u_demote : {false, true}) {
     if (found_target) break;
     EvalState cur = base_st;
+    int steps_since_first_resolved = 0;
     absl::btree_set<absl::btree_set<std::pair<int, int>>> visited;
     visited.insert({});
     for (int step = 0; step < kMaxSteps; ++step) {
+      if (s1_inversion_mode && !first_resolved.empty() &&
+          steps_since_first_resolved >= kMaxExtraMultiInvSteps) {
+        break;
+      }
       const std::vector<absl::btree_set<std::pair<int, int>>> promos =
           ExtractInversionPromotionSets(cur.res, cur.input_to_orig, consumers_of, insn_units, m,
                                         must_precede, include_u_demote);
@@ -8355,24 +8400,26 @@ bool CollectConflictDrivenSched1InversionOrders(
                                             hard_prev, base_rank, &flip_in);
         if (!eval.has_value()) continue;
         const GuidanceScore cand_score = ScoreGuidanceOrder(eval->first, must_precede);
-        bool resolved_seed = false;
-        if (s1_inversion_mode && cand_score.must_viol == 0 && seed_inv_u >= 0 && seed_inv_v >= 0) {
-          int pos_u = -1;
-          int pos_v = -1;
-          for (int pos = 0; pos < m; ++pos) {
-            if (eval->first[static_cast<size_t>(pos)] == seed_inv_u) pos_u = pos;
-            if (eval->first[static_cast<size_t>(pos)] == seed_inv_v) pos_v = pos;
-          }
-          resolved_seed = (pos_u >= 0 && pos_v >= 0 && pos_u < pos_v);
-        }
+        bool resolved_first = false;
+        const int cand_resolved = (s1_inversion_mode && cand_score.must_viol == 0)
+                                      ? count_resolved_seed_invs(eval->first, &resolved_first)
+                                      : 0;
+        const bool resolved_all = s1_inversion_mode && !seed_invs.empty() &&
+                                  cand_resolved == static_cast<int>(seed_invs.size());
         if (seen_orders->insert(eval->first).second) {
-          if (resolved_seed && priority_resolved_out != nullptr) {
-            priority_resolved_out->push_back(eval->first);
+          if (priority_resolved_out != nullptr) {
+            if (resolved_all) {
+              full_resolved.push_back(eval->first);
+            } else if (resolved_first) {
+              first_resolved.push_back(eval->first);
+            } else if (cand_resolved > cur.resolved_seed_invs) {
+              partial_resolved.emplace_back(cand_resolved, eval->first);
+            }
           }
           scored_out->emplace_back(cand_score, eval->first);
         }
         if (s1_inversion_mode) {
-          if (resolved_seed) found_target = true;
+          if (resolved_all) found_target = true;
         } else if (!must_precede.empty() && cand_score.must_viol == 0) {
           found_target = true;
         }
@@ -8385,6 +8432,8 @@ bool CollectConflictDrivenSched1InversionOrders(
             .mapped = std::move(eval->first),
             .score = cand_score,
             .chain_cost = cand_chain_cost,
+            .resolved_first = resolved_first,
+            .resolved_seed_invs = cand_resolved,
         };
         if (climb_key(cand) < climb_key(cur) && (!has_best || climb_key(cand) < climb_key(best))) {
           best = std::move(cand);
@@ -8393,10 +8442,32 @@ bool CollectConflictDrivenSched1InversionOrders(
       }
       if (found_target || !has_best) break;
       cur = std::move(best);
+      if (s1_inversion_mode && !first_resolved.empty()) {
+        ++steps_since_first_resolved;
+      }
       if (cur.score.must_viol == 0 && cur.score.dist == 0) break;
     }
   }
-  return found_target;
+  if (priority_resolved_out != nullptr) {
+    if (!full_resolved.empty()) {
+      priority_resolved_out->push_back(std::move(full_resolved[0]));
+    }
+    if (!first_resolved.empty()) {
+      priority_resolved_out->push_back(std::move(first_resolved[0]));
+    }
+    for (size_t i = 1; i < full_resolved.size(); ++i) {
+      priority_resolved_out->push_back(std::move(full_resolved[i]));
+    }
+    for (size_t i = 1; i < first_resolved.size(); ++i) {
+      priority_resolved_out->push_back(std::move(first_resolved[i]));
+    }
+    std::stable_sort(partial_resolved.begin(), partial_resolved.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (auto& [_, ord] : partial_resolved) {
+      priority_resolved_out->push_back(std::move(ord));
+    }
+  }
+  return found_target || !first_resolved.empty() || !partial_resolved.empty();
 }
 
 struct ScoredHoist {

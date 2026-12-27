@@ -4175,15 +4175,16 @@ absl::flat_hash_map<int64_t, RtlMachineMode> FindProvenReloadSpillSlots(
 }
 
 // Mirrors `reload1.c:517-524, 566-573, 2769-2782, 6583` (`reg_equiv_constant`
-// + `reg_last_reload_reg`): in a self-loop block with a unique preheader,
-// demote rematerialized `const_double:SF/DF` input reloads into proven
-// call-used FP spill regs so `DetectLocalResolutionGroupConflicts` sees them
-// as reload scratches rather than injecting false `qty_phys_sugg` preferences.
-void DemoteSelfLoopRematerializedConstDoubleScratches(
+// + `reg_last_reload_reg`) and `local-alloc.c:1798-1820, 2092-2093`: demote
+// single-block note-free rematerialized `const_double:SF/DF` input reloads into
+// proven call-used FP spill regs whose consumers carry no `REG_DEAD` for the
+// reload register, so `FoldReloadScratchesInSimBlock` folds them rather than
+// leaving raw hard-reg operands that inject phantom `qty_phys_sugg` preferences.
+void DemoteRematerializedConstDoubleScratches(
     bool gp64, bool fp64, const absl::flat_hash_map<int, ScratchCandStats>& stats,
     const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
     const RtlControlFlowGraph& out, absl::flat_hash_map<int, int>* demote_to_hr) {
-  absl::flat_hash_set<int> proven_fp_spill_hrs;
+  absl::btree_set<int> proven_fp_spill_hrs;
   for (const auto& [p, hr] : *demote_to_hr) {
     if (hr >= 32 && hr < 52) {
       proven_fp_spill_hrs.insert(hr);
@@ -4251,31 +4252,6 @@ void DemoteSelfLoopRematerializedConstDoubleScratches(
   };
   for (size_t b = 0; b < parsed_blocks.size(); ++b) {
     if (b >= out.rpo_blocks.size()) {
-      continue;
-    }
-    bool is_self_loop = false;
-    for (size_t succ : out.rpo_blocks[b].successors) {
-      if (succ == b) {
-        is_self_loop = true;
-        break;
-      }
-    }
-    if (!is_self_loop) {
-      continue;
-    }
-    int non_self_preds = 0;
-    for (size_t p = 0; p < out.rpo_blocks.size(); ++p) {
-      if (p == b) {
-        continue;
-      }
-      for (size_t succ : out.rpo_blocks[p].successors) {
-        if (succ == b) {
-          ++non_self_preds;
-          break;
-        }
-      }
-    }
-    if (non_self_preds != 1) {
       continue;
     }
     const auto& blk = parsed_blocks[b];
@@ -5654,8 +5630,8 @@ std::vector<std::vector<uint64_t>> DemoteReloadAndCallerSaveHardScratches(
   DemoteInheritedSpillOutputFprScratches(gp64, fp64, stats, proven_spill_output_scratches,
                                          *parsed_blocks, *out, &demote_to_hr);
   if (compiler_flags.opt_level > 0) {
-    DemoteSelfLoopRematerializedConstDoubleScratches(gp64, fp64, stats, *parsed_blocks, *out,
-                                                     &demote_to_hr);
+    DemoteRematerializedConstDoubleScratches(gp64, fp64, stats, *parsed_blocks, *out,
+                                             &demote_to_hr);
   }
   MergeOutputPseudoInputReloads(output_pseudo_input_cands, &demote_to_hr, parsed_blocks, out);
   DemoteSpilledParallelClobberPseudos(gp64, fp64, stats, pure_spill_hrs, *parsed_blocks, *out,
@@ -7423,12 +7399,52 @@ void ProjectReloadSpillSlotsInSimBlock(
     }
     const int scr_hr = scr_reg;
     const uint64_t scr_mask = HardRegSpanMask64(scr_hr, smode, gp64, fp64);
+    auto pattern_defines_pseudo_or_spill = [&](const RtlExpr& p) {
+      auto check_dst = [&](const RtlExpr& raw_dst) {
+        const RtlExpr* dst = &raw_dst;
+        while (dst->op == RtlOp::kSubreg || dst->op == RtlOp::kStrictLowPart ||
+               dst->op == RtlOp::kZeroExtract || dst->op == RtlOp::kSignExtract) {
+          if (dst->children.empty()) {
+            return false;
+          }
+          dst = &dst->children[0];
+        }
+        return dst->IsPseudoReg() || match_spill_mem(*dst).has_value();
+      };
+      if (p.IsSet()) {
+        return check_dst(p.SetDest());
+      }
+      if (p.IsParallel()) {
+        for (const RtlExpr& ch : p.children) {
+          if (ch.IsSet() && check_dst(ch.SetDest())) {
+            return true;
+          }
+          if (ch.op == RtlOp::kClobber && !ch.children.empty() && check_dst(ch.children[0])) {
+            return true;
+          }
+        }
+      } else if (p.op == RtlOp::kClobber && !p.children.empty()) {
+        return check_dst(p.children[0]);
+      }
+      return false;
+    };
+    bool saw_intervening_pseudo_def = false;
     size_t def_idx = m;
     for (size_t rev = k; rev > 0; --rev) {
       const size_t d = rev - 1;
       const RtlExpr& dp = blk[d].pattern;
       if (dp.op == RtlOp::kNote) {
         continue;
+      }
+      // Mirrors `calls.c:397-398, 2039, 2114`, `local-alloc.c:2101-2109`, and
+      // `global.c:922-936`: a `CALL_INSN` always returns into its ABI hard
+      // register `valreg` (`scr_hr`), which remains in `regs_live_at` until the
+      // spilled return copy `(set (mem off) (reg scr_hr))` at `k`. Do not fold
+      // `k` into `CALL_INSN` `d` when any intervening insn in `(d, k)` defines
+      // a pseudo (or spill slot) that could otherwise falsely allocate `scr_hr`
+      // in `local-alloc`, or when `scr_hr` is not call-used.
+      if (ContainsCallOp(dp) && (saw_intervening_pseudo_def || !IsCallUsedHardReg(scr_hr))) {
+        break;
       }
       const RtlExpr* dset =
           FindSetForRegInPattern(dp, scr_hr, smode, /*is_pseudo=*/false, gp64, fp64);
@@ -7448,6 +7464,9 @@ void ProjectReloadSpillSlotsInSimBlock(
       if (ContainsCallOp(dp) || dp.op == RtlOp::kSequence ||
           (dp.IsSet() && dp.SetDest().op == RtlOp::kPc) || dp.ContainsReg(scr_hr)) {
         break;
+      }
+      if (pattern_defines_pseudo_or_spill(dp)) {
+        saw_intervening_pseudo_def = true;
       }
     }
     if (def_idx >= m) {
@@ -7707,6 +7726,156 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
                                    gp64, fp64)) {
       RewriteHardRegReadsInPattern(gpr, pat.SetDest().mode, pat.SetSrc(), &blk[i + 1].pattern);
       blk[i] = make_deleted();
+    }
+  }
+
+  // 3b. Fold already-pinned cross-bank GPR->FPR (`mtc1`/`dmtc1`) input reload
+  //     scratches `(set (reg:SF/DF fpr) (reg:SF/DF gpr))` into their sole
+  //     subsequent non-copy FP ALU consumer (`reload1.c:5641`,
+  //     `local-alloc.c:1798-1820`). When an earlier wider-mode scratch on the
+  //     same hard FPR left `fpr` pinned as a raw hard reg during web
+  //     construction, `DemoteCrossBankFprReloadScratches` skips it; leaving the
+  //     raw hard FPR exposed in `sim_view` would inject a phantom
+  //     `qty_phys_sugg` on the consumer's destination pseudo.
+  for (size_t i = 0; i + 1 < m; ++i) {
+    const RtlExpr& pat = blk[i].pattern;
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().IsArgPointerReg() ||
+        pat.SetDest().flags.integrated || pat.SetDest().mode != pat.SetSrc().mode) {
+      continue;
+    }
+    const RtlExpr* inner_src = &pat.SetSrc();
+    if (inner_src->op == RtlOp::kSubreg && !inner_src->children.empty()) {
+      inner_src = &inner_src->children[0];
+    }
+    if (!inner_src->IsReg() || inner_src->IsArgPointerReg()) {
+      continue;
+    }
+    const RtlMachineMode dmode = pat.SetDest().mode;
+    if (dmode != RtlMachineMode::kSF && dmode != RtlMachineMode::kDF) {
+      continue;
+    }
+    const int fpr = pat.SetDest().RegNo();
+    if (fpr < kFirstFprRegnum || fpr > kLastFprRegnum) {
+      continue;
+    }
+    int src_hr = -1;
+    if (inner_src->IsPseudoReg()) {
+      const auto rit = out.sideband.reg_renumber.find(inner_src->RegNo());
+      if (rit == out.sideband.reg_renumber.end()) {
+        continue;
+      }
+      src_hr = rit->second;
+    } else {
+      src_hr = inner_src->RegNo();
+    }
+    const bool valid_src_gpr = (src_hr >= 2 && src_hr <= 25) ||
+                               (src_hr == kFramePointerRegno && !out.sideband.frame_pointer_needed);
+    if (!valid_src_gpr) {
+      continue;
+    }
+    bool notes_ok = true;
+    for (const RtlRegNote& note : blk[i].reg_notes) {
+      if (note.kind != RtlMachineMode::kRegDead && note.kind != RtlMachineMode::kRegUnused) {
+        notes_ok = false;
+        break;
+      }
+      if (note.datum.IsHardReg() && note.datum.RegNo() == fpr) {
+        notes_ok = false;
+        break;
+      }
+    }
+    if (!notes_ok) {
+      continue;
+    }
+    const int fpr_nw = std::max(1, MipsHardRegNregs(fpr, dmode, gp64, fp64));
+    const int src_nw = std::max(1, MipsHardRegNregs(src_hr, dmode, gp64, fp64));
+    auto insn_writes_reg_span = [&](const RtlExpr& p, int base_hr, int nw, int match_pseudo) {
+      bool hit = false;
+      auto check_dst = [&](const RtlExpr& raw_dst) {
+        const RtlExpr* d = &raw_dst;
+        while (d->op == RtlOp::kSubreg || d->op == RtlOp::kStrictLowPart ||
+               d->op == RtlOp::kZeroExtract || d->op == RtlOp::kSignExtract) {
+          if (d->children.empty()) return;
+          d = &d->children[0];
+        }
+        if (d->op != RtlOp::kReg || d->IsArgPointerReg()) return;
+        if (d->IsPseudoReg()) {
+          if (match_pseudo >= 0 && d->RegNo() == match_pseudo) {
+            hit = true;
+            return;
+          }
+          const auto rit = out.sideband.reg_renumber.find(d->RegNo());
+          if (rit != out.sideband.reg_renumber.end() && rit->second >= 0) {
+            const int dnw = std::max(1, MipsHardRegNregs(rit->second, d->mode, gp64, fp64));
+            if (rit->second < base_hr + nw && base_hr < rit->second + dnw) {
+              hit = true;
+            }
+          }
+        } else {
+          const int dnw = std::max(1, MipsHardRegNregs(d->RegNo(), d->mode, gp64, fp64));
+          if (d->RegNo() < base_hr + nw && base_hr < d->RegNo() + dnw) {
+            hit = true;
+          }
+        }
+      };
+      if (p.IsSet()) {
+        check_dst(p.SetDest());
+      } else if (p.IsParallel()) {
+        for (const RtlExpr& ch : p.children) {
+          if (ch.IsSet()) {
+            check_dst(ch.SetDest());
+          } else if (ch.op == RtlOp::kClobber && !ch.children.empty()) {
+            check_dst(ch.children[0]);
+          }
+        }
+      } else if (p.op == RtlOp::kClobber && !p.children.empty()) {
+        check_dst(p.children[0]);
+      }
+      return hit;
+    };
+    const int src_pseudo = inner_src->IsPseudoReg() ? inner_src->RegNo() : -1;
+    for (size_t u = i + 1; u < m; ++u) {
+      const RtlExpr& up = blk[u].pattern;
+      if (up.op == RtlOp::kNote) {
+        continue;
+      }
+      if (ContainsCallOp(up) || up.op == RtlOp::kSequence ||
+          (up.IsSet() && up.SetDest().op == RtlOp::kPc)) {
+        break;
+      }
+      if (up.ContainsReg(fpr)) {
+        const bool is_plain_copy_or_mem_or_marker =
+            up.op == RtlOp::kUse || up.op == RtlOp::kClobber ||
+            (up.IsSet() && (up.SetSrc().op == RtlOp::kReg || up.SetSrc().op == RtlOp::kMem ||
+                            up.SetDest().op == RtlOp::kMem));
+        const bool full_redef_at_u = up.IsSet() && up.SetDest().IsHardReg() &&
+                                     !up.SetDest().IsArgPointerReg() &&
+                                     up.SetDest().RegNo() == fpr && up.SetDest().mode == dmode;
+        if (!is_plain_copy_or_mem_or_marker &&
+            !HasRegDeadOrUnusedNoteForReg(blk[u], fpr, /*include_unused=*/true) &&
+            (full_redef_at_u ||
+             !HardRegUsedLaterBeforeDef(blk, u + 1, fpr, dmode, out.sideband.reg_renumber, gp64,
+                                        fp64))) {
+          const RtlExpr src_expr = pat.SetSrc();
+          if (RewriteHardRegReadsInPattern(fpr, dmode, src_expr, &blk[u].pattern)) {
+            if (inner_src->IsPseudoReg() &&
+                HasRegDeadOrUnusedNoteForReg(blk[i], inner_src->RegNo(),
+                                             /*include_unused=*/false)) {
+              blk[u].reg_notes.push_back(RtlRegNote{
+                  .kind = RtlMachineMode::kRegDead,
+                  .list_op = RtlOp::kExprList,
+                  .datum = *inner_src,
+              });
+            }
+            blk[i] = make_deleted();
+          }
+        }
+        break;
+      }
+      if (insn_writes_reg_span(up, fpr, fpr_nw, -1) ||
+          insn_writes_reg_span(up, src_hr, src_nw, src_pseudo)) {
+        break;
+      }
     }
   }
 

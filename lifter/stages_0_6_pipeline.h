@@ -98,6 +98,15 @@ std::vector<std::vector<size_t>> BuildGlobalAllocGuidanceForSingleMismatchSite(
     const RtlControlFlowGraph& greg_cfg, size_t b, int regno, int target_hr, int sim_hr, int nregs,
     const CompilationProfile& profile);
 
+// Mirrors `reload1.c:566-583, 1917-1929` and `reload.c:2504-2508`: when Stage 4
+// reconstructs an unallocated `REG_EQUIV (const_double ...)` init at its
+// post-reload rematerialized site, emits a block-scoped Stage-4 `ChoicePoint`
+// (`alt = 0` unchanged; `alt = 1..K` hoists `1..K` non-note insns earlier
+// within the same call-free / def-free prefix) and applies `assignments`.
+void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
+                                            const StageAssignments& assignments,
+                                            std::vector<ChoicePoint>* out_choices);
+
 }  // namespace stages_0_6_internal
 
 }  // namespace rom_nom_nom::lifter

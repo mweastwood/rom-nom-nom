@@ -2896,23 +2896,197 @@ std::vector<std::vector<size_t>> BuildGlobalAllocGuidancePermutations(
   return out;
 }
 
+constexpr uint64_t kStage4ConstDoubleInitHoistChoicePrefix = uint64_t{0x53340100u} << 32;
+
+bool IsUnallocatedRegEquivConstDoubleInit(const RtlPatternAndNotes& pn,
+                                          const RtlSidebandState& sideband, int* out_pseudo) {
+  const RtlExpr& pat = pn.pattern;
+  if (!pat.IsSet() || !pat.SetDest().IsPseudoReg() || pat.SetSrc().op != RtlOp::kConstDouble) {
+    return false;
+  }
+  const RtlMachineMode dmode = pat.SetDest().mode;
+  if (dmode != RtlMachineMode::kSf && dmode != RtlMachineMode::kDf) {
+    return false;
+  }
+  const int p = pat.SetDest().RegNo();
+  const auto rit = sideband.reg_renumber.find(p);
+  if (rit != sideband.reg_renumber.end() && rit->second >= 0) {
+    return false;
+  }
+  bool has_const_double_equiv = false;
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegEquiv && note.datum.op == RtlOp::kConstDouble) {
+      has_const_double_equiv = true;
+      break;
+    }
+  }
+  if (!has_const_double_equiv) {
+    return false;
+  }
+  if (out_pseudo != nullptr) {
+    *out_pseudo = p;
+  }
+  return true;
+}
+
+bool PatternOrNotesMentionReg(const RtlPatternAndNotes& pn, int regno) {
+  if (pn.pattern.ContainsReg(regno)) {
+    return true;
+  }
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.datum.ContainsReg(regno)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsConstDoubleInitHoistBarrier(const RtlPatternAndNotes& pn, int pseudo,
+                                   const RtlSidebandState& sideband) {
+  const RtlExpr& pat = pn.pattern;
+  if (pat.op == RtlOp::kCodeLabel || pat.op == RtlOp::kBarrier || pat.op == RtlOp::kSequence ||
+      pat.op == RtlOp::kAsmOperands || pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber ||
+      ContainsCallInExpr(pat) || (pat.IsSet() && pat.SetDest().op == RtlOp::kPc)) {
+    return true;
+  }
+  if (PatternOrNotesMentionReg(pn, pseudo)) {
+    return true;
+  }
+  return IsUnallocatedRegEquivConstDoubleInit(pn, sideband, /*out_pseudo=*/nullptr);
+}
+
+void ApplyStage4ConstDoubleInitHoistChoicesImpl(RtlControlFlowGraph* lreg_cfg,
+                                                const StageAssignments& assignments,
+                                                std::vector<ChoicePoint>* out_choices) {
+  if (lreg_cfg == nullptr) {
+    return;
+  }
+  constexpr size_t kMaxHoistSteps = 4;
+  constexpr size_t kMaxChoicesPerBlock = 8;
+  for (size_t b = 0; b < lreg_cfg->rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = lreg_cfg->rpo_blocks[b];
+    if (blk.instructions.size() < 2) {
+      continue;
+    }
+    std::vector<std::optional<RtlPatternAndNotes>> parsed(blk.instructions.size());
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      if (auto p = ParsePatternAndNotes(blk.instructions[i]); p.ok()) {
+        parsed[i] = std::move(*p);
+      }
+    }
+    struct HoistSite {
+      size_t orig_idx = 0;
+      int pseudo = -1;
+      size_t max_steps = 0;
+      uint64_t choice_id = 0;
+    };
+    std::vector<HoistSite> sites;
+    for (size_t i = 0; i < blk.instructions.size() && sites.size() < kMaxChoicesPerBlock; ++i) {
+      if (!parsed[i].has_value()) {
+        continue;
+      }
+      int pseudo = -1;
+      if (!IsUnallocatedRegEquivConstDoubleInit(*parsed[i], lreg_cfg->sideband, &pseudo)) {
+        continue;
+      }
+      size_t max_steps = 0;
+      for (size_t rev = i; rev > 0 && max_steps < kMaxHoistSteps; --rev) {
+        const size_t k = rev - 1;
+        if (!parsed[k].has_value()) {
+          break;
+        }
+        if (parsed[k]->pattern.op == RtlOp::kNote) {
+          continue;
+        }
+        if (IsConstDoubleInitHoistBarrier(*parsed[k], pseudo, lreg_cfg->sideband)) {
+          break;
+        }
+        ++max_steps;
+      }
+      if (max_steps == 0) {
+        continue;
+      }
+      const size_t occ_idx = sites.size();
+      const uint64_t choice_id = kStage4ConstDoubleInitHoistChoicePrefix |
+                                 (static_cast<uint64_t>(b) << 16) | static_cast<uint64_t>(occ_idx);
+      sites.push_back(HoistSite{
+          .orig_idx = i,
+          .pseudo = pseudo,
+          .max_steps = max_steps,
+          .choice_id = choice_id,
+      });
+      if (out_choices != nullptr) {
+        out_choices->push_back(ChoicePoint{
+            .stage = PipelineStage::kStage4GregReload,
+            .choice_id = choice_id,
+            .scope = ChoiceScope{.block_indices = {b}},
+            .num_alternatives = 1 + max_steps,
+            .debug_label = absl::StrCat("stage4_const_double_init_hoist_b", b, "_", occ_idx),
+        });
+      }
+    }
+    for (const HoistSite& site : sites) {
+      const auto ait = assignments.find(site.choice_id);
+      if (ait == assignments.end() || ait->second == 0 || ait->second > site.max_steps) {
+        continue;
+      }
+      const size_t steps = ait->second;
+      // Earlier rotations only move indices `< site.orig_idx` earlier within
+      // `[0, site.orig_idx)`, leaving `site.orig_idx` fixed.
+      size_t target_idx = site.orig_idx;
+      size_t crossed = 0;
+      for (size_t rev = site.orig_idx; rev > 0 && crossed < steps; --rev) {
+        const size_t k = rev - 1;
+        if (!parsed[k].has_value()) {
+          break;
+        }
+        if (parsed[k]->pattern.op == RtlOp::kNote) {
+          continue;
+        }
+        if (IsConstDoubleInitHoistBarrier(*parsed[k], site.pseudo, lreg_cfg->sideband)) {
+          break;
+        }
+        target_idx = k;
+        ++crossed;
+      }
+      if (crossed == steps && target_idx < site.orig_idx) {
+        const bool synced = (blk.rtl_insns.size() == blk.instructions.size());
+        std::rotate(blk.instructions.begin() + static_cast<ptrdiff_t>(target_idx),
+                    blk.instructions.begin() + static_cast<ptrdiff_t>(site.orig_idx),
+                    blk.instructions.begin() + static_cast<ptrdiff_t>(site.orig_idx + 1));
+        if (synced) {
+          std::rotate(blk.rtl_insns.begin() + static_cast<ptrdiff_t>(target_idx),
+                      blk.rtl_insns.begin() + static_cast<ptrdiff_t>(site.orig_idx),
+                      blk.rtl_insns.begin() + static_cast<ptrdiff_t>(site.orig_idx + 1));
+        }
+        std::rotate(parsed.begin() + static_cast<ptrdiff_t>(target_idx),
+                    parsed.begin() + static_cast<ptrdiff_t>(site.orig_idx),
+                    parsed.begin() + static_cast<ptrdiff_t>(site.orig_idx + 1));
+      }
+    }
+  }
+}
+
 StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
-                                         const CompilationProfile& profile, bool opt_enabled,
-                                         bool verify_alloc_replay, bool track_insn_provenance) {
+                                         const CompilationProfile& profile,
+                                         const StageAssignments& assignments, bool opt_enabled,
+                                         bool verify_alloc_replay, bool track_insn_provenance,
+                                         bool emit_stage4_choices) {
   struct Stage4MemoEntry {
     uint64_t fingerprint = 0;
     bool opt_enabled = false;
     bool verify_alloc_replay = false;
     bool track_insn_provenance = false;
+    bool emit_stage4_choices = false;
     CompilationProfile profile;
+    StageAssignments assignments;
     RtlControlFlowGraph in_cfg;
     StageStepOutput out_step;
   };
   thread_local BoundedFingerprintMemo<Stage4MemoEntry, kStageMemoCapacity> cache;
-  static const StageAssignments empty_assign;
   const uint64_t fp =
-      FingerprintStage2Input(in, profile, empty_assign, opt_enabled, verify_alloc_replay,
-                             track_insn_provenance, /*emit_stage2_attr_choices=*/false,
+      FingerprintStage2Input(in, profile, assignments, opt_enabled, verify_alloc_replay,
+                             track_insn_provenance, emit_stage4_choices,
                              /*emit_stage3_and_birthing_choices=*/false);
   if (const Stage4MemoEntry* hit =
           cache.Find(fp,
@@ -2920,6 +3094,8 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
                        return entry.opt_enabled == opt_enabled &&
                               entry.verify_alloc_replay == verify_alloc_replay &&
                               entry.track_insn_provenance == track_insn_provenance &&
+                              entry.emit_stage4_choices == emit_stage4_choices &&
+                              entry.assignments == assignments &&
                               StageProfileFlagsEqual(entry.profile, profile) &&
                               RtlCfgsStructurallyEqual(entry.in_cfg, in);
                      });
@@ -2988,6 +3164,9 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
                                         global_report.primary_mismatches, " mismatched pseudos)");
   } else {
     y.pass = RtlPassKind::kLreg;
+    if (emit_stage4_choices) {
+      ApplyStage4ConstDoubleInitHoistChoicesImpl(&y, assignments, &step.choice_points);
+    }
     if (track_insn_provenance) {
       step.output_insn_to_input_insn =
           BuildMonotonicInsnProvenance(in, y, /*use_reg_renumber=*/true);
@@ -3000,7 +3179,9 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
   slot.opt_enabled = opt_enabled;
   slot.verify_alloc_replay = verify_alloc_replay;
   slot.track_insn_provenance = track_insn_provenance;
+  slot.emit_stage4_choices = emit_stage4_choices;
   slot.profile = profile;
+  slot.assignments = assignments;
   slot.in_cfg = in;
   slot.out_step = step;
   cache.Insert(fp, std::move(slot));
@@ -3376,6 +3557,8 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
 
   const bool emit_stage2_attr_choices = (target_rank <= StagePassRank(RtlPassKind::kGreg));
   const bool emit_stage3_and_birthing_choices = (target_rank <= StagePassRank(RtlPassKind::kLreg));
+  const bool emit_stage4_choices =
+      opt_enabled && sched1_enabled && (target_rank <= StagePassRank(RtlPassKind::kCombine));
   const bool emit_stage5_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
   const bool emit_stage6_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
   const bool track_insn_provenance = (target_rank <= StagePassRank(RtlPassKind::kSched));
@@ -3410,11 +3593,11 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
       target_rank <= StagePassRank(RtlPassKind::kLreg)) {
     stages.push_back(MakePipelineStageAdapter(
         PipelineStage::kStage4GregReload,
-        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance](
-            const RtlControlFlowGraph& in,
-            const StageAssignments& /*assignments*/) -> StageStepOutput {
-          return EvaluateStage4GregCached(in, profile, opt_enabled, verify_alloc_replay,
-                                          track_insn_provenance);
+        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance, emit_stage4_choices](
+            const RtlControlFlowGraph& in, const StageAssignments& assignments) -> StageStepOutput {
+          return EvaluateStage4GregCached(in, profile, assignments, opt_enabled,
+                                          verify_alloc_replay, track_insn_provenance,
+                                          emit_stage4_choices);
         }));
   }
 
@@ -3491,6 +3674,13 @@ std::vector<std::vector<size_t>> BuildGlobalAllocGuidanceForSingleMismatchSite(
   site.nregs = nregs;
   site.blocks_referenced.insert(b);
   return ::rom_nom_nom::lifter::BuildGlobalAllocGuidancePermutations(greg_cfg, b, {site}, profile);
+}
+
+void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
+                                            const StageAssignments& assignments,
+                                            std::vector<ChoicePoint>* out_choices) {
+  ::rom_nom_nom::lifter::ApplyStage4ConstDoubleInitHoistChoicesImpl(lreg_cfg, assignments,
+                                                                    out_choices);
 }
 
 }  // namespace stages_0_6_internal

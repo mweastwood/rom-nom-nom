@@ -1619,5 +1619,84 @@ TEST_F(Stages0To6PipelineTest, BuildGlobalAllocGuidanceSymmetricDeathSinkingPosi
   EXPECT_EQ(std::find(neg_perms.begin(), neg_perms.end(), expected_sink), neg_perms.end());
 }
 
+TEST(Stages0To6PipelineUnitTest, ApplyStage4ConstDoubleInitHoistChoicesPositiveAndNegative) {
+  auto make_cfg = [](std::vector<std::string> insns, std::vector<std::pair<int, int>> renumber) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.instructions = std::move(insns);
+    blk.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(blk));
+    for (const auto& [regno, hr] : renumber) {
+      cfg.sideband.reg_renumber[regno] = hr;
+    }
+    return cfg;
+  };
+
+  // Positive: an unallocated `REG_EQUIV (const_double ...)` init preceded by
+  // two non-barrier insns emits one block-scoped Stage-4 `ChoicePoint` with
+  // `num_alternatives = 3` (`alt 0` unchanged; `alt 1/2` hoist 1/2 insns).
+  const std::string insn0 = "(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))";
+  const std::string insn1 = "(set (reg:SI 81) (plus:SI (reg:SI 5 a1) (const_int 2)))";
+  const std::string init_insn =
+      "(set (reg:DF 90) (const_double:DF (cc0) 0 0)) "
+      "(expr_list:REG_EQUIV (const_double:DF (cc0) 0 0) (nil))";
+  const std::string use_insn = "(set (reg:DF 91) (plus:DF (reg:DF 90) (reg:DF 44 $f12)))";
+
+  RtlControlFlowGraph pos_alt0 =
+      make_cfg({insn0, insn1, init_insn, use_insn}, {{80, 2}, {81, 3}, {90, -1}});
+  std::vector<ChoicePoint> choices;
+  stages_0_6_internal::ApplyStage4ConstDoubleInitHoistChoices(&pos_alt0, {}, &choices);
+  ASSERT_EQ(choices.size(), 1u);
+  EXPECT_EQ(choices[0].stage, PipelineStage::kStage4GregReload);
+  EXPECT_EQ(choices[0].scope.block_indices, (absl::btree_set<size_t>{0}));
+  EXPECT_EQ(choices[0].num_alternatives, 3u);
+  EXPECT_EQ(pos_alt0.rpo_blocks[0].instructions,
+            (std::vector<std::string>{insn0, insn1, init_insn, use_insn}));
+
+  RtlControlFlowGraph pos_alt1 =
+      make_cfg({insn0, insn1, init_insn, use_insn}, {{80, 2}, {81, 3}, {90, -1}});
+  stages_0_6_internal::ApplyStage4ConstDoubleInitHoistChoices(&pos_alt1,
+                                                              {{choices[0].choice_id, 1}}, nullptr);
+  EXPECT_EQ(pos_alt1.rpo_blocks[0].instructions,
+            (std::vector<std::string>{insn0, init_insn, insn1, use_insn}));
+  EXPECT_EQ(pos_alt1.rpo_blocks[0].rtl_insns.size(), pos_alt1.rpo_blocks[0].instructions.size());
+
+  RtlControlFlowGraph pos_alt2 =
+      make_cfg({insn0, insn1, init_insn, use_insn}, {{80, 2}, {81, 3}, {90, -1}});
+  stages_0_6_internal::ApplyStage4ConstDoubleInitHoistChoices(&pos_alt2,
+                                                              {{choices[0].choice_id, 2}}, nullptr);
+  EXPECT_EQ(pos_alt2.rpo_blocks[0].instructions,
+            (std::vector<std::string>{init_insn, insn0, insn1, use_insn}));
+
+  // Negative 1: when the pseudo is hard-reg allocated (`reg_renumber[90] >= 0`),
+  // no Stage-4 hoist choice is emitted.
+  RtlControlFlowGraph neg_alloc =
+      make_cfg({insn0, insn1, init_insn, use_insn}, {{80, 2}, {81, 3}, {90, 40}});
+  std::vector<ChoicePoint> neg_alloc_choices;
+  stages_0_6_internal::ApplyStage4ConstDoubleInitHoistChoices(&neg_alloc, {}, &neg_alloc_choices);
+  EXPECT_TRUE(neg_alloc_choices.empty());
+
+  // Negative 2: a preceding `CALL_INSN` barrier blocks hoisting past the call
+  // (`max_steps == 0` -> no choice emitted).
+  const std::string call_insn = "(call (mem:SI (symbol_ref:SI \"helper\")) (const_int 16))";
+  RtlControlFlowGraph neg_call =
+      make_cfg({insn0, call_insn, init_insn, use_insn}, {{80, 2}, {90, -1}});
+  std::vector<ChoicePoint> neg_call_choices;
+  stages_0_6_internal::ApplyStage4ConstDoubleInitHoistChoices(&neg_call, {}, &neg_call_choices);
+  EXPECT_TRUE(neg_call_choices.empty());
+
+  // Negative 3: a preceding `CALL_INSN` one step earlier bounds `max_steps` to 1
+  // so the init cannot hoist past the call.
+  RtlControlFlowGraph neg_partial =
+      make_cfg({call_insn, insn1, init_insn, use_insn}, {{81, 3}, {90, -1}});
+  std::vector<ChoicePoint> neg_partial_choices;
+  stages_0_6_internal::ApplyStage4ConstDoubleInitHoistChoices(&neg_partial, {},
+                                                              &neg_partial_choices);
+  ASSERT_EQ(neg_partial_choices.size(), 1u);
+  EXPECT_EQ(neg_partial_choices[0].num_alternatives, 2u);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

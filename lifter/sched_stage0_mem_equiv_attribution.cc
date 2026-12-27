@@ -469,7 +469,6 @@ struct Stage0MemEquivContext {
     }
     const Stage0BlockParsed& bpi = BlockParsed(blk_i);
     const RtlExpr& kp = bpi.steps[k].pn->pattern;
-    if (!kp.IsSet()) return false;
     auto is_frame_spill_mem = [&](const RtlExpr& m) {
       int64_t off = 0;
       int sz = 0;
@@ -478,6 +477,14 @@ struct Stage0MemEquivContext {
              layout.spilled_incoming_arg_offsets.contains(off) ||
              (off >= layout.min_spill_base && off < layout.post_reload_tsize);
     };
+    // Mirrors `reload1.c:2928-2934` (`eliminate_regs`): reload inserts
+    // `(use (mem ...))` for spilled subreg operands after `update_equiv_regs`,
+    // so a frame-spill `USE` is a post-`update_equiv_regs` frame step and must
+    // not trip `memref_used_between_p` (`local-alloc.c:996-997`).
+    if (kp.op == RtlOp::kUse && kp.children.size() == 1 && kp.children[0].op == RtlOp::kMem) {
+      return is_frame_spill_mem(kp.children[0]);
+    }
+    if (!kp.IsSet()) return false;
     return (kp.SetDest().op == RtlOp::kMem && is_frame_spill_mem(kp.SetDest())) ||
            (kp.SetSrc().op == RtlOp::kMem && is_frame_spill_mem(kp.SetSrc()));
   }

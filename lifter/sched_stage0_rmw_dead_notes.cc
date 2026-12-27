@@ -3809,6 +3809,16 @@ void CollectStage0IntraBlockCalleeSavedBirthingChainsInBlock(
     const Stage0RmwCtx& ctx, std::vector<Stage0IntraBlockBirthingChain>* out_chains) {
   const auto& steps = ctx.blk_parsed->steps;
   const size_t ns = steps.size();
+  bool has_cfg_pred = false;
+  for (size_t pb = 0; pb < ctx.cfg.rpo_blocks.size() && !has_cfg_pred; ++pb) {
+    for (int succ : ctx.cfg.rpo_blocks[pb].successors) {
+      if (succ >= 0 && static_cast<size_t>(succ) == ctx.b) {
+        has_cfg_pred = true;
+        break;
+      }
+    }
+  }
+  const bool has_cfg_succ = !ctx.cfg.rpo_blocks[ctx.b].successors.empty();
   const HardRegMask block_spill_load_regs = CollectStage0NonDummyBlockSpillLoadRegs(
       ctx.df, ctx.b, /*found_b0_sp=*/false, /*b0_sp_step=*/0, /*prologue_save_steps=*/{}, steps,
       ctx.esums, ctx.live_after_step, ctx.caller_save_offsets, ctx.proven_spill_offsets);
@@ -3860,12 +3870,19 @@ void CollectStage0IntraBlockCalleeSavedBirthingChainsInBlock(
       const bool is_callee_saved_hr = (hr >= 16 && hr <= 23) ||
                                       (!ctx.cfg.sideband.frame_pointer_needed && hr == 30) ||
                                       (hr >= 52 && hr <= 63);
-      if (!is_callee_saved_hr) continue;
+      const bool is_call_used_fp_hr = (hr >= 32 && hr <= 51) && (dst.mode == RtlMachineMode::kSf ||
+                                                                 dst.mode == RtlMachineMode::kDf);
+      if (!is_callee_saved_hr && !is_call_used_fp_hr) continue;
       if (HasRegNote(steps[s].pn->reg_notes, RtlMachineMode::kRegDead, hr)) continue;
       const HardRegMask hr_m = HardRegBitMask(hr, dst.mode, ctx.df.gp64, ctx.df.fp64);
-      if ((ctx.df.live_in[ctx.b] & hr_m) != 0) continue;
-      const HardRegMask exit_live = (ns > 0) ? ctx.live_after_step[ns - 1] : HardRegMask{0};
-      if ((exit_live & hr_m) != 0) continue;
+      if (is_callee_saved_hr) {
+        // In entry blocks with no CFG predecessors, callee-saved regs appear in
+        // `live_in[b]` solely due to prologue saves; in exit blocks with no CFG
+        // successors, they appear in `exit_live` solely due to epilogue restores.
+        if (has_cfg_pred && (ctx.df.live_in[ctx.b] & hr_m) != 0) continue;
+        const HardRegMask exit_live = (ns > 0) ? ctx.live_after_step[ns - 1] : HardRegMask{0};
+        if (has_cfg_succ && (exit_live & hr_m) != 0) continue;
+      }
 
       bool direct_non_mem_read = false;
       RtlExpr read_reg_expr;
@@ -3949,11 +3966,14 @@ void CollectStage0IntraBlockCalleeSavedBirthingChainsInBlock(
           break;
         }
       }
-      if (!found_birth || !saw_call_before_s) continue;
+      if (!found_birth) continue;
 
       const size_t after_s = has_seq_head ? (s + 2) : (s + 1);
       bool saw_read = false;
-      bool killed_by_mem_store = false;
+      bool saw_mem_store = false;
+      bool saw_pure_non_copy_reg_dead = false;
+      bool saw_call_after_s = false;
+      bool killed_ok = false;
       for (size_t k = after_s; k < ns; ++k) {
         const RtlExpr& kpat = steps[k].pn->pattern;
         if (HasStage0BlockingLibcallOrRetval(steps[k], ctx.df, hr_m) ||
@@ -3961,31 +3981,58 @@ void CollectStage0IntraBlockCalleeSavedBirthingChainsInBlock(
           break;
         }
         if (ctx.esums[k].is_call) {
+          if (is_call_used_fp_hr) {
+            // Mirrors `flow.c:1606-1615, 2506-2515` + `local-alloc.c:1295, 1722-1870`:
+            // pre-call call-used FP ALU self-RMW chain dying at a pure non-copy
+            // `(REG_DEAD hr)` reader before a clobbering `CALL_INSN`.
+            if (!saw_mem_store && saw_pure_non_copy_reg_dead && (ctx.esums[k].uses & hr_m) == 0 &&
+                (ctx.esums[k].defs & hr_m) == hr_m) {
+              killed_ok = true;
+            }
+            break;
+          }
           if (((ctx.esums[k].uses | ctx.esums[k].defs) & hr_m) != 0) break;
+          saw_call_after_s = true;
           continue;
         }
         if ((ctx.esums[k].uses & hr_m) != 0) {
           if (has_pinned_read_of_mask(kpat, hr_m)) break;
           saw_read = true;
-          if ((ctx.esums[k].defs & hr_m) == 0 && (ctx.live_after_step[k] & hr_m) == 0) {
-            const RtlExpr* kss = ExtractStage0SingleSet(kpat);
-            if (kss != nullptr && kss->SetDest().op == RtlOp::kMem && kss->SetSrc().IsHardReg() &&
-                kss->SetSrc().RegNo() == hr && kss->SetSrc().mode == dst.mode) {
-              killed_by_mem_store = true;
+          const RtlExpr* kss = ExtractStage0SingleSet(kpat);
+          const bool is_mem_store = kss != nullptr && kss->SetDest().op == RtlOp::kMem &&
+                                    kss->SetSrc().IsHardReg() && kss->SetSrc().RegNo() == hr &&
+                                    kss->SetSrc().mode == dst.mode;
+          if (is_mem_store) {
+            saw_mem_store = true;
+          }
+          if (is_callee_saved_hr) {
+            if ((ctx.esums[k].defs & hr_m) == 0 && (ctx.live_after_step[k] & hr_m) == 0) {
+              if (is_mem_store || (saw_mem_store && kss != nullptr && !kss->SetSrc().IsReg())) {
+                killed_ok = true;
+              }
+              break;
             }
-            break;
+          } else if ((ctx.esums[k].defs & hr_m) == 0 && !saw_mem_store && kss != nullptr &&
+                     kss->SetDest().op != RtlOp::kMem && !kss->SetSrc().IsReg() &&
+                     HasRegNote(steps[k].pn->reg_notes, RtlMachineMode::kRegDead, hr)) {
+            saw_pure_non_copy_reg_dead = true;
+            continue;
           }
           if ((ctx.esums[k].defs & hr_m) != 0) {
             if (HasRegNote(steps[k].pn->reg_notes, RtlMachineMode::kRegDead, hr)) {
               break;
             }
             if ((ctx.esums[k].defs & hr_m) != hr_m) break;
+            saw_mem_store = false;
           }
         } else if ((ctx.esums[k].defs & hr_m) != 0) {
           break;
         }
       }
-      if (!saw_read || !killed_by_mem_store) continue;
+      if (!saw_read || !killed_ok ||
+          (is_callee_saved_hr && !saw_call_before_s && !saw_call_after_s)) {
+        continue;
+      }
 
       cands_by_hr[hr].push_back(Cand{
           .step_idx = s,

@@ -4703,12 +4703,12 @@ TEST_F(InvertAlterRegTest, DemotesMultiUseCalleeSavedGprToFprAndSelfLoopConstDou
   //    (2 FP arithmetic uses, no `REG_DEAD`), which registers `$f4` as a
   //    proven call-used FP spill register in `DemoteReloadAndCallerSaveHardScratches`.
   // 2. `reload1.c:517-524, 566-573, 2769-2782, 6583` (`reg_equiv_constant`):
-  //    in self-loop block B1 with unique preheader B0, a rematerialized
-  //    `const_double:SF` into proven FP spill reg `$f4` (36) is demoted early
-  //    into `demoted_reload_scratch_masks` so `DetectLocalResolutionGroupConflicts`
-  //    does NOT inject a false `qty_phys_sugg = 36` onto local pseudo `q`
-  //    (`B1[1]`, allocated to `32 $f0`).
-  auto make_cfg = [](const char* b0_src_gpr, bool is_self_loop) {
+  //    in both self-loop and non-self-loop blocks, a note-free rematerialized
+  //    `const_double:SF` into proven FP spill reg `$f4` (36) with no `REG_DEAD`
+  //    on its consumer is demoted early into `demoted_reload_scratch_masks` so
+  //    `ResolveLocalFalseCombineAndSuggPseudos` does NOT inject a false
+  //    `qty_phys_sugg = 36` onto local pseudo `q` (`B1[1]`, allocated to `32 $f0`).
+  auto make_cfg = [](const char* b0_src_gpr, bool is_self_loop, bool add_cd_reg_equiv = false) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
     cfg.rpo_blocks.resize(3);
@@ -4723,7 +4723,9 @@ TEST_F(InvertAlterRegTest, DemotesMultiUseCalleeSavedGprToFprAndSelfLoopConstDou
     cfg.rpo_blocks[1].successors =
         is_self_loop ? std::vector<size_t>{1, 2} : std::vector<size_t>{2};
     cfg.rpo_blocks[1].instructions = {
-        "(set (reg:SF 36 $f4) (const_double:SF (cc0) 0 1070596096))",
+        add_cd_reg_equiv ? "(set (reg:SF 36 $f4) (const_double:SF (cc0) 0 1070596096)) "
+                           "(expr_list:REG_EQUIV (const_double:SF (cc0) 0 1070596096) (nil))"
+                         : "(set (reg:SF 36 $f4) (const_double:SF (cc0) 0 1070596096))",
         "(set (reg:SF 32 $f0) (plus:SF (reg:SF 36 $f4) (reg:SF 34 $f2)))",
         "(set (reg:SF 34 $f2) (plus:SF (reg:SF 34 $f2) (reg:SF 32 $f0))) "
         "(expr_list:REG_DEAD (reg:SF 32 $f0) (nil))",
@@ -4739,7 +4741,7 @@ TEST_F(InvertAlterRegTest, DemotesMultiUseCalleeSavedGprToFprAndSelfLoopConstDou
     return cfg;
   };
 
-  // Positive: multi-use callee-saved GPR `$s0` -> `$f4` in B0 + self-loop B1
+  // Positive 1: multi-use callee-saved GPR `$s0` -> `$f4` in B0 + self-loop B1
   // demotes both reload scratches into `demoted_reload_scratch_masks`, so local
   // pseudo `B1[1]` (`32 $f0`) receives no false `qty_phys_sugg = 36` and stays
   // lifted as a pseudo.
@@ -4759,6 +4761,22 @@ TEST_F(InvertAlterRegTest, DemotesMultiUseCalleeSavedGprToFprAndSelfLoopConstDou
     EXPECT_TRUE(b1_real_q->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
   }
 
+  // Positive 2: when B1 is NOT a self-loop, `DemoteRematerializedConstDoubleScratches`
+  // still demotes the note-free rematerialized `const_double` into proven FP
+  // spill reg `$f4` (`reload1.c:517-524, 566-573, 2769-2782`), keeping `B1[1]`
+  // lifted as a pseudo without false `qty_phys_sugg = 36`.
+  {
+    const RtlControlFlowGraph lifted =
+        InvertAlterReg(make_cfg("16 s0", /*is_self_loop=*/false), o2_prof, 72);
+    auto b1_cd = ParsePatternAndNotes(lifted.rpo_blocks[1].instructions[0]);
+    auto b1_real_q = ParsePatternAndNotes(lifted.rpo_blocks[1].instructions[1]);
+    ASSERT_TRUE(b1_cd.ok());
+    ASSERT_TRUE(b1_real_q.ok());
+    EXPECT_TRUE(b1_cd->pattern.SetDest().IsHardReg()) << lifted.FormatSummary();
+    EXPECT_EQ(b1_cd->pattern.SetDest().RegNo(), 36) << lifted.FormatSummary();
+    EXPECT_TRUE(b1_real_q->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+  }
+
   // Negative 1 (Rule 2a): multi-use copy from call-used GPR `$a0` (4) in B0 is
   // NOT demoted by Rule 2a, so `$f4` is not a proven FP spill reg, B1's
   // `const_double` is not marked in `demoted_reload_scratch_masks`, and it
@@ -4771,12 +4789,14 @@ TEST_F(InvertAlterRegTest, DemotesMultiUseCalleeSavedGprToFprAndSelfLoopConstDou
     EXPECT_TRUE(b1_real_q->pattern.SetDest().IsHardReg()) << lifted.FormatSummary();
   }
 
-  // Negative 2 (Step 4): when B1 is NOT a self-loop, its `const_double` is not
-  // marked in `demoted_reload_scratch_masks` even though `$f4` is a proven FP
-  // spill reg, so it injects false `qty_phys_sugg = 36` onto `B1[1]`.
+  // Negative 2 (Step 4): when `B1[0]` carries `(REG_EQUIV (const_double ...))`,
+  // it is not a note-free post-reload rematerialization, so
+  // `DemoteRematerializedConstDoubleScratches` refuses to mark it in
+  // `demoted_reload_scratch_masks`, leaving raw `$f4` exposed in `sim_view`
+  // which injects false `qty_phys_sugg = 36` onto `B1[1]` and demotes `B1[1]`.
   {
-    const RtlControlFlowGraph lifted =
-        InvertAlterReg(make_cfg("16 s0", /*is_self_loop=*/false), o2_prof, 72);
+    const RtlControlFlowGraph lifted = InvertAlterReg(
+        make_cfg("16 s0", /*is_self_loop=*/false, /*add_cd_reg_equiv=*/true), o2_prof, 72);
     auto b1_real_q = ParsePatternAndNotes(lifted.rpo_blocks[1].instructions[1]);
     ASSERT_TRUE(b1_real_q.ok());
     EXPECT_TRUE(b1_real_q->pattern.SetDest().IsHardReg()) << lifted.FormatSummary();
@@ -11824,6 +11844,267 @@ TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegD
         << neg_fp.FormatSummary();
     const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(neg_fp_cfg);
     EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
+TEST_F(InvertAlterRegTest, DemoteRematerializedConstDoubleScratchesNonSelfLoopPositiveAndNegative) {
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  auto build_cfg = [](bool has_equiv_or_dead) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31, 44, 46};
+    // Non-self-loop 2-block CFG: B0 proves `$f0` (reg 32) as an FP reload spill
+    // register via a stack spill store/load; B1 rematerializes `const_double`
+    // into `$f0` (first free call-used FPR in B1 so `local_alloc` allocates
+    // `$f0` when it is NOT demoted as a reload scratch).
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))",
+        "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (reg:DF 32 $f0))",
+        "(set (reg:DF 32 $f0) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))))",
+        "(set (reg:DF 44 $f12) (plus:DF (reg:DF 44 $f12) (reg:DF 32 $f0))) "
+        "(expr_list:REG_DEAD (mem:DF (plus:SI (reg:SI 29 sp) (const_int 32))) (nil))",
+    };
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.instructions = {
+        has_equiv_or_dead ? "(set (reg:DF 32 $f0) (const_double:DF (cc0) 0 0)) "
+                            "(expr_list:REG_EQUIV (const_double:DF (cc0) 0 0) (nil))"
+                          : "(set (reg:DF 32 $f0) (const_double:DF (cc0) 0 0))",
+        has_equiv_or_dead
+            ? "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 32 $f0))) "
+              "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:DF 32 $f0) (nil)))"
+            : "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 32 $f0))) "
+              "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))",
+        "(use (reg/i:DF 32 $f0))",
+    };
+    cfg.rpo_blocks.push_back(std::move(b0));
+    cfg.rpo_blocks.push_back(std::move(b1));
+    SyncAllBlocks(&cfg);
+    return cfg;
+  };
+
+  // Positive: in non-self-loop B1, note-free `(set (reg:DF 32 $f0) (const_double ...))`
+  // into proven FP spill reg `$f0` with no `(REG_DEAD $f0)` on consumer is
+  // demoted back to raw hard reg `(reg:DF 32 $f0)` (reload scratch).
+  const RtlControlFlowGraph pos =
+      InvertAlterReg(build_cfg(/*has_equiv_or_dead=*/false), o2_mips1, 72);
+  ASSERT_EQ(pos.rpo_blocks.size(), 2u);
+  auto pos_cd = ParsePatternAndNotes(pos.rpo_blocks[1].instructions[0]);
+  ASSERT_TRUE(pos_cd.ok());
+  EXPECT_TRUE(pos_cd->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+  EXPECT_EQ(pos_cd->pattern.SetDest().RegNo(), 32) << pos.FormatSummary();
+
+  // Negative: with `(REG_EQUIV (const_double ...))` and `(REG_DEAD $f0)`, `$f0`
+  // is a real allocated pseudo (`reg_renumber[p] == 32`), NOT demoted.
+  const RtlControlFlowGraph neg =
+      InvertAlterReg(build_cfg(/*has_equiv_or_dead=*/true), o2_mips1, 72);
+  ASSERT_EQ(neg.rpo_blocks.size(), 2u);
+  auto neg_cd = ParsePatternAndNotes(neg.rpo_blocks[1].instructions[0]);
+  ASSERT_TRUE(neg_cd.ok());
+  ASSERT_TRUE(neg_cd->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+  const int neg_p = neg_cd->pattern.SetDest().RegNo();
+  ASSERT_TRUE(neg.sideband.reg_renumber.contains(neg_p)) << neg.FormatSummary();
+  EXPECT_EQ(neg.sideband.reg_renumber.at(neg_p), 32) << neg.FormatSummary();
+}
+
+TEST_F(InvertAlterRegTest, FoldReloadScratchesPinnedCrossBankMtc1SubregPositiveAndNegative) {
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  // Helper building a single-block CFG where `$f8` (`40`) is already pinned as
+  // a raw hard register during web construction (mixed `DF`/`SF` without a
+  // `REG_DEAD` boundary on the `DF` store, so `DemoteCrossBankFprReloadScratches`
+  // never lifts or demotes `$f8` and `demoted_reload_scratch_masks` is zero).
+  // After the call, an `mtc1` cross-bank input reload into `$f8` feeds
+  // `(set (reg:SF 32 $f0) (plus:SF (reg:SF 52 $f20) (reg:SF 40 $f8)))`.
+  auto build_cfg = [](bool use_frame_pointer_src) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = use_frame_pointer_src;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 30, 31, 44, 46};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 16 s0) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+                "(set (reg:SI 17 s1) (reg:SI 6 a2)) (expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
+                "(set (reg:SF 52 $f20) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee_fn\"))) (const_int 16)) "
+                "(clobber (reg:SI 31 ra)) ] )",
+                "(set (reg:DF 40 $f8) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14))) "
+                "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:DF 46 $f14) (nil)))",
+                "(set (mem:DF (reg:SI 17 s1)) (reg:DF 40 $f8))",
+                use_frame_pointer_src ? "(set (reg:SF 40 $f8) (subreg:SF (reg:SI 30 $fp) 0))"
+                                      : "(set (reg:SF 40 $f8) (reg:SF 16 s0))",
+                use_frame_pointer_src
+                    ? "(set (reg:SF 32 $f0) (plus:SF (reg:SF 52 $f20) (reg:SF 40 $f8)))"
+                    : "(set (reg:SF 32 $f0) (plus:SF (reg:SF 52 $f20) (reg:SF 40 $f8))) "
+                      "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+                "(set (mem:SF (plus:SI (reg:SI 17 s1) (const_int 8))) (reg:SF 32 $f0)) "
+                "(expr_list:REG_DEAD (reg:SF 32 $f0) (nil))",
+                "(set (mem:SF (plus:SI (reg:SI 17 s1) (const_int 12))) (reg:SF 52 $f20)) "
+                "(expr_list:REG_DEAD (reg:SF 52 $f20) (expr_list:REG_DEAD (reg:SI 17 s1) (nil)))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[3].has_explicit_call_fusage = true;
+    return cfg;
+  };
+
+  // Positive: Step 3b folds the pinned cross-bank `mtc1`
+  // `(set (reg:SF 40 $f8) (subreg:SF (reg:SI <pseudo>) 0))` into `plus:SF` in
+  // `sim_view`, eliminating the phantom `qty_phys_sugg = $f8` on `$f0` so
+  // `local-alloc` lifts `$f0` cleanly to a pseudo (`reg_renumber == 32`).
+  {
+    const RtlControlFlowGraph out = InvertAlterReg(build_cfg(false), o2_mips1, 72);
+    ASSERT_EQ(out.rpo_blocks.size(), 1u);
+    auto mtc_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[6]);
+    auto add_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[7]);
+    ASSERT_TRUE(mtc_pn.ok() && add_pn.ok());
+    EXPECT_TRUE(mtc_pn->pattern.SetDest().IsHardReg()) << out.FormatSummary();
+    EXPECT_EQ(mtc_pn->pattern.SetDest().RegNo(), 40) << out.FormatSummary();
+    EXPECT_EQ(mtc_pn->pattern.SetSrc().op, RtlOp::kSubreg) << out.FormatSummary();
+    ASSERT_TRUE(add_pn->pattern.SetDest().IsPseudoReg()) << out.FormatSummary();
+    EXPECT_EQ(out.sideband.reg_renumber.at(add_pn->pattern.SetDest().RegNo()), 32)
+        << out.FormatSummary();
+  }
+
+  // Negative: when the `mtc1` source is `$30 ($fp)` with
+  // `frame_pointer_needed = true`, Step 3b's `!frame_pointer_needed` gate
+  // refuses to fold `$f8`, leaving raw `$f8` exposed in `sim_view` so
+  // `local-alloc` predicts `$f8` (`qty_phys_sugg`) instead of `$f0` and
+  // `ResolveLocalFalseCombineAndSuggPseudos` demotes `$f0` back to hard reg `32`.
+  {
+    const RtlControlFlowGraph out = InvertAlterReg(build_cfg(true), o2_mips1, 72);
+    ASSERT_EQ(out.rpo_blocks.size(), 1u);
+    auto mtc_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[6]);
+    auto add_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[7]);
+    ASSERT_TRUE(mtc_pn.ok() && add_pn.ok());
+    EXPECT_TRUE(mtc_pn->pattern.SetDest().IsHardReg()) << out.FormatSummary();
+    EXPECT_EQ(mtc_pn->pattern.SetSrc().op, RtlOp::kSubreg) << out.FormatSummary();
+    EXPECT_TRUE(add_pn->pattern.SetDest().IsHardReg()) << out.FormatSummary();
+    EXPECT_EQ(add_pn->pattern.SetDest().RegNo(), 32) << out.FormatSummary();
+  }
+}
+
+TEST_F(InvertAlterRegTest, ProjectReloadSpillSlotsCallReturnSpillBarrierPositiveAndNegative) {
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  // Helper building a 2-block CFG with a proven `DFmode` reload spill slot at
+  // `[sp+24]`. Block 0 defines `(reg:DF 32 $f0)` via either a `CALL_INSN`
+  // (`call_producer=true`) or a non-call FP ALU op (`call_producer=false`),
+  // computes an intervening `$f2` (`34`) FP op, and then spills `$f0` to
+  // `[sp+24]` (loaded back in Block 1).
+  // - When `call_producer=true`, GCC's `calls.c:397-398, 2039, 2114` keeps
+  //   `valreg` (`$f0`) live in `regs_live_at` (`local-alloc.c:2108-2109`) across
+  //   the intervening pseudo def, so `ProjectReloadSpillSlotsInSimBlock` must
+  //   NOT fold the spill store into `CALL_INSN` and `$f2` stays a pseudo.
+  // - When `call_producer=false`, the spill store is a `reload1.c` output
+  //   reload of `p_spill`, so `ProjectReloadSpillSlotsInSimBlock` folds it into
+  //   the ALU producer, `$f0` is free at `mult:DF`, and `$f2` demotes to hard
+  //   reg `34`.
+  auto build_cfg = [](bool call_producer, bool store_before_intervening_def) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 46};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31, 54};
+    std::vector<std::string> b0_insns;
+    b0_insns.push_back(
+        "(set (reg:DF 52 $f20) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14))) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:DF 46 $f14) (nil)))");
+    if (call_producer) {
+      b0_insns.push_back(
+          "(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI (\"helper_df\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    } else {
+      b0_insns.push_back("(set (reg:DF 32 $f0) (plus:DF (reg:DF 52 $f20) (reg:DF 52 $f20)))");
+    }
+    const std::string spill_store =
+        "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 32 $f0)) "
+        "(expr_list:REG_DEAD (reg:DF 32 $f0) (nil))";
+    const std::string intervening_mul =
+        "(set (reg:DF 34 $f2) (mult:DF (reg:DF 52 $f20) (reg:DF 52 $f20)))";
+    if (store_before_intervening_def) {
+      b0_insns.push_back(spill_store);
+      b0_insns.push_back(intervening_mul);
+    } else {
+      b0_insns.push_back(intervening_mul);
+      b0_insns.push_back(spill_store);
+    }
+    b0_insns.push_back(
+        "(set (reg:DF 54 $f22) (plus:DF (reg:DF 52 $f20) (reg:DF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:DF 52 $f20) (expr_list:REG_DEAD (reg:DF 34 $f2) (nil)))");
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions = std::move(b0_insns),
+        .successors = {1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (reg:DF 32 $f0) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 54 $f22))) "
+                "(expr_list:REG_DEAD (reg:DF 54 $f22) (nil))",
+                "(use (reg/i:DF 32 $f0))",
+            },
+        .predecessors = {0},
+    });
+    SyncAllBlocks(&cfg);
+    if (call_producer) {
+      cfg.rpo_blocks[0].rtl_insns[1].has_explicit_call_fusage = true;
+    }
+    return cfg;
+  };
+
+  // Positive: `CALL_INSN` + intervening `$f2` pseudo def + post-call spill
+  // store keeps `$f0` live in `sim_view`, so `$f2` remains a pseudo (`34`).
+  {
+    const RtlControlFlowGraph out = InvertAlterReg(
+        build_cfg(/*call_producer=*/true, /*store_before_intervening_def=*/false), o2_mips1, 72);
+    auto mul_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(mul_pn.ok());
+    ASSERT_TRUE(mul_pn->pattern.SetDest().IsPseudoReg()) << out.FormatSummary();
+    EXPECT_EQ(out.sideband.reg_renumber.at(mul_pn->pattern.SetDest().RegNo()), 34)
+        << out.FormatSummary();
+  }
+
+  // Negative 1: when the post-call spill store happens BEFORE `mult:DF` (no
+  // intervening pseudo def in `(d, k)`), `$f0` is genuinely free at `mult:DF`
+  // and `$f2` is demoted to raw hard reg `34`.
+  {
+    const RtlControlFlowGraph out = InvertAlterReg(
+        build_cfg(/*call_producer=*/true, /*store_before_intervening_def=*/true), o2_mips1, 72);
+    auto mul_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[3]);
+    ASSERT_TRUE(mul_pn.ok());
+    EXPECT_TRUE(mul_pn->pattern.SetDest().IsHardReg()) << out.FormatSummary();
+    EXPECT_EQ(mul_pn->pattern.SetDest().RegNo(), 34) << out.FormatSummary();
+  }
+
+  // Negative 2: when the spilled producer is a non-call ALU op (not a
+  // `CALL_INSN`), `ProjectReloadSpillSlotsInSimBlock` folds the output reload
+  // into `p_spill`, leaving `$f0` free at `mult:DF` so `$f2` demotes to `34`.
+  {
+    const RtlControlFlowGraph out = InvertAlterReg(
+        build_cfg(/*call_producer=*/false, /*store_before_intervening_def=*/false), o2_mips1, 72);
+    auto mul_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(mul_pn.ok());
+    EXPECT_TRUE(mul_pn->pattern.SetDest().IsHardReg()) << out.FormatSummary();
+    EXPECT_EQ(mul_pn->pattern.SetDest().RegNo(), 34) << out.FormatSummary();
   }
 }
 
