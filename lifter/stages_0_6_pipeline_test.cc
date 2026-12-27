@@ -1698,5 +1698,57 @@ TEST(Stages0To6PipelineUnitTest, ApplyStage4ConstDoubleInitHoistChoicesPositiveA
   EXPECT_EQ(neg_partial_choices[0].num_alternatives, 2u);
 }
 
+TEST(Stages0To6PipelineUnitTest, VerifySched1ReplaySidebandMatchPositiveAndNegative) {
+  auto make_cfg = [](std::vector<std::pair<int, int>> reg_n_sets,
+                     std::vector<std::pair<int, int>> reg_n_calls_crossed) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.SyncRtlInsnsFromInstructions();
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    for (const auto& [r, v] : reg_n_sets) cfg.sideband.reg_n_sets[r] = v;
+    for (const auto& [r, v] : reg_n_calls_crossed) cfg.sideband.reg_n_calls_crossed[r] = v;
+    return cfg;
+  };
+
+  // Positive: matching `reg_n_sets == 1` parity (including `2 vs 3`, both != 1)
+  // and non-zero `reg_n_calls_crossed` pass cleanly.
+  {
+    const RtlControlFlowGraph in = make_cfg({{72, 1}, {73, 2}}, {{72, 1}});
+    const RtlControlFlowGraph rep = make_cfg({{72, 1}, {73, 3}}, {{72, 2}});
+    ConflictWitness conflict;
+    EXPECT_TRUE(stages_0_6_internal::VerifySched1ReplaySidebandMatch(in, rep, &conflict));
+    EXPECT_TRUE(conflict.blamed_blocks.empty());
+  }
+
+  // Negative 1: `reg_n_sets` flips across `== 1` (`2 -> 1`) on pseudo `73` in B1
+  // -> rejected with `kStage6Sched1PreAlloc` blaming block `{1}`.
+  {
+    const RtlControlFlowGraph in = make_cfg({{72, 1}, {73, 2}}, {});
+    const RtlControlFlowGraph rep = make_cfg({{72, 1}, {73, 1}}, {});
+    ConflictWitness conflict;
+    EXPECT_FALSE(stages_0_6_internal::VerifySched1ReplaySidebandMatch(in, rep, &conflict));
+    EXPECT_EQ(conflict.failing_stage, PipelineStage::kStage6Sched1PreAlloc);
+    EXPECT_EQ(conflict.blamed_blocks, (absl::btree_set<size_t>{1}));
+  }
+
+  // Negative 2: positive `reg_n_calls_crossed` cleared to `0` on pseudo `72` in
+  // B0 -> rejected with `kStage6Sched1PreAlloc` blaming block `{0}`.
+  {
+    const RtlControlFlowGraph in = make_cfg({{72, 1}}, {{72, 1}});
+    const RtlControlFlowGraph rep = make_cfg({{72, 1}}, {});
+    ConflictWitness conflict;
+    EXPECT_FALSE(stages_0_6_internal::VerifySched1ReplaySidebandMatch(in, rep, &conflict));
+    EXPECT_EQ(conflict.failing_stage, PipelineStage::kStage6Sched1PreAlloc);
+    EXPECT_EQ(conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

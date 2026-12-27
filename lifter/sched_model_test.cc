@@ -5082,6 +5082,73 @@ TEST(SchedModelTest, CollectSched1GuidanceOrdersJointMultiInversionResolutionPos
   }
 }
 
+TEST(SchedModelTest, SchedNoteSetAndDeadOrSetUseWordSizeNotByteSize) {
+  // Mirrors `sched.c:2300-2302`, `regs.h:29-30` (`REG_SIZE`), and
+  // `rtlanal.c:1154-1159` (`dead_or_set_regno_p`): on 32-bit MIPS (`!gp64`,
+  // `UNITS_PER_WORD == 4`), `REG_SIZE(SImode) == 1 == REG_SIZE(QImode)`, so a
+  // write to `(subreg:QI (reg:SI 72) 0)` kills `r72`, whereas
+  // `REG_SIZE(DImode) == 2 > REG_SIZE(SImode) == 1`, so a write to
+  // `(subreg:SI (reg:DI 72) 0)` does NOT kill `r72`.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // Positive: `(set (subreg:QI (reg:SI 72) 0) ...)` kills `r72` at insn 1, so
+  // `r72` is NOT live across insn 0 (`reg_live_length[72] == 1`).
+  int pos_live_length = -1;
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 2}};
+    cfg.sideband.reg_live_length = {{72, 1}, {73, 1}};
+    cfg.sideband.max_regno = 74;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(set (subreg:QI (reg:SI 72) 0) (subreg:QI (reg:SI 73) 0)) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (zero_extend:SI (subreg:QI (reg:SI 72) 0))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const RtlControlFlowGraph out = RunScheduleInsns(cfg, o2_mips1, Phase::kSched1);
+    ASSERT_TRUE(out.sideband.reg_live_length.contains(72));
+    pos_live_length = out.sideband.reg_live_length.at(72);
+    // Alive only across insn 2 and insn 1 (2 steps), NOT extended into insn 0.
+    EXPECT_EQ(pos_live_length, 2);
+  }
+
+  // Negative: on 32-bit MIPS (`!gp64`), `(set (subreg:SI (reg:DI 72) 0) ...)`
+  // has `REG_SIZE(DI) == 2 > REG_SIZE(SI) == 1` (`subreg_p == 1`), so it does
+  // NOT kill `r72` — `r72` stays live through insn 2, insn 1, and insn 0
+  // (`reg_live_length[72] == 3`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 2}};
+    cfg.sideband.reg_live_length = {{72, 1}, {73, 1}};
+    cfg.sideband.max_regno = 74;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 72) 0) (reg:SI 73)) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 72)) (expr_list:REG_DEAD (reg:DI 72) (nil))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const RtlControlFlowGraph out = RunScheduleInsns(cfg, o2_mips1, Phase::kSched1);
+    ASSERT_TRUE(out.sideband.reg_live_length.contains(72));
+    EXPECT_EQ(out.sideband.reg_live_length.at(72), 3);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

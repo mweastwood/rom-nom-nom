@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "absl/container/btree_map.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
@@ -1157,6 +1158,119 @@ TEST(MipsRegAllocCommonTest, AnalyzeCfgForMipsRegAllocPreParsedMatchesStringPars
   EXPECT_EQ(from_pre.float_pseudo_reg_classes, from_str.float_pseudo_reg_classes);
   EXPECT_EQ(from_pre.scratch_hard_regs, from_str.scratch_hard_regs);
   EXPECT_EQ(from_pre.block_insn_clobbers_md, from_str.block_insn_clobbers_md);
+}
+
+TEST(MipsRegAllocCommonTest, TryReconstructAlteredGprSubregInBlockPositiveAndNegative) {
+  // Mirrors `reload.c:1013-1025`, `final.c:2095-2107`, and `toplev.c:2954-2984`:
+  // shared `TryReconstructAlteredGprSubregInBlock` must unify `-O2` `SImode`/
+  // `DImode` reconstruction while refusing `-O0` dead-pseudo guessing,
+  // standalone `CLOBBER` defs, `frame_pointer_needed`, and ambiguous/clobbered
+  // GPR spans.
+
+  // Positive 1 (`-O2`, `SImode` -> `SFmode`): pseudo `72` (`$2 v0`) read
+  // without `REG_DEAD` before `site_idx` is reconstructed as
+  // `(subreg:SF (reg:SI 72) 0)`.
+  {
+    const std::vector<RtlPatternAndNotes> insns = {
+        MustParsePatternAndNotes("(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1)))"),
+        MustParsePatternAndNotes("(set (mem:SI (symbol_ref:SI (\"g\"))) (reg:SI 72))"),
+        MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 2 v0))"),
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 2}};
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        insns, /*site_idx=*/2, /*is_write=*/false, reg_renumber, insns[2].pattern.SetSrc(),
+        /*opt_level=*/2, /*gp64=*/false, /*fp64=*/false,
+        /*frame_pointer_needed=*/false);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->ToSexprString(), "(subreg:SF (reg:SI 72) 0)");
+  }
+
+  // Positive 2 (`!gp64`, `DImode` word 1 -> `SFmode`): `(reg/v:DI 72)` mapped
+  // to `$16/$17` reconstructs bare `(reg:SF 17 s1)` as
+  // `(subreg:SF (reg/v:DI 72) 1)`.
+  {
+    const std::vector<RtlPatternAndNotes> insns = {
+        MustParsePatternAndNotes("(set (reg/v:DI 72) (mem:DI (reg:SI 4 a0)))"),
+        MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 17 s1))"),
+        MustParsePatternAndNotes("(set (mem:DI (reg:SI 5 a1)) (reg/v:DI 72)) "
+                                 "(expr_list:REG_DEAD (reg/v:DI 72) (nil))"),
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 16}};
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        insns, /*site_idx=*/1, /*is_write=*/false, reg_renumber, insns[1].pattern.SetSrc(),
+        /*opt_level=*/0, /*gp64=*/false, /*fp64=*/false,
+        /*frame_pointer_needed=*/false);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->ToSexprString(), "(subreg:SF (reg/v:DI 72) 1)");
+  }
+
+  // Negative 1 (`-O0` soundness, `toplev.c:2954-2984`): at `opt_level == 0`,
+  // `flow_analysis` never runs so `REG_DEAD` notes do not exist. A previously
+  // read `SImode` pseudo `72` (`$2 v0`) with NO later use after `site_idx` MUST
+  // NOT be inferred live from the absence of `REG_DEAD`.
+  {
+    const std::vector<RtlPatternAndNotes> insns = {
+        MustParsePatternAndNotes("(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1)))"),
+        MustParsePatternAndNotes("(set (mem:SI (symbol_ref:SI (\"g\"))) (reg:SI 72))"),
+        MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 2 v0))"),
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 2}};
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        insns, /*site_idx=*/2, /*is_write=*/false, reg_renumber, insns[2].pattern.SetSrc(),
+        /*opt_level=*/0, /*gp64=*/false, /*fp64=*/false,
+        /*frame_pointer_needed=*/false);
+    EXPECT_FALSE(got.has_value());
+  }
+
+  // Negative 2 (`any_set_write`): a standalone `(clobber (reg:SI 72))` before
+  // `site_idx` with no `SET` and no subsequent use MUST NOT treat `72` as live.
+  {
+    const std::vector<RtlPatternAndNotes> insns = {
+        MustParsePatternAndNotes("(clobber (reg:SI 72))"),
+        MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 16 s0))"),
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 16}};
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        insns, /*site_idx=*/1, /*is_write=*/false, reg_renumber, insns[1].pattern.SetSrc(),
+        /*opt_level=*/2, /*gp64=*/false, /*fp64=*/false,
+        /*frame_pointer_needed=*/false);
+    EXPECT_FALSE(got.has_value());
+  }
+
+  // Negative 3 (`frame_pointer_needed = true`): `$30 $fp` is forbidden even if
+  // `reg_renumber` maps a pseudo to `30`.
+  {
+    const std::vector<RtlPatternAndNotes> insns = {
+        MustParsePatternAndNotes("(set (reg:SI 72) (const_int 1))"),
+        MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 30 $fp))"),
+        MustParsePatternAndNotes("(set (mem:SI (symbol_ref:SI (\"g\"))) (reg:SI 72)) "
+                                 "(expr_list:REG_DEAD (reg:SI 72) (nil))"),
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 30}};
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        insns, /*site_idx=*/1, /*is_write=*/false, reg_renumber, insns[1].pattern.SetSrc(),
+        /*opt_level=*/2, /*gp64=*/false, /*fp64=*/false,
+        /*frame_pointer_needed=*/true);
+    EXPECT_FALSE(got.has_value());
+  }
+
+  // Negative 4 (intervening call clobbers call-used GPR `$2 v0`): a call
+  // between `(set (reg:SI 72) ...)` and `site_idx` breaks liveness of `$2 v0`.
+  {
+    const std::vector<RtlPatternAndNotes> insns = {
+        MustParsePatternAndNotes("(set (reg:SI 72) (const_int 7))"),
+        MustParsePatternAndNotes(
+            "(parallel[ (call (mem:SI (symbol_ref:SI (\"fn\"))) (const_int 16)) "
+            "(clobber (reg:SI 31 ra)) ] )"),
+        MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 2 v0))"),
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 2}};
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        insns, /*site_idx=*/2, /*is_write=*/false, reg_renumber, insns[2].pattern.SetSrc(),
+        /*opt_level=*/2, /*gp64=*/false, /*fp64=*/false,
+        /*frame_pointer_needed=*/false);
+    EXPECT_FALSE(got.has_value());
+  }
 }
 
 }  // namespace

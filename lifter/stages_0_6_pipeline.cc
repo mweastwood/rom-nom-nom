@@ -2219,6 +2219,73 @@ class BoundedFingerprintMemo {
 
 constexpr size_t kStageMemoCapacity = 2048;
 
+bool VerifySched1ReplaySidebandMatchImpl(const RtlControlFlowGraph& in,
+                                         const RtlControlFlowGraph& replayed,
+                                         ConflictWitness* conflict) {
+  // Mirrors `sched.c:4915-4965` and `local-alloc.c:1021-1064`: verify in
+  // O(|pseudos|) that replaying `kSched1` does not silently flip a pseudo's
+  // `reg_n_sets == 1` predicate or clear a positive `reg_n_calls_crossed` count
+  // in a way that alters downstream `update_equiv_regs` / `global_alloc`.
+  // (Positive `reg_live_length` is NOT compared for strict equality here because
+  // `flow.c` and `sched.c:2181-2330` compute distinct live-length metrics;
+  // Stage 4 `InvertGlobalAlloc` enforces `sched1` `reg_live_length` lock-in
+  // directly under `runs_sched1`.)
+  absl::btree_set<int> clobbered_pseudos;
+  std::string clobber_kind;
+  for (const auto& [r, in_sets] : in.sideband.reg_n_sets) {
+    if (r < kMipsFirstPseudoRegister || in_sets <= 0) {
+      continue;
+    }
+    const auto rit = replayed.sideband.reg_n_sets.find(r);
+    if (rit != replayed.sideband.reg_n_sets.end() && rit->second > 0 &&
+        ((in_sets == 1) != (rit->second == 1))) {
+      clobbered_pseudos.insert(r);
+      if (clobber_kind.empty()) clobber_kind = "reg_n_sets";
+    }
+  }
+  if (clobbered_pseudos.empty() && !in.sideband.reg_n_calls_crossed.empty()) {
+    for (const auto& [r, in_cc] : in.sideband.reg_n_calls_crossed) {
+      if (r < kMipsFirstPseudoRegister || in_cc <= 0) {
+        continue;
+      }
+      const auto rit = replayed.sideband.reg_n_calls_crossed.find(r);
+      const int rep_cc = (rit != replayed.sideband.reg_n_calls_crossed.end()) ? rit->second : 0;
+      if (rep_cc == 0) {
+        clobbered_pseudos.insert(r);
+        if (clobber_kind.empty()) clobber_kind = "reg_n_calls_crossed";
+      }
+    }
+  }
+  if (clobbered_pseudos.empty()) {
+    return true;
+  }
+  conflict->failing_stage = PipelineStage::kStage6Sched1PreAlloc;
+  for (size_t b = 0; b < in.rpo_blocks.size(); ++b) {
+    bool block_hits = false;
+    for (const std::string& insn_str : in.rpo_blocks[b].instructions) {
+      auto parsed = ParsePatternAndNotes(insn_str);
+      if (!parsed.ok()) {
+        continue;
+      }
+      parsed->pattern.Visit([&](const RtlExpr& n) {
+        if (!block_hits && n.IsPseudoReg() && clobbered_pseudos.contains(n.RegNo())) {
+          block_hits = true;
+        }
+      });
+      if (block_hits) {
+        conflict->blamed_blocks.insert(b);
+        break;
+      }
+    }
+  }
+  if (conflict->blamed_blocks.empty()) {
+    conflict->is_global_conflict = true;
+  }
+  conflict->reason = absl::StrCat("Pass06 (kSched1) sideband ", clobber_kind, " clobber on pseudo ",
+                                  *clobbered_pseudos.begin());
+  return false;
+}
+
 StageStepOutput EvaluateStage6Sched1Cached(const RtlControlFlowGraph& in,
                                            const CompilationProfile& profile,
                                            const StageAssignments& assignments, bool sched1_enabled,
@@ -2299,6 +2366,8 @@ StageStepOutput EvaluateStage6Sched1Cached(const RtlControlFlowGraph& in,
       step.conflict.reason =
           absl::StrCat("Pass06 (kSched1) forward replay mismatch (block ", first_bad, ", ",
                        mismatched.size(), " total mismatched blocks)");
+    } else if (!VerifySched1ReplaySidebandMatchImpl(in, replayed, &step.conflict)) {
+      step.ok = false;
     } else {
       y.pass = RtlPassKind::kCombine;
       if (track_insn_provenance) {
@@ -3681,6 +3750,12 @@ void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
                                             std::vector<ChoicePoint>* out_choices) {
   ::rom_nom_nom::lifter::ApplyStage4ConstDoubleInitHoistChoicesImpl(lreg_cfg, assignments,
                                                                     out_choices);
+}
+
+bool VerifySched1ReplaySidebandMatch(const RtlControlFlowGraph& in,
+                                     const RtlControlFlowGraph& replayed,
+                                     ConflictWitness* conflict) {
+  return ::rom_nom_nom::lifter::VerifySched1ReplaySidebandMatchImpl(in, replayed, conflict);
 }
 
 }  // namespace stages_0_6_internal

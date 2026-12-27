@@ -3,11 +3,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
@@ -372,6 +374,19 @@ bool ExprRefersToRegRange(int regno, int endregno, const RtlExpr& expr,
                           const MipsTargetConfig& mips_cfg);
 // Mirrors `rtlanal.c:reg_overlap_mentioned_p`.
 bool RegOverlapMentionedP(const RtlExpr& x, const RtlExpr& in, const MipsTargetConfig& mips_cfg);
+
+// Mirrors `reload.c:1013-1025` (`push_reload`), `final.c:2095-2107`
+// (`alter_subreg`), and `toplev.c:2954-2984` (`obey_regdecls` at `-O0` skips
+// `flow_analysis`, so `REG_DEAD` / `REG_UNUSED` notes do not exist): when a
+// `DImode` or same-size `SImode` GPR-allocated pseudo `p` is accessed via
+// `(subreg:SF|DF (reg[/v]:SI|DI p) w)`, `push_reload` / `alter_subreg` lowers
+// it to bare hard reg `(reg:SF|DF (base_hr + w))`. If a unique compatible
+// integer pseudo live across `site_idx` in `insns` spans
+// `[gpr_hr, gpr_hr + gpr_nw)`, restores `(subreg:M (reg[/v]:SI|DI p) word_off)`.
+std::optional<RtlExpr> TryReconstructAlteredGprSubregInBlock(
+    const std::vector<RtlPatternAndNotes>& insns, size_t site_idx, bool is_write,
+    const absl::flat_hash_map<int, int>& reg_renumber, const RtlExpr& bare_gpr_expr, int opt_level,
+    bool gp64, bool fp64, bool frame_pointer_needed);
 
 }  // namespace rom_nom_nom::lifter
 

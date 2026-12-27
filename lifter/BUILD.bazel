@@ -1626,6 +1626,7 @@ cc_library(
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
@@ -1640,6 +1641,7 @@ cc_test(
         ":mips_reg_alloc_common",
         "//core:rtl_cfg",
         "//core:rtl_expr",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status:statusor",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -2057,6 +2059,20 @@ cc_library(
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+cc_test(
+    name = "invert_update_flow_info_test",
+    size = "small",
+    srcs = ["invert_update_flow_info_test.cc"],
+    deps = [
+        ":invert_update_flow_info",
+        ":sched_model",
+        "//core:compiler_flags",
+        "//core:rtl_cfg",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
     ],
 )
 

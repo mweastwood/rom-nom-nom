@@ -542,6 +542,13 @@ bool HasRegNoteFor(const RtlPatternAndNotes& pn, RtlMachineMode kind, int regno)
   return false;
 }
 
+// Mirrors `regs.h:29-30` (`REG_SIZE`): number of machine words required for `mode`.
+int RegSizeWords(RtlMachineMode mode, const MachineModel& mm) {
+  const int units_per_word = mm.Target64Bit() ? 8 : 4;
+  const int bytes = ModeByteSize(mode);
+  return (bytes + units_per_word - 1) / units_per_word;
+}
+
 // Mirrors `rtlanal.c:dead_or_set_regno_p` for `attach_deaths` (`sched.c:2872, 2882, 2901`).
 bool DeadOrSetRegnoInInsn(const RtlPatternAndNotes& pn, int regno,
                           const absl::btree_set<int>& newly_attached_dead, const MachineModel& mm) {
@@ -563,7 +570,8 @@ bool DeadOrSetRegnoInInsn(const RtlPatternAndNotes& pn, int regno,
     }
     if (dest.op == RtlOp::kSubreg && !dest.children.empty() && dest.children[0].op == RtlOp::kReg) {
       const RtlExpr& inner = dest.children[0];
-      if (ModeByteSize(inner.mode) <= ModeByteSize(dest.mode)) {
+      // Mirrors `rtlanal.c:1154-1159, 1182-1187` (`dead_or_set_regno_p`).
+      if (RegSizeWords(inner.mode, mm) == RegSizeWords(dest.mode, mm)) {
         const int d = inner.RegNo();
         if (d < kMipsFirstPseudoRegister) {
           const int n = mm.HardRegNRegs(d, inner.mode);
@@ -619,8 +627,10 @@ void SchedNoteSet(const RtlExpr& x, bool death, const MachineModel& mm,
     if (reg->children.empty()) {
       return;
     }
+    // Mirrors `sched.c:2300-2302` (`REG_SIZE (SUBREG_REG (reg)) > REG_SIZE (reg)`,
+    // `regs.h:29-30`).
     if (reg->op != RtlOp::kSubreg ||
-        ModeByteSize(reg->children[0].mode) > ModeByteSize(reg->mode)) {
+        RegSizeWords(reg->children[0].mode, mm) > RegSizeWords(reg->mode, mm)) {
       subreg_p = true;
     }
     reg = &reg->children[0];
@@ -924,8 +934,10 @@ void SchedNoteSetDeathFast(const RtlExpr& x, const MachineModel& mm, FastRegSet*
     if (reg->children.empty()) {
       return;
     }
+    // Mirrors `sched.c:2300-2302` (`REG_SIZE (SUBREG_REG (reg)) > REG_SIZE (reg)`,
+    // `regs.h:29-30`).
     if (reg->op != RtlOp::kSubreg ||
-        ModeByteSize(reg->children[0].mode) > ModeByteSize(reg->mode)) {
+        RegSizeWords(reg->children[0].mode, mm) > RegSizeWords(reg->mode, mm)) {
       subreg_p = true;
     }
     reg = &reg->children[0];
@@ -2176,10 +2188,8 @@ class DepAnalyzer {
     if (n_ <= 1) {
       return;
     }
-    const int units_per_word = mm_.Target64Bit() ? 8 : 4;
-    const auto reg_size_words = [units_per_word](RtlMachineMode mode) -> int {
-      const int bytes = ModeByteSize(mode);
-      return (bytes + units_per_word - 1) / units_per_word;
+    const auto reg_size_words = [this](RtlMachineMode mode) -> int {
+      return RegSizeWords(mode, mm_);
     };
     const auto is_flow_ignored_reg = [](const RtlExpr& reg) -> bool {
       if (reg.IsArgPointerReg()) {

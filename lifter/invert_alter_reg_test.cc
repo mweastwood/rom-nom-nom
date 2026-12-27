@@ -13442,12 +13442,16 @@ TEST_F(InvertAlterRegTest, ProjectReloadSpillSlotsCallFusageAndTerminatorGuardPo
         << neg.FormatSummary();
   }
 
-  // 2. Spill-store scratch `$f0` (`32`) followed by terminator `(use (reg:DF 32 $f0))`:
-  //    - Positive (`use_reads_f0=false`): terminator does not read `$f0` ->
-  //      Step 1b folds spill store -> `$f0` freed -> `p_f2` (`34`) demotes.
-  //    - Negative (`use_reads_f0=true`): terminator `(use (reg:DF 32 $f0))`
-  //      reads `$f0` -> Step 1b refuses to fold -> `$f0` stays live across
-  //      `p_f2` (`34`) -> `p_f2` stays a pseudo (`reg_renumber == 34`).
+  // 2. Step 1b (`ProjectReloadSpillSlotsInSimBlock` spill-store folding with a
+  //    real scratch-marked inherited read of `$f0` before `(use ...)`):
+  //    - Positive (`use_reads_f0=false`): mid-block non-overlapping
+  //      `(use (reg:DF 36 $f4))` continues cleanly without early-break -> Step
+  //      1b folds the spill store and inherited read -> `$f0` freed -> `p_f2`
+  //      (`34`) demotes.
+  //    - Negative (`use_reads_f0=true`): `(use (reg:DF 32 $f0))` after the
+  //      scratch-marked inherited read genuinely triggers `!reads_up` -> Step
+  //      1b refuses to fold -> `$f0` stays live across `p_f2` (`34`) -> `p_f2`
+  //      stays a pseudo (`reg_renumber == 34`).
   auto build_terminator_use_cfg = [](bool use_reads_f0) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
@@ -13460,6 +13464,8 @@ TEST_F(InvertAlterRegTest, ProjectReloadSpillSlotsCallFusageAndTerminatorGuardPo
         "(set (reg:DF 34 $f2) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))",
         "(set (reg:DF 32 $f0) (mult:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))",
         "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 32 $f0))",
+        "(set (mem:DF (symbol_ref:SI (\"sink_f0_inh\"))) (reg:DF 32 $f0))",
+        use_reads_f0 ? "(use (reg:DF 32 $f0))" : "(use (reg:DF 36 $f4))",
         "(set (mem:DF (symbol_ref:SI (\"sink_f2\"))) (reg:DF 34 $f2)) "
         "(expr_list:REG_DEAD (reg:DF 34 $f2) (nil))",
         "(set (mem:DF (symbol_ref:SI (\"sink_f12\"))) (reg:DF 44 $f12)) "
@@ -13467,9 +13473,6 @@ TEST_F(InvertAlterRegTest, ProjectReloadSpillSlotsCallFusageAndTerminatorGuardPo
         "(set (mem:DF (symbol_ref:SI (\"sink_f14\"))) (reg:DF 46 $f14)) "
         "(expr_list:REG_DEAD (reg:DF 46 $f14) (nil))",
     };
-    if (use_reads_f0) {
-      b0_insns.push_back("(use (reg:DF 32 $f0))");
-    }
     cfg.rpo_blocks.push_back(RtlBasicBlock{
         .id = 0,
         .instructions = std::move(b0_insns),
@@ -13497,6 +13500,252 @@ TEST_F(InvertAlterRegTest, ProjectReloadSpillSlotsCallFusageAndTerminatorGuardPo
 
     const RtlControlFlowGraph neg = InvertAlterReg(build_terminator_use_cfg(true), o2_mips1, 72);
     auto neg_f2 = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(neg_f2.ok());
+    ASSERT_TRUE(neg_f2->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg.sideband.reg_renumber.at(neg_f2->pattern.SetDest().RegNo()), 34)
+        << neg.FormatSummary();
+  }
+
+  // 3. Step 1a (`ProjectReloadSpillSlotsInSimBlock` spill-load folding
+  //    `live_out_mask` protection + mid-block non-overlapping `kUse` continue):
+  //    - Positive (`v0_live_out=false`): `$2 v0` is dead at B1 exit and a
+  //      mid-block `(use (reg:SI 8 t0))` does not read `$2` -> Step 1a folds
+  //      the spill load -> `$2` freed across `p_v1` (`3`) -> `p_v1` demotes.
+  //    - Negative (`v0_live_out=true`): `$2 v0` is live-out into B2 -> Step 1a
+  //      refuses to fold -> `$2` stays live across `p_v1` (`3`) -> `p_v1`
+  //      stays a pseudo (`reg_renumber == 3`).
+  auto build_step1a_live_out_cfg = [](bool v0_live_out) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {29, 31};
+    if (v0_live_out) cfg.sideband.basic_block_live_at_start[2].insert(2);
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 2 v0))",
+                "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee_0\"))) (const_int 16)) "
+                "(clobber (reg:SI 31 ra)) ] )",
+            },
+        .successors = {1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (reg:SI 3 v1) (mem:SI (symbol_ref:SI (\"src_v1\"))))",
+                "(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                "(use (reg:SI 8 t0))",
+                "(set (reg:SI 3 v1) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+                "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                "(set (mem:SI (symbol_ref:SI (\"sink_v1\"))) (reg:SI 3 v1)) "
+                "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+            },
+        .successors = {2},
+        .predecessors = {0},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 2,
+        .instructions =
+            {
+                v0_live_out ? "(use (reg/i:SI 2 v0))" : "(set (reg/i:SI 2 v0) (const_int 0))",
+                "(use (reg/i:SI 2 v0))",
+            },
+        .predecessors = {1},
+    });
+    if (v0_live_out) {
+      cfg.rpo_blocks.back().instructions.pop_back();
+    }
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[2].has_explicit_call_fusage = true;
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertAlterReg(build_step1a_live_out_cfg(false), o2_mips1, 72);
+    auto pos_sum = ParsePatternAndNotes(pos.rpo_blocks[1].instructions[3]);
+    ASSERT_TRUE(pos_sum.ok());
+    EXPECT_TRUE(pos_sum->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+    EXPECT_EQ(pos_sum->pattern.SetDest().RegNo(), 3) << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertAlterReg(build_step1a_live_out_cfg(true), o2_mips1, 72);
+    auto neg_sum = ParsePatternAndNotes(neg.rpo_blocks[1].instructions[3]);
+    ASSERT_TRUE(neg_sum.ok());
+    ASSERT_TRUE(neg_sum->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg.sideband.reg_renumber.at(neg_sum->pattern.SetDest().RegNo()), 3)
+        << neg.FormatSummary();
+  }
+}
+
+TEST_F(InvertAlterRegTest, PropagatedPunNSetsAndInheritedFprOutputReloadCallFusageGuards) {
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+
+  // 1. Finding 2 (Exact propagated `pun_n_sets` through
+  //    `CompactAndRefreshPreAlterSideband`):
+  //    - Positive: `p` in `$16 s0` has BOTH an explicit integer `SET` (in B0)
+  //      AND a proven FP-ALU `mfc1` def `(set (reg:SF 16 s0) (reg:SF 32 $f0))`
+  //      (in B1) reaching integer read `(reg:SI 16 s0)` -> `reg_n_sets[p] == 2`
+  //      (preserved across compaction!).
+  //    - Negative: uninitialized zero-set `SImode` pseudo `p` in `$16 s0`
+  //      (only read in B0) plus an unrelated standalone non-FP-ALU `mfc1`
+  //      into `$16 s0` in B1 -> `reg_n_sets[p] == 0` (no heuristic fabrication!).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31, 44, 46};
+    cfg.sideband.basic_block_live_at_start[1] = {4, 29, 31, 44, 46};
+    cfg.sideband.basic_block_live_at_start[2] = {16, 29, 31};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 16 s0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+                "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                "(label_ref L2) (pc))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+            },
+        .successors = {2, 1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (reg:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SF 46 $f14) (nil)))",
+                "(set (reg:SF 16 s0) (reg:SF 32 $f0)) (expr_list:REG_DEAD (reg:SF 32 $f0) (nil))",
+            },
+        .successors = {2},
+        .predecessors = {0},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 2,
+        .instructions =
+            {
+                "(set (reg/i:SI 2 v0) (xor:SI (reg:SI 16 s0) (const_int 1))) "
+                "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+                "(use (reg/i:SI 2 v0))",
+            },
+        .predecessors = {0, 1},
+        .has_label = true,
+    });
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    auto b2_use = ParsePatternAndNotes(lifted.rpo_blocks[2].instructions[0]);
+    ASSERT_TRUE(b2_use.ok());
+    ASSERT_EQ(b2_use->pattern.SetSrc().op, RtlOp::kXor);
+    ASSERT_TRUE(b2_use->pattern.SetSrc().children[0].IsPseudoReg()) << lifted.FormatSummary();
+    const int p_s0 = b2_use->pattern.SetSrc().children[0].RegNo();
+    ASSERT_TRUE(lifted.sideband.reg_renumber.contains(p_s0));
+    EXPECT_EQ(lifted.sideband.reg_renumber.at(p_s0), 16);
+    ASSERT_TRUE(lifted.sideband.reg_n_sets.contains(p_s0));
+    EXPECT_EQ(lifted.sideband.reg_n_sets.at(p_s0), 2) << lifted.FormatSummary();
+  }
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {16, 29, 31, 44};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31, 44};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (mem:SI (symbol_ref:SI (\"sink_u\"))) (reg:SI 16 s0)) "
+                "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+            },
+        .successors = {1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (reg:SF 16 s0) (reg:SF 44 $f12)) (expr_list:REG_DEAD (reg:SF 44 $f12) (nil))",
+                "(set (mem:SF (symbol_ref:SI (\"sink_f\"))) (reg:SF 16 s0)) "
+                "(expr_list:REG_DEAD (reg:SF 16 s0) (nil))",
+            },
+        .predecessors = {0},
+    });
+    SyncAllBlocks(&cfg);
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    auto b0_use = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(b0_use.ok());
+    ASSERT_TRUE(b0_use->pattern.SetSrc().IsPseudoReg()) << lifted.FormatSummary();
+    const int p_uninit = b0_use->pattern.SetSrc().RegNo();
+    ASSERT_TRUE(lifted.sideband.reg_n_sets.contains(p_uninit));
+    EXPECT_EQ(lifted.sideband.reg_n_sets.at(p_uninit), 0) << lifted.FormatSummary();
+  }
+
+  // 2. Finding 3 (`TryFoldInheritedFprOutputReloadInSimBlock` `CALL_INSN`
+  //    `call_fusage` guard + post-`(REG_DEAD p)` clean break):
+  //    - Positive (`call_reads_f0=false`): `p` (`s0`) dies on the inherited read
+  //      of `$f0` at insn 4 before a legal post-death overwrite of `s0` at insn
+  //      5, and `CALL_INSN` at insn 9 has empty `call_fusage` -> `sim_view`
+  //      breaks cleanly at insn 4 and folds `$f0` -> `$f0` freed across `$f2`
+  //      (`34`, insn 3..6) -> `$f2` demotes to hard reg `34`.
+  //    - Negative (`call_reads_f0=true`): `CALL_INSN`'s `call_fusage` reads
+  //      `$f0` (`32`), so `HardRegUsedLaterBeforeDef` prevents early break at
+  //      insn 4 and `CallReadsHardRegMask` rejects folding at insn 9 -> `$f0`
+  //      stays live across `$f2` (`34`) -> `$f2` stays a pseudo (`reg_renumber == 34`).
+  auto build_inherited_mfc1_call_cfg = [](bool call_reads_f0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 46};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (reg:SF 16 s0) (reg:SF 32 $f0))",
+                "(set (mem:SI (symbol_ref:SI (\"sink_s0\"))) (reg:SI 16 s0))",
+                "(set (reg:SF 34 $f2) (neg:SF (reg:SF 46 $f14)))",
+                "(set (mem:SF (symbol_ref:SI (\"sink_f0\"))) (reg:SF 32 $f0)) "
+                "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+                "(set (reg:SI 16 s0) (const_int 99))",
+                "(set (mem:SF (symbol_ref:SI (\"sink_f2\"))) (reg:SF 34 $f2)) "
+                "(expr_list:REG_DEAD (reg:SF 34 $f2) (nil))",
+                "(set (mem:SF (symbol_ref:SI (\"sink_f12\"))) (reg:SF 44 $f12)) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (nil))",
+                "(set (mem:SF (symbol_ref:SI (\"sink_f14\"))) (reg:SF 46 $f14)) "
+                "(expr_list:REG_DEAD (reg:SF 46 $f14) (nil))",
+                "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee_fp\"))) (const_int 16)) "
+                "(clobber (reg:SI 31 ra)) ] )",
+                "(set (reg/i:SI 2 v0) (reg:SI 16 s0)) (expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+                "(use (reg/i:SI 2 v0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[9].has_explicit_call_fusage = true;
+    if (call_reads_f0) {
+      auto fu = ParsePatternAndNotes("(use (reg:SF 32 $f0))");
+      EXPECT_TRUE(fu.ok());
+      cfg.rpo_blocks[0].rtl_insns[9].call_fusage.push_back(fu->pattern);
+    }
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos =
+        InvertAlterReg(build_inherited_mfc1_call_cfg(false), o2_mips1, 72);
+    auto pos_f2 = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[3]);
+    ASSERT_TRUE(pos_f2.ok());
+    EXPECT_TRUE(pos_f2->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+    EXPECT_EQ(pos_f2->pattern.SetDest().RegNo(), 34) << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg =
+        InvertAlterReg(build_inherited_mfc1_call_cfg(true), o2_mips1, 72);
+    auto neg_f2 = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[3]);
     ASSERT_TRUE(neg_f2.ok());
     ASSERT_TRUE(neg_f2->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
     EXPECT_EQ(neg.sideband.reg_renumber.at(neg_f2->pattern.SetDest().RegNo()), 34)

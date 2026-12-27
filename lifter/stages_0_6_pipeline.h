@@ -107,6 +107,13 @@ void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
                                             const StageAssignments& assignments,
                                             std::vector<ChoicePoint>* out_choices);
 
+// Mirrors `sched.c:4915-4965` and `local-alloc.c:1021-1064`: verifies in
+// O(|pseudos|) that replaying `kSched1` does not silently flip a pseudo's
+// `reg_n_sets == 1` predicate or clear a positive `reg_n_calls_crossed` count.
+bool VerifySched1ReplaySidebandMatch(const RtlControlFlowGraph& in,
+                                     const RtlControlFlowGraph& replayed,
+                                     ConflictWitness* conflict);
+
 }  // namespace stages_0_6_internal
 
 }  // namespace rom_nom_nom::lifter

@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
@@ -269,16 +270,37 @@ bool MatchSplitLargeIntPair(const RtlPatternAndNotes& first, const RtlPatternAnd
   return true;
 }
 
-}  // namespace
+void ApplyRetainedLargeIntSetDecrements(
+    const decltype(RtlSidebandState::reg_n_sets)& base_reg_n_sets,
+    const std::vector<absl::btree_map<int, int>>& block_decrements,
+    decltype(RtlSidebandState::reg_n_sets)* dst_reg_n_sets) {
+  *dst_reg_n_sets = base_reg_n_sets;
+  for (const auto& decs : block_decrements) {
+    for (const auto& [regno, dec] : decs) {
+      if (dec <= 0) {
+        continue;
+      }
+      auto sets_it = dst_reg_n_sets->find(regno);
+      if (sets_it != dst_reg_n_sets->end() && sets_it->second > 1) {
+        sets_it->second = std::max(1, sets_it->second - dec);
+      }
+    }
+  }
+}
 
-RtlControlFlowGraph InvertUpdateFlowInfo(const RtlControlFlowGraph& scheduled_cfg,
-                                         bool place_at_first_insn) {
+RtlControlFlowGraph InvertUpdateFlowInfoImpl(
+    const RtlControlFlowGraph& scheduled_cfg, bool place_at_first_insn,
+    std::vector<absl::btree_map<int, int>>* per_block_set_decrements) {
   if (!ValidateCfgForUpdateFlowInfo(scheduled_cfg)) {
     return {};
   }
 
   RtlControlFlowGraph out = scheduled_cfg;
-  for (RtlBasicBlock& blk : out.rpo_blocks) {
+  if (per_block_set_decrements != nullptr) {
+    per_block_set_decrements->assign(out.rpo_blocks.size(), {});
+  }
+  for (size_t b = 0; b < out.rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = out.rpo_blocks[b];
     const size_t n = blk.instructions.size();
     if (n < 2) {
       continue;
@@ -388,6 +410,9 @@ RtlControlFlowGraph InvertUpdateFlowInfo(const RtlControlFlowGraph& scheduled_cf
             parsed[j] = std::move(merged);
             removed[i] = true;
           }
+          if (per_block_set_decrements != nullptr) {
+            (*per_block_set_decrements)[b][dest_regno] += 1;
+          }
           auto sets_it = out.sideband.reg_n_sets.find(dest_regno);
           if (sets_it != out.sideband.reg_n_sets.end() && sets_it->second > 1) {
             sets_it->second -= 1;
@@ -436,6 +461,14 @@ RtlControlFlowGraph InvertUpdateFlowInfo(const RtlControlFlowGraph& scheduled_cf
   }
 
   return out;
+}
+
+}  // namespace
+
+RtlControlFlowGraph InvertUpdateFlowInfo(const RtlControlFlowGraph& scheduled_cfg,
+                                         bool place_at_first_insn) {
+  return InvertUpdateFlowInfoImpl(scheduled_cfg, place_at_first_insn,
+                                  /*per_block_set_decrements=*/nullptr);
 }
 
 namespace {
@@ -990,7 +1023,9 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
 RtlControlFlowGraph InvertUpdateFlowInfoForSched1Replay(const RtlControlFlowGraph& unsched_cfg,
                                                         const RtlControlFlowGraph& sched1_cfg_x,
                                                         const CompilationProfile& profile) {
-  RtlControlFlowGraph cfg = InvertUpdateFlowInfo(unsched_cfg);
+  std::vector<absl::btree_map<int, int>> active_decrements;
+  RtlControlFlowGraph cfg =
+      InvertUpdateFlowInfoImpl(unsched_cfg, /*place_at_first_insn=*/false, &active_decrements);
   if (cfg.rpo_blocks.empty()) {
     return {};
   }
@@ -1027,18 +1062,23 @@ RtlControlFlowGraph InvertUpdateFlowInfoForSched1Replay(const RtlControlFlowGrap
   // `config/mips/mips.md:3208-3221`: `try_split` splits in place before
   // `schedule_block` interleaves intervening insns).
   if (!mismatched_changed_blocks.empty()) {
+    std::vector<absl::btree_map<int, int>> first_pos_decrements;
     const RtlControlFlowGraph first_pos_cfg =
-        InvertUpdateFlowInfo(unsched_cfg, /*place_at_first_insn=*/true);
+        InvertUpdateFlowInfoImpl(unsched_cfg, /*place_at_first_insn=*/true, &first_pos_decrements);
     if (first_pos_cfg.rpo_blocks.size() == cfg.rpo_blocks.size()) {
       RtlControlFlowGraph first_cand = cfg;
+      std::vector<absl::btree_map<int, int>> first_cand_decrements = active_decrements;
       bool any_first_diff = false;
       for (size_t b : mismatched_changed_blocks) {
         if (first_pos_cfg.rpo_blocks[b].instructions != cfg.rpo_blocks[b].instructions) {
           first_cand.rpo_blocks[b] = first_pos_cfg.rpo_blocks[b];
+          first_cand_decrements[b] = first_pos_decrements[b];
           any_first_diff = true;
         }
       }
       if (any_first_diff) {
+        ApplyRetainedLargeIntSetDecrements(unsched_cfg.sideband.reg_n_sets, first_cand_decrements,
+                                           &first_cand.sideband.reg_n_sets);
         RestorePreSched1FlowLiveness(&first_cand, profile);
         const RtlControlFlowGraph replayed_first =
             sched_model::RunScheduleInsns(first_cand, profile, sched_model::Phase::kSched1);
@@ -1049,10 +1089,13 @@ RtlControlFlowGraph InvertUpdateFlowInfoForSched1Replay(const RtlControlFlowGrap
         for (size_t b : mismatched_changed_blocks) {
           if (!first_mismatched.contains(b)) {
             cfg.rpo_blocks[b] = first_pos_cfg.rpo_blocks[b];
+            active_decrements[b] = first_pos_decrements[b];
             adopted_any = true;
           }
         }
         if (adopted_any) {
+          ApplyRetainedLargeIntSetDecrements(unsched_cfg.sideband.reg_n_sets, active_decrements,
+                                             &cfg.sideband.reg_n_sets);
           RestorePreSched1FlowLiveness(&cfg, profile);
           replayed = sched_model::RunScheduleInsns(cfg, profile, sched_model::Phase::kSched1);
           mismatched = sched_model::CollectSchedReplayMismatchedBlocks(
@@ -1064,17 +1107,23 @@ RtlControlFlowGraph InvertUpdateFlowInfoForSched1Replay(const RtlControlFlowGrap
 
   // Unconditionally revert any changed block where neither merged placement
   // replays `kSched1`, provided reverting to `unsched_cfg` restores exact
-  // `kSched1` replay.
+  // `kSched1` replay, and restore `sideband.reg_n_sets` for reverted blocks so
+  // `update_equiv_regs` (`local-alloc.c:1021-1064`) never promotes a 2-set
+  // `lui`/`ori` into `REG_EQUIV`.
   std::vector<size_t> revertible_blocks;
   RtlControlFlowGraph candidate = cfg;
+  std::vector<absl::btree_map<int, int>> cand_decrements = active_decrements;
   for (size_t b : mismatched) {
     if (b < cfg.rpo_blocks.size() &&
         cfg.rpo_blocks[b].instructions != unsched_cfg.rpo_blocks[b].instructions) {
       candidate.rpo_blocks[b] = unsched_cfg.rpo_blocks[b];
+      cand_decrements[b].clear();
       revertible_blocks.push_back(b);
     }
   }
   if (!revertible_blocks.empty()) {
+    ApplyRetainedLargeIntSetDecrements(unsched_cfg.sideband.reg_n_sets, cand_decrements,
+                                       &candidate.sideband.reg_n_sets);
     RestorePreSched1FlowLiveness(&candidate, profile);
     const RtlControlFlowGraph replayed_cand =
         sched_model::RunScheduleInsns(candidate, profile, sched_model::Phase::kSched1);
@@ -1085,10 +1134,13 @@ RtlControlFlowGraph InvertUpdateFlowInfoForSched1Replay(const RtlControlFlowGrap
     for (size_t b : revertible_blocks) {
       if (!cand_mismatched.contains(b)) {
         cfg.rpo_blocks[b] = unsched_cfg.rpo_blocks[b];
+        active_decrements[b].clear();
         any_applied_revert = true;
       }
     }
     if (any_applied_revert) {
+      ApplyRetainedLargeIntSetDecrements(unsched_cfg.sideband.reg_n_sets, active_decrements,
+                                         &cfg.sideband.reg_n_sets);
       RestorePreSched1FlowLiveness(&cfg, profile);
     }
   }
