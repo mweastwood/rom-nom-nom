@@ -1696,9 +1696,12 @@ RightInverseResult RightInverseVerifier::VerifyRelaxDelaySlotsRightInverse(
 
 RightInverseResult RightInverseVerifier::VerifyFillEagerDelaySlotsRightInverse(
     const RtlControlFlowGraph& scheduled_cfg_x) const {
+  const CompilationProfile profile = hooks_->ActiveCompilationProfile();
   return VerifyRtlPassRightInverse(
       scheduled_cfg_x,
-      [this](const RtlControlFlowGraph& x) { return inverses_->InvertFillEagerDelaySlots(x); },
+      [this, &profile](const RtlControlFlowGraph& x) {
+        return inverses_->InvertFillEagerDelaySlots(x, profile);
+      },
       [](GccContext* /*ctx*/, FunctionHooks* hooks) { hooks->RunFillEagerDelaySlots(); },
       RtlPassKind::kDbr);
 }
@@ -3103,7 +3106,7 @@ RightInverseResult RightInverseVerifier::VerifySubfunctionBoundaryRightInverse(
       cand_pre = inverses_->InvertFillSimpleDelaySlots(snap.post_state, snap_profile);
       break;
     case SubfunctionId::kFillEagerDelaySlots:
-      cand_pre = inverses_->InvertFillEagerDelaySlots(snap.post_state);
+      cand_pre = inverses_->InvertFillEagerDelaySlots(snap.post_state, snap_profile);
       break;
     case SubfunctionId::kRelaxDelaySlots:
       cand_pre = inverses_->InvertRelaxDelaySlots(snap.post_state);

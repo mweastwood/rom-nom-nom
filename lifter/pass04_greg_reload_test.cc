@@ -107,6 +107,11 @@ class ProductionPass04InverseProvider final : public SubfunctionInverseProvider 
     return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x);
   }
 
+  RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eager_cfg_x,
+                                                const CompilationProfile& profile) const override {
+    return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x, profile);
+  }
+
   RtlControlFlowGraph InvertFillSimpleDelaySlots(
       const RtlControlFlowGraph& dbr_simple_cfg_x) const override {
     return lifter::InvertFillSimpleDelaySlots(dbr_simple_cfg_x);
