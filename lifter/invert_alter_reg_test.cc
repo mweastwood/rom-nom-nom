@@ -11340,31 +11340,35 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
     auto p_add = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[5]);
     ASSERT_TRUE(p_def.ok() && p_and.ok() && p_mtc.ok() && p_add.ok());
 
-    ASSERT_EQ(p_def->pattern.SetDest().op, RtlOp::kSubreg) << lifted.FormatSummary();
-    ASSERT_EQ(p_def->pattern.SetDest().mode, RtlMachineMode::kSf) << lifted.FormatSummary();
-    ASSERT_EQ(p_def->pattern.SetDest().children.size(), 1u);
-    const RtlExpr& def_inner = p_def->pattern.SetDest().children[0];
-    ASSERT_TRUE(def_inner.IsPseudoReg()) << lifted.FormatSummary();
-    EXPECT_EQ(def_inner.mode, RtlMachineMode::kSi) << lifted.FormatSummary();
-    const int pun_pseudo = def_inner.RegNo();
+    // Mirrors `reload.c:1013-1025` (`push_reload`) + `reload1.c:2309-2326`
+    // (`alter_reg`): `mfc1` and `mtc1` stay bare hard `(reg:SF 30 $fp)` in
+    // Stage 6 `pre_alter` while the downstream `SImode` reads and `REG_DEAD`
+    // lift into a single unpinned `SImode` pseudo with `reg_n_sets[p] >= 1`
+    // (Stage 5 `InvertReload` restores `(subreg:SF (reg:SI p) 0)`).
+    ASSERT_TRUE(p_def->pattern.SetDest().IsHardReg()) << lifted.FormatSummary();
+    EXPECT_EQ(p_def->pattern.SetDest().RegNo(), 30) << lifted.FormatSummary();
+    EXPECT_EQ(p_def->pattern.SetDest().mode, RtlMachineMode::kSf) << lifted.FormatSummary();
 
     // `and:SI` reads `(reg:SI pun_pseudo)` directly.
     ASSERT_EQ(p_and->pattern.SetSrc().children.size(), 2u);
-    EXPECT_TRUE(p_and->pattern.SetSrc().children[0].IsPseudoReg()) << lifted.FormatSummary();
-    EXPECT_EQ(p_and->pattern.SetSrc().children[0].RegNo(), pun_pseudo) << lifted.FormatSummary();
+    ASSERT_TRUE(p_and->pattern.SetSrc().children[0].IsPseudoReg()) << lifted.FormatSummary();
+    const int pun_pseudo = p_and->pattern.SetSrc().children[0].RegNo();
     EXPECT_EQ(p_and->pattern.SetSrc().children[0].mode, RtlMachineMode::kSi)
         << lifted.FormatSummary();
+    ASSERT_TRUE(lifted.sideband.reg_renumber.contains(pun_pseudo)) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.sideband.reg_renumber.at(pun_pseudo), 30) << lifted.FormatSummary();
+    ASSERT_TRUE(lifted.sideband.reg_n_sets.contains(pun_pseudo)) << lifted.FormatSummary();
+    EXPECT_GE(lifted.sideband.reg_n_sets.at(pun_pseudo), 1) << lifted.FormatSummary();
 
-    // `mtc1` reads `(subreg:SF (reg:SI pun_pseudo) 0)`.
-    ASSERT_EQ(p_mtc->pattern.SetSrc().op, RtlOp::kSubreg) << lifted.FormatSummary();
-    ASSERT_EQ(p_mtc->pattern.SetSrc().mode, RtlMachineMode::kSf) << lifted.FormatSummary();
-    ASSERT_EQ(p_mtc->pattern.SetSrc().children.size(), 1u);
-    EXPECT_EQ(p_mtc->pattern.SetSrc().children[0].RegNo(), pun_pseudo) << lifted.FormatSummary();
+    // `mtc1` keeps bare hard `(reg:SF 30 $fp)` in Stage 6 `pre_alter`.
+    EXPECT_TRUE(p_mtc->pattern.SetSrc().IsHardReg()) << lifted.FormatSummary();
+    EXPECT_EQ(p_mtc->pattern.SetSrc().RegNo(), 30) << lifted.FormatSummary();
+    EXPECT_EQ(p_mtc->pattern.SetSrc().mode, RtlMachineMode::kSf) << lifted.FormatSummary();
 
-    // `add.s` carries top-level `(REG_DEAD (reg:SI p))` AND mode-valid
-    // `REG_EQUAL (plus:SF (reg:SF 44 $f12) (subreg:SF (reg:SI p) 0))`.
+    // `add.s` carries top-level `(REG_DEAD (reg:SI pun_pseudo))` AND keeps
+    // bare `(reg:SF 30 $fp)` in `REG_EQUAL` at Stage 6 `pre_alter`.
     bool saw_si_dead = false;
-    bool saw_subreg_equal = false;
+    bool saw_bare_equal = false;
     for (const RtlRegNote& rn : p_add->reg_notes) {
       if (rn.kind == RtlMachineMode::kRegDead && rn.datum.IsPseudoReg() &&
           rn.datum.RegNo() == pun_pseudo && rn.datum.mode == RtlMachineMode::kSi) {
@@ -11372,17 +11376,15 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
       }
       if (rn.kind == RtlMachineMode::kRegEqual && rn.datum.op == RtlOp::kPlus &&
           rn.datum.mode == RtlMachineMode::kSf && rn.datum.children.size() == 2 &&
-          rn.datum.children[1].op == RtlOp::kSubreg &&
-          rn.datum.children[1].mode == RtlMachineMode::kSf &&
-          rn.datum.children[1].children.size() == 1 &&
-          rn.datum.children[1].children[0].IsPseudoReg() &&
-          rn.datum.children[1].children[0].RegNo() == pun_pseudo &&
-          rn.datum.children[1].children[0].mode == RtlMachineMode::kSi) {
-        saw_subreg_equal = true;
+          rn.datum.children[1].IsHardReg() && rn.datum.children[1].RegNo() == 30 &&
+          rn.datum.children[1].mode == RtlMachineMode::kSf) {
+        saw_bare_equal = true;
       }
     }
     EXPECT_TRUE(saw_si_dead) << lifted.FormatSummary();
-    EXPECT_TRUE(saw_subreg_equal) << lifted.FormatSummary();
+    EXPECT_TRUE(saw_bare_equal) << lifted.FormatSummary();
+    const RightInverseResult pos1_res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(pos1_res.matches) << pos1_res.diff_detail;
 
     // Live GCC `global_alloc + reload` round-trip on the unfolded pre-reload
     // union-punned CFG proves `reload.c:1010-1026` produces valid post-reload
@@ -11437,8 +11439,17 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
         verifier_.VerifyGlobalReloadStageRightInverse(expected_greg, pre_global);
     EXPECT_TRUE(stage_res.matches) << stage_res.diff_detail;
     const RtlControlFlowGraph fwd_lifted = InvertAlterReg(expected_greg, o2_r4000, 72);
-    EXPECT_NE(fwd_lifted.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
-        << fwd_lifted.FormatSummary();
+    auto fwd_mfc = ParsePatternAndNotes(fwd_lifted.rpo_blocks[0].instructions[1]);
+    auto fwd_and = ParsePatternAndNotes(fwd_lifted.rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(fwd_mfc.ok() && fwd_and.ok());
+    EXPECT_TRUE(fwd_mfc->pattern.SetDest().IsHardReg()) << fwd_lifted.FormatSummary();
+    EXPECT_EQ(fwd_mfc->pattern.SetDest().RegNo(), 3) << fwd_lifted.FormatSummary();
+    ASSERT_TRUE(fwd_and->pattern.SetSrc().children[0].IsPseudoReg()) << fwd_lifted.FormatSummary();
+    const int fwd_p = fwd_and->pattern.SetSrc().children[0].RegNo();
+    EXPECT_EQ(fwd_lifted.sideband.reg_renumber.at(fwd_p), 3) << fwd_lifted.FormatSummary();
+    EXPECT_GE(fwd_lifted.sideband.reg_n_sets.at(fwd_p), 1) << fwd_lifted.FormatSummary();
+    const RightInverseResult fwd_alter_res = verifier_.VerifyAlterRegRightInverse(expected_greg);
+    EXPECT_TRUE(fwd_alter_res.matches) << fwd_alter_res.diff_detail;
 
     // Direct `VerifyAlterRegRightInverse` on a non-reloaded `(subreg:SF (reg:SI
     // 30 $fp) 0)` post-`alter_reg` CFG.
@@ -11494,10 +11505,13 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
     const RightInverseResult r3k_res = verifier_.VerifyAlterRegRightInverse(pure_sf_cfg);
     EXPECT_TRUE(r3k_res.matches) << r3k_res.diff_detail;
 
-    RtlControlFlowGraph pun_sf_cfg;
-    pun_sf_cfg.pass = RtlPassKind::kGreg;
-    pun_sf_cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
-    pun_sf_cfg.rpo_blocks.push_back(RtlBasicBlock{
+    // Standalone `mfc1` from FP argument `$f12` is NOT a proven FP ALU output
+    // reload (`IsProvenFpAluMfc1OutputReload` returns false), so `$16 s0` stays
+    // pinned across the mode mismatch.
+    RtlControlFlowGraph standalone_mfc_cfg;
+    standalone_mfc_cfg.pass = RtlPassKind::kGreg;
+    standalone_mfc_cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    standalone_mfc_cfg.rpo_blocks.push_back(RtlBasicBlock{
         .id = 0,
         .instructions =
             {
@@ -11511,32 +11525,69 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
                 "(use (reg/i:SF 32 $f0))",
             },
     });
+    SyncAllBlocks(&standalone_mfc_cfg);
+    const RtlControlFlowGraph pinned_standalone = InvertAlterReg(standalone_mfc_cfg, o2_r3000, 72);
+    for (const auto& [pseudo, hr] : pinned_standalone.sideband.reg_renumber) {
+      EXPECT_NE(hr, 16) << "Standalone mfc1 from $f12 must stay pinned: "
+                        << pinned_standalone.FormatSummary();
+    }
+    const RightInverseResult standalone_res =
+        verifier_.VerifyAlterRegRightInverse(standalone_mfc_cfg);
+    EXPECT_TRUE(standalone_res.matches) << standalone_res.diff_detail;
+
+    // Proven FP ALU `mfc1` under `-mips1` (R3000): `mfc1` stays bare `(reg:SF 3 v1)`
+    // in Stage 6 `pre_alter` while downstream `SImode` reads and `REG_DEAD` lift
+    // cleanly into an unpinned `SImode` pseudo with `reg_n_sets >= 1`.
+    RtlControlFlowGraph pun_sf_cfg;
+    pun_sf_cfg.pass = RtlPassKind::kGreg;
+    pun_sf_cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    pun_sf_cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SF 34 $f2) (minus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (reg:SF 3 v1) (reg:SF 34 $f2))",
+                "(set (reg:SI 2 v0) (and:SI (reg:SI 3 v1) (const_int 4095)))",
+                "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0)) "
+                "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 34 $f2))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 3 v1) (nil)))",
+                "(use (reg/i:SF 32 $f0))",
+            },
+    });
     SyncAllBlocks(&pun_sf_cfg);
     const RtlControlFlowGraph lifted_pun = InvertAlterReg(pun_sf_cfg, o2_r3000, 72);
-    EXPECT_NE(lifted_pun.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
-        << lifted_pun.FormatSummary();
+    auto pun_and = ParsePatternAndNotes(lifted_pun.rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(pun_and.ok());
+    ASSERT_TRUE(pun_and->pattern.SetSrc().children[0].IsPseudoReg()) << lifted_pun.FormatSummary();
+    const int pun_p = pun_and->pattern.SetSrc().children[0].RegNo();
+    EXPECT_EQ(lifted_pun.sideband.reg_renumber.at(pun_p), 3) << lifted_pun.FormatSummary();
+    EXPECT_GE(lifted_pun.sideband.reg_n_sets.at(pun_p), 1) << lifted_pun.FormatSummary();
+    const RightInverseResult r3k_pun_res = verifier_.VerifyAlterRegRightInverse(pun_sf_cfg);
+    EXPECT_TRUE(r3k_pun_res.matches) << r3k_pun_res.diff_detail;
 
     hooks_.ApplyCompilationProfile(o2_r4000);
   }
 
-  // Negative 1 (mixed-`volatil` transitive merge guard): an unflagged `SFmode`
-  // def on `$18 s2` reaching both non-`/v` `(reg:SI 18 s2)` and `/v`
-  // `(reg/v:SI 18 s2)` MUST stay pinned rather than merging conflicting
-  // `REG_USERVAR_P` flags into one pseudo component.
+  // Negative 1 (ambiguous mixed-`volatil` integer reads after proven FP ALU
+  // `mfc1`): an unflagged `SFmode` output reload on `$3 v1` reaching both
+  // non-`/v` `(reg:SI 3 v1)` and `/v` `(reg/v:SI 3 v1)` sets
+  // `pun_output_reload_ambiguous` and keeps both integer webs pinned.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
-    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44};
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 46};
     cfg.rpo_blocks.push_back(RtlBasicBlock{
         .id = 0,
         .instructions =
             {
-                "(set (reg:SF 18 s2) (reg:SF 44 $f12))",
-                "(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095)))",
-                "(set (reg:SI 3 v1) (ior:SI (reg/v:SI 18 s2) (const_int 1))) "
-                "(expr_list:REG_DEAD (reg/v:SI 18 s2) (nil))",
-                "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
-                "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                "(set (reg:SF 34 $f2) (minus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))",
+                "(set (reg:SF 3 v1) (reg:SF 34 $f2))",
+                "(set (reg:SI 2 v0) (and:SI (reg:SI 3 v1) (const_int 4095)))",
+                "(set (reg:SI 8 t0) (ior:SI (reg/v:SI 3 v1) (const_int 1))) "
+                "(expr_list:REG_DEAD (reg/v:SI 3 v1) (nil))",
+                "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 8 t0))) "
+                "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
                 "(use (reg/i:SI 2 v0))",
             },
     });
@@ -11544,8 +11595,8 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
 
     const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_r4000, 72);
     for (const auto& [pseudo, hr] : lifted.sideband.reg_renumber) {
-      EXPECT_NE(hr, 18) << "Mixed-volatil SI/SF component must stay pinned: "
-                        << lifted.FormatSummary();
+      EXPECT_NE(hr, 3) << "Mixed-volatil SI/SF component must stay pinned: "
+                       << lifted.FormatSummary();
     }
     EXPECT_EQ(lifted.FormatSummary().find("(subreg:SF (reg"), std::string::npos)
         << lifted.FormatSummary();
@@ -11604,29 +11655,93 @@ TEST_F(InvertAlterRegTest, SameSizeGprSiSfUnionPunLiftsToSiPseudoWithSubregSf) {
     const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
     EXPECT_TRUE(res.matches) << res.diff_detail;
   }
+
+  // Negative 4: a pure-float `DFmode` GPR-allocated pseudo written by an FP ALU
+  // `dmfc1` output reload and read ONLY in `DFmode` (never `DImode`) across a
+  // call (when callee-saved FPRs `$f20-$f30` are exhausted) MUST stay unpinned
+  // as a `DFmode` pseudo (not eagerly pinned by `pun_output_reload_def`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:DF 34 $f2) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14))) "
+                "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:DF 46 $f14) (nil)))",
+                "(set (reg:DF 16 s0) (reg:DF 34 $f2))",
+                "(set (reg:DF 62 $f30) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 40))))",
+                "(set (reg:DF 60 $f28) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 32))))",
+                "(set (reg:DF 58 $f26) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 24))))",
+                "(set (reg:DF 56 $f24) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 16))))",
+                "(set (reg:DF 54 $f22) (mem:DF (plus:SI (reg:SI 4 a0) (const_int 8))))",
+                "(set (reg:DF 52 $f20) (mem:DF (reg:SI 4 a0))) "
+                "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee_fp\"))) (const_int 16)) "
+                "(clobber (reg:SI 31 ra)) ] )",
+                "(set (reg:DF 38 $f6) (plus:DF (reg:DF 52 $f20) (reg:DF 52 $f20))) "
+                "(expr_list:REG_DEAD (reg:DF 52 $f20) (nil))",
+                "(set (reg:DF 38 $f6) (plus:DF (reg:DF 38 $f6) (reg:DF 54 $f22))) "
+                "(expr_list:REG_DEAD (reg:DF 54 $f22) (nil))",
+                "(set (reg:DF 38 $f6) (plus:DF (reg:DF 38 $f6) (reg:DF 56 $f24))) "
+                "(expr_list:REG_DEAD (reg:DF 56 $f24) (nil))",
+                "(set (reg:DF 38 $f6) (plus:DF (reg:DF 38 $f6) (reg:DF 58 $f26))) "
+                "(expr_list:REG_DEAD (reg:DF 58 $f26) (nil))",
+                "(set (reg:DF 38 $f6) (plus:DF (reg:DF 38 $f6) (reg:DF 60 $f28))) "
+                "(expr_list:REG_DEAD (reg:DF 60 $f28) (nil))",
+                "(set (reg:DF 38 $f6) (plus:DF (reg:DF 38 $f6) (reg:DF 62 $f30))) "
+                "(expr_list:REG_DEAD (reg:DF 62 $f30) (nil))",
+                "(set (reg:DF 36 $f4) (reg:DF 16 s0))",
+                "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 38 $f6) (reg:DF 36 $f4))) "
+                "(expr_list:REG_DEAD (reg:DF 16 s0) (nil))",
+                "(use (reg/i:DF 32 $f0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[8].has_explicit_call_fusage = true;
+
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_r4000, 72);
+    auto mfc_pn = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[1]);
+    auto mtc_pn = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[15]);
+    ASSERT_TRUE(mfc_pn.ok() && mtc_pn.ok());
+    ASSERT_TRUE(mfc_pn->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+    EXPECT_EQ(mfc_pn->pattern.SetDest().mode, RtlMachineMode::kDF) << lifted.FormatSummary();
+    EXPECT_EQ(mtc_pn->pattern.SetSrc().RegNo(), mfc_pn->pattern.SetDest().RegNo())
+        << lifted.FormatSummary();
+    EXPECT_EQ(lifted.sideband.reg_renumber.at(mfc_pn->pattern.SetDest().RegNo()), 16)
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
 }
 
 TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegDeadAndPinsWithIt) {
   // Mirrors `reload.c:1010-1026`, `reload1.c:2309-2326, 5704-5707`,
   // `final.c:2095-2107`, and `config/mips/mips.md:2485-2575` (`fix_trunc*`):
-  // 1. Positive (single-SET `plus:SF`): `SImode`-defined `$19 s3` read in
-  //    `SFmode` via reload `mtc1` `(set (reg:SF 48 $f16) (reg:SF 19 s3))`
-  //    WITHOUT float `(REG_DEAD (reg:SF 19 s3))` while the consuming `plus:SF`
-  //    carries integer `(REG_DEAD (reg:SI 19 s3))` lifts cleanly into a single
-  //    `SImode` pseudo with `(subreg:SF (reg:SI p) 0)` and matches live GCC
-  //    `VerifyGlobalReloadStageRightInverse`.
+  // 1. Positive (single-SET `plus:SF`): `SImode`-defined `$2 v0` read in
+  //    `SFmode` via reload `mtc1` `(set (reg:SF 34 $f2) (reg:SF 2 v0))`
+  //    WITHOUT float `(REG_DEAD (reg:SF 2 v0))` while the consuming `plus:SF`
+  //    carries integer `(REG_DEAD (reg:SI 2 v0))` lifts `$2 v0`'s `SImode` def
+  //    and `REG_DEAD` into an unpinned `SImode` pseudo while leaving the
+  //    `mtc1` source as bare `(reg:SF 2 v0)` in Stage 6 `pre_alter` (Stage 5
+  //    `InvertReload` reconstructs `(subreg:SF (reg:SI p) 0)`), matching live
+  //    GCC `VerifyGlobalReloadStageRightInverse`.
   // 2. Positive (`PARALLEL` `fix_truncsfsi2`): same lift when the first FP
-  //    consumer is a `PARALLEL` carrying `(REG_DEAD (reg:SI 19 s3))`, verified
+  //    consumer is a `PARALLEL` carrying `(REG_DEAD (reg:SI 2 v0))`, verified
   //    against live GCC `VerifyGlobalReloadStageRightInverse`.
   // 3. Negative 1: when the `mtc1` move itself carries float `(REG_DEAD (reg:SF
-  //    19 s3))`, `$19 s3` stays pinned and passes `VerifyAlterRegRightInverse`.
+  //    2 v0))`, `$2 v0` stays pinned and passes `VerifyAlterRegRightInverse`.
   // 4. Negative 2: when neither `mtc1` nor its consumer carries integer
-  //    `(REG_DEAD (reg:SI 19 s3))`, `$19 s3` stays pinned and passes
+  //    `(REG_DEAD (reg:SI 2 v0))`, `$2 v0` stays pinned and passes
   //    `VerifyAlterRegRightInverse`.
   // 5. Negative 3 (`PARALLEL` non-scan-past): when the first FP consumer is a
-  //    `PARALLEL` `fix_truncsfsi2` WITHOUT `(REG_DEAD (reg:SI 19 s3))`, we do
-  //    NOT scan past it to a later `plus:SF` carrying `(REG_DEAD (reg:SI 19
-  //    s3))`; `$19 s3` stays pinned and passes `VerifyAlterRegRightInverse`.
+  //    `PARALLEL` `fix_truncsfsi2` WITHOUT `(REG_DEAD (reg:SI 2 v0))`, we do
+  //    NOT scan past it to a later `plus:SF` carrying `(REG_DEAD (reg:SI 2
+  //    v0))`; `$2 v0` stays pinned and passes `VerifyAlterRegRightInverse`.
   // 6. Negative 4 (fixed `$fp`): when `r_gpr == 30 ($fp)` with
   //    `frame_pointer_needed = true`, `$30 $fp` stays pinned and passes
   //    `VerifyAlterRegRightInverse`.
@@ -11643,16 +11758,16 @@ TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegD
         .id = 0,
         .instructions =
             {
-                "(set (reg:SI 19 s3) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(set (reg:SI 2 v0) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
                 "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
-                mtc1_has_float_dead ? "(set (reg:SF 48 $f16) (reg:SF 19 s3)) "
-                                      "(expr_list:REG_DEAD (reg:SF 19 s3) (nil))"
-                                    : "(set (reg:SF 48 $f16) (reg:SF 19 s3))",
+                mtc1_has_float_dead ? "(set (reg:SF 34 $f2) (reg:SF 2 v0)) "
+                                      "(expr_list:REG_DEAD (reg:SF 2 v0) (nil))"
+                                    : "(set (reg:SF 34 $f2) (reg:SF 2 v0))",
                 consumer_has_int_dead
-                    ? "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 48 $f16))) "
-                      "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 19 s3) "
+                    ? "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 34 $f2))) "
+                      "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 2 v0) "
                       "(nil)))"
-                    : "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 48 $f16))) "
+                    : "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 34 $f2))) "
                       "(expr_list:REG_DEAD (reg:SF 44 $f12) (nil))",
                 "(use (reg/i:SF 32 $f0))",
             },
@@ -11665,8 +11780,27 @@ TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegD
     const RtlControlFlowGraph pos_cfg =
         build_greg(/*mtc1_has_float_dead=*/false, /*consumer_has_int_dead=*/true);
     const RtlControlFlowGraph pos = InvertAlterReg(pos_cfg, o2_r4000, 72);
-    EXPECT_NE(pos.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
-        << pos.FormatSummary();
+    auto def_pn = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[0]);
+    auto mtc_pn = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[1]);
+    auto add_pn = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(def_pn.ok() && mtc_pn.ok() && add_pn.ok());
+    ASSERT_TRUE(def_pn->pattern.SetDest().IsPseudoReg()) << pos.FormatSummary();
+    const int p_si = def_pn->pattern.SetDest().RegNo();
+    EXPECT_EQ(pos.sideband.reg_renumber.at(p_si), 2) << pos.FormatSummary();
+    // `mtc1` stays bare `(reg:SF 2 v0)` in Stage 6 `pre_alter`; `REG_DEAD` lifts
+    // to `(reg:SI p_si)`.
+    EXPECT_TRUE(mtc_pn->pattern.SetSrc().IsHardReg()) << pos.FormatSummary();
+    EXPECT_EQ(mtc_pn->pattern.SetSrc().RegNo(), 2) << pos.FormatSummary();
+    bool saw_dead_p = false;
+    for (const RtlRegNote& rn : add_pn->reg_notes) {
+      if (rn.kind == RtlMachineMode::kRegDead && rn.datum.IsPseudoReg() &&
+          rn.datum.RegNo() == p_si && rn.datum.mode == RtlMachineMode::kSi) {
+        saw_dead_p = true;
+      }
+    }
+    EXPECT_TRUE(saw_dead_p) << pos.FormatSummary();
+    const RightInverseResult alter_res = verifier_.VerifyAlterRegRightInverse(pos_cfg);
+    EXPECT_TRUE(alter_res.matches) << alter_res.diff_detail;
 
     RtlControlFlowGraph pre_global;
     pre_global.pass = RtlPassKind::kLreg;
@@ -11723,20 +11857,36 @@ TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegD
         .id = 0,
         .instructions =
             {
-                "(set (reg:SI 19 s3) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(set (reg:SI 2 v0) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
                 "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
-                "(set (reg:SF 48 $f16) (reg:SF 19 s3))",
-                "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:SF 48 $f16))) "
-                "(clobber (reg:SI 3 v1)) (clobber (reg:SF 34 $f2)) ] ) "
-                "(expr_list:REG_DEAD (reg:SI 19 s3) (expr_list:REG_UNUSED (reg:SI 3 v1) "
-                "(expr_list:REG_UNUSED (reg:SF 34 $f2) (nil))))",
+                "(set (reg:SF 32 $f0) (reg:SF 2 v0))",
+                "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:SF 32 $f0))) "
+                "(clobber (reg:SI 3 v1)) (clobber (reg:SF 32 $f0)) ] ) "
+                "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
                 "(use (reg/i:SI 2 v0))",
             },
     });
     SyncAllBlocks(&pos_par_cfg);
     const RtlControlFlowGraph pos_par = InvertAlterReg(pos_par_cfg, o2_r4000, 72);
-    EXPECT_NE(pos_par.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
-        << pos_par.FormatSummary();
+    auto par_def_pn = ParsePatternAndNotes(pos_par.rpo_blocks[0].instructions[0]);
+    auto par_mtc_pn = ParsePatternAndNotes(pos_par.rpo_blocks[0].instructions[1]);
+    auto par_fix_pn = ParsePatternAndNotes(pos_par.rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(par_def_pn.ok() && par_mtc_pn.ok() && par_fix_pn.ok());
+    ASSERT_TRUE(par_def_pn->pattern.SetDest().IsPseudoReg()) << pos_par.FormatSummary();
+    const int p_par = par_def_pn->pattern.SetDest().RegNo();
+    EXPECT_EQ(pos_par.sideband.reg_renumber.at(p_par), 2) << pos_par.FormatSummary();
+    EXPECT_TRUE(par_mtc_pn->pattern.SetSrc().IsHardReg()) << pos_par.FormatSummary();
+    EXPECT_EQ(par_mtc_pn->pattern.SetSrc().RegNo(), 2) << pos_par.FormatSummary();
+    bool saw_par_dead_p = false;
+    for (const RtlRegNote& rn : par_fix_pn->reg_notes) {
+      if (rn.kind == RtlMachineMode::kRegDead && rn.datum.IsPseudoReg() &&
+          rn.datum.RegNo() == p_par && rn.datum.mode == RtlMachineMode::kSi) {
+        saw_par_dead_p = true;
+      }
+    }
+    EXPECT_TRUE(saw_par_dead_p) << pos_par.FormatSummary();
+    const RightInverseResult par_alter_res = verifier_.VerifyAlterRegRightInverse(pos_par_cfg);
+    EXPECT_TRUE(par_alter_res.matches) << par_alter_res.diff_detail;
 
     RtlControlFlowGraph pre_par_global;
     pre_par_global.pass = RtlPassKind::kLreg;
@@ -11793,21 +11943,23 @@ TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegD
         .id = 0,
         .instructions =
             {
-                "(set (reg:SI 19 s3) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(set (reg:SI 2 v0) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
                 "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
-                "(set (reg:SF 48 $f16) (reg:SF 19 s3))",
-                "(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:SF 48 $f16))) "
-                "(clobber (reg:SI 3 v1)) (clobber (reg:SF 34 $f2)) ] ) "
-                "(expr_list:REG_UNUSED (reg:SI 3 v1) (expr_list:REG_UNUSED (reg:SF 34 $f2) (nil)))",
-                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 48 $f16))) "
-                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 19 s3) (nil)))",
+                "(set (reg:SF 34 $f2) (reg:SF 2 v0))",
+                "(parallel[ (set (reg:SI 8 t0) (fix:SI (reg:SF 34 $f2))) "
+                "(clobber (reg:SI 3 v1)) (clobber (reg:SF 36 $f4)) ] ) "
+                "(expr_list:REG_UNUSED (reg:SI 3 v1) (expr_list:REG_UNUSED (reg:SF 36 $f4) (nil)))",
+                "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 34 $f2))) "
+                "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 2 v0) (nil)))",
                 "(use (reg/i:SF 32 $f0))",
             },
     });
     SyncAllBlocks(&neg_par_cfg);
     const RtlControlFlowGraph neg_par = InvertAlterReg(neg_par_cfg, o2_r4000, 72);
-    EXPECT_EQ(neg_par.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
-        << neg_par.FormatSummary();
+    auto neg_par_def = ParsePatternAndNotes(neg_par.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(neg_par_def.ok());
+    EXPECT_TRUE(neg_par_def->pattern.SetDest().IsHardReg()) << neg_par.FormatSummary();
+    EXPECT_EQ(neg_par_def->pattern.SetDest().RegNo(), 2) << neg_par.FormatSummary();
     const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(neg_par_cfg);
     EXPECT_TRUE(res.matches) << res.diff_detail;
   }
@@ -11816,8 +11968,10 @@ TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegD
     const RtlControlFlowGraph neg_cfg =
         build_greg(/*mtc1_has_float_dead=*/float_dead, /*consumer_has_int_dead=*/false);
     const RtlControlFlowGraph neg = InvertAlterReg(neg_cfg, o2_r4000, 72);
-    EXPECT_EQ(neg.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
-        << neg.FormatSummary();
+    auto neg_def = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(neg_def.ok());
+    EXPECT_TRUE(neg_def->pattern.SetDest().IsHardReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg_def->pattern.SetDest().RegNo(), 2) << neg.FormatSummary();
     const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(neg_cfg);
     EXPECT_TRUE(res.matches) << res.diff_detail;
   }
@@ -11840,8 +11994,9 @@ TEST_F(InvertAlterRegTest, SymmetricIntToFloatMtc1ReloadPunLiftsWithoutFloatRegD
     });
     SyncAllBlocks(&neg_fp_cfg);
     const RtlControlFlowGraph neg_fp = InvertAlterReg(neg_fp_cfg, o2_r4000, 72);
-    EXPECT_EQ(neg_fp.FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
-        << neg_fp.FormatSummary();
+    for (const auto& [pseudo, hr] : neg_fp.sideband.reg_renumber) {
+      EXPECT_NE(hr, 30) << neg_fp.FormatSummary();
+    }
     const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(neg_fp_cfg);
     EXPECT_TRUE(res.matches) << res.diff_detail;
   }
@@ -11962,19 +12117,25 @@ TEST_F(InvertAlterRegTest, FoldReloadScratchesPinnedCrossBankMtc1SubregPositiveA
     return cfg;
   };
 
-  // Positive: Step 3b folds the pinned cross-bank `mtc1`
-  // `(set (reg:SF 40 $f8) (subreg:SF (reg:SI <pseudo>) 0))` into `plus:SF` in
-  // `sim_view`, eliminating the phantom `qty_phys_sugg = $f8` on `$f0` so
-  // `local-alloc` lifts `$f0` cleanly to a pseudo (`reg_renumber == 32`).
+  // Positive: `mtc1` stays bare `(set (reg:SF 40 $f8) (reg:SF 16 s0))` in
+  // Stage 6 `pre_alter` while Step 3b reconstructs `(subreg:SF (reg:SI p) 0)`
+  // in `sim_view` and folds it into `plus:SF`, eliminating the phantom
+  // `qty_phys_sugg = $f8` on `$f0` so `local-alloc` lifts `$f0` cleanly to a
+  // pseudo (`reg_renumber == 32`).
   {
     const RtlControlFlowGraph out = InvertAlterReg(build_cfg(false), o2_mips1, 72);
     ASSERT_EQ(out.rpo_blocks.size(), 1u);
+    auto def_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[0]);
     auto mtc_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[6]);
     auto add_pn = ParsePatternAndNotes(out.rpo_blocks[0].instructions[7]);
-    ASSERT_TRUE(mtc_pn.ok() && add_pn.ok());
+    ASSERT_TRUE(def_pn.ok() && mtc_pn.ok() && add_pn.ok());
+    ASSERT_TRUE(def_pn->pattern.SetDest().IsPseudoReg()) << out.FormatSummary();
+    EXPECT_EQ(out.sideband.reg_renumber.at(def_pn->pattern.SetDest().RegNo()), 16)
+        << out.FormatSummary();
     EXPECT_TRUE(mtc_pn->pattern.SetDest().IsHardReg()) << out.FormatSummary();
     EXPECT_EQ(mtc_pn->pattern.SetDest().RegNo(), 40) << out.FormatSummary();
-    EXPECT_EQ(mtc_pn->pattern.SetSrc().op, RtlOp::kSubreg) << out.FormatSummary();
+    EXPECT_TRUE(mtc_pn->pattern.SetSrc().IsHardReg()) << out.FormatSummary();
+    EXPECT_EQ(mtc_pn->pattern.SetSrc().RegNo(), 16) << out.FormatSummary();
     ASSERT_TRUE(add_pn->pattern.SetDest().IsPseudoReg()) << out.FormatSummary();
     EXPECT_EQ(out.sideband.reg_renumber.at(add_pn->pattern.SetDest().RegNo()), 32)
         << out.FormatSummary();
@@ -13053,6 +13214,292 @@ TEST_F(InvertAlterRegTest, BlockLiveOutMasksStep4aAndStep3AndStep1bLiveOutPositi
     ASSERT_TRUE(neg_f2_pn.ok());
     ASSERT_TRUE(neg_f2_pn->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
     EXPECT_EQ(neg.sideband.reg_renumber.at(neg_f2_pn->pattern.SetDest().RegNo()), 34)
+        << neg.FormatSummary();
+  }
+}
+
+TEST_F(InvertAlterRegTest, FoldReloadScratchesLiveOutConsumerOverwritePositiveAndNegative) {
+  // Mirrors `reload.c:1311-1326`, `reload1.c:4768, 5641`: non-earlyclobber
+  // consumers can reuse their destination's hard register for an input reload
+  // even when that hard register is live-out at block exit.
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+
+  // 1. Step 3 (MD-promoted GPR reload into live-out `$16 s0`):
+  //    - Positive (`consumer_overwrites_s0=true`): consumer overwrites `$16 s0`
+  //      while killing `p_s1` (`17`) on input, so Step 3 folds the reload into
+  //      the consumer; `p_s1` no longer conflicts with `$16` and demotes.
+  //    - Negative (`consumer_overwrites_s0=false`): consumer writes `$2 v0`
+  //      instead of live-out `$16 s0`, so Step 3 refuses to fold; `$16` stays
+  //      live before `p_s1` dies and `p_s1` remains a pseudo (`17`).
+  auto build_step3_overwrite_cfg = [](bool consumer_overwrites_s0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {16, 29, 31};
+    std::vector<std::string> b0_insns = {
+        "(set (reg:SI 17 s1) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee_0\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 17 s1) (reg:SI 17 s1))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 64 hi) (expr_list:REG_UNUSED (reg:SI 66 accum) (nil)))",
+        "(set (reg:SI 16 s0) (reg:SI 65 lo))",
+    };
+    if (consumer_overwrites_s0) {
+      b0_insns.push_back(
+          "(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1))) "
+          "(expr_list:REG_DEAD (reg:SI 65 lo) (expr_list:REG_DEAD (reg:SI 17 s1) (nil)))");
+      b0_insns.push_back("(set (mem:SI (symbol_ref:SI (\"sink_s0\"))) (reg:SI 16 s0))");
+    } else {
+      b0_insns.push_back(
+          "(set (reg:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1))) "
+          "(expr_list:REG_DEAD (reg:SI 65 lo) (expr_list:REG_DEAD (reg:SI 17 s1) (nil)))");
+      b0_insns.push_back(
+          "(set (mem:SI (symbol_ref:SI (\"sink_v0\"))) (reg:SI 2 v0)) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    }
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions = std::move(b0_insns),
+        .successors = {1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (mem:SI (symbol_ref:SI (\"sink_b1\"))) (const_int 0))",
+            },
+        .predecessors = {0},
+    });
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[1].has_explicit_call_fusage = true;
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertAlterReg(build_step3_overwrite_cfg(true), o2_mips1, 72);
+    auto pos_s1 = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(pos_s1.ok());
+    EXPECT_TRUE(pos_s1->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+    EXPECT_EQ(pos_s1->pattern.SetDest().RegNo(), 17) << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertAlterReg(build_step3_overwrite_cfg(false), o2_mips1, 72);
+    auto neg_s1 = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(neg_s1.ok());
+    ASSERT_TRUE(neg_s1->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg.sideband.reg_renumber.at(neg_s1->pattern.SetDest().RegNo()), 17)
+        << neg.FormatSummary();
+  }
+
+  // 2. Step 3b (pinned cross-bank `mtc1` into live-out `$f0` (`32`)):
+  //    - Positive (`consumer_overwrites_f0=true`): consumer overwrites `$f0`
+  //      while killing `p_f2` (`34`) on input, so Step 3b folds `mtc1` in
+  //      `sim_view`; `p_f2` no longer conflicts with `$f0` and demotes.
+  //    - Negative (`consumer_overwrites_f0=false`): consumer writes `$f4`
+  //      instead of live-out `$f0`, so Step 3b refuses to fold; `$f0` stays
+  //      live across `p_f2` and `p_f2` remains a pseudo (`34`).
+  auto build_step3b_overwrite_cfg = [](bool consumer_overwrites_f0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31, 44, 46};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31, 32};
+    std::vector<std::string> b0_insns = {
+        "(set (reg:SI 2 v0) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+        "(set (reg:SF 34 $f2) (plus:SF (reg:SF 44 $f12) (reg:SF 46 $f14))) "
+        "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SF 46 $f14) (nil)))",
+        "(set (reg:SF 32 $f0) (reg:SF 2 v0))",
+    };
+    if (consumer_overwrites_f0) {
+      b0_insns.push_back(
+          "(set (reg:SF 32 $f0) (plus:SF (reg:SF 34 $f2) (reg:SF 32 $f0))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SF 34 $f2) (nil)))");
+    } else {
+      b0_insns.push_back(
+          "(set (reg:SF 34 $f2) (plus:SF (reg:SF 34 $f2) (reg:SF 32 $f0))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SF 34 $f2) (nil)))");
+      b0_insns.push_back(
+          "(set (mem:SF (symbol_ref:SI (\"sink_f2\"))) (reg:SF 34 $f2)) "
+          "(expr_list:REG_DEAD (reg:SF 34 $f2) (nil))");
+    }
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions = std::move(b0_insns),
+        .successors = {1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (mem:SI (symbol_ref:SI (\"sink_f0_raw\"))) (reg:SI 32 $f0)) "
+                "(expr_list:REG_DEAD (reg:SI 32 $f0) (nil))",
+            },
+        .predecessors = {0},
+    });
+    SyncAllBlocks(&cfg);
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertAlterReg(build_step3b_overwrite_cfg(true), o2_mips1, 72);
+    auto pos_f2 = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[1]);
+    ASSERT_TRUE(pos_f2.ok());
+    EXPECT_TRUE(pos_f2->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+    EXPECT_EQ(pos_f2->pattern.SetDest().RegNo(), 34) << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertAlterReg(build_step3b_overwrite_cfg(false), o2_mips1, 72);
+    auto neg_f2 = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[1]);
+    ASSERT_TRUE(neg_f2.ok());
+    ASSERT_TRUE(neg_f2->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg.sideband.reg_renumber.at(neg_f2->pattern.SetDest().RegNo()), 34)
+        << neg.FormatSummary();
+  }
+}
+
+TEST_F(InvertAlterRegTest, ProjectReloadSpillSlotsCallFusageAndTerminatorGuardPositiveAndNegative) {
+  // Mirrors `reload1.c:5186-5258`: `ProjectReloadSpillSlotsInSimBlock` must not
+  // fold/delete a spill-slot load or store scratch when a subsequent `CALL_INSN`
+  // reads the scratch via `call_fusage` or when a block terminator `(use ...)`
+  // reads it.
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+
+  // 1. Spill-slot load into `$4 a0` followed by a `CALL_INSN`:
+  //    - Negative (`call_reads_a0=true`): `call_fusage` contains `(use (reg:SI
+  //      4 a0))`, blocking deletion of the spill load -> `$4` stays live across
+  //      `p_a1` (`5`)? Use `$2 v0` vs `$3 v1`: `$2 v0` is live across `p_v1`
+  //      (`3`) so `p_v1` stays a pseudo (`reg_renumber == 3`).
+  //    - Positive (`call_reads_a0=false`): empty `call_fusage` kills `$2 v0` at
+  //      the call -> spill load folds and deletes -> `$2` freed across `p_v1`
+  //      (`3`) -> `p_v1` demotes to hard reg `3`.
+  auto build_call_fusage_cfg = [](bool call_reads_v0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31};
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+                "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+                "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 2 v0))",
+                "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee_0\"))) (const_int 16)) "
+                "(clobber (reg:SI 31 ra)) ] )",
+            },
+        .successors = {1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (reg:SI 3 v1) (mem:SI (symbol_ref:SI (\"src_v1\"))))",
+                "(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                "(set (reg:SI 3 v1) (plus:SI (reg:SI 2 v0) (reg:SI 3 v1))) "
+                "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                "(set (mem:SI (symbol_ref:SI (\"sink_v1\"))) (reg:SI 3 v1)) "
+                "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+                "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee_1\"))) (const_int 16)) "
+                "(clobber (reg:SI 31 ra)) ] )",
+            },
+        .predecessors = {0},
+    });
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[2].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[1].rtl_insns[4].has_explicit_call_fusage = true;
+    if (call_reads_v0) {
+      auto fu = ParsePatternAndNotes("(use (reg:SI 2 v0))");
+      EXPECT_TRUE(fu.ok());
+      cfg.rpo_blocks[1].rtl_insns[4].call_fusage.push_back(fu->pattern);
+    }
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertAlterReg(build_call_fusage_cfg(false), o2_mips1, 72);
+    auto pos_sum = ParsePatternAndNotes(pos.rpo_blocks[1].instructions[2]);
+    ASSERT_TRUE(pos_sum.ok());
+    EXPECT_TRUE(pos_sum->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+    EXPECT_EQ(pos_sum->pattern.SetDest().RegNo(), 3) << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertAlterReg(build_call_fusage_cfg(true), o2_mips1, 72);
+    auto neg_v1 = ParsePatternAndNotes(neg.rpo_blocks[1].instructions[0]);
+    auto neg_sum = ParsePatternAndNotes(neg.rpo_blocks[1].instructions[2]);
+    ASSERT_TRUE(neg_v1.ok() && neg_sum.ok());
+    ASSERT_TRUE(neg_v1->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg.sideband.reg_renumber.at(neg_v1->pattern.SetDest().RegNo()), 3)
+        << neg.FormatSummary();
+    ASSERT_TRUE(neg_sum->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg.sideband.reg_renumber.at(neg_sum->pattern.SetDest().RegNo()), 3)
+        << neg.FormatSummary();
+  }
+
+  // 2. Spill-store scratch `$f0` (`32`) followed by terminator `(use (reg:DF 32 $f0))`:
+  //    - Positive (`use_reads_f0=false`): terminator does not read `$f0` ->
+  //      Step 1b folds spill store -> `$f0` freed -> `p_f2` (`34`) demotes.
+  //    - Negative (`use_reads_f0=true`): terminator `(use (reg:DF 32 $f0))`
+  //      reads `$f0` -> Step 1b refuses to fold -> `$f0` stays live across
+  //      `p_f2` (`34`) -> `p_f2` stays a pseudo (`reg_renumber == 34`).
+  auto build_terminator_use_cfg = [](bool use_reads_f0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 46};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31};
+    std::vector<std::string> b0_insns = {
+        "(set (reg:DF 34 $f2) (plus:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))",
+        "(set (reg:DF 32 $f0) (mult:DF (reg:DF 44 $f12) (reg:DF 46 $f14)))",
+        "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 32 $f0))",
+        "(set (mem:DF (symbol_ref:SI (\"sink_f2\"))) (reg:DF 34 $f2)) "
+        "(expr_list:REG_DEAD (reg:DF 34 $f2) (nil))",
+        "(set (mem:DF (symbol_ref:SI (\"sink_f12\"))) (reg:DF 44 $f12)) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))",
+        "(set (mem:DF (symbol_ref:SI (\"sink_f14\"))) (reg:DF 46 $f14)) "
+        "(expr_list:REG_DEAD (reg:DF 46 $f14) (nil))",
+    };
+    if (use_reads_f0) {
+      b0_insns.push_back("(use (reg:DF 32 $f0))");
+    }
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions = std::move(b0_insns),
+        .successors = {1},
+    });
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 1,
+        .instructions =
+            {
+                "(set (reg:DF 32 $f0) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 32 $f0)))",
+                "(use (reg/i:DF 32 $f0))",
+            },
+        .predecessors = {0},
+    });
+    SyncAllBlocks(&cfg);
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertAlterReg(build_terminator_use_cfg(false), o2_mips1, 72);
+    auto pos_f2 = ParsePatternAndNotes(pos.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(pos_f2.ok());
+    EXPECT_TRUE(pos_f2->pattern.SetDest().IsHardReg()) << pos.FormatSummary();
+    EXPECT_EQ(pos_f2->pattern.SetDest().RegNo(), 34) << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertAlterReg(build_terminator_use_cfg(true), o2_mips1, 72);
+    auto neg_f2 = ParsePatternAndNotes(neg.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(neg_f2.ok());
+    ASSERT_TRUE(neg_f2->pattern.SetDest().IsPseudoReg()) << neg.FormatSummary();
+    EXPECT_EQ(neg.sideband.reg_renumber.at(neg_f2->pattern.SetDest().RegNo()), 34)
         << neg.FormatSummary();
   }
 }

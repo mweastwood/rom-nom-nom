@@ -11746,6 +11746,273 @@ TEST(InvertReloadUnitTest,
   }
 }
 
+TEST_F(InvertReloadTest, ReconstructsAlteredSiSfGprSubregAcrossMfc1Mtc1ParallelFixAndRegEqual) {
+  // Mirrors `reload.c:1013-1025` (`push_reload`), `final.c:2095-2107`
+  // (`alter_subreg`), `reload1.c:2309-2326, 5641`, and
+  // `config/mips/mips.md:2485-2575` (`fix_trunc*`): Stage 5 (`InvertReload`)
+  // reconstructs `(subreg:SF (reg:SI p) 0)` from bare `(reg:SF gpr)` on
+  // `mfc1`/`mtc1` constraint reloads, `PARALLEL` `fix_trunc*` consumers with
+  // `CLOBBER`s, and `REG_EQUAL` notes, while rejecting fixed `$fp`, intervening
+  // GPR overwrites, ambiguous live pseudos, and live-out `PARALLEL` FPR inputs.
+  CompilationProfile o2_prof;
+  o2_prof.optimize_level = 2;
+  o2_prof.c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"};
+
+  // Positive 1: `mfc1` into bare `(reg:SF 30 $fp)` (`frame_pointer_needed=false`)
+  // + integer read `(reg:SI 73)` + `mtc1` from bare `(reg:SF 30 $fp)` + `plus:SF`
+  // carrying `(REG_DEAD (reg:SI 73))` and `REG_EQUAL` with bare `(reg:SF 30 $fp)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 46};
+    cfg.sideband.reg_renumber = {{72, 2}, {73, 30}};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 3}};
+    cfg.sideband.max_regno = 74;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SF 36 $f4) (minus:SF (reg:SF 44 $f12) (reg:SF 46 $f14)))");
+    b0.AddPatternOnly("(set (reg:SF 30 $fp) (reg:SF 36 $f4))");
+    b0.AddPatternOnly("(set (reg:SI 72) (and:SI (reg:SI 73) (const_int 4095)))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (reg:SI 4 a0)) (reg:SI 72)) "
+        "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))");
+    b0.AddPatternOnly("(set (reg:SF 48 $f16) (reg:SF 30 $fp))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 48 $f16))) "
+        "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 73) "
+        "(expr_list:REG_EQUAL (plus:SF (reg:SF 44 $f12) (reg:SF 30 $fp)) (nil))))");
+    b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const auto out = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(out.ok()) << out.status();
+    bool saw_subreg_def = false;
+    bool saw_subreg_add = false;
+    bool saw_subreg_equal = false;
+    for (const std::string& insn : out->rpo_blocks[0].instructions) {
+      const auto pn = ParsePatternAndNotes(insn);
+      ASSERT_TRUE(pn.ok()) << insn;
+      if (pn->pattern.IsSet() && pn->pattern.SetDest().IsSubreg() &&
+          pn->pattern.SetDest().mode == RtlMachineMode::kSF &&
+          !pn->pattern.SetDest().children.empty() &&
+          pn->pattern.SetDest().children[0].IsPseudoReg() &&
+          pn->pattern.SetDest().children[0].RegNo() == 73 &&
+          pn->pattern.SetSrc().op == RtlOp::kMinus) {
+        saw_subreg_def = true;
+      }
+      if (pn->pattern.IsSet() && pn->pattern.SetSrc().op == RtlOp::kPlus &&
+          pn->pattern.SetSrc().children.size() == 2 &&
+          pn->pattern.SetSrc().children[1].IsSubreg() &&
+          pn->pattern.SetSrc().children[1].mode == RtlMachineMode::kSF &&
+          !pn->pattern.SetSrc().children[1].children.empty() &&
+          pn->pattern.SetSrc().children[1].children[0].IsPseudoReg() &&
+          pn->pattern.SetSrc().children[1].children[0].RegNo() == 73) {
+        saw_subreg_add = true;
+        for (const RtlRegNote& rn : pn->reg_notes) {
+          if (rn.kind == RtlMachineMode::kRegEqual && rn.datum.op == RtlOp::kPlus &&
+              rn.datum.children.size() == 2 && rn.datum.children[1].IsSubreg() &&
+              !rn.datum.children[1].children.empty() &&
+              rn.datum.children[1].children[0].IsPseudoReg() &&
+              rn.datum.children[1].children[0].RegNo() == 73) {
+            saw_subreg_equal = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(saw_subreg_def) << out->FormatSummary();
+    EXPECT_TRUE(saw_subreg_add) << out->FormatSummary();
+    EXPECT_TRUE(saw_subreg_equal) << out->FormatSummary();
+  }
+
+  // Positive 2 (`PARALLEL` `fix_truncsfsi2` with `CLOBBER` overwriting `$f0` +
+  // `REG_DEAD` pseudo discovery).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.reg_renumber = {{72, 2}};
+    cfg.sideband.reg_n_sets = {{72, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}};
+    cfg.sideband.max_regno = 73;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly(
+        "(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    b0.AddPatternOnly("(set (reg:SF 32 $f0) (reg:SF 2 v0))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:SF 32 $f0))) "
+        "(clobber (reg:SI 3 v1)) (clobber (reg:SF 32 $f0)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const auto out = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(out.ok()) << out.status();
+    bool saw_folded_fix = false;
+    bool saw_leftover_mtc1 = false;
+    for (const std::string& insn : out->rpo_blocks[0].instructions) {
+      const auto pn = ParsePatternAndNotes(insn);
+      ASSERT_TRUE(pn.ok()) << insn;
+      if (pn->pattern.IsSet() && pn->pattern.SetDest().IsHardReg() &&
+          pn->pattern.SetDest().RegNo() == 32 && pn->pattern.SetSrc().IsHardReg()) {
+        saw_leftover_mtc1 = true;
+      }
+      if (pn->pattern.IsParallel() && !pn->pattern.children.empty() &&
+          pn->pattern.children[0].IsSet() && pn->pattern.children[0].SetSrc().op == RtlOp::kFix &&
+          !pn->pattern.children[0].SetSrc().children.empty()) {
+        const RtlExpr& arg = pn->pattern.children[0].SetSrc().children[0];
+        if (arg.IsSubreg() && arg.mode == RtlMachineMode::kSF && !arg.children.empty() &&
+            arg.children[0].IsPseudoReg() && arg.children[0].RegNo() == 72) {
+          saw_folded_fix = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_folded_fix) << out->FormatSummary();
+    EXPECT_FALSE(saw_leftover_mtc1) << out->FormatSummary();
+  }
+
+  // Negative 1: `frame_pointer_needed = true` refuses to reconstruct
+  // `(subreg:SF (reg:SI p) 0)` for `$30 $fp`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = true;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 30, 31, 44};
+    cfg.sideband.reg_renumber = {{73, 30}};
+    cfg.sideband.reg_n_sets = {{73, 1}};
+    cfg.sideband.reg_n_refs = {{73, 2}};
+    cfg.sideband.max_regno = 74;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SF 48 $f16) (reg:SF 30 $fp))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 48 $f16))) "
+        "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const auto out = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(out.ok()) << out.status();
+    EXPECT_EQ(out->FormatSummary().find("(subreg:SF (reg:SI 73)"), std::string::npos)
+        << out->FormatSummary();
+  }
+
+  // Negative 2: intervening GPR overwrite clobbers `$16 s0` between `(set
+  // (reg:SI 72) ...)` and `mtc1 (reg:SF 34 $f2) (reg:SF 16 s0)`, blocking
+  // reconstruction of `(subreg:SF (reg:SI 72) 0)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31, 44};
+    cfg.sideband.reg_renumber = {{72, 16}};
+    cfg.sideband.reg_n_sets = {{72, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}};
+    cfg.sideband.max_regno = 73;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (const_int 0))");
+    b0.AddPatternOnly("(set (reg:SF 34 $f2) (reg:SF 16 s0))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:SF 44 $f12) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const auto out = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(out.ok()) << out.status();
+    EXPECT_EQ(out->FormatSummary().find("(subreg:SF (reg:SI 72)"), std::string::npos)
+        << out->FormatSummary();
+  }
+
+  // Negative 3: ambiguous live `SImode` pseudos (`72` and `73` both mapped to
+  // `$16 s0`) refuse to guess a subreg target.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31, 44};
+    cfg.sideband.reg_renumber = {{72, 16}, {73, 16}};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 2}};
+    cfg.sideband.max_regno = 74;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (reg:SF 34 $f2) (reg:SF 16 s0))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 44 $f12) (reg:SF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:SF 44 $f12) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const auto out = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(out.ok()) << out.status();
+    EXPECT_EQ(out->FormatSummary().find("(subreg:SF (reg:SI"), std::string::npos)
+        << out->FormatSummary();
+  }
+
+  // Negative 4: `PARALLEL` `fix_truncsfsi2` whose `CLOBBER` does NOT cover
+  // `$f2` (`34`) when `$f2` is subsequently read by a non-FP-ALU store must NOT
+  // fold/delete the `mtc1` into `$f2`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.reg_renumber = {{72, 2}};
+    cfg.sideband.reg_n_sets = {{72, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}};
+    cfg.sideband.max_regno = 73;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (reg:SF 34 $f2) (reg:SF 2 v0))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 8 t0) (fix:SI (reg:SF 34 $f2))) "
+        "(clobber (reg:SI 3 v1)) (clobber (reg:SF 36 $f4)) ] ) "
+        "(expr_list:REG_UNUSED (reg:SI 3 v1) (expr_list:REG_UNUSED (reg:SF 36 $f4) (nil)))");
+    b0.AddPatternOnly(
+        "(set (mem:SF (symbol_ref:SI (\"sink_f2\"))) (reg:SF 34 $f2)) "
+        "(expr_list:REG_DEAD (reg:SF 34 $f2) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks.push_back(std::move(b0));
+
+    const auto out = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(out.ok()) << out.status();
+    bool has_mtc1_f2 = false;
+    bool fix_reads_f2 = false;
+    for (const std::string& insn : out->rpo_blocks[0].instructions) {
+      const auto pn = ParsePatternAndNotes(insn);
+      ASSERT_TRUE(pn.ok()) << insn;
+      if (pn->pattern.IsSet() && pn->pattern.SetDest().IsHardReg() &&
+          pn->pattern.SetDest().RegNo() == 34) {
+        has_mtc1_f2 = true;
+      }
+      if (pn->pattern.IsParallel() && !pn->pattern.children.empty() &&
+          pn->pattern.children[0].IsSet() && pn->pattern.children[0].SetSrc().op == RtlOp::kFix &&
+          pn->pattern.children[0].SetSrc().ContainsReg(34)) {
+        fix_reads_f2 = true;
+      }
+    }
+    EXPECT_TRUE(has_mtc1_f2) << out->FormatSummary();
+    EXPECT_TRUE(fix_reads_f2) << out->FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertReloadCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {
