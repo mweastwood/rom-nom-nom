@@ -6993,10 +6993,13 @@ bool RewriteHardRegReadsInPattern(int hr, RtlMachineMode mode, const RtlExpr& re
   return changed;
 }
 
-// Checks whether `pat` (single `SET`, multi-`SET` `PARALLEL`, or other pattern)
-// reads any hard register overlapping `mask` and/or fully overwrites/clobbers
-// `mask`, without misclassifying pure register `SET_DEST` or `CLOBBER` targets
-// in multi-`SET` `PARALLEL`s (e.g. `divmodsi4`/`udivmodsi4`) as reads.
+// Checks whether `pat` (single `SET`, `CLOBBER`, `USE`, `PARALLEL`, or other
+// pattern) reads any hard register overlapping `mask` and/or fully
+// overwrites/clobbers `mask`, without misclassifying pure register `SET_DEST`
+// or `CLOBBER` targets in `PARALLEL`s (e.g. `divmodsi4`/`udivmodsi4` or void
+// `CALL_INSN` `(parallel [(call ...) (clobber (reg 31))])`) as reads.
+// Mirrors `flow.c:1916-1927` (`mark_set_regs`) and `sched.c:2026-2041`
+// (`sched_analyze_insn`).
 template <typename RegRenumberMap>
 void CheckInsnHardRegReadWrite(const RtlExpr& pat, uint64_t mask,
                                const RegRenumberMap& reg_renumber, bool gp64, bool fp64,
@@ -7036,24 +7039,25 @@ void CheckInsnHardRegReadWrite(const RtlExpr& pat, uint64_t mask,
     if (st.IsSet()) {
       inspect_dest(st.SetDest());
       visit_reads(st.SetSrc());
-    } else if (st.op == RtlOp::kUse) {
+    } else if (st.op == RtlOp::kUse || st.op == RtlOp::kCall) {
       visit_reads(st);
     } else if (st.op == RtlOp::kClobber && !st.children.empty()) {
       inspect_dest(st.children[0]);
     }
   };
-  if (pat.IsSet()) {
+  if (pat.IsSet() || pat.op == RtlOp::kClobber || pat.op == RtlOp::kUse) {
     handle_stmt(pat);
   } else if (pat.IsParallel() &&
              std::all_of(pat.children.begin(), pat.children.end(), [](const RtlExpr& ch) {
-               return ch.IsSet() || ch.op == RtlOp::kClobber || ch.op == RtlOp::kUse;
+               return ch.IsSet() || ch.op == RtlOp::kClobber || ch.op == RtlOp::kUse ||
+                      ch.op == RtlOp::kCall;
              })) {
     for (const RtlExpr& ch : pat.children) handle_stmt(ch);
   } else {
     visit_reads(pat);
     return;
   }
-  *writes_full_out = (wmask & mask) == mask;
+  *writes_full_out = mask != 0 && (wmask & mask) == mask;
   if (written_mask_out != nullptr) *written_mask_out = (wmask & mask);
 }
 
@@ -7072,9 +7076,11 @@ bool HardRegUsedLaterBeforeDef(const std::vector<RtlPatternAndNotes>& blk, size_
     CheckInsnHardRegReadWrite(pat, remaining, reg_renumber, gp64, fp64, &reads, &writes_full,
                               &written_mask);
     if (reads) return true;
-    // Mirrors `flow.c:1593-1615` (`propagate_block`): a `CALL_INSN` reads any
-    // `(use ...)` entries in `CALL_INSN_FUNCTION_USAGE` before clobbering
-    // call-used registers and any explicit `(clobber ...)` entries.
+    // Mirrors `flow.c:1593-1615` (`propagate_block`: `USE` + `call_used_regs`)
+    // and `sched.c:2044-2051` (`sched_analyze_insn`: `CALL_INSN_FUNCTION_USAGE`
+    // `CLOBBER`): a `CALL_INSN` reads any `(use ...)` entries and any address
+    // registers inside `(clobber (mem ...))` before clobbering call-used
+    // registers and any explicit `(clobber (reg ...))` entries.
     if (ContainsCallOp(pat)) {
       uint64_t call_clobber_mask = 0;
       for (const RtlExpr& item : blk[k].call_fusage) {
@@ -7090,6 +7096,7 @@ bool HardRegUsedLaterBeforeDef(const std::vector<RtlPatternAndNotes>& blk, size_
           uint64_t fu_written = 0;
           CheckInsnHardRegReadWrite(item, remaining, reg_renumber, gp64, fp64, &fu_reads,
                                     &fu_writes, &fu_written);
+          if (fu_reads) return true;
           call_clobber_mask |= fu_written;
         }
       }
@@ -7735,7 +7742,7 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
     }
     for (const auto& [k, hr_mode] : folded_def_insns) {
       if (!HardRegUsedLaterBeforeDef(blk, k + 1, hr_mode.first, hr_mode.second,
-                                     out.sideband.reg_renumber, gp64, fp64)) {
+                                     out.sideband.reg_renumber, gp64, fp64, live_out_mask)) {
         blk[k] = make_deleted();
       }
     }
@@ -7995,8 +8002,16 @@ void FoldReloadScratchesInSimBlock(const RtlControlFlowGraph& out,
     }
     const int dst_r = npat.SetDest().RegNo();
     const bool dst_is_gpr_or_pseudo = (dst_r >= kFirstPseudoRegister) || (dst_r >= 2 && dst_r < 32);
-    if (dst_is_gpr_or_pseudo && !HardRegUsedLaterBeforeDef(blk, i + 2, fpr, pat.SetDest().mode,
-                                                           out.sideband.reg_renumber, gp64, fp64)) {
+    uint64_t step4b_live_out = live_out_mask;
+    if (npat.SetDest().IsPseudoReg()) {
+      const auto rit = out.sideband.reg_renumber.find(dst_r);
+      if (rit != out.sideband.reg_renumber.end() && rit->second == fpr) {
+        step4b_live_out &= ~HardRegSpanMask64(rit->second, npat.SetDest().mode, gp64, fp64);
+      }
+    }
+    if (dst_is_gpr_or_pseudo &&
+        !HardRegUsedLaterBeforeDef(blk, i + 2, fpr, pat.SetDest().mode, out.sideband.reg_renumber,
+                                   gp64, fp64, step4b_live_out)) {
       blk[i].pattern.children[0] = npat.SetDest();
       blk[i + 1] = make_deleted();
     }
@@ -8076,14 +8091,21 @@ void ProjectPostReloadArtifactsOntoSimBlocks(
     }
   }
 
+  absl::btree_map<int, RtlMachineMode> pseudo_modes;
   uint64_t exit_live_mask = 0;
   for (const auto& sblk : *sim_blocks) {
     for (const RtlPatternAndNotes& pn : sblk) {
       if (pn.pattern.op == RtlOp::kNote) continue;
       pn.pattern.Visit([&](const RtlExpr& n) {
-        if (n.IsHardReg() && !n.IsArgPointerReg() && n.flags.integrated) {
+        if (n.IsPseudoReg() && n.mode != RtlMachineMode::kNone) {
+          const auto mit = pseudo_modes.find(n.RegNo());
+          if (mit == pseudo_modes.end() ||
+              MipsModeByteSize(n.mode) > MipsModeByteSize(mit->second)) {
+            pseudo_modes[n.RegNo()] = n.mode;
+          }
+        } else if (n.IsHardReg() && !n.IsArgPointerReg() && n.flags.integrated) {
           const int r = n.RegNo();
-          if (r == 2 || r == 3 || r == 32 || r == 33) {
+          if (IsFunctionReturnHardReg(r)) {
             exit_live_mask |= HardRegSpanMask64(r, n.mode, gp64, fp64);
           }
         }
@@ -8121,7 +8143,10 @@ void ProjectPostReloadArtifactsOntoSimBlocks(
           } else if (r >= kFirstPseudoRegister) {
             if (const auto rit = out.sideband.reg_renumber.find(r);
                 rit != out.sideband.reg_renumber.end() && rit->second >= 0 && rit->second < 64) {
-              live_out_mask |= (uint64_t{1} << rit->second);
+              const auto mit = pseudo_modes.find(r);
+              const RtlMachineMode pmode =
+                  (mit != pseudo_modes.end()) ? mit->second : RtlMachineMode::kSi;
+              live_out_mask |= HardRegSpanMask64(rit->second, pmode, gp64, fp64);
             }
           }
         }
