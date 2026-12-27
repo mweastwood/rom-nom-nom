@@ -4012,5 +4012,58 @@ TEST(MipsIdiomUtilsTest,
   }
 }
 
+TEST(MipsIdiomUtilsTest, DiShift2ClobberSkipsExtendsidi2PartnerAcrossInPlaceSiRmw) {
+  // Mirrors `local-alloc.c:1211-1297, 1317-1352, 1855-1880` (`combine_regs`):
+  // when `6 (a2)` is live across an unobservable `ashrdi3_internal2` (`amt >= 32`),
+  // undergoes an in-place non-earlyclobber `SImode` RMW (`6 = mult(6, 2)`), and
+  // then feeds an overlapping `extendsidi2` (`move 7, 6; sra 6, 6, 31`), `6` and
+  // `7` occupy the same widened `DImode` quantity across the shift so the shift's
+  // clobber must skip `7` and pick `8` (positive). When `6` is overwritten from
+  // an unrelated register before `extendsidi2`, the `combine_regs` chain breaks
+  // and `7` is free to be picked as the shift clobber (negative).
+  auto run_case = [](bool in_place_rmw) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(set (reg:SI 3 v1) (ashiftrt:SI (reg:SI 4 a0) (const_int 3)))",
+        "(set (reg:SI 2 v0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))",
+        in_place_rmw
+            ? "(parallel[ (set (reg:SI 6 a2) (mult:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+              "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )"
+            : "(set (reg:SI 9 t1) (plus:SI (reg:SI 6 a2) (reg:SI 2 v0)))",
+    };
+    if (!in_place_rmw) {
+      b0.instructions.push_back("(set (reg:SI 6 a2) (plus:SI (reg:SI 9 t1) (const_int 1)))");
+    }
+    b0.instructions.push_back("(set (reg:SI 7 a3) (reg:SI 6 a2))");
+    b0.instructions.push_back("(set (reg:SI 6 a2) (ashiftrt:SI (reg:SI 7 a3) (const_int 31)))");
+    b0.instructions.push_back("(set (reg/i:DI 2 v0) (xor:DI (reg:DI 2 v0) (reg:DI 6 a2)))");
+    b0.instructions.push_back("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    std::vector<RtlPatternAndNotes> insns;
+    for (const std::string& s : cfg.rpo_blocks[0].instructions) {
+      auto parsed = ParsePatternAndNotes(s);
+      EXPECT_TRUE(parsed.ok()) << s;
+      insns.push_back(*std::move(parsed));
+    }
+    const bool folded = TryFoldGp32DiMultiInsnIdiomsInBlock(
+        cfg, /*b=*/0, /*mark_newly_folded_sentinel=*/false, &insns,
+        /*compute_live_in_when_sideband_empty=*/true);
+    EXPECT_TRUE(folded);
+    return insns[0].ToGccPrintRtlString();
+  };
+
+  const std::string pos = run_case(/*in_place_rmw=*/true);
+  EXPECT_TRUE(absl::StrContains(pos, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << pos;
+  EXPECT_TRUE(absl::StrContains(pos, "(clobber (reg:SI 8 t0))")) << pos;
+
+  const std::string neg = run_case(/*in_place_rmw=*/false);
+  EXPECT_TRUE(absl::StrContains(neg, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << neg;
+  EXPECT_TRUE(absl::StrContains(neg, "(clobber (reg:SI 7 a3))")) << neg;
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

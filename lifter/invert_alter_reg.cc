@@ -806,6 +806,72 @@ void AnalyzeFpStackSlots(const RtlExpr& expr, bool in_set_dest, bool in_note, in
   }
 }
 
+// Mirrors `reload1.c:2363-2401, 3445-3508` (`alter_reg`, `spill_hard_reg`) and
+// `config/mips/mips.h` (`SECONDARY_OUTPUT_RELOAD_CLASS(MD_REGS) == GR_REGS`):
+// at `-O0` (`global == 0`), a spilled `HI`/`LO` multiply output stores to
+// `spill_stack_slot[64/65]` via the 3-insn secondary-reload chain:
+//   [i-2]: (parallel [(set (reg:M 64/65) (truncate/mult ...)) (clobber ...)])
+//   [i-1]: (set (reg:M tmp_gpr) (reg:M 64/65))
+//   [i  ]: (set (mem:M [fp+off]) (reg:M tmp_gpr))
+// Invalidate that `$fp` slot here so `AssignUnoptimizedStackSlotPseudos` leaves
+// `spill_stack_slot[64/65]` intact for `InvertReload` instead of collapsing
+// all independent `HI`/`LO` spills into one unallocated pseudo.
+void InvalidateO0MdSecondarySpillFpSlot(const std::vector<RtlPatternAndNotes>& blk, size_t i,
+                                        bool gp64, int frame_size_bytes, int outgoing_args_size,
+                                        absl::flat_hash_set<int>* invalidated_slots) {
+  if (i < 2) {
+    return;
+  }
+  const RtlExpr& st = blk[i].pattern;
+  if (st.op != RtlOp::kSet || st.children.size() != 2 || st.children[0].op != RtlOp::kMem ||
+      st.children[0].children.size() != 1 || !st.children[1].IsHardReg()) {
+    return;
+  }
+  const RtlMachineMode m = st.children[0].mode;
+  if ((m != RtlMachineMode::kSI && !(gp64 && m == RtlMachineMode::kDI)) ||
+      st.children[1].mode != m) {
+    return;
+  }
+  const int tmp_hr = st.children[1].RegNo();
+  if (tmp_hr < 2 || tmp_hr >= 32) {
+    return;
+  }
+  const std::optional<int64_t> fp_off = ExtractFpRelativeOffset(st.children[0].children[0]);
+  if (!fp_off.has_value()) {
+    return;
+  }
+  const RtlExpr& mv = blk[i - 1].pattern;
+  if (mv.op != RtlOp::kSet || mv.children.size() != 2 || !mv.children[0].IsHardReg() ||
+      mv.children[0].mode != m || mv.children[0].RegNo() != tmp_hr || !mv.children[1].IsHardReg() ||
+      mv.children[1].mode != m) {
+    return;
+  }
+  const int md_hr = mv.children[1].RegNo();
+  if (md_hr != 64 && md_hr != 65) {
+    return;
+  }
+  const RtlExpr& prod = blk[i - 2].pattern;
+  if (prod.op != RtlOp::kParallel || prod.children.size() < 2 || !prod.children[0].IsSet() ||
+      prod.children[0].children.size() != 2 || !prod.children[0].children[0].IsHardReg() ||
+      prod.children[0].children[0].mode != m || prod.children[0].children[0].RegNo() != md_hr) {
+    return;
+  }
+  const RtlExpr& rhs = prod.children[0].children[1];
+  const bool valid_hi =
+      (md_hr == 64 && rhs.op == RtlOp::kTruncate && rhs.children.size() == 1 &&
+       rhs.children[0].op == RtlOp::kLshiftrt && !rhs.children[0].children.empty() &&
+       rhs.children[0].children[0].op == RtlOp::kMult);
+  const bool valid_lo = (md_hr == 65 && rhs.op == RtlOp::kMult);
+  if (!valid_hi && !valid_lo) {
+    return;
+  }
+  const int64_t rel_off = *fp_off - outgoing_args_size;
+  const int mode_size = GetStackSpillModeSizeBytes(m);
+  if (mode_size > 0 && rel_off >= 0 && rel_off + mode_size <= frame_size_bytes) {
+    InvalidateSlotRange(rel_off, rel_off + mode_size, frame_size_bytes, invalidated_slots);
+  }
+}
+
 bool ContainsCallOp(const RtlExpr& expr);
 
 void MarkEntryArgFpSlotAndStepB0Writes(const RtlExpr& pat, bool gp64, bool fp64,
@@ -3317,6 +3383,11 @@ void CompactAndRefreshPreAlterSideband(int first_pseudo_regno, int input_max_reg
           if (next_p > first_pseudo_regno) ++next_p;
           ++spill_site_idx;
         }
+      } else {
+        while (spill_site_idx < pinned_spill_store_sites.size()) {
+          if (next_p > first_pseudo_regno) ++next_p;
+          ++spill_site_idx;
+        }
       }
     }
     while (reserved_unowned_pseudos.contains(next_p)) {
@@ -3444,6 +3515,7 @@ void CompactAndRefreshPreAlterSideband(int first_pseudo_regno, int input_max_reg
   };
 
   int loop_depth = 1;
+  absl::btree_map<int, int> dead_note_pseudo_weight;
   for (size_t b = 0; b < all_blocks->size(); ++b) {
     RtlBasicBlock& blk = out->rpo_blocks[b];
     for (size_t i = 0; i < (*all_blocks)[b].size(); ++i) {
@@ -3460,6 +3532,14 @@ void CompactAndRefreshPreAlterSideband(int first_pseudo_regno, int input_max_reg
         scan_pattern(fu, w, {});
       }
       const RtlPatternAndNotes& pn = (*all_blocks)[b][i];
+      if (opt_level > 0) {
+        for (const RtlRegNote& note : pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegDead && note.list_op == RtlOp::kExprList &&
+              note.datum.IsPseudoReg()) {
+            dead_note_pseudo_weight.try_emplace(note.datum.RegNo(), w);
+          }
+        }
+      }
       blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
           pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
     }
@@ -3476,6 +3556,19 @@ void CompactAndRefreshPreAlterSideband(int first_pseudo_regno, int input_max_reg
       !out->sideband.epilogue_delay_pattern->empty()) {
     if (auto ep = ParsePatternAndNotes(*out->sideband.epilogue_delay_pattern); ep.ok()) {
       scan_pattern(ep->pattern, 1, ep->reg_notes);
+    }
+  }
+  if (opt_level > 0 && !dead_note_pseudo_weight.empty()) {
+    // Mirrors `reload1.c:6970-6974` (`delete_output_reload`): `flow`'s pre-reload
+    // `reg_n_sets` (1) and `reg_n_refs` (`2 * weight`) survive on an orphan
+    // `REG_DEAD` pseudo even after `reload` replaced both pattern occurrences.
+    for (const auto& [p, w] : dead_note_pseudo_weight) {
+      if (out->sideband.reg_renumber.contains(p) && out->sideband.reg_n_sets[p] == 0 &&
+          out->sideband.reg_n_refs[p] == 0) {
+        out->sideband.reg_n_sets[p] = 1;
+        out->sideband.reg_n_refs[p] = std::max(2, 2 * w);
+        max_seen = std::max(max_seen, p);
+      }
     }
   }
   if (opt_level == 0) {
@@ -4596,6 +4689,126 @@ void DemoteO0Mulsidi3SpillScratches(const ScratchDemoteContext& ctx,
   }
 }
 
+// 1b. `-O0` `HI`/`LO` (`64`/`65`) secondary-reload `$fp` spill scratches
+// (`reload1.c:2363-2401, 3445-3508`, `config/mips/mips.h`
+// `SECONDARY_OUTPUT_RELOAD_CLASS(MD_REGS) == GR_REGS`).
+void DemoteO0MdSecondarySpillScratches(const ScratchDemoteContext& ctx,
+                                       const std::vector<std::vector<RtlPatternAndNotes>>& blocks,
+                                       absl::flat_hash_map<int, int>* demote_to_hr) {
+  if (ctx.compiler_flags.opt_level != 0 || !ctx.out.sideband.frame_pointer_needed ||
+      ctx.out.sideband.outgoing_args_size < 0 || ctx.out.sideband.frame_size_bytes <= 0) {
+    return;
+  }
+  const int64_t frame_lo = ctx.out.sideband.outgoing_args_size;
+  const int64_t frame_hi = frame_lo + ctx.out.sideband.frame_size_bytes;
+  absl::btree_map<int64_t, RtlMachineMode> md_spill_fp_offs;
+
+  for (size_t b = 0; b < blocks.size(); ++b) {
+    const auto& blk = blocks[b];
+    for (size_t i = 2; i < blk.size(); ++i) {
+      const RtlExpr& st = blk[i].pattern;
+      if (st.op != RtlOp::kSet || st.children.size() != 2 || st.children[0].op != RtlOp::kMem ||
+          st.children[0].flags.volatil || st.children[0].children.size() != 1 ||
+          !st.children[1].IsReg() || st.children[1].IsArgPointerReg()) {
+        continue;
+      }
+      const RtlMachineMode m = st.children[0].mode;
+      if ((m != RtlMachineMode::kSI && !(ctx.gp64 && m == RtlMachineMode::kDI)) ||
+          st.children[1].mode != m) {
+        continue;
+      }
+      const int store_r = st.children[1].RegNo();
+      const int store_hr = ctx.EffectiveHardReg(st.children[1]);
+      if (store_hr < 2 || store_hr >= 32) {
+        continue;
+      }
+      const std::optional<int64_t> fp_off = ExtractFpRelativeOffset(st.children[0].children[0]);
+      if (!fp_off.has_value() || *fp_off < frame_lo || *fp_off >= frame_hi) {
+        continue;
+      }
+      const RtlExpr& mv = blk[i - 1].pattern;
+      if (mv.op != RtlOp::kSet || mv.children.size() != 2 || !mv.children[0].IsReg() ||
+          mv.children[0].IsArgPointerReg() || mv.children[0].mode != m ||
+          mv.children[0].RegNo() != store_r || !mv.children[1].IsReg() ||
+          mv.children[1].IsArgPointerReg() || mv.children[1].mode != m) {
+        continue;
+      }
+      const int md_r = mv.children[1].RegNo();
+      const int md_hr = ctx.EffectiveHardReg(mv.children[1]);
+      if (md_hr != 64 && md_hr != 65) {
+        continue;
+      }
+      const RtlExpr& prod = blk[i - 2].pattern;
+      if (prod.op != RtlOp::kParallel || prod.children.size() < 2 || !prod.children[0].IsSet() ||
+          prod.children[0].children.size() != 2 || !prod.children[0].children[0].IsReg() ||
+          prod.children[0].children[0].IsArgPointerReg() ||
+          prod.children[0].children[0].mode != m || prod.children[0].children[0].RegNo() != md_r) {
+        continue;
+      }
+      const RtlExpr& rhs = prod.children[0].children[1];
+      const bool valid_hi =
+          (md_hr == 64 && rhs.op == RtlOp::kTruncate && rhs.children.size() == 1 &&
+           rhs.children[0].op == RtlOp::kLshiftrt && !rhs.children[0].children.empty() &&
+           rhs.children[0].children[0].op == RtlOp::kMult);
+      const bool valid_lo = (md_hr == 65 && rhs.op == RtlOp::kMult);
+      if (!valid_hi && !valid_lo) {
+        continue;
+      }
+      md_spill_fp_offs[*fp_off] = m;
+      if (store_r >= kFirstPseudoRegister &&
+          ctx.IsSingleBlockSingleDefScratch(store_r, b, /*req_uses=*/1)) {
+        (*demote_to_hr)[store_r] = store_hr;
+      }
+      if (md_r >= kFirstPseudoRegister &&
+          ctx.IsSingleBlockSingleDefScratch(md_r, b, /*req_uses=*/1)) {
+        (*demote_to_hr)[md_r] = md_hr;
+      }
+    }
+  }
+  if (md_spill_fp_offs.empty()) {
+    return;
+  }
+
+  for (size_t b = 0; b < blocks.size(); ++b) {
+    const auto& blk = blocks[b];
+    for (size_t i = 0; i + 1 < blk.size(); ++i) {
+      const RtlExpr& ld = blk[i].pattern;
+      if (!ld.IsSet() || !ld.SetDest().IsPseudoReg() || ld.SetSrc().op != RtlOp::kMem ||
+          ld.SetSrc().flags.volatil || ld.SetSrc().children.size() != 1 ||
+          ld.SetDest().mode != ld.SetSrc().mode) {
+        continue;
+      }
+      const std::optional<int64_t> fp_off = ExtractFpRelativeOffset(ld.SetSrc().children[0]);
+      if (!fp_off.has_value()) {
+        continue;
+      }
+      const auto oit = md_spill_fp_offs.find(*fp_off);
+      if (oit == md_spill_fp_offs.end() || oit->second != ld.SetDest().mode) {
+        continue;
+      }
+      const int p_rel = ld.SetDest().RegNo();
+      if (!ctx.IsSingleBlockSingleDefScratch(p_rel, b, /*req_uses=*/1)) {
+        continue;
+      }
+      const int rel_hr = ctx.out.sideband.reg_renumber.at(p_rel);
+      if (rel_hr < 2 || rel_hr >= 32) {
+        continue;
+      }
+      const RtlExpr& upat = blk[i + 1].pattern;
+      const RtlExpr* u_set =
+          upat.IsSet() ? &upat
+          : (upat.op == RtlOp::kParallel && !upat.children.empty() && upat.children[0].IsSet())
+              ? &upat.children[0]
+              : nullptr;
+      const bool rmw_same_hr = u_set != nullptr && u_set->SetDest().IsPseudoReg() &&
+                               ctx.EffectiveHardReg(u_set->SetDest()) == rel_hr;
+      if (!rmw_same_hr && upat.ContainsReg(p_rel)) {
+        (*demote_to_hr)[p_rel] = rel_hr;
+      }
+    }
+  }
+}
+
 // 2a & 2b. Single/multi-use cross-bank `"f"` FPR input reloads & `"=f"` FPR
 // output reloads (`reload1.c:3965-3981, 5186-5258`, `cse.c:481-486`).
 void DemoteCrossBankFprReloadScratches(const ScratchDemoteContext& ctx,
@@ -5574,13 +5787,17 @@ void DemoteSpilledParallelClobberPseudos(
     bool gp64, bool fp64, const absl::flat_hash_map<int, ScratchCandStats>& stats,
     const absl::btree_set<int>& pure_spill_hrs,
     const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
-    const RtlControlFlowGraph& out, absl::flat_hash_map<int, int>* demote_to_hr) {
+    const RtlControlFlowGraph& out, absl::flat_hash_map<int, int>* demote_to_hr,
+    const absl::btree_set<int>* explicit_hrs_override = nullptr) {
   if (pure_spill_hrs.empty()) {
     return;
   }
   absl::btree_map<int, RtlMachineMode> clobber_cand_mode;
   absl::btree_map<int, RtlMachineMode> pseudo_widest_mode;
   absl::btree_set<int> surviving_non_clobber_hrs;
+  if (explicit_hrs_override != nullptr) {
+    surviving_non_clobber_hrs = *explicit_hrs_override;
+  }
   auto record_explicit_hrs = [&](const RtlExpr& root) {
     root.Visit([&](const RtlExpr& n) {
       if (n.IsHardReg()) {
@@ -5604,17 +5821,19 @@ void DemoteSpilledParallelClobberPseudos(
           }
         }
       });
-      if (pn.pattern.IsParallel()) {
-        for (const RtlExpr& ch : pn.pattern.children) {
-          if (ch.op != RtlOp::kClobber) {
-            record_explicit_hrs(ch);
+      if (explicit_hrs_override == nullptr) {
+        if (pn.pattern.IsParallel()) {
+          for (const RtlExpr& ch : pn.pattern.children) {
+            if (ch.op != RtlOp::kClobber) {
+              record_explicit_hrs(ch);
+            }
           }
+        } else if (pn.pattern.op != RtlOp::kClobber) {
+          record_explicit_hrs(pn.pattern);
         }
-      } else if (pn.pattern.op != RtlOp::kClobber) {
-        record_explicit_hrs(pn.pattern);
-      }
-      for (const RtlExpr& fu : pn.call_fusage) {
-        record_explicit_hrs(fu);
+        for (const RtlExpr& fu : pn.call_fusage) {
+          record_explicit_hrs(fu);
+        }
       }
       if (pn.pattern.op != RtlOp::kParallel || ContainsCallOp(pn.pattern)) {
         continue;
@@ -5648,7 +5867,10 @@ void DemoteSpilledParallelClobberPseudos(
       continue;
     }
     const auto mit = pseudo_widest_mode.find(p);
-    const RtlMachineMode pm = (mit != pseudo_widest_mode.end()) ? mit->second : RtlMachineMode::kSI;
+    if (mit == pseudo_widest_mode.end()) {
+      continue;
+    }
+    const RtlMachineMode pm = mit->second;
     const int nw = std::max(1, MipsHardRegNregs(hr, pm, gp64, fp64));
     for (int w = 0; w < nw && hr + w < kFirstPseudoRegister; ++w) {
       surviving_non_clobber_hrs.insert(hr + w);
@@ -5679,11 +5901,249 @@ void DemoteSpilledParallelClobberPseudos(
   }
 }
 
+// Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) + `reload1.c:6929-6974`
+// (`delete_output_reload`): when a pure-spill hard register span `[hr, hr+nw)`
+// holds a single-block, single-def, single-use computed value feeding a
+// consumer that already writes/touches `[hr, hr+nw)` as a demoted reload
+// scratch and carries `(REG_DEAD (reg:M p))`, `delete_output_reload` eliminated
+// `p`'s spill store, replaced `p` in both patterns with `(reg:M hr)`, set
+// `reg_renumber[p] = hr`, and left `(REG_DEAD (reg:M p))` on the consumer.
+// Demote `p` in the two patterns to `(reg:M hr)` and preserve the orphan
+// `REG_DEAD` pseudo in `reg_renumber` so `pre_alter` lies in `Im(reload)` and
+// `InvertReload` reclaims the exact `delete_output_orphan`.
+void DemoteDeleteOutputReloadPseudosOnPureSpillRegs(
+    const ScratchDemoteContext& ctx, const absl::btree_set<int>& pure_spill_hrs,
+    std::vector<std::vector<uint64_t>>* scratch_masks,
+    std::vector<std::vector<RtlPatternAndNotes>>* parsed_blocks, RtlControlFlowGraph* out,
+    absl::btree_map<int, int>* pun_n_sets) {
+  if (ctx.compiler_flags.opt_level <= 0 || pure_spill_hrs.empty()) {
+    return;
+  }
+  struct DeleteOutputCand {
+    size_t b = 0;
+    size_t def_idx = 0;
+    size_t use_idx = 0;
+    int p = -1;
+    int hr = -1;
+    int nw = 1;
+    uint64_t hr_mask = 0;
+    RtlMachineMode mode = RtlMachineMode::kNone;
+  };
+  auto extract_single_set = [](const RtlExpr& pat) -> const RtlExpr* {
+    if (pat.IsSet() && pat.children.size() == 2) {
+      return &pat;
+    }
+    if (pat.op == RtlOp::kParallel) {
+      const RtlExpr* found = nullptr;
+      for (const RtlExpr& ch : pat.children) {
+        if (ch.IsSet() && ch.children.size() == 2) {
+          if (found != nullptr) {
+            return nullptr;
+          }
+          found = &ch;
+        } else if (ch.op != RtlOp::kClobber) {
+          return nullptr;
+        }
+      }
+      return found;
+    }
+    return nullptr;
+  };
+  auto pattern_writes_pseudo = [](const RtlExpr& pat, int regno) -> bool {
+    bool writes = false;
+    auto check_arm = [&](const RtlExpr& arm) {
+      const RtlExpr* d = nullptr;
+      if (arm.IsSet() && !arm.children.empty()) {
+        d = &arm.SetDest();
+      } else if (arm.op == RtlOp::kClobber && !arm.children.empty()) {
+        d = &arm.children[0];
+      }
+      while (d != nullptr && d->IsSubreg() && !d->children.empty()) {
+        d = &d->children[0];
+      }
+      if (d != nullptr && d->IsPseudoReg() && d->RegNo() == regno) {
+        writes = true;
+      }
+    };
+    if (pat.op == RtlOp::kParallel) {
+      for (const RtlExpr& ch : pat.children) {
+        check_arm(ch);
+      }
+    } else {
+      check_arm(pat);
+    }
+    return writes;
+  };
+
+  std::vector<DeleteOutputCand> cands;
+  int max_regno = kFirstPseudoRegister - 1;
+  for (const auto& [p, _] : out->sideband.reg_renumber) {
+    max_regno = std::max(max_regno, p);
+  }
+  for (size_t b = 0; b < parsed_blocks->size(); ++b) {
+    const auto& blk = (*parsed_blocks)[b];
+    for (size_t i = 0; i < blk.size(); ++i) {
+      blk[i].pattern.Visit([&](const RtlExpr& n) {
+        if (n.IsPseudoReg()) {
+          max_regno = std::max(max_regno, n.RegNo());
+        }
+      });
+      for (const RtlRegNote& note : blk[i].reg_notes) {
+        if (note.list_op == RtlOp::kExprList) {
+          note.datum.Visit([&](const RtlExpr& n) {
+            if (n.IsPseudoReg()) {
+              max_regno = std::max(max_regno, n.RegNo());
+            }
+          });
+        }
+      }
+    }
+  }
+
+  for (size_t b = 0; b < parsed_blocks->size(); ++b) {
+    const auto& blk = (*parsed_blocks)[b];
+    for (size_t def_idx = 0; def_idx + 1 < blk.size(); ++def_idx) {
+      const RtlPatternAndNotes& dpn = blk[def_idx];
+      if (ScratchDemoteContext::IsBarrierOrBranchOrCall(dpn.pattern) ||
+          !ScratchDemoteContext::HasOnlyDeadOrUnusedNotes(dpn)) {
+        continue;
+      }
+      const RtlExpr* dset = extract_single_set(dpn.pattern);
+      if (dset == nullptr) {
+        continue;
+      }
+      const RtlExpr& dst = dset->SetDest();
+      const RtlExpr& src = dset->SetSrc();
+      if (!dst.IsPseudoReg() || dst.flags.Any() || src.IsReg() || src.IsMem() || src.IsConstInt() ||
+          src.op == RtlOp::kConstDouble) {
+        continue;
+      }
+      const int p = dst.RegNo();
+      if (src.ContainsReg(p) || !out->sideband.reg_renumber.contains(p) ||
+          !ctx.IsSingleBlockSingleDefScratch(p, b, /*req_uses=*/1)) {
+        continue;
+      }
+      const int hr = out->sideband.reg_renumber.at(p);
+      if (hr < 2 || hr >= 64 || hr == kFramePointerRegno) {
+        continue;
+      }
+      const int nw = std::max(1, MipsHardRegNregs(hr, dst.mode, ctx.gp64, ctx.fp64));
+      if (hr + nw > 64) {
+        continue;
+      }
+      bool all_pure_spill = true;
+      uint64_t hr_mask = 0;
+      for (int w = 0; w < nw; ++w) {
+        if (!pure_spill_hrs.contains(hr + w)) {
+          all_pure_spill = false;
+          break;
+        }
+        hr_mask |= (uint64_t{1} << (hr + w));
+      }
+      if (!all_pure_spill) {
+        continue;
+      }
+      for (size_t k = def_idx + 1; k < blk.size(); ++k) {
+        const RtlPatternAndNotes& upn = blk[k];
+        if (upn.pattern.ContainsReg(p)) {
+          if (!ScratchDemoteContext::IsBarrierOrBranchOrCall(upn.pattern) &&
+              !pattern_writes_pseudo(upn.pattern, p) &&
+              ((*scratch_masks)[b][k] & hr_mask) == hr_mask) {
+            const bool has_dead =
+                std::any_of(upn.reg_notes.begin(), upn.reg_notes.end(), [&](const RtlRegNote& n) {
+                  return n.kind == RtlMachineMode::kRegDead && n.list_op == RtlOp::kExprList &&
+                         n.datum.IsPseudoReg() && n.datum.RegNo() == p && n.datum.mode == dst.mode;
+                });
+            if (has_dead) {
+              cands.push_back(DeleteOutputCand{
+                  .b = b,
+                  .def_idx = def_idx,
+                  .use_idx = k,
+                  .p = p,
+                  .hr = hr,
+                  .nw = nw,
+                  .hr_mask = hr_mask,
+                  .mode = dst.mode,
+              });
+            }
+          }
+          break;
+        }
+        if (ScratchDemoteContext::IsBarrierOrBranchOrCall(upn.pattern) ||
+            ctx.InsnTouchesHardReg(upn.pattern, hr, nw, p)) {
+          break;
+        }
+      }
+    }
+  }
+  if (cands.empty()) {
+    return;
+  }
+
+  for (const DeleteOutputCand& c : cands) {
+    const int p_orphan = ++max_regno;
+    auto demote_pattern = [&](RtlExpr& root) {
+      root.RewriteRegs([&](RtlExpr& r) {
+        if (r.IsPseudoReg() && r.RegNo() == c.p) {
+          r.SetRegNo(c.hr);
+        }
+      });
+    };
+    demote_pattern((*parsed_blocks)[c.b][c.def_idx].pattern);
+    demote_pattern((*parsed_blocks)[c.b][c.use_idx].pattern);
+    for (RtlRegNote& n : (*parsed_blocks)[c.b][c.use_idx].reg_notes) {
+      if (n.list_op != RtlOp::kExprList) {
+        continue;
+      }
+      if (n.kind == RtlMachineMode::kRegDead && n.datum.IsPseudoReg() && n.datum.RegNo() == c.p &&
+          n.datum.mode == c.mode) {
+        n.datum.SetRegNo(p_orphan);
+      } else {
+        demote_pattern(n.datum);
+      }
+    }
+    out->sideband.reg_renumber.erase(c.p);
+    if (pun_n_sets != nullptr) {
+      pun_n_sets->erase(c.p);
+    }
+    out->sideband.reg_renumber[p_orphan] = c.hr;
+    (*scratch_masks)[c.b][c.def_idx] |= c.hr_mask;
+    (*scratch_masks)[c.b][c.use_idx] |= c.hr_mask;
+  }
+}
+
 std::vector<std::vector<uint64_t>> DemoteReloadAndCallerSaveHardScratches(
     const ParsedCompilerFlags& compiler_flags, bool gp64, bool fp64,
     const std::vector<std::vector<int>>& cs_save_span,
     std::vector<std::vector<RtlPatternAndNotes>>* parsed_blocks, RtlControlFlowGraph* out,
-    absl::btree_map<int, int>* pun_n_sets) {
+    absl::btree_map<int, int>* pun_n_sets, absl::btree_set<int>* pure_spill_hrs_out = nullptr,
+    absl::btree_set<int>* orig_explicit_hrs_out = nullptr) {
+  if (orig_explicit_hrs_out != nullptr) {
+    orig_explicit_hrs_out->clear();
+    auto record_hr = [&](const RtlExpr& root) {
+      root.Visit([&](const RtlExpr& n) {
+        if (n.IsHardReg()) {
+          const int hr = n.RegNo();
+          const int nw = std::max(1, MipsHardRegNregs(hr, n.mode, gp64, fp64));
+          for (int w = 0; w < nw && hr + w < kFirstPseudoRegister; ++w) {
+            orig_explicit_hrs_out->insert(hr + w);
+          }
+        }
+      });
+    };
+    for (const auto& blk : *parsed_blocks) {
+      for (const RtlPatternAndNotes& pn : blk) {
+        if (pn.pattern.IsParallel()) {
+          for (const RtlExpr& ch : pn.pattern.children) {
+            if (ch.op != RtlOp::kClobber) record_hr(ch);
+          }
+        } else if (pn.pattern.op != RtlOp::kClobber) {
+          record_hr(pn.pattern);
+        }
+        for (const RtlExpr& fu : pn.call_fusage) record_hr(fu);
+      }
+    }
+  }
   const absl::flat_hash_map<int, ScratchCandStats> stats =
       CollectScratchCandStats(*parsed_blocks, *out);
   const ScratchDemoteContext ctx{
@@ -5700,6 +6160,7 @@ std::vector<std::vector<uint64_t>> DemoteReloadAndCallerSaveHardScratches(
   absl::btree_set<int> pure_spill_hrs;
 
   DemoteO0Mulsidi3SpillScratches(ctx, *parsed_blocks, &demote_to_hr);
+  DemoteO0MdSecondarySpillScratches(ctx, *parsed_blocks, &demote_to_hr);
   DemoteCrossBankFprReloadScratches(ctx, *parsed_blocks, &demote_to_hr);
   DemoteEarlyclobberDiAndMovstrsiScratches(ctx, *parsed_blocks, &demote_to_hr);
   DemoteProvenReloadSpillScratches(ctx, cs_save_span, *parsed_blocks, &demote_to_hr,
@@ -5716,7 +6177,14 @@ std::vector<std::vector<uint64_t>> DemoteReloadAndCallerSaveHardScratches(
   DemoteSpilledParallelClobberPseudos(gp64, fp64, stats, pure_spill_hrs, *parsed_blocks, *out,
                                       &demote_to_hr);
   absl::erase_if(demote_to_hr, [](const auto& kv) { return kv.second == kFramePointerRegno; });
-  return ApplyDemotedReloadScratches(gp64, fp64, demote_to_hr, parsed_blocks, out, pun_n_sets);
+  std::vector<std::vector<uint64_t>> scratch_masks =
+      ApplyDemotedReloadScratches(gp64, fp64, demote_to_hr, parsed_blocks, out, pun_n_sets);
+  DemoteDeleteOutputReloadPseudosOnPureSpillRegs(ctx, pure_spill_hrs, &scratch_masks, parsed_blocks,
+                                                 out, pun_n_sets);
+  if (pure_spill_hrs_out != nullptr) {
+    *pure_spill_hrs_out = std::move(pure_spill_hrs);
+  }
+  return scratch_masks;
 }
 
 void SyncLiveProbeFromParsedBlocks(
@@ -15888,9 +16356,12 @@ void PostProcessPreAlterCfg(
     int input_max_regno, const std::vector<std::vector<int>>& cs_save_span,
     const std::vector<std::vector<int>>& cs_restore_span, absl::btree_map<int, int>* pun_n_sets,
     std::vector<std::vector<RtlPatternAndNotes>>* parsed_blocks, RtlControlFlowGraph* out) {
+  absl::btree_set<int> pure_spill_hrs;
+  absl::btree_set<int> orig_explicit_hrs;
   const std::vector<std::vector<uint64_t>> demoted_reload_scratch_masks =
       DemoteReloadAndCallerSaveHardScratches(compiler_flags, gp64, fp64, cs_save_span,
-                                             parsed_blocks, out, pun_n_sets);
+                                             parsed_blocks, out, pun_n_sets, &pure_spill_hrs,
+                                             &orig_explicit_hrs);
   if (compiler_flags.opt_level == 0) {
     CoalesceO0SameRegRenumberRmwPseudos(gp64, out, parsed_blocks);
     CoalesceO0ExhaustedCalleeSavedFprPseudos(parsed_blocks, out);
@@ -15926,6 +16397,19 @@ void PostProcessPreAlterCfg(
         (!md_changed && !deathless_changed) ? &sim_view : nullptr, pun_n_sets);
     (void)ResolveDeathlessLocalPseudos(profile, compiler_flags, gp64, out, parsed_blocks,
                                        pun_n_sets);
+    if (!pure_spill_hrs.empty()) {
+      const absl::flat_hash_map<int, ScratchCandStats> post_stats =
+          CollectScratchCandStats(*parsed_blocks, *out);
+      absl::flat_hash_map<int, int> late_clobber_demote;
+      DemoteSpilledParallelClobberPseudos(gp64, fp64, post_stats, pure_spill_hrs, *parsed_blocks,
+                                          *out, &late_clobber_demote, &orig_explicit_hrs);
+      absl::erase_if(late_clobber_demote,
+                     [](const auto& kv) { return kv.second == kFramePointerRegno; });
+      if (!late_clobber_demote.empty()) {
+        (void)ApplyDemotedReloadScratches(gp64, fp64, late_clobber_demote, parsed_blocks, out,
+                                          pun_n_sets);
+      }
+    }
   }
   CompactAndRefreshPreAlterSideband(first_pseudo_regno, input_max_regno, compiler_flags.opt_level,
                                     *pun_n_sets, parsed_blocks, out);
@@ -16511,6 +16995,8 @@ void CollectHardRegOccurrencesAndStackSlots(const RtlControlFlowGraph& allocated
         AnalyzeFpStackSlots(pn.pattern, /*in_set_dest=*/false, /*in_note=*/false, ref_weight,
                             frame_size_bytes, outgoing_args_size, &tbl->stack_slots,
                             &tbl->invalidated_slots);
+        InvalidateO0MdSecondarySpillFpSlot(in.parsed_blocks[b], i, in.gp64, frame_size_bytes,
+                                           outgoing_args_size, &tbl->invalidated_slots);
         if (b == 0) {
           MarkEntryArgFpSlotAndStepB0Writes(pn.pattern, in.gp64, in.fp64, frame_size_bytes,
                                             outgoing_args_size, &b0_written_hard_regs,

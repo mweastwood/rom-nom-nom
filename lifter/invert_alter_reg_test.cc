@@ -4293,6 +4293,167 @@ TEST_F(InvertAlterRegTest, LocalStackArrayNotTreatedAsReloadSpillSlotPositiveAnd
   }
 }
 
+TEST_F(InvertAlterRegTest, DemoteDeleteOutputReloadPseudosOnPureSpillRegsPositiveAndNegative) {
+  // Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) + `reload1.c:6929-6974`
+  // (`delete_output_reload`):
+  // 1. Positive: a single-block, single-def, single-use computed `DImode` value
+  //    on pure-spill pair `8..9 (t0:t1)` feeding a consumer with `(REG_DEAD (reg:DI 8 t0))`
+  //    that writes `(reg:DI 8 t0)` straight to a proven spill slot `(mem:DI [sp+16])`
+  //    is demoted in both patterns to `(reg:DI 8 t0)` while keeping an orphan
+  //    `REG_DEAD` pseudo in `reg_renumber` with `reg_n_sets >= 1`.
+  // 2. Negative (contrast): an identical value on non-spill pair `10..11 (t2:t3)`
+  //    stays lifted as a normal pattern pseudo.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  hooks_.ApplyCompilationProfile(o2_prof);
+
+  auto make_cfg = [](bool use_pure_spill_pair) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_size_bytes = 24;
+    const std::string r_pair = use_pure_spill_pair ? "(reg:DI 8 t0)" : "(reg:DI 10 t2)";
+    cfg.rpo_blocks = {
+        RtlBasicBlock{
+            .id = 0,
+            .instructions =
+                {
+                    "(parallel[ (set " + r_pair +
+                        " (plus:DI (reg:DI 4 a0) (reg:DI 6 a2))) (clobber (reg:SI 2 v0)) ] ) "
+                        "(expr_list:REG_UNUSED (reg:SI 2 v0) (nil))",
+                    "(parallel[ (set (reg:DI 8 t0) (plus:DI " + r_pair +
+                        " (const_int 19))) (clobber (reg:SI 2 v0)) ] ) "
+                        "(expr_list:REG_DEAD " +
+                        r_pair + " (expr_list:REG_UNUSED (reg:SI 2 v0) (nil)))",
+                    "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DI 8 t0))",
+                    "(parallel[ (set (reg:DI 8 t0) (minus:DI (reg:DI 4 a0) (reg:DI 6 a2))) "
+                    "(clobber (reg:SI 2 v0)) ] ) (expr_list:REG_UNUSED (reg:SI 2 v0) (nil))",
+                    "(set (mem:DI (reg:SI 29 sp)) (reg:DI 8 t0))",
+                    "(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))))",
+                    "(set (reg/i:DI 2 v0) (xor:DI (reg:DI 4 a0) (reg:DI 8 t0))) "
+                    "(expr_list:REG_DEAD (reg:DI 4 a0) (expr_list:REG_DEAD (mem:DI (plus:SI "
+                    "(reg:SI 29 sp) (const_int 16))) (nil)))",
+                    "(set (reg:DI 8 t0) (mem:DI (reg:SI 29 sp)))",
+                    "(set (reg/i:DI 2 v0) (ior:DI (reg/i:DI 2 v0) (reg:DI 8 t0))) "
+                    "(expr_list:REG_DEAD (mem:DI (reg:SI 29 sp)) (nil))",
+                    "(use (reg/i:DI 2 v0))",
+                },
+        },
+    };
+    SyncAllBlocks(&cfg);
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*use_pure_spill_pair=*/true);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_prof, 72);
+    ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 10u);
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[0].find("(set (reg:DI 8 t0)"), std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[1].find("(plus:DI (reg:DI 8 t0)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DI 8 t0)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    bool found_orphan = false;
+    for (const auto& [p, hr] : lifted.sideband.reg_renumber) {
+      if (p >= kMipsFirstPseudoRegister && hr == 8) {
+        found_orphan = true;
+        ASSERT_TRUE(lifted.sideband.reg_n_sets.contains(p));
+        EXPECT_GE(lifted.sideband.reg_n_sets.at(p), 1);
+      }
+    }
+    EXPECT_TRUE(found_orphan) << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*use_pure_spill_pair=*/false);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_prof, 72);
+    ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 10u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[0].find("(set (reg:DI 10 t2)"), std::string::npos)
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
+TEST_F(InvertAlterRegTest,
+       O0MdSecondarySpillSlotInvalidatedAndScratchesDemotedPositiveAndNegative) {
+  // Mirrors `reload1.c:2363-2401, 3445-3508` (`alter_reg`, `spill_hard_reg`) and
+  // `config/mips/mips.h` (`SECONDARY_OUTPUT_RELOAD_CLASS(MD_REGS) == GR_REGS`):
+  // 1. Positive: at `-O0`, a top-of-frame `$fp` slot written via the 3-insn
+  //    `smulsi3_highpart` -> `mflo/mfhi` -> `sw` secondary-reload chain must NOT
+  //    be lifted to an unallocated pseudo, and both its output-spill and
+  //    input-reload GPR scratches must be demoted back to hard regs.
+  // 2. Negative (contrast): at `-O0`, an identical top-of-frame `$fp` slot
+  //    written by a plain `plus:SI` arithmetic store IS lifted into an
+  //    unallocated pseudo (`reg_renumber == -1`).
+  const CompilationProfile o0_prof{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+  hooks_.ApplyCompilationProfile(o0_prof);
+
+  auto make_cfg = [](bool use_md_secondary_spill) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = true;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.frame_size_bytes = 8;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    if (use_md_secondary_spill) {
+      b0.instructions = {
+          "(parallel[ (set (reg:SI 64 hi) (truncate:SI (lshiftrt:DI (mult:DI "
+          "(sign_extend:DI (reg:SI 4 a0)) (sign_extend:DI (reg:SI 5 a1))) (const_int 32)))) "
+          "(clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )",
+          "(set (reg:SI 8 t0) (reg:SI 64 hi))",
+          "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4))) (reg:SI 8 t0))",
+          "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4))))",
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 9 t1) (reg:SI 4 a0)))",
+          "(use (reg/i:SI 2 v0))",
+      };
+    } else {
+      b0.instructions = {
+          "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+          "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4))) (reg:SI 8 t0))",
+          "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4))))",
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 9 t1) (reg:SI 4 a0)))",
+          "(use (reg/i:SI 2 v0))",
+      };
+    }
+    cfg.rpo_blocks = {std::move(b0)};
+    SyncAllBlocks(&cfg);
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*use_md_secondary_spill=*/true);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o0_prof, 72);
+    EXPECT_EQ(lifted.sideband.frame_size_bytes, 8);
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[1].find("(set (reg:SI 8 t0) (reg:SI 64 hi))"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[2].find(
+                  "(mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4)))"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[3].find("(set (reg:SI 9 t1)"), std::string::npos)
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  {
+    const RtlControlFlowGraph cfg = make_cfg(/*use_md_secondary_spill=*/false);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o0_prof, 72);
+    EXPECT_EQ(lifted.sideband.frame_size_bytes, 0);
+    EXPECT_EQ(lifted.FormatSummary().find("(mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4)))"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
 class InvertAlterRegCorpusTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {

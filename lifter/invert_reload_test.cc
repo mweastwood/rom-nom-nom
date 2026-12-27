@@ -3333,6 +3333,212 @@ TEST_F(InvertReloadTest, EnforcesRegEquivConflictAndCrossBlockDeadAndDiOverlapAn
   }
 }
 
+TEST_F(InvertReloadTest, CrossBankFprInputReloadInvalidatesOnPartialOverlapNarrowingWrite) {
+  // Mirrors `reload1.c:4036-4050` (`forget_old_reloads_1`): a narrowing
+  // `SFmode` write to `$f0` (reg 32) partially overlaps a live `DFmode`
+  // cross-bank input reload in `$f0:$f1` (regs 32..33) and must invalidate
+  // inheritance across that write (positive), whereas a disjoint `SFmode` write
+  // to `$f4` (reg 36) preserves `$f0:$f1` so the second `DFmode` consumer still
+  // folds back to the source GPR pair (negative/contrast).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto make_cfg = [](bool overlap_f0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 0;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.saved_gpr_regnos = {16, 17};
+    cfg.sideband.reg_renumber = {
+        {72, 16}, {73, 34}, {74, 38}, {75, overlap_f0 ? 32 : 36}, {76, 40}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(set (reg:DF 32 $f0) (reg:DF 72))",
+        "(set (reg:DF 74) (plus:DF (reg:DF 32 $f0) (reg:DF 73)))",
+        "(set (reg:SF 75) (float_truncate:SF (reg:DF 73)))",
+        "(set (reg:DF 76) (minus:DF (reg:DF 32 $f0) (reg:DF 74)))",
+        "(set (reg/i:DF 32 $f0) (reg:DF 76))",
+        "(use (reg/i:DF 32 $f0))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return cfg;
+  };
+
+  const absl::StatusOr<RtlControlFlowGraph> pos =
+      InvertReload(make_cfg(/*overlap_f0=*/true), o2_prof);
+  ASSERT_TRUE(pos.ok()) << pos.status();
+  // Because `75` (`$f0`, SFmode) partially overwrote `$f0:$f1`, the second
+  // consumer `(minus:DF (reg:DF 32 $f0) ...)` must NOT be folded into `(reg:DF 72)`.
+  EXPECT_NE(pos->FormatSummary().find("(minus:DF (reg:DF 32 $f0)"), std::string::npos)
+      << pos->FormatSummary();
+
+  const absl::StatusOr<RtlControlFlowGraph> neg =
+      InvertReload(make_cfg(/*overlap_f0=*/false), o2_prof);
+  ASSERT_TRUE(neg.ok()) << neg.status();
+  // With disjoint `75` (`$f4`), `$f0:$f1` survives intact so both consumers fold
+  // back to `(reg:DF 72)`.
+  EXPECT_NE(neg->FormatSummary().find("(minus:DF (reg:DF 72)"), std::string::npos)
+      << neg->FormatSummary();
+}
+
+TEST_F(InvertReloadTest, AttachDisjointNarrowerLocalSpillUsesFreeGapBeforeRotating) {
+  // Mirrors `reload1.c:2363-2401, 3445-3508` (`alter_reg`, `spill_hard_reg`):
+  // when a narrower `SImode` spill slot must be attached to `DImode` spill pair
+  // `8..9 (t0:t1)` with regno `< first_wider_occ`:
+  // 1. Positive: if a free unused pseudo regno gap exists strictly below
+  //    `first_wider_occ`, `AttachDisjointNarrowerLocalSpillToSpillReg` places
+  //    the narrower spill pseudo into that gap without rotating/shifting any
+  //    surviving `pre_alter` pseudos.
+  // 2. Negative (contrast): if no free gap exists below `first_wider_occ`,
+  //    fallback right-rotation still orders `s_narrow < first_wider_occ`.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto make_cfg = [](bool leave_free_gap) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 24;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23};
+    // Exhaust all non-spill GPRs (2..7, 10..25) so `8..9` is the pure spill pair.
+    const int base_hi = leave_free_gap ? 92 : 76;
+    const int p_wide = base_hi + 2;
+    const int p_surv = base_hi + 3;
+    const std::vector<std::pair<int, int>> allocs = {
+        {72, 4},         {73, 6},           {74, 16},         {75, 18},
+        {base_hi, 20},   {base_hi + 1, 22}, {p_wide, 8},      {p_surv, 24},
+        {p_surv + 1, 2}, {p_surv + 2, 10},  {p_surv + 3, 12}, {p_surv + 4, 14},
+    };
+    for (const auto& [p, hr] : allocs) {
+      cfg.sideband.reg_renumber[p] = hr;
+    }
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(set (reg:DI 72) (reg:DI 4 a0)) (expr_list:REG_DEAD (reg:DI 4 a0) (nil))",
+        "(set (reg:DI 73) (reg:DI 6 a2)) (expr_list:REG_DEAD (reg:DI 6 a2) (nil))",
+        "(set (reg:DI 74) (xor:DI (reg:DI 72) (reg:DI 73)))",
+        "(set (reg:DI 75) (ior:DI (reg:DI 72) (reg:DI 73)))",
+        "(set (reg:DI " + std::to_string(base_hi) + ") (and:DI (reg:DI 74) (reg:DI 75)))",
+        "(set (reg:DI " + std::to_string(base_hi + 1) + ") (xor:DI (reg:DI 74) (reg:DI 75)))",
+        "(set (reg:DI " + std::to_string(p_wide) + ") (ior:DI (reg:DI " + std::to_string(base_hi) +
+            ") (reg:DI " + std::to_string(base_hi + 1) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv) + ") (and:DI (reg:DI 72) (reg:DI " +
+            std::to_string(p_wide) + "))) (expr_list:REG_DEAD (reg:DI " + std::to_string(p_wide) +
+            ") (nil))",
+        "(set (reg:DI 8 t0) (xor:DI (reg:DI 74) (reg:DI " + std::to_string(p_surv) + ")))",
+        "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DI 8 t0))",
+        "(set (reg:DI 8 t0) (ior:DI (reg:DI 75) (reg:DI " + std::to_string(base_hi) + ")))",
+        "(set (mem:DI (reg:SI 29 sp)) (reg:DI 8 t0))",
+        "(set (reg:DI " + std::to_string(p_surv + 1) + ") (xor:DI (reg:DI 72) (reg:DI 73)))",
+        "(set (reg:DI " + std::to_string(p_surv + 2) + ") (ior:DI (reg:DI 74) (reg:DI 75)))",
+        "(set (reg:DI " + std::to_string(p_surv + 3) + ") (and:DI (reg:DI " +
+            std::to_string(p_surv + 1) + ") (reg:DI " + std::to_string(p_surv + 2) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 4) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv + 3) + ") (reg:DI " + std::to_string(p_surv) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 1) + ") (ior:DI (reg:DI " +
+            std::to_string(p_surv + 1) + ") (reg:DI " + std::to_string(base_hi + 1) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 2) + ") (and:DI (reg:DI " +
+            std::to_string(p_surv + 2) + ") (reg:DI " + std::to_string(base_hi) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 3) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv + 3) + ") (reg:DI " + std::to_string(p_surv + 4) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 4) + ") (ior:DI (reg:DI " +
+            std::to_string(p_surv + 4) + ") (reg:DI " + std::to_string(p_surv) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 1) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv + 1) + ") (reg:DI " + std::to_string(p_surv + 3) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 2) + ") (ior:DI (reg:DI " +
+            std::to_string(p_surv + 2) + ") (reg:DI " + std::to_string(p_surv + 4) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 3) + ") (and:DI (reg:DI 72) (reg:DI 73)))",
+        "(set (reg:DI " + std::to_string(p_surv + 4) + ") (xor:DI (reg:DI 74) (reg:DI 75)))",
+        "(set (reg:DI " + std::to_string(p_surv + 1) + ") (ior:DI (reg:DI " +
+            std::to_string(base_hi) + ") (reg:DI " + std::to_string(base_hi + 1) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 2) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv) + ") (reg:DI 73)))",
+        "(set (reg:DI " + std::to_string(p_surv + 3) + ") (ior:DI (reg:DI 74) (reg:DI " +
+            std::to_string(base_hi) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 4) + ") (and:DI (reg:DI 75) (reg:DI " +
+            std::to_string(base_hi + 1) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 1) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv) + ") (reg:DI 73)))",
+        "(set (reg:DI " + std::to_string(p_surv + 2) + ") (ior:DI (reg:DI " +
+            std::to_string(base_hi) + ") (reg:DI " + std::to_string(base_hi + 1) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 3) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv) + ") (reg:DI 74)))",
+        "(set (reg:DI " + std::to_string(p_surv + 4) + ") (ior:DI (reg:DI 75) (reg:DI 73)))",
+        "(set (reg:DI " + std::to_string(p_surv + 1) + ") (and:DI (reg:DI " +
+            std::to_string(base_hi) + ") (reg:DI " + std::to_string(base_hi + 1) + ")))",
+        "(set (reg:DI " + std::to_string(p_surv + 2) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv) + ") (reg:DI " + std::to_string(p_surv + 3) + ")))",
+        "(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))))",
+        "(set (reg:DI " + std::to_string(p_surv + 2) + ") (xor:DI (reg:DI " +
+            std::to_string(p_surv + 2) +
+            ") (reg:DI 8 t0))) "
+            "(expr_list:REG_DEAD (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (nil))",
+        "(set (reg:SI 9 t1) (and:SI (subreg:SI (reg:DI 72) 1) (const_int 63)))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))) (reg:SI 9 t1))",
+        "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))))",
+        "(set (reg:DI " + std::to_string(p_surv + 1) + ") (ashift:DI (reg:DI " +
+            std::to_string(p_surv + 4) +
+            ") (reg:SI 8 t0))) "
+            "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))) (nil))",
+        "(set (reg:DI 8 t0) (mem:DI (reg:SI 29 sp)))",
+        "(set (reg/i:DI 2 v0) (ior:DI (reg:DI " + std::to_string(p_surv + 2) +
+            ") (reg:DI 8 t0))) (expr_list:REG_DEAD (mem:DI (reg:SI 29 sp)) (nil))",
+        "(set (reg/i:DI 2 v0) (xor:DI (reg/i:DI 2 v0) (reg:DI " + std::to_string(p_surv + 1) +
+            ")))",
+        "(use (reg/i:DI 2 v0))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return std::make_tuple(std::move(cfg), p_wide, p_surv);
+  };
+
+  {
+    auto [cfg, p_wide, p_surv] = make_cfg(/*leave_free_gap=*/true);
+    const absl::StatusOr<RtlControlFlowGraph> lifted = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    // Surviving pseudo `p_surv` (and `p_wide`) must NOT be shifted when a free
+    // gap exists strictly below `p_wide`, while the narrower `SImode` spill
+    // pseudo IS attached to `8` into a free gap strictly below `p_wide`.
+    ASSERT_TRUE(lifted->sideband.reg_renumber.contains(p_surv)) << lifted->FormatSummary();
+    EXPECT_EQ(lifted->sideband.reg_renumber.at(p_surv), 24);
+    ASSERT_TRUE(lifted->sideband.reg_renumber.contains(p_wide)) << lifted->FormatSummary();
+    EXPECT_EQ(lifted->sideband.reg_renumber.at(p_wide), 8);
+    int gap_si_p = -1;
+    for (const auto& [p, hr] : lifted->sideband.reg_renumber) {
+      if (hr == 8 && p >= 72 && p < p_wide &&
+          lifted->FormatSummary().find("(reg:SI " + std::to_string(p) + ")") != std::string::npos) {
+        gap_si_p = p;
+      }
+    }
+    EXPECT_GE(gap_si_p, 72) << lifted->FormatSummary();
+    EXPECT_LT(gap_si_p, p_wide) << lifted->FormatSummary();
+  }
+
+  {
+    auto [cfg, p_wide, p_surv] = make_cfg(/*leave_free_gap=*/false);
+    const absl::StatusOr<RtlControlFlowGraph> lifted = InvertReload(cfg, o2_prof);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    // Without a free gap below `p_wide`, rotation shifts `p_wide` upward by +1
+    // so the attached `SImode` spill pseudo still precedes it on `8`.
+    int narrow_si_p = -1;
+    int first_wide_p = std::numeric_limits<int>::max();
+    for (const auto& [p, hr] : lifted->sideband.reg_renumber) {
+      if (hr != 8 || p < 72) continue;
+      if (lifted->FormatSummary().find("(reg:SI " + std::to_string(p) + ")") != std::string::npos) {
+        narrow_si_p = p;
+      } else if (lifted->FormatSummary().find("(reg:DI " + std::to_string(p) + ")") !=
+                 std::string::npos) {
+        first_wide_p = std::min(first_wide_p, p);
+      }
+    }
+    EXPECT_GE(narrow_si_p, 72) << lifted->FormatSummary();
+    EXPECT_LT(narrow_si_p, first_wide_p) << lifted->FormatSummary();
+  }
+}
+
 class InvertReloadCorpusTest : public InvertReloadTest,
                                public ::testing::WithParamInterface<RoundTripTestCase> {};
 

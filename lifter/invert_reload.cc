@@ -7746,16 +7746,26 @@ const RtlExpr* GetFprOnlyConsumerSet(const RtlExpr& pat) {
   return GetFprOnlyConsumerSet(const_cast<RtlExpr*>(&pat));
 }
 
-bool PatternOverwritesFprForInputReload(const RtlExpr& pat, const RtlExpr& cset, int fpr_hr, int nw,
-                                        const absl::flat_hash_map<int, int>& reg_renumber,
-                                        bool gp64, bool fp64) {
+// Mirrors `reload1.c:4036-4050` (`forget_old_reloads_1`): returns the bitmask of
+// word offsets `w in [0, nw)` within `[fpr_hr, fpr_hr + nw)` written by `cset`
+// or clobbered by `pat`. Any non-zero mask invalidates reload inheritance past
+// this insn; only bits NOT in the mask can remain live from the reload.
+uint32_t PatternOverwrittenFprWordMaskForInputReload(
+    const RtlExpr& pat, const RtlExpr& cset, int fpr_hr, int nw,
+    const absl::flat_hash_map<int, int>& reg_renumber, bool gp64, bool fp64) {
+  uint32_t mask = 0;
+  auto mark_range = [&](int hr, int span) {
+    for (int w = 0; w < nw && w < 32; ++w) {
+      if (fpr_hr + w >= hr && fpr_hr + w < hr + span) {
+        mask |= (uint32_t{1} << w);
+      }
+    }
+  };
   if (cset.children[0].op == RtlOp::kReg && !cset.children[0].IsArgPointerReg()) {
     const int dhr = EffectiveHardReg(cset.children[0].RegNo(), reg_renumber);
     if (dhr >= 0) {
       const int dnw = std::max(1, MipsHardRegNregs(dhr, cset.children[0].mode, gp64, fp64));
-      if (dhr <= fpr_hr && dhr + dnw >= fpr_hr + nw) {
-        return true;
-      }
+      mark_range(dhr, dnw);
     }
   }
   if (pat.op == RtlOp::kParallel) {
@@ -7766,14 +7776,12 @@ bool PatternOverwritesFprForInputReload(const RtlExpr& pat, const RtlExpr& cset,
         const int chr = EffectiveHardReg(cl.children[0].RegNo(), reg_renumber);
         if (chr >= 0) {
           const int cnw = std::max(1, MipsHardRegNregs(chr, cl.children[0].mode, gp64, fp64));
-          if (chr <= fpr_hr && chr + cnw >= fpr_hr + nw) {
-            return true;
-          }
+          mark_range(chr, cnw);
         }
       }
     }
   }
-  return false;
+  return mask;
 }
 
 // `CODE_LABEL`, `CALL_INSN`, or write/clobber of `fpr_hr` or `src_info`.
@@ -7806,13 +7814,24 @@ bool ScanCrossBlockFprInputConsumers(
             ++rhs_hits;
           }
         });
-        const bool overwritten_by_op = PatternOverwritesFprForInputReload(
+        const uint32_t overwritten_mask = PatternOverwrittenFprWordMaskForInputReload(
             op_insn.pattern, *cset, fpr_hr, nw, reg_renumber, gp64, fp64);
         consumers->emplace_back(cur_b, k);
         *pseudo_reads_covered += rhs_hits;
-        if (overwritten_by_op) {
+        if (overwritten_mask != 0) {
           *last_overwritten = true;
-          return r_fpr < kFirstPseudoRegister || *pseudo_reads_covered >= target_pseudo_uses;
+          if (r_fpr >= kFirstPseudoRegister) {
+            return *pseudo_reads_covered >= target_pseudo_uses;
+          }
+          for (int w = 0; w < nw; ++w) {
+            if ((overwritten_mask & (uint32_t{1} << w)) == 0 &&
+                !IsHardRegRangeDeadAfterInsn(all_parsed_blocks, rpo_blocks, cur_b, cur_insns, k,
+                                             /*cur_dropped=*/nullptr, fpr_hr + w, 1, reg_renumber,
+                                             gp64, fp64)) {
+              return false;
+            }
+          }
+          return true;
         }
         if (r_fpr < kFirstPseudoRegister) {
           if (IsHardRegRangeDeadAfterInsn(all_parsed_blocks, rpo_blocks, cur_b, cur_insns, k,
@@ -8021,13 +8040,26 @@ void FoldFprInputConstraintReloadsInBlock(
             ++rhs_hits;
           }
         });
-        const bool overwritten_by_op = PatternOverwritesFprForInputReload(
+        const uint32_t overwritten_mask = PatternOverwrittenFprWordMaskForInputReload(
             op_insn.pattern, *cset, fpr_hr, nw, reg_renumber, gp64, fp64);
         consumers.emplace_back(b, op_idx);
         pseudo_reads_covered += rhs_hits;
-        if (overwritten_by_op) {
+        if (overwritten_mask != 0) {
           last_overwritten = true;
-          closed = (r_fpr < kFirstPseudoRegister || pseudo_reads_covered >= local_pseudo_uses);
+          if (r_fpr >= kFirstPseudoRegister) {
+            closed = (pseudo_reads_covered >= local_pseudo_uses);
+          } else {
+            closed = true;
+            for (int w = 0; w < nw; ++w) {
+              if ((overwritten_mask & (uint32_t{1} << w)) == 0 &&
+                  !IsHardRegRangeDeadAfterInsn(all_parsed_blocks, rpo_blocks, b, insns, op_idx,
+                                               &drop_fp_in, fpr_hr + w, 1, reg_renumber, gp64,
+                                               fp64)) {
+                closed = false;
+                break;
+              }
+            }
+          }
           if (!closed) {
             hit_conflict = true;
           }
@@ -15790,13 +15822,66 @@ void AttachDisjointNarrowerLocalSpillToSpillReg(
       budget.evacuated_uses += evacuated_hr_clobber_uses;
       budget.max_extra_uses = std::min(budget.evacuated_uses, headroom);
     }
-    // Rotate `[first_wider_occ, s_narrow]` right by 1 so `s_narrow` precedes
-    // `first_wider_occ` while preserving the relative regno order of all other
-    // pseudos.
+    // Mirrors `reload1.c:2325, 2362-2401, 3463-3500`: `spill_hard_reg(hr)` only
+    // needs `s_narrow < first_wider_occ`, and `alter_reg` never renumbers
+    // surviving non-spilled pseudos. Prefer placing `s_narrow` into an unused
+    // gap `< first_wider_occ` (leaving all existing pseudos unchanged), falling
+    // back to rotating `[first_wider_occ, s_narrow]` right by 1 only when no
+    // gap exists below `first_wider_occ`.
     if (s_narrow > first_wider_occ) {
+      absl::btree_set<int> used_pseudos;
+      auto mark_used = [&](int p) {
+        if (p >= kFirstPseudoRegister) used_pseudos.insert(p);
+      };
+      for (const auto& blk_insns : *all_parsed_blocks) {
+        for (const RtlPatternAndNotes& insn : blk_insns) {
+          auto visit_p = [&](const RtlExpr& e) {
+            e.Visit([&](const RtlExpr& n) {
+              if (n.IsPseudoReg()) mark_used(n.RegNo());
+            });
+          };
+          visit_p(insn.pattern);
+          for (const RtlRegNote& note : insn.reg_notes) visit_p(note.datum);
+          for (const RtlExpr& fu : insn.call_fusage) visit_p(fu);
+        }
+      }
+      for (const auto& [k, _] : out->sideband.reg_renumber) mark_used(k);
+      if (pseudo_widest_mode != nullptr) {
+        for (const auto& [k, _] : *pseudo_widest_mode) mark_used(k);
+      }
+      for (int k : spill_outcome->reconstructed_pseudos) mark_used(k);
+      for (int k : spill_outcome->phantom_pseudos) mark_used(k);
+      for (const Zone3SpillPseudo& z3 : spill_outcome->zone3_spill_pseudos) mark_used(z3.pseudo);
+      if (folded_scratch_pseudos != nullptr) {
+        for (int k : *folded_scratch_pseudos) mark_used(k);
+      }
+      if (target_note_pseudos != nullptr) {
+        for (int k : *target_note_pseudos) mark_used(k);
+      }
+      if (combine_priority_dead_regs != nullptr) {
+        for (int k : *combine_priority_dead_regs) mark_used(k);
+      }
+      if (reconstructed_equiv_by_block != nullptr) {
+        for (const auto& [_, eq_set] : *reconstructed_equiv_by_block) {
+          for (int k : eq_set) mark_used(k);
+        }
+      }
+      for (const RtlSpillSlotInfo& slot : out->sideband.spill_slots) {
+        mark_used(slot.recovered_pseudo_regno);
+      }
+      for (int ptr_p : out->sideband.pointer_regnos) mark_used(ptr_p);
+
+      int free_gap = -1;
+      for (int g = first_wider_occ - 1; g >= kFirstPseudoRegister + 4; --g) {
+        if (!used_pseudos.contains(g)) {
+          free_gap = g;
+          break;
+        }
+      }
+      const int target_p = (free_gap >= kFirstPseudoRegister + 4) ? free_gap : first_wider_occ;
       auto map_p = [&](int p) -> int {
-        if (p == s_narrow) return first_wider_occ;
-        if (p >= first_wider_occ && p < s_narrow) return p + 1;
+        if (p == s_narrow) return target_p;
+        if (free_gap < 0 && p >= first_wider_occ && p < s_narrow) return p + 1;
         return p;
       };
       for (auto& blk_insns : *all_parsed_blocks) {
@@ -15845,9 +15930,9 @@ void AttachDisjointNarrowerLocalSpillToSpillReg(
       for (int& ptr_p : out->sideband.pointer_regnos) {
         ptr_p = map_p(ptr_p);
       }
-      out->sideband.reg_renumber[first_wider_occ] = hr;
+      out->sideband.reg_renumber[target_p] = hr;
       if (pseudo_widest_mode != nullptr) {
-        (*pseudo_widest_mode)[first_wider_occ] = updated.pseudo_modes.at(s_narrow);
+        (*pseudo_widest_mode)[target_p] = updated.pseudo_modes.at(s_narrow);
       }
     } else {
       out->sideband.reg_renumber[s_narrow] = hr;

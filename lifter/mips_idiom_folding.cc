@@ -185,7 +185,7 @@ void MarkForwardOverlapExtendsidi2PartnerRegsForbidden(absl::Span<const RtlPatte
           int m_src = -1;
           if (mpat.IsSet() && IsPlainSiGpr(mpat.SetDest(), &m_dst) && m_dst == dh &&
               mpat.SetSrc().op == RtlOp::kAshiftrt && mpat.SetSrc().children.size() == 2 &&
-              IsPlainSiGpr(mpat.SetSrc().children[0], &m_src) && m_src == src &&
+              IsPlainSiGpr(mpat.SetSrc().children[0], &m_src) && (m_src == src || m_src == dl) &&
               mpat.SetSrc().children[1].IsConstInt() && mpat.SetSrc().children[1].int_val == 31) {
             forbidden->Set(dh);
             forbidden->Set(dl);
@@ -205,6 +205,32 @@ void MarkForwardOverlapExtendsidi2PartnerRegsForbidden(absl::Span<const RtlPatte
     CollectHardRegDefsAndUses(pat, /*gp64=*/false, /*fp64=*/false, &defs, &uses);
     if (ContainsCallInExpr(pat)) {
       ApplyCallClobbersAndUses(insns[k], /*gp64=*/false, /*fp64=*/false, &defs, &uses);
+    } else {
+      // Mirrors `local-alloc.c:1211-1297, 1855-1880` (`combine_regs`): a
+      // non-earlyclobber single-set `SImode` RMW instruction `(set (reg:SI r) ...r...)`
+      // ties the dying `SImode` input on `r` to the output on `r` in the same
+      // quantity, preserving `r`'s chain into a later overlapping `extendsidi2`.
+      const RtlExpr* sset = nullptr;
+      if (pat.IsSet()) {
+        sset = &pat;
+      } else if (pat.op == RtlOp::kParallel && !pat.children.empty() && pat.children[0].IsSet()) {
+        bool only_clobbers_rest = true;
+        for (size_t ci = 1; ci < pat.children.size(); ++ci) {
+          if (pat.children[ci].op != RtlOp::kClobber) {
+            only_clobbers_rest = false;
+            break;
+          }
+        }
+        if (only_clobbers_rest) {
+          sset = &pat.children[0];
+        }
+      }
+      int dst_r = -1;
+      if (sset != nullptr && IsPlainSiGpr(sset->SetDest(), &dst_r) &&
+          sset->SetSrc().op != RtlOp::kFfs && sset->SetSrc().op != RtlOp::kUnspec &&
+          still_live.Test(dst_r) && uses.Test(dst_r)) {
+        defs.Clear(dst_r);
+      }
     }
     still_live.AndNot(defs);
   }
