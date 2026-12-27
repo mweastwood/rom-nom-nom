@@ -59,9 +59,28 @@ reverse chronological order:
      `preferred_block_insn_orders`) on failure. `PipelineSolver` itself must
      remain strictly Markovian and pass-agnostic (zero cross-stage CFG peeking,
      zero pass-kind logic).
+   - **Choice-Point-First Design for Stages 8–13 & Anti-Heuristic Rule for
+     Earlier Stages:**
+     - Every new stage from Stage 8 onward (`flow`, `cse2`, `loop`, `cse1`,
+       `jump1`, `expand`) must design bounded, block-scoped `ChoicePoint`s
+       (`alt == 0` canonical fast path; `alt >= 1` locally valid alternatives)
+       upfront in its F1 design note for genuine many-to-one ambiguities
+       (e.g., `REG_EQUAL` retention/folding, `thread_jumps` un-threading,
+       `NOTE_INSN_LOOP_*` placement, invariant un-hoisting, BIV/GIV un-reduction,
+       and un-combining fused patterns for Stage 13 expandability) rather than
+       building fragile single-answer heuristics.
+     - When a blind test or unseen ROM function exposes genuine local ambiguity
+       in earlier stages (Stage 0 lost `MEM /u`/`/s` or RMW `REG_DEAD` flags,
+       Stage 4 web splits / cross-bank scratches / spill projections, or Stage 6
+       equivalent pre-`sched1` schedules), prefer exposing a small, factored,
+       block-scoped `ChoicePoint` resolved by downstream `ConflictWitness`es
+       over adding complex single-answer deterministic heuristics.
    - Stage 13 (`InverseRtlToCAstStage`) must synthesize the `CFunction` AST
      **exclusively** from Stage 12's recovered `.00.rtl` `RtlControlFlowGraph`
-     (never bypassing `.00.rtl` via legacy direct machine-CFG lifting).
+     (never bypassing `.00.rtl` via legacy direct machine-CFG lifting), emitting
+     minimal block/expression-scoped `ConflictWitness`es when an optimized
+     Stages 6–12 RTL pattern is non-expandable from C trees so `PipelineSolver`
+     backjumps into upstream un-optimization `ChoicePoint`s.
 6. **Strict Stage Responsibility (No Cross-Stage Bleeding, Lookahead Simulators, or No-Op Stubs)**:
    - Each stage $g_k$ must invert **only** the transformations performed by its
      corresponding GCC 2.7.2 pass $f_k$:
