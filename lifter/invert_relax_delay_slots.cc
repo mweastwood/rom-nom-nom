@@ -2823,6 +2823,139 @@ bool IsFallthroughFirstActiveRedundantInPredecessor(const RtlBasicBlock& blk,
   return false;
 }
 
+enum class FallthroughBridgeKind {
+  kNone,
+  kNoteOnly,
+  kUseOnly,
+};
+
+// Mirrors `reorg.c:3994-4035` + `emit-rtl.c:1854-1871` (`next_active_insn`
+// skips `NOTE`, `USE`, and `CLOBBER` insns): detects whether `fallthrough_b`
+// is an unlabeled single-successor bridge containing only `NOTE`s or only
+// `USE`/`CLOBBER` (and `NOTE`) insns leading into the labeled/targeted block
+// `fallthrough_b + 1`.
+FallthroughBridgeKind DetectFallthroughBridgeKind(const RtlControlFlowGraph& out,
+                                                  size_t fallthrough_b, bool ft_only_from_b) {
+  const auto& ft_blk = out.rpo_blocks[fallthrough_b];
+  if (ft_blk.instructions.empty() || ft_blk.successors.size() != 1 ||
+      ft_blk.successors[0] != fallthrough_b + 1 || fallthrough_b + 1 >= out.rpo_blocks.size() ||
+      !BlockHasActiveNonNoteInsn(out.rpo_blocks[fallthrough_b + 1])) {
+    return FallthroughBridgeKind::kNone;
+  }
+  bool next_has_label_or_jump_pred = out.rpo_blocks[fallthrough_b + 1].has_label;
+  for (size_t pb = 0; !next_has_label_or_jump_pred && pb < out.rpo_blocks.size(); ++pb) {
+    if (pb == fallthrough_b) {
+      continue;
+    }
+    const auto& psuccs = out.rpo_blocks[pb].successors;
+    if (std::find(psuccs.begin(), psuccs.end(), fallthrough_b + 1) != psuccs.end()) {
+      next_has_label_or_jump_pred = true;
+    }
+  }
+  if (!next_has_label_or_jump_pred) {
+    return FallthroughBridgeKind::kNone;
+  }
+  if ((!ft_blk.has_label || ft_only_from_b) && !BlockHasActiveNonNoteInsn(ft_blk)) {
+    return FallthroughBridgeKind::kNoteOnly;
+  }
+  if (!ft_blk.has_label && ft_only_from_b) {
+    bool saw_use_or_clobber = false;
+    bool only_use_clobber_note = true;
+    for (const std::string& fs : ft_blk.instructions) {
+      auto fp = ParsePatternAndNotes(fs);
+      if (!fp.ok()) {
+        only_use_clobber_note = false;
+        break;
+      }
+      if (fp->pattern.op == RtlOp::kUse || fp->pattern.op == RtlOp::kClobber) {
+        saw_use_or_clobber = true;
+      } else if (fp->pattern.op != RtlOp::kNote) {
+        only_use_clobber_note = false;
+        break;
+      }
+    }
+    if (only_use_clobber_note && saw_use_or_clobber) {
+      return FallthroughBridgeKind::kUseOnly;
+    }
+  }
+  return FallthroughBridgeKind::kNone;
+}
+
+// Restores the deleted unconditional jump `j target_b` between `b` and its
+// fallthrough block for Pass 3 (`reorg.c:3994-4035`), returning the next block
+// index `b` to resume scanning from.
+size_t RestoreBranchAroundJumpTrampoline(RtlControlFlowGraph* out_ptr,
+                                         std::vector<bool>* flavour_4a_restored_blocks,
+                                         BlockProvenance* prov, size_t b, size_t fallthrough_b,
+                                         size_t target_b, FallthroughBridgeKind bridge_kind,
+                                         bool split_leading_notes, size_t leading_notes) {
+  RtlControlFlowGraph& out = *out_ptr;
+  out.rpo_blocks[target_b].has_label = true;
+  if (bridge_kind == FallthroughBridgeKind::kUseOnly) {
+    // Preserve the `(use ...)`/`(clobber ...)` insns that `next_active_insn`
+    // (`emit-rtl.c:1854-1871`) skipped ahead of the deleted bare `j target_b`
+    // by appending `j target_b` in-place to `fallthrough_b` (`b + 1`).
+    out.rpo_blocks[fallthrough_b].has_label = false;
+    out.rpo_blocks[fallthrough_b].instructions.push_back(
+        RtlExpr::MakeSet(RtlExpr::MakePc(),
+                         RtlExpr::MakeSymbolicLabelRef(CanonicalLabelTokenForBlock(out, target_b)))
+            .ToGccPrintRtlString());
+    out.rpo_blocks[fallthrough_b].successors = {target_b};
+    out.rpo_blocks[fallthrough_b + 1].has_label = true;
+    out.rpo_blocks[b].successors = {b + 2, b + 1};
+    if (prov != nullptr && b < prov->size() && fallthrough_b < prov->size()) {
+      (*prov)[fallthrough_b].insert((*prov)[b].begin(), (*prov)[b].end());
+    }
+    return b + 2;
+  }
+  if (bridge_kind != FallthroughBridgeKind::kNoteOnly) {
+    out.rpo_blocks[fallthrough_b].has_label = true;
+  }
+  RtlBasicBlock tramp_blk;
+  tramp_blk.id = static_cast<uint32_t>(b + 1);
+  tramp_blk.has_label = false;
+  tramp_blk.instructions = {
+      RtlExpr::MakeSet(RtlExpr::MakePc(),
+                       RtlExpr::MakeSymbolicLabelRef(CanonicalLabelTokenForBlock(out, target_b)))
+          .ToGccPrintRtlString()};
+  const size_t shifted_target_b = (target_b >= b + 1) ? (target_b + 1) : target_b;
+  tramp_blk.successors = {shifted_target_b};
+  InsertBlockAt(&out, b + 1, std::move(tramp_blk), prov, (*prov)[b]);
+  flavour_4a_restored_blocks->insert(
+      flavour_4a_restored_blocks->begin() + static_cast<ptrdiff_t>(b + 1), false);
+  if (bridge_kind == FallthroughBridgeKind::kNoteOnly) {
+    out.rpo_blocks[b + 2].has_label = false;
+    out.rpo_blocks[b + 3].has_label = true;
+    out.rpo_blocks[b].successors = {b + 3, b + 1};
+    return b + 3;
+  }
+  out.rpo_blocks[b].successors = {b + 2, b + 1};
+  if (split_leading_notes) {
+    // Split `b + 2` into an unlabeled note block at `b + 2` falling through
+    // to the labeled `SEQUENCE` block at `b + 3`, and point `b` to `b + 3`.
+    std::vector<std::string> note_insns(
+        out.rpo_blocks[b + 2].instructions.begin(),
+        out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
+    out.rpo_blocks[b + 2].instructions.erase(
+        out.rpo_blocks[b + 2].instructions.begin(),
+        out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
+    RtlBasicBlock note_blk;
+    note_blk.id = static_cast<uint32_t>(b + 2);
+    note_blk.has_label = false;
+    note_blk.instructions = std::move(note_insns);
+    note_blk.successors = {b + 3};
+    const absl::btree_set<size_t> note_sources =
+        (prov != nullptr && b + 2 < prov->size()) ? (*prov)[b + 2] : absl::btree_set<size_t>{};
+    InsertBlockAt(&out, b + 2, std::move(note_blk), prov, note_sources);
+    flavour_4a_restored_blocks->insert(
+        flavour_4a_restored_blocks->begin() + static_cast<ptrdiff_t>(b + 2), false);
+    out.rpo_blocks[b + 3].has_label = true;
+    out.rpo_blocks[b].successors = {b + 3, b + 1};
+    return b + 3;
+  }
+  return b + 2;
+}
+
 void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
                                           std::vector<bool>* flavour_4a_restored_blocks_ptr,
                                           const CompilationProfile& profile,
@@ -2877,30 +3010,15 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
         break;
       }
     }
-    bool ft_has_note_only_bridge = false;
-    if ((!ft_blk.has_label || ft_only_from_b) && !ft_blk.instructions.empty() &&
-        !BlockHasActiveNonNoteInsn(ft_blk) && ft_blk.successors.size() == 1 &&
-        ft_blk.successors[0] == fallthrough_b + 1 && fallthrough_b + 1 < out.rpo_blocks.size() &&
-        BlockHasActiveNonNoteInsn(out.rpo_blocks[fallthrough_b + 1])) {
-      bool next_has_label_or_jump_pred = out.rpo_blocks[fallthrough_b + 1].has_label;
-      for (size_t pb = 0; !next_has_label_or_jump_pred && pb < out.rpo_blocks.size(); ++pb) {
-        if (pb == fallthrough_b) {
-          continue;
-        }
-        const auto& psuccs = out.rpo_blocks[pb].successors;
-        if (std::find(psuccs.begin(), psuccs.end(), fallthrough_b + 1) != psuccs.end()) {
-          next_has_label_or_jump_pred = true;
-        }
-      }
-      if (next_has_label_or_jump_pred) {
-        ft_has_note_only_bridge = true;
-      }
-    }
-    if (!ft_has_note_only_bridge && (ft_blk.has_label || !BlockHasActiveNonNoteInsn(ft_blk))) {
+    const FallthroughBridgeKind bridge_kind =
+        DetectFallthroughBridgeKind(out, fallthrough_b, ft_only_from_b);
+    const bool ft_has_note_only_bridge = (bridge_kind == FallthroughBridgeKind::kNoteOnly);
+    const bool ft_has_any_bridge = (bridge_kind != FallthroughBridgeKind::kNone);
+    if (!ft_has_any_bridge && (ft_blk.has_label || !BlockHasActiveNonNoteInsn(ft_blk))) {
       ++b;
       continue;
     }
-    const size_t eff_ft_b = ft_has_note_only_bridge ? (fallthrough_b + 1) : fallthrough_b;
+    const size_t eff_ft_b = ft_has_any_bridge ? (fallthrough_b + 1) : fallthrough_b;
     const auto& eff_ft_blk = out.rpo_blocks[eff_ft_b];
 
     // Check whether `target_b` is either:
@@ -2998,8 +3116,8 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
         !is_flavour_4a_restored && slot_sub.flags.in_struct && !ft_has_note_only_bridge &&
         !pred_of_target_ends_with_same_slot &&
         (target_b + 1 == out.rpo_blocks.size() && out.rpo_blocks[target_b].instructions.empty() &&
-         (out.rpo_blocks[fallthrough_b].successors.size() == 1 ||
-          (out.rpo_blocks[fallthrough_b].successors.size() == 2 && pred_of_target_ends_with_use)) &&
+         (eff_ft_blk.successors.size() == 1 ||
+          (eff_ft_blk.successors.size() == 2 && pred_of_target_ends_with_use)) &&
          !pred_of_target_starts_with_same_slot);
     const bool target_is_return_after_use =
         target_b > 0 && out.rpo_blocks[target_b].successors.empty() &&
@@ -3081,7 +3199,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
           }
         }
       }
-    } else if (!is_flavour_4a_restored && !ft_has_note_only_bridge && !jump_sub.flags.unchanging &&
+    } else if (!is_flavour_4a_restored && !ft_has_any_bridge && !jump_sub.flags.unchanging &&
                !pred_of_target_starts_with_same_slot && ft_blk.successors.size() == 2 &&
                !ft_blk.instructions.empty() &&
                (out.rpo_blocks[target_b].successors.empty() ||
@@ -3166,7 +3284,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
       const bool slot_traps_or_stores_mem =
           PatternMayTrapForReorg(slot_pat_notes->pattern) ||
           (slot_pat_notes->pattern.IsSet() && slot_pat_notes->pattern.SetDest().IsMem());
-      const size_t live_check_b = ft_has_note_only_bridge ? (fallthrough_b + 1) : fallthrough_b;
+      const size_t live_check_b = eff_ft_b;
       bool slot_live_untouched_on_ft = false;
       if (!slot_traps_or_stores_mem && live_check_b < out.rpo_blocks.size() &&
           IsAnyDefinedHardRegLiveAtBlockEntry(out, slot_pat_notes->pattern, live_check_b)) {
@@ -3184,7 +3302,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
           }
         }
         bool ft_modifies_slot_dst = slot_dst_regs.empty();
-        if (!ft_has_note_only_bridge) {
+        if (!ft_has_any_bridge) {
           for (const std::string& fs : ft_blk.instructions) {
             if (ft_modifies_slot_dst) {
               break;
@@ -3254,63 +3372,14 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
     }
     auto ft_last_check = ParsePatternAndNotes(out.rpo_blocks[fallthrough_b].instructions.back());
     const bool split_leading_notes =
-        (!ft_has_note_only_bridge && !target_is_trailing_empty_return_label && leading_notes >= 2 &&
+        (!ft_has_any_bridge && !target_is_trailing_empty_return_label && leading_notes >= 2 &&
          leading_notes < out.rpo_blocks[fallthrough_b].instructions.size() && ft_last_check.ok() &&
          ft_last_check->pattern.op == RtlOp::kSequence &&
          IsCondJumpExpr(ft_last_check->pattern.children[0].children[0]));
 
-    out.rpo_blocks[target_b].has_label = true;
-    if (!ft_has_note_only_bridge) {
-      out.rpo_blocks[fallthrough_b].has_label = true;
-    }
-
-    RtlBasicBlock tramp_blk;
-    tramp_blk.id = static_cast<uint32_t>(b + 1);
-    tramp_blk.has_label = false;
-    tramp_blk.instructions = {
-        RtlExpr::MakeSet(RtlExpr::MakePc(),
-                         RtlExpr::MakeSymbolicLabelRef(CanonicalLabelTokenForBlock(out, target_b)))
-            .ToGccPrintRtlString()};
-    const size_t shifted_target_b = (target_b >= b + 1) ? (target_b + 1) : target_b;
-    tramp_blk.successors = {shifted_target_b};
-    InsertBlockAt(&out, b + 1, std::move(tramp_blk), prov, (*prov)[b]);
-    flavour_4a_restored_blocks.insert(
-        flavour_4a_restored_blocks.begin() + static_cast<ptrdiff_t>(b + 1), false);
-    if (ft_has_note_only_bridge) {
-      out.rpo_blocks[b + 2].has_label = false;
-      out.rpo_blocks[b + 3].has_label = true;
-      out.rpo_blocks[b].successors = {b + 3, b + 1};
-      b += 3;
-      continue;
-    }
-    out.rpo_blocks[b].successors = {b + 2, b + 1};
-
-    if (split_leading_notes) {
-      // Split `b + 2` into an unlabeled note block at `b + 2` falling through
-      // to the labeled `SEQUENCE` block at `b + 3`, and point `b` to `b + 3`.
-      std::vector<std::string> note_insns(
-          out.rpo_blocks[b + 2].instructions.begin(),
-          out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
-      out.rpo_blocks[b + 2].instructions.erase(
-          out.rpo_blocks[b + 2].instructions.begin(),
-          out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
-      RtlBasicBlock note_blk;
-      note_blk.id = static_cast<uint32_t>(b + 2);
-      note_blk.has_label = false;
-      note_blk.instructions = std::move(note_insns);
-      note_blk.successors = {b + 3};
-      const absl::btree_set<size_t> note_sources =
-          (prov != nullptr && b + 2 < prov->size()) ? (*prov)[b + 2] : absl::btree_set<size_t>{};
-      InsertBlockAt(&out, b + 2, std::move(note_blk), prov, note_sources);
-      flavour_4a_restored_blocks.insert(
-          flavour_4a_restored_blocks.begin() + static_cast<ptrdiff_t>(b + 2), false);
-      out.rpo_blocks[b + 3].has_label = true;
-      out.rpo_blocks[b].successors = {b + 3, b + 1};
-      b += 3;
-      continue;
-    }
-
-    b += 2;
+    b = RestoreBranchAroundJumpTrampoline(&out, &flavour_4a_restored_blocks, prov, b, fallthrough_b,
+                                          target_b, bridge_kind, split_leading_notes,
+                                          leading_notes);
   }
 }
 

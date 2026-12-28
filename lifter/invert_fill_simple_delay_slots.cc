@@ -4000,6 +4000,15 @@ bool RecombineO1ReorgSplitLargeInts(RtlControlFlowGraph* cfg,
     return std::any_of(notes.begin(), notes.end(),
                        [](const RtlRegNote& n) { return n.kind == RtlMachineMode::kRegUnused; });
   };
+  // `emit-rtl.c:2006-2075` (`try_split`, invoked by `reorg.c:2932, 3118, 3203,
+  // 3300, 3380, 3399`) creates fresh split insns with empty `REG_NOTES` and
+  // never copies `REG_EQUAL` (unlike `sched.c:4373-4390, 4828-4835` or earlier
+  // passes). A `lui`/`ior` pair carrying `REG_EQUAL` therefore already existed
+  // split prior to `reorg` and must not be recombined.
+  auto has_reg_equal = [](const std::vector<RtlRegNote>& notes) {
+    return std::any_of(notes.begin(), notes.end(),
+                       [](const RtlRegNote& n) { return n.kind == RtlMachineMode::kRegEqual; });
+  };
   auto is_valid_large_int_gpr = [](const RtlExpr& e) {
     if (!e.IsHardReg() || e.IsArgPointerReg() || e.flags.integrated ||
         e.mode != RtlMachineMode::kSi) {
@@ -4038,7 +4047,8 @@ bool RecombineO1ReorgSplitLargeInts(RtlControlFlowGraph* cfg,
         if (!parsed[hi_idx].has_value()) continue;
         const RtlPatternAndNotes& hi_pn = *parsed[hi_idx];
         if (!hi_pn.pattern.IsSet() || !is_valid_large_int_gpr(hi_pn.pattern.SetDest()) ||
-            !hi_pn.pattern.SetSrc().IsConstInt() || has_reg_unused(hi_pn.reg_notes)) {
+            !hi_pn.pattern.SetSrc().IsConstInt() || has_reg_unused(hi_pn.reg_notes) ||
+            has_reg_equal(hi_pn.reg_notes)) {
           continue;
         }
         const int r = hi_pn.pattern.SetDest().RegNo();
@@ -4056,7 +4066,7 @@ bool RecombineO1ReorgSplitLargeInts(RtlControlFlowGraph* cfg,
               lp.SetSrc().children.size() == 2 && lp.SetSrc().children[0].IsHardReg() &&
               lp.SetSrc().children[0].mode == RtlMachineMode::kSi &&
               lp.SetSrc().children[0].RegNo() == r && lp.SetSrc().children[1].IsConstInt() &&
-              !has_reg_unused(lo_pn.reg_notes)) {
+              !has_reg_unused(lo_pn.reg_notes) && !has_reg_equal(lo_pn.reg_notes)) {
             const int64_t lo16 = lp.SetSrc().children[1].int_val;
             if (lo16 > 0 && lo16 <= 0xffff) {
               const int64_t combined = static_cast<int64_t>(

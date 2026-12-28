@@ -15206,6 +15206,208 @@ TEST_F(InvertScheduleBlockTest, RegClobberScopedTwoRegRoundRobinOrderAndPreimage
   }
 }
 
+TEST_F(InvertScheduleBlockTest,
+       Sched2UnschedulePreservesCleanLargeFrameBlock0PrologueOver32MemOps) {
+  // Mirrors `function.c:5516-5611`, `config/mips/mips.c:4891-5063`, and
+  // `sched.c:1740-1748` (`pending_lists_length > 32`): on a `> 32`-memory-op
+  // Block 0 with a large-frame `$t4/$t5` prologue whose saves were interleaved
+  // by `sched2`, `UnscheduleSched2BlockWithOptions` preserves a cleanly hoisted
+  // top-of-block prologue (`TryPreserveCleanBlock0PrologueInTargetPerm`) instead
+  // of overwriting it with an unhoistable re-interleaved order (positive), while
+  // a non-Block-0 large-frame sequence without prologue hoisting still replays
+  // exact `sched2` right-inverse cleanly (negative).
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto build_large_frame_cfg = [&](bool with_large_prologue) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_size_bytes = with_large_prologue ? 36096 : 0;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.saved_gpr_regnos =
+        with_large_prologue ? std::vector<int>{16, 17, 31} : std::vector<int>{};
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks.resize(with_large_prologue ? 1 : 2);
+    size_t work_b = with_large_prologue ? 0 : 1;
+    if (!with_large_prologue) {
+      cfg.rpo_blocks[0].id = 0;
+      cfg.rpo_blocks[0].successors = {1};
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (const_int 0))");
+      cfg.rpo_blocks[1].has_label = true;
+      cfg.rpo_blocks[1].predecessors = {0};
+    }
+    RtlBasicBlock& blk = cfg.rpo_blocks[work_b];
+    blk.id = static_cast<uint32_t>(work_b);
+    // 34 independent memory loads + store to exceed `pending_lists_length > 32`.
+    // Under `with_large_prologue = true`, `kScheduleBlockSched2` runs GCC's
+    // `thread_prologue_and_epilogue_insns` first (emitting the real MIPS large-
+    // frame `$t4/$t5` prologue and epilogue) before `schedule_insns` interleaves
+    // the prologue across the `> 32` loads.
+    blk.AddPatternOnly("(set (reg:SI 2 v0) (const_int 0))");
+    for (int i = 0; i < 34; ++i) {
+      blk.AddPatternOnly("(set (reg:SI 9 t1) (mem/u:SI (plus:SI (reg:SI 4 a0) (const_int " +
+                         std::to_string(i * 4) + "))))");
+      blk.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 9 t1)))");
+    }
+    blk.AddPatternOnly("(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))");
+    blk.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    blk.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  for (bool with_large_prologue : {true, false}) {
+    const RtlControlFlowGraph pre_cfg = build_large_frame_cfg(with_large_prologue);
+    ctx_.BeginFunction(with_large_prologue ? "large_frame_b0_pos" : "large_frame_b1_neg");
+    hooks_.ApplyCompilationProfile(o2_mips2);
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre_cfg, /*pre_asm_lines=*/{},
+        o2_mips2.optimize_level, o2_mips2.c_flags);
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips2);
+    ASSERT_EQ(lifted.rpo_blocks.size(), pre_cfg.rpo_blocks.size());
+    if (with_large_prologue) {
+      // Positive: all 3 callee-saved prologue stores (`$ra`, `$s1`, `$s0`) via
+      // `$t5` are cleanly hoisted at the top of Block 0 ahead of the first body load.
+      const auto& insns = lifted.rpo_blocks[0].instructions;
+      int last_save_idx = -1;
+      int first_body_load_idx = -1;
+      for (int i = 0; i < static_cast<int>(insns.size()); ++i) {
+        if (insns[static_cast<size_t>(i)].find("(mem:SI (plus:SI (reg:SI 13 t5)") !=
+            std::string::npos) {
+          last_save_idx = i;
+        }
+        if (first_body_load_idx < 0 &&
+            insns[static_cast<size_t>(i)].find("(mem/u:SI (plus:SI (reg:SI 4 a0)") !=
+                std::string::npos) {
+          first_body_load_idx = i;
+        }
+      }
+      ASSERT_GE(last_save_idx, 0) << lifted.FormatSummary();
+      ASSERT_GE(first_body_load_idx, 0) << lifted.FormatSummary();
+      EXPECT_LT(last_save_idx, first_body_load_idx) << lifted.FormatSummary();
+    }
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << (with_large_prologue ? "with_large_prologue=true: "
+                                                     : "with_large_prologue=false: ")
+                             << res.diff_detail;
+  }
+}
+
+TEST_F(InvertScheduleBlockTest, Sched1UnscheduleModelsTrySplitEmptyLogLinksAndDeadInsnRegNSets) {
+  // Mirrors `sched.c:4825-4848` (`try_split` creates fresh split insns with
+  // empty `LOG_LINKS`, so a partial-word `SUBREG` `lui` has `REG_DEP_OUTPUT`
+  // cost 1 from a prior full-register load rather than a `flow.c:2076-2092`
+  // `kTrue` link with load latency 3) and `flow.c:1478-1518, 1705-1796`
+  // (`insn_dead_p`: dead pseudos whose consumers are dead have `reg_n_sets == 0`,
+  // preventing `birthing_insn_p` at `sched.c:2492`).
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-G", "8", "-mips1", "-mcpu=r4000"}};
+
+  class Pass06ReplayProvider final : public gcc_harness::SubfunctionInverseProvider {
+   public:
+    RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph& scheduled_cfg_x,
+                                            const CompilationProfile& profile) const override {
+      RtlControlFlowGraph unsched = lifter::InvertScheduleBlock(scheduled_cfg_x, profile);
+      return InvertUpdateFlowInfoForSched1Replay(unsched, scheduled_cfg_x, profile);
+    }
+  };
+  Pass06ReplayProvider pass06_provider;
+  gcc_harness::RightInverseVerifier pass06_verifier(&ctx_, &hooks_, &pass06_provider);
+
+  // Positive 1 & Negative 1 (A1: `try_split` partial-word `SUBREG` `large_int`
+  // vs non-`large_int` single-word move):
+  // A `> 32`-memory-op block with `(set (reg:DI 82) (mem:DI ...))` followed by
+  // `(set (subreg:SI (reg:DI 82) 0) (const_int -305419897))` (`large_int`)
+  // splits in GCC `sched1` with `LOG_LINKS == NULL` (`kOutput` cost 1), whereas
+  // replacing the constant with a small 16-bit int (`42`) does NOT split (`flow`
+  // attaches `kTrue` load-latency 3). Both must pass live GCC `VerifySched1StageRightInverse`.
+  auto build_subreg_sched1_cfg = [](bool use_large_int) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.max_regno = 90;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:DI 82) (mem:DI (symbol_ref:SI (\"g_src64\"))))");
+    b0.AddPatternOnly(use_large_int ? "(set (subreg:SI (reg:DI 82) 0) (const_int -305419897))"
+                                    : "(set (subreg:SI (reg:DI 82) 0) (const_int 42))");
+    b0.AddPatternOnly("(set (mem:DI (symbol_ref:SI (\"g_sink64\"))) (reg:DI 82))");
+    b0.AddPatternOnly("(set (reg:SI 85) (mem/u:SI (symbol_ref:SI (\"g_arr\"))))");
+    for (int i = 1; i <= 34; ++i) {
+      b0.AddPatternOnly(
+          "(set (reg:SI 86) (mem/u:SI (const:SI (plus:SI "
+          "(symbol_ref:SI (\"g_arr\")) (const_int " +
+          std::to_string(i * 4) + ")))))");
+      b0.AddPatternOnly("(set (reg:SI 85) (plus:SI (reg:SI 85) (reg:SI 86)))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 87) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 4))))");
+    b0.AddPatternOnly("(set (mem/s:SI (symbol_ref:SI (\"g_sym1\"))) (reg:SI 87))");
+    b0.AddPatternOnly("(set (reg:SI 88) (mem/s:SI (plus:SI (reg:SI 30 $fp) (const_int 8))))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_sym2\"))) (reg:SI 88))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_sink\"))) (reg:SI 85))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return cfg;
+  };
+
+  for (bool use_large_int : {true, false}) {
+    const RtlControlFlowGraph pre_cfg = build_subreg_sched1_cfg(use_large_int);
+    ctx_.BeginFunction(use_large_int ? "sched1_subreg_split_pos" : "sched1_subreg_small_neg");
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched1, pre_cfg, /*pre_asm_lines=*/{},
+        o2_mips1.optimize_level, o2_mips1.c_flags);
+    const gcc_harness::RightInverseResult res =
+        pass06_verifier.VerifySched1StageRightInverse(fwd.post_state);
+    EXPECT_TRUE(res.matches) << (use_large_int ? "large_int=true: " : "large_int=false: ")
+                             << res.diff_detail;
+  }
+
+  // Positive 2 & Negative 2 (A2: dead pseudo chain whose consumer writes an
+  // unused hard reg vs live consumer with `(use (reg:SF 5 a1))`):
+  auto build_dead_pseudo_sched1_cfg = [](bool keep_a1_live) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 6, 7, 29, 31};
+    cfg.sideband.max_regno = 90;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SF 77) (float:SF (mem:SI (reg:SI 4 a0))))");
+    b0.AddPatternOnly("(set (reg:SF 5 a1) (mult:SF (reg:SF 77) (reg:SF 6 a2)))");
+    b0.AddPatternOnly("(set (reg:SI 85) (mem/u:SI (symbol_ref:SI (\"g_arr\"))))");
+    for (int i = 1; i <= 33; ++i) {
+      b0.AddPatternOnly(
+          "(set (reg:SI 86) (mem/u:SI (const:SI (plus:SI "
+          "(symbol_ref:SI (\"g_arr\")) (const_int " +
+          std::to_string(i * 4) + ")))))");
+      b0.AddPatternOnly("(set (reg:SI 85) (plus:SI (reg:SI 85) (reg:SI 86)))");
+    }
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_sink\"))) (reg:SI 85))");
+    if (keep_a1_live) {
+      b0.AddPatternOnly("(use (reg:SF 5 a1))");
+    }
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return cfg;
+  };
+
+  for (bool keep_a1_live : {false, true}) {
+    const RtlControlFlowGraph pre_cfg = build_dead_pseudo_sched1_cfg(keep_a1_live);
+    ctx_.BeginFunction(keep_a1_live ? "sched1_live_pseudo_neg" : "sched1_dead_pseudo_pos");
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched1, pre_cfg, /*pre_asm_lines=*/{},
+        o2_mips1.optimize_level, o2_mips1.c_flags);
+    const gcc_harness::RightInverseResult res =
+        pass06_verifier.VerifySched1StageRightInverse(fwd.post_state);
+    EXPECT_TRUE(res.matches) << (keep_a1_live ? "keep_a1_live=true: " : "keep_a1_live=false: ")
+                             << res.diff_detail;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

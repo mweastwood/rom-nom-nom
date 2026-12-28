@@ -675,6 +675,23 @@ bool IsEligibleMipsParallelForDelaySlot(const RtlExpr& pat, const MipsDelaySlotO
   return false;
 }
 
+// Mirrors `config/mips/mips.h:1534-1536` (`CONST_DOUBLE_OK_FOR_LETTER_P(VALUE, 'G')`):
+// true iff `expr` is `CONST0_RTX(expected_mode)` (IEEE-754 +0.0 with all zero words).
+bool IsConstDoubleZero(const RtlExpr& expr, RtlMachineMode expected_mode) {
+  if (expr.op != RtlOp::kConstDouble || expr.mode != expected_mode) {
+    return false;
+  }
+  if (expr.int_val != 0 || expr.int_val_high != 0) {
+    return false;
+  }
+  for (int64_t w : expr.extra_ints) {
+    if (w != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& options) {
   // `config/mips/mips.md:125-138`:
   //   - `ANNUL_IFTRUE` (slot 1) is `(nil)` for branch, jump, and call.
@@ -734,9 +751,13 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   }
 
   // `config/mips/mips.md:2485-2660` (`fix_trunc*` / `floatsi*` / `floatdi*`)
-  // emit multi-instruction templates (`length >= 2`).
+  // emit multi-instruction templates (`length >= 2`). Non-zero `const_double`
+  // literals load from the constant pool (`length >= 2`), whereas zero
+  // `const_double` (`CONST0_RTX`, `'G'` constraint at `mips.h:1534-1536`) is
+  // handled per destination below (`mips.md:3449-3525`).
   if (src.op == RtlOp::kFloat || src.op == RtlOp::kUnsignedFloat || src.op == RtlOp::kFix ||
-      src.op == RtlOp::kUnsignedFix || src.op == RtlOp::kConstDouble) {
+      src.op == RtlOp::kUnsignedFix ||
+      (src.op == RtlOp::kConstDouble && !IsConstDoubleZero(src, dst.mode))) {
     return false;
   }
 
@@ -747,6 +768,21 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   }
 
   if (dst.IsMem()) {
+    if (src.op == RtlOp::kConstDouble) {
+      // `config/mips/mips.md:3449-3460` (`movsf_internal1` alt 4 `("R", "fG")`,
+      // `type="store"`, `length="1"`) and `mips.md:3511-3525` (`movdf_internal1a`
+      // alt 3 `("R", "G")`, `TARGET_FLOAT64 && !TARGET_64BIT`, `type="store"`,
+      // `length="1"`). Under `movdf_internal1` (`mips.md:3497-3509`), all `'G'`
+      // store alternatives have `length="2"`.
+      const bool const_zero_store_ok =
+          (dst.mode == RtlMachineMode::kSf ||
+           (options.fp64 && !options.gp64 && dst.mode == RtlMachineMode::kDf)) &&
+          IsConstDoubleZero(src, dst.mode);
+      if (!const_zero_store_ok || dst.children.size() != 1) {
+        return false;
+      }
+      return IsSimpleMipsMemAddr(dst.children[0]);
+    }
     const bool mode_ok = dst.mode == RtlMachineMode::kQi || dst.mode == RtlMachineMode::kHi ||
                          dst.mode == RtlMachineMode::kSi || dst.mode == RtlMachineMode::kSf ||
                          (options.gp64 && dst.mode == RtlMachineMode::kDi) ||
@@ -810,6 +846,15 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   // `high` (`lui`) and `lo_sum` (`addiu`) are 1-instruction `arith` ops.
   if (src.op == RtlOp::kHigh || src.op == RtlOp::kLoSum) {
     return true;
+  }
+
+  // `config/mips/mips.md:3449-3460` (`movsf_internal1` alt 8 `("*d", "*G*d")`,
+  // `type="move"`, `length="1"`) and `movsf_internal2` alt 0 (`mips.md:3463-3474`):
+  // moving `CONST0_RTX(SFmode)` to a GPR is a single `move $d, $0`. `DFmode`
+  // `const_double` to GPR has `length="2"` (`movdf_internal1` alt 8,
+  // `mips.md:3497-3509`).
+  if (src.op == RtlOp::kConstDouble) {
+    return dst.mode == RtlMachineMode::kSf && IsConstDoubleZero(src, RtlMachineMode::kSf);
   }
 
   // `config/mips/mips.md:3290-3300` (`movsi_internal2`): `symbol_ref`/`label_ref`/

@@ -4430,6 +4430,42 @@ TEST(InvertFillSimpleDelaySlotsUnitTest, RecombineO1ReorgSplitLargeIntsPositiveA
     EXPECT_EQ(lifted.FormatSummary().find("305419896"), std::string::npos)
         << lifted.FormatSummary();
   }
+
+  // Negative 1g (`emit-rtl.c:2006-2075` `try_split` creates fresh insns with
+  // empty `REG_NOTES`): an adjacent `lui` + `ori` pair carrying `REG_EQUAL`
+  // already existed split prior to `reorg` and must NOT be recombined under `-O1`,
+  // whereas the identical pair without `REG_EQUAL` (`Positive 1a` above) IS.
+  {
+    const RtlControlFlowGraph lifted_lo_eq = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136))) "
+            "(expr_list:REG_EQUAL (const_int 305419896) (nil))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted_lo_eq.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted_lo_eq.rpo_blocks[0].instructions.size(), 5u) << lifted_lo_eq.FormatSummary();
+    EXPECT_EQ(lifted_lo_eq.rpo_blocks[0].instructions[0],
+              "(set (reg:SI 8 t0) (const_int 305397760))");
+
+    const RtlControlFlowGraph lifted_hi_eq = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760)) "
+            "(expr_list:REG_EQUAL (const_int 305397760) (nil))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted_hi_eq.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted_hi_eq.rpo_blocks[0].instructions.size(), 5u) << lifted_hi_eq.FormatSummary();
+    EXPECT_NE(lifted_hi_eq.rpo_blocks[0].instructions[0].find("305397760"), std::string::npos)
+        << lifted_hi_eq.FormatSummary();
+  }
 }
 
 TEST(InvertFillSimpleDelaySlotsUnitTest,

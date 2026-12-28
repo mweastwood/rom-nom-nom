@@ -1502,6 +1502,99 @@ bool ShouldMarkRewrappedUncondJumpInStruct(const RtlControlFlowGraph& out,
   return false;
 }
 
+// Mirrors `reorg.c:3316-3460` (`fill_slots_from_thread`, `own_thread == 1`):
+// returns true iff fallthrough block `j_blk + 1` (owned exclusively by `j_blk`)
+// supplies a non-annulled branch delay-slot candidate whose destination is dead
+// at restored `target_b` (with `slot_pat` prepended at `target_b`).
+bool FallthroughHasCompetingEagerDelayCandidate(const RtlControlFlowGraph& out,
+                                                const std::vector<std::vector<size_t>>& preds,
+                                                size_t j_blk, size_t target_b,
+                                                const RtlExpr& slot_pat,
+                                                const CompilationProfile& profile) {
+  if (j_blk + 1 >= out.rpo_blocks.size() || out.rpo_blocks[j_blk + 1].has_label ||
+      preds[j_blk + 1].size() != 1 || preds[j_blk + 1][0] != j_blk) {
+    return false;
+  }
+  auto is_live_at_restored_target = [&](int regno) -> bool {
+    if (ExprReferencesRegInSrcOrMem(slot_pat, regno)) {
+      return true;
+    }
+    if (slot_pat.IsSet() && slot_pat.SetDest().IsReg() && !ExprHasMemOrVolatile(slot_pat) &&
+        static_cast<int>(slot_pat.SetDest().int_val) == regno) {
+      return false;
+    }
+    return IsAnyRegLiveAtBlockEntry(out, absl::MakeConstSpan(&regno, 1), target_b);
+  };
+  const MipsDelaySlotOptions branch_opts =
+      MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kBranch);
+  std::vector<RtlExpr> skipped_ft_insns;
+  for (const std::string& ft_s : out.rpo_blocks[j_blk + 1].instructions) {
+    auto ftp = ParsePatternAndNotes(ft_s);
+    if (!ftp.ok() || ftp->pattern.op == RtlOp::kNote || ftp->pattern.op == RtlOp::kUse ||
+        ftp->pattern.op == RtlOp::kClobber) {
+      continue;
+    }
+    if (ftp->pattern.op == RtlOp::kSequence || IsAnyJumpOrReturnTopExpr(ftp->pattern) ||
+        ContainsCallInExpr(ftp->pattern)) {
+      break;
+    }
+    bool conflicts_with_prior = false;
+    for (const RtlExpr& prior : skipped_ft_insns) {
+      if (PatternsConflictForReorg(prior, ftp->pattern)) {
+        conflicts_with_prior = true;
+        break;
+      }
+    }
+    if (!conflicts_with_prior && IsEligibleForMipsDelaySlot(ftp->pattern, branch_opts) &&
+        !PatternMayTrapForReorg(ftp->pattern) && ftp->pattern.IsSet() &&
+        ftp->pattern.SetDest().IsReg() &&
+        !ExprHasMemOrVolatile(ftp->pattern, /*ignore_reg_uservar=*/true)) {
+      const int ft_dst = static_cast<int>(ftp->pattern.SetDest().int_val);
+      if (ft_dst > 0 && !is_live_at_restored_target(ft_dst)) {
+        return true;
+      }
+    }
+    skipped_ft_insns.push_back(ftp->pattern);
+  }
+  if (!out.rpo_blocks[j_blk + 1].instructions.empty()) {
+    auto ft_back = ParsePatternAndNotes(out.rpo_blocks[j_blk + 1].instructions.back());
+    if (ft_back.ok() && ft_back->pattern.op == RtlOp::kSequence &&
+        ft_back->pattern.children.size() == 2 &&
+        ft_back->pattern.children[0].op == RtlOp::kJumpInsn &&
+        !ft_back->pattern.children[0].children.empty() &&
+        (IsSimpleUncondJumpExpr(ft_back->pattern.children[0].children[0]) ||
+         IsReturnExpr(ft_back->pattern.children[0].children[0])) &&
+        !ft_back->pattern.children[1].flags.in_struct &&
+        !ft_back->pattern.children[1].children.empty()) {
+      const RtlExpr& ft_slot_pat = ft_back->pattern.children[1].children[0];
+      if (ft_slot_pat.IsSet() && ft_slot_pat.SetDest().IsReg() &&
+          !ExprHasMemOrVolatile(ft_slot_pat)) {
+        const int ft_dst = static_cast<int>(ft_slot_pat.SetDest().int_val);
+        if (ft_dst > 0 && !is_live_at_restored_target(ft_dst)) {
+          bool clobbered_or_used_earlier = false;
+          for (size_t fi = 0; fi + 1 < out.rpo_blocks[j_blk + 1].instructions.size(); ++fi) {
+            auto fp = ParsePatternAndNotes(out.rpo_blocks[j_blk + 1].instructions[fi]);
+            if (!fp.ok() || !IsRealActiveInsn(fp->pattern)) {
+              continue;
+            }
+            std::vector<int> fdefs;
+            CollectDefinedRegs(fp->pattern, &fdefs);
+            if (std::find(fdefs.begin(), fdefs.end(), ft_dst) != fdefs.end() ||
+                ExprReferencesRegInSrcOrMem(fp->pattern, ft_dst)) {
+              clobbered_or_used_earlier = true;
+              break;
+            }
+          }
+          if (!clobbered_or_used_earlier) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Mirrors `reorg.c:3290-3435` (`fill_slots_from_thread`) + `reorg.c:1805-1844`
 // (`try_merge_delay_insns`): when `b` steals the first insn `D` from
 // `cond_target_b` and dominates `cond_target_b` through a fallthrough chain of
@@ -1511,10 +1604,31 @@ bool ShouldMarkRewrappedUncondJumpInStruct(const RtlControlFlowGraph& out,
 bool TryInvertMergedTargetFallthroughChain(const RtlControlFlowGraph& out,
                                            const std::vector<std::vector<size_t>>& preds, size_t b,
                                            size_t fallthrough_b, size_t cond_target_b,
+                                           const RtlExpr& jump_pat,
                                            const RtlPatternAndNotes& slot_pat_notes,
-                                           absl::Span<const int> slot_defs) {
+                                           absl::Span<const int> slot_defs,
+                                           const CompilationProfile& profile) {
   if (slot_defs.empty() || cond_target_b <= b || cond_target_b >= out.rpo_blocks.size() ||
       preds[cond_target_b].empty() || !IsAnyRegLiveAtBlockEntry(out, slot_defs, cond_target_b)) {
+    return false;
+  }
+  // `reorg.c:3317-3377`: non-annulled target steal requires an eligible,
+  // non-trapping, non-store instruction (`other_needed->memory == 1`).
+  const MipsDelaySlotOptions branch_opts =
+      MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kBranch);
+  if (!IsEligibleForMipsDelaySlot(slot_pat_notes.pattern, branch_opts) ||
+      PatternMayTrapForReorg(slot_pat_notes.pattern) ||
+      (slot_pat_notes.pattern.IsSet() && slot_pat_notes.pattern.SetDest().IsMem())) {
+    return false;
+  }
+  // `reorg.c:3660-3730` (`fill_eager_delay_slots`): when
+  // `mostly_true_jump <= 0`, GCC tries `fill_slots_from_thread` on
+  // `fallthrough_b` (`own_fallthrough == 1`) BEFORE `cond_target_b`, so `slot`
+  // could not have been stolen from `cond_target_b` if `fallthrough_b` itself
+  // supplies an eligible competing candidate.
+  if (MostlyTrueJumpScore(out, b, jump_pat, cond_target_b) <= 0 &&
+      FallthroughHasCompetingEagerDelayCandidate(out, preds, b, cond_target_b,
+                                                 slot_pat_notes.pattern, profile)) {
     return false;
   }
   std::vector<size_t> chain;
@@ -3159,8 +3273,8 @@ FallthroughSequenceResult TryInvertFallthroughThreadSequence(
       !shared_return_latch_ft && !blocks_earlier_ft_end_jump_steal && own_fallthrough &&
       (IsDiamondSplitDiSubregSteal(out, fallthrough_b, cond_target_b, slot_pat_notes) ||
        (!BlockHasPriorSimpleDelaySlotCandidate(blk, jump_pat_notes.pattern) &&
-        TryInvertMergedTargetFallthroughChain(out, preds, b, fallthrough_b, cond_target_b,
-                                              slot_pat_notes, slot_defs)))) {
+        TryInvertMergedTargetFallthroughChain(out, preds, b, fallthrough_b, cond_target_b, jump_pat,
+                                              slot_pat_notes, slot_defs, profile)))) {
     blk.instructions.back() = jump_pat_notes.ToGccPrintRtlString();
     out.rpo_blocks[cond_target_b].instructions.insert(
         out.rpo_blocks[cond_target_b].instructions.begin(), slot_pat_notes.ToGccPrintRtlString());
@@ -3395,93 +3509,8 @@ bool ComputeLoopVtopNeededForTargetSteal(const RtlControlFlowGraph& out,
     if (MostlyTrueJumpScore(out, j_blk, j_jump->pattern, target_b) > 0) {
       continue;
     }
-    auto is_live_at_restored_target = [&](int regno) -> bool {
-      if (ExprReferencesRegInSrcOrMem(slot_pat, regno)) {
-        return true;
-      }
-      if (slot_pat.IsSet() && slot_pat.SetDest().IsReg() && !ExprHasMemOrVolatile(slot_pat) &&
-          static_cast<int>(slot_pat.SetDest().int_val) == regno) {
-        return false;
-      }
-      return IsAnyRegLiveAtBlockEntry(out, absl::MakeConstSpan(&regno, 1), target_b);
-    };
-    bool ft_has_competing_candidate = false;
-    if (j_blk + 1 < out.rpo_blocks.size() && !out.rpo_blocks[j_blk + 1].has_label &&
-        preds[j_blk + 1].size() == 1 && preds[j_blk + 1][0] == j_blk) {
-      // Mirrors `reorg.c:3316-3460` (`fill_slots_from_thread`, `own_thread == 1`):
-      // GCC continues scanning past ineligible insns (e.g., loads) until
-      // `stop_search_p(trial, 1)` (jump/call/sequence), tracking `set`/`needed`
-      // conflicts against skipped insns.
-      const MipsDelaySlotOptions branch_opts =
-          MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kBranch);
-      std::vector<RtlExpr> skipped_ft_insns;
-      for (const std::string& ft_s : out.rpo_blocks[j_blk + 1].instructions) {
-        auto ftp = ParsePatternAndNotes(ft_s);
-        if (!ftp.ok() || ftp->pattern.op == RtlOp::kNote || ftp->pattern.op == RtlOp::kUse ||
-            ftp->pattern.op == RtlOp::kClobber) {
-          continue;
-        }
-        if (ftp->pattern.op == RtlOp::kSequence || IsAnyJumpOrReturnTopExpr(ftp->pattern) ||
-            ContainsCallInExpr(ftp->pattern)) {
-          break;
-        }
-        bool conflicts_with_prior = false;
-        for (const RtlExpr& prior : skipped_ft_insns) {
-          if (PatternsConflictForReorg(prior, ftp->pattern)) {
-            conflicts_with_prior = true;
-            break;
-          }
-        }
-        if (!conflicts_with_prior && IsEligibleForMipsDelaySlot(ftp->pattern, branch_opts) &&
-            !PatternMayTrapForReorg(ftp->pattern) && ftp->pattern.IsSet() &&
-            ftp->pattern.SetDest().IsReg() &&
-            !ExprHasMemOrVolatile(ftp->pattern, /*ignore_reg_uservar=*/true)) {
-          const int ft_dst = static_cast<int>(ftp->pattern.SetDest().int_val);
-          if (ft_dst > 0 && !is_live_at_restored_target(ft_dst)) {
-            ft_has_competing_candidate = true;
-            break;
-          }
-        }
-        skipped_ft_insns.push_back(ftp->pattern);
-      }
-      if (!ft_has_competing_candidate && !out.rpo_blocks[j_blk + 1].instructions.empty()) {
-        auto ft_back = ParsePatternAndNotes(out.rpo_blocks[j_blk + 1].instructions.back());
-        if (ft_back.ok() && ft_back->pattern.op == RtlOp::kSequence &&
-            ft_back->pattern.children.size() == 2 &&
-            ft_back->pattern.children[0].op == RtlOp::kJumpInsn &&
-            !ft_back->pattern.children[0].children.empty() &&
-            (IsSimpleUncondJumpExpr(ft_back->pattern.children[0].children[0]) ||
-             IsReturnExpr(ft_back->pattern.children[0].children[0])) &&
-            !ft_back->pattern.children[1].flags.in_struct &&
-            !ft_back->pattern.children[1].children.empty()) {
-          const RtlExpr& ft_slot_pat = ft_back->pattern.children[1].children[0];
-          if (ft_slot_pat.IsSet() && ft_slot_pat.SetDest().IsReg() &&
-              !ExprHasMemOrVolatile(ft_slot_pat)) {
-            const int ft_dst = static_cast<int>(ft_slot_pat.SetDest().int_val);
-            if (ft_dst > 0 && !is_live_at_restored_target(ft_dst)) {
-              bool clobbered_or_used_earlier = false;
-              for (size_t fi = 0; fi + 1 < out.rpo_blocks[j_blk + 1].instructions.size(); ++fi) {
-                auto fp = ParsePatternAndNotes(out.rpo_blocks[j_blk + 1].instructions[fi]);
-                if (!fp.ok() || !IsRealActiveInsn(fp->pattern)) {
-                  continue;
-                }
-                std::vector<int> fdefs;
-                CollectDefinedRegs(fp->pattern, &fdefs);
-                if (std::find(fdefs.begin(), fdefs.end(), ft_dst) != fdefs.end() ||
-                    ExprReferencesRegInSrcOrMem(fp->pattern, ft_dst)) {
-                  clobbered_or_used_earlier = true;
-                  break;
-                }
-              }
-              if (!clobbered_or_used_earlier) {
-                ft_has_competing_candidate = true;
-              }
-            }
-          }
-        }
-      }
-    }
-    if (ft_has_competing_candidate) {
+    if (FallthroughHasCompetingEagerDelayCandidate(out, preds, j_blk, target_b, slot_pat,
+                                                   profile)) {
       any_jumper_needs_loop_pred = true;
       break;
     }

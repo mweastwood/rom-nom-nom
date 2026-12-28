@@ -5191,6 +5191,67 @@ TEST(SchedModelTest, EntryLivePseudoInBlock0PreservesCallsCrossedUnderSched1) {
   EXPECT_EQ(cc73, 0);
 }
 
+TEST(SchedModelTest, MachineModelIsRecognizedDivAndDivmodOptimizeAndTarget64Gating) {
+  // Mirrors `config/mips/mips.md:1285-1486`:
+  // - 1-set `div{si,di}3` / `mod{si,di}3` / `udiv{si,di}3` / `umod{si,di}3` are
+  //   gated on `!optimize` (`-O0`), with `DI` variants additionally gated on
+  //   `TARGET_64BIT` (`-mips3`).
+  // - 2-set `divmod{si,di}4` / `udivmod{si,di}4` are gated on `optimize`
+  //   (`-O1`/`-O2`), with `DI` variants additionally gated on `TARGET_64BIT`.
+  const MachineModel mm_o0_mips2 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}});
+  const MachineModel mm_o2_mips2 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}});
+  const MachineModel mm_o0_mips3 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 0, .c_flags = {"-O0", "-mips3"}});
+  const MachineModel mm_o2_mips3 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips3"}});
+  // Explicit flag override beats stale `profile.optimize_level`.
+  const MachineModel mm_flag_o0 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O0", "-mips2"}});
+
+  EXPECT_EQ(mm_o0_mips2.Optimize(), 0);
+  EXPECT_EQ(mm_o2_mips2.Optimize(), 2);
+  EXPECT_EQ(mm_flag_o0.Optimize(), 0);
+
+  auto parse_pn = [](std::string_view text) -> RtlPatternAndNotes {
+    auto p = ParsePatternAndNotes(text);
+    EXPECT_TRUE(p.ok()) << text;
+    return p.ok() ? *p : RtlPatternAndNotes{};
+  };
+
+  const RtlPatternAndNotes divsi3 = parse_pn(
+      "(parallel[ (set (reg:SI 2 v0) (div:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 hilo)) ] )");
+  const RtlPatternAndNotes divmodsi4 = parse_pn(
+      "(parallel[ (set (reg:SI 2 v0) (div:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(set (reg:SI 3 v1) (mod:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 hilo)) ] )");
+  const RtlPatternAndNotes divdi3 = parse_pn(
+      "(parallel[ (set (reg:DI 2 v0) (div:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+      "(clobber (reg:DI 65 lo)) (clobber (reg:DI 64 hi)) (clobber (reg:DI 66 hilo)) ] )");
+  const RtlPatternAndNotes udivmoddi4 = parse_pn(
+      "(parallel[ (set (reg:DI 2 v0) (udiv:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+      "(set (reg:DI 3 v1) (umod:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+      "(clobber (reg:DI 65 lo)) (clobber (reg:DI 64 hi)) (clobber (reg:DI 66 hilo)) ] )");
+
+  // Positives:
+  EXPECT_TRUE(mm_o0_mips2.IsRecognized(divsi3));
+  EXPECT_TRUE(mm_flag_o0.IsRecognized(divsi3));
+  EXPECT_TRUE(mm_o2_mips2.IsRecognized(divmodsi4));
+  EXPECT_TRUE(mm_o0_mips3.IsRecognized(divdi3));
+  EXPECT_TRUE(mm_o2_mips3.IsRecognized(udivmoddi4));
+
+  // Negatives:
+  EXPECT_FALSE(mm_o2_mips2.IsRecognized(divsi3));
+  EXPECT_FALSE(mm_o0_mips2.IsRecognized(divmodsi4));
+  EXPECT_FALSE(mm_flag_o0.IsRecognized(divmodsi4));
+  EXPECT_FALSE(mm_o0_mips2.IsRecognized(divdi3));      // !TARGET_64BIT
+  EXPECT_FALSE(mm_o2_mips3.IsRecognized(divdi3));      // optimize != 0
+  EXPECT_FALSE(mm_o2_mips2.IsRecognized(udivmoddi4));  // !TARGET_64BIT
+  EXPECT_FALSE(mm_o0_mips3.IsRecognized(udivmoddi4));  // optimize == 0
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

@@ -3678,12 +3678,33 @@ std::string BuildSchedModelPatternKey(const sched_model::Insn& insn) {
 void UnscheduleSched1WithModel(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                                const StageGuidance& guidance) {
   const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
-  const sched_model::RegFacts facts =
+  sched_model::RegFacts facts =
       sched_model::RegFacts::FromCfg(*cfg, profile, sched_model::Phase::kSched1);
   RtlControlFlowGraph live_cfg = *cfg;
-  ReconstructRtlLiveness(
-      &live_cfg, profile,
-      {.reload_completed = false, .update_reg_notes = false, .preserve_phantom_pseudos = false});
+  ReconstructRtlLiveness(&live_cfg, profile,
+                         {.reload_completed = false,
+                          .update_reg_notes = false,
+                          .preserve_phantom_pseudos = false,
+                          .model_dead_insn_elimination = true});
+  // Mirror `RunScheduleInsns` (`InitializeSched1FlowSideband`,
+  // `flow.c:1478-1518, 1705-1796` `insn_dead_p`): only registers active in GCC
+  // `flow` (`reg_live_length > 0`) keep non-zero `reg_n_sets`, preventing dead
+  // pseudos from triggering `birthing_insn_p` (`sched.c:2492`).
+  auto active_in_gcc_flow = [&](int r) -> bool {
+    const auto it = live_cfg.sideband.reg_live_length.find(r);
+    return it != live_cfg.sideband.reg_live_length.end() && it->second > 0;
+  };
+  facts.reg_n_sets.clear();
+  for (const auto& [r, sets] : live_cfg.sideband.reg_n_sets) {
+    if (active_in_gcc_flow(r)) {
+      facts.reg_n_sets[r] = sets;
+    }
+  }
+  for (const auto& [r, sets] : cfg->sideband.reg_n_sets) {
+    if (sets > 0 && active_in_gcc_flow(r)) {
+      facts.reg_n_sets[r] = sets;
+    }
+  }
 
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
     RtlBasicBlock& blk = cfg->rpo_blocks[b];
@@ -3765,26 +3786,51 @@ void UnscheduleSched1WithModel(RtlControlFlowGraph* cfg, const CompilationProfil
                  region.sched_block[static_cast<size_t>(cand[0])]);
     };
 
-    std::optional<std::vector<int>> inv =
-        sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
-                                      live_at_end, preferred_order, split_pairs);
-    if (using_guided_order && (!inv.has_value() || violates_b0_prefix_skip(*inv))) {
-      inv =
-          sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
-                                        live_at_end, default_preferred_order, split_pairs);
+    auto run_invert_for_block =
+        [&](absl::Span<const sched_model::Insn> block_view) -> std::optional<std::vector<int>> {
+      std::optional<std::vector<int>> cand =
+          sched_model::InvertBlockOrder(block_view, facts, mm, sched_model::Phase::kSched1,
+                                        live_at_end, preferred_order, split_pairs);
+      if (using_guided_order && (!cand.has_value() || violates_b0_prefix_skip(*cand))) {
+        cand = sched_model::InvertBlockOrder(block_view, facts, mm, sched_model::Phase::kSched1,
+                                             live_at_end, default_preferred_order, split_pairs);
+      }
+      if (cand.has_value() && violates_b0_prefix_skip(*cand) && !default_preferred_order.empty()) {
+        cand = sched_model::InvertBlockOrder(block_view, facts, mm, sched_model::Phase::kSched1,
+                                             live_at_end, /*preferred_order=*/{}, split_pairs);
+      }
+      if (cand.has_value() && violates_b0_prefix_skip(*cand) && !split_pairs.empty()) {
+        cand = sched_model::InvertBlockOrder(block_view, facts, mm, sched_model::Phase::kSched1,
+                                             live_at_end, /*preferred_order=*/{},
+                                             /*preferred_adjacent=*/{});
+      }
+      if (cand.has_value() && violates_b0_prefix_skip(*cand)) {
+        return std::nullopt;
+      }
+      return cand;
+    };
+
+    std::optional<std::vector<int>> inv = run_invert_for_block(region.sched_block);
+    if (!inv.has_value() && !split_pairs.empty()) {
+      // Mirrors `sched.c:4825-4848` (`try_split` before `schedule_block`):
+      // split `large_int` pairs (`config/mips/mips.md:3208-3221`) are fresh
+      // insns created after `flow`, so they enter `sched_analyze` with empty
+      // `LOG_LINKS` (e.g., a partial-word `SUBREG` `lui` has `REG_DEP_OUTPUT`
+      // from a prior full-register write rather than a `flow.c:2076-2092`
+      // `kTrue` link). Retry with `created_by_sched1_split = true` so
+      // `InvertUpdateFlowInfoForSched1Replay` can recombine them.
+      std::vector<sched_model::Insn> split_marked_block = region.sched_block;
+      for (const sched_model::AdjacentPair& sp : split_pairs) {
+        if (sp.first >= 0 && static_cast<size_t>(sp.first) < split_marked_block.size()) {
+          split_marked_block[static_cast<size_t>(sp.first)].created_by_sched1_split = true;
+        }
+        if (sp.second >= 0 && static_cast<size_t>(sp.second) < split_marked_block.size()) {
+          split_marked_block[static_cast<size_t>(sp.second)].created_by_sched1_split = true;
+        }
+      }
+      inv = run_invert_for_block(split_marked_block);
     }
-    if (inv.has_value() && violates_b0_prefix_skip(*inv) && !default_preferred_order.empty()) {
-      inv =
-          sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
-                                        live_at_end, /*preferred_order=*/{}, split_pairs);
-    }
-    if (inv.has_value() && violates_b0_prefix_skip(*inv) && !split_pairs.empty()) {
-      inv =
-          sched_model::InvertBlockOrder(region.sched_block, facts, mm, sched_model::Phase::kSched1,
-                                        live_at_end, /*preferred_order=*/{},
-                                        /*preferred_adjacent=*/{});
-    }
-    if (inv.has_value() && !violates_b0_prefix_skip(*inv)) {
+    if (inv.has_value()) {
       ApplyReorderedSchedRegion(&blk, region, *inv);
     }
   }
@@ -5727,6 +5773,94 @@ std::optional<RtlBasicBlock> TryBuildCanonicalHoistedPrologueBlock0(
   return hoisted;
 }
 
+// Mirrors `function.c:5516-5611` (`thread_prologue_and_epilogue_insns`) and
+// `config/mips/mips.c:4891-5063`: if `cur_region` already has a clean
+// (non-interleaved) block-0 prologue, ensure `*inv_in_target` does not
+// re-interleave prologue saves into the body (which could pass `sched2` replay
+// only while the prologue stays interleaved, then break after prologue
+// stripping/re-insertion). If re-interleaved, attempts canonical hoisting and
+// verifies exact `BlockReplaysSched2Target`; returns false if unhoistable.
+bool TryPreserveCleanBlock0PrologueInTargetPerm(size_t b,
+                                                const sched_model::ParsedSchedRegion& cur_region,
+                                                const sched_model::ParsedSchedRegion& target_region,
+                                                const sched_model::RegFacts& facts_s2,
+                                                const sched_model::MachineModel& mm,
+                                                const absl::btree_set<int>& live_at_end,
+                                                std::vector<int>* inv_in_target) {
+  if (b != 0 || inv_in_target == nullptr) {
+    return true;
+  }
+  const int n = static_cast<int>(target_region.sched_block.size());
+  if (static_cast<int>(inv_in_target->size()) != n) {
+    return false;
+  }
+  const sched_model::PostReloadBodyBounds cur_bounds =
+      sched_model::FindPostReloadBodyBounds(cur_region.sched_block, /*block_idx=*/0);
+  if (!sched_model::FindInterleavedPrologueSaveBodyIndices(cur_region.sched_block, cur_bounds, 0,
+                                                           mm)
+           .empty()) {
+    return true;
+  }
+  std::vector<sched_model::Insn> cand_seq;
+  cand_seq.reserve(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    sched_model::Insn insn =
+        target_region.sched_block[static_cast<size_t>((*inv_in_target)[static_cast<size_t>(pos)])];
+    insn.luid = pos;
+    cand_seq.push_back(std::move(insn));
+  }
+  const sched_model::PostReloadBodyBounds cand_bounds =
+      sched_model::FindPostReloadBodyBounds(cand_seq, /*block_idx=*/0);
+  if (sched_model::FindInterleavedPrologueSaveBodyIndices(cand_seq, cand_bounds, 0, mm).empty()) {
+    return true;
+  }
+  const sched_model::Block0ProloguePlan plan =
+      sched_model::AnalyzeBlock0ProloguePlan(cand_seq, cand_bounds, mm);
+  if (plan.canonical_order.empty()) {
+    return false;
+  }
+  std::vector<int> hoist_perm;
+  hoist_perm.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < plan.insert_pos; ++i) {
+    if (!plan.prologue_indices.contains(i)) {
+      hoist_perm.push_back(i);
+    }
+  }
+  hoist_perm.insert(hoist_perm.end(), plan.canonical_order.begin(), plan.canonical_order.end());
+  for (int i = plan.insert_pos; i < n; ++i) {
+    if (!plan.prologue_indices.contains(i)) {
+      hoist_perm.push_back(i);
+    }
+  }
+  if (static_cast<int>(hoist_perm.size()) != n) {
+    return false;
+  }
+  std::vector<int> hoisted_in_target(static_cast<size_t>(n));
+  std::vector<sched_model::Insn> hoisted_seq;
+  hoisted_seq.reserve(static_cast<size_t>(n));
+  for (int pos = 0; pos < n; ++pos) {
+    const int src_pos = hoist_perm[static_cast<size_t>(pos)];
+    const int t = (*inv_in_target)[static_cast<size_t>(src_pos)];
+    hoisted_in_target[static_cast<size_t>(pos)] = t;
+    sched_model::Insn insn = target_region.sched_block[static_cast<size_t>(t)];
+    insn.luid = pos;
+    hoisted_seq.push_back(std::move(insn));
+  }
+  const sched_model::PostReloadBodyBounds hoisted_bounds =
+      sched_model::FindPostReloadBodyBounds(hoisted_seq, /*block_idx=*/0);
+  if (!sched_model::FindInterleavedPrologueSaveBodyIndices(hoisted_seq, hoisted_bounds, 0, mm)
+           .empty()) {
+    return false;
+  }
+  sched_model::ParsedSchedRegion hoisted_reg = target_region;
+  hoisted_reg.sched_block = std::move(hoisted_seq);
+  if (!BlockReplaysSched2Target(hoisted_reg, target_region, facts_s2, mm, live_at_end)) {
+    return false;
+  }
+  *inv_in_target = std::move(hoisted_in_target);
+  return true;
+}
+
 // Unified `sched_model`-driven post-reload (`kSched2`) single-block unscheduler
 // (`sched.c:1658-2273, 2385-2429, 3144-3939, 4803-4821`). Every emitted block
 // order is strictly verified against exact `Schedule(Q, kSched2) == P` via
@@ -5824,10 +5958,14 @@ void UnscheduleSched2BlockWithOptions(RtlBasicBlock* blk_ptr, const RtlBasicBloc
           .second = cur_to_target[static_cast<size_t>(ap.second)],
       });
     }
-    const std::optional<std::vector<int>> inv_in_target = sched_model::InvertBlockOrder(
+    std::optional<std::vector<int>> inv_in_target = sched_model::InvertBlockOrder(
         target_region.sched_block, facts_s2, mm, sched_model::Phase::kSched2, live_at_end,
         pref_in_target, adj_in_target);
     if (!inv_in_target.has_value()) {
+      return false;
+    }
+    if (!TryPreserveCleanBlock0PrologueInTargetPerm(b, cur_region, target_region, facts_s2, mm,
+                                                    live_at_end, &*inv_in_target)) {
       return false;
     }
     bool cur_differs_from_target = false;
@@ -6022,24 +6160,27 @@ bool SameStage3BasicBlock(const RtlBasicBlock& ba, const RtlBasicBlock& bb) {
 struct Stage3MachineKey {
   sched_model::MipsCpu cpu = sched_model::MipsCpu::kR3000;
   int mips_isa = 1;
+  int optimize = 2;
   bool target_64bit = false;
   bool target_float64 = false;
 
   static Stage3MachineKey From(const sched_model::MachineModel& mm) {
     return Stage3MachineKey{.cpu = mm.Cpu(),
                             .mips_isa = mm.MipsIsa(),
+                            .optimize = mm.Optimize(),
                             .target_64bit = mm.Target64Bit(),
                             .target_float64 = mm.TargetFloat64()};
   }
 
   bool operator==(const Stage3MachineKey& o) const {
-    return cpu == o.cpu && mips_isa == o.mips_isa && target_64bit == o.target_64bit &&
-           target_float64 == o.target_float64;
+    return cpu == o.cpu && mips_isa == o.mips_isa && optimize == o.optimize &&
+           target_64bit == o.target_64bit && target_float64 == o.target_float64;
   }
 
   void HashInto(uint64_t* h) const {
     *h = MixStage3Hash(*h, static_cast<uint64_t>(cpu));
     *h = MixStage3Hash(*h, static_cast<uint64_t>(mips_isa));
+    *h = MixStage3Hash(*h, static_cast<uint64_t>(optimize));
     *h = MixStage3Hash(*h, (target_64bit ? 1ULL : 0ULL) | (target_float64 ? 2ULL : 0ULL));
   }
 };

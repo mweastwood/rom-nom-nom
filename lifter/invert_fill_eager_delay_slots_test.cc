@@ -3904,8 +3904,11 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
         MakeBlock(1, false,
                   {
                       "(parallel[ (set (reg:SI 10 t2) (div:SI (reg:SI 6 a2) (reg:SI 8 t0))) "
-                      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) ] ) "
-                      "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                      "(set (reg:SI 12 t4) (mod:SI (reg:SI 6 a2) (reg:SI 8 t0))) "
+                      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) "
+                      "(clobber (reg:SI 66 hilo)) ] ) "
+                      "(expr_list:REG_DEAD (reg:SI 8 t0) "
+                      "(expr_list:REG_UNUSED (reg:SI 12 t4) (nil)))",
                       "(set (reg:SI 8 t0) (ashiftrt:SI (reg:SI 18 s2) (const_int 31)))",
                       "(parallel[ (set (reg:DI 14 t6) (plus:DI (reg:DI 16 s0) (reg:DI 8 t0))) "
                       "(clobber (reg:SI 2 v0)) ] )",
@@ -4977,6 +4980,100 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
     EXPECT_TRUE(res.matches) << res.diff_detail << "\nlifted:\n"
                              << lifted_r4000.FormatSummary() << "\nactual:\n"
                              << res.actual_summary;
+  }
+}
+
+TEST(InvertFillEagerDelaySlotsTest,
+     MergedTargetFallthroughChainRespectsCompetingFallthroughAndSlotLegality) {
+  // Mirrors `reorg.c:3317-3377, 3660-3730`: `TryInvertMergedTargetFallthroughChain`
+  // restores a non-annulled branch delay slot (`$t0 = 1`) back to `target_b`
+  // (`B3`) across fallthrough chain `B0 -> B1 -> {B3, B2}` when `B1` has NO
+  // competing eager delay candidate (positive), but MUST NOT invert when:
+  // (1) `mostly_true_jump <= 0` and `B1` supplies a competing eligible eager
+  //     candidate dead at `B3` (negative 1); or
+  // (2) `B0`'s non-annulled delay slot is a memory store (ineligible for
+  //     `reorg.c:3317-3377` non-annulled eager fill; negative 2).
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto make_chain_cfg = [](const std::string& b0_slot, const std::string& b1_lead_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(
+            0, false,
+            {
+                "(set (reg:SI 10 t2) (mem:SI (reg:SI 4 a0)))",
+                std::string("(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 10 t2) "
+                            "(const_int 0)) (label_ref L1) (pc)))) (insn ") +
+                    b0_slot + ")])",
+            },
+            {3, 1}),
+        MakeBlock(1, false,
+                  {
+                      b1_lead_insn,
+                      "(set (pc) (if_then_else (ne:SI (reg:SI 5 a1) (const_int 0)) "
+                      "(label_ref L1) (pc)))",
+                  },
+                  {3, 2}),
+        MakeBlock(2, false,
+                  {
+                      "(set (reg/i:SI 2 v0) (reg:SI 9 t1))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+        MakeBlock(3, true,
+                  {
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    return cfg;
+  };
+
+  // Positive: `B1` leads with a load (ineligible for delay slot), so `B1` has
+  // no competing eager delay candidate -> `B0`'s `$t0 = 1` restores to `B3[0]`.
+  {
+    const RtlControlFlowGraph pos =
+        InvertFillEagerDelaySlots(make_chain_cfg("(set (reg:SI 8 t0) (const_int 1))",
+                                                 "(set (reg:SI 9 t1) (mem:SI (reg:SI 7 a3)))"),
+                                  o2_mips2);
+    ASSERT_EQ(pos.rpo_blocks.size(), 4u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[3].instructions[0], "(set (reg:SI 8 t0) (const_int 1))")
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[0].instructions.back(),
+              "(set (pc) (if_then_else (eq:SI (reg:SI 10 t2) (const_int 0)) "
+              "(label_ref L0) (pc)))")
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: `B1` leads with an eligible ALU insn `(set $t1 7)` dead at `B3`
+  // while `mostly_true_jump <= 0` (`B0` branches forward with `eq` to a block
+  // that does not fall through from `B1`'s branch, `reorg.c:3660-3730`): GCC
+  // would have tried `B1` first, so `B0`'s `$t0 = 1` must NOT restore to `B3`.
+  {
+    const RtlControlFlowGraph neg_competing = InvertFillEagerDelaySlots(
+        make_chain_cfg("(set (reg:SI 8 t0) (const_int 1))", "(set (reg:SI 9 t1) (const_int 7))"),
+        o2_mips2);
+    ASSERT_EQ(neg_competing.rpo_blocks.size(), 4u) << neg_competing.FormatSummary();
+    EXPECT_NE(neg_competing.rpo_blocks[3].instructions[0], "(set (reg:SI 8 t0) (const_int 1))")
+        << neg_competing.FormatSummary();
+  }
+
+  // Negative 2: a memory store delay slot `(set (mem:SI $a3) $a2)` cannot be
+  // stolen by non-annulled `fill_slots_from_thread` (`reorg.c:3317-3377`), so
+  // even without a competing `B1` candidate it must NOT restore to `B3`.
+  {
+    const RtlControlFlowGraph neg_store =
+        InvertFillEagerDelaySlots(make_chain_cfg("(set (mem:SI (reg:SI 7 a3)) (reg:SI 6 a2))",
+                                                 "(set (reg:SI 9 t1) (mem:SI (reg:SI 4 a0)))"),
+                                  o2_mips2);
+    ASSERT_EQ(neg_store.rpo_blocks.size(), 4u) << neg_store.FormatSummary();
+    EXPECT_EQ(neg_store.rpo_blocks[3].instructions[0],
+              "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))")
+        << neg_store.FormatSummary();
   }
 }
 

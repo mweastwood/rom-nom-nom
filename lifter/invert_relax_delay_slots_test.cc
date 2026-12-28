@@ -3718,6 +3718,93 @@ TEST(InvertRelaxDelaySlotsTest,
   }
 }
 
+TEST(InvertRelaxDelaySlotsTest,
+     BranchAroundUncondJumpHandlesUseOnlyFallthroughBridgePositiveAndNegative) {
+  // Mirrors `reorg.c:3994-4035` + `emit-rtl.c:1854-1871` (`next_active_insn`
+  // skips `USE`/`CLOBBER` insns ahead of a deleted bare `j target_b`):
+  // - Positive: an unlabeled single-pred `USE`-only fallthrough bridge block
+  //   `B1` ahead of labeled `B2` appends `(set (pc) (label_ref L...))` in-place
+  //   inside `B1` (keeping `(use ...)` live before the restored jump) while
+  //   inverting `B0`'s conditional branch to target `B2`.
+  // - Negative 1: when `B1` is labeled (`has_label == true`), `kUseOnly` bridge
+  //   handling does not apply and `B0` stays uninverted.
+  // - Negative 2: when `B1` contains an active non-`USE` instruction whose
+  //   output clobbers the slot def, `B0` does not treat `B1` as a `kUseOnly`
+  //   bridge.
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto make_use_bridge_cfg = [](bool b1_has_label, bool b1_has_real_set) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(4);
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (and:SI (reg:SI 4 a0) (const_int 1)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 10 t2) (const_int 24))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 8 t0) (const_int 0)) "
+        "(label_ref L1) (pc)))) "
+        "(insn/s (set (reg:SI 9 t1) (ashift:SI (reg:SI 10 t2) (const_int 3))))])");
+    cfg.rpo_blocks[0].successors = {3, 1};
+
+    cfg.rpo_blocks[1].has_label = b1_has_label;
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    if (b1_has_real_set) {
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 9 t1) (const_int 99))");
+    }
+    cfg.rpo_blocks[1].successors = {2};
+
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 9 t1) (const_int 1)))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg/i:SI 2 v0) (mem:SI (reg:SI 5 a1)))");
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive: unlabeled `USE`-only bridge `B1` receives `j B3` in-place while
+  // keeping `(use (reg/i:SI 2 v0))` ahead of it, and `B0` inverts to `eq:SI`.
+  {
+    const RtlControlFlowGraph pos = InvertRelaxDelaySlots(
+        make_use_bridge_cfg(/*b1_has_label=*/false, /*b1_has_real_set=*/false), o2_mips2);
+    ASSERT_EQ(pos.rpo_blocks.size(), 4u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[0].instructions.back(), "(eq:SI"))
+        << pos.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(pos.rpo_blocks[0].instructions.back(), "insn/s"))
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[0].successors, std::vector<size_t>({2, 1}));
+    ASSERT_EQ(pos.rpo_blocks[1].instructions.size(), 2u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0], "(use (reg/i:SI 2 v0))");
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions[1], "(set (pc) (label_ref"))
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].successors, std::vector<size_t>({3}));
+  }
+
+  // Negative 1: labeled `B1` is NOT a `kUseOnly` fallthrough bridge.
+  {
+    const RtlControlFlowGraph neg_lbl = InvertRelaxDelaySlots(
+        make_use_bridge_cfg(/*b1_has_label=*/true, /*b1_has_real_set=*/false), o2_mips2);
+    ASSERT_EQ(neg_lbl.rpo_blocks.size(), 4u) << neg_lbl.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_lbl.rpo_blocks[0].instructions.back(), "(ne:SI"))
+        << neg_lbl.FormatSummary();
+    EXPECT_EQ(neg_lbl.rpo_blocks[1].instructions.size(), 1u) << neg_lbl.FormatSummary();
+  }
+
+  // Negative 2: `B1` containing a real `(set (reg:SI 9 t1) ...)` is NOT a
+  // `kUseOnly` bridge (inserts a separate trampoline block `B1` rather than
+  // appending `j` in-place into the `(use ...)` block).
+  {
+    const RtlControlFlowGraph neg_real = InvertRelaxDelaySlots(
+        make_use_bridge_cfg(/*b1_has_label=*/false, /*b1_has_real_set=*/true), o2_mips2);
+    ASSERT_EQ(neg_real.rpo_blocks.size(), 5u) << neg_real.FormatSummary();
+    EXPECT_EQ(neg_real.rpo_blocks[2].instructions.size(), 2u) << neg_real.FormatSummary();
+    EXPECT_EQ(neg_real.rpo_blocks[2].instructions[0], "(use (reg/i:SI 2 v0))");
+    EXPECT_EQ(neg_real.rpo_blocks[2].instructions[1], "(set (reg:SI 9 t1) (const_int 99))");
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, RelaxDelaySlotsCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

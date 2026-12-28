@@ -1099,6 +1099,102 @@ TEST(InvertGasMacroTest, LinkedRomSignedSymbolOffsetLoadAddressPositiveAndNegati
   }
 }
 
+TEST(InvertGasMacroTest,
+     GasOnlyLoadDelaySlotStaysInReorderWithoutNoreorderWrapPositiveAndNegative) {
+  // Mirrors `config/mips/mips.md:79-82, 125-138` (`type="load"` has `dslot="yes"`,
+  // never placed in a delay slot by GCC `reorg.c`) + `gas/config/tc-mips.c:1530-1665`:
+  // on MIPS2+, an unswapped load (`lw`, `lwc1`, `ld`) occupying a branch delay
+  // slot can only come from GAS `.set reorder` and must stay unswapped in
+  // `.set reorder` (positive), whereas an unswapped non-load ALU insn (`addiu`)
+  // in a branch delay slot MUST wrap in `.set noreorder` / `.set reorder` (negative).
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  ProductionGasMacroInverseProvider provider;
+  RightInverseVerifier verifier(&ctx, &hooks, &provider);
+
+  const CompilationProfile mips2_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-O2"}};
+  const CompilationProfile mips3_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips3", "-mcpu=r4000", "-Wa,-O2"}};
+
+  auto flatten_words = [](const std::vector<uint32_t>& words, const CompilationProfile& prof,
+                          const absl::flat_hash_map<size_t, std::string>& word_to_label) {
+    Stage0FunctionInput input;
+    input.profile = prof;
+    input.base_vram = 0x80020000u;
+    input.machine_words = words;
+    std::vector<lifter::AsmItem> items;
+    EXPECT_TRUE(lifter::InvertGasAppendInsnToItems(words, &items));
+    std::vector<Stage0ResolvedJumpTable> jts;
+    std::vector<Stage0ConstantPoolEntry> cp;
+    return lifter::CollapseGasMacrosAndFlattenLines(items, input, word_to_label, &jts, &cp);
+  };
+  auto has_line = [](const std::vector<std::string>& lines, std::string_view needle) {
+    return std::any_of(lines.begin(), lines.end(),
+                       [&](const std::string& l) { return l == needle; });
+  };
+
+  // Positive 1: `beq $4, $0, $L2; lw $2, 0($5)` — GAS swapped `lw` into the
+  // delay slot on MIPS2+ -> stays in `.set reorder` with NO `.set noreorder`.
+  {
+    const std::vector<uint32_t> words = {
+        0x10800002u,  // 0: beq $4, $0, +2 (word 3)
+        0x8ca20000u,  // 1: lw $2, 0($5)  (delay slot)
+        0x24420001u,  // 2: addiu $2, $2, 1
+        0x03e00008u,  // 3: jr $ra ($L2)
+        0x00000000u,  // 4: nop
+    };
+    const auto lines = flatten_words(words, mips2_o2, {{3, "$L2"}});
+    EXPECT_FALSE(has_line(lines, ".set\tnoreorder")) << testing::PrintToString(lines);
+
+    Stage0FunctionInput input;
+    input.profile = mips2_o2;
+    input.base_vram = 0x80020000u;
+    input.machine_words = words;
+    hooks.ApplyCompilationProfile(mips2_o2);
+    const RightInverseResult res = verifier.VerifyFinalAndGasStageRightInverse(input);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Positive 2: `beq $4, $0, $L2; lwc1 $f0, 0($5)` and `ld $2, 0($5)` (opcode 0x37).
+  {
+    const std::vector<uint32_t> lwc1_words = {
+        0x10800002u,  // beq $4, $0, +2
+        0xc4a00000u,  // lwc1 $f0, 0($5)
+        0x24020001u,  // addiu $2, $0, 1
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    const auto lwc1_lines = flatten_words(lwc1_words, mips2_o2, {{3, "$L2"}});
+    EXPECT_FALSE(has_line(lwc1_lines, ".set\tnoreorder")) << testing::PrintToString(lwc1_lines);
+
+    const std::vector<uint32_t> ld_words = {
+        0x10800002u,  // beq $4, $0, +2
+        0xdca20000u,  // ld $2, 0($5) (opcode 0x37)
+        0x24420001u,  // addiu $2, $2, 1
+        0x03e00008u,  // jr $ra
+        0x00000000u,  // nop
+    };
+    const auto ld_lines = flatten_words(ld_words, mips3_o2, {{3, "$L2"}});
+    EXPECT_FALSE(has_line(ld_lines, ".set\tnoreorder")) << testing::PrintToString(ld_lines);
+  }
+
+  // Negative: `beq $4, $0, $L2; addiu $2, $5, 1` — non-load ALU insn in the
+  // branch delay slot (which GAS would reorder if unwrapped) MUST wrap in
+  // `.set noreorder` / `.set reorder`.
+  {
+    const std::vector<uint32_t> alu_words = {
+        0x10800002u,  // 0: beq $4, $0, +2 (word 3)
+        0x24a20001u,  // 1: addiu $2, $5, 1 (delay slot; `$2` unused by branch)
+        0x24420002u,  // 2: addiu $2, $2, 2
+        0x03e00008u,  // 3: jr $ra ($L2)
+        0x00000000u,  // 4: nop
+    };
+    const auto alu_lines = flatten_words(alu_words, mips2_o2, {{3, "$L2"}});
+    EXPECT_TRUE(has_line(alu_lines, ".set\tnoreorder")) << testing::PrintToString(alu_lines);
+  }
+}
+
 class InvertGasMacroRoundTripCorpusTest : public ::testing::TestWithParam<RoundTripTestCase> {
  protected:
   static void SetUpTestSuite() {

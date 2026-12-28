@@ -1185,11 +1185,20 @@ bool TrySplitLargeIntInsn(const RtlPatternAndNotes& orig, RtlPatternAndNotes* ou
 
 MachineModel MachineModel::FromProfile(const CompilationProfile& profile) {
   MachineModel mm;
+  mm.optimize_ = profile.optimize_level;
   int cc1_isa = 0;
   bool has_msingle_float = false;
   bool has_m4650 = false;
   for (std::string_view flag : profile.c_flags) {
-    if (flag == "-mips1") {
+    if (flag == "-O0") {
+      mm.optimize_ = 0;
+    } else if (flag == "-O" || flag == "-O1") {
+      mm.optimize_ = 1;
+    } else if (flag == "-O2") {
+      mm.optimize_ = 2;
+    } else if (flag == "-O3") {
+      mm.optimize_ = 3;
+    } else if (flag == "-mips1") {
       cc1_isa = 1;
     } else if (flag == "-mips2") {
       cc1_isa = 2;
@@ -1285,6 +1294,43 @@ bool MachineModel::IsRecognized(const RtlPatternAndNotes& insn) const {
   }
   if (ContainsAsmExpr(pat)) {
     return false;
+  }
+  // `config/mips/mips.md:1285-1486` (`divmod{si,di}4` / `udivmod{si,di}4` gated
+  // on `optimize` and `div{si,di}3` / `mod{si,di}3` / `udiv{si,di}3` /
+  // `umod{si,di}3` gated on `!optimize`, with `DI` variants additionally gated
+  // on `TARGET_64BIT`): these 12 `PARALLEL` templates are the only
+  // `optimize`-conditioned `define_insn`s in `mips.md`, and `sched.c:1374`
+  // treats `recog_memoized(insn) < 0` as unit `-1`, cost `1`.
+  if (pat.op == RtlOp::kParallel && !pat.children.empty()) {
+    int div_set_count = 0;
+    RtlMachineMode div_mode = RtlMachineMode::kVoid;
+    for (const RtlExpr& ch : pat.children) {
+      if (ch.op == RtlOp::kSet && ch.children.size() >= 2) {
+        const RtlOp sop = ch.SetSrc().op;
+        if (sop == RtlOp::kDiv || sop == RtlOp::kMod || sop == RtlOp::kUdiv ||
+            sop == RtlOp::kUmod) {
+          ++div_set_count;
+          div_mode = ch.SetSrc().mode;
+        }
+      }
+    }
+    if (div_set_count == 1 &&
+        (div_mode == RtlMachineMode::kSi || div_mode == RtlMachineMode::kDi)) {
+      if (optimize_ != 0) {
+        return false;
+      }
+      if (div_mode == RtlMachineMode::kDi && !target_64bit_) {
+        return false;
+      }
+    } else if (div_set_count == 2 &&
+               (div_mode == RtlMachineMode::kSi || div_mode == RtlMachineMode::kDi)) {
+      if (optimize_ == 0) {
+        return false;
+      }
+      if (div_mode == RtlMachineMode::kDi && !target_64bit_) {
+        return false;
+      }
+    }
   }
   return true;
 }

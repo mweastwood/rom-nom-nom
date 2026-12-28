@@ -1697,7 +1697,17 @@ std::vector<std::string> FlattenCollapsedAsmItems(absl::Span<const AsmItem> coll
           (absl::StartsWith(collapsed[i - 1].line, "mtc1 ") ||
            absl::StartsWith(collapsed[i - 1].line, "l.s ")) &&
           (absl::StartsWith(item.line, "cvt.s.w ") || absl::StartsWith(item.line, "cvt.d.w "));
-      if (!item.preceded_by_active_hazard && !part_of_prev_float_si) {
+      // `config/mips/mips.md:79-82, 125-138`: MIPS `type="load"` instructions
+      // have `dslot="yes"` and are never placed into a delay slot by GCC
+      // `reorg.c`; on MIPS2+ they only enter a branch/call delay slot via GAS
+      // `.set reorder` (`gas/config/tc-mips.c:1530-1665`). Keep them unswapped
+      // in `.set reorder` instead of re-wrapping them into `.set noreorder`.
+      // (`ld`, opcode `0x37`, has no `kInsnLoadMemoryDelay` flag in
+      // `mips_opcode_table.cc` and is checked explicitly.)
+      const bool is_gas_only_load_slot =
+          ((GetInsnPinfo(item.word) & (kInsnLoadMemoryDelay | kInsnCoprocMemoryDelay)) != 0u) ||
+          (Opcode(item.word) == 0x37u);
+      if (!item.preceded_by_active_hazard && !part_of_prev_float_si && !is_gas_only_load_slot) {
         lines.push_back(".set\tnoreorder");
         lines.push_back(collapsed[i + 1].line);
         lines.push_back(item.line);

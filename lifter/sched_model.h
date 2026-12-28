@@ -74,6 +74,7 @@ class MachineModel {
 
   MipsCpu Cpu() const { return cpu_; }
   int MipsIsa() const { return mips_isa_; }
+  int Optimize() const { return optimize_; }
   bool Target64Bit() const { return target_64bit_; }
   bool TargetFloat64() const { return target_float64_; }
 
@@ -110,6 +111,7 @@ class MachineModel {
  private:
   MipsCpu cpu_ = MipsCpu::kR3000;
   int mips_isa_ = 1;
+  int optimize_ = 2;
   bool target_64bit_ = false;
   bool target_float64_ = false;
 };
