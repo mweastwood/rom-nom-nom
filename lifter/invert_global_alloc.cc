@@ -3927,6 +3927,241 @@ bool CanonicalizeO0StupidTieBreakOrder(RtlControlFlowGraph* cfg) {
   return true;
 }
 
+// Mirrors `stupid.c:114-239, 287-306, 353-396` (`stupid_life_analysis` /
+// `stupid_reg_compare` / `stupid_find_reg`): when a multi-def `-O0` pseudo
+// (such as a `reg/v` user variable) is split by `InvertAlterReg` into disjoint
+// webs allocated to the same hard register `hr`, shrinking its linear SUID
+// span `[reg_where_born, reg_where_dead)` lowers its `stupid_reg_compare`
+// priority and allows a medium-span pseudo to steal `hr`. Greedily coalesce
+// disjoint same-`hr`, same-mode, same-flag non-`REG_EQUIV` pseudos across
+// `hr`-free gaps whenever coalescing strictly reduces
+// `CountStupidAllocMismatches`.
+bool CoalesceO0DisjointSameHardRegPseudos(const MipsTargetConfig& mips_cfg,
+                                          RtlControlFlowGraph* cfg) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty()) {
+    return false;
+  }
+  int cur_mismatches = CountStupidAllocMismatches(*cfg, mips_cfg);
+  if (cur_mismatches <= 0) {
+    return false;
+  }
+  const HardRegSet call_used_regs = CallUsedRegSet(mips_cfg);
+  bool changed_any = false;
+
+  for (int iter = 0; iter < 16 && cur_mismatches > 0; ++iter) {
+    std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(cfg->rpo_blocks.size());
+    for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+      const RtlBasicBlock& blk = cfg->rpo_blocks[b];
+      parsed_blocks[b].reserve(blk.instructions.size());
+      for (size_t i = 0; i < blk.instructions.size(); ++i) {
+        auto pn = ParsePatternAndNotes(blk.instructions[i]);
+        if (!pn.ok()) {
+          return changed_any;
+        }
+        if (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage &&
+            !pn->has_explicit_call_fusage) {
+          pn->has_explicit_call_fusage = true;
+          pn->call_fusage = blk.rtl_insns[i].call_fusage;
+        }
+        parsed_blocks[b].push_back(std::move(*pn));
+      }
+    }
+    std::optional<RtlPatternAndNotes> epilogue_delay_pn;
+    if (cfg->sideband.epilogue_delay_pattern.has_value() &&
+        !cfg->sideband.epilogue_delay_pattern->empty()) {
+      if (auto ep = ParsePatternAndNotes(*cfg->sideband.epilogue_delay_pattern); ep.ok()) {
+        epilogue_delay_pn = std::move(*ep);
+      }
+    }
+
+    absl::btree_set<int> spill_slot_pseudos;
+    for (const RtlSpillSlotInfo& slot : cfg->sideband.spill_slots) {
+      spill_slot_pseudos.insert(slot.recovered_pseudo_regno);
+    }
+    struct O0PseudoSpan {
+      int hr = -1;
+      int nw = 1;
+      int min_suid = std::numeric_limits<int>::max();
+      int max_suid = -1;
+      RegModeInfo mode;
+      bool has_shape = false;
+      bool uniform_shape = true;
+      bool volatil = false;
+      bool in_struct = false;
+      bool unchanging = false;
+      bool has_reg_equiv = false;
+      bool has_non_clobber = false;
+    };
+    absl::btree_map<int, O0PseudoSpan> pseudo_spans;
+    std::vector<int> call_suids;
+    std::array<std::vector<int>, kFirstPseudoRegister> explicit_hr_suids{};
+    int linear_suid = 0;
+
+    for (size_t b = 0; b < parsed_blocks.size(); ++b) {
+      for (const RtlPatternAndNotes& pn : parsed_blocks[b]) {
+        if (pn.pattern.op == RtlOp::kNote) {
+          continue;
+        }
+        ++linear_suid;
+        if (pn.has_explicit_call_fusage || IsCallPattern(pn.pattern)) {
+          call_suids.push_back(linear_suid);
+        }
+        bool has_equiv_note = false;
+        for (const RtlRegNote& note : pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegEquiv) {
+            has_equiv_note = true;
+            break;
+          }
+        }
+        auto visit = [&](const auto& self, const RtlExpr& e, bool in_clobber) -> void {
+          if (e.op == RtlOp::kClobber && !e.children.empty()) {
+            self(self, e.children[0], /*in_clobber=*/true);
+            return;
+          }
+          if (e.op == RtlOp::kReg && !e.IsArgPointerReg()) {
+            const int r = e.RegNo();
+            if (r >= 0 && r < kFirstPseudoRegister) {
+              const int nw = std::max(1, HardRegnoNregs(r, {e.mode, e.raw_mode}, mips_cfg));
+              for (int w = 0; w < nw && r + w < kFirstPseudoRegister; ++w) {
+                explicit_hr_suids[r + w].push_back(linear_suid);
+              }
+              return;
+            }
+            if (r >= kFirstPseudoRegister) {
+              O0PseudoSpan& sp = pseudo_spans[r];
+              sp.min_suid = std::min(sp.min_suid, linear_suid);
+              sp.max_suid = std::max(sp.max_suid, linear_suid);
+              sp.has_non_clobber |= !in_clobber;
+              if (!sp.has_shape) {
+                sp.has_shape = true;
+                sp.mode = RegModeInfo{e.mode, e.raw_mode};
+                sp.volatil = e.flags.volatil;
+                sp.in_struct = e.flags.in_struct;
+                sp.unchanging = e.flags.unchanging;
+              } else if (sp.mode.mode != e.mode || sp.mode.raw_mode != e.raw_mode ||
+                         sp.volatil != e.flags.volatil || sp.in_struct != e.flags.in_struct ||
+                         sp.unchanging != e.flags.unchanging) {
+                sp.uniform_shape = false;
+              }
+            }
+            return;
+          }
+          for (const RtlExpr& ch : e.children) {
+            self(self, ch, in_clobber);
+          }
+        };
+        visit(visit, pn.pattern, /*in_clobber=*/false);
+        for (const RtlExpr& fu : pn.call_fusage) {
+          visit(visit, fu, /*in_clobber=*/false);
+        }
+        if (has_equiv_note && pn.pattern.op == RtlOp::kSet && pn.pattern.children.size() == 2 &&
+            pn.pattern.children[0].IsPseudoReg()) {
+          pseudo_spans[pn.pattern.children[0].RegNo()].has_reg_equiv = true;
+        }
+      }
+    }
+
+    using GroupKey = std::tuple<int, RtlMachineMode, std::string, bool, bool, bool>;
+    absl::btree_map<GroupKey, std::vector<int>> groups;
+    std::array<std::vector<std::tuple<int, int, int>>, kFirstPseudoRegister> pseudo_word_spans{};
+    for (auto& [p, sp] : pseudo_spans) {
+      const auto rit = cfg->sideband.reg_renumber.find(p);
+      if (rit == cfg->sideband.reg_renumber.end() || rit->second < 0 ||
+          rit->second >= kFirstPseudoRegister) {
+        continue;
+      }
+      sp.hr = rit->second;
+      sp.nw = std::max(1, HardRegnoNregs(sp.hr, sp.mode, mips_cfg));
+      for (int w = 0; w < sp.nw && sp.hr + w < kFirstPseudoRegister; ++w) {
+        pseudo_word_spans[sp.hr + w].emplace_back(p, sp.min_suid, sp.max_suid);
+      }
+      if (!sp.has_shape || !sp.uniform_shape || sp.has_reg_equiv || !sp.has_non_clobber ||
+          spill_slot_pseudos.contains(p)) {
+        continue;
+      }
+      groups[GroupKey{sp.hr, sp.mode.mode, sp.mode.raw_mode, sp.volatil, sp.in_struct,
+                      sp.unchanging}]
+          .push_back(p);
+    }
+
+    bool improved_this_iter = false;
+    for (auto& [key, members] : groups) {
+      if (members.size() < 2) {
+        continue;
+      }
+      std::sort(members.begin(), members.end(), [&](int a, int b) {
+        const auto& sa = pseudo_spans.at(a);
+        const auto& sb = pseudo_spans.at(b);
+        if (sa.min_suid != sb.min_suid) {
+          return sa.min_suid < sb.min_suid;
+        }
+        return a < b;
+      });
+      for (size_t i = 0; i < members.size() && !improved_this_iter; ++i) {
+        const int p1 = members[i];
+        const O0PseudoSpan& s1 = pseudo_spans.at(p1);
+        for (size_t j = i + 1; j < members.size() && !improved_this_iter; ++j) {
+          const int p2 = members[j];
+          const O0PseudoSpan& s2 = pseudo_spans.at(p2);
+          if (s1.max_suid > s2.min_suid) {
+            continue;
+          }
+          bool gap_clear = true;
+          for (int w = 0; w < s1.nw && s1.hr + w < kFirstPseudoRegister && gap_clear; ++w) {
+            const int hw = s1.hr + w;
+            if (call_used_regs.TestBit(hw)) {
+              const auto cit = std::lower_bound(call_suids.begin(), call_suids.end(), s1.min_suid);
+              if (cit != call_suids.end() && *cit < s2.max_suid) {
+                gap_clear = false;
+                break;
+              }
+            }
+            const auto& exp_s = explicit_hr_suids[hw];
+            const auto eit = std::upper_bound(exp_s.begin(), exp_s.end(), s1.max_suid);
+            if (eit != exp_s.end() && *eit < s2.min_suid) {
+              gap_clear = false;
+              break;
+            }
+            for (const auto& [q, q_min, q_max] : pseudo_word_spans[hw]) {
+              if (q == p1 || q == p2) {
+                continue;
+              }
+              if (q_min < s2.min_suid && s1.max_suid < q_max) {
+                gap_clear = false;
+                break;
+              }
+            }
+          }
+          if (!gap_clear) {
+            continue;
+          }
+          RtlControlFlowGraph cand = *cfg;
+          std::vector<std::vector<RtlPatternAndNotes>> cand_parsed = parsed_blocks;
+          std::optional<RtlPatternAndNotes> cand_ep = epilogue_delay_pn;
+          const int keep = std::min(p1, p2);
+          const int drop = std::max(p1, p2);
+          absl::btree_map<int, int> remap{{drop, keep}};
+          ApplyPseudoRegnoRemap(remap, &cand_parsed, &cand_ep, &cand);
+          const int cand_mismatches = CountStupidAllocMismatches(cand, mips_cfg);
+          if (cand_mismatches < cur_mismatches) {
+            *cfg = std::move(cand);
+            cur_mismatches = cand_mismatches;
+            changed_any = true;
+            improved_this_iter = true;
+          }
+        }
+      }
+      if (improved_this_iter) {
+        break;
+      }
+    }
+    if (!improved_this_iter) {
+      break;
+    }
+  }
+  return changed_any;
+}
+
 RtlControlFlowGraph InvertStupidGlobalAlloc(const RtlControlFlowGraph& greg_cfg,
                                             const CompilationProfile& profile,
                                             const MipsTargetConfig& mips_cfg, int max_seen_regno) {
@@ -3936,12 +4171,25 @@ RtlControlFlowGraph InvertStupidGlobalAlloc(const RtlControlFlowGraph& greg_cfg,
   absl::erase_if(out.sideband.reg_renumber, [](const auto& kv) {
     return kv.first < kFirstPseudoRegister || kv.second < 0 || kv.second >= kFirstPseudoRegister;
   });
-  const int before_mismatches = CountStupidAllocMismatches(out, mips_cfg);
-  if (before_mismatches > 0) {
+  int cur_mismatches = CountStupidAllocMismatches(out, mips_cfg);
+  if (cur_mismatches > 0) {
     RtlControlFlowGraph cand = out;
-    if (CanonicalizeO0StupidTieBreakOrder(&cand) &&
-        CountStupidAllocMismatches(cand, mips_cfg) < before_mismatches) {
-      out = std::move(cand);
+    if (CanonicalizeO0StupidTieBreakOrder(&cand)) {
+      const int cand_mismatches = CountStupidAllocMismatches(cand, mips_cfg);
+      if (cand_mismatches < cur_mismatches) {
+        out = std::move(cand);
+        cur_mismatches = cand_mismatches;
+      }
+    }
+  }
+  if (cur_mismatches > 0 && CoalesceO0DisjointSameHardRegPseudos(mips_cfg, &out)) {
+    cur_mismatches = CountStupidAllocMismatches(out, mips_cfg);
+    if (cur_mismatches > 0) {
+      RtlControlFlowGraph cand = out;
+      if (CanonicalizeO0StupidTieBreakOrder(&cand) &&
+          CountStupidAllocMismatches(cand, mips_cfg) < cur_mismatches) {
+        out = std::move(cand);
+      }
     }
   }
   ReconstructRtlLiveness(
@@ -5173,7 +5421,7 @@ bool VerifyOrRollbackGlobalAllocRefs(const ReloadOrderContext& rctx, RtlControlF
 }
 
 void ScaleLiveLengthToPreservePriority(int old_refs, int new_refs, int sz, int* live_len) {
-  if (*live_len <= 0 || old_refs <= 0 || new_refs <= old_refs) {
+  if (*live_len <= 0 || old_refs <= 0 || new_refs <= 0 || new_refs == old_refs) {
     return;
   }
   const int old_len = *live_len;
@@ -5761,7 +6009,85 @@ bool BumpInvertedLocalReloadRegs(const ReloadOrderContext& rctx,
 // `potential_reload_regs` (`(uses[hr], hr) < (uses[hr_keep], hr_keep)`), either
 // as an even-aligned 2-reg group start `(hr, hr + 1)` (`reload1.c:1708-1726`)
 // or as a single-register spill (`reload1.c:1809-1875`).
+// Mirrors `reload1.c:3594-3638` (`hard_reg_use_compare` /
+// `order_regs_for_reload`) and `global.c:594-608` (`allocno_compare`): when a
+// global allocno assigned to a proven spill hard register (`spilled_hrs`) was
+// bumped above its natural `orig_reg_n_refs` during priority reconciliation and
+// inverted `order_regs_for_reload` against kept local hard registers, lower it
+// back to `orig_reg_n_refs` (scaling `reg_live_length` proportionally to
+// preserve `allocno_compare` priority) and commit iff `SimulateGlobalAlloc`
+// does not regress and `has_spill_inversion` clears.
+template <typename HasSpillInversionFn>
+bool TryLowerBumpedSpilledHardRegOwners(const ReloadOrderContext& rctx,
+                                        const absl::flat_hash_map<int, int>& orig_reg_n_refs,
+                                        const HardRegSet& spilled_hrs, const HardRegSet& call_used,
+                                        const absl::btree_set<int>& equiv_doubled,
+                                        bool allow_cfg_live_len_scale,
+                                        const HasSpillInversionFn& has_spill_inversion,
+                                        RtlControlFlowGraph* dst_out) {
+  const auto saved_refs = dst_out->sideband.reg_n_refs;
+  const auto saved_lens = dst_out->sideband.reg_live_length;
+  bool lowered_any = false;
+  for (const auto& [p, p_hr] : rctx.base_greg_cfg.sideband.reg_renumber) {
+    if (p < kFirstPseudoRegister || p_hr < 0 || dst_out->sideband.reg_renumber.contains(p)) {
+      continue;
+    }
+    const int p_nregs = HardRegnoNregs(p_hr, rctx.PseudoMode(p), rctx.mips_cfg);
+    bool all_spilled = true;
+    for (int k = p_hr; k < p_hr + p_nregs && k < kFirstPseudoRegister; ++k) {
+      if (!spilled_hrs.TestBit(k)) {
+        all_spilled = false;
+        break;
+      }
+    }
+    if (!all_spilled) {
+      continue;
+    }
+    const auto rit = dst_out->sideband.reg_n_refs.find(p);
+    const auto oit = orig_reg_n_refs.find(p);
+    if (rit == dst_out->sideband.reg_n_refs.end() || oit == orig_reg_n_refs.end() ||
+        oit->second <= 0 || rit->second <= oit->second) {
+      continue;
+    }
+    const int cur_refs = rit->second;
+    const int orig_refs = oit->second;
+    if (equiv_doubled.contains(p) && ((cur_refs == 2) != (orig_refs == 2))) {
+      continue;
+    }
+    const auto cc_it = dst_out->sideband.reg_n_calls_crossed.find(p);
+    const int cc = (cc_it != dst_out->sideband.reg_n_calls_crossed.end()) ? cc_it->second : 0;
+    if (rctx.mips_cfg.caller_saves && cc > 0 && call_used.TestBit(p_hr) && orig_refs <= 4 * cc) {
+      continue;
+    }
+    rit->second = orig_refs;
+    if (allow_cfg_live_len_scale || !rctx.HasCfgSchedLiveLength(p)) {
+      const auto lit = dst_out->sideband.reg_live_length.find(p);
+      if (lit != dst_out->sideband.reg_live_length.end() && lit->second > 0) {
+        const int sz = std::max(1, PseudoRegnoSize(rctx.PseudoMode(p), rctx.mips_cfg));
+        ScaleLiveLengthToPreservePriority(cur_refs, orig_refs, sz, &lit->second);
+      }
+    }
+    lowered_any = true;
+  }
+  if (!lowered_any) {
+    return false;
+  }
+  if (!VerifyOrRollbackGlobalAllocRefs(rctx, dst_out, saved_refs, saved_lens,
+                                       /*retry_reconcile=*/false)) {
+    return false;
+  }
+  const std::array<int, kFirstPseudoRegister> post_uses = ComputeHardRegUsesFromRefs(
+      rctx.base_greg_cfg, dst_out->sideband.reg_n_refs, rctx.pseudo_modes, rctx.mips_cfg);
+  if (has_spill_inversion(post_uses)) {
+    dst_out->sideband.reg_n_refs = saved_refs;
+    dst_out->sideband.reg_live_length = saved_lens;
+    return false;
+  }
+  return true;
+}
+
 void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
+                                        const absl::flat_hash_map<int, int>& orig_reg_n_refs,
                                         RtlControlFlowGraph* dst_out) {
   if (rctx.base_greg_cfg.sideband.spill_slots.empty()) {
     return;
@@ -6081,20 +6407,29 @@ void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
   // which shifts `FloorLog2(n_refs)` (`global.c:594-601`) uniformly (`+k`) to
   // smooth low-`n_refs` priority cliffs while preserving `reload1.c:3606-3712`
   // order and leaving all positive CFG `reg_live_length` entries untouched.
-  if (!try_enforce(/*allow_cfg_live_len_scale=*/!rctx.mips_cfg.runs_sched1,
-                   /*retry_reconcile=*/false)) {
-    bool enforced = try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true);
-    if (!enforced && rctx.mips_cfg.runs_sched1) {
-      for (int ref_scale : {2, 4, 8, 16}) {
-        if (try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true, ref_scale)) {
-          enforced = true;
-          break;
-        }
+  bool enforced = try_enforce(/*allow_cfg_live_len_scale=*/!rctx.mips_cfg.runs_sched1,
+                              /*retry_reconcile=*/false);
+  if (!enforced) {
+    enforced = try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true);
+  }
+  if (!enforced && rctx.mips_cfg.runs_sched1) {
+    for (int ref_scale : {2, 4, 8, 16}) {
+      if (try_enforce(/*allow_cfg_live_len_scale=*/false, /*retry_reconcile=*/true, ref_scale)) {
+        enforced = true;
+        break;
       }
     }
-    if (!enforced) {
-      try_enforce(/*allow_cfg_live_len_scale=*/true, /*retry_reconcile=*/true);
-    }
+  }
+  if (!enforced) {
+    enforced = try_enforce(/*allow_cfg_live_len_scale=*/true, /*retry_reconcile=*/true);
+  }
+  if (!enforced &&
+      !TryLowerBumpedSpilledHardRegOwners(
+          rctx, orig_reg_n_refs, spilled_hrs, call_used, equiv_doubled,
+          /*allow_cfg_live_len_scale=*/!rctx.mips_cfg.runs_sched1, has_spill_inversion, dst_out)) {
+    TryLowerBumpedSpilledHardRegOwners(rctx, orig_reg_n_refs, spilled_hrs, call_used, equiv_doubled,
+                                       /*allow_cfg_live_len_scale=*/true, has_spill_inversion,
+                                       dst_out);
   }
 }
 
@@ -6330,7 +6665,7 @@ void PreserveReloadHardRegUseOrderAcrossPhases(
   }
 
   BumpInvertedGlobalReloadPairs(rctx, class_exhausted, strict_reload_order, dst_out);
-  EnforceSpillSlotReloadHardRegOrder(rctx, dst_out);
+  EnforceSpillSlotReloadHardRegOrder(rctx, orig_reg_n_refs, dst_out);
 }
 
 void ReconcileLocalBlockAllocPriorities(
@@ -6394,6 +6729,10 @@ bool ErasePreferencePoisoningLocalPseudos(
   bool any_erased = false;
   for (int iter = 0; iter < 8 && HasAnyMismatch(cur_sim); ++iter) {
     absl::btree_set<int> candidates;
+    absl::btree_map<std::pair<int, int>, absl::btree_set<int>> candidates_by_group;
+    absl::btree_map<int, absl::btree_set<int>> all_feeders_by_allocno;
+    absl::btree_set<int> allocnos_with_poisoning_feeder;
+    absl::btree_set<int> allocnos_with_same_target_feeder;
     ForEachParsedInsn(
         liveness_cfg, parsed_cache, /*use_live_insns=*/true, [&](const RtlPatternAndNotes& pn) {
           auto check_set = [&](const RtlExpr& s_expr) {
@@ -6419,11 +6758,16 @@ bool ErasePreferencePoisoningLocalPseudos(
                 return;
               }
               const int a = cur_m.reg_allocno[p_glob];
-              if (a < 0 || cur_m.target_hr[a] < 0 || cur_m.target_hr[a] == lit->second) {
+              if (a < 0 || cur_m.target_hr[a] < 0 || cur_sim.allocno_hr[a] == cur_m.target_hr[a]) {
                 return;
               }
-              if (cur_sim.allocno_hr[a] != cur_m.target_hr[a]) {
+              all_feeders_by_allocno[a].insert(p_loc);
+              if (cur_m.target_hr[a] != lit->second) {
                 candidates.insert(p_loc);
+                candidates_by_group[{a, lit->second}].insert(p_loc);
+                allocnos_with_poisoning_feeder.insert(a);
+              } else {
+                allocnos_with_same_target_feeder.insert(a);
               }
             };
             maybe_add(s_p, d_p);
@@ -6438,13 +6782,19 @@ bool ErasePreferencePoisoningLocalPseudos(
           }
         });
     bool improved = false;
-    for (int p_loc : candidates) {
-      const auto lit = dst_out->sideband.reg_renumber.find(p_loc);
-      if (lit == dst_out->sideband.reg_renumber.end()) {
-        continue;
+    auto try_erase_set = [&](const absl::btree_set<int>& group_pseudos) -> bool {
+      std::vector<std::pair<int, int>> saved_group;
+      saved_group.reserve(group_pseudos.size());
+      for (int p_loc : group_pseudos) {
+        if (const auto lit = dst_out->sideband.reg_renumber.find(p_loc);
+            lit != dst_out->sideband.reg_renumber.end()) {
+          saved_group.emplace_back(p_loc, lit->second);
+          dst_out->sideband.reg_renumber.erase(lit);
+        }
       }
-      const int saved_hr = lit->second;
-      dst_out->sideband.reg_renumber.erase(p_loc);
+      if (saved_group.empty()) {
+        return false;
+      }
       GlobalAllocModel cand_m = BuildGlobalAllocModel(
           *dst_out, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries, pseudo_modes,
           float_pseudo_reg_classes, scratch_hard_regs, parsed_cache);
@@ -6454,9 +6804,60 @@ bool ErasePreferencePoisoningLocalPseudos(
         cur_sim = cand_sim;
         improved = true;
         any_erased = true;
+        return true;
+      }
+      for (const auto& [p_loc, hr] : saved_group) {
+        dst_out->sideband.reg_renumber[p_loc] = hr;
+      }
+      return false;
+    };
+    for (int p_loc : candidates) {
+      if (try_erase_set({p_loc})) {
         break;
       }
-      dst_out->sideband.reg_renumber[p_loc] = saved_hr;
+    }
+    // Mirrors `global.c:1573-1618` (`set_preference`): when multiple local
+    // pseudos assigned to the same `hr_loc` all feed the same mismatching
+    // global allocno `a`, erasing any single local leaves the remaining locals
+    // setting the exact same `hard_reg_preferences[a]` bit. Only erase multi-
+    // pseudo local groups when no `allocno_compare` priority ordering alone can
+    // resolve `a` (`SearchBestGlobalAllocOrder` still leaves `a` mismatching),
+    // so clean `local_alloc` quantities are never evicted unnecessarily before
+    // `ReconcileGlobalAllocPriorities`.
+    if (!improved && (!candidates_by_group.empty() || !allocnos_with_same_target_feeder.empty())) {
+      const SimResult best_order_sim =
+          SearchBestGlobalAllocOrder(cur_m, SortAllocnoOrder(cur_m), cur_sim).best_sim;
+      if (best_order_sim.primary_mismatches > 0) {
+        for (const auto& [group_key, group_pseudos] : candidates_by_group) {
+          const int a = group_key.first;
+          if (best_order_sim.allocno_hr[a] == cur_m.target_hr[a]) {
+            continue;
+          }
+          if (group_pseudos.size() >= 2 && try_erase_set(group_pseudos)) {
+            break;
+          }
+        }
+        // Mirrors `global.c:781-824, 1573-1618` (`expand_preferences` /
+        // `set_preference`): when a mismatching global allocno `a` has both
+        // poisoning local feeders (`hr_loc != target_hr[a]`) and same-target
+        // local feeders (`hr_loc == target_hr[a]`), erasing only the poisoning
+        // locals leaves `set_preference` pre-seeding `hard_reg_preferences[a] |=
+        // {target_hr[a]}` before `expand_preferences`, which then propagates
+        // `{target_hr[a]}` backward onto the newly globalized poisoning feeders.
+        // Try erasing all direct local feeders of `a` atomically.
+        if (!improved) {
+          for (int a : allocnos_with_poisoning_feeder) {
+            if (!allocnos_with_same_target_feeder.contains(a) ||
+                best_order_sim.allocno_hr[a] == cur_m.target_hr[a]) {
+              continue;
+            }
+            const auto& all_feeders = all_feeders_by_allocno[a];
+            if (all_feeders.size() >= 2 && try_erase_set(all_feeders)) {
+              break;
+            }
+          }
+        }
+      }
     }
     if (!improved) {
       break;
@@ -10459,7 +10860,7 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
     }
   }
 
-  const RtlControlFlowGraph clean_pre_reconcile_cfg = *dst_out;
+  RtlControlFlowGraph clean_pre_reconcile_cfg = *dst_out;
 
   // Exact replay-verification fast reject: when the caller (`EvaluateStage4GregCached`)
   // requires `primary_mismatches == 0` and the pre-reconcile model already has
@@ -10520,6 +10921,11 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
   if (RestoreSched1StaleCallsCrossed(liveness_cfg, base_greg_cfg, profile, mips_cfg,
                                      pseudo_summaries, pseudo_modes, float_pseudo_reg_classes,
                                      scratch_hard_regs, dst_out, &parsed_cfg)) {
+    // Mirrors `sched.c:4949-4964`: restored pre-`sched1` `reg_n_calls_crossed`
+    // counts on multi-block pseudos are invariant under local-vs-global
+    // partition search, so propagate them into `clean_pre_reconcile_cfg` before
+    // `RefineLocalVsGlobalPartition` runs.
+    clean_pre_reconcile_cfg.sideband.reg_n_calls_crossed = dst_out->sideband.reg_n_calls_crossed;
     ReconcileGlobalAllocPriorities(
         dst_out, liveness_cfg, base_greg_cfg, mips_cfg, live_at_any_block_start, pseudo_summaries,
         pseudo_modes, float_pseudo_reg_classes, scratch_hard_regs, &parsed_cfg,
