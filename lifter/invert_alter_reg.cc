@@ -9750,57 +9750,28 @@ LocalBlockEvalResult TrialEvaluateSingleBlockDemotion(size_t b, int cand_p, int 
   return res;
 }
 
-// Mirrors `global.c:781-824, 1043, 1535-1619` (`expand_preferences` /
-// `find_reg` / `set_preference`): demoting a single-block local pseudo in block
-// `b` to raw hard register `dhr` on an instruction that feeds a global allocno
-// `g` (`target_hr[g] == dhr`) pre-seeds `hard_reg_preferences[g] |= {dhr}`
-// during `set_preference` BEFORE the single-pass `expand_preferences` scan.
-// If any earlier block `b_prev < b` feeds `g` from a single-block local pseudo
-// `p_prev` (`target_hr[p_prev] = h_prev < dhr`, same register class) that does
-// not conflict with `dhr` inside `b_prev`, this creates an unsolvable catch-22:
-// keeping `p_prev` local poisons `g` with `h_prev < dhr`, while erasing
-// `p_prev` to global lets `expand_preferences` propagate `{dhr}` backward onto
-// `p_prev`, poisoning `p_prev` to `dhr`.
-bool DemotionCreatesEarlierLocalPrefCatch22(size_t b, const absl::btree_map<int, int>& demotes,
-                                            const MipsTargetConfig& mips_cfg,
-                                            const absl::btree_set<int>& unalloc_locals,
-                                            PreReloadSimView* view) {
-  auto extract_pseudo = [](const RtlExpr& e) -> int {
-    if (e.IsPseudoReg()) {
-      return e.RegNo();
-    }
-    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].IsPseudoReg()) {
-      return e.children[0].RegNo();
-    }
-    return -1;
-  };
-  auto visit_pref_edges = [&](const RtlPatternAndNotes& pn, auto&& fn) {
-    auto check_set = [&](const RtlExpr& s_expr) {
-      if (s_expr.op != RtlOp::kSet || s_expr.children.size() != 2) {
-        return;
-      }
-      const int d_p = extract_pseudo(s_expr.children[0]);
-      const RtlExpr* src = &s_expr.children[1];
-      int s_p = extract_pseudo(*src);
-      if (s_p < 0 && !src->children.empty() && src->op != RtlOp::kMem && src->op != RtlOp::kCall) {
-        s_p = extract_pseudo(src->children[0]);
-      }
-      if (d_p >= kFirstPseudoRegister && s_p >= kFirstPseudoRegister && d_p != s_p) {
-        fn(d_p, s_p);
-      }
-    };
-    if (pn.pattern.op == RtlOp::kSet) {
-      check_set(pn.pattern);
-    } else if (pn.pattern.op == RtlOp::kParallel) {
-      for (const RtlExpr& ch : pn.pattern.children) {
-        check_set(ch);
-      }
-    }
-  };
-
+// Mirrors `global.c:614-824, 962-1044, 1535-1619` (`global_conflicts` /
+// `expand_preferences` / `find_reg` / `set_preference`): demoting a
+// single-block local pseudo in block `b` to raw hard register `dhr` on an
+// instruction that feeds a global allocno `g` (`target_hr[g] == dhr`)
+// pre-seeds `hard_reg_preferences[g] |= {dhr}` during `global_conflicts`
+// across all blocks BEFORE the single-pass `expand_preferences` scan.
+// If any other block `b_other != b` feeds `g` from a single-block local pseudo
+// `p_other` (`target_hr[p_other] = h_other < dhr`, same register class), verify
+// via `global.c:796-802` (`REG_DEAD` edge + non-conflict) and
+// `BuildGlobalAllocModel` with `unalloc_locals | {p_other}` whether keeping
+// `p_other` local poisons `g` with `h_other < dhr` while handing `p_other` to
+// `global_alloc` lets `expand_preferences` propagate `{dhr}` onto `p_other`
+// with `dhr` usable across its full multi-word span (free in
+// `hard_reg_conflicts`, legal for `p_other`'s mode, and respecting
+// `CallUsedRegSet(mips_cfg)`), creating an unsolvable catch-22.
+bool DemotionCreatesCrossBlockLocalPrefCatch22(size_t b, const absl::btree_map<int, int>& demotes,
+                                               const MipsTargetConfig& mips_cfg,
+                                               const absl::btree_set<int>& unalloc_locals,
+                                               PreReloadSimView* view) {
   absl::btree_map<int, int> same_hr_globals;
   for (const RtlPatternAndNotes& pn : view->live_blocks[b]) {
-    visit_pref_edges(pn, [&](int p1, int p2) {
+    VisitSetPreferenceEdges(pn.pattern, [&](int p1, int p2) {
       auto check_dir = [&](int cand, int other) {
         const auto dit = demotes.find(cand);
         if (dit == demotes.end() || demotes.contains(other)) {
@@ -9834,69 +9805,141 @@ bool DemotionCreatesEarlierLocalPrefCatch22(size_t b, const absl::btree_map<int,
     return false;
   }
 
-  for (size_t b_prev = 0; b_prev < b; ++b_prev) {
-    for (const RtlPatternAndNotes& pn : view->live_blocks[b_prev]) {
+  // Mirrors `global.c:790-798` (`expand_preferences`): an insn transfers
+  // preferences between two allocnos only when it is a `single_set` whose
+  // `SET_DEST` is a bare `REG` and the other pseudo dies via `REG_DEAD`.
+  auto block_has_expand_pref_edge = [&](size_t b_idx, int r1, int r2) -> bool {
+    for (const RtlPatternAndNotes& insn : view->live_blocks[b_idx]) {
+      const RtlExpr* sset = SingleSet(insn);
+      if (sset == nullptr || sset->children.size() < 2 || !sset->children[0].IsPseudoReg()) {
+        continue;
+      }
+      const int dst = sset->children[0].RegNo();
+      if (dst != r1 && dst != r2) {
+        continue;
+      }
+      const int want_dead = (dst == r1) ? r2 : r1;
+      for (const RtlRegNote& note : insn.reg_notes) {
+        if (note.kind == RtlMachineMode::kRegDead && note.datum.IsPseudoReg() &&
+            note.datum.RegNo() == want_dead) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const ParsedGlobalAllocCfg& parsed_cfg = EnsureParsedGlobalCfg(mips_cfg, view);
+  const HardRegSet call_used = CallUsedRegSet(mips_cfg);
+  absl::btree_set<std::pair<int, int>> checked_pairs;
+
+  for (size_t b_other = 0; b_other < view->live_blocks.size(); ++b_other) {
+    if (b_other == b) {
+      continue;
+    }
+    for (const RtlPatternAndNotes& pn : view->live_blocks[b_other]) {
       bool catch22 = false;
-      visit_pref_edges(pn, [&](int p1, int p2) {
+      VisitSetPreferenceEdges(pn.pattern, [&](int p1, int p2) {
         if (catch22) {
           return;
         }
-        auto check_prev = [&](int g, int p_prev) {
+        auto check_other = [&](int g, int p_other) {
+          if (catch22) {
+            return;
+          }
           const auto git = same_hr_globals.find(g);
-          if (git == same_hr_globals.end() || unalloc_locals.contains(p_prev) ||
-              demotes.contains(p_prev) || view->summary.live_at_any_block_start.contains(p_prev)) {
+          if (git == same_hr_globals.end() || unalloc_locals.contains(p_other) ||
+              demotes.contains(p_other) ||
+              view->summary.live_at_any_block_start.contains(p_other)) {
             return;
           }
           const int dhr = git->second;
-          const auto prit = view->sim_cfg.sideband.reg_renumber.find(p_prev);
+          const auto prit = view->sim_cfg.sideband.reg_renumber.find(p_other);
           if (prit == view->sim_cfg.sideband.reg_renumber.end() || prit->second < 0 ||
               prit->second >= dhr || RegNoRegClass(prit->second) != RegNoRegClass(dhr)) {
             return;
           }
-          const int h_prev = prit->second;
-          // Necessary condition (`global.c:962-1044`): keeping `p_prev` local
-          // only creates a catch-22 if `g` does not conflict with `h_prev` and
+          const int h_other = prit->second;
+          // Necessary condition (`global.c:962-1044`): keeping `p_other` local
+          // only creates a catch-22 if `g` does not conflict with `h_other` and
           // fails to obtain `dhr` in the base global model.
-          const int a_g =
+          const int a_g_base =
               (g < static_cast<int>(base_gm.reg_allocno.size())) ? base_gm.reg_allocno[g] : -1;
-          if (a_g < 0 || base_gm.base_hard_reg_conflicts[a_g].TestBit(h_prev) ||
-              base_sim.allocno_hr[a_g] == dhr) {
+          if (a_g_base < 0 || base_gm.base_hard_reg_conflicts[a_g_base].TestBit(h_other) ||
+              base_sim.allocno_hr[a_g_base] == dhr) {
             return;
           }
-          const auto psit = view->summary.pseudo_summaries.find(p_prev);
+          const auto psit = view->summary.pseudo_summaries.find(p_other);
           if (psit == view->summary.pseudo_summaries.end() ||
               psit->second.blocks_referenced.size() != 1 ||
-              *psit->second.blocks_referenced.begin() != b_prev || psit->second.note_deaths != 1) {
+              *psit->second.blocks_referenced.begin() != b_other || psit->second.note_deaths != 1) {
             return;
           }
-          // Verify `dhr` is not simultaneously occupied inside `b_prev` during
-          // `p_prev`'s live range (`[def_insn_idx, death_insn_idx)`).
-          const size_t lo = psit->second.def_insn_idx;
-          const size_t hi = psit->second.death_insn_idx;
-          for (size_t k = lo; k < hi && k < view->live_blocks[b_prev].size(); ++k) {
-            bool touches_dhr = false;
-            view->live_blocks[b_prev][k].pattern.Visit([&](const RtlExpr& n) {
-              if (touches_dhr || n.op != RtlOp::kReg || n.IsArgPointerReg()) {
-                return;
-              }
-              const int r = n.RegNo();
-              if (r == dhr) {
-                touches_dhr = true;
-              } else if (r >= kFirstPseudoRegister && r != g && r != p_prev) {
-                if (const auto rit = view->sim_cfg.sideband.reg_renumber.find(r);
-                    rit != view->sim_cfg.sideband.reg_renumber.end() && rit->second == dhr) {
-                  touches_dhr = true;
-                }
-              }
-            });
-            if (touches_dhr) {
+          if (!checked_pairs.insert({p_other, g}).second) {
+            return;
+          }
+          if (!block_has_expand_pref_edge(b_other, g, p_other)) {
+            return;
+          }
+          // Model handing `p_other` to `global_alloc` (`unalloc_locals |
+          // {p_other}`) while `demotes` remain pinned to their demoted hard
+          // registers (`global.c:614-824, 1535-1619`): verify non-conflict
+          // (`global.c:799-802`), `expand_preferences` propagation of `{dhr}`
+          // onto `p_other`, and full multi-word usability of `dhr` for
+          // `p_other` (conflicts, fixed/eliminable, class membership,
+          // `HardRegnoModeOk`, and `CallUsedRegSet(mips_cfg)`).
+          absl::btree_set<int> trial_unalloc = unalloc_locals;
+          for (const auto& [cand_p, _] : demotes) {
+            trial_unalloc.erase(cand_p);
+          }
+          trial_unalloc.insert(p_other);
+          RtlControlFlowGraph pre_global = BuildPreGlobalSidebandOnlyCfg(
+              view->sim_cfg, view->summary, view->synthetic_spill_pseudos, trial_unalloc);
+          for (const auto& [cand_p, cand_hr] : demotes) {
+            pre_global.sideband.reg_renumber[cand_p] = cand_hr;
+          }
+          const GlobalAllocModel trial_gm = BuildGlobalAllocModel(
+              pre_global, view->sim_cfg, view->sim_cfg, mips_cfg, view->summary.pseudo_summaries,
+              view->summary.pseudo_modes, view->summary.float_pseudo_reg_classes,
+              view->summary.scratch_hard_regs, &parsed_cfg);
+          if (g >= static_cast<int>(trial_gm.reg_allocno.size()) ||
+              p_other >= static_cast<int>(trial_gm.reg_allocno.size())) {
+            return;
+          }
+          const int a_g = trial_gm.reg_allocno[g];
+          const int a_other = trial_gm.reg_allocno[p_other];
+          if (a_g < 0 || a_other < 0 || trial_gm.ConflictP(a_g, a_other) ||
+              trial_gm.ConflictP(a_other, a_g)) {
+            return;
+          }
+          if (!trial_gm.base_hard_reg_preferences[a_other].TestBit(dhr)) {
+            return;
+          }
+          const RegModeInfo& p_mode = trial_gm.pseudo_modes[p_other];
+          const int nregs = HardRegnoNregs(dhr, p_mode, mips_cfg);
+          if (!HardRegnoModeOk(dhr, p_mode, mips_cfg) || dhr + nregs > kFirstPseudoRegister) {
+            return;
+          }
+          HardRegSet used = trial_gm.base_hard_reg_conflicts[a_other];
+          used.Ior(trial_gm.fixed_regs);
+          used.Ior(trial_gm.no_global_alloc_regs);
+          if (trial_gm.allocno_calls_crossed[a_other] > 0) {
+            used.Ior(call_used);
+          }
+          const HardRegSet pref_cls_regs = RegClassContents(trial_gm.pref_class[a_other]);
+          const HardRegSet eff_cls_regs = pref_cls_regs.TestBit(dhr)
+                                              ? pref_cls_regs
+                                              : RegClassContents(trial_gm.alt_class[a_other]);
+          used.IorCompl(eff_cls_regs);
+          for (int r = dhr; r < dhr + nregs; ++r) {
+            if (used.TestBit(r)) {
               return;
             }
           }
           catch22 = true;
         };
-        check_prev(p1, p2);
-        check_prev(p2, p1);
+        check_other(p1, p2);
+        check_other(p2, p1);
       });
       if (catch22) {
         return true;
@@ -9924,7 +9967,7 @@ bool DemotionsPreserveGlobalPreferences(size_t b, const absl::btree_map<int, int
     return true;
   }
   if (poisoned_globals_out == nullptr &&
-      DemotionCreatesEarlierLocalPrefCatch22(b, demotes, mips_cfg, unalloc_locals, view)) {
+      DemotionCreatesCrossBlockLocalPrefCatch22(b, demotes, mips_cfg, unalloc_locals, view)) {
     return false;
   }
   absl::btree_map<int, absl::btree_set<int>> touched_global_hrs;
@@ -16162,12 +16205,16 @@ bool TryCoalesceSameBlockLocalWithGlobal(
 // - Phase C / Phase B2: disjoint-block and remaining same-block local + global
 //   coalesces iff `local_alloc_model` / `global_alloc_model` / `sched_model`
 //   strictly improve.
-// Mirrors `function.c:3803-3835` (`assign_parms`), `local-alloc.c:1049-1083`
-// (`update_equiv_regs`), and `reload1.c:546-580`: `assign_parms` unconditionally
+// Mirrors `function.c:3803-3835` (`assign_parms`),
+// `local-alloc.c:1019-1022, 1049-1083` (`update_equiv_regs`), and
+// `reload1.c:546-584, 853, 1918, 2331`: `assign_parms` unconditionally
 // attaches `REG_EQUIV (mem [argp/sp/fp + off])` to incoming stack-parameter
 // copies into `REG_USERVAR_P` (`/v`) pseudos even when the user variable is
-// subsequently modified (`reg_n_sets >= 2`, which causes `update_equiv_regs`
-// and `reload` to ignore the `REG_EQUIV` note).
+// subsequently modified (`reg_n_sets != 1` causes `update_equiv_regs` at
+// `local-alloc.c:1019-1022` to skip the pseudo, and `reload` at
+// `reload1.c:546-584, 853, 1918, 2331` records `reg_equiv_memory_loc[i]`
+// without checking `reg_n_sets` but ignores it whenever
+// `reg_renumber[i] >= 0`).
 bool IsIncomingArgMemRegEquivPseudo(
     const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, int regno) {
   if (all_parsed_blocks.empty() || regno < kFirstPseudoRegister) {
@@ -16203,44 +16250,24 @@ bool IsIncomingArgMemRegEquivPseudo(
 
 // Mirrors `global.c:1535-1618` (`set_preference`): collects local-allocated
 // pseudos `p_loc` (`pre_global.sideband.reg_renumber[p_loc] == poison_hr`)
-// directly paired with `target_pseudo` in `(set dst src)` (`dst` vs `src` or
-// `XEXP(src, 0)`), which seed `hard_reg_preferences[allocno(target_pseudo)] |=
-// poison_hr`.
-absl::btree_set<int> CollectDirectPreferencePoisoningLocalsForPseudo(
+// directly paired with any pseudo in `target_pseudos` via
+// `VisitSetPreferenceEdges`, which seeds
+// `hard_reg_preferences[allocno(target)] |= poison_hr`.
+absl::btree_set<int> CollectDirectPreferencePoisoningLocalsForPseudos(
     const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
-    const RtlControlFlowGraph& pre_global, int target_pseudo, int poison_hr) {
+    const RtlControlFlowGraph& pre_global, absl::Span<const int> target_pseudos, int poison_hr) {
   absl::btree_set<int> result;
-  if (pre_global.sideband.reg_renumber.empty() || target_pseudo < kFirstPseudoRegister ||
-      poison_hr < 0) {
+  if (pre_global.sideband.reg_renumber.empty() || target_pseudos.empty() || poison_hr < 0) {
     return result;
   }
-  auto extract_pseudo = [](const RtlExpr& e) -> int {
-    if (e.op == RtlOp::kReg && !e.IsArgPointerReg() && e.RegNo() >= kFirstPseudoRegister) {
-      return e.RegNo();
-    }
-    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
-        !e.children[0].IsArgPointerReg() && e.children[0].RegNo() >= kFirstPseudoRegister) {
-      return e.children[0].RegNo();
-    }
-    return -1;
+  auto is_target = [&](int p) {
+    return std::find(target_pseudos.begin(), target_pseudos.end(), p) != target_pseudos.end();
   };
   for (const auto& blk : all_parsed_blocks) {
     for (const RtlPatternAndNotes& pn : blk) {
-      auto check_set = [&](const RtlExpr& s_expr) {
-        if (s_expr.op != RtlOp::kSet || s_expr.children.size() != 2) {
-          return;
-        }
-        const int d_p = extract_pseudo(s_expr.children[0]);
-        const RtlExpr& src = s_expr.children[1];
-        int s_p = extract_pseudo(src);
-        if (s_p < 0 && !src.children.empty() && src.op != RtlOp::kMem && src.op != RtlOp::kCall) {
-          s_p = extract_pseudo(src.children[0]);
-        }
-        if (d_p < 0 || s_p < 0 || d_p == s_p) {
-          return;
-        }
+      VisitSetPreferenceEdges(pn.pattern, [&](int d_p, int s_p) {
         auto maybe_add = [&](int p_loc, int p_glob) {
-          if (p_glob != target_pseudo) {
+          if (!is_target(p_glob)) {
             return;
           }
           const auto lit = pre_global.sideband.reg_renumber.find(p_loc);
@@ -16250,14 +16277,7 @@ absl::btree_set<int> CollectDirectPreferencePoisoningLocalsForPseudo(
         };
         maybe_add(s_p, d_p);
         maybe_add(d_p, s_p);
-      };
-      if (pn.pattern.op == RtlOp::kSet) {
-        check_set(pn.pattern);
-      } else if (pn.pattern.op == RtlOp::kParallel) {
-        for (const RtlExpr& ch : pn.pattern.children) {
-          check_set(ch);
-        }
-      }
+      });
     }
   }
   return result;
@@ -16265,10 +16285,10 @@ absl::btree_set<int> CollectDirectPreferencePoisoningLocalsForPseudo(
 
 // Mirrors `global.c:1535-1618` (`set_preference`): collects local-allocated
 // pseudos `p_loc` (`pre_global.sideband.reg_renumber[p_loc] = hr_loc >= 0`)
-// paired in `(set dst src)` (`dst` vs `src` or `XEXP(src, 0)`) with a
-// mismatching global allocno `a` (`hr_loc != target_hr[a]`) whose handoff to
-// `global_alloc` strictly improves `(primary_mismatches, secondary_mismatches)`
-// in `global_alloc_model::SimulateGlobalAlloc`, matching Stage 4's downstream
+// paired via `VisitSetPreferenceEdges` with a mismatching global allocno `a`
+// (`hr_loc != target_hr[a]`) whose handoff to `global_alloc` strictly improves
+// `(primary_mismatches, secondary_mismatches)` in
+// `global_alloc_model::SimulateGlobalAlloc`, matching Stage 4's downstream
 // `ErasePreferencePoisoningLocalPseudos`.
 absl::btree_set<int> CollectImprovingPreferencePoisoningLocals(
     const PreAlterModelEnv& env,
@@ -16286,34 +16306,12 @@ absl::btree_set<int> CollectImprovingPreferencePoisoningLocals(
   auto score_of = [](const SimResult& s) {
     return std::make_pair(s.primary_mismatches, s.secondary_mismatches);
   };
-  auto extract_pseudo = [](const RtlExpr& e) -> int {
-    if (e.op == RtlOp::kReg && !e.IsArgPointerReg() && e.RegNo() >= kFirstPseudoRegister) {
-      return e.RegNo();
-    }
-    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
-        !e.children[0].IsArgPointerReg() && e.children[0].RegNo() >= kFirstPseudoRegister) {
-      return e.children[0].RegNo();
-    }
-    return -1;
-  };
   for (int iter = 0; iter < 8 && cur_sim.primary_mismatches > 0; ++iter) {
     absl::btree_set<int> candidates;
     absl::btree_map<std::pair<int, int>, absl::btree_set<int>> candidates_by_group;
     for (const auto& blk : all_parsed_blocks) {
       for (const RtlPatternAndNotes& pn : blk) {
-        auto check_set = [&](const RtlExpr& s_expr) {
-          if (s_expr.op != RtlOp::kSet || s_expr.children.size() != 2) {
-            return;
-          }
-          const int d_p = extract_pseudo(s_expr.children[0]);
-          const RtlExpr& src = s_expr.children[1];
-          int s_p = extract_pseudo(src);
-          if (s_p < 0 && !src.children.empty() && src.op != RtlOp::kMem && src.op != RtlOp::kCall) {
-            s_p = extract_pseudo(src.children[0]);
-          }
-          if (d_p < 0 || s_p < 0 || d_p == s_p) {
-            return;
-          }
+        VisitSetPreferenceEdges(pn.pattern, [&](int d_p, int s_p) {
           auto maybe_add = [&](int p_loc, int p_glob) {
             if (selected.contains(p_loc)) {
               return;
@@ -16327,7 +16325,8 @@ absl::btree_set<int> CollectImprovingPreferencePoisoningLocals(
             }
             const int a = cur_m.reg_allocno[p_glob];
             if (a < 0 || cur_m.target_hr[a] < 0 || cur_sim.allocno_hr[a] == cur_m.target_hr[a] ||
-                cur_m.target_hr[a] == lit->second) {
+                cur_m.target_hr[a] == lit->second ||
+                !HasSurvivingLocalPreference(cur_m, a, p_loc, lit->second)) {
               return;
             }
             candidates.insert(p_loc);
@@ -16335,14 +16334,7 @@ absl::btree_set<int> CollectImprovingPreferencePoisoningLocals(
           };
           maybe_add(s_p, d_p);
           maybe_add(d_p, s_p);
-        };
-        if (pn.pattern.op == RtlOp::kSet) {
-          check_set(pn.pattern);
-        } else if (pn.pattern.op == RtlOp::kParallel) {
-          for (const RtlExpr& ch : pn.pattern.children) {
-            check_set(ch);
-          }
-        }
+        });
       }
     }
     bool improved = false;
@@ -16587,8 +16579,8 @@ void CoalesceDisjointSameHardRegPseudosWithModel(
                       ? trial_view.cached_global_sim->allocno_hr[ta]
                       : -1;
               if (got_hr >= 0 && got_hr != hr) {
-                absl::btree_set<int> pair_poison = CollectDirectPreferencePoisoningLocalsForPseudo(
-                    all_parsed_blocks, pre_global, p_keep, got_hr);
+                absl::btree_set<int> pair_poison = CollectDirectPreferencePoisoningLocalsForPseudos(
+                    all_parsed_blocks, pre_global, std::array<int, 2>{p_keep, p_drop}, got_hr);
                 pair_poison.insert(phase_unalloc.begin(), phase_unalloc.end());
                 if (pair_poison.size() > phase_unalloc.size()) {
                   const ParsedGlobalAllocCfg& parsed_cfg =
@@ -18011,11 +18003,13 @@ bool CanStupidFindRegAssignO0BackEdgeUnionToHardReg(
     emit_merged(cur_born, cur_dead, cur_span);
   }
 
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(in.compiler_flags);
+  const HardRegSet call_used_regs = CallUsedRegSet(mips_cfg);
   const auto cit_call = std::lower_bound(call_suids.begin(), call_suids.end(), union_born);
   const bool crosses_call = (cit_call != call_suids.end() && *cit_call < union_dead);
 
   auto word_is_blocked = [&](int w) -> bool {
-    if (crosses_call && IsCallUsedHardReg(w)) {
+    if (crosses_call && call_used_regs.TestBit(w)) {
       return true;
     }
     for (const auto& [wb, wd] : web_intervals_by_word[w]) {
@@ -18028,8 +18022,9 @@ bool CanStupidFindRegAssignO0BackEdgeUnionToHardReg(
       return ev.occ_id < 0 || pinned_seed[ev.occ_id] || tbl.occs[ev.occ_id].is_clobber_only;
     };
     const auto next_call_after_dead =
-        IsCallUsedHardReg(w) ? std::lower_bound(call_suids.begin(), call_suids.end(), union_dead)
-                             : call_suids.end();
+        call_used_regs.TestBit(w)
+            ? std::lower_bound(call_suids.begin(), call_suids.end(), union_dead)
+            : call_suids.end();
     const int kill_call_suid = (next_call_after_dead != call_suids.end())
                                    ? *next_call_after_dead
                                    : std::numeric_limits<int>::max();
@@ -18077,7 +18072,6 @@ bool CanStupidFindRegAssignO0BackEdgeUnionToHardReg(
     return false;
   };
 
-  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(in.compiler_flags);
   const RegModeInfo mode_info{u_occ.sig.mode, ""};
   const int class_start = is_gpr ? 2 : 32;
   for (int r = class_start; r < hr; ++r) {

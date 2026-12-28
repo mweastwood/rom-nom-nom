@@ -14309,24 +14309,26 @@ TEST_F(InvertAlterRegTest, PhaseACoalesceJointPreferencePoisonedGlobalPairPositi
 }
 
 TEST_F(InvertAlterRegTest, LocalDemotionEarlierPrefCatch22PositiveAndNegative) {
-  // Mirrors `global.c:781-824, 1043, 1535-1619` (`DemotionCreatesEarlierLocalPrefCatch22`):
-  // demoting a later-block local pseudo `p_cand` to hard reg `dhr` (`3 v1`) in
-  // B1 when `p_cand` is paired with global `g` (`reg/v:SI 3 v1`) must be
-  // rejected if an earlier block B0 has a local `p_prev` on `h_prev < dhr`
-  // (`2 v0`) paired with `g` and `3 v1` is free during `p_prev`'s live range
-  // (creating a catch-22). When another value occupies `3 v1` during `p_prev`'s
-  // live range in B0, the demotion is safe and proceeds.
+  // Mirrors `global.c:614-824, 962-1044, 1535-1619`
+  // (`DemotionCreatesCrossBlockLocalPrefCatch22`): demoting a single-block
+  // local pseudo `p_cand` to hard reg `dhr` in block `b` when `p_cand` is
+  // paired with global `g` (`target_hr == dhr`) must be rejected if ANY other
+  // block `b_other != b` (either earlier `b_other < b` or later `b_other > b`)
+  // has a single-block local `p_other` on `h_other < dhr` paired with `g` via a
+  // non-conflicting `REG_DEAD` `expand_preferences` edge and `dhr` is usable
+  // for `p_other`. Conversely, when `dhr` is occupied in `p_other`'s live
+  // range, when `p_other` conflicts with `g` (no `REG_DEAD` edge), or when
+  // `p_other` crosses a `CALL_INSN` and `dhr` is call-used, no catch-22 exists
+  // and demotion proceeds.
   const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
-  auto build_cfg = [](bool occupy_v1_during_b0_local) {
+  auto build_cfg = [](bool occupy_v1_during_b0_local, bool p_prev_conflicts_with_g = false) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
     cfg.sideband.frame_pointer_needed = false;
     cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
     cfg.sideband.basic_block_live_at_start[1] = {3, 4, 29, 31};
 
-    // B0: local `p_prev` (`$2 v0`) feeds global `g` (`reg/v:SI 3 v1`). When
-    // `occupy_v1_during_b0_local` is true, a distinct non-`/v` `reg:SI 3 v1` is
-    // live inside `p_prev`'s live range `[def, death)`.
+    // B0: local `p_prev` (`$2 v0`) feeds global `g` (`reg/v:SI 3 v1`).
     RtlBasicBlock b0;
     b0.id = 0;
     b0.successors = {1};
@@ -14337,6 +14339,16 @@ TEST_F(InvertAlterRegTest, LocalDemotionEarlierPrefCatch22PositiveAndNegative) {
           "(set (mem:SI (symbol_ref:SI (\"v1_sink\"))) (reg:SI 3 v1)) "
           "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
           "(set (reg/v:SI 3 v1) (plus:SI (reg:SI 2 v0) (const_int 7))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+      };
+    } else if (p_prev_conflicts_with_g) {
+      // `p_prev` stays live across `g`'s definition (`REG_DEAD` is on the later
+      // store, NOT on `g`'s def), so `p_prev` conflicts with `g`
+      // (`global.c:796-802`) and `expand_preferences` cannot propagate `$3`.
+      b0.instructions = {
+          "(set (reg:SI 2 v0) (mem:SI (symbol_ref:SI (\"v0_init\"))))",
+          "(set (reg/v:SI 3 v1) (plus:SI (reg:SI 2 v0) (const_int 7)))",
+          "(set (mem:SI (symbol_ref:SI (\"v0_sink\"))) (reg:SI 2 v0)) "
           "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
       };
     } else {
@@ -14370,9 +14382,9 @@ TEST_F(InvertAlterRegTest, LocalDemotionEarlierPrefCatch22PositiveAndNegative) {
     return cfg;
   };
 
-  // Positive: `$3 v1` is free during `p_prev`'s live range in B0 ->
-  // `DemotionCreatesEarlierLocalPrefCatch22` rejects demoting `p_cand` to raw
-  // `$3 v1`, keeping `p_cand` as a pseudo (`reg_renumber == 3`).
+  // Positive 1 (earlier block `b_other = 0 < b = 1`): `$3 v1` is free during
+  // `p_prev`'s live range in B0 -> demotion of `p_cand` to raw `$3 v1` is
+  // rejected, keeping `p_cand` as a pseudo (`reg_renumber == 3`).
   const RtlControlFlowGraph pos =
       InvertAlterReg(build_cfg(/*occupy_v1_during_b0_local=*/false), o2_mips1, 72);
   auto pos_cand = ParsePatternAndNotes(pos.rpo_blocks[1].instructions[1]);
@@ -14381,15 +14393,119 @@ TEST_F(InvertAlterRegTest, LocalDemotionEarlierPrefCatch22PositiveAndNegative) {
   EXPECT_EQ(pos.sideband.reg_renumber.at(pos_cand->pattern.SetDest().RegNo()), 3)
       << pos.FormatSummary();
 
-  // Negative: a distinct `reg:SI 3 v1` occupies `$3 v1` during `p_prev`'s live
-  // range in B0 -> no catch-22 exists, so `SelectLocalDemotionWithModel` safely
-  // demotes `p_cand` to raw hard register `$3 v1`.
+  // Negative 1: a distinct `reg:SI 3 v1` occupies `$3 v1` during `p_prev`'s
+  // live range in B0 -> no catch-22 exists, so `SelectLocalDemotionWithModel`
+  // safely demotes `p_cand` to raw hard register `$3 v1`.
   const RtlControlFlowGraph neg =
       InvertAlterReg(build_cfg(/*occupy_v1_during_b0_local=*/true), o2_mips1, 72);
   auto neg_cand = ParsePatternAndNotes(neg.rpo_blocks[1].instructions[1]);
   ASSERT_TRUE(neg_cand.ok());
   EXPECT_TRUE(neg_cand->pattern.SetDest().IsHardReg()) << neg.FormatSummary();
   EXPECT_EQ(neg_cand->pattern.SetDest().RegNo(), 3) << neg.FormatSummary();
+
+  // Negative 2 (`global.c:796-802` conflict / no `REG_DEAD` edge): `p_prev`
+  // stays live across `g`'s definition in B0, so `p_prev` conflicts with `g`
+  // and `expand_preferences` cannot propagate `$3` -> demotion proceeds.
+  const RtlControlFlowGraph neg_conflict = InvertAlterReg(
+      build_cfg(/*occupy_v1_during_b0_local=*/false, /*p_prev_conflicts_with_g=*/true), o2_mips1,
+      72);
+  auto neg_conflict_cand = ParsePatternAndNotes(neg_conflict.rpo_blocks[1].instructions[1]);
+  ASSERT_TRUE(neg_conflict_cand.ok());
+  EXPECT_TRUE(neg_conflict_cand->pattern.SetDest().IsHardReg()) << neg_conflict.FormatSummary();
+  EXPECT_EQ(neg_conflict_cand->pattern.SetDest().RegNo(), 3) << neg_conflict.FormatSummary();
+
+  // Positive 2 (later block `b_other = 1 > b = 0`, `global.c:614-824`):
+  // `p_cand` (`$3 v1`) in B0 feeds global `g` (`reg/v:SI 3 v1`), while LATER
+  // block B1 has local `p_other` (`$2 v0`) with a non-conflicting `REG_DEAD`
+  // edge to `g` and `$3 v1` free -> demoting `p_cand` in B0 is rejected.
+  {
+    RtlControlFlowGraph later_cfg;
+    later_cfg.pass = RtlPassKind::kGreg;
+    later_cfg.sideband.frame_pointer_needed = false;
+    later_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    later_cfg.sideband.basic_block_live_at_start[1] = {3, 4, 29, 31};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 3 v1) (mem:SI (symbol_ref:SI (\"cand_init\"))))",
+        "(set (mem:SI (symbol_ref:SI (\"cand_sink\"))) (reg:SI 3 v1))",
+        "(set (reg/v:SI 3 v1) (plus:SI (reg:SI 3 v1) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+    };
+    later_cfg.rpo_blocks.push_back(std::move(b0));
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (mem:SI (symbol_ref:SI (\"g_sink\"))) (reg/v:SI 3 v1))",
+        "(set (reg:SI 2 v0) (plus:SI (reg/v:SI 3 v1) (const_int 7))) "
+        "(expr_list:REG_DEAD (reg/v:SI 3 v1) (nil))",
+        "(set (mem:SI (symbol_ref:SI (\"v0_sink\"))) (reg:SI 2 v0))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    later_cfg.rpo_blocks.push_back(std::move(b1));
+    SyncAllBlocks(&later_cfg);
+
+    const RtlControlFlowGraph res = InvertAlterReg(later_cfg, o2_mips1, 72);
+    auto b0_cand = ParsePatternAndNotes(res.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(b0_cand.ok());
+    ASSERT_TRUE(b0_cand->pattern.SetDest().IsPseudoReg()) << res.FormatSummary();
+    EXPECT_EQ(res.sideband.reg_renumber.at(b0_cand->pattern.SetDest().RegNo()), 3)
+        << res.FormatSummary();
+  }
+
+  // Negative 3 (`CallUsedRegSet(mips_cfg)`): `p_prev` on callee-saved `$16 s0`
+  // crosses a `CALL_INSN` in B0 while global `g` and B1 local `p_cand` use
+  // call-used `$24 t8` (`16 < 24`, same class `GR_REGS`, `$24` not syntactically
+  // referenced in B0). Because `p_prev` crosses a call, `$24` is blocked by
+  // `CallUsedRegSet` -> no catch-22 -> demotion of `p_cand` to raw `$24` proceeds.
+  {
+    RtlControlFlowGraph call_cfg;
+    call_cfg.pass = RtlPassKind::kGreg;
+    call_cfg.sideband.frame_pointer_needed = false;
+    call_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    call_cfg.sideband.basic_block_live_at_start[1] = {24, 4, 29, 31};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 16 s0) (mem:SI (symbol_ref:SI (\"s0_init\"))))",
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"clobber_t8\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        "(set (reg/v:SI 24 t8) (plus:SI (reg:SI 16 s0) (const_int 7))) "
+        "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+    };
+    call_cfg.rpo_blocks.push_back(std::move(b0));
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (mem:SI (symbol_ref:SI (\"g_sink\"))) (reg/v:SI 24 t8))",
+        "(set (reg:SI 24 t8) (plus:SI (reg/v:SI 24 t8) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg/v:SI 24 t8) (nil))",
+        "(set (mem:SI (symbol_ref:SI (\"cand_sink\"))) (reg:SI 24 t8))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 24 t8) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 24 t8) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    call_cfg.rpo_blocks.push_back(std::move(b1));
+    SyncAllBlocks(&call_cfg);
+
+    const RtlControlFlowGraph res = InvertAlterReg(call_cfg, o2_mips1, 72);
+    auto b1_cand = ParsePatternAndNotes(res.rpo_blocks[1].instructions[1]);
+    ASSERT_TRUE(b1_cand.ok());
+    EXPECT_TRUE(b1_cand->pattern.SetDest().IsHardReg()) << res.FormatSummary();
+    EXPECT_EQ(b1_cand->pattern.SetDest().RegNo(), 24) << res.FormatSummary();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertAlterRegCorpusTest,

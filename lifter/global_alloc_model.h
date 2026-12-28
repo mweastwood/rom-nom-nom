@@ -293,6 +293,17 @@ std::pair<int, int> SimulateGlobalAllocScoreOnly(const GlobalAllocModel& m,
                                                  GlobalAllocSimScratch* scratch,
                                                  bool simulate_reload_spills = true);
 
+// Mirrors `global.c:834-863` (`prune_preferences`) and `global.c:1551-1618`
+// (`set_preference`): returns true iff at least one hard-register bit that
+// local-allocated pseudo `p_loc` (assigned `hr_loc`) can inject into `allocno`
+// survives `prune_preferences` in `pruned_hard_reg_preferences[allocno]` or
+// `pruned_hard_reg_full_preferences[allocno]`. When `allocno` conflicts with
+// `hr_loc` (e.g., a live base pointer in `(set local (mem global))`), or when
+// `hr_loc` is fixed / call-clobbered across a call / outside `pref_class`,
+// `prune_preferences` clears the bit before `find_reg` and
+// `regs_someone_prefers` ever consult it.
+bool HasSurvivingLocalPreference(const GlobalAllocModel& m, int allocno, int p_loc, int hr_loc);
+
 // Returns allocnos sorted in GCC `global.c:589-610` (`allocno_compare`) order
 // (decreasing priority, breaking ties by ascending allocno index).
 std::vector<int> SortAllocnoOrder(const GlobalAllocModel& m);

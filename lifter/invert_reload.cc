@@ -5927,8 +5927,14 @@ void FoldO0DummyOutputSelfReuseReloads(const MipsReloadFrameLayout& layout,
           clob.children[0].mode != RtlMachineMode::kSi) {
         continue;
       }
+      // Mirrors `config/mips/mips.md:407-412` (`adddi3_internal_1` `"0,d"`):
+      // require `op2` to be a register so sibling `adddi3_internal_2`
+      // (`config/mips/mips.md:482-486`, `small_int` `op2`, no `"0"` matching
+      // constraint) is rejected.
       const RtlExpr& op2 = main_set.children[1].children[1];
-      if (op2.ContainsReg(p_out) || clob.children[0].ContainsReg(p_out)) {
+      const bool op2_is_reg = op2.IsReg() || (op2.op == RtlOp::kSubreg && !op2.children.empty() &&
+                                              op2.children[0].IsReg());
+      if (!op2_is_reg || op2.ContainsReg(p_out) || clob.children[0].ContainsReg(p_out)) {
         continue;
       }
       const int clob_hr = EffectiveHardReg(clob.children[0].RegNo(), reg_renumber);

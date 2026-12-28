@@ -1415,5 +1415,47 @@ TEST(MipsRegAllocCommonTest, TryReconstructAlteredGprSubregAcrossCfgBlocksPositi
   }
 }
 
+TEST(MipsRegAllocCommonTest, VisitSetPreferenceEdgesPositiveAndNegative) {
+  // Mirrors `rtlanal.c:1035-1072` (`note_stores`), `global.c:1317-1349,
+  // 1535-1570` (`mark_reg_store` / `set_preference`), and `rtl.def:530, 553`:
+  // visits distinct pseudo-to-pseudo pairs across `SET` and `PARALLEL`,
+  // stepping into `XEXP(src, 0)` whenever `FirstFormatCharIsExpr(src->op)`
+  // (including `MEM`), while rejecting nested `MEM(PLUS)`, hard regs,
+  // self-sets, `CLOBBER`, `MEM` dests, and `UNSPEC` (`FirstFormatCharIsExpr ==
+  // false`).
+  auto collect = [](const std::string& rtl) {
+    std::vector<std::pair<int, int>> edges;
+    const RtlPatternAndNotes pn = MustParsePatternAndNotes(rtl);
+    VisitSetPreferenceEdges(pn.pattern,
+                            [&](int dst_p, int src_p) { edges.emplace_back(dst_p, src_p); });
+    return edges;
+  };
+
+  // Positives: direct copy, binary `XEXP(src, 0)`, direct `MEM(REG)` (`rtl.def:553`),
+  // `SUBREG` on `src` and inside `XEXP(src, 0)`, `STRICT_LOW_PART` dest, and `PARALLEL`.
+  EXPECT_EQ(collect("(set (reg:SI 75) (reg:SI 72))"), (std::vector<std::pair<int, int>>{{75, 72}}));
+  EXPECT_EQ(collect("(set (reg:SI 75) (plus:SI (reg:SI 72) (const_int 1)))"),
+            (std::vector<std::pair<int, int>>{{75, 72}}));
+  EXPECT_EQ(collect("(set (reg:SI 75) (mem:SI (reg:SI 72)))"),
+            (std::vector<std::pair<int, int>>{{75, 72}}));
+  EXPECT_EQ(collect("(set (reg:SI 75) (subreg:SI (reg:DI 72) 1))"),
+            (std::vector<std::pair<int, int>>{{75, 72}}));
+  EXPECT_EQ(collect("(set (reg:SI 75) (plus:SI (subreg:SI (reg:DI 72) 1) (const_int 1)))"),
+            (std::vector<std::pair<int, int>>{{75, 72}}));
+  EXPECT_EQ(collect("(set (strict_low_part (subreg:HI (reg:SI 75) 0)) (reg:HI 72))"),
+            (std::vector<std::pair<int, int>>{{75, 72}}));
+  EXPECT_EQ(collect("(parallel[ (set (reg:SI 75) (mem:SI (reg:SI 72))) (clobber (reg:SI 76)) ] )"),
+            (std::vector<std::pair<int, int>>{{75, 72}}));
+
+  // Negatives: `MEM(PLUS)` (two levels deep), self-set, hard reg, `UNSPEC`,
+  // `MEM` dest, and `CLOBBER`-only.
+  EXPECT_TRUE(collect("(set (reg:SI 75) (mem:SI (plus:SI (reg:SI 72) (const_int 4))))").empty());
+  EXPECT_TRUE(collect("(set (reg:SI 75) (reg:SI 75))").empty());
+  EXPECT_TRUE(collect("(set (reg:SI 75) (reg:SI 4 a0))").empty());
+  EXPECT_TRUE(collect("(set (reg:SI 75) (unspec:SI [(reg:SI 72)] 0))").empty());
+  EXPECT_TRUE(collect("(set (mem:SI (reg:SI 75)) (reg:SI 72))").empty());
+  EXPECT_TRUE(collect("(clobber (reg:SI 75))").empty());
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

@@ -13216,7 +13216,7 @@ TEST_F(InvertReloadTest, FoldO0DummyOutputSelfReuseReloadsPositiveAndNegative) {
   // preceding insn does not clobber `c`'s hard reg, and refuse when the
   // preceding insn is a `CALL_INSN` clobbering call-used `c`.
   const CompilationProfile o0_mips1{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
-  auto run_case = [&](bool prev_is_call) {
+  auto run_case = [&](bool prev_is_call, bool op2_is_const_int = false) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
     cfg.sideband.frame_pointer_needed = true;
@@ -13239,9 +13239,15 @@ TEST_F(InvertReloadTest, FoldO0DummyOutputSelfReuseReloadsPositiveAndNegative) {
       b0.AddPatternOnly("(set (reg:SI 77) (const_int 7))");
     }
     b0.AddPatternOnly("(set (reg:DI 74) (reg:DI 73))");
-    b0.AddPatternOnly(
-        "(parallel[ (set (reg:DI 74) (plus:DI (reg:DI 74) (reg:DI 75))) "
-        "(clobber (reg:SI 76)) ] )");
+    if (op2_is_const_int) {
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:DI 74) (plus:DI (reg:DI 74) (const_int 1))) "
+          "(clobber (reg:SI 76)) ] )");
+    } else {
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:DI 74) (plus:DI (reg:DI 74) (reg:DI 75))) "
+          "(clobber (reg:SI 76)) ] )");
+    }
     b0.AddPatternOnly("(set (mem:DI (symbol_ref:SI (\"out_di\"))) (reg:DI 74))");
     b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
     b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
@@ -13269,11 +13275,20 @@ TEST_F(InvertReloadTest, FoldO0DummyOutputSelfReuseReloadsPositiveAndNegative) {
   ASSERT_TRUE(pos.ok()) << pos.status();
   EXPECT_EQ(find_adddi_op1(*pos), 73) << pos->FormatSummary();
 
-  // Negative: preceding insn is a `CALL_INSN` clobbering call-used `$2 v0`, so
-  // `FoldO0DummyOutputSelfReuseReloads` skips folding and keeps operand 1 as `r74`.
+  // Negative 1: preceding insn is a `CALL_INSN` clobbering call-used `$2 v0`,
+  // so `FoldO0DummyOutputSelfReuseReloads` skips folding and keeps operand 1 as
+  // `r74`.
   const auto neg = run_case(/*prev_is_call=*/true);
   ASSERT_TRUE(neg.ok()) << neg.status();
   EXPECT_EQ(find_adddi_op1(*neg), 74) << neg->FormatSummary();
+
+  // Negative 2: `op2` is `(const_int 1)` (`adddi3_internal_2`,
+  // `config/mips/mips.md:482-486`, which has NO `"0"` matching constraint on
+  // operand 1), so `FoldO0DummyOutputSelfReuseReloads` must NOT fold `r73` into
+  // operand 1.
+  const auto neg_const_op2 = run_case(/*prev_is_call=*/false, /*op2_is_const_int=*/true);
+  ASSERT_TRUE(neg_const_op2.ok()) << neg_const_op2.status();
+  EXPECT_EQ(find_adddi_op1(*neg_const_op2), 74) << neg_const_op2->FormatSummary();
 }
 
 TEST_F(InvertReloadTest, MatchRegEquivSkipsReconstructedSpillSlotPseudoPositiveAndNegative) {

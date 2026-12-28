@@ -1998,6 +1998,40 @@ std::pair<int, int> SimulateGlobalAllocScoreOnly(const GlobalAllocModel& m,
   return SimulateGlobalAllocCore(m, order, simulate_reload_spills, scratch);
 }
 
+bool HasSurvivingLocalPreference(const GlobalAllocModel& m, int allocno, int p_loc, int hr_loc) {
+  if (allocno < 0 || allocno >= m.max_allocno || hr_loc < 0 || hr_loc >= kFirstPseudoRegister) {
+    return false;
+  }
+  const RegModeInfo loc_mode = (p_loc >= 0 && p_loc < static_cast<int>(m.pseudo_modes.size()))
+                                   ? m.pseudo_modes[p_loc]
+                                   : RegModeInfo{};
+  const int loc_span = std::max(1, HardRegnoNregs(hr_loc, loc_mode, m.mips_cfg));
+  const int glob_span = std::max(1, m.allocno_size[allocno]);
+  const int lo = std::max(0, hr_loc - (glob_span - 1));
+  const int hi = std::min(kFirstPseudoRegister, hr_loc + loc_span);
+  HardRegSet prefs;
+  HardRegSet full_prefs;
+  if (m.pruned_prefs_ready && static_cast<size_t>(allocno) < m.pruned_hard_reg_preferences.size() &&
+      static_cast<size_t>(allocno) < m.pruned_hard_reg_full_preferences.size()) {
+    prefs = m.pruned_hard_reg_preferences[allocno];
+    full_prefs = m.pruned_hard_reg_full_preferences[allocno];
+  } else {
+    HardRegSet prune_mask = m.base_hard_reg_conflicts[allocno];
+    prune_mask.Ior(m.allocno_calls_crossed[allocno] == 0 ? m.fixed_regs : m.call_used_regs);
+    prune_mask.IorCompl(RegClassContents(m.pref_class[allocno]));
+    prefs = m.base_hard_reg_preferences[allocno];
+    prefs.AndCompl(prune_mask);
+    full_prefs = m.base_hard_reg_full_preferences[allocno];
+    full_prefs.AndCompl(prune_mask);
+  }
+  for (int r = lo; r < hi; ++r) {
+    if (prefs.TestBit(r) || full_prefs.TestBit(r)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::vector<int> SortAllocnoOrder(const GlobalAllocModel& m) {
   std::vector<int> order(m.max_allocno);
   for (int i = 0; i < m.max_allocno; ++i) {

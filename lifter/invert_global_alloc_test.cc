@@ -6808,12 +6808,41 @@ TEST_F(InvertGlobalAllocTest, CoalesceO0DisjointSameHardRegPseudosPositiveAndNeg
   EXPECT_TRUE(mentions_pseudo(*pos, 72)) << pos->FormatSummary();
   EXPECT_FALSE(mentions_pseudo(*pos, 74)) << pos->FormatSummary();
 
-  // Negative: `CALL_INSN` inside the gap clobbers call-used `$2 v0`, so
+  // Negative 1: `CALL_INSN` inside the gap clobbers call-used `$2 v0`, so
   // `gap_clear` is false and `r72` and `r74` remain distinct pseudos.
   const auto neg = run_case(/*call_in_gap=*/true);
   ASSERT_TRUE(neg.ok()) << neg.status();
   EXPECT_TRUE(mentions_pseudo(*neg, 72)) << neg->FormatSummary();
   EXPECT_TRUE(mentions_pseudo(*neg, 74)) << neg->FormatSummary();
+
+  // Negative 2 (cardinality-only drop rejection): both `r72` and `r74` target
+  // `$3 v1` while `$2 v0` is free across both and the gap. Merging `r74 -> r72`
+  // would collapse 2 mismatches into 1 still-mismatching `r72` (`$2 != $3`), so
+  // `CoalesceO0DisjointSameHardRegPseudos` must refuse the merge.
+  {
+    RtlControlFlowGraph card_cfg;
+    card_cfg.pass = RtlPassKind::kGreg;
+    card_cfg.sideband.frame_pointer_needed = true;
+    card_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 30, 31};
+    card_cfg.sideband.reg_renumber = {{72, 3}, {74, 3}};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"c_72\"))) (reg:SI 72))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"c_pad\"))) (const_int 0))");
+    b0.AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"c_74\"))) (reg:SI 74))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    card_cfg.rpo_blocks.push_back(std::move(b0));
+
+    const auto neg_card = InvertGlobalAlloc(card_cfg, o0_prof);
+    ASSERT_TRUE(neg_card.ok()) << neg_card.status();
+    EXPECT_TRUE(mentions_pseudo(*neg_card, 72)) << neg_card->FormatSummary();
+    EXPECT_TRUE(mentions_pseudo(*neg_card, 74)) << neg_card->FormatSummary();
+  }
 }
 
 TEST_F(InvertGlobalAllocTest, ErasePreferencePoisoningMultiSourceGroupPositiveAndNegative) {
@@ -6890,6 +6919,114 @@ TEST_F(InvertGlobalAllocTest, ErasePreferencePoisoningMultiSourceGroupPositiveAn
   EXPECT_TRUE(neg->sideband.reg_renumber.contains(73)) << neg->FormatSummary();
 }
 
+TEST_F(InvertGlobalAllocTest, ErasePreferencePoisoningAllFeedersPairedPositiveAndNegative) {
+  // Mirrors `global.c:781-824, 1005-1071, 1573-1618` (`expand_preferences` /
+  // `find_reg` / `set_preference`): global `r75` (`target_hr = $2 v0`) has BOTH
+  // a poisoning copy feeder (`r72` on `$3 v1` in B1, setting
+  // `copy_pref[r75] |= {$3}`) AND a same-target non-copy feeder (`r73` on
+  // `$2 v0` in B2, setting `pref[r75] |= {$2}`). Lower-priority global `r78`
+  // (`target_hr = $2 v0`, `copy_pref[r78] = {$2}`) overlaps `r72` in B1 (putting
+  // `$2` in `regs_someone_prefers[r72]`) but dies before `r75` is born:
+  // - Initial: `copy_pref[r75] = {$3}` beats `pref[r75] = {$2}` (`r75 -> $3`,
+  //   1 mismatch; `r78` does not conflict with `r75`, so no global order fixes
+  //   `r75`).
+  // - Erasing `r72` alone leaves `r73` seeding `pref[r75] |= {$2}`, which
+  //   `expand_preferences` propagates onto `r72`, making `r72` override
+  //   `regs_someone_prefers` and steal `$2` from `r78` (`1 -> 2` mismatches,
+  //   rejected).
+  // - Atomic paired all-feeders erasure (`allocnos_with_poisoning_feeder` +
+  //   `allocnos_with_same_target_feeder`) erases `{r72, r73}` together: `r72`
+  //   now avoids `regs_someone_prefers = {$2}` and takes `$3`, while `r78`,
+  //   `r75`, and `r73` all take `$2` (`1 -> 0` mismatches).
+  // Negative: without poisoning feeder `r72` (`candidates_by_group.empty()`),
+  // same-target local `r73` stays locally allocated.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  auto run_case = [&](bool include_poisoning_feeder) {
+    RtlControlFlowGraph greg_cfg;
+    greg_cfg.pass = RtlPassKind::kGreg;
+    greg_cfg.sideband.basic_block_live_at_start[0] = {2, 4, 29, 31};
+    greg_cfg.sideband.basic_block_live_at_start[1] = {4, 29, 31, 78};
+    greg_cfg.sideband.basic_block_live_at_start[2] = {4, 29, 31, 75};
+    greg_cfg.sideband.reg_renumber = {
+        {73, 2},
+        {75, 2},
+        {78, 2},
+    };
+    if (include_poisoning_feeder) {
+      greg_cfg.sideband.reg_renumber[72] = 3;
+    }
+
+    // B0: defines global `r78` (`$2 v0`) via copy from hard `$2 v0`
+    // (`copy_pref[r78] = {$2}`) with padded live length so `r78` has lower
+    // priority than single-block `r72`.
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 78) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"pad0\"))) (const_int 0))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"pad1\"))) (const_int 1))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"pad2\"))) (const_int 2))");
+    b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"pad3\"))) (const_int 3))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    // B1: when `include_poisoning_feeder` is true, high-density local `r72`
+    // (`$3 v1`) overlaps `r78` (which dies before `r75` is born) and dies in a
+    // copy `(set r75 r72) (REG_DEAD r72)`.
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    if (include_poisoning_feeder) {
+      b1.AddPatternOnly("(set (reg:SI 72) (mem:SI (symbol_ref:SI (\"p_init\"))))");
+      b1.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"p_use1\"))) (reg:SI 72))");
+      b1.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"p_use2\"))) (reg:SI 72))");
+      b1.AddPatternOnly(
+          "(set (mem:SI (symbol_ref:SI (\"g78_sink\"))) (reg:SI 78)) "
+          "(expr_list:REG_DEAD (reg:SI 78) (nil))");
+      b1.AddPatternOnly("(set (reg:SI 75) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))");
+    } else {
+      b1.AddPatternOnly(
+          "(set (mem:SI (symbol_ref:SI (\"g78_sink\"))) (reg:SI 78)) "
+          "(expr_list:REG_DEAD (reg:SI 78) (nil))");
+      b1.AddPatternOnly("(set (reg:SI 75) (mem:SI (symbol_ref:SI (\"p_init\"))))");
+    }
+    b1.SyncRtlInsnsFromInstructions();
+
+    // B2: global `r75` (`$2 v0`) dies defining same-target local `r73`
+    // (`$2 v0`), seeding non-copy `pref[r75] |= {$2}`.
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly(
+        "(set (reg:SI 73) (plus:SI (reg:SI 75) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 75) (nil))");
+    b2.AddPatternOnly(
+        "(set (mem:SI (symbol_ref:SI (\"r73_sink\"))) (reg:SI 73)) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    greg_cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return InvertGlobalAlloc(greg_cfg, o2_prof);
+  };
+
+  // Positive: atomic all-feeders erasure hands both `{r72, r73}` to
+  // `global_alloc` (`!reg_renumber.contains(72)` && `!reg_renumber.contains(73)`).
+  const auto pos = run_case(/*include_poisoning_feeder=*/true);
+  ASSERT_TRUE(pos.ok()) << pos.status();
+  EXPECT_FALSE(pos->sideband.reg_renumber.contains(72)) << pos->FormatSummary();
+  EXPECT_FALSE(pos->sideband.reg_renumber.contains(73)) << pos->FormatSummary();
+
+  // Negative: without poisoning feeder `r72` (`candidates_by_group.empty()`),
+  // same-target local `r73` remains locally allocated.
+  const auto neg = run_case(/*include_poisoning_feeder=*/false);
+  ASSERT_TRUE(neg.ok()) << neg.status();
+  EXPECT_TRUE(neg->sideband.reg_renumber.contains(73)) << neg->FormatSummary();
+}
+
 TEST_F(InvertGlobalAllocTest, Sched1StaleCallsCrossedPreservedAcrossPartitionSearchPositiveAndNeg) {
   // Mirrors `sched.c:4949-4964`: when `RestoreSched1StaleCallsCrossed` restores
   // a stale pre-`sched1` `reg_n_calls_crossed >= 1` on a multi-block
@@ -6906,7 +7043,6 @@ TEST_F(InvertGlobalAllocTest, Sched1StaleCallsCrossedPreservedAcrossPartitionSea
     RtlControlFlowGraph greg_cfg;
     greg_cfg.pass = RtlPassKind::kGreg;
     greg_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31, 44};
-    greg_cfg.sideband.basic_block_live_at_start[1] = {4, 5, 29, 31, 44, 72, 75, 76};
     // FPR: `r72` (`$f20 = 52`, callee-saved, multi-block B0..B1; non-mem dying
     // ALU consumer sits before the call in B1 after `sched1`).
     // GPR: local `r73` (`$3 v1`, shielded by local `r74` on `$2 v0`) feeds

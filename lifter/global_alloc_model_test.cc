@@ -1248,5 +1248,98 @@ TEST(GlobalAllocModelUnitTest,
   EXPECT_TRUE(m.bad_spill_regs.TestBit(4));
 }
 
+TEST(GlobalAllocModelUnitTest, HasSurvivingLocalPreferencePositiveAndNegative) {
+  // Mirrors `global.c:834-863` (`prune_preferences`) and `global.c:1545-1618`
+  // (`set_preference`): `(set (reg local) (mem (reg global)))` records a raw
+  // preference bit on `global`, which survives `prune_preferences` when
+  // `global` dies at the load (positive), is pruned when `global` remains live
+  // past the load and conflicts with `local`'s hard register (negative 1), and
+  // is pruned when `global` crosses a call and `local` holds a call-used hard
+  // register (negative 2).
+  const CompilationProfile profile{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(profile));
+
+  auto build_model = [&](bool keep_base_live, bool cross_call, int local_hr) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 73) (reg:SI 4 a0))",
+    };
+    if (cross_call) {
+      cfg.rpo_blocks[0].instructions.push_back(
+          "(call (mem:QI (symbol_ref:SI \"ext_fn\")) (const_int 16))");
+    }
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].instructions = {
+        keep_base_live
+            ? "(set (reg:SI 72) (mem:SI (reg:SI 73)))"
+            : "(set (reg:SI 72) (mem:SI (reg:SI 73))) (expr_list:REG_DEAD (reg:SI 73) (nil))",
+        "(set (reg/i:SI 2 v0) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
+    };
+    if (keep_base_live) {
+      cfg.rpo_blocks[1].instructions.push_back(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg/i:SI 2 v0) (reg:SI 73))) "
+          "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    }
+    cfg.rpo_blocks[1].instructions.push_back("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+    cfg.sideband.max_regno = 74;
+    cfg.sideband.reg_renumber[72] = local_hr;
+    cfg.sideband.reg_n_refs[72] = 2;
+    cfg.sideband.reg_n_refs[73] = keep_base_live ? 3 : 2;
+    cfg.sideband.reg_live_length[72] = 1;
+    cfg.sideband.reg_live_length[73] = 4;
+    cfg.sideband.reg_n_calls_crossed[73] = cross_call ? 1 : 0;
+    cfg.sideband.basic_block_live_at_start[1] = {73};
+
+    const MipsCfgRegAllocSummary sum = AnalyzeCfgForMipsRegAlloc(cfg, cfg, mips_cfg);
+    const RtlControlFlowGraph empty_greg;
+    return BuildGlobalAllocModel(cfg, cfg, empty_greg, mips_cfg, sum.pseudo_summaries,
+                                 sum.pseudo_modes, sum.float_pseudo_reg_classes,
+                                 sum.scratch_hard_regs);
+  };
+
+  // Positive: dead base pointer in `(set local (mem global))` has no conflict
+  // with `local` (`$16`), so bit 16 survives `prune_preferences`.
+  {
+    const GlobalAllocModel m = build_model(/*keep_base_live=*/false, /*cross_call=*/false, 16);
+    const int a73 = m.reg_allocno[73];
+    ASSERT_GE(a73, 0);
+    EXPECT_TRUE(m.base_hard_reg_preferences[a73].TestBit(16));
+    EXPECT_FALSE(m.base_hard_reg_conflicts[a73].TestBit(16));
+    EXPECT_TRUE(HasSurvivingLocalPreference(m, a73, 72, 16));
+  }
+
+  // Negative 1: live base pointer in `(set local (mem global))` conflicts with
+  // `local` (`$16`), so `prune_preferences` clears bit 16 despite raw
+  // `set_preference` setting it.
+  {
+    const GlobalAllocModel m = build_model(/*keep_base_live=*/true, /*cross_call=*/false, 16);
+    const int a73 = m.reg_allocno[73];
+    ASSERT_GE(a73, 0);
+    EXPECT_TRUE(m.base_hard_reg_preferences[a73].TestBit(16));
+    EXPECT_TRUE(m.base_hard_reg_conflicts[a73].TestBit(16));
+    EXPECT_FALSE(HasSurvivingLocalPreference(m, a73, 72, 16));
+  }
+
+  // Negative 2: global `r73` crosses a call and `local` holds call-used `$3`,
+  // so `prune_preferences` clears bit 3 even without a hard-reg conflict.
+  {
+    const GlobalAllocModel m = build_model(/*keep_base_live=*/false, /*cross_call=*/true, 3);
+    const int a73 = m.reg_allocno[73];
+    ASSERT_GE(a73, 0);
+    EXPECT_TRUE(m.base_hard_reg_preferences[a73].TestBit(3));
+    EXPECT_FALSE(m.base_hard_reg_conflicts[a73].TestBit(3));
+    EXPECT_FALSE(HasSurvivingLocalPreference(m, a73, 72, 3));
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

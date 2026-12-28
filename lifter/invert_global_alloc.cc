@@ -3289,7 +3289,11 @@ absl::Status ValidateInvertGlobalAllocInput(const RtlControlFlowGraph& greg_cfg,
 // `stupid_mark_refs` `412-558`) on `cfg` and returns the number of referenced
 // pseudos whose simulated hard-register assignment differs from
 // `cfg.sideband.reg_renumber` (`-1` when absent/spilled).
-int CountStupidAllocMismatches(const RtlControlFlowGraph& cfg, const MipsTargetConfig& mips_cfg) {
+int CountStupidAllocMismatches(const RtlControlFlowGraph& cfg, const MipsTargetConfig& mips_cfg,
+                               absl::btree_map<int, int>* sim_hr_out = nullptr) {
+  if (sim_hr_out != nullptr) {
+    sim_hr_out->clear();
+  }
   struct FlatStupidInsn {
     int suid = 0;
     RtlPatternAndNotes pn;
@@ -3515,7 +3519,7 @@ int CountStupidAllocMismatches(const RtlControlFlowGraph& cfg, const MipsTargetC
       }
     }
   }
-  if (pseudos.size() < 2) {
+  if (pseudos.empty()) {
     return 0;
   }
 
@@ -3612,6 +3616,9 @@ int CountStupidAllocMismatches(const RtlControlFlowGraph& cfg, const MipsTargetC
     if (got < 0 && alt_cls != MipsRegClass::kNoRegs) {
       got = stupid_find_reg(alt_cls, info);
     }
+    if (sim_hr_out != nullptr) {
+      (*sim_hr_out)[p] = got;
+    }
     if (got != target_hr) {
       ++mismatches;
     }
@@ -3655,10 +3662,28 @@ void ApplyPseudoRegnoRemap(const absl::btree_map<int, int>& remap,
   }
 
   auto remap_int_map = [&](auto* m) {
+    std::vector<int> keys;
+    keys.reserve(m->size());
+    for (const auto& [k, _] : *m) {
+      keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
     std::decay_t<decltype(*m)> next;
-    for (const auto& [k, v] : *m) {
+    next.reserve(keys.size());
+    // Preserve unremapped / self-mapped target entries (e.g. `keep` in a
+    // many-to-one `drop -> keep` merge) before remapped sources so hash
+    // iteration order never clobbers `keep`'s own sideband entry.
+    for (int k : keys) {
       const auto it = remap.find(k);
-      next[(it != remap.end()) ? it->second : k] = v;
+      if (it == remap.end() || it->second == k) {
+        next.emplace(k, m->at(k));
+      }
+    }
+    for (int k : keys) {
+      const auto it = remap.find(k);
+      if (it != remap.end() && it->second != k) {
+        next.try_emplace(it->second, m->at(k));
+      }
     }
     *m = std::move(next);
   };
@@ -3941,7 +3966,8 @@ bool CoalesceO0DisjointSameHardRegPseudos(const MipsTargetConfig& mips_cfg,
   if (cfg == nullptr || cfg->rpo_blocks.empty()) {
     return false;
   }
-  int cur_mismatches = CountStupidAllocMismatches(*cfg, mips_cfg);
+  absl::btree_map<int, int> cur_sim_hr;
+  int cur_mismatches = CountStupidAllocMismatches(*cfg, mips_cfg, &cur_sim_hr);
   if (cur_mismatches <= 0) {
     return false;
   }
@@ -3986,9 +4012,7 @@ bool CoalesceO0DisjointSameHardRegPseudos(const MipsTargetConfig& mips_cfg,
       RegModeInfo mode;
       bool has_shape = false;
       bool uniform_shape = true;
-      bool volatil = false;
-      bool in_struct = false;
-      bool unchanging = false;
+      RtlFlags flags;
       bool has_reg_equiv = false;
       bool has_non_clobber = false;
     };
@@ -4035,12 +4059,9 @@ bool CoalesceO0DisjointSameHardRegPseudos(const MipsTargetConfig& mips_cfg,
               if (!sp.has_shape) {
                 sp.has_shape = true;
                 sp.mode = RegModeInfo{e.mode, e.raw_mode};
-                sp.volatil = e.flags.volatil;
-                sp.in_struct = e.flags.in_struct;
-                sp.unchanging = e.flags.unchanging;
+                sp.flags = e.flags;
               } else if (sp.mode.mode != e.mode || sp.mode.raw_mode != e.raw_mode ||
-                         sp.volatil != e.flags.volatil || sp.in_struct != e.flags.in_struct ||
-                         sp.unchanging != e.flags.unchanging) {
+                         sp.flags != e.flags) {
                 sp.uniform_shape = false;
               }
             }
@@ -4061,7 +4082,7 @@ bool CoalesceO0DisjointSameHardRegPseudos(const MipsTargetConfig& mips_cfg,
       }
     }
 
-    using GroupKey = std::tuple<int, RtlMachineMode, std::string, bool, bool, bool>;
+    using GroupKey = std::tuple<int, RtlMachineMode, std::string, bool, bool, bool, bool, bool>;
     absl::btree_map<GroupKey, std::vector<int>> groups;
     std::array<std::vector<std::tuple<int, int, int>>, kFirstPseudoRegister> pseudo_word_spans{};
     for (auto& [p, sp] : pseudo_spans) {
@@ -4079,8 +4100,8 @@ bool CoalesceO0DisjointSameHardRegPseudos(const MipsTargetConfig& mips_cfg,
           spill_slot_pseudos.contains(p)) {
         continue;
       }
-      groups[GroupKey{sp.hr, sp.mode.mode, sp.mode.raw_mode, sp.volatil, sp.in_struct,
-                      sp.unchanging}]
+      groups[GroupKey{sp.hr, sp.mode.mode, sp.mode.raw_mode, sp.flags.in_struct, sp.flags.volatil,
+                      sp.flags.unchanging, sp.flags.integrated, sp.flags.frame_related}]
           .push_back(p);
     }
 
@@ -4142,10 +4163,25 @@ bool CoalesceO0DisjointSameHardRegPseudos(const MipsTargetConfig& mips_cfg,
           const int drop = std::max(p1, p2);
           absl::btree_map<int, int> remap{{drop, keep}};
           ApplyPseudoRegnoRemap(remap, &cand_parsed, &cand_ep, &cand);
-          const int cand_mismatches = CountStupidAllocMismatches(cand, mips_cfg);
-          if (cand_mismatches < cur_mismatches) {
+          absl::btree_map<int, int> cand_sim_hr;
+          const int cand_mismatches = CountStupidAllocMismatches(cand, mips_cfg, &cand_sim_hr);
+          const auto p1_it = cur_sim_hr.find(p1);
+          const auto p2_it = cur_sim_hr.find(p2);
+          const auto keep_it = cand_sim_hr.find(keep);
+          const bool p1_mismatched = (p1_it == cur_sim_hr.end() || p1_it->second != s1.hr);
+          const bool p2_mismatched = (p2_it == cur_sim_hr.end() || p2_it->second != s2.hr);
+          const bool keep_mismatched = (keep_it == cand_sim_hr.end() || keep_it->second != s1.hr);
+          // Reject cardinality-only mismatch drops where collapsing two
+          // mismatching pseudos into one still-mismatching `keep` lowers the
+          // count by 1 without fixing `keep` or strictly reducing non-collapsed
+          // mismatches.
+          const bool genuine_drop = cand_mismatches < cur_mismatches &&
+                                    (!p1_mismatched || !p2_mismatched || !keep_mismatched ||
+                                     cand_mismatches < cur_mismatches - 1);
+          if (genuine_drop) {
             *cfg = std::move(cand);
             cur_mismatches = cand_mismatches;
+            cur_sim_hr = std::move(cand_sim_hr);
             changed_any = true;
             improved_this_iter = true;
           }
@@ -6017,18 +6053,21 @@ bool BumpInvertedLocalReloadRegs(const ReloadOrderContext& rctx,
 // back to `orig_reg_n_refs` (scaling `reg_live_length` proportionally to
 // preserve `allocno_compare` priority) and commit iff `SimulateGlobalAlloc`
 // does not regress and `has_spill_inversion` clears.
-template <typename HasSpillInversionFn>
-bool TryLowerBumpedSpilledHardRegOwners(const ReloadOrderContext& rctx,
-                                        const absl::flat_hash_map<int, int>& orig_reg_n_refs,
-                                        const HardRegSet& spilled_hrs, const HardRegSet& call_used,
-                                        const absl::btree_set<int>& equiv_doubled,
-                                        bool allow_cfg_live_len_scale,
-                                        const HasSpillInversionFn& has_spill_inversion,
-                                        RtlControlFlowGraph* dst_out) {
+template <typename HasSpillInversionFn, typename PreservesLocalBlockAllocsFn>
+bool TryLowerBumpedSpilledHardRegOwners(
+    const ReloadOrderContext& rctx, const absl::flat_hash_map<int, int>& orig_reg_n_refs,
+    const HardRegSet& spilled_hrs, const HardRegSet& call_used,
+    const absl::btree_set<int>& equiv_doubled, bool allow_cfg_live_len_scale,
+    const HasSpillInversionFn& has_spill_inversion,
+    const PreservesLocalBlockAllocsFn& preserves_all_local_block_allocs,
+    RtlControlFlowGraph* dst_out) {
   const auto saved_refs = dst_out->sideband.reg_n_refs;
   const auto saved_lens = dst_out->sideband.reg_live_length;
   bool lowered_any = false;
-  for (const auto& [p, p_hr] : rctx.base_greg_cfg.sideband.reg_renumber) {
+  std::vector<std::pair<int, int>> sorted_renumber(rctx.base_greg_cfg.sideband.reg_renumber.begin(),
+                                                   rctx.base_greg_cfg.sideband.reg_renumber.end());
+  std::sort(sorted_renumber.begin(), sorted_renumber.end());
+  for (const auto& [p, p_hr] : sorted_renumber) {
     if (p < kFirstPseudoRegister || p_hr < 0 || dst_out->sideband.reg_renumber.contains(p)) {
       continue;
     }
@@ -6074,6 +6113,11 @@ bool TryLowerBumpedSpilledHardRegOwners(const ReloadOrderContext& rctx,
   }
   if (!VerifyOrRollbackGlobalAllocRefs(rctx, dst_out, saved_refs, saved_lens,
                                        /*retry_reconcile=*/false)) {
+    return false;
+  }
+  if (!preserves_all_local_block_allocs()) {
+    dst_out->sideband.reg_n_refs = saved_refs;
+    dst_out->sideband.reg_live_length = saved_lens;
     return false;
   }
   const std::array<int, kFirstPseudoRegister> post_uses = ComputeHardRegUsesFromRefs(
@@ -6423,13 +6467,13 @@ void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
   if (!enforced) {
     enforced = try_enforce(/*allow_cfg_live_len_scale=*/true, /*retry_reconcile=*/true);
   }
-  if (!enforced &&
-      !TryLowerBumpedSpilledHardRegOwners(
-          rctx, orig_reg_n_refs, spilled_hrs, call_used, equiv_doubled,
-          /*allow_cfg_live_len_scale=*/!rctx.mips_cfg.runs_sched1, has_spill_inversion, dst_out)) {
+  if (!enforced && !TryLowerBumpedSpilledHardRegOwners(
+                       rctx, orig_reg_n_refs, spilled_hrs, call_used, equiv_doubled,
+                       /*allow_cfg_live_len_scale=*/!rctx.mips_cfg.runs_sched1, has_spill_inversion,
+                       preserves_all_local_block_allocs, dst_out)) {
     TryLowerBumpedSpilledHardRegOwners(rctx, orig_reg_n_refs, spilled_hrs, call_used, equiv_doubled,
                                        /*allow_cfg_live_len_scale=*/true, has_spill_inversion,
-                                       dst_out);
+                                       preserves_all_local_block_allocs, dst_out);
   }
 }
 
@@ -6715,17 +6759,6 @@ bool ErasePreferencePoisoningLocalPseudos(
     return false;
   }
 
-  auto extract_pseudo = [](const RtlExpr& e) -> int {
-    if (e.op == RtlOp::kReg && !e.IsArgPointerReg() && e.RegNo() >= kFirstPseudoRegister) {
-      return e.RegNo();
-    }
-    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
-        !e.children[0].IsArgPointerReg() && e.children[0].RegNo() >= kFirstPseudoRegister) {
-      return e.children[0].RegNo();
-    }
-    return -1;
-  };
-
   bool any_erased = false;
   for (int iter = 0; iter < 8 && HasAnyMismatch(cur_sim); ++iter) {
     absl::btree_set<int> candidates;
@@ -6735,20 +6768,7 @@ bool ErasePreferencePoisoningLocalPseudos(
     absl::btree_set<int> allocnos_with_same_target_feeder;
     ForEachParsedInsn(
         liveness_cfg, parsed_cache, /*use_live_insns=*/true, [&](const RtlPatternAndNotes& pn) {
-          auto check_set = [&](const RtlExpr& s_expr) {
-            if (s_expr.op != RtlOp::kSet || s_expr.children.size() != 2) {
-              return;
-            }
-            const int d_p = extract_pseudo(s_expr.children[0]);
-            const RtlExpr* src = &s_expr.children[1];
-            int s_p = extract_pseudo(*src);
-            if (s_p < 0 && !src->children.empty() && src->op != RtlOp::kMem &&
-                src->op != RtlOp::kCall) {
-              s_p = extract_pseudo(src->children[0]);
-            }
-            if (d_p < 0 || s_p < 0 || d_p == s_p) {
-              return;
-            }
+          VisitSetPreferenceEdges(pn.pattern, [&](int d_p, int s_p) {
             auto maybe_add = [&](int p_loc, int p_glob) {
               const auto lit = dst_out->sideband.reg_renumber.find(p_loc);
               if (lit == dst_out->sideband.reg_renumber.end() || lit->second < 0) {
@@ -6761,25 +6781,22 @@ bool ErasePreferencePoisoningLocalPseudos(
               if (a < 0 || cur_m.target_hr[a] < 0 || cur_sim.allocno_hr[a] == cur_m.target_hr[a]) {
                 return;
               }
-              all_feeders_by_allocno[a].insert(p_loc);
               if (cur_m.target_hr[a] != lit->second) {
+                if (!HasSurvivingLocalPreference(cur_m, a, p_loc, lit->second)) {
+                  return;
+                }
+                all_feeders_by_allocno[a].insert(p_loc);
                 candidates.insert(p_loc);
                 candidates_by_group[{a, lit->second}].insert(p_loc);
                 allocnos_with_poisoning_feeder.insert(a);
               } else {
+                all_feeders_by_allocno[a].insert(p_loc);
                 allocnos_with_same_target_feeder.insert(a);
               }
             };
             maybe_add(s_p, d_p);
             maybe_add(d_p, s_p);
-          };
-          if (pn.pattern.op == RtlOp::kSet) {
-            check_set(pn.pattern);
-          } else if (pn.pattern.op == RtlOp::kParallel) {
-            for (const RtlExpr& ch : pn.pattern.children) {
-              check_set(ch);
-            }
-          }
+          });
         });
     bool improved = false;
     auto try_erase_set = [&](const absl::btree_set<int>& group_pseudos) -> bool {
@@ -6824,7 +6841,7 @@ bool ErasePreferencePoisoningLocalPseudos(
     // resolve `a` (`SearchBestGlobalAllocOrder` still leaves `a` mismatching),
     // so clean `local_alloc` quantities are never evicted unnecessarily before
     // `ReconcileGlobalAllocPriorities`.
-    if (!improved && (!candidates_by_group.empty() || !allocnos_with_same_target_feeder.empty())) {
+    if (!improved && !candidates_by_group.empty()) {
       const SimResult best_order_sim =
           SearchBestGlobalAllocOrder(cur_m, SortAllocnoOrder(cur_m), cur_sim).best_sim;
       if (best_order_sim.primary_mismatches > 0) {
@@ -6958,58 +6975,13 @@ struct JointEvictorEntry {
 absl::btree_map<int, absl::btree_set<int>> BuildSetPreferencePartners(
     const RtlControlFlowGraph& liveness_cfg, const ParsedGlobalAllocCfg* parsed_cache) {
   absl::btree_map<int, absl::btree_set<int>> partners;
-  auto extract_pseudo = [](const RtlExpr& e) -> int {
-    if (e.op == RtlOp::kReg && !e.IsArgPointerReg() && e.RegNo() >= kFirstPseudoRegister) {
-      return e.RegNo();
-    }
-    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
-        !e.children[0].IsArgPointerReg() && e.children[0].RegNo() >= kFirstPseudoRegister) {
-      return e.children[0].RegNo();
-    }
-    return -1;
-  };
-  auto visit_set = [&](const RtlExpr& s_expr) {
-    if (s_expr.op != RtlOp::kSet || s_expr.children.size() != 2) {
-      return;
-    }
-    const RtlExpr* src = &s_expr.children[1];
-    if (FirstFormatCharIsExpr(src->op) && !src->children.empty()) {
-      src = &src->children[0];
-    }
-    const int s_p = extract_pseudo(*src);
-    const int d_p = extract_pseudo(s_expr.children[0]);
-    if (d_p >= kFirstPseudoRegister && s_p >= kFirstPseudoRegister && d_p != s_p) {
-      partners[s_p].insert(d_p);
-      partners[d_p].insert(s_p);
-    }
-  };
-  auto visit_pat = [&](const RtlExpr& pat) {
-    if (pat.op == RtlOp::kSet) {
-      visit_set(pat);
-    } else if (pat.op == RtlOp::kParallel) {
-      for (const RtlExpr& ch : pat.children) {
-        visit_set(ch);
-      }
-    }
-  };
-  if (parsed_cache != nullptr) {
-    for (const ParsedGlobalAllocCfg::BlockInsns& blk : parsed_cache->blocks) {
-      for (size_t i = 0; i < blk.live_insns.size(); ++i) {
-        if (blk.live_valid[i]) {
-          visit_pat(blk.live_insns[i].pattern);
-        }
-      }
-    }
-  } else {
-    for (const RtlBasicBlock& blk : liveness_cfg.rpo_blocks) {
-      for (const std::string& insn_s : blk.instructions) {
-        auto pn = ParsePatternAndNotes(insn_s);
-        if (pn.ok()) {
-          visit_pat(pn->pattern);
-        }
-      }
-    }
-  }
+  ForEachParsedInsn(liveness_cfg, parsed_cache, /*use_live_insns=*/true,
+                    [&](const RtlPatternAndNotes& pn) {
+                      VisitSetPreferenceEdges(pn.pattern, [&](int d_p, int s_p) {
+                        partners[s_p].insert(d_p);
+                        partners[d_p].insert(s_p);
+                      });
+                    });
   return partners;
 }
 

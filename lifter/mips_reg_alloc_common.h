@@ -370,6 +370,15 @@ void NoteStores(const RtlExpr& pat,
                 absl::FunctionRef<void(const RtlExpr& dest, const RtlExpr& setter)> fn);
 
 bool FirstFormatCharIsExpr(RtlOp op);
+// Mirrors `rtlanal.c:1035-1072` (`note_stores`), `global.c:1317-1349`
+// (`mark_reg_store`), `global.c:1535-1570` (`set_preference`), and
+// `rtl.def:530, 553`: visits every `(dest_pseudo, src_pseudo)` pair of
+// distinct non-argp pseudo-registers (`>= kFirstPseudoRegister`) coupled by
+// `set_preference` in `pat` (both `SET` and `PARALLEL` elements, unwrapping
+// `note_stores`/`SUBREG` destinations and stepping into `XEXP(src, 0)`
+// whenever `FirstFormatCharIsExpr(src->op)`, including `RtlOp::kMem`).
+void VisitSetPreferenceEdges(const RtlExpr& pat,
+                             absl::FunctionRef<void(int dest_pseudo, int src_pseudo)> fn);
 bool ExprRefersToRegRange(int regno, int endregno, const RtlExpr& expr,
                           const MipsTargetConfig& mips_cfg);
 // Mirrors `rtlanal.c:reg_overlap_mentioned_p`.

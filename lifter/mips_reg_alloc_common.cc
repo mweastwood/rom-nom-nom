@@ -1036,6 +1036,36 @@ bool FirstFormatCharIsExpr(RtlOp op) {
   }
 }
 
+void VisitSetPreferenceEdges(const RtlExpr& pat,
+                             absl::FunctionRef<void(int dest_pseudo, int src_pseudo)> fn) {
+  auto extract_pseudo = [](const RtlExpr& e) -> int {
+    if (e.IsPseudoReg()) {
+      return e.RegNo();
+    }
+    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].IsPseudoReg()) {
+      return e.children[0].RegNo();
+    }
+    return -1;
+  };
+  NoteStores(pat, [&](const RtlExpr& orig_dest, const RtlExpr& setter) {
+    if (setter.op != RtlOp::kSet || setter.children.size() < 2) {
+      return;
+    }
+    const int d_p = extract_pseudo(orig_dest);
+    if (d_p < kFirstPseudoRegister) {
+      return;
+    }
+    const RtlExpr* src = &setter.children[1];
+    if (FirstFormatCharIsExpr(src->op) && !src->children.empty()) {
+      src = &src->children[0];
+    }
+    const int s_p = extract_pseudo(*src);
+    if (s_p >= kFirstPseudoRegister && d_p != s_p) {
+      fn(d_p, s_p);
+    }
+  });
+}
+
 bool ExprRefersToRegRange(int regno, int endregno, const RtlExpr& expr,
                           const MipsTargetConfig& mips_cfg) {
   if (expr.op == RtlOp::kReg) {
