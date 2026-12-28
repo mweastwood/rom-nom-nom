@@ -3634,9 +3634,9 @@ TEST(PipelineSearchTest,
   // 1. Positive + Negative: when an EARLIER stage has a wide tail (`> 8` alts)
   //    and a deeper stage has only small choices (`<= 8` alts) plus guidance
   //    refinement, Pass 2 LDS (`has_wide_stage`) solves a cross-stage pair
-  //    `(Stage 2 alt = 5, Stage 3 cid=302 alt = 1)` within a tight backtrack
+  //    `(Stage 2 alt = 7, Stage 3 cid=302 alt = 1)` within a tight backtrack
   //    budget, whereas disabling the discrepancy probe starves inside Stage 3's
-  //    multi-choice + guidance subtree under `Stage 2 alt = 0..4`.
+  //    multi-choice + guidance subtree under `Stage 2 alt = 0..6`.
   {
     auto build_solver = []() {
       auto stage0 =

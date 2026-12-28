@@ -957,6 +957,26 @@ int FindMinProvenGprReloadSpillReg(const std::vector<std::vector<ParsedBlockInsn
   return *std::min_element(gpr_spills.begin(), gpr_spills.end());
 }
 
+// Mirrors `sched.c:1669-1681, 2026-2027` (`sched_analyze_insn` ->
+// `sched_analyze_1`) and `rtlanal.c:1035-1070` (`note_stores`): returns true
+// iff `pat` is a bare `(clobber <reg>)` (unwrapping `subreg`/`strict_low_part`),
+// which creates write dependencies solely on the clobbered register span rather
+// than acting as a global scheduling barrier (unlike `(clobber (mem ...))` or
+// `(clobber (scratch ...))`).
+bool IsStandaloneRegClobberPattern(const RtlExpr& pat) {
+  if (pat.op != RtlOp::kClobber || pat.children.size() != 1) {
+    return false;
+  }
+  const RtlExpr* dest = &pat.children[0];
+  while (dest->op == RtlOp::kSubreg || dest->op == RtlOp::kStrictLowPart) {
+    if (dest->children.empty()) {
+      return false;
+    }
+    dest = &dest->children[0];
+  }
+  return dest->IsReg();
+}
+
 // Builds an exact `n x n` GCC 2.7.2 `sched.c:1658-2273` (`sched_analyze`)
 // post-reload dependence matrix (`has_dep[a][b]` iff `a < b` and either `b`
 // directly depends on `a` in `sched_model::Analyze(..., Phase::kSched2)` or
@@ -980,8 +1000,7 @@ std::vector<std::vector<bool>> BuildSched2HazardMatrix(const std::vector<ParsedB
     // span (already captured in `g.log_links` via `sched_model::Analyze`),
     // not a global scheduling barrier. Non-register clobbers (e.g.,
     // `(clobber (mem ...))` or `(clobber (scratch ...))`) remain barriers.
-    const bool is_reg_clobber = allow_reg_clobber_bypass && op == RtlOp::kClobber &&
-                                pat.children.size() == 1 && pat.children[0].IsReg();
+    const bool is_reg_clobber = allow_reg_clobber_bypass && IsStandaloneRegClobberPattern(pat);
     return insn.has_side_effects || op == RtlOp::kCodeLabel || op == RtlOp::kBarrier ||
            op == RtlOp::kAddrVec || op == RtlOp::kAddrDiffVec || op == RtlOp::kNote ||
            op == RtlOp::kUse || (op == RtlOp::kClobber && !is_reg_clobber) ||
@@ -1726,9 +1745,13 @@ bool TrySinkRoundRobinGroupPast(size_t g1_start, size_t g1_end, size_t g2_start,
   auto check_and_extract_mem = [](const ParsedBlockInsn& insn, StackMemInterval* out,
                                   bool* has_mem) -> bool {
     const RtlExpr& pat = insn.parsed.pattern;
+    const RtlOp op = pat.op;
     const MemAndUnsafeScan scan = ScanMemAndUnsafeOps(pat);
     if (insn.has_side_effects || scan.has_unsafe_op || scan.mem_count > 1 ||
-        ContainsCallInExpr(pat) || IsJumpOrReturnExpr(pat)) {
+        op == RtlOp::kClobber || op == RtlOp::kUse || op == RtlOp::kCodeLabel ||
+        op == RtlOp::kBarrier || op == RtlOp::kNote || op == RtlOp::kSequence ||
+        op == RtlOp::kAddrVec || op == RtlOp::kAddrDiffVec || ContainsCallInExpr(pat) ||
+        IsJumpOrReturnExpr(pat)) {
       return false;
     }
     *has_mem = (scan.mem_count == 1);
@@ -2337,7 +2360,7 @@ bool TryApplyTwoRegRoundRobinGroupStep(
     const std::vector<RoundRobinReloadGroup>& groups, const std::vector<std::vector<bool>>& has_dep,
     const MatchInReloadFn& match_in_reload, const MatchOutReloadFn& match_out_reload,
     const TouchedSpillRegsFn& touched_spill_regs, const VerifyFn& verify_cand,
-    std::vector<ParsedBlockInsn>* insns_ptr) {
+    std::vector<ParsedBlockInsn>* insns_ptr, bool allow_reg_clobber_bypass = false) {
   auto& insns = *insns_ptr;
   using ReloadGroup = RoundRobinReloadGroup;
   const int r_lo = *spill_regs.begin();
@@ -2511,10 +2534,9 @@ bool TryApplyTwoRegRoundRobinGroupStep(
       // so hoisting `g2` ahead of `g1` does not trap `g2` inside `g1`'s
       // `REG_LIBCALL` multi-word block.
       size_t effective_g1_start = g1.start;
-      if (g1.start > body_start && !group_occupied[g1.start - 1]) {
+      if (allow_reg_clobber_bypass && g1.start > body_start && !group_occupied[g1.start - 1]) {
         const RtlExpr& prev_pat = insns[g1.start - 1].parsed.pattern;
-        if (prev_pat.op == RtlOp::kClobber && prev_pat.children.size() == 1 &&
-            prev_pat.children[0].IsReg()) {
+        if (IsStandaloneRegClobberPattern(prev_pat)) {
           for (size_t k = g1.start; k < g1.end; ++k) {
             if (!SetsAreDisjoint(insns[g1.start - 1].write_regs, insns[k].write_regs)) {
               effective_g1_start = g1.start - 1;
@@ -3174,7 +3196,7 @@ bool RestoreRoundRobinTwoRegSpillOrder(
         BuildSched2HazardMatrix(insns, facts_s2, mm, allow_reg_clobber_bypass);
     const bool applied = TryApplyTwoRegRoundRobinGroupStep(
         body_start, is_fp_bank, spill_regs, gp64, fp64, mm, groups, has_dep, match_in_reload,
-        match_out_reload, touched_spill_regs, verify_cand, &insns);
+        match_out_reload, touched_spill_regs, verify_cand, &insns, allow_reg_clobber_bypass);
     if (applied) {
       any_modified = true;
       continue;
@@ -16350,7 +16372,7 @@ void ApplyVerifiedRegClobberBypassRoundRobinForBlock(
       return;
     }
     const RtlExpr& pat = parsed->pattern;
-    if (pat.op == RtlOp::kClobber && pat.children.size() == 1 && pat.children[0].IsReg()) {
+    if (IsStandaloneRegClobberPattern(pat)) {
       has_reg_clobber = true;
     }
     std::optional<RtlInsn> orig_insn =
@@ -16381,14 +16403,14 @@ void ApplyVerifiedRegClobberBypassRoundRobinForBlock(
   }
 }
 
-void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
-                                   const RtlControlFlowGraph& scheduled_cfg,
-                                   const CompilationProfile& profile, bool gp64, bool fp64,
-                                   const absl::btree_set<size_t>* only_blocks = nullptr,
-                                   bool two_reg_spill_only = false,
-                                   const absl::btree_set<size_t>* restore_hoisted_blocks = nullptr,
-                                   const Stage3RoundRobinCache* rr_cache = nullptr,
-                                   RtlControlFlowGraph* out_clobber_barrier_cfg = nullptr) {
+void RunVerifiedRoundRobinPostPass(
+    RtlControlFlowGraph* out, const RtlControlFlowGraph& scheduled_cfg,
+    const CompilationProfile& profile, bool gp64, bool fp64,
+    const absl::btree_set<size_t>* only_blocks = nullptr, bool two_reg_spill_only = false,
+    const absl::btree_set<size_t>* restore_hoisted_blocks = nullptr,
+    const Stage3RoundRobinCache* rr_cache = nullptr,
+    RtlControlFlowGraph* out_clobber_barrier_cfg = nullptr,
+    const absl::btree_set<size_t>* skip_clobber_bypass_blocks = nullptr) {
   if (out_clobber_barrier_cfg != nullptr) {
     *out_clobber_barrier_cfg = *out;
   }
@@ -16824,9 +16846,11 @@ void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
     if (out_clobber_barrier_cfg != nullptr && b < out_clobber_barrier_cfg->rpo_blocks.size()) {
       out_clobber_barrier_cfg->rpo_blocks[b] = blk;
     }
-    ApplyVerifiedRegClobberBypassRoundRobinForBlock(
-        live_cfg, b, gp64, fp64, frame_slots.proven_reload_spill_offsets, cfg_proven_fp_spill_regs,
-        facts_s2, mm, build_and_verify_s2, &blk);
+    if (skip_clobber_bypass_blocks == nullptr || !skip_clobber_bypass_blocks->contains(b)) {
+      ApplyVerifiedRegClobberBypassRoundRobinForBlock(
+          live_cfg, b, gp64, fp64, frame_slots.proven_reload_spill_offsets,
+          cfg_proven_fp_spill_regs, facts_s2, mm, build_and_verify_s2, &blk);
+    }
   }
 }
 
@@ -17539,12 +17563,13 @@ void StripPrologueAndFinalizeEntryBlock(
 struct ReconciledSingleBlockKey {
   bool is_guided = false;
   bool skip_rr = false;
+  bool skip_clobber_bypass = false;
   std::vector<std::string> instructions;
   std::vector<std::pair<size_t, std::vector<std::string>>> call_fusage;
 
   bool operator<(const ReconciledSingleBlockKey& o) const {
-    return std::tie(is_guided, skip_rr, instructions, call_fusage) <
-           std::tie(o.is_guided, o.skip_rr, o.instructions, o.call_fusage);
+    return std::tie(is_guided, skip_rr, skip_clobber_bypass, instructions, call_fusage) <
+           std::tie(o.is_guided, o.skip_rr, o.skip_clobber_bypass, o.instructions, o.call_fusage);
   }
 };
 
@@ -17846,6 +17871,7 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
   absl::btree_set<size_t> reordered_blocks;
   absl::btree_set<size_t> guided_blocks;
   absl::btree_set<size_t> skip_rr_blocks;
+  absl::btree_set<size_t> skip_clobber_bypass_blocks;
   for (size_t b = 0; b < num_blocks; ++b) {
     const uint64_t choice_id = kStage3BlockPreimageChoicePrefix | static_cast<uint64_t>(b);
     const auto ait = assignments.find(choice_id);
@@ -17910,6 +17936,7 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
           reordered_blocks.insert(b);
           if (cands[alt].instructions == cache.rr_clobber_barrier_cfg.rpo_blocks[b].instructions) {
             skip_rr_blocks.insert(b);
+            skip_clobber_bypass_blocks.insert(b);
           }
         }
         out->rpo_blocks[b] = cands[alt];
@@ -17957,6 +17984,7 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
       }
       rkey.is_guided = guided_blocks.contains(single_b);
       rkey.skip_rr = skip_rr_blocks.contains(single_b);
+      rkey.skip_clobber_bypass = skip_clobber_bypass_blocks.contains(single_b);
       rkey.instructions = out->rpo_blocks[single_b].instructions;
       for (size_t ii = 0; ii < out->rpo_blocks[single_b].rtl_insns.size(); ++ii) {
         const RtlInsn& insn = out->rpo_blocks[single_b].rtl_insns[ii];
@@ -18094,7 +18122,9 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
     }
     if (!rr_blocks.empty()) {
       RunVerifiedRoundRobinPostPass(out, scheduled_cfg, profile, gp64, fp64, &rr_blocks,
-                                    /*two_reg_spill_only=*/true, &guided_blocks, &rr_cache);
+                                    /*two_reg_spill_only=*/true, &guided_blocks, &rr_cache,
+                                    /*out_clobber_barrier_cfg=*/nullptr,
+                                    &skip_clobber_bypass_blocks);
     }
     if (!cache.synth_in_equivs_computed) {
       cache.synth_in_equivs_computed = true;

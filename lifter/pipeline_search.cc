@@ -1966,7 +1966,7 @@ PipelineSearchResult SolvePipelineWithDiscrepancyProbe(
       lds_stats = std::move(lds_res.stats);
 
       // Pass 2b (bounded discrepancy-3 LDS probe): when 3+ distinct stages emit
-      // choices and a deeper stage has a wide tail (`> kLdsAltCap`), probe
+      // choices and any stage has a wide tail (`> kLdsAltCap`), probe
       // top-ranked cross-stage triples before unrestricted DFS so wide
       // intermediate tails cannot starve combinations.
       if (max_alts_by_stage.size() >= 3) {
