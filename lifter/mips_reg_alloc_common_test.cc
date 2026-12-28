@@ -1273,5 +1273,122 @@ TEST(MipsRegAllocCommonTest, TryReconstructAlteredGprSubregInBlockPositiveAndNeg
   }
 }
 
+TEST(MipsRegAllocCommonTest, TryReconstructAlteredGprSubregAcrossCfgBlocksPositiveAndNegative) {
+  // Mirrors `reload.c:1013-1025`, `final.c:2095-2107`, and `toplev.c:2954-2984`:
+  // when `all_parsed_blocks` and `rpo_blocks` are supplied,
+  // `TryReconstructAlteredGprSubregInBlock` traces def/use liveness across CFG
+  // edges (including `-O0` where `REG_DEAD` notes are absent), while rejecting
+  // paths killed by an intervening overwrite or call.
+  auto make_two_block_cfg = []() {
+    std::vector<RtlBasicBlock> rpo(2);
+    rpo[0].id = 0;
+    rpo[0].successors = {1};
+    rpo[1].id = 1;
+    rpo[1].predecessors = {0};
+    return rpo;
+  };
+
+  // Positive 1 (`-O0` cross-block read): `DImode` pseudo `72` (`$16/$17`) is
+  // defined in B0, bare `(reg:SF 17 s1)` is read in B1, and `72` is read again
+  // after `site_idx` in B1 (or only defined in B0 with no intervening clobber).
+  // Without CFG context it cannot be reconstructed; with CFG context it yields
+  // `(subreg:SF (reg/v:DI 72) 1)`.
+  {
+    const std::vector<RtlBasicBlock> rpo = make_two_block_cfg();
+    const std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePatternAndNotes("(set (reg/v:DI 72) (mem:DI (reg:SI 4 a0)))"),
+        },
+        {
+            MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 17 s1))"),
+            MustParsePatternAndNotes("(set (mem:SF (symbol_ref:SI (\"sink\"))) (reg:SF 32 $f0))"),
+        },
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 16}};
+    EXPECT_FALSE(TryReconstructAlteredGprSubregInBlock(
+                     blocks[1], /*site_idx=*/0, /*is_write=*/false, reg_renumber,
+                     blocks[1][0].pattern.SetSrc(), /*opt_level=*/0, /*gp64=*/false,
+                     /*fp64=*/false, /*frame_pointer_needed=*/false)
+                     .has_value());
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        blocks[1], /*site_idx=*/0, /*is_write=*/false, reg_renumber, blocks[1][0].pattern.SetSrc(),
+        /*opt_level=*/0, /*gp64=*/false, /*fp64=*/false, /*frame_pointer_needed=*/false, &blocks,
+        &rpo, /*block_idx=*/1);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->ToSexprString(), "(subreg:SF (reg/v:DI 72) 1)");
+  }
+
+  // Positive 2 (`-O2` cross-block write + forward CFG use): bare write to
+  // `(reg:SF 17 s1)` in B0 followed by a read of `(reg/v:DI 72)` in B1
+  // reconstructs `(subreg:SF (reg/v:DI 72) 1)`.
+  {
+    const std::vector<RtlBasicBlock> rpo = make_two_block_cfg();
+    const std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePatternAndNotes("(set (reg:SF 17 s1) (reg:SF 44 $f12))"),
+        },
+        {
+            MustParsePatternAndNotes("(set (mem:DI (reg:SI 4 a0)) (reg/v:DI 72)) "
+                                     "(expr_list:REG_DEAD (reg/v:DI 72) (nil))"),
+        },
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 16}};
+    const std::optional<RtlExpr> got = TryReconstructAlteredGprSubregInBlock(
+        blocks[0], /*site_idx=*/0, /*is_write=*/true, reg_renumber, blocks[0][0].pattern.SetDest(),
+        /*opt_level=*/2, /*gp64=*/false, /*fp64=*/false, /*frame_pointer_needed=*/false, &blocks,
+        &rpo, /*block_idx=*/0);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->ToSexprString(), "(subreg:SF (reg/v:DI 72) 1)");
+  }
+
+  // Negative 1 (intervening overwrite in predecessor kills GPR slice): B0
+  // overwrites `$17` after defining `r72`, so B1's bare `(reg:SF 17 s1)` MUST
+  // NOT be attributed to `r72`.
+  {
+    const std::vector<RtlBasicBlock> rpo = make_two_block_cfg();
+    const std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePatternAndNotes("(set (reg/v:DI 72) (mem:DI (reg:SI 4 a0)))"),
+            MustParsePatternAndNotes("(set (reg:SI 17 s1) (const_int 0))"),
+        },
+        {
+            MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 17 s1))"),
+        },
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 16}};
+    EXPECT_FALSE(TryReconstructAlteredGprSubregInBlock(
+                     blocks[1], /*site_idx=*/0, /*is_write=*/false, reg_renumber,
+                     blocks[1][0].pattern.SetSrc(), /*opt_level=*/0, /*gp64=*/false,
+                     /*fp64=*/false, /*frame_pointer_needed=*/false, &blocks, &rpo,
+                     /*block_idx=*/1)
+                     .has_value());
+  }
+
+  // Negative 2 (intervening call in predecessor clobbers call-used GPR `$2`):
+  // `r72` mapped to `$2` defined before a call in B0 is dead across the call
+  // and MUST NOT match `(reg:SF 2 v0)` in B1.
+  {
+    const std::vector<RtlBasicBlock> rpo = make_two_block_cfg();
+    const std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePatternAndNotes("(set (reg:SI 72) (const_int 5))"),
+            MustParsePatternAndNotes(
+                "(parallel[ (call (mem:SI (symbol_ref:SI (\"fn\"))) (const_int 16)) "
+                "(clobber (reg:SI 31 ra)) ] )"),
+        },
+        {
+            MustParsePatternAndNotes("(set (reg:SF 32 $f0) (reg:SF 2 v0))"),
+        },
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 2}};
+    EXPECT_FALSE(TryReconstructAlteredGprSubregInBlock(
+                     blocks[1], /*site_idx=*/0, /*is_write=*/false, reg_renumber,
+                     blocks[1][0].pattern.SetSrc(), /*opt_level=*/2, /*gp64=*/false,
+                     /*fp64=*/false, /*frame_pointer_needed=*/false, &blocks, &rpo,
+                     /*block_idx=*/1)
+                     .has_value());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

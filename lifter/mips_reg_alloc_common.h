@@ -381,12 +381,15 @@ bool RegOverlapMentionedP(const RtlExpr& x, const RtlExpr& in, const MipsTargetC
 // `DImode` or same-size `SImode` GPR-allocated pseudo `p` is accessed via
 // `(subreg:SF|DF (reg[/v]:SI|DI p) w)`, `push_reload` / `alter_subreg` lowers
 // it to bare hard reg `(reg:SF|DF (base_hr + w))`. If a unique compatible
-// integer pseudo live across `site_idx` in `insns` spans
+// integer pseudo live across `site_idx` in `insns` (and across CFG edges when
+// `all_parsed_blocks` / `rpo_blocks` are provided) spans
 // `[gpr_hr, gpr_hr + gpr_nw)`, restores `(subreg:M (reg[/v]:SI|DI p) word_off)`.
 std::optional<RtlExpr> TryReconstructAlteredGprSubregInBlock(
     const std::vector<RtlPatternAndNotes>& insns, size_t site_idx, bool is_write,
     const absl::flat_hash_map<int, int>& reg_renumber, const RtlExpr& bare_gpr_expr, int opt_level,
-    bool gp64, bool fp64, bool frame_pointer_needed);
+    bool gp64, bool fp64, bool frame_pointer_needed,
+    const std::vector<std::vector<RtlPatternAndNotes>>* all_parsed_blocks = nullptr,
+    const std::vector<RtlBasicBlock>* rpo_blocks = nullptr, size_t block_idx = 0);
 
 }  // namespace rom_nom_nom::lifter
 
