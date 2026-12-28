@@ -2829,6 +2829,8 @@ bool RtxVariesPForReorder(const RtlExpr& expr) {
   }
 }
 
+constexpr int kArgPointerBaseKey = -2;
+
 MemAccessSummary ExtractMemAccessSummary(const RtlExpr& mem_expr) {
   MemAccessSummary access;
   access.mode = mem_expr.mode;
@@ -2844,9 +2846,22 @@ MemAccessSummary ExtractMemAccessSummary(const RtlExpr& mem_expr) {
   access.addr_varies = (mem_expr.mode == RtlMachineMode::kBlk) || RtxVariesPForReorder(addr);
 
   const RtlExpr* unwrapped = &addr;
+  // Mirrors `sched.c:621-628, 762-774`: unwrap `LO_SUM` operand 1 before `CONST`.
+  if (unwrapped->op == RtlOp::kLoSum && unwrapped->children.size() == 2) {
+    unwrapped = &unwrapped->children[1];
+  }
   if (unwrapped->op == RtlOp::kConst && unwrapped->children.size() == 1) {
     unwrapped = &unwrapped->children[0];
   }
+  auto set_base_reg = [&](const RtlExpr& reg, int64_t off) {
+    access.known_base_offset = true;
+    const bool is_argp = reg.IsArgPointerReg();
+    access.base_regno = is_argp ? kArgPointerBaseKey : reg.RegNo();
+    // Mirrors `sched.c:636-668`: only `$sp` (29) and `$fp` (30) are exempt
+    // from aliasing constant symbols (`$argp` is excluded).
+    access.is_frame_or_sp = !is_argp && (reg.RegNo() == 29 || reg.RegNo() == 30);
+    access.offset = off;
+  };
   if (unwrapped->IsSymbolRef()) {
     access.known_symbol = true;
     access.symbol_name = unwrapped->SymbolName();
@@ -2857,18 +2872,10 @@ MemAccessSummary ExtractMemAccessSummary(const RtlExpr& mem_expr) {
     access.symbol_name = unwrapped->children[0].SymbolName();
     access.offset = unwrapped->children[1].int_val;
   } else if (addr.IsReg()) {
-    access.known_base_offset = true;
-    access.base_regno = addr.IsArgPointerReg() ? 0 : addr.RegNo();
-    access.is_frame_or_sp =
-        addr.IsArgPointerReg() || access.base_regno == 29 || access.base_regno == 30;
-    access.offset = 0;
+    set_base_reg(addr, /*off=*/0);
   } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsReg() &&
              addr.children[1].IsConstInt()) {
-    access.known_base_offset = true;
-    access.base_regno = addr.children[0].IsArgPointerReg() ? 0 : addr.children[0].RegNo();
-    access.is_frame_or_sp =
-        addr.children[0].IsArgPointerReg() || access.base_regno == 29 || access.base_regno == 30;
-    access.offset = addr.children[1].int_val;
+    set_base_reg(addr.children[0], addr.children[1].int_val);
   }
   return access;
 }
@@ -2881,7 +2888,7 @@ bool ByteRangesOverlap(int64_t off_x, int64_t size_x, int64_t off_y, int64_t siz
 }
 
 // Memory disambiguation mirroring `sched.c:632-882` (`memrefs_conflict_p`,
-// `true_dependence`, `anti_dependence`, `output_dependence`).
+// `read_dependence`, `true_dependence`, `anti_dependence`, `output_dependence`).
 bool MemAccessPairMayConflict(const MemAccessSummary& first, bool first_is_write,
                               const MemAccessSummary& second, bool second_is_write) {
   if (!first_is_write && !second_is_write) {
@@ -2906,7 +2913,8 @@ bool MemAccessPairMayConflict(const MemAccessSummary& first, bool first_is_write
       !first.in_struct && !first.addr_varies) {
     return false;
   }
-  // `sched.c:645-666`: `$sp`/`$fp`/`$argp` never conflicts with a constant symbol.
+  // `sched.c:636-668`: `$sp`/`$fp` never conflicts with a constant symbol
+  // (`$argp` is excluded).
   if ((first.is_frame_or_sp && second.known_symbol) ||
       (second.is_frame_or_sp && first.known_symbol)) {
     return false;
@@ -2967,7 +2975,16 @@ InsnReorderSummary SummarizeInsnForReorder(const ParsedBlockInsn& insn,
   }
   const RtlExpr& pat = insn.pn.pattern;
   sum.is_call = pat.IsCallPattern();
-  if (sum.is_call || pat.op == RtlOp::kCodeLabel || pat.op == RtlOp::kBarrier ||
+  bool has_asm_or_trap = false;
+  pat.Visit([&](const RtlExpr& node) {
+    if (node.op == RtlOp::kAsmInput || node.op == RtlOp::kAsmOperands ||
+        (node.op == RtlOp::kUnknown && node.raw_op == "trap_if")) {
+      has_asm_or_trap = true;
+    }
+  });
+  // Mirrors `sched.c:1943-1971`: `ASM_INPUT`, `ASM_OPERANDS`, `UNSPEC_VOLATILE`
+  // (via `IsVolatileInsnP`), and `TRAP_IF` act as scheduling barriers.
+  if (sum.is_call || has_asm_or_trap || pat.op == RtlOp::kCodeLabel || pat.op == RtlOp::kBarrier ||
       pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber || pat.op == RtlOp::kReturn ||
       pat.op == RtlOp::kNote || IsVolatileInsnP(pat) ||
       (pat.IsSet() && pat.SetDest().op == RtlOp::kPc)) {
@@ -3067,19 +3084,23 @@ bool TouchesAnyHardReg(const InsnReorderSummary& s) {
   return has_hard(s.read_regs) || has_hard(s.write_regs);
 }
 
-// Mirrors `sched.c:632-882, 2222-2258`: checks dataflow/memory/call dependence
-// between an earlier instruction `a` and a later instruction `d`.
+// Mirrors `sched.c:632-882, 1911, 2222-2258`: checks dataflow/memory/call
+// dependence between an earlier instruction `a` and a later instruction `d`.
 bool InsnsConflictForReorder(const InsnReorderSummary& a, const InsnReorderSummary& d) {
   if (a.is_call && d.is_call) {
     return true;
   }
+  const bool reg_conflict = RegSetsOverlap(a.write_regs, d.read_regs) ||
+                            RegSetsOverlap(a.write_regs, d.write_regs) ||
+                            RegSetsOverlap(a.read_regs, d.write_regs);
   if (a.is_call) {
-    // `sched.c:2222-2258`: a `CALL_INSN` conflicts with memory accesses and
-    // hard-register uses/defs, but not with pure pseudo-register ALU insns.
-    return !d.movable || d.reads_mem || d.writes_mem || TouchesAnyHardReg(d);
+    // `sched.c:2222-2258`: a `CALL_INSN` conflicts with memory accesses,
+    // hard-register uses/defs, and explicit pattern register dataflow
+    // (`sched_analyze_insn` at `sched.c:2246`, e.g., indirect call target).
+    return !d.movable || d.reads_mem || d.writes_mem || TouchesAnyHardReg(d) || reg_conflict;
   }
   if (d.is_call) {
-    return !a.movable || a.reads_mem || a.writes_mem || TouchesAnyHardReg(a);
+    return !a.movable || a.reads_mem || a.writes_mem || TouchesAnyHardReg(a) || reg_conflict;
   }
   if (!a.movable || !d.movable) {
     return true;
@@ -3097,14 +3118,19 @@ bool InsnsConflictForReorder(const InsnReorderSummary& a, const InsnReorderSumma
     }
   }
   for (const MemAccessSummary& r : a.mem_reads) {
+    // `sched.c:807-812, 1911` (`read_dependence`): volatile reads conflict.
+    for (const MemAccessSummary& r2 : d.mem_reads) {
+      if (MemAccessPairMayConflict(r, /*first_is_write=*/false, r2, /*second_is_write=*/false)) {
+        return true;
+      }
+    }
     for (const MemAccessSummary& w : d.mem_writes) {
       if (MemAccessPairMayConflict(r, /*first_is_write=*/false, w, /*second_is_write=*/true)) {
         return true;
       }
     }
   }
-  return RegSetsOverlap(a.write_regs, d.read_regs) || RegSetsOverlap(a.write_regs, d.write_regs) ||
-         RegSetsOverlap(a.read_regs, d.write_regs);
+  return reg_conflict;
 }
 
 bool CanMoveInsnBeforePos(const std::vector<InsnReorderSummary>& sums, size_t c,

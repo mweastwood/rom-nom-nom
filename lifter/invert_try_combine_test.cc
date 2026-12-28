@@ -3790,10 +3790,37 @@ TEST_F(InvertTryCombineTest, EmitsOrderGuidanceForNonAliasingMemLoadsAndCallCros
     EXPECT_TRUE(hoisted_before_call);
   }
 
-  // Negative: when the earlier store aliases the SAME symbol (`g_same`), Stage 7
-  // MUST NOT emit an illegal permutation moving the load past the aliasing store;
-  // and when an ALU producer reads a hard register (`$a0`), Stage 7 MUST NOT
-  // hoist it across a `CALL_INSN` (`sched.c:2223-2234`).
+  // Positive 4 (`combine.c:917` + `sched.c:621-628, 762-778`): `LO_SUM` address
+  // unwraps operand 1 before `CONST`, disambiguating `__other_sink + 4` from
+  // `g_src` and emitting order guidance separating them.
+  {
+    RtlControlFlowGraph lo_sum_cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (lo_sum:SI (reg:SI 70) "
+            "(const:SI (plus:SI (symbol_ref:SI (\"__other_sink\")) (const_int 4))))) "
+            "(reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 70) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_src\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    lo_sum_cfg.sideband.basic_block_live_at_start[0] = {5, 29, 70};
+    const StageStepOutput step =
+        InvertTryCombineWithChoices(lo_sum_cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(step.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Negative 1 & 2: when the earlier store aliases the SAME symbol (`g_same`),
+  // Stage 7 MUST NOT emit an illegal permutation moving the load past the
+  // aliasing store; and when an ALU producer reads a hard register (`$s0`),
+  // Stage 7 MUST NOT hoist it across a `CALL_INSN` (`sched.c:2223-2234`).
   {
     RtlControlFlowGraph same_sym = MakeSingleBlockCombineCfg(
         {
@@ -3831,6 +3858,157 @@ TEST_F(InvertTryCombineTest, EmitsOrderGuidanceForNonAliasingMemLoadsAndCallCros
                                     /*require_both_dispatch_modes=*/true);
     EXPECT_FALSE(call_step.ok);
     EXPECT_FALSE(call_step.conflict.preferred_block_insn_orders.contains(0));
+  }
+
+  // Negative 3 (`sched.c:2246`): a pure pseudo ALU insn defining/clobbering an
+  // indirect `CALL_INSN`'s target pseudo (`reg 85`) MUST NOT be hoisted across
+  // the `CALL_INSN`, whereas writing an unrelated pseudo (`reg 87`) CAN hoist.
+  {
+    auto build_indirect_call = [&](int dest_reg) {
+      RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+          {
+              "(set (reg:SI 85) (mem:SI (symbol_ref:SI (\"__fn_ptr\"))))",
+              "(set (reg:SI 83) (mem:SI (symbol_ref:SI (\"__in_val\"))))",
+              "(parallel[ (call (mem:QI (reg:SI 85)) (const_int 0)) "
+              "(clobber (reg:SI 31 ra)) ] )",
+              absl::StrCat("(set (reg:SI ", dest_reg, ") (plus:SI (reg:SI 83) (const_int 5)))"),
+              absl::StrCat("(set (reg:SI 86) (plus:SI (reg:SI ", dest_reg,
+                           ") (const_int 27))) (expr_list:REG_DEAD (reg:SI ", dest_reg, ") (nil))"),
+              "(set (reg/i:SI 2 v0) (xor:SI (reg:SI 86) (reg:SI 83))) "
+              "(expr_list:REG_DEAD (reg:SI 86) (expr_list:REG_DEAD (reg:SI 83) (nil)))",
+              "(use (reg/i:SI 2 v0))",
+          },
+          /*max_regno=*/90, /*pointer_regnos=*/{85});
+      cfg.rpo_blocks[0].rtl_insns[2].has_explicit_call_fusage = true;
+      cfg.sideband.basic_block_live_at_start[0] = {29};
+      return cfg;
+    };
+    const StageStepOutput clobber_target =
+        InvertTryCombineWithChoices(build_indirect_call(/*dest_reg=*/85), mips1_o2,
+                                    /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(clobber_target.ok);
+    EXPECT_FALSE(clobber_target.conflict.preferred_block_insn_orders.contains(0));
+
+    const StageStepOutput distinct_pseudo =
+        InvertTryCombineWithChoices(build_indirect_call(/*dest_reg=*/87), mips1_o2,
+                                    /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(distinct_pseudo.ok);
+    ASSERT_TRUE(distinct_pseudo.conflict.preferred_block_insn_orders.contains(0))
+        << distinct_pseudo.conflict.reason;
+    EXPECT_FALSE(distinct_pseudo.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Negative 4 (`sched.c:807-812, 1911`): a `mem/v` volatile load MUST NOT be
+  // hoisted/reordered across an earlier `mem/v` volatile load (`read_dependence`),
+  // whereas a non-volatile earlier load permits the reorder.
+  {
+    auto build_vol_reads = [&](bool first_volatile) {
+      RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+          {
+              "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 5))) "
+              "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+              "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (const_int 27))) "
+              "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+              first_volatile ? "(set (reg:SF 71) (mem/v:SF (symbol_ref:SI (\"g_mmio_a\"))))"
+                             : "(set (reg:SF 71) (mem:SF (symbol_ref:SI (\"g_mmio_a\"))))",
+              "(set (reg:SI 72) (mem/v:SI (symbol_ref:SI (\"g_mmio_b\"))))",
+              "(use (reg/i:SI 2 v0))",
+              "(use (reg:SF 71))",
+              "(use (reg:SI 72))",
+          },
+          /*max_regno=*/80);
+      cfg.sideband.basic_block_live_at_start[0] = {29, 72};
+      return cfg;
+    };
+    const StageStepOutput both_vol = InvertTryCombineWithChoices(
+        build_vol_reads(/*first_volatile=*/true), mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+        /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(both_vol.ok) << both_vol.cfg.FormatSummary();
+    EXPECT_FALSE(both_vol.conflict.preferred_block_insn_orders.contains(0));
+
+    const StageStepOutput one_vol = InvertTryCombineWithChoices(
+        build_vol_reads(/*first_volatile=*/false), mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+        /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(one_vol.ok) << one_vol.cfg.FormatSummary();
+    ASSERT_TRUE(one_vol.conflict.preferred_block_insn_orders.contains(0))
+        << one_vol.conflict.reason;
+    EXPECT_FALSE(one_vol.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Negative 5 (`sched.c:636-668`): a `(mem (reg argp))` load vs a
+  // `(mem (symbol_ref ...))` store conflicts (NOT hoisted across the store),
+  // whereas `(mem (reg sp))` vs the same symbol store disambiguates cleanly.
+  // Also verifies `$argp` (`kArgPointerBaseKey = -2`) disambiguates disjoint
+  // `$argp + off` pairs without colliding with hard register `$0`.
+  {
+    auto build_store_vs_load = [&](std::string_view store_addr_sexpr,
+                                   std::string_view load_addr_sexpr) {
+      RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+          {
+              absl::StrCat("(set (mem:SI ", store_addr_sexpr,
+                           ") (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))"),
+              absl::StrCat("(set (reg:QI 72) (mem:QI ", load_addr_sexpr, "))"),
+              "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+              "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+              "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+              "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+              "(use (reg/i:SI 2 v0))",
+          },
+          /*max_regno=*/80);
+      cfg.sideband.basic_block_live_at_start[0] = {5, 29};
+      return cfg;
+    };
+    const StageStepOutput argp_vs_sym = InvertTryCombineWithChoices(
+        build_store_vs_load("(symbol_ref:SI (\"__other_sink\"))", "(reg:SI 0 argp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(argp_vs_sym.ok);
+    EXPECT_FALSE(argp_vs_sym.conflict.preferred_block_insn_orders.contains(0));
+
+    const StageStepOutput sp_vs_sym = InvertTryCombineWithChoices(
+        build_store_vs_load("(symbol_ref:SI (\"__other_sink\"))", "(reg:SI 29 sp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(sp_vs_sym.ok);
+    ASSERT_TRUE(sp_vs_sym.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(sp_vs_sym.conflict.preferred_block_insn_orders.at(0).empty());
+
+    const StageStepOutput argp_disjoint_off = InvertTryCombineWithChoices(
+        build_store_vs_load("(plus:SI (reg:SI 0 argp) (const_int 4))", "(reg:SI 0 argp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(argp_disjoint_off.ok);
+    ASSERT_TRUE(argp_disjoint_off.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(argp_disjoint_off.conflict.preferred_block_insn_orders.at(0).empty());
+
+    const StageStepOutput zero_vs_argp = InvertTryCombineWithChoices(
+        build_store_vs_load("(plus:SI (reg:SI 0 $0) (const_int 4))", "(reg:SI 0 argp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(zero_vs_argp.ok);
+    EXPECT_FALSE(zero_vs_argp.conflict.preferred_block_insn_orders.contains(0));
+  }
+
+  // Negative 6 (`sched.c:1943-1971`): an `ASM_INPUT` barrier blocks reordering
+  // non-aliasing memory accesses across it.
+  {
+    RtlControlFlowGraph asm_barrier = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (symbol_ref:SI (\"__other_sink\"))) (reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+            "(asm_input (\"# barrier\"))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_src\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    asm_barrier.sideband.basic_block_live_at_start[0] = {5, 29};
+    const StageStepOutput asm_step =
+        InvertTryCombineWithChoices(asm_barrier, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(asm_step.ok);
+    EXPECT_FALSE(asm_step.conflict.preferred_block_insn_orders.contains(0));
   }
 }
 
