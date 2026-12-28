@@ -53,6 +53,11 @@ struct ConflictWitness {
   // preferred permutations of distinct input instruction indices that would
   // satisfy this stage.
   absl::btree_map<size_t, std::vector<std::vector<size_t>>> preferred_block_insn_orders;
+  // Optional pass-agnostic per-instruction `REG_DEAD` note-order witness:
+  // `preferred_block_dead_note_orders[b][i]` lists the preferred register-number
+  // ordering for the existing `REG_DEAD` multiset on instruction `i` of block `b`.
+  absl::btree_map<size_t, absl::btree_map<size_t, std::vector<int>>>
+      preferred_block_dead_note_orders;
 };
 
 // Optional pass-agnostic refinement guidance propagated across stages:
@@ -62,6 +67,11 @@ struct ConflictWitness {
 struct StageGuidance {
   absl::btree_map<size_t, std::vector<size_t>> preferred_input_insn_order;
   absl::btree_map<size_t, std::vector<std::pair<size_t, size_t>>> input_insn_must_precede;
+  // Optional pass-agnostic per-output-block `REG_DEAD` note-order refinement:
+  // reorders only an instruction's already-present `REG_DEAD` multiset without
+  // adding or removing any note.
+  absl::btree_map<size_t, absl::btree_map<size_t, std::vector<int>>>
+      preferred_output_dead_note_orders;
   // Optional solver hint: blocks whose local choices cannot be explored under
   // the current search constraint (e.g. discrepancy-first single-stage probe
   // when an upstream choice on the block is already non-zero), allowing the

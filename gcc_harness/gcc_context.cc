@@ -137,6 +137,7 @@ void expand_label(void* body);
 void expand_goto(void* body);
 void* _obstack_newchunk(GccObstack* ob, int length);
 void init_insn_lengths();
+int rtx_equal_p(rtx_def* x, rtx_def* y);
 
 struct GccLangIndepOption {
   const char* string;
@@ -2343,6 +2344,39 @@ Rtx GccContext::BuildInsnFromContainerOrPattern(std::string_view item_text, bool
           }
         }
       }
+      // Mirrors `function.c:3832-3834` (`assign_parms`), `emit-rtl.c:1523-1542`
+      // (`copy_rtx_if_shared`), `function.c:2620-2745` (`instantiate_virtual_regs_1`),
+      // and `combine.c:915-916` / `rtlanal.c:1218` (`find_reg_note` pointer equality):
+      // when `SET_SRC(pat)` is a sharable `MEM` whose address is a constant or
+      // `(plus? base_reg const?)` rooted at `virtual_incoming_args_rtx` /
+      // `virtual_stack_vars_rtx` / `arg_pointer_rtx` / `frame_pointer_rtx` /
+      // `stack_pointer_rtx`, share that exact `MEM` pointer with an equal `REG_EQUIV` note.
+      if (pat->code == kSet && pat->fld[1].rtx != nullptr && pat->fld[1].rtx->code == kMem &&
+          pat->fld[1].rtx->fld[0].rtx != nullptr) {
+        auto is_constant_addr = [](Rtx addr) {
+          return addr != nullptr &&
+                 (addr->code == kLabelRef || addr->code == kSymbolRef || addr->code == kConstInt ||
+                  addr->code == kConst || addr->code == kHigh);
+        };
+        auto is_sharable_base = [](Rtx reg) {
+          return reg != nullptr && reg->code == kReg &&
+                 (reg == virtual_incoming_args_rtx || reg == virtual_stack_vars_rtx ||
+                  reg == arg_pointer_rtx || reg == frame_pointer_rtx || reg == stack_pointer_rtx);
+        };
+        Rtx src_mem = pat->fld[1].rtx;
+        Rtx addr = src_mem->fld[0].rtx;
+        const bool sharable_mem = is_constant_addr(addr) || is_sharable_base(addr) ||
+                                  (addr->code == kPlus && is_sharable_base(addr->fld[0].rtx) &&
+                                   is_constant_addr(addr->fld[1].rtx));
+        if (sharable_mem) {
+          for (Rtx note = insn->fld[6].rtx; note != nullptr; note = note->fld[1].rtx) {
+            if (note->code == kExprList && note->mode == kRegEquiv && note->fld[0].rtx != nullptr &&
+                note->fld[0].rtx->code == kMem && rtx_equal_p(note->fld[0].rtx, src_mem) != 0) {
+              note->fld[0].rtx = src_mem;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -3476,7 +3510,6 @@ Rtx GccContext::MaterializeFromCfg(const RtlControlFlowGraph& cfg, bool reset_fu
     EnsurePseudoRegsUpTo(target_max_regno - 1);
   }
   max_regno = max_reg_num();
-  const int alloc_regs = std::max(max_regno, target_max_regno) + 16;
 
   std::vector<int> explicit_ptr_regnos;
   if (regno_pointer_flag != nullptr) {
@@ -3514,6 +3547,13 @@ Rtx GccContext::MaterializeFromCfg(const RtlControlFlowGraph& cfg, bool reset_fu
     }
   }
 
+  // Mirror `toolchain/gcc-2.7.2-src/regclass.c:1695-1713`: `reg_scan(..., 0)`
+  // sizes `highest_regno_in_uid_map = nregs + nregs / 20`, and subsequent
+  // `reg_scan(..., 1)` calls `bzero` `reg_n_sets` for that full span when
+  // `nregs <= highest_regno_in_uid_map`. Ensure `PopulateMaterializedSidebandState`
+  // allocates at least `base_regs + base_regs / 20 + 16` elements.
+  const int base_regs = std::max({max_regno, target_max_regno, max_reg_num()});
+  const int alloc_regs = base_regs + base_regs / 20 + 16;
   PopulateMaterializedSidebandState(cfg, first, num_blocks, alloc_regs);
 
   if (cfg.pass != RtlPassKind::kRtl && current_function_decl != nullptr) {

@@ -74,6 +74,7 @@ class MachineModel {
 
   MipsCpu Cpu() const { return cpu_; }
   int MipsIsa() const { return mips_isa_; }
+  int Optimize() const { return optimize_; }
   bool Target64Bit() const { return target_64bit_; }
   bool TargetFloat64() const { return target_float64_; }
 
@@ -110,6 +111,7 @@ class MachineModel {
  private:
   MipsCpu cpu_ = MipsCpu::kR3000;
   int mips_isa_ = 1;
+  int optimize_ = 2;
   bool target_64bit_ = false;
   bool target_float64_ = false;
 };
@@ -275,6 +277,31 @@ std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
 bool IsAchievable(absl::Span<const Insn> block, const RegFacts& facts, const MachineModel& mm,
                   Phase phase, const absl::btree_set<int>& live_at_end);
 
+// Clears the thread-local exact memoization cache used by `IsAchievable`
+// (exposed for unit tests verifying bit-identical cached vs uncached parity).
+void ClearIsAchievableCache();
+
+// Stack entry for tracking open `REG_LIBCALL`..`REG_RETVAL` scopes across
+// `emit_libcall_block` (`is_const_call = true`) vs `emit_no_conflict_block`
+// (`is_const_call = false`). `saw_call` records whether a `CALL_INSN` appeared
+// inside a `const` libcall scope so a post-reload self-move `(set $v0 $v0)
+// (REG_RETVAL)` closes that libcall scope rather than an earlier unpaired
+// `emit_no_conflict_block` scope.
+struct LibcallScopeEntry {
+  bool is_const_call = false;
+  bool saw_call = false;
+};
+
+// Mirrors `calls.c:436-437, 2225-2236`, `optabs.c:2485-2526, 2554-2618`, and
+// `sched.c:2251-2257, 4803-4821`: tracks open `REG_LIBCALL`..`REG_RETVAL`
+// scopes distinguishing true libcall blocks (`is_const_call = true`, where
+// contained `CALL_INSN`s are `CONST_CALL_P`) from `emit_no_conflict_block`
+// scopes (`is_const_call = false`, opened by `(clobber ...)` or a
+// `REG_NO_CONFLICT` insn, whose closing self-move `(set X X)` `REG_RETVAL` is
+// deleted by `sched2` at `sched.c:4803-4821` and must never leak `CONST_CALL_P`
+// onto a later unrelated call).
+void UpdateConstCallAndLibcallStack(Insn* insn, std::vector<LibcallScopeEntry>* open_libcalls);
+
 // Parsed schedulable region of an `RtlBasicBlock`, separating leading/trailing
 // notes (and block-0 pre-alloc parameter copies under `Phase::kSched1`) from
 // schedulable instructions and mid-block `LOOP_BEG`/`LOOP_END` barriers
@@ -353,6 +380,15 @@ ForcedReplayResult RunForcedReplay(absl::Span<const Insn> block, const DepGraph&
                                    const absl::btree_set<int>& live_at_end,
                                    bool continue_on_conflict = false);
 
+// Exact memoized wrapper over `Analyze` (or `AnalyzeWithoutPendingListFlushCap`
+// when `disable_pending_flush_cap` is true) + `RunForcedReplay(...,
+// continue_on_conflict=false)`, cleared by `ClearIsAchievableCache()`.
+ForcedReplayResult AnalyzeAndRunForcedReplayCached(absl::Span<const Insn> block,
+                                                   const RegFacts& facts, const MachineModel& mm,
+                                                   Phase phase,
+                                                   const absl::btree_set<int>& live_at_end,
+                                                   bool disable_pending_flush_cap = false);
+
 // Checks whether a directed graph on `0..n-1` with edge set `edges` and optional
 // contracted chains (`next_in_chain`) is acyclic, and if so runs preference-biased
 // Kahn's topological sort keyed by `pref_rank[chain_head]`.
@@ -412,7 +448,8 @@ bool TryExpandUnpairedNoConflictRetvalForSched1(absl::Span<const Insn> block, co
 // permutation (or `std::nullopt` if already achievable or unimproved).
 std::optional<std::vector<int>> AlignInvisibleNoConflictClobbersForSched2(
     absl::Span<const Insn> block, absl::Span<const uint8_t> is_invisible_clobber,
-    const RegFacts& facts, const MachineModel& mm, const absl::btree_set<int>& live_at_end);
+    const RegFacts& facts, const MachineModel& mm, const absl::btree_set<int>& live_at_end,
+    bool is_entry_block = false);
 
 }  // namespace detail
 

@@ -140,13 +140,16 @@ TEST(ReorgModelTest, MipsDelaySlotEligibilityPositiveAndNegativePatterns) {
   EXPECT_FALSE(
       IsEligibleForMipsDelaySlot(MustParse("(unspec_volatile [(const_int 0)] 0)"), mips1_o32));
 
-  // `DImode` / `DFmode` store eligibility respects `gp64` / `fp64`.
+  // `DImode` / `DFmode` store eligibility respects `gp64` / `fp64`
+  // (`config/mips/mips.md:3037-3072, 3497-3525`, `insn-attrtab.c:74-146`).
+  const MipsDelaySlotOptions mips3_fp64_only{.gp64 = false, .fp64 = true, .mips_isa = 3};
   const RtlExpr di_move = MustParse("(set (reg:DI 2 v0) (reg:DI 4 a0))");
   const RtlExpr df_store = MustParse("(set (mem:DF (reg:SI 4 a0)) (reg:DF 32 $f0))");
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(di_move, mips1_o32));
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(di_move, mips3_64));
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_store, mips1_o32));
-  EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_store, mips3_64));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_store, mips3_64));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_store, mips3_fp64_only));
 }
 
 TEST(ReorgModelTest, MostlyTrueJumpScoreMatchesReorgHeuristics) {
@@ -1772,6 +1775,171 @@ TEST(ReorgModelTest, RecoverStage0TargetStealInStructDiamondSelfRmwPositiveAndNe
         &neg_same_pat, live_in_ft_reads, exit_live, /*gp64=*/false, /*fp64=*/false);
     EXPECT_TRUE(marked.empty());
   }
+}
+
+TEST(ReorgModelTest, BackwardSimpleDelayScanModelsVerbatimVolatileOverwrite) {
+  // Mirrors `reorg.c:320, 625` (`mark_referenced_resources` and
+  // `mark_set_resources` execute `res->volatil = MEM_VOLATILE_P (x);`,
+  // assignment rather than `|=`) and `reorg.c:2903-2954`
+  // (`fill_simple_delay_slots` backward scan): scanning backward past a
+  // volatile store/load sets `set.volatil` / `needed.volatil = 1`, blocking
+  // earlier insns from filling the delay slot (negatives), whereas an even
+  // earlier non-volatile store/load overwrites that flag back to `0`,
+  // allowing an independent register-only insn before it to fill the slot
+  // (positives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const MipsDelaySlotOptions branch_opts =
+      MakeMipsDelaySlotOptions(o2_prof, MipsDelaySlotKind::kBranch);
+  const auto slot_pn = ParsePatternAndNotes("(set (reg:SI 10 t2) (const_int 0))");
+  const auto branch_pn = ParsePatternAndNotes(
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+  ASSERT_TRUE(slot_pn.ok() && branch_pn.ok());
+
+  // Positive 1 (`set.volatil` overwritten to 0 by non-volatile symbolic store):
+  // the symbolic store (`length == 2`) cannot fill the delay slot itself, yet
+  // clears `set.volatil` (`reorg.c:625`), letting `slot_pn` (`t2 = 0`) fill it.
+  const std::vector<std::string> set_overwrite_sym_without_slot = {
+      "(set (mem:SI (symbol_ref:SI (\"g_nonvol\"))) (reg:SI 8 t0))",
+      "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(set_overwrite_sym_without_slot, /*cand_idx=*/0,
+                                                   /*head_idx=*/2, *slot_pn, branch_pn->pattern,
+                                                   branch_opts));
+  // And in full block form, `HasBackwardSimpleDelaySlotCandidateBefore` sees
+  // `slot_pn` at index 0 as a backward candidate.
+  const RtlBasicBlock set_overwrite_full = MakeConstZeroTestBlock(
+      0, false,
+      {
+          "(set (reg:SI 10 t2) (const_int 0))",
+          "(set (mem:SI (symbol_ref:SI (\"g_nonvol\"))) (reg:SI 8 t0))",
+          "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+          "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+      },
+      {});
+  EXPECT_TRUE(HasBackwardSimpleDelaySlotCandidateBefore(set_overwrite_full, /*bearer_idx=*/3,
+                                                        branch_pn->pattern, branch_opts));
+
+  // Negative 1: without the non-volatile store clearing `set.volatil`,
+  // `set.volatil` remains 1 across the volatile store and blocks `slot_pn`.
+  const std::vector<std::string> set_vol_only_without_slot = {
+      "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(set_vol_only_without_slot, /*cand_idx=*/0,
+                                                    /*head_idx=*/1, *slot_pn, branch_pn->pattern,
+                                                    branch_opts));
+  const RtlBasicBlock set_vol_only_full = MakeConstZeroTestBlock(
+      0, false,
+      {
+          "(set (reg:SI 10 t2) (const_int 0))",
+          "(set (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))) (reg:SI 8 t0))",
+          "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+      },
+      {});
+  EXPECT_FALSE(HasBackwardSimpleDelaySlotCandidateBefore(set_vol_only_full, /*bearer_idx=*/2,
+                                                         branch_pn->pattern, branch_opts));
+
+  // Positive 2 (`needed.volatil` overwritten to 0 by non-volatile load,
+  // `reorg.c:320`): intervening symbolic non-volatile load clears
+  // `needed.volatil` set by the volatile load.
+  const std::vector<std::string> ref_overwrite_without_slot = {
+      "(set (reg:SI 8 t0) (mem:SI (symbol_ref:SI (\"g_nonvol\"))))",
+      "(set (reg:SI 9 t1) (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_TRUE(CanBackwardSimpleDelayScanPickSlotAt(ref_overwrite_without_slot, /*cand_idx=*/0,
+                                                   /*head_idx=*/2, *slot_pn, branch_pn->pattern,
+                                                   branch_opts));
+
+  // Negative 2: without the non-volatile load clearing `needed.volatil`,
+  // `needed.volatil` stays 1 and blocks `slot_pn`.
+  const std::vector<std::string> ref_vol_only_without_slot = {
+      "(set (reg:SI 9 t1) (mem/v:SI (plus:SI (reg:SI 16 s0) (const_int 4))))",
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+  };
+  EXPECT_FALSE(CanBackwardSimpleDelayScanPickSlotAt(ref_vol_only_without_slot, /*cand_idx=*/0,
+                                                    /*head_idx=*/1, *slot_pn, branch_pn->pattern,
+                                                    branch_opts));
+}
+
+TEST(ReorgModelTest, IsEligibleForMipsDelaySlotConstDoubleZeroPositiveAndNegative) {
+  // Mirrors `config/mips/mips.h:683-685, 1534-1536` (`CC1_SPEC`,
+  // `CONST_DOUBLE_OK_FOR_LETTER_P(V, 'G')` == `CONST0_RTX`) and
+  // `config/mips/mips.md:3449-3525` (`movsf_internal1/2`,
+  // `movdf_internal1/1a/2`, `insn-attrtab.c:74-146, 3544-3680`):
+  // - `CONST0_RTX(SFmode)` to `simple_memory_operand` (`R`) or GPR (`*d`) has
+  //   `length="1"` (`sw $0,...` / `move $d,$0`) -> eligible;
+  // - `DFmode` stores (`CONST0_RTX(DFmode)` or register) to `R` have
+  //   `length="1"` ONLY under `movdf_internal1a` (`fp64 && !gp64`,
+  //   `-mips3 -mgp32 -mfp64`);
+  // - Non-zero `const_double`, `-0.0`, FPR dest (`xfer`, `dslot="yes"`),
+  //   symbolic `mem`, `DFmode` stores under `!fp64` or `gp64 && fp64`
+  //   (`movdf_internal1` has `length="2"`), and `DFmode` to GPR (`length="2"`)
+  //   are all ineligible.
+  const CompilationProfile mips2_fp32{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile mips3_fp64_only{.optimize_level = 2,
+                                           .c_flags = {"-O2", "-mips3", "-mgp32", "-mfp64"}};
+  const CompilationProfile mips3_gp64_fp64{.optimize_level = 2, .c_flags = {"-O2", "-mips3"}};
+  const CompilationProfile mips3_single_float{.optimize_level = 2,
+                                              .c_flags = {"-O2", "-mips3", "-msingle-float"}};
+  const MipsDelaySlotOptions opts_fp32 =
+      MakeMipsDelaySlotOptions(mips2_fp32, MipsDelaySlotKind::kBranch);
+  const MipsDelaySlotOptions opts_fp64_only =
+      MakeMipsDelaySlotOptions(mips3_fp64_only, MipsDelaySlotKind::kBranch);
+  const MipsDelaySlotOptions opts_gp64_fp64 =
+      MakeMipsDelaySlotOptions(mips3_gp64_fp64, MipsDelaySlotKind::kBranch);
+  const MipsDelaySlotOptions opts_single_float =
+      MakeMipsDelaySlotOptions(mips3_single_float, MipsDelaySlotKind::kBranch);
+  ASSERT_TRUE(!opts_fp32.gp64 && !opts_fp32.fp64);
+  ASSERT_TRUE(opts_fp64_only.fp64 && !opts_fp64_only.gp64);
+  ASSERT_TRUE(opts_gp64_fp64.fp64 && opts_gp64_fp64.gp64);
+  ASSERT_TRUE(opts_single_float.gp64 && !opts_single_float.fp64);
+
+  auto parse_pat = [](std::string_view text) -> RtlExpr {
+    auto p = ParsePatternAndNotes(text);
+    EXPECT_TRUE(p.ok()) << text;
+    return p.ok() ? p->pattern : RtlExpr{};
+  };
+
+  // Positives:
+  const RtlExpr sf_zero_to_mem = parse_pat(
+      "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 16))) (const_double:SF (cc0) 0 0))");
+  const RtlExpr sf_zero_to_gpr = parse_pat("(set (reg:SF 8 t0) (const_double:SF (cc0) 0 0))");
+  const RtlExpr df_zero_to_mem = parse_pat(
+      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (const_double:DF (cc0) 0 0))");
+  const RtlExpr df_fpr_to_mem =
+      parse_pat("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DF 32 $f0))");
+
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_mem, opts_fp32));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_mem, opts_fp64_only));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_mem, opts_gp64_fp64));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_gpr, opts_fp32));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_zero_to_mem, opts_fp64_only));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_fpr_to_mem, opts_fp64_only));
+
+  // Negatives:
+  const RtlExpr sf_nonzero_to_mem =
+      parse_pat("(set (mem:SF (reg:SI 4 a0)) (const_double:SF (cc0) 0 1072693248))");
+  const RtlExpr sf_negzero_to_mem =
+      parse_pat("(set (mem:SF (reg:SI 4 a0)) (const_double:SF (cc0) 0 -2147483648))");
+  const RtlExpr sf_zero_to_fpr = parse_pat("(set (reg:SF 32 $f0) (const_double:SF (cc0) 0 0))");
+  const RtlExpr sf_zero_to_sym_mem =
+      parse_pat("(set (mem:SF (symbol_ref:SI (\"g_f\"))) (const_double:SF (cc0) 0 0))");
+  const RtlExpr df_zero_to_gpr = parse_pat("(set (reg:DF 4 a0) (const_double:DF (cc0) 0 0))");
+  const RtlExpr df_gpr_to_gpr = parse_pat("(set (reg:DF 4 a0) (reg:DF 6 a2))");
+
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(sf_nonzero_to_mem, opts_fp32));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(sf_negzero_to_mem, opts_fp32));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(sf_zero_to_fpr, opts_fp32));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(sf_zero_to_sym_mem, opts_fp32));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_zero_to_mem, opts_fp32));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_zero_to_mem, opts_gp64_fp64));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_fpr_to_mem, opts_fp32));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_fpr_to_mem, opts_gp64_fp64));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_zero_to_gpr, opts_fp64_only));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_gpr_to_gpr, opts_gp64_fp64));
 }
 
 }  // namespace

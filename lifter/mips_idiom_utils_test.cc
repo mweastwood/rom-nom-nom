@@ -1840,6 +1840,85 @@ TEST(MipsIdiomUtilsTest, SpilledSignFillSubwordZeroExtendMips1Muldi3AndAdddi3Neg
                                          /*hoist_hi_before_lo=*/false, /*use_fp_base=*/true),
                         "(clobber (reg:DI 2 v0))"));
 
+  // 1b. `IsSpilledSignFillStackSlot` MIPS `SEQUENCE(call_insn, delay_slot)`
+  //     execution order: a sign-fill store in a call's delay slot executes
+  //     BEFORE the call clobbers caller-saved `$8/$t0` (positive), whereas a
+  //     store AFTER the call sees `$8/$t0` clobbered (negative).
+  auto run_spilled_sign_call_seq = [&](bool store_in_call_delay_slot) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions.push_back(
+        "(set (reg:SI 8 t0) (ashiftrt:SI (reg:SI 16 s0) (const_int 31)))");
+    if (store_in_call_delay_slot) {
+      cfg.rpo_blocks[0].instructions.push_back(
+          "(sequence [(call_insn (call (mem:SI (symbol_ref:SI \"helper\")) (const_int 0))) "
+          "(insn (set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 8 t0)))])");
+    } else {
+      cfg.rpo_blocks[0].instructions.push_back(
+          "(call (mem:SI (symbol_ref:SI \"helper\")) (const_int 0))");
+      cfg.rpo_blocks[0].instructions.push_back(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 8 t0))");
+    }
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].instructions = {
+        "(set (reg:SI 3 v1) (reg:SI 16 s0))",
+        "(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))",
+        "(set (reg/i:DI 2 v0) (plus:DI (reg:DI 4 a0) (reg:DI 2 v0)))",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &mips1_o2);
+    return cfg.FormatSummary();
+  };
+  EXPECT_TRUE(absl::StrContains(run_spilled_sign_call_seq(/*store_in_call_delay_slot=*/true),
+                                "(clobber (reg:DI 2 v0))"));
+  EXPECT_FALSE(absl::StrContains(run_spilled_sign_call_seq(/*store_in_call_delay_slot=*/false),
+                                 "(clobber (reg:DI 2 v0))"));
+
+  // 1c. `SuccessorBlockConsumesDiReg` MIPS `SEQUENCE(call_insn, delay_slot)`
+  //     order: a caller-saved `DImode` pair `$8:$9` assembled in block 0 is
+  //     consumed in block 1 if block 1's call delay slot reads `(reg:DI 8)`
+  //     before the call clobbers `$8:$9` (positive), but NOT if the delay slot
+  //     is unrelated and the `DImode` read appears only after the call (negative).
+  auto run_succ_call_seq_di = [&](bool di_read_in_call_slot) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 9 t1) (reg:SI 16 s0))",
+        "(set (reg:SI 8 t0) (const_int 0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks[1].id = 1;
+    if (di_read_in_call_slot) {
+      cfg.rpo_blocks[1].instructions = {
+          "(sequence [(call_insn (call (mem:SI (symbol_ref:SI \"helper\")) (const_int 0))) "
+          "(insn (set (reg:DI 18 s2) (plus:DI (reg:DI 18 s2) (reg:DI 8 t0))))])",
+      };
+    } else {
+      cfg.rpo_blocks[1].instructions = {
+          "(sequence [(call_insn (call (mem:SI (symbol_ref:SI \"helper\")) (const_int 0))) "
+          "(insn (set (reg:SI 4 a0) (const_int 1)))])",
+          "(set (reg:DI 18 s2) (plus:DI (reg:DI 18 s2) (reg:DI 8 t0)))",
+      };
+    }
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &mips1_o2);
+    return cfg.FormatSummary();
+  };
+  EXPECT_TRUE(absl::StrContains(run_succ_call_seq_di(/*di_read_in_call_slot=*/true),
+                                "(clobber (reg:DI 8 t0))"));
+  EXPECT_FALSE(absl::StrContains(run_succ_call_seq_di(/*di_read_in_call_slot=*/false),
+                                 "(clobber (reg:DI 8 t0))"));
+
   // 2. M3 (`config/mips/mips.md:2190-2263`): non-volatile `(zero_extend:SI (mem:HI ...))`
   //    low-word source matches `emit_no_conflict_block` (positive); `mem/v` does not (negative).
   auto run_zext_mem = [&](bool volatile_mem) {
@@ -2668,6 +2747,1360 @@ TEST(MipsIdiomUtilsTest, RestoreDiSubwordAccessesAndMuldi3DiDefPositiveAndNegati
     EXPECT_NE(rmw.find("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 10 t2)))"),
               std::string::npos)
         << rmw;
+  }
+}
+
+TEST(MipsIdiomUtilsTest, IsGcc272OptabsLibcallSymbolAndPatternExactGrammar) {
+  // Positive: every symbol family initialized by `optabs.c:3923-3983, 4103-4297`
+  // (`machmode.def:72-84`).
+  for (std::string_view sym : {
+           "__addsi3",     "__udivsi3",   "__divdi3",      "__umodti3",     "__divmoddi4",
+           "__udivmodsi4", "__negdi2",    "__one_cmpldi2", "__ffsdi2",      "__cmpdi2",
+           "__cmppdi2",    "__ucmpdi2",   "__ashldi3",     "__lshrti3",     "__umaxsi3",
+           "__addsf3",     "__subdf3",    "__mulxf3",      "__divtf3",      "__mindf3",
+           "__maxsf3",     "__ftruncdf2", "__negsf2",      "__cmpdf2",      "cabs",
+           "ffs",          "__gcc_bcmp",  "__extendsfdf2", "__extenddftf2", "__truncdfsf2",
+           "__trunctfdf2", "__eqhf2",     "__nesf2",       "__gtdf2",       "__gexf2",
+           "__lttf2",      "__ledf2",     "__floatsisf",   "__floatdidf",   "__floattitf",
+           "__fixsfsi",    "__fixdfdi",   "__fixtfti",     "__fixunssfsi",  "__fixunsdfdi",
+           "__fixunstfti",
+       }) {
+    EXPECT_TRUE(IsGcc272OptabsLibcallSymbol(sym)) << "Expected optabs libcall: " << sym;
+  }
+
+  // Negative: retail `__*` symbols, standard libc block helpers (never wrapped
+  // in `emit_libcall_block`), and invalid mode/arity/opname combinations.
+  for (std::string_view sym : {
+           "__osDisableInt",
+           "__osGetSR",
+           "__osRestoreInt",
+           "__internal_helper",
+           "memcpy",
+           "bcopy",
+           "memcmp",
+           "memset",
+           "bzero",
+           "__udivsf3",
+           "__ftruncsi2",
+           "__addqi3",
+           "__addhi3",
+           "__addsi2",
+           "__divdi4",
+           "__divmodsf4",
+           "__eqdi2",
+           "__floatqisf",
+           "__fixsfqi",
+           "__extenddfsf2",
+           "__truncsfdf2",
+           "__cmpqi2",
+           "__cmppdi3",
+           "user_div64",
+           "",
+           "__",
+           "___",
+       }) {
+    EXPECT_FALSE(IsGcc272OptabsLibcallSymbol(sym)) << "Unexpected optabs libcall: " << sym;
+  }
+
+  auto pos_pat = ParsePatternAndNotes(
+      "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__divdi3\"))) "
+      "(const_int 0))) (clobber (reg:SI 31 ra)) ] )");
+  ASSERT_TRUE(pos_pat.ok());
+  EXPECT_TRUE(IsGcc272OptabsLibcallPattern(pos_pat->pattern));
+
+  auto neg_pat = ParsePatternAndNotes(
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"__osDisableInt\"))) "
+      "(const_int 0))) (clobber (reg:SI 31 ra)) ] )");
+  ASSERT_TRUE(neg_pat.ok());
+  EXPECT_FALSE(IsGcc272OptabsLibcallPattern(neg_pat->pattern));
+}
+
+TEST(MipsIdiomUtilsTest, HoistedSignFillRegAndOneSidedMuldi3SubregPositiveAndNegative) {
+  const CompilationProfile o1_r4000{.optimize_level = 1,
+                                    .c_flags = {"-O1", "-mips2", "-mcpu=r4000"}};
+  auto build_cfg = [](bool preheader_sra, bool clobber_src_in_loop) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(3);
+    // B0 (preheader): defines `$14 t6` and (in positive) hoists `$16 s0 = $14 >> 31`.
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 14 t6) (plus:SI (reg:SI 13 t5) (const_int 1)))",
+        preheader_sra ? "(set (reg:SI 16 s0) (ashiftrt:SI (reg:SI 14 t6) (const_int 31)))"
+                      : "(set (reg:SI 16 s0) (const_int 0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    // B1 (loop body -> [B1, B2]): extends `$14` into `$2:$3` using hoisted `$16`,
+    // then feeds a 32-bit `muldi3` where operand B loads its high word into `$6`
+    // after `umulsidi3($3, $7)` (`optabs.c:1030-1154, 2429-2526`).
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0, 1};
+    cfg.rpo_blocks[1].successors = {1, 2};
+    cfg.rpo_blocks[1].instructions = {
+        "(set (reg:SI 3 v1) (reg:SI 14 t6))",
+        "(set (reg:SI 2 v0) (reg:SI 16 s0))",
+        "(parallel[ (set (reg:DI 64 hi) (mult:DI (zero_extend:DI (reg:SI 3 v1)) "
+        "(zero_extend:DI (reg:SI 7 a3)))) (clobber (reg:SI 66 accum)) ] )",
+        "(set (reg:DI 4 a0) (reg:DI 64 hi))",
+        "(set (reg:SI 6 a2) (mem:SI (reg:SI 6 a2)))",
+        "(parallel[ (set (reg:SI 6 a2) (mult:SI (reg:SI 3 v1) (reg:SI 6 a2))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+        "(set (subreg:SI (reg:DI 4 a0) 0) (plus:SI (subreg:SI (reg:DI 4 a0) 0) (reg:SI 6 a2)))",
+        "(parallel[ (set (reg:SI 7 a3) (mult:SI (reg:SI 7 a3) (reg:SI 2 v0))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+        "(set (subreg:SI (reg:DI 4 a0) 0) (plus:SI (subreg:SI (reg:DI 4 a0) 0) (reg:SI 7 a3)))",
+    };
+    if (clobber_src_in_loop) {
+      cfg.rpo_blocks[1].instructions.push_back(
+          "(set (reg:SI 14 t6) (plus:SI (reg:SI 14 t6) (const_int 1)))");
+    }
+    cfg.rpo_blocks[1].instructions.push_back(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 12 t4) (const_int 0)) (label_ref L0) (pc)))");
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].instructions = {"(use (reg/i:DI 4 a0))"};
+    cfg.rpo_blocks[2].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive: hoisted preheader sign-fill + one-sided `muldi3` wraps `$2:$3`
+  // into `(subreg:SI (reg:DI 2 v0) 0/1)`, leaves non-pair `$6`/`$7` unwrapped,
+  // and inserts `(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))`.
+  {
+    RtlControlFlowGraph pos = build_cfg(/*preheader_sra=*/true, /*clobber_src_in_loop=*/false);
+    RestoreNoConflictExtendClobbers(&pos, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/false,
+                                    &o1_r4000);
+    const std::string b1 = pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(b1, "(clobber (reg:DI 2 v0))")) << b1;
+    EXPECT_TRUE(absl::StrContains(b1, "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI 14 t6))")) << b1;
+    EXPECT_TRUE(absl::StrContains(b1, "(set (subreg:SI (reg:DI 2 v0) 0) (reg:SI 16 s0))")) << b1;
+    EXPECT_TRUE(absl::StrContains(b1, "(zero_extend:DI (subreg:SI (reg:DI 2 v0) 1))")) << b1;
+    EXPECT_TRUE(absl::StrContains(b1, "REG_DEAD (reg:DI 2 v0)")) << b1;
+    EXPECT_FALSE(absl::StrContains(b1, "(reg:DI 6 a2)")) << b1;
+  }
+
+  // Negative 1: when preheader sets `$16 = 0` (not `ashiftrt($14, 31)`),
+  // `IsHoistedSignFillReg` must reject and leave `$2:$3` unwrapped.
+  {
+    RtlControlFlowGraph neg_no_sra =
+        build_cfg(/*preheader_sra=*/false, /*clobber_src_in_loop=*/false);
+    RestoreNoConflictExtendClobbers(&neg_no_sra, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/false, &o1_r4000);
+    const std::string b1 = neg_no_sra.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(b1, "(clobber (reg:DI 2 v0))")) << b1;
+    EXPECT_FALSE(absl::StrContains(b1, "(subreg:SI (reg:DI 2 v0)")) << b1;
+  }
+
+  // Negative 2: when the loop body overwrites `$14 t6` along the back-edge,
+  // `$16 == ($14 >> 31)` does NOT hold on every reaching path and must NOT match.
+  {
+    RtlControlFlowGraph neg_clob = build_cfg(/*preheader_sra=*/true, /*clobber_src_in_loop=*/true);
+    RestoreNoConflictExtendClobbers(&neg_clob, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/false, &o1_r4000);
+    const std::string b1 = neg_clob.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(b1, "(clobber (reg:DI 2 v0))")) << b1;
+    EXPECT_FALSE(absl::StrContains(b1, "(subreg:SI (reg:DI 2 v0)")) << b1;
+  }
+
+  // Negative 3 (`config/mips/mips.h:1203-1210` `CALL_USED_REGISTERS`): a
+  // `CALL_INSN` between `sra $24, $16, 31` and `move $18, $24` clobbers `$24`
+  // (`$t8`) and must block hoisted sign-fill matching (whereas without the call
+  // the exact same sequence wraps `$18:$19`).
+  auto build_call_clobber_cfg = [](bool insert_call) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 24 t8) (ashiftrt:SI (reg:SI 16 s0) (const_int 31)))",
+    };
+    if (insert_call) {
+      cfg.rpo_blocks[0].instructions.push_back(
+          "(parallel[ (call (mem:SI (symbol_ref:SI \"helper\")) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )");
+    }
+    cfg.rpo_blocks[0].instructions.push_back("(set (reg:SI 19 s3) (reg:SI 16 s0))");
+    cfg.rpo_blocks[0].instructions.push_back("(set (reg:SI 18 s2) (reg:SI 24 t8))");
+    cfg.rpo_blocks[0].instructions.push_back("(use (reg/i:DI 18 s2))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph ctrl_pos = build_call_clobber_cfg(/*insert_call=*/false);
+    RestoreNoConflictExtendClobbers(&ctrl_pos, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/false, &o1_r4000);
+    EXPECT_TRUE(absl::StrContains(ctrl_pos.FormatSummary(), "(clobber (reg:DI 18 s2))"))
+        << ctrl_pos.FormatSummary();
+
+    RtlControlFlowGraph neg_t8_call = build_call_clobber_cfg(/*insert_call=*/true);
+    RestoreNoConflictExtendClobbers(&neg_t8_call, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/false, &o1_r4000);
+    const std::string out = neg_t8_call.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(out, "(clobber (reg:DI 18 s2))")) << out;
+    EXPECT_FALSE(absl::StrContains(out, "(subreg:SI (reg:DI 18 s2)")) << out;
+  }
+
+  // Negative 4 + positive control (MIPS call delay-slot execution order):
+  // `sra $8, $16, 31` in a `CALL_INSN`'s delay slot executes BEFORE the call
+  // transfers control and clobbers caller-saved `$8 ($t0)`, so it must NOT
+  // validate post-call `move $18, $8`; callee-saved `$17 ($s1)` in the exact
+  // same call delay slot survives the call and DOES validate `move $18, $17`.
+  auto build_call_delay_cfg = [](const char* hi_reg_str) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        absl::StrCat("(sequence[ (call_insn (parallel[ (call (mem:SI (symbol_ref:SI \"helper\")) "
+                     "(const_int 16)) (clobber (reg:SI 31 ra)) ] )) "
+                     "(insn (set (reg:SI ",
+                     hi_reg_str, ") (ashiftrt:SI (reg:SI 16 s0) (const_int 31)))) ] )"),
+        "(set (reg:SI 19 s3) (reg:SI 16 s0))",
+        absl::StrCat("(set (reg:SI 18 s2) (reg:SI ", hi_reg_str, "))"),
+        "(use (reg/i:DI 18 s2))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph neg_slot_caller_saved = build_call_delay_cfg("8 t0");
+    RestoreNoConflictExtendClobbers(&neg_slot_caller_saved, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/false, &o1_r4000);
+    const std::string out_neg = neg_slot_caller_saved.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(out_neg, "(clobber (reg:DI 18 s2))")) << out_neg;
+    EXPECT_FALSE(absl::StrContains(out_neg, "(subreg:SI (reg:DI 18 s2)")) << out_neg;
+
+    RtlControlFlowGraph pos_slot_callee_saved = build_call_delay_cfg("17 s1");
+    RestoreNoConflictExtendClobbers(&pos_slot_callee_saved, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/false, &o1_r4000);
+    const std::string out_pos = pos_slot_callee_saved.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(out_pos, "(clobber (reg:DI 18 s2))")) << out_pos;
+    EXPECT_TRUE(absl::StrContains(out_pos, "(set (subreg:SI (reg:DI 18 s2) 0) (reg:SI 17 s1))"))
+        << out_pos;
+  }
+}
+
+TEST(MipsIdiomUtilsTest, SkipsGp32MovdiLoadFoldWhenHighWordFeedsSubwordStore) {
+  // Mirrors big-endian MIPS32 (`WORDS_BIG_ENDIAN == 1`, `config/mips/mips.h:168`):
+  // truncating a `DImode` pair `(r0, r0+1)` to `HI`/`QI` reads the low word
+  // `r0+1`, never the high word `r0`. If `r0` is directly stored as `HI`/`QI`,
+  // `[lw r0, off(fp); lw r0+1, off+4(fp)]` are independent `SImode`-promoted
+  // narrow parameters (`function.c:assign_parms`), not a `movdi` load.
+  RtlControlFlowGraph cfg;
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  const absl::btree_set<int> empty_set;
+  MipsWitnessedDiFoldOptions opts;
+
+  // Negative: `$4` feeds `(mem:HI ...)` store -> MUST NOT fold into `movdi`.
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 176))))",
+            "(set (reg:SI 5 a1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 180))))",
+            "(set (mem:HI (reg:SI 30 $fp)) (subreg:HI (reg:SI 4 a0) 0))",
+            "(set (mem:HI (plus:SI (reg:SI 30 $fp) (const_int 2))) (subreg:HI (reg:SI 5 a1) 0))",
+        }),
+    };
+    EXPECT_FALSE(
+        TryFoldGp32DiWitnessedIdioms(cfg, /*frame_size=*/128, empty_set, empty_set, opts, &blocks));
+    EXPECT_EQ(blocks[0].size(), 4u);
+  }
+
+  // Positive control: `$4:$5` stored as 8-byte-aligned `SImode` pair (no `HI`/`QI`
+  // subword store of `$4`) DOES fold into `movdi`.
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 176))))",
+            "(set (reg:SI 5 a1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 180))))",
+            "(set (mem:SI (reg:SI 8 t0)) (reg:SI 4 a0))",
+            "(set (mem:SI (plus:SI (reg:SI 8 t0) (const_int 4))) (reg:SI 5 a1))",
+        }),
+    };
+    EXPECT_TRUE(
+        TryFoldGp32DiWitnessedIdioms(cfg, /*frame_size=*/128, empty_set, empty_set, opts, &blocks));
+    EXPECT_TRUE(absl::StrContains(blocks[0][0].ToGccPrintRtlString(), "(set (reg:DI 4 a0)"));
+  }
+
+  // Positive (CALL_INSN clobber boundary): caller-saved `$4` is clobbered by a
+  // `CALL_INSN` before a subsequent `(mem:HI ...)` store of `$4`, so the
+  // post-call `sh` does NOT suppress folding the pre-call `movdi` load.
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 176))))",
+            "(set (reg:SI 5 a1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 180))))",
+            "(set (mem:SI (reg:SI 8 t0)) (reg:SI 4 a0))",
+            "(set (mem:SI (plus:SI (reg:SI 8 t0) (const_int 4))) (reg:SI 5 a1))",
+            "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 0)) "
+            "(clobber (reg:SI 31 ra)) ] )",
+            "(set (mem:HI (reg:SI 30 $fp)) (subreg:HI (reg:SI 4 a0) 0))",
+        }),
+    };
+    EXPECT_TRUE(
+        TryFoldGp32DiWitnessedIdioms(cfg, /*frame_size=*/128, empty_set, empty_set, opts, &blocks));
+    EXPECT_TRUE(absl::StrContains(blocks[0][0].ToGccPrintRtlString(), "(set (reg:DI 4 a0)"));
+  }
+
+  // Negative (`SEQUENCE [call_insn, delay_slot]`): in MIPS execution order,
+  // the call delay slot (`children[1]`) executes BEFORE the call (`children[0]`),
+  // so a `(mem:HI ...)` store of `$4` in the delay slot consumes the pre-call
+  // `$4` and MUST suppress `movdi` load folding.
+  {
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 176))))",
+            "(set (reg:SI 5 a1) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 180))))",
+            "(set (mem:SI (reg:SI 8 t0)) (reg:SI 4 a0))",
+            "(set (mem:SI (plus:SI (reg:SI 8 t0) (const_int 4))) (reg:SI 5 a1))",
+            "(sequence[ "
+            "(call_insn 0 0 0 (parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int "
+            "0)) "
+            "(clobber (reg:SI 31 ra)) ] ) -1 (nil) (nil)) "
+            "(insn 0 0 0 (set (mem:HI (reg:SI 30 $fp)) (subreg:HI (reg:SI 4 a0) 0)) -1 (nil) "
+            "(nil)) "
+            "] )",
+        }),
+    };
+    TryFoldGp32DiWitnessedIdioms(cfg, /*frame_size=*/128, empty_set, empty_set, opts, &blocks);
+    EXPECT_FALSE(absl::StrContains(blocks[0][0].ToGccPrintRtlString(), "(set (reg:DI 4 a0)"));
+  }
+}
+
+TEST(MipsIdiomUtilsTest, ApplyExtendSubregSuppressesRegDeadWhenFollowedByInPlaceDiRmw) {
+  // Mirrors `expr.c:store_expr` + `flow.c:2506-2515` (`!dead_or_set_p`):
+  // when a GP32 `sign_extend:DI` into `a0:a1` (`4`) feeds an in-place
+  // `adddi3` RMW on `a0:a1` that is followed by a second in-place `DImode` RMW
+  // on `a0:a1` before death/overwrite, `a0:a1` is a multi-def accumulator and
+  // the first `adddi3` must NOT receive `(REG_DEAD (reg:DI 4 a0))`. Without a
+  // subsequent in-place `DImode` RMW (single-use extend temp), `(REG_DEAD
+  // (reg:DI 4 a0))` IS attached.
+  auto make_cfg = [](bool has_second_rmw) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 5 a1) (reg:SI 4 a0))",
+        "(set (reg:SI 4 a0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+        "(parallel[ (set (reg:DI 4 a0) (plus:DI (reg:DI 4 a0) (reg:DI 6 a2))) "
+        "(clobber (reg:SI 2 v0)) ] ) "
+        "(expr_list:REG_DEAD (reg:DI 6 a2) (expr_list:REG_UNUSED (reg:SI 2 v0) (nil)))",
+    };
+    if (has_second_rmw) {
+      insns.push_back(
+          "(parallel[ (set (reg:DI 4 a0) (plus:DI (reg:DI 4 a0) (reg:DI 8 t0))) "
+          "(clobber (reg:SI 2 v0)) ] ) "
+          "(expr_list:REG_DEAD (reg:DI 8 t0) (expr_list:REG_UNUSED (reg:SI 2 v0) (nil)))");
+    }
+    insns.push_back("(set (reg/i:DI 2 v0) (reg:DI 4 a0)) (expr_list:REG_DEAD (reg:DI 4 a0) (nil))");
+    insns.push_back("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[0].instructions = std::move(insns);
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  // Positive: second in-place RMW suppresses `REG_DEAD (reg:DI 4 a0)` on first `adddi3`.
+  {
+    RtlControlFlowGraph pos = make_cfg(/*has_second_rmw=*/true);
+    RestoreNoConflictExtendClobbers(&pos, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/false,
+                                    &o1_prof);
+    bool checked_first_add = false;
+    for (const std::string& insn : pos.rpo_blocks[0].instructions) {
+      if (absl::StrContains(insn, "(plus:DI (reg:DI 4 a0) (reg:DI 6 a2))")) {
+        checked_first_add = true;
+        EXPECT_FALSE(absl::StrContains(insn, "REG_DEAD (reg:DI 4 a0)")) << pos.FormatSummary();
+      }
+    }
+    EXPECT_TRUE(checked_first_add) << pos.FormatSummary();
+  }
+
+  // Negative 1: without a subsequent in-place `DImode` RMW, the first `adddi3`
+  // retains `(REG_DEAD (reg:DI 4 a0))`.
+  {
+    RtlControlFlowGraph neg = make_cfg(/*has_second_rmw=*/false);
+    RestoreNoConflictExtendClobbers(&neg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/false,
+                                    &o1_prof);
+    bool checked_first_add = false;
+    for (const std::string& insn : neg.rpo_blocks[0].instructions) {
+      if (absl::StrContains(insn, "(plus:DI (reg:DI 4 a0) (reg:DI 6 a2))")) {
+        checked_first_add = true;
+        EXPECT_TRUE(absl::StrContains(insn, "REG_DEAD (reg:DI 4 a0)")) << neg.FormatSummary();
+      }
+    }
+    EXPECT_TRUE(checked_first_add) << neg.FormatSummary();
+  }
+
+  // Negative 2 (`config/mips/mips.h:1203-1210`): `$24:$25` (`t8:t9`) is
+  // call-used, so an intervening `CALL_INSN` stops the forward scan for a
+  // subsequent in-place `DImode` RMW and the first `adddi3` retains
+  // `(REG_DEAD (reg:DI 24 t8))`.
+  {
+    RtlControlFlowGraph neg_t8;
+    neg_t8.pass = RtlPassKind::kJump2;
+    neg_t8.rpo_blocks.resize(1);
+    neg_t8.rpo_blocks[0].id = 0;
+    neg_t8.rpo_blocks[0].instructions = {
+        "(set (reg:SI 25 t9) (reg:SI 24 t8))",
+        "(set (reg:SI 24 t8) (ashiftrt:SI (reg:SI 24 t8) (const_int 31))) "
+        "(expr_list:REG_DEAD (reg:SI 24 t8) (nil))",
+        "(parallel[ (set (reg:DI 24 t8) (plus:DI (reg:DI 24 t8) (reg:DI 6 a2))) "
+        "(clobber (reg:SI 2 v0)) ] ) "
+        "(expr_list:REG_DEAD (reg:DI 6 a2) (expr_list:REG_UNUSED (reg:SI 2 v0) (nil)))",
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        "(parallel[ (set (reg:DI 24 t8) (plus:DI (reg:DI 24 t8) (reg:DI 8 t0))) "
+        "(clobber (reg:SI 2 v0)) ] ) "
+        "(expr_list:REG_DEAD (reg:DI 8 t0) (expr_list:REG_UNUSED (reg:SI 2 v0) (nil)))",
+        "(set (reg/i:DI 2 v0) (reg:DI 24 t8)) (expr_list:REG_DEAD (reg:DI 24 t8) (nil))",
+        "(use (reg/i:DI 2 v0))",
+    };
+    neg_t8.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&neg_t8, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/false,
+                                    &o1_prof);
+    bool checked_t8_add = false;
+    for (const std::string& insn : neg_t8.rpo_blocks[0].instructions) {
+      if (absl::StrContains(insn, "(plus:DI (reg:DI 24 t8) (reg:DI 6 a2))")) {
+        checked_t8_add = true;
+        EXPECT_TRUE(absl::StrContains(insn, "REG_DEAD (reg:DI 24 t8)")) << neg_t8.FormatSummary();
+      }
+    }
+    EXPECT_TRUE(checked_t8_add) << neg_t8.FormatSummary();
+  }
+}
+
+TEST(MipsIdiomUtilsTest, NoConflictExtendSurvivesCallOnlyForCalleeSavedDiPair) {
+  // Mirrors `config/mips/mips.h:1203-1210` (`CALL_USED_REGISTERS`) +
+  // `optabs.c:2429-2526`: a `CALL_INSN` between a GP32 `sign_extend:DI` into a
+  // callee-saved pair (`$s0:$s1`, reg 16) and its `DImode` consumer does NOT
+  // clobber the pair, so `(clobber (reg:DI 16 s0))` MUST be restored (positive);
+  // for a call-used pair (`$a2:$a3`, reg 6), the call clobbers the pair so no
+  // clobber marker is inserted (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  auto run_case = [&](int dh, const std::string& hi_name, const std::string& lo_name) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        absl::StrCat("(set (reg:SI ", dh + 1, " ", lo_name, ") (reg:SI 4 a0))"),
+        absl::StrCat("(set (reg:SI ", dh, " ", hi_name, ") (ashiftrt:SI (reg:SI ", dh + 1, " ",
+                     lo_name, ") (const_int 31)))"),
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        absl::StrCat("(parallel[ (set (reg:DI 2 v0) (plus:DI (reg:DI ", dh, " ", hi_name,
+                     ") (reg:DI 8 t0))) (clobber (reg:SI 10 t2)) ] )"),
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/false,
+                                    &o1_prof);
+    return cfg;
+  };
+
+  // Positive: callee-saved `$s0:$s1` (`16:17`).
+  {
+    const RtlControlFlowGraph pos = run_case(16, "s0", "s1");
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(clobber (reg:DI 16 s0))"))
+        << pos.FormatSummary();
+  }
+  // Negative: call-used `$a2:$a3` (`6:7`).
+  {
+    const RtlControlFlowGraph neg = run_case(6, "a2", "a3");
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "(clobber (reg:DI 6 a2))"))
+        << neg.FormatSummary();
+  }
+}
+
+TEST(MipsIdiomUtilsTest, RestoreDiSubwordAccessesChecksImmediateSuccessorDiConsumer) {
+  // Mirrors `optabs.c:1030-1154` (`muldi3`) + `final.c:1928-1946`: when block
+  // `B0` sets a GP32 `SImode` word half of `$s0:$s1` (`16:17`) and an immediate
+  // successor `B1` consumes `(reg:DI 16 s0)`, `RestoreDiSubwordAccessesInBlock`
+  // wraps the half write into `(subreg:SI (reg:DI 16 s0) w)` (positive). When
+  // `B1` only reads `(reg:SI 16 s0)` or overwrites `$s0` before any `DImode`
+  // read, the write stays bare `(reg:SI ...)` (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  auto run_case = [&](const std::vector<std::string>& b1_insns) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:DI 16 s0) (reg:DI 4 a0))",
+        "(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (reg:SI 8 t0)))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].instructions = b1_insns;
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/false,
+                                    &o1_prof);
+    return cfg;
+  };
+
+  // Positive: successor `B1` consumes `(reg:DI 16 s0)`.
+  {
+    const RtlControlFlowGraph pos = run_case({
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 16 s0) (reg:DI 6 a2))) "
+        "(clobber (reg:SI 8 t0)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    });
+    EXPECT_TRUE(
+        absl::StrContains(pos.rpo_blocks[0].instructions[1], "(subreg:SI (reg:DI 16 s0) 0)"))
+        << pos.FormatSummary();
+  }
+  // Negative 1: successor `B1` only reads `SImode` `$s0` and `$s1`.
+  {
+    const RtlControlFlowGraph neg_si = run_case({
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))",
+        "(use (reg/i:SI 2 v0))",
+    });
+    EXPECT_FALSE(absl::StrContains(neg_si.rpo_blocks[0].instructions[1], "subreg:SI"))
+        << neg_si.FormatSummary();
+  }
+  // Negative 2: successor `B1` overwrites `$s0` before any `DImode` read.
+  {
+    const RtlControlFlowGraph neg_clobber = run_case({
+        "(set (reg:SI 16 s0) (const_int 9))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 16 s0) (reg:DI 6 a2))) "
+        "(clobber (reg:SI 8 t0)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    });
+    EXPECT_FALSE(absl::StrContains(neg_clobber.rpo_blocks[0].instructions[1], "subreg:SI"))
+        << neg_clobber.FormatSummary();
+  }
+  // Negative 3: successor `B1` has a `SEQUENCE` whose delay-slot `SET_DEST`
+  // overwrites `(reg:DI 16 s0)` (must NOT be misread as a `DImode` consumer).
+  {
+    const RtlControlFlowGraph neg_seq_dest = run_case({
+        "(sequence[ (call_insn 0 0 0 (parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16)) (clobber (reg:SI 31 ra)) ] ) -1 (nil) (nil)) "
+        "(insn 0 0 0 (set (reg:DI 16 s0) (reg:DI 6 a2)) -1 (nil) (nil)) ] )",
+        "(set (reg/i:DI 2 v0) (reg:DI 16 s0))",
+        "(use (reg/i:DI 2 v0))",
+    });
+    EXPECT_FALSE(absl::StrContains(neg_seq_dest.rpo_blocks[0].instructions[1], "subreg:SI"))
+        << neg_seq_dest.FormatSummary();
+  }
+}
+
+TEST(MipsIdiomUtilsTest, TryFoldGp32DfInGprPairMovesFoldsZeroConstAndPairCopyPositiveAndNegative) {
+  // Mirrors `config/mips/mips.md:3497-3509` (`movdf_internal1` alt 8) and
+  // `config/mips/mips.c:1358-1414`: adjacent `SImode` zero-fills or GPR-pair
+  // copies into a `DFmode`-witnessed even GPR pair fold to `(const_double:DF
+  // (cc0) 0 0)` / `(reg:DF s0)` iff a reaching `DFmode` read exists across the
+  // CFG (positives). An intervening `SImode` read or overwrite before any
+  // `DFmode` read blocks folding (negatives).
+  const absl::btree_set<int> empty_set;
+  auto make_two_blk_cfg = []() {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    return cfg;
+  };
+
+  // Positive 1: zero-const `(const_int 0); (const_int 0)` with reaching `DFmode`
+  // read in successor block `B1`.
+  {
+    const RtlControlFlowGraph cfg = make_two_blk_cfg();
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 16 s0) (const_int 0))",
+            "(set (reg:SI 17 s1) (const_int 0))",
+        }),
+        ParseBlockInsns({
+            "(set (reg:DF 32 $f0) (reg:DF 16 s0))",
+        }),
+    };
+    EXPECT_TRUE(TryFoldGp32DfInGprPairMoves(cfg, /*frame_size=*/0, empty_set, empty_set,
+                                            /*mark_newly_folded_sentinel=*/false, &blocks));
+    ASSERT_EQ(blocks[0].size(), 1u);
+    EXPECT_TRUE(absl::StrContains(blocks[0][0].ToGccPrintRtlString(),
+                                  "(set (reg:DF 16 s0) (const_double:DF (cc0) 0 0))"))
+        << blocks[0][0].ToGccPrintRtlString();
+  }
+
+  // Positive 2: GPR-pair copy `(reg:SI 16 s0) = a0; (reg:SI 17 s1) = a1` with
+  // reaching `DFmode` read.
+  {
+    const RtlControlFlowGraph cfg = make_two_blk_cfg();
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 16 s0) (reg:SI 4 a0))",
+            "(set (reg:SI 17 s1) (reg:SI 5 a1))",
+        }),
+        ParseBlockInsns({
+            "(set (reg:DF 32 $f0) (reg:DF 16 s0))",
+        }),
+    };
+    EXPECT_TRUE(TryFoldGp32DfInGprPairMoves(cfg, /*frame_size=*/0, empty_set, empty_set,
+                                            /*mark_newly_folded_sentinel=*/false, &blocks));
+    ASSERT_EQ(blocks[0].size(), 1u);
+    EXPECT_TRUE(
+        absl::StrContains(blocks[0][0].ToGccPrintRtlString(), "(set (reg:DF 16 s0) (reg:DF 4 a0))"))
+        << blocks[0][0].ToGccPrintRtlString();
+  }
+
+  // Negative 1: `SImode` read of `$s0` before any `DFmode` read blocks folding.
+  {
+    const RtlControlFlowGraph cfg = make_two_blk_cfg();
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 16 s0) (const_int 0))",
+            "(set (reg:SI 17 s1) (const_int 0))",
+            "(set (reg:SI 2 v0) (plus:SI (reg:SI 16 s0) (const_int 1)))",
+        }),
+        ParseBlockInsns({
+            "(set (reg:DF 32 $f0) (reg:DF 16 s0))",
+        }),
+    };
+    EXPECT_FALSE(TryFoldGp32DfInGprPairMoves(cfg, /*frame_size=*/0, empty_set, empty_set,
+                                             /*mark_newly_folded_sentinel=*/false, &blocks));
+    EXPECT_EQ(blocks[0].size(), 3u);
+  }
+
+  // Negative 2: overwrite of `$s0` before the `DFmode` read in `B1` blocks folding.
+  {
+    const RtlControlFlowGraph cfg = make_two_blk_cfg();
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        ParseBlockInsns({
+            "(set (reg:SI 16 s0) (reg:SI 4 a0))",
+            "(set (reg:SI 17 s1) (reg:SI 5 a1))",
+            "(set (reg:SI 16 s0) (const_int 7))",
+        }),
+        ParseBlockInsns({
+            "(set (reg:DF 32 $f0) (reg:DF 16 s0))",
+        }),
+    };
+    EXPECT_FALSE(TryFoldGp32DfInGprPairMoves(cfg, /*frame_size=*/0, empty_set, empty_set,
+                                             /*mark_newly_folded_sentinel=*/false, &blocks));
+    EXPECT_EQ(blocks[0].size(), 3u);
+  }
+}
+
+TEST(MipsIdiomUtilsTest,
+     RestoreNoConflictExtendClobbersHandlesAndiMaskSpilledHoistedSignFillAndSuccessorDi) {
+  // 1. `config/mips/mips.md:2190-2263` + `optabs.c:2429-2526`: `andi dl, src, 65535`
+  //    paired with `dh = 0` consumed as `(reg:DI dh)` in an immediate successor
+  //    block restores `(clobber (reg:DI dh)) (REG_LIBCALL)` and wraps both
+  //    halves in `(subreg:SI (reg:DI dh) w)` (positive 1), whereas a non-zero
+  //    high-word fill or missing `DI` consumer does NOT restore it (negatives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto run_andi_case = [&](int hi_const, bool successor_reads_di) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 17 s1) (and:SI (reg:SI 4 a0) (const_int 65535)))",
+        absl::StrCat("(set (reg:SI 16 s0) (const_int ", hi_const, "))"),
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].instructions =
+        successor_reads_di
+            ? std::vector<std::string>{
+                  "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 16 s0) (reg:DI 6 a2))) "
+                  "(clobber (reg:SI 8 t0)) ] )",
+                  "(use (reg/i:DI 2 v0))",
+              }
+            : std::vector<std::string>{
+                  "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))",
+                  "(use (reg/i:SI 2 v0))",
+              };
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_prof);
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph pos = run_andi_case(/*hi_const=*/0, /*successor_reads_di=*/true);
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(clobber (reg:DI 16 s0))"))
+        << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(subreg:SI (reg:DI 16 s0) 1)"))
+        << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.FormatSummary(), "(subreg:SI (reg:DI 16 s0) 0)"))
+        << pos.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_hi = run_andi_case(/*hi_const=*/1, /*successor_reads_di=*/true);
+    EXPECT_FALSE(absl::StrContains(neg_hi.FormatSummary(), "(clobber (reg:DI 16 s0))"))
+        << neg_hi.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_si = run_andi_case(/*hi_const=*/0, /*successor_reads_di=*/false);
+    EXPECT_FALSE(absl::StrContains(neg_si.FormatSummary(), "(clobber (reg:DI 16 s0))"))
+        << neg_si.FormatSummary();
+  }
+
+  // 2. Hoisted sign-fill register (`s3 = a0 >> 31`) in dominating predecessor
+  //    `B0` paired with a spilled `[sp + 16]` reload into `dl` (`v1`) and
+  //    `dh = s3` (`v0 = s3`) in `B1` restores `(clobber (reg:DI 2 v0))`
+  //    (positive 2a/2b), whereas:
+  //    - an intervening overwrite of `s3` in `B1` blocks it (negative 2a),
+  //    - reversed order in `B0` (`s3 = a0 >> 31` before `a0 = [sp + 16]` reload)
+  //      blocks it (negative 2b),
+  //    - an overlapping `DImode` store to `[sp + 16]` in `B1` blocks it
+  //      (negative 2c), and
+  //    - an intervening `[sp + 16]` overwrite between `v0 = s3` (`j < i`) and
+  //      `v1 = [sp + 16]` (`i`) in `B1` blocks it (negative 2d).
+  enum class HoistedSpillMode {
+    kStoreThenShift,
+    kLoadThenShift,
+    kClobberSignReg,
+    kShiftBeforeLoadReversed,
+    kOverlapDiStoreInPred,
+    kInterveningSlotOverwriteBetweenCopyAndReload,
+  };
+  auto run_hoisted_spill_case = [&](HoistedSpillMode mode) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    if (mode == HoistedSpillMode::kLoadThenShift) {
+      cfg.rpo_blocks[0].instructions = {
+          "(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))",
+          "(set (reg:SI 19 s3) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))",
+      };
+    } else if (mode == HoistedSpillMode::kShiftBeforeLoadReversed) {
+      cfg.rpo_blocks[0].instructions = {
+          "(set (reg:SI 19 s3) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))",
+          "(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))",
+      };
+    } else {
+      cfg.rpo_blocks[0].instructions = {
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 4 a0))",
+          "(set (reg:SI 19 s3) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))",
+      };
+    }
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].instructions = {};
+    if (mode == HoistedSpillMode::kClobberSignReg) {
+      cfg.rpo_blocks[1].instructions.push_back("(set (reg:SI 19 s3) (const_int 0))");
+    }
+    if (mode == HoistedSpillMode::kOverlapDiStoreInPred) {
+      cfg.rpo_blocks[1].instructions.push_back(
+          "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DI 6 a2))");
+    }
+    if (mode == HoistedSpillMode::kInterveningSlotOverwriteBetweenCopyAndReload) {
+      cfg.rpo_blocks[1].instructions.push_back("(set (reg:SI 2 v0) (reg:SI 19 s3))");
+      cfg.rpo_blocks[1].instructions.push_back(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 5 a1))");
+      cfg.rpo_blocks[1].instructions.push_back(
+          "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))");
+    } else {
+      cfg.rpo_blocks[1].instructions.push_back(
+          "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))");
+      cfg.rpo_blocks[1].instructions.push_back("(set (reg:SI 2 v0) (reg:SI 19 s3))");
+    }
+    cfg.rpo_blocks[1].instructions.push_back(
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 2 v0) (reg:DI 6 a2))) "
+        "(clobber (reg:SI 8 t0)) ] )");
+    cfg.rpo_blocks[1].instructions.push_back("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_prof);
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph pos = run_hoisted_spill_case(HoistedSpillMode::kStoreThenShift);
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions[0], "(clobber (reg:DI 2 v0))"))
+        << pos.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph pos = run_hoisted_spill_case(HoistedSpillMode::kLoadThenShift);
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions[0], "(clobber (reg:DI 2 v0))"))
+        << pos.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg = run_hoisted_spill_case(HoistedSpillMode::kClobberSignReg);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "(clobber (reg:DI 2 v0))"))
+        << neg.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg =
+        run_hoisted_spill_case(HoistedSpillMode::kShiftBeforeLoadReversed);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "(clobber (reg:DI 2 v0))"))
+        << neg.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg = run_hoisted_spill_case(HoistedSpillMode::kOverlapDiStoreInPred);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "(clobber (reg:DI 2 v0))"))
+        << neg.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg =
+        run_hoisted_spill_case(HoistedSpillMode::kInterveningSlotOverwriteBetweenCopyAndReload);
+    EXPECT_FALSE(absl::StrContains(neg.FormatSummary(), "(clobber (reg:DI 2 v0))"))
+        << neg.FormatSummary();
+  }
+}
+
+TEST(MipsIdiomUtilsTest, FoldGp32DiConstLoadsGuardsPlainSiConsumersAndRegEqualSplits) {
+  // Mirrors `config/mips/mips.md:3037-3059, 3208-3221` (`movdi_internal` has
+  // no splitter for `const_double`): adjacent `SImode` constant loads into an
+  // even-odd pair `($s0:$s1)` fold to `(set (reg:DI 16 s0) ...)` when consumed
+  // in `DImode` (positive), but MUST NOT fold when consumed in plain `SImode`
+  // before any `DImode` read (negative 1) or when a split `lui + ori` carries
+  // `REG_EQUAL` from `movsi_internal` (negative 2).
+  auto run_case = [](const std::vector<std::string_view>& insns) {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    std::vector<std::vector<RtlPatternAndNotes>> blocks = {ParseBlockInsns(insns)};
+    const absl::btree_set<int> compare_pairs;
+    const absl::btree_set<int> existing_di = {16};
+    MipsWitnessedDiFoldOptions opts;
+    const bool folded = TryFoldGp32DiWitnessedIdioms(cfg, /*frame_size=*/0, compare_pairs,
+                                                     existing_di, opts, &blocks);
+    return std::make_pair(folded, blocks[0]);
+  };
+
+  // Positive: pair `$s0:$s1` is read in `DImode` -> folds to `movdi`.
+  {
+    const auto [folded, out] = run_case({
+        "(set (reg:SI 16 s0) (const_int 0))",
+        "(set (reg:SI 17 s1) (const_int 7))",
+        "(set (mem:DI (reg:SI 4 a0)) (reg:DI 16 s0))",
+    });
+    EXPECT_TRUE(folded);
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_TRUE(absl::StrContains(out[0].ToGccPrintRtlString(), "(set (reg:DI 16 s0) "))
+        << out[0].ToGccPrintRtlString();
+  }
+
+  // Negative 1: pair `$s0:$s1` is read in plain `SImode` before any `DImode`
+  // use -> `PairConsumedAsPlainSiInBlock` blocks folding.
+  {
+    const auto [folded, out] = run_case({
+        "(set (reg:SI 16 s0) (const_int 0))",
+        "(set (reg:SI 17 s1) (const_int 7))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 17 s1)))",
+    });
+    EXPECT_FALSE(folded);
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_FALSE(absl::StrContains(out[0].ToGccPrintRtlString(), "(reg:DI 16 s0)"))
+        << out[0].ToGccPrintRtlString();
+  }
+
+  // Negative 2: split `lui + ori` carrying `REG_EQUAL` originated from
+  // `movsi_internal` `large_int` splitting -> must NOT fold to `movdi`.
+  {
+    const auto [folded, out] = run_case({
+        "(set (reg:SI 16 s0) (const_int 0))",
+        "(set (reg:SI 17 s1) (const_int 131072))",
+        "(set (reg:SI 17 s1) (ior:SI (reg:SI 17 s1) (const_int 5))) "
+        "(expr_list:REG_EQUAL (const_int 131077) (nil))",
+        "(set (mem:DI (reg:SI 4 a0)) (reg:DI 16 s0))",
+    });
+    EXPECT_FALSE(folded);
+    ASSERT_EQ(out.size(), 4u);
+    EXPECT_FALSE(absl::StrContains(out[0].ToGccPrintRtlString(), "(reg:DI 16 s0)"))
+        << out[0].ToGccPrintRtlString();
+  }
+}
+
+TEST(MipsIdiomUtilsTest, ComputeClobberInsertPosHoistsAfterLongLatencyOverlapProducer) {
+  const CompilationProfile o2_r4k{.optimize_level = 2,
+                                  .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](std::string_view prod_insn, bool fillers_feed_later) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        std::string(prod_insn),
+        "(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 7)))",
+        "(set (reg:SI 4 a0) (ashift:SI (reg:SI 5 a1) (const_int 2)))",
+        "(set (reg:SI 3 v1) (reg:SI 2 v0))",
+        "(set (reg:SI 2 v0) (ashiftrt:SI (reg:SI 2 v0) (const_int 31)))",
+        fillers_feed_later ? "(set (reg:SI 10 t2) (plus:SI (reg:SI 10 t2) (reg:SI 4 a0)))"
+                           : "(set (reg:SI 10 t2) (plus:SI (reg:SI 10 t2) (const_int 1)))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 8 t0) (reg:DI 2 v0))) "
+        "(clobber (reg:SI 6 a2)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    return cfg;
+  };
+
+  // Positive: `mulsi3` on R4000 (`ResultReadyCost = 10 > 3 = lo_pos - prod`)
+  // followed by two stall-filling ALU insns whose dests feed later readers
+  // places `(clobber (reg:DI 2 v0)) (REG_LIBCALL)` at `prod + 1` (index 1).
+  {
+    const RtlControlFlowGraph pos = run_case(
+        "(parallel[ (set (reg:SI 2 v0) (mult:SI (reg:SI 5 a1) (reg:SI 2 v0))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )",
+        /*fillers_feed_later=*/true);
+    ASSERT_EQ(pos.rpo_blocks[0].instructions.size(), 9u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[0].instructions[1],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: short-latency ALU producer (`ResultReadyCost = 1 <= lo_pos - prod`)
+  // does NOT hoist the clobber ahead of the intervening ALU insns.
+  {
+    const RtlControlFlowGraph neg =
+        run_case("(set (reg:SI 2 v0) (plus:SI (reg:SI 5 a1) (reg:SI 2 v0)))",
+                 /*fillers_feed_later=*/true);
+    ASSERT_EQ(neg.rpo_blocks[0].instructions.size(), 9u) << neg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg.rpo_blocks[0].instructions[3],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << neg.FormatSummary();
+  }
+
+  // Negative 2: when an intervening insn (`$a0`) has no subsequent reader in
+  // the block, the clobber stays at `lo_pos` rather than hoisting to `prod + 1`.
+  {
+    const RtlControlFlowGraph neg = run_case(
+        "(parallel[ (set (reg:SI 2 v0) (mult:SI (reg:SI 5 a1) (reg:SI 2 v0))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )",
+        /*fillers_feed_later=*/false);
+    ASSERT_EQ(neg.rpo_blocks[0].instructions.size(), 9u) << neg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg.rpo_blocks[0].instructions[3],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << neg.FormatSummary();
+  }
+
+  // Positive 2: 2-cycle load producer (`ResultReadyCost = 2 >= 2 = lo_pos - prod`)
+  // separated from `lo_pos` by 1 filler feeding a later use hoists to `prod + 1`,
+  // and multi-word filler dests (`DFmode`) check all words of the span.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+        "(set (reg:DF 32 $f0) (mem:DF (reg:SI 5 a1)))",
+        "(set (reg:SI 3 v1) (reg:SI 2 v0))",
+        "(set (reg:SI 2 v0) (ashiftrt:SI (reg:SI 2 v0) (const_int 31)))",
+        "(set (reg:SF 36 $f4) (add:SF (reg:SF 33 $f1) (reg:SF 36 $f4)))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 8 t0) (reg:DI 2 v0))) "
+        "(clobber (reg:SI 6 a2)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 8u) << cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[1],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << cfg.FormatSummary();
+  }
+
+  // Positive 3 vs Negative 3: callee-saved filler dest (`$s4`) survives an
+  // intervening `CALL_INSN` to feed a later reader (positive: hoists to
+  // `prod + 1`), whereas a call-used filler dest (`$t2`) is clobbered by the
+  // call (negative: stays at `lo_pos`).
+  auto run_call_filler_case = [&](std::string_view filler_reg) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(parallel[ (set (reg:SI 2 v0) (mult:SI (reg:SI 5 a1) (reg:SI 2 v0))) "
+        "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )",
+        "(set " + std::string(filler_reg) + " (plus:SI (reg:SI 5 a1) (const_int 7)))",
+        "(set (reg:SI 3 v1) (reg:SI 2 v0))",
+        "(set (reg:SI 2 v0) (ashiftrt:SI (reg:SI 2 v0) (const_int 31)))",
+        "(parallel[ (set (reg:DI 16 s0) (plus:DI (reg:DI 8 t0) (reg:DI 2 v0))) "
+        "(clobber (reg:SI 6 a2)) ] )",
+        "(call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16))",
+        "(set (reg:SI 11 t3) (plus:SI " + std::string(filler_reg) + " (const_int 1)))",
+        "(set (reg/i:DI 2 v0) (reg:DI 16 s0))",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = run_call_filler_case("(reg:SI 20 s4)");
+    ASSERT_EQ(pos.rpo_blocks[0].instructions.size(), 10u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[0].instructions[1],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << pos.FormatSummary();
+    const RtlControlFlowGraph neg = run_call_filler_case("(reg:SI 10 t2)");
+    ASSERT_EQ(neg.rpo_blocks[0].instructions.size(), 10u) << neg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg.rpo_blocks[0].instructions[2],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << neg.FormatSummary();
+  }
+}
+
+TEST(MipsIdiomUtilsTest,
+     ComputeClobberInsertPosExtendsidi2StackLoadAndStableSortPositiveAndNegative) {
+  // Mirrors `optabs.c:2445-2488` (`emit_no_conflict_block`) and `sched.c:2469-2501`:
+  // an `extendsidi2` (`move dl, src; sra dh, src, 31`) whose `src` comes from a
+  // stack-slot load steps its `(clobber (reg:DI dh)) (REG_LIBCALL)` back before
+  // that stack load, and `SpliceClobberInsnsIntoBlock` preserves block order via
+  // `std::stable_sort` when multiple clobbers tie on `insert_pos`.
+  const CompilationProfile o2_r4k{.optimize_level = 2,
+                                  .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  // Positive: two `extendsidi2` pairs fed by stack loads (`$6` from `sp+16`,
+  // `$7` from `sp+20`) both step back to `insert_pos = 0` (`$10` from `sp+16`)
+  // and `insert_pos = 1` (`$12` from `sp+20`), and when both read the SAME
+  // stack load (`$6` from `sp+16`), both tie at `insert_pos = 0` and keep their
+  // original block order (`$10` before `$12`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))",
+        "(set (reg:SI 11 t3) (reg:SI 6 a2))",
+        "(set (reg:SI 10 t2) (ashiftrt:SI (reg:SI 6 a2) (const_int 31)))",
+        "(set (reg:SI 13 t5) (reg:SI 6 a2))",
+        "(set (reg:SI 12 t4) (ashiftrt:SI (reg:SI 6 a2) (const_int 31)))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 10 t2) (reg:DI 12 t4))) "
+        "(clobber (reg:SI 8 t0)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 9u) << cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[0],
+                                  "(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))"))
+        << cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[1],
+                                  "(clobber (reg:DI 12 t4)) (insn_list:REG_LIBCALL (nil))"))
+        << cfg.FormatSummary();
+  }
+
+  // Negative 1: non-stack load `(mem:SI (reg:SI 4 a0))` does NOT step the
+  // `extendsidi2` clobber back ahead of the load.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 6 a2) (mem:SI (reg:SI 4 a0)))",
+        "(set (reg:SI 11 t3) (reg:SI 6 a2))",
+        "(set (reg:SI 10 t2) (ashiftrt:SI (reg:SI 6 a2) (const_int 31)))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 8 t0) (reg:DI 10 t2))) "
+        "(clobber (reg:SI 7 a3)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 6u) << cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[1],
+                                  "(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))"))
+        << cfg.FormatSummary();
+  }
+
+  // Negative 2: an intervening write to `dh` (`$10`) between the stack load and
+  // `move $11, $6` blocks stepping the clobber back across the write.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))))",
+        "(set (reg:SI 10 t2) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        "(set (mem:SI (reg:SI 5 a1)) (reg:SI 10 t2))",
+        "(set (reg:SI 11 t3) (reg:SI 6 a2))",
+        "(set (reg:SI 10 t2) (ashiftrt:SI (reg:SI 6 a2) (const_int 31)))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 8 t0) (reg:DI 10 t2))) "
+        "(clobber (reg:SI 7 a3)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 8u) << cfg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[3],
+                                  "(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))"))
+        << cfg.FormatSummary();
+  }
+
+  // Positive 2 & Negative 3 (`config/mips/mips.h:1192, 1344`): a `$30`-based
+  // load `(mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16)))` is a stack-slot
+  // reload ONLY when `frame_pointer_needed == true` (stepping the clobber back
+  // to index 0), whereas when `frame_pointer_needed == false`, `$30` (`$s8`) is
+  // an ordinary GPR pointer and the clobber stays at index 1.
+  for (bool fp_needed : {true, false}) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_pointer_needed = fp_needed;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))))",
+        "(set (reg:SI 11 t3) (reg:SI 6 a2))",
+        "(set (reg:SI 10 t2) (ashiftrt:SI (reg:SI 6 a2) (const_int 31)))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 8 t0) (reg:DI 10 t2))) "
+        "(clobber (reg:SI 7 a3)) ] )",
+        "(use (reg/i:DI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 6u) << cfg.FormatSummary();
+    const size_t expected_idx = fp_needed ? 0u : 1u;
+    EXPECT_TRUE(absl::StrContains(cfg.rpo_blocks[0].instructions[expected_idx],
+                                  "(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))"))
+        << "fp_needed=" << fp_needed << "\n"
+        << cfg.FormatSummary();
+  }
+
+  // Positive 3 vs Negative 4 (`optabs.c:2445-2488`, `reload1.c:1917-1929, 2352,
+  // 2360, 2414, 5641`, `config/mips/mips.h:1189, 1296, 1737-1749`):
+  // - An address-taken local frame slot (`(plus:SI (reg:SI 29 sp) (const_int
+  //   40))` computed outside `MEM` into `$a0` or callee-saved `$30`/`$s8` when
+  //   `!frame_pointer_needed`) existed as a `MEM` load before `sched1` (NOT a
+  //   `reload1.c` spill/equiv reload), so `(clobber (reg:DI 2 v0))` must NOT
+  //   step back ahead of that load (negative).
+  // - Epilogue `(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 80)))`
+  //   must NOT poison `addr_taken_offsets` with `80` (`argp + 0`), and when
+  //   `!frame_pointer_needed`, `(plus:SI (reg:SI 30 $fp) (const_int 40))` uses
+  //   callee-saved `$s8` rather than `$fp` so it must NOT poison `40`.
+  // - Un-addressed in-frame spill slots (`off = 40`), spilled `REG_EQUIV`
+  //   incoming stack-parameter reloads (`off = 80`, `off = 96`), and `/u`
+  //   (`RTX_UNCHANGING_P`) spill/equiv reloads (`reload1.c:2360, 2414`) all
+  //   step `(clobber (reg:DI 2 v0))` back ahead of the reload load (positive).
+  auto run_addr_taken_or_arg_case = [&](bool addr_taken, int load_off,
+                                        bool addr_taken_in_s8 = false, bool s8_base_plus_40 = false,
+                                        bool unchanging_mem = false) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -80)))",
+    };
+    if (addr_taken) {
+      cfg.rpo_blocks[0].instructions.push_back(
+          addr_taken_in_s8 ? "(set (reg:SI 30 $fp) (plus:SI (reg:SI 29 sp) (const_int 40)))"
+                           : "(set (reg:SI 4 a0) (plus:SI (reg:SI 29 sp) (const_int 40)))");
+    }
+    if (s8_base_plus_40) {
+      cfg.rpo_blocks[0].instructions.push_back(
+          "(set (reg:SI 4 a0) (plus:SI (reg:SI 30 $fp) (const_int 40)))");
+    }
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    const std::string mem_head = unchanging_mem ? "(mem/u:SI " : "(mem:SI ";
+    cfg.rpo_blocks[1].instructions = {
+        "(set (reg:SI 6 a2) " + mem_head + "(plus:SI (reg:SI 29 sp) (const_int " +
+            std::to_string(load_off) + "))))",
+        "(set (reg:SI 3 v1) (reg:SI 6 a2))",
+        "(set (reg:SI 2 v0) (ashiftrt:SI (reg:SI 6 a2) (const_int 31)))",
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 8 t0) (reg:DI 2 v0))) "
+        "(clobber (reg:SI 7 a3)) ] )",
+        "(use (reg/i:DI 2 v0))",
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 80)))",
+        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+    };
+    for (auto& blk : cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_r4k);
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos_spill =
+        run_addr_taken_or_arg_case(/*addr_taken=*/false, /*load_off=*/40);
+    ASSERT_EQ(pos_spill.rpo_blocks[1].instructions.size(), 8u) << pos_spill.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos_spill.rpo_blocks[1].instructions[0],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << pos_spill.FormatSummary();
+
+    const RtlControlFlowGraph neg_addr_taken =
+        run_addr_taken_or_arg_case(/*addr_taken=*/true, /*load_off=*/40);
+    ASSERT_EQ(neg_addr_taken.rpo_blocks[1].instructions.size(), 8u)
+        << neg_addr_taken.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_addr_taken.rpo_blocks[1].instructions[1],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << neg_addr_taken.FormatSummary();
+
+    // Negative (`!frame_pointer_needed`): `$30` (`$s8`) holding `sp + 40` is an
+    // address-taken local frame slot, NOT a frame-pointer adjustment.
+    const RtlControlFlowGraph neg_addr_taken_s8 = run_addr_taken_or_arg_case(
+        /*addr_taken=*/true, /*load_off=*/40, /*addr_taken_in_s8=*/true);
+    ASSERT_EQ(neg_addr_taken_s8.rpo_blocks[1].instructions.size(), 8u)
+        << neg_addr_taken_s8.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_addr_taken_s8.rpo_blocks[1].instructions[1],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << neg_addr_taken_s8.FormatSummary();
+
+    // Positive (`!frame_pointer_needed`): `$30` (`$s8`) as a base in `($30 + 40)`
+    // is a general pointer, NOT `$fp`, so local slot `40` is not address-taken.
+    const RtlControlFlowGraph pos_s8_non_fp_base = run_addr_taken_or_arg_case(
+        /*addr_taken=*/false, /*load_off=*/40, /*addr_taken_in_s8=*/false,
+        /*s8_base_plus_40=*/true);
+    ASSERT_EQ(pos_s8_non_fp_base.rpo_blocks[1].instructions.size(), 8u)
+        << pos_s8_non_fp_base.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos_s8_non_fp_base.rpo_blocks[1].instructions[0],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << pos_s8_non_fp_base.FormatSummary();
+
+    // Positive (epilogue `sp += 80` must NOT poison `argp + 0` = `off 80`).
+    const RtlControlFlowGraph pos_spilled_incoming_arg0 =
+        run_addr_taken_or_arg_case(/*addr_taken=*/false, /*load_off=*/80);
+    ASSERT_EQ(pos_spilled_incoming_arg0.rpo_blocks[1].instructions.size(), 8u)
+        << pos_spilled_incoming_arg0.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos_spilled_incoming_arg0.rpo_blocks[1].instructions[0],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << pos_spilled_incoming_arg0.FormatSummary();
+
+    // Positive (`reload1.c:2360, 2414`): `/u` (`RTX_UNCHANGING_P`) on a spilled
+    // pseudo / `const` incoming-arg reload still steps `(clobber (reg:DI 2 v0))`
+    // back ahead of the reload.
+    const RtlControlFlowGraph pos_unchanging_arg0 = run_addr_taken_or_arg_case(
+        /*addr_taken=*/false, /*load_off=*/80, /*addr_taken_in_s8=*/false,
+        /*s8_base_plus_40=*/false, /*unchanging_mem=*/true);
+    ASSERT_EQ(pos_unchanging_arg0.rpo_blocks[1].instructions.size(), 8u)
+        << pos_unchanging_arg0.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos_unchanging_arg0.rpo_blocks[1].instructions[0],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << pos_unchanging_arg0.FormatSummary();
+
+    const RtlControlFlowGraph pos_spilled_incoming_arg =
+        run_addr_taken_or_arg_case(/*addr_taken=*/false, /*load_off=*/96);
+    ASSERT_EQ(pos_spilled_incoming_arg.rpo_blocks[1].instructions.size(), 8u)
+        << pos_spilled_incoming_arg.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos_spilled_incoming_arg.rpo_blocks[1].instructions[0],
+                                  "(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))"))
+        << pos_spilled_incoming_arg.FormatSummary();
+  }
+}
+
+TEST(MipsIdiomUtilsTest, DiShift2ClobberSkipsExtendsidi2PartnerAcrossInPlaceSiRmw) {
+  // Mirrors `local-alloc.c:1211-1297, 1317-1352, 1855-1880` (`combine_regs`)
+  // and `config/mips/mips.md:1285-1308, 1335-1358` (`divmodsi4`/`udivmodsi4`):
+  // when `6 (a2)` is live across an unobservable `ashrdi3_internal2` (`amt >= 32`),
+  // undergoes an in-place non-earlyclobber `SImode` register-operand RMW
+  // (`mulsi3` or `divmodsi4` `recog_operand[0]`), and then feeds an overlapping
+  // `extendsidi2` (`move 7, 6; sra 6, 6, 31`), `6` and `7` occupy the same
+  // widened `DImode` quantity across the shift so the shift's clobber must skip
+  // `7` and pick `8` (positives). When `6` is overwritten from an unrelated
+  // register, from a `MEM` pointer load (`local-alloc.c:1266-1296` never fires
+  // on `MEM` base pointers), or only in `divmodsi4`'s second `SET` arm
+  // (`recog_operand[3]`), the `combine_regs` chain breaks and `7` is free to be
+  // picked as the shift clobber (negatives).
+  enum class MidKind {
+    kMulsi3Rmw,
+    kDivmodsi4Op0Rmw,
+    kUnrelatedOverwrite,
+    kMemPtrLoad,
+    kSignExtendMemPtrLoad,
+    kDivmodsi4Op3Only,
+  };
+  auto run_case = [](MidKind kind) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(set (reg:SI 3 v1) (ashiftrt:SI (reg:SI 4 a0) (const_int 3)))",
+        "(set (reg:SI 2 v0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))",
+    };
+    switch (kind) {
+      case MidKind::kMulsi3Rmw:
+        b0.instructions.push_back(
+            "(parallel[ (set (reg:SI 6 a2) (mult:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(clobber (reg:SI 64 hi)) (clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )");
+        break;
+      case MidKind::kDivmodsi4Op0Rmw:
+        b0.instructions.push_back(
+            "(parallel[ (set (reg:SI 6 a2) (div:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(set (reg:SI 9 t1) (mod:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+        break;
+      case MidKind::kUnrelatedOverwrite:
+        b0.instructions.push_back("(set (reg:SI 9 t1) (plus:SI (reg:SI 6 a2) (reg:SI 2 v0)))");
+        b0.instructions.push_back("(set (reg:SI 6 a2) (plus:SI (reg:SI 9 t1) (const_int 1)))");
+        break;
+      case MidKind::kMemPtrLoad:
+        b0.instructions.push_back("(set (reg:SI 6 a2) (mem:SI (reg:SI 6 a2)))");
+        break;
+      case MidKind::kSignExtendMemPtrLoad:
+        b0.instructions.push_back("(set (reg:SI 6 a2) (sign_extend:SI (mem:HI (reg:SI 6 a2))))");
+        break;
+      case MidKind::kDivmodsi4Op3Only:
+        b0.instructions.push_back(
+            "(parallel[ (set (reg:SI 9 t1) (div:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(set (reg:SI 6 a2) (mod:SI (reg:SI 6 a2) (reg:SI 2 v0))) "
+            "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+        break;
+    }
+    b0.instructions.push_back("(set (reg:SI 7 a3) (reg:SI 6 a2))");
+    b0.instructions.push_back("(set (reg:SI 6 a2) (ashiftrt:SI (reg:SI 7 a3) (const_int 31)))");
+    b0.instructions.push_back("(set (reg/i:DI 2 v0) (xor:DI (reg:DI 2 v0) (reg:DI 6 a2)))");
+    b0.instructions.push_back("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    std::vector<RtlPatternAndNotes> insns;
+    for (const std::string& s : cfg.rpo_blocks[0].instructions) {
+      auto parsed = ParsePatternAndNotes(s);
+      EXPECT_TRUE(parsed.ok()) << s;
+      insns.push_back(*std::move(parsed));
+    }
+    const bool folded = TryFoldGp32DiMultiInsnIdiomsInBlock(
+        cfg, /*b=*/0, /*mark_newly_folded_sentinel=*/false, &insns,
+        /*compute_live_in_when_sideband_empty=*/true);
+    EXPECT_TRUE(folded);
+    return insns[0].ToGccPrintRtlString();
+  };
+
+  for (MidKind pos_kind : {MidKind::kMulsi3Rmw, MidKind::kDivmodsi4Op0Rmw}) {
+    const std::string pos = run_case(pos_kind);
+    EXPECT_TRUE(absl::StrContains(pos, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << pos;
+    EXPECT_TRUE(absl::StrContains(pos, "(clobber (reg:SI 8 t0))")) << pos;
+  }
+
+  for (MidKind neg_kind : {MidKind::kUnrelatedOverwrite, MidKind::kMemPtrLoad,
+                           MidKind::kSignExtendMemPtrLoad, MidKind::kDivmodsi4Op3Only}) {
+    const std::string neg = run_case(neg_kind);
+    EXPECT_TRUE(absl::StrContains(neg, "(ashiftrt:DI (reg:DI 4 a0) (const_int 35))")) << neg;
+    EXPECT_TRUE(absl::StrContains(neg, "(clobber (reg:SI 7 a3))")) << neg;
   }
 }
 

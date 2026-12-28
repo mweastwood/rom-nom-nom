@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/container/btree_set.h"
@@ -96,6 +97,10 @@ void ApplyCallClobbersAndUses(const RtlPatternAndNotes& call_pn, bool gp64, bool
 
 // Computes deterministic per-block live-in hard-register sets across
 // `cfg.rpo_blocks` via backward fixed-point dataflow (`flow.c:1907, 2337`).
+std::vector<MipsHardRegSet> ComputeHardRegLiveInFromParsedBlocks(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks, bool gp64, bool fp64,
+    bool include_call_arg_uses = true);
 std::vector<MipsHardRegSet> ComputeHardRegLiveIn(const RtlControlFlowGraph& cfg, bool gp64,
                                                  bool fp64);
 
@@ -108,12 +113,11 @@ void CollectExistingDiEvenRegs(const std::vector<std::vector<RtlPatternAndNotes>
 // and widening multiply templates (`mulsidi3_internal`, `umulsidi3_internal`,
 // `adddi3_internal_1`, `adddi3_internal_2`, `subdi3_internal`,
 // `ashldi3_internal2/3`, `ashrdi3_internal2/3`, `lshrdi3_internal2/3`).
-bool TryFoldGp32DiMultiInsnIdiomsInBlock(const RtlControlFlowGraph& cfg, size_t b,
-                                         bool mark_newly_folded_sentinel,
-                                         std::vector<RtlPatternAndNotes>* insns,
-                                         bool compute_live_in_when_sideband_empty = false,
-                                         bool require_explicit_di_subreg = false,
-                                         bool* out_folded_bare_si = nullptr);
+bool TryFoldGp32DiMultiInsnIdiomsInBlock(
+    const RtlControlFlowGraph& cfg, size_t b, bool mark_newly_folded_sentinel,
+    std::vector<RtlPatternAndNotes>* insns, bool compute_live_in_when_sideband_empty = false,
+    bool require_explicit_di_subreg = false, bool* out_folded_bare_si = nullptr,
+    const std::vector<MipsHardRegSet>* scratch_live_in_override = nullptr);
 
 struct MipsWitnessedDiFoldOptions {
   // True in Stage 1 (`reorg.c:try_split` after delay-slot unpacking) where the
@@ -217,6 +221,19 @@ void RestoreNoConflictExtendClobbersWithTailCheck(RtlControlFlowGraph* cfg, bool
 void RealignNoConflictClobbersForSched2(RtlControlFlowGraph* cfg, bool gp64, bool fp64,
                                         const CompilationProfile* profile = nullptr,
                                         const absl::btree_set<size_t>* only_blocks = nullptr);
+
+// Returns true iff `sym` is a GCC 2.7.2 `optabs.c:init_optabs` compiler libcall
+// symbol (`optabs.c:3923-3997, 4103-4298`; `machmode.def:72-84`; `tm.h` ->
+// `config/mips/gnu.h` -> `config/mips/mips.h` + `config/svr4.h` define no
+// `*_LIBCALL` or `INIT_TARGET_OPTABS` overrides). Excludes standard libc block
+// helpers (`memcpy`, `bcopy`, `memcmp`, `memset`, `bzero`, `optabs.c:4209-4214`)
+// which are emitted via `emit_library_call` without `emit_libcall_block`
+// (`REG_LIBCALL`/`REG_RETVAL`) and may be direct user calls.
+bool IsGcc272OptabsLibcallSymbol(std::string_view sym);
+
+// Returns true iff `pat` contains a direct `(call (mem (symbol_ref sym)) ...)`
+// targeting a GCC 2.7.2 `optabs.c` libcall symbol (`IsGcc272OptabsLibcallSymbol`).
+bool IsGcc272OptabsLibcallPattern(const RtlExpr& pat);
 
 }  // namespace rom_nom_nom::lifter
 

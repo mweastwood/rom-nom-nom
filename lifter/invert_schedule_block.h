@@ -109,6 +109,10 @@ std::vector<std::vector<std::pair<size_t, size_t>>> BuildStage3OutputMustPrecede
 RtlControlFlowGraph CanonicalizeBlock0PrologueForSched2Replay(const RtlControlFlowGraph& cfg,
                                                               const CompilationProfile& profile);
 
+// Clears thread-local Stage 3 per-block and whole-CFG memo caches (for
+// deterministic cold-vs-warm semantic-equivalence testing).
+void ClearStage3PerBlockMemoCaches();
+
 }  // namespace rom_nom_nom::lifter
 
 #endif  // ROM_NOM_NOM_LIFTER_INVERT_SCHEDULE_BLOCK_H_

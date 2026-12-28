@@ -100,6 +100,7 @@ enum GccRtxCode {
   kReturn = 45,
   kConstInt = 47,
   kConstDouble = 48,
+  kConst = 50,
   kPc = 51,
   kReg = 52,
   kScratch = 53,
@@ -109,6 +110,8 @@ enum GccRtxCode {
   kSymbolRef = 59,
   kCc0 = 60,
   kIfThenElse = 62,
+  kPlus = 65,
+  kHigh = 114,
   kNumRtxCode = 116,
 };
 

@@ -190,12 +190,15 @@ void PropagateExitReturnNeedMasks(RtlControlFlowGraph* cfg, const HardRegDataflo
                 taken_need |= (*ret_need_in)[sb];
               }
             }
-            cur_need = ((taken_need & ~it->slot.defs) | (*ret_need_in)[b + 1]) & ~it->head.defs;
+            cur_need =
+                ((taken_need & ~(it->slot.defs | it->slot.explicit_sets)) | (*ret_need_in)[b + 1]) &
+                ~(it->head.defs | it->head.explicit_sets);
           } else {
-            cur_need &= ~(it->slot.defs | it->head.defs);
+            cur_need &=
+                ~(it->slot.defs | it->slot.explicit_sets | it->head.defs | it->head.explicit_sets);
           }
         } else {
-          cur_need &= ~it->single.defs;
+          cur_need &= ~(it->single.defs | it->single.explicit_sets);
         }
       }
       if (cur_need != (*ret_need_in)[b]) {
@@ -576,6 +579,72 @@ RegMask ComputeGlobalExplicitRegMaskForAtFix(const RtlControlFlowGraph& cfg,
           if (is_dead_di_mem_store(sums[i + 2].top_pn.pattern, r, live_after[i + 2])) {
             ignore_mask[i + 1] |= (RegMask{3} << r);
             ignore_mask[i + 2] |= (RegMask{3} << r);
+          }
+        }
+        // 2b) `smulsi3_highpart`/`umulsi3_highpart`/`mulsi3_internal` `SImode`
+        // `HI`/`LO` (`64`/`65`) secondary output reload (`64/65 -> GPR -> $fp
+        // spill_stack_slot`) and matching dead-after-consumer input reload
+        // (`reload1.c:3442-3500, 3606-3700`).
+        auto extract_fp_si_mem_off = [](const RtlExpr& mem, int64_t* out_off) -> bool {
+          if (!mem.IsMem() || mem.mode != RtlMachineMode::kSi || mem.flags.volatil ||
+              mem.children.size() != 1) {
+            return false;
+          }
+          const RtlExpr& a = mem.children[0];
+          if (a.op == RtlOp::kReg && a.RegNo() == 30) {
+            *out_off = 0;
+            return true;
+          }
+          if (a.op == RtlOp::kPlus && a.children.size() == 2 && a.children[0].op == RtlOp::kReg &&
+              a.children[0].RegNo() == 30 && a.children[1].IsConstInt() &&
+              a.children[1].int_val >= 0) {
+            *out_off = a.children[1].int_val;
+            return true;
+          }
+          return false;
+        };
+        if (i + 2 < sums.size() && sums[i + 2].valid && !sums[i + 2].is_sequence &&
+            p0.op == RtlOp::kParallel && !p0.children.empty() && p0.children[0].IsSet() &&
+            p0.children[0].SetDest().IsHardReg() &&
+            (p0.children[0].SetDest().RegNo() == 64 || p0.children[0].SetDest().RegNo() == 65) &&
+            p0.children[0].SetDest().mode == RtlMachineMode::kSi && p1.IsSet() &&
+            p1.SetDest().IsHardReg() && !p1.SetDest().IsArgPointerReg() &&
+            p1.SetDest().mode == RtlMachineMode::kSi && !p1.SetDest().flags.volatil &&
+            !p1.SetDest().flags.integrated && p1.SetSrc().IsHardReg() &&
+            p1.SetSrc().mode == RtlMachineMode::kSi &&
+            p1.SetSrc().RegNo() == p0.children[0].SetDest().RegNo()) {
+          const int r = p1.SetDest().RegNo();
+          const RtlExpr& p2 = sums[i + 2].top_pn.pattern;
+          int64_t fp_off = -1;
+          if (r >= 2 && r <= 25 && p2.IsSet() && extract_fp_si_mem_off(p2.SetDest(), &fp_off) &&
+              p2.SetSrc().IsHardReg() && p2.SetSrc().mode == RtlMachineMode::kSi &&
+              p2.SetSrc().RegNo() == r && (live_after[i + 2] & (RegMask{1} << r)) == 0) {
+            ignore_mask[i + 1] |= (RegMask{1} << r);
+            ignore_mask[i + 2] |= (RegMask{1} << r);
+            for (size_t k = i + 3; k + 1 < sums.size(); ++k) {
+              if (!sums[k].valid || sums[k].is_sequence || !sums[k + 1].valid ||
+                  sums[k + 1].is_sequence) {
+                continue;
+              }
+              const RtlExpr& pk = sums[k].top_pn.pattern;
+              int64_t load_off = -1;
+              if (pk.IsSet() && pk.SetDest().IsHardReg() && !pk.SetDest().IsArgPointerReg() &&
+                  pk.SetDest().mode == RtlMachineMode::kSi && !pk.SetDest().flags.volatil &&
+                  !pk.SetDest().flags.integrated && extract_fp_si_mem_off(pk.SetSrc(), &load_off) &&
+                  load_off == fp_off) {
+                const int lr = pk.SetDest().RegNo();
+                if (lr >= 2 && lr <= 25 && (sums[k + 1].single.uses & (RegMask{1} << lr)) != 0 &&
+                    (live_after[k + 1] & (RegMask{1} << lr)) == 0) {
+                  ignore_mask[k] |= (RegMask{1} << lr);
+                  ignore_mask[k + 1] |= (RegMask{1} << lr);
+                }
+                break;
+              }
+              if (pk.IsSet() && extract_fp_si_mem_off(pk.SetDest(), &load_off) &&
+                  load_off == fp_off) {
+                break;
+              }
+            }
           }
         }
         // 3) Earlyclobber `DImode` arithmetic/shift output-reload copy.
@@ -1017,6 +1086,7 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
   for (size_t b = 0; b < n_blocks; ++b) {
     bool block_changed = false;
     RegMask cur_live = df->live_out[b];
+    uint32_t cur_di_pairs = (b < df->live_di_pairs_out.size()) ? df->live_di_pairs_out[b] : 0;
     RegMask cur_ret_need = ret_need_out[b];
     RegMask cur_call_arg_need = 0;
     if ((cur_live & (RegMask{1} << 65)) != 0) {
@@ -1113,29 +1183,57 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
             insn_changed = true;
           }
           step_pinned_lo_copy(isum.slot_pn, isum.slot, &cur_call_arg_need);
-          cur_live = (before_call & ~isum.slot.defs) | isum.slot.uses;
+          const uint32_t di_before_call = StepDiPairsBackward(
+              isum.head_pn, df->gp64, isum.head.defs, before_call, cur_di_pairs);
+          const RegMask call_slot_defs =
+              isum.slot.defs & ~NonKillPartialMultiWordWriteMask(isum.slot_pn, df->gp64, df->fp64,
+                                                                 di_before_call, before_call);
+          cur_live = (before_call & ~call_slot_defs) | isum.slot.uses;
+          cur_di_pairs =
+              StepDiPairsBackward(isum.slot_pn, df->gp64, call_slot_defs, cur_live, di_before_call);
         } else {
           cur_call_arg_need = 0;
           RegMask slot_after_live = cur_live;
-          RegMask before_slot = (cur_live & ~isum.slot.defs) | isum.slot.uses;
+          const RegMask slot_defs_cur =
+              isum.slot.defs & ~NonKillPartialMultiWordWriteMask(isum.slot_pn, df->gp64, df->fp64,
+                                                                 cur_di_pairs, cur_live);
+          RegMask before_slot = (cur_live & ~slot_defs_cur) | isum.slot.uses;
+          uint32_t di_before_slot =
+              StepDiPairsBackward(isum.slot_pn, df->gp64, slot_defs_cur, before_slot, cur_di_pairs);
           RegMask slot_ret_need = cur_ret_need;
           bool is_ft_stolen_slot = false;
           if (isum.seq_slot_wrap.flags.in_struct && has_fallthrough_edge(b)) {
             RegMask taken_live = exit_live_for_block(b);
+            uint32_t taken_di_pairs =
+                (!df->gp64 && (taken_live & (RegMask{3} << 2)) == (RegMask{3} << 2))
+                    ? (uint32_t{1} << 1)
+                    : 0;
             RegMask taken_ret_need = df->can_exit[b] ? exit_ret_mask : 0;
             for (size_t sb : cfg->rpo_blocks[b].successors) {
               if ((sb != b + 1 || taken_also_goes_to_ft(b)) && sb < n_blocks) {
                 taken_live |= df->live_in[sb];
+                if (sb < df->live_di_pairs_in.size()) {
+                  taken_di_pairs |= df->live_di_pairs_in[sb];
+                }
                 taken_ret_need |= ret_need_in[sb];
               }
             }
             slot_after_live = taken_live;
             slot_ret_need = taken_ret_need;
             if (isum.is_annulled_target_seq) {
-              before_slot = ((taken_live & ~isum.slot.defs) | isum.slot.uses) | df->live_in[b + 1];
-              cur_ret_need = (taken_ret_need & ~isum.slot.defs) | ret_need_in[b + 1];
+              const RegMask slot_defs_taken = isum.slot.defs & ~NonKillPartialMultiWordWriteMask(
+                                                                   isum.slot_pn, df->gp64, df->fp64,
+                                                                   taken_di_pairs, taken_live);
+              const RegMask before_slot_taken = (taken_live & ~slot_defs_taken) | isum.slot.uses;
+              before_slot = before_slot_taken | df->live_in[b + 1];
+              di_before_slot =
+                  StepDiPairsBackward(isum.slot_pn, df->gp64, slot_defs_taken, before_slot_taken,
+                                      taken_di_pairs) |
+                  ((b + 1 < df->live_di_pairs_in.size()) ? df->live_di_pairs_in[b + 1] : 0u);
+              cur_ret_need = (taken_ret_need & ~(isum.slot.defs | isum.slot.explicit_sets)) |
+                             ret_need_in[b + 1];
             } else {
-              cur_ret_need &= ~isum.slot.defs;
+              cur_ret_need &= ~(isum.slot.defs | isum.slot.explicit_sets);
             }
           } else {
             if (!isum.seq_slot_wrap.flags.in_struct && has_fallthrough_edge(b)) {
@@ -1150,7 +1248,7 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
                 slot_after_live = df->live_in[b + 1];
               }
             }
-            cur_ret_need &= ~isum.slot.defs;
+            cur_ret_need &= ~(isum.slot.defs | isum.slot.explicit_sets);
           }
           if (MaybeRewriteMulsi3Internal(*df, profile, has_smulsi3_highpart, &isum.slot_pn,
                                          &isum.slot, slot_after_live)) {
@@ -1164,7 +1262,7 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
                                                df->fp64)) {
             insn_changed = true;
           }
-          cur_ret_need &= ~isum.head.defs;
+          cur_ret_need &= ~(isum.head.defs | isum.head.explicit_sets);
           if (attach_notes) {
             const RegMask shared_head_slot_dead =
                 (!isum.seq_slot_wrap.flags.in_struct && !is_ft_stolen_slot)
@@ -1189,7 +1287,12 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
             step_pinned_lo_copy(isum.slot_pn, isum.slot, &cur_call_arg_need);
             step_pinned_lo_copy(isum.head_pn, isum.head, &cur_call_arg_need);
           }
-          cur_live = (before_slot & ~isum.head.defs) | isum.head.uses;
+          const RegMask head_defs_to_kill =
+              isum.head.defs & ~NonKillPartialMultiWordWriteMask(isum.head_pn, df->gp64, df->fp64,
+                                                                 di_before_slot, before_slot);
+          cur_live = (before_slot & ~head_defs_to_kill) | isum.head.uses;
+          cur_di_pairs = StepDiPairsBackward(isum.head_pn, df->gp64, head_defs_to_kill, cur_live,
+                                             di_before_slot);
         }
         if (insn_changed) {
           RtlPatternAndNotes seq_head_pn = isum.head_pn;
@@ -1218,7 +1321,7 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
                                              df->fp64)) {
           insn_changed = true;
         }
-        cur_ret_need &= ~isum.single.defs;
+        cur_ret_need &= ~(isum.single.defs | isum.single.explicit_sets);
         if (is_early_return_cond_block && isum.top_pn.pattern.op != RtlOp::kUse) {
           cur_ret_need &= ~isum.single.uses;
         }
@@ -1252,8 +1355,16 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
           // does not resurrect the return register across earlier insns.
           cur_live = (cur_live & ~isum.single.defs) |
                      (isum.single.uses & ~df->block_summaries[b][i + 1].slot.defs);
+          cur_di_pairs =
+              StepDiPairsBackward(isum.top_pn, df->gp64, isum.single.defs, cur_live, cur_di_pairs) &
+              DiPairMaskFromLiveHardRegs(cur_live);
         } else {
-          cur_live = (cur_live & ~isum.single.defs) | isum.single.uses;
+          const RegMask defs_to_kill =
+              isum.single.defs & ~NonKillPartialMultiWordWriteMask(isum.top_pn, df->gp64, df->fp64,
+                                                                   cur_di_pairs, cur_live);
+          cur_live = (cur_live & ~defs_to_kill) | isum.single.uses;
+          cur_di_pairs =
+              StepDiPairsBackward(isum.top_pn, df->gp64, defs_to_kill, cur_live, cur_di_pairs);
         }
         if (insn_changed) {
           cfg->rpo_blocks[b].instructions[i] = FormatInsnWithoutCallFusage(isum.top_pn);

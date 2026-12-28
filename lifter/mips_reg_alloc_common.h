@@ -3,11 +3,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
@@ -64,6 +66,16 @@ enum class MipsRegClass : int {
   kStRegs = 7,
   kAllRegs = 8,
 };
+
+// Mirrors `reload1.c:2941-2970` (`eliminate_regs`, `case SUBREG`): returns true
+// iff `a` and `b` are same-size cross-bank scalar modes (`SI <-> SF` or
+// `DI <-> DF`) that share the exact big-endian spill-slot offset.
+inline bool IsSameSizeScalarGpFpModePun(RtlMachineMode a, RtlMachineMode b) {
+  return (a == RtlMachineMode::kSi && b == RtlMachineMode::kSf) ||
+         (a == RtlMachineMode::kSf && b == RtlMachineMode::kSi) ||
+         (a == RtlMachineMode::kDi && b == RtlMachineMode::kDf) ||
+         (a == RtlMachineMode::kDf && b == RtlMachineMode::kDi);
+}
 
 // Fixed-width bitset of the 68 MIPS hard registers (`0 .. 67`), matching
 // GCC's `HARD_REG_SET` (`hard-reg-set.h`, `config/mips/mips.h:1179`).
@@ -307,6 +319,26 @@ void CollectSingleRegMdOutputClasses(const RtlExpr& pat, const MipsTargetConfig&
 void CollectDiMultDestRegs(const RtlExpr& pat, absl::btree_set<int>* mult_di_dests,
                            bool* has_hard_non_hi_dest = nullptr);
 
+// Mirrors `config/mips/mips.md:386-405, 623-640, 1689-1704, 3703-3719,
+// 3930-3946, 4155-4171`, `flow.c:2024-2055`, `local-alloc.c:472-474`, and
+// `reload1.c:3493-3499, 6254-6262`: collects every pseudo register whose sole
+// occurrence(s) across ALL patterns and `call_fusage` in `all_parsed_blocks`
+// are bare `(clobber (reg:M p))` elements inside non-call `PARALLEL`s (never
+// appearing in any other operand of the same `PARALLEL`, any non-`PARALLEL`
+// insn, or any `call_fusage`). When `require_single_unused` is true, also
+// requires exactly one total occurrence across the CFG accompanied by
+// `(REG_UNUSED (reg:M p))`.
+absl::btree_set<int> CollectDedicatedParallelClobberPseudos(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
+    bool require_single_unused = false);
+
+// Single-pseudo query equivalent to
+// `CollectDedicatedParallelClobberPseudos(all_parsed_blocks,
+// require_single_unused).contains(regno)`.
+bool IsDedicatedParallelClobberPseudo(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, int regno,
+    bool require_single_unused = false);
+
 bool ExprContainsOp(const RtlExpr& root, RtlOp target_op);
 
 // Records MD hard registers (`64 hi`, `65 lo`, `66 hilo`) needed by `reload`
@@ -338,10 +370,35 @@ void NoteStores(const RtlExpr& pat,
                 absl::FunctionRef<void(const RtlExpr& dest, const RtlExpr& setter)> fn);
 
 bool FirstFormatCharIsExpr(RtlOp op);
+// Mirrors `rtlanal.c:1035-1072` (`note_stores`), `global.c:1317-1349`
+// (`mark_reg_store`), `global.c:1535-1570` (`set_preference`), and
+// `rtl.def:530, 553`: visits every `(dest_pseudo, src_pseudo)` pair of
+// distinct non-argp pseudo-registers (`>= kFirstPseudoRegister`) coupled by
+// `set_preference` in `pat` (both `SET` and `PARALLEL` elements, unwrapping
+// `note_stores`/`SUBREG` destinations and stepping into `XEXP(src, 0)`
+// whenever `FirstFormatCharIsExpr(src->op)`, including `RtlOp::kMem`).
+void VisitSetPreferenceEdges(const RtlExpr& pat,
+                             absl::FunctionRef<void(int dest_pseudo, int src_pseudo)> fn);
 bool ExprRefersToRegRange(int regno, int endregno, const RtlExpr& expr,
                           const MipsTargetConfig& mips_cfg);
 // Mirrors `rtlanal.c:reg_overlap_mentioned_p`.
 bool RegOverlapMentionedP(const RtlExpr& x, const RtlExpr& in, const MipsTargetConfig& mips_cfg);
+
+// Mirrors `reload.c:1013-1025` (`push_reload`), `final.c:2095-2107`
+// (`alter_subreg`), and `toplev.c:2954-2984` (`obey_regdecls` at `-O0` skips
+// `flow_analysis`, so `REG_DEAD` / `REG_UNUSED` notes do not exist): when a
+// `DImode` or same-size `SImode` GPR-allocated pseudo `p` is accessed via
+// `(subreg:SF|DF (reg[/v]:SI|DI p) w)`, `push_reload` / `alter_subreg` lowers
+// it to bare hard reg `(reg:SF|DF (base_hr + w))`. If a unique compatible
+// integer pseudo live across `site_idx` in `insns` (and across CFG edges when
+// `all_parsed_blocks` / `rpo_blocks` are provided) spans
+// `[gpr_hr, gpr_hr + gpr_nw)`, restores `(subreg:M (reg[/v]:SI|DI p) word_off)`.
+std::optional<RtlExpr> TryReconstructAlteredGprSubregInBlock(
+    const std::vector<RtlPatternAndNotes>& insns, size_t site_idx, bool is_write,
+    const absl::flat_hash_map<int, int>& reg_renumber, const RtlExpr& bare_gpr_expr, int opt_level,
+    bool gp64, bool fp64, bool frame_pointer_needed,
+    const std::vector<std::vector<RtlPatternAndNotes>>* all_parsed_blocks = nullptr,
+    const std::vector<RtlBasicBlock>* rpo_blocks = nullptr, size_t block_idx = 0);
 
 }  // namespace rom_nom_nom::lifter
 

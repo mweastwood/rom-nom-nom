@@ -136,6 +136,10 @@ class GccPassCoverageTest(unittest.TestCase):
         base_case_count=661,
         profile_count=7,
     )
+    self.assertIn("# GCC 2.7.2 Per-Pass Line & Branch Coverage Baseline (Stages 0–7)", md)
+    self.assertIn("Stages 0–7 right-inverse replay", md)
+    self.assertIn("**Stages 0–7 Subtotal (11 files)**", md)
+    self.assertIn("## 3. Stages 0–7 Per-Function Gap Analysis (`file:line` Citations)", md)
     self.assertIn(
         "- **Shared Corpus Size**: 4,627 cases "
         "(661 base C functions × 7 compiler/assembler flag profiles)",
@@ -153,6 +157,62 @@ class GccPassCoverageTest(unittest.TestCase):
     )
     self.assertIn("- **Shared Corpus Size**: 123 cases\n", md_no_breakdown)
     self.assertNotIn("626", md_no_breakdown)
+
+  def test_pass_specs_stage_0_7_promotion_and_subtotal_filtering(self):
+    stage_0_7_specs = [spec for spec in cov.PASS_SPECS if spec.is_stage_0_7]
+    baseline_specs = [spec for spec in cov.PASS_SPECS if not spec.is_stage_0_7]
+    self.assertEqual(len(stage_0_7_specs), 11)
+    self.assertEqual([spec.src_rel for spec in baseline_specs], ["flow.c", "cse.c", "loop.c"])
+
+    combine_specs = [spec for spec in cov.PASS_SPECS if spec.src_rel == "combine.c"]
+    self.assertEqual(len(combine_specs), 1)
+    self.assertEqual(combine_specs[0].stage_label, "Stage 7 (Combine)")
+    self.assertTrue(combine_specs[0].is_stage_0_7)
+
+    combine_cov = cov.FileCoverage(
+        src_rel="combine.c",
+        line_counts={100: 5, 101: 0},
+        line_functions={100: "try_combine", 101: "try_combine"},
+        branch_counts={(100, 0): 5, (100, 1): 0},
+        functions={"try_combine": cov.FunctionRecord("try_combine", 100, 110, 5)},
+    )
+    flow_cov = cov.FileCoverage(
+        src_rel="flow.c",
+        line_counts={200: 3, 201: 2, 202: 0},
+        line_functions={200: "propagate_block", 201: "propagate_block", 202: "propagate_block"},
+        branch_counts={(200, 0): 3, (200, 1): 2},
+        functions={"propagate_block": cov.FunctionRecord("propagate_block", 200, 210, 3)},
+    )
+    flow_spec = next(spec for spec in cov.PASS_SPECS if spec.src_rel == "flow.c")
+    combine_diff = cov.compute_forward_vs_replay_diff(combine_specs[0], combine_cov, combine_cov)
+    flow_diff = cov.compute_forward_vs_replay_diff(flow_spec, flow_cov, flow_cov)
+
+    md = cov.render_markdown_report(
+        [combine_diff, flow_diff],
+        "python3 tools/gcc_pass_coverage.py --markdown-out=docs/gcc_pass_coverage_stages_0_7.md",
+        corpus_case_count=4928,
+        num_workers=8,
+        base_case_count=704,
+        profile_count=7,
+    )
+    # Stages 0-7 subtotal counts combine.c (2 total lines, 1 covered) and excludes flow.c (3 lines).
+    self.assertIn(
+        "| **Stages 0–7 Subtotal (11 files)** | — | **2** | **1 (50.0%)** | **1 (50.0%)** | "
+        "**2** | **1 (50.0%)** | **1 (50.0%)** |",
+        md,
+    )
+    self.assertIn(
+        "| **All 14 Files Total** | — | **5** | **3 (60.0%)** | **3 (60.0%)** | "
+        "**4** | **3 (75.0%)** | **3 (75.0%)** |",
+        md,
+    )
+    self.assertIn("### `combine.c` — Stage 7 (Combine)", md)
+    self.assertNotIn("### `flow.c`", md)
+
+    serialized = cov._serialize_summary_json([combine_diff, flow_diff])
+    self.assertEqual(serialized["files"][0]["is_stage_0_7"], True)
+    self.assertEqual(serialized["files"][1]["is_stage_0_7"], False)
+    self.assertNotIn("is_stage_0_6", serialized["files"][0])
 
   def test_parse_corpus_metadata_valid_and_invalid(self):
     parsed = cov.parse_corpus_metadata(

@@ -1,24 +1,32 @@
 #ifndef ROM_NOM_NOM_LIFTER_STAGES_0_6_PIPELINE_H_
 #define ROM_NOM_NOM_LIFTER_STAGES_0_6_PIPELINE_H_
 
+#include <cstddef>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "absl/container/btree_map.h"
 #include "core/rtl_cfg.h"
+#include "lifter/local_alloc_model.h"
 #include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter {
 
 struct Stages0To6PipelineOptions {
   // When true (default), Stage 3 (`kSched2`), Stage 4 (`global_alloc`),
-  // Stage 5 (`local_alloc`), and Stage 6 (`kSched1`) verify forward replay and
-  // emit block-scoped `ConflictWitness`es on mismatch to drive `PipelineSolver`
-  // backtracking.
+  // Stage 5 (`local_alloc`), Stage 6 (`kSched1`), and Stage 7 (`combine`)
+  // verify forward replay and emit block-scoped `ConflictWitness`es on mismatch
+  // to drive `PipelineSolver` backtracking.
   bool verify_sched_replay = true;
 
   // Fine-grained gates (default true; also gated by `verify_sched_replay`)
-  // allowing targeted Stages 3..6 callers to disable Stage 3 `kSched2` replay
-  // or Stage 4/5 register-allocator replay while keeping Stage 6 `kSched1`
-  // replay verification active.
+  // allowing targeted Stages 3..7 callers to disable Stage 3 `kSched2` replay,
+  // Stage 4/5 register-allocator replay, or Stage 7 `combine` replay while
+  // keeping other stage replay verification active.
   bool verify_sched2_replay = true;
   bool verify_alloc_replay = true;
+  bool verify_combine_replay = true;
 
   // Input pass kind for `SolveFromCfg` (defaults to `kDbr`, starting at Stage 1).
   // Setting `start_pass = RtlPassKind::kSched2` constructs a Stages 3..N solver
@@ -30,8 +38,8 @@ struct Stages0To6PipelineOptions {
 // passes (`pass00_final_and_gas` -> `pass01_dbr_schedule` ->
 // `pass02_jump2_cross_jump` -> `pass03_sched2_post_reload` ->
 // `pass04_greg_reload` -> `pass05_lreg_local_alloc` ->
-// `pass06_sched1_pre_alloc`) up to `target_pass`, using GCC 2.7.2 active-stage
-// gating derived from `profile`.
+// `pass06_sched1_pre_alloc` -> `pass07_combine`) up to `target_pass`, using
+// GCC 2.7.2 active-stage gating derived from `profile`.
 PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
                                             RtlPassKind target_pass = RtlPassKind::kCombine,
                                             Stages0To6PipelineOptions options = {});
@@ -46,6 +54,67 @@ StageStepOutput EvaluateStages0To6Stage3Step(const RtlControlFlowGraph& sched2_c
                                              bool verify_sched_replay = false,
                                              bool emit_stage3_choices = true,
                                              const StageGuidance& guidance = {});
+
+// Clears thread-local stage memoization caches in `stages_0_6_pipeline`
+// (primarily for cold-vs-warm equivalence and invalidation tests).
+void ClearStages0To6MemoCaches();
+
+namespace stages_0_6_internal {
+
+struct LocalAllocReplayMismatch {
+  size_t block = 0;
+  size_t mismatches = 0;
+  std::vector<std::vector<size_t>> guidance_perms;
+};
+
+struct LocalAllocReplayCheckResult {
+  std::optional<LocalAllocReplayMismatch> mismatch;
+  std::vector<std::vector<std::pair<size_t, size_t>>> must_precede;
+};
+
+// Mirrors `local-alloc.c:2073-2217` (`find_free_reg` ascending scan): extracts
+// pre-`local_alloc` overlap `must_precede` edges for uniquely blocked local
+// quantities on `blk`.
+std::vector<std::pair<size_t, size_t>> BuildLocalAllocOverlapMustPrecedeForBlock(
+    const RtlBasicBlock& blk, const LocalBlockAllocModel& model,
+    const absl::btree_map<int, int>& sim_hr,
+    const absl::btree_map<std::pair<size_t, size_t>, int>& sim_scratch_hr);
+
+// Replays `local-alloc.c:block_alloc` across all blocks of `.lreg` CFG
+// `lreg_cfg`, returning the first mismatched block (with verified Stage-5
+// hoisting guidance permutations) or per-block overlap `must_precede` edges.
+LocalAllocReplayCheckResult CheckLocalAllocReplayAndExtractMustPrecede(
+    const RtlControlFlowGraph& lreg_cfg, const CompilationProfile& profile);
+
+// Reorders only the existing `REG_DEAD` multiset on instructed outputs of a
+// stage while preserving `call_fusage` and all other notes verbatim.
+void ApplyPreferredOutputDeadNoteOrders(RtlControlFlowGraph* cfg, const StageGuidance& guidance);
+
+// Mirrors `global.c:594-607` (`allocno_compare` `allocno_live_length`) +
+// `reload1.c:3497` (`retry_global_alloc`): builds ranked Stage-3 guidance
+// permutations for a single `global_alloc` mismatch site `(regno, target_hr,
+// sim_hr, nregs)` on `.09.greg` block `b`.
+std::vector<std::vector<size_t>> BuildGlobalAllocGuidanceForSingleMismatchSite(
+    const RtlControlFlowGraph& greg_cfg, size_t b, int regno, int target_hr, int sim_hr, int nregs,
+    const CompilationProfile& profile);
+
+// Mirrors `reload1.c:566-583, 1917-1929` and `reload.c:2504-2508`: when Stage 4
+// reconstructs an unallocated `REG_EQUIV (const_double ...)` init at its
+// post-reload rematerialized site, emits a block-scoped Stage-4 `ChoicePoint`
+// (`alt = 0` unchanged; `alt = 1..K` hoists `1..K` non-note insns earlier
+// within the same call-free / def-free prefix) and applies `assignments`.
+void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
+                                            const StageAssignments& assignments,
+                                            std::vector<ChoicePoint>* out_choices);
+
+// Mirrors `sched.c:4915-4965` and `local-alloc.c:1021-1064`: verifies in
+// O(|pseudos|) that replaying `kSched1` does not silently flip a pseudo's
+// `reg_n_sets == 1` predicate or clear a positive `reg_n_calls_crossed` count.
+bool VerifySched1ReplaySidebandMatch(const RtlControlFlowGraph& in,
+                                     const RtlControlFlowGraph& replayed,
+                                     ConflictWitness* conflict);
+
+}  // namespace stages_0_6_internal
 
 }  // namespace rom_nom_nom::lifter
 

@@ -2000,12 +2000,25 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
                            << preserved_alt->FormatSummary() << "\nactual:\n"
                            << res.actual_summary;
 
-  // Negative (`-O1`, `!RunsSched1 && !RunsSched2`): emits zero relocation choices
-  // and keeps `addu` after `sw g_out, v1`.
+  // Negative (`-O1`, `!RunsSched1 && !RunsSched2`): `alt = 0` keeps `addu`
+  // after `sw g_out, v1`, and no `-O1` alternative preserves `sched2`'s
+  // pure-reader `REG_DEAD v1` on `addu` ahead of `sw g_out, v1` (any `-O1`
+  // relocation transfers `REG_DEAD v1` onto `sw g_out, v1` per
+  // `reorg.c:2283-2306`).
   std::vector<ChoicePoint> o1_choices;
   const std::vector<RtlControlFlowGraph> alts_o1 =
       EnumerateSimpleDelaySlotAlternatives(dbr_cfg, o1_g8, &o1_choices);
-  EXPECT_TRUE(o1_choices.empty());
+  for (const RtlControlFlowGraph& alt : alts_o1) {
+    const bool keeps_sched2_dead_ahead =
+        alt.rpo_blocks[0].instructions.size() == 6u &&
+        alt.rpo_blocks[0].instructions[2].find("(plus:SI (reg:SI 2 v0) (reg:SI 3 v1))") !=
+            std::string::npos &&
+        alt.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 3 v1)") != std::string::npos &&
+        alt.rpo_blocks[0].instructions[3].find("(mem:SI (symbol_ref:SI (\"g_out\")))") !=
+            std::string::npos &&
+        alt.rpo_blocks[0].instructions[3].find("REG_DEAD (reg:SI 3 v1)") == std::string::npos;
+    EXPECT_FALSE(keeps_sched2_dead_ahead) << alt.FormatSummary();
+  }
   const RtlControlFlowGraph& lifted_o1 = alts_o1[0];
   ASSERT_EQ(lifted_o1.rpo_blocks[0].instructions.size(), 6u) << lifted_o1.FormatSummary();
   EXPECT_NE(lifted_o1.rpo_blocks[0].instructions[2].find("(mem:SI (symbol_ref:SI (\"g_out\")))"),
@@ -4164,6 +4177,985 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
   (void)InvertFillSimpleDelaySlotsWithChoices(cfg, o2_prof, asgn1, 0, &choices_alt1);
   ASSERT_EQ(choices_alt1.size(), 1u);
   EXPECT_EQ(choices_alt0[0].num_alternatives, choices_alt1[0].num_alternatives);
+}
+
+TEST(InvertFillSimpleDelaySlotsUnitTest, RecombineO1ReorgSplitLargeIntsPositiveAndNegative) {
+  // Mirrors `reorg.c:2932, 3118, 3203, 3300, 3380, 3399` (`try_split` on
+  // `config/mips/mips.md:3208-3221` + `config/mips/mips.c:416-436` `large_int`)
+  // under `-O1` (`RunsDbrSchedule() && !SplitsMultiInsnMovesBeforeDbr()`,
+  // `toplev.c:3028, 3105`).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_lift = [](std::vector<std::string> insns, const CompilationProfile& prof) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_size_bytes = 0;
+    cfg.rpo_blocks = {MakeBlock(0, /*has_label=*/false, std::move(insns), {})};
+    return InvertFillSimpleDelaySlots(cfg, prof);
+  };
+
+  // Positive 1a: adjacent `lui` + `ori` pair recombines at `hi_idx`.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760))",                     // 0x12340000
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",  // 0x5678
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 4u) << lifted.FormatSummary();
+    EXPECT_NE(
+        lifted.rpo_blocks[0].instructions[0].find("(set (reg:SI 8 t0) (const_int 305419896))"),
+        std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Positive 1b: backward-scan delay-slot split (`reorg.c:2932`) — `ori` in
+  // return delay slot unpacks past unrelated `$t1 = 7` and recombines at `hi_idx`.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 9 t1) (const_int 7))",
+            "(use (reg/i:SI 2 v0))",
+            "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+            "(insn (set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136))))])",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 4u) << lifted.FormatSummary();
+    EXPECT_NE(
+        lifted.rpo_blocks[0].instructions[0].find("(set (reg:SI 8 t0) (const_int 305419896))"),
+        std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[1].find("(set (reg:SI 9 t1) (const_int 7))"),
+              std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Positive 1c: eager head-of-thread split (`reorg.c:3380, 3399`) — `lui` at
+  // block head followed by unrelated `$t1 = 5` and non-slot `ori` recombines at `lo_idx`.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int -2147483648))",  // 0x80000000
+            "(set (reg:SI 9 t1) (const_int 5))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 1)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 5u) << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[0].find("(set (reg:SI 9 t1) (const_int 5))"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_NE(
+        lifted.rpo_blocks[0].instructions[1].find("(set (reg:SI 8 t0) (const_int -2147483647))"),
+        std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Negative 1a: `-O2` (`SplitsMultiInsnMovesBeforeDbr() == true`) must NOT
+  // recombine `lui` + `ori` in Stage 1.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o2_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(), 5u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.FormatSummary().find("305419896"), std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Negative 1b: combined constant `-32768` fits in signed 16-bit (`!large_int`,
+  // `config/mips/mips.c:429`), so must NOT recombine.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int -65536))",                        // 0xffff0000
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 32768)))",  // 0x8000 -> -32768
+            "(set (reg/i:SI 2 v0) (reg:SI 8 t0))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(), 5u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.FormatSummary().find("-32768"), std::string::npos) << lifted.FormatSummary();
+  }
+
+  // Negative 1c: intervening read of `$t0` blocks recombination.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 3 v1) (reg:SI 8 t0))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(), 6u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.FormatSummary().find("305419896"), std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Positive 1d (R3): recombining split large-int `$a0` preserves `REG_LIBCALL`
+  // (and does not attach a conflicting store `REG_EQUIV`).
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 4 a0) (const_int 305397760)) (insn_list:REG_LIBCALL (nil))",
+            "(set (reg:SI 4 a0) (ior:SI (reg:SI 4 a0) (const_int 22136)))",
+            "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"__floatsidf\"))) "
+            "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+            "(set (reg:SI 8 t0) (reg:SI 2 v0)) (insn_list:REG_RETVAL (nil))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 5u) << lifted.FormatSummary();
+    EXPECT_NE(
+        lifted.rpo_blocks[0].instructions[0].find("(set (reg:SI 4 a0) (const_int 305419896))"),
+        std::string::npos)
+        << lifted.rpo_blocks[0].instructions[0];
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[0].find("insn_list:REG_LIBCALL"), std::string::npos)
+        << lifted.rpo_blocks[0].instructions[0];
+  }
+
+  // Negative 1d: mid-block non-adjacent non-delay-slot pair must NOT recombine.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 9 t1) (const_int 1))",
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 10 t2) (const_int 2))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 10 t2)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(), 7u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.FormatSummary().find("305419896"), std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Negative 1e (R3): integrated return register `(reg/i:SI 2 v0)` must NOT recombine.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg/i:SI 2 v0) (const_int 305397760))",
+            "(set (reg/i:SI 2 v0) (ior:SI (reg/i:SI 2 v0) (const_int 22136)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(), 4u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.FormatSummary().find("305419896"), std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Negative 1f (R3): `ReorderO1JumpDelaySlots` rotating an output-reload spill
+  // store back past a mid-block non-adjacent `lui` + `ori` updates
+  // `unpacked_sites` so the shifted non-slot `ori` landing on the old `slot_idx`
+  // is NOT falsely mistaken for an unpacked delay slot and recombined.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    RtlBasicBlock b0 = MakeBlock(
+        0, /*has_label=*/false,
+        {
+            "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -64)))",
+            "(set (reg:SI 12 t4) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 10 t2) (const_int 2))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",
+            "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 8 t0) (reg:SI 10 t2)) "
+            "(label_ref L1) (pc)))) "
+            "(insn (set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 12 t4)))])",
+        },
+        {2, 1});
+    RtlBasicBlock b1 = MakeBlock(1, /*has_label=*/false,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 10 t2)))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 64)))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b1.predecessors = {0};
+    RtlBasicBlock b2 =
+        MakeBlock(2, /*has_label=*/true,
+                  {
+                      "(set (reg:SI 13 t5) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))",
+                      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 13 t5)))",
+                      "(use (reg/i:SI 2 v0))",
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 64)))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
+    b2.predecessors = {0};
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    const RtlControlFlowGraph lifted = InvertFillSimpleDelaySlots(cfg, o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 3u);
+    // Spill store rotated from idx 5 back to idx 2, shifting non-slot `ori` to idx 5.
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[2].find(
+                  "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 12 t4))"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions.size(), 7u) << lifted.FormatSummary();
+    EXPECT_EQ(lifted.FormatSummary().find("305419896"), std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Negative 1g (`emit-rtl.c:2006-2075` `try_split` creates fresh insns with
+  // empty `REG_NOTES`): an adjacent `lui` + `ori` pair carrying `REG_EQUAL`
+  // already existed split prior to `reorg` and must NOT be recombined under `-O1`,
+  // whereas the identical pair without `REG_EQUAL` (`Positive 1a` above) IS.
+  {
+    const RtlControlFlowGraph lifted_lo_eq = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136))) "
+            "(expr_list:REG_EQUAL (const_int 305419896) (nil))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted_lo_eq.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted_lo_eq.rpo_blocks[0].instructions.size(), 5u) << lifted_lo_eq.FormatSummary();
+    EXPECT_EQ(lifted_lo_eq.rpo_blocks[0].instructions[0],
+              "(set (reg:SI 8 t0) (const_int 305397760))");
+
+    const RtlControlFlowGraph lifted_hi_eq = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760)) "
+            "(expr_list:REG_EQUAL (const_int 305397760) (nil))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0)))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted_hi_eq.rpo_blocks.size(), 1u);
+    EXPECT_EQ(lifted_hi_eq.rpo_blocks[0].instructions.size(), 5u) << lifted_hi_eq.FormatSummary();
+    EXPECT_NE(lifted_hi_eq.rpo_blocks[0].instructions[0].find("305397760"), std::string::npos)
+        << lifted_hi_eq.FormatSummary();
+  }
+}
+
+TEST(InvertFillSimpleDelaySlotsUnitTest,
+     HoistsO1FcmpGprToFprInputReloadAndFloatMemSpillStorePositiveAndNegative) {
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  // 1. `FindConditionChainInsertPos` (`reload1.c:6239` + `reorg.c:2901-2955`):
+  //    at `-O1` (`!RunsSched2()`), hoisting an unpacked FP-branch delay slot
+  //    past `c.lt.s` also crosses its adjacent GPR->FPR input reload
+  //    `(set (reg:SF 38 $f6) (reg:SF 16 s0))` (positive); under `-O2`
+  //    (`RunsSched2()`), the slot stays after `c.lt.s` (negative).
+  auto make_fcmp_cfg = []() {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(set (reg:SF 40 $f8) (reg:SF 22 s6))",
+            "(set (reg:SF 38 $f6) (reg:SF 16 s0))",
+            "(set (reg:CC_FP 67 $fcr31) (lt:CC_FP (reg:SF 56 $f24) (reg:SF 38 $f6)))",
+            "(sequence [(jump_insn (set (pc) (if_then_else (eq:CC_FP (reg:CC_FP 67 $fcr31) "
+            "(const_int 0)) (label_ref L1) (pc))) (expr_list:REG_DEAD (reg:CC_FP 67 $fcr31) "
+            "(nil))) "
+            "(insn (set (reg:SF 54 $f22) (plus:SF (reg:SF 54 $f22) (reg:SF 40 $f8))))])",
+        },
+        {2, 1});
+    RtlBasicBlock b1 =
+        MakeBlock(1, false,
+                  {
+                      "(set (reg/i:SF 32 $f0) (minus:SF (reg:SF 54 $f22) (reg:SF 38 $f6)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
+    b1.predecessors = {0};
+    RtlBasicBlock b2 = MakeBlock(2, true,
+                                 {
+                                     "(set (reg/i:SF 32 $f0) (reg:SF 54 $f22))",
+                                     "(use (reg/i:SF 32 $f0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b2.predecessors = {0};
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertFillSimpleDelaySlots(make_fcmp_cfg(), o1_prof);
+    ASSERT_GE(pos.rpo_blocks[0].instructions.size(), 4u) << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[1].find("(plus:SF (reg:SF 54 $f22) (reg:SF 40 $f8))"),
+              std::string::npos)
+        << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[2].find("(set (reg:SF 38 $f6) (reg:SF 16 s0))"),
+              std::string::npos)
+        << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertFillSimpleDelaySlots(make_fcmp_cfg(), o2_prof);
+    ASSERT_GE(neg.rpo_blocks[0].instructions.size(), 4u) << neg.FormatSummary();
+    EXPECT_NE(neg.rpo_blocks[0].instructions[1].find("(set (reg:SF 38 $f6) (reg:SF 16 s0))"),
+              std::string::npos)
+        << neg.FormatSummary();
+  }
+
+  // 2. `ReorderO1JumpDelaySlots` (`reorg.c:316-319, 620-626, 2901-2955`):
+  //    hoists an output-reload spill store `s.s $f6, 20($sp)` past a read-only
+  //    non-stack `(float:DF (mem:SI (+ a0 4)))` and marks `/u` (positive),
+  //    but refuses when the intervening `float` load is `mem/v` (negative).
+  auto make_float_spill_cfg = [](bool volatile_float_mem) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.frame_size_bytes = 88;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    cfg.sideband.saved_fpr_regnos = {52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+    cfg.sideband.basic_block_live_at_start = {{1, {29}}, {2, {29}}};
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -88)))",
+            "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SI 16 s0))",
+            "(set (reg:SF 38 $f6) (plus:SF (reg:SF 38 $f6) (reg:SF 44 $f12)))",
+            volatile_float_mem
+                ? "(set (reg:DF 40 $f8) (float:DF (mem/v:SI (plus:SI (reg:SI 4 a0) (const_int "
+                  "4)))))"
+                : "(set (reg:DF 40 $f8) (float:DF (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4)))))",
+            "(sequence [(jump_insn (set (pc) (if_then_else (ge:SI (reg:SI 5 a1) (const_int 0)) "
+            "(label_ref L2) (pc)))) "
+            "(insn (set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SF 38 $f6)))])",
+        },
+        {2, 1});
+    RtlBasicBlock b1 =
+        MakeBlock(1, false,
+                  {
+                      "(set (reg:SF 38 $f6) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))))",
+                      "(set (reg/i:SF 32 $f0) (reg:SF 38 $f6))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))))",
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 88)))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
+    b1.predecessors = {0};
+    RtlBasicBlock b2 =
+        MakeBlock(2, true,
+                  {
+                      "(set (reg:SF 38 $f6) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 38 $f6) (reg:SF 38 $f6)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 48))))",
+                      "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 88)))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {});
+    b2.predecessors = {0};
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos =
+        InvertFillSimpleDelaySlots(make_float_spill_cfg(/*volatile_float_mem=*/false), o1_prof);
+    ASSERT_GE(pos.rpo_blocks[0].instructions.size(), 6u) << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[3].find(
+                  "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SF 38 $f6))"),
+              std::string::npos)
+        << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[4].find("(float:DF (mem/u:SI"), std::string::npos)
+        << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg =
+        InvertFillSimpleDelaySlots(make_float_spill_cfg(/*volatile_float_mem=*/true), o1_prof);
+    ASSERT_GE(neg.rpo_blocks[0].instructions.size(), 6u) << neg.FormatSummary();
+    EXPECT_NE(neg.rpo_blocks[0].instructions[4].find(
+                  "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SF 38 $f6))"),
+              std::string::npos)
+        << neg.FormatSummary();
+  }
+}
+
+TEST(InvertFillSimpleDelaySlotsTest,
+     O1DelaySlotChoicePointAndTargetToSlotRegDeadTransferPositiveAndNegative) {
+  // Mirrors `reorg.c:2283-2306` (`update_reg_dead_notes`) and `toplev.c:3152`:
+  // at `-O1` (`RunsDbrSchedule()`), `InvertFillSimpleDelaySlotsWithChoices`
+  // exposes alternative delay-slot placements and, when moving a slot insn
+  // later (`cand_s > slot_s`), transfers `REG_DEAD r` from an intervening insn
+  // onto the moved slot insn iff `r` is read by `slot` and not overwritten in
+  // `[slot_s + 1 .. cand_s]`. Under `-fno-delayed-branch`, no ChoicePoints are
+  // emitted.
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o1_nodbr_prof{.optimize_level = 1,
+                                         .c_flags = {"-O1", "-mips2", "-fno-delayed-branch"}};
+
+  auto make_cfg = [](bool overwrite_t1_in_span) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 8, 9, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {10, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {10, 29, 31};
+    std::vector<std::string> b0_insns = {
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+    };
+    if (overwrite_t1_in_span) {
+      b0_insns.push_back("(set (reg:SI 9 t1) (plus:SI (reg:SI 5 a1) (const_int 7)))");
+    }
+    b0_insns.push_back(
+        "(set (reg:SI 2 v0) (lt:SI (reg:SI 9 t1) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:DI 8 t0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    b0_insns.push_back(
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (const_int 0)) "
+        "(label_ref L2) (pc))) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))) "
+        "(insn (set (reg:SI 10 t2) (plus:SI (reg:SI 9 t1) (const_int 3))))])");
+    RtlBasicBlock b0 = MakeBlock(0, false, b0_insns, {2, 1});
+    RtlBasicBlock b1 = MakeBlock(1, false,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (reg:SI 10 t2))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b1.predecessors = {0};
+    RtlBasicBlock b2 = MakeBlock(2, true,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 10 t2) (const_int 5)))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b2.predecessors = {0};
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return cfg;
+  };
+
+  // Positive (`-O1`, `t1` not overwritten in span): `FindConditionChainInsertPos`
+  // hoists `(set t2 (plus t1 3))` ahead of `lt:SI (REG_DEAD (reg:DI 8 t0))`, and
+  // `InvertFillSimpleDelaySlotsWithChoices` emits a ChoicePoint whose later
+  // placement (`cand_s > slot_s`) moves `slot` back after `lt:SI` and transfers
+  // `(REG_DEAD (reg:DI 8 t0))` from `lt:SI` onto `slot` (`reorg.c:2283-2306`).
+  {
+    const RtlControlFlowGraph input = make_cfg(/*overwrite_t1_in_span=*/false);
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph base =
+        InvertFillSimpleDelaySlotsWithChoices(input, o1_prof, /*assignments=*/{}, 0, &choices);
+    ASSERT_FALSE(choices.empty()) << base.FormatSummary();
+    ASSERT_GE(choices[0].num_alternatives, 2u);
+
+    bool observed_transferred_dead = false;
+    for (size_t alt = 0; alt < choices[0].num_alternatives; ++alt) {
+      StageAssignments asgn;
+      asgn[choices[0].choice_id] = alt;
+      const RtlControlFlowGraph cand =
+          InvertFillSimpleDelaySlotsWithChoices(input, o1_prof, asgn, 0, /*out_choices=*/nullptr);
+      ASSERT_EQ(cand.rpo_blocks.size(), 3u);
+      const auto& insns = cand.rpo_blocks[0].instructions;
+      int cmp_idx = -1;
+      int slot_idx = -1;
+      for (size_t i = 0; i < insns.size(); ++i) {
+        if (insns[i].find("(lt:SI (reg:SI 9 t1)") != std::string::npos) {
+          cmp_idx = static_cast<int>(i);
+        }
+        if (insns[i].find("(set (reg:SI 10 t2) (plus:SI (reg:SI 9 t1) (const_int 3)))") !=
+            std::string::npos) {
+          slot_idx = static_cast<int>(i);
+        }
+      }
+      if (cmp_idx >= 0 && slot_idx > cmp_idx) {
+        EXPECT_NE(insns[static_cast<size_t>(slot_idx)].find("REG_DEAD (reg:DI 8 t0)"),
+                  std::string::npos)
+            << cand.FormatSummary();
+        EXPECT_EQ(insns[static_cast<size_t>(cmp_idx)].find("REG_DEAD (reg:DI 8 t0)"),
+                  std::string::npos)
+            << cand.FormatSummary();
+        observed_transferred_dead = true;
+      }
+    }
+    EXPECT_TRUE(observed_transferred_dead) << base.FormatSummary();
+  }
+
+  // Negative 1 (overwritten in span): when `t1` is redefined before `lt:SI`,
+  // `(set t2 (plus t1 3))` stays after the overwrite and does not receive
+  // `(REG_DEAD (reg:DI 8 t0))` from an overwritten span.
+  {
+    const RtlControlFlowGraph input = make_cfg(/*overwrite_t1_in_span=*/true);
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph base =
+        InvertFillSimpleDelaySlotsWithChoices(input, o1_prof, /*assignments=*/{}, 0, &choices);
+    for (const std::string& insn : base.rpo_blocks[0].instructions) {
+      if (insn.find("(set (reg:SI 10 t2) (plus:SI (reg:SI 9 t1) (const_int 3)))") !=
+          std::string::npos) {
+        EXPECT_EQ(insn.find("REG_DEAD (reg:DI 8 t0)"), std::string::npos) << base.FormatSummary();
+      }
+    }
+  }
+
+  // Negative 2 (`-O1 -fno-delayed-branch`): `!RunsDbrSchedule()` skips
+  // `SelectSchedAchievableDelaySlotPositions`, emitting zero ChoicePoints.
+  {
+    const RtlControlFlowGraph input = make_cfg(/*overwrite_t1_in_span=*/false);
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph nodbr = InvertFillSimpleDelaySlotsWithChoices(
+        input, o1_nodbr_prof, /*assignments=*/{}, 0, &choices);
+    EXPECT_TRUE(choices.empty()) << nodbr.FormatSummary();
+    ASSERT_EQ(nodbr.rpo_blocks[0].instructions.size(), 4u) << nodbr.FormatSummary();
+    EXPECT_NE(nodbr.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:DI 8 t0)"), std::string::npos)
+        << nodbr.FormatSummary();
+  }
+}
+
+TEST(InvertFillSimpleDelaySlotsUnitTest,
+     O1CallDelaySlotHoistsBackToStrandedStackInputReloadWhenLegal) {
+  // Mirrors `reload1.c:6239` (`emit_reload_insns`) + `reorg.c:2901-2955`:
+  // under `-O1` (`!RunsSched2()`), when a call delay-slot insn consumes a
+  // caller-saved reg loaded from a note-less stack reload earlier in the block
+  // and `reorg` could legally pick it right after that stack reload,
+  // `ComputeO1CallDelaySlotUnpackPos` hoists the unpacked delay-slot insn back
+  // immediately after the stack reload (positive). When an intervening insn
+  // conflicts with the delay slot (reads its destination `$4 a0`), it must NOT
+  // hoist across the conflict (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  auto run_case = [&](const std::string& middle_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                      middle_insn,
+                      "(sequence [(call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI "
+                      "(symbol_ref:SI (\"callee\"))) (const_int 16))) (clobber (reg:SI 31 ra)) "
+                      "] )) (insn (set (reg:SI 4 a0) (plus:SI (reg:SI 8 t0) (const_int 1))))])",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    return InvertFillSimpleDelaySlots(cfg, o1_prof);
+  };
+
+  // Positive: independent 2-word `DImode` move `(set (reg:DI 16 s0) (reg:DI 6 a2))`
+  // is ineligible for a single-insn MIPS call delay slot (`length == 2`), so
+  // `reorg`'s backward scan skips it and picks the call-arg setup at index 1
+  // right after its stack reload.
+  {
+    const RtlControlFlowGraph pos = run_case("(set (reg:DI 16 s0) (reg:DI 6 a2))");
+    ASSERT_EQ(pos.rpo_blocks.size(), 1u);
+    ASSERT_GE(pos.rpo_blocks[0].instructions.size(), 4u) << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[1].find(
+                  "(set (reg:SI 4 a0) (plus:SI (reg:SI 8 t0) (const_int 1)))"),
+              std::string::npos)
+        << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[2].find("(set (reg:DI 16 s0) (reg:DI 6 a2))"),
+              std::string::npos)
+        << pos.FormatSummary();
+  }
+
+  // Positive 2: callee-saved spill reload (`$16 s0`) also hoists when legal.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                      "(set (reg:DI 18 s2) (reg:DI 6 a2))",
+                      "(sequence [(call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI "
+                      "(symbol_ref:SI (\"callee\"))) (const_int 16))) (clobber (reg:SI 31 ra)) "
+                      "] )) (insn (set (reg:SI 4 a0) (plus:SI (reg:SI 16 s0) (const_int 1))))])",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    const RtlControlFlowGraph pos_cs = InvertFillSimpleDelaySlots(cfg, o1_prof);
+    ASSERT_EQ(pos_cs.rpo_blocks.size(), 1u);
+    ASSERT_GE(pos_cs.rpo_blocks[0].instructions.size(), 4u) << pos_cs.FormatSummary();
+    EXPECT_NE(pos_cs.rpo_blocks[0].instructions[1].find(
+                  "(set (reg:SI 4 a0) (plus:SI (reg:SI 16 s0) (const_int 1)))"),
+              std::string::npos)
+        << pos_cs.FormatSummary();
+  }
+
+  // Negative 1: middle 2-word move reads `$4 a0` (`reg:DI 4 a0`, conflicts with
+  // slot's def of `$4 a0`), so the unpacked call delay slot stays after it at
+  // index 2.
+  {
+    const RtlControlFlowGraph neg = run_case("(set (reg:DI 16 s0) (reg:DI 4 a0))");
+    ASSERT_EQ(neg.rpo_blocks.size(), 1u);
+    ASSERT_GE(neg.rpo_blocks[0].instructions.size(), 4u) << neg.FormatSummary();
+    EXPECT_NE(neg.rpo_blocks[0].instructions[1].find("(set (reg:DI 16 s0) (reg:DI 4 a0))"),
+              std::string::npos)
+        << neg.FormatSummary();
+    EXPECT_NE(neg.rpo_blocks[0].instructions[2].find(
+                  "(set (reg:SI 4 a0) (plus:SI (reg:SI 8 t0) (const_int 1)))"),
+              std::string::npos)
+        << neg.FormatSummary();
+  }
+
+  // Negative 2: middle 2-word move writes `(reg:DI 8 t0)` covering `$9 t1`,
+  // blocking hoisting of a slot reading `$9 t1` loaded from `sp+24` earlier.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 9 t1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))",
+                      "(set (reg:DI 8 t0) (reg:DI 6 a2))",
+                      "(sequence [(call_insn (parallel[ (set (reg:SI 2 v0) (call (mem:SI "
+                      "(symbol_ref:SI (\"callee\"))) (const_int 16))) (clobber (reg:SI 31 ra)) "
+                      "] )) (insn (set (reg:SI 4 a0) (plus:SI (reg:SI 9 t1) (const_int 1))))])",
+                      "(use (reg/i:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    const RtlControlFlowGraph neg_wide = InvertFillSimpleDelaySlots(cfg, o1_prof);
+    ASSERT_EQ(neg_wide.rpo_blocks.size(), 1u);
+    ASSERT_GE(neg_wide.rpo_blocks[0].instructions.size(), 4u) << neg_wide.FormatSummary();
+    EXPECT_NE(neg_wide.rpo_blocks[0].instructions[2].find(
+                  "(set (reg:SI 4 a0) (plus:SI (reg:SI 9 t1) (const_int 1)))"),
+              std::string::npos)
+        << neg_wide.FormatSummary();
+  }
+}
+
+TEST(InvertFillSimpleDelaySlotsUnitTest,
+     O1ConditionChainDoesNotHoistSlotKillingLowerCallUsedGprBeforeComparison) {
+  // Mirrors `jump.c:1224-1295` + `local-alloc.c:2101-2182`: under `-O1`
+  // (`!RunsSched2()`), hoisting a delay-slot insn that kills a lower call-used
+  // GPR (`$2 v0`) above a pure comparison defining a higher call-used GPR
+  // (`$3 v1`) would free `$2` before `$3`'s birth and violate `local_alloc`
+  // allocation order. `FindConditionChainInsertPos` keeps the delay slot after
+  // `slt $3` (positive). Under `-O2` (`RunsSched2()`), or when `slt` defines
+  // `$2 v0` (`d_reg` not `< def_r`), hoisting above `slt` is allowed (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_case = [&](const CompilationProfile& prof, int cmp_dst_reg,
+                      const std::string& cmp_dst_name) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    const std::string cmp_reg = absl::StrCat("(reg:SI ", cmp_dst_reg, " ", cmp_dst_name, ")");
+    const std::string killed_reg = (cmp_dst_reg == 2) ? "(reg:SI 3 v1)" : "(reg:SI 2 v0)";
+    RtlBasicBlock b0 =
+        MakeBlock(0, false,
+                  {
+                      absl::StrCat("(set ", killed_reg, " (plus:SI (reg:SI 4 a0) (const_int 1)))"),
+                      absl::StrCat("(set ", cmp_reg, " (lt:SI (reg:SI 8 t0) (reg:SI 6 a2)))"),
+                      absl::StrCat("(sequence [(jump_insn (set (pc) (if_then_else (eq:SI ", cmp_reg,
+                                   " (const_int 0)) (label_ref L2) (pc)))) "
+                                   "(insn (set (reg:SI 24 t8) (and:SI ",
+                                   killed_reg, " (reg:SI 5 a1))))])"),
+                  },
+                  {2, 1});
+    RtlBasicBlock b1 = MakeBlock(1, false,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (reg:SI 24 t8))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b1.predecessors = {0};
+    RtlBasicBlock b2 = MakeBlock(2, true,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 24 t8) (const_int 1)))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b2.predecessors = {0};
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return InvertFillSimpleDelaySlots(cfg, prof);
+  };
+
+  auto find_order = [](const RtlBasicBlock& b0) -> std::pair<int, int> {
+    int cmp_idx = -1;
+    int slot_idx = -1;
+    for (size_t i = 0; i < b0.instructions.size(); ++i) {
+      if (b0.instructions[i].find("(lt:SI (reg:SI 8 t0)") != std::string::npos) {
+        cmp_idx = static_cast<int>(i);
+      }
+      if (b0.instructions[i].find("(set (reg:SI 24 t8) (and:SI") != std::string::npos) {
+        slot_idx = static_cast<int>(i);
+      }
+    }
+    return {cmp_idx, slot_idx};
+  };
+
+  // Positive (`-O1`, `slt $3` + slot killing `$2 < 3`): `and $24` stays AFTER `slt $3`.
+  {
+    const RtlControlFlowGraph pos = run_case(o1_prof, /*cmp_dst_reg=*/3, "v1");
+    const auto [cmp_idx, slot_idx] = find_order(pos.rpo_blocks[0]);
+    EXPECT_GE(cmp_idx, 0) << pos.FormatSummary();
+    EXPECT_GT(slot_idx, cmp_idx) << pos.FormatSummary();
+  }
+  // Positive 2 (`-O1`, live-in `$4 a0` killed by slot + `slt $8` with `4 < 8`):
+  // `local-alloc.c:2103-2182` would pick `$4` for `slt`'s pseudo if freed
+  // before `slt`, so `and $24` stays AFTER `slt $8`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    RtlBasicBlock b0 =
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 8 t0) (lt:SI (reg:SI 9 t1) (reg:SI 6 a2)))",
+                      "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 8 t0) "
+                      "(const_int 0)) (label_ref L2) (pc)))) "
+                      "(insn (set (reg:SI 24 t8) (and:SI (reg:SI 4 a0) (reg:SI 5 a1))))])",
+                  },
+                  {2, 1});
+    RtlBasicBlock b1 = MakeBlock(1, false,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (reg:SI 24 t8))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b1.predecessors = {0};
+    RtlBasicBlock b2 = MakeBlock(2, true,
+                                 {
+                                     "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 24 t8) (const_int 1)))",
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b2.predecessors = {0};
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    const RtlControlFlowGraph pos_livein = InvertFillSimpleDelaySlots(cfg, o1_prof);
+    int cmp_idx = -1;
+    int slot_idx = -1;
+    for (size_t i = 0; i < pos_livein.rpo_blocks[0].instructions.size(); ++i) {
+      if (pos_livein.rpo_blocks[0].instructions[i].find("(lt:SI (reg:SI 9 t1)") !=
+          std::string::npos) {
+        cmp_idx = static_cast<int>(i);
+      }
+      if (pos_livein.rpo_blocks[0].instructions[i].find("(set (reg:SI 24 t8) (and:SI") !=
+          std::string::npos) {
+        slot_idx = static_cast<int>(i);
+      }
+    }
+    EXPECT_GE(cmp_idx, 0) << pos_livein.FormatSummary();
+    EXPECT_GT(slot_idx, cmp_idx) << pos_livein.FormatSummary();
+  }
+  // Negative 1 (`-O2`, `RunsSched2() == true`): hoists `and $24` BEFORE `slt $3`.
+  {
+    const RtlControlFlowGraph neg_o2 = run_case(o2_prof, /*cmp_dst_reg=*/3, "v1");
+    const auto [cmp_idx, slot_idx] = find_order(neg_o2.rpo_blocks[0]);
+    EXPECT_GE(slot_idx, 0) << neg_o2.FormatSummary();
+    EXPECT_LT(slot_idx, cmp_idx) << neg_o2.FormatSummary();
+  }
+  // Negative 2 (`-O1`, `slt $2` + slot killing `$3 > 2`): hoists `and $24` BEFORE `slt $2`.
+  {
+    const RtlControlFlowGraph neg_higher = run_case(o1_prof, /*cmp_dst_reg=*/2, "v0");
+    const auto [cmp_idx, slot_idx] = find_order(neg_higher.rpo_blocks[0]);
+    EXPECT_GE(slot_idx, 0) << neg_higher.FormatSummary();
+    EXPECT_LT(slot_idx, cmp_idx) << neg_higher.FormatSummary();
+  }
+}
+
+TEST(InvertFillSimpleDelaySlotsUnitTest,
+     RejectsDelaySlotPlacementExposingCrossJumpableTailBeforeUncondJumpPositiveAndNegative) {
+  // Mirrors `jump.c:1969-1980, 2371-2534, 3899-4060` (`find_cross_jump` +
+  // `rtx_renumbered_equal_p`): placing an unconditional jump's delay slot
+  // immediately before `j L2` when `B1` falls through to `L2` with an equal
+  // (modulo commutative operands / RTL flags) trailing instruction is outside
+  // `Im(jump2)`. Gate 1b rejects that position and hoists the delay slot above
+  // the preceding independent instruction (positives); when `B1`'s tail differs
+  // or `B1` does not fall through to `L2`, the delay slot remains immediately
+  // ahead of `j L2` (negatives).
+  const CompilationProfile mips1_o2{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"},
+  };
+
+  auto run_case = [&](const std::string& b1_tail, bool b1_falls_through,
+                      const std::string& b1_slot_insn =
+                          "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                      const std::string& b3_consumer =
+                          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))") {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[3] = {8, 9, 34, 29, 31};
+    cfg.sideband.basic_block_live_at_start[4] = {4, 5, 6, 7, 29, 31};
+
+    RtlBasicBlock b0 = MakeBlock(
+        0, false,
+        {
+            "(set (pc) (if_then_else (eq:SI (reg:SI 6 a2) (const_int 0)) (label_ref L2) (pc)))",
+        },
+        {2, 1});
+    RtlBasicBlock b1 =
+        MakeBlock(1, false,
+                  {
+                      "(set (reg:SI 9 t1) (const_int 305419896))",
+                      absl::StrCat("(sequence [(jump_insn (set (pc) (label_ref L3))) (insn ",
+                                   b1_slot_insn, ")])"),
+                  },
+                  {3});
+    b1.predecessors = {0};
+
+    std::vector<std::string> b2_insns = {
+        "(set (pc) (if_then_else (eq:SI (reg:SI 7 a3) (const_int 0)) (label_ref L4) (pc)))",
+        "(set (reg:SI 9 t1) (const_int 3))",
+        b1_tail,
+    };
+    if (!b1_falls_through) {
+      b2_insns.push_back("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+      b2_insns.push_back("(use (reg/i:SI 2 v0))");
+      b2_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    }
+    RtlBasicBlock b2 =
+        MakeBlock(2, true, std::move(b2_insns),
+                  b1_falls_through ? std::vector<size_t>{4, 3} : std::vector<size_t>{4});
+    b2.predecessors = {0};
+
+    RtlBasicBlock b3 = MakeBlock(3, true,
+                                 {
+                                     b3_consumer,
+                                     "(use (reg/i:SI 2 v0))",
+                                     "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                 },
+                                 {});
+    b3.predecessors = b1_falls_through ? std::vector<size_t>{1, 2, 4} : std::vector<size_t>{1, 4};
+
+    // Third predecessor `B4 -> B3` sets `$t0` differently so `B1`'s delay slot
+    // cannot be misattributed as target-stolen from `B3`.
+    RtlBasicBlock b4 = MakeBlock(4, true,
+                                 {
+                                     "(set (reg:SI 8 t0) (const_int 1))",
+                                     "(set (reg:SI 9 t1) (const_int 2))",
+                                     "(set (pc) (label_ref L3))",
+                                 },
+                                 {3});
+    b4.predecessors = {2};
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3), std::move(b4)};
+    return InvertFillSimpleDelaySlots(cfg, mips1_o2);
+  };
+
+  auto find_b1_positions = [](const RtlBasicBlock& b1,
+                              std::string_view slot_needle =
+                                  "(set (reg:SI 8 t0) (plus:SI") -> std::pair<int, int> {
+    int slot_pos = -1;
+    int li_pos = -1;
+    for (size_t i = 0; i < b1.instructions.size(); ++i) {
+      if (b1.instructions[i].find(slot_needle) != std::string::npos) {
+        slot_pos = static_cast<int>(i);
+      }
+      if (b1.instructions[i].find("(set (reg:SI 9 t1) (const_int 305419896))") !=
+          std::string::npos) {
+        li_pos = static_cast<int>(i);
+      }
+    }
+    return {slot_pos, li_pos};
+  };
+
+  // Positive 1 (exact matching tail): hoists `(set $t0 (plus $a0 $a1))` ahead
+  // of `(set $t1 305419896)` so it does not expose a cross-jumpable tail before `j L3`.
+  {
+    const RtlControlFlowGraph pos =
+        run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                 /*b1_falls_through=*/true);
+    const auto [slot_pos, li_pos] = find_b1_positions(pos.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << pos.FormatSummary();
+    ASSERT_GE(li_pos, 0) << pos.FormatSummary();
+    EXPECT_LT(slot_pos, li_pos) << pos.FormatSummary();
+  }
+  // Positive 2 (commutative `plus:SI` + flag-insensitive + subreg-0 matching in
+  // `PatternsEqualForCrossJump`): still hoists `(set $t0 (plus $a0 $a1))` ahead of `$t1`.
+  {
+    const RtlControlFlowGraph pos_comm =
+        run_case("(set (subreg:SI (reg/v:DI 8) 0) (plus:SI (reg:SI 5 a1) (reg:SI 4 a0)))",
+                 /*b1_falls_through=*/true);
+    const auto [slot_pos, li_pos] = find_b1_positions(pos_comm.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << pos_comm.FormatSummary();
+    ASSERT_GE(li_pos, 0) << pos_comm.FormatSummary();
+    EXPECT_LT(slot_pos, li_pos) << pos_comm.FormatSummary();
+  }
+  // Positive 3 (`(const_double:SF (cc0) 0 0)` matches itself without failing on
+  // `CONST_DOUBLE_MEM`'s `(cc0)` per `jump.c:3906` + `varasm.c:2000-2003, 2065`):
+  // hoists `(set $f2 (const_double:SF (cc0) 0 0))` ahead of `$t1`.
+  {
+    const std::string cd_insn = "(set (reg:SF 34 $f2) (const_double:SF (cc0) 0 0))";
+    const RtlControlFlowGraph pos_cd =
+        run_case(cd_insn, /*b1_falls_through=*/true, cd_insn,
+                 "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 34 $f2) (reg:SF 34 $f2)))");
+    const auto [slot_pos, li_pos] = find_b1_positions(pos_cd.rpo_blocks[1], "const_double:SF");
+    ASSERT_GE(slot_pos, 0) << pos_cd.FormatSummary();
+    ASSERT_GE(li_pos, 0) << pos_cd.FormatSummary();
+    EXPECT_LT(slot_pos, li_pos) << pos_cd.FormatSummary();
+  }
+  // Negative 1 (non-matching tail in fallthrough predecessor `B2`): delay slot
+  // remains immediately before `j L3` (after `(set $t1 305419896)`).
+  {
+    const RtlControlFlowGraph neg_diff =
+        run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 7 a3)))",
+                 /*b1_falls_through=*/true);
+    const auto [slot_pos, li_pos] = find_b1_positions(neg_diff.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << neg_diff.FormatSummary();
+    ASSERT_GE(li_pos, 0) << neg_diff.FormatSummary();
+    EXPECT_GT(slot_pos, li_pos) << neg_diff.FormatSummary();
+  }
+  // Negative 2 (`B2` ends with `(return)` and does not fall through to `B3`):
+  // delay slot remains immediately before `j L3` (after `(set $t1 305419896)`).
+  {
+    const RtlControlFlowGraph neg_nofall =
+        run_case("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                 /*b1_falls_through=*/false);
+    const auto [slot_pos, li_pos] = find_b1_positions(neg_nofall.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << neg_nofall.FormatSummary();
+    ASSERT_GE(li_pos, 0) << neg_nofall.FormatSummary();
+    EXPECT_GT(slot_pos, li_pos) << neg_nofall.FormatSummary();
+  }
+  // Negative 3 (distinct numeric `(label_ref 3)` vs `(label_ref 4)`): must NOT
+  // falsely compare equal, so delay slot remains immediately before `j L3`.
+  {
+    const RtlControlFlowGraph neg_lref = run_case(
+        "(set (reg:SI 8 t0) (lo_sum:SI (reg:SI 4 a0) (label_ref 4)))", /*b1_falls_through=*/true,
+        "(set (reg:SI 8 t0) (lo_sum:SI (reg:SI 4 a0) (label_ref 3)))");
+    const auto [slot_pos, li_pos] = find_b1_positions(neg_lref.rpo_blocks[1], "lo_sum:SI");
+    ASSERT_GE(slot_pos, 0) << neg_lref.FormatSummary();
+    ASSERT_GE(li_pos, 0) << neg_lref.FormatSummary();
+    EXPECT_GT(slot_pos, li_pos) << neg_lref.FormatSummary();
+  }
 }
 
 }  // namespace

@@ -78,6 +78,17 @@ bool IsConstIntVal(const RtlExpr& expr, int64_t val) {
          static_cast<HostWideInt>(expr.int_val) == static_cast<HostWideInt>(val);
 }
 
+// Mirrors `emit-rtl.c:3339-3372` (`CONST1_RTX(mode)`): `const1_rtx` for
+// non-float modes and exact IEEE `+1.0` `CONST_DOUBLE` for `SFmode`/`DFmode`.
+bool IsConstOneRtx(const RtlExpr& expr, RtlMachineMode mode) {
+  if (IsFloatModeForCombine(mode)) {
+    const uint32_t lo = static_cast<uint32_t>(static_cast<HostWideInt>(expr.int_val));
+    const uint32_t hi = static_cast<uint32_t>(static_cast<HostWideInt>(expr.int_val_high));
+    return expr.op == RtlOp::kConstDouble && expr.mode == mode && lo == 0u && hi == 0x3ff00000u;
+  }
+  return IsConstIntVal(expr, 1);
+}
+
 bool IsConstantP(const RtlExpr& expr) {
   return expr.op == RtlOp::kConstInt || expr.op == RtlOp::kConstDouble ||
          expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef || expr.op == RtlOp::kConst ||
@@ -1180,7 +1191,8 @@ std::optional<RtlExpr> SimplifyBinaryOperation(RtlOp op, RtlMachineMode mode, co
       if (!IsFloatModeForCombine(mode) && IsConstIntVal(op1, 0) && !IsSideEffectsP(op0)) {
         return op1;
       }
-      if (IsConstIntVal(op1, 1)) {
+      // Verbatim `cse.c:3862-3863`: `x * CONST1_RTX(mode) -> x` (including IEEE float `1.0`).
+      if (IsConstOneRtx(op1, mode)) {
         return op0;
       }
       if (op1.op == RtlOp::kConstInt) {
@@ -1188,6 +1200,17 @@ std::optional<RtlExpr> SimplifyBinaryOperation(RtlOp op, RtlMachineMode mode, co
             ExactLog2U32(static_cast<UHostWideInt>(static_cast<HostWideInt>(op1.int_val)));
         if (log2 >= 0) {
           return RtlExpr::MakeBinary(RtlOp::kAshift, mode, op0, RtlExpr::MakeConstInt(log2));
+        }
+      }
+      // Verbatim `cse.c:3872-3894`: float `x * 2.0 -> x + x` and `x * -1.0 -> -x`.
+      if (op1.op == RtlOp::kConstDouble && IsFloatModeForCombine(op1.mode) && op0.mode == mode) {
+        const uint32_t lo = static_cast<uint32_t>(static_cast<HostWideInt>(op1.int_val));
+        const uint32_t hi = static_cast<uint32_t>(static_cast<HostWideInt>(op1.int_val_high));
+        if (lo == 0u && hi == 0x40000000u) {
+          return RtlExpr::MakeBinary(RtlOp::kPlus, mode, op0, op0);
+        }
+        if (lo == 0u && hi == 0xbff00000u) {
+          return RtlExpr::MakeUnary(RtlOp::kNeg, mode, op0);
         }
       }
       break;
@@ -1253,7 +1276,7 @@ std::optional<RtlExpr> SimplifyBinaryOperation(RtlOp op, RtlMachineMode mode, co
       }
       [[fallthrough]];
     case RtlOp::kDiv:
-      if (IsConstIntVal(op1, 1)) {
+      if (IsConstOneRtx(op1, mode)) {
         return op0;
       }
       if (!IsFloatModeForCombine(mode) && IsConstIntVal(op0, 0) && !IsSideEffectsP(op1)) {

@@ -41,6 +41,7 @@
 #include "lifter/pass03_sched2_post_reload.h"
 #include "lifter/pass04_greg_reload.h"
 #include "lifter/pass05_lreg_local_alloc.h"
+#include "lifter/pipeline_search.h"
 #include "lifter/stage0_test_utils.h"
 
 namespace rom_nom_nom::lifter {
@@ -111,6 +112,11 @@ class ProductionPass06InverseProvider final : public SubfunctionInverseProvider 
   RtlControlFlowGraph InvertFillEagerDelaySlots(
       const RtlControlFlowGraph& dbr_eager_cfg_x) const override {
     return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x);
+  }
+
+  RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eager_cfg_x,
+                                                const CompilationProfile& profile) const override {
+    return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x, profile);
   }
 
   RtlControlFlowGraph InvertFillSimpleDelaySlots(
@@ -602,6 +608,224 @@ TEST_F(Pass06Sched1PreAllocTest, PreservesExactReplayAcrossSplitLargeIntAndPendi
   EXPECT_TRUE(res.matches) << res.diff_detail;
 }
 
+TEST_F(Pass06Sched1PreAllocTest, GuidedPreimageOrderRefinementPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  // Build a 2-block CFG where block 1 computes `(r86 + 1.0) * 0.5`: forward
+  // `sched1` hoists `r108 = 0.5` ahead of `r107 = r86 + r106`, so both
+  // `[1.0, 0.5, plus, mult]` and `[1.0, plus, 0.5, mult]` replay identically
+  // under forward `kSched1` (`sched.c:schedule_insns`).
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kCombine;
+  pre.rpo_blocks.resize(2);
+  pre.rpo_blocks[0].id = 0;
+  pre.rpo_blocks[0].successors = {1};
+  pre.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:DF 86) (float:DF (reg:SI 4 a0))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+  pre.rpo_blocks[0].AddPatternOnly(
+      "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) (label_ref L0) (pc))) "
+      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+  pre.rpo_blocks[1].id = 1;
+  pre.rpo_blocks[1].has_label = true;
+  pre.rpo_blocks[1].predecessors = {0};
+  pre.rpo_blocks[1].AddPatternOnly(
+      "(set (reg:DF 106) (const_double:DF (cc0) 0 1072693248)) "
+      "(expr_list:REG_EQUAL (const_double:DF (cc0) 0 1072693248) (nil))");
+  pre.rpo_blocks[1].AddPatternOnly(
+      "(set (reg:DF 107) (plus:DF (reg:DF 86) (reg:DF 106))) "
+      "(expr_list:REG_DEAD (reg:DF 86) (expr_list:REG_DEAD (reg:DF 106) (nil)))");
+  pre.rpo_blocks[1].AddPatternOnly(
+      "(set (reg:DF 108) (const_double:DF (cc0) 0 1071644672)) "
+      "(expr_list:REG_EQUAL (const_double:DF (cc0) 0 1071644672) (nil))");
+  pre.rpo_blocks[1].AddPatternOnly(
+      "(set (reg/i:DF 32 $f0) (mult:DF (reg:DF 107) (reg:DF 108))) "
+      "(expr_list:REG_DEAD (reg:DF 107) (expr_list:REG_DEAD (reg:DF 108) (nil)))");
+  pre.rpo_blocks[1].AddPatternOnly("(use (reg/i:DF 32 $f0))");
+  pre.sideband.basic_block_live_at_start[0] = {4, 5};
+  pre.sideband.basic_block_live_at_start[1] = {86};
+
+  verify_ctx->BeginFunction("p06_guided_order_fwd");
+  verify_hooks->ApplyCompilationProfile(o2_prof);
+  regclass_init();
+  verify_ctx->MaterializeFromCfg(pre);
+  verify_hooks->RunScheduleInsns();
+  const RtlControlFlowGraph sched1_out =
+      verify_ctx->DematerializeToCfg(verify_ctx->GetInsns(), RtlPassKind::kSched);
+  ASSERT_EQ(sched1_out.BlockCount(), 2u);
+  ASSERT_EQ(sched1_out.rpo_blocks[1].instructions.size(), 5u);
+  size_t idx_one = 5, idx_half = 5, idx_plus = 5, idx_mult = 5, idx_use = 5;
+  for (size_t i = 0; i < sched1_out.rpo_blocks[1].instructions.size(); ++i) {
+    const std::string& s = sched1_out.rpo_blocks[1].instructions[i];
+    if (s.find("1072693248") != std::string::npos) idx_one = i;
+    if (s.find("1071644672") != std::string::npos) idx_half = i;
+    if (s.find("(plus:DF") != std::string::npos) idx_plus = i;
+    if (s.find("(mult:DF") != std::string::npos) idx_mult = i;
+    if (s.find("(use ") != std::string::npos) idx_use = i;
+  }
+  ASSERT_LT(idx_one, 5u);
+  ASSERT_LT(idx_half, 5u);
+  ASSERT_LT(idx_plus, 5u);
+  ASSERT_LT(idx_mult, 5u);
+  ASSERT_LT(idx_use, 5u);
+
+  // Positive: pass-agnostic guidance placing `plus` before `0.5` yields a distinct
+  // verified preimage that replays bit-for-bit under real GCC `schedule_insns`.
+  StageGuidance good_guidance;
+  good_guidance.preferred_input_insn_order[1] = {idx_one, idx_plus, idx_half, idx_mult, idx_use};
+  const RtlControlFlowGraph guided = InvertPass06Sched1PreAlloc(sched1_out, o2_prof, good_guidance);
+  ASSERT_EQ(guided.BlockCount(), 2u);
+  ASSERT_EQ(guided.rpo_blocks[1].instructions.size(), 5u);
+  size_t out_plus = 5, out_half = 5;
+  for (size_t i = 0; i < guided.rpo_blocks[1].instructions.size(); ++i) {
+    const std::string& s = guided.rpo_blocks[1].instructions[i];
+    if (s.find("(plus:DF") != std::string::npos) out_plus = i;
+    if (s.find("1071644672") != std::string::npos) out_half = i;
+  }
+  EXPECT_LT(out_plus, out_half) << guided.FormatSummary();
+  verify_ctx->BeginFunction("p06_guided_order_verify_pos");
+  verify_hooks->ApplyCompilationProfile(o2_prof);
+  regclass_init();
+  const RightInverseResult pos_res = verifier->VerifySched1StageRightInverse(sched1_out, guided);
+  EXPECT_TRUE(pos_res.matches) << pos_res.diff_detail;
+
+  // Negative: illegal guidance violating data dependencies (`mult` before `plus` and `1.0`)
+  // must be safely rejected while still returning a valid exact `kSched1` preimage.
+  StageGuidance bad_guidance;
+  bad_guidance.preferred_input_insn_order[1] = {idx_mult, idx_plus, idx_one, idx_half, idx_use};
+  const RtlControlFlowGraph fallback =
+      InvertPass06Sched1PreAlloc(sched1_out, o2_prof, bad_guidance);
+  ASSERT_EQ(fallback.BlockCount(), 2u);
+  verify_ctx->BeginFunction("p06_guided_order_verify_neg");
+  verify_hooks->ApplyCompilationProfile(o2_prof);
+  regclass_init();
+  const RightInverseResult neg_res = verifier->VerifySched1StageRightInverse(sched1_out, fallback);
+  EXPECT_TRUE(neg_res.matches) << neg_res.diff_detail;
+}
+
+TEST_F(Pass06Sched1PreAllocTest, InvertPass06Sched1PreAllocRevertsInvalidLargeIntMergeCleanly) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // Positive: non-adjacent `lui` / `r76=a0+1` / `r77=r76+2` / `ori` in B2 where
+  // `r76` and `r77` are also set in B0 (`reg_n_sets[75] == reg_n_sets[76] ==
+  // reg_n_sets[77] == 2`, so none of `ori`/`r76`/`r77` is `birthing_insn_p`,
+  // `sched.c:2469-2493`): BOTH merged placements (`ori` slot -> `r76` beats
+  // `lui` on LUID, and `lui` slot -> `r77` beats `ori` on LUID) fail `kSched1`
+  // replay, whereas reverting to the un-merged 5-insn B2 restores exact
+  // `kSched1` replay AND `reg_n_sets[75] == 2`.
+  // `InvertPass06Sched1PreAllocWithChoices` must unconditionally revert to the
+  // verified un-merged block and emit ZERO invalid `ChoicePoint`s.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.max_regno = 78;
+    cfg.sideband.reg_n_sets[75] = 2;
+    cfg.sideband.reg_n_sets[76] = 2;
+    cfg.sideband.reg_n_sets[77] = 2;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31, 76, 77};
+    cfg.sideband.basic_block_live_at_start[2] = {4, 29, 31};
+    cfg.sideband.basic_block_live_at_start[3] = {2, 29, 31};
+    cfg.rpo_blocks.resize(4);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {2, 1};
+    b0.AddPatternOnly("(set (reg:SI 76) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg:SI 77) (reg:SI 5 a1))");
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) (label_ref L0) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {3};
+    b1.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 76) (reg:SI 77))) "
+        "(expr_list:REG_DEAD (reg:SI 76) (expr_list:REG_DEAD (reg:SI 77) (nil)))");
+    b1.AddPatternOnly("(set (pc) (label_ref L1))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    b2.AddPatternOnly("(set (reg:SI 75) (const_int 305397760))");
+    b2.AddPatternOnly(
+        "(set (reg:SI 76) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b2.AddPatternOnly(
+        "(set (reg:SI 77) (plus:SI (reg:SI 76) (const_int 2))) "
+        "(expr_list:REG_DEAD (reg:SI 76) (nil))");
+    b2.AddPatternOnly(
+        "(set (reg:SI 75) (ior:SI (reg:SI 75) (const_int 22136))) "
+        "(expr_list:REG_EQUAL (const_int 305419896) (nil))");
+    b2.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 77) (reg:SI 75))) "
+        "(expr_list:REG_DEAD (reg:SI 77) (expr_list:REG_DEAD (reg:SI 75) (nil)))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    auto& b3 = cfg.rpo_blocks[3];
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b3.SyncRtlInsnsFromInstructions();
+
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph out =
+        InvertPass06Sched1PreAllocWithChoices(cfg, o2_prof, {}, &choices);
+    ASSERT_EQ(out.BlockCount(), 4u);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(out.rpo_blocks[2].instructions.size(), 5u);
+    ASSERT_TRUE(out.sideband.reg_n_sets.contains(75));
+    EXPECT_EQ(out.sideband.reg_n_sets.at(75), 2);
+    verify_ctx->BeginFunction("p06_revert_invalid_merge");
+    verify_hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult res = verifier->VerifySched1StageRightInverse(cfg, out);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Negative: an adjacent `lui`+`ori` pair whose merged `large_int` replays
+  // identically under `kSched1` keeps the merged 3-insn form and emits ZERO
+  // choices, verified against real GCC `VerifySched1StageRightInverse`.
+  {
+    RtlControlFlowGraph adj_cfg;
+    adj_cfg.pass = RtlPassKind::kSched;
+    adj_cfg.sideband.max_regno = 77;
+    adj_cfg.sideband.reg_n_sets[75] = 2;
+    adj_cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    adj_cfg.rpo_blocks.resize(1);
+    auto& b0 = adj_cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 75) (const_int 305397760))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 75) (ior:SI (reg:SI 75) (const_int 22136))) "
+        "(expr_list:REG_EQUAL (const_int 305419896) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 75) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 75) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph out =
+        InvertPass06Sched1PreAllocWithChoices(adj_cfg, o2_prof, {}, &choices);
+    ASSERT_EQ(out.BlockCount(), 1u);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(out.rpo_blocks[0].instructions.size(), 3u);
+    verify_ctx->BeginFunction("p06_keep_valid_adj_merge");
+    verify_hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const RightInverseResult res = verifier->VerifySched1StageRightInverse(adj_cfg, out);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
 class Pass06Sched1PreAllocRoundTripTest : public Pass06Sched1PreAllocTest,
                                           public ::testing::WithParamInterface<RoundTripTestCase> {
 };
@@ -667,10 +891,7 @@ TEST_P(Pass06Sched1PreAllocRoundTripTest, Stage06AndCumulativeSuffixAcrossShared
   const RightInverseResult fresh_stage_res = verifier->VerifySched1StageRightInverse(p5, p6);
   EXPECT_TRUE(fresh_stage_res.matches)
       << "Fresh Stage 6 right-inverse mismatch for " << tc.test_name << ":\n"
-      << fresh_stage_res.diff_detail << "\nfresh_sched(p5):\n"
-      << p5.FormatSummary() << "\nactual:\n"
-      << fresh_stage_res.actual_summary << "\nfresh_combine(p6):\n"
-      << p6.FormatSummary();
+      << fresh_stage_res.diff_detail;
 
   // 3. Cumulative fresh-GccContext `VerifySuffixRightInverse(RtlPassKind::kCombine, ...)` on
   //    BOTH relocatable `.o` AND distinct linked-ROM inputs.

@@ -1,6 +1,7 @@
 #ifndef ROM_NOM_NOM_LIFTER_INVERT_RELOAD_H_
 #define ROM_NOM_NOM_LIFTER_INVERT_RELOAD_H_
 
+#include "absl/container/btree_map.h"
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
 
@@ -53,8 +54,9 @@ namespace rom_nom_nom::lifter {
 //     pre-images satisfy $f(g(x)) = x$ across `reload`, and `InvertReload`
 //     canonically attributes the gap to a phantom spilled pseudo (which
 //     upstream `InvertGlobalAlloc`..`InvertExpandDecl` must account for).
-absl::StatusOr<RtlControlFlowGraph> InvertReload(const RtlControlFlowGraph& reload_cfg,
-                                                 const CompilationProfile& profile);
+absl::StatusOr<RtlControlFlowGraph> InvertReload(
+    const RtlControlFlowGraph& reload_cfg, const CompilationProfile& profile,
+    absl::btree_map<int, int>* restored_md_post_reload_gprs = nullptr);
 absl::StatusOr<RtlControlFlowGraph> InvertReload(const RtlControlFlowGraph& reload_cfg);
 
 }  // namespace rom_nom_nom::lifter

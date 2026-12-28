@@ -115,15 +115,11 @@ bool ExprTouchesCallClobberedReg(const RtlExpr& expr) {
   return touches;
 }
 
-}  // namespace
-
-// Mirrors `reorg.c:712-732` (`resource_conflicts_p`): conservatively checks
-// register RAW/WAR/WAW, memory read/write/volatile, and call-clobber conflicts.
-bool PatternsConflictForReorg(const RtlExpr& a, const RtlExpr& b) {
+bool PatternsConflictForReorgImpl(const RtlExpr& a, const RtlExpr& b, bool check_volatile) {
   if (ExpressionsConflict(a, b)) {
     return true;
   }
-  if (ExprHasVolatileForReorg(a) || ExprHasVolatileForReorg(b)) {
+  if (check_volatile && (ExprHasVolatileForReorg(a) || ExprHasVolatileForReorg(b))) {
     return true;
   }
   // Mirrors `reorg.c:313-324, 541, 620-626, 715-716` (`resource_conflicts_p`):
@@ -152,6 +148,140 @@ bool PatternsConflictForReorg(const RtlExpr& a, const RtlExpr& b) {
     return true;
   }
   return false;
+}
+
+// Mirrors `reorg.c:315-373` (`mark_referenced_resources`): tracks GCC 2.7.2's
+// exact `res->volatil = MEM_VOLATILE_P (x)` overwrite semantics (assignment,
+// not bitwise OR) on read `MEM` and `ASM_OPERANDS` nodes.
+void UpdateReferencedVolatileFlagForReorg(const RtlExpr& expr, bool* needed_volatil) {
+  switch (expr.op) {
+    case RtlOp::kMem:
+      *needed_volatil = expr.flags.volatil;
+      if (!expr.children.empty()) {
+        UpdateReferencedVolatileFlagForReorg(expr.children[0], needed_volatil);
+      }
+      return;
+    case RtlOp::kUnspecVolatile:
+    case RtlOp::kAsmInput:
+      *needed_volatil = true;
+      return;
+    case RtlOp::kAsmOperands:
+      *needed_volatil = expr.flags.volatil;
+      for (const RtlExpr& ch : expr.children) {
+        if (ch.op != RtlOp::kAsmInput) {
+          UpdateReferencedVolatileFlagForReorg(ch, needed_volatil);
+        }
+      }
+      return;
+    case RtlOp::kCall:
+      if (!expr.children.empty()) {
+        const RtlExpr& fn_mem = expr.children[0];
+        if (fn_mem.IsMem() && !fn_mem.children.empty()) {
+          UpdateReferencedVolatileFlagForReorg(fn_mem.children[0], needed_volatil);
+        } else {
+          UpdateReferencedVolatileFlagForReorg(fn_mem, needed_volatil);
+        }
+      }
+      if (expr.children.size() > 1) {
+        UpdateReferencedVolatileFlagForReorg(expr.children[1], needed_volatil);
+      }
+      return;
+    case RtlOp::kSet:
+      if (expr.children.size() == 2) {
+        UpdateReferencedVolatileFlagForReorg(expr.SetSrc(), needed_volatil);
+        const RtlExpr* dst = &expr.SetDest();
+        if (dst->op == RtlOp::kSignExtract || dst->op == RtlOp::kZeroExtract) {
+          UpdateReferencedVolatileFlagForReorg(*dst, needed_volatil);
+          return;
+        }
+        if (dst->op == RtlOp::kSubreg && !dst->children.empty()) {
+          dst = &dst->children[0];
+        }
+        if (dst->IsMem() && !dst->children.empty()) {
+          UpdateReferencedVolatileFlagForReorg(dst->children[0], needed_volatil);
+        }
+      }
+      return;
+    case RtlOp::kClobber:
+      return;
+    default:
+      for (const RtlExpr& ch : expr.children) {
+        UpdateReferencedVolatileFlagForReorg(ch, needed_volatil);
+      }
+      return;
+  }
+}
+
+// Mirrors `reorg.c:510-669` (`mark_set_resources`): tracks GCC 2.7.2's exact
+// `res->volatil = MEM_VOLATILE_P (x)` overwrite semantics (assignment, not
+// bitwise OR) on destination `MEM` nodes (`reorg.c:620-629`).
+void UpdateSetVolatileFlagForReorg(const RtlExpr& expr, bool in_dest, bool include_delayed_effects,
+                                   bool* set_volatil) {
+  switch (expr.op) {
+    case RtlOp::kNote:
+    case RtlOp::kUse:
+    case RtlOp::kConstInt:
+    case RtlOp::kConstDouble:
+    case RtlOp::kLabelRef:
+    case RtlOp::kSymbolRef:
+    case RtlOp::kConst:
+    case RtlOp::kPc:
+    case RtlOp::kReg:
+      return;
+    case RtlOp::kSet:
+      if (expr.children.size() == 2) {
+        UpdateSetVolatileFlagForReorg(expr.SetDest(),
+                                      include_delayed_effects || expr.SetSrc().op != RtlOp::kCall,
+                                      /*include_delayed_effects=*/false, set_volatil);
+        UpdateSetVolatileFlagForReorg(expr.SetSrc(), /*in_dest=*/false,
+                                      /*include_delayed_effects=*/false, set_volatil);
+      }
+      return;
+    case RtlOp::kClobber:
+      if (!expr.children.empty()) {
+        UpdateSetVolatileFlagForReorg(expr.children[0], /*in_dest=*/true,
+                                      /*include_delayed_effects=*/false, set_volatil);
+      }
+      return;
+    case RtlOp::kZeroExtract:
+      if (expr.children.size() >= 3) {
+        UpdateSetVolatileFlagForReorg(expr.children[0], in_dest, /*include_delayed_effects=*/false,
+                                      set_volatil);
+        UpdateSetVolatileFlagForReorg(expr.children[1], /*in_dest=*/false,
+                                      /*include_delayed_effects=*/false, set_volatil);
+        UpdateSetVolatileFlagForReorg(expr.children[2], /*in_dest=*/false,
+                                      /*include_delayed_effects=*/false, set_volatil);
+      }
+      return;
+    case RtlOp::kMem:
+      if (in_dest) {
+        *set_volatil = expr.flags.volatil;
+      }
+      if (!expr.children.empty()) {
+        UpdateSetVolatileFlagForReorg(expr.children[0], /*in_dest=*/false,
+                                      /*include_delayed_effects=*/false, set_volatil);
+      }
+      return;
+    case RtlOp::kSubreg:
+      if (in_dest && !expr.children.empty() && !expr.children[0].IsReg()) {
+        UpdateSetVolatileFlagForReorg(expr.children[0], in_dest, include_delayed_effects,
+                                      set_volatil);
+      }
+      return;
+    default:
+      for (const RtlExpr& ch : expr.children) {
+        UpdateSetVolatileFlagForReorg(ch, in_dest, include_delayed_effects, set_volatil);
+      }
+      return;
+  }
+}
+
+}  // namespace
+
+// Mirrors `reorg.c:712-732` (`resource_conflicts_p`): conservatively checks
+// register RAW/WAR/WAW, memory read/write/volatile, and call-clobber conflicts.
+bool PatternsConflictForReorg(const RtlExpr& a, const RtlExpr& b) {
+  return PatternsConflictForReorgImpl(a, b, /*check_volatile=*/true);
 }
 
 namespace {
@@ -289,20 +419,13 @@ bool RegSetsIntersect(const absl::btree_set<int>& a, const absl::btree_set<int>&
   return false;
 }
 
-}  // namespace
-
-// Mirrors `reorg.c:2905-2906`: backward delay-slot search marks the delay
-// bearer with `include_delayed_effects = 0`, so for a `CALL_INSN`
-// (`reorg.c:348-353, 374-462, 530-597`) neither `(call (mem ...))`'s memory
-// operand nor `SET_DEST` of `CALL` participates in conflicts—only the call
-// target address expression, call operand 1, explicit `CLOBBER`s, volatiles,
-// and nested calls conflict.
-bool PatternsConflictWithDelayBearer(const RtlExpr& trial, const RtlExpr& bearer) {
+bool PatternsConflictWithDelayBearerImpl(const RtlExpr& trial, const RtlExpr& bearer,
+                                         bool check_volatile) {
   if (!ContainsCallInExpr(bearer)) {
-    return PatternsConflictForReorg(trial, bearer);
+    return PatternsConflictForReorgImpl(trial, bearer, check_volatile);
   }
-  if (ContainsCallInExpr(trial) || ExprHasVolatileForReorg(trial) ||
-      ExprHasVolatileForReorg(bearer)) {
+  if (ContainsCallInExpr(trial) ||
+      (check_volatile && (ExprHasVolatileForReorg(trial) || ExprHasVolatileForReorg(bearer)))) {
     return true;
   }
   absl::btree_set<int> bearer_reads;
@@ -314,6 +437,18 @@ bool PatternsConflictWithDelayBearer(const RtlExpr& trial, const RtlExpr& bearer
   return RegSetsIntersect(trial_writes, bearer_reads) ||
          RegSetsIntersect(trial_writes, bearer_writes) ||
          RegSetsIntersect(trial_reads, bearer_writes);
+}
+
+}  // namespace
+
+// Mirrors `reorg.c:2905-2906`: backward delay-slot search marks the delay
+// bearer with `include_delayed_effects = 0`, so for a `CALL_INSN`
+// (`reorg.c:348-353, 374-462, 530-597`) neither `(call (mem ...))`'s memory
+// operand nor `SET_DEST` of `CALL` participates in conflicts—only the call
+// target address expression, call operand 1, explicit `CLOBBER`s, volatiles,
+// and nested calls conflict.
+bool PatternsConflictWithDelayBearer(const RtlExpr& trial, const RtlExpr& bearer) {
+  return PatternsConflictWithDelayBearerImpl(trial, bearer, /*check_volatile=*/true);
 }
 
 namespace {
@@ -540,6 +675,23 @@ bool IsEligibleMipsParallelForDelaySlot(const RtlExpr& pat, const MipsDelaySlotO
   return false;
 }
 
+// Mirrors `config/mips/mips.h:1534-1536` (`CONST_DOUBLE_OK_FOR_LETTER_P(VALUE, 'G')`):
+// true iff `expr` is `CONST0_RTX(expected_mode)` (IEEE-754 +0.0 with all zero words).
+bool IsConstDoubleZero(const RtlExpr& expr, RtlMachineMode expected_mode) {
+  if (expr.op != RtlOp::kConstDouble || expr.mode != expected_mode) {
+    return false;
+  }
+  if (expr.int_val != 0 || expr.int_val_high != 0) {
+    return false;
+  }
+  for (int64_t w : expr.extra_ints) {
+    if (w != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& options) {
   // `config/mips/mips.md:125-138`:
   //   - `ANNUL_IFTRUE` (slot 1) is `(nil)` for branch, jump, and call.
@@ -599,9 +751,13 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   }
 
   // `config/mips/mips.md:2485-2660` (`fix_trunc*` / `floatsi*` / `floatdi*`)
-  // emit multi-instruction templates (`length >= 2`).
+  // emit multi-instruction templates (`length >= 2`). Non-zero `const_double`
+  // literals load from the constant pool (`length >= 2`), whereas zero
+  // `const_double` (`CONST0_RTX`, `'G'` constraint at `mips.h:1534-1536`) is
+  // handled per destination below (`mips.md:3449-3525`).
   if (src.op == RtlOp::kFloat || src.op == RtlOp::kUnsignedFloat || src.op == RtlOp::kFix ||
-      src.op == RtlOp::kUnsignedFix || src.op == RtlOp::kConstDouble) {
+      src.op == RtlOp::kUnsignedFix ||
+      (src.op == RtlOp::kConstDouble && !IsConstDoubleZero(src, dst.mode))) {
     return false;
   }
 
@@ -612,10 +768,31 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   }
 
   if (dst.IsMem()) {
+    if (src.op == RtlOp::kConstDouble) {
+      // `config/mips/mips.md:3449-3460` (`movsf_internal1` alt 4 `("R", "fG")`,
+      // `type="store"`, `length="1"`) and `mips.md:3511-3525` (`movdf_internal1a`
+      // alt 3 `("R", "G")`, `TARGET_FLOAT64 && !TARGET_64BIT`, `type="store"`,
+      // `length="1"`). Under `movdf_internal1` (`mips.md:3497-3509`), all `'G'`
+      // store alternatives have `length="2"`.
+      const bool const_zero_store_ok =
+          (dst.mode == RtlMachineMode::kSf ||
+           (options.fp64 && !options.gp64 && dst.mode == RtlMachineMode::kDf)) &&
+          IsConstDoubleZero(src, dst.mode);
+      if (!const_zero_store_ok || dst.children.size() != 1) {
+        return false;
+      }
+      return IsSimpleMipsMemAddr(dst.children[0]);
+    }
+    // `config/mips/mips.md:3497-3525` (`movdf_internal1` vs `movdf_internal1a`,
+    // `insn-attrtab.c:74-146, 3544-3680`): `DFmode` stores to `R` (`("R", "f")`
+    // alt 2, `("*R", "*d")` alt 11) have `length="1"` ONLY under
+    // `movdf_internal1a` (`TARGET_FLOAT64 && !TARGET_64BIT`); under
+    // `movdf_internal1` (`!(TARGET_FLOAT64 && !TARGET_64BIT)`, including
+    // `gp64 && fp64`), all `DFmode` store alternatives have `length="2"`.
     const bool mode_ok = dst.mode == RtlMachineMode::kQi || dst.mode == RtlMachineMode::kHi ||
                          dst.mode == RtlMachineMode::kSi || dst.mode == RtlMachineMode::kSf ||
                          (options.gp64 && dst.mode == RtlMachineMode::kDi) ||
-                         (options.fp64 && dst.mode == RtlMachineMode::kDf);
+                         (options.fp64 && !options.gp64 && dst.mode == RtlMachineMode::kDf);
     if (!mode_ok || dst.children.size() != 1) {
       return false;
     }
@@ -653,10 +830,12 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   }
 
   // GPR destination (`0..31`).
+  // `config/mips/mips.md:3497-3538` (`movdf_internal1/1a/2`,
+  // `insn-attrtab.c:53-146, 3544-3680`): no `DFmode` GPR-destination
+  // alternative has `dslot == "no" && length == 1` under any target flags.
   const bool gpr_mode_ok = dst.mode == RtlMachineMode::kQi || dst.mode == RtlMachineMode::kHi ||
                            dst.mode == RtlMachineMode::kSi || dst.mode == RtlMachineMode::kSf ||
-                           (options.gp64 && dst.mode == RtlMachineMode::kDi) ||
-                           (options.gp64 && options.fp64 && dst.mode == RtlMachineMode::kDf);
+                           (options.gp64 && dst.mode == RtlMachineMode::kDi);
   if (!gpr_mode_ok) {
     return false;
   }
@@ -675,6 +854,15 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   // `high` (`lui`) and `lo_sum` (`addiu`) are 1-instruction `arith` ops.
   if (src.op == RtlOp::kHigh || src.op == RtlOp::kLoSum) {
     return true;
+  }
+
+  // `config/mips/mips.md:3449-3460` (`movsf_internal1` alt 8 `("*d", "*G*d")`,
+  // `type="move"`, `length="1"`) and `movsf_internal2` alt 0 (`mips.md:3463-3474`):
+  // moving `CONST0_RTX(SFmode)` to a GPR is a single `move $d, $0`. `DFmode`
+  // `const_double` to GPR has `length="2"` (`movdf_internal1` alt 8,
+  // `mips.md:3497-3509`).
+  if (src.op == RtlOp::kConstDouble) {
+    return dst.mode == RtlMachineMode::kSf && IsConstDoubleZero(src, RtlMachineMode::kSf);
   }
 
   // `config/mips/mips.md:3290-3300` (`movsi_internal2`): `symbol_ref`/`label_ref`/
@@ -977,24 +1165,49 @@ MipsDelaySlotOptions MakeMipsDelaySlotOptions(const CompilationProfile& profile,
   const ParsedCompilerFlags flags = ParseProfileFlagsForReorg(profile);
   // `config/mips/mips.c:3160-3183`: GCC 2.7.2 `cc1` defaults `mips_isa` to 1
   // when no explicit `-mips1..4` flag is supplied (unlike GAS's default 3).
-  int mips_isa = 1;
+  // `config/mips/mips.h:683-685` (`CC1_SPEC`, mirroring
+  // `sched_model.cc:1224-1245`): `-mips3`/`-mips4` implicitly enable `-mgp64`
+  // and (unless `-msingle-float` or `-m4650`) `-mfp64`; explicit
+  // `-mgp32`/`-mgp64`/`-mfp32`/`-mfp64` override the ISA defaults.
+  int explicit_isa = 0;
   bool abicalls = false;
-  bool effective_gp64 = gp64;
-  bool effective_fp64 = fp64;
+  bool has_msingle_float = false;
+  bool has_m4650 = false;
   for (const std::string& tok : flags.raw_tokens) {
     if (tok == "-mips1") {
-      mips_isa = 1;
+      explicit_isa = 1;
     } else if (tok == "-mips2") {
-      mips_isa = 2;
+      explicit_isa = 2;
     } else if (tok == "-mips3") {
-      mips_isa = 3;
+      explicit_isa = 3;
     } else if (tok == "-mips4") {
-      mips_isa = 4;
+      explicit_isa = 4;
     } else if (tok == "-mabicalls") {
       abicalls = true;
     } else if (tok == "-mno-abicalls") {
       abicalls = false;
-    } else if (tok == "-mgp64") {
+    } else if (tok == "-msingle-float") {
+      has_msingle_float = true;
+    } else if (tok == "-mdouble-float") {
+      has_msingle_float = false;
+    } else if (tok == "-m4650") {
+      has_m4650 = true;
+    } else if (tok == "-mno-4650") {
+      has_m4650 = false;
+    }
+  }
+  const int mips_isa = (explicit_isa != 0) ? explicit_isa : 1;
+  bool effective_gp64 = gp64;
+  bool effective_fp64 = fp64;
+  if (explicit_isa == 3 || explicit_isa == 4) {
+    effective_gp64 = true;
+    effective_fp64 = !has_msingle_float && !has_m4650;
+  } else if (explicit_isa == 1 || explicit_isa == 2) {
+    effective_gp64 = false;
+    effective_fp64 = false;
+  }
+  for (const std::string& tok : flags.raw_tokens) {
+    if (tok == "-mgp64") {
       effective_gp64 = true;
     } else if (tok == "-mgp32") {
       effective_gp64 = false;
@@ -1080,6 +1293,14 @@ bool HasBackwardSimpleDelaySlotCandidateBefore(const RtlBasicBlock& blk, size_t 
   if (bearer_idx == 0 || bearer_idx > blk.instructions.size()) {
     return false;
   }
+  // Mirrors `reorg.c:2903-2954` + `reorg.c:320, 625`: track `set.volatil` and
+  // `needed.volatil` with GCC 2.7.2's exact overwrite-on-MEM assignment
+  // semantics during the backward scan.
+  bool set_volatil = false;
+  bool needed_volatil = false;
+  UpdateSetVolatileFlagForReorg(delay_bearer_pat, /*in_dest=*/false,
+                                /*include_delayed_effects=*/false, &set_volatil);
+  UpdateReferencedVolatileFlagForReorg(delay_bearer_pat, &needed_volatil);
   std::vector<RtlExpr> intervening;
   for (size_t i = bearer_idx; i > 0;) {
     --i;
@@ -1094,10 +1315,12 @@ bool HasBackwardSimpleDelaySlotCandidateBefore(const RtlBasicBlock& blk, size_t 
     if (IsReorgStopSearchPattern(pat)) {
       return false;
     }
-    bool conflicts = PatternsConflictWithDelayBearer(pat, delay_bearer_pat);
+    bool conflicts = set_volatil || needed_volatil || ExprHasVolatileForReorg(pat) ||
+                     PatternsConflictWithDelayBearerImpl(pat, delay_bearer_pat,
+                                                         /*check_volatile=*/false);
     if (!conflicts) {
       for (const RtlExpr& later : intervening) {
-        if (PatternsConflictForReorg(pat, later)) {
+        if (PatternsConflictForReorgImpl(pat, later, /*check_volatile=*/false)) {
           conflicts = true;
           break;
         }
@@ -1106,6 +1329,9 @@ bool HasBackwardSimpleDelaySlotCandidateBefore(const RtlBasicBlock& blk, size_t 
     if (!conflicts && IsEligibleForMipsDelaySlot(pat, options)) {
       return true;
     }
+    UpdateSetVolatileFlagForReorg(pat, /*in_dest=*/false, /*include_delayed_effects=*/true,
+                                  &set_volatil);
+    UpdateReferencedVolatileFlagForReorg(pat, &needed_volatil);
     intervening.push_back(pat);
   }
   return false;
@@ -1158,7 +1384,7 @@ bool CanBackwardSimpleDelayScanPickSlotAt(absl::Span<const std::string> without_
     if (IsReorgStopSearchPattern(pat) || ContainsCallInExpr(pat)) {
       return false;
     }
-    if (PatternsConflictForReorg(pat, slot_pn.pattern) ||
+    if (PatternsConflictForReorgImpl(pat, slot_pn.pattern, /*check_volatile=*/false) ||
         (!allow_update_reg_dead_notes &&
          (reg_dead_notes_conflict(slot_pn.reg_notes, pat) ||
           reg_dead_notes_conflict(parsed->reg_notes, slot_pn.pattern)))) {
@@ -1166,27 +1392,37 @@ bool CanBackwardSimpleDelayScanPickSlotAt(absl::Span<const std::string> without_
     }
     window.push_back(std::move(*parsed));
   }
-  for (size_t m = 0; m < window.size(); ++m) {
+  // Mirrors `reorg.c:2903-2954` + `reorg.c:320, 625`: walk backward from
+  // `orig_head_blk - 1` down to `cand_blk_pos` maintaining `set.volatil` and
+  // `needed.volatil` with GCC 2.7.2's overwrite-on-MEM assignment semantics so
+  // a non-volatile store/load clears a prior volatile flag during the scan.
+  bool set_volatil = false;
+  bool needed_volatil = false;
+  UpdateSetVolatileFlagForReorg(delay_bearer_pat, /*in_dest=*/false,
+                                /*include_delayed_effects=*/false, &set_volatil);
+  UpdateReferencedVolatileFlagForReorg(delay_bearer_pat, &needed_volatil);
+  for (size_t rev = window.size(); rev > 0; --rev) {
+    const size_t m = rev - 1;
     const RtlExpr& m_pat = window[m].pattern;
-    if (m_pat.op == RtlOp::kNote || m_pat.op == RtlOp::kUse || m_pat.op == RtlOp::kClobber) {
-      continue;
-    }
-    if (!IsEligibleForMipsDelaySlot(m_pat, options) ||
-        PatternsConflictWithDelayBearer(m_pat, delay_bearer_pat)) {
-      continue;
-    }
-    bool blocked_by_later = false;
-    for (size_t later = m + 1; later < window.size(); ++later) {
-      if (PatternsConflictForReorg(m_pat, window[later].pattern)) {
-        blocked_by_later = true;
-        break;
+    const bool m_vol_conflict = set_volatil || needed_volatil || ExprHasVolatileForReorg(m_pat);
+    if (!m_vol_conflict && IsEligibleForMipsDelaySlot(m_pat, options) &&
+        !PatternsConflictWithDelayBearerImpl(m_pat, delay_bearer_pat, /*check_volatile=*/false)) {
+      bool blocked_by_later = false;
+      for (size_t later = m + 1; later < window.size(); ++later) {
+        if (PatternsConflictForReorgImpl(m_pat, window[later].pattern, /*check_volatile=*/false)) {
+          blocked_by_later = true;
+          break;
+        }
+      }
+      if (!blocked_by_later) {
+        return false;
       }
     }
-    if (!blocked_by_later) {
-      return false;
-    }
+    UpdateSetVolatileFlagForReorg(m_pat, /*in_dest=*/false, /*include_delayed_effects=*/true,
+                                  &set_volatil);
+    UpdateReferencedVolatileFlagForReorg(m_pat, &needed_volatil);
   }
-  return true;
+  return !set_volatil && !needed_volatil && !ExprHasVolatileForReorg(slot_pn.pattern);
 }
 
 namespace {

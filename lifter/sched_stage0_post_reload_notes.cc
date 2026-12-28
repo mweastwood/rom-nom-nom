@@ -270,12 +270,130 @@ void NormalizeStage0MdOutputReloadNotes(const RtlControlFlowGraph& cfg,
   }
 }
 
-void NormalizeStage0FprInputReloadNotes(const RtlControlFlowGraph& cfg,
-                                        const HardRegDataflowResult& df, size_t b,
-                                        const std::vector<HardRegElemSummary>& esums,
-                                        const std::vector<RegMask>& live_after_step,
-                                        std::vector<Stage0BlockParsed>* bp_ptr,
-                                        RegMask* out_proven_fp_spill_regs) {
+std::vector<size_t> BuildStage0ForwardExecOrder(const std::vector<Stage0StepRef>& steps,
+                                                const std::vector<HardRegElemSummary>& esums);
+
+// Mirrors `stor-layout.c:893-925` (`UNION_TYPE` scalar integer `TYPE_MODE`),
+// `flow.c:2387-2405, 2504-2534` (`mark_used_regs` unwraps `SUBREG_REG(x)` and
+// attaches `REG_DEAD` on it), and `reload1.c:2309-2326` (`alter_reg`) +
+// `final.c:2095-2107` (`alter_subreg`): when a cross-bank `mtc1` input reload
+// `(set (reg:SF/DF fpr) (reg:SF/DF gpr))` reads a union-punned GPR pseudo
+// `(subreg:SF (reg:SI p) 0)` (or `DF`/`DI`), the transferred `REG_DEAD` note on
+// the FP consumer carries the underlying integer pseudo mode (`SImode`/`DImode`)
+// rather than the `SUBREG` float mode. Scan backward through the reaching live
+// range of `gpr_r` (stopping at any definition/call clobber of `gpr_r`,
+// inspecting only written `SET` destination(s) on a defining step) and return
+// `SImode`/`DImode` iff `gpr_r` is defined or read in that mode.
+RtlMachineMode ResolveStage0FprInputReloadGprDeadMode(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
+    const std::vector<Stage0BlockParsed>& bp,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums, size_t b, size_t mtc_step,
+    int gpr_r, RtlMachineMode src_mode) {
+  if (gpr_r < 2 || gpr_r >= 32 ||
+      (src_mode != RtlMachineMode::kSf && src_mode != RtlMachineMode::kDf)) {
+    return src_mode;
+  }
+  const RtlMachineMode pun_int_mode =
+      (src_mode == RtlMachineMode::kSf) ? RtlMachineMode::kSi : RtlMachineMode::kDi;
+  const RegMask gpr_m = HardRegBitMask(gpr_r, src_mode, df.gp64, df.fp64);
+  auto sets_pun_int_reg = [&](const RtlExpr& pat) -> bool {
+    auto check_elem = [&](const RtlExpr& elem) -> bool {
+      if (!elem.IsSet() || elem.children.size() != 2) return false;
+      const RtlExpr& dst = elem.SetDest();
+      return dst.IsHardReg() && !dst.IsArgPointerReg() && dst.RegNo() == gpr_r &&
+             dst.mode == pun_int_mode;
+    };
+    if (pat.IsParallel()) {
+      for (const RtlExpr& ch : pat.children) {
+        if (check_elem(ch)) return true;
+      }
+      return false;
+    }
+    return check_elem(pat);
+  };
+  auto mentions_pun_int_reg = [&](const RtlExpr& pat) -> bool {
+    bool found = false;
+    auto walk = [&](auto& self, const RtlExpr& e) -> void {
+      if (found || e.op == RtlOp::kClobber) return;
+      if (e.IsHardReg() && !e.IsArgPointerReg() && e.RegNo() == gpr_r && e.mode == pun_int_mode) {
+        found = true;
+        return;
+      }
+      for (const RtlExpr& ch : e.children) self(self, ch);
+    };
+    walk(walk, pat);
+    return found;
+  };
+  auto scan_block_backward = [&](size_t blk_i, std::optional<size_t> before_step,
+                                 bool* reached_entry) -> bool {
+    *reached_entry = false;
+    const std::vector<size_t> fwd = BuildStage0ForwardExecOrder(bp[blk_i].steps, all_esums[blk_i]);
+    size_t stop_pos = fwd.size();
+    if (before_step.has_value()) {
+      for (size_t i = 0; i < fwd.size(); ++i) {
+        if (fwd[i] == *before_step) {
+          stop_pos = i;
+          break;
+        }
+      }
+    }
+    for (size_t pos = stop_pos; pos > 0; --pos) {
+      const size_t k = fwd[pos - 1];
+      const RtlExpr& pat = bp[blk_i].steps[k].pn->pattern;
+      if ((all_esums[blk_i][k].defs & gpr_m) != 0) {
+        return sets_pun_int_reg(pat);
+      }
+      if (mentions_pun_int_reg(pat)) {
+        return true;
+      }
+    }
+    *reached_entry = true;
+    return false;
+  };
+
+  bool reached_entry = false;
+  if (scan_block_backward(b, mtc_step, &reached_entry)) {
+    return pun_int_mode;
+  }
+  if (!reached_entry || (df.live_in[b] & gpr_m) == 0) {
+    return src_mode;
+  }
+  const size_t nb = cfg.rpo_blocks.size();
+  std::vector<std::vector<size_t>> preds(nb);
+  for (size_t src_b = 0; src_b < nb; ++src_b) {
+    ForEachStage0CfgSucc(cfg.rpo_blocks[src_b], nb, [&](size_t succ) {
+      if (std::find(preds[succ].begin(), preds[succ].end(), src_b) == preds[succ].end()) {
+        preds[succ].push_back(src_b);
+      }
+    });
+  }
+  absl::btree_set<size_t> visited;
+  std::vector<size_t> worklist;
+  for (size_t p : preds[b]) {
+    if (visited.insert(p).second) worklist.push_back(p);
+  }
+  while (!worklist.empty()) {
+    const size_t cur_b = worklist.back();
+    worklist.pop_back();
+    bool pred_reached_entry = false;
+    if (scan_block_backward(cur_b, std::nullopt, &pred_reached_entry)) {
+      return pun_int_mode;
+    }
+    if (pred_reached_entry && (df.live_in[cur_b] & gpr_m) != 0) {
+      for (size_t p : preds[cur_b]) {
+        if (visited.insert(p).second) worklist.push_back(p);
+      }
+    }
+  }
+  return src_mode;
+}
+
+void NormalizeStage0FprInputReloadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, size_t b,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<RegMask>& live_after_step, std::vector<Stage0BlockParsed>* bp_ptr,
+    RegMask* out_proven_fp_spill_regs) {
+  const auto& esums = all_esums[b];
   auto& bp = *bp_ptr;
   auto& steps = bp[b].steps;
   const size_t ns = steps.size();
@@ -457,10 +575,13 @@ void NormalizeStage0FprInputReloadNotes(const RtlControlFlowGraph& cfg,
             break;
           }
         }
+        RtlExpr gpr_dead_datum = pin.SetSrc();
+        gpr_dead_datum.mode = ResolveStage0FprInputReloadGprDeadMode(cfg, df, bp, all_esums, b, s,
+                                                                     gpr_r, pin.SetSrc().mode);
         fp_notes.insert(ins_it, RtlRegNote{
                                     .kind = RtlMachineMode::kRegDead,
                                     .list_op = RtlOp::kExprList,
-                                    .datum = pin.SetSrc(),
+                                    .datum = std::move(gpr_dead_datum),
                                 });
         fp_replaced_gpr_ords[fp_s].emplace_back(gpr_r, fpr_ord);
         bp[b].dirty[steps[fp_s].insn_idx] = true;
@@ -611,6 +732,401 @@ void NormalizeStage0FprOutputReloadNotes(const RtlControlFlowGraph& cfg,
   }
 }
 
+// Cross-block extension of `NormalizeStage0FprOutputReloadNotes` for
+// `jump.c:2371-2563` (`do_cross_jump`) + `reload.c:922-972`,
+// `reload1.c:6237-6315`, `reorg.c:915-920`: when `jump2` cross-jumps identical
+// tails beginning with a reload-emitted cross-bank output reload
+// `(set (reg:SF/DF dst_gpr) (reg:SF/DF fpr_r))` while each single-successor
+// predecessor arm ends with an FPR-only producer `(set (reg:SF/DF fpr_r) <op>)`
+// (including in a jump delay slot), strip the false `REG_DEAD fpr_r` from the
+// shared tail move and restore `REG_DEAD` (`fpr_r`, or `(const_int 0)` in a
+// delay slot) on each RMW producer arm.
+void NormalizeCrossJumpedStage0FprOutputReloadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, bool runs_sched2,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<std::vector<RegMask>>& all_live_after,
+    std::vector<Stage0BlockParsed>* bp_ptr) {
+  auto& bp = *bp_ptr;
+  const size_t nb = cfg.rpo_blocks.size();
+  if (nb < 2) return;
+
+  std::vector<absl::btree_set<size_t>> preds(nb);
+  for (size_t p = 0; p < nb; ++p) {
+    for (size_t succ : cfg.rpo_blocks[p].successors) {
+      if (succ < nb) preds[succ].insert(p);
+    }
+    for (size_t target : cfg.rpo_blocks[p].addr_vec_targets) {
+      if (target < nb) preds[target].insert(p);
+    }
+  }
+
+  for (size_t t = 0; t < nb; ++t) {
+    if (preds[t].size() < 2 || bp[t].steps.empty()) continue;
+    auto& steps_t = bp[t].steps;
+    const size_t nst = steps_t.size();
+    size_t out_s = 0;
+    while (out_s < nst && (steps_t[out_s].pn->pattern.op == RtlOp::kNote ||
+                           steps_t[out_s].pn->pattern.op == RtlOp::kCodeLabel)) {
+      ++out_s;
+    }
+    if (out_s >= nst || steps_t[out_s].in_slot) continue;
+    const RtlExpr& pout = steps_t[out_s].pn->pattern;
+    if (!pout.IsSet() || !pout.SetDest().IsHardReg() || pout.SetDest().IsArgPointerReg() ||
+        pout.SetDest().flags.integrated || !pout.SetSrc().IsHardReg() ||
+        pout.SetSrc().IsArgPointerReg() || pout.SetDest().mode != pout.SetSrc().mode ||
+        (pout.SetDest().mode != RtlMachineMode::kSf &&
+         pout.SetDest().mode != RtlMachineMode::kDf)) {
+      continue;
+    }
+    const int dst_gpr = pout.SetDest().RegNo();
+    const int fpr_r = pout.SetSrc().RegNo();
+    const bool valid_dst_gpr =
+        (dst_gpr >= 2 && dst_gpr <= 25) || (dst_gpr == 30 && !cfg.sideband.frame_pointer_needed);
+    if (!valid_dst_gpr || fpr_r < 32 || fpr_r >= 64) continue;
+    const RtlMachineMode fp_mode = pout.SetDest().mode;
+    const RegMask fpr_m = HardRegBitMask(fpr_r, fp_mode, df.gp64, df.fp64);
+    const RegMask dst_gpr_m = HardRegBitMask(dst_gpr, fp_mode, df.gp64, df.fp64);
+    if ((all_live_after[t][out_s] & fpr_m) != 0) continue;
+
+    if (dst_gpr >= 4 && dst_gpr <= 7) {
+      bool read_by_non_call = false;
+      bool read_by_call = false;
+      for (size_t k = out_s + 1; k < nst; ++k) {
+        if (all_esums[t][k].is_call) {
+          if ((all_esums[t][k].uses & dst_gpr_m) != 0) read_by_call = true;
+          break;
+        }
+        if ((all_esums[t][k].uses & dst_gpr_m) != 0) read_by_non_call = true;
+        if (((all_esums[t][k].defs & dst_gpr_m) != 0 && !steps_t[k].in_slot) ||
+            (!steps_t[k].in_slot && IsAnyControlTransferPattern(steps_t[k].pn->pattern))) {
+          break;
+        }
+      }
+      if (read_by_non_call && read_by_call) continue;
+    }
+
+    std::vector<std::pair<size_t, size_t>> matched_preds;
+    bool all_preds_match = true;
+    for (size_t p : preds[t]) {
+      // Per `reload1.c:3965-3971` (`reload_as_needed`), reload register
+      // inheritance is cleared at every `CODE_LABEL`: an FPR live-in across a
+      // labeled predecessor `p` is a real cross-block FPR pseudo, never a
+      // reload-emitted output-reload scratch register.
+      if (p == t || cfg.rpo_blocks[p].successors.size() != 1 ||
+          cfg.rpo_blocks[p].successors[0] != t || !cfg.rpo_blocks[p].addr_vec_targets.empty() ||
+          bp[p].steps.empty() ||
+          (cfg.rpo_blocks[p].has_label && p < df.live_in.size() && (df.live_in[p] & fpr_m) != 0)) {
+        all_preds_match = false;
+        break;
+      }
+      const auto& steps_p = bp[p].steps;
+      const auto& esums_p = all_esums[p];
+      const size_t nsp = steps_p.size();
+      std::optional<size_t> prod_s;
+      size_t non_jump_after_prod = 0;
+      for (size_t rev = nsp; rev > 0; --rev) {
+        const size_t k = rev - 1;
+        const RtlExpr& pk = steps_p[k].pn->pattern;
+        if (esums_p[k].is_call) break;
+        if (!steps_p[k].in_slot && IsAnyControlTransferPattern(pk)) continue;
+        if ((esums_p[k].defs & fpr_m) != 0) {
+          if (pk.IsSet() && pk.SetDest().IsHardReg() && !pk.SetDest().flags.integrated &&
+              pk.SetDest().RegNo() == fpr_r && pk.SetDest().mode == fp_mode) {
+            const RtlOp sop = pk.SetSrc().op;
+            if (sop != RtlOp::kReg && sop != RtlOp::kMem && sop != RtlOp::kConstDouble &&
+                sop != RtlOp::kCall && sop != RtlOp::kSubreg &&
+                (runs_sched2 || non_jump_after_prod == 0)) {
+              prod_s = k;
+            }
+          }
+          break;
+        }
+        if ((esums_p[k].uses & fpr_m) != 0 ||
+            ((esums_p[k].uses | esums_p[k].defs) & dst_gpr_m) != 0) {
+          break;
+        }
+        ++non_jump_after_prod;
+      }
+      if (!prod_s.has_value()) {
+        all_preds_match = false;
+        break;
+      }
+      matched_preds.emplace_back(p, *prod_s);
+    }
+    if (!all_preds_match) continue;
+
+    StripStage0RegDeadOnStep(&bp[t], &steps_t[out_s], fpr_r);
+    for (const auto& [p, prod_s] : matched_preds) {
+      auto& steps_p = bp[p].steps;
+      const auto& esums_p = all_esums[p];
+      if ((esums_p[prod_s].uses & fpr_m) == 0) continue;
+      bool is_reload_other_scratch = false;
+      for (size_t prev = prod_s; prev > 0; --prev) {
+        const size_t pi = prev - 1;
+        if ((esums_p[pi].defs & fpr_m) != 0) {
+          const RtlExpr& ppat = steps_p[pi].pn->pattern;
+          int64_t poff = 0, psz = 0;
+          if ((esums_p[pi].uses & fpr_m) == 0 && ppat.IsSet() && ppat.SetDest().IsHardReg() &&
+              ppat.SetDest().RegNo() == fpr_r &&
+              (ppat.SetSrc().IsHardReg() || (ExtractStage0SpMem(ppat.SetSrc(), &poff, &psz) &&
+                                             proven_spill_offsets.contains(poff)))) {
+            is_reload_other_scratch = true;
+          }
+          break;
+        }
+        if ((esums_p[pi].uses & fpr_m) != 0 || esums_p[pi].is_call ||
+            IsAnyControlTransferPattern(steps_p[pi].pn->pattern)) {
+          break;
+        }
+      }
+      if (is_reload_other_scratch) {
+        if (!steps_p[prod_s].in_slot) {
+          StripStage0RegDeadOnStep(&bp[p], &steps_p[prod_s], fpr_r);
+        }
+      } else if (steps_p[prod_s].in_slot) {
+        // Mirrors `flow.c:2506-2515`, `reorg.c:918-920`, and
+        // `AttributeStage0PostReloadRegNotes` (`:2631-2704`): a 2-operand RMW
+        // delay-slot producer whose non-RMW source also dies needs one
+        // `(REG_DEAD (const_int 0))` per dying non-RMW operand PLUS one for the
+        // RMW self-def `fpr_r`.
+        const RegMask fixed_slot_mask =
+            (RegMask{1} << 0) | (RegMask{1} << 28) | (RegMask{1} << 29) |
+            (cfg.sideband.frame_pointer_needed ? (RegMask{1} << 30) : RegMask{0});
+        RegMask direct_mask = esums_p[prod_s].uses & ~esums_p[prod_s].defs &
+                              ~all_live_after[p][prod_s] & ~fixed_slot_mask;
+        size_t non_rmw_dying_operands = 0;
+        for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+          if ((direct_mask & (RegMask{1} << r)) == 0) continue;
+          int nregs = MipsHardRegNregs(r, esums_p[prod_s].use_modes[r], df.gp64, df.fp64);
+          if (nregs > 1 && (r & 1) != 0 &&
+              ((r >= 32 && r < 64 && !df.fp64) || (r < 32 && !df.gp64))) {
+            nregs = 1;
+          }
+          bool all_in_mask = (nregs >= 1 && r + nregs <= kMipsFirstPseudoRegister);
+          for (int k = 0; k < nregs && all_in_mask; ++k) {
+            if ((direct_mask & (RegMask{1} << (r + k))) == 0) all_in_mask = false;
+          }
+          if (!all_in_mask) nregs = 1;
+          ++non_rmw_dying_operands;
+          for (int k = 0; k < nregs; ++k) direct_mask &= ~(RegMask{1} << (r + k));
+        }
+        if (CountConstZeroRegDeadNotes(steps_p[prod_s].pn->reg_notes) <
+            non_rmw_dying_operands + 1) {
+          steps_p[prod_s].pn->reg_notes.push_back(RtlRegNote{
+              .kind = RtlMachineMode::kRegDead,
+              .list_op = RtlOp::kExprList,
+              .datum = RtlExpr::MakeConstInt(0),
+          });
+          bp[p].dirty[steps_p[prod_s].insn_idx] = true;
+        }
+      } else if (!HasRegNote(steps_p[prod_s].pn->reg_notes, RtlMachineMode::kRegDead, fpr_r)) {
+        steps_p[prod_s].pn->reg_notes.insert(steps_p[prod_s].pn->reg_notes.begin(),
+                                             RtlRegNote{
+                                                 .kind = RtlMachineMode::kRegDead,
+                                                 .list_op = RtlOp::kExprList,
+                                                 .datum = steps_p[prod_s].pn->pattern.SetDest(),
+                                             });
+        bp[p].dirty[steps_p[prod_s].insn_idx] = true;
+      }
+    }
+  }
+}
+
+// Mirrors `reload1.c:6490, 6583` (`emit_reload_insns`) + `reorg.c:3405-3435`
+// (`fill_slots_from_thread`): collects proven spill stores
+// `(set (mem [sp+off]) (reg scr))` in block `b > 0` whose non-copy output-reload
+// producer was stolen (or copied with label split) into a predecessor jump's
+// target-thread delay slot `insn/s` (`in_struct == true`). Such stores never
+// carry `(REG_DEAD scr)`, and their `scr_m` is only live-in to `b` because of
+// `reorg`'s cross-block delay-slot fill (not a pre-reload cross-block pseudo).
+struct Stage0TargetStolenSpillStoreSite {
+  size_t b = 0;
+  size_t s = 0;
+  int scr = -1;
+  RegMask scr_m = 0;
+};
+
+std::vector<Stage0TargetStolenSpillStoreSite> CollectTargetStolenStage0SpillStoreSites(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
+    const absl::btree_set<int64_t>& caller_save_offsets,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<Stage0BlockParsed>& bp) {
+  std::vector<Stage0TargetStolenSpillStoreSite> sites;
+  const size_t nb = cfg.rpo_blocks.size();
+  if (cfg.pass != RtlPassKind::kDbr || nb < 2 || proven_spill_offsets.empty()) return sites;
+
+  std::vector<absl::btree_set<size_t>> preds(nb);
+  std::vector<bool> has_addr_vec_pred(nb, false);
+  for (size_t p = 0; p < nb; ++p) {
+    for (size_t succ : cfg.rpo_blocks[p].successors) {
+      if (succ < nb) preds[succ].insert(p);
+    }
+    for (size_t target : cfg.rpo_blocks[p].addr_vec_targets) {
+      if (target < nb) {
+        preds[target].insert(p);
+        has_addr_vec_pred[target] = true;
+      }
+    }
+  }
+
+  auto is_non_copy_output_def_of = [&](const RtlExpr& pdef, const HardRegElemSummary& es,
+                                       RegMask scr_m) -> bool {
+    if (es.is_call || (es.defs & scr_m) == 0) return false;
+    if (pdef.IsSet()) {
+      return !pdef.SetSrc().IsReg();
+    }
+    if (pdef.IsParallel()) {
+      for (const RtlExpr& el : pdef.children) {
+        if (el.IsSet() && el.SetDest().IsHardReg() && !el.SetDest().flags.integrated &&
+            !el.SetSrc().IsReg() &&
+            (HardRegBitMask(el.SetDest().RegNo(), el.SetDest().mode, df.gp64, df.fp64) & scr_m) ==
+                scr_m) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (size_t b = 1; b < nb; ++b) {
+    if (preds[b].empty() || has_addr_vec_pred[b] || bp[b].steps.empty()) continue;
+    const auto& steps_b = bp[b].steps;
+    const size_t nsb = steps_b.size();
+    for (size_t s = 0; s < nsb; ++s) {
+      const RtlExpr& pat = steps_b[s].pn->pattern;
+      if (pat.op == RtlOp::kNote || pat.op == RtlOp::kCodeLabel) continue;
+      int64_t off = 0, sz = 0;
+      const RtlExpr* store_src_reg = nullptr;
+      if (pat.IsSet() && ExtractStage0SpMem(pat.SetDest(), &off, &sz)) {
+        if (pat.SetSrc().IsHardReg()) {
+          store_src_reg = &pat.SetSrc();
+        } else if (pat.SetSrc().IsSubreg() && pat.SetSrc().int_val == 0 &&
+                   !pat.SetSrc().children.empty() && pat.SetSrc().children[0].IsHardReg()) {
+          store_src_reg = &pat.SetSrc().children[0];
+        }
+      }
+      if (store_src_reg == nullptr || caller_save_offsets.contains(off) ||
+          !ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64).has_value()) {
+        continue;
+      }
+      const int scr = store_src_reg->RegNo();
+      const RegMask scr_m = HardRegBitMask(scr, store_src_reg->mode, df.gp64, df.fp64);
+      bool clean_prefix = true;
+      for (size_t k = 0; k < s; ++k) {
+        if ((all_esums[b][k].defs & scr_m) != 0 || (all_esums[b][k].uses & scr_m) != 0 ||
+            all_esums[b][k].is_call || IsAnyControlTransferPattern(steps_b[k].pn->pattern)) {
+          clean_prefix = false;
+          break;
+        }
+      }
+      if (!clean_prefix) continue;
+
+      bool all_preds_match = true;
+      bool saw_stolen_slot_pred = false;
+      for (size_t p : preds[b]) {
+        if (p == b || bp[p].steps.empty()) {
+          all_preds_match = false;
+          break;
+        }
+        const auto& steps_p = bp[p].steps;
+        size_t last_s = steps_p.size();
+        while (last_s > 0 && steps_p[last_s - 1].pn->pattern.op == RtlOp::kNote) --last_s;
+        if (last_s == 0) {
+          all_preds_match = false;
+          break;
+        }
+        const size_t head_s = last_s - 1;
+        const bool is_taken_stolen_slot =
+            head_s >= 1 && steps_p[head_s].is_seq && !steps_p[head_s].in_slot &&
+            steps_p[head_s - 1].in_slot &&
+            steps_p[head_s - 1].insn_idx == steps_p[head_s].insn_idx &&
+            bp[p].seq_head_wraps[steps_p[head_s].insn_idx].op == RtlOp::kJumpInsn &&
+            bp[p].seq_slot_wraps[steps_p[head_s].insn_idx].flags.in_struct &&
+            (p + 1 != b || IsSimpleUncondJumpSummaryPattern(steps_p[head_s].pn->pattern)) &&
+            is_non_copy_output_def_of(steps_p[head_s - 1].pn->pattern, all_esums[p][head_s - 1],
+                                      scr_m);
+        if (is_taken_stolen_slot) {
+          saw_stolen_slot_pred = true;
+          continue;
+        }
+        // Mirrors `reorg.c:3120-3435, 3691-3714` (`fill_slots_from_thread` with
+        // `thread_if_true == 0`, `own_thread == 1`): `reorg` may steal a spill
+        // output-reload def `scr` from the sole fallthrough block `b == p + 1`
+        // into a non-annulled conditional branch delay slot (`!in_struct`) when
+        // `scr` is dead on the taken edge and dies at the spill store in `b`.
+        bool is_fallthrough_stolen_slot = false;
+        if (preds[b].size() == 1 && p + 1 == b && head_s >= 1 && steps_p[head_s].is_seq &&
+            !steps_p[head_s].in_slot && steps_p[head_s - 1].in_slot &&
+            steps_p[head_s - 1].insn_idx == steps_p[head_s].insn_idx &&
+            bp[p].seq_head_wraps[steps_p[head_s].insn_idx].op == RtlOp::kJumpInsn &&
+            !bp[p].seq_head_wraps[steps_p[head_s].insn_idx].flags.unchanging &&
+            !bp[p].seq_slot_wraps[steps_p[head_s].insn_idx].flags.in_struct &&
+            IsConditionalJumpPattern(steps_p[head_s].pn->pattern) &&
+            cfg.rpo_blocks[p].successors.size() == 2 &&
+            is_non_copy_output_def_of(steps_p[head_s - 1].pn->pattern, all_esums[p][head_s - 1],
+                                      scr_m)) {
+          const size_t taken_succ = (cfg.rpo_blocks[p].successors[0] == b)
+                                        ? cfg.rpo_blocks[p].successors[1]
+                                        : cfg.rpo_blocks[p].successors[0];
+          bool scr_dead_after_store = true;
+          bool redefined_after_s = false;
+          for (size_t k = s + 1; k < nsb; ++k) {
+            if ((all_esums[b][k].uses & scr_m) != 0) {
+              scr_dead_after_store = false;
+              break;
+            }
+            if ((all_esums[b][k].defs & scr_m) == scr_m) {
+              redefined_after_s = true;
+              break;
+            }
+          }
+          if (scr_dead_after_store && !redefined_after_s && (df.live_out[b] & scr_m) != 0) {
+            scr_dead_after_store = false;
+          }
+          if (scr_dead_after_store && taken_succ < nb && (df.live_in[taken_succ] & scr_m) == 0) {
+            is_fallthrough_stolen_slot = true;
+          }
+        }
+        if (is_fallthrough_stolen_slot) {
+          saw_stolen_slot_pred = true;
+          continue;
+        }
+        // Mirrors `reorg.c:3428-3434` (`!own_thread`): when `reorg` copies
+        // `trial` into another predecessor's `insn/s` and redirects to a new
+        // label after `trial`, the fall-through predecessor `p == b - 1` ends
+        // directly with `trial` (non-copy output-reload def of `scr_m`).
+        bool is_split_fallthrough_def = false;
+        if (p + 1 == b && !steps_p[head_s].is_seq &&
+            !IsAnyControlTransferPattern(steps_p[head_s].pn->pattern)) {
+          for (size_t rev = last_s; rev > 0; --rev) {
+            const size_t k = rev - 1;
+            if ((all_esums[p][k].defs & scr_m) != 0) {
+              is_split_fallthrough_def =
+                  is_non_copy_output_def_of(steps_p[k].pn->pattern, all_esums[p][k], scr_m);
+              break;
+            }
+            if ((all_esums[p][k].uses & scr_m) != 0 || all_esums[p][k].is_call ||
+                IsAnyControlTransferPattern(steps_p[k].pn->pattern)) {
+              break;
+            }
+          }
+        }
+        if (!is_split_fallthrough_def) {
+          all_preds_match = false;
+          break;
+        }
+      }
+      if (all_preds_match && saw_stolen_slot_pred) {
+        sites.push_back(
+            Stage0TargetStolenSpillStoreSite{.b = b, .s = s, .scr = scr, .scr_m = scr_m});
+      }
+    }
+  }
+  return sites;
+}
+
 // Mirrors `reload1.c:5186-5258, 6582-6636` (`choose_reload_regs` /
 // `emit_reload_insns`): when `sched2` does not run (`!runs_sched2`, e.g. `-O1`),
 // GCC never re-runs `flow` after `reload`, so an inherited cross-bank FP
@@ -647,6 +1163,55 @@ void StripInheritedCrossBankFpReloadDeadNotesImpl(const HardRegDataflowResult& d
         StripStage0RegDeadOnStep(blk_parsed, &steps[k], r_fpr);
       }
       if (((esums[k].defs & fpr_m) != 0) || ((esums[k].defs & gpr_m) != 0)) break;
+    }
+  }
+}
+
+// Mirrors `reload.c:1575-1606` (`find_dummy_reload` / `find_reloads`): when an
+// FP producer `(set (reg:SF/DF r_fpr) <fp_op>)` followed immediately by a
+// cross-bank output reload `(set (reg:SF/DF r_gpr) (reg:SF/DF r_fpr))` reuses a
+// dying input FPR `r_fpr` despite another dying input FPR `other_fpr` in the
+// same insn, `reload.c:1578` scans `REG_NOTES` sequentially and selects the
+// first eligible `REG_DEAD` FPR — proving `(REG_DEAD r_fpr)` precedes
+// `(REG_DEAD other_fpr)`.
+void PrioritizeReusedFprOutputReloadDeadNotes(const std::vector<HardRegElemSummary>& esums,
+                                              Stage0BlockParsed* blk_parsed) {
+  auto& steps = blk_parsed->steps;
+  const size_t ns = steps.size();
+  for (size_t i = 1; i < ns; ++i) {
+    const RtlExpr& mv = steps[i].pn->pattern;
+    if (!mv.IsSet() || !mv.SetDest().IsHardReg() || !mv.SetSrc().IsHardReg() ||
+        mv.SetDest().mode != mv.SetSrc().mode ||
+        (mv.SetDest().mode != RtlMachineMode::kSf && mv.SetDest().mode != RtlMachineMode::kDf)) {
+      continue;
+    }
+    const int r_gpr = mv.SetDest().RegNo();
+    const int r_fpr = mv.SetSrc().RegNo();
+    if (r_gpr < 2 || r_gpr >= 32 || r_fpr < 32 || r_fpr >= 64) continue;
+    const RtlExpr& prod = steps[i - 1].pn->pattern;
+    if (esums[i - 1].is_call || !prod.IsSet() || !prod.SetDest().IsHardReg() ||
+        prod.SetDest().RegNo() != r_fpr || prod.SetDest().mode != mv.SetSrc().mode ||
+        prod.SetSrc().IsReg() || prod.SetSrc().IsMem() || prod.SetSrc().op == RtlOp::kConstDouble) {
+      continue;
+    }
+    auto& notes = steps[i - 1].pn->reg_notes;
+    size_t first_dead_fpr_idx = notes.size();
+    size_t my_dead_idx = notes.size();
+    for (size_t ni = 0; ni < notes.size(); ++ni) {
+      if (notes[ni].kind == RtlMachineMode::kRegDead && notes[ni].datum.IsHardReg() &&
+          notes[ni].datum.RegNo() >= 32 && notes[ni].datum.RegNo() < 64) {
+        if (first_dead_fpr_idx == notes.size()) first_dead_fpr_idx = ni;
+        if (notes[ni].datum.RegNo() == r_fpr) {
+          my_dead_idx = ni;
+          break;
+        }
+      }
+    }
+    if (my_dead_idx < notes.size() && first_dead_fpr_idx < my_dead_idx) {
+      RtlRegNote saved = std::move(notes[my_dead_idx]);
+      notes.erase(notes.begin() + static_cast<ptrdiff_t>(my_dead_idx));
+      notes.insert(notes.begin() + static_cast<ptrdiff_t>(first_dead_fpr_idx), std::move(saved));
+      blk_parsed->dirty[steps[i - 1].insn_idx] = true;
     }
   }
 }
@@ -1521,76 +2086,84 @@ void TryNormalizeHoistedReloadOverrideCopyDeadNote(
   blk_bp->dirty[steps[copy_u].insn_idx] = true;
 }
 
+// Build forward execution step order for a block parsed by `ParseStage0Blocks`,
+// placing a non-call `JUMP_INSN` `SEQUENCE` branch head (`i + 1`) ahead of its
+// delay slot (`i`).
+std::vector<size_t> BuildStage0ForwardExecOrder(const std::vector<Stage0StepRef>& steps,
+                                                const std::vector<HardRegElemSummary>& esums) {
+  std::vector<size_t> order;
+  order.reserve(steps.size());
+  for (size_t i = 0; i < steps.size(); ++i) {
+    if (steps[i].in_slot && i + 1 < steps.size() && !steps[i + 1].in_slot &&
+        steps[i + 1].insn_idx == steps[i].insn_idx && !esums[i + 1].is_call) {
+      order.push_back(i + 1);
+      order.push_back(i);
+      ++i;
+      continue;
+    }
+    order.push_back(i);
+  }
+  return order;
+}
+
 absl::btree_map<int64_t, std::vector<bool>> ComputeStage0BlockSpillSlotLiveAfter(
-    const HardRegDataflowResult& df, size_t b, const std::vector<Stage0StepRef>& steps,
+    const HardRegDataflowResult& df, size_t b, const Stage0BlockParsed& blk_bp,
     const absl::btree_set<int64_t>& proven_spill_offsets,
     const absl::btree_map<int64_t, std::vector<bool>>& spill_live_out) {
+  const auto& steps = blk_bp.steps;
   const size_t ns = steps.size();
   absl::btree_map<int64_t, std::vector<bool>> slot_live_after;
   for (int64_t off : proven_spill_offsets) {
     std::vector<bool> la(ns, false);
     bool cur = spill_live_out.at(off)[b];
-    for (size_t rev = ns; rev > 0; --rev) {
-      const size_t idx = rev - 1;
+    auto step_spill = [&](size_t idx, bool kill_allowed) {
       la[idx] = cur;
       const RtlExpr& pat = steps[idx].pn->pattern;
       int64_t moff = 0, msz = 0;
       if (pat.IsSet() && ExtractStage0SpMem(pat.SetDest(), &moff, &msz) && moff == off) {
-        cur = false;
+        if (kill_allowed) cur = false;
       } else if (pat.IsSet() && ExtractStage0SpillReadMem(pat.SetSrc(), &moff, &msz) != nullptr &&
                  ResolveProvenBigEndianSpillOffset(moff, msz, proven_spill_offsets, df.gp64) ==
                      off) {
         cur = true;
       }
+    };
+    for (size_t rev = ns; rev > 0; --rev) {
+      const size_t idx = rev - 1;
+      // Mirrors `ParseStage0Blocks` + `ComputeStage0BlockLiveAfterSteps`:
+      // `steps` stores a `SEQUENCE` delay slot before its head. For a non-call
+      // `JUMP_INSN` `SEQUENCE`, the delay slot executes AFTER the branch head,
+      // so reverse liveness must visit `slot` (`idx - 1`) before `head` (`idx`).
+      const bool is_non_call_seq_head =
+          !steps[idx].in_slot && rev >= 2 && steps[idx - 1].in_slot &&
+          steps[idx - 1].insn_idx == steps[idx].insn_idx &&
+          !IsCallPattern(steps[idx].pn->pattern) &&
+          blk_bp.seq_head_wraps[steps[idx].insn_idx].op != RtlOp::kCallInsn;
+      if (is_non_call_seq_head) {
+        const size_t slot_idx = idx - 1;
+        const bool annulled_slot =
+            blk_bp.seq_slot_wraps[steps[slot_idx].insn_idx].flags.in_struct &&
+            blk_bp.seq_head_wraps[steps[idx].insn_idx].flags.unchanging;
+        step_spill(slot_idx, /*kill_allowed=*/!annulled_slot);
+        step_spill(idx, /*kill_allowed=*/true);
+        --rev;
+        continue;
+      }
+      step_spill(idx, /*kill_allowed=*/true);
     }
     slot_live_after[off] = std::move(la);
   }
   return slot_live_after;
 }
 
-bool Stage0InsnReadsHardRegDiPair(const RtlExpr& pat, int pair_base) {
-  bool reads_pair = false;
-  auto visit_read = [&](const RtlExpr& expr) {
-    expr.Visit([&](const RtlExpr& n) {
-      if (n.IsHardReg() && n.mode == RtlMachineMode::kDi && n.RegNo() == pair_base) {
-        reads_pair = true;
-      }
-    });
-  };
-  auto inspect_elem = [&](const RtlExpr& elem) {
-    if (elem.op == RtlOp::kClobber) return;
-    if (elem.IsSet()) {
-      visit_read(elem.SetSrc());
-      const RtlExpr& dst = elem.SetDest();
-      if (dst.op == RtlOp::kMem) {
-        visit_read(dst);
-      } else if ((dst.op == RtlOp::kSubreg || dst.op == RtlOp::kStrictLowPart) &&
-                 !dst.children.empty() && dst.children[0].op == RtlOp::kMem) {
-        visit_read(dst.children[0]);
-      } else if ((dst.op == RtlOp::kZeroExtract || dst.op == RtlOp::kSignExtract) &&
-                 dst.children.size() >= 3) {
-        if (dst.children[0].op == RtlOp::kMem) visit_read(dst.children[0]);
-        for (size_t k = 1; k < dst.children.size(); ++k) visit_read(dst.children[k]);
-      }
-      return;
-    }
-    visit_read(elem);
-  };
-  if (pat.IsParallel()) {
-    for (const RtlExpr& ch : pat.children) inspect_elem(ch);
-  } else {
-    inspect_elem(pat);
-  }
-  return reads_pair;
-}
-
 // Mirrors `reload1.c:5276-5356, 5733-5751` (`choose_reload_regs` /
-// `find_equiv_reg` + `emit_reload_insns`) and `sched.c:2092-2102`: when a
-// spill-slot copy store `(set (mem:M [sp+off]) (reg:M scr))` has either a
-// reload-inherited input copy `(set (reg:M rel_r) (reg:M scr))` into a proven
-// spill register `rel_r` or (for an unmodified `B0` incoming ABI arg `scr`) a
-// direct in-place inherited read carrying `(REG_DEAD scr)`, relocate
-// `(REG_DEAD scr)` back onto the copy store `s`.
+// `find_equiv_reg` + `emit_reload_insns`), `calls.c:2169-2195`, and
+// `sched.c:2092-2102`: when a spill-slot copy store
+// `(set (mem:M [sp+off]) (reg:M scr))` has either a reload-inherited input copy
+// `(set (reg:M rel_r) (reg:M scr))` into a proven spill register `rel_r` or
+// (for an unmodified `B0` incoming ABI arg `scr`, or an untouched `CALL_INSN`
+// return hard register `scr`) a direct in-place inherited read carrying
+// `(REG_DEAD scr)`, relocate `(REG_DEAD scr)` back onto the copy store `s`.
 template <typename ApplyDeadFn>
 void NormalizeSpillCopyStoreInheritedDeadNotes(
     const HardRegDataflowResult& df, const ParsedCompilerFlags& flags, size_t b, size_t s,
@@ -1687,13 +2260,44 @@ void NormalizeSpillCopyStoreInheritedDeadNotes(
       }
     }
   }
-  if (store_has_dead || b != 0 || (df.live_in[0] & scr_m) != scr_m ||
-      !((scr >= 4 && scr <= 7) || scr == 44 || scr == 46)) {
-    return;
+  if (store_has_dead) return;
+  bool is_direct_abi_seed = false;
+  if (b == 0 && (df.live_in[0] & scr_m) == scr_m &&
+      ((scr >= 4 && scr <= 7) || scr == 44 || scr == 46)) {
+    is_direct_abi_seed = true;
+    for (size_t prev = 0; prev < s; ++prev) {
+      if ((esums[prev].defs & scr_m) != 0) {
+        is_direct_abi_seed = false;
+        break;
+      }
+    }
+  } else if (scr == 2 || scr == 3 || scr == 32 || scr == 33) {
+    auto is_exact_call_return_def = [&](const RtlExpr& cpat) -> bool {
+      const RtlExpr* set_el =
+          cpat.IsSet() ? &cpat
+                       : (cpat.IsParallel() && !cpat.children.empty() && cpat.children[0].IsSet()
+                              ? &cpat.children[0]
+                              : nullptr);
+      return set_el != nullptr && set_el->SetSrc().op == RtlOp::kCall &&
+             set_el->SetDest().IsHardReg() && !set_el->SetDest().IsArgPointerReg() &&
+             ((set_el->SetDest().RegNo() == scr && set_el->SetDest().mode == pat.SetSrc().mode) ||
+              ((HardRegBitMask(set_el->SetDest().RegNo(), set_el->SetDest().mode, df.gp64,
+                               df.fp64) &
+                scr_m) == scr_m));
+    };
+    for (size_t prev = s; prev > 0; --prev) {
+      const size_t pi = prev - 1;
+      const RtlExpr& ppat = steps[pi].pn->pattern;
+      if (esums[pi].is_call) {
+        is_direct_abi_seed = is_exact_call_return_def(ppat);
+        break;
+      }
+      if (IsAnyControlTransferPattern(ppat) || ((esums[pi].uses | esums[pi].defs) & scr_m) != 0) {
+        break;
+      }
+    }
   }
-  for (size_t prev = 0; prev < s; ++prev) {
-    if ((esums[prev].defs & scr_m) != 0) return;
-  }
+  if (!is_direct_abi_seed) return;
   for (size_t k = s + 1; k < ns; ++k) {
     const RtlExpr& kpat = steps[k].pn->pattern;
     if (esums[k].is_call || IsAnyControlTransferPattern(kpat)) break;
@@ -1755,6 +2359,142 @@ void NormalizeSpillCopyStoreInheritedDeadNotes(
   }
 }
 
+// Mirrors `flow.c:2506-2515` + `reload1.c:2362-2371` (`alter_reg`): maps each
+// effective spill slot offset to its canonical `MEM` AST across the CFG
+// (widest byte size; on same-size cross-bank `SI <-> SF` / `DI <-> DF` mode
+// punning, prefer the defining store's `MEM` mode) so a dying subword or
+// cross-bank mode-punned load upgrades its `(REG_DEAD ...)` datum to the
+// underlying spilled pseudo's `reg_equiv_mem`.
+absl::btree_map<int64_t, RtlExpr> CollectWideSpillMemByOffset(
+    const std::vector<Stage0BlockParsed>& bp, const absl::btree_set<int64_t>& spill_offsets) {
+  absl::btree_map<int64_t, RtlExpr> wide_mem;
+  absl::btree_map<int64_t, int64_t> wide_sz;
+  absl::btree_map<int64_t, bool> wide_from_store;
+  for (const Stage0BlockParsed& blk : bp) {
+    for (const Stage0StepRef& st : blk.steps) {
+      auto walk = [&](const auto& self, const RtlExpr& n, bool is_set_dest) -> void {
+        if (n.op == RtlOp::kSet && n.children.size() == 2) {
+          self(self, n.children[0], true);
+          self(self, n.children[1], false);
+          return;
+        }
+        int64_t off = 0, sz = 0;
+        if (ExtractStage0SpMem(n, &off, &sz) && spill_offsets.contains(off)) {
+          const auto sit = wide_sz.find(off);
+          const bool prefer_store =
+              sit != wide_sz.end() && sz == sit->second && is_set_dest && !wide_from_store[off];
+          if (sit == wide_sz.end() || sz > sit->second || prefer_store) {
+            wide_sz[off] = sz;
+            wide_mem[off] = n;
+            wide_from_store[off] = is_set_dest;
+          }
+          return;
+        }
+        for (const RtlExpr& ch : n.children) self(self, ch, false);
+      };
+      walk(walk, st.pn->pattern, false);
+    }
+  }
+  return wide_mem;
+}
+
+const RtlExpr& ResolveWideSpillDeadMem(
+    const RtlExpr& read_mem, int64_t wide_off, int64_t read_sz,
+    const absl::btree_map<int64_t, RtlExpr>& wide_spill_mem_by_off) {
+  if (const auto it = wide_spill_mem_by_off.find(wide_off); it != wide_spill_mem_by_off.end()) {
+    int64_t woff = 0, wsz = 0;
+    if (ExtractStage0SpMem(it->second, &woff, &wsz) &&
+        (wsz > read_sz || (wsz == read_sz && it->second.mode != read_mem.mode))) {
+      return it->second;
+    }
+  }
+  return read_mem;
+}
+
+// Builds reverse-execution step order along CFG edge `p -> succ`, placing a
+// non-call `SEQUENCE` delay slot after its branch head (and omitting an
+// annulled branch-likely slot on the pure fallthrough edge).
+std::vector<size_t> BuildStage0EdgeReverseSteps(
+    const RtlControlFlowGraph& cfg, const std::vector<Stage0BlockParsed>& all_bp,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums, size_t p, size_t succ) {
+  const auto& psteps = all_bp[p].steps;
+  const size_t nsp = psteps.size();
+  const auto& succs = cfg.rpo_blocks[p].successors;
+  const bool pure_ft = succ == p + 1 && std::any_of(succs.begin(), succs.end(),
+                                                    [p](size_t sb) { return sb != p + 1; });
+  std::vector<size_t> order;
+  order.reserve(nsp);
+  for (size_t rev = nsp; rev > 0; --rev) {
+    const size_t s = rev - 1;
+    if (!psteps[s].in_slot && rev >= 2 && psteps[s - 1].in_slot &&
+        psteps[s - 1].insn_idx == psteps[s].insn_idx && !all_esums[p][s].is_call) {
+      const size_t slot_s = s - 1;
+      const bool annulled_slot =
+          all_bp[p].seq_slot_wraps[psteps[slot_s].insn_idx].flags.in_struct &&
+          all_bp[p].seq_head_wraps[psteps[s].insn_idx].flags.unchanging;
+      if (!(annulled_slot && pure_ft)) {
+        order.push_back(slot_s);
+      }
+      order.push_back(s);
+      --rev;
+      continue;
+    }
+    order.push_back(s);
+  }
+  return order;
+}
+
+// Mirrors `jump.c:2371-2534` (`do_cross_jump`) + `reload1.c:5641-6486`
+// (`emit_reload_insns`): returns true when `succ` is a multi-predecessor join
+// where `scr` dies within `succ` and every predecessor of `succ` defines `scr`
+// via a proven spill-slot load from the same `wide_off`, indicating an input
+// reload left behind in each arm when `do_cross_jump` merged the trailing
+// consumer into `succ`.
+bool IsCrossJumpSplitSpillReloadIntoSucc(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, size_t succ, int scr,
+    RegMask scr_m, int64_t wide_off, const absl::btree_set<int64_t>& proven_spill_offsets,
+    const std::vector<Stage0BlockParsed>& all_bp,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums) {
+  const size_t nb = cfg.rpo_blocks.size();
+  if (succ >= nb || succ >= df.can_exit.size()) return false;
+  RegMask live_out_succ = df.can_exit[succ] ? df.live_at_exit : RegMask{0};
+  ForEachStage0CfgSucc(cfg.rpo_blocks[succ], nb, [&](size_t s2) {
+    if (s2 < df.live_in.size()) live_out_succ |= df.live_in[s2];
+  });
+  if ((live_out_succ & scr_m) != 0) return false;
+  std::vector<size_t> preds;
+  for (size_t p = 0; p < nb; ++p) {
+    bool is_pred = false;
+    ForEachStage0CfgSucc(cfg.rpo_blocks[p], nb, [&](size_t s2) {
+      if (s2 == succ) is_pred = true;
+    });
+    if (is_pred) preds.push_back(p);
+  }
+  if (preds.size() < 2) return false;
+  for (size_t p : preds) {
+    if (p >= all_bp.size() || p >= all_esums.size()) return false;
+    const auto& psteps = all_bp[p].steps;
+    const auto& pesums = all_esums[p];
+    const std::vector<size_t> p_rev = BuildStage0EdgeReverseSteps(cfg, all_bp, all_esums, p, succ);
+    bool found_spill_load = false;
+    for (size_t k : p_rev) {
+      if (pesums[k].is_call) return false;
+      if ((pesums[k].defs & scr_m) == 0) continue;
+      const RtlExpr& pat = psteps[k].pn->pattern;
+      int64_t poff = 0, psz = 0;
+      bool pext = false;
+      if (pat.IsSet() && pat.SetDest().IsReg() && pat.SetDest().RegNo() == scr &&
+          ExtractStage0SpillReadMem(pat.SetSrc(), &poff, &psz, &pext) != nullptr && !pext &&
+          ResolveProvenBigEndianSpillOffset(poff, psz, proven_spill_offsets, df.gp64) == wide_off) {
+        found_spill_load = true;
+      }
+      break;
+    }
+    if (!found_spill_load) return false;
+  }
+  return true;
+}
+
 void NormalizeStage0SpillAndCallerSaveNotes(
     const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
     const ParsedCompilerFlags& flags, size_t b, bool found_b0_sp, size_t b0_sp_step,
@@ -1762,15 +2502,18 @@ void NormalizeStage0SpillAndCallerSaveNotes(
     const absl::btree_set<int64_t>& caller_save_offsets,
     const absl::btree_set<int64_t>& strict_proven_spill_offsets,
     const absl::btree_set<int64_t>& proven_spill_offsets,
+    const absl::btree_map<int64_t, RtlExpr>& wide_spill_mem_by_off,
     const absl::btree_map<int64_t, std::vector<bool>>& spill_live_out,
+    const std::vector<Stage0BlockParsed>& all_bp,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
     const std::vector<HardRegElemSummary>& esums, const std::vector<RegMask>& live_after_step,
-    Stage0BlockParsed* blk_bp, RegMask* block_spill_regs) {
+    RegMask func_non_dummy_spill_load_regs, Stage0BlockParsed* blk_bp, RegMask* block_spill_regs) {
   if (caller_save_offsets.empty() && proven_spill_offsets.empty()) return;
   auto& steps = blk_bp->steps;
   const size_t ns = steps.size();
 
   const absl::btree_map<int64_t, std::vector<bool>> slot_live_after =
-      ComputeStage0BlockSpillSlotLiveAfter(df, b, steps, proven_spill_offsets, spill_live_out);
+      ComputeStage0BlockSpillSlotLiveAfter(df, b, *blk_bp, proven_spill_offsets, spill_live_out);
 
   auto has_mem_dead_note = [](const std::vector<RtlRegNote>& notes, const RtlExpr& slot_mem) {
     for (const RtlRegNote& n : notes) {
@@ -1794,9 +2537,12 @@ void NormalizeStage0SpillAndCallerSaveNotes(
                                             bool is_spill_load) {
     size_t last_u = ns;
     bool slot_reloaded_between = false;
+    const bool is_non_call_delay_slot = steps[s].in_slot && s + 1 < ns && !steps[s + 1].in_slot &&
+                                        steps[s + 1].insn_idx == steps[s].insn_idx &&
+                                        !esums[s + 1].is_call;
     if (is_spill_load && steps[s].in_slot && s > 0 && is_call_fusage_only_consumer(s - 1, scr_m)) {
       last_u = s - 1;
-    } else {
+    } else if (!is_non_call_delay_slot) {
       for (size_t k = s + 1; k < ns; ++k) {
         int64_t koff = 0, ksz = 0;
         if (steps[k].pn->pattern.IsSet() &&
@@ -1816,6 +2562,48 @@ void NormalizeStage0SpillAndCallerSaveNotes(
     }
     if (last_u >= ns || ((live_after_step[last_u] & scr_m) != 0 &&
                          (esums[last_u].defs & scr_m) != scr_m && !esums[last_u].is_call)) {
+      // Mirrors `reload1.c:1968-1988, 3965-3971` and `flow.c:2506-2515`: a
+      // direct copy `(set (reg:M scr) (mem:M [sp+off]))` of a dying spilled
+      // pseudo into a live-out allocated hard register (`scr` live-in at a
+      // labeled successor or function exit return reg, never redefined after
+      // `s` in `b`) retains `(REG_DEAD slot_mem)` directly on `s`.
+      if (is_spill_load && !is_non_call_delay_slot && !slot_reloaded_between &&
+          !slot_live_after.at(off)[s] && (live_after_step[s] & scr_m) == scr_m &&
+          !has_mem_dead_note(steps[s].pn->reg_notes, slot_mem)) {
+        bool redefined_after = false;
+        for (size_t k = s + 1; k < ns; ++k) {
+          if ((esums[k].defs & scr_m) != 0) {
+            redefined_after = true;
+            break;
+          }
+        }
+        bool live_into_labeled_succ_or_exit = false;
+        const auto& rblk = cfg.rpo_blocks[b];
+        if (rblk.successors.empty() && rblk.addr_vec_targets.empty()) {
+          const RegMask ret_m =
+              (RegMask{1} << 2) | (RegMask{1} << 3) | (RegMask{1} << 32) | (RegMask{1} << 33);
+          live_into_labeled_succ_or_exit =
+              (df.live_at_exit & scr_m) == scr_m && (scr_m & ret_m) == scr_m;
+        } else {
+          ForEachStage0CfgSucc(rblk, cfg.rpo_blocks.size(), [&](size_t succ) {
+            if (cfg.rpo_blocks[succ].has_label && succ < df.live_in.size() &&
+                (df.live_in[succ] & scr_m) == scr_m &&
+                !IsCrossJumpSplitSpillReloadIntoSucc(cfg, df, succ, scr, scr_m, off,
+                                                     proven_spill_offsets, all_bp, all_esums)) {
+              live_into_labeled_succ_or_exit = true;
+            }
+          });
+        }
+        if (!redefined_after && live_into_labeled_succ_or_exit) {
+          steps[s].pn->reg_notes.insert(steps[s].pn->reg_notes.begin(),
+                                        RtlRegNote{
+                                            .kind = RtlMachineMode::kRegDead,
+                                            .list_op = RtlOp::kExprList,
+                                            .datum = slot_mem,
+                                        });
+          blk_bp->dirty[steps[s].insn_idx] = true;
+        }
+      }
       return;
     }
     bool slot_dies = !slot_reloaded_between && !slot_live_after.at(off)[s];
@@ -1852,6 +2640,20 @@ void NormalizeStage0SpillAndCallerSaveNotes(
         if ((esums[k].defs & scr_m) != 0 || esums[k].is_call || IsAnyControlTransferPattern(kpat)) {
           break;
         }
+      }
+    }
+    // Mirrors `optabs.c:2429-2526` (`emit_no_conflict_block`) + `flow.c:2506-2515`:
+    // a reload-expanded self-move `(set (reg:M scr) (mem:M [sp+off])) ;
+    // (set (mem:M [sp+off]) (reg:M scr))` (`(set (reg:M p) (reg:M p))`) writes
+    // the exact same spill slot `off` that `s` loaded; `slot_live_after[s]` is
+    // false only because `last_u` overwrites `off`, never because `p` dies.
+    if (slot_dies && is_spill_load && steps[last_u].pn->pattern.IsSet()) {
+      int64_t woff = 0, wsz = 0;
+      const RtlExpr& lpat = steps[last_u].pn->pattern;
+      if (ExtractStage0SpMem(lpat.SetDest(), &woff, &wsz) &&
+          ResolveProvenBigEndianSpillOffset(woff, wsz, proven_spill_offsets, df.gp64) == off &&
+          lpat.SetSrc().IsHardReg() && lpat.SetSrc().RegNo() == scr) {
+        slot_dies = false;
       }
     }
     // Mirrors `optabs.c:2441-2525` + `reload1.c:2362-2371` + `final.c:1933`:
@@ -1972,14 +2774,26 @@ void NormalizeStage0SpillAndCallerSaveNotes(
     if (b == 0 && ((found_b0_sp && s <= b0_sp_step) || prologue_save_steps.contains(s))) continue;
     const RtlExpr& pat = steps[s].pn->pattern;
     int64_t off = 0, sz = 0;
-    if (pat.IsSet() && pat.SetSrc().IsReg() && ExtractStage0SpMem(pat.SetDest(), &off, &sz)) {
+    // Mirrors `reload1.c:6300-6440` (`emit_reload_insns`): paradoxical subreg
+    // output reloads of spilled subword pseudos emit `(set (mem:QI/HI [sp+off])
+    // (subreg:QI/HI (reg:SI scr) 0))` alongside direct `(set (mem ...) (reg scr))`.
+    const RtlExpr* store_src_reg = nullptr;
+    if (pat.IsSet() && ExtractStage0SpMem(pat.SetDest(), &off, &sz)) {
+      if (pat.SetSrc().IsReg()) {
+        store_src_reg = &pat.SetSrc();
+      } else if (pat.SetSrc().IsSubreg() && pat.SetSrc().int_val == 0 &&
+                 !pat.SetSrc().children.empty() && pat.SetSrc().children[0].IsHardReg()) {
+        store_src_reg = &pat.SetSrc().children[0];
+      }
+    }
+    if (store_src_reg != nullptr) {
       if (caller_save_offsets.contains(off)) {
-        StripStage0RegDeadOnStep(blk_bp, &steps[s], pat.SetSrc().RegNo());
+        StripStage0RegDeadOnStep(blk_bp, &steps[s], store_src_reg->RegNo());
       } else if (const std::optional<int64_t> wide_off =
                      ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64);
                  wide_off.has_value()) {
-        const int scr = pat.SetSrc().RegNo();
-        const RegMask scr_m = HardRegBitMask(scr, pat.SetSrc().mode, df.gp64, df.fp64);
+        const int scr = store_src_reg->RegNo();
+        const RegMask scr_m = HardRegBitMask(scr, store_src_reg->mode, df.gp64, df.fp64);
         bool pure_output_reload_scratch = false;
         bool saw_read_between = false;
         size_t dying_arg_prod_step = ns;
@@ -2026,13 +2840,17 @@ void NormalizeStage0SpillAndCallerSaveNotes(
             }
             if (is_non_copy_output_def) {
               pure_output_reload_scratch = true;
-              // Mirrors `reload1.c:3445-3508, 6923-6924`: a non-MEM RMW on a
-              // non-dummy spill reg with an earlier same-block def feeds a
-              // `delete_output_reload` chain, not a dying pseudo input.
+              // Mirrors `reload1.c:3445-3508, 6923-6924`: a non-MEM RMW
+              // (standalone `SET` or single-`SET` `PARALLEL` such as
+              // `adddi3`/`subdi3`/`ashldi3`) on a non-dummy spill reg with an
+              // earlier same-block def feeds a `delete_output_reload` chain,
+              // not a dying pseudo input.
+              const RtlExpr* pdef_ss = ExtractStage0SingleSet(pdef);
               const bool is_delete_output_rmw =
-                  (non_dummy_spill_load_regs & scr_m) == scr_m && pdef.IsSet() &&
-                  pdef.SetSrc().op != RtlOp::kMem &&
-                  HasStage0EarlierSameBlockDef(steps, esums, pi, scr_m);
+                  pdef_ss != nullptr && pdef_ss->SetSrc().op != RtlOp::kMem &&
+                  IsStage0DeleteOutputReloadSpillRmw(
+                      cfg, df, steps, esums, live_after_step, pi, scr, store_src_reg->mode, scr_m,
+                      non_dummy_spill_load_regs, func_non_dummy_spill_load_regs);
               if (!saw_read_between && !is_delete_output_rmw &&
                   IsStage0DyingPseudoOverwrittenBySpillOutputReload(
                       cfg, df, b, pi, scr, scr_m, steps, esums, proven_spill_offsets)) {
@@ -2048,8 +2866,8 @@ void NormalizeStage0SpillAndCallerSaveNotes(
                 !ppi.SetDest().flags.integrated && ppi.SetSrc().IsReg();
             if (is_reg_copy_from_scr && hoisted_override_copy_step == ns &&
                 ppi.SetSrc().IsHardReg() && ppi.SetSrc().RegNo() == scr &&
-                ppi.SetDest().mode == pat.SetSrc().mode && ppi.SetSrc().mode == pat.SetSrc().mode &&
-                ppi.SetDest().RegNo() != scr) {
+                ppi.SetDest().mode == store_src_reg->mode &&
+                ppi.SetSrc().mode == store_src_reg->mode && ppi.SetDest().RegNo() != scr) {
               hoisted_override_copy_step = pi;
             }
             if (!is_reg_copy_from_scr) saw_read_between = true;
@@ -2068,7 +2886,7 @@ void NormalizeStage0SpillAndCallerSaveNotes(
                 proven_spill_offsets, slot_live_after.at(*wide_off), esums, live_after_step,
                 blk_bp);
           }
-        } else {
+        } else if (pat.SetSrc().IsReg()) {
           NormalizeSpillCopyStoreInheritedDeadNotes(
               df, flags, b, s, found_b0_sp, b0_sp_step, prologue_save_steps, proven_spill_offsets,
               slot_live_after, esums, live_after_step, block_spill_load_regs, *wide_off, scr, scr_m,
@@ -2080,7 +2898,7 @@ void NormalizeStage0SpillAndCallerSaveNotes(
           // in the producer insn (e.g., `SImode` base address register in
           // `(set (reg:QI r) (mem:QI (plus:SI (reg:SI r) k)))`), not the
           // overwritten `SET_DEST` / spill-store mode.
-          RtlMachineMode dead_mode = pat.SetSrc().mode;
+          RtlMachineMode dead_mode = store_src_reg->mode;
           const RtlExpr& ppat = steps[dying_arg_prod_step].pn->pattern;
           if (ppat.IsSet()) {
             ppat.SetSrc().Visit([&](const RtlExpr& n) {
@@ -2108,14 +2926,16 @@ void NormalizeStage0SpillAndCallerSaveNotes(
         if (const std::optional<int64_t> wide_off =
                 ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64);
             wide_off.has_value()) {
+          const RtlExpr& dead_mem =
+              ResolveWideSpillDeadMem(*read_mem, *wide_off, sz, wide_spill_mem_by_off);
           if (pat.SetDest().IsReg() && !is_extended) {
             const int scr = pat.SetDest().RegNo();
             const RegMask scr_m = HardRegBitMask(scr, pat.SetDest().mode, df.gp64, df.fp64);
             if (scr >= 32 && scr < 64 && block_spill_regs != nullptr) *block_spill_regs |= scr_m;
-            apply_spill_consumer_dead_note(s, *wide_off, scr, scr_m, *read_mem,
+            apply_spill_consumer_dead_note(s, *wide_off, scr, scr_m, dead_mem,
                                            /*order_before_upgrade=*/true, /*is_spill_load=*/true);
           } else if (!slot_live_after.at(*wide_off)[s] &&
-                     !has_mem_dead_note(steps[s].pn->reg_notes, *read_mem)) {
+                     !has_mem_dead_note(steps[s].pn->reg_notes, dead_mem)) {
             // Mirrors `optabs.c:2441-2525` + `reload1.c:2362-2371, 2941-2970`:
             // direct `NO_CONFLICT` subreg loads and direct extending loads from
             // a proven spill slot retain `(REG_DEAD (mem:M [sp+off]))` on the
@@ -2124,7 +2944,7 @@ void NormalizeStage0SpillAndCallerSaveNotes(
                                           RtlRegNote{
                                               .kind = RtlMachineMode::kRegDead,
                                               .list_op = RtlOp::kExprList,
-                                              .datum = *read_mem,
+                                              .datum = dead_mem,
                                           });
             blk_bp->dirty[steps[s].insn_idx] = true;
           }
@@ -2133,6 +2953,574 @@ void NormalizeStage0SpillAndCallerSaveNotes(
     }
   }
   StripCleanCallerSavePreCallDeadNotes(df, caller_save_offsets, esums, blk_bp);
+}
+
+// Mirrors `reload1.c:3965-3981, 5186-5258` (`reload_as_needed` /
+// `choose_reload_regs`) + `flow.c:2506-2515`: when a cross-bank GPR->FPR input
+// reload `(set (reg:SF/DF fpr_r) (reg:SF/DF gpr_r))` (with callee-saved
+// `gpr_r`) is consumed in `b` and then inherited across conditional `JUMP_INSN`
+// fallthrough edges into unlabeled single-pred blocks (never live on taken
+// edges), strip dataflow-synthesized `(REG_DEAD fpr_r)` on the dying inherited
+// FP consumer and attach `(REG_DEAD gpr_r)` if `gpr_r` dies there.
+void NormalizeCrossBlockFallthroughFprInputReloadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<std::vector<RegMask>>& all_live_after,
+    std::vector<Stage0BlockParsed>* bp_ptr) {
+  auto& bp = *bp_ptr;
+  const size_t nb = cfg.rpo_blocks.size();
+  std::vector<std::vector<size_t>> preds(nb);
+  for (size_t src_b = 0; src_b < nb; ++src_b) {
+    ForEachStage0CfgSucc(cfg.rpo_blocks[src_b], nb, [&](size_t succ) {
+      if (std::find(preds[succ].begin(), preds[succ].end(), src_b) == preds[succ].end()) {
+        preds[succ].push_back(src_b);
+      }
+    });
+  }
+  auto is_pure_fp_consumer = [&](size_t blk_i, size_t idx) {
+    const RtlExpr& pat = bp[blk_i].steps[idx].pn->pattern;
+    return !all_esums[blk_i][idx].is_call && !IsAnyControlTransferPattern(pat) &&
+           pat.op != RtlOp::kUse && pat.op != RtlOp::kClobber &&
+           (!pat.IsSet() || (!pat.SetSrc().IsReg() && pat.SetSrc().op != RtlOp::kMem));
+  };
+  for (size_t b = 0; b + 1 < nb; ++b) {
+    const auto& steps_b = bp[b].steps;
+    const size_t ns_b = steps_b.size();
+    if (ns_b < 2) continue;
+    for (size_t s = 0; s + 1 < ns_b; ++s) {
+      if (steps_b[s].in_slot) continue;
+      const RtlExpr& pin = steps_b[s].pn->pattern;
+      if (!pin.IsSet() || !pin.SetDest().IsReg() || pin.SetDest().flags.integrated ||
+          (pin.SetDest().mode != RtlMachineMode::kSf &&
+           pin.SetDest().mode != RtlMachineMode::kDf) ||
+          pin.SetDest().RegNo() < 32 || pin.SetDest().RegNo() >= 64 || !pin.SetSrc().IsReg() ||
+          pin.SetSrc().mode != pin.SetDest().mode) {
+        continue;
+      }
+      const int fpr_r = pin.SetDest().RegNo();
+      const int gpr_r = pin.SetSrc().RegNo();
+      const bool gpr_is_callee_saved =
+          (gpr_r >= 16 && gpr_r <= 23) || (gpr_r == 30 && !cfg.sideband.frame_pointer_needed);
+      if (!gpr_is_callee_saved) continue;
+      const RegMask fpr_m = HardRegBitMask(fpr_r, pin.SetDest().mode, df.gp64, df.fp64);
+      const RegMask gpr_m = HardRegBitMask(gpr_r, pin.SetSrc().mode, df.gp64, df.fp64);
+      if ((all_live_after[b].back() & fpr_m) != fpr_m) continue;
+      bool saw_fp_consumer_in_b = false;
+      bool ok_in_b = true;
+      for (size_t k = s + 1; k < ns_b; ++k) {
+        if (all_esums[b][k].is_call || (all_esums[b][k].defs & fpr_m) != 0 ||
+            ((all_esums[b][k].uses | all_esums[b][k].defs) & gpr_m) != 0) {
+          ok_in_b = false;
+          break;
+        }
+        if ((all_esums[b][k].uses & fpr_m) != 0) {
+          if (!is_pure_fp_consumer(b, k)) {
+            ok_in_b = false;
+            break;
+          }
+          saw_fp_consumer_in_b = true;
+        }
+      }
+      if (!ok_in_b || !saw_fp_consumer_in_b) continue;
+      size_t cur_b = b;
+      size_t last_b = nb;
+      size_t last_k = 0;
+      bool chain_ok = true;
+      while (cur_b + 1 < nb && chain_ok) {
+        const size_t next_b = cur_b + 1;
+        if (cfg.rpo_blocks[next_b].has_label || preds[next_b].size() != 1 ||
+            preds[next_b][0] != cur_b || cfg.rpo_blocks[cur_b].has_trailing_barrier) {
+          chain_ok = false;
+          break;
+        }
+        bool live_on_taken = false;
+        ForEachStage0CfgSucc(cfg.rpo_blocks[cur_b], nb, [&](size_t succ) {
+          if (succ != next_b && (df.live_in[succ] & fpr_m) != 0) live_on_taken = true;
+        });
+        if (live_on_taken) {
+          chain_ok = false;
+          break;
+        }
+        const auto& nsteps = bp[next_b].steps;
+        const std::vector<size_t> n_fwd = BuildStage0ForwardExecOrder(nsteps, all_esums[next_b]);
+        bool died = false;
+        for (size_t k : n_fwd) {
+          if (all_esums[next_b][k].is_call || (all_esums[next_b][k].defs & fpr_m) != 0 ||
+              ((all_esums[next_b][k].uses | all_esums[next_b][k].defs) & gpr_m) != 0) {
+            chain_ok = false;
+            break;
+          }
+          if ((all_esums[next_b][k].uses & fpr_m) != 0) {
+            if (!is_pure_fp_consumer(next_b, k) || nsteps[k].in_slot) {
+              chain_ok = false;
+              break;
+            }
+            last_b = next_b;
+            last_k = k;
+            if ((all_live_after[next_b][k] & fpr_m) == 0) {
+              died = true;
+              break;
+            }
+          }
+        }
+        if (died) break;
+        if (!chain_ok || nsteps.empty() || (all_live_after[next_b].back() & fpr_m) != fpr_m) {
+          chain_ok = false;
+          break;
+        }
+        cur_b = next_b;
+      }
+      if (!chain_ok || last_b >= nb) continue;
+      StripStage0RegDeadOnStep(&bp[b], &bp[b].steps[s], gpr_r);
+      auto& notes = bp[last_b].steps[last_k].pn->reg_notes;
+      const bool can_attach_gpr_dead = (all_live_after[last_b][last_k] & gpr_m) == 0 &&
+                                       (all_esums[last_b][last_k].defs & gpr_m) == 0 &&
+                                       !HasRegNote(notes, RtlMachineMode::kRegDead, gpr_r);
+      // Mirrors `reload1.c:5641-6486`: `reload` substitutes `fpr_r` for the
+      // reloaded operand while leaving `(REG_DEAD gpr_r)` in the exact note
+      // position of the dying operand (`flow.c:2504-2532`, `sched.c:2840-2890`).
+      // Replace `(REG_DEAD fpr_r)` in place when present instead of erasing and
+      // prepending at `notes.begin()`.
+      bool replaced_in_place = false;
+      const RtlMachineMode gpr_dead_mode = ResolveStage0FprInputReloadGprDeadMode(
+          cfg, df, bp, all_esums, b, s, gpr_r, pin.SetSrc().mode);
+      if (can_attach_gpr_dead) {
+        for (RtlRegNote& n : notes) {
+          if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() &&
+              !n.datum.IsArgPointerReg() && n.datum.RegNo() == fpr_r) {
+            n.datum = MakeGccHardReg(gpr_dead_mode, gpr_r);
+            bp[last_b].dirty[bp[last_b].steps[last_k].insn_idx] = true;
+            replaced_in_place = true;
+            break;
+          }
+        }
+      }
+      StripStage0RegDeadOnStep(&bp[last_b], &bp[last_b].steps[last_k], fpr_r);
+      if (can_attach_gpr_dead && !replaced_in_place) {
+        notes.insert(notes.begin(), RtlRegNote{
+                                        .kind = RtlMachineMode::kRegDead,
+                                        .list_op = RtlOp::kExprList,
+                                        .datum = MakeGccHardReg(gpr_dead_mode, gpr_r),
+                                    });
+        bp[last_b].dirty[bp[last_b].steps[last_k].insn_idx] = true;
+      }
+    }
+  }
+}
+
+void ApplyCrossBlockSpillLoadDeadNote(
+    const HardRegDataflowResult& df, size_t last_b, size_t last_k, int scr, RegMask scr_m,
+    int64_t wide_off, const RtlExpr& read_mem, int64_t read_sz, bool slot_reloaded_between,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const absl::btree_map<int64_t, RtlExpr>& wide_spill_mem_by_off,
+    const absl::btree_map<int64_t, std::vector<bool>>& spill_live_out,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    std::vector<Stage0BlockParsed>* bp_ptr) {
+  auto& bp = *bp_ptr;
+  const absl::btree_map<int64_t, std::vector<bool>> slot_live_after_last =
+      ComputeStage0BlockSpillSlotLiveAfter(df, last_b, bp[last_b], proven_spill_offsets,
+                                           spill_live_out);
+  bool slot_dies = !slot_reloaded_between && !slot_live_after_last.at(wide_off)[last_k];
+  // Mirrors `flow.c:2506-2515` and `NormalizeStage0SpillAndCallerSaveNotes`:
+  // an in-place RMW of a spilled pseudo at `(last_b, last_k)` followed by a
+  // writeback store `(set (mem [sp+off]) scr)` sets and reads the same
+  // pre-reload pseudo, so `(last_b, last_k)` never carries `(REG_DEAD mem)`.
+  if (slot_dies && (all_esums[last_b][last_k].defs & scr_m) == scr_m) {
+    const auto& last_steps = bp[last_b].steps;
+    for (size_t k = last_k + 1; k < last_steps.size(); ++k) {
+      int64_t woff = 0, wsz = 0;
+      const RtlExpr& kpat = last_steps[k].pn->pattern;
+      const bool stores_scr =
+          kpat.IsSet() &&
+          ((kpat.SetSrc().IsHardReg() && kpat.SetSrc().RegNo() == scr) ||
+           (kpat.SetSrc().IsSubreg() && kpat.SetSrc().int_val == 0 &&
+            kpat.SetSrc().children.size() == 1 && kpat.SetSrc().children[0].IsHardReg() &&
+            kpat.SetSrc().children[0].RegNo() == scr));
+      if (stores_scr && ExtractStage0SpMem(kpat.SetDest(), &woff, &wsz) &&
+          ResolveProvenBigEndianSpillOffset(woff, wsz, proven_spill_offsets, df.gp64) == wide_off) {
+        slot_dies = false;
+        break;
+      }
+      if ((all_esums[last_b][k].defs & scr_m) != 0 || all_esums[last_b][k].is_call ||
+          IsAnyControlTransferPattern(kpat)) {
+        break;
+      }
+    }
+  }
+  auto note_covered_by_scr = [&](const RtlRegNote& n) -> bool {
+    if (n.kind != RtlMachineMode::kRegDead || !n.datum.IsHardReg()) return false;
+    const RegMask nm = HardRegBitMask(n.datum.RegNo(), n.datum.mode, df.gp64, df.fp64);
+    return nm != 0 && (nm & ~scr_m) == 0;
+  };
+  auto& notes = bp[last_b].steps[last_k].pn->reg_notes;
+  if (!slot_dies) {
+    bool erased = false;
+    for (auto it = notes.begin(); it != notes.end();) {
+      if (note_covered_by_scr(*it)) {
+        it = notes.erase(it);
+        erased = true;
+      } else {
+        ++it;
+      }
+    }
+    if (erased) {
+      bp[last_b].dirty[bp[last_b].steps[last_k].insn_idx] = true;
+    }
+  } else {
+    const RtlExpr& dead_mem =
+        ResolveWideSpillDeadMem(read_mem, wide_off, read_sz, wide_spill_mem_by_off);
+    const bool already_has_mem_dead =
+        std::any_of(notes.begin(), notes.end(), [&](const RtlRegNote& n) {
+          return n.kind == RtlMachineMode::kRegDead && n.datum == dead_mem;
+        });
+    bool placed_mem_dead = already_has_mem_dead;
+    bool mutated = false;
+    for (auto it = notes.begin(); it != notes.end();) {
+      if (note_covered_by_scr(*it)) {
+        if (!placed_mem_dead) {
+          it->datum = dead_mem;
+          placed_mem_dead = true;
+          mutated = true;
+          ++it;
+        } else {
+          it = notes.erase(it);
+          mutated = true;
+        }
+      } else {
+        ++it;
+      }
+    }
+    if (!placed_mem_dead) {
+      notes.insert(notes.begin(), RtlRegNote{
+                                      .kind = RtlMachineMode::kRegDead,
+                                      .list_op = RtlOp::kExprList,
+                                      .datum = dead_mem,
+                                  });
+      mutated = true;
+    }
+    if (mutated) {
+      bp[last_b].dirty[bp[last_b].steps[last_k].insn_idx] = true;
+    }
+  }
+}
+
+// Mirrors `reload1.c:3965-3981, 5186-5258` (`reload_as_needed` /
+// `choose_reload_regs`): when a non-prologue proven reload spill load
+// `(set (reg:M scr) (mem:M [sp+off]))` is consumed in `b` and then inherited
+// across conditional `JUMP_INSN` fallthrough edges into unlabeled single-pred
+// blocks (never live on taken edges), strip dataflow-synthesized `(REG_DEAD
+// scr)` on the dying inherited consumer (or upgrade it to `(REG_DEAD slot_mem)`
+// when the spill slot itself dies there).
+void NormalizeCrossBlockFallthroughSpillLoadDeadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, bool found_b0_sp,
+    size_t b0_sp_step, const absl::btree_set<size_t>& prologue_save_steps,
+    const absl::btree_set<int64_t>& caller_save_offsets,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const absl::btree_map<int64_t, RtlExpr>& wide_spill_mem_by_off,
+    const absl::btree_map<int64_t, std::vector<bool>>& spill_live_out,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<std::vector<RegMask>>& all_live_after,
+    std::vector<Stage0BlockParsed>* bp_ptr) {
+  if (proven_spill_offsets.empty()) return;
+  auto& bp = *bp_ptr;
+  const size_t nb = cfg.rpo_blocks.size();
+  std::vector<std::vector<size_t>> preds(nb);
+  for (size_t src_b = 0; src_b < nb; ++src_b) {
+    ForEachStage0CfgSucc(cfg.rpo_blocks[src_b], nb, [&](size_t succ) {
+      if (std::find(preds[succ].begin(), preds[succ].end(), src_b) == preds[succ].end()) {
+        preds[succ].push_back(src_b);
+      }
+    });
+  }
+  for (size_t b = 0; b + 1 < nb; ++b) {
+    const auto& steps_b = bp[b].steps;
+    const size_t ns_b = steps_b.size();
+    if (ns_b < 2) continue;
+    for (size_t s = 0; s + 1 < ns_b; ++s) {
+      if (steps_b[s].in_slot) continue;
+      if (b == 0 && ((found_b0_sp && s <= b0_sp_step) || prologue_save_steps.contains(s))) continue;
+      const RtlExpr& pat = steps_b[s].pn->pattern;
+      if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated) continue;
+      int64_t off = 0, sz = 0;
+      bool is_extended = false;
+      const RtlExpr* read_mem = ExtractStage0SpillReadMem(pat.SetSrc(), &off, &sz, &is_extended);
+      if (read_mem == nullptr || is_extended || caller_save_offsets.contains(off)) continue;
+      const std::optional<int64_t> wide_off =
+          ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64);
+      if (!wide_off.has_value()) continue;
+      const int scr = pat.SetDest().RegNo();
+      const RegMask scr_m = HardRegBitMask(scr, pat.SetDest().mode, df.gp64, df.fp64);
+      if ((all_live_after[b].back() & scr_m) != scr_m) continue;
+      bool saw_use_in_b = false;
+      bool slot_reloaded_between = false;
+      bool ok_in_b = true;
+      for (size_t k = s + 1; k < ns_b; ++k) {
+        const RtlExpr& kpat = steps_b[k].pn->pattern;
+        int64_t koff = 0, ksz = 0;
+        if (kpat.IsSet() && ExtractStage0SpMem(kpat.SetDest(), &koff, &ksz) &&
+            ResolveProvenBigEndianSpillOffset(koff, ksz, proven_spill_offsets, df.gp64) ==
+                *wide_off) {
+          ok_in_b = false;
+          break;
+        }
+        if (kpat.IsSet() && ExtractStage0SpillReadMem(kpat.SetSrc(), &koff, &ksz) != nullptr &&
+            ResolveProvenBigEndianSpillOffset(koff, ksz, proven_spill_offsets, df.gp64) ==
+                *wide_off) {
+          slot_reloaded_between = true;
+        }
+        if (all_esums[b][k].is_call || (all_esums[b][k].defs & scr_m) != 0) {
+          ok_in_b = false;
+          break;
+        }
+        if ((all_esums[b][k].uses & scr_m) != 0) saw_use_in_b = true;
+      }
+      if (!ok_in_b || !saw_use_in_b) continue;
+      size_t cur_b = b;
+      size_t last_b = nb;
+      size_t last_k = 0;
+      bool chain_ok = true;
+      while (cur_b + 1 < nb && chain_ok) {
+        const size_t next_b = cur_b + 1;
+        if (cfg.rpo_blocks[next_b].has_label || preds[next_b].size() != 1 ||
+            preds[next_b][0] != cur_b || cfg.rpo_blocks[cur_b].has_trailing_barrier) {
+          chain_ok = false;
+          break;
+        }
+        bool live_on_taken = false;
+        ForEachStage0CfgSucc(cfg.rpo_blocks[cur_b], nb, [&](size_t succ) {
+          if (succ != next_b && (df.live_in[succ] & scr_m) != 0) live_on_taken = true;
+        });
+        if (live_on_taken) {
+          chain_ok = false;
+          break;
+        }
+        const auto& nsteps = bp[next_b].steps;
+        const std::vector<size_t> n_fwd = BuildStage0ForwardExecOrder(nsteps, all_esums[next_b]);
+        bool died = false;
+        for (size_t k : n_fwd) {
+          const RtlExpr& kpat = nsteps[k].pn->pattern;
+          int64_t koff = 0, ksz = 0;
+          if (kpat.IsSet() && ExtractStage0SpMem(kpat.SetDest(), &koff, &ksz) &&
+              ResolveProvenBigEndianSpillOffset(koff, ksz, proven_spill_offsets, df.gp64) ==
+                  *wide_off) {
+            chain_ok = false;
+            break;
+          }
+          if (kpat.IsSet() && ExtractStage0SpillReadMem(kpat.SetSrc(), &koff, &ksz) != nullptr &&
+              ResolveProvenBigEndianSpillOffset(koff, ksz, proven_spill_offsets, df.gp64) ==
+                  *wide_off) {
+            slot_reloaded_between = true;
+          }
+          if ((all_esums[next_b][k].uses & scr_m) != 0) {
+            last_b = next_b;
+            last_k = k;
+            if ((all_live_after[next_b][k] & scr_m) == 0 ||
+                (all_esums[next_b][k].defs & scr_m) == scr_m) {
+              died = true;
+              break;
+            }
+          }
+          if (all_esums[next_b][k].is_call || (all_esums[next_b][k].defs & scr_m) != 0) {
+            chain_ok = false;
+            break;
+          }
+        }
+        if (died) break;
+        if (!chain_ok || nsteps.empty() || (all_live_after[next_b].back() & scr_m) != scr_m) {
+          chain_ok = false;
+          break;
+        }
+        cur_b = next_b;
+      }
+      if (!chain_ok || last_b >= nb || bp[last_b].steps[last_k].in_slot) continue;
+      ApplyCrossBlockSpillLoadDeadNote(df, last_b, last_k, scr, scr_m, *wide_off, *read_mem, sz,
+                                       slot_reloaded_between, proven_spill_offsets,
+                                       wide_spill_mem_by_off, spill_live_out, all_esums, bp_ptr);
+    }
+  }
+}
+
+// Mirrors `reload1.c:6480-6685` (`emit_reload_insns`) + `jump.c:2537-2584`
+// (`do_cross_jump`) + `reorg.c:3903-3915` (`relax_delay_slots` /
+// `redundant_insn`): when a labeled multi-predecessor merge block `b` consumes
+// and kills a hard register `scr` that is defined via its own proven spill load
+// `(set (reg:M scr) (mem:M [sp+off]))` from the exact same spill slot
+// `*wide_off` in every direct predecessor `p in preds[b]` (either because
+// `jump2` cross-jumped the common consumer tail across blocks or because
+// `reorg` redirected a branch past a redundant spill load at the head of `b`),
+// strip dataflow-synthesized `(REG_DEAD scr)` on the dying consumer in `b` (or
+// upgrade it to `(REG_DEAD slot_mem)` when the spill slot itself dies there).
+void NormalizeCrossBlockMultiPredSpillLoadDeadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, bool found_b0_sp,
+    size_t b0_sp_step, const absl::btree_set<size_t>& prologue_save_steps,
+    const absl::btree_set<int64_t>& caller_save_offsets,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const absl::btree_map<int64_t, RtlExpr>& wide_spill_mem_by_off,
+    const absl::btree_map<int64_t, std::vector<bool>>& spill_live_out,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<std::vector<RegMask>>& all_live_after,
+    std::vector<Stage0BlockParsed>* bp_ptr) {
+  if (proven_spill_offsets.empty()) return;
+  auto& bp = *bp_ptr;
+  const size_t nb = cfg.rpo_blocks.size();
+  std::vector<std::vector<size_t>> preds(nb);
+  for (size_t src_b = 0; src_b < nb; ++src_b) {
+    ForEachStage0CfgSucc(cfg.rpo_blocks[src_b], nb, [&](size_t succ) {
+      if (std::find(preds[succ].begin(), preds[succ].end(), src_b) == preds[succ].end()) {
+        preds[succ].push_back(src_b);
+      }
+    });
+  }
+
+  auto build_edge_reverse_steps = [&](size_t p, size_t succ) -> std::vector<size_t> {
+    return BuildStage0EdgeReverseSteps(cfg, bp, all_esums, p, succ);
+  };
+
+  struct PredSpillCand {
+    int scr = -1;
+    RtlMachineMode mode = RtlMachineMode::kVoid;
+    RegMask scr_m = 0;
+    int64_t wide_off = 0;
+    const RtlExpr* read_mem = nullptr;
+    int64_t read_sz = 0;
+    bool reloaded_after = false;
+  };
+
+  for (size_t b = 1; b < nb; ++b) {
+    if (!cfg.rpo_blocks[b].has_label || preds[b].size() < 2 || bp[b].steps.empty() ||
+        std::find(preds[b].begin(), preds[b].end(), b) != preds[b].end()) {
+      continue;
+    }
+    const size_t p0 = preds[b][0];
+    const std::vector<size_t> p0_rev = build_edge_reverse_steps(p0, b);
+    std::vector<PredSpillCand> cands;
+    RegMask seen_defs = 0;
+    absl::btree_set<int64_t> written_wide_offs;
+    absl::btree_set<int64_t> reloaded_wide_offs;
+    for (size_t s : p0_rev) {
+      if (all_esums[p0][s].is_call) break;
+      const RtlExpr& pat = bp[p0].steps[s].pn->pattern;
+      int64_t off = 0, sz = 0;
+      if (pat.IsSet() && ExtractStage0SpMem(pat.SetDest(), &off, &sz)) {
+        if (const std::optional<int64_t> woff =
+                ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64);
+            woff.has_value()) {
+          written_wide_offs.insert(*woff);
+        }
+      }
+      if (!(p0 == 0 && ((found_b0_sp && s <= b0_sp_step) || prologue_save_steps.contains(s))) &&
+          pat.IsSet() && pat.SetDest().IsHardReg() && !pat.SetDest().flags.integrated) {
+        bool is_extended = false;
+        const RtlExpr* read_mem = ExtractStage0SpillReadMem(pat.SetSrc(), &off, &sz, &is_extended);
+        if (read_mem != nullptr && !is_extended && !caller_save_offsets.contains(off)) {
+          if (const std::optional<int64_t> woff =
+                  ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64);
+              woff.has_value()) {
+            const int scr = pat.SetDest().RegNo();
+            const RegMask scr_m = HardRegBitMask(scr, pat.SetDest().mode, df.gp64, df.fp64);
+            if ((seen_defs & scr_m) == 0 && (df.live_in[b] & scr_m) == scr_m &&
+                !written_wide_offs.contains(*woff)) {
+              cands.push_back(PredSpillCand{
+                  .scr = scr,
+                  .mode = pat.SetDest().mode,
+                  .scr_m = scr_m,
+                  .wide_off = *woff,
+                  .read_mem = read_mem,
+                  .read_sz = sz,
+                  .reloaded_after = reloaded_wide_offs.contains(*woff),
+              });
+            }
+            reloaded_wide_offs.insert(*woff);
+          }
+        }
+      }
+      seen_defs |= all_esums[p0][s].defs;
+    }
+
+    for (const PredSpillCand& cand : cands) {
+      bool all_preds_match = true;
+      bool slot_reloaded_between = cand.reloaded_after;
+      for (size_t pi = 1; pi < preds[b].size() && all_preds_match; ++pi) {
+        const size_t p = preds[b][pi];
+        const std::vector<size_t> p_rev = build_edge_reverse_steps(p, b);
+        bool found_match = false;
+        for (size_t s : p_rev) {
+          if (all_esums[p][s].is_call) break;
+          const RtlExpr& pat = bp[p].steps[s].pn->pattern;
+          int64_t off = 0, sz = 0;
+          if (pat.IsSet() && ExtractStage0SpMem(pat.SetDest(), &off, &sz) &&
+              ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64) ==
+                  cand.wide_off) {
+            break;
+          }
+          if ((all_esums[p][s].defs & cand.scr_m) != 0) {
+            bool is_extended = false;
+            const RtlExpr* rmem =
+                (pat.IsSet() && pat.SetDest().IsHardReg() && !pat.SetDest().flags.integrated &&
+                 pat.SetDest().RegNo() == cand.scr && pat.SetDest().mode == cand.mode &&
+                 !(p == 0 && ((found_b0_sp && s <= b0_sp_step) || prologue_save_steps.contains(s))))
+                    ? ExtractStage0SpillReadMem(pat.SetSrc(), &off, &sz, &is_extended)
+                    : nullptr;
+            if (rmem != nullptr && !is_extended && !caller_save_offsets.contains(off) &&
+                ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64) ==
+                    cand.wide_off) {
+              found_match = true;
+            }
+            break;
+          }
+          if (pat.IsSet() && ExtractStage0SpillReadMem(pat.SetSrc(), &off, &sz) != nullptr &&
+              ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64) ==
+                  cand.wide_off) {
+            slot_reloaded_between = true;
+          }
+        }
+        if (!found_match) all_preds_match = false;
+      }
+      if (!all_preds_match) continue;
+
+      const auto& bsteps = bp[b].steps;
+      const std::vector<size_t> b_fwd = BuildStage0ForwardExecOrder(bsteps, all_esums[b]);
+      size_t last_k = bsteps.size();
+      bool died = false;
+      bool b_ok = true;
+      for (size_t k : b_fwd) {
+        const RtlExpr& kpat = bsteps[k].pn->pattern;
+        int64_t koff = 0, ksz = 0;
+        if (kpat.IsSet() && ExtractStage0SpMem(kpat.SetDest(), &koff, &ksz) &&
+            ResolveProvenBigEndianSpillOffset(koff, ksz, proven_spill_offsets, df.gp64) ==
+                cand.wide_off) {
+          b_ok = false;
+          break;
+        }
+        if (kpat.IsSet() && ExtractStage0SpillReadMem(kpat.SetSrc(), &koff, &ksz) != nullptr &&
+            ResolveProvenBigEndianSpillOffset(koff, ksz, proven_spill_offsets, df.gp64) ==
+                cand.wide_off) {
+          slot_reloaded_between = true;
+        }
+        if ((all_esums[b][k].uses & cand.scr_m) != 0) {
+          if (all_esums[b][k].is_call || kpat.op == RtlOp::kUse) {
+            b_ok = false;
+            break;
+          }
+          last_k = k;
+          if ((all_live_after[b][k] & cand.scr_m) == 0 ||
+              (all_esums[b][k].defs & cand.scr_m) == cand.scr_m) {
+            died = true;
+            break;
+          }
+        }
+        if (all_esums[b][k].is_call || (all_esums[b][k].defs & cand.scr_m) != 0) {
+          b_ok = false;
+          break;
+        }
+      }
+      if (!b_ok || !died || last_k >= bsteps.size() || bsteps[last_k].in_slot) continue;
+      ApplyCrossBlockSpillLoadDeadNote(df, b, last_k, cand.scr, cand.scr_m, cand.wide_off,
+                                       *cand.read_mem, cand.read_sz, slot_reloaded_between,
+                                       proven_spill_offsets, wide_spill_mem_by_off, spill_live_out,
+                                       all_esums, bp_ptr);
+    }
+  }
 }
 
 // Mirrors `reload1.c:657-663, 2204-2240, 2769-2782`: prologue-saved FPR `>= 52`
@@ -2235,19 +3623,95 @@ HardRegMask CollectStage0RematerializedCalleeSavedFpSpillRegs(
   return result;
 }
 
-// Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) and `reload1.c:5641-6130`
-// (`emit_reload_insns`): proven block spill registers (GPR or FPR, neither
-// live-in nor live-out) loaded with a rematerialized constant (`const_int` or
-// `const_double`) never receive `REG_DEAD` on their dying consumer on MIPS.
-void StripProvenSpillConstDeadNotes(const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df,
-                                    size_t b, RegMask block_spill_regs,
-                                    const std::vector<HardRegElemSummary>& esums,
-                                    const std::vector<RegMask>& live_after_step,
-                                    Stage0BlockParsed* blk_parsed) {
+// Mirrors `reload1.c:3445-3508` (`spill_hard_reg`), `reload1.c:5641-6130`
+// (`emit_reload_insns`), `local-alloc.c:2103-2182` (`find_free_reg`), and
+// `config/mips/mips.h:1186-1210, 1266-1273` (`FIXED_REGISTERS`,
+// `CALL_USED_REGISTERS`, `HARD_REGNO_MODE_OK`):
+// proven block spill registers (GPR or FPR, neither live-in nor live-out)
+// loaded with a rematerialized constant (`const_int` or `const_double`) never
+// receive `REG_DEAD` on their dying consumer on MIPS. When
+// `require_free_lower_gpr` is true (function-wide GPR spill register used for a
+// note-less `const_int` in a block without local stack spill loads under
+// `!RunsSched2()`), verify a strictly lower non-fixed GPR is free across
+// `[s .. last_u]`. When `require_free_lower_fpr` is true (function-wide
+// non-boundary FPR spill register used for a note-less `const_double` that is
+// read-and-dead without being overwritten at `last_u`), verify a strictly lower
+// caller-saved FPR is completely untouched across the entire call-free segment
+// containing `[s .. last_u]` (invariant under `sched2` reordering) so surviving
+// `local_alloc` pseudos (`reload1.c:3471-3490`) are never stripped.
+void StripProvenSpillConstDeadNotes(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, size_t b,
+    RegMask block_spill_regs, const std::vector<HardRegElemSummary>& esums,
+    const std::vector<RegMask>& live_after_step, Stage0BlockParsed* blk_parsed,
+    bool require_free_lower_gpr = false, bool sym_const_only = false,
+    bool require_free_lower_fpr = false, bool allow_partial_gpr_overlap = false) {
   if (block_spill_regs == 0) return;
   auto& steps = blk_parsed->steps;
   const size_t ns = steps.size();
   const RegMask live_boundary = df.live_in[b] | df.live_out[b];
+  auto has_free_lower_gpr = [&](size_t s_def, size_t s_end, int target_regno, RtlMachineMode mode) {
+    // Mirrors `local-alloc.c:2103-2104, 2158-2182` (`#ifndef REG_ALLOC_ORDER`):
+    // because `[s_def .. s_end]` crosses no call (`esums[k].is_call` breaks
+    // below), `find_free_reg` scans all non-fixed GPRs `2..25` in natural order
+    // (`2..15, 16..23, 24..25`) before `target_regno`.
+    const int nw = MipsHardRegNregs(2, mode, df.gp64, df.fp64);
+    const bool end_is_simple_set = steps[s_end].pn->pattern.IsSet();
+    for (int cand = 2; cand < target_regno && cand <= 25; ++cand) {
+      if (nw == 2 && ((cand % 2) != 0 || cand + nw > 26)) continue;
+      const RegMask cm = HardRegBitMask(cand, mode, df.gp64, df.fp64);
+      if ((esums[s_def].defs & cm) != 0 || (live_after_step[s_def] & cm) != 0 ||
+          (esums[s_def].uses & cm) != 0) {
+        continue;
+      }
+      bool free = true;
+      for (size_t k = s_def + 1; k < s_end; ++k) {
+        if ((esums[k].uses & cm) != 0 || (esums[k].defs & cm) != 0 ||
+            (live_after_step[k] & cm) != 0) {
+          free = false;
+          break;
+        }
+      }
+      if (free && (esums[s_end].uses & cm) == 0 &&
+          (end_is_simple_set || (esums[s_end].defs & cm) == 0)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto has_free_lower_fpr = [&](size_t s_def, size_t s_end, int target_regno, RtlMachineMode mode) {
+    // Mirrors `local-alloc.c:2103-2104, 2158-2182` + `config/mips/mips.h:1186-1210,
+    // 1266-1273`: check whether a strictly lower caller-saved FPR (`32..51`,
+    // even-aligned on `-mfp32`) is completely untouched across the enclosing
+    // call-free segment of block `b`, making the proof invariant to `sched2`.
+    size_t seg_begin = s_def;
+    while (seg_begin > 0 && !esums[seg_begin - 1].is_call) {
+      --seg_begin;
+    }
+    size_t seg_end = s_end;
+    while (seg_end + 1 < ns && !esums[seg_end + 1].is_call) {
+      ++seg_end;
+    }
+    const RegMask seg_live_in = (seg_begin == 0) ? df.live_in[b] : live_after_step[seg_begin - 1];
+    const RegMask seg_live_out = live_after_step[seg_end];
+    const int step = df.fp64 ? 1 : 2;
+    const int upper = std::min(target_regno, 52);
+    for (int cand = 32; cand < upper; cand += step) {
+      const RegMask cm = df.fp64 ? HardRegBitMask(cand, mode, df.gp64, df.fp64)
+                                 : HardRegBitMask(cand, RtlMachineMode::kDf, df.gp64, df.fp64);
+      if (((seg_live_in | seg_live_out) & cm) != 0) {
+        continue;
+      }
+      bool free = true;
+      for (size_t k = seg_begin; k <= seg_end; ++k) {
+        if (((esums[k].uses | esums[k].defs | live_after_step[k]) & cm) != 0) {
+          free = false;
+          break;
+        }
+      }
+      if (free) return true;
+    }
+    return false;
+  };
   for (size_t s = 0; s + 1 < ns; ++s) {
     const RtlExpr& pat = steps[s].pn->pattern;
     if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().flags.integrated) {
@@ -2255,24 +3719,33 @@ void StripProvenSpillConstDeadNotes(const RtlControlFlowGraph& cfg, const HardRe
     }
     const RtlMachineMode mode = pat.SetDest().mode;
     const int regno = pat.SetDest().RegNo();
-    const bool is_fp_const = pat.SetSrc().op == RtlOp::kConstDouble &&
-                             (mode == RtlMachineMode::kSf || mode == RtlMachineMode::kDf) &&
-                             regno >= 32 && regno < 64;
+    const bool is_fp_const =
+        !require_free_lower_gpr && !sym_const_only && pat.SetSrc().op == RtlOp::kConstDouble &&
+        (!require_free_lower_fpr || steps[s].pn->reg_notes.empty()) &&
+        (mode == RtlMachineMode::kSf || mode == RtlMachineMode::kDf) && regno >= 32 && regno < 64;
+    const bool is_sym_or_label_const = pat.SetSrc().op == RtlOp::kSymbolRef ||
+                                       pat.SetSrc().op == RtlOp::kLabelRef ||
+                                       pat.SetSrc().op == RtlOp::kConst;
+    const bool src_is_gpr_const =
+        sym_const_only ? is_sym_or_label_const
+                       : (pat.SetSrc().op == RtlOp::kConstInt || is_sym_or_label_const);
     const bool is_gpr_const =
-        pat.SetSrc().op == RtlOp::kConstInt && steps[s].pn->reg_notes.empty() &&
+        !require_free_lower_fpr && src_is_gpr_const && steps[s].pn->reg_notes.empty() &&
         (mode == RtlMachineMode::kQi || mode == RtlMachineMode::kHi ||
          mode == RtlMachineMode::kSi || mode == RtlMachineMode::kDi) &&
         ((regno >= 2 && regno <= 25) || (regno == 30 && !cfg.sideband.frame_pointer_needed));
     if (!is_fp_const && !is_gpr_const) continue;
     const RegMask reg_m = HardRegBitMask(regno, mode, df.gp64, df.fp64);
-    const bool proven_spill =
-        is_fp_const ? ((block_spill_regs & reg_m) != 0) : ((block_spill_regs & reg_m) == reg_m);
+    const bool proven_spill = (is_fp_const || allow_partial_gpr_overlap)
+                                  ? ((block_spill_regs & reg_m) != 0)
+                                  : ((block_spill_regs & reg_m) == reg_m);
     if (!proven_spill || (live_boundary & reg_m) != 0) continue;
     size_t last_u = ns;
     bool all_pure_consumers = true;
     for (size_t k = s + 1; k < ns; ++k) {
       const RtlExpr& kpat = steps[k].pn->pattern;
-      if (esums[k].is_call || IsAnyControlTransferPattern(kpat)) break;
+      const bool is_cond_jump = IsConditionalJumpPattern(kpat);
+      if (esums[k].is_call || (IsAnyControlTransferPattern(kpat) && !is_cond_jump)) break;
       if ((esums[k].uses & reg_m) != 0) {
         if (kpat.op == RtlOp::kUse || kpat.op == RtlOp::kClobber ||
             (kpat.IsSet() && (kpat.SetSrc().IsReg() || kpat.SetSrc().op == RtlOp::kMem))) {
@@ -2280,13 +3753,17 @@ void StripProvenSpillConstDeadNotes(const RtlControlFlowGraph& cfg, const HardRe
           break;
         }
         last_u = k;
-        if ((esums[k].defs & reg_m) != 0 || (live_after_step[k] & reg_m) == 0) break;
-      } else if ((esums[k].defs & reg_m) != 0) {
+        if (is_cond_jump || (esums[k].defs & reg_m) != 0 || (live_after_step[k] & reg_m) == 0) {
+          break;
+        }
+      } else if (is_cond_jump || (esums[k].defs & reg_m) != 0) {
         break;
       }
     }
     if (all_pure_consumers && last_u < ns &&
-        ((is_fp_const && (esums[last_u].defs & reg_m) != 0) ||
+        (!require_free_lower_gpr || has_free_lower_gpr(s, last_u, regno, mode)) &&
+        (!require_free_lower_fpr || has_free_lower_fpr(s, last_u, regno, mode)) &&
+        ((is_fp_const && !require_free_lower_fpr && (esums[last_u].defs & reg_m) != 0) ||
          ((esums[last_u].defs & reg_m) == 0 && (live_after_step[last_u] & reg_m) == 0))) {
       StripStage0RegDeadOnStep(blk_parsed, &steps[last_u], regno);
     }
@@ -2650,6 +4127,42 @@ void StripStage0Jump2NoopMoveConsumedDeathsImpl(
 }
 
 }  // namespace
+
+bool Stage0InsnReadsHardRegDiPair(const RtlExpr& pat, int pair_base) {
+  bool reads_pair = false;
+  auto visit_read = [&](const RtlExpr& expr) {
+    expr.Visit([&](const RtlExpr& n) {
+      if (n.IsHardReg() && n.mode == RtlMachineMode::kDi && n.RegNo() == pair_base) {
+        reads_pair = true;
+      }
+    });
+  };
+  auto inspect_elem = [&](const RtlExpr& elem) {
+    if (elem.op == RtlOp::kClobber) return;
+    if (elem.IsSet()) {
+      visit_read(elem.SetSrc());
+      const RtlExpr& dst = elem.SetDest();
+      if (dst.op == RtlOp::kMem) {
+        visit_read(dst);
+      } else if ((dst.op == RtlOp::kSubreg || dst.op == RtlOp::kStrictLowPart) &&
+                 !dst.children.empty() && dst.children[0].op == RtlOp::kMem) {
+        visit_read(dst.children[0]);
+      } else if ((dst.op == RtlOp::kZeroExtract || dst.op == RtlOp::kSignExtract) &&
+                 dst.children.size() >= 3) {
+        if (dst.children[0].op == RtlOp::kMem) visit_read(dst.children[0]);
+        for (size_t k = 1; k < dst.children.size(); ++k) visit_read(dst.children[k]);
+      }
+      return;
+    }
+    visit_read(elem);
+  };
+  if (pat.IsParallel()) {
+    for (const RtlExpr& ch : pat.children) inspect_elem(ch);
+  } else {
+    inspect_elem(pat);
+  }
+  return reads_pair;
+}
 
 void ParseStage0Blocks(const RtlControlFlowGraph& cfg, std::vector<Stage0BlockParsed>* out_bp) {
   const size_t nb = cfg.rpo_blocks.size();
@@ -3084,6 +4597,708 @@ PostReloadFrameSlotClassification ClassifyStage0FrameSlots(
   return ClassifyPostReloadFrameSlots(cfg, parsed_blocks, df.gp64, df.fp64, pre_opts);
 }
 
+bool IsStage0UnobservableDiShiftClobber(const RtlExpr& pat) {
+  if (pat.op != RtlOp::kParallel || pat.children.size() != 2 || !pat.children[0].IsSet()) {
+    return false;
+  }
+  const RtlExpr& dst = pat.children[0].SetDest();
+  const RtlExpr& src = pat.children[0].SetSrc();
+  if (!dst.IsHardReg() || dst.IsArgPointerReg() || dst.mode != RtlMachineMode::kDi ||
+      dst.RegNo() < 2 || dst.RegNo() > 24 || (dst.RegNo() & 1) != 0) {
+    return false;
+  }
+  if ((src.op != RtlOp::kAshift && src.op != RtlOp::kAshiftrt && src.op != RtlOp::kLshiftrt) ||
+      src.mode != RtlMachineMode::kDi || src.children.size() != 2 || !src.children[0].IsHardReg() ||
+      src.children[0].IsArgPointerReg() || src.children[0].mode != RtlMachineMode::kDi ||
+      !src.children[1].IsConstInt() || (src.children[1].int_val & 32) == 0) {
+    return false;
+  }
+  return pat.children[1].op == RtlOp::kClobber && pat.children[1].children.size() == 1 &&
+         pat.children[1].children[0].IsHardReg() &&
+         !pat.children[1].children[0].IsArgPointerReg() &&
+         pat.children[1].children[0].mode == RtlMachineMode::kSi;
+}
+
+// Mirrors `config/mips/mips.md:3756-3770, 3983-3996, 4208-4222`
+// (`ashldi3_internal2`, `ashrdi3_internal2`, `lshrdi3_internal2`, `(amt & 32) != 0`),
+// `reload1.c:1650-1742` (`DImode` 2-reg spill group), `reload1.c:4758-4766,
+// 5186-5258` (`allocate_reload_reg` round-robin + reload inheritance),
+// and `reload1.c:6254-6262` (`REG_UNUSED` clobber store elision): when a block
+// has a unique 2-register `GR_REGS` `DImode` spill pair `(r_lo, r_hi)` actively
+// carrying observable single-register scratch clobbers, reconcile unobservable
+// `DI`-shift clobbers on `{r_lo, r_hi}` to the unique strict 2-register
+// round-robin parity proven by every observable anchor in the same segment,
+// flushing on calls, control transfers, branch delay slots, `DImode` touches,
+// multi-reload insns, inherited reloads, or any unmodeled touch of `{r_lo, r_hi}`.
+void ReconcileUnobservableDiShiftClobberRoundRobin(
+    const HardRegDataflowResult& df, HardRegMask pure_spill_gpr_mask,
+    HardRegMask di_spill_pair_mask, const absl::btree_set<int64_t>& caller_save_offsets,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<std::vector<HardRegMask>>& all_live_after, size_t b,
+    HardRegMask observable_clobber_mask, std::vector<Stage0BlockParsed>* bp) {
+  int r_lo = -1;
+  for (int r = 2; r <= 24; r += 2) {
+    const HardRegMask pm = (HardRegMask{1} << r) | (HardRegMask{1} << (r + 1));
+    if ((di_spill_pair_mask & pm) == pm) {
+      if (r_lo >= 0) {
+        return;
+      }
+      r_lo = r;
+    }
+  }
+  if (r_lo < 0) {
+    return;
+  }
+  const int r_hi = r_lo + 1;
+  const HardRegMask pair_mask = (HardRegMask{1} << r_lo) | (HardRegMask{1} << r_hi);
+  if (pure_spill_gpr_mask != pair_mask || (observable_clobber_mask & pair_mask) == 0 ||
+      b >= bp->size() || b >= all_esums.size() || b >= all_live_after.size()) {
+    return;
+  }
+
+  const auto& steps = (*bp)[b].steps;
+  const size_t nsteps = steps.size();
+  const std::vector<size_t> fwd_order = BuildStage0ForwardExecOrder(steps, all_esums[b]);
+  auto is_branch_delay_slot = [&](size_t idx) -> bool {
+    return steps[idx].in_slot && idx + 1 < nsteps && !steps[idx + 1].in_slot &&
+           steps[idx + 1].insn_idx == steps[idx].insn_idx && !all_esums[b][idx + 1].is_call;
+  };
+
+  // Pre-pass 1: anchor `sched2`-hoisted `SImode` spill loads
+  // `(set (reg:SI r_lo|r_hi) (mem:SI spill))` at their unique dying consumer
+  // step (`reload1.c:5580-5640`). Inherited or multi-reload consumers are left
+  // unpaired so the main pass flushes the segment.
+  std::vector<uint8_t> paired_load_step(nsteps, 0);
+  std::vector<std::vector<int>> deferred_reload_anchors(nsteps);
+  for (size_t pos = 0; pos < fwd_order.size(); ++pos) {
+    const size_t s = fwd_order[pos];
+    if (is_branch_delay_slot(s) || all_esums[b][s].is_call) {
+      continue;
+    }
+    const RtlExpr& pat = steps[s].pn->pattern;
+    if (IsAnyControlTransferPattern(pat) || !pat.IsSet() || !pat.SetDest().IsHardReg() ||
+        pat.SetDest().IsArgPointerReg() || pat.SetDest().mode != RtlMachineMode::kSi) {
+      continue;
+    }
+    const int rr = pat.SetDest().RegNo();
+    if (rr != r_lo && rr != r_hi) {
+      continue;
+    }
+    int64_t off = 0, sz = 0;
+    if (!ExtractStage0SpMem(pat.SetSrc(), &off, &sz) || caller_save_offsets.contains(off) ||
+        !ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64).has_value()) {
+      continue;
+    }
+    const HardRegMask rm = HardRegMask{1} << rr;
+    for (size_t pos_c = pos + 1; pos_c < fwd_order.size(); ++pos_c) {
+      const size_t c = fwd_order[pos_c];
+      if (is_branch_delay_slot(c) || all_esums[b][c].is_call ||
+          IsAnyControlTransferPattern(steps[c].pn->pattern)) {
+        break;
+      }
+      if ((all_esums[b][c].uses & rm) != 0) {
+        if ((all_live_after[b][c] & rm) == 0 && (all_esums[b][c].defs & pair_mask) == 0 &&
+            (all_esums[b][c].uses & pair_mask) == rm) {
+          paired_load_step[s] = 1;
+          deferred_reload_anchors[c].push_back(rr);
+        }
+        break;
+      }
+      if ((all_esums[b][c].defs & rm) != 0) {
+        break;
+      }
+    }
+  }
+
+  // Pre-pass 2: anchor `sched2`-sunk `SImode` spill stores
+  // `(set (mem:SI spill) (reg:SI r_lo|r_hi))` at their clean single-reg
+  // `SImode` output-reload producer (`reload1.c:6478-6583`).
+  std::vector<uint8_t> paired_store_step(nsteps, 0);
+  std::vector<std::vector<int>> output_reload_anchors(nsteps);
+  for (size_t pos = 0; pos < fwd_order.size(); ++pos) {
+    const size_t s = fwd_order[pos];
+    if (is_branch_delay_slot(s) || all_esums[b][s].is_call) {
+      continue;
+    }
+    const RtlExpr& pat = steps[s].pn->pattern;
+    int64_t off = 0, sz = 0;
+    if (IsAnyControlTransferPattern(pat) || !pat.IsSet() ||
+        !ExtractStage0SpMem(pat.SetDest(), &off, &sz) || caller_save_offsets.contains(off) ||
+        !ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64).has_value() ||
+        !pat.SetSrc().IsHardReg() || pat.SetSrc().IsArgPointerReg() ||
+        pat.SetSrc().mode != RtlMachineMode::kSi) {
+      continue;
+    }
+    const int rr = pat.SetSrc().RegNo();
+    if (rr != r_lo && rr != r_hi) {
+      continue;
+    }
+    const HardRegMask rm = HardRegMask{1} << rr;
+    if ((all_live_after[b][s] & rm) != 0) {
+      continue;
+    }
+    for (size_t pos_p = pos; pos_p > 0; --pos_p) {
+      const size_t p = fwd_order[pos_p - 1];
+      if (is_branch_delay_slot(p) || all_esums[b][p].is_call ||
+          IsAnyControlTransferPattern(steps[p].pn->pattern)) {
+        break;
+      }
+      if ((all_esums[b][p].uses & rm) != 0) {
+        break;
+      }
+      if ((all_esums[b][p].defs & rm) != 0) {
+        const RtlExpr* pset = ExtractStage0SingleSet(steps[p].pn->pattern);
+        int64_t p_off = 0, p_sz = 0;
+        if (!paired_load_step[p] && (all_esums[b][p].defs & pair_mask) == rm &&
+            (all_esums[b][p].uses & pair_mask) == 0 && pset != nullptr &&
+            pset->SetDest().IsHardReg() && !pset->SetDest().IsArgPointerReg() &&
+            pset->SetDest().mode == RtlMachineMode::kSi && pset->SetDest().RegNo() == rr &&
+            !ExtractStage0SpMem(pset->SetSrc(), &p_off, &p_sz)) {
+          paired_store_step[s] = 1;
+          output_reload_anchors[p].push_back(rr);
+        }
+        break;
+      }
+    }
+  }
+
+  struct RrEvent {
+    size_t step_idx = 0;
+    bool is_fixed = false;
+    int fixed_reg = -1;
+  };
+  std::vector<RrEvent> seg;
+  auto flush_segment = [&]() {
+    bool has_fixed = false;
+    bool has_unfixed = false;
+    for (const RrEvent& ev : seg) {
+      has_fixed |= ev.is_fixed;
+      has_unfixed |= !ev.is_fixed;
+    }
+    if (has_fixed && has_unfixed) {
+      int valid_parity = -1;
+      for (int p = 0; p < 2; ++p) {
+        bool ok = true;
+        for (size_t idx = 0; idx < seg.size(); ++idx) {
+          if (!seg[idx].is_fixed) continue;
+          const int want = ((static_cast<int>(idx) & 1) == p) ? r_lo : r_hi;
+          if (seg[idx].fixed_reg != want) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          valid_parity = (valid_parity < 0) ? p : -2;
+        }
+      }
+      if (valid_parity >= 0) {
+        for (size_t idx = 0; idx < seg.size(); ++idx) {
+          if (seg[idx].is_fixed) continue;
+          const int want = ((static_cast<int>(idx) & 1) == valid_parity) ? r_lo : r_hi;
+          RtlPatternAndNotes* pn = (*bp)[b].steps[seg[idx].step_idx].pn;
+          const int cur_scr = pn->pattern.children[1].children[0].RegNo();
+          if (cur_scr == want) continue;
+          const RtlExpr new_scr = MakeGccHardReg(RtlMachineMode::kSi, want);
+          pn->pattern.children[1].children[0] = new_scr;
+          for (RtlRegNote& note : pn->reg_notes) {
+            if (note.kind == RtlMachineMode::kRegUnused && note.datum.IsHardReg() &&
+                note.datum.RegNo() == cur_scr && note.datum.mode == RtlMachineMode::kSi) {
+              note.datum = new_scr;
+            }
+          }
+          (*bp)[b].dirty[(*bp)[b].steps[seg[idx].step_idx].insn_idx] = true;
+        }
+      }
+    }
+    seg.clear();
+  };
+
+  for (size_t pos = 0; pos < fwd_order.size(); ++pos) {
+    const size_t s = fwd_order[pos];
+    const RtlExpr& pat = steps[s].pn->pattern;
+    if (is_branch_delay_slot(s) || all_esums[b][s].is_call || IsAnyControlTransferPattern(pat)) {
+      flush_segment();
+      continue;
+    }
+    const size_t total_anchors =
+        deferred_reload_anchors[s].size() + output_reload_anchors[s].size();
+    if (total_anchors > 1) {
+      flush_segment();
+      continue;
+    }
+    if (paired_load_step[s] || paired_store_step[s]) {
+      if (total_anchors > 0) {
+        flush_segment();
+      }
+      continue;
+    }
+    if (deferred_reload_anchors[s].size() == 1) {
+      seg.push_back(
+          RrEvent{.step_idx = s, .is_fixed = true, .fixed_reg = deferred_reload_anchors[s][0]});
+      continue;
+    }
+    if (output_reload_anchors[s].size() == 1) {
+      seg.push_back(
+          RrEvent{.step_idx = s, .is_fixed = true, .fixed_reg = output_reload_anchors[s][0]});
+      continue;
+    }
+    if (IsStage0UnobservableDiShiftClobber(pat)) {
+      const RtlExpr& dst = pat.children[0].SetDest();
+      const RtlExpr& src = pat.children[0].SetSrc().children[0];
+      const HardRegMask op_mask =
+          HardRegBitMask(dst.RegNo(), RtlMachineMode::kDi, df.gp64, df.fp64) |
+          HardRegBitMask(src.RegNo(), RtlMachineMode::kDi, df.gp64, df.fp64);
+      if ((op_mask & pair_mask) != 0) {
+        flush_segment();
+        continue;
+      }
+      const int scr = pat.children[1].children[0].RegNo();
+      if (scr != r_lo && scr != r_hi) {
+        continue;
+      }
+      const HardRegMask base_forbidden = all_live_after[b][s] | op_mask;
+      const bool lo_ok = (base_forbidden & (HardRegMask{1} << r_lo)) == 0;
+      const bool hi_ok = (base_forbidden & (HardRegMask{1} << r_hi)) == 0;
+      if (lo_ok && hi_ok) {
+        seg.push_back(RrEvent{.step_idx = s, .is_fixed = false, .fixed_reg = -1});
+      } else if (lo_ok != hi_ok) {
+        seg.push_back(RrEvent{.step_idx = s, .is_fixed = true, .fixed_reg = lo_ok ? r_lo : r_hi});
+      } else {
+        flush_segment();
+      }
+      continue;
+    }
+    if (pat.op == RtlOp::kParallel) {
+      const HardRegMask touched = (all_esums[b][s].defs | all_esums[b][s].uses) & pair_mask;
+      if (touched == 0) {
+        continue;
+      }
+      int obs_r = -1;
+      int clobber_hits = 0;
+      for (const RtlExpr& elem : pat.children) {
+        if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+            elem.children[0].IsHardReg() && !elem.children[0].IsArgPointerReg() &&
+            elem.children[0].mode == RtlMachineMode::kSi) {
+          const int cr = elem.children[0].RegNo();
+          if (cr == r_lo || cr == r_hi) {
+            obs_r = cr;
+            ++clobber_hits;
+          }
+        }
+      }
+      if (clobber_hits == 1 && (all_esums[b][s].uses & pair_mask) == 0 &&
+          (all_esums[b][s].defs & pair_mask) == (HardRegMask{1} << obs_r)) {
+        seg.push_back(RrEvent{.step_idx = s, .is_fixed = true, .fixed_reg = obs_r});
+      } else {
+        // Any `PARALLEL` `DImode` touch (e.g. writing `(reg:DI r_lo)`) or
+        // multi-operand use/def of `{r_lo, r_hi}` resets round-robin tracking.
+        flush_segment();
+      }
+      continue;
+    }
+    // Flush on any remaining unmodeled touch (def or use) of `r_lo` or `r_hi`:
+    // `DImode` moves/arith, `REG_EQUIV (MEM)`, constant/address/subword reloads,
+    // or unpaired/inherited spill reloads (`reload1.c:4758-4766, 5186-5258`).
+    if (((all_esums[b][s].defs | all_esums[b][s].uses) & pair_mask) != 0) {
+      flush_segment();
+    }
+  }
+  flush_segment();
+}
+
+// Mirrors `config/mips/mips.md:3756-3770, 3983-3996, 4208-4222`
+// (`ashldi3_internal2`, `ashrdi3_internal2`, `lshrdi3_internal2`, `(amt & 32) != 0`),
+// `local-alloc.c:1032-1047, 1300-1410` (`find_free_reg`), and
+// `reload1.c:3445-3508` (`spill_hard_reg`): operand 3 `(clobber (reg:SI %3))` is
+// unprinted in assembly, so early Stage 0 folding (`mips_idiom_folding.cc`) may pick
+// a post-reload dead GPR that is in fact a pure reload spill register whose live
+// pre-reload occupant was evicted onto a stack slot. Re-pick such clobbers onto the
+// first free non-spill GPR in MIPS ascending `local_alloc` order (`2..15`,
+// saved `16..23`, `24..25`).
+void RepickUnobservableDiShiftClobbersOffSpillRegs(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& df, bool runs_sched2,
+    const absl::btree_set<size_t>& prologue_save_steps,
+    const absl::btree_set<int64_t>& caller_save_offsets,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const std::vector<std::vector<HardRegElemSummary>>& all_esums,
+    const std::vector<std::vector<HardRegMask>>& all_live_after,
+    std::vector<Stage0BlockParsed>* bp) {
+  if (df.gp64 || bp == nullptr || bp->empty()) {
+    return;
+  }
+  HardRegMask saved_callee_gpr_mask = 0;
+  absl::btree_set<int64_t> prologue_save_offsets;
+  for (size_t s : prologue_save_steps) {
+    if (s >= (*bp)[0].steps.size()) continue;
+    const RtlExpr& pat = (*bp)[0].steps[s].pn->pattern;
+    if (!pat.IsSet() || !pat.SetSrc().IsHardReg() || pat.SetSrc().IsArgPointerReg()) continue;
+    int64_t off = 0, sz = 0;
+    if (ExtractStage0SpMem(pat.SetDest(), &off, &sz)) {
+      prologue_save_offsets.insert(off);
+    }
+    const int r = pat.SetSrc().RegNo();
+    if (r >= 16 && r <= 23) {
+      saved_callee_gpr_mask |= (HardRegMask{1} << r);
+    }
+  }
+  HardRegMask pure_spill_gpr_mask = 0;
+  HardRegMask di_spill_pair_mask = 0;
+  const HardRegMask entry_arg_mask = df.live_in.empty() ? HardRegMask{0} : df.live_in[0];
+  if (!proven_spill_offsets.empty()) {
+    for (size_t b = 0; b < bp->size(); ++b) {
+      for (size_t s = 0; s < (*bp)[b].steps.size(); ++s) {
+        if (b == 0 && prologue_save_steps.contains(s)) continue;
+        const RtlPatternAndNotes& pn = *(*bp)[b].steps[s].pn;
+        int64_t off = 0, sz = 0;
+        if (pn.pattern.IsSet() && ExtractStage0SpMem(pn.pattern.SetDest(), &off, &sz) &&
+            !caller_save_offsets.contains(off) &&
+            ResolveProvenBigEndianSpillOffset(off, sz, proven_spill_offsets, df.gp64).has_value() &&
+            pn.pattern.SetSrc().IsHardReg() && !pn.pattern.SetSrc().IsArgPointerReg()) {
+          const int r = pn.pattern.SetSrc().RegNo();
+          if (!((r >= 2 && r <= 25) || (r == 30 && !cfg.sideband.frame_pointer_needed))) continue;
+          const HardRegMask r_mask = HardRegBitMask(r, pn.pattern.SetSrc().mode, df.gp64, df.fp64);
+          if ((entry_arg_mask & r_mask) != 0) continue;
+          bool store_kills_r = false;
+          for (const RtlRegNote& note : pn.reg_notes) {
+            if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
+                !note.datum.IsArgPointerReg() &&
+                (HardRegBitMask(note.datum.RegNo(), note.datum.mode, df.gp64, df.fp64) & r_mask) !=
+                    0) {
+              store_kills_r = true;
+              break;
+            }
+          }
+          if (!store_kills_r) {
+            pure_spill_gpr_mask |= r_mask;
+            if (pn.pattern.SetSrc().mode == RtlMachineMode::kDi && (r & 1) == 0) {
+              di_spill_pair_mask |= r_mask;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (size_t b = 0; b < bp->size(); ++b) {
+    // Mirrors `reload1.c:3463-3508` (`spill_hard_reg`) ->
+    // `global.c:1203-1227` (`retry_global_alloc`) ->
+    // `reload.c:3466-3480` (`RELOAD_FOR_OUTPUT`) ->
+    // `reload1.c:4706-4870` (`allocate_reload_reg`) ->
+    // `reload1.c:6254-6262` (`REG_UNUSED` store elision): if a spill GPR (or
+    // either half of a `DImode` spill pair) appears as an *observable*
+    // `(clobber (reg:SI r))` in block `b`, `reload` actively allocated scratch
+    // clobbers onto that spill register/pair in `b`, so unobservable `DI` shift
+    // clobbers in `b` must NOT be moved off it.
+    HardRegMask observable_clobber_mask = 0;
+    for (size_t s = 0; s < (*bp)[b].steps.size(); ++s) {
+      const RtlExpr& pat = (*bp)[b].steps[s].pn->pattern;
+      if (pat.op != RtlOp::kParallel || IsStage0UnobservableDiShiftClobber(pat)) {
+        continue;
+      }
+      for (const RtlExpr& elem : pat.children) {
+        if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+            elem.children[0].IsHardReg() && !elem.children[0].IsArgPointerReg() &&
+            elem.children[0].mode == RtlMachineMode::kSi) {
+          const int cr = elem.children[0].RegNo();
+          if ((cr >= 2 && cr <= 25) || (cr == 30 && !cfg.sideband.frame_pointer_needed)) {
+            observable_clobber_mask |= (HardRegMask{1} << cr);
+            if ((di_spill_pair_mask & (HardRegMask{1} << cr)) != 0) {
+              observable_clobber_mask |= (HardRegMask{1} << (cr ^ 1));
+            }
+          }
+        }
+      }
+    }
+    const HardRegMask block_pure_spill_mask = pure_spill_gpr_mask & ~observable_clobber_mask;
+    const std::vector<size_t> fwd_order =
+        (runs_sched2 && b < all_esums.size())
+            ? BuildStage0ForwardExecOrder((*bp)[b].steps, all_esums[b])
+            : std::vector<size_t>{};
+    std::vector<size_t> step_fwd_pos((*bp)[b].steps.size(), (*bp)[b].steps.size());
+    for (size_t pos = 0; pos < fwd_order.size(); ++pos) {
+      step_fwd_pos[fwd_order[pos]] = pos;
+    }
+
+    struct StepMemBarrierInfo {
+      bool has_mem_read = false;
+      bool has_mem_write = false;
+      bool has_volatile_or_asm = false;
+      bool read_is_sp = false;
+      int64_t read_sp_off = 0;
+      int64_t read_sp_sz = 0;
+      bool write_is_sp = false;
+      int64_t write_sp_off = 0;
+      int64_t write_sp_sz = 0;
+    };
+    auto analyze_mem_barrier = [](const RtlExpr& pat) -> StepMemBarrierInfo {
+      StepMemBarrierInfo info;
+      pat.Visit([&](const RtlExpr& e) {
+        if (e.op == RtlOp::kAsmOperands || e.op == RtlOp::kAsmInput ||
+            e.op == RtlOp::kUnspecVolatile) {
+          info.has_volatile_or_asm = true;
+        }
+        if (e.op == RtlOp::kMem && e.flags.volatil) {
+          info.has_volatile_or_asm = true;
+        }
+      });
+      auto inspect_elem = [&](const RtlExpr& elem) {
+        if (elem.op == RtlOp::kSet && elem.children.size() == 2) {
+          if (elem.children[0].op == RtlOp::kMem) {
+            info.has_mem_write = true;
+            int64_t off = 0, sz = 0;
+            if (!elem.children[0].flags.volatil &&
+                ExtractStage0SpMem(elem.children[0], &off, &sz)) {
+              info.write_is_sp = true;
+              info.write_sp_off = off;
+              info.write_sp_sz = sz;
+            }
+          }
+          elem.children[1].Visit([&](const RtlExpr& e) {
+            if (e.op == RtlOp::kMem) {
+              if (!info.has_mem_read) {
+                int64_t off = 0, sz = 0;
+                if (!e.flags.volatil && ExtractStage0SpMem(e, &off, &sz)) {
+                  info.read_is_sp = true;
+                  info.read_sp_off = off;
+                  info.read_sp_sz = sz;
+                }
+              } else {
+                info.read_is_sp = false;
+              }
+              info.has_mem_read = true;
+            }
+          });
+        } else if (elem.op == RtlOp::kClobber && !elem.children.empty() &&
+                   elem.children[0].op == RtlOp::kMem) {
+          info.has_mem_write = true;
+          info.write_is_sp = false;
+        }
+      };
+      if (pat.op == RtlOp::kParallel) {
+        for (const RtlExpr& ch : pat.children) inspect_elem(ch);
+      } else {
+        inspect_elem(pat);
+      }
+      return info;
+    };
+    auto mem_read_may_alias_barrier = [](const StepMemBarrierInfo& read_info,
+                                         const StepMemBarrierInfo& barrier) -> bool {
+      if (barrier.has_volatile_or_asm) return true;
+      if (!barrier.has_mem_write) return false;
+      if (!read_info.read_is_sp || !barrier.write_is_sp) return true;
+      return read_info.read_sp_off < barrier.write_sp_off + barrier.write_sp_sz &&
+             barrier.write_sp_off < read_info.read_sp_off + read_info.read_sp_sz;
+    };
+
+    for (size_t s = 0; s < (*bp)[b].steps.size(); ++s) {
+      RtlPatternAndNotes* pn = (*bp)[b].steps[s].pn;
+      RtlExpr& pat = pn->pattern;
+      if (!IsStage0UnobservableDiShiftClobber(pat)) {
+        continue;
+      }
+      const RtlExpr& dst = pat.children[0].SetDest();
+      const RtlExpr& src = pat.children[0].SetSrc();
+      const int scr = pat.children[1].children[0].RegNo();
+      const HardRegMask scr_m = HardRegMask{1} << scr;
+      const bool on_pure_spill = (block_pure_spill_mask & scr_m) != 0;
+
+      // Mirrors `local-alloc.c:1400, 2119-2129, 2158-2182` + `sched.c:2385-2429`:
+      // when `-fschedule-insns2` ran and `dst` dies at a consumer `k` carrying
+      // a higher non-spill observable `(clobber (reg:SI obs_c))` with
+      // `obs_c > scr`, any GPR `r < obs_c` that is free across `[s .. k]` in
+      // post-`sched2` order yet independently defined after `k` (independent of
+      // BOTH `s`, `[s+1..k-1]`, and `k`, hoistable above `s` with no intervening
+      // memory barrier or earlier consumer of `r`, and live-out or used past `k`)
+      // must have been live across `[s .. k]` at pre-`sched2` allocation.
+      HardRegMask sunk_defs_mask = 0;
+      bool on_sunk_def = false;
+      if (runs_sched2 && b < all_esums.size() && s < all_esums[b].size() &&
+          step_fwd_pos[s] < fwd_order.size()) {
+        const HardRegMask dst_m =
+            HardRegBitMask(dst.RegNo(), RtlMachineMode::kDi, df.gp64, df.fp64);
+        HardRegMask between_touched = 0;
+        HardRegMask between_defs = 0;
+        std::vector<StepMemBarrierInfo> sk_mem_barriers;
+        if (const StepMemBarrierInfo s_mem = analyze_mem_barrier(pat);
+            s_mem.has_mem_write || s_mem.has_volatile_or_asm) {
+          sk_mem_barriers.push_back(s_mem);
+        }
+        for (size_t pos_k = step_fwd_pos[s] + 1; pos_k < fwd_order.size(); ++pos_k) {
+          const size_t k = fwd_order[pos_k];
+          if (all_esums[b][k].is_call ||
+              IsAnyControlTransferPattern((*bp)[b].steps[k].pn->pattern)) {
+            break;
+          }
+          if ((all_esums[b][k].uses & dst_m) != 0) {
+            const RtlExpr& kpat = (*bp)[b].steps[k].pn->pattern;
+            if (kpat.op == RtlOp::kParallel && !IsStage0UnobservableDiShiftClobber(kpat) &&
+                (all_live_after[b][k] & dst_m) == 0) {
+              int obs_c = -1;
+              for (const RtlExpr& elem : kpat.children) {
+                if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+                    elem.children[0].IsHardReg() && !elem.children[0].IsArgPointerReg() &&
+                    elem.children[0].mode == RtlMachineMode::kSi) {
+                  const int cr = elem.children[0].RegNo();
+                  // A reload spill reg `obs_c > scr` (`reload1.c:4758-4766`)
+                  // proves nothing about `scr` being busy during `local_alloc`.
+                  if (cr > scr && cr <= 25 && (pure_spill_gpr_mask & (HardRegMask{1} << cr)) == 0) {
+                    obs_c = std::max(obs_c, cr);
+                  }
+                }
+              }
+              if (obs_c > scr) {
+                if (const StepMemBarrierInfo k_mem = analyze_mem_barrier(kpat);
+                    k_mem.has_mem_write || k_mem.has_volatile_or_asm) {
+                  sk_mem_barriers.push_back(k_mem);
+                }
+                const HardRegMask k_busy =
+                    all_live_after[b][k] | all_esums[b][k].uses | all_esums[b][k].defs;
+                const HardRegMask busy_s_to_k = all_live_after[b][s] | all_esums[b][s].uses |
+                                                (all_esums[b][s].defs & ~scr_m) | between_touched |
+                                                k_busy;
+                HardRegMask k_clobber_mask = 0;
+                for (const RtlExpr& elem : kpat.children) {
+                  if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+                      elem.children[0].IsHardReg() && !elem.children[0].IsArgPointerReg()) {
+                    k_clobber_mask |= HardRegBitMask(elem.children[0].RegNo(),
+                                                     elem.children[0].mode, df.gp64, df.fp64);
+                  }
+                }
+                for (const RtlRegNote& note : (*bp)[b].steps[k].pn->reg_notes) {
+                  if (note.kind == RtlMachineMode::kRegUnused && note.datum.IsHardReg() &&
+                      !note.datum.IsArgPointerReg()) {
+                    k_clobber_mask |=
+                        HardRegBitMask(note.datum.RegNo(), note.datum.mode, df.gp64, df.fp64);
+                  }
+                }
+                // Track transitive RAW dependence on `s`, every insn strictly
+                // between `s` and `k`, `k`'s non-clobber outputs, and any
+                // non-hoistable post-`k` insn so defs that originally lived
+                // strictly between `s` and `k` are never misattributed above `s`.
+                HardRegMask blocked_regs = (all_esums[b][s].defs & ~scr_m) | between_defs |
+                                           (all_esums[b][k].defs & ~k_clobber_mask);
+                // `sched.c:1681-1708` (`sched_analyze_1`): a post-`k` insn `j`
+                // writing `R` only gains `REG_DEP_ANTI`/`REG_DEP_OUTPUT` on
+                // earlier insns in `reg_last_uses[R]`/`reg_last_sets[R]`, i.e.
+                // on explicit touches of `R` in `[s .. k]` or in an earlier
+                // non-hoistable post-`k` insn. Mere liveness of `R` across
+                // `[s .. k]` caused solely by `j`'s own read (`R = R op x`) is
+                // no such dependence.
+                const HardRegMask touched_s_to_k =
+                    all_esums[b][s].uses | (all_esums[b][s].defs & ~scr_m) | between_touched |
+                    all_esums[b][k].uses | all_esums[b][k].defs;
+                HardRegMask blocked_after_k_touched = 0;
+                HardRegMask after_k_touched = 0;
+                HardRegMask later_defs_after_k = 0;
+                for (size_t pos_j = pos_k + 1; pos_j < fwd_order.size(); ++pos_j) {
+                  const size_t j = fwd_order[pos_j];
+                  const RtlExpr& jpat = (*bp)[b].steps[j].pn->pattern;
+                  if (all_esums[b][j].is_call || IsAnyControlTransferPattern(jpat)) {
+                    break;
+                  }
+                  const StepMemBarrierInfo j_mem = analyze_mem_barrier(jpat);
+                  bool mem_blocked = j_mem.has_mem_write || j_mem.has_volatile_or_asm;
+                  if (!mem_blocked && j_mem.has_mem_read) {
+                    for (const StepMemBarrierInfo& bar : sk_mem_barriers) {
+                      if (mem_read_may_alias_barrier(j_mem, bar)) {
+                        mem_blocked = true;
+                        break;
+                      }
+                    }
+                  }
+                  bool is_callee_restore = false;
+                  if (const RtlExpr* j_set = ExtractStage0SingleSet(jpat);
+                      j_set != nullptr && j_set->SetDest().IsHardReg() &&
+                      !j_set->SetDest().IsArgPointerReg()) {
+                    const int jr = j_set->SetDest().RegNo();
+                    const bool is_callee_saved_reg =
+                        (jr >= 16 && jr <= 23) || jr == 30 || jr == 31 || (jr >= 52 && jr <= 63);
+                    int64_t roff = 0, rsz = 0;
+                    if (is_callee_saved_reg && ExtractStage0SpMem(j_set->SetSrc(), &roff, &rsz) &&
+                        prologue_save_offsets.contains(roff)) {
+                      is_callee_restore = true;
+                    }
+                  }
+                  const bool dep_blocked =
+                      (all_esums[b][j].uses & blocked_regs) != 0 ||
+                      ((touched_s_to_k | blocked_after_k_touched) & all_esums[b][j].defs) != 0;
+                  if (dep_blocked || mem_blocked || is_callee_restore) {
+                    blocked_regs |= all_esums[b][j].defs;
+                    blocked_after_k_touched |= all_esums[b][j].uses | all_esums[b][j].defs;
+                    if (j_mem.has_mem_write || j_mem.has_volatile_or_asm) {
+                      sk_mem_barriers.push_back(j_mem);
+                    }
+                    after_k_touched |= all_esums[b][j].uses | all_esums[b][j].defs;
+                    continue;
+                  }
+                  blocked_regs &= ~all_esums[b][j].defs;
+                  // Only count defs of `r` that have no earlier post-`k` touch
+                  // and remain live past `j` (live-out or used later).
+                  later_defs_after_k |=
+                      all_esums[b][j].defs & ~after_k_touched & all_live_after[b][j];
+                  after_k_touched |= all_esums[b][j].uses | all_esums[b][j].defs;
+                }
+                for (int r = 2; r < obs_c; ++r) {
+                  const HardRegMask rm = HardRegMask{1} << r;
+                  if ((busy_s_to_k & rm) == 0 && (later_defs_after_k & rm) != 0) {
+                    sunk_defs_mask |= rm;
+                  }
+                }
+                if ((sunk_defs_mask & scr_m) != 0) {
+                  on_sunk_def = true;
+                }
+              }
+            }
+            break;
+          }
+          if ((all_esums[b][k].defs & dst_m) != 0) break;
+          between_touched |= all_esums[b][k].uses | all_esums[b][k].defs;
+          between_defs |= all_esums[b][k].defs;
+          if (const StepMemBarrierInfo m_mem = analyze_mem_barrier((*bp)[b].steps[k].pn->pattern);
+              m_mem.has_mem_write || m_mem.has_volatile_or_asm) {
+            sk_mem_barriers.push_back(m_mem);
+          }
+        }
+      }
+      if (!on_pure_spill && !on_sunk_def) continue;
+
+      HardRegMask forbidden = all_live_after[b][s] | block_pure_spill_mask |
+                              (on_sunk_def ? sunk_defs_mask : HardRegMask{0});
+      forbidden |= HardRegBitMask(dst.RegNo(), RtlMachineMode::kDi, df.gp64, df.fp64);
+      forbidden |= HardRegBitMask(src.children[0].RegNo(), RtlMachineMode::kDi, df.gp64, df.fp64);
+
+      // Mirrors `local-alloc.c:1400, 2119-2129, 2158-2182`: scan candidate
+      // scratch GPRs in MIPS ascending `local_alloc` order (`2..15`, saved
+      // `16..23`, `24..25`), excluding `$30` (`FRAME_POINTER_REGNUM`).
+      int cand = -1;
+      for (int r = 2; r <= 25; ++r) {
+        if (r >= 16 && r <= 23 && (saved_callee_gpr_mask & (HardRegMask{1} << r)) == 0) {
+          continue;
+        }
+        if ((forbidden & (HardRegMask{1} << r)) == 0) {
+          cand = r;
+          break;
+        }
+      }
+      if (cand >= 2 && cand != scr) {
+        const RtlExpr new_scr = MakeGccHardReg(RtlMachineMode::kSi, cand);
+        pat.children[1].children[0] = new_scr;
+        for (RtlRegNote& note : pn->reg_notes) {
+          if (note.kind == RtlMachineMode::kRegUnused && note.datum.IsHardReg() &&
+              note.datum.RegNo() == scr && note.datum.mode == RtlMachineMode::kSi) {
+            note.datum = new_scr;
+          }
+        }
+        (*bp)[b].dirty[(*bp)[b].steps[s].insn_idx] = true;
+      }
+    }
+    ReconcileUnobservableDiShiftClobberRoundRobin(
+        df, pure_spill_gpr_mask, di_spill_pair_mask, caller_save_offsets, proven_spill_offsets,
+        all_esums, all_live_after, b, observable_clobber_mask, bp);
+  }
+}
+
 }  // namespace stage0_internal
 
 bool HasStage0DeletedSharedReturnMoveWitness(const RtlControlFlowGraph& cfg,
@@ -3209,6 +5424,202 @@ bool HasStage0DeletedSharedReturnMoveWitness(const RtlControlFlowGraph& cfg,
     }
   }
   return post_reload_noop_model::RequiresSharedReturnNoopMove(probe, profile, ret_hr, ret_mode);
+}
+
+struct PreBirthLocalWebResult {
+  bool ok = false;
+  bool has_prior_local_web = false;
+  size_t first_r_touch_k = 0;
+};
+
+// Classifies touches of `r` (`r_mask`) in `sums[0..i-1]` prior to candidate
+// birth `i` in block `b`. For non-escaping webs, `r` must be completely
+// untouched before `i` and not read at `i`. For escaping webs, also allows any
+// call-free, block-local pre-birth web of `r` with matching register mode/width
+// that does not escape before `i` and is completely overwritten or read-modify-
+// written at `i` (`combine.c:10831-10846`, `global.c:660-775`, `final.c:1548-1550`).
+PreBirthLocalWebResult ClassifyPreBirthLocalWebInBlock(const std::vector<HardRegInsnSummary>& sums,
+                                                       size_t i, int r, RtlMachineMode r_mode,
+                                                       HardRegMask r_mask, bool escapes_b) {
+  PreBirthLocalWebResult res;
+  res.first_r_touch_k = i;
+  auto insn_uses_defs = [](const HardRegInsnSummary& s, HardRegMask* u, HardRegMask* d) {
+    *u = s.is_sequence ? (s.head.uses | s.slot.uses) : s.single.uses;
+    *d = s.is_sequence ? (s.head.defs | s.slot.defs) : s.single.defs;
+  };
+  auto insn_is_call = [](const HardRegInsnSummary& s) {
+    return (s.is_sequence && s.is_call_seq) || (!s.is_sequence && s.single.is_call);
+  };
+
+  bool saw_prior_web = false;
+  for (size_t k = 0; k < i; ++k) {
+    if (!sums[k].valid) continue;
+    HardRegMask ku = 0, kd = 0;
+    insn_uses_defs(sums[k], &ku, &kd);
+    const HardRegMask k_explicit =
+        insn_is_call(sums[k]) ? (ku | (sums[k].is_sequence ? sums[k].slot.defs : HardRegMask{0}))
+                              : (ku | kd);
+    if ((k_explicit & r_mask) == 0) {
+      if (saw_prior_web && insn_is_call(sums[k])) return res;
+      continue;
+    }
+    if (!escapes_b) return res;
+    if (res.first_r_touch_k == i) res.first_r_touch_k = k;
+    if (sums[k].is_sequence || insn_is_call(sums[k])) return res;
+    const RtlExpr& kpat = sums[k].top_pn.pattern;
+    if (!saw_prior_web) {
+      if ((ku & r_mask) != 0 || (kd & r_mask) != r_mask || !kpat.IsSet() ||
+          !kpat.SetDest().IsReg() || kpat.SetDest().RegNo() != r || kpat.SetDest().mode != r_mode) {
+        return res;
+      }
+      saw_prior_web = true;
+    } else if ((kd & r_mask) != 0) {
+      if ((kd & r_mask) != r_mask || !kpat.IsSet() || !kpat.SetDest().IsReg() ||
+          kpat.SetDest().RegNo() != r || kpat.SetDest().mode != r_mode) {
+        return res;
+      }
+    }
+  }
+
+  const HardRegInsnSummary& isum = sums[i];
+  if (!saw_prior_web) {
+    if ((isum.single.uses & r_mask) != 0) return res;
+    res.ok = true;
+    return res;
+  }
+  const HardRegMask i_r_uses = isum.single.uses & r_mask;
+  if ((isum.single.defs & r_mask) != r_mask ||
+      (i_r_uses != 0 && (i_r_uses != r_mask || isum.top_pn.pattern.SetSrc().IsConstInt()))) {
+    return res;
+  }
+  res.ok = true;
+  res.has_prior_local_web = true;
+  return res;
+}
+
+// Mirrors `sched.c:1669-1679, 1800-2268` (`sched_analyze_1`, `sched_analyze_2`,
+// `sched_analyze_insn`, `sched_analyze`): under `sched2`, returns hard
+// registers touched by insns `k < i` that have no transitive RAW/WAR/WAW/MEM
+// dependence or full scheduling barrier (`UNSPEC_VOLATILE`, standalone
+// `ASM_INPUT`, volatile `ASM_OPERANDS`, `TRAP_IF`, `MEM/v`, `CALL_INSN`,
+// `SEQUENCE`, control transfer, or `NOTE_INSN_LOOP_{BEG,END}`) forcing them to
+// precede `i`, and thus could have overlapped `i` (`w_busy`) in `global_alloc`
+// before `sched2` hoisted `k` ahead of `i`.
+HardRegMask ComputeSched2HoistedBeforeBirthMask(const std::vector<HardRegInsnSummary>& sums,
+                                                size_t i) {
+  auto is_loop_barrier_note = [](const RtlExpr& pat) -> bool {
+    if (pat.op != RtlOp::kNote) return false;
+    std::optional<RtlLoopNoteKind> nk;
+    if (!pat.str_val.empty()) {
+      nk = ParseRtlLoopNoteKind(pat.str_val);
+    }
+    for (const auto& item : pat.generic_items) {
+      if (nk.has_value()) break;
+      nk = ParseRtlLoopNoteKind(item.text);
+    }
+    return nk.has_value() && (*nk == RtlLoopNoteKind::kLoopBeg || *nk == RtlLoopNoteKind::kLoopEnd);
+  };
+  auto analyze_mem_and_barrier = [](const HardRegInsnSummary& s, bool* reads_mem, bool* writes_mem,
+                                    bool* is_barrier) {
+    *reads_mem = false;
+    *writes_mem = false;
+    *is_barrier = !s.valid || s.is_sequence || s.single.is_call ||
+                  IsAnyControlTransferPattern(s.top_pn.pattern);
+    if (*is_barrier) return;
+    // Mirrors `sched.c:1669-1679, 2026-2035`: unwrap `STRICT_LOW_PART` /
+    // `SUBREG` / `ZERO_EXTRACT` / `SIGN_EXTRACT` on `SET`/`CLOBBER` targets.
+    auto walk_dest = [&](const auto& self_walk, const RtlExpr& raw_dest) -> void {
+      const RtlExpr* dest = &raw_dest;
+      while ((dest->op == RtlOp::kStrictLowPart || dest->op == RtlOp::kSubreg ||
+              dest->op == RtlOp::kZeroExtract || dest->op == RtlOp::kSignExtract) &&
+             !dest->children.empty()) {
+        if (dest->op == RtlOp::kZeroExtract || dest->op == RtlOp::kSignExtract) {
+          for (size_t ci = 1; ci < dest->children.size(); ++ci) {
+            self_walk(self_walk, dest->children[ci]);
+          }
+        }
+        dest = &dest->children[0];
+      }
+      if (dest->IsMem()) {
+        if (dest->flags.volatil) *is_barrier = true;
+        *writes_mem = true;
+        for (const RtlExpr& ch : dest->children) self_walk(self_walk, ch);
+      }
+    };
+    auto walk = [&](const auto& self, const RtlExpr& e) -> void {
+      if (e.op == RtlOp::kCall || e.op == RtlOp::kCallInsn || e.op == RtlOp::kUnspecVolatile ||
+          e.op == RtlOp::kAsmInput || (e.op == RtlOp::kUnknown && e.raw_op == "trap_if")) {
+        *is_barrier = true;
+        return;
+      }
+      if (e.op == RtlOp::kAsmOperands) {
+        if (e.flags.volatil) {
+          *is_barrier = true;
+          return;
+        }
+        // Mirrors `sched.c:1978-1983`: traverse only input operands, skipping
+        // nested `ASM_INPUT` constraint vectors.
+        for (const RtlExpr& ch : e.children) {
+          if (ch.op != RtlOp::kAsmInput) self(self, ch);
+        }
+        return;
+      }
+      if (e.IsSet() && e.children.size() >= 2) {
+        walk_dest(self, e.SetDest());
+        self(self, e.SetSrc());
+        return;
+      }
+      if (e.op == RtlOp::kClobber) {
+        if (!e.children.empty()) walk_dest(self, e.children[0]);
+        return;
+      }
+      if (e.IsMem()) {
+        if (e.flags.volatil) *is_barrier = true;
+        *reads_mem = true;
+      }
+      for (const RtlExpr& ch : e.children) self(self, ch);
+    };
+    walk(walk, s.top_pn.pattern);
+  };
+
+  HardRegMask req_uses = sums[i].single.uses;
+  HardRegMask req_defs = sums[i].single.defs;
+  bool req_reads_mem = false;
+  bool req_writes_mem = false;
+  bool i_barrier = false;
+  analyze_mem_and_barrier(sums[i], &req_reads_mem, &req_writes_mem, &i_barrier);
+  if (i_barrier) return 0;
+
+  HardRegMask hoisted_mask = 0;
+  for (size_t rev = i; rev > 0; --rev) {
+    const size_t u = rev - 1;
+    if (!sums[u].valid) break;
+    if (!sums[u].is_sequence && sums[u].top_pn.pattern.op == RtlOp::kNote) {
+      if (is_loop_barrier_note(sums[u].top_pn.pattern)) break;
+      continue;
+    }
+    const HardRegMask uu =
+        sums[u].is_sequence ? (sums[u].head.uses | sums[u].slot.uses) : sums[u].single.uses;
+    const HardRegMask ud =
+        sums[u].is_sequence ? (sums[u].head.defs | sums[u].slot.defs) : sums[u].single.defs;
+    bool u_reads_mem = false;
+    bool u_writes_mem = false;
+    bool u_barrier = false;
+    analyze_mem_and_barrier(sums[u], &u_reads_mem, &u_writes_mem, &u_barrier);
+    if (u_barrier) break;
+    const bool must_precede =
+        (ud & req_uses) != 0 || (uu & req_defs) != 0 || (ud & req_defs) != 0 ||
+        (u_writes_mem && (req_reads_mem || req_writes_mem)) || (u_reads_mem && req_writes_mem);
+    if (must_precede) {
+      req_uses |= uu;
+      req_defs |= ud;
+      req_reads_mem = req_reads_mem || u_reads_mem;
+      req_writes_mem = req_writes_mem || u_writes_mem;
+    } else {
+      hoisted_mask |= uu | ud;
+    }
+  }
+  return hoisted_mask;
 }
 
 bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardRegDataflowResult& df,
@@ -3365,7 +5776,7 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
       const bool is_gpr = gr_regs.TestBit(r);
       const bool is_fpr = fp_regs.TestBit(r);
       const bool is_call_used = call_used_regs.TestBit(r);
-      if ((!is_gpr && !is_fpr) || (is_loop_hdr && !is_call_used)) continue;
+      if (!is_gpr && !is_fpr) continue;
       const std::vector<int>& caller_order = is_gpr ? caller_gpr_order : caller_fpr_order;
       const std::vector<int>& all_order = is_gpr ? all_gpr_alloc_order : all_fpr_alloc_order;
       auto caller_it = std::find(caller_order.begin(), caller_order.end(), r);
@@ -3377,35 +5788,38 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
       const int r_span = std::max(1, MipsHardRegNregs(r, r_mode, df.gp64, df.fp64));
       RegMask r_mask = 0;
       for (int w = 0; w < r_span; ++w) r_mask |= (RegMask{1} << (r + w));
-      if ((df.live_in[b] & r_mask) != 0 || (isum.single.uses & r_mask) != 0) {
+      if ((df.live_in[b] & r_mask) != 0) {
         continue;
       }
       const bool escapes_b = (df.live_out[b] & r_mask) != 0;
-      if (is_loop_hdr && escapes_b) continue;
-      if (is_labeled_non_loop &&
-          (!escapes_b || (df.live_out[b] & r_mask) != r_mask || (df.live_at_exit & r_mask) != 0 ||
-           isum.top_pn.pattern.SetSrc().IsReg() ||
-           isum.top_pn.pattern.SetSrc().op == RtlOp::kMem)) {
-        continue;
-      }
-      bool used_before_i = false;
-      RegMask pre_def_in_b_touched = 0;
-      for (size_t k = 0; k < i; ++k) {
-        if (!sums[k].valid) continue;
-        RegMask ku = 0, kd = 0;
-        insn_uses_defs(sums[k], &ku, &kd);
-        pre_def_in_b_touched |= ku | kd;
-        const RegMask k_explicit =
-            insn_is_call(sums[k]) ? (ku | (sums[k].is_sequence ? sums[k].slot.defs : RegMask{0}))
-                                  : (ku | kd);
-        if ((k_explicit & r_mask) != 0) {
-          used_before_i = true;
-          break;
+      if (!escapes_b) {
+        if (!is_loop_hdr || !is_call_used) continue;
+      } else {
+        if ((df.live_out[b] & r_mask) != r_mask || (df.live_at_exit & r_mask) != 0 ||
+            isum.top_pn.pattern.SetSrc().IsReg() ||
+            isum.top_pn.pattern.SetSrc().op == RtlOp::kMem) {
+          continue;
         }
       }
-      if (used_before_i) continue;
+      const PreBirthLocalWebResult pre_birth =
+          ClassifyPreBirthLocalWebInBlock(sums, i, r, r_mode, r_mask, escapes_b);
+      if (!pre_birth.ok) continue;
 
-      if (is_loop_hdr) {
+      // Mirrors `combine.c:10831-10846` (`distribute_notes`) and `sched.c:1382`
+      // (`result_ready_cost`): under `sched2`, an independent leading insn with
+      // `result_ready_cost > 1` (load, FP op, multiply/divide) outranks the
+      // 1-cycle `(use (reg:M r))` death marker.
+      size_t insert_idx = 0;
+      if (flags.RunsSched2() && i >= 1 && !sums.empty() && sums[0].valid && !sums[0].is_sequence &&
+          ((sums[0].single.uses | sums[0].single.defs) & r_mask) == 0 &&
+          machine_model.ResultReadyCost(sums[0].top_pn, Phase::kSched2) > 1) {
+        insert_idx = 1;
+      }
+      if (pre_birth.has_prior_local_web && pre_birth.first_r_touch_k < insert_idx) {
+        continue;
+      }
+
+      if (!escapes_b) {
         bool read_after_i = false;
         size_t last_use_k = i;
         for (size_t k = i + 1; k < sums.size(); ++k) {
@@ -3506,10 +5920,11 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
 
         // Compute strict backwards CFG ancestors of `b` (stopping at blocks
         // where `r` is already live-in or touched), matching `flow.c` backward
-        // propagation of `(use (reg:M r)) (REG_DEAD (reg:M r))` at head of `b`.
+        // propagation of `(use (reg:M r)) (REG_DEAD (reg:M r))` at `insert_idx`
+        // (`combine.c:10831-10846`, `global.c:660-775`).
         std::vector<uint8_t> is_strict_anc(n_blocks, 0);
         std::vector<size_t> wl;
-        RegMask pre_w_touched = pre_def_in_b_touched;
+        RegMask strict_anc_touched = 0;
         bool strict_anc_has_call = false;
         auto visit_pred = [&](size_t p) {
           if (p == b) return;
@@ -3518,7 +5933,7 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
             // a post-use `CALL_INSN`): do not recurse past `p`, but propagate
             // `p`'s calls and register pressure into `b`.
             if (block_has_call[p]) strict_anc_has_call = true;
-            pre_w_touched |= block_touched[p] | df.live_out[p];
+            strict_anc_touched |= block_touched[p] | df.live_out[p];
             return;
           }
           if (!is_strict_anc[p] && (block_touched[p] & r_mask) == 0) {
@@ -3534,14 +5949,26 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
         }
         for (size_t ob = 0; ob < n_blocks; ++ob) {
           if (!is_strict_anc[ob]) continue;
-          pre_w_touched |= df.live_in[ob] | block_touched[ob];
+          strict_anc_touched |= df.live_in[ob] | block_touched[ob];
           if (block_has_call[ob]) strict_anc_has_call = true;
         }
+        // Per `global.c:660-775`, `(use r) [REG_DEAD r]` at `insert_idx` makes
+        // `r` dead across `[insert_idx + 1 .. i - 1]`. Only registers live-in
+        // to `b`, touched in strict backwards ancestors, touched in `sums[0]`
+        // when `insert_idx == 1`, or touched by `sched2`-hoisted insns `k < i`
+        // independent of `i` can genuinely conflict with `r` in `global_alloc`.
+        const RegMask sums0_touched =
+            (insert_idx == 1) ? (sums[0].single.uses | sums[0].single.defs) : RegMask{0};
+        const RegMask true_pre_conflict = df.live_in[b] | strict_anc_touched | sums0_touched;
+        const RegMask sched2_hoisted_w_busy =
+            flags.RunsSched2() ? ComputeSched2HoistedBeforeBirthMask(sums, i) : RegMask{0};
+        const RegMask explained_free_mask = true_pre_conflict | sched2_hoisted_w_busy;
 
         if (is_call_used) {
           if (strict_anc_has_call) continue;
           bool has_free_earlier_reg = false;
-          bool all_free_earlier_touched_before = true;
+          bool all_free_earlier_explained = true;
+          bool any_free_earlier_in_true_pre_conflict = false;
           for (int idx = 0; idx < caller_idx; ++idx) {
             const int free_r = caller_order[static_cast<size_t>(idx)];
             if (!HardRegnoModeOk(free_r, RegModeInfo{.mode = r_mode}, target_cfg)) continue;
@@ -3549,13 +5976,19 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
             for (int w = 0; w < r_span; ++w) free_mask |= (RegMask{1} << (free_r + w));
             if ((w_busy & free_mask) == 0) {
               has_free_earlier_reg = true;
-              if ((pre_w_touched & free_mask) == 0) {
-                all_free_earlier_touched_before = false;
+              if ((explained_free_mask & free_mask) == 0) {
+                all_free_earlier_explained = false;
                 break;
+              }
+              if ((true_pre_conflict & free_mask) != 0) {
+                any_free_earlier_in_true_pre_conflict = true;
               }
             }
           }
-          if (!has_free_earlier_reg || !all_free_earlier_touched_before) continue;
+          if (!has_free_earlier_reg || !all_free_earlier_explained ||
+              !any_free_earlier_in_true_pre_conflict) {
+            continue;
+          }
         } else {
           if (!strict_anc_has_call) continue;
           bool has_free_caller_reg = false;
@@ -3577,7 +6010,7 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
             if (!HardRegnoModeOk(free_r, RegModeInfo{.mode = r_mode}, target_cfg)) continue;
             RegMask free_mask = 0;
             for (int w = 0; w < r_span; ++w) free_mask |= (RegMask{1} << (free_r + w));
-            if ((w_busy & free_mask) == 0 && (pre_w_touched & free_mask) == 0) {
+            if ((w_busy & free_mask) == 0 && (explained_free_mask & free_mask) == 0) {
               all_earlier_callee_explained = false;
               break;
             }
@@ -3598,16 +6031,8 @@ bool MaybeInsertStage0DeadLoopCombineUse(RtlControlFlowGraph* cfg, const HardReg
       }
       if (!higher_reg_is_multiblock) continue;
 
-      // Mirrors `combine.c:10831-10846` (`distribute_notes`) and `sched.c:1382`
-      // (`result_ready_cost`): under `sched2`, an independent leading insn with
-      // `result_ready_cost > 1` (load, FP op, multiply/divide) outranks the
-      // 1-cycle `(use (reg:M r))` death marker.
-      size_t insert_idx = 0;
-      if (flags.RunsSched2() && i >= 1 && !sums.empty() && sums[0].valid && !sums[0].is_sequence &&
-          ((sums[0].single.uses | sums[0].single.defs) & r_mask) == 0 &&
-          machine_model.ResultReadyCost(sums[0].top_pn, Phase::kSched2) > 1) {
-        insert_idx = 1;
-      }
+      // Mirrors `combine.c:10831-10846`, `final.c:1548-1550` (`USE` silently
+      // dropped in assembly), `flow.c:2507-2550`, and `sched.c:2855`.
       RtlPatternAndNotes dead_use_pn;
       dead_use_pn.pattern = RtlExpr::MakeUse(MakeGccHardReg(r_mode, r));
       // Mirror `flow.c:2507-2550` and `sched.c:2855` (`attach_deaths`).
@@ -3657,6 +6082,8 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
     effective_spill_offsets.insert(mem_equiv_layout.spilled_incoming_arg_offsets.begin(),
                                    mem_equiv_layout.spilled_incoming_arg_offsets.end());
   }
+  const absl::btree_map<int64_t, RtlExpr> wide_spill_mem_by_off =
+      stage0_internal::CollectWideSpillMemByOffset(bp, effective_spill_offsets);
 
   absl::btree_map<int64_t, std::vector<bool>> spill_live_out;
   for (int64_t off : effective_spill_offsets) {
@@ -3706,7 +6133,38 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
       (flags.opt_level > 0) ? stage0_internal::CollectStage0RematerializedCalleeSavedFpSpillRegs(
                                   *cfg, df, bp, all_esums)
                             : RegMask{0};
+  const std::vector<stage0_internal::Stage0TargetStolenSpillStoreSite> target_stolen_spill_sites =
+      (flags.opt_level > 0)
+          ? stage0_internal::CollectTargetStolenStage0SpillStoreSites(
+                *cfg, df, caller_save_offsets, effective_spill_offsets, all_esums, bp)
+          : std::vector<stage0_internal::Stage0TargetStolenSpillStoreSite>{};
+  RegMask func_non_dummy_spill_load_regs = 0;
+  std::vector<RegMask> block_non_dummy_spill_load_regs(nb, 0);
+  if (flags.opt_level > 0 && !effective_spill_offsets.empty()) {
+    std::vector<RegMask> eff_live_in = df.live_in;
+    for (const auto& site : target_stolen_spill_sites) {
+      if (site.b < eff_live_in.size()) eff_live_in[site.b] &= ~site.scr_m;
+    }
+    for (size_t b = 0; b < nb; ++b) {
+      block_non_dummy_spill_load_regs[b] = stage0_internal::CollectStage0NonDummyBlockSpillLoadRegs(
+          df, b, found_b0_sp, b0_sp_step, prologue_save_steps, bp[b].steps, all_esums[b],
+          all_live_after[b], caller_save_offsets, effective_spill_offsets);
+      func_non_dummy_spill_load_regs |= block_non_dummy_spill_load_regs[b];
+    }
+    for (size_t b = 0; b < nb; ++b) {
+      RegMask eff_live_out = df.can_exit[b] ? df.live_at_exit : RegMask{0};
+      stage0_internal::ForEachStage0CfgSucc(cfg->rpo_blocks[b], nb, [&](size_t succ) {
+        if (succ < eff_live_in.size()) eff_live_out |= eff_live_in[succ];
+      });
+      if (b == 0) {
+        func_non_dummy_spill_load_regs &= ~eff_live_out;
+      } else {
+        func_non_dummy_spill_load_regs &= ~(eff_live_in[b] | eff_live_out);
+      }
+    }
+  }
 
+  RegMask func_spill_regs = 0;
   for (size_t b = 0; b < nb; ++b) {
     const auto& esums = all_esums[b];
     const auto& live_after_step = all_live_after[b];
@@ -3723,8 +6181,8 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
     RegMask block_spill_regs = 0;
     stage0_internal::NormalizeStage0MdOutputReloadNotes(*cfg, df, flags.opt_level > 0, b, esums,
                                                         live_after_step, block_use_regs, &bp);
-    stage0_internal::NormalizeStage0FprInputReloadNotes(*cfg, df, b, esums, live_after_step, &bp,
-                                                        &block_spill_regs);
+    stage0_internal::NormalizeStage0FprInputReloadNotes(*cfg, df, b, all_esums, live_after_step,
+                                                        &bp, &block_spill_regs);
     stage0_internal::NormalizeStage0FprOutputReloadNotes(
         *cfg, df, flags.RunsSched2(), b, esums, live_after_step, prologue_save_steps,
         proven_spill_offsets, &bp, &block_spill_regs);
@@ -3736,22 +6194,190 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
         df, flags.flag_expensive_optimizations, b, esums, live_after_step, &bp);
     stage0_internal::NormalizeStage0SpillAndCallerSaveNotes(
         *cfg, df, flags, b, found_b0_sp, b0_sp_step, prologue_save_steps, caller_save_offsets,
-        proven_spill_offsets, effective_spill_offsets, spill_live_out, esums, live_after_step,
-        &bp[b], &block_spill_regs);
+        proven_spill_offsets, effective_spill_offsets, wide_spill_mem_by_off, spill_live_out, bp,
+        all_esums, esums, live_after_step, func_non_dummy_spill_load_regs, &bp[b],
+        &block_spill_regs);
     stage0_internal::StripDiEarlyclobberOutputReloadDeadNotes(df, b, esums, live_after_step,
                                                               block_use_regs, &bp);
+    func_spill_regs |= block_spill_regs;
 
     if (flags.opt_level > 0) {
       stage0_internal::AttachStage0SplitLocalToGlobalRmwRegDeadNotes(
           *cfg, df, profile, b, bp, esums, live_after_step, caller_save_offsets,
-          proven_spill_offsets, &bp[b]);
+          proven_spill_offsets, func_non_dummy_spill_load_regs, &bp[b]);
+      if (!flags.RunsSched2()) {
+        stage0_internal::PrioritizeReusedFprOutputReloadDeadNotes(esums, &bp[b]);
+      }
       stage0_internal::StripProvenSpillConstDeadNotes(
           *cfg, df, b, block_spill_regs | remat_cs_fp_spill_regs, esums, live_after_step, &bp[b]);
       stage0_internal::RestoreStage0DivModUnusedRegDeadNotes(*cfg, &bp[b]);
     }
   }
 
+  // Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) + `local-alloc.c:2103-2182`:
+  // a GPR proven to be a reload spill register anywhere in the function (and
+  // never live across non-entry block boundaries) cannot be assigned by
+  // `local_alloc` to a non-call-crossing single-block constant load when a
+  // strictly lower non-fixed GPR (`2..25`) is free across `[s .. last_u]`
+  // (`!RunsSched2()`), and under `RunsSched2()` (`loop.c:660-760` +
+  // `local-alloc.c:1051-1065` + `reload1.c:546-585, 5641-6130`) any note-less
+  // `(set (reg hr) (symbol_ref|const ...))` inside a loop-cycle block `b > 0`
+  // on such a function-wide spill GPR is a reload rematerialization without
+  // `REG_DEAD`.
   if (flags.opt_level > 0) {
+    RegMask cs_gpr_mask = 0;
+    for (int r = 16; r <= 23; ++r) cs_gpr_mask |= (RegMask{1} << r);
+    if (!cfg->sideband.frame_pointer_needed) cs_gpr_mask |= (RegMask{1} << 30);
+    RegMask caller_gpr_mask = 0;
+    for (int r = 2; r <= 15; ++r) caller_gpr_mask |= (RegMask{1} << r);
+    caller_gpr_mask |= (RegMask{1} << 24) | (RegMask{1} << 25);
+    RegMask func_non_boundary_spill_gprs = func_spill_regs & (cs_gpr_mask | caller_gpr_mask);
+    if (func_non_boundary_spill_gprs != 0) {
+      for (size_t b = 0; b < nb; ++b) {
+        if (b == 0) {
+          func_non_boundary_spill_gprs &= ~df.live_out[0];
+        } else {
+          func_non_boundary_spill_gprs &= ~(df.live_in[b] | df.live_out[b]);
+        }
+      }
+    }
+    // Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) + `reload1.c:569,
+    // 6105-6130` (`emit_reload_insns`): in any block `b` that already needed a
+    // non-dummy GPR reload spill (`basic_block_needs[GR_REGS][b] > 0`),
+    // `spill_hard_reg(r)` evicted every pseudo whose register range overlapped
+    // any function-wide non-dummy spill GPR `r` (including multi-word `DImode`
+    // pairs where only one word was loaded in `b`). Any note-less GPR constant
+    // load on a non-boundary register overlapping `func_non_dummy_spill_gprs`
+    // in `b` is therefore a reload rematerialization without `REG_DEAD`.
+    const RegMask func_non_dummy_spill_gprs =
+        func_non_dummy_spill_load_regs & (cs_gpr_mask | caller_gpr_mask);
+    if (func_non_dummy_spill_gprs != 0) {
+      for (size_t b = 0; b < nb; ++b) {
+        if ((block_non_dummy_spill_load_regs[b] & func_non_dummy_spill_gprs) == 0) {
+          continue;
+        }
+        stage0_internal::StripProvenSpillConstDeadNotes(
+            *cfg, df, b, func_non_dummy_spill_gprs, all_esums[b], all_live_after[b], &bp[b],
+            /*require_free_lower_gpr=*/false, /*sym_const_only=*/false,
+            /*require_free_lower_fpr=*/false, /*allow_partial_gpr_overlap=*/true);
+      }
+    }
+    if (!flags.RunsSched2()) {
+      const RegMask func_cs_gpr_spill_regs = func_non_boundary_spill_gprs & cs_gpr_mask;
+      if (func_cs_gpr_spill_regs != 0) {
+        for (size_t b = 0; b < nb; ++b) {
+          stage0_internal::StripProvenSpillConstDeadNotes(*cfg, df, b, func_cs_gpr_spill_regs,
+                                                          all_esums[b], all_live_after[b], &bp[b],
+                                                          /*require_free_lower_gpr=*/true);
+        }
+      }
+      const RegMask func_caller_gpr_spill_regs = func_non_boundary_spill_gprs & caller_gpr_mask;
+      if (func_caller_gpr_spill_regs != 0) {
+        for (size_t b = 0; b < nb; ++b) {
+          stage0_internal::StripProvenSpillConstDeadNotes(*cfg, df, b, func_caller_gpr_spill_regs,
+                                                          all_esums[b], all_live_after[b], &bp[b],
+                                                          /*require_free_lower_gpr=*/true);
+        }
+      }
+    } else if (func_spill_regs != 0) {
+      RegMask func_loop_remat_spill_gprs =
+          (func_spill_regs & (cs_gpr_mask | caller_gpr_mask)) & ~df.live_in[0];
+      auto last_def_is_eff_spill_load = [&](size_t blk_idx, RegMask bit) -> bool {
+        const auto& st_vec = bp[blk_idx].steps;
+        const auto& es_vec = all_esums[blk_idx];
+        for (size_t rev = st_vec.size(); rev > 0; --rev) {
+          const size_t si = rev - 1;
+          if ((es_vec[si].defs & bit) == 0) continue;
+          if (es_vec[si].is_call) return false;
+          int64_t moff = 0, msz = 0;
+          const RtlExpr& spat = st_vec[si].pn->pattern;
+          return spat.IsSet() && spat.SetDest().IsHardReg() &&
+                 stage0_internal::ExtractStage0SpillReadMem(spat.SetSrc(), &moff, &msz) !=
+                     nullptr &&
+                 ResolveProvenBigEndianSpillOffset(moff, msz, effective_spill_offsets, df.gp64)
+                     .has_value();
+        }
+        return false;
+      };
+      for (size_t b = 0; b < nb && func_loop_remat_spill_gprs != 0; ++b) {
+        RegMask rem = func_loop_remat_spill_gprs & df.live_out[b];
+        while (rem != 0) {
+          const RegMask bit = rem & (~rem + 1);
+          rem &= ~bit;
+          if (!last_def_is_eff_spill_load(b, bit)) {
+            func_loop_remat_spill_gprs &= ~bit;
+          }
+        }
+      }
+      for (size_t b = 1; b < nb && func_loop_remat_spill_gprs != 0; ++b) {
+        std::vector<bool> vis(nb, false);
+        std::vector<size_t> q;
+        stage0_internal::ForEachStage0CfgSucc(cfg->rpo_blocks[b], nb, [&](size_t succ) {
+          if (!vis[succ]) {
+            vis[succ] = true;
+            q.push_back(succ);
+          }
+        });
+        for (size_t qi = 0; qi < q.size() && !vis[b]; ++qi) {
+          stage0_internal::ForEachStage0CfgSucc(cfg->rpo_blocks[q[qi]], nb, [&](size_t succ) {
+            if (!vis[succ]) {
+              vis[succ] = true;
+              q.push_back(succ);
+            }
+          });
+        }
+        if (!vis[b]) continue;
+        stage0_internal::StripProvenSpillConstDeadNotes(*cfg, df, b, func_loop_remat_spill_gprs,
+                                                        all_esums[b], all_live_after[b], &bp[b],
+                                                        /*require_free_lower_gpr=*/false,
+                                                        /*sym_const_only=*/true);
+      }
+    }
+    // Mirrors `reload1.c:3445-3508` (`spill_hard_reg`) + `reload1.c:5641-6130`
+    // (`emit_reload_insns`) + `local-alloc.c:2103-2182` (`find_free_reg`):
+    // an FPR proven as a function-wide reload spill register (and never live
+    // across any non-entry block boundary) holding a note-less `const_double`
+    // read-and-dead consumer chain in a call-free segment where a strictly
+    // lower caller-saved FPR (`32..51`) is completely untouched is a reload
+    // rematerialization without `REG_DEAD`.
+    RegMask fpr_mask = 0;
+    for (int r = 32; r < 64; ++r) fpr_mask |= (RegMask{1} << r);
+    RegMask func_non_boundary_spill_fprs = func_spill_regs & fpr_mask;
+    if (func_non_boundary_spill_fprs != 0) {
+      for (size_t b = 0; b < nb; ++b) {
+        if (b == 0) {
+          func_non_boundary_spill_fprs &= ~df.live_out[0];
+        } else {
+          func_non_boundary_spill_fprs &= ~(df.live_in[b] | df.live_out[b]);
+        }
+      }
+    }
+    if (func_non_boundary_spill_fprs != 0) {
+      for (size_t b = 0; b < nb; ++b) {
+        stage0_internal::StripProvenSpillConstDeadNotes(
+            *cfg, df, b, func_non_boundary_spill_fprs, all_esums[b], all_live_after[b], &bp[b],
+            /*require_free_lower_gpr=*/false, /*sym_const_only=*/false,
+            /*require_free_lower_fpr=*/true);
+      }
+    }
+  }
+
+  if (flags.opt_level > 0) {
+    stage0_internal::NormalizeCrossBlockFallthroughFprInputReloadNotes(*cfg, df, all_esums,
+                                                                       all_live_after, &bp);
+    stage0_internal::NormalizeCrossBlockFallthroughSpillLoadDeadNotes(
+        *cfg, df, found_b0_sp, b0_sp_step, prologue_save_steps, caller_save_offsets,
+        effective_spill_offsets, wide_spill_mem_by_off, spill_live_out, all_esums, all_live_after,
+        &bp);
+    stage0_internal::NormalizeCrossBlockMultiPredSpillLoadDeadNotes(
+        *cfg, df, found_b0_sp, b0_sp_step, prologue_save_steps, caller_save_offsets,
+        effective_spill_offsets, wide_spill_mem_by_off, spill_live_out, all_esums, all_live_after,
+        &bp);
+    stage0_internal::NormalizeCrossJumpedStage0FprOutputReloadNotes(
+        *cfg, df, flags.RunsSched2(), proven_spill_offsets, all_esums, all_live_after, &bp);
+    for (const auto& site : target_stolen_spill_sites) {
+      stage0_internal::StripStage0RegDeadOnStep(&bp[site.b], &bp[site.b].steps[site.s], site.scr);
+    }
     const int64_t eff_out = stage0_internal::InferStage0EffectiveOutgoingArgsSize(
         *cfg, df, bp, found_b0_sp, frame_slots.min_prologue_save_off);
     stage0_internal::RestoreInheritedMdOutputSpillDeadNotesImpl(
@@ -3798,6 +6424,12 @@ void NormalizeStage0PostReloadRegNotes(RtlControlFlowGraph* cfg, const HardRegDa
       (cfg->pass == RtlPassKind::kDbr || cfg->pass == RtlPassKind::kJump2)) {
     stage0_internal::StripStage0Jump2NoopMoveConsumedDeathsImpl(*cfg, df.gp64, df.fp64, all_esums,
                                                                 all_live_after, &bp);
+  }
+
+  if (flags.opt_level > 0) {
+    stage0_internal::RepickUnobservableDiShiftClobbersOffSpillRegs(
+        *cfg, df, flags.RunsSched2(), prologue_save_steps, caller_save_offsets,
+        proven_spill_offsets, all_esums, all_live_after, &bp);
   }
 
   for (size_t b = 0; b < nb; ++b) {

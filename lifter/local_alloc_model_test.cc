@@ -765,5 +765,95 @@ TEST(LocalAllocModelUnitTest, TryCombineNoConflictLibcallRespectsLifoLibcallNest
   EXPECT_FALSE(combined_72_and_73(*unpaired));
 }
 
+TEST(LocalAllocModelUnitTest, PreParsedModelAndReusableScratchMatchBaseline) {
+  const CompilationProfile mips1_o2 = {.optimize_level = 2,
+                                       .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(mips1_o2));
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kLreg;
+  cfg.sideband.max_regno = 76;
+  cfg.sideband.reg_renumber = {{72, 3}, {73, 2}, {74, 8}};
+  cfg.rpo_blocks.resize(1);
+  auto& b0 = cfg.rpo_blocks[0];
+  b0.id = 0;
+  b0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+  b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+  b0.AddPatternOnly("(set (reg:SI 74) (xor:SI (reg:SI 72) (reg:SI 73)))");
+  b0.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 74) (reg:SI 72)))");
+  b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  RtlControlFlowGraph liveness_cfg = cfg;
+  ReconstructRtlLiveness(&liveness_cfg, mips1_o2,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .preserve_phantom_pseudos = true,
+                          .include_call_reg_notes = true});
+  cfg.rpo_blocks = liveness_cfg.rpo_blocks;
+  cfg.sideband.basic_block_live_at_start = liveness_cfg.sideband.basic_block_live_at_start;
+  cfg.sideband.reg_n_refs = liveness_cfg.sideband.reg_n_refs;
+  cfg.sideband.reg_n_sets = liveness_cfg.sideband.reg_n_sets;
+  cfg.sideband.reg_n_deaths = liveness_cfg.sideband.reg_n_deaths;
+  cfg.sideband.reg_live_length = liveness_cfg.sideband.reg_live_length;
+  cfg.sideband.reg_n_calls_crossed = liveness_cfg.sideband.reg_n_calls_crossed;
+
+  std::vector<RtlPatternAndNotes> pre_parsed;
+  for (const std::string& raw : liveness_cfg.rpo_blocks[0].instructions) {
+    auto pn = ParsePatternAndNotes(raw);
+    ASSERT_TRUE(pn.ok()) << raw;
+    pre_parsed.push_back(std::move(*pn));
+  }
+  const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(cfg, liveness_cfg, mips_cfg);
+
+  // Positive: pre-parsed AST fast path with emptied instruction strings matches
+  // the string-parsed baseline identically.
+  RtlControlFlowGraph empty_str_live = liveness_cfg;
+  for (std::string& raw : empty_str_live.rpo_blocks[0].instructions) raw.clear();
+  RtlControlFlowGraph cfg_a = cfg;
+  RtlControlFlowGraph cfg_b = cfg;
+  const std::optional<LocalBlockAllocModel> m_str = BuildSingleBlockLocalAllocModel(
+      0, &cfg_a, liveness_cfg, mips_cfg, summary.live_at_any_block_start, summary.pseudo_summaries,
+      summary.pseudo_modes, summary.float_pseudo_reg_classes, /*bump_caller_saves_refs=*/false);
+  const std::optional<LocalBlockAllocModel> m_pre = BuildSingleBlockLocalAllocModel(
+      0, &cfg_b, empty_str_live, mips_cfg, summary.live_at_any_block_start,
+      summary.pseudo_summaries, summary.pseudo_modes, summary.float_pseudo_reg_classes,
+      /*bump_caller_saves_refs=*/false, /*include_scratch_only_blocks=*/false,
+      /*unclosed_qty_pseudos_out=*/nullptr, &pre_parsed);
+  ASSERT_TRUE(m_str.has_value());
+  ASSERT_TRUE(m_pre.has_value());
+  ASSERT_EQ(m_pre->qtys.size(), m_str->qtys.size());
+  ASSERT_GE(m_pre->qtys.size(), 2u);
+
+  // Reused `LocalBlockAllocScratch` across multiple custom pass-2 orders matches
+  // fresh `scratch = nullptr` bit-for-bit.
+  std::vector<int> ord_fwd(m_pre->qtys.size());
+  for (size_t i = 0; i < ord_fwd.size(); ++i) ord_fwd[i] = static_cast<int>(i);
+  std::vector<int> ord_rev(ord_fwd.rbegin(), ord_fwd.rend());
+  LocalBlockAllocScratch scratch;
+  const std::vector<const std::vector<int>*> orders = {nullptr, &ord_fwd, &ord_rev};
+  for (const std::vector<int>* ord : orders) {
+    absl::btree_map<int, int> hr_ref, hr_fast;
+    const int mis_ref =
+        SimulateLocalBlockAlloc(*m_str, ord, &hr_ref, /*sim_scratch_hr_out=*/nullptr, nullptr);
+    const int mis_fast =
+        SimulateLocalBlockAlloc(*m_pre, ord, &hr_fast, /*sim_scratch_hr_out=*/nullptr, &scratch);
+    EXPECT_EQ(mis_fast, mis_ref);
+    EXPECT_EQ(hr_fast, hr_ref);
+  }
+
+  // Negative: switching the same `scratch` to a mutated model copy with different
+  // `target_hr_by_pseudo` invalidates `cached_model` and reflects the changed
+  // mismatch count without stale-cache bleed.
+  LocalBlockAllocModel m_alt = *m_pre;
+  m_alt.target_hr_by_pseudo[72] = 9;
+  absl::btree_map<int, int> hr_alt_ref, hr_alt_fast;
+  const int mis_alt_ref = SimulateLocalBlockAlloc(m_alt, &ord_fwd, &hr_alt_ref, nullptr, nullptr);
+  const int mis_alt_fast =
+      SimulateLocalBlockAlloc(m_alt, &ord_fwd, &hr_alt_fast, nullptr, &scratch);
+  EXPECT_EQ(mis_alt_fast, mis_alt_ref);
+  EXPECT_EQ(hr_alt_fast, hr_alt_ref);
+  EXPECT_GT(mis_alt_fast, 0);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

@@ -1,7 +1,10 @@
 #ifndef LIFTER_PASS06_SCHED1_PRE_ALLOC_H_
 #define LIFTER_PASS06_SCHED1_PRE_ALLOC_H_
 
+#include <vector>
+
 #include "core/rtl_cfg.h"
+#include "lifter/pipeline_search.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -18,23 +21,40 @@ namespace rom_nom_nom::lifter {
 // flag_schedule_insns != 0`, or passthrough when `sched1` is disabled)
 // reproduces `sched1_cfg_x` bit-for-bit.
 //
+// When `guidance.preferred_input_insn_order` specifies a pass-agnostic
+// instruction order on a block `b`, prefers that exact verified `kSched1`
+// preimage order when it replays bit-for-bit to `sched1_cfg_x`.
+//
 // Returns an empty `RtlControlFlowGraph` (`rpo_blocks.empty()`) if
 // `sched1_cfg_x` is empty or contains invalid / malformed RTL patterns,
 // sideband, or CFG edges.
-RtlControlFlowGraph InvertPass06Sched1PreAlloc(const RtlControlFlowGraph& sched1_cfg_x,
-                                               const CompilationProfile& profile = {
-                                                   .optimize_level = 2, .c_flags = {"-O2"}});
+RtlControlFlowGraph InvertPass06Sched1PreAlloc(
+    const RtlControlFlowGraph& sched1_cfg_x,
+    const CompilationProfile& profile = {.optimize_level = 2, .c_flags = {"-O2"}},
+    const StageGuidance& guidance = {});
 
-inline RtlControlFlowGraph InvertSched1PreAlloc(const RtlControlFlowGraph& sched1_cfg_x,
-                                                const CompilationProfile& profile = {
-                                                    .optimize_level = 2, .c_flags = {"-O2"}}) {
-  return InvertPass06Sched1PreAlloc(sched1_cfg_x, profile);
+// Choice-aware variant of `InvertPass06Sched1PreAlloc`, preserving the thin
+// Stage 6 pipeline interface while guaranteeing that every returned preimage
+// (and any future emitted choice alternative) satisfies exact `kSched1` replay
+// (`sched.c:4825-4854`).
+RtlControlFlowGraph InvertPass06Sched1PreAllocWithChoices(
+    const RtlControlFlowGraph& sched1_cfg_x,
+    const CompilationProfile& profile = {.optimize_level = 2, .c_flags = {"-O2"}},
+    const StageAssignments& assignments = {}, std::vector<ChoicePoint>* out_choices = nullptr,
+    const StageGuidance& guidance = {});
+
+inline RtlControlFlowGraph InvertSched1PreAlloc(
+    const RtlControlFlowGraph& sched1_cfg_x,
+    const CompilationProfile& profile = {.optimize_level = 2, .c_flags = {"-O2"}},
+    const StageGuidance& guidance = {}) {
+  return InvertPass06Sched1PreAlloc(sched1_cfg_x, profile, guidance);
 }
 
 }  // namespace rom_nom_nom::lifter
 
 namespace rom_nom_nom {
 using lifter::InvertPass06Sched1PreAlloc;
+using lifter::InvertPass06Sched1PreAllocWithChoices;
 using lifter::InvertSched1PreAlloc;
 }  // namespace rom_nom_nom
 

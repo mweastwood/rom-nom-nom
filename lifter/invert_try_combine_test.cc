@@ -1,5 +1,6 @@
 #include "lifter/invert_try_combine.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -346,9 +347,9 @@ TEST_F(InvertTryCombineTest, Tier1PatternFamiliesExpandAndReplayBitExact) {
                                        /*expect_expand=*/true);
   }
 
-  // Family 2: Compound memory address fold with exact phantom pointer reclamation
-  // (`sym` needs 2 phantom pointers, `large_int` needs 1, empty pool stays unsplit,
-  // and `$sp + 4` respects `PLUS->IOR` guard!).
+  // Family 2: Compound memory address fold — prefers phantom pointers when available,
+  // falls back to fresh temporaries when `pointer_regnos` is empty (without polluting
+  // `pointer_regnos`), and `$sp + 4` respects the `PLUS->IOR` guard!
   {
     const RtlControlFlowGraph cfg_sym_with_phantoms = MakeSingleBlockCombineCfg(
         {
@@ -359,6 +360,10 @@ TEST_F(InvertTryCombineTest, Tier1PatternFamiliesExpandAndReplayBitExact) {
         /*max_regno=*/80, /*pointer_regnos=*/{72, 73});
     ExpectStageAndGranularRightInverse(cfg_sym_with_phantoms, mips1_o2,
                                        "family2_mem_sym_with_phantoms", /*expect_expand=*/true);
+    const RtlControlFlowGraph pre_with_phantoms = InvertTryCombine(cfg_sym_with_phantoms, mips1_o2);
+    EXPECT_NE(pre_with_phantoms.FormatSummary().find("(reg:SI 72)"), std::string::npos);
+    EXPECT_NE(pre_with_phantoms.FormatSummary().find("(reg:SI 73)"), std::string::npos);
+    EXPECT_EQ(pre_with_phantoms.sideband.pointer_regnos, (std::vector<int>{72, 73}));
 
     const RtlControlFlowGraph cfg_sym_no_phantoms = MakeSingleBlockCombineCfg(
         {
@@ -368,8 +373,8 @@ TEST_F(InvertTryCombineTest, Tier1PatternFamiliesExpandAndReplayBitExact) {
         },
         /*max_regno=*/80, /*pointer_regnos=*/{});
     ExpectStageAndGranularRightInverse(cfg_sym_no_phantoms, mips1_o2,
-                                       "family2_mem_sym_no_phantom_pollution",
-                                       /*expect_expand=*/false);
+                                       "family2_mem_sym_fresh_temp_fallback",
+                                       /*expect_expand=*/true);
     EXPECT_TRUE(InvertTryCombine(cfg_sym_no_phantoms, mips1_o2).sideband.pointer_regnos.empty());
 
     const RtlControlFlowGraph cfg_sp_plus_4 = MakeSingleBlockCombineCfg(
@@ -606,24 +611,52 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
                                        /*expect_expand=*/true);
   }
 
-  // 2. `reg_scan` non-pointer preservation (`regclass.c:1805-1832`):
-  //    (a) authentic 3-insn `alloca` alignment fold using phantom pointer `72` when `73` is NOT a
-  //    pointer; (b) general 2-insn `(xor P 0)` non-propagation barrier when no phantom pointer is
-  //    available.
+  // 2. Decoupled Tier-2 `alloca` 8-byte alignment fold (`((sp + C + 7) >> 3) << 3 -> sp + C`)
+  //    and verbatim `pointer_regnos` preservation (no synthetic `xor 0` barriers).
   {
-    RtlControlFlowGraph cfg_alloca = MakeSingleBlockCombineCfg(
-        {
-            "(set (reg:SI 73) (plus:SI (reg:SI 29 sp) (const_int 40)))",
-            "(set (reg:SI 2 v0) (xor:SI (reg:SI 73) (reg:SI 5 a1))) "
-            "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
-            "(use (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
-        },
-        /*max_regno=*/80, /*pointer_regnos=*/{72});
-    cfg_alloca.sideband.basic_block_live_at_start[0] = {5, 29};
-    ExpectStageAndGranularRightInverse(cfg_alloca, mips1_o2, "alloca_sp_align8_phantom_ptr",
-                                       /*expect_expand=*/true);
+    for (const std::vector<int>& ptrs : std::vector<std::vector<int>>{{72}, {}}) {
+      RtlControlFlowGraph cfg_alloca = MakeSingleBlockCombineCfg(
+          {
+              "(set (reg:SI 73) (plus:SI (reg:SI 29 sp) (const_int 40)))",
+              "(set (reg:SI 2 v0) (xor:SI (reg:SI 73) (reg:SI 5 a1))) "
+              "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+              "(use (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+          },
+          /*max_regno=*/80, /*pointer_regnos=*/ptrs);
+      cfg_alloca.sideband.basic_block_live_at_start[0] = {5, 29};
+      // Tier-2 default (`alt == 0`) stays unsplit and preserves `pointer_regnos` verbatim.
+      ExpectStageAndGranularRightInverse(cfg_alloca, mips1_o2, "alloca_sp_align8_tier2_default",
+                                         /*expect_expand=*/false);
+      const StageStepOutput base = InvertTryCombineWithChoices(cfg_alloca, mips1_o2, {}, {});
+      ASSERT_TRUE(base.ok) << base.conflict.reason;
+      const ChoicePoint* alloca_cp = nullptr;
+      for (const ChoicePoint& cp : base.choice_points) {
+        if (cp.debug_label.find("alloca_sp_align8_fold") != std::string::npos) {
+          alloca_cp = &cp;
+          break;
+        }
+      }
+      ASSERT_NE(alloca_cp, nullptr);
+      ASSERT_GE(alloca_cp->num_alternatives, 2u);
+      StageAssignments pick_alloca;
+      pick_alloca[alloca_cp->choice_id] = 1;
+      const StageStepOutput expanded =
+          InvertTryCombineWithChoices(cfg_alloca, mips1_o2, pick_alloca, {});
+      ASSERT_TRUE(expanded.ok) << expanded.conflict.reason;
+      EXPECT_EQ(TotalInsnCount(expanded.cfg), TotalInsnCount(cfg_alloca) + 2);
+      EXPECT_EQ(expanded.cfg.sideband.pointer_regnos, ptrs);
+      if (!ptrs.empty()) {
+        EXPECT_NE(expanded.cfg.FormatSummary().find("(reg:SI 72)"), std::string::npos);
+      }
+      ctx->BeginFunction("alloca_alt1_replay");
+      hooks->ApplyCompilationProfile(mips1_o2);
+      regclass_init();
+      EXPECT_TRUE(verifier->VerifyCombineStageRightInverse(cfg_alloca, expanded.cfg).matches);
+    }
 
-    RtlControlFlowGraph cfg_xor0 = MakeSingleBlockCombineCfg(
+    // Non-8-byte-aligned `$sp + 44` stays unsplit with zero synthetic `xor 0` barriers
+    // and preserves `pointer_regnos == {}` verbatim under live GCC.
+    RtlControlFlowGraph cfg_sp44 = MakeSingleBlockCombineCfg(
         {
             "(set (reg:SI 73) (plus:SI (reg:SI 29 sp) (const_int 44)))",
             "(set (reg:SI 2 v0) (xor:SI (reg:SI 73) (reg:SI 5 a1))) "
@@ -631,9 +664,9 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
             "(use (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
         },
         /*max_regno=*/80, /*pointer_regnos=*/{});
-    cfg_xor0.sideband.basic_block_live_at_start[0] = {5, 29};
-    ExpectStageAndGranularRightInverse(cfg_xor0, mips1_o2, "ptr_nonprop_xor0_barrier",
-                                       /*expect_expand=*/true);
+    cfg_sp44.sideband.basic_block_live_at_start[0] = {5, 29};
+    ExpectStageAndGranularRightInverse(cfg_sp44, mips1_o2, "sp_plus_44_preserves_empty_ptrs",
+                                       /*expect_expand=*/false);
   }
 
   // 3. Hazard #1 distributive bitfield-mask 2->3 un-splitting: non-idempotent `.06.combine`
@@ -671,9 +704,10 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
                                        /*expect_expand=*/true);
   }
 
-  // 3b. Negative contrast for `AddPointerNonPropagationSplits` (`regclass.c:1805-1832`):
-  //     `reg/v` dest (`REG_USERVAR_P`), `(minus sp x)`, `(plus ptr reg)`, and reversed
-  //     `(plus reg ptr)` do NOT trigger `reg_scan_mark_refs` and must NOT emit `(xor P 0)`.
+  // 3b. Negative contrast: `reg/v` dest (`REG_USERVAR_P`), `(minus sp x)`, `(plus ptr reg)`,
+  //     and reversed `(plus reg ptr)` are already idempotent under `combine` (which preserves
+  //     `regno_pointer_flag` verbatim without running `reg_scan`) and must NOT trigger any
+  //     spurious instruction expansion or synthetic barrier choice.
   {
     const std::vector<std::pair<std::string, RtlControlFlowGraph>> neg_cases = {
         {"uservar_reg_v_dest",
@@ -790,7 +824,7 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
                                        /*expect_expand=*/true);
 
     // 4c. Block 0 (`mem_plus_sym` rejected under `-mabicalls`) must NOT claim phantoms
-    //     (`72, 73`), leaving `72` available for block 1's `sym_ptr_nonprop_xor0_barrier`.
+    //     (`72, 73`), leaving them available for block 1's `mem_plus_sym` expansion.
     RtlControlFlowGraph cfg_phantom_rel;
     cfg_phantom_rel.pass = RtlPassKind::kCombine;
     cfg_phantom_rel.sideband.max_regno = 80;
@@ -810,10 +844,9 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
     cfg_phantom_rel.rpo_blocks[1].id = 1;
     cfg_phantom_rel.rpo_blocks[1].predecessors = {0};
     cfg_phantom_rel.rpo_blocks[1].successors = {2};
-    cfg_phantom_rel.rpo_blocks[1].AddPatternOnly("(set (reg:SI 74) (symbol_ref:SI (\"g_sym\")))");
     cfg_phantom_rel.rpo_blocks[1].AddPatternOnly(
-        "(set (reg:SI 2 v0) (xor:SI (reg:SI 74) (reg:SI 5 a1))) "
-        "(expr_list:REG_DEAD (reg:SI 74) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+        "(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 5 a1) (symbol_ref:SI (\"g_sym\"))))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
     cfg_phantom_rel.rpo_blocks[2].id = 2;
     cfg_phantom_rel.rpo_blocks[2].predecessors = {0, 1};
     cfg_phantom_rel.rpo_blocks[2].AddPatternOnly(
@@ -821,9 +854,13 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
     const absl::StatusOr<RtlControlFlowGraph> pre_phantom_rel =
         InvertTryCombineCfg(cfg_phantom_rel, abicalls_o2);
     ASSERT_TRUE(pre_phantom_rel.ok()) << pre_phantom_rel.status();
-    // Block 0 rolled back (2 insns), releasing phantoms so block 1 expanded (2 -> 3 insns).
+    // Block 0 rolled back (2 insns), releasing phantoms `72, 73` for block 1 (1 -> 3 insns).
     EXPECT_EQ(pre_phantom_rel->rpo_blocks[0].instructions.size(), 2u);
     EXPECT_EQ(pre_phantom_rel->rpo_blocks[1].instructions.size(), 3u);
+    EXPECT_NE(pre_phantom_rel->rpo_blocks[1].instructions[0].find("(reg:SI 72)"),
+              std::string::npos);
+    EXPECT_NE(pre_phantom_rel->rpo_blocks[1].instructions[1].find("(reg:SI 73)"),
+              std::string::npos);
     ExpectStageAndGranularRightInverse(cfg_phantom_rel, abicalls_o2,
                                        "rollback_releases_claimed_phantom_for_later_block",
                                        /*expect_expand=*/true);
@@ -844,6 +881,7 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
     unresolvable.sideband.basic_block_live_at_start[0] = {4};
     const StageStepOutput step = InvertTryCombineWithChoices(unresolvable, mips1_o2, {}, {});
     EXPECT_FALSE(step.ok);
+    EXPECT_EQ(step.cfg.pass, RtlPassKind::kFlow);
     EXPECT_EQ(step.conflict.failing_stage, PipelineStage::kStage7Combine);
     EXPECT_EQ(step.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
     EXPECT_FALSE(step.conflict.reason.empty());
@@ -853,6 +891,7 @@ TEST_F(InvertTryCombineTest, Target64AndNonIdempotencyResolversReplayBitExact) {
     const StageStepOutput step_skip =
         InvertTryCombineWithChoices(unresolvable, mips1_o2, {}, skip_order);
     EXPECT_FALSE(step_skip.ok);
+    EXPECT_EQ(step_skip.cfg.pass, RtlPassKind::kFlow);
     EXPECT_TRUE(step_skip.conflict.preferred_block_insn_orders.empty());
   }
 }
@@ -2866,9 +2905,9 @@ TEST_F(InvertTryCombineTest, ChoicePointAlternativesAllRecogValidAcrossProfiles)
     return base;
   };
 
-  // 1. `DImode` (`-O2 -mips3`) pointer non-propagation barrier uses `(xor P 0)` (`xordi3_immed`,
-  //    `mips.md:1992`) instead of unrecognizable `(ior:DI P 0)`, expanding & passing live `recog`
-  //    across all advertised ChoicePoint alternatives.
+  // 1. `DImode` (`-O2 -mips3`) pointer arithmetic preserves `pointer_regnos = {72}`
+  //    verbatim with zero synthetic `xor 0` barriers, and `alloca_sp_align8_fold`
+  //    Tier-2 choice passes live `recog` across all advertised ChoicePoint alternatives.
   {
     RtlControlFlowGraph di_ptr_cfg = MakeSingleBlockCombineCfg(
         {
@@ -2881,17 +2920,32 @@ TEST_F(InvertTryCombineTest, ChoicePointAlternativesAllRecogValidAcrossProfiles)
         /*max_regno=*/80, /*pointer_regnos=*/{72});
     di_ptr_cfg.sideband.basic_block_live_at_start[0] = {5, 72};
     const StageStepOutput base =
-        verify_all_cp_alternatives(di_ptr_cfg, mips3_o2, "dimode_ptr_nonprop_xor0");
-    EXPECT_GT(TotalInsnCount(base.cfg), TotalInsnCount(di_ptr_cfg));
-    bool found_xor_barrier_cp = false;
+        verify_all_cp_alternatives(di_ptr_cfg, mips3_o2, "dimode_ptr_preserves_flags");
+    EXPECT_EQ(TotalInsnCount(base.cfg), TotalInsnCount(di_ptr_cfg));
     for (const ChoicePoint& cp : base.choice_points) {
-      if (cp.debug_label.find("ptr_nonprop_xor0_barrier") != std::string::npos) {
-        found_xor_barrier_cp = true;
+      EXPECT_EQ(cp.debug_label.find("ptr_nonprop_xor0_barrier"), std::string::npos);
+    }
+    ExpectStageAndGranularRightInverse(di_ptr_cfg, mips3_o2, "dimode_ptr_preserves_flags",
+                                       /*expect_expand=*/false);
+
+    RtlControlFlowGraph alloca_fresh_cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (reg:SI 73) (plus:SI (reg:SI 29 sp) (const_int 40)))",
+            "(set (reg:SI 2 v0) (xor:SI (reg:SI 73) (reg:SI 5 a1))) "
+            "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+            "(use (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+        },
+        /*max_regno=*/80, /*pointer_regnos=*/{});
+    alloca_fresh_cfg.sideband.basic_block_live_at_start[0] = {5, 29};
+    const StageStepOutput alloca_base =
+        verify_all_cp_alternatives(alloca_fresh_cfg, mips1_o2, "alloca_sp_align8_fresh_recog");
+    bool found_alloca_cp = false;
+    for (const ChoicePoint& cp : alloca_base.choice_points) {
+      if (cp.debug_label.find("alloca_sp_align8_fold") != std::string::npos) {
+        found_alloca_cp = true;
       }
     }
-    EXPECT_TRUE(found_xor_barrier_cp);
-    ExpectStageAndGranularRightInverse(di_ptr_cfg, mips3_o2, "dimode_ptr_nonprop_xor0",
-                                       /*expect_expand=*/true);
+    EXPECT_TRUE(found_alloca_cp);
   }
 
   // 2. `bgez` (`(ge:SI r 0)`) under `-O2 -mips1`: unified `recog` post-filter drops
@@ -2989,6 +3043,972 @@ TEST_F(InvertTryCombineTest, ChoicePointAlternativesAllRecogValidAcrossProfiles)
     }
     ExpectStageAndGranularRightInverse(madd_d_cfg, mips4_sf_o2, "mips4_single_float_madd_d",
                                        /*expect_expand=*/false);
+  }
+}
+
+TEST_F(InvertTryCombineTest, RequireBothDispatchModesGatesFullModeMismatchAndBlamesBlock) {
+  const CompilationProfile mips1_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // Diamond CFG in `Im(kGranularPass) \ Im(kGccCombineInstructions)`:
+  // Multi-set cross-block pseudo `r72` (`reg_n_sets[72] == 2`, not live at
+  // entry Block 0) is assigned `a0 & 0xff` in Block 1 and `a1 & 0xff` in Block 2.
+  // Under `kGranularPass` (which omits `combine.c:724-732`
+  // `set_nonzero_bits_and_sign_copies`), `reg_nonzero_bits[72]` is unknown in
+  // Block 3 so `(r73 = r72 & 0xff; v0 = r73 + a2)` stays uncombined. Under
+  // `kGccCombineInstructions`, the pre-pass scan ORs both arms to
+  // `reg_nonzero_bits[72] == 0xff`, stripping `& 0xff` and folding `v0 = r72 + a2`
+  // in Block 3.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCombine;
+  cfg.sideband.max_regno = 80;
+  cfg.sideband.reg_n_sets[72] = 2;
+  cfg.sideband.reg_n_sets[73] = 1;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6};
+  cfg.sideband.basic_block_live_at_start[1] = {4, 6};
+  cfg.sideband.basic_block_live_at_start[2] = {5, 6};
+  cfg.sideband.basic_block_live_at_start[3] = {6, 72};
+  cfg.rpo_blocks.resize(4);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].successors = {2, 1};
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (pc) (if_then_else (eq:SI (reg:SI 6 a2) (const_int 0)) (label_ref L0) (pc)))");
+  cfg.rpo_blocks[1].id = 1;
+  cfg.rpo_blocks[1].predecessors = {0};
+  cfg.rpo_blocks[1].successors = {3};
+  cfg.rpo_blocks[1].has_trailing_barrier = true;
+  cfg.rpo_blocks[1].AddPatternOnly(
+      "(set (reg:SI 72) (and:SI (reg:SI 4 a0) (const_int 255))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+  cfg.rpo_blocks[1].AddPatternOnly("(set (pc) (label_ref L1))");
+  cfg.rpo_blocks[2].id = 2;
+  cfg.rpo_blocks[2].has_label = true;
+  cfg.rpo_blocks[2].predecessors = {0};
+  cfg.rpo_blocks[2].successors = {3};
+  cfg.rpo_blocks[2].AddPatternOnly(
+      "(set (reg:SI 72) (and:SI (reg:SI 5 a1) (const_int 255))) "
+      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+  cfg.rpo_blocks[3].id = 3;
+  cfg.rpo_blocks[3].has_label = true;
+  cfg.rpo_blocks[3].predecessors = {1, 2};
+  cfg.rpo_blocks[3].AddPatternOnly(
+      "(set (reg:SI 73) (and:SI (reg:SI 72) (const_int 255))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+  cfg.rpo_blocks[3].AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 6 a2))) "
+      "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))");
+  cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  // Adaptive default (`require_both_dispatch_modes = false`): accepts `kGranularPass` preimage.
+  const StageStepOutput adaptive_step = InvertTryCombineWithChoices(
+      cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/false);
+  EXPECT_TRUE(adaptive_step.ok) << adaptive_step.conflict.reason;
+  EXPECT_EQ(adaptive_step.cfg.pass, RtlPassKind::kFlow);
+
+  // Strict dual-mode (`require_both_dispatch_modes = true`): rejects with block-3 witness
+  // and still marks the fallback candidate CFG as `RtlPassKind::kFlow`.
+  const StageStepOutput strict_step = InvertTryCombineWithChoices(
+      cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+  EXPECT_FALSE(strict_step.ok);
+  EXPECT_EQ(strict_step.cfg.pass, RtlPassKind::kFlow);
+  EXPECT_EQ(strict_step.conflict.failing_stage, PipelineStage::kStage7Combine);
+  EXPECT_EQ(strict_step.conflict.blamed_blocks, (absl::btree_set<size_t>{3}));
+}
+
+TEST_F(InvertTryCombineTest,
+       NonAdjacentDistributiveBitfieldDeadNoteOrderAndDisjointMemHoistPositiveAndNegative) {
+  const CompilationProfile mips1_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. Disjoint same-base+const `MEM` hoisting in `ComputePreferredOrdersForBlock`
+  //    (`sched.c:632-693` + `combine.c:917` `mem_last_set`):
+  //    Positive: `[0] mem:SI ($fp+8) = a0`, `[1] r72 = mem:SI ($fp+12)`,
+  //    `[2] r73 = and r72 65535 (REG_DEAD r72)` combines `[1]+[2]` into
+  //    `lhu ($fp+14)` on replay; hoisting `[1]` ahead of the disjoint store
+  //    `[0]` (`[1, 0, 2, ...]`) is dataflow-legal and blocks combining via
+  //    `mem_last_set`.
+  //    Negative: when `[0]` writes `mem:SI ($fp+12)` (aliasing `[1]`) or
+  //    `mem:DF ($fp+8)` (overlapping `[12..15]`), NO illegal permutation
+  //    hoisting `[1]` before `[0]` is emitted.
+  auto make_mem_hoist_cfg = [](const std::string& store_insn) {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            store_insn,
+            "(set (reg:SI 72) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 12))))",
+            "(set (reg/i:SI 2 v0) (and:SI (reg:SI 72) (const_int 65535))) "
+            "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {4, 30, 44};
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos_cfg = make_mem_hoist_cfg(
+        "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 8))) (reg:SI 4 a0)) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    const StageStepOutput step = InvertTryCombineWithChoices(pos_cfg, mips1_o2, {}, {});
+    ASSERT_FALSE(step.ok);
+    const auto it = step.conflict.preferred_block_insn_orders.find(0);
+    ASSERT_NE(it, step.conflict.preferred_block_insn_orders.end());
+    const std::vector<size_t> expected_hoist = {1, 0, 2, 3};
+    EXPECT_NE(std::find(it->second.begin(), it->second.end(), expected_hoist), it->second.end());
+  }
+  {
+    const RtlControlFlowGraph neg_alias_cfg = make_mem_hoist_cfg(
+        "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 12))) (reg:SI 4 a0)) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    const StageStepOutput step = InvertTryCombineWithChoices(neg_alias_cfg, mips1_o2, {}, {});
+    ASSERT_FALSE(step.ok);
+    const auto it = step.conflict.preferred_block_insn_orders.find(0);
+    if (it != step.conflict.preferred_block_insn_orders.end()) {
+      const std::vector<size_t> illegal_hoist = {1, 0, 2, 3};
+      EXPECT_EQ(std::find(it->second.begin(), it->second.end(), illegal_hoist), it->second.end());
+    }
+  }
+  {
+    const RtlControlFlowGraph neg_wide_overlap_cfg = make_mem_hoist_cfg(
+        "(set (mem:DF (plus:SI (reg:SI 30 $fp) (const_int 8))) (reg:DF 44 $f12)) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))");
+    const StageStepOutput step =
+        InvertTryCombineWithChoices(neg_wide_overlap_cfg, mips1_o2, {}, {});
+    ASSERT_FALSE(step.ok);
+    const auto it = step.conflict.preferred_block_insn_orders.find(0);
+    if (it != step.conflict.preferred_block_insn_orders.end()) {
+      const std::vector<size_t> illegal_hoist = {1, 0, 2, 3};
+      EXPECT_EQ(std::find(it->second.begin(), it->second.end(), illegal_hoist), it->second.end());
+    }
+  }
+
+  // 2. Non-adjacent `TryResolveDistributiveBitfieldPair` (`k + 1 < u`) and
+  //    `CollectDistributiveHoistOrdersForBlock` (`k < def_y < u`):
+  //    Positive A: when `def_y` (`r74 = a1 << 16`) precedes `M` (`r73 = r72 & 0xff`),
+  //    and an independent insn separates `M` from `U` (`r75 = r73 | r74`),
+  //    `InvertTryCombineWithChoices` resolves the non-adjacent distributive pair
+  //    and passes live GCC replay.
+  //    Positive B: when `def_y` is scheduled between `M` and `U`,
+  //    `CollectDistributiveHoistOrdersForBlock` emits a permutation hoisting
+  //    `def_y` ahead of `M`.
+  //    Positive C (`ExtractDeadNoteOrderDiffForBlock`): reversing `REG_DEAD` note
+  //    order on `U` (`[74, 73]` vs `[73, 74]`) causes `InvertTryCombineWithChoices`
+  //    to populate `conflict.preferred_block_dead_note_orders[0][5] = {73, 74}`
+  //    (whereas a pattern-level mismatch leaves `preferred_block_dead_note_orders`
+  //    empty, negative).
+  {
+    auto make_non_adj_dist = [](const std::string& op_name, const std::string& u_dead_notes) {
+      RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+          {
+              "(set (reg:SI 74) (ashift:SI (reg:SI 5 a1) (const_int 24))) "
+              "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+              "(set (reg:SI 72) (zero_extend:SI (mem:HI (reg:SI 4 a0)))) "
+              "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+              "(set (reg:SI 76) (plus:SI (reg:SI 6 a2) (const_int 7)))",
+              "(set (reg:SI 73) (zero_extend:SI (subreg:QI (reg:SI 72) 0))) "
+              "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+              "(set (mem:SI (reg:SI 6 a2)) (reg:SI 76)) "
+              "(expr_list:REG_DEAD (reg:SI 76) (expr_list:REG_DEAD (reg:SI 6 a2) (nil)))",
+              "(set (reg:SI 72) (" + op_name + ":SI (reg:SI 73) (reg:SI 74))) " + u_dead_notes,
+              "(set (mem:SI (reg:SI 7 a3)) (reg:SI 72)) "
+              "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))",
+              "(set (reg/i:SI 2 v0) (const_int 0))",
+              "(use (reg/i:SI 2 v0))",
+          },
+          /*max_regno=*/80);
+      cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7};
+      return cfg;
+    };
+    for (const char* op_name : {"ior", "xor"}) {
+      const RtlControlFlowGraph non_adj_dist = make_non_adj_dist(
+          op_name, "(expr_list:REG_DEAD (reg:SI 74) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+      const StageStepOutput step = InvertTryCombineWithChoices(non_adj_dist, mips1_o2, {}, {});
+      ASSERT_TRUE(step.ok) << op_name << ": " << step.conflict.reason;
+      ExpectStageAndGranularRightInverse(non_adj_dist, mips1_o2,
+                                         absl::StrCat("non_adj_dist_bitfield_", op_name),
+                                         /*expect_expand=*/true);
+    }
+
+    // Positive C: swapped `REG_DEAD` order on `U` (`[73, 74]`) triggers
+    // `preferred_block_dead_note_orders[0][5] = {74, 73}`.
+    const RtlControlFlowGraph swapped_dead_dist = make_non_adj_dist(
+        "ior", "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 74) (nil)))");
+    const StageStepOutput dead_step =
+        InvertTryCombineWithChoices(swapped_dead_dist, mips1_o2, {}, {});
+    ASSERT_FALSE(dead_step.ok);
+    const auto dit = dead_step.conflict.preferred_block_dead_note_orders.find(0);
+    ASSERT_NE(dit, dead_step.conflict.preferred_block_dead_note_orders.end());
+    ASSERT_TRUE(dit->second.contains(5));
+    EXPECT_EQ(dit->second.at(5), (std::vector<int>{74, 73}));
+  }
+  for (const char* op_name : {"ior", "xor"}) {
+    RtlControlFlowGraph late_def_y = MakeSingleBlockCombineCfg(
+        {
+            "(set (reg:SI 72) (mem:SI (reg:SI 4 a0))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+            "(set (reg:SI 73) (and:SI (reg:SI 72) (const_int 255))) "
+            "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+            "(set (reg:SI 74) (ashift:SI (reg:SI 5 a1) (const_int 16))) "
+            "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+            absl::StrCat("(set (reg:SI 75) (", op_name,
+                         ":SI (reg:SI 73) (reg:SI 74))) "
+                         "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 74) (nil)))"),
+            "(set (reg/i:SI 2 v0) (reg:SI 75)) (expr_list:REG_DEAD (reg:SI 75) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    late_def_y.sideband.basic_block_live_at_start[0] = {4, 5};
+    const StageStepOutput step = InvertTryCombineWithChoices(late_def_y, mips1_o2, {}, {});
+    ASSERT_FALSE(step.ok) << op_name;
+    const auto it = step.conflict.preferred_block_insn_orders.find(0);
+    ASSERT_NE(it, step.conflict.preferred_block_insn_orders.end()) << op_name;
+    const std::vector<size_t> expected_hoist = {0, 2, 1, 3, 4, 5};
+    EXPECT_NE(std::find(it->second.begin(), it->second.end(), expected_hoist), it->second.end())
+        << op_name;
+  }
+  // Negative for `ExtractDeadNoteOrderDiffForBlock`: pattern mismatch yields
+  // empty `preferred_block_dead_note_orders`.
+  {
+    const RtlControlFlowGraph pat_mismatch = make_mem_hoist_cfg(
+        "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 12))) (reg:SI 4 a0)) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    const StageStepOutput step = InvertTryCombineWithChoices(pat_mismatch, mips1_o2, {}, {});
+    ASSERT_FALSE(step.ok);
+    EXPECT_TRUE(step.conflict.preferred_block_dead_note_orders.empty());
+  }
+}
+
+TEST_F(InvertTryCombineTest, CrossBlockNonzeroMaskWideningPositiveAndNegative) {
+  const CompilationProfile mips1_o1{.optimize_level = 1, .c_flags = {"-O1", "-mips1"}};
+
+  // Positive (`combine.c:528-544, 718-789, 3726-3730, 10580`): multi-set
+  // cross-block pseudos `r77` and `r79` each set to `0` in a non-entry block
+  // (`B1`, `B3`) and `(eq:SI ... 0)` in another (`B2`, `B4`) narrow
+  // `reg_nonzero_bits` to `1` under `kGccCombineInstructions`, causing
+  // `(ior r77 r79)` + `(ne r80 0)` in `B5` to collapse unless one `(set R 0)`
+  // is pre-combine split via a fresh temp `T` into `(set R C_mask);
+  // (set T (and R 0)) [REG_DEAD R]; (set R T) [REG_DEAD T]` (avoiding
+  // `i3dest_killed` `(use R)` synthesis in non-entry blocks).
+  auto build_diamond = [](bool use_zero_init, bool operands_die_at_ior = true) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.max_regno = 85;
+    cfg.sideband.reg_n_sets[77] = 2;
+    cfg.sideband.reg_n_sets[79] = 2;
+    cfg.sideband.reg_n_sets[80] = 1;
+    cfg.sideband.reg_n_sets[81] = 1;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6};
+    cfg.sideband.basic_block_live_at_start[1] = {4, 5, 6};
+    cfg.sideband.basic_block_live_at_start[2] = {4, 5, 6};
+    cfg.sideband.basic_block_live_at_start[3] = {4, 6, 77};
+    cfg.sideband.basic_block_live_at_start[4] = {6, 77};
+    cfg.sideband.basic_block_live_at_start[5] = {77, 79};
+    cfg.rpo_blocks.resize(6);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 5 a1))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {3, 2};
+    cfg.rpo_blocks[1].AddPatternOnly(use_zero_init
+                                         ? "(set (reg:SI 77) (const_int 0))"
+                                         : "(set (reg:SI 77) (eq:SI (reg:SI 4 a0) (const_int 0)))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:SI 77) (eq:SI (reg:SI 72) (const_int 0))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].predecessors = {1, 2};
+    cfg.rpo_blocks[3].successors = {5, 4};
+    cfg.rpo_blocks[3].AddPatternOnly(use_zero_init
+                                         ? "(set (reg:SI 79) (const_int 0))"
+                                         : "(set (reg:SI 79) (eq:SI (reg:SI 6 a2) (const_int 0)))");
+    cfg.rpo_blocks[3].AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    cfg.rpo_blocks[4].id = 4;
+    cfg.rpo_blocks[4].predecessors = {3};
+    cfg.rpo_blocks[4].successors = {5};
+    cfg.rpo_blocks[4].AddPatternOnly(
+        "(set (reg:SI 79) (eq:SI (reg:SI 6 a2) (const_int 0))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+    cfg.rpo_blocks[5].id = 5;
+    cfg.rpo_blocks[5].has_label = true;
+    cfg.rpo_blocks[5].predecessors = {3, 4};
+    if (operands_die_at_ior) {
+      cfg.rpo_blocks[5].AddPatternOnly(
+          "(set (reg:SI 80) (ior:SI (reg:SI 77) (reg:SI 79))) "
+          "(expr_list:REG_DEAD (reg:SI 77) (expr_list:REG_DEAD (reg:SI 79) (nil)))");
+      cfg.rpo_blocks[5].AddPatternOnly(
+          "(set (reg:SI 81) (ne:SI (reg:SI 80) (const_int 0))) "
+          "(expr_list:REG_DEAD (reg:SI 80) (nil))");
+      cfg.rpo_blocks[5].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (ashift:SI (reg:SI 81) (const_int 1))) "
+          "(expr_list:REG_DEAD (reg:SI 81) (nil))");
+    } else {
+      cfg.rpo_blocks[5].AddPatternOnly("(set (reg:SI 80) (ior:SI (reg:SI 77) (reg:SI 79)))");
+      cfg.rpo_blocks[5].AddPatternOnly(
+          "(set (reg:SI 81) (ne:SI (reg:SI 80) (const_int 0))) "
+          "(expr_list:REG_DEAD (reg:SI 80) (nil))");
+      cfg.rpo_blocks[5].AddPatternOnly(
+          "(set (mem:SI (reg:SI 29 sp)) (reg:SI 77)) (expr_list:REG_DEAD (reg:SI 77) (nil))");
+      cfg.rpo_blocks[5].AddPatternOnly(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))) (reg:SI 79)) "
+          "(expr_list:REG_DEAD (reg:SI 79) (nil))");
+      cfg.rpo_blocks[5].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (ashift:SI (reg:SI 81) (const_int 1))) "
+          "(expr_list:REG_DEAD (reg:SI 81) (nil))");
+    }
+    cfg.rpo_blocks[5].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph pos = build_diamond(/*use_zero_init=*/true);
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        pos, mips1_o1, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_TRUE(step.ok) << step.conflict.reason << "\ncfg:\n" << step.cfg.FormatSummary();
+    if (step.ok) {
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(step.cfg, pos, mips1_o1,
+                                                     combine_model::DispatchMode::kGranularPass)
+                      .exact_match);
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(
+                      step.cfg, pos, mips1_o1, combine_model::DispatchMode::kGccCombineInstructions)
+                      .exact_match);
+      hooks->ApplyCompilationProfile(mips1_o1);
+      const RightInverseResult gcc_res = verifier->VerifyCombineStageRightInverse(pos, step.cfg);
+      EXPECT_TRUE(gcc_res.matches) << gcc_res.diff_detail;
+    }
+  }
+  // Positive 2 (Strategy 2): even when neither arm defines `(const_int 0)`,
+  // dying operands at `B5[0]` (including `>= 2` notes verifying exact
+  // `distribute_notes` reversal parity in 2-insn form) are soundly resolved by
+  // the in-block dying consumer split (`combine.c:718-789, 2196-2204, 2302-2306`).
+  {
+    const RtlControlFlowGraph pos2 =
+        build_diamond(/*use_zero_init=*/false, /*operands_die_at_ior=*/true);
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        pos2, mips1_o1, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_TRUE(step.ok) << step.conflict.reason << "\ncfg:\n" << step.cfg.FormatSummary();
+    if (step.ok) {
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(step.cfg, pos2, mips1_o1,
+                                                     combine_model::DispatchMode::kGranularPass)
+                      .exact_match);
+      EXPECT_TRUE(
+          combine_model::VerifyCombineReplay(step.cfg, pos2, mips1_o1,
+                                             combine_model::DispatchMode::kGccCombineInstructions)
+              .exact_match);
+      hooks->ApplyCompilationProfile(mips1_o1);
+      const RightInverseResult gcc_res = verifier->VerifyCombineStageRightInverse(pos2, step.cfg);
+      EXPECT_TRUE(gcc_res.matches) << gcc_res.diff_detail;
+    }
+  }
+  // Positive 3 (2-insn Strategy 2 with `>= 2` notes on `s1_notes`: `REG_DEAD`
+  // + `REG_EQUAL` constant, proving `s1_notes` pre-reversal replays exact order).
+  {
+    RtlControlFlowGraph pos3 = build_diamond(/*use_zero_init=*/false, /*operands_die_at_ior=*/true);
+    pos3.rpo_blocks[5].instructions[0] =
+        "(set (reg:SI 80) (ior:SI (reg:SI 77) (reg:SI 79))) "
+        "(expr_list:REG_DEAD (reg:SI 77) (expr_list:REG_DEAD (reg:SI 79) "
+        "(expr_list:REG_EQUAL (const_int 1) (nil))))";
+    pos3.rpo_blocks[5].SyncRtlInsnsFromInstructions();
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        pos3, mips1_o1, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_TRUE(step.ok) << step.conflict.reason << "\ncfg:\n" << step.cfg.FormatSummary();
+    if (step.ok) {
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(step.cfg, pos3, mips1_o1,
+                                                     combine_model::DispatchMode::kGranularPass)
+                      .exact_match);
+      EXPECT_TRUE(
+          combine_model::VerifyCombineReplay(step.cfg, pos3, mips1_o1,
+                                             combine_model::DispatchMode::kGccCombineInstructions)
+              .exact_match);
+      hooks->ApplyCompilationProfile(mips1_o1);
+      const RightInverseResult gcc_res = verifier->VerifyCombineStageRightInverse(pos3, step.cfg);
+      EXPECT_TRUE(gcc_res.matches) << gcc_res.diff_detail;
+    }
+  }
+  // Negative: when neither arm defines `(const_int 0)` AND `r77`/`r79` remain
+  // live past `B5[0]`, neither Strategy 1 nor Strategy 2 applies.
+  {
+    const RtlControlFlowGraph neg =
+        build_diamond(/*use_zero_init=*/false, /*operands_die_at_ior=*/false);
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        neg, mips1_o1, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    EXPECT_EQ(step.conflict.blamed_blocks, (absl::btree_set<size_t>{5}));
+  }
+}
+
+TEST_F(InvertTryCombineTest, NonIdempotentXorCancellationAcceptsDistinctSubregDestAndRejectsSelf) {
+  const CompilationProfile mips2_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto build_cfg = [&](bool distinct_di_subreg_dest) {
+    // Construct a 2-insn MIPS `combine` non-idempotent pair `(i2_pos, i3_pos)`:
+    //   `i2`: `72 = plus(a0, 4)` (single-use pseudo dying at `i3`)
+    //   `i3`: `73 = plus(72, 8)` — forward `combine` folds `(plus (plus a0 4) 8)`
+    //   into `(plus a0 12)` unless broken by Step 4 XOR-cancellation on a later
+    //   instruction `k > i3_pos` targeting `(subreg:SI (reg:DI D) 0)` (`D != 72`).
+    std::vector<std::string> insns;
+    if (distinct_di_subreg_dest) {
+      insns.push_back("(set (reg:DI 74) (const_int 0))");
+    }
+    insns.push_back(
+        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 4))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    insns.push_back(
+        "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 8))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    if (distinct_di_subreg_dest) {
+      // `k > i3_pos`: distinct `(subreg:SI (reg:DI 74) 0)` (`D = 74 != 72`).
+      insns.push_back(
+          "(set (subreg:SI (reg:DI 74) 0) (reg:SI 6 a2)) "
+          "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+      insns.push_back(
+          "(set (mem:SI (reg:SI 29 sp)) (reg:SI 73)) "
+          "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+      insns.push_back("(set (reg/i:DI 2 v0) (reg:DI 74)) (expr_list:REG_DEAD (reg:DI 74) (nil))");
+    } else {
+      // Negative (`k > i3_pos`): self-targeting `(subreg:SI (reg:DI 72) 0)`
+      // (`D == x_reg == 72`), so Step 4 MUST skip it and emit NO XOR guard.
+      insns.push_back(
+          "(set (subreg:SI (reg:DI 72) 0) (reg:SI 6 a2)) "
+          "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
+      insns.push_back(
+          "(set (mem:SI (reg:SI 29 sp)) (reg:SI 73)) "
+          "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+      insns.push_back("(set (reg/i:DI 2 v0) (reg:DI 72)) (expr_list:REG_DEAD (reg:DI 72) (nil))");
+    }
+    insns.push_back("(use (reg/i:DI 2 v0)) (expr_list:REG_DEAD (reg/i:DI 2 v0) (nil))");
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(insns, /*max_regno=*/80);
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 6, 29};
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive: distinct `(subreg:SI (reg:DI 74) 0)` destination at `k > i3_pos`
+  // (`74 != 72`) triggers Step 4 XOR-cancellation (emitting `(xor:SI ...)`
+  // targeting `(subreg:SI (reg:DI 74) 0)`) and replays cleanly in both modes.
+  {
+    const RtlControlFlowGraph pos = build_cfg(/*distinct_di_subreg_dest=*/true);
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        pos, mips2_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_TRUE(step.ok) << step.conflict.reason << "\ncfg:\n" << step.cfg.FormatSummary();
+    if (step.ok) {
+      const std::string summary = step.cfg.FormatSummary();
+      EXPECT_NE(summary.find("(set (subreg:SI (reg:DI 74) 0) (xor:SI"), std::string::npos)
+          << summary;
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(step.cfg, pos, mips2_o2,
+                                                     combine_model::DispatchMode::kGranularPass)
+                      .exact_match);
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(
+                      step.cfg, pos, mips2_o2, combine_model::DispatchMode::kGccCombineInstructions)
+                      .exact_match);
+    }
+  }
+
+  // Negative/contrast: self-targeting `(subreg:SI (reg:DI 72) 0)` at `k > i3_pos`
+  // (`D == x_reg`) must NOT be rewritten with an unsound XOR-cancellation pair.
+  {
+    const RtlControlFlowGraph neg = build_cfg(/*distinct_di_subreg_dest=*/false);
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        neg, mips2_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok) << step.cfg.FormatSummary();
+    EXPECT_EQ(step.cfg.FormatSummary().find("(xor:SI"), std::string::npos)
+        << step.cfg.FormatSummary();
+  }
+}
+
+TEST_F(InvertTryCombineTest, CrossBlockDyingConsumerSplitClearsSignBitCopies) {
+  const CompilationProfile mips2_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto build_two_block = [&](bool r_dies_at_shift) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.max_regno = 90;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29};
+    cfg.sideband.basic_block_live_at_start[1] = {5, 29, 72};
+    cfg.sideband.reg_n_sets[72] = 1;
+    cfg.sideband.reg_n_sets[73] = 1;
+    cfg.sideband.reg_n_sets[74] = 1;
+
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 72) (sign_extend:SI (mem:HI (reg:SI 4 a0)))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    if (r_dies_at_shift) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:SI 73) (ashift:SI (reg:SI 72) (const_int 16))) "
+          "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:SI 74) (ashiftrt:SI (reg:SI 73) (const_int 16))) "
+          "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 74) (reg:SI 5 a1))) "
+          "(expr_list:REG_DEAD (reg:SI 74) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+      cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    } else {
+      // Negative: `reg 72` is still live past the `ashift` consumer, so the
+      // in-place `(set 72 (ashift 72 16))` split is illegal and must NOT fire.
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 73) (ashift:SI (reg:SI 72) (const_int 16)))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:SI 74) (ashiftrt:SI (reg:SI 73) (const_int 16))) "
+          "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 74) (reg:SI 72))) "
+          "(expr_list:REG_DEAD (reg:SI 74) (expr_list:REG_DEAD (reg:SI 72) (nil)))");
+      cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    }
+    return cfg;
+  };
+
+  // Positive: cross-block single-set `(sign_extend:SI (mem:HI ...))` feeding a
+  // dying `(ashift 16); (ashiftrt 16)` chain in B1 is resolved by Strategy 2
+  // (`(set 72 (ashift 72 16)); (set 73 72) [REG_DEAD 72]`) and replays cleanly
+  // in both `combine_model` modes and real GCC `combine_instructions`.
+  {
+    const RtlControlFlowGraph pos = build_two_block(/*r_dies_at_shift=*/true);
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        pos, mips2_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_TRUE(step.ok) << step.conflict.reason << "\ncfg:\n" << step.cfg.FormatSummary();
+    if (step.ok) {
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(step.cfg, pos, mips2_o2,
+                                                     combine_model::DispatchMode::kGranularPass)
+                      .exact_match);
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(
+                      step.cfg, pos, mips2_o2, combine_model::DispatchMode::kGccCombineInstructions)
+                      .exact_match);
+      hooks->ApplyCompilationProfile(mips2_o2);
+      const RightInverseResult gcc_res = verifier->VerifyCombineStageRightInverse(pos, step.cfg);
+      EXPECT_TRUE(gcc_res.matches) << gcc_res.diff_detail;
+    }
+  }
+
+  // Positive 2 (3-insn form with `>= 2` notes on dying consumer: `REG_DEAD` +
+  // constant `REG_EQUAL`, proving `distribute_notes` single-reversal parity on
+  // `s1_notes`).
+  {
+    RtlControlFlowGraph pos_multi = build_two_block(/*r_dies_at_shift=*/true);
+    pos_multi.rpo_blocks[1].instructions[0] =
+        "(set (reg:SI 73) (ashift:SI (reg:SI 72) (const_int 16))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_EQUAL (const_int 65536) (nil)))";
+    pos_multi.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    const StageStepOutput step =
+        InvertTryCombineWithChoices(pos_multi, mips2_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_TRUE(step.ok) << step.conflict.reason << "\ncfg:\n" << step.cfg.FormatSummary();
+    if (step.ok) {
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(step.cfg, pos_multi, mips2_o2,
+                                                     combine_model::DispatchMode::kGranularPass)
+                      .exact_match);
+      EXPECT_TRUE(
+          combine_model::VerifyCombineReplay(step.cfg, pos_multi, mips2_o2,
+                                             combine_model::DispatchMode::kGccCombineInstructions)
+              .exact_match);
+      hooks->ApplyCompilationProfile(mips2_o2);
+      const RightInverseResult gcc_res =
+          verifier->VerifyCombineStageRightInverse(pos_multi, step.cfg);
+      EXPECT_TRUE(gcc_res.matches) << gcc_res.diff_detail;
+    }
+  }
+
+  // Positive 3 (64-bit `-mips3` `DImode` dying shift): mirrors
+  // `config/mips/mips.md:3896-3910, 4121-4135, 4347-4361` where `DImode` shift
+  // instructions require an `SImode` shift-count temporary register.
+  {
+    const CompilationProfile mips3_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips3"}};
+    RtlControlFlowGraph pos_di;
+    pos_di.pass = RtlPassKind::kCombine;
+    pos_di.sideband.max_regno = 90;
+    pos_di.sideband.is_leaf_function = true;
+    pos_di.sideband.basic_block_live_at_start[0] = {4, 5, 29};
+    pos_di.sideband.basic_block_live_at_start[1] = {5, 29, 72};
+    pos_di.sideband.reg_n_sets[72] = 1;
+    pos_di.sideband.reg_n_sets[73] = 1;
+    pos_di.sideband.reg_n_sets[74] = 1;
+    pos_di.rpo_blocks.resize(2);
+    pos_di.rpo_blocks[0].id = 0;
+    pos_di.rpo_blocks[0].successors = {1};
+    pos_di.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:DI 72) (ashiftrt:DI (reg:DI 4 a0) (const_int 48))) "
+        "(expr_list:REG_DEAD (reg:DI 4 a0) (nil))");
+    pos_di.rpo_blocks[1].id = 1;
+    pos_di.rpo_blocks[1].has_label = true;
+    pos_di.rpo_blocks[1].predecessors = {0};
+    pos_di.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:DI 73) (ashiftrt:DI (reg:DI 72) (const_int 16))) "
+        "(expr_list:REG_DEAD (reg:DI 72) (nil))");
+    pos_di.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:DI 74) (abs:DI (reg:DI 73))) "
+        "(expr_list:REG_DEAD (reg:DI 73) (nil))");
+    pos_di.rpo_blocks[1].AddPatternOnly(
+        "(set (reg/i:DI 2 v0) (neg:DI (reg:DI 74))) "
+        "(expr_list:REG_DEAD (reg:DI 74) (nil))");
+    pos_di.rpo_blocks[1].AddPatternOnly("(use (reg/i:DI 2 v0))");
+
+    const StageStepOutput step =
+        InvertTryCombineWithChoices(pos_di, mips3_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_TRUE(step.ok) << step.conflict.reason << "\ncfg:\n" << step.cfg.FormatSummary();
+    if (step.ok) {
+      // Confirm the hoisted shift-count temp uses `SImode`, not `DImode`.
+      EXPECT_NE(step.cfg.FormatSummary().find("(set (reg:SI 90) (const_int 16))"),
+                std::string::npos)
+          << step.cfg.FormatSummary();
+      EXPECT_TRUE(combine_model::VerifyCombineReplay(step.cfg, pos_di, mips3_o2,
+                                                     combine_model::DispatchMode::kGranularPass)
+                      .exact_match);
+      EXPECT_TRUE(
+          combine_model::VerifyCombineReplay(step.cfg, pos_di, mips3_o2,
+                                             combine_model::DispatchMode::kGccCombineInstructions)
+              .exact_match);
+      hooks->ApplyCompilationProfile(mips3_o2);
+      const RightInverseResult gcc_res = verifier->VerifyCombineStageRightInverse(pos_di, step.cfg);
+      EXPECT_TRUE(gcc_res.matches) << gcc_res.diff_detail;
+    }
+  }
+
+  // Negative: when `reg 72` does NOT die at the shift consumer, Strategy 2
+  // must NOT clobber `reg 72`.
+  {
+    const RtlControlFlowGraph neg = build_two_block(/*r_dies_at_shift=*/false);
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        neg, mips2_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok) << step.cfg.FormatSummary();
+  }
+}
+
+TEST_F(InvertTryCombineTest, EmitsOrderGuidanceForNonAliasingMemLoadsAndCallCrossingPseudos) {
+  const CompilationProfile mips1_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // Positive 1 (`combine.c:917` + `sched.c:775-778`): 3-insn narrow sign-extend
+  // (`i1: mem(symbol_ref "g_src")`, `i2: ashift`, `i3: ashiftrt`) preceded by a
+  // non-aliasing distinct-symbol store (`__other_sink`). Stage 7 emits order
+  // guidance hoisting `i1` ahead of the store (or sinking the store between
+  // `i1` and `i3`) so `mem_last_set` blocks re-combining `i1` into `i3`.
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (symbol_ref:SI (\"__other_sink\"))) (reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_src\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {5, 29};
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(step.conflict.preferred_block_insn_orders.at(0).empty());
+    // Every emitted permutation must separate store(0) between load(1) and ashiftrt(3).
+    bool saw_separated = false;
+    for (const std::vector<size_t>& perm : step.conflict.preferred_block_insn_orders.at(0)) {
+      const size_t pos_store =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 0u) - perm.begin());
+      const size_t pos_load =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 1u) - perm.begin());
+      const size_t pos_ashiftrt =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 3u) - perm.begin());
+      if (pos_load < pos_store && pos_store < pos_ashiftrt) {
+        saw_separated = true;
+      }
+    }
+    EXPECT_TRUE(saw_separated);
+  }
+
+  // Positive 2 (`combine.c:917` + `sched.c:828-863`): `mem/s/u:QI` (`RTX_UNCHANGING_P`)
+  // load + `zero_extend` preceded by a non-unchanging scalar store emits valid
+  // order guidance separating them.
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (symbol_ref:SI (\"__other_sink\"))) (reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+            "(set (reg:QI 72) (mem/s/u:QI (plus:SI (reg:SI 4 a0) (const_int 1)))) "
+            "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+            "(set (reg/i:SI 2 v0) (zero_extend:SI (reg:QI 72))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29};
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(step.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Positive 3 (`combine.c:929` + `sched.c:2222-2258`): pure pseudo ALU pair
+  // `(plus 83 5)` -> `(plus 85 27)` immediately after a `CALL_INSN` emits order
+  // guidance hoisting the pure pseudo producer ahead of the `CALL_INSN` so
+  // `INSN_CUID(i2) < last_call_cuid` blocks re-combination.
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (reg:SI 83) (mem:SI (symbol_ref:SI (\"__in_val\"))))",
+            "(parallel[ (call (mem:QI (symbol_ref:SI (\"__void_fn\"))) (const_int 0)) "
+            "(clobber (reg:SI 31 ra)) ] )",
+            "(set (reg:SI 85) (plus:SI (reg:SI 83) (const_int 5)))",
+            "(set (reg:SI 86) (plus:SI (reg:SI 85) (const_int 27))) "
+            "(expr_list:REG_DEAD (reg:SI 85) (nil))",
+            "(set (reg/i:SI 2 v0) (xor:SI (reg:SI 86) (reg:SI 83))) "
+            "(expr_list:REG_DEAD (reg:SI 86) (expr_list:REG_DEAD (reg:SI 83) (nil)))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/90);
+    cfg.rpo_blocks[0].rtl_insns[1].has_explicit_call_fusage = true;
+    cfg.sideband.basic_block_live_at_start[0] = {29};
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    bool hoisted_before_call = false;
+    for (const std::vector<size_t>& perm : step.conflict.preferred_block_insn_orders.at(0)) {
+      const size_t pos_call =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 1u) - perm.begin());
+      const size_t pos_prod =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 2u) - perm.begin());
+      if (pos_prod < pos_call) {
+        hoisted_before_call = true;
+      }
+    }
+    EXPECT_TRUE(hoisted_before_call);
+  }
+
+  // Positive 4 (`combine.c:917` + `sched.c:621-628, 762-778`): `LO_SUM` address
+  // unwraps operand 1 before `CONST`, disambiguating `__other_sink + 4` from
+  // `g_src` and emitting order guidance separating them.
+  {
+    RtlControlFlowGraph lo_sum_cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (lo_sum:SI (reg:SI 70) "
+            "(const:SI (plus:SI (symbol_ref:SI (\"__other_sink\")) (const_int 4))))) "
+            "(reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 70) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_src\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    lo_sum_cfg.sideband.basic_block_live_at_start[0] = {5, 29, 70};
+    const StageStepOutput step =
+        InvertTryCombineWithChoices(lo_sum_cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(step.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Negative 1 & 2: when the earlier store aliases the SAME symbol (`g_same`),
+  // Stage 7 MUST NOT emit an illegal permutation moving the load past the
+  // aliasing store; and when an ALU producer reads a hard register (`$s0`),
+  // Stage 7 MUST NOT hoist it across a `CALL_INSN` (`sched.c:2223-2234`).
+  {
+    RtlControlFlowGraph same_sym = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:QI (symbol_ref:SI (\"g_same\"))) (reg:QI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:QI 5 a1) (nil))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_same\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    same_sym.sideband.basic_block_live_at_start[0] = {5, 29};
+    const StageStepOutput sym_step =
+        InvertTryCombineWithChoices(same_sym, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(sym_step.ok);
+    EXPECT_FALSE(sym_step.conflict.preferred_block_insn_orders.contains(0));
+
+    RtlControlFlowGraph hard_after_call = MakeSingleBlockCombineCfg(
+        {
+            "(parallel[ (call (mem:QI (symbol_ref:SI (\"__void_fn\"))) (const_int 0)) "
+            "(clobber (reg:SI 31 ra)) ] )",
+            "(set (reg:SI 85) (plus:SI (reg:SI 16 s0) (const_int 5)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 85) (const_int 27))) "
+            "(expr_list:REG_DEAD (reg:SI 85) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/90);
+    hard_after_call.rpo_blocks[0].rtl_insns[0].has_explicit_call_fusage = true;
+    hard_after_call.sideband.basic_block_live_at_start[0] = {16, 29};
+    const StageStepOutput call_step =
+        InvertTryCombineWithChoices(hard_after_call, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(call_step.ok);
+    EXPECT_FALSE(call_step.conflict.preferred_block_insn_orders.contains(0));
+  }
+
+  // Negative 3 (`sched.c:2246`): a pure pseudo ALU insn defining/clobbering an
+  // indirect `CALL_INSN`'s target pseudo (`reg 85`) MUST NOT be hoisted across
+  // the `CALL_INSN`, whereas writing an unrelated pseudo (`reg 87`) CAN hoist.
+  {
+    auto build_indirect_call = [&](int dest_reg) {
+      RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+          {
+              "(set (reg:SI 85) (mem:SI (symbol_ref:SI (\"__fn_ptr\"))))",
+              "(set (reg:SI 83) (mem:SI (symbol_ref:SI (\"__in_val\"))))",
+              "(parallel[ (call (mem:QI (reg:SI 85)) (const_int 0)) "
+              "(clobber (reg:SI 31 ra)) ] )",
+              absl::StrCat("(set (reg:SI ", dest_reg, ") (plus:SI (reg:SI 83) (const_int 5)))"),
+              absl::StrCat("(set (reg:SI 86) (plus:SI (reg:SI ", dest_reg,
+                           ") (const_int 27))) (expr_list:REG_DEAD (reg:SI ", dest_reg, ") (nil))"),
+              "(set (reg/i:SI 2 v0) (xor:SI (reg:SI 86) (reg:SI 83))) "
+              "(expr_list:REG_DEAD (reg:SI 86) (expr_list:REG_DEAD (reg:SI 83) (nil)))",
+              "(use (reg/i:SI 2 v0))",
+          },
+          /*max_regno=*/90, /*pointer_regnos=*/{85});
+      cfg.rpo_blocks[0].rtl_insns[2].has_explicit_call_fusage = true;
+      cfg.sideband.basic_block_live_at_start[0] = {29};
+      return cfg;
+    };
+    const StageStepOutput clobber_target =
+        InvertTryCombineWithChoices(build_indirect_call(/*dest_reg=*/85), mips1_o2,
+                                    /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(clobber_target.ok);
+    EXPECT_FALSE(clobber_target.conflict.preferred_block_insn_orders.contains(0));
+
+    const StageStepOutput distinct_pseudo =
+        InvertTryCombineWithChoices(build_indirect_call(/*dest_reg=*/87), mips1_o2,
+                                    /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(distinct_pseudo.ok);
+    ASSERT_TRUE(distinct_pseudo.conflict.preferred_block_insn_orders.contains(0))
+        << distinct_pseudo.conflict.reason;
+    EXPECT_FALSE(distinct_pseudo.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Negative 4 (`sched.c:807-812, 1911`): a `mem/v` volatile load MUST NOT be
+  // hoisted/reordered across an earlier `mem/v` volatile load (`read_dependence`),
+  // whereas a non-volatile earlier load permits the reorder.
+  {
+    auto build_vol_reads = [&](bool first_volatile) {
+      RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+          {
+              "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 5))) "
+              "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+              "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (const_int 27))) "
+              "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+              first_volatile ? "(set (reg:SF 71) (mem/v:SF (symbol_ref:SI (\"g_mmio_a\"))))"
+                             : "(set (reg:SF 71) (mem:SF (symbol_ref:SI (\"g_mmio_a\"))))",
+              "(set (reg:SI 72) (mem/v:SI (symbol_ref:SI (\"g_mmio_b\"))))",
+              "(use (reg/i:SI 2 v0))",
+              "(use (reg:SF 71))",
+              "(use (reg:SI 72))",
+          },
+          /*max_regno=*/80);
+      cfg.sideband.basic_block_live_at_start[0] = {29, 72};
+      return cfg;
+    };
+    const StageStepOutput both_vol = InvertTryCombineWithChoices(
+        build_vol_reads(/*first_volatile=*/true), mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+        /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(both_vol.ok) << both_vol.cfg.FormatSummary();
+    EXPECT_FALSE(both_vol.conflict.preferred_block_insn_orders.contains(0));
+
+    const StageStepOutput one_vol = InvertTryCombineWithChoices(
+        build_vol_reads(/*first_volatile=*/false), mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+        /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(one_vol.ok) << one_vol.cfg.FormatSummary();
+    ASSERT_TRUE(one_vol.conflict.preferred_block_insn_orders.contains(0))
+        << one_vol.conflict.reason;
+    EXPECT_FALSE(one_vol.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Negative 5 (`sched.c:636-668`): a `(mem (reg argp))` load vs a
+  // `(mem (symbol_ref ...))` store conflicts (NOT hoisted across the store),
+  // whereas `(mem (reg sp))` vs the same symbol store disambiguates cleanly.
+  // Also verifies `$argp` (`kArgPointerBaseKey = -2`) disambiguates disjoint
+  // `$argp + off` pairs without colliding with hard register `$0`.
+  {
+    auto build_store_vs_load = [&](std::string_view store_addr_sexpr,
+                                   std::string_view load_addr_sexpr) {
+      RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+          {
+              absl::StrCat("(set (mem:SI ", store_addr_sexpr,
+                           ") (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))"),
+              absl::StrCat("(set (reg:QI 72) (mem:QI ", load_addr_sexpr, "))"),
+              "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+              "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+              "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+              "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+              "(use (reg/i:SI 2 v0))",
+          },
+          /*max_regno=*/80);
+      cfg.sideband.basic_block_live_at_start[0] = {5, 29};
+      return cfg;
+    };
+    const StageStepOutput argp_vs_sym = InvertTryCombineWithChoices(
+        build_store_vs_load("(symbol_ref:SI (\"__other_sink\"))", "(reg:SI 0 argp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(argp_vs_sym.ok);
+    EXPECT_FALSE(argp_vs_sym.conflict.preferred_block_insn_orders.contains(0));
+
+    const StageStepOutput sp_vs_sym = InvertTryCombineWithChoices(
+        build_store_vs_load("(symbol_ref:SI (\"__other_sink\"))", "(reg:SI 29 sp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(sp_vs_sym.ok);
+    ASSERT_TRUE(sp_vs_sym.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(sp_vs_sym.conflict.preferred_block_insn_orders.at(0).empty());
+
+    const StageStepOutput argp_disjoint_off = InvertTryCombineWithChoices(
+        build_store_vs_load("(plus:SI (reg:SI 0 argp) (const_int 4))", "(reg:SI 0 argp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(argp_disjoint_off.ok);
+    ASSERT_TRUE(argp_disjoint_off.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(argp_disjoint_off.conflict.preferred_block_insn_orders.at(0).empty());
+
+    const StageStepOutput zero_vs_argp = InvertTryCombineWithChoices(
+        build_store_vs_load("(plus:SI (reg:SI 0 $0) (const_int 4))", "(reg:SI 0 argp)"), mips1_o2,
+        /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(zero_vs_argp.ok);
+    EXPECT_FALSE(zero_vs_argp.conflict.preferred_block_insn_orders.contains(0));
+  }
+
+  // Negative 6 (`sched.c:1943-1971`): an `ASM_INPUT` barrier blocks reordering
+  // non-aliasing memory accesses across it.
+  {
+    RtlControlFlowGraph asm_barrier = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (symbol_ref:SI (\"__other_sink\"))) (reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+            "(asm_input (\"# barrier\"))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_src\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    asm_barrier.sideband.basic_block_live_at_start[0] = {5, 29};
+    const StageStepOutput asm_step =
+        InvertTryCombineWithChoices(asm_barrier, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(asm_step.ok);
+    EXPECT_FALSE(asm_step.conflict.preferred_block_insn_orders.contains(0));
   }
 }
 

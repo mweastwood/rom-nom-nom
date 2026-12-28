@@ -1665,6 +1665,57 @@ std::vector<AsmItem> CollapsePureWordPass2SymbolicMacros(absl::Span<const AsmIte
   return collapsed;
 }
 
+bool IsUnswappedBranchPair(absl::Span<const AsmItem> collapsed, size_t idx) {
+  return idx + 1 < collapsed.size() && collapsed[idx].kind == AsmItemKind::kReorderInsn &&
+         collapsed[idx].unswapped_from_branch &&
+         collapsed[idx + 1].kind == AsmItemKind::kReorderInsn &&
+         collapsed[idx + 1].unswapped_from_branch && !IsBranchOrJumpWord(collapsed[idx].word) &&
+         IsBranchOrJumpWord(collapsed[idx + 1].word);
+}
+
+bool StaysUnwrappedInReorder(absl::Span<const AsmItem> collapsed, size_t idx) {
+  const AsmItem& item = collapsed[idx];
+  const bool part_of_prev_float_si =
+      idx > 0 && collapsed[idx - 1].kind == AsmItemKind::kReorderInsn &&
+      (absl::StartsWith(collapsed[idx - 1].line, "mtc1 ") ||
+       absl::StartsWith(collapsed[idx - 1].line, "l.s ")) &&
+      (absl::StartsWith(item.line, "cvt.s.w ") || absl::StartsWith(item.line, "cvt.d.w "));
+  // `config/mips/mips.md:79-82, 125-138`: MIPS `type="load"` instructions
+  // have `dslot="yes"` and are never placed into a delay slot by GCC
+  // `reorg.c`; on MIPS2+ they only enter a branch/call delay slot via GAS
+  // `.set reorder` (`gas/config/tc-mips.c:1530-1665`). Keep them unswapped
+  // in `.set reorder` instead of re-wrapping them into `.set noreorder`.
+  // (`ld`, opcode `0x37`, has no `kInsnLoadMemoryDelay` flag in
+  // `mips_opcode_table.cc` and is checked explicitly.)
+  const bool is_gas_only_load_slot =
+      ((GetInsnPinfo(item.word) & (kInsnLoadMemoryDelay | kInsnCoprocMemoryDelay)) != 0u) ||
+      (Opcode(item.word) == 0x37u);
+  return item.preceded_by_active_hazard || part_of_prev_float_si || is_gas_only_load_slot;
+}
+
+bool FollowedByUnwrappedPairChain(absl::Span<const AsmItem> collapsed, size_t idx) {
+  for (size_t next = idx + 2; IsUnswappedBranchPair(collapsed, next); next += 2) {
+    if (StaysUnwrappedInReorder(collapsed, next)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `gas/config/tc-mips.c:1562, 1735-1736, 6813-6821, 7384-7388`:
+// `.set reorder` sets `prev_insn_unreordered = 1` and labels do not clear it,
+// so any `[delay, branch]` emitted bare immediately after `.set reorder` will
+// see `prev_prev_insn_unreordered == 1` at `branch` and fail to swap in GAS.
+bool PrecededBySetReorder(absl::Span<const std::string> lines) {
+  for (size_t k = lines.size(); k-- > 0;) {
+    if (absl::EndsWith(lines[k], ":")) {
+      continue;
+    }
+    return lines[k] == ".set\treorder";
+  }
+  return false;
+}
+
 // Shared Pass 3: flatten collapsed `AsmItem`s into assembly lines, preserving
 // `.set noreorder` branch sequences and un-swapped `[delay_item, branch_item]`
 // pairs.
@@ -1688,16 +1739,11 @@ std::vector<std::string> FlattenCollapsedAsmItems(absl::Span<const AsmItem> coll
       continue;
     }
 
-    if (item.unswapped_from_branch && i + 1 < collapsed.size() &&
-        collapsed[i + 1].kind == AsmItemKind::kReorderInsn &&
-        collapsed[i + 1].unswapped_from_branch && !IsBranchOrJumpWord(item.word) &&
-        IsBranchOrJumpWord(collapsed[i + 1].word)) {
-      const bool part_of_prev_float_si =
-          i > 0 && collapsed[i - 1].kind == AsmItemKind::kReorderInsn &&
-          (absl::StartsWith(collapsed[i - 1].line, "mtc1 ") ||
-           absl::StartsWith(collapsed[i - 1].line, "l.s ")) &&
-          (absl::StartsWith(item.line, "cvt.s.w ") || absl::StartsWith(item.line, "cvt.d.w "));
-      if (!item.preceded_by_active_hazard && !part_of_prev_float_si) {
+    if (IsUnswappedBranchPair(collapsed, i)) {
+      const bool preceded_by_set_reorder = PrecededBySetReorder(lines);
+      const bool stays_unwrapped = StaysUnwrappedInReorder(collapsed, i);
+      const bool followed_by_unwrapped = FollowedByUnwrappedPairChain(collapsed, i);
+      if (preceded_by_set_reorder || (!stays_unwrapped && !followed_by_unwrapped)) {
         lines.push_back(".set\tnoreorder");
         lines.push_back(collapsed[i + 1].line);
         lines.push_back(item.line);
@@ -1705,6 +1751,10 @@ std::vector<std::string> FlattenCollapsedAsmItems(absl::Span<const AsmItem> coll
         ++i;
         continue;
       }
+      lines.push_back(item.line);
+      lines.push_back(collapsed[i + 1].line);
+      ++i;
+      continue;
     }
 
     lines.push_back(item.line);
@@ -2395,6 +2445,79 @@ std::vector<Stage0Relocation> CollectAndEmitLinkedRomRelocations(
       cand.target = LinkedRomSymTarget{
           .symbol_name = sym_it->second,
           .addend = 4,
+          .is_literal_sec = false,
+      };
+    }
+  }
+
+  // Third pass for unresolved linked-ROM `la $r, sym+addend` pairs with signed
+  // offsets (`addend < 0` or unsized `addend > 0`): per `tc-mips.c:2171-2177`
+  // (`load_register`) and `config/mips/mips.md:3208-3221` (`movsi` `large_int`),
+  // 32-bit integer constants materialize via `lui + ori`, whereas
+  // `tc-mips.c:2294-2320` (`load_address`) emits `lui $r, %hi(sym+addend);
+  // addiu/daddiu $r, $r, %lo(sym+addend)` (`Rt == Rs`) for symbol addresses
+  // with nonzero addends (including negative offsets on `-G 8` globals).
+  absl::btree_set<uint32_t> non_data_sym_vrams;
+  if (stage0_input.base_vram != 0u) {
+    non_data_sym_vrams.insert(stage0_input.base_vram);
+    const uint32_t fn_end_vram = stage0_input.base_vram + static_cast<uint32_t>(num_words) * 4u;
+    for (size_t w_idx = 0; w_idx < num_words; ++w_idx) {
+      const uint32_t w = words[w_idx];
+      const uint32_t op = Opcode(w);
+      if (op == 0x03u || op == 0x02u) {
+        const uint32_t delay_pc_vram =
+            stage0_input.base_vram + static_cast<uint32_t>(w_idx + 1) * 4u;
+        const uint32_t target_vram = (delay_pc_vram & 0xf0000000u) | ((w & 0x03ffffffu) << 2);
+        if (op == 0x03u || target_vram < stage0_input.base_vram || target_vram >= fn_end_vram) {
+          non_data_sym_vrams.insert(target_vram);
+        }
+      }
+    }
+  }
+  for (const auto& [jt_vram, _] : sym_index.vram_to_jt_indices) {
+    non_data_sym_vrams.insert(jt_vram);
+  }
+  for (const Stage0ConstantPoolEntry& cp : stage0_input.constant_pool) {
+    if (cp.entry_vram != 0u) {
+      non_data_sym_vrams.insert(cp.entry_vram);
+    }
+  }
+  for (CandidateAccess& cand : candidates) {
+    if (cand.resolved || cand.is_mem || cand.is_gp_rel) {
+      continue;
+    }
+    const uint32_t w = words[cand.word_index];
+    if (Rt(w) != Rs(w) || Simm16(w) == 0) {
+      continue;
+    }
+    bool found_sym = false;
+    uint32_t best_vram = 0u;
+    int64_t best_delta = 0;
+    int64_t best_abs_delta = 0;
+    std::string best_name;
+    for (const auto& [sym_vram, sym_name] : stage0_input.vram_to_symbol) {
+      if (sym_name.empty() || non_data_sym_vrams.contains(sym_vram)) {
+        continue;
+      }
+      const int64_t delta = static_cast<int64_t>(cand.full_addr) - static_cast<int64_t>(sym_vram);
+      const int64_t abs_delta = delta < 0 ? -delta : delta;
+      if (delta == 0 || abs_delta > 0x7fff) {
+        continue;
+      }
+      if (!found_sym || abs_delta < best_abs_delta ||
+          (abs_delta == best_abs_delta && sym_vram < best_vram)) {
+        found_sym = true;
+        best_vram = sym_vram;
+        best_delta = delta;
+        best_abs_delta = abs_delta;
+        best_name = sym_name;
+      }
+    }
+    if (found_sym) {
+      cand.resolved = true;
+      cand.target = LinkedRomSymTarget{
+          .symbol_name = std::move(best_name),
+          .addend = best_delta,
           .is_literal_sec = false,
       };
     }

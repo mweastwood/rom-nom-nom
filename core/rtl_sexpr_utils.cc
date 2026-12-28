@@ -1054,6 +1054,10 @@ RtlControlFlowGraph BuildCanonicalCfgFromFlatRtlItems(
     for (int target_lbl : blk.jump_target_labels) {
       auto it = label_to_block.find(target_lbl);
       if (it != label_to_block.end()) {
+        if (!blk.addr_vec_target_labels.empty() &&
+            std::find(raw_succs[b].begin(), raw_succs[b].end(), it->second) != raw_succs[b].end()) {
+          continue;
+        }
         raw_succs[b].push_back(it->second);
       }
     }

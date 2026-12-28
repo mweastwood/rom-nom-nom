@@ -4431,5 +4431,229 @@ int combine_profile_probe(const unsigned char* p, int x) {
   }
 }
 
+TEST(GccHarnessTest, CombineHooksPreservePointerRegnosAndTwoArgVerifierChecksPreimage) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  const std::vector<std::string> o2_flags = {"-O2", "-mips1"};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = o2_flags};
+
+  // Build a valid `.05.flow` CFG containing:
+  // - `(mem:SI (reg:SI 72))` and `(mem:SI (reg:SI 78))` (pseudo memory bases),
+  // - `(set (reg:SI 74) (plus:SI (reg:SI 29 sp) (const_int 16)))` (`$sp + const`),
+  // - `(set (reg:SI 75) (symbol_ref:SI ("g_sym")))` (`symbol_ref`).
+  // In genuine GCC 2.7.2 (`toplev.c:3003-3004`), Stage 7 never invokes `reg_scan`,
+  // so `kSimplifyRtx`, `kSubst`, `kTryCombine`, and `RunCombineInstructions` must
+  // preserve `sideband.pointer_regnos` verbatim (neither dropping explicit flags
+  // nor hallucinating flags on `72`, `74`, `75`, or `78`).
+  auto make_flow_cfg = [](std::vector<int> pointer_regnos) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 82;
+    cfg.sideband.pointer_regnos = std::move(pointer_regnos);
+    cfg.sideband.basic_block_live_at_start[0] = {29, 72, 78};
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (symbol_ref:SI (\"g_sym\")))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 73) (mem:SI (reg:SI 72))) (expr_list:REG_DEAD (reg:SI 72) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 76) (mem:SI (reg:SI 78))) (expr_list:REG_DEAD (reg:SI 78) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 77) (plus:SI (reg:SI 73) (reg:SI 74))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 74) (nil)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 79) (xor:SI (reg:SI 77) (reg:SI 75))) "
+        "(expr_list:REG_DEAD (reg:SI 77) (expr_list:REG_DEAD (reg:SI 75) (nil)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 79) (reg:SI 76))) "
+        "(expr_list:REG_DEAD (reg:SI 79) (expr_list:REG_DEAD (reg:SI 76) (nil)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    return cfg;
+  };
+
+  for (const std::vector<int>& expected_ptrs : std::vector<std::vector<int>>{{72}, {}}) {
+    const RtlControlFlowGraph flow_cfg = make_flow_cfg(expected_ptrs);
+
+    for (SubfunctionId sub_id :
+         {SubfunctionId::kSimplifyRtx, SubfunctionId::kSubst, SubfunctionId::kTryCombine}) {
+      ctx.BeginFunction("combine_ptr_preserve_sub");
+      const SubfunctionBoundarySnapshot snap =
+          hooks.ExecuteSubfunctionBoundary(sub_id, flow_cfg, {}, /*optimize_level=*/2, o2_flags);
+      EXPECT_EQ(snap.post_state.sideband.pointer_regnos, expected_ptrs)
+          << "sub_id=" << static_cast<int>(sub_id);
+    }
+
+    ctx.BeginFunction("combine_ptr_preserve_full");
+    hooks.ApplyCompilationProfile(o2_prof);
+    ctx.MaterializeFromCfg(flow_cfg);
+    hooks.RunCombineInstructions();
+    const RtlControlFlowGraph post_full =
+        ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kCombine);
+    EXPECT_EQ(post_full.sideband.pointer_regnos, expected_ptrs);
+  }
+
+  // Positive & negative tests for 2-arg `VerifyCombineStageRightInverse(combine_cfg_x,
+  // lifted_flow)`.
+  RtlControlFlowGraph pre_flow;
+  pre_flow.pass = RtlPassKind::kFlow;
+  pre_flow.sideband.max_regno = 76;
+  pre_flow.sideband.basic_block_live_at_start[0] = {4};
+  pre_flow.rpo_blocks.resize(1);
+  pre_flow.rpo_blocks[0].id = 0;
+  pre_flow.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 3))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+  pre_flow.rpo_blocks[0].AddPatternOnly(
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (const_int 4))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+  pre_flow.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  ctx.BeginFunction("combine_two_arg_fwd");
+  hooks.ApplyCompilationProfile(o2_prof);
+  ctx.MaterializeFromCfg(pre_flow);
+  hooks.RunCombineInstructions();
+  const RtlControlFlowGraph expected_combine =
+      ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kCombine);
+  ASSERT_EQ(expected_combine.rpo_blocks.size(), 1u);
+  ASSERT_EQ(expected_combine.rpo_blocks[0].instructions.size(), 2u);
+
+  // `SubfunctionInverseProvider` has default no-op `InvertTryCombine` -> proves
+  // the 2-arg overload verifies `lifted_flow` directly without invoking the provider.
+  SubfunctionInverseProvider empty_provider;
+  RightInverseVerifier verifier(&ctx, &hooks, &empty_provider);
+  hooks.ApplyCompilationProfile(o2_prof);
+
+  // Positive: valid preimage replays to `expected_combine` bit-for-bit.
+  const RightInverseResult pos_res =
+      verifier.VerifyCombineStageRightInverse(expected_combine, pre_flow);
+  EXPECT_TRUE(pos_res.matches) << pos_res.diff_detail;
+
+  // Negative 1: corrupted preimage (wrong constant) fails verification.
+  RtlControlFlowGraph bad_flow = pre_flow;
+  bad_flow.rpo_blocks[0].instructions[0] =
+      "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 9))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))";
+  bad_flow.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  const RightInverseResult neg_bad =
+      verifier.VerifyCombineStageRightInverse(expected_combine, bad_flow);
+  EXPECT_FALSE(neg_bad.matches);
+
+  // Negative 2: empty preimage fails verification.
+  const RightInverseResult neg_empty =
+      verifier.VerifyCombineStageRightInverse(expected_combine, RtlControlFlowGraph{});
+  EXPECT_FALSE(neg_empty.matches);
+
+  // Negative 3: `-O0` passthrough gating (uncombined `pre_flow` matches itself at `-O0`,
+  // whereas `expected_combine` does NOT match `pre_flow` at `-O0`).
+  hooks.ApplyCompilationProfile(
+      CompilationProfile{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}});
+  RtlControlFlowGraph o0_combine = pre_flow;
+  o0_combine.pass = RtlPassKind::kCombine;
+  EXPECT_TRUE(verifier.VerifyCombineStageRightInverse(o0_combine, pre_flow).matches);
+  EXPECT_FALSE(verifier.VerifyCombineStageRightInverse(expected_combine, pre_flow).matches);
+}
+
+TEST(GccHarnessTest, MaterializeHighMaxRegnoFitsRegScanRepeatSpan) {
+  // Regression for `regclass.c:1695-1713`: `reg_scan(..., 0)` sets
+  // `highest_regno_in_uid_map = nregs + nregs / 20`, so when `max_regno >= 340`
+  // (`nregs / 20 > 16`), a subsequent `RunThreadJumps` (`reg_scan(..., 1)`)
+  // `bzero`s `highest_regno_in_uid_map` entries of `reg_n_sets`. Ensure
+  // `MaterializeFromCfg` sizes sideband arrays to fit `base + base / 20 + 16`.
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCse;
+  cfg.sideband.max_regno = 380;
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 375) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 375))");
+  cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  ctx.BeginFunction("high_max_regno_thread_jumps");
+  hooks.ApplyCompilationProfile(o2_prof);
+  Rtx head = ctx.MaterializeFromCfg(cfg);
+  ASSERT_NE(head, nullptr);
+  hooks.RunThreadJumps(head, 380, /*flag_before_loop=*/1);
+  const RtlControlFlowGraph out = ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kCse);
+  ASSERT_EQ(out.rpo_blocks.size(), 1u);
+  EXPECT_GE(out.rpo_blocks[0].instructions.size(), 3u);
+}
+
+TEST(GccHarnessTest, MaterializeSharesRegEquivMemWithSetSrcForCombine) {
+  // Mirrors `function.c:3832-3834`, `emit-rtl.c:1523-1542`, `combine.c:915-916`,
+  // and `rtlanal.c:1218`: `find_reg_note(insn, REG_EQUIV, src)` checks pointer
+  // identity (`XEXP(link, 0) == src`) when deciding whether a `MEM` load can
+  // combine across an intervening store.
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+
+  auto run_combine = [&](const std::string& load_mem, const std::string& equiv_mem) {
+    RtlControlFlowGraph flow;
+    flow.pass = RtlPassKind::kFlow;
+    flow.sideband.max_regno = 76;
+    flow.rpo_blocks.resize(1);
+    flow.rpo_blocks[0].id = 0;
+    flow.rpo_blocks[0].AddPatternOnly("(set (reg:HI 72) " + load_mem + ") (expr_list:REG_EQUIV " +
+                                      equiv_mem + " (nil))");
+    flow.rpo_blocks[0].AddPatternOnly(
+        "(set (mem:SI (reg:SI 4 a0)) (const_int 7)) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    flow.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (zero_extend:SI (reg:HI 72))) "
+        "(expr_list:REG_DEAD (reg:HI 72) (nil))");
+    flow.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    ctx.BeginFunction("reg_equiv_mem_share_combine");
+    hooks.ApplyCompilationProfile(o2_prof);
+    ctx.MaterializeFromCfg(flow);
+    hooks.RunCombineInstructions();
+    return ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kCombine);
+  };
+
+  // Positive: sharable `argp + const` `MEM` matching `REG_EQUIV` shares the
+  // `rtx` pointer, allowing `combine_instructions` to fold the load into
+  // `zero_extend:SI (mem:HI ...)` across the intervening store.
+  {
+    const std::string argp_mem = "(mem:HI (plus:SI (reg:SI 0 argp) (const_int 18)))";
+    const RtlControlFlowGraph out = run_combine(argp_mem, argp_mem);
+    ASSERT_EQ(out.rpo_blocks.size(), 1u);
+    const std::string summary = out.FormatSummary();
+    EXPECT_NE(summary.find("(zero_extend:SI (mem:HI (plus:SI (reg:SI 0 argp) (const_int 18))))"),
+              std::string::npos)
+        << summary;
+  }
+
+  // Negative 1: non-sharable base-register `MEM` (`$a1`) must NOT share its
+  // pointer with `REG_EQUIV`, so `combine_instructions` does NOT fold across
+  // the intervening store.
+  {
+    const std::string reg_mem = "(mem:HI (reg:SI 5 a1))";
+    const RtlControlFlowGraph out = run_combine(reg_mem, reg_mem);
+    ASSERT_EQ(out.rpo_blocks.size(), 1u);
+    const std::string summary = out.FormatSummary();
+    EXPECT_EQ(summary.find("(zero_extend:SI (mem:HI (reg:SI 5 a1)))"), std::string::npos)
+        << summary;
+  }
+
+  // Negative 2: mismatched `REG_EQUIV` offset on `argp + const` must NOT share
+  // its pointer with `SET_SRC`, blocking cross-store combination.
+  {
+    const std::string src_mem = "(mem:HI (plus:SI (reg:SI 0 argp) (const_int 18)))";
+    const std::string other_mem = "(mem:HI (plus:SI (reg:SI 0 argp) (const_int 22)))";
+    const RtlControlFlowGraph out = run_combine(src_mem, other_mem);
+    ASSERT_EQ(out.rpo_blocks.size(), 1u);
+    const std::string summary = out.FormatSummary();
+    EXPECT_EQ(summary.find("(zero_extend:SI (mem:HI (plus:SI (reg:SI 0 argp) (const_int 18))))"),
+              std::string::npos)
+        << summary;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::gcc_harness

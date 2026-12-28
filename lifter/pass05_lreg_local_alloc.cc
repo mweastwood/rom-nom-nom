@@ -9,8 +9,10 @@
 
 namespace rom_nom_nom::lifter {
 
-RtlControlFlowGraph InvertPass05LregLocalAlloc(const RtlControlFlowGraph& lreg_cfg_x,
-                                               const CompilationProfile& profile) {
+RtlControlFlowGraph InvertPass05LregLocalAllocWithChoices(const RtlControlFlowGraph& lreg_cfg_x,
+                                                          const CompilationProfile& profile,
+                                                          const StageAssignments& assignments,
+                                                          std::vector<ChoicePoint>* out_choices) {
   if (lreg_cfg_x.rpo_blocks.empty()) {
     return {};
   }
@@ -18,12 +20,18 @@ RtlControlFlowGraph InvertPass05LregLocalAlloc(const RtlControlFlowGraph& lreg_c
   if (!pre_block.ok() || pre_block->rpo_blocks.empty()) {
     return {};
   }
-  absl::StatusOr<RtlControlFlowGraph> pre_equiv = InvertUpdateEquivRegs(*pre_block, profile);
+  absl::StatusOr<RtlControlFlowGraph> pre_equiv =
+      InvertUpdateEquivRegsWithChoices(*pre_block, profile, assignments, out_choices);
   if (!pre_equiv.ok() || pre_equiv->rpo_blocks.empty()) {
     return {};
   }
   pre_equiv->pass = RtlPassKind::kSched;
   return *std::move(pre_equiv);
+}
+
+RtlControlFlowGraph InvertPass05LregLocalAlloc(const RtlControlFlowGraph& lreg_cfg_x,
+                                               const CompilationProfile& profile) {
+  return InvertPass05LregLocalAllocWithChoices(lreg_cfg_x, profile, {}, /*out_choices=*/nullptr);
 }
 
 }  // namespace rom_nom_nom::lifter

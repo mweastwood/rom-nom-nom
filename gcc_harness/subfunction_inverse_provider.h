@@ -203,6 +203,10 @@ class SubfunctionInverseProvider {
   virtual RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& /*x*/) const {
     return {};
   }
+  virtual RtlControlFlowGraph InvertFillEagerDelaySlots(
+      const RtlControlFlowGraph& x, const CompilationProfile& /*profile*/) const {
+    return InvertFillEagerDelaySlots(x);
+  }
 
   // 9. Inverse of `reorg.c:fill_simple_delay_slots`.
   virtual RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph& /*x*/) const {

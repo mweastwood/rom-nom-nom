@@ -42,7 +42,7 @@ class PassSpec:
   stage_label: str
   src_rel: str
   obj_stem: str
-  is_stage_0_6: bool
+  is_stage_0_7: bool
 
 
 PASS_SPECS: tuple[PassSpec, ...] = (
@@ -56,7 +56,7 @@ PASS_SPECS: tuple[PassSpec, ...] = (
     PassSpec("Stage 4 (Reload1)", "reload1.c", "reload1", True),
     PassSpec("Stage 4 (Caller-Save)", "caller-save.c", "caller-save", True),
     PassSpec("Stage 5 (Local Alloc)", "local-alloc.c", "local-alloc", True),
-    PassSpec("Stage 7 (Combine — baseline)", "combine.c", "combine", False),
+    PassSpec("Stage 7 (Combine)", "combine.c", "combine", True),
     PassSpec("Stage 8 (Flow — baseline)", "flow.c", "flow", False),
     PassSpec("Stages 9 & 11 (CSE — baseline)", "cse.c", "cse", False),
     PassSpec("Stage 10 (Loop — baseline)", "loop.c", "loop", False),
@@ -400,7 +400,7 @@ def render_markdown_report(
 ) -> str:
   """Renders the complete human-readable Markdown coverage & diff report."""
   out: list[str] = []
-  out.append("# GCC 2.7.2 Per-Pass Line & Branch Coverage Baseline (Stages 0–6)")
+  out.append("# GCC 2.7.2 Per-Pass Line & Branch Coverage Baseline (Stages 0–7)")
   out.append("")
   if base_case_count is not None and profile_count is not None:
     corpus_line = (
@@ -416,7 +416,7 @@ def render_markdown_report(
       "- **Methodology**: Isolated `gcov --coverage -fprofile-abs-path` archive "
       "(`toolchain/libgcc272_harness_cov.a`, 14 MIPS-preprocessed GCC 2.7.2 pass files). "
       "`forward` executes only live `TraceForwardCompilation(tc)` across all corpus cases; "
-      "`replay` loads cached traces and executes only live Stages 0–6 right-inverse replay "
+      "`replay` loads cached traces and executes only live Stages 0–7 right-inverse replay "
       "(with fail-fast exact match assertions on every single check)."
   )
   out.append("")
@@ -430,8 +430,8 @@ def render_markdown_report(
   )
   out.append("|---|---|---:|---:|---:|---:|---:|---:|")
 
-  s06_tot_l = s06_fwd_l = s06_rep_l = 0
-  s06_tot_b = s06_fwd_b = s06_rep_b = 0
+  s07_tot_l = s07_fwd_l = s07_rep_l = 0
+  s07_tot_b = s07_fwd_b = s07_rep_b = 0
   all_tot_l = all_fwd_l = all_rep_l = 0
   all_tot_b = all_fwd_b = all_rep_b = 0
 
@@ -442,13 +442,13 @@ def render_markdown_report(
     all_tot_b += d.total_branches
     all_fwd_b += d.forward_branches
     all_rep_b += d.replay_branches
-    if d.spec.is_stage_0_6:
-      s06_tot_l += d.total_lines
-      s06_fwd_l += d.forward_lines
-      s06_rep_l += d.replay_lines
-      s06_tot_b += d.total_branches
-      s06_fwd_b += d.forward_branches
-      s06_rep_b += d.replay_branches
+    if d.spec.is_stage_0_7:
+      s07_tot_l += d.total_lines
+      s07_fwd_l += d.forward_lines
+      s07_rep_l += d.replay_lines
+      s07_tot_b += d.total_branches
+      s07_fwd_b += d.forward_branches
+      s07_rep_b += d.replay_branches
 
     out.append(
         f"| {d.spec.stage_label} | `{d.spec.src_rel}` | {d.total_lines:,} | "
@@ -460,12 +460,12 @@ def render_markdown_report(
     )
 
   out.append(
-      f"| **Stages 0–6 Subtotal (10 files)** | — | **{s06_tot_l:,}** | "
-      f"**{s06_fwd_l:,} ({_pct(s06_fwd_l, s06_tot_l)})** | "
-      f"**{s06_rep_l:,} ({_pct(s06_rep_l, s06_tot_l)})** | "
-      f"**{s06_tot_b:,}** | "
-      f"**{s06_fwd_b:,} ({_pct(s06_fwd_b, s06_tot_b)})** | "
-      f"**{s06_rep_b:,} ({_pct(s06_rep_b, s06_tot_b)})** |"
+      f"| **Stages 0–7 Subtotal (11 files)** | — | **{s07_tot_l:,}** | "
+      f"**{s07_fwd_l:,} ({_pct(s07_fwd_l, s07_tot_l)})** | "
+      f"**{s07_rep_l:,} ({_pct(s07_rep_l, s07_tot_l)})** | "
+      f"**{s07_tot_b:,}** | "
+      f"**{s07_fwd_b:,} ({_pct(s07_fwd_b, s07_tot_b)})** | "
+      f"**{s07_rep_b:,} ({_pct(s07_rep_b, s07_tot_b)})** |"
   )
   out.append(
       f"| **All 14 Files Total** | — | **{all_tot_l:,}** | "
@@ -494,11 +494,11 @@ def render_markdown_report(
     )
   out.append("")
 
-  # 3. Per-file detailed gaps for Stages 0-6
-  out.append("## 3. Stages 0–6 Per-Function Gap Analysis (`file:line` Citations)")
+  # 3. Per-file detailed gaps for Stages 0-7
+  out.append("## 3. Stages 0–7 Per-Function Gap Analysis (`file:line` Citations)")
   out.append("")
   for d in diffs:
-    if not d.spec.is_stage_0_6:
+    if not d.spec.is_stage_0_7:
       continue
     out.append(f"### `{d.spec.src_rel}` — {d.spec.stage_label}")
     out.append(
@@ -700,7 +700,7 @@ def _serialize_summary_json(diffs: list[FileDiffSummary]) -> dict[str, Any]:
     files_out.append({
         "stage_label": d.spec.stage_label,
         "src_rel": d.spec.src_rel,
-        "is_stage_0_6": d.spec.is_stage_0_6,
+        "is_stage_0_7": d.spec.is_stage_0_7,
         "total_lines": d.total_lines,
         "forward_lines": d.forward_lines,
         "replay_lines": d.replay_lines,
@@ -726,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       "--markdown-out",
       type=Path,
-      default=Path("docs/gcc_pass_coverage_stages_0_6.md"),
+      default=Path("docs/gcc_pass_coverage_stages_0_7.md"),
       help="Destination Markdown report path.",
   )
   parser.add_argument(

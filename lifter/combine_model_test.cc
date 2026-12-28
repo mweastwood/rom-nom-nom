@@ -1798,7 +1798,9 @@ TEST_F(CombineModelDifferentialTest, CombinePassThreeInsnChainsFanInAndSplitsLiv
     ExpectFullCombineParity(cfg, mips1_o2, "3insn_sign_extend_mem_qi", /*expect_merge=*/true);
   }
 
-  // 2. 3-insn chained `mem(plus base sym)` + `restore_reg_data`/`reg_scan` `pointer_regnos` parity.
+  // 2. 3-insn chained `mem(plus base sym)` + verbatim `pointer_regnos` preservation
+  //    (`toplev.c:3003-3004`: `combine` never calls `reg_scan` and preserves input
+  //    `pointer_regnos`).
   {
     const RtlControlFlowGraph cfg = MakeSingleBlockCfg({
         "(set (reg:SI 72) (symbol_ref:SI (\"g_tbl\")))",
@@ -1808,6 +1810,17 @@ TEST_F(CombineModelDifferentialTest, CombinePassThreeInsnChainsFanInAndSplitsLiv
         "(use (reg:SI 2 v0))",
     });
     ExpectFullCombineParity(cfg, mips1_o2, "3insn_mem_plus_base_sym", /*expect_merge=*/true);
+    const CombinePassResult res_empty = RunCombinePass(cfg, mips1_o2);
+    EXPECT_TRUE(res_empty.post_cfg.sideband.pointer_regnos.empty());
+    EXPECT_TRUE(res_empty.added_pointer_regnos.empty());
+
+    RtlControlFlowGraph cfg_with_ptr = cfg;
+    cfg_with_ptr.sideband.pointer_regnos = {75};
+    ExpectFullCombineParity(cfg_with_ptr, mips1_o2, "3insn_mem_plus_base_sym_preserve_ptr",
+                            /*expect_merge=*/true);
+    const CombinePassResult res_ptr = RunCombinePass(cfg_with_ptr, mips1_o2);
+    EXPECT_EQ(res_ptr.post_cfg.sideband.pointer_regnos, (std::vector<int>{75}));
+    EXPECT_TRUE(res_ptr.added_pointer_regnos.empty());
   }
 
   // 3. 3-insn `zero_extendsidi2` under `-mips3`.
@@ -2934,6 +2947,88 @@ TEST(CombineModelUnitTest, FinalReviewUbAndBoundaryRegressions) {
     const RtlExpr bad_ashr =
         MustParseExpr("(ashiftrt:SI (ashift:SI (reg:SI 72) (const_int -2)) (const_int 4))");
     EXPECT_EQ(MakeCompoundOperation(bad_ashr, RtlOp::kSet, state, cfg).op, RtlOp::kAshiftrt);
+  }
+}
+
+TEST(CombineModelUnitTest, FloatConstDoubleIdentitiesAndDistributiveMult) {
+  const CombineTargetConfig cfg =
+      CombineTargetConfig::FromProfile({.optimize_level = 2, .c_flags = {"-O2", "-mips2"}});
+  const CombineValueState state;
+  const RtlExpr r86_df = MustParseExpr("(reg:DF 86)");
+  const RtlExpr r86_sf = MustParseExpr("(reg:SF 86)");
+  const RtlExpr r108_df = MustParseExpr("(reg:DF 108)");
+  const RtlExpr df_zero = MustParseExpr("(const_double:DF (cc0) 0 0)");
+  const RtlExpr df_half = MustParseExpr("(const_double:DF (cc0) 0 1071644672)");
+  const RtlExpr df_one = MustParseExpr("(const_double:DF (cc0) 0 1072693248)");
+  const RtlExpr df_two = MustParseExpr("(const_double:DF (cc0) 0 1073741824)");
+  const RtlExpr df_neg_one = MustParseExpr("(const_double:DF (cc0) 0 -1074790400)");
+  const RtlExpr sf_one = MustParseExpr("(const_double:SF (cc0) 0 1072693248)");
+  const RtlExpr sf_two = MustParseExpr("(const_double:SF (cc0) 0 1073741824)");
+
+  // Positive: verbatim `cse.c:3862-3894, 3951` float `CONST1_RTX` / `2.0` / `-1.0`.
+  {
+    const std::optional<RtlExpr> m1_df =
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_df, df_one);
+    ASSERT_TRUE(m1_df.has_value());
+    EXPECT_TRUE(RtxEqualP(*m1_df, r86_df));
+
+    const std::optional<RtlExpr> m1_sf =
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kSf, r86_sf, sf_one);
+    ASSERT_TRUE(m1_sf.has_value());
+    EXPECT_TRUE(RtxEqualP(*m1_sf, r86_sf));
+
+    const std::optional<RtlExpr> d1_df =
+        SimplifyBinaryOperation(RtlOp::kDiv, RtlMachineMode::kDf, r86_df, df_one);
+    ASSERT_TRUE(d1_df.has_value());
+    EXPECT_TRUE(RtxEqualP(*d1_df, r86_df));
+
+    const std::optional<RtlExpr> m2_df =
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_df, df_two);
+    ASSERT_TRUE(m2_df.has_value());
+    EXPECT_EQ(m2_df->op, RtlOp::kPlus);
+    ASSERT_EQ(m2_df->children.size(), 2u);
+    EXPECT_TRUE(RtxEqualP(m2_df->children[0], r86_df));
+    EXPECT_TRUE(RtxEqualP(m2_df->children[1], r86_df));
+
+    const std::optional<RtlExpr> m2_sf =
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kSf, r86_sf, sf_two);
+    ASSERT_TRUE(m2_sf.has_value());
+    EXPECT_EQ(m2_sf->op, RtlOp::kPlus);
+
+    const std::optional<RtlExpr> mm1_df =
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_df, df_neg_one);
+    ASSERT_TRUE(mm1_df.has_value());
+    EXPECT_EQ(mm1_df->op, RtlOp::kNeg);
+    ASSERT_EQ(mm1_df->children.size(), 1u);
+    EXPECT_TRUE(RtxEqualP(mm1_df->children[0], r86_df));
+
+    // Verbatim `combine.c:3664-3675`: `(mult:DF (plus:DF r86 1.0) r108)` distributes
+    // to `(plus:DF (mult:DF r86 r108) r108)`.
+    const RtlExpr nested = RtlExpr::MakeBinary(
+        RtlOp::kMult, RtlMachineMode::kDf,
+        RtlExpr::MakeBinary(RtlOp::kPlus, RtlMachineMode::kDf, r86_df, df_one), r108_df);
+    const RtlExpr simp =
+        SimplifyRtx(nested, RtlMachineMode::kDf, /*last=*/false, /*in_dest=*/false, state, cfg);
+    EXPECT_EQ(simp.op, RtlOp::kPlus);
+    ASSERT_EQ(simp.children.size(), 2u);
+    EXPECT_EQ(simp.children[0].op, RtlOp::kMult);
+    EXPECT_TRUE(RtxEqualP(simp.children[1], r108_df));
+  }
+
+  // Negative: IEEE float `* 0.0`, `* 0.5`, and mode-mismatched `CONST_DOUBLE` must NOT fold.
+  {
+    EXPECT_FALSE(
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_df, df_zero).has_value());
+    EXPECT_FALSE(
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_df, df_half).has_value());
+    EXPECT_FALSE(
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_df, sf_one).has_value());
+    EXPECT_FALSE(
+        SimplifyBinaryOperation(RtlOp::kDiv, RtlMachineMode::kDf, r86_df, sf_one).has_value());
+    EXPECT_FALSE(
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_sf, df_two).has_value());
+    EXPECT_FALSE(
+        SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_sf, df_neg_one).has_value());
   }
 }
 

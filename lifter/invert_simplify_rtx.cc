@@ -17,6 +17,8 @@ namespace rom_nom_nom::lifter {
 namespace {
 
 constexpr int kMipsZeroRegnum = 0;
+// Matches `libgcc272_harness.a` (`config/i386/xm-i386.h:32-33`, `machmode.h:48-56`).
+constexpr int kHostBitsPerWideInt = 32;
 
 bool IsIntegralMode(RtlMachineMode mode) {
   switch (mode) {
@@ -562,8 +564,9 @@ absl::StatusOr<RtlExpr> InvertSimplifyRtxExpr(const RtlExpr& simplified_expr) {
     }
   }
 
-  // 9. Constant shifts (`combine.c:7960-7970` `simplify_shift_const`):
-  //    `(shift:M (shift:M a (const_int 1)) (const_int c - 1)) -> (shift:M a (const_int c))`.
+  // 9. Constant shifts (`combine.c:7890-7895, 7960-7970` `simplify_shift_const`):
+  //    `(shift:M (shift:M a (const_int 1)) (const_int c - 1)) -> (shift:M a (const_int c))`,
+  //    gated on `GET_MODE_BITSIZE(mode) <= HOST_BITS_PER_WIDE_INT` (`combine.c:7893-7894`).
   if ((simplified_expr.op == RtlOp::kAshift || simplified_expr.op == RtlOp::kAshiftrt ||
        simplified_expr.op == RtlOp::kLshiftrt) &&
       simplified_expr.children.size() == 2 && IsIntegralMode(mode)) {
@@ -571,7 +574,7 @@ absl::StatusOr<RtlExpr> InvertSimplifyRtxExpr(const RtlExpr& simplified_expr) {
     const RtlExpr& rhs = simplified_expr.children[1];
     const int bit_size = ModeBitSize(mode);
     if (lhs.IsReg() && lhs.mode == mode && rhs.IsConstInt() && rhs.IntVal() > 1 &&
-        rhs.IntVal() < bit_size) {
+        rhs.IntVal() < bit_size && bit_size <= kHostBitsPerWideInt) {
       RtlExpr inner_shift =
           RtlExpr::MakeBinary(simplified_expr.op, mode, lhs, RtlExpr::MakeConstInt(1));
       return RtlExpr::MakeBinary(simplified_expr.op, mode, std::move(inner_shift),

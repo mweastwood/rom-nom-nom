@@ -312,6 +312,7 @@ struct FlowEnv {
   bool gp64 = false;
   bool fp64 = false;
   bool reload_completed = false;
+  bool runs_sched2 = false;
   bool fp_is_fixed = true;
   bool sp_live_at_exit = true;
   bool emit_notes_to_pn = true;
@@ -652,10 +653,63 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
           if (!all_needed && working_pn != nullptr &&
               !DeadOrSetP(*working_pn, is_call, *x, env.gp64, env.fp64, env.reload_completed)) {
             if (regno < kMipsFirstPseudoRegister && span > 1) {
+              auto has_distinct_single_word_set_dest = [&](int target_r) -> bool {
+                auto check_arm = [&](const RtlExpr& arm) -> bool {
+                  if (!arm.IsSet() || !arm.SetDest().IsHardReg() ||
+                      arm.SetDest().IsArgPointerReg()) {
+                    return false;
+                  }
+                  return arm.SetDest().RegNo() == target_r &&
+                         MipsHardRegNregs(target_r, arm.SetDest().mode, env.gp64, env.fp64) == 1;
+                };
+                if (working_pn->pattern.IsParallel()) {
+                  for (const RtlExpr& ch : working_pn->pattern.children) {
+                    if (check_arm(ch)) return true;
+                  }
+                  return false;
+                }
+                return check_arm(working_pn->pattern);
+              };
+              auto has_existing_reg_dead = [&](int target_r) -> bool {
+                for (const RtlRegNote& note : working_pn->reg_notes) {
+                  if (note.kind != RtlMachineMode::kRegDead || !note.datum.IsReg()) {
+                    continue;
+                  }
+                  const int nr = note.datum.RegNo();
+                  const int end_nr =
+                      (nr >= kMipsFirstPseudoRegister)
+                          ? (nr + 1)
+                          : (nr + MipsHardRegNregs(nr, note.datum.mode, env.gp64, env.fp64));
+                  if (target_r >= nr && target_r < end_nr) return true;
+                }
+                return false;
+              };
               for (int k = 0; k < span; ++k) {
                 if (DeadOrSetRegnoP(*working_pn, is_call, regno + k, env.gp64, env.fp64,
                                     env.reload_completed)) {
                   some_needed = true;
+                }
+              }
+              // Mirrors `flow.c:2510-2534` + `reload1.c:2309-2326` (`alter_reg`) +
+              // `sched.c:3764` (`schedule_block`, `attach_deaths_insn` skipped when
+              // `reload_completed != 0`): when a distinct single-word pseudo dest
+              // reuses word `k` (`k == 0` under both `runs_sched2` and
+              // `!runs_sched2`, and `k == 1` under `!runs_sched2`) of a dying
+              // 2-word input pseudo whose sibling word (`1 - k`) is neither live
+              // after nor overwritten by this insn, `alter_reg` retains the full
+              // wide `(REG_DEAD (reg:DI/DF regno))` (matching
+              // `hard_reg_dataflow.cc:AttachHardRegNotesToElem`).
+              if (env.reload_completed && span == 2 && some_needed) {
+                for (int k = 0; k < (env.runs_sched2 ? 1 : 2); ++k) {
+                  const int other = 1 - k;
+                  if (!needed.Test(regno + other) &&
+                      !DeadOrSetRegnoP(*working_pn, is_call, regno + other, env.gp64, env.fp64,
+                                       env.reload_completed) &&
+                      !has_existing_reg_dead(regno + k) &&
+                      has_distinct_single_word_set_dest(regno + k)) {
+                    some_needed = false;
+                    break;
+                  }
                 }
               }
             }
@@ -707,8 +761,12 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
                 inner->children[0].RegNo() < kMipsFirstPseudoRegister) ||
                !(RegWordsSize(inner->children[0].mode, env.gp64) >
                  RegWordsSize(inner->mode, env.gp64)))) {
-            // Single-word mode change or post-reload hard-register subword write
-            // overwrites whole hard register(s) and does not consume old value.
+            // Single-word mode change or post-reload hard-register subword
+            // write overwrites the addressed hard register(s) directly; under
+            // `!runs_sched2` below, unwritten sibling words are marked live to
+            // preserve pre-reload `flow.c:2589-2603` container liveness without
+            // keeping the overwritten word (or a coalesced `REG_NO_CONFLICT`
+            // input in that word) artificially live.
           } else {
             mark_dest = true;
           }
@@ -723,6 +781,23 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
           const bool ignored_fp = (dst_regno == kMipsFramePointerRegno && env.fp_is_fixed);
           const bool ignored_argp = (dst_regno == kMipsArgPointerRegno);
           if (!ignored_fp && !ignored_argp) {
+            if (!mark_dest && env.reload_completed && !env.runs_sched2 && test_dst.IsSubreg() &&
+                !test_dst.children.empty() && test_dst.children[0].IsReg() &&
+                dst_regno < kMipsFirstPseudoRegister &&
+                RegWordsSize(test_dst.children[0].mode, env.gp64) >
+                    RegWordsSize(test_dst.mode, env.gp64)) {
+              const int full_span =
+                  MipsHardRegNregs(dst_regno, test_dst.children[0].mode, env.gp64, env.fp64);
+              const int sub_off = std::max(0, static_cast<int>(test_dst.int_val));
+              const int sub_span =
+                  MipsHardRegNregs(dst_regno + sub_off, test_dst.mode, env.gp64, env.fp64);
+              for (int k = 0; k < full_span; ++k) {
+                if ((k < sub_off || k >= sub_off + sub_span) &&
+                    dst_regno + k < kMipsFirstPseudoRegister) {
+                  live->Set(dst_regno + k);
+                }
+              }
+            }
             if (mark_dest) {
               MarkUsedRegs(env, set_src, needed, live, final_pass, loop_depth, is_call, working_pn,
                            mutable_stats, suppressed_uses);
@@ -764,10 +839,161 @@ void MarkUsedRegs(const FlowEnv& env, const RtlExpr& expr, const RegBitSet& need
   }
 }
 
+void CollectExactHardRegReads(const RtlExpr& expr, bool gp64, bool fp64, HardRegMask* reads) {
+  switch (expr.op) {
+    case RtlOp::kReg: {
+      const int r = expr.RegNo();
+      if (r >= 0 && r < kMipsFirstPseudoRegister) {
+        *reads |= HardRegBitMask(r, expr.mode, gp64, fp64);
+      }
+      return;
+    }
+    case RtlOp::kSubreg: {
+      if (!expr.children.empty() && expr.children[0].IsReg()) {
+        const int base = expr.children[0].RegNo();
+        if (base >= 0 && base < kMipsFirstPseudoRegister) {
+          const int r = base + static_cast<int>(expr.int_val);
+          if (r >= 0 && r < kMipsFirstPseudoRegister) {
+            *reads |= HardRegBitMask(r, expr.mode, gp64, fp64);
+          }
+        }
+        return;
+      }
+      break;
+    }
+    case RtlOp::kSet: {
+      CollectExactHardRegReads(expr.SetSrc(), gp64, fp64, reads);
+      const RtlExpr& dst = expr.SetDest();
+      if (dst.op == RtlOp::kMem && !dst.children.empty()) {
+        CollectExactHardRegReads(dst.children[0], gp64, fp64, reads);
+      } else if (dst.op == RtlOp::kSubreg && !dst.children.empty() &&
+                 dst.children[0].op == RtlOp::kMem && !dst.children[0].children.empty()) {
+        CollectExactHardRegReads(dst.children[0].children[0], gp64, fp64, reads);
+      } else if (dst.op == RtlOp::kZeroExtract || dst.op == RtlOp::kSignExtract ||
+                 dst.op == RtlOp::kStrictLowPart) {
+        CollectExactHardRegReads(dst, gp64, fp64, reads);
+      }
+      return;
+    }
+    case RtlOp::kClobber:
+      return;
+    default:
+      break;
+  }
+  for (const RtlExpr& child : expr.children) {
+    CollectExactHardRegReads(child, gp64, fp64, reads);
+  }
+}
+
+void CollectExactHardRegWrites(const RtlExpr& expr, bool gp64, bool fp64, HardRegMask* writes) {
+  if (expr.IsParallel()) {
+    for (const RtlExpr& elt : expr.children) {
+      CollectExactHardRegWrites(elt, gp64, fp64, writes);
+    }
+    return;
+  }
+  const RtlExpr* dst = nullptr;
+  if (expr.IsSet()) {
+    dst = &expr.SetDest();
+  } else if (expr.op == RtlOp::kClobber && !expr.children.empty()) {
+    dst = &expr.children[0];
+  } else {
+    return;
+  }
+  if (dst->IsReg()) {
+    const int r = dst->RegNo();
+    if (r >= 0 && r < kMipsFirstPseudoRegister) {
+      *writes |= HardRegBitMask(r, dst->mode, gp64, fp64);
+    }
+  } else if (dst->op == RtlOp::kSubreg && !dst->children.empty() && dst->children[0].IsReg()) {
+    const int base = dst->children[0].RegNo();
+    if (base >= 0 && base < kMipsFirstPseudoRegister) {
+      const int r = base + static_cast<int>(dst->int_val);
+      if (r >= 0 && r < kMipsFirstPseudoRegister) {
+        *writes |= HardRegBitMask(r, dst->mode, gp64, fp64);
+      }
+    }
+  }
+}
+
+// Mirrors `optabs.c:2488-2525` (`emit_no_conflict_block`) + `flow.c:1917,1933,2387-2406`:
+// computes which hard-register words of a post-reload `(clobber (reg:M target))` tagged
+// `REG_LIBCALL` may genuinely carry a coalesced `REG_NO_CONFLICT` input live from before
+// the `CLOBBER` (words read before being written, or never overwritten inside the block),
+// while excluding target words defined before any exact subword read (whose sibling words
+// were only marked live in `old_live` by whole-`REG` `SUBREG` tracking in `MarkUsedRegs`).
+HardRegMask ComputeReloadLibcallClobberPreserveMask(const std::vector<ParsedInsnSlot>& slots,
+                                                    size_t clobber_idx, bool gp64, bool fp64) {
+  if (clobber_idx >= slots.size()) {
+    return ~HardRegMask{0};
+  }
+  const ParsedInsnSlot& clobber_slot = slots[clobber_idx];
+  if (!clobber_slot.valid || clobber_slot.is_note || clobber_slot.is_sequence) {
+    return ~HardRegMask{0};
+  }
+  const RtlPatternAndNotes& pn = clobber_slot.top_pn;
+  if (pn.pattern.op != RtlOp::kClobber || pn.pattern.children.empty() ||
+      !pn.pattern.children[0].IsReg() ||
+      pn.pattern.children[0].RegNo() >= kMipsFirstPseudoRegister) {
+    return ~HardRegMask{0};
+  }
+  bool has_libcall = false;
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegLibcall) {
+      has_libcall = true;
+      break;
+    }
+  }
+  if (!has_libcall) {
+    return ~HardRegMask{0};
+  }
+  const RtlExpr& target_reg = pn.pattern.children[0];
+  const HardRegMask target_mask = HardRegBitMask(target_reg.RegNo(), target_reg.mode, gp64, fp64);
+
+  HardRegMask written_mask = 0;
+  HardRegMask read_before_write_mask = 0;
+  auto step_pn = [&](const RtlPatternAndNotes& cur_pn) -> bool {
+    HardRegMask reads = 0;
+    HardRegMask writes = 0;
+    CollectExactHardRegReads(cur_pn.pattern, gp64, fp64, &reads);
+    CollectExactHardRegWrites(cur_pn.pattern, gp64, fp64, &writes);
+    read_before_write_mask |= (reads & ~written_mask);
+    written_mask |= writes;
+    for (const RtlRegNote& note : cur_pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegRetval) {
+        return false;
+      }
+    }
+    return (written_mask & target_mask) != target_mask;
+  };
+
+  for (size_t i = clobber_idx + 1; i < slots.size(); ++i) {
+    const ParsedInsnSlot& s = slots[i];
+    if (!s.valid || s.is_note) {
+      continue;
+    }
+    if (s.is_call || s.is_call_seq || s.is_annulled_target_seq) {
+      break;
+    }
+    if (s.is_sequence) {
+      if (!step_pn(s.head_pn) || !step_pn(s.slot_pn)) {
+        break;
+      }
+      continue;
+    }
+    if (!step_pn(s.top_pn)) {
+      break;
+    }
+  }
+  return (read_before_write_mask | ~written_mask) & target_mask;
+}
+
 void StepSingleInsnBackward(const FlowEnv& env, RtlPatternAndNotes* pn, bool is_call,
                             bool final_pass, int loop_depth, RegBitSet* old_live,
                             RegBitSet* maxlive, FlowEnv* mutable_stats,
-                            HardRegMask suppressed_uses = 0) {
+                            HardRegMask suppressed_uses = 0,
+                            HardRegMask libcall_clobber_preserve_mask = ~HardRegMask{0},
+                            uint32_t* live_di_pairs = nullptr) {
   if (pn->pattern.op == RtlOp::kNote || pn->pattern.op == RtlOp::kAddrVec ||
       pn->pattern.op == RtlOp::kAddrDiffVec) {
     return;
@@ -822,9 +1048,29 @@ void StepSingleInsnBackward(const FlowEnv& env, RtlPatternAndNotes* pn, bool is_
     }
     MarkSetRegs(env, pn->pattern, *old_live, &dead, final_pass, loop_depth,
                 (final_pass && !is_reload_libcall_clobber) ? &working_pn : nullptr, mutable_stats);
+    if (env.reload_completed) {
+      HardRegMask live_after_hard = 0;
+      for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+        if (old_live->Test(r)) {
+          live_after_hard |= (HardRegMask{1} << r);
+        }
+      }
+      const uint32_t cur_di = (live_di_pairs != nullptr) ? *live_di_pairs : 0;
+      const HardRegMask non_kill =
+          NonKillPartialMultiWordWriteMask(*pn, env.gp64, env.fp64, cur_di, live_after_hard);
+      if (non_kill != 0) {
+        for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+          if ((non_kill & (HardRegMask{1} << r)) != 0) {
+            dead.Reset(r);
+          }
+        }
+      }
+    }
     if (is_reload_libcall_clobber) {
-      for (size_t w = 0; w < dead.words.size(); ++w) {
-        dead.words[w] &= ~old_live->words[w];
+      for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+        if ((libcall_clobber_preserve_mask & (HardRegMask{1} << r)) != 0 && old_live->Test(r)) {
+          dead.Reset(r);
+        }
       }
     }
     if (!insn_is_dead) {
@@ -857,6 +1103,16 @@ void StepSingleInsnBackward(const FlowEnv& env, RtlPatternAndNotes* pn, bool is_
     old_live->ApplyDeadAndLive(dead, live);
     if (env.reload_completed) {
       old_live->Reset(kMipsArgPointerRegno);
+      if (!env.gp64 && live_di_pairs != nullptr) {
+        HardRegMask defs_to_kill_hard = 0;
+        HardRegMask live_before_hard = 0;
+        for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+          if (dead.Test(r)) defs_to_kill_hard |= (HardRegMask{1} << r);
+          if (old_live->Test(r)) live_before_hard |= (HardRegMask{1} << r);
+        }
+        *live_di_pairs = StepDiPairsBackward(*pn, /*gp64=*/false, defs_to_kill_hard,
+                                             live_before_hard, *live_di_pairs);
+      }
     }
 
     if (is_call && final_pass && maxlive != nullptr && mutable_stats != nullptr) {
@@ -2004,6 +2260,7 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
   env.gp64 = gp64;
   env.fp64 = fp64;
   env.reload_completed = options.reload_completed;
+  env.runs_sched2 = parsed_flags.RunsSched2();
   env.fp_is_fixed = !options.reload_completed || cfg->sideband.frame_pointer_needed;
   // Mirrors `flow.c:1021-1030, 2636-2641` with MIPS `config/mips/mips.h:1302, 2095`
   // (`EXIT_IGNORE_STACK == 1`, `FRAME_POINTER_REQUIRED == current_function_calls_alloca`):
@@ -2091,8 +2348,9 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     }
   }
 
-  auto build_block_exit_live = [&](size_t b) -> RegBitSet {
+  auto build_block_exit_live = [&](size_t b) -> std::pair<RegBitSet, uint32_t> {
     RegBitSet out(nregs);
+    uint32_t out_di = 0;
     if (block_can_exit[b]) {
       if (env.sp_live_at_exit) {
         out.Set(kMipsStackPointerRegno);
@@ -2103,15 +2361,19 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
       if (options.reload_completed) {
         out.Set(kMipsReturnAddressRegno);
         out.OrWith(post_reload_exit_ret);
+        if (!gp64 && post_reload_exit_ret.Test(2) && post_reload_exit_ret.Test(3)) {
+          out_di |= (uint32_t{1} << 1);
+        }
         if (block_uses_epilogue_delay[b]) {
           RtlPatternAndNotes ep_copy = *epilogue_delay_pn;
           StepSingleInsnBackward(env, &ep_copy, /*is_call=*/false, /*final_pass=*/false,
                                  /*loop_depth=*/1, &out, /*maxlive=*/nullptr,
-                                 /*mutable_stats=*/nullptr);
+                                 /*mutable_stats=*/nullptr, /*suppressed_uses=*/0,
+                                 /*libcall_clobber_preserve_mask=*/~HardRegMask{0}, &out_di);
         }
       }
     }
-    return out;
+    return {std::move(out), out_di};
   };
 
   auto has_fallthrough_edge = [&](size_t b) -> bool {
@@ -2131,9 +2393,12 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
 
   std::vector<RegBitSet> live_at_start(n_blocks, RegBitSet(nregs));
   std::vector<RegBitSet> live_at_end(n_blocks, RegBitSet(nregs));
+  std::vector<uint32_t> live_di_at_start(n_blocks, 0);
+  std::vector<uint32_t> live_di_at_end(n_blocks, 0);
 
   auto propagate_slot_backward = [&](size_t b, size_t insn_idx, ParsedInsnSlot* slot,
-                                     bool final_pass, RegBitSet* cur_live, RegBitSet* maxlive) {
+                                     bool final_pass, RegBitSet* cur_live, uint32_t* cur_di,
+                                     RegBitSet* maxlive) {
     if (!slot->valid || slot->is_note) {
       return;
     }
@@ -2144,43 +2409,49 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
                                           ? b0_prologue_suppressed[insn_idx].second
                                           : 0;
     if (!slot->is_sequence) {
+      const HardRegMask libcall_preserve =
+          (options.reload_completed && slot->top_pn.pattern.op == RtlOp::kClobber)
+              ? ComputeReloadLibcallClobberPreserveMask(block_slots[b], insn_idx, gp64, fp64)
+              : ~HardRegMask{0};
       StepSingleInsnBackward(env, &slot->top_pn, slot->is_call, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr, suppress_head);
+                             final_pass ? &env : nullptr, suppress_head, libcall_preserve, cur_di);
       return;
     }
     if (slot->is_call_seq) {
       StepSingleInsnBackward(env, &slot->head_pn, /*is_call=*/true, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr, suppress_head);
+                             final_pass ? &env : nullptr, suppress_head, ~HardRegMask{0}, cur_di);
       StepSingleInsnBackward(env, &slot->slot_pn, /*is_call=*/false, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr, suppress_slot);
+                             final_pass ? &env : nullptr, suppress_slot, ~HardRegMask{0}, cur_di);
       return;
     }
     if (slot->is_annulled_target_seq && has_fallthrough_edge(b)) {
-      RegBitSet taken_live = build_block_exit_live(b);
+      auto [taken_live, taken_di] = build_block_exit_live(b);
       for (size_t sb : cfg->rpo_blocks[b].successors) {
         if (sb != b + 1 && sb < n_blocks) {
           taken_live.OrWith(live_at_start[sb]);
+          taken_di |= live_di_at_start[sb];
         }
       }
-      StepSingleInsnBackward(env, &slot->slot_pn, /*is_call=*/false, final_pass,
-                             slot->forward_loop_depth, &taken_live, maxlive,
-                             final_pass ? &env : nullptr, suppress_slot);
+      StepSingleInsnBackward(
+          env, &slot->slot_pn, /*is_call=*/false, final_pass, slot->forward_loop_depth, &taken_live,
+          maxlive, final_pass ? &env : nullptr, suppress_slot, ~HardRegMask{0}, &taken_di);
       *cur_live = taken_live;
       cur_live->OrWith(live_at_start[b + 1]);
+      *cur_di = taken_di | live_di_at_start[b + 1];
       StepSingleInsnBackward(env, &slot->head_pn, /*is_call=*/false, final_pass,
                              slot->forward_loop_depth, cur_live, maxlive,
-                             final_pass ? &env : nullptr, suppress_head);
+                             final_pass ? &env : nullptr, suppress_head, ~HardRegMask{0}, cur_di);
       return;
     }
     StepSingleInsnBackward(env, &slot->slot_pn, /*is_call=*/false, final_pass,
                            slot->forward_loop_depth, cur_live, maxlive, final_pass ? &env : nullptr,
-                           suppress_slot);
+                           suppress_slot, ~HardRegMask{0}, cur_di);
     StepSingleInsnBackward(env, &slot->head_pn, /*is_call=*/false, final_pass,
                            slot->forward_loop_depth, cur_live, maxlive, final_pass ? &env : nullptr,
-                           suppress_head);
+                           suppress_head, ~HardRegMask{0}, cur_di);
   };
 
   // Fixed-point backward relaxation across RPO basic blocks (`flow.c:1086-1193`).
@@ -2189,25 +2460,29 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     changed = false;
     for (size_t rev = n_blocks; rev > 0; --rev) {
       const size_t b = rev - 1;
-      RegBitSet out = build_block_exit_live(b);
+      auto [out, out_di] = build_block_exit_live(b);
       for (size_t sb : cfg->rpo_blocks[b].successors) {
         if (sb < n_blocks) {
           out.OrWith(live_at_start[sb]);
+          out_di |= live_di_at_start[sb];
         }
       }
       live_at_end[b] = out;
+      live_di_at_end[b] = out_di;
       RegBitSet cur = std::move(out);
+      uint32_t cur_di = out_di;
       for (size_t i = block_slots[b].size(); i > 0; --i) {
         propagate_slot_backward(b, i - 1, &block_slots[b][i - 1], /*final_pass=*/false, &cur,
-                                /*maxlive=*/nullptr);
+                                &cur_di, /*maxlive=*/nullptr);
       }
       if (options.reload_completed && b == 0 && cfg->sideband.frame_pointer_needed) {
         // `reload1.c:1946-1950`: `HARD_FRAME_POINTER_REGNUM` stays live at B0
         // start whenever `frame_pointer_needed`.
         cur.Set(kMipsFramePointerRegno);
       }
-      if (cur != live_at_start[b]) {
+      if (cur != live_at_start[b] || cur_di != live_di_at_start[b]) {
         live_at_start[b] = std::move(cur);
+        live_di_at_start[b] = cur_di;
         changed = true;
       }
     }
@@ -2221,11 +2496,12 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
 
   for (size_t b = 0; b < n_blocks; ++b) {
     RegBitSet cur = live_at_end[b];
+    uint32_t cur_di = live_di_at_end[b];
     RegBitSet maxlive = cur;
     bool block_mutated = false;
     for (size_t i = block_slots[b].size(); i > 0; --i) {
       ParsedInsnSlot& slot = block_slots[b][i - 1];
-      propagate_slot_backward(b, i - 1, &slot, /*final_pass=*/true, &cur, &maxlive);
+      propagate_slot_backward(b, i - 1, &slot, /*final_pass=*/true, &cur, &cur_di, &maxlive);
       if (options.update_reg_notes && !options.skip_instruction_string_formatting && slot.valid &&
           !slot.is_note) {
         std::string formatted;

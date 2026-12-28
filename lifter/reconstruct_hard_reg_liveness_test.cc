@@ -98,6 +98,10 @@ class ProductionHardRegLivenessInverseProvider final : public SubfunctionInverse
       const RtlControlFlowGraph& dbr_eager_cfg_x) const override {
     return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x);
   }
+  RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eager_cfg_x,
+                                                const CompilationProfile& profile) const override {
+    return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x, profile);
+  }
 
   RtlControlFlowGraph InvertFillSimpleDelaySlots(
       const RtlControlFlowGraph& dbr_simple_cfg_x) const override {
@@ -4937,6 +4941,326 @@ TEST(ReconstructHardRegLivenessTest, UseBeforeReturnSequenceMasksDelaySlotDefsIn
   const RtlControlFlowGraph neg = run_case("(set (reg:SI 3 v1) (const_int 0))");
   EXPECT_FALSE(TopLevelInsnHasNote(neg.rpo_blocks[0].instructions[0], RtlMachineMode::kRegDead, 2))
       << neg.rpo_blocks[0].instructions[0];
+}
+
+TEST(ReconstructHardRegLivenessTest, AtFixO0ExcludesHighpartMulSecondarySpillScratchGpr) {
+  // Mirrors `reload1.c:3442-3500, 3606-3700` (`spill_hard_reg(64)`,
+  // `order_regs_for_reload`): at `-O0` (`!gp64`), a `smulsi3_highpart`
+  // secondary output reload `(set (reg:SI 12 t4) (reg:SI 64 hi)) ; (set (mem:SI
+  // [fp+156]) (reg:SI 12 t4))` and its dead-after-consumer input reload
+  // `(set (reg:SI 12 t4) (mem:SI [fp+156])) ; (set (reg:SI 2 v0) (minus ...))`
+  // must NOT mark `$12 ($t4)` as explicitly used, so `fix_truncdfsi2` picks
+  // `$12 ($t4)` (positive). When `$12 ($t4)` is genuinely used elsewhere, it
+  // stays in `global_explicit_reg_mask` and `fix_truncdfsi2` picks `$13 ($t5)`
+  // (negative).
+  const CompilationProfile o0_mips2 = MakeProfile(0, {"-O0", "-mips2", "-mcpu=r4000"});
+  auto run_case = [&](bool genuine_explicit_t4) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.frame_pointer_needed = true;
+    std::vector<std::string> insns = {
+        "(parallel[ (set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 120))) "
+        "(fix:SI (reg:DF 32 $f0))) (clobber (reg:SI 1 $1)) (clobber (reg:DF 38 $f6)) ] )",
+        "(set (reg:SI 2 v0) (const_int 1))",
+        "(set (reg:SI 3 v1) (const_int 2))",
+        "(set (reg:SI 4 a0) (const_int 3))",
+        "(set (reg:SI 5 a1) (const_int 4))",
+        "(set (reg:SI 6 a2) (const_int 5))",
+        "(set (reg:SI 7 a3) (const_int 6))",
+        "(set (reg:SI 8 t0) (const_int 7))",
+        "(set (reg:SI 9 t1) (const_int 8))",
+        "(set (reg:SI 10 t2) (const_int 9))",
+        "(set (reg:SI 11 t3) (const_int 10))",
+        "(parallel[ (set (reg:SI 64 hi) (truncate:SI (lshiftrt:DI (mult:DI "
+        "(sign_extend:DI (reg:SI 2 v0)) (sign_extend:DI (reg:SI 3 v1))) (const_int 32)))) "
+        "(clobber (reg:SI 65 lo)) (clobber (reg:SI 66 accum)) ] )",
+        "(set (reg:SI 12 t4) (reg:SI 64 hi))",
+        "(set (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 156))) (reg:SI 12 t4))",
+        "(set (reg:SI 12 t4) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 156))))",
+        "(set (reg:SI 2 v0) (minus:SI (reg:SI 12 t4) (reg:SI 3 v1)))",
+    };
+    if (genuine_explicit_t4) {
+      insns.push_back("(set (reg:SI 12 t4) (const_int 99))");
+      insns.push_back("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 12 t4)))");
+    } else {
+      insns.push_back("(set (reg/i:SI 2 v0) (reg:SI 2 v0))");
+    }
+    insns.push_back("(use (reg/i:SI 2 v0))");
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, std::move(insns), {})};
+    RewriteStage0AtFixScratchClobbers(&cfg, o0_mips2);
+    return cfg.rpo_blocks[0].instructions[0];
+  };
+
+  const std::string pos = run_case(/*genuine_explicit_t4=*/false);
+  EXPECT_NE(pos.find("(clobber (reg:SI 12 t4))"), std::string::npos) << pos;
+
+  const std::string neg = run_case(/*genuine_explicit_t4=*/true);
+  EXPECT_EQ(neg.find("(clobber (reg:SI 12 t4))"), std::string::npos) << neg;
+  EXPECT_NE(neg.find("(clobber (reg:SI 13 t5))"), std::string::npos) << neg;
+}
+
+TEST(ReconstructHardRegLivenessTest, O32CallFusageDropsStaleA3WhenWord2Unoccupied) {
+  // Mirrors `config/mips/mips.c:2790-2945` (`function_arg_advance` /
+  // `function_arg`): on MIPS O32, word 2 (`$a2` / `$f14`) is never skipped by
+  // 64-bit alignment (`2 & 1 == 0`), so `$a3` (word 3) can only be a call
+  // argument when word 2 (`$a2` or `$f14`) is also occupied. When a prior
+  // scratch write defines `$a3` while `$a2` is overwritten by a post-call or
+  // unrelated dead value (not valid at the call), `CloseO32ArgPrefix` drops
+  // stale `$a3` from `call_fusage` (positive); when `$a2` IS validly passed
+  // into the call alongside `$a3`, `$a3` is retained in `call_fusage` (negative).
+  const CompilationProfile o2_prof = MakeProfile(2, {"-O2", "-mips2", "-mcpu=r4000"});
+  auto run_case = [&](bool pass_a2_to_call) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    std::vector<std::string> b0_insns = {
+        "(set (reg:SI 7 a3) (mem:SI (reg:SI 16 s0)))",
+        "(set (mem:SI (reg:SI 17 s1)) (reg:SI 7 a3))",
+        "(set (reg:SI 4 a0) (reg:SI 16 s0))",
+        "(set (reg:SI 5 a1) (const_int 16))",
+    };
+    if (pass_a2_to_call) {
+      b0_insns.push_back("(set (reg:SI 6 a2) (const_int 3))");
+    }
+    const size_t call_idx = b0_insns.size();
+    b0_insns.push_back(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0_insns.push_back("(use (reg/i:SI 2 v0))");
+    b0_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, std::move(b0_insns), {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    bool has_a3 = false;
+    bool has_a2 = false;
+    for (const RtlExpr& fu : cfg.rpo_blocks[0].rtl_insns[call_idx].call_fusage) {
+      if (fu.op == RtlOp::kUse && fu.children.size() == 1 && fu.children[0].IsHardReg()) {
+        if (fu.children[0].RegNo() == 7) has_a3 = true;
+        if (fu.children[0].RegNo() == 6) has_a2 = true;
+      }
+    }
+    return std::make_pair(has_a2, has_a3);
+  };
+
+  // Positive: word 2 (`$a2`/`$f14`) is unoccupied -> stale `$a3` dropped.
+  {
+    const auto [has_a2, has_a3] = run_case(/*pass_a2_to_call=*/false);
+    EXPECT_FALSE(has_a2);
+    EXPECT_FALSE(has_a3);
+  }
+
+  // Negative/contrast: word 2 (`$a2`) is occupied -> `$a3` retained.
+  {
+    const auto [has_a2, has_a3] = run_case(/*pass_a2_to_call=*/true);
+    EXPECT_TRUE(has_a2);
+    EXPECT_TRUE(has_a3);
+  }
+}
+
+TEST(ReconstructHardRegLivenessTest, CrossBankSfOutputReloadPreservesLiveDiPairOnlyForDiPair) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](bool pair_is_di_live) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 6 a2) (reg:SI 5 a1))",
+        "(set (reg:SF 32 $f0) (mem:SF (reg:SI 4 a0)))",
+        "(set (reg:SF 6 a2) (reg:SF 32 $f0))",
+    };
+    if (pair_is_di_live) {
+      insns.push_back("(set (reg/i:DI 2 v0) (reg:DI 6 a2))");
+      insns.push_back("(use (reg/i:DI 2 v0))");
+    } else {
+      insns.push_back("(set (reg/i:SI 2 v0) (reg:SI 6 a2))");
+      insns.push_back("(use (reg/i:SI 2 v0))");
+    }
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, std::move(insns), {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    return cfg;
+  };
+
+  // Positive: cross-bank `(set (reg:SF 6 a2) (reg:SF 32 $f0))` writing word 0
+  // of a live 32-bit `DImode` GPR pair `(6, 7)` does NOT kill `cur_live` for
+  // word 0, so the preceding `(set (reg:SI 6 a2) (reg:SI 5 a1))` does NOT get
+  // a false `REG_UNUSED (reg:SI 6 a2)`.
+  {
+    const RtlControlFlowGraph pos = run_case(/*pair_is_di_live=*/true);
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_UNUSED"), std::string::npos)
+        << pos.FormatSummary();
+  }
+
+  // Negative/contrast: when `$a2` is only a plain `SImode` register (not part
+  // of a live `DImode` GPR pair), the cross-bank `SFmode` reload kills `$a2`
+  // normally, so the overwritten prior `(set (reg:SI 6 a2) ...)` receives
+  // `REG_UNUSED (reg:SI 6 a2)`.
+  {
+    const RtlControlFlowGraph neg = run_case(/*pair_is_di_live=*/false);
+    EXPECT_NE(neg.rpo_blocks[0].instructions[0].find("REG_UNUSED (reg:SI 6 a2)"), std::string::npos)
+        << neg.FormatSummary();
+  }
+
+  // Narrowing multi-word `SUBREG` set (`flow.c:1943-1958, 2599-2625`,
+  // `sched.c:2293-2325` `subreg_p = 1`): when both words of `(reg:DI 8 t0)` are
+  // live after `(set (subreg:SI (reg:DI 8 t0) 0) ...)` and `!REG_NO_CONFLICT`,
+  // the partial subword write preserves `cur_live` (no spurious `REG_DEAD` on
+  // an earlier read of word 0); under `REG_NO_CONFLICT` or when word 1 is dead,
+  // word 0 is killed normally and `RunHardRegDataflow` live-in stays exact.
+  auto run_narrowing_subreg_case = [&](bool both_words_live, bool with_no_conflict) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    std::vector<std::string> insns = {
+        "(set (reg:SI 10 t2) (subreg:SI (reg:DI 8 t0) 0))",
+        with_no_conflict
+            ? "(set (subreg:SI (reg:DI 8 t0) 0) (plus:SI (reg:SI 10 t2) (const_int 1))) "
+              "(expr_list:REG_NO_CONFLICT (reg:SI 10 t2) (nil))"
+            : "(set (subreg:SI (reg:DI 8 t0) 0) (plus:SI (reg:SI 10 t2) (const_int 1)))",
+    };
+    if (both_words_live) {
+      insns.push_back("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+      insns.push_back("(use (reg/i:DI 2 v0))");
+    } else {
+      insns.push_back("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+      insns.push_back("(use (reg/i:SI 2 v0))");
+    }
+    insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {MakeBlock(0, false, std::move(insns), {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos =
+        run_narrowing_subreg_case(/*both_words_live=*/true, /*with_no_conflict=*/false);
+    EXPECT_EQ(pos.rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+        << pos.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_nc =
+        run_narrowing_subreg_case(/*both_words_live=*/true, /*with_no_conflict=*/true);
+    EXPECT_NE(neg_nc.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 8 t0)"),
+              std::string::npos)
+        << neg_nc.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_partial =
+        run_narrowing_subreg_case(/*both_words_live=*/false, /*with_no_conflict=*/false);
+    EXPECT_NE(neg_partial.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:DI 8 t0)"),
+              std::string::npos)
+        << neg_partial.FormatSummary();
+  }
+}
+
+TEST(ReconstructHardRegLivenessTest, FprInputReloadTransfersSiModeDeadNoteForUnionPunnedGprOnly) {
+  // Mirrors `stor-layout.c:893-925`, `flow.c:2387-2405, 2504-2534`,
+  // `reload1.c:2309-2326`, `final.c:2095-2107`: when a cross-bank `mtc1` input
+  // reload transfers `(REG_DEAD gpr)` onto its dying FP consumer, the note
+  // carries `SImode` iff `gpr` is defined or read in `SImode` within the
+  // reaching live range (positives: same-block `SImode` read after `mfc1`,
+  // cross-block `SImode` def), and keeps `SFmode` when `gpr` is purely `SFmode`
+  // after its def even if an earlier killed live range of `gpr` used `SImode`
+  // (negative 1) or the defining `SFmode` load itself reads a dying `SImode`
+  // base address in `gpr` (`(set (reg:SF 18 s2) (mem:SF (reg:SI 18 s2)))`,
+  // negative 2).
+  const CompilationProfile o2_prof = MakeProfile(2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"});
+
+  // Positive 1: same-block `SImode` read after `mfc1` def.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SF 18 s2) (reg:SF 44 $f12))",
+                      "(set (reg:SI 2 v0) (and:SI (reg:SI 18 s2) (const_int 4095)))",
+                      "(set (mem:SI (reg:SI 4 a0)) (reg:SI 2 v0))",
+                      "(set (reg:SF 48 $f16) (reg:SF 18 s2))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[0].instructions[4];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SI 18 s2)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SF 18 s2)"), std::string::npos) << fp_add;
+  }
+
+  // Positive 2: cross-block `SImode` def in predecessor reaching `mtc1` in `B1`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 19 s3) (xor:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                  },
+                  {1}),
+        MakeBlock(1, true,
+                  {
+                      "(set (reg:SF 48 $f16) (reg:SF 19 s3))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    cfg.rpo_blocks[1].predecessors = {0};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[1].instructions[1];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SI 19 s3)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SF 19 s3)"), std::string::npos) << fp_add;
+  }
+
+  // Negative 1: pure `SFmode` live range after an earlier killed `SImode` use of `$s2`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 18 s2) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+                      "(set (mem:SI (reg:SI 4 a0)) (reg:SI 18 s2))",
+                      "(set (reg:SF 18 s2) (reg:SF 44 $f12))",
+                      "(set (reg:SF 48 $f16) (reg:SF 18 s2))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[0].instructions[4];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SF 18 s2)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SI 18 s2)"), std::string::npos) << fp_add;
+  }
+
+  // Negative 2: defining `SFmode` load overwriting its own `SImode` address
+  // base (`(set (reg:SF 18 s2) (mem:SF (reg:SI 18 s2)))`) must NOT mis-tag the
+  // fresh `SFmode` live range as `SImode`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SF 18 s2) (mem:SF (reg:SI 18 s2)))",
+                      "(set (reg:SF 48 $f16) (reg:SF 18 s2))",
+                      "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 46 $f14) (reg:SF 48 $f16)))",
+                      "(use (reg/i:SF 32 $f0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    const std::string& fp_add = cfg.rpo_blocks[0].instructions[2];
+    EXPECT_NE(fp_add.find("REG_DEAD (reg:SF 18 s2)"), std::string::npos) << fp_add;
+    EXPECT_EQ(fp_add.find("REG_DEAD (reg:SI 18 s2)"), std::string::npos) << fp_add;
+  }
 }
 
 }  // namespace

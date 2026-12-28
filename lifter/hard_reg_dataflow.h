@@ -85,6 +85,8 @@ struct HardRegDataflowResult {
   std::vector<bool> uses_epilogue_delay_at_exit;
   std::vector<HardRegMask> live_in;
   std::vector<HardRegMask> live_out;
+  std::vector<uint32_t> live_di_pairs_in;
+  std::vector<uint32_t> live_di_pairs_out;
   std::vector<std::vector<HardRegInsnSummary>> block_summaries;
 };
 
@@ -93,6 +95,47 @@ struct HardRegDataflowResult {
 
 // Returns the bitmask of hard registers covered by `(regno, mode)`.
 HardRegMask HardRegBitMask(int regno, RtlMachineMode mode, bool gp64, bool fp64);
+
+// Returns bit `(r / 2)` for every 32-bit even GPR `DImode` hard register
+// (`r in [2, 24]`, even) referenced anywhere in `expr` (0 when `gp64`).
+uint32_t CollectDiGprPairsInExpr(const RtlExpr& expr, bool gp64);
+
+// Returns bit `(r / 2)` for every 32-bit even GPR `DImode` hard register
+// (`r in [2, 24]`, even) read by `pn` (including `call_fusage`, `USE`, and
+// non-`REG_NO_CONFLICT` narrowing `SUBREG` destinations; 0 when `gp64`).
+uint32_t CollectDiGprPairReadsInPattern(const RtlPatternAndNotes& pn, bool gp64);
+
+// Returns the bitmask of 32-bit even GPR `DImode` hard-register pairs
+// (`bit (r / 2)`) whose two words `(r, r + 1)` are both set in `live`.
+uint32_t DiPairMaskFromLiveHardRegs(HardRegMask live);
+
+// Steps a 32-bit `DImode` live-pair bitmask backward across `pn` given the
+// hard-register bits killed (`defs_to_kill`) and live before `pn` (`live_before`).
+uint32_t StepDiPairsBackward(const RtlPatternAndNotes& pn, bool gp64, HardRegMask defs_to_kill,
+                             HardRegMask live_before, uint32_t live_di_pairs_after);
+
+// Returns the bitmask of 32-bit even GPR `DImode` hard-register pairs
+// (`bit (r / 2)`) referenced anywhere in `df.block_summaries` (0 when `df.gp64`).
+uint32_t CollectDiGprPairsInDf(const HardRegDataflowResult& df);
+
+// Returns the bitmask of 32-bit even GPR `DImode` hard-register pairs
+// (`bit (r / 2)`) referenced anywhere in `cfg` (including any
+// `epilogue_delay_pattern`; 0 when `gp64`).
+uint32_t CollectDiGprPairsInCfg(const RtlControlFlowGraph& cfg, bool gp64);
+
+// Mirrors `flow.c:1943-1958, 2599-2625` (`mark_set_1`/`mark_used_regs`),
+// `sched.c:2293-2325, 3764` (`sched_note_set`, `subreg_p = 1`,
+// `attach_deaths_insn` skipped when `reload_completed`), and
+// `reload1.c:6243-6450, 6688-6714` (`emit_reload_insns`/`gen_reload`):
+// returns the hard-register bitmask of a partial multi-word write in `pn`
+// that does NOT kill its word in backward liveness:
+//   1) Narrowing multi-word `SUBREG` set without `REG_NO_CONFLICT` when every
+//      word of the enclosing multi-word hard register is live in `live_after`.
+//   2) Post-reload cross-bank `SFmode` GPR<-FPR output reload into one word of
+//      a 32-bit `DImode` GPR pair active in `live_di_pairs` when both words
+//      are live in `live_after`.
+HardRegMask NonKillPartialMultiWordWriteMask(const RtlPatternAndNotes& pn, bool gp64, bool fp64,
+                                             uint32_t live_di_pairs, HardRegMask live_after);
 
 // Determines MIPS 64-bit GPR (`gp64`) and FPR (`fp64`) width flags from
 // `profile` (when non-null) or by inspecting `cfg`'s structured RTL.

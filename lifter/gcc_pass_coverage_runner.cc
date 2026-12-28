@@ -34,6 +34,8 @@
 #include "lifter/invert_relax_delay_slots.h"
 #include "lifter/invert_reload.h"
 #include "lifter/invert_schedule_block.h"
+#include "lifter/invert_simplify_rtx.h"
+#include "lifter/invert_subst.h"
 #include "lifter/invert_update_equiv_regs.h"
 #include "lifter/pass00_final_and_gas.h"
 #include "lifter/pass01_dbr_schedule.h"
@@ -42,6 +44,7 @@
 #include "lifter/pass04_greg_reload.h"
 #include "lifter/pass05_lreg_local_alloc.h"
 #include "lifter/pass06_sched1_pre_alloc.h"
+#include "lifter/pass07_combine.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
 #include "lifter/stage0_test_utils.h"
 
@@ -114,6 +117,11 @@ class CoverageReplayInverseProvider final : public SubfunctionInverseProvider {
   RtlControlFlowGraph InvertFillEagerDelaySlots(
       const RtlControlFlowGraph& dbr_eager_cfg_x) const override {
     return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x);
+  }
+
+  RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& dbr_eager_cfg_x,
+                                                const CompilationProfile& profile) const override {
+    return lifter::InvertFillEagerDelaySlots(dbr_eager_cfg_x, profile);
   }
 
   RtlControlFlowGraph InvertFillSimpleDelaySlots(
@@ -220,9 +228,26 @@ class CoverageReplayInverseProvider final : public SubfunctionInverseProvider {
     absl::StatusOr<RtlControlFlowGraph> res = lifter::InvertUpdateEquivRegs(lreg_cfg_x, profile);
     return res.ok() ? *res : RtlControlFlowGraph{};
   }
+
+  std::string InvertSimplifyRtx(std::string_view simplified_rtx_x) const override {
+    return lifter::InvertSimplifyRtx(simplified_rtx_x);
+  }
+
+  SubstInverseSpec InvertSubst(std::string_view subst_rtx_x) const override {
+    return lifter::InvertSubst(subst_rtx_x);
+  }
+
+  RtlControlFlowGraph InvertTryCombine(const RtlControlFlowGraph& combine_cfg_x) const override {
+    return lifter::InvertPass07Combine(combine_cfg_x);
+  }
+
+  RtlControlFlowGraph InvertTryCombine(const RtlControlFlowGraph& combine_cfg_x,
+                                       const CompilationProfile& profile) const override {
+    return lifter::InvertPass07Combine(combine_cfg_x, profile);
+  }
 };
 
-bool IsTrackedStage0To6Subfunction(SubfunctionId id) {
+bool IsTrackedStage0To7Subfunction(SubfunctionId id) {
   switch (id) {
     case SubfunctionId::kFillSimpleDelaySlots:
     case SubfunctionId::kFillEagerDelaySlots:
@@ -236,6 +261,9 @@ bool IsTrackedStage0To6Subfunction(SubfunctionId id) {
     case SubfunctionId::kBlockAlloc:
     case SubfunctionId::kUpdateEquivRegs:
     case SubfunctionId::kScheduleBlockSched1:
+    case SubfunctionId::kSimplifyRtx:
+    case SubfunctionId::kSubst:
+    case SubfunctionId::kTryCombine:
       return true;
     default:
       return false;
@@ -283,7 +311,7 @@ bool RunReplayCase(size_t case_index, const RoundTripTestCase& tc, GccContext* c
     return false;
   }
 
-  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kCombine);
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kFlow);
   if (!chain.Ok()) {
     std::cerr << "[gcc_pass_coverage_runner] LiftCumulativeChain failed at " << chain.failure_stage
               << " for " << tc.test_name << "\n";
@@ -296,10 +324,10 @@ bool RunReplayCase(size_t case_index, const RoundTripTestCase& tc, GccContext* c
     regclass_init();
   };
 
-  // 1. Subfunction boundary replays across Stages 1-6.
+  // 1. Subfunction boundary replays across Stages 1-7.
   bool ran_do_cross_jump = false;
   for (const SubfunctionBoundarySnapshot& snap : trace.subfunction_snapshots) {
-    if (!IsTrackedStage0To6Subfunction(snap.subfunction_id)) {
+    if (!IsTrackedStage0To7Subfunction(snap.subfunction_id)) {
       continue;
     }
     reset_ctx("cov_subfunction");
@@ -323,6 +351,7 @@ bool RunReplayCase(size_t case_index, const RoundTripTestCase& tc, GccContext* c
   const RtlControlFlowGraph& p4 = chain.stages.at(RtlPassKind::kLreg);
   const RtlControlFlowGraph& p5 = chain.stages.at(RtlPassKind::kSched);
   const RtlControlFlowGraph& p6 = chain.stages.at(RtlPassKind::kCombine);
+  const RtlControlFlowGraph& p7 = chain.stages.at(RtlPassKind::kFlow);
 
   if (!ran_do_cross_jump && opt_enabled && trace.pass_snapshots.contains(RtlPassKind::kJump2)) {
     const RtlControlFlowGraph& post_jump2 = trace.pass_snapshots.at(RtlPassKind::kJump2);
@@ -363,29 +392,35 @@ bool RunReplayCase(size_t case_index, const RoundTripTestCase& tc, GccContext* c
       return FailMismatch(tc.test_name, "Stage6_kSched", res);
     }
   }
+  if (opt_enabled) {
+    reset_ctx("cov_stage7_combine");
+    const RightInverseResult res = verifier.VerifyCombineStageRightInverse(p6, p7);
+    if (!res.matches) {
+      return FailMismatch(tc.test_name, "Stage7_kCombine", res);
+    }
+  }
 
   // 3. Deepest-stage cumulative suffix replay (relocatable `.o`).
   const RightInverseResult suffix_res =
-      verifier.VerifySuffixRightInverse(RtlPassKind::kCombine, trace.stage0_input, p6);
+      verifier.VerifySuffixRightInverse(RtlPassKind::kFlow, trace.stage0_input, p7);
   if (!suffix_res.matches) {
-    return FailMismatch(tc.test_name, "Suffix_Reloc_kCombine", suffix_res);
+    return FailMismatch(tc.test_name, "Suffix_Reloc_kFlow", suffix_res);
   }
 
   // 4. Deepest-stage cumulative suffix replay on distinct linked-ROM inputs.
   const Stage0FunctionInput linked_stage0 = BakeLinkedRomStage0Input(trace.stage0_input);
   if (HasDistinctLinkedRomRepresentation(trace.stage0_input, linked_stage0)) {
-    const CumulativeLiftChain linked_chain =
-        LiftCumulativeChain(linked_stage0, RtlPassKind::kCombine);
+    const CumulativeLiftChain linked_chain = LiftCumulativeChain(linked_stage0, RtlPassKind::kFlow);
     if (!linked_chain.Ok()) {
       std::cerr << "[gcc_pass_coverage_runner] Linked LiftCumulativeChain failed at "
                 << linked_chain.failure_stage << " for " << tc.test_name << "\n";
       return false;
     }
-    const RtlControlFlowGraph& linked_p6 = linked_chain.stages.at(RtlPassKind::kCombine);
+    const RtlControlFlowGraph& linked_p7 = linked_chain.stages.at(RtlPassKind::kFlow);
     const RightInverseResult linked_res =
-        verifier.VerifySuffixRightInverse(RtlPassKind::kCombine, linked_stage0, linked_p6);
+        verifier.VerifySuffixRightInverse(RtlPassKind::kFlow, linked_stage0, linked_p7);
     if (!linked_res.matches) {
-      return FailMismatch(tc.test_name, "Suffix_Linked_kCombine", linked_res);
+      return FailMismatch(tc.test_name, "Suffix_Linked_kFlow", linked_res);
     }
   }
 

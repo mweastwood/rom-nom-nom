@@ -8,6 +8,7 @@
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
+#include "absl/numeric/bits.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
 #include "lifter/mips_reg_alloc_common.h"
@@ -698,20 +699,62 @@ bool ModesTieableForLocalAlloc(const RegModeInfo& m1, const RegModeInfo& m2) {
 int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
                             const std::vector<int>* custom_pass2_order,
                             absl::btree_map<int, int>* sim_hr_out,
-                            absl::btree_map<std::pair<size_t, size_t>, int>* sim_scratch_hr_out) {
+                            absl::btree_map<std::pair<size_t, size_t>, int>* sim_scratch_hr_out,
+                            LocalBlockAllocScratch* scratch) {
   const int next_qty = static_cast<int>(m.qtys.size());
-  std::vector<HardRegSet> regs_live_at = m.base_regs_live_at;
-  std::vector<int> qty_phys_reg(next_qty, -1);
-  std::vector<int> num_copy_sugg(next_qty, 0);
+  LocalBlockAllocScratch local_scratch;
+  LocalBlockAllocScratch* s = (scratch != nullptr) ? scratch : &local_scratch;
+  if (s->cached_model != &m || static_cast<int>(s->qty_mode_ok.size()) != next_qty) {
+    s->cached_model = &m;
+    s->qty_mode_ok.assign(next_qty, HardRegSet{});
+    s->qty_uniform_1.assign(next_qty, 1);
+    s->qty_min_cls_regs.resize(next_qty);
+    s->qty_alt_cls_regs.resize(next_qty);
+    for (int q = 0; q < next_qty; ++q) {
+      HardRegSet mok;
+      uint8_t u1 = 1;
+      for (int r = 0; r < kFirstPseudoRegister; ++r) {
+        if (HardRegnoModeOk(r, m.qtys[q].mode, m.mips_cfg)) {
+          mok.SetBit(r);
+          if (HardRegnoNregs(r, m.qtys[q].mode, m.mips_cfg) != 1) {
+            u1 = 0;
+          }
+        }
+      }
+      s->qty_mode_ok[q] = mok;
+      s->qty_uniform_1[q] = u1;
+      s->qty_min_cls_regs[q] = RegClassContents(m.qtys[q].min_class);
+      s->qty_alt_cls_regs[q] = (m.qtys[q].alt_class != MipsRegClass::kNoRegs)
+                                   ? RegClassContents(m.qtys[q].alt_class)
+                                   : HardRegSet{};
+    }
+    s->target_pairs.clear();
+    s->target_pairs.reserve(m.target_hr_by_pseudo.size());
+    for (const auto& kv : m.target_hr_by_pseudo) {
+      s->target_pairs.push_back(kv);
+    }
+  }
+
+  std::vector<HardRegSet>& regs_live_at = s->regs_live_at;
+  regs_live_at.assign(m.base_regs_live_at.begin(), m.base_regs_live_at.end());
+  std::vector<int>& qty_phys_reg = s->qty_phys_reg;
+  qty_phys_reg.assign(next_qty, -1);
+  std::vector<int>& num_copy_sugg = s->num_copy_sugg;
+  num_copy_sugg.resize(next_qty);
   for (int q = 0; q < next_qty; ++q) {
     num_copy_sugg[q] = m.qtys[q].num_copy_sugg;
   }
 
-  auto post_mark_life = [&](int regno, const RegModeInfo& mode, int birth, int death) {
-    const int nregs = HardRegnoNregs(regno, mode, m.mips_cfg);
+  auto post_mark_life = [&](int regno, const RegModeInfo& mode, bool uniform_1, int birth,
+                            int death) {
     HardRegSet mask;
-    for (int k = 0; k < nregs && regno + k < kFirstPseudoRegister; ++k) {
-      mask.SetBit(regno + k);
+    if (uniform_1) {
+      mask.SetBit(regno);
+    } else {
+      const int nregs = HardRegnoNregs(regno, mode, m.mips_cfg);
+      for (int k = 0; k < nregs && regno + k < kFirstPseudoRegister; ++k) {
+        mask.SetBit(regno + k);
+      }
     }
     const int hi_idx = std::min(death, static_cast<int>(regs_live_at.size()));
     for (int ins = std::max(0, birth); ins < hi_idx; ++ins) {
@@ -722,7 +765,8 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
   // Mirrors `local-alloc.c:2073-2217` (`find_free_reg`), scanning hard
   // registers in natural MIPS order `0 .. FIRST_PSEUDO_REGISTER - 1`
   // (`local-alloc.c:2158-2182`, `#ifndef REG_ALLOC_ORDER`).
-  auto find_free_reg = [&](auto& self, MipsRegClass cls, const RegModeInfo& mode, int q,
+  const HardRegSet all_regs = RegClassContents(MipsRegClass::kAllRegs);
+  auto find_free_reg = [&](auto& self, const HardRegSet& cls_regs, const RegModeInfo& mode, int q,
                            bool accept_call_clobbered, bool just_try_suggested, int born_idx,
                            int dead_idx) -> int {
     if (born_idx < 0 || born_idx > dead_idx) {
@@ -738,7 +782,7 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     for (int ins = born_idx; ins < hi_idx; ++ins) {
       used.Ior(regs_live_at[ins]);
     }
-    used.IorCompl(RegClassContents(cls));
+    used.IorCompl(cls_regs);
     used.SetBit(kArgPointerRegnum);
     used.SetBit(kFramePointerRegnum);
 
@@ -751,40 +795,66 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
       }
     }
 
-    const HardRegSet all_regs = RegClassContents(MipsRegClass::kAllRegs);
-    const bool all_excluded =
-        (all_regs.lo & ~first_used.lo) == 0 && ((all_regs.hi & 0xfULL) & ~first_used.hi) == 0;
-    if (!all_excluded) {
-      for (int i = 0; i < kFirstPseudoRegister; ++i) {
-        const int regno = i;
-        if (!first_used.TestBit(regno) && HardRegnoModeOk(regno, mode, m.mips_cfg)) {
+    const HardRegSet& mode_ok = s->qty_mode_ok[q];
+    const uint64_t avail_lo = (all_regs.lo & ~first_used.lo) & mode_ok.lo;
+    const uint64_t avail_hi = ((all_regs.hi & 0xfULL) & ~first_used.hi) & mode_ok.hi;
+    const bool uniform_1 = s->qty_uniform_1[q] != 0;
+    if (uniform_1) {
+      if (avail_lo != 0) {
+        const int regno = absl::countr_zero(avail_lo);
+        post_mark_life(regno, mode, /*uniform_1=*/true, born_idx, dead_idx);
+        return regno;
+      }
+      if (avail_hi != 0) {
+        const int regno = 64 + absl::countr_zero(avail_hi);
+        post_mark_life(regno, mode, /*uniform_1=*/true, born_idx, dead_idx);
+        return regno;
+      }
+    } else if ((avail_lo | avail_hi) != 0) {
+      int min_r = 0;
+      auto scan_word = [&](uint64_t w, int base) -> int {
+        while (w != 0) {
+          const int regno = base + absl::countr_zero(w);
+          w &= (w - 1);
+          if (regno < min_r) {
+            continue;
+          }
           const int size1 = HardRegnoNregs(regno, mode, m.mips_cfg);
           int j = 1;
           while (j < size1 && regno + j < kFirstPseudoRegister && !used.TestBit(regno + j)) {
             ++j;
           }
           if (j == size1) {
-            post_mark_life(regno, mode, born_idx, dead_idx);
+            post_mark_life(regno, mode, /*uniform_1=*/false, born_idx, dead_idx);
             return regno;
           }
-          i += j;
+          min_r = regno + j + 1;
         }
+        return -1;
+      };
+      const int r_lo = scan_word(avail_lo, 0);
+      if (r_lo >= 0) {
+        return r_lo;
+      }
+      const int r_hi = scan_word(avail_hi, 64);
+      if (r_hi >= 0) {
+        return r_hi;
       }
     }
 
     if (just_try_suggested && num_copy_sugg[q] != 0 && m.qtys[q].num_sugg != 0) {
       num_copy_sugg[q] = 0;
-      return self(self, cls, mode, q, accept_call_clobbered, true, born_idx, dead_idx);
+      return self(self, cls_regs, mode, q, accept_call_clobbered, true, born_idx, dead_idx);
     }
     if (!accept_call_clobbered && m.mips_cfg.caller_saves && !just_try_suggested &&
         m.qtys[q].calls_crossed != 0 && (4 * m.qtys[q].calls_crossed < m.qtys[q].n_refs)) {
-      return self(self, cls, mode, q, true, false, born_idx, dead_idx);
+      return self(self, cls_regs, mode, q, true, false, born_idx, dead_idx);
     }
     return -1;
   };
 
-  std::vector<int> custom_rank;
-  std::vector<int> qty_pri_cache;
+  std::vector<int>& custom_rank = s->custom_rank;
+  std::vector<int>& qty_pri_cache = s->qty_pri_cache;
   if (custom_pass2_order != nullptr) {
     custom_rank.assign(next_qty, next_qty);
     for (int pos = 0; pos < static_cast<int>(custom_pass2_order->size()); ++pos) {
@@ -794,6 +864,7 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
       }
     }
   } else {
+    custom_rank.clear();
     qty_pri_cache.resize(next_qty);
     for (int q = 0; q < next_qty; ++q) {
       qty_pri_cache[q] = ComputeLocalQtyPriority(m.qtys[q].n_refs,
@@ -816,7 +887,8 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     return qty_pri_cache[q2] - qty_pri_cache[q1];
   };
 
-  std::vector<int> sugg_order(next_qty);
+  std::vector<int>& sugg_order = s->sugg_order;
+  sugg_order.resize(next_qty);
   for (int i = 0; i < next_qty; ++i) {
     sugg_order[i] = i;
   }
@@ -847,8 +919,8 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
 
   for (int q : sugg_order) {
     if (m.qtys[q].num_sugg != 0 || num_copy_sugg[q] != 0) {
-      qty_phys_reg[q] = find_free_reg(find_free_reg, m.qtys[q].min_class, m.qtys[q].mode, q, false,
-                                      true, m.qtys[q].birth, m.qtys[q].death);
+      qty_phys_reg[q] = find_free_reg(find_free_reg, s->qty_min_cls_regs[q], m.qtys[q].mode, q,
+                                      false, true, m.qtys[q].birth, m.qtys[q].death);
     }
   }
 
@@ -860,7 +932,8 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
     return qty_pri_cache[q2] - qty_pri_cache[q1];
   };
 
-  std::vector<int> pass2_order(next_qty);
+  std::vector<int>& pass2_order = s->pass2_order;
+  pass2_order.resize(next_qty);
   for (int i = 0; i < next_qty; ++i) {
     pass2_order[i] = i;
   }
@@ -891,17 +964,18 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
 
   for (int q : pass2_order) {
     if (qty_phys_reg[q] < 0) {
-      qty_phys_reg[q] = find_free_reg(find_free_reg, m.qtys[q].min_class, m.qtys[q].mode, q, false,
-                                      false, m.qtys[q].birth, m.qtys[q].death);
+      qty_phys_reg[q] = find_free_reg(find_free_reg, s->qty_min_cls_regs[q], m.qtys[q].mode, q,
+                                      false, false, m.qtys[q].birth, m.qtys[q].death);
       if (qty_phys_reg[q] < 0 && m.qtys[q].alt_class != MipsRegClass::kNoRegs) {
-        qty_phys_reg[q] = find_free_reg(find_free_reg, m.qtys[q].alt_class, m.qtys[q].mode, q,
+        qty_phys_reg[q] = find_free_reg(find_free_reg, s->qty_alt_cls_regs[q], m.qtys[q].mode, q,
                                         false, false, m.qtys[q].birth, m.qtys[q].death);
       }
     }
   }
 
   if (sim_hr_out == nullptr && sim_scratch_hr_out == nullptr && !m.reg_offset.empty()) {
-    std::vector<int> sim_hr_vec(m.reg_offset.size(), -1);
+    std::vector<int>& sim_hr_vec = s->sim_hr_vec;
+    sim_hr_vec.assign(m.reg_offset.size(), -1);
     for (int q = 0; q < next_qty; ++q) {
       if (qty_phys_reg[q] >= 0) {
         for (size_t k = 0; k < m.qtys[q].member_regs.size(); ++k) {
@@ -913,7 +987,7 @@ int SimulateLocalBlockAlloc(const LocalBlockAllocModel& m,
       }
     }
     int mismatches = 0;
-    for (const auto& [p, target] : m.target_hr_by_pseudo) {
+    for (const auto& [p, target] : s->target_pairs) {
       const int got = (p >= 0 && p < static_cast<int>(sim_hr_vec.size())) ? sim_hr_vec[p] : -1;
       if (got != target) {
         ++mismatches;

@@ -848,14 +848,302 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
 
 namespace {
 
+// Mirrors `jump.c:427-463` (`jump_optimize` no-op move `remove_death` scan) +
+// `reorg.c:3788-3819`: `jump2` runs strictly before `reorg` and walks backward
+// from every plain register-to-register move `(set (reg dreg) (reg sreg))`
+// (`dreg != sreg`), stopping at the first `CODE_LABEL` (`jump.c:453`), and
+// removes the first matching `(REG_DEAD dreg)` note (`jump.c:455-458`). If
+// `fallthrough_b` contains such a move and `b` contains an instruction that
+// reads a non-reload value in `dreg` which is subsequently completely
+// overwritten in `b` (without being read again or covered by an intra-block
+// move to `dreg`) yet is missing `(REG_DEAD dreg)`, then `fallthrough_b` could
+// not have carried a `CODE_LABEL` during `jump2`, so `relax_delay_slots` did
+// not invert `b` around an unconditional jump and delete a label at
+// `fallthrough_b`.
+bool FallthroughMoveConsumedPredRegDead(const RtlControlFlowGraph& out, size_t b,
+                                        size_t fallthrough_b, bool gp64, bool fp64) {
+  auto collect_native_steps = [](const RtlBasicBlock& blk) {
+    std::vector<RtlPatternAndNotes> steps;
+    for (const std::string& raw : blk.instructions) {
+      auto parsed = ParsePatternAndNotes(raw);
+      if (!parsed.ok()) continue;
+      if (parsed->pattern.op == RtlOp::kSequence && parsed->pattern.children.size() == 2) {
+        if (!parsed->pattern.children[1].flags.in_struct) {
+          if (auto slot = RtlPatternAndNotes::FromSequenceSubInsn(parsed->pattern.children[1]);
+              slot.ok()) {
+            steps.push_back(std::move(*slot));
+          }
+        }
+        if (auto head = RtlPatternAndNotes::FromSequenceSubInsn(parsed->pattern.children[0]);
+            head.ok()) {
+          steps.push_back(std::move(*head));
+        }
+      } else {
+        steps.push_back(std::move(*parsed));
+      }
+    }
+    return steps;
+  };
+  auto span_overlaps = [](int r1, int n1, int r2, int n2) -> bool {
+    return r1 < r2 + n2 && r2 < r1 + n1;
+  };
+  auto has_reg_dead_covering_base = [&](const RtlPatternAndNotes& pn, int dreg) -> bool {
+    // Mirrors `jump.c:455` / `rtlanal.c:1229-1249` (`find_regno_note(trial,
+    // REG_DEAD, dreg)`): matches only a `REG_DEAD` note covering base `dreg`.
+    for (const RtlRegNote& n : pn.reg_notes) {
+      if (n.kind != RtlMachineMode::kRegDead || !n.datum.IsHardReg() || n.datum.IsArgPointerReg()) {
+        continue;
+      }
+      const int nr = n.datum.RegNo();
+      const int nspan = std::max(1, MipsHardRegNregs(nr, n.datum.mode, gp64, fp64));
+      if (nr <= dreg && dreg < nr + nspan) return true;
+    }
+    return false;
+  };
+  auto collect_read_write_regs = [&](const RtlExpr& pat, absl::btree_set<int>* reads,
+                                     absl::btree_set<int>* writes) {
+    auto add_span = [&](const RtlExpr& r, absl::btree_set<int>* dst) {
+      if (!r.IsHardReg() || r.IsArgPointerReg()) return;
+      const int regno = r.RegNo();
+      const int nw = std::max(1, MipsHardRegNregs(regno, r.mode, gp64, fp64));
+      for (int k = 0; k < nw; ++k) dst->insert(regno + k);
+    };
+    auto walk_reads = [&](auto& self, const RtlExpr& e) -> void {
+      if (e.op == RtlOp::kClobber) return;
+      if (e.IsHardReg() && !e.IsArgPointerReg()) {
+        add_span(e, reads);
+        return;
+      }
+      for (const RtlExpr& ch : e.children) self(self, ch);
+    };
+    auto handle_elem = [&](const RtlExpr& elem) {
+      if (elem.op == RtlOp::kClobber && !elem.children.empty()) {
+        add_span(elem.children[0], writes);
+        return;
+      }
+      if (elem.IsSet() && elem.children.size() == 2) {
+        const RtlExpr& dst = elem.SetDest();
+        if (dst.IsHardReg() && !dst.IsArgPointerReg()) {
+          add_span(dst, writes);
+        } else if (dst.op == RtlOp::kSubreg && !dst.children.empty() &&
+                   dst.children[0].IsHardReg() && !dst.children[0].IsArgPointerReg()) {
+          add_span(dst.children[0], writes);
+        } else if (dst.op == RtlOp::kMem) {
+          walk_reads(walk_reads, dst);
+        }
+        walk_reads(walk_reads, elem.SetSrc());
+        return;
+      }
+      walk_reads(walk_reads, elem);
+    };
+    if (pat.IsParallel()) {
+      for (const RtlExpr& ch : pat.children) handle_elem(ch);
+    } else {
+      handle_elem(pat);
+    }
+  };
+  auto single_set_of = [](const RtlExpr& pat) -> const RtlExpr* {
+    if (pat.IsSet() && pat.children.size() == 2) return &pat;
+    if (!pat.IsParallel()) return nullptr;
+    const RtlExpr* found = nullptr;
+    for (const RtlExpr& ch : pat.children) {
+      if (ch.IsSet() && ch.children.size() == 2) {
+        if (found != nullptr) return nullptr;
+        found = &ch;
+      }
+    }
+    return found;
+  };
+  auto is_stack_slot_mem = [fp_needed =
+                                out.sideband.frame_pointer_needed](const RtlExpr& mem) -> bool {
+    if (mem.op != RtlOp::kMem || mem.children.size() != 1) return false;
+    const RtlExpr& addr = mem.children[0];
+    if (addr.IsHardReg() && !addr.IsArgPointerReg()) {
+      return addr.RegNo() == 29 || (fp_needed && addr.RegNo() == 30);
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+        !addr.children[0].IsArgPointerReg() && addr.children[1].IsConstInt()) {
+      return addr.children[0].RegNo() == 29 || (fp_needed && addr.children[0].RegNo() == 30);
+    }
+    return false;
+  };
+  auto reg_covers_base = [&](const RtlExpr& reg, int dreg) -> bool {
+    if (!reg.IsHardReg() || reg.IsArgPointerReg()) return false;
+    const int r = reg.RegNo();
+    const int rspan = std::max(1, MipsHardRegNregs(r, reg.mode, gp64, fp64));
+    return r <= dreg && dreg < r + rspan;
+  };
+  auto is_reload_spill_def = [&](const std::vector<RtlPatternAndNotes>& steps, size_t def_idx,
+                                 int dreg) -> bool {
+    const RtlPatternAndNotes& pn = steps[def_idx];
+    const RtlExpr* set_pat = single_set_of(pn.pattern);
+    if (set_pat == nullptr) return false;
+    const RtlExpr& dst = set_pat->SetDest();
+    const RtlExpr& src = set_pat->SetSrc();
+    if (!reg_covers_base(dst, dreg) || dst.flags.integrated || dst.flags.volatil) return false;
+    // 1. Reload load (allowing address `REG_DEAD` or `REG_EQUAL`/`REG_EQUIV`
+    //    notes on the loaded `MEM`) or note-less reload move / constant load.
+    if (pn.pattern.IsSet()) {
+      if (src.op == RtlOp::kMem) {
+        absl::btree_set<int> addr_reads;
+        absl::btree_set<int> addr_writes;
+        collect_read_write_regs(src, &addr_reads, &addr_writes);
+        const bool notes_ok =
+            std::all_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& n) {
+              if (n.kind == RtlMachineMode::kRegEqual || n.kind == RtlMachineMode::kRegEquiv) {
+                return true;
+              }
+              return n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() &&
+                     !n.datum.IsArgPointerReg() && addr_reads.contains(n.datum.RegNo());
+            });
+        if (notes_ok) return true;
+      } else if (pn.reg_notes.empty() &&
+                 (src.IsHardReg() || src.IsConstInt() || src.op == RtlOp::kConstDouble)) {
+        return true;
+      }
+    }
+    // 2. Output-reloaded spill-reg ALU def (`reload1.c:emit_reload_insns`):
+    //    first consumer of `dreg` before any redef/call/jump is a stack-slot
+    //    spill store or cross-bank output reload move lacking `REG_DEAD dreg`.
+    for (size_t k = def_idx + 1; k < steps.size(); ++k) {
+      const RtlPatternAndNotes& kpn = steps[k];
+      if (ContainsCallInExpr(kpn.pattern) || IsAnyJumpOrReturnTopExpr(kpn.pattern)) break;
+      absl::btree_set<int> kreads, kwrites;
+      collect_read_write_regs(kpn.pattern, &kreads, &kwrites);
+      if (kreads.contains(dreg)) {
+        if (kpn.pattern.IsSet() && kpn.pattern.children.size() == 2 &&
+            !has_reg_dead_covering_base(kpn, dreg)) {
+          const RtlExpr& odst = kpn.pattern.SetDest();
+          const RtlExpr& osrc = kpn.pattern.SetSrc();
+          if (reg_covers_base(osrc, dreg) && !osrc.flags.integrated) {
+            if (is_stack_slot_mem(odst)) return true;
+            if (odst.IsHardReg() && !odst.IsArgPointerReg() && !odst.flags.integrated &&
+                odst.mode == osrc.mode &&
+                (odst.mode == RtlMachineMode::kSf || odst.mode == RtlMachineMode::kDf) &&
+                osrc.RegNo() >= 32 && osrc.RegNo() < 64 &&
+                ((odst.RegNo() >= 2 && odst.RegNo() <= 25) || odst.RegNo() == 30)) {
+              return true;
+            }
+          }
+        }
+        break;
+      }
+      if (kwrites.contains(dreg)) break;
+    }
+    return false;
+  };
+  auto is_reg_to_reg_move_to = [&](const RtlExpr& pat, int dreg, int dspan) -> bool {
+    if (!pat.IsSet() || pat.children.size() != 2 || IsAnyJumpOrReturnTopExpr(pat) ||
+        ContainsCallInExpr(pat)) {
+      return false;
+    }
+    const RtlExpr& dst = pat.SetDest();
+    const RtlExpr& src = pat.SetSrc();
+    if (!dst.IsHardReg() || dst.IsArgPointerReg() || !src.IsHardReg() || src.IsArgPointerReg() ||
+        dst.RegNo() == src.RegNo()) {
+      return false;
+    }
+    const int nspan = std::max(1, MipsHardRegNregs(dst.RegNo(), dst.mode, gp64, fp64));
+    return span_overlaps(dst.RegNo(), nspan, dreg, dspan);
+  };
+
+  const std::vector<RtlPatternAndNotes> ft_steps =
+      collect_native_steps(out.rpo_blocks[fallthrough_b]);
+  const std::vector<RtlPatternAndNotes> b_steps = collect_native_steps(out.rpo_blocks[b]);
+  if (ft_steps.empty() || b_steps.empty()) return false;
+
+  for (size_t fi = 0; fi < ft_steps.size(); ++fi) {
+    const RtlExpr& pat = ft_steps[fi].pattern;
+    if (!pat.IsSet() || pat.children.size() != 2 || IsAnyJumpOrReturnTopExpr(pat) ||
+        ContainsCallInExpr(pat)) {
+      continue;
+    }
+    const RtlExpr& dst = pat.SetDest();
+    const RtlExpr& src = pat.SetSrc();
+    if (!dst.IsHardReg() || dst.IsArgPointerReg() || !src.IsHardReg() || src.IsArgPointerReg()) {
+      continue;
+    }
+    const int dreg = dst.RegNo();
+    const int sreg = src.RegNo();
+    // Mirrors `flow.c:2427-2446`: `$sp`, fixed `$fp` (`frame_pointer_needed`),
+    // `$gp`, `$ra`, and `$zero` do not receive normal `REG_DEAD` notes.
+    if (dreg == sreg || dreg <= 0 || dreg == 28 || dreg == 29 || dreg == 31 ||
+        (dreg == 30 && out.sideband.frame_pointer_needed)) {
+      continue;
+    }
+    const int dspan = std::max(1, MipsHardRegNregs(dreg, dst.mode, gp64, fp64));
+
+    bool stopped_in_ft = false;
+    for (size_t k = fi; k > 0; --k) {
+      if (has_reg_dead_covering_base(ft_steps[k - 1], dreg)) {
+        stopped_in_ft = true;
+        break;
+      }
+    }
+    if (stopped_in_ft) continue;
+
+    bool overwritten_after = false;
+    bool read_after = false;
+    bool intra_b_move_to_dreg = false;
+    for (size_t bi = b_steps.size(); bi > 0; --bi) {
+      const size_t idx = bi - 1;
+      const RtlPatternAndNotes& step = b_steps[idx];
+      if (has_reg_dead_covering_base(step, dreg)) {
+        break;
+      }
+      if (is_reg_to_reg_move_to(step.pattern, dreg, dspan)) {
+        intra_b_move_to_dreg = true;
+      }
+      absl::btree_set<int> reads;
+      absl::btree_set<int> writes;
+      collect_read_write_regs(step.pattern, &reads, &writes);
+      const bool reads_base = reads.contains(dreg);
+      const bool writes_base = writes.contains(dreg);
+      const bool is_real_non_ctrl =
+          !ContainsCallInExpr(step.pattern) && !IsAnyJumpOrReturnTopExpr(step.pattern) &&
+          step.pattern.op != RtlOp::kUse && step.pattern.op != RtlOp::kClobber &&
+          step.pattern.op != RtlOp::kNote;
+      if (is_real_non_ctrl && reads_base && !writes_base && overwritten_after && !read_after &&
+          !intra_b_move_to_dreg) {
+        bool defined_by_reload_spill = false;
+        for (size_t prev = idx; prev > 0; --prev) {
+          const RtlPatternAndNotes& pstep = b_steps[prev - 1];
+          if (ContainsCallInExpr(pstep.pattern) || IsAnyJumpOrReturnTopExpr(pstep.pattern)) {
+            break;
+          }
+          absl::btree_set<int> preads, pwrites;
+          collect_read_write_regs(pstep.pattern, &preads, &pwrites);
+          if (pwrites.contains(dreg)) {
+            if (is_reload_spill_def(b_steps, prev - 1, dreg)) {
+              defined_by_reload_spill = true;
+            }
+            break;
+          }
+        }
+        if (!defined_by_reload_spill) {
+          return true;
+        }
+      }
+      if (writes_base && !reads_base && !is_reload_spill_def(b_steps, idx, dreg)) {
+        overwritten_after = true;
+        read_after = false;
+      } else if (reads_base) {
+        read_after = true;
+      }
+    }
+  }
+  return false;
+}
+
 // Mirrors `reorg.c:3788-3819` (`relax_delay_slots` bare conditional branch
 // inverted around a bare unconditional jump, where `reorg.c:3815-3816` deleted
 // `target_label` when `--LABEL_NUSES (target_label) == 0`).
-void RestoreBareInvertedCondJumpAroundUncondJump(RtlControlFlowGraph* out,
-                                                 const CompilationProfile& profile,
-                                                 bool cfg_has_any_sequence,
-                                                 bool input_is_unpacked_jump2,
-                                                 BlockProvenance* prov) {
+void RestoreBareInvertedCondJumpAroundUncondJump(
+    RtlControlFlowGraph* out, const CompilationProfile& profile, bool cfg_has_any_sequence,
+    bool input_is_unpacked_jump2, std::vector<bool>* must_stay_unlabeled, BlockProvenance* prov) {
+  bool gp64 = false;
+  bool fp64 = false;
+  DetectMipsRegisterWidthFlags(*out, &profile, &gp64, &fp64);
   const MipsDelaySlotOptions branch_opts =
       MakeMipsDelaySlotOptions(profile, MipsDelaySlotKind::kBranch);
   const MipsDelaySlotOptions jump_opts =
@@ -973,7 +1261,12 @@ void RestoreBareInvertedCondJumpAroundUncondJump(RtlControlFlowGraph* out,
         }
       }
     }
-    if (ft_annul_depends_on_unlabeled_b_def || (!full_stage_witness && !standalone_bare_witness)) {
+    const bool ft_must_stay_unlabeled =
+        (must_stay_unlabeled != nullptr && fallthrough_b < must_stay_unlabeled->size() &&
+         (*must_stay_unlabeled)[fallthrough_b]) ||
+        FallthroughMoveConsumedPredRegDead(*out, b, fallthrough_b, gp64, fp64);
+    if (ft_annul_depends_on_unlabeled_b_def || ft_must_stay_unlabeled ||
+        (!full_stage_witness && !standalone_bare_witness)) {
       ++b;
       continue;
     }
@@ -992,6 +1285,10 @@ void RestoreBareInvertedCondJumpAroundUncondJump(RtlControlFlowGraph* out,
     const size_t shifted_target_b = (target_b >= b + 1) ? (target_b + 1) : target_b;
     tramp_blk.successors = {shifted_target_b};
     InsertBlockAt(out, b + 1, std::move(tramp_blk), prov, (*prov)[b]);
+    if (must_stay_unlabeled != nullptr && b + 1 <= must_stay_unlabeled->size()) {
+      must_stay_unlabeled->insert(must_stay_unlabeled->begin() + static_cast<ptrdiff_t>(b + 1),
+                                  false);
+    }
     out->rpo_blocks[b].successors = {b + 2, b + 1};
     preds = BuildPredecessors(*out);
     b += 2;
@@ -1007,7 +1304,12 @@ void RestoreBareInvertedCondJumpAroundUncondJump(RtlControlFlowGraph* out,
 bool IsRedundantInsnEarlierInBlock(const RtlControlFlowGraph& out,
                                    const std::vector<std::vector<size_t>>& preds, size_t b,
                                    const RtlExpr& cand_pat, const RtlExpr& jump_pat,
-                                   const RtlExpr& slot_pat, bool gp64, bool fp64) {
+                                   const RtlExpr& slot_pat, bool gp64, bool fp64,
+                                   std::vector<size_t>* traversed_unlabeled_blocks = nullptr,
+                                   bool* out_unused_along_single_exit = nullptr) {
+  if (out_unused_along_single_exit != nullptr) {
+    *out_unused_along_single_exit = false;
+  }
   if (cand_pat.op == RtlOp::kSequence || cand_pat.op == RtlOp::kNote ||
       cand_pat.op == RtlOp::kUse || cand_pat.op == RtlOp::kClobber ||
       IsAnyJumpOrReturnTopExpr(cand_pat) || ContainsCallInExpr(cand_pat) ||
@@ -1085,6 +1387,14 @@ bool IsRedundantInsnEarlierInBlock(const RtlControlFlowGraph& out,
   if (clobbers_cand(jump_pat) || clobbers_cand(slot_pat)) {
     return false;
   }
+  auto expr_reads_cand_set = [&](const RtlExpr& e) -> bool {
+    RegBits rbits;
+    bool rmem = false;
+    collect_read_resources(e, &rbits, &rmem);
+    return (rbits & cand_set).any();
+  };
+  bool saw_cand_set_read = expr_reads_cand_set(jump_pat) || expr_reads_cand_set(slot_pat);
+  bool saw_side_exit = (out.rpo_blocks[b].successors.size() != 1);
 
   size_t cur_b = b;
   size_t limit = out.rpo_blocks[b].instructions.size() - 1;
@@ -1105,19 +1415,38 @@ bool IsRedundantInsnEarlierInBlock(const RtlControlFlowGraph& out,
           if (head_annulled && pat.children[si].flags.in_struct) continue;
           auto sp = RtlPatternAndNotes::FromSequenceSubInsn(pat.children[si]);
           if (!sp.ok()) return false;
-          if (sp->pattern == cand_pat && !pat.children[si].flags.in_struct) return true;
+          if (sp->pattern == cand_pat && !pat.children[si].flags.in_struct) {
+            if (out_unused_along_single_exit != nullptr) {
+              *out_unused_along_single_exit = (!saw_side_exit && !saw_cand_set_read);
+            }
+            return true;
+          }
           if (clobbers_cand(sp->pattern)) return false;
+          if (expr_reads_cand_set(sp->pattern)) saw_cand_set_read = true;
         }
         auto hp = RtlPatternAndNotes::FromSequenceSubInsn(pat.children[0]);
         if (!hp.ok() || clobbers_cand(hp->pattern)) return false;
+        if (expr_reads_cand_set(hp->pattern)) saw_cand_set_read = true;
         continue;
       }
-      if (pat == cand_pat) return true;
+      if (pat == cand_pat) {
+        if (out_unused_along_single_exit != nullptr) {
+          *out_unused_along_single_exit = (!saw_side_exit && !saw_cand_set_read);
+        }
+        return true;
+      }
       if (clobbers_cand(pat)) return false;
+      if (expr_reads_cand_set(pat)) saw_cand_set_read = true;
     }
     if (cur_b == 0 || cur_blk.has_label || preds[cur_b].size() != 1 ||
         preds[cur_b][0] != cur_b - 1 || out.rpo_blocks[cur_b - 1].has_trailing_barrier) {
       break;
+    }
+    if (out.rpo_blocks[cur_b - 1].successors.size() != 1) {
+      saw_side_exit = true;
+    }
+    if (traversed_unlabeled_blocks != nullptr) {
+      traversed_unlabeled_blocks->push_back(cur_b);
     }
     cur_b = cur_b - 1;
     limit = out.rpo_blocks[cur_b].instructions.size();
@@ -1268,8 +1597,849 @@ void RedirectAndCoalesceRedundantTargetBlocks(bool gp64, bool fp64, RtlControlFl
   }
 }
 
+// Mirrors `reload1.c:2362-2371, 2928-2934` + `reorg.c:3903-3915`: when
+// `RestoreRedundantSkippedTargetSuffix` moves `(use (mem [sp+uoff]))` +
+// `(set (reg hr) (mem [sp+loff]))` spill-reload loads back to the head of
+// `target_b`, strip any Stage-0 dataflow-synthesized `(REG_DEAD hr)` on the
+// consumer in `target_b` (or upgrade it to `(REG_DEAD use_mem)` if the spill
+// slot dies at that consumer).
+void NormalizeRetractedSpillLoadDeadNotes(RtlControlFlowGraph* out_ptr, size_t target_b,
+                                          size_t prefix_start, size_t prefix_end, bool gp64,
+                                          bool fp64) {
+  RtlControlFlowGraph& out = *out_ptr;
+  auto& tgt_blk = out.rpo_blocks[target_b];
+  const bool fp_needed = out.sideband.frame_pointer_needed;
+  auto extract_stack_range = [&](const RtlExpr& mem, int64_t* out_off, int64_t* out_sz) -> bool {
+    if (mem.op != RtlOp::kMem || mem.children.size() != 1) return false;
+    const int64_t sz = MipsModeByteSize(mem.mode);
+    if (sz <= 0) return false;
+    const RtlExpr& addr = mem.children[0];
+    if (addr.IsHardReg()) {
+      if (addr.RegNo() == 29 || (fp_needed && addr.RegNo() == 30)) {
+        *out_off = 0;
+        *out_sz = sz;
+        return true;
+      }
+      return false;
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+        addr.children[1].IsConstInt()) {
+      const int base = addr.children[0].RegNo();
+      if (base == 29 || (fp_needed && base == 30)) {
+        *out_off = addr.children[1].int_val;
+        *out_sz = sz;
+        return true;
+      }
+    }
+    return false;
+  };
+  struct RetractedUseMem {
+    int64_t off = 0;
+    int64_t sz = 0;
+    RtlExpr mem;
+  };
+  struct RetractedLoad {
+    int hr = -1;
+    RtlMachineMode mode = RtlMachineMode::kSi;
+    const RetractedUseMem* use_info = nullptr;
+  };
+  std::vector<RetractedUseMem> retracted_uses;
+  std::vector<RetractedLoad> retracted_loads;
+  for (size_t i = prefix_start; i < prefix_end && i < tgt_blk.instructions.size(); ++i) {
+    auto pn = ParsePatternAndNotes(tgt_blk.instructions[i]);
+    if (!pn.ok()) continue;
+    int64_t off = 0, sz = 0;
+    if (pn->pattern.op == RtlOp::kUse && pn->pattern.children.size() == 1 &&
+        extract_stack_range(pn->pattern.children[0], &off, &sz)) {
+      retracted_uses.push_back({off, sz, pn->pattern.children[0]});
+    }
+  }
+  if (retracted_uses.empty()) return;
+  for (size_t i = prefix_start; i < prefix_end && i < tgt_blk.instructions.size(); ++i) {
+    auto pn = ParsePatternAndNotes(tgt_blk.instructions[i]);
+    if (!pn.ok() || !pn->pattern.IsSet() || !pn->pattern.SetDest().IsHardReg()) continue;
+    int64_t loff = 0, lsz = 0;
+    if (!extract_stack_range(pn->pattern.SetSrc(), &loff, &lsz)) continue;
+    for (const RetractedUseMem& u : retracted_uses) {
+      if (loff >= u.off && loff + lsz <= u.off + u.sz) {
+        retracted_loads.push_back(RetractedLoad{.hr = pn->pattern.SetDest().RegNo(),
+                                                .mode = pn->pattern.SetDest().mode,
+                                                .use_info = &u});
+        break;
+      }
+    }
+  }
+  if (retracted_loads.empty()) return;
+
+  auto slot_read_after = [&](size_t consumer_idx, int64_t uoff, int64_t usz) -> bool {
+    auto mem_overlaps_slot = [&](const RtlExpr& m) {
+      int64_t mo = 0, ms = 0;
+      return extract_stack_range(m, &mo, &ms) && mo < uoff + usz && uoff < mo + ms;
+    };
+    auto insn_reads_or_writes = [&](const RtlExpr& pat, bool* reads, bool* full_writes) {
+      *reads = false;
+      *full_writes = false;
+      if (pat.op == RtlOp::kUse || pat.op == RtlOp::kNote || pat.op == RtlOp::kClobber) return;
+      auto inspect = [&](const RtlExpr& p) {
+        if (p.IsSet() && p.children.size() == 2) {
+          p.SetSrc().Visit([&](const RtlExpr& n) {
+            if (n.op == RtlOp::kMem && mem_overlaps_slot(n)) *reads = true;
+          });
+          int64_t wo = 0, ws = 0;
+          if (extract_stack_range(p.SetDest(), &wo, &ws) && wo == uoff && ws == usz) {
+            *full_writes = true;
+          }
+          return;
+        }
+        p.Visit([&](const RtlExpr& n) {
+          if (n.op == RtlOp::kMem && mem_overlaps_slot(n)) *reads = true;
+        });
+      };
+      if (pat.op == RtlOp::kSequence) {
+        for (const RtlExpr& sub : pat.children) {
+          if (auto sp = RtlPatternAndNotes::FromSequenceSubInsn(sub); sp.ok()) inspect(sp->pattern);
+        }
+      } else {
+        inspect(pat);
+      }
+    };
+    for (size_t k = consumer_idx + 1; k < tgt_blk.instructions.size(); ++k) {
+      auto kp = ParsePatternAndNotes(tgt_blk.instructions[k]);
+      if (!kp.ok()) continue;
+      bool r = false, w = false;
+      insn_reads_or_writes(kp->pattern, &r, &w);
+      if (r) return true;
+      if (w) return false;
+    }
+    const size_t nb = out.rpo_blocks.size();
+    std::vector<bool> visited(nb, false);
+    std::vector<size_t> worklist;
+    for (size_t succ : tgt_blk.successors) {
+      if (succ < nb && !visited[succ]) {
+        visited[succ] = true;
+        worklist.push_back(succ);
+      }
+    }
+    for (size_t wi = 0; wi < worklist.size(); ++wi) {
+      const auto& blk = out.rpo_blocks[worklist[wi]];
+      bool killed = false;
+      for (const std::string& raw : blk.instructions) {
+        auto kp = ParsePatternAndNotes(raw);
+        if (!kp.ok()) continue;
+        bool r = false, w = false;
+        insn_reads_or_writes(kp->pattern, &r, &w);
+        if (r) return true;
+        if (w) {
+          killed = true;
+          break;
+        }
+      }
+      if (!killed) {
+        for (size_t succ : blk.successors) {
+          if (succ < nb && !visited[succ]) {
+            visited[succ] = true;
+            worklist.push_back(succ);
+          }
+        }
+        for (size_t succ : blk.addr_vec_targets) {
+          if (succ < nb && !visited[succ]) {
+            visited[succ] = true;
+            worklist.push_back(succ);
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  bool any_changed = false;
+  for (const RetractedLoad& entry : retracted_loads) {
+    const int hr = entry.hr;
+    const RetractedUseMem* use_info = entry.use_info;
+    const int hr_nw = std::max(1, MipsHardRegNregs(hr, entry.mode, gp64, fp64));
+    auto pat_overwrites_hr = [&](const RtlExpr& p) -> bool {
+      bool overwrites = false;
+      p.Visit([&](const RtlExpr& n) {
+        if (overwrites || (n.op != RtlOp::kSet && n.op != RtlOp::kClobber) || n.children.empty()) {
+          return;
+        }
+        const RtlExpr& dst = n.children[0];
+        int dr = -1;
+        int dnw = 0;
+        if (dst.IsHardReg()) {
+          dr = dst.RegNo();
+          dnw = std::max(1, MipsHardRegNregs(dr, dst.mode, gp64, fp64));
+        } else if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsHardReg()) {
+          dr = dst.children[0].RegNo() + static_cast<int>(dst.int_val);
+          dnw = std::max(1, MipsHardRegNregs(dr, dst.mode, gp64, fp64));
+        }
+        if (dr >= 0 && dr < hr + hr_nw && hr < dr + dnw) {
+          overwrites = true;
+        }
+      });
+      return overwrites;
+    };
+    for (size_t k = prefix_end; k < tgt_blk.instructions.size(); ++k) {
+      auto kp = ParsePatternAndNotes(tgt_blk.instructions[k]);
+      if (!kp.ok() || kp->pattern.op == RtlOp::kNote || kp->pattern.op == RtlOp::kUse) continue;
+      auto strip_or_upgrade = [&](std::vector<RtlRegNote>* notes) -> bool {
+        for (size_t ni = 0; ni < notes->size(); ++ni) {
+          if ((*notes)[ni].kind == RtlMachineMode::kRegDead && (*notes)[ni].datum.IsHardReg() &&
+              (*notes)[ni].datum.RegNo() == hr) {
+            if (slot_read_after(k, use_info->off, use_info->sz)) {
+              notes->erase(notes->begin() + static_cast<ptrdiff_t>(ni));
+            } else {
+              bool already_has_mem_dead = false;
+              for (size_t oj = 0; oj < notes->size(); ++oj) {
+                if (oj != ni && (*notes)[oj].kind == RtlMachineMode::kRegDead &&
+                    (*notes)[oj].datum == use_info->mem) {
+                  already_has_mem_dead = true;
+                  break;
+                }
+              }
+              if (already_has_mem_dead) {
+                notes->erase(notes->begin() + static_cast<ptrdiff_t>(ni));
+              } else {
+                (*notes)[ni].datum = use_info->mem;
+              }
+            }
+            return true;
+          }
+        }
+        return false;
+      };
+      if (kp->pattern.op == RtlOp::kSequence && !kp->pattern.children.empty()) {
+        std::vector<size_t> order;
+        if (kp->pattern.children.size() == 2 && kp->pattern.children[0].op == RtlOp::kCallInsn) {
+          order = {1, 0};
+        } else {
+          for (size_t ci = 0; ci < kp->pattern.children.size(); ++ci) order.push_back(ci);
+        }
+        bool seq_changed = false;
+        for (size_t ci : order) {
+          auto spn = RtlPatternAndNotes::FromSequenceSubInsn(kp->pattern.children[ci]);
+          if (!spn.ok()) continue;
+          if (strip_or_upgrade(&spn->reg_notes)) {
+            const RtlExpr& wrap = kp->pattern.children[ci];
+            kp->pattern.children[ci] = RtlExpr::MakeInsnWrapper(wrap.op, wrap.flags, *spn);
+            seq_changed = true;
+            break;
+          }
+          if (ContainsCallInExpr(spn->pattern) || pat_overwrites_hr(spn->pattern)) {
+            break;
+          }
+        }
+        if (seq_changed) {
+          tgt_blk.instructions[k] = kp->ToGccPrintRtlString();
+          any_changed = true;
+        }
+        break;
+      }
+      if (strip_or_upgrade(&kp->reg_notes)) {
+        tgt_blk.instructions[k] = kp->ToGccPrintRtlString();
+        any_changed = true;
+        break;
+      }
+      if (ContainsCallInExpr(kp->pattern) || pat_overwrites_hr(kp->pattern)) break;
+    }
+  }
+  if (any_changed) {
+    tgt_blk.SyncRtlInsnsFromInstructions();
+  }
+}
+
+// Mirrors `reorg.c:3349-3370, 3594-3614, 3903-3915` (`fill_slots_from_thread`
+// and `relax_delay_slots`): when every non-fallthrough jump predecessor `p` of
+// labeled `target_b` skipped past a suffix of pure stack-load instructions
+// `[split_idx..end)` at the tail of fallthrough predecessor `cand_b = target_b
+// - 1` because each load was redundant with an earlier unclobbered load along
+// `p`, move that suffix back to the head of `target_b`.
+void RestoreRedundantSkippedTargetSuffix(bool gp64, bool fp64, RtlControlFlowGraph* out_ptr,
+                                         std::vector<bool>* must_stay_unlabeled,
+                                         BlockProvenance* prov) {
+  RtlControlFlowGraph& out = *out_ptr;
+  const size_t nb = out.rpo_blocks.size();
+  if (must_stay_unlabeled != nullptr && must_stay_unlabeled->size() < nb) {
+    must_stay_unlabeled->resize(nb, false);
+  }
+  const auto preds = BuildPredecessors(out);
+  std::vector<bool> is_addr_vec_target(nb, false);
+  for (const auto& blk : out.rpo_blocks) {
+    for (size_t t : blk.addr_vec_targets) {
+      if (t < nb) is_addr_vec_target[t] = true;
+    }
+  }
+  constexpr size_t kNumHardRegs = 68;
+  using RegBits = std::bitset<kNumHardRegs>;
+  auto mark_reg_span = [&](RegBits* bits, int regno, RtlMachineMode mode) {
+    if (regno < 0 || regno >= static_cast<int>(kNumHardRegs)) return;
+    const int nregs = std::max(1, MipsHardRegNregs(regno, mode, gp64, fp64));
+    for (int k = 0; k < nregs && regno + k < static_cast<int>(kNumHardRegs); ++k) {
+      bits->set(static_cast<size_t>(regno + k));
+    }
+  };
+  auto collect_set_regs = [&](const RtlExpr& expr) {
+    RegBits set_bits;
+    expr.Visit([&](const RtlExpr& node) {
+      if ((!node.IsSet() && node.op != RtlOp::kClobber) || node.children.empty()) return;
+      const RtlExpr& dst = node.children[0];
+      if (dst.IsHardReg() && !dst.IsArgPointerReg()) {
+        mark_reg_span(&set_bits, dst.RegNo(), dst.mode);
+      } else if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsHardReg() &&
+                 !dst.children[0].IsArgPointerReg()) {
+        mark_reg_span(&set_bits, dst.children[0].RegNo() + static_cast<int>(dst.int_val), dst.mode);
+      }
+    });
+    return set_bits;
+  };
+  auto collect_read_regs = [&](const RtlExpr& expr) {
+    RegBits read_bits;
+    auto walk = [&](const auto& self, const RtlExpr& e, bool in_set_dst) -> void {
+      if (e.op == RtlOp::kClobber) return;
+      if (e.IsSet() && e.children.size() >= 2) {
+        if (!e.SetDest().IsReg()) self(self, e.SetDest(), /*in_set_dst=*/true);
+        self(self, e.SetSrc(), /*in_set_dst=*/false);
+        return;
+      }
+      if (e.op == RtlOp::kMem) {
+        for (const RtlExpr& ch : e.children) self(self, ch, /*in_set_dst=*/false);
+        return;
+      }
+      if (e.IsSubreg() && !e.children.empty() && e.children[0].IsHardReg() &&
+          !e.children[0].IsArgPointerReg()) {
+        if (!in_set_dst) {
+          mark_reg_span(&read_bits, e.children[0].RegNo() + static_cast<int>(e.int_val), e.mode);
+        }
+        return;
+      }
+      if (!in_set_dst && e.IsHardReg() && !e.IsArgPointerReg()) {
+        mark_reg_span(&read_bits, e.RegNo(), e.mode);
+        return;
+      }
+      for (const RtlExpr& ch : e.children) self(self, ch, in_set_dst);
+    };
+    walk(walk, expr, /*in_set_dst=*/false);
+    return read_bits;
+  };
+  auto is_sp_fp_mem_load = [&](const RtlExpr& pat) -> bool {
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().IsArgPointerReg() ||
+        pat.SetSrc().op != RtlOp::kMem || pat.SetSrc().children.size() != 1 || ExprWritesMem(pat) ||
+        ExprHasVolatileOrAsm(pat) || ContainsCallInExpr(pat)) {
+      return false;
+    }
+    const int dst = pat.SetDest().RegNo();
+    if (dst <= 0) return false;
+    RegBits dst_span;
+    mark_reg_span(&dst_span, dst, pat.SetDest().mode);
+    if ((dst_span & collect_read_regs(pat)).any()) return false;
+    const RtlExpr& addr = pat.SetSrc().children[0];
+    if (addr.IsHardReg()) {
+      return addr.RegNo() == 29 || (out.sideband.frame_pointer_needed && addr.RegNo() == 30);
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+        addr.children[1].IsConstInt()) {
+      const int base = addr.children[0].RegNo();
+      return base == 29 || (out.sideband.frame_pointer_needed && base == 30);
+    }
+    return false;
+  };
+  auto block_reads_reg_before_def = [&](const RtlBasicBlock& blk, const RegBits& dst_span) -> bool {
+    RegBits live = dst_span;
+    for (const std::string& raw : blk.instructions) {
+      auto tp = ParsePatternAndNotes(raw);
+      if (!tp.ok()) return false;
+      if (tp->pattern.op == RtlOp::kNote) continue;
+      if (tp->pattern.op == RtlOp::kSequence) {
+        for (const RtlExpr& sub : tp->pattern.children) {
+          auto sp = RtlPatternAndNotes::FromSequenceSubInsn(sub);
+          if (!sp.ok()) return false;
+          if ((collect_read_regs(sp->pattern) & live).any()) return true;
+          if (ContainsCallInExpr(sp->pattern)) return false;
+          live &= ~collect_set_regs(sp->pattern);
+          if (live.none()) return false;
+        }
+        continue;
+      }
+      if ((collect_read_regs(tp->pattern) & live).any()) return true;
+      if (ContainsCallInExpr(tp->pattern)) return false;
+      live &= ~collect_set_regs(tp->pattern);
+      if (live.none()) return false;
+    }
+    return false;
+  };
+
+  for (size_t target_b = 1; target_b < nb; ++target_b) {
+    auto& tgt_blk = out.rpo_blocks[target_b];
+    const size_t cand_b = target_b - 1;
+    auto& cand_blk = out.rpo_blocks[cand_b];
+    if (!tgt_blk.has_label || is_addr_vec_target[target_b] || tgt_blk.instructions.empty() ||
+        BlockStartsWithUseInsn(tgt_blk) || cand_blk.has_trailing_barrier ||
+        cand_blk.successors.size() != 1 || cand_blk.successors[0] != target_b ||
+        cand_blk.instructions.size() < 2) {
+      continue;
+    }
+    struct JumpPredInfo {
+      size_t blk_idx = 0;
+      RtlExpr jump_pat;
+      RtlExpr slot_pat;
+    };
+    std::vector<JumpPredInfo> jump_preds;
+    bool all_preds_eligible = true;
+    for (size_t p : preds[target_b]) {
+      if (p == cand_b) continue;
+      const auto& pblk = out.rpo_blocks[p];
+      if (pblk.instructions.empty() ||
+          (pblk.successors.size() != 1 && pblk.successors.size() != 2)) {
+        all_preds_eligible = false;
+        break;
+      }
+      const bool p_uncond = (pblk.successors.size() == 1);
+      const size_t p_tgt =
+          p_uncond ? pblk.successors[0]
+                   : ((pblk.successors[0] == p + 1) ? pblk.successors[1] : pblk.successors[0]);
+      if (p_tgt != target_b) {
+        all_preds_eligible = false;
+        break;
+      }
+      auto plast = ParsePatternAndNotes(pblk.instructions.back());
+      if (!plast.ok()) {
+        all_preds_eligible = false;
+        break;
+      }
+      if (plast->pattern.op == RtlOp::kSequence) {
+        if (plast->pattern.children.size() != 2 ||
+            plast->pattern.children[0].op != RtlOp::kJumpInsn ||
+            plast->pattern.children[0].flags.unchanging ||
+            plast->pattern.children[1].flags.in_struct) {
+          all_preds_eligible = false;
+          break;
+        }
+        auto jpn = RtlPatternAndNotes::FromSequenceSubInsn(plast->pattern.children[0]);
+        auto spn = RtlPatternAndNotes::FromSequenceSubInsn(plast->pattern.children[1]);
+        if (!jpn.ok() || !spn.ok() ||
+            (p_uncond ? !IsSimpleUncondJumpExpr(jpn->pattern) : !IsCondJumpExpr(jpn->pattern))) {
+          all_preds_eligible = false;
+          break;
+        }
+        jump_preds.push_back({p, jpn->pattern, spn->pattern});
+      } else {
+        if (p_uncond ? !IsSimpleUncondJumpExpr(plast->pattern) : !IsCondJumpExpr(plast->pattern)) {
+          all_preds_eligible = false;
+          break;
+        }
+        jump_preds.push_back({p, plast->pattern, RtlExpr::MakeConstInt(0)});
+      }
+    }
+    if (!all_preds_eligible || jump_preds.empty()) continue;
+
+    auto extract_sp_fp_mem_range = [&](const RtlExpr& mem, int64_t* out_off,
+                                       int64_t* out_sz) -> bool {
+      if (mem.op != RtlOp::kMem || mem.children.size() != 1) return false;
+      const int64_t sz = MipsModeByteSize(mem.mode);
+      if (sz <= 0) return false;
+      const RtlExpr& addr = mem.children[0];
+      if (addr.IsHardReg()) {
+        if (addr.RegNo() == 29 || (out.sideband.frame_pointer_needed && addr.RegNo() == 30)) {
+          *out_off = 0;
+          *out_sz = sz;
+          return true;
+        }
+        return false;
+      }
+      if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+          addr.children[1].IsConstInt()) {
+        const int base = addr.children[0].RegNo();
+        if (base == 29 || (out.sideband.frame_pointer_needed && base == 30)) {
+          *out_off = addr.children[1].int_val;
+          *out_sz = sz;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    size_t split_idx = cand_blk.instructions.size();
+    RegBits moved_dst_regs;
+    std::vector<std::pair<int64_t, int64_t>> moved_load_ranges;
+    std::vector<size_t> suffix_traversed_unlabeled;
+    // Mirrors `reorg.c:3790, 3903-3915` (`next_active_insn` / `relax_delay_slots`):
+    // `next_active_insn` skips `reload1.c:2928-2934` `(use (mem [sp+off]))`
+    // markers while scanning redundant target-head stack loads, so traverse past
+    // intervening `(use (mem ...))` insns and carry matching leading `USE`s
+    // back to `target_b` alongside the retracted loads.
+    for (size_t idx = cand_blk.instructions.size(); idx > 1; --idx) {
+      const size_t ci = idx - 1;
+      auto cp = ParsePatternAndNotes(cand_blk.instructions[ci]);
+      if (!cp.ok()) break;
+      int64_t uoff = 0, usz = 0;
+      if (cp->pattern.op == RtlOp::kUse && cp->pattern.children.size() == 1 &&
+          extract_sp_fp_mem_range(cp->pattern.children[0], &uoff, &usz)) {
+        continue;
+      }
+      if (!is_sp_fp_mem_load(cp->pattern)) break;
+      RegBits dst_span;
+      mark_reg_span(&dst_span, cp->pattern.SetDest().RegNo(), cp->pattern.SetDest().mode);
+      // Reject if a later already-accepted suffix insn overwrites any word of `dst_span`.
+      if ((moved_dst_regs & dst_span).any()) {
+        break;
+      }
+      if (!block_reads_reg_before_def(tgt_blk, dst_span)) break;
+      int64_t cand_loff = 0, cand_lsz = 0;
+      const bool cand_is_stack_load =
+          extract_sp_fp_mem_range(cp->pattern.SetSrc(), &cand_loff, &cand_lsz);
+      bool redundant_on_all = true;
+      std::vector<size_t> insn_traversed;
+      for (const JumpPredInfo& jp : jump_preds) {
+        // Mirrors `jump.c:2537-2584` (`do_cross_jump`) + `reorg.c:3349-3370,
+        // 3901-3915`: if `jp`'s matching earlier stack load of `dst_span` has
+        // zero active reads and zero side-exit branches before `jp`'s
+        // unconditional jump to `target_b`, retracting `cp->pattern` into
+        // `target_b` would leave a dead zero-use stack load in `jp` immediately
+        // overwritten at `target_b` (a partial `do_cross_jump` tail, not a
+        // skipped target head).
+        bool unused_along_single_exit = false;
+        if (!IsRedundantInsnEarlierInBlock(out, preds, jp.blk_idx, cp->pattern, jp.jump_pat,
+                                           jp.slot_pat, gp64, fp64, &insn_traversed,
+                                           &unused_along_single_exit) ||
+            (cand_is_stack_load && unused_along_single_exit)) {
+          redundant_on_all = false;
+          break;
+        }
+      }
+      if (!redundant_on_all) break;
+      moved_dst_regs |= dst_span;
+      int64_t loff = 0, lsz = 0;
+      if (extract_sp_fp_mem_range(cp->pattern.SetSrc(), &loff, &lsz)) {
+        moved_load_ranges.emplace_back(loff, lsz);
+      }
+      suffix_traversed_unlabeled.insert(suffix_traversed_unlabeled.end(), insn_traversed.begin(),
+                                        insn_traversed.end());
+      split_idx = ci;
+    }
+    if (split_idx >= cand_blk.instructions.size()) continue;
+    // Pull any immediately preceding `(use (mem [sp+...]))` markers that cover
+    // one of the retracted stack loads back into `target_b` as well.
+    while (split_idx > 1) {
+      auto up = ParsePatternAndNotes(cand_blk.instructions[split_idx - 1]);
+      int64_t uoff = 0, usz = 0;
+      if (!up.ok() || up->pattern.op != RtlOp::kUse || up->pattern.children.size() != 1 ||
+          !extract_sp_fp_mem_range(up->pattern.children[0], &uoff, &usz)) {
+        break;
+      }
+      const bool covers_moved_load = std::any_of(
+          moved_load_ranges.begin(), moved_load_ranges.end(),
+          [&](const auto& lr) { return lr.first >= uoff && lr.first + lr.second <= uoff + usz; });
+      if (!covers_moved_load) break;
+      --split_idx;
+    }
+    if (must_stay_unlabeled != nullptr) {
+      for (size_t ub : suffix_traversed_unlabeled) {
+        if (ub < must_stay_unlabeled->size()) (*must_stay_unlabeled)[ub] = true;
+      }
+    }
+
+    size_t insert_pos = 0;
+    while (insert_pos < tgt_blk.instructions.size()) {
+      auto tp = ParsePatternAndNotes(tgt_blk.instructions[insert_pos]);
+      if (!tp.ok() || tp->pattern.op != RtlOp::kNote) break;
+      ++insert_pos;
+    }
+    // Mirrors `reload1.c:2928-2934, 5641-6150`: place all retracted `(use (mem ...))`
+    // markers ahead of the retracted input-reload loads in relative order.
+    std::vector<size_t> suffix_order;
+    std::vector<size_t> suffix_loads;
+    for (size_t ci = split_idx; ci < cand_blk.instructions.size(); ++ci) {
+      auto cp = ParsePatternAndNotes(cand_blk.instructions[ci]);
+      if (cp.ok() && cp->pattern.op == RtlOp::kUse) {
+        suffix_order.push_back(ci);
+      } else {
+        suffix_loads.push_back(ci);
+      }
+    }
+    suffix_order.insert(suffix_order.end(), suffix_loads.begin(), suffix_loads.end());
+
+    const bool had_aligned_rtl = (cand_blk.rtl_insns.size() == cand_blk.instructions.size() &&
+                                  tgt_blk.rtl_insns.size() == tgt_blk.instructions.size());
+    std::vector<std::string> moved_insns;
+    moved_insns.reserve(suffix_order.size());
+    std::vector<RtlInsn> moved_rtl;
+    if (had_aligned_rtl) moved_rtl.reserve(suffix_order.size());
+    for (size_t ci : suffix_order) {
+      moved_insns.push_back(std::move(cand_blk.instructions[ci]));
+      if (had_aligned_rtl) moved_rtl.push_back(std::move(cand_blk.rtl_insns[ci]));
+    }
+    tgt_blk.instructions.insert(tgt_blk.instructions.begin() + static_cast<ptrdiff_t>(insert_pos),
+                                std::make_move_iterator(moved_insns.begin()),
+                                std::make_move_iterator(moved_insns.end()));
+    cand_blk.instructions.erase(cand_blk.instructions.begin() + static_cast<ptrdiff_t>(split_idx),
+                                cand_blk.instructions.end());
+    if (had_aligned_rtl) {
+      tgt_blk.rtl_insns.insert(tgt_blk.rtl_insns.begin() + static_cast<ptrdiff_t>(insert_pos),
+                               std::make_move_iterator(moved_rtl.begin()),
+                               std::make_move_iterator(moved_rtl.end()));
+      cand_blk.rtl_insns.erase(cand_blk.rtl_insns.begin() + static_cast<ptrdiff_t>(split_idx),
+                               cand_blk.rtl_insns.end());
+    } else {
+      cand_blk.SyncRtlInsnsFromInstructions();
+      tgt_blk.SyncRtlInsnsFromInstructions();
+    }
+    NormalizeRetractedSpillLoadDeadNotes(out_ptr, target_b, insert_pos,
+                                         insert_pos + suffix_order.size(), gp64, fp64);
+    if (prov != nullptr && target_b < prov->size() && cand_b < prov->size()) {
+      (*prov)[target_b].insert((*prov)[cand_b].begin(), (*prov)[cand_b].end());
+    }
+  }
+}
+
+// Mirrors `reorg.c:3901-3915` (`relax_delay_slots` + `redundant_insn`) +
+// `reload1.c:3445-3508` (`spill_hard_reg`): when a non-annulled filled
+// `SEQUENCE` branch `b` is the sole predecessor of barrier-preceded `target_b`
+// (`preds[target_b] == {b}` and `out.rpo_blocks[target_b - 1].has_trailing_barrier`)
+// and `target_b` reads a caller-saved FPR `r` proven to be a reload spill
+// register before defining it, while `b` executed an unclobbered cross-bank
+// GPR->FPR reload `S = (set (reg:SF/DF r) (reg:SF/DF gpr))`, `relax_delay_slots`
+// redirected `b` past `S` at `target_b[0]` and deleted `S`. Restore `S` at the
+// head of `target_b`.
+void RestoreDeletedOwnThreadRedundantFpReloadAtTarget(bool gp64, bool fp64,
+                                                      RtlControlFlowGraph* out_ptr) {
+  RtlControlFlowGraph& out = *out_ptr;
+  const size_t nb = out.rpo_blocks.size();
+  const auto preds = BuildPredecessors(out);
+  auto extract_sp_fp_mem_off = [&](const RtlExpr& e, int64_t* off_out) -> bool {
+    if (e.op != RtlOp::kMem || e.children.size() != 1) return false;
+    const RtlExpr& addr = e.children[0];
+    if (addr.IsHardReg() &&
+        (addr.RegNo() == 29 || (out.sideband.frame_pointer_needed && addr.RegNo() == 30))) {
+      *off_out = 0;
+      return true;
+    }
+    if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsHardReg() &&
+        addr.children[1].IsConstInt()) {
+      const int base = addr.children[0].RegNo();
+      if (base == 29 || (out.sideband.frame_pointer_needed && base == 30)) {
+        *off_out = addr.children[1].int_val;
+        return true;
+      }
+    }
+    return false;
+  };
+  auto is_cross_bank_gpr_to_fp = [](const RtlExpr& pat) -> bool {
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || !pat.SetSrc().IsHardReg() ||
+        pat.SetDest().IsArgPointerReg() || pat.SetSrc().IsArgPointerReg() ||
+        pat.SetDest().mode != pat.SetSrc().mode) {
+      return false;
+    }
+    if (pat.SetDest().mode != RtlMachineMode::kSf && pat.SetDest().mode != RtlMachineMode::kDf) {
+      return false;
+    }
+    const int dr = pat.SetDest().RegNo();
+    const int sr = pat.SetSrc().RegNo();
+    return dr >= 32 && dr < 52 && ((sr >= 2 && sr <= 25) || sr == 30);
+  };
+
+  absl::btree_set<int64_t> fp_stored_stack_offs;
+  for (const auto& blk : out.rpo_blocks) {
+    for (const std::string& raw : blk.instructions) {
+      auto pn = ParsePatternAndNotes(raw);
+      if (!pn.ok()) continue;
+      auto check_pat = [&](const RtlExpr& p) {
+        int64_t off = 0;
+        if (p.IsSet() && p.SetSrc().IsHardReg() && p.SetSrc().RegNo() >= 32 &&
+            p.SetSrc().RegNo() < 52 && extract_sp_fp_mem_off(p.SetDest(), &off)) {
+          fp_stored_stack_offs.insert(off);
+        }
+      };
+      if (pn->pattern.op == RtlOp::kSequence) {
+        for (const RtlExpr& sub : pn->pattern.children) {
+          auto sp = RtlPatternAndNotes::FromSequenceSubInsn(sub);
+          if (sp.ok()) check_pat(sp->pattern);
+        }
+      } else {
+        check_pat(pn->pattern);
+      }
+    }
+  }
+  absl::btree_set<int> proven_fp_spill_regs;
+  for (const auto& blk : out.rpo_blocks) {
+    absl::btree_map<int, int> blk_cross_bank_defs;
+    for (const std::string& raw : blk.instructions) {
+      auto pn = ParsePatternAndNotes(raw);
+      if (!pn.ok()) continue;
+      auto check_pat = [&](const RtlExpr& p) {
+        int64_t off = 0;
+        if (p.IsSet() && p.SetDest().IsHardReg() && p.SetDest().RegNo() >= 32 &&
+            p.SetDest().RegNo() < 52 && extract_sp_fp_mem_off(p.SetSrc(), &off) &&
+            fp_stored_stack_offs.contains(off)) {
+          proven_fp_spill_regs.insert(p.SetDest().RegNo());
+        }
+        if (is_cross_bank_gpr_to_fp(p)) {
+          if (++blk_cross_bank_defs[p.SetDest().RegNo()] >= 2) {
+            proven_fp_spill_regs.insert(p.SetDest().RegNo());
+          }
+        }
+      };
+      if (pn->pattern.op == RtlOp::kSequence) {
+        for (const RtlExpr& sub : pn->pattern.children) {
+          auto sp = RtlPatternAndNotes::FromSequenceSubInsn(sub);
+          if (sp.ok()) check_pat(sp->pattern);
+        }
+      } else {
+        check_pat(pn->pattern);
+      }
+    }
+  }
+  if (proven_fp_spill_regs.empty()) return;
+
+  for (size_t b = 0; b < nb; ++b) {
+    const auto& blk = out.rpo_blocks[b];
+    if (blk.instructions.size() < 2 || (blk.successors.size() != 1 && blk.successors.size() != 2)) {
+      continue;
+    }
+    const bool is_uncond = (blk.successors.size() == 1);
+    const size_t target_b =
+        is_uncond ? blk.successors[0]
+                  : ((blk.successors[0] == b + 1) ? blk.successors[1] : blk.successors[0]);
+    if (target_b == 0 || target_b >= nb || target_b == b + 1 || preds[target_b].size() != 1 ||
+        preds[target_b][0] != b || out.rpo_blocks[target_b].instructions.empty() ||
+        BlockStartsWithUseInsn(out.rpo_blocks[target_b])) {
+      continue;
+    }
+    auto last_parsed = ParsePatternAndNotes(blk.instructions.back());
+    if (!last_parsed.ok() || last_parsed->pattern.op != RtlOp::kSequence ||
+        last_parsed->pattern.children.size() != 2 ||
+        last_parsed->pattern.children[0].op != RtlOp::kJumpInsn ||
+        last_parsed->pattern.children[0].flags.unchanging) {
+      continue;
+    }
+    auto jpn = RtlPatternAndNotes::FromSequenceSubInsn(last_parsed->pattern.children[0]);
+    auto spn = RtlPatternAndNotes::FromSequenceSubInsn(last_parsed->pattern.children[1]);
+    if (!jpn.ok() || !spn.ok() ||
+        (is_uncond ? !IsSimpleUncondJumpExpr(jpn->pattern) : !IsCondJumpExpr(jpn->pattern))) {
+      continue;
+    }
+    const auto tgt_first = FirstRealActiveInsn(out.rpo_blocks[target_b]);
+    absl::btree_set<int> tried_regs;
+    for (size_t i = blk.instructions.size() - 1; i > 0; --i) {
+      auto pn = ParsePatternAndNotes(blk.instructions[i - 1]);
+      if (!pn.ok()) break;
+      if (ContainsCallInExpr(pn->pattern) || ExprHasVolatileOrAsm(pn->pattern)) break;
+      if (!is_cross_bank_gpr_to_fp(pn->pattern)) continue;
+      const int fpr_r = pn->pattern.SetDest().RegNo();
+      if (!proven_fp_spill_regs.contains(fpr_r) || !tried_regs.insert(fpr_r).second) continue;
+      if (tgt_first.has_value() && *tgt_first == pn->pattern) continue;
+      if (!IsRedundantInsnEarlierInBlock(out, preds, b, pn->pattern, jpn->pattern, spn->pattern,
+                                         gp64, fp64)) {
+        continue;
+      }
+      bool tgt_reads_before_def = false;
+      for (const std::string& raw : out.rpo_blocks[target_b].instructions) {
+        auto tp = ParsePatternAndNotes(raw);
+        if (!tp.ok()) break;
+        if (tp->pattern.op == RtlOp::kNote) continue;
+        if (tp->pattern.op == RtlOp::kSequence) {
+          bool reads = false, sets = false;
+          for (const RtlExpr& sub : tp->pattern.children) {
+            auto ssp = RtlPatternAndNotes::FromSequenceSubInsn(sub);
+            if (!ssp.ok()) break;
+            if (ExprReferencesRegInSrcOrMem(ssp->pattern, fpr_r)) {
+              reads = true;
+              break;
+            }
+            if (ExprSetsOrClobbersReg(ssp->pattern, fpr_r) || ContainsCallInExpr(ssp->pattern)) {
+              sets = true;
+            }
+          }
+          if (reads) tgt_reads_before_def = true;
+          if (reads || sets) break;
+          continue;
+        }
+        if (ExprReferencesRegInSrcOrMem(tp->pattern, fpr_r)) {
+          tgt_reads_before_def = true;
+          break;
+        }
+        if (ExprSetsOrClobbersReg(tp->pattern, fpr_r) || ContainsCallInExpr(tp->pattern)) break;
+      }
+      if (!tgt_reads_before_def) continue;
+      const int gpr_r = pn->pattern.SetSrc().RegNo();
+      const RtlExpr gpr_expr = pn->pattern.SetSrc();
+      // Mirrors `flow.c:2506-2515` + `reload1.c:3965-3981, 5186-5258`: when
+      // Stage 0 ran before `target_b[0]` was restored, `gpr_r` appeared dead
+      // at `b[i - 1]` and `fpr_r` carried `REG_DEAD` on its dying consumers in
+      // `target_b` and along `b`'s unlabeled fallthrough path. Reconcile those
+      // notes when `b[i - 1]` carried `(REG_DEAD gpr_r)` (proving `gpr_r` has
+      // no other downstream uses) or `target_b` carried `(REG_DEAD fpr_r)`.
+      auto replace_or_strip_fpr_dead_in_block = [&](RtlBasicBlock* mod_blk, bool attach_gpr_dead) {
+        for (size_t k = 0; k < mod_blk->instructions.size(); ++k) {
+          auto tp = ParsePatternAndNotes(mod_blk->instructions[k]);
+          if (!tp.ok()) break;
+          if (tp->pattern.op == RtlOp::kNote) continue;
+          if (tp->pattern.op == RtlOp::kSequence) break;
+          bool modified = false;
+          for (auto it = tp->reg_notes.begin(); it != tp->reg_notes.end();) {
+            if (it->kind == RtlMachineMode::kRegDead && it->datum.IsHardReg() &&
+                !it->datum.IsArgPointerReg() && it->datum.RegNo() == fpr_r) {
+              if (attach_gpr_dead) {
+                it->datum = gpr_expr;
+                ++it;
+              } else {
+                it = tp->reg_notes.erase(it);
+              }
+              modified = true;
+            } else {
+              ++it;
+            }
+          }
+          if (modified) {
+            mod_blk->instructions[k] = tp->ToGccPrintRtlString();
+            return true;
+          }
+          if (ExprSetsOrClobbersReg(tp->pattern, fpr_r) || ContainsCallInExpr(tp->pattern)) break;
+        }
+        return false;
+      };
+      bool stripped_b_gpr_dead = false;
+      for (auto it = pn->reg_notes.begin(); it != pn->reg_notes.end();) {
+        if (it->kind == RtlMachineMode::kRegDead && it->datum.IsHardReg() &&
+            !it->datum.IsArgPointerReg() && it->datum.RegNo() == gpr_r) {
+          it = pn->reg_notes.erase(it);
+          stripped_b_gpr_dead = true;
+        } else {
+          ++it;
+        }
+      }
+      if (stripped_b_gpr_dead) {
+        out.rpo_blocks[b].instructions[i - 1] = pn->ToGccPrintRtlString();
+      }
+      replace_or_strip_fpr_dead_in_block(&out.rpo_blocks[target_b], stripped_b_gpr_dead);
+      if (stripped_b_gpr_dead && !is_uncond) {
+        for (size_t fb = b + 1; fb < nb; ++fb) {
+          if (out.rpo_blocks[fb].has_label || preds[fb].size() != 1 || preds[fb][0] != fb - 1) {
+            break;
+          }
+          if (replace_or_strip_fpr_dead_in_block(&out.rpo_blocks[fb], /*attach_gpr_dead=*/true)) {
+            break;
+          }
+          bool fb_kills = false;
+          for (const std::string& raw : out.rpo_blocks[fb].instructions) {
+            auto fp = ParsePatternAndNotes(raw);
+            if (!fp.ok() || ExprSetsOrClobbersReg(fp->pattern, fpr_r) ||
+                ContainsCallInExpr(fp->pattern)) {
+              fb_kills = true;
+              break;
+            }
+          }
+          if (fb_kills || out.rpo_blocks[fb].has_trailing_barrier) break;
+        }
+      }
+      PrependInsnAfterNotes(&out.rpo_blocks[target_b], pn->pattern.ToGccPrintRtlString());
+      break;
+    }
+  }
+}
+
 void RestoreRelaxedTargetBlockRedundantInsns(RtlControlFlowGraph* out_ptr,
                                              const CompilationProfile& profile,
+                                             std::vector<bool>* must_stay_unlabeled,
                                              BlockProvenance* prov) {
   RtlControlFlowGraph& out = *out_ptr;
   bool gp64 = false;
@@ -1595,6 +2765,8 @@ void RestoreRelaxedTargetBlockRedundantInsns(RtlControlFlowGraph* out_ptr,
     }
   }
   RedirectAndCoalesceRedundantTargetBlocks(gp64, fp64, out_ptr, prov);
+  RestoreRedundantSkippedTargetSuffix(gp64, fp64, out_ptr, must_stay_unlabeled, prov);
+  RestoreDeletedOwnThreadRedundantFpReloadAtTarget(gp64, fp64, out_ptr);
 }
 
 // Pass 3: Invert Category 3 (non-annulled `SEQUENCE` conditional branch
@@ -1651,6 +2823,122 @@ bool IsFallthroughFirstActiveRedundantInPredecessor(const RtlBasicBlock& blk,
   return false;
 }
 
+enum class FallthroughBridgeKind {
+  kNone,
+  kNoteOnly,
+  kUseOnly,
+};
+
+// Mirrors `reorg.c:3994-4035` + `emit-rtl.c:1854-1871` (`next_active_insn`
+// skips `NOTE`, `USE`, and `CLOBBER` insns): detects whether `fallthrough_b`
+// is an unlabeled single-successor bridge containing only `NOTE`s or only
+// `USE`/`CLOBBER` (and `NOTE`) insns leading into the labeled/targeted block
+// `fallthrough_b + 1`.
+FallthroughBridgeKind DetectFallthroughBridgeKind(const RtlControlFlowGraph& out,
+                                                  size_t fallthrough_b, bool ft_only_from_b) {
+  const auto& ft_blk = out.rpo_blocks[fallthrough_b];
+  if (ft_blk.instructions.empty() || ft_blk.successors.size() != 1 ||
+      ft_blk.successors[0] != fallthrough_b + 1 || fallthrough_b + 1 >= out.rpo_blocks.size() ||
+      !BlockHasActiveNonNoteInsn(out.rpo_blocks[fallthrough_b + 1])) {
+    return FallthroughBridgeKind::kNone;
+  }
+  bool next_has_label_or_jump_pred = out.rpo_blocks[fallthrough_b + 1].has_label;
+  for (size_t pb = 0; !next_has_label_or_jump_pred && pb < out.rpo_blocks.size(); ++pb) {
+    if (pb == fallthrough_b) {
+      continue;
+    }
+    const auto& psuccs = out.rpo_blocks[pb].successors;
+    if (std::find(psuccs.begin(), psuccs.end(), fallthrough_b + 1) != psuccs.end()) {
+      next_has_label_or_jump_pred = true;
+    }
+  }
+  if (!next_has_label_or_jump_pred) {
+    return FallthroughBridgeKind::kNone;
+  }
+  if ((!ft_blk.has_label || ft_only_from_b) && !BlockHasActiveNonNoteInsn(ft_blk)) {
+    return FallthroughBridgeKind::kNoteOnly;
+  }
+  if (!ft_blk.has_label && ft_only_from_b && BlockHasOnlyUseOrClobberInsns(ft_blk)) {
+    return FallthroughBridgeKind::kUseOnly;
+  }
+  return FallthroughBridgeKind::kNone;
+}
+
+// Restores the deleted unconditional jump `j target_b` between `b` and its
+// fallthrough block for Pass 3 (`reorg.c:3994-4035`), returning the next block
+// index `b` to resume scanning from.
+size_t RestoreBranchAroundJumpTrampoline(RtlControlFlowGraph* out_ptr,
+                                         std::vector<bool>* flavour_4a_restored_blocks,
+                                         BlockProvenance* prov, size_t b, size_t fallthrough_b,
+                                         size_t target_b, FallthroughBridgeKind bridge_kind,
+                                         bool split_leading_notes, size_t leading_notes) {
+  RtlControlFlowGraph& out = *out_ptr;
+  out.rpo_blocks[target_b].has_label = true;
+  if (bridge_kind == FallthroughBridgeKind::kUseOnly) {
+    // Preserve the `(use ...)`/`(clobber ...)` insns that `next_active_insn`
+    // (`emit-rtl.c:1854-1871`) skipped ahead of the deleted bare `j target_b`
+    // by appending `j target_b` in-place to `fallthrough_b` (`b + 1`).
+    out.rpo_blocks[fallthrough_b].has_label = false;
+    out.rpo_blocks[fallthrough_b].instructions.push_back(
+        RtlExpr::MakeSet(RtlExpr::MakePc(),
+                         RtlExpr::MakeSymbolicLabelRef(CanonicalLabelTokenForBlock(out, target_b)))
+            .ToGccPrintRtlString());
+    out.rpo_blocks[fallthrough_b].successors = {target_b};
+    out.rpo_blocks[fallthrough_b + 1].has_label = true;
+    out.rpo_blocks[b].successors = {b + 2, b + 1};
+    if (prov != nullptr && b < prov->size() && fallthrough_b < prov->size()) {
+      (*prov)[fallthrough_b].insert((*prov)[b].begin(), (*prov)[b].end());
+    }
+    return b + 2;
+  }
+  if (bridge_kind != FallthroughBridgeKind::kNoteOnly) {
+    out.rpo_blocks[fallthrough_b].has_label = true;
+  }
+  RtlBasicBlock tramp_blk;
+  tramp_blk.id = static_cast<uint32_t>(b + 1);
+  tramp_blk.has_label = false;
+  tramp_blk.instructions = {
+      RtlExpr::MakeSet(RtlExpr::MakePc(),
+                       RtlExpr::MakeSymbolicLabelRef(CanonicalLabelTokenForBlock(out, target_b)))
+          .ToGccPrintRtlString()};
+  const size_t shifted_target_b = (target_b >= b + 1) ? (target_b + 1) : target_b;
+  tramp_blk.successors = {shifted_target_b};
+  InsertBlockAt(&out, b + 1, std::move(tramp_blk), prov, (*prov)[b]);
+  flavour_4a_restored_blocks->insert(
+      flavour_4a_restored_blocks->begin() + static_cast<ptrdiff_t>(b + 1), false);
+  if (bridge_kind == FallthroughBridgeKind::kNoteOnly) {
+    out.rpo_blocks[b + 2].has_label = false;
+    out.rpo_blocks[b + 3].has_label = true;
+    out.rpo_blocks[b].successors = {b + 3, b + 1};
+    return b + 3;
+  }
+  out.rpo_blocks[b].successors = {b + 2, b + 1};
+  if (split_leading_notes) {
+    // Split `b + 2` into an unlabeled note block at `b + 2` falling through
+    // to the labeled `SEQUENCE` block at `b + 3`, and point `b` to `b + 3`.
+    std::vector<std::string> note_insns(
+        out.rpo_blocks[b + 2].instructions.begin(),
+        out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
+    out.rpo_blocks[b + 2].instructions.erase(
+        out.rpo_blocks[b + 2].instructions.begin(),
+        out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
+    RtlBasicBlock note_blk;
+    note_blk.id = static_cast<uint32_t>(b + 2);
+    note_blk.has_label = false;
+    note_blk.instructions = std::move(note_insns);
+    note_blk.successors = {b + 3};
+    const absl::btree_set<size_t> note_sources =
+        (prov != nullptr && b + 2 < prov->size()) ? (*prov)[b + 2] : absl::btree_set<size_t>{};
+    InsertBlockAt(&out, b + 2, std::move(note_blk), prov, note_sources);
+    flavour_4a_restored_blocks->insert(
+        flavour_4a_restored_blocks->begin() + static_cast<ptrdiff_t>(b + 2), false);
+    out.rpo_blocks[b + 3].has_label = true;
+    out.rpo_blocks[b].successors = {b + 3, b + 1};
+    return b + 3;
+  }
+  return b + 2;
+}
+
 void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
                                           std::vector<bool>* flavour_4a_restored_blocks_ptr,
                                           const CompilationProfile& profile,
@@ -1705,30 +2993,15 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
         break;
       }
     }
-    bool ft_has_note_only_bridge = false;
-    if ((!ft_blk.has_label || ft_only_from_b) && !ft_blk.instructions.empty() &&
-        !BlockHasActiveNonNoteInsn(ft_blk) && ft_blk.successors.size() == 1 &&
-        ft_blk.successors[0] == fallthrough_b + 1 && fallthrough_b + 1 < out.rpo_blocks.size() &&
-        BlockHasActiveNonNoteInsn(out.rpo_blocks[fallthrough_b + 1])) {
-      bool next_has_label_or_jump_pred = out.rpo_blocks[fallthrough_b + 1].has_label;
-      for (size_t pb = 0; !next_has_label_or_jump_pred && pb < out.rpo_blocks.size(); ++pb) {
-        if (pb == fallthrough_b) {
-          continue;
-        }
-        const auto& psuccs = out.rpo_blocks[pb].successors;
-        if (std::find(psuccs.begin(), psuccs.end(), fallthrough_b + 1) != psuccs.end()) {
-          next_has_label_or_jump_pred = true;
-        }
-      }
-      if (next_has_label_or_jump_pred) {
-        ft_has_note_only_bridge = true;
-      }
-    }
-    if (!ft_has_note_only_bridge && (ft_blk.has_label || !BlockHasActiveNonNoteInsn(ft_blk))) {
+    const FallthroughBridgeKind bridge_kind =
+        DetectFallthroughBridgeKind(out, fallthrough_b, ft_only_from_b);
+    const bool ft_has_note_only_bridge = (bridge_kind == FallthroughBridgeKind::kNoteOnly);
+    const bool ft_has_any_bridge = (bridge_kind != FallthroughBridgeKind::kNone);
+    if (!ft_has_any_bridge && (ft_blk.has_label || !BlockHasActiveNonNoteInsn(ft_blk))) {
       ++b;
       continue;
     }
-    const size_t eff_ft_b = ft_has_note_only_bridge ? (fallthrough_b + 1) : fallthrough_b;
+    const size_t eff_ft_b = ft_has_any_bridge ? (fallthrough_b + 1) : fallthrough_b;
     const auto& eff_ft_blk = out.rpo_blocks[eff_ft_b];
 
     // Check whether `target_b` is either:
@@ -1826,8 +3099,8 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
         !is_flavour_4a_restored && slot_sub.flags.in_struct && !ft_has_note_only_bridge &&
         !pred_of_target_ends_with_same_slot &&
         (target_b + 1 == out.rpo_blocks.size() && out.rpo_blocks[target_b].instructions.empty() &&
-         (out.rpo_blocks[fallthrough_b].successors.size() == 1 ||
-          (out.rpo_blocks[fallthrough_b].successors.size() == 2 && pred_of_target_ends_with_use)) &&
+         (eff_ft_blk.successors.size() == 1 ||
+          (eff_ft_blk.successors.size() == 2 && pred_of_target_ends_with_use)) &&
          !pred_of_target_starts_with_same_slot);
     const bool target_is_return_after_use =
         target_b > 0 && out.rpo_blocks[target_b].successors.empty() &&
@@ -1909,7 +3182,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
           }
         }
       }
-    } else if (!is_flavour_4a_restored && !ft_has_note_only_bridge && !jump_sub.flags.unchanging &&
+    } else if (!is_flavour_4a_restored && !ft_has_any_bridge && !jump_sub.flags.unchanging &&
                !pred_of_target_starts_with_same_slot && ft_blk.successors.size() == 2 &&
                !ft_blk.instructions.empty() &&
                (out.rpo_blocks[target_b].successors.empty() ||
@@ -1994,7 +3267,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
       const bool slot_traps_or_stores_mem =
           PatternMayTrapForReorg(slot_pat_notes->pattern) ||
           (slot_pat_notes->pattern.IsSet() && slot_pat_notes->pattern.SetDest().IsMem());
-      const size_t live_check_b = ft_has_note_only_bridge ? (fallthrough_b + 1) : fallthrough_b;
+      const size_t live_check_b = eff_ft_b;
       bool slot_live_untouched_on_ft = false;
       if (!slot_traps_or_stores_mem && live_check_b < out.rpo_blocks.size() &&
           IsAnyDefinedHardRegLiveAtBlockEntry(out, slot_pat_notes->pattern, live_check_b)) {
@@ -2012,7 +3285,7 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
           }
         }
         bool ft_modifies_slot_dst = slot_dst_regs.empty();
-        if (!ft_has_note_only_bridge) {
+        if (!ft_has_any_bridge) {
           for (const std::string& fs : ft_blk.instructions) {
             if (ft_modifies_slot_dst) {
               break;
@@ -2082,63 +3355,14 @@ void InvertSequenceBranchAroundUncondJump(RtlControlFlowGraph* out_ptr,
     }
     auto ft_last_check = ParsePatternAndNotes(out.rpo_blocks[fallthrough_b].instructions.back());
     const bool split_leading_notes =
-        (!ft_has_note_only_bridge && !target_is_trailing_empty_return_label && leading_notes >= 2 &&
+        (!ft_has_any_bridge && !target_is_trailing_empty_return_label && leading_notes >= 2 &&
          leading_notes < out.rpo_blocks[fallthrough_b].instructions.size() && ft_last_check.ok() &&
          ft_last_check->pattern.op == RtlOp::kSequence &&
          IsCondJumpExpr(ft_last_check->pattern.children[0].children[0]));
 
-    out.rpo_blocks[target_b].has_label = true;
-    if (!ft_has_note_only_bridge) {
-      out.rpo_blocks[fallthrough_b].has_label = true;
-    }
-
-    RtlBasicBlock tramp_blk;
-    tramp_blk.id = static_cast<uint32_t>(b + 1);
-    tramp_blk.has_label = false;
-    tramp_blk.instructions = {
-        RtlExpr::MakeSet(RtlExpr::MakePc(),
-                         RtlExpr::MakeSymbolicLabelRef(CanonicalLabelTokenForBlock(out, target_b)))
-            .ToGccPrintRtlString()};
-    const size_t shifted_target_b = (target_b >= b + 1) ? (target_b + 1) : target_b;
-    tramp_blk.successors = {shifted_target_b};
-    InsertBlockAt(&out, b + 1, std::move(tramp_blk), prov, (*prov)[b]);
-    flavour_4a_restored_blocks.insert(
-        flavour_4a_restored_blocks.begin() + static_cast<ptrdiff_t>(b + 1), false);
-    if (ft_has_note_only_bridge) {
-      out.rpo_blocks[b + 2].has_label = false;
-      out.rpo_blocks[b + 3].has_label = true;
-      out.rpo_blocks[b].successors = {b + 3, b + 1};
-      b += 3;
-      continue;
-    }
-    out.rpo_blocks[b].successors = {b + 2, b + 1};
-
-    if (split_leading_notes) {
-      // Split `b + 2` into an unlabeled note block at `b + 2` falling through
-      // to the labeled `SEQUENCE` block at `b + 3`, and point `b` to `b + 3`.
-      std::vector<std::string> note_insns(
-          out.rpo_blocks[b + 2].instructions.begin(),
-          out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
-      out.rpo_blocks[b + 2].instructions.erase(
-          out.rpo_blocks[b + 2].instructions.begin(),
-          out.rpo_blocks[b + 2].instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
-      RtlBasicBlock note_blk;
-      note_blk.id = static_cast<uint32_t>(b + 2);
-      note_blk.has_label = false;
-      note_blk.instructions = std::move(note_insns);
-      note_blk.successors = {b + 3};
-      const absl::btree_set<size_t> note_sources =
-          (prov != nullptr && b + 2 < prov->size()) ? (*prov)[b + 2] : absl::btree_set<size_t>{};
-      InsertBlockAt(&out, b + 2, std::move(note_blk), prov, note_sources);
-      flavour_4a_restored_blocks.insert(
-          flavour_4a_restored_blocks.begin() + static_cast<ptrdiff_t>(b + 2), false);
-      out.rpo_blocks[b + 3].has_label = true;
-      out.rpo_blocks[b].successors = {b + 3, b + 1};
-      b += 3;
-      continue;
-    }
-
-    b += 2;
+    b = RestoreBranchAroundJumpTrampoline(&out, &flavour_4a_restored_blocks, prov, b, fallthrough_b,
+                                          target_b, bridge_kind, split_leading_notes,
+                                          leading_notes);
   }
 }
 
@@ -3339,14 +4563,15 @@ RtlControlFlowGraph InvertRelaxDelaySlots(const RtlControlFlowGraph& dbr_relaxed
 
   // 7c: Target-block redundant instruction re-vectoring
   // (`reorg.c:3903-3915`, `redundant_insn(trial, insn, 0)`).
-  RestoreRelaxedTargetBlockRedundantInsns(&out, profile, &prov);
+  std::vector<bool> must_stay_unlabeled(out.rpo_blocks.size(), false);
+  RestoreRelaxedTargetBlockRedundantInsns(&out, profile, &must_stay_unlabeled, &prov);
 
   RewrapSharedUseBridgePredecessors(&out, profile);
 
   // 7a: Bare conditional branch inverted around a bare unconditional jump
   // (`reorg.c:3788-3819`, Subcase I.2).
   RestoreBareInvertedCondJumpAroundUncondJump(&out, profile, cfg_has_any_sequence,
-                                              input_is_unpacked_jump2, &prov);
+                                              input_is_unpacked_jump2, &must_stay_unlabeled, &prov);
   SplitMergedDeadLabelBeforeFallthroughStolenCondBranch(&out, profile, &prov);
   if (!input_is_unpacked_jump2 && cfg_has_any_sequence) {
     SplitMergedMidBlockRelaxedZeroDeadJumpToNext(&out, profile, &prov);

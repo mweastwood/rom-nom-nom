@@ -77,10 +77,34 @@ struct LocalBlockAllocModel {
 // `sim_scratch_hr_out != nullptr`, writes the deterministic
 // `(insn_idx, parallel_child_idx) -> hard_reg` map (`-1` if unallocated) for
 // all `match_scratch` quantities (`local-alloc.c:306-389`).
+// Reusable scratch buffers and model-invariant bitmask caches for
+// `SimulateLocalBlockAlloc` (eliminates per-call heap allocations and
+// repeated `HardRegnoModeOk` / `HardRegnoNregs` queries in hill-climbing).
+struct LocalBlockAllocScratch {
+  const LocalBlockAllocModel* cached_model = nullptr;
+  std::vector<HardRegSet> qty_mode_ok;
+  std::vector<uint8_t> qty_uniform_1;
+  std::vector<HardRegSet> qty_min_cls_regs;
+  std::vector<HardRegSet> qty_alt_cls_regs;
+  std::vector<std::pair<int, int>> target_pairs;
+
+  std::vector<HardRegSet> regs_live_at;
+  std::vector<int> qty_phys_reg;
+  std::vector<int> num_copy_sugg;
+  std::vector<int> custom_rank;
+  std::vector<int> qty_pri_cache;
+  std::vector<int> sugg_order;
+  std::vector<int> pass2_order;
+  std::vector<int> sim_hr_vec;
+
+  void ResetModelCache() { cached_model = nullptr; }
+};
+
 int SimulateLocalBlockAlloc(
     const LocalBlockAllocModel& m, const std::vector<int>* custom_pass2_order,
     absl::btree_map<int, int>* sim_hr_out = nullptr,
-    absl::btree_map<std::pair<size_t, size_t>, int>* sim_scratch_hr_out = nullptr);
+    absl::btree_map<std::pair<size_t, size_t>, int>* sim_scratch_hr_out = nullptr,
+    LocalBlockAllocScratch* scratch = nullptr);
 
 // Builds the deterministic `LocalBlockAllocModel` for basic block `b`,
 // modeling `local-alloc.c:472-474` eligibility, `local-alloc.c:1211-1297`

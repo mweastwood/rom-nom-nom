@@ -2363,6 +2363,32 @@ TEST(SchedModelTest, ExpandUnpairedDisjointExtendRetvalForSched1PositiveAndNegat
   EXPECT_FALSE(detail::TryExpandUnpairedNoConflictRetvalForSched1(
       paired.sched_block, facts, &exp_insns, &exp_facts, &exp_to_orig,
       /*include_disjoint_extends=*/true));
+
+  // Negative 3: when `REG_NO_CONFLICT` allocates `src == target_r` (e.g.,
+  // `reg:DI 4 a0` reading `reg:SI 4 a0`), `word0` reading `target_r` must NOT
+  // terminate the scan before inspecting the already-present `REG_RETVAL` at
+  // `word0 + 1`.
+  {
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(clobber (reg:DI 4 a0)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 4 a0) 1) (reg:SI 4 a0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 4 a0) 0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil)))");
+    b0.AddPatternOnly(
+        "(set (reg:DI 4 a0) (reg:DI 4 a0)) "
+        "(insn_list:REG_RETVAL (expr_list:REG_EQUAL (sign_extend:DI (reg:SI 4 a0)) (nil)))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 4 a0))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    const ParsedSchedRegion overlap_paired = ParseBlockForSchedModel(b0, 0, Phase::kSched2);
+    ASSERT_TRUE(overlap_paired.valid);
+    EXPECT_FALSE(detail::TryExpandUnpairedNoConflictRetvalForSched1(
+        overlap_paired.sched_block, facts, &exp_insns, &exp_facts, &exp_to_orig,
+        /*include_disjoint_extends=*/true));
+  }
 }
 
 TEST(SchedModelTest, ExpandUnpairedDisjointExtendRetvalWidenedLowWordForms) {
@@ -2393,7 +2419,8 @@ TEST(SchedModelTest, ExpandUnpairedDisjointExtendRetvalWidenedLowWordForms) {
 
   // Positives: `extendqidi2` (`ashiftrt 24` + sign fill), `extendhidi2` (`ashiftrt 16`),
   // `zero_extend:SI (mem:QI ...)` with zero high word, `and:SI ... 255` with zero high word,
-  // and `loop.c`-hoisted `SImode` sign-bit register for `word0`.
+  // `loop.c`-hoisted `SImode` sign-bit register for `word0`, CSE-split `(reg:SI 17 s1)` +
+  // `(ashiftrt:SI (reg:SI 19 s3) 31)`, and stack-spill `(mem:SI ...)` + `(ashiftrt:SI ... 31)`.
   EXPECT_TRUE(run_case("(ashiftrt:SI (reg:SI 3 v1) (const_int 24))",
                        "(ashiftrt:SI (reg:SI 3 v1) (const_int 31))"));
   EXPECT_TRUE(run_case("(ashiftrt:SI (reg:SI 3 v1) (const_int 16))", "(const_int 0)"));
@@ -2401,13 +2428,18 @@ TEST(SchedModelTest, ExpandUnpairedDisjointExtendRetvalWidenedLowWordForms) {
   EXPECT_TRUE(run_case("(and:SI (reg:SI 3 v1) (const_int 255))", "(const_int 0)"));
   EXPECT_TRUE(run_case("(reg:SI 3 v1)", "(reg:SI 4 a0)"));
   EXPECT_TRUE(run_case("(ashiftrt:SI (reg:SI 3 v1) (const_int 16))", "(reg:SI 4 a0)"));
+  EXPECT_TRUE(run_case("(reg:SI 17 s1)", "(ashiftrt:SI (reg:SI 19 s3) (const_int 31))"));
+  EXPECT_TRUE(run_case("(mem:SI (plus:SI (reg:SI 29 sp) (const_int 108)))",
+                       "(ashiftrt:SI (reg:SI 24 t8) (const_int 31))"));
 
   // Negatives: zero-extend-only low word paired with sign-extension or hoisted `SImode`
-  // high word, volatile `mem/v:QI` load, and non-extend shift amount (`8`).
+  // high word, volatile `mem/v:QI` or `mem/v:SI` load, and non-extend shift amount (`8`).
   EXPECT_FALSE(run_case("(zero_extend:SI (mem:QI (reg:SI 6 a2)))",
                         "(ashiftrt:SI (reg:SI 3 v1) (const_int 31))"));
   EXPECT_FALSE(run_case("(zero_extend:SI (mem:QI (reg:SI 6 a2)))", "(reg:SI 4 a0)"));
   EXPECT_FALSE(run_case("(zero_extend:SI (mem/v:QI (reg:SI 6 a2)))", "(const_int 0)"));
+  EXPECT_FALSE(run_case("(mem/v:SI (plus:SI (reg:SI 29 sp) (const_int 108)))",
+                        "(ashiftrt:SI (reg:SI 24 t8) (const_int 31))"));
   EXPECT_FALSE(run_case("(ashiftrt:SI (reg:SI 3 v1) (const_int 8))", "(const_int 0)"));
 }
 
@@ -3838,6 +3870,1386 @@ TEST(SchedModelTest, ParseBlockForSchedModelFromParsedStripsLoopNotesWithEmptyIn
     EXPECT_TRUE(got_pre.valid);
     EXPECT_TRUE(got_pre.has_mid_block_loop_barrier);
   }
+}
+
+TEST(SchedModelTest, MemoizedIsAchievableAndForcedReplayColdVsWarmAndInvalidation) {
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+
+  auto make_insn = [](const std::string& raw, int luid,
+                      Insn::Kind kind = Insn::Kind::kInsn) -> Insn {
+    auto pn = ParsePatternAndNotes(raw);
+    EXPECT_TRUE(pn.ok()) << raw;
+    return Insn{.pn = std::move(*pn), .luid = luid, .kind = kind};
+  };
+
+  // Block where `reg_n_sets[72]` (`birthing_insn_p`, `sched.c:2469-2549`) and
+  // `live_at_end` govern ready-list priority and forced-replay achievability.
+  std::vector<Insn> block = {
+      make_insn("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))", 1),
+      make_insn("(set (reg:SI 73) (plus:SI (reg:SI 5 a1) (const_int 2)))", 2),
+      make_insn("(set (reg:SI 74) (plus:SI (reg:SI 72) (reg:SI 73))) "
+                "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))",
+                3),
+      make_insn("(set (reg/i:SI 2 v0) (reg:SI 74)) (expr_list:REG_DEAD (reg:SI 74) (nil))", 4),
+      make_insn("(use (reg/i:SI 2 v0))", 5),
+  };
+  RegFacts facts;
+  facts.max_reg_num = 76;
+  facts.reg_n_sets[72] = 1;
+  facts.reg_n_sets[73] = 1;
+  facts.reg_n_sets[74] = 1;
+  const absl::btree_set<int> live_end = {2};
+
+  auto check_parity = [&](const std::vector<Insn>& blk, const RegFacts& f,
+                          const absl::btree_set<int>& le, bool disable_cap) {
+    const DepGraph g = disable_cap
+                           ? detail::AnalyzeWithoutPendingListFlushCap(blk, f, mm, Phase::kSched1)
+                           : Analyze(blk, f, mm, Phase::kSched1);
+    const detail::ForcedReplayResult ref =
+        detail::RunForcedReplay(blk, g, f, mm, Phase::kSched1, le, /*continue_on_conflict=*/false);
+    // Call 3 times so both 1-hit `IsAchievable` and 2-hit
+    // `AnalyzeAndRunForcedReplayCached` caches admit and serve hits.
+    for (int rep = 0; rep < 3; ++rep) {
+      const detail::ForcedReplayResult got =
+          detail::AnalyzeAndRunForcedReplayCached(blk, f, mm, Phase::kSched1, le, disable_cap);
+      EXPECT_EQ(got.had_conflict, ref.had_conflict) << "rep=" << rep;
+      EXPECT_EQ(got.first_conflict_target, ref.first_conflict_target) << "rep=" << rep;
+      EXPECT_EQ(got.first_conflict_competitor, ref.first_conflict_competitor) << "rep=" << rep;
+      EXPECT_EQ(got.last_tail, ref.last_tail) << "rep=" << rep;
+      EXPECT_EQ(got.constraints.size(), ref.constraints.size()) << "rep=" << rep;
+      if (!disable_cap) {
+        const bool ach = IsAchievable(blk, f, mm, Phase::kSched1, le);
+        EXPECT_EQ(ach, !ref.had_conflict) << "rep=" << rep;
+      }
+    }
+  };
+
+  // Positive: cold vs warm parity across repeated lookups.
+  ClearIsAchievableCache();
+  check_parity(block, facts, live_end, /*disable_cap=*/false);
+
+  // Negative 1: mutating `facts.reg_n_sets` (changing `birthing_insn_p`) must
+  // miss the warm cache and match fresh uncached replay.
+  RegFacts multi_set_facts = facts;
+  multi_set_facts.reg_n_sets[72] = 2;
+  check_parity(block, multi_set_facts, live_end, /*disable_cap=*/false);
+
+  // Negative 2: mutating `live_at_end` must invalidate the cache key.
+  const absl::btree_set<int> alt_live_end = {2, 72};
+  check_parity(block, facts, alt_live_end, /*disable_cap=*/false);
+
+  // Negative 3: toggling `disable_pending_flush_cap` on a >32-store block must
+  // distinguish the cache key (`sched.c:1740-1748` flush cap vs uncapped).
+  std::vector<Insn> big_mem_block;
+  for (int i = 0; i < 36; ++i) {
+    big_mem_block.push_back(
+        make_insn(absl::StrFormat(
+                      "(set (mem:SI (plus:SI (reg:SI 4 a0) (const_int %d))) (reg:SI 5 a1))", i * 4),
+                  i + 1));
+  }
+  big_mem_block.push_back(
+      make_insn("(set (reg:SI 72) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 0))))", 37));
+  big_mem_block.push_back(make_insn("(set (reg/i:SI 2 v0) (reg:SI 72))", 38));
+  big_mem_block.push_back(make_insn("(use (reg/i:SI 2 v0))", 39));
+  check_parity(big_mem_block, facts, live_end, /*disable_cap=*/false);
+  check_parity(big_mem_block, facts, live_end, /*disable_cap=*/true);
+
+  // Negative 4: mutating an instruction operand in-place must miss the cache.
+  std::vector<Insn> mutated_block = block;
+  mutated_block[0] = make_insn("(set (reg:SI 72) (mem:SI (reg:SI 4 a0)))", 1);
+  check_parity(mutated_block, facts, live_end, /*disable_cap=*/false);
+
+  // Negative 5: mutating `facts.max_reg_num` (which shifts tail priority
+  // `kTailPriority - max_reg_num` and sizes `DepAnalyzer`/`ListScheduler`
+  // register bitsets) must miss the warm cache and match fresh uncached replay.
+  RegFacts clipped_max_reg_facts = facts;
+  clipped_max_reg_facts.max_reg_num = 73;  // Excludes pseudo 73..74 from bitsets.
+  check_parity(block, clipped_max_reg_facts, live_end, /*disable_cap=*/false);
+  RegFacts larger_max_reg_facts = facts;
+  larger_max_reg_facts.max_reg_num = 200;
+  check_parity(block, larger_max_reg_facts, live_end, /*disable_cap=*/false);
+}
+
+TEST(SchedModelTest, DepAnalyzerStampedLinksAndCallFlushMatchSemantics) {
+  const CompilationProfile mips1_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MachineModel mm = MachineModel::FromProfile(mips1_o2);
+
+  auto make_insn = [](const std::string& raw, int luid,
+                      Insn::Kind kind = Insn::Kind::kInsn) -> Insn {
+    auto pn = ParsePatternAndNotes(raw);
+    EXPECT_TRUE(pn.ok()) << raw;
+    return Insn{.pn = std::move(*pn), .luid = luid, .kind = kind};
+  };
+
+  auto has_link = [](const DepGraph& g, int from, int to, DepKind kind) {
+    for (const Link& l : g.log_links[static_cast<size_t>(from)]) {
+      if (l.target == to && l.kind == kind) return true;
+    }
+    return false;
+  };
+  auto count_links_to = [](const DepGraph& g, int from, int to) {
+    int n = 0;
+    for (const Link& l : g.log_links[static_cast<size_t>(from)]) {
+      if (l.target == to) ++n;
+    }
+    return n;
+  };
+
+  // Positive: block with a mid-block `kCall`, a pre-call non-call-crossing
+  // pseudo (`72` -> `sched_before_next_call`), a call-crossing pseudo (`73`),
+  // and a post-call partial-write (`subreg`) whose `REG_DEP_ANTI` link upgrades
+  // in-place to `REG_DEP_TRUE` without duplicate entries.
+  RegFacts facts;
+  facts.max_reg_num = 76;
+  facts.reg_n_sets[72] = 1;
+  facts.reg_n_sets[73] = 2;
+  facts.reg_n_calls_crossed[72] = 0;
+  facts.reg_n_calls_crossed[73] = 1;
+
+  std::vector<Insn> with_call = {
+      make_insn("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))", 1),
+      make_insn("(set (reg:DI 73) (mem:DI (reg:SI 5 a1)))", 2),
+      make_insn("(set (reg:SI 4 a0) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))", 3),
+      make_insn("(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 0)) "
+                "(clobber (reg:SI 31 ra)) ])",
+                4, Insn::Kind::kCall),
+      make_insn("(set (subreg:SI (reg:DI 73) 0) (plus:SI (subreg:SI (reg:DI 73) 0) (const_int 3)))",
+                5),
+      make_insn("(set (mem:DI (reg:SI 6 a2)) (reg:DI 73)) (expr_list:REG_DEAD (reg:DI 73) (nil))",
+                6),
+  };
+  const DepGraph g_call = Analyze(with_call, facts, mm, Phase::kSched1);
+  // Pre-call insn 2 (`REG_DEAD r72`, `reg_n_calls_crossed[72] == 0`) must be
+  // flushed onto `kCall` (insn 3) via `sched_before_next_call` with no duplicates.
+  EXPECT_TRUE(has_link(g_call, /*from=*/3, /*to=*/2, DepKind::kAnti));
+  EXPECT_EQ(count_links_to(g_call, /*from=*/3, /*to=*/2), 1);
+  // Post-call RMW partial write (insn 4) depends on insn 1 with `kTrue` (upgraded
+  // in-place, never duplicated as both `kAnti` and `kTrue`).
+  EXPECT_TRUE(has_link(g_call, /*from=*/4, /*to=*/1, DepKind::kTrue));
+  EXPECT_EQ(count_links_to(g_call, /*from=*/4, /*to=*/1), 1);
+  // Insn 5 (store reading r73) depends on insn 4 with `kTrue`.
+  EXPECT_TRUE(has_link(g_call, /*from=*/5, /*to=*/4, DepKind::kTrue));
+
+  // Negative: removing the `kCall` (`last_call_idx_ == -1`) omits the call
+  // barrier while preserving the exact non-call `r73` RMW true-dep chain.
+  std::vector<Insn> no_call = {with_call[0], with_call[1], with_call[2], with_call[4],
+                               with_call[5]};
+  for (size_t i = 0; i < no_call.size(); ++i) no_call[i].luid = static_cast<int>(i + 1);
+  const DepGraph g_nocall = Analyze(no_call, facts, mm, Phase::kSched1);
+  EXPECT_TRUE(has_link(g_nocall, /*from=*/3, /*to=*/1, DepKind::kTrue));
+  EXPECT_EQ(count_links_to(g_nocall, /*from=*/3, /*to=*/1), 1);
+  EXPECT_TRUE(has_link(g_nocall, /*from=*/4, /*to=*/3, DepKind::kTrue));
+  EXPECT_EQ(count_links_to(g_nocall, /*from=*/2, /*to=*/0), 1);
+}
+
+TEST(SchedModelTest, MovstrsiInternal3SplitKindTypeAndConstLibcallNonFlush) {
+  // 1. `config/mips/mips.md:3587-3601, 3662-3676`: `movstrsi_internal` has
+  //    `(use (const_int align))` at child 6 and split-kind `(use (const_int 0))`
+  //    at child 7 (`type = multi`), whereas `movstrsi_internal3` has split-kind
+  //    `(use (const_int 2))` as its final child (`type = store`).
+  const CompilationProfile r4000_o2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(r4000_o2);
+
+  const RtlPatternAndNotes movstrsi_align2_kind0 = MustParsePn(
+      "(parallel[ "
+      "(set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+      "(clobber (reg:SI 8 t0)) (clobber (reg:SI 9 t1)) "
+      "(clobber (reg:SI 10 t2)) (clobber (reg:SI 11 t3)) "
+      "(use (const_int 16)) (use (const_int 2)) (use (const_int 0)) ] )");
+  EXPECT_EQ(mm.TypeOf(movstrsi_align2_kind0, Phase::kSched2), InsnType::kMulti);
+
+  const RtlPatternAndNotes movstrsi_kind2 = MustParsePn(
+      "(parallel[ "
+      "(set (mem:BLK (reg:SI 4 a0)) (mem:BLK (reg:SI 5 a1))) "
+      "(clobber (reg:SI 8 t0)) (clobber (reg:SI 9 t1)) "
+      "(clobber (reg:SI 10 t2)) (clobber (reg:SI 11 t3)) "
+      "(use (const_int 16)) (use (const_int 4)) (use (const_int 2)) ] )");
+  EXPECT_EQ(mm.TypeOf(movstrsi_kind2, Phase::kSched2), InsnType::kStore);
+
+  // 2. `calls.c:436-437, 2225-2236, 2492-2497`, `optabs.c:2614-2617`, and
+  //    `sched.c:2251-2257`: a `CALL_INSN` inside a `REG_LIBCALL`..`REG_RETVAL`
+  //    libcall sequence is `CONST_CALL_P` even when the call insn itself does
+  //    not carry `/u`, so `sched_analyze` must NOT flush pending memory reads
+  //    onto the call (positive). Outside `REG_LIBCALL`..`REG_RETVAL`, the same
+  //    call is non-const and flushes pending memory reads (negative).
+  auto build_block = [](bool wrap_in_libcall) {
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (reg:SI 17 s1)))");
+    blk.AddPatternOnly(wrap_in_libcall
+                           ? "(set (reg:SI 4 a0) (reg:SI 18 s2)) (insn_list:REG_LIBCALL (nil))"
+                           : "(set (reg:SI 4 a0) (reg:SI 18 s2))");
+    blk.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"__moddi3\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    blk.AddPatternOnly(wrap_in_libcall
+                           ? "(set (reg:SI 19 s3) (reg:SI 2 v0)) (insn_list:REG_RETVAL (nil))"
+                           : "(set (reg:SI 19 s3) (reg:SI 2 v0))");
+    blk.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 19 s3)))");
+    blk.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    blk.SyncRtlInsnsFromInstructions();
+    return blk;
+  };
+
+  RegFacts facts;
+  facts.max_reg_num = 72;
+
+  const ParsedSchedRegion const_libcall_reg = ParseBlockForSchedModel(
+      build_block(/*wrap_in_libcall=*/true), /*block_idx=*/0, Phase::kSched2);
+  ASSERT_TRUE(const_libcall_reg.valid);
+  ASSERT_EQ(const_libcall_reg.sched_block.size(), 6u);
+  EXPECT_TRUE(const_libcall_reg.sched_block[2].is_const_call);
+  const DepGraph g_const = Analyze(const_libcall_reg.sched_block, facts, mm, Phase::kSched2);
+  EXPECT_EQ(FindDepLink(g_const, /*insn_idx=*/2, /*target_idx=*/0), nullptr);
+
+  const ParsedSchedRegion non_const_reg = ParseBlockForSchedModel(
+      build_block(/*wrap_in_libcall=*/false), /*block_idx=*/0, Phase::kSched2);
+  ASSERT_TRUE(non_const_reg.valid);
+  ASSERT_EQ(non_const_reg.sched_block.size(), 6u);
+  EXPECT_FALSE(non_const_reg.sched_block[2].is_const_call);
+  const DepGraph g_non_const = Analyze(non_const_reg.sched_block, facts, mm, Phase::kSched2);
+  EXPECT_NE(FindDepLink(g_non_const, /*insn_idx=*/2, /*target_idx=*/0), nullptr);
+}
+
+TEST(SchedModelTest, AlignInvisibleNoConflictClobbersRespectsEntryParamCopyPrefix) {
+  // Mirrors `sched.c:3191-3215` + `optabs.c:2487-2523`: in entry block 0,
+  // leading O32 parameter-copy instructions (`$s0 = $a0`, `$s1 = $a1`) are
+  // pinned ahead of all body insns (`is_entry_block = true`), so
+  // `AlignInvisibleNoConflictClobbersForSched2` must keep an invisible
+  // `(clobber (reg:DI 10 t2)) (REG_LIBCALL)` AFTER the parameter-copy prefix
+  // (positive), whereas with `is_entry_block = false` those moves are ordinary
+  // body insns and the clobber can slide earlier if needed (negative/contrast).
+  const CompilationProfile prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const MachineModel mm = MachineModel::FromProfile(prof);
+  RegFacts facts;
+  facts.max_reg_num = 72;
+
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.AddPatternOnly("(set (reg:SI 29 sp) (minus:SI (reg:SI 29 sp) (const_int 32)))");
+  b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 17 s1))");
+  b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 16 s0))");
+  b0.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 4 a0))");
+  b0.AddPatternOnly("(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))");
+  b0.AddPatternOnly("(set (reg:SI 2 v0) (mem/u:SI (reg:SI 6 a2)))");
+  b0.AddPatternOnly(
+      "(set (subreg:SI (reg:DI 10 t2) 1) (reg:SI 2 v0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+  b0.AddPatternOnly(
+      "(set (subreg:SI (reg:DI 10 t2) 0) (const_int 0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+  b0.AddPatternOnly("(set (reg:DI 10 t2) (plus:DI (reg:DI 10 t2) (reg:DI 16 s0)))");
+  b0.AddPatternOnly(
+      "(set (reg/i:DI 2 v0) (reg:DI 10 t2)) "
+      "(expr_list:REG_DEAD (reg:DI 10 t2) (nil))");
+  b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+
+  const ParsedSchedRegion pre_reg = ParseBlockForSchedModel(b0, 0, Phase::kSched2);
+  ASSERT_TRUE(pre_reg.valid);
+  const DepGraph g_pre = Analyze(pre_reg.sched_block, facts, mm, Phase::kSched2);
+  const ScheduleResult s_pre =
+      Schedule(pre_reg.sched_block, g_pre, facts, mm, Phase::kSched2, /*live_at_end=*/{2, 3});
+  ASSERT_EQ(s_pre.order.size(), pre_reg.sched_block.size());
+
+  std::vector<Insn> ach;
+  int clob_ach_pos = -1;
+  for (size_t i = 0; i < s_pre.order.size(); ++i) {
+    Insn copy = pre_reg.sched_block[static_cast<size_t>(s_pre.order[i])];
+    copy.luid = static_cast<int>(i);
+    if (copy.pn.pattern.op == RtlOp::kClobber) clob_ach_pos = static_cast<int>(i);
+    ach.push_back(std::move(copy));
+  }
+  ASSERT_GE(clob_ach_pos, 0);
+  ASSERT_TRUE(IsAchievable(ach, facts, mm, Phase::kSched2, {2, 3}));
+
+  // Displace the invisible clobber BEFORE `s0 = a0` (at slot 0, right after
+  // `sp -= 32`) AND also test displacing it after `lw`: verify that
+  // `AlignInvisibleNoConflictClobbersForSched2` with `is_entry_block = true`
+  // never places the invisible clobber ahead of entry param copy `s0 = a0`,
+  // whereas with `is_entry_block = false` it treats `s0 = a0` as a normal move.
+  std::vector<Insn> displaced;
+  const Insn clob_insn = ach[static_cast<size_t>(clob_ach_pos)];
+  int displaced_clob = -1;
+  for (int i = 0; i < static_cast<int>(ach.size()); ++i) {
+    if (i == clob_ach_pos) continue;
+    if (displaced_clob < 0 && ach[static_cast<size_t>(i)].pn.pattern.IsSet() &&
+        ach[static_cast<size_t>(i)].pn.pattern.SetDest().op == RtlOp::kSubreg) {
+      displaced_clob = static_cast<int>(displaced.size());
+      displaced.push_back(clob_insn);
+    }
+    displaced.push_back(ach[static_cast<size_t>(i)]);
+  }
+  ASSERT_GE(displaced_clob, 0);
+  for (size_t i = 0; i < displaced.size(); ++i) displaced[i].luid = static_cast<int>(i);
+
+  std::vector<uint8_t> mask(displaced.size(), 0);
+  mask[static_cast<size_t>(displaced_clob)] = 1;
+
+  // When `displaced` is unachievable, verify `is_entry_block = true` places
+  // the clobber AFTER `s0 = a0` and restores `kSched2` achievability; when
+  // already achievable, verify `AlignInvisibleNoConflictClobbersForSched2`
+  // returns `std::nullopt` for both modes without corrupting the schedule.
+  if (!IsAchievable(displaced, facts, mm, Phase::kSched2, {2, 3})) {
+    const std::optional<std::vector<int>> entry_perm =
+        detail::AlignInvisibleNoConflictClobbersForSched2(displaced, mask, facts, mm, {2, 3},
+                                                          /*is_entry_block=*/true);
+    ASSERT_TRUE(entry_perm.has_value());
+    std::vector<Insn> entry_aligned;
+    int entry_clob_pos = -1;
+    int param_copy_pos = -1;
+    for (size_t pos = 0; pos < entry_perm->size(); ++pos) {
+      Insn copy = displaced[static_cast<size_t>((*entry_perm)[pos])];
+      copy.luid = static_cast<int>(pos);
+      if (copy.pn.pattern.op == RtlOp::kClobber) {
+        entry_clob_pos = static_cast<int>(pos);
+      } else if (copy.pn.pattern.IsSet() && copy.pn.pattern.SetDest().IsHardReg() &&
+                 copy.pn.pattern.SetSrc().IsHardReg() && copy.pn.pattern.SetSrc().RegNo() == 4) {
+        param_copy_pos = static_cast<int>(pos);
+      }
+      entry_aligned.push_back(std::move(copy));
+    }
+    EXPECT_GT(entry_clob_pos, param_copy_pos);
+    EXPECT_TRUE(IsAchievable(entry_aligned, facts, mm, Phase::kSched2, {2, 3}));
+  } else {
+    EXPECT_FALSE(detail::AlignInvisibleNoConflictClobbersForSched2(displaced, mask, facts, mm,
+                                                                   {2, 3}, /*is_entry_block=*/true)
+                     .has_value());
+  }
+
+  // Construct an authentic `kSched2`-scheduled entry block where `s0 = a0`
+  // (`luid 0`), `s1 = a1` (`luid 1`), and `(clobber (reg:DI 10 t2))` (`luid 2`)
+  // all tie at priority 3 (`sched.c:3191-3215` pins `s0 = a0; s1 = a1` ahead of
+  // `clobber`). After displacing `clobber` later (making `IsAchievable == false`),
+  // `is_entry_block = true` defers the entry param copies in reverse order so
+  // `clobber` lands strictly AFTER `s0 = a0; s1 = a1` (`clob_pos > last_param`),
+  // whereas `is_entry_block = false` slides `clobber` ahead of `s0 = a0; s1 = a1`
+  // (`non_entry_clob_pos < non_entry_last_param`).
+  {
+    RtlBasicBlock pre_eb;
+    pre_eb.id = 0;
+    pre_eb.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 4 a0))");
+    pre_eb.AddPatternOnly("(set (reg:SI 17 s1) (reg:SI 5 a1))");
+    pre_eb.AddPatternOnly("(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))");
+    pre_eb.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (const_int 1)))");
+    pre_eb.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 17 s1) (const_int 2)))");
+    pre_eb.AddPatternOnly("(set (reg:SI 8 t0) (xor:SI (reg:SI 8 t0) (const_int 3)))");
+    pre_eb.AddPatternOnly("(set (reg:SI 9 t1) (xor:SI (reg:SI 9 t1) (const_int 5)))");
+    pre_eb.AddPatternOnly("(set (reg:SI 2 v0) (mem/u:SI (reg:SI 7 a3)))");
+    pre_eb.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 10 t2) 1) (reg:SI 2 v0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+    pre_eb.AddPatternOnly("(set (mem:SI (reg:SI 6 a2)) (reg:SI 8 t0))");
+    pre_eb.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) (reg:SI 9 t1))");
+    pre_eb.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 10 t2) 0) (const_int 0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+    pre_eb.AddPatternOnly("(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 12 t4)))");
+    pre_eb.AddPatternOnly(
+        "(set (reg/i:DI 2 v0) (reg:DI 10 t2)) (expr_list:REG_DEAD (reg:DI 10 t2) (nil))");
+    pre_eb.AddPatternOnly("(use (reg/i:DI 2 v0))");
+
+    const ParsedSchedRegion ereg = ParseBlockForSchedModel(pre_eb, 0, Phase::kSched2);
+    ASSERT_TRUE(ereg.valid);
+    const DepGraph eg = Analyze(ereg.sched_block, facts, mm, Phase::kSched2);
+    const ScheduleResult es =
+        Schedule(ereg.sched_block, eg, facts, mm, Phase::kSched2, /*live_at_end=*/{2, 3});
+    ASSERT_EQ(es.order.size(), ereg.sched_block.size());
+
+    std::vector<Insn> each;
+    int eclob_pos = -1;
+    for (size_t i = 0; i < es.order.size(); ++i) {
+      Insn copy = ereg.sched_block[static_cast<size_t>(es.order[i])];
+      copy.luid = static_cast<int>(i);
+      if (copy.pn.pattern.op == RtlOp::kClobber) eclob_pos = static_cast<int>(i);
+      each.push_back(std::move(copy));
+    }
+    ASSERT_GE(eclob_pos, 0);
+    ASSERT_TRUE(IsAchievable(each, facts, mm, Phase::kSched2, {2, 3}));
+
+    // Displace `clobber` immediately before `(subreg:SI (reg:DI 10 t2) 1)`.
+    std::vector<Insn> edisp;
+    const Insn eclob_insn = each[static_cast<size_t>(eclob_pos)];
+    int edisp_clob = -1;
+    for (int i = 0; i < static_cast<int>(each.size()); ++i) {
+      if (i == eclob_pos) continue;
+      if (edisp_clob < 0 && each[static_cast<size_t>(i)].pn.pattern.IsSet() &&
+          each[static_cast<size_t>(i)].pn.pattern.SetDest().op == RtlOp::kSubreg) {
+        edisp_clob = static_cast<int>(edisp.size());
+        edisp.push_back(eclob_insn);
+      }
+      edisp.push_back(each[static_cast<size_t>(i)]);
+    }
+    ASSERT_GE(edisp_clob, 0);
+    for (size_t i = 0; i < edisp.size(); ++i) edisp[i].luid = static_cast<int>(i);
+    ASSERT_FALSE(IsAchievable(edisp, facts, mm, Phase::kSched2, {2, 3}));
+
+    std::vector<uint8_t> emask(edisp.size(), 0);
+    emask[static_cast<size_t>(edisp_clob)] = 1;
+    auto find_positions = [&](const std::vector<int>& perm) {
+      int cpos = -1;
+      int lparam = -1;
+      for (int pos = 0; pos < static_cast<int>(perm.size()); ++pos) {
+        const Insn& in = edisp[static_cast<size_t>(perm[static_cast<size_t>(pos)])];
+        if (in.pn.pattern.op == RtlOp::kClobber) {
+          cpos = pos;
+        } else if (in.pn.pattern.IsSet() && in.pn.pattern.SetDest().IsHardReg() &&
+                   in.pn.pattern.SetSrc().IsHardReg() &&
+                   (in.pn.pattern.SetSrc().RegNo() == 4 || in.pn.pattern.SetSrc().RegNo() == 5)) {
+          lparam = pos;
+        }
+      }
+      return std::make_pair(cpos, lparam);
+    };
+
+    const std::optional<std::vector<int>> non_entry_perm =
+        detail::AlignInvisibleNoConflictClobbersForSched2(edisp, emask, facts, mm, {2, 3},
+                                                          /*is_entry_block=*/false);
+    ASSERT_TRUE(non_entry_perm.has_value());
+    const auto [ne_clob_pos, ne_last_param] = find_positions(*non_entry_perm);
+    EXPECT_LT(ne_clob_pos, ne_last_param);
+
+    const std::optional<std::vector<int>> eperm =
+        detail::AlignInvisibleNoConflictClobbersForSched2(edisp, emask, facts, mm, {2, 3},
+                                                          /*is_entry_block=*/true);
+    ASSERT_TRUE(eperm.has_value());
+    const auto [e_clob_pos, e_last_param] = find_positions(*eperm);
+    EXPECT_GT(e_clob_pos, e_last_param);
+  }
+}
+
+TEST(SchedModelTest, UpdateConstCallAndLibcallStackDistinguishesNoConflictAndLibcall) {
+  // Mirrors `optabs.c:2485-2526` (`emit_no_conflict_block`), `optabs.c:2554-2618`
+  // (`emit_libcall_block`), `calls.c:436-437, 2225-2236`, and `sched.c:2251-2257, 4803-4821`:
+  // an unpaired `(clobber ...)` or `REG_NO_CONFLICT` `REG_LIBCALL` (whose closing
+  // self-move `REG_RETVAL` was deleted by `sched2`) must NEVER leak `is_const_call`
+  // onto a later unrelated non-`/u` `CALL_INSN`, while a genuine `emit_libcall_block`
+  // still marks its contained call `is_const_call = true` and closes cleanly on `REG_RETVAL`.
+  auto make_insn = [](const std::string& rtl, Insn::Kind kind, int luid) {
+    Insn insn;
+    auto parsed = ParsePatternAndNotes(rtl);
+    EXPECT_TRUE(parsed.ok()) << rtl;
+    insn.pn = std::move(*parsed);
+    insn.kind = kind;
+    insn.luid = luid;
+    return insn;
+  };
+
+  // Positive: unpaired `(clobber (reg:DI 4 a0)) (REG_LIBCALL)` leaves later
+  // `__fixdfdi` call non-const (`is_const_call == false`), preserving the
+  // `kSched2` memory dependence barrier against a preceding global store.
+  {
+    std::vector<LibcallScopeEntry> stack;
+    Insn clob =
+        make_insn("(clobber (reg:DI 4 a0)) (insn_list:REG_LIBCALL (nil))", Insn::Kind::kInsn, 0);
+    Insn store = make_insn("(set (mem/s:DI (symbol_ref:SI (\"g_clock\"))) (reg:DI 16 s0))",
+                           Insn::Kind::kInsn, 1);
+    Insn call = make_insn(
+        "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__fixdfdi\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )",
+        Insn::Kind::kCall, 2);
+    UpdateConstCallAndLibcallStack(&clob, &stack);
+    UpdateConstCallAndLibcallStack(&store, &stack);
+    UpdateConstCallAndLibcallStack(&call, &stack);
+    EXPECT_FALSE(call.is_const_call);
+
+    const CompilationProfile o2_prof{2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}, {}};
+    const MachineModel mm = MachineModel::FromProfile(o2_prof);
+    const RegFacts facts;
+    const std::vector<Insn> blk = {clob, store, call};
+    const DepGraph g = Analyze(blk, facts, mm, Phase::kSched2);
+    const bool has_store_to_call_dep = std::any_of(g.log_links[2].begin(), g.log_links[2].end(),
+                                                   [](const Link& l) { return l.target == 1; });
+    EXPECT_TRUE(has_store_to_call_dep);
+  }
+
+  // Positive 2: `REG_NO_CONFLICT`-tagged `REG_LIBCALL` (without leading
+  // `clobber`) also does not mark a subsequent non-`/u` call as const.
+  {
+    std::vector<LibcallScopeEntry> stack;
+    Insn nc = make_insn(
+        "(set (subreg:SI (reg:DI 4 a0) 0) (const_int 0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 16 s0) (insn_list:REG_LIBCALL (nil)))",
+        Insn::Kind::kInsn, 0);
+    Insn call = make_insn(
+        "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__fixdfdi\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )",
+        Insn::Kind::kCall, 1);
+    UpdateConstCallAndLibcallStack(&nc, &stack);
+    UpdateConstCallAndLibcallStack(&call, &stack);
+    EXPECT_FALSE(call.is_const_call);
+  }
+
+  // Negative/contrast: genuine `emit_libcall_block` nested after an unpaired
+  // `no_conflict` `(clobber ...)` marks its inner call `is_const_call = true`,
+  // pops cleanly on EITHER a normal `(set $s0 $v0)` OR a post-reload self-move
+  // `(set $v0 $v0)` `REG_RETVAL` (since `saw_call == true` on the libcall scope
+  // entry), and leaves a following non-`/u` call non-const (`is_const_call == false`).
+  for (const bool self_move_retval : {false, true}) {
+    std::vector<LibcallScopeEntry> stack;
+    Insn nc_clob =
+        make_insn("(clobber (reg:DI 4 a0)) (insn_list:REG_LIBCALL (nil))", Insn::Kind::kInsn, 0);
+    Insn lc_arg = make_insn("(set (reg:DF 44 $f12) (reg:DF 52 $f20)) (insn_list:REG_LIBCALL (nil))",
+                            Insn::Kind::kInsn, 1);
+    Insn lc_call = make_insn(
+        "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__fixdfdi\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )",
+        Insn::Kind::kCall, 2);
+    Insn lc_ret = make_insn(self_move_retval
+                                ? "(set (reg:DI 2 v0) (reg:DI 2 v0)) (insn_list:REG_RETVAL (nil))"
+                                : "(set (reg:DI 16 s0) (reg:DI 2 v0)) (insn_list:REG_RETVAL (nil))",
+                            Insn::Kind::kInsn, 3);
+    Insn later_call = make_insn(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"ExtFunc\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )",
+        Insn::Kind::kCall, 4);
+    UpdateConstCallAndLibcallStack(&nc_clob, &stack);
+    UpdateConstCallAndLibcallStack(&lc_arg, &stack);
+    UpdateConstCallAndLibcallStack(&lc_call, &stack);
+    UpdateConstCallAndLibcallStack(&lc_ret, &stack);
+    UpdateConstCallAndLibcallStack(&later_call, &stack);
+    EXPECT_TRUE(lc_call.is_const_call) << "self_move_retval=" << self_move_retval;
+    EXPECT_FALSE(later_call.is_const_call) << "self_move_retval=" << self_move_retval;
+  }
+}
+
+TEST(SchedModelTest,
+     AlignInvisibleNoConflictClobbersIgnoresEntryParamCopyAntiDepPositiveAndNegative) {
+  // Mirrors `sched.c:2385-2429` (`rank_for_schedule`) + `optabs.c:2485-2526`:
+  // in block 0 (`is_entry_block == true`), an entry parameter copy
+  // `(set (reg:SI 20 s4) (reg:SI 6 a2))` is pinned at block start, so its
+  // `REG_DEP_ANTI` onto `(clobber (reg:DI 6 a2)) (REG_LIBCALL)` must NOT cause
+  // `blocks_vis` to invert sibling clobbers `(clobber $2)` and `(clobber $6)`.
+  // When `is_entry_block == false`, `entry_param_mask` is zero so `blocks_vis`
+  // remains active for the non-entry body insn reading `$6`.
+  const CompilationProfile o2_prof{2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}, {}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  const RegFacts facts;
+
+  // Build an authentic `kSched2`-scheduled entry block matching the priority-3
+  // tie structure (`sched.c:3191-3215`): entry param copy `s4 = a2` (`$20=$6`)
+  // and both sibling `REG_LIBCALL` clobbers `(clobber $t2)` and `(clobber $a2)`
+  // (where `(clobber $a2)` has a `REG_DEP_ANTI` on `s4 = a2`) all tie at the
+  // same `kSched2` priority. Displace both clobbers right before the first
+  // `subreg` write.
+  RtlBasicBlock pre_eb;
+  pre_eb.id = 0;
+  pre_eb.AddPatternOnly("(set (reg:SI 20 s4) (reg:SI 6 a2))");
+  pre_eb.AddPatternOnly("(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))");
+  pre_eb.AddPatternOnly("(clobber (reg:DI 6 a2)) (insn_list:REG_LIBCALL (nil))");
+  pre_eb.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 20 s4) (const_int 1)))");
+  pre_eb.AddPatternOnly("(set (reg:SI 8 t0) (xor:SI (reg:SI 8 t0) (const_int 3)))");
+  pre_eb.AddPatternOnly("(set (reg:SI 2 v0) (mem/u:SI (reg:SI 4 a0)))");
+  pre_eb.AddPatternOnly("(set (reg:SI 3 v1) (mem/u:SI (reg:SI 5 a1)))");
+  pre_eb.AddPatternOnly(
+      "(set (subreg:SI (reg:DI 10 t2) 1) (reg:SI 2 v0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+  pre_eb.AddPatternOnly(
+      "(set (subreg:SI (reg:DI 6 a2) 1) (reg:SI 3 v1)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 3 v1) (nil))");
+  pre_eb.AddPatternOnly("(set (mem:SI (reg:SI 16 s0)) (reg:SI 8 t0))");
+  pre_eb.AddPatternOnly(
+      "(set (subreg:SI (reg:DI 10 t2) 0) (const_int 0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 2 v0) (nil))");
+  pre_eb.AddPatternOnly(
+      "(set (subreg:SI (reg:DI 6 a2) 0) (const_int 0)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 3 v1) (nil))");
+  pre_eb.AddPatternOnly("(set (reg:DI 10 t2) (xor:DI (reg:DI 10 t2) (reg:DI 6 a2)))");
+  pre_eb.AddPatternOnly(
+      "(set (reg/i:DI 2 v0) (reg:DI 10 t2)) (expr_list:REG_DEAD (reg:DI 10 t2) (nil))");
+  pre_eb.AddPatternOnly("(use (reg/i:DI 2 v0))");
+
+  const ParsedSchedRegion reg = ParseBlockForSchedModel(pre_eb, 0, Phase::kSched2);
+  ASSERT_TRUE(reg.valid);
+  const DepGraph g = Analyze(reg.sched_block, facts, mm, Phase::kSched2);
+  const ScheduleResult s =
+      Schedule(reg.sched_block, g, facts, mm, Phase::kSched2, /*live_at_end=*/{2, 3, 20});
+  ASSERT_EQ(s.order.size(), reg.sched_block.size());
+
+  std::vector<Insn> ach;
+  int orig_t2 = -1;
+  int orig_a2 = -1;
+  for (size_t i = 0; i < s.order.size(); ++i) {
+    Insn copy = reg.sched_block[static_cast<size_t>(s.order[i])];
+    copy.luid = static_cast<int>(i);
+    if (copy.pn.pattern.op == RtlOp::kClobber) {
+      if (copy.pn.pattern.children[0].RegNo() == 10) orig_t2 = static_cast<int>(i);
+      if (copy.pn.pattern.children[0].RegNo() == 6) orig_a2 = static_cast<int>(i);
+    }
+    ach.push_back(std::move(copy));
+  }
+  ASSERT_GE(orig_t2, 0);
+  ASSERT_GE(orig_a2, 0);
+  ASSERT_TRUE(IsAchievable(ach, facts, mm, Phase::kSched2, {2, 3, 20}));
+
+  // Displace both clobbers right before the first `(subreg ...)` write.
+  std::vector<Insn> disp;
+  std::vector<uint8_t> invis_mask;
+  const Insn clob_t2 = ach[static_cast<size_t>(orig_t2)];
+  const Insn clob_a2 = ach[static_cast<size_t>(orig_a2)];
+  bool inserted = false;
+  for (int i = 0; i < static_cast<int>(ach.size()); ++i) {
+    if (i == orig_t2 || i == orig_a2) continue;
+    const RtlExpr& pat = ach[static_cast<size_t>(i)].pn.pattern;
+    if (!inserted && pat.IsSet() && pat.SetDest().op == RtlOp::kSubreg) {
+      disp.push_back(clob_t2);
+      invis_mask.push_back(1);
+      disp.push_back(clob_a2);
+      invis_mask.push_back(1);
+      inserted = true;
+    }
+    disp.push_back(ach[static_cast<size_t>(i)]);
+    invis_mask.push_back(0);
+  }
+  ASSERT_TRUE(inserted);
+  for (size_t i = 0; i < disp.size(); ++i) disp[i].luid = static_cast<int>(i);
+
+  auto find_positions = [&](const std::vector<int>& perm) {
+    int p_copy = -1;
+    int p_t2 = -1;
+    int p_a2 = -1;
+    for (int i = 0; i < static_cast<int>(perm.size()); ++i) {
+      const Insn& in = disp[static_cast<size_t>(perm[static_cast<size_t>(i)])];
+      if (in.pn.pattern.op == RtlOp::kClobber) {
+        if (in.pn.pattern.children[0].RegNo() == 10) p_t2 = i;
+        if (in.pn.pattern.children[0].RegNo() == 6) p_a2 = i;
+      } else if (in.pn.pattern.IsSet() && in.pn.pattern.SetDest().IsHardReg() &&
+                 in.pn.pattern.SetDest().RegNo() == 20) {
+        p_copy = i;
+      }
+    }
+    return std::tuple<int, int, int>(p_copy, p_t2, p_a2);
+  };
+
+  // Positive (`is_entry_block = true`): entry param copy `(set $s4 $a2)` does
+  // NOT trigger `blocks_vis`, so `(clobber $t2)` stays before `(clobber $a2)`
+  // and both sit after `(set $s4 $a2)`.
+  {
+    const std::optional<std::vector<int>> perm =
+        detail::AlignInvisibleNoConflictClobbersForSched2(disp, invis_mask, facts, mm, {2, 3, 20},
+                                                          /*is_entry_block=*/true);
+    ASSERT_TRUE(perm.has_value());
+    const auto [p_copy, p_t2, p_a2] = find_positions(*perm);
+    EXPECT_LT(p_copy, p_t2);
+    EXPECT_LT(p_t2, p_a2);
+  }
+
+  // Negative/contrast (`is_entry_block = false`): `(set $s4 $a2)` is NOT an
+  // entry param copy (`entry_param_mask == 0`), so `blocks_vis` keeps
+  // `(clobber $a2)` after `(set $s4 $a2)` while sliding `(clobber $t2)` ahead
+  // of `(set $s4 $a2)`.
+  {
+    const std::optional<std::vector<int>> perm =
+        detail::AlignInvisibleNoConflictClobbersForSched2(disp, invis_mask, facts, mm, {2, 3, 20},
+                                                          /*is_entry_block=*/false);
+    ASSERT_TRUE(perm.has_value());
+    const auto [p_copy, p_t2, p_a2] = find_positions(*perm);
+    EXPECT_LT(p_t2, p_copy);
+    EXPECT_GT(p_a2, p_copy);
+  }
+
+  // Negative/positive for `PARALLEL` `CLOBBER` tracking in
+  // `ComputeEntryParamCopyMaskForSched2`: a leading `PARALLEL` that clobbers
+  // `$6` (`$a2`) marks `$6` in `written`, disqualifying `(set $s4 $a2)` from
+  // being an entry param copy (so `p_t2 < p_copy < p_a2` even with
+  // `is_entry_block = true`), whereas clobbering unrelated `$7` (`$a3`) leaves
+  // `(set $s4 $a2)` in `entry_param_mask` (`p_copy < p_t2 < p_a2`).
+  for (bool clobber_a2 : {true, false}) {
+    RtlBasicBlock pb;
+    pb.id = 0;
+    pb.AddPatternOnly(clobber_a2 ? "(parallel[ (set (reg:SI 19 s3) (reg:SI 5 a1)) "
+                                   "(clobber (reg:SI 6 a2)) ] )"
+                                 : "(parallel[ (set (reg:SI 19 s3) (reg:SI 5 a1)) "
+                                   "(clobber (reg:SI 7 a3)) ] )");
+    for (const std::string& insn_str : pre_eb.instructions) {
+      pb.AddPatternOnly(insn_str);
+    }
+    const ParsedSchedRegion p_reg = ParseBlockForSchedModel(pb, 0, Phase::kSched2);
+    ASSERT_TRUE(p_reg.valid);
+    const DepGraph p_g = Analyze(p_reg.sched_block, facts, mm, Phase::kSched2);
+    const ScheduleResult p_s =
+        Schedule(p_reg.sched_block, p_g, facts, mm, Phase::kSched2, {2, 3, 19, 20});
+    ASSERT_EQ(p_s.order.size(), p_reg.sched_block.size());
+    std::vector<Insn> p_ach;
+    int p_orig_t2 = -1;
+    int p_orig_a2 = -1;
+    for (size_t i = 0; i < p_s.order.size(); ++i) {
+      Insn copy = p_reg.sched_block[static_cast<size_t>(p_s.order[i])];
+      copy.luid = static_cast<int>(i);
+      if (copy.pn.pattern.op == RtlOp::kClobber) {
+        if (copy.pn.pattern.children[0].RegNo() == 10) p_orig_t2 = static_cast<int>(i);
+        if (copy.pn.pattern.children[0].RegNo() == 6) p_orig_a2 = static_cast<int>(i);
+      }
+      p_ach.push_back(std::move(copy));
+    }
+    ASSERT_GE(p_orig_t2, 0);
+    ASSERT_GE(p_orig_a2, 0);
+    std::vector<Insn> p_disp;
+    std::vector<uint8_t> p_mask;
+    bool p_ins = false;
+    for (int i = 0; i < static_cast<int>(p_ach.size()); ++i) {
+      if (i == p_orig_t2 || i == p_orig_a2) continue;
+      const RtlExpr& pat = p_ach[static_cast<size_t>(i)].pn.pattern;
+      if (!p_ins && pat.IsSet() && pat.SetDest().op == RtlOp::kSubreg) {
+        p_disp.push_back(p_ach[static_cast<size_t>(p_orig_t2)]);
+        p_mask.push_back(1);
+        p_disp.push_back(p_ach[static_cast<size_t>(p_orig_a2)]);
+        p_mask.push_back(1);
+        p_ins = true;
+      }
+      p_disp.push_back(p_ach[static_cast<size_t>(i)]);
+      p_mask.push_back(0);
+    }
+    ASSERT_TRUE(p_ins);
+    for (size_t i = 0; i < p_disp.size(); ++i) p_disp[i].luid = static_cast<int>(i);
+    const std::optional<std::vector<int>> perm = detail::AlignInvisibleNoConflictClobbersForSched2(
+        p_disp, p_mask, facts, mm, {2, 3, 19, 20}, /*is_entry_block=*/true);
+    ASSERT_TRUE(perm.has_value());
+    int pos_copy = -1;
+    int pos_t2 = -1;
+    int pos_a2 = -1;
+    for (int i = 0; i < static_cast<int>(perm->size()); ++i) {
+      const Insn& in = p_disp[static_cast<size_t>((*perm)[static_cast<size_t>(i)])];
+      if (in.pn.pattern.op == RtlOp::kClobber) {
+        if (in.pn.pattern.children[0].RegNo() == 10) pos_t2 = i;
+        if (in.pn.pattern.children[0].RegNo() == 6) pos_a2 = i;
+      } else if (in.pn.pattern.IsSet() && in.pn.pattern.SetDest().IsHardReg() &&
+                 in.pn.pattern.SetDest().RegNo() == 20) {
+        pos_copy = i;
+      }
+    }
+    if (clobber_a2) {
+      EXPECT_LT(pos_t2, pos_copy);
+      EXPECT_GT(pos_a2, pos_copy);
+    } else {
+      EXPECT_LT(pos_copy, pos_t2);
+      EXPECT_LT(pos_t2, pos_a2);
+    }
+  }
+}
+
+TEST(SchedModelTest, CollectSched1GuidanceOrdersHoistsSunkMultiCycleConsumer) {
+  // Mirrors `sched.c:1425-1498, 2578-2608` (`insn_cost` / `schedule_block`):
+  // when a multi-cycle `Phase::kSched1` producer `p = 0` (`lw` with 3-cycle
+  // R4000 `ResultReadyCost`) is pulled downward (`sp > p`) by a higher-priority
+  // load chain `g = 1` while `p`'s true consumer `c_p = 7` sits sunk at the end
+  // of the block, `CollectSched1GuidanceOrders` uses `MachineModel` `prod_ready`
+  // (`link_cost == 3 > 1`) to emit latency-offset hoisted guidance orders
+  // placing `c_p` at `p + link_cost` (`pos == 3`). Replacing `p` with a 1-cycle
+  // ALU producer (`link_cost == 1`) does not emit the `p + 3` latency-offset
+  // hoist, and adding a true dependence from `6 -> 7` prevents hoisting `7`
+  // alone ahead of `6`.
+  const CompilationProfile r4000_prof{.optimize_level = 2,
+                                      .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(r4000_prof);
+
+  auto run_guidance = [&](bool multi_cycle_prod, bool chain_cons_on_prev) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly(multi_cycle_prod
+                          ? "(set (reg:SI 80) (mem:SI (reg:SI 4 a0)))"
+                          : "(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 11)))");
+    b0.AddPatternOnly("(set (reg:SI 81) (mem:SI (reg:SI 5 a1)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 82) (plus:SI (reg:SI 81) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 81) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 83) (plus:SI (reg:SI 82) (const_int 2))) "
+        "(expr_list:REG_DEAD (reg:SI 82) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 84) (plus:SI (reg:SI 83) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 83) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 85) (plus:SI (reg:SI 6 a2) (const_int 4)))");
+    b0.AddPatternOnly("(set (reg:SI 86) (plus:SI (reg:SI 7 a3) (const_int 5)))");
+    b0.AddPatternOnly(chain_cons_on_prev
+                          ? "(set (reg:SI 87) (plus:SI (reg:SI 80) (reg:SI 86))) "
+                            "(expr_list:REG_DEAD (reg:SI 80) (nil))"
+                          : "(set (reg:SI 87) (ashiftrt:SI (reg:SI 80) (const_int 2))) "
+                            "(expr_list:REG_DEAD (reg:SI 80) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    ReconstructRtlLiveness(&cfg, r4000_prof);
+    const RegFacts facts = RegFacts::FromCfg(cfg, r4000_prof, Phase::kSched1);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(cfg.rpo_blocks[0], 0, Phase::kSched1);
+    return detail::CollectSched1GuidanceOrders(reg.sched_block, facts, mm,
+                                               /*live_at_end=*/{84, 85, 86, 87}, /*max_orders=*/16);
+  };
+
+  // Positive: 3-cycle load producer at `p = 0` emits the `lat_pos = 3` hoist
+  // `[0, 1, 2, 7, 3, 4, 5, 6]`.
+  const std::vector<int> expected_lat3_hoist = {0, 1, 2, 7, 3, 4, 5, 6};
+  {
+    const auto orders = run_guidance(/*multi_cycle_prod=*/true, /*chain_cons_on_prev=*/false);
+    EXPECT_NE(std::find(orders.begin(), orders.end(), expected_lat3_hoist), orders.end());
+  }
+
+  // Negative 1: 1-cycle ALU producer (`link_cost == 1`) does not emit `lat_pos = 3`.
+  {
+    const auto orders = run_guidance(/*multi_cycle_prod=*/false, /*chain_cons_on_prev=*/false);
+    EXPECT_EQ(std::find(orders.begin(), orders.end(), expected_lat3_hoist), orders.end());
+  }
+
+  // Negative 2: when `7` depends on `6`, `7` is never placed ahead of `6` in any
+  // emitted guidance order.
+  {
+    const auto orders = run_guidance(/*multi_cycle_prod=*/true, /*chain_cons_on_prev=*/true);
+    ASSERT_FALSE(orders.empty());
+    for (const auto& ord : orders) {
+      const auto pos6 = std::find(ord.begin(), ord.end(), 6);
+      const auto pos7 = std::find(ord.begin(), ord.end(), 7);
+      ASSERT_NE(pos6, ord.end());
+      ASSERT_NE(pos7, ord.end());
+      EXPECT_LT(pos6, pos7);
+    }
+  }
+}
+
+TEST(SchedModelTest,
+     AlignInvisibleNoConflictClobbersKeepsPreClobberExtendSrcLoadAheadPositiveAndNegative) {
+  // Mirrors `optabs.c:2445-2488`, `sched.c:1375-1388, 1438, 1732, 2428,
+  // 2469-2548, 2581-2605`, and `config/mips/mips.md:153-159`:
+  // - Positive 1 (post-call plain `MEM` load): `lw $6, 40($sp)` feeds
+  //   `(subreg:SI (reg:DI 2 v0) 1)` and `(clobber (reg:DI 2 v0))` is bounded by
+  //   `CALL_INSN` (`!log_links[c].empty()`), so `load_pos < clob_pos`.
+  // - Positive 2 (non-call bounded clobber + `zero_extend:SI (mem:HI ...)` on
+  //   non-stack base `$s0`): a prior read of `$v0` bounds `(clobber (reg:DI 2
+  //   v0))` (`!log_links[c].empty()`), and `lhu $6, 40($s0)` unwraps
+  //   `zero_extend` around `MEM`, keeping `load_pos < clob_pos`.
+  // - Positive 3 (non-call bounded clobber + `sign_extend:SI (mem:QI ...)`):
+  //   `lb $6, 40($s0)` unwraps `sign_extend` around `MEM`, keeping
+  //   `load_pos < clob_pos`.
+  // - Negative 1 (unconstrained clobber, `log_links[c].empty()`): without a
+  //   prior call or `$v0/$v1` dependence, `(clobber (reg:DI 2 v0))` has minimum
+  //   `priority == 1` (`birthing_insn_p == 0`) and hoists ahead of `lw $6,
+  //   40($sp)` (`clob_pos < load_pos`).
+  // - Negative 2 (unrelated load): `lw $10, 40($sp)` feeding a non-`NO_CONFLICT`
+  //   consumer still hoists `(clobber (reg:DI 2 v0))` ahead of the load
+  //   (`clob_pos < load_pos`).
+  const CompilationProfile r4k_prof{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(r4k_prof);
+  RegFacts facts;
+  enum class BoundKind { kCall, kNonCallV0Read, kUnconstrained };
+  auto run_case = [&](BoundKind bound_kind, std::string_view load_rhs, bool load_feeds_subreg,
+                      bool expect_load_before_clob_in_seed) {
+    const std::string load_pat =
+        absl::StrCat("(set (reg:SI ", load_feeds_subreg ? "6 a2" : "10 t2", ") ", load_rhs, ")");
+    const int subreg_src = load_feeds_subreg ? 6 : 9;
+    std::vector<Insn> seed;
+    int luid = 0;
+    if (bound_kind == BoundKind::kCall) {
+      seed.push_back(
+          MakeInsn("(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (reg:SI 2 v0)) (const_int 40))) "
+                   "(clobber (reg:SI 31 ra)) ] )",
+                   luid++, Insn::Kind::kCall));
+    } else if (bound_kind == BoundKind::kNonCallV0Read) {
+      seed.push_back(
+          MakeInsn("(set (reg:SI 17 s1) (plus:SI (reg:SI 2 v0) (const_int 1)))", luid++));
+    }
+    if (expect_load_before_clob_in_seed) {
+      seed.push_back(MakeInsn(load_pat, luid++));
+      seed.push_back(MakeInsn("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))", luid++));
+    } else {
+      seed.push_back(MakeInsn("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))", luid++));
+      seed.push_back(MakeInsn(load_pat, luid++));
+      if (!load_feeds_subreg) {
+        // Non-load (`type == xfer`, latency 2) producer of `subreg_src = $9`:
+        // ensures `displaced` is non-achievable while testing that neither the
+        // unrelated `lw $10, 40($sp)` nor a non-load extend source holds
+        // `(clobber (reg:DI 2 v0))` late.
+        seed.push_back(MakeInsn("(set (reg:SI 9 t1) (reg:SI 32 $f0))", luid++));
+      }
+    }
+    seed.push_back(
+        MakeInsn("(parallel[ (set (reg:DI 4 a0) (plus:DI (reg:DI 18 s2) (const_int 17))) "
+                 "(clobber (reg:SI 7 a3)) ] )",
+                 luid++));
+    seed.push_back(
+        MakeInsn("(set (reg:DF 52 $f20) (plus:DF (reg:DF 52 $f20) (reg:DF 32 $f0)))", luid++));
+    seed.push_back(MakeInsn(
+        "(set (subreg:SI (reg:DI 2 v0) 1) (reg:SI " + std::to_string(subreg_src) + "))", luid++));
+    seed.push_back(MakeInsn("(set (subreg:SI (reg:DI 2 v0) 0) (ashiftrt:SI (reg:SI " +
+                                std::to_string(subreg_src) + ") (const_int 31)))",
+                            luid++));
+    seed.push_back(
+        MakeInsn("(parallel[ (set (reg:DI 18 s2) (plus:DI (reg:DI 4 a0) (reg:DI 2 v0))) "
+                 "(clobber (reg:SI 7 a3)) ] )",
+                 luid++));
+    if (!load_feeds_subreg) {
+      seed.push_back(
+          MakeInsn("(set (reg:SI 11 t3) (plus:SI (reg:SI 10 t2) (const_int 1)))", luid++));
+    }
+    const absl::btree_set<int> live_end = {11, 17, 18, 19, 52, 53};
+    const DepGraph g = Analyze(seed, facts, mm, Phase::kSched2);
+    const ScheduleResult sched = Schedule(seed, g, facts, mm, Phase::kSched2, live_end);
+    EXPECT_EQ(sched.order.size(), seed.size());
+    std::vector<Insn> ach;
+    int clob_ach = -1;
+    for (int idx : sched.order) {
+      Insn cp = seed[static_cast<size_t>(idx)];
+      if (cp.pn.pattern.op == RtlOp::kClobber) {
+        clob_ach = static_cast<int>(ach.size());
+      }
+      cp.luid = static_cast<int>(ach.size());
+      ach.push_back(std::move(cp));
+    }
+    std::vector<Insn> displaced;
+    std::vector<uint8_t> invis_mask;
+    bool inserted = false;
+    for (int i = 0; i < static_cast<int>(ach.size()); ++i) {
+      if (i == clob_ach) continue;
+      if (!inserted && ach[static_cast<size_t>(i)].pn.pattern.IsSet() &&
+          ach[static_cast<size_t>(i)].pn.pattern.SetDest().op == RtlOp::kSubreg) {
+        displaced.push_back(ach[static_cast<size_t>(clob_ach)]);
+        invis_mask.push_back(1);
+        inserted = true;
+      }
+      displaced.push_back(ach[static_cast<size_t>(i)]);
+      invis_mask.push_back(0);
+    }
+    for (size_t i = 0; i < displaced.size(); ++i) displaced[i].luid = static_cast<int>(i);
+    const auto perm = detail::AlignInvisibleNoConflictClobbersForSched2(displaced, invis_mask,
+                                                                        facts, mm, live_end);
+    int clob_pos = -1;
+    int load_pos = -1;
+    if (perm.has_value()) {
+      for (int i = 0; i < static_cast<int>(perm->size()); ++i) {
+        const RtlExpr& pat =
+            displaced[static_cast<size_t>((*perm)[static_cast<size_t>(i)])].pn.pattern;
+        if (pat.op == RtlOp::kClobber) clob_pos = i;
+        if (pat.IsSet() && pat.SetDest().IsHardReg() &&
+            pat.SetDest().RegNo() == (load_feeds_subreg ? 6 : 10)) {
+          load_pos = i;
+        }
+      }
+    }
+    return std::tuple<bool, int, int>(perm.has_value(), load_pos, clob_pos);
+  };
+
+  // Positive 1: post-call stack `MEM` load.
+  {
+    const auto [ok, load_pos, clob_pos] =
+        run_case(BoundKind::kCall, "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 40)))",
+                 /*load_feeds_subreg=*/true, /*expect_load_before_clob_in_seed=*/true);
+    ASSERT_TRUE(ok);
+    EXPECT_LT(load_pos, clob_pos);
+  }
+  // Positive 2: non-call bounded clobber + `zero_extend:SI (mem:HI ...)` on
+  // non-stack base `$s0`.
+  {
+    const auto [ok, load_pos, clob_pos] =
+        run_case(BoundKind::kNonCallV0Read,
+                 "(zero_extend:SI (mem:HI (plus:SI (reg:SI 16 s0) (const_int 40))))",
+                 /*load_feeds_subreg=*/true, /*expect_load_before_clob_in_seed=*/true);
+    ASSERT_TRUE(ok);
+    EXPECT_LT(load_pos, clob_pos);
+  }
+  // Positive 3: non-call bounded clobber + `sign_extend:SI (mem:QI ...)`.
+  {
+    const auto [ok, load_pos, clob_pos] =
+        run_case(BoundKind::kNonCallV0Read,
+                 "(sign_extend:SI (mem:QI (plus:SI (reg:SI 16 s0) (const_int 40))))",
+                 /*load_feeds_subreg=*/true, /*expect_load_before_clob_in_seed=*/true);
+    ASSERT_TRUE(ok);
+    EXPECT_LT(load_pos, clob_pos);
+  }
+  // Negative 1: unconstrained clobber (`log_links[c].empty()`) hoists ahead of
+  // `lw $6, 40($sp)`.
+  {
+    const auto [ok, load_pos, clob_pos] =
+        run_case(BoundKind::kUnconstrained, "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 40)))",
+                 /*load_feeds_subreg=*/true, /*expect_load_before_clob_in_seed=*/false);
+    ASSERT_TRUE(ok);
+    EXPECT_LT(clob_pos, load_pos);
+  }
+  // Negative 2: unrelated load not feeding `dh`'s `SUBREG`.
+  {
+    const auto [ok, load_pos, clob_pos] =
+        run_case(BoundKind::kCall, "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 40)))",
+                 /*load_feeds_subreg=*/false, /*expect_load_before_clob_in_seed=*/false);
+    ASSERT_TRUE(ok);
+    EXPECT_LT(clob_pos, load_pos);
+  }
+}
+
+TEST(SchedModelTest, CollectSched1GuidanceOrdersHoistsEliminatedFrameBaseStorePositiveAndNegative) {
+  // Mirrors `sched.c:636-669` (`memrefs_conflict_p`), `sched.c:852`
+  // (`anti_dependence`), `reload1.c:2480-2960` (`eliminate_regs`), and
+  // `config/mips/mips.h:1734-1750` (`ELIMINABLE_REGS` / `CAN_ELIMINATE`):
+  // - Positive 1 (`!frame_pointer_needed`, `argp` load -> `$fp` store):
+  //   both eliminate to `$sp`, so `S` hoists ahead of `78`.
+  // - Positive 2 (`frame_pointer_needed`, `$fp` load -> `argp` `/u` store):
+  //   `argp -> $fp` eliminates and `sched.c:852` rejects `/u` only on the load
+  //   (not the store), so `S` hoists ahead of `78`.
+  // - Positive 3 (`!frame_pointer_needed`, `$fp` load -> `$sp` store):
+  //   `$fp -> $sp` eliminates, so `S` hoists ahead of `78`.
+  // - Negative 1 (`!frame_pointer_needed`, `argp` load -> same `argp+24` store):
+  //   genuine same-base `REG_DEP_ANTI` never hoists `S` ahead of `78`.
+  // - Negative 2 (`frame_pointer_needed`, `argp`/`$fp` load -> `$sp` store):
+  //   `CAN_ELIMINATE` forbids `$sp` elimination when `frame_pointer_needed`, so
+  //   `$sp` store never hoists ahead of `78`.
+  const CompilationProfile r4k_prof{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const MachineModel mm = MachineModel::FromProfile(r4k_prof);
+  auto run_guidance = [&](bool fp_needed, std::string_view load_base,
+                          std::string_view store_mem_expr) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.frame_pointer_needed = fp_needed;
+    cfg.sideband.max_regno = 86;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly(
+        absl::StrCat("(set (reg:DF 76) (mem:DF (plus:SI ", load_base, " (const_int 16))))"));
+    b0.AddPatternOnly(
+        absl::StrCat("(set (reg:HI 77) (mem:HI (plus:SI ", load_base, " (const_int 34))))"));
+    b0.AddPatternOnly(
+        absl::StrCat("(set (reg:DI 78) (mem:DI (plus:SI ", load_base, " (const_int 24))))"));
+    b0.AddPatternOnly("(set (reg:DF 82) (const_double:DF (cc0) 0 1071644672))");
+    b0.AddPatternOnly(absl::StrCat("(set ", store_mem_expr, " (const_int 0))"));
+    b0.AddPatternOnly(
+        "(set (reg:DF 84) (mult:DF (reg:DF 76) (reg:DF 82))) "
+        "(expr_list:REG_DEAD (reg:DF 82) (nil))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DF 76))");
+    b0.AddPatternOnly("(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DI 78))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const absl::btree_set<int> live_end = {76, 77, 78, 84};
+    ReconstructRtlLiveness(&cfg, r4k_prof);
+    const RegFacts facts = RegFacts::FromCfg(cfg, r4k_prof, Phase::kSched1);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(cfg.rpo_blocks[0], 0, Phase::kSched1);
+    return detail::CollectSched1GuidanceOrders(reg.sched_block, facts, mm, live_end,
+                                               /*max_orders=*/16);
+  };
+  auto has_store_before_di = [](const std::vector<std::vector<int>>& orders) {
+    for (const auto& ord : orders) {
+      const auto it_store = std::find(ord.begin(), ord.end(), 4);
+      const auto it_di = std::find(ord.begin(), ord.end(), 2);
+      if (it_store != ord.end() && it_di != ord.end() && it_store < it_di) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Positive 1: `!fp_needed`, `argp` load (`bu=1`) -> `$fp` store (`bv=2`).
+  EXPECT_TRUE(has_store_before_di(run_guidance(
+      /*fp_needed=*/false, "(reg:SI 0 argp)",
+      "(mem:SI (plus:SI (reg:SI 30 $fp) (const_int 40)))")));
+  // Positive 2: `fp_needed`, `$fp` load (`bu=2`) -> `argp` `/u` store (`bv=1`).
+  EXPECT_TRUE(has_store_before_di(run_guidance(
+      /*fp_needed=*/true, "(reg:SI 30 $fp)",
+      "(mem/u:SI (plus:SI (reg:SI 0 argp) (const_int 40)))")));
+  // Positive 3: `!fp_needed`, `$fp` load (`bu=2`) -> `$sp` store (`bv=3`).
+  EXPECT_TRUE(has_store_before_di(run_guidance(
+      /*fp_needed=*/false, "(reg:SI 30 $fp)", "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 40)))")));
+
+  // Negative 1: same `argp+24` base & offset.
+  {
+    const auto neg_orders = run_guidance(
+        /*fp_needed=*/false, "(reg:SI 0 argp)",
+        "(mem:SI (plus:SI (reg:SI 0 argp) (const_int 24)))");
+    EXPECT_FALSE(has_store_before_di(neg_orders));
+  }
+  // Negative 2: `fp_needed == true` disallows `$sp` (`bv=3`) vs `$fp` (`bu=2`)
+  // and `$sp` (`bv=3`) vs `argp` (`bu=1`).
+  {
+    const auto neg_fp_sp = run_guidance(
+        /*fp_needed=*/true, "(reg:SI 30 $fp)", "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 40)))");
+    EXPECT_FALSE(has_store_before_di(neg_fp_sp));
+
+    const auto neg_argp_sp = run_guidance(
+        /*fp_needed=*/true, "(reg:SI 0 argp)", "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 40)))");
+    EXPECT_FALSE(has_store_before_di(neg_argp_sp));
+  }
+}
+
+TEST(SchedModelTest, CollectSched1GuidanceOrdersJointMultiInversionResolutionPositiveAndNegative) {
+  // Mirrors `sched.c:2385-2433, 3144-3345` (`rank_for_schedule` /
+  // `schedule_block`): when a block contains two independent equal-priority
+  // `Phase::kSched1` LUID inversions, `CollectSched1GuidanceOrders` climbs past
+  // the first resolved inversion to emit a joint order resolving both
+  // inversions in one round (Positive), while still preserving single-inversion
+  // resolution and respecting true data dependencies when the second pair has a
+  // true dependence (Negative).
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-funsigned-char"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_mips1);
+
+  auto run_case = [&](bool second_site_true_dep) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.max_regno = 120;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    // Site 1 (indices 0..5): `r80` (0) -> `r82` (2) -> store 5, and `r81` (1)
+    // -> `r83` (3) -> store 4, so `Schedule(kSched1)` sees equal-priority
+    // stores (4, 5) inverted relative to (0, 1) and emits an inversion in
+    // `[0..5]`.
+    b0.AddPatternOnly("(set (reg:SI 80) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly("(set (reg:SI 81) (plus:SI (reg:SI 5 a1) (const_int 2)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 82) (plus:SI (reg:SI 80) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 80) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 83) (plus:SI (reg:SI 81) (const_int 4))) "
+        "(expr_list:REG_DEAD (reg:SI 81) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 0))) (reg:SI 83)) "
+        "(expr_list:REG_DEAD (reg:SI 83) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) (reg:SI 82)) "
+        "(expr_list:REG_DEAD (reg:SI 82) (nil))");
+    // Site 2 (indices 6..11), independent of Site 1 (uses `a3` base):
+    b0.AddPatternOnly("(set (reg:SI 90) (plus:SI (reg:SI 4 a0) (const_int 11)))");
+    if (second_site_true_dep) {
+      b0.AddPatternOnly("(set (reg:SI 91) (plus:SI (reg:SI 90) (const_int 12)))");
+    } else {
+      b0.AddPatternOnly("(set (reg:SI 91) (plus:SI (reg:SI 5 a1) (const_int 12)))");
+    }
+    b0.AddPatternOnly(
+        "(set (reg:SI 92) (plus:SI (reg:SI 90) (const_int 13))) "
+        "(expr_list:REG_DEAD (reg:SI 90) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 93) (plus:SI (reg:SI 91) (const_int 14))) "
+        "(expr_list:REG_DEAD (reg:SI 91) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 7 a3) (const_int 0))) (reg:SI 93)) "
+        "(expr_list:REG_DEAD (reg:SI 93) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 7 a3) (const_int 4))) (reg:SI 92)) "
+        "(expr_list:REG_DEAD (reg:SI 92) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const absl::btree_set<int> live_end = {29, 31};
+    ReconstructRtlLiveness(&cfg, o2_mips1);
+    const RegFacts facts = RegFacts::FromCfg(cfg, o2_mips1, Phase::kSched1);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(cfg.rpo_blocks[0], 0, Phase::kSched1);
+    const DepGraph dg = Analyze(reg.sched_block, facts, mm, Phase::kSched1);
+    const ScheduleResult base_res =
+        Schedule(reg.sched_block, dg, facts, mm, Phase::kSched1, live_end);
+    const std::vector<std::vector<int>> orders = detail::CollectSched1GuidanceOrders(
+        reg.sched_block, facts, mm, live_end, /*max_orders=*/16);
+    return std::make_pair(base_res.order, orders);
+  };
+
+  auto pos_in = [](const std::vector<int>& ord, int x) -> int {
+    const auto it = std::find(ord.begin(), ord.end(), x);
+    return (it == ord.end()) ? -1 : static_cast<int>(it - ord.begin());
+  };
+
+  // Positive: verify both Site 1 (`[0..5]`) and Site 2 (`[6..11]`) have
+  // inversions in `pos_base`, and `CollectSched1GuidanceOrders` emits a single
+  // guidance order resolving BOTH sites simultaneously.
+  const auto [pos_base, pos_orders] = run_case(/*second_site_true_dep=*/false);
+  ASSERT_FALSE(pos_orders.empty());
+  std::optional<std::pair<int, int>> site1_inv;
+  std::optional<std::pair<int, int>> site2_inv;
+  for (int i = 0; i < static_cast<int>(pos_base.size()); ++i) {
+    for (int j = i + 1; j < static_cast<int>(pos_base.size()); ++j) {
+      const int u = pos_base[static_cast<size_t>(j)];
+      const int v = pos_base[static_cast<size_t>(i)];
+      if (u < v) {
+        if (!site1_inv.has_value() && u >= 0 && v <= 5) site1_inv = {u, v};
+        if (!site2_inv.has_value() && u >= 6 && v <= 11) site2_inv = {u, v};
+      }
+    }
+  }
+  ASSERT_TRUE(site1_inv.has_value());
+  ASSERT_TRUE(site2_inv.has_value());
+  bool found_joint = false;
+  for (const std::vector<int>& ord : pos_orders) {
+    if (pos_in(ord, site1_inv->first) < pos_in(ord, site1_inv->second) &&
+        pos_in(ord, site2_inv->first) < pos_in(ord, site2_inv->second)) {
+      found_joint = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_joint);
+
+  // Negative: when Site 2 has a true data dependence `6 -> 7` (`r90 -> r91`),
+  // every returned guidance order MUST preserve `6` before `7`!
+  const auto [neg_base, neg_orders] = run_case(/*second_site_true_dep=*/true);
+  ASSERT_FALSE(neg_orders.empty());
+  for (const std::vector<int>& ord : neg_orders) {
+    EXPECT_LT(pos_in(ord, 6), pos_in(ord, 7));
+  }
+}
+
+TEST(SchedModelTest, SchedNoteSetAndDeadOrSetUseWordSizeNotByteSize) {
+  // Mirrors `sched.c:2300-2302`, `regs.h:29-30` (`REG_SIZE`), and
+  // `rtlanal.c:1154-1159` (`dead_or_set_regno_p`): on 32-bit MIPS (`!gp64`,
+  // `UNITS_PER_WORD == 4`), `REG_SIZE(SImode) == 1 == REG_SIZE(QImode)`, so a
+  // write to `(subreg:QI (reg:SI 72) 0)` kills `r72`, whereas
+  // `REG_SIZE(DImode) == 2 > REG_SIZE(SImode) == 1`, so a write to
+  // `(subreg:SI (reg:DI 72) 0)` does NOT kill `r72`.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // Positive: `(set (subreg:QI (reg:SI 72) 0) ...)` kills `r72` at insn 1, so
+  // `r72` is NOT live across insn 0 (`reg_live_length[72] == 2`).
+  int pos_live_length = -1;
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 2}};
+    cfg.sideband.reg_live_length = {{72, 1}, {73, 1}};
+    cfg.sideband.max_regno = 74;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(set (subreg:QI (reg:SI 72) 0) (subreg:QI (reg:SI 73) 0)) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (zero_extend:SI (subreg:QI (reg:SI 72) 0))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const RtlControlFlowGraph out = RunScheduleInsns(cfg, o2_mips1, Phase::kSched1);
+    ASSERT_TRUE(out.sideband.reg_live_length.contains(72));
+    pos_live_length = out.sideband.reg_live_length.at(72);
+    // Alive only across insn 2 and insn 1 (2 steps), NOT extended into insn 0.
+    EXPECT_EQ(pos_live_length, 2);
+  }
+
+  // Negative: on 32-bit MIPS (`!gp64`), `(set (subreg:SI (reg:DI 72) 0) ...)`
+  // has `REG_SIZE(DI) == 2 > REG_SIZE(SI) == 1` (`subreg_p == 1`), so it does
+  // NOT kill `r72` — `r72` stays live through insn 2, insn 1, and insn 0
+  // (`reg_live_length[72] == 3`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 2}};
+    cfg.sideband.reg_live_length = {{72, 1}, {73, 1}};
+    cfg.sideband.max_regno = 74;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 72) 0) (reg:SI 73)) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 72)) (expr_list:REG_DEAD (reg:DI 72) (nil))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const RtlControlFlowGraph out = RunScheduleInsns(cfg, o2_mips1, Phase::kSched1);
+    ASSERT_TRUE(out.sideband.reg_live_length.contains(72));
+    EXPECT_EQ(out.sideband.reg_live_length.at(72), 3);
+  }
+}
+
+TEST(SchedModelTest, EntryLivePseudoInBlock0PreservesCallsCrossedUnderSched1) {
+  // Mirrors `flow.c:1200-1204` + `sched.c:4962-4964`: a pseudo live at entry of
+  // basic block 0 gets `reg_basic_block[r] = REG_BLOCK_GLOBAL`, so `sched1`
+  // must NOT zero its positive `reg_n_calls_crossed` when `sched_reg_n_calls_crossed`
+  // is 0; by contrast, a block-0-defined pseudo (`reg_basic_block[r] == 0`)
+  // MUST have its `reg_n_calls_crossed` cleared to 0 when it crosses no call.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCombine;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 72};
+  cfg.sideband.reg_n_sets = {{73, 1}};
+  cfg.sideband.reg_n_refs = {{72, 1}, {73, 2}};
+  cfg.sideband.reg_live_length = {{72, 2}, {73, 2}};
+  cfg.sideband.reg_n_calls_crossed = {{72, 1}, {73, 1}};
+  cfg.sideband.max_regno = 74;
+
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+  b0.AddPatternOnly(
+      "(set (reg:SI 4 a0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))");
+  b0.AddPatternOnly(
+      "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Callee\"))) (const_int 16))) "
+      "(clobber (reg:SI 31 ra)) ] )");
+  b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  b0.SyncRtlInsnsFromInstructions();
+  b0.rtl_insns[2].has_explicit_call_fusage = true;
+  b0.rtl_insns[2].call_fusage = {RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4))};
+  cfg.rpo_blocks = {b0};
+
+  const RtlControlFlowGraph out = RunScheduleInsns(cfg, o2_mips1, Phase::kSched1);
+  // Positive: entry-live pseudo 72 (`REG_BLOCK_GLOBAL`) preserves `reg_n_calls_crossed == 1`.
+  ASSERT_TRUE(out.sideband.reg_n_calls_crossed.contains(72));
+  EXPECT_EQ(out.sideband.reg_n_calls_crossed.at(72), 1);
+  // Negative: block-0-local pseudo 73 (`reg_basic_block == 0`) is cleared to 0.
+  const int cc73 =
+      out.sideband.reg_n_calls_crossed.contains(73) ? out.sideband.reg_n_calls_crossed.at(73) : 0;
+  EXPECT_EQ(cc73, 0);
+}
+
+TEST(SchedModelTest, MachineModelIsRecognizedDivAndDivmodOptimizeAndTarget64Gating) {
+  // Mirrors `config/mips/mips.md:1285-1486`:
+  // - 1-set `div{si,di}3` / `mod{si,di}3` / `udiv{si,di}3` / `umod{si,di}3` are
+  //   gated on `!optimize` (`-O0`), with `DI` variants additionally gated on
+  //   `TARGET_64BIT` (`-mips3`).
+  // - 2-set `divmod{si,di}4` / `udivmod{si,di}4` are gated on `optimize`
+  //   (`-O1`/`-O2`), with `DI` variants additionally gated on `TARGET_64BIT`.
+  const MachineModel mm_o0_mips2 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}});
+  const MachineModel mm_o2_mips2 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}});
+  const MachineModel mm_o0_mips3 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 0, .c_flags = {"-O0", "-mips3"}});
+  const MachineModel mm_o2_mips3 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips3"}});
+  // Explicit flag override beats stale `profile.optimize_level`.
+  const MachineModel mm_flag_o0 = MachineModel::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O0", "-mips2"}});
+
+  EXPECT_EQ(mm_o0_mips2.Optimize(), 0);
+  EXPECT_EQ(mm_o2_mips2.Optimize(), 2);
+  EXPECT_EQ(mm_flag_o0.Optimize(), 0);
+
+  auto parse_pn = [](std::string_view text) -> RtlPatternAndNotes {
+    auto p = ParsePatternAndNotes(text);
+    EXPECT_TRUE(p.ok()) << text;
+    return p.ok() ? *p : RtlPatternAndNotes{};
+  };
+
+  const RtlPatternAndNotes divsi3 = parse_pn(
+      "(parallel[ (set (reg:SI 2 v0) (div:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 hilo)) ] )");
+  const RtlPatternAndNotes divmodsi4 = parse_pn(
+      "(parallel[ (set (reg:SI 2 v0) (div:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(set (reg:SI 3 v1) (mod:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+      "(clobber (reg:SI 65 lo)) (clobber (reg:SI 64 hi)) (clobber (reg:SI 66 hilo)) ] )");
+  const RtlPatternAndNotes divdi3 = parse_pn(
+      "(parallel[ (set (reg:DI 2 v0) (div:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+      "(clobber (reg:DI 65 lo)) (clobber (reg:DI 64 hi)) (clobber (reg:DI 66 hilo)) ] )");
+  const RtlPatternAndNotes udivmoddi4 = parse_pn(
+      "(parallel[ (set (reg:DI 2 v0) (udiv:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+      "(set (reg:DI 3 v1) (umod:DI (reg:DI 4 a0) (reg:DI 5 a1))) "
+      "(clobber (reg:DI 65 lo)) (clobber (reg:DI 64 hi)) (clobber (reg:DI 66 hilo)) ] )");
+
+  // Positives:
+  EXPECT_TRUE(mm_o0_mips2.IsRecognized(divsi3));
+  EXPECT_TRUE(mm_flag_o0.IsRecognized(divsi3));
+  EXPECT_TRUE(mm_o2_mips2.IsRecognized(divmodsi4));
+  EXPECT_TRUE(mm_o0_mips3.IsRecognized(divdi3));
+  EXPECT_TRUE(mm_o2_mips3.IsRecognized(udivmoddi4));
+
+  // Negatives:
+  EXPECT_FALSE(mm_o2_mips2.IsRecognized(divsi3));
+  EXPECT_FALSE(mm_o0_mips2.IsRecognized(divmodsi4));
+  EXPECT_FALSE(mm_flag_o0.IsRecognized(divmodsi4));
+  EXPECT_FALSE(mm_o0_mips2.IsRecognized(divdi3));      // !TARGET_64BIT
+  EXPECT_FALSE(mm_o2_mips3.IsRecognized(divdi3));      // optimize != 0
+  EXPECT_FALSE(mm_o2_mips2.IsRecognized(udivmoddi4));  // !TARGET_64BIT
+  EXPECT_FALSE(mm_o0_mips3.IsRecognized(udivmoddi4));  // optimize == 0
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,

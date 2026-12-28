@@ -10,6 +10,7 @@
 
 #include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
@@ -1033,6 +1034,36 @@ bool FirstFormatCharIsExpr(RtlOp op) {
     default:
       return true;
   }
+}
+
+void VisitSetPreferenceEdges(const RtlExpr& pat,
+                             absl::FunctionRef<void(int dest_pseudo, int src_pseudo)> fn) {
+  auto extract_pseudo = [](const RtlExpr& e) -> int {
+    if (e.IsPseudoReg()) {
+      return e.RegNo();
+    }
+    if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].IsPseudoReg()) {
+      return e.children[0].RegNo();
+    }
+    return -1;
+  };
+  NoteStores(pat, [&](const RtlExpr& orig_dest, const RtlExpr& setter) {
+    if (setter.op != RtlOp::kSet || setter.children.size() < 2) {
+      return;
+    }
+    const int d_p = extract_pseudo(orig_dest);
+    if (d_p < kFirstPseudoRegister) {
+      return;
+    }
+    const RtlExpr* src = &setter.children[1];
+    if (FirstFormatCharIsExpr(src->op) && !src->children.empty()) {
+      src = &src->children[0];
+    }
+    const int s_p = extract_pseudo(*src);
+    if (s_p >= kFirstPseudoRegister && d_p != s_p) {
+      fn(d_p, s_p);
+    }
+  });
 }
 
 bool ExprRefersToRegRange(int regno, int endregno, const RtlExpr& expr,
@@ -2468,6 +2499,508 @@ MipsCfgRegAllocSummary AnalyzeCfgForMipsRegAlloc(
   res.float_pseudo_reg_classes = ComputeMipsFloatPseudoRegClassesImpl(
       liveness_cfg, mips_cfg, res.pseudo_modes, &pre_parsed_blocks);
   return res;
+}
+
+absl::btree_set<int> CollectDedicatedParallelClobberPseudos(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks,
+    bool require_single_unused) {
+  absl::btree_map<int, int> clobber_count;
+  absl::btree_set<int> disqualified;
+  for (const auto& blk : all_parsed_blocks) {
+    for (const RtlPatternAndNotes& pn : blk) {
+      for (const RtlExpr& fu : pn.call_fusage) {
+        fu.Visit([&](const RtlExpr& n) {
+          if (n.IsPseudoReg()) disqualified.insert(n.RegNo());
+        });
+      }
+      if (pn.pattern.op != RtlOp::kParallel || ExprContainsOp(pn.pattern, RtlOp::kCall)) {
+        pn.pattern.Visit([&](const RtlExpr& n) {
+          if (n.IsPseudoReg()) disqualified.insert(n.RegNo());
+        });
+        continue;
+      }
+      for (const RtlExpr& elem : pn.pattern.children) {
+        if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+            elem.children[0].IsPseudoReg()) {
+          const int r = elem.children[0].RegNo();
+          ++clobber_count[r];
+          if (require_single_unused && !HasRegUnusedNoteForRegno(pn.reg_notes, r)) {
+            disqualified.insert(r);
+          }
+        } else {
+          elem.Visit([&](const RtlExpr& n) {
+            if (n.IsPseudoReg()) disqualified.insert(n.RegNo());
+          });
+        }
+      }
+    }
+  }
+  absl::btree_set<int> result;
+  for (const auto& [r, cnt] : clobber_count) {
+    if (!disqualified.contains(r) && (!require_single_unused || cnt == 1)) {
+      result.insert(r);
+    }
+  }
+  return result;
+}
+
+bool IsDedicatedParallelClobberPseudo(
+    const std::vector<std::vector<RtlPatternAndNotes>>& all_parsed_blocks, int regno,
+    bool require_single_unused) {
+  int clobber_count = 0;
+  for (const auto& blk : all_parsed_blocks) {
+    for (const RtlPatternAndNotes& pn : blk) {
+      for (const RtlExpr& fu : pn.call_fusage) {
+        if (fu.ContainsReg(regno)) {
+          return false;
+        }
+      }
+      if (!pn.pattern.ContainsReg(regno)) {
+        continue;
+      }
+      if (pn.pattern.op != RtlOp::kParallel || ExprContainsOp(pn.pattern, RtlOp::kCall)) {
+        return false;
+      }
+      bool matched_in_insn = false;
+      for (const RtlExpr& elem : pn.pattern.children) {
+        if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+            elem.children[0].IsPseudoReg() && elem.children[0].RegNo() == regno) {
+          ++clobber_count;
+          matched_in_insn = true;
+        } else if (elem.ContainsReg(regno)) {
+          return false;
+        }
+      }
+      if (!matched_in_insn) {
+        return false;
+      }
+      if (require_single_unused &&
+          (clobber_count > 1 || !HasRegUnusedNoteForRegno(pn.reg_notes, regno))) {
+        return false;
+      }
+    }
+  }
+  return require_single_unused ? (clobber_count == 1) : (clobber_count > 0);
+}
+
+std::optional<RtlExpr> TryReconstructAlteredGprSubregInBlock(
+    const std::vector<RtlPatternAndNotes>& insns, size_t site_idx, bool is_write,
+    const absl::flat_hash_map<int, int>& reg_renumber, const RtlExpr& bare_gpr_expr, int opt_level,
+    bool gp64, bool fp64, bool frame_pointer_needed,
+    const std::vector<std::vector<RtlPatternAndNotes>>* all_parsed_blocks,
+    const std::vector<RtlBasicBlock>* rpo_blocks, size_t block_idx) {
+  if (site_idx >= insns.size() || !bare_gpr_expr.IsHardReg() || bare_gpr_expr.IsArgPointerReg() ||
+      bare_gpr_expr.flags.Any() ||
+      (bare_gpr_expr.mode != RtlMachineMode::kSf && bare_gpr_expr.mode != RtlMachineMode::kDf)) {
+    return std::nullopt;
+  }
+  const int gpr_hr = bare_gpr_expr.RegNo();
+  const int gpr_nw = std::max(1, MipsHardRegNregs(gpr_hr, bare_gpr_expr.mode, gp64, fp64));
+  if (gpr_hr < 2 || gpr_hr + gpr_nw > 32 ||
+      (frame_pointer_needed && gpr_hr <= kFramePointerRegnum &&
+       kFramePointerRegnum < gpr_hr + gpr_nw)) {
+    return std::nullopt;
+  }
+  const bool use_cfg = all_parsed_blocks != nullptr && rpo_blocks != nullptr &&
+                       all_parsed_blocks->size() == rpo_blocks->size() &&
+                       block_idx < all_parsed_blocks->size();
+  const size_t num_blocks = use_cfg ? all_parsed_blocks->size() : 0;
+  std::vector<absl::btree_set<size_t>> preds;
+  if (use_cfg) {
+    preds.resize(num_blocks);
+    for (size_t b = 0; b < num_blocks; ++b) {
+      for (size_t succ : (*rpo_blocks)[b].successors) {
+        if (succ < num_blocks) {
+          preds[succ].insert(b);
+        }
+      }
+      for (size_t succ : (*rpo_blocks)[b].addr_vec_targets) {
+        if (succ < num_blocks) {
+          preds[succ].insert(b);
+        }
+      }
+    }
+  }
+  auto block_insns = [&](size_t b) -> const std::vector<RtlPatternAndNotes>& {
+    return (b == block_idx) ? insns : (*all_parsed_blocks)[b];
+  };
+  // Mirrors `toplev.c:2954-2984`: at `-O0`, `obey_regdecls` runs
+  // `stupid_life_analysis` instead of `flow_analysis`, so `REG_DEAD` /
+  // `REG_UNUSED` notes are never emitted.
+  const bool has_flow_reg_notes = (opt_level > 0);
+
+  auto insn_writes_gpr_slice = [&](const RtlExpr& pat) -> bool {
+    bool hit = false;
+    auto check_elem = [&](const RtlExpr& elem) {
+      if (hit || (elem.op != RtlOp::kSet && elem.op != RtlOp::kClobber) || elem.children.empty()) {
+        return;
+      }
+      const RtlExpr* dst = &elem.children[0];
+      int word_off = 0;
+      std::optional<RtlMachineMode> subreg_mode;
+      while (dst->op == RtlOp::kStrictLowPart || dst->op == RtlOp::kZeroExtract ||
+             dst->op == RtlOp::kSignExtract || dst->op == RtlOp::kSubreg) {
+        if (dst->children.empty()) {
+          return;
+        }
+        if (dst->op == RtlOp::kSubreg && !subreg_mode.has_value()) {
+          word_off = static_cast<int>(dst->int_val);
+          subreg_mode = dst->mode;
+        }
+        dst = &dst->children[0];
+      }
+      if (!dst->IsReg() || dst->IsArgPointerReg()) {
+        return;
+      }
+      int base_hr = -1;
+      if (dst->IsPseudoReg()) {
+        const auto rit = reg_renumber.find(dst->RegNo());
+        if (rit == reg_renumber.end() || rit->second < 0) {
+          return;
+        }
+        base_hr = rit->second;
+      } else {
+        base_hr = dst->RegNo();
+      }
+      const int start_hr = subreg_mode.has_value() ? (base_hr + word_off) : base_hr;
+      const RtlMachineMode eff_mode = subreg_mode.has_value() ? *subreg_mode : dst->mode;
+      const int nw = std::max(1, MipsHardRegNregs(start_hr, eff_mode, gp64, fp64));
+      if (start_hr < gpr_hr + gpr_nw && gpr_hr < start_hr + nw) {
+        hit = true;
+      }
+    };
+    if (pat.op == RtlOp::kParallel) {
+      for (const RtlExpr& elem : pat.children) {
+        check_elem(elem);
+      }
+    } else {
+      check_elem(pat);
+    }
+    return hit;
+  };
+  auto insn_has_pseudo_note = [](const RtlPatternAndNotes& pn, RtlMachineMode kind, int p) {
+    for (const RtlRegNote& note : pn.reg_notes) {
+      if (note.kind == kind && note.datum.IsPseudoReg() && note.datum.RegNo() == p) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto insn_reads_pseudo = [](const RtlExpr& pat, int p) {
+    bool reads = false;
+    auto check_elem = [&](const RtlExpr& elem) {
+      if (reads) {
+        return;
+      }
+      if (elem.op == RtlOp::kClobber) {
+        if (!elem.children.empty() && elem.children[0].op == RtlOp::kMem &&
+            elem.children[0].ContainsReg(p)) {
+          reads = true;
+        }
+        return;
+      }
+      if (elem.op == RtlOp::kSet && elem.children.size() == 2) {
+        if (elem.children[1].ContainsReg(p)) {
+          reads = true;
+          return;
+        }
+        const RtlExpr& dst = elem.children[0];
+        if (dst.op == RtlOp::kMem || dst.op == RtlOp::kStrictLowPart ||
+            dst.op == RtlOp::kZeroExtract || dst.op == RtlOp::kSignExtract) {
+          if (dst.ContainsReg(p)) {
+            reads = true;
+          }
+        }
+        return;
+      }
+      if (elem.ContainsReg(p)) {
+        reads = true;
+      }
+    };
+    if (pat.op == RtlOp::kParallel) {
+      for (const RtlExpr& elem : pat.children) {
+        check_elem(elem);
+      }
+    } else {
+      check_elem(pat);
+    }
+    return reads;
+  };
+  auto insn_writes_pseudo_slice = [&](const RtlExpr& pat, int p, int base_hr, int outer_nw,
+                                      bool* overwrites_slice, bool* writes_other_slice,
+                                      bool* any_set_write) {
+    *overwrites_slice = false;
+    *writes_other_slice = false;
+    *any_set_write = false;
+    auto check_elem = [&](const RtlExpr& elem) {
+      if ((elem.op != RtlOp::kSet && elem.op != RtlOp::kClobber) || elem.children.empty()) {
+        return;
+      }
+      const RtlExpr* inner = &elem.children[0];
+      int w_start = base_hr;
+      int w_nw = outer_nw;
+      bool saw_subreg = false;
+      while (inner->op == RtlOp::kStrictLowPart || inner->op == RtlOp::kZeroExtract ||
+             inner->op == RtlOp::kSignExtract || inner->op == RtlOp::kSubreg) {
+        if (inner->children.empty()) {
+          return;
+        }
+        if (inner->op == RtlOp::kSubreg && !saw_subreg) {
+          w_start = base_hr + static_cast<int>(inner->int_val);
+          w_nw = std::max(1, MipsHardRegNregs(w_start, inner->mode, gp64, fp64));
+          saw_subreg = true;
+        }
+        inner = &inner->children[0];
+      }
+      if (!inner->IsPseudoReg() || inner->RegNo() != p) {
+        return;
+      }
+      if (elem.op == RtlOp::kSet) {
+        *any_set_write = true;
+      }
+      if (w_start < gpr_hr + gpr_nw && w_start + w_nw > gpr_hr) {
+        *overwrites_slice = true;
+      } else if (elem.op == RtlOp::kSet) {
+        *writes_other_slice = true;
+      }
+    };
+    if (pat.op == RtlOp::kParallel) {
+      for (const RtlExpr& elem : pat.children) {
+        check_elem(elem);
+      }
+    } else {
+      check_elem(pat);
+    }
+  };
+  auto pseudo_live_at_site = [&](int p, int base_hr, int outer_nw) -> bool {
+    if (!is_write && has_flow_reg_notes &&
+        insn_has_pseudo_note(insns[site_idx], RtlMachineMode::kRegDead, p)) {
+      return true;
+    }
+    const bool call_used = (base_hr <= 15 || base_hr == 24 || base_hr == 25);
+    bool saw_before = false;
+    bool live_from_before = false;
+    auto scan_backward_range = [&](const std::vector<RtlPatternAndNotes>& blk, size_t hi_excl,
+                                   size_t lo_incl) -> bool {
+      for (size_t k = hi_excl; k-- > lo_incl;) {
+        if (blk[k].pattern.op == RtlOp::kNote) {
+          continue;
+        }
+        if (call_used && ExprContainsOp(blk[k].pattern, RtlOp::kCall)) {
+          return false;
+        }
+        if (blk[k].pattern.ContainsReg(p)) {
+          saw_before = true;
+          bool overwrites_slice = false;
+          bool writes_other_slice = false;
+          bool any_set_write = false;
+          insn_writes_pseudo_slice(blk[k].pattern, p, base_hr, outer_nw, &overwrites_slice,
+                                   &writes_other_slice, &any_set_write);
+          if (has_flow_reg_notes) {
+            if (any_set_write) {
+              if (!insn_has_pseudo_note(blk[k], RtlMachineMode::kRegUnused, p) &&
+                  (!is_write || writes_other_slice)) {
+                live_from_before = true;
+              }
+            } else if (insn_reads_pseudo(blk[k].pattern, p) &&
+                       !insn_has_pseudo_note(blk[k], RtlMachineMode::kRegDead, p) &&
+                       (!is_write || outer_nw > gpr_nw)) {
+              live_from_before = true;
+            }
+          } else if (any_set_write) {
+            // At `-O0`, never infer liveness from absent `REG_DEAD` / `REG_UNUSED`
+            // notes: only a direct defining `SET` of the read slice (for `!is_write`)
+            // or sibling-word `SET` (for multi-word `is_write`) proves liveness
+            // without a later read in the block.
+            if (is_write ? writes_other_slice : overwrites_slice) {
+              live_from_before = true;
+            }
+          }
+          return false;
+        }
+        if (has_flow_reg_notes && insn_has_pseudo_note(blk[k], RtlMachineMode::kRegDead, p)) {
+          saw_before = true;
+          return false;
+        }
+        if (insn_writes_gpr_slice(blk[k].pattern)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const bool open_before = scan_backward_range(insns, site_idx, 0);
+    if (use_cfg && open_before && !live_from_before) {
+      absl::btree_set<size_t> visited;
+      std::vector<size_t> worklist;
+      for (size_t pb : preds[block_idx]) {
+        if (visited.insert(pb).second) {
+          worklist.push_back(pb);
+        }
+      }
+      while (!worklist.empty() && !live_from_before) {
+        const size_t pb = worklist.back();
+        worklist.pop_back();
+        const std::vector<RtlPatternAndNotes>& pb_insns = block_insns(pb);
+        const size_t lo_incl = (pb == block_idx) ? (site_idx + 1) : 0;
+        const bool still_open =
+            scan_backward_range(pb_insns, pb_insns.size(), lo_incl) && (pb != block_idx);
+        if (still_open && !live_from_before) {
+          for (size_t prev_b : preds[pb]) {
+            if (visited.insert(prev_b).second) {
+              worklist.push_back(prev_b);
+            }
+          }
+        }
+      }
+    }
+
+    bool used_after = false;
+    auto scan_forward_range = [&](const std::vector<RtlPatternAndNotes>& blk, size_t lo_incl,
+                                  size_t hi_excl) -> bool {
+      for (size_t k = lo_incl; k < hi_excl; ++k) {
+        if (blk[k].pattern.op == RtlOp::kNote) {
+          continue;
+        }
+        if (call_used && ExprContainsOp(blk[k].pattern, RtlOp::kCall)) {
+          return false;
+        }
+        if (blk[k].pattern.ContainsReg(p)) {
+          if (insn_reads_pseudo(blk[k].pattern, p)) {
+            used_after = true;
+            return false;
+          }
+          bool overwrites_slice = false;
+          bool writes_other_slice = false;
+          bool any_set_write = false;
+          insn_writes_pseudo_slice(blk[k].pattern, p, base_hr, outer_nw, &overwrites_slice,
+                                   &writes_other_slice, &any_set_write);
+          if (overwrites_slice) {
+            return false;
+          }
+          if (writes_other_slice) {
+            used_after = true;
+            return false;
+          }
+        } else if (has_flow_reg_notes &&
+                   insn_has_pseudo_note(blk[k], RtlMachineMode::kRegDead, p)) {
+          used_after = true;
+          return false;
+        } else if (insn_writes_gpr_slice(blk[k].pattern)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const bool open_after = scan_forward_range(insns, site_idx + 1, insns.size());
+    if (use_cfg && open_after && !used_after) {
+      absl::btree_set<size_t> visited;
+      std::vector<size_t> worklist;
+      auto push_succs = [&](size_t b) {
+        for (size_t sb : (*rpo_blocks)[b].successors) {
+          if (sb < num_blocks && visited.insert(sb).second) {
+            worklist.push_back(sb);
+          }
+        }
+        for (size_t sb : (*rpo_blocks)[b].addr_vec_targets) {
+          if (sb < num_blocks && visited.insert(sb).second) {
+            worklist.push_back(sb);
+          }
+        }
+      };
+      push_succs(block_idx);
+      while (!worklist.empty() && !used_after) {
+        const size_t sb = worklist.back();
+        worklist.pop_back();
+        const std::vector<RtlPatternAndNotes>& sb_insns = block_insns(sb);
+        const size_t hi_excl = (sb == block_idx) ? site_idx : sb_insns.size();
+        const bool still_open = scan_forward_range(sb_insns, 0, hi_excl) && (sb != block_idx);
+        if (still_open && !used_after) {
+          push_succs(sb);
+        }
+      }
+    }
+    if (is_write) {
+      if (outer_nw == gpr_nw) {
+        return used_after || (has_flow_reg_notes &&
+                              insn_has_pseudo_note(insns[site_idx], RtlMachineMode::kRegUnused, p));
+      }
+      return used_after || live_from_before;
+    }
+    return has_flow_reg_notes ? (live_from_before || (!saw_before && used_after))
+                              : (live_from_before || used_after);
+  };
+
+  int matched_pseudo = -1;
+  std::optional<RtlExpr> matched_expr;
+  bool ambiguous = false;
+  absl::btree_set<int> checked_pseudos;
+  auto consider_candidate = [&](const RtlExpr& n) {
+    if (ambiguous || !n.IsPseudoReg() ||
+        !(n.mode == RtlMachineMode::kDi ||
+          (n.mode == RtlMachineMode::kSi && bare_gpr_expr.mode == RtlMachineMode::kSf))) {
+      return;
+    }
+    if (!checked_pseudos.insert(n.RegNo()).second) {
+      return;
+    }
+    const auto it = reg_renumber.find(n.RegNo());
+    if (it == reg_renumber.end() || it->second < 2 || it->second >= 32) {
+      return;
+    }
+    const int base_hr = it->second;
+    const int outer_nw = std::max(1, MipsHardRegNregs(base_hr, n.mode, gp64, fp64));
+    if (base_hr + outer_nw > 32 || (frame_pointer_needed && base_hr <= kFramePointerRegnum &&
+                                    kFramePointerRegnum < base_hr + outer_nw)) {
+      return;
+    }
+    if (gpr_hr >= base_hr && gpr_hr + gpr_nw <= base_hr + outer_nw &&
+        pseudo_live_at_site(n.RegNo(), base_hr, outer_nw)) {
+      if (matched_pseudo < 0) {
+        matched_pseudo = n.RegNo();
+        matched_expr = n;
+      } else {
+        ambiguous = true;
+      }
+    }
+  };
+  auto scan_block_candidates = [&](const std::vector<RtlPatternAndNotes>& blk) {
+    for (const RtlPatternAndNotes& pn : blk) {
+      if (pn.pattern.op == RtlOp::kNote) {
+        continue;
+      }
+      pn.pattern.Visit(consider_candidate);
+      if (has_flow_reg_notes) {
+        for (const RtlRegNote& note : pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegDead) {
+            consider_candidate(note.datum);
+          }
+        }
+      }
+      if (ambiguous) {
+        return;
+      }
+    }
+  };
+  scan_block_candidates(insns);
+  if (ambiguous) {
+    return std::nullopt;
+  }
+  if (use_cfg) {
+    for (size_t b = 0; b < num_blocks; ++b) {
+      if (b == block_idx) {
+        continue;
+      }
+      scan_block_candidates((*all_parsed_blocks)[b]);
+      if (ambiguous) {
+        return std::nullopt;
+      }
+    }
+  }
+  if (!matched_expr.has_value()) {
+    return std::nullopt;
+  }
+  const int base_hr = reg_renumber.at(matched_pseudo);
+  return RtlExpr::MakeSubreg(bare_gpr_expr.mode, *matched_expr, gpr_hr - base_hr);
 }
 
 }  // namespace rom_nom_nom::lifter

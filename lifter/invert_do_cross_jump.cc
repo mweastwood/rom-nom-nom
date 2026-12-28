@@ -20,6 +20,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/hard_reg_dataflow.h"
 #include "lifter/local_alloc_model.h"
 #include "lifter/mips_reg_alloc_common.h"
 #include "lifter/post_reload_noop_moves.h"
@@ -738,6 +739,75 @@ bool IsBlockMoveParallelClobberingReg(const RtlExpr& ppat, int dreg) {
   return false;
 }
 
+// Mirrors `flow.c:2504-2534` (`mark_used_regs` / `dead_or_set_p`),
+// `local-alloc.c:1211-1300`, `reload1.c:2309-2326` (`alter_reg`), and
+// `jump.c:452-458` (`remove_death`): in a multi-`SET` `PARALLEL` (e.g.,
+// `divmodsi4` / `udivmodsi4`), a dying input pseudo `P_in` and an unused
+// output pseudo `P_out` can share the same hard register `dreg`, so `flow`
+// emits BOTH `(REG_DEAD dreg)` and `(REG_UNUSED dreg)` on the `PARALLEL`.
+// When `jump2` strips `(REG_DEAD dreg)` on a subsequent move overwriting
+// `dreg`, `(REG_UNUSED dreg)` remains and proves every write overlapping
+// `dreg` in this multi-`SET` `PARALLEL` is an unused output rather than a
+// live RMW definition.
+bool IsMultiSetParallelWithUnusedWriteCoveringReg(const RtlPatternAndNotes& pn, int dreg,
+                                                  const MachineModel& mm) {
+  const RtlExpr& ppat = pn.pattern;
+  if (!ppat.IsParallel() || ppat.children.size() < 2) {
+    return false;
+  }
+  absl::btree_set<int> unused_regs;
+  for (const RtlRegNote& note : pn.reg_notes) {
+    if (note.kind == RtlMachineMode::kRegUnused && note.datum.IsHardReg()) {
+      const int nr = note.datum.RegNo();
+      const int nregs = std::max(1, mm.HardRegNRegs(nr, note.datum.mode));
+      for (int w = 0; w < nregs; ++w) {
+        unused_regs.insert(nr + w);
+      }
+    }
+  }
+  if (unused_regs.empty()) {
+    return false;
+  }
+  int set_count = 0;
+  bool writes_dreg_via_set = false;
+  for (const RtlExpr& elem : ppat.children) {
+    if (elem.op == RtlOp::kClobber && elem.children.size() == 1) {
+      const RtlExpr& clob = (elem.children[0].IsSubreg() && !elem.children[0].children.empty())
+                                ? elem.children[0].children[0]
+                                : elem.children[0];
+      if (clob.IsHardReg()) {
+        const int cr = clob.RegNo();
+        const int cnregs = std::max(1, mm.HardRegNRegs(cr, clob.mode));
+        if (dreg >= cr && dreg < cr + cnregs) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (!elem.IsSet() || elem.children.size() != 2) {
+      continue;
+    }
+    ++set_count;
+    const RtlExpr& dst = (elem.SetDest().IsSubreg() && !elem.SetDest().children.empty())
+                             ? elem.SetDest().children[0]
+                             : elem.SetDest();
+    if (!dst.IsHardReg()) {
+      continue;
+    }
+    const int wr = dst.RegNo();
+    const int wnregs = std::max(1, mm.HardRegNRegs(wr, dst.mode));
+    if (dreg >= wr && dreg < wr + wnregs) {
+      writes_dreg_via_set = true;
+      for (int w = 0; w < wnregs; ++w) {
+        if (!unused_regs.contains(wr + w)) {
+          return false;
+        }
+      }
+    }
+  }
+  return set_count >= 2 && writes_dreg_via_set;
+}
+
 // Mirrors `reload1.c:6487-6493` (`emit_reload_insns`): matches a 32-bit
 // earlyclobber `DImode` GPR `PARALLEL` whose output reload move is `(set dreg sreg)`.
 bool TryMatchEarlyclobberDiProducer(const RtlExpr& ppat, int dreg, int sreg, RtlExpr* out_reg) {
@@ -837,7 +907,8 @@ enum class CrossBankReloadScratchKind {
 // Such reload scratch registers never carried `REG_DEAD dreg` on their
 // consumer in `.10.sched2`.
 CrossBankReloadScratchKind ClassifyCrossBankReloadInputScratchDef(
-    const std::vector<LabelFreeRunInsn>& insns, size_t read_idx, int dreg, const MachineModel& mm) {
+    const RtlControlFlowGraph& cfg, const std::vector<LabelFreeRunInsn>& insns, size_t read_idx,
+    int dreg, const MachineModel& mm, const HardRegSet& call_used) {
   const RtlExpr& rpat = insns[read_idx].parsed.pattern;
   const bool read_is_plain_move_or_store =
       IsNormalNonJumpNonCallInsn(rpat) && rpat.IsSet() && rpat.children.size() == 2 &&
@@ -914,6 +985,40 @@ CrossBankReloadScratchKind ClassifyCrossBankReloadInputScratchDef(
         return CrossBankReloadScratchKind::kNone;
       }
       if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() && n.datum.RegNo() == src) {
+        return CrossBankReloadScratchKind::kNone;
+      }
+    }
+    // Mirrors `reload1.c:6102-6130, 6237-6493`: distinguish an `mfhi`/`mflo`
+    // output reload of a GPR-allocated pseudo (whose consumer `insns[read_idx]`
+    // DID carry `REG_DEAD dst` before `jump2` stripped it) from a cross-bank
+    // input reload scratch of a `HI_REG`/`LO_REG`-allocated (or spilled) pseudo.
+    // On MIPS (`!PRESERVE_DEATH_INFO_REGNO_P`), an `mfhi`/`mflo` input reload
+    // scratch either leaves `REG_DEAD src` (or `REG_DEAD mem`) on `insns[read_idx]`
+    // or leaves `src` live past `insns[k]`.
+    if (is_mfhilo_reload) {
+      const int src_nregs = std::max(1, mm.HardRegNRegs(src, mode));
+      bool read_proves_input_reload_scratch =
+          IsRegSpanLiveAfterRunInsn(cfg, insns, k, src, src_nregs, call_used);
+      if (!read_proves_input_reload_scratch) {
+        for (const RtlRegNote& n : insns[read_idx].parsed.reg_notes) {
+          if (n.kind != RtlMachineMode::kRegDead) {
+            continue;
+          }
+          if (n.datum.IsMem()) {
+            read_proves_input_reload_scratch = true;
+            break;
+          }
+          if (n.datum.IsHardReg() && !n.datum.IsArgPointerReg()) {
+            const int nr = n.datum.RegNo();
+            const int nregs = std::max(1, mm.HardRegNRegs(nr, n.datum.mode));
+            if (nr < src + src_nregs && src < nr + nregs) {
+              read_proves_input_reload_scratch = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!read_proves_input_reload_scratch) {
         return CrossBankReloadScratchKind::kNone;
       }
     }
@@ -1238,7 +1343,18 @@ bool IsReloadOutputSpillStore(const std::vector<LabelFreeRunInsn>& insns, size_t
       return false;
     }
     if (insns[k].access.written_regs.TestBit(scr)) {
-      return IsNonRegCopySetDefiningReg(insns[k].parsed.pattern, scr, mm);
+      const RtlExpr& kpat = insns[k].parsed.pattern;
+      if (IsNonRegCopySetDefiningReg(kpat, scr, mm)) {
+        return true;
+      }
+      // Mirrors `reload1.c:6397-6423`: an `mfhi`/`mflo` (`64 hi`/`65 lo`)
+      // secondary output-reload move into `scr` followed by `(set spill_slot scr)`
+      // is a spilled `MD_REGS` output reload store (no `REG_DEAD scr`).
+      return IsNormalNonJumpNonCallInsn(kpat) && kpat.IsSet() && kpat.children.size() == 2 &&
+             kpat.SetDest().IsHardReg() && !kpat.SetDest().IsArgPointerReg() &&
+             kpat.SetDest().RegNo() == scr && kpat.SetSrc().IsHardReg() &&
+             !kpat.SetSrc().IsArgPointerReg() &&
+             (kpat.SetSrc().RegNo() == 64 || kpat.SetSrc().RegNo() == 65);
     }
   }
   return false;
@@ -1388,7 +1504,7 @@ bool IsReloadSpillScratchConsumer(const std::vector<LabelFreeRunInsn>& insns, si
 void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
                                     std::vector<LabelFreeRunInsn>* run_insns, size_t idx,
                                     const MachineModel& mm, const HardRegSet& call_used,
-                                    const ProvenSpillInfo& spill_info,
+                                    const ProvenSpillInfo& spill_info, uint32_t func_di_pairs,
                                     absl::btree_set<size_t>* blocks_with_cross_block_restore,
                                     std::vector<SurvivingRegDeadSplit>* out_splits) {
   auto& insns = *run_insns;
@@ -1448,7 +1564,26 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
     if (auto it = std::find(p_entry.call_arg_dead_regnos.begin(),
                             p_entry.call_arg_dead_regnos.end(), dreg);
         it != p_entry.call_arg_dead_regnos.end()) {
-      p_entry.call_arg_dead_regnos.erase(it);
+      // Mirrors `flow.c:1599-1604` + `jump.c:452-458`: if a proven post-call
+      // dying read (`earlyclobber_prod_idx` or `general_dying_read_idx`) of a
+      // redefined ABI arg register `dreg` lies between this `CALL_INSN` and
+      // `idx`, `remove_death` stripped that nearer `REG_DEAD` and broke before
+      // reaching this `CALL_INSN`.
+      if (earlyclobber_prod_idx.has_value() || general_dying_read_idx.has_value()) {
+        const size_t restore_idx =
+            earlyclobber_prod_idx.has_value()
+                ? *earlyclobber_prod_idx
+                : RedirectCrossBankReloadDeadTarget(cfg, insns, *general_dying_read_idx, idx, dreg,
+                                                    mm, call_used);
+        const RtlExpr& restore_reg =
+            earlyclobber_prod_idx.has_value() ? earlyclobber_prod_reg : general_dying_read_reg;
+        InsertRestoredRegDeadInOperandOrder(&insns[restore_idx], dreg, restore_reg, mm,
+                                            earlyclobber_prod_idx.has_value(),
+                                            /*skip_if_mem_dead=*/!earlyclobber_prod_idx.has_value(),
+                                            /*record_as_original=*/false);
+      } else {
+        p_entry.call_arg_dead_regnos.erase(it);
+      }
       matched_any_dead = true;
       break;
     }
@@ -1538,7 +1673,18 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
     const bool is_reload_spill_scratch_consumer =
         IsReloadSpillScratchConsumer(insns, prev, dreg, mm, spill_info);
     const CrossBankReloadScratchKind cross_bank_scratch =
-        ClassifyCrossBankReloadInputScratchDef(insns, prev, dreg, mm);
+        ClassifyCrossBankReloadInputScratchDef(cfg, insns, prev, dreg, mm, call_used);
+    bool prev_already_has_dead_for_dreg = false;
+    for (const RtlRegNote& n : p_entry.parsed.reg_notes) {
+      if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg() && !n.datum.IsArgPointerReg()) {
+        const int nr = n.datum.RegNo();
+        const int nregs = std::max(1, mm.HardRegNRegs(nr, n.datum.mode));
+        if (dreg >= nr && dreg < nr + nregs) {
+          prev_already_has_dead_for_dreg = true;
+          break;
+        }
+      }
+    }
     if ((is_reload_output_spill_store || is_cross_bank_fpr_output_reload) &&
         !has_pending_output_reload) {
       bool record_pending = is_reload_output_spill_store;
@@ -1579,9 +1725,14 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
 
     // Track the nearest dying read of `dreg` (`flow.c:62-66`) whose `REG_DEAD`
     // note was stripped by `jump.c:452-458` in this `CODE_LABEL`-free run.
-    if (!is_fixed_dreg && !general_dying_read_idx.has_value() && !p_entry.access.is_call &&
-        ppat.op != RtlOp::kUse && ppat.op != RtlOp::kClobber && prev_reads_dreg &&
+    // Skip any `prev` that already holds a restored `REG_DEAD` covering `dreg`
+    // (claimed by an earlier move in this run), because selecting it again
+    // would no-op in `InsertRestoredRegDeadInOperandOrder`.
+    if (!is_fixed_dreg && !general_dying_read_idx.has_value() && !prev_already_has_dead_for_dreg &&
+        !p_entry.access.is_call && ppat.op != RtlOp::kUse && ppat.op != RtlOp::kClobber &&
+        prev_reads_dreg &&
         (!prev_writes_dreg || IsBlockMoveParallelClobberingReg(ppat, dreg) ||
+         IsMultiSetParallelWithUnusedWriteCoveringReg(p_entry.parsed, dreg, mm) ||
          is_dying_output_reload_rmw) &&
         !is_reload_split_rmw && !is_reload_output_spill_store &&
         !is_reload_spill_scratch_consumer && !is_cross_bank_fpr_output_reload &&
@@ -1596,9 +1747,61 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
           general_dying_read_idx = prev;
           general_dying_read_reg = std::move(read_reg);
         } else if (rnregs > 1 && !IsRegSpanLiveAfterRunInsn(cfg, insns, prev, dreg, 1, call_used)) {
-          general_dying_read_idx = prev;
-          general_dying_read_reg =
-              RtlExpr::MakeReg(dreg >= 32 ? RtlMachineMode::kSf : RtlMachineMode::kSi, dreg);
+          // Mirrors `flow.c:1943-1958, 2599-2625` +
+          // `reload1.c:6243-6450, 6688-6714`: when `idx` is a narrowing
+          // multi-word `SUBREG` move (without `REG_NO_CONFLICT`) or a
+          // post-reload cross-bank `SFmode` output reload into one word of a
+          // live multi-word pair `[nr, nr + rnregs)` whose words remain live
+          // after `idx`, `prev` read a live multi-word pseudo and never
+          // carried a single-word `(REG_DEAD dreg)` note.
+          HardRegMask live_after_idx = 0;
+          for (int w = 0; w < rnregs && nr + w < kMipsFirstPseudoRegister; ++w) {
+            if (IsRegSpanLiveAfterRunInsn(cfg, insns, idx, nr + w, 1, call_used)) {
+              live_after_idx |= (HardRegMask{1} << (nr + w));
+            }
+          }
+          uint32_t live_di_after_idx = 0;
+          if (!mm.Target64Bit() && rnregs == 2 && nr >= 2 && nr <= 24 && (nr % 2) == 0 &&
+              (func_di_pairs & (uint32_t{1} << (nr / 2))) != 0) {
+            const uint32_t pair_bit = uint32_t{1} << (nr / 2);
+            bool decided = false;
+            for (size_t q = idx + 1; q < insns.size(); ++q) {
+              if ((CollectDiGprPairReadsInPattern(insns[q].parsed, /*gp64=*/false) & pair_bit) !=
+                  0) {
+                live_di_after_idx |= pair_bit;
+                decided = true;
+                break;
+              }
+              if (insns[q].access.is_call && (call_used.TestBit(nr) || call_used.TestBit(nr + 1))) {
+                decided = true;
+                break;
+              }
+              if (insns[q].access.written_regs.TestBit(nr) ||
+                  insns[q].access.written_regs.TestBit(nr + 1)) {
+                const RtlExpr& qpat = insns[q].parsed.pattern;
+                const bool is_subreg_of_nr = qpat.IsSet() && qpat.SetDest().IsSubreg() &&
+                                             !qpat.SetDest().children.empty() &&
+                                             qpat.SetDest().children[0].IsHardReg() &&
+                                             qpat.SetDest().children[0].RegNo() == nr &&
+                                             qpat.SetDest().children[0].mode == RtlMachineMode::kDi;
+                if (!is_subreg_of_nr) {
+                  decided = true;
+                  break;
+                }
+              }
+            }
+            if (!decided) {
+              live_di_after_idx |= pair_bit;
+            }
+          }
+          const HardRegMask non_kill_mask = NonKillPartialMultiWordWriteMask(
+              insns[idx].parsed, mm.Target64Bit(), mm.TargetFloat64(), live_di_after_idx,
+              live_after_idx);
+          if ((non_kill_mask & (HardRegMask{1} << dreg)) == 0) {
+            general_dying_read_idx = prev;
+            general_dying_read_reg =
+                RtlExpr::MakeReg(dreg >= 32 ? RtlMachineMode::kSf : RtlMachineMode::kSi, dreg);
+          }
         }
       }
     }
@@ -1606,8 +1809,8 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
     if (!blocked_for_dying_read && !last_dying_read_idx.has_value()) {
       if (IsAnyJumpOrReturnTopExpr(ppat) || p_entry.access.is_call || p_entry.b != insns[idx].b) {
         blocked_for_dying_read = true;
-      } else if (!is_reload_split_rmw && !is_reload_output_spill_store &&
-                 !is_reload_spill_scratch_consumer &&
+      } else if (!prev_already_has_dead_for_dreg && !is_reload_split_rmw &&
+                 !is_reload_output_spill_store && !is_reload_spill_scratch_consumer &&
                  // Cross-bank `mtc1`/`mfhilo` reload scratches (`kMove`) never
                  // carried `REG_DEAD` on their consumer in `.10.sched2`, while
                  // `const_double` defs (`kConstDouble`) remain eligible shields
@@ -1720,6 +1923,7 @@ std::vector<SurvivingRegDeadSplit> RestoreNoopMovesConsumedDeaths(
     absl::Span<const size_t> uncross_copied_start_idx = {}) {
   std::vector<SurvivingRegDeadSplit> splits;
   const ProvenSpillInfo spill_info = CollectProvenSpillInfo(*cfg, mm);
+  const uint32_t func_di_pairs = CollectDiGprPairsInCfg(*cfg, mm.Target64Bit());
   const size_t num_blocks = cfg->rpo_blocks.size();
   size_t run_start_b = 0;
   while (run_start_b < num_blocks) {
@@ -1733,7 +1937,7 @@ std::vector<SurvivingRegDeadSplit> RestoreNoopMovesConsumedDeaths(
     absl::btree_set<size_t> blocks_with_cross_block_restore;
     for (size_t idx = 0; idx < run_insns.size(); ++idx) {
       RestoreConsumedDeathForRegMove(*cfg, &run_insns, idx, mm, call_used, spill_info,
-                                     &blocks_with_cross_block_restore, &splits);
+                                     func_di_pairs, &blocks_with_cross_block_restore, &splits);
     }
     for (const LabelFreeRunInsn& entry : run_insns) {
       if (entry.modified) {
@@ -2432,6 +2636,31 @@ size_t SelectSched2SafeSharedPrefixLen(
   if (VerifyLocalAllocScratchCrossJumpWitness(cfg, preds, shared_parsed[0], shared_access[0],
                                               profile, mips_cfg, mm)) {
     return 1;
+  }
+
+  // Case 5a' (`!runs_sched2` `-O1`, `toplev.c:3105-3127`,
+  // `jump.c:1978, 2371-2563`, `local-alloc.c:470-478`, `global.c:383-395`):
+  // unit-latency GPR ALU consuming a dying allocatable GPR written by every
+  // predecessor's trailing memory load (`InsnType::kLoad`). Without `sched2`,
+  // `jump2` cross-jumps the trailing consumer after `reload`, stranding each
+  // predecessor's local load result as a multi-block pseudo in `global_alloc`
+  // (`UnCrossJumpJoinBlockPrefixes` emits a 2-alt `ChoicePoint`).
+  if (!runs_sched2) {
+    for (const RtlRegNote& note : shared_parsed[0].reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg()) {
+        const int dead_r = note.datum.RegNo();
+        const bool is_alloc_gpr =
+            dead_r >= 2 && dead_r <= 30 &&
+            (dead_r <= 25 || (dead_r == 30 && !cfg.sideband.frame_pointer_needed));
+        if (is_alloc_gpr && shared_access[0].read_regs.TestBit(dead_r) &&
+            std::all_of(preds.begin(), preds.end(), [&](const PredCrossJumpSummary& pred) {
+              return mm.TypeOf(pred.active_insns.back().pn, Phase::kSched2) == InsnType::kLoad &&
+                     pred.active_acc.back().written_regs.TestBit(dead_r);
+            })) {
+          return 1;
+        }
+      }
+    }
   }
 
   // Case 5b (`sched.c:1488, 2385-2428`): unit-latency GPR ALU chain fed by
@@ -4064,10 +4293,72 @@ size_t AppendInsnsBeforeTrailingJump(RtlBasicBlock* pred_blk, absl::Span<const s
   return start_idx;
 }
 
-// Mirrors `jump.c:1978, 2371-2563` (`find_cross_jump` + `do_cross_jump`,
-// `jump.c:2391-2393`, `jump.c:2469-2470`) and `sched.c:1488, 2428` /
-// `config/mips/mips.md:161` via `MachineModel` (`IsUnitLatencyAluOrStore` /
-// `IsExpandedPredSched2Achievable`).
+bool HasJumpChainBlockedIdenticalPredTails(const RtlControlFlowGraph& cfg,
+                                           absl::Span<const size_t> preds, size_t join_b,
+                                           absl::Span<const size_t> uncross_copied_start_idx);
+
+struct NestedJumpChainFallthrough {
+  size_t inner_b = 0;
+  std::vector<size_t> inner_preds;
+  std::vector<RtlPatternAndNotes> inner_parsed;
+};
+
+// Mirrors `jump.c:1985, 2391-2393` (`find_cross_jump` scanning past `CODE_LABEL`s
+// in the target stream and `INSN_UID(JUMP_LABEL) >= max_uid` blocking cross-jumps
+// between identical jump predecessors): detects when `join_b`'s fallthrough
+// predecessor `ft_pred` is itself a jump-chain-proved pure-fallthrough join block
+// whose own predecessors feed `join_b` through a 2-level nested cross-jump chain.
+std::optional<NestedJumpChainFallthrough> FindNestedJumpChainFallthroughPred(
+    const RtlControlFlowGraph& cfg, size_t ft_pred, size_t join_b,
+    const std::vector<bool>& absorbed, const std::vector<bool>& is_addr_vec_target,
+    const std::vector<bool>& block_has_label, absl::Span<const size_t> copied_starts) {
+  const size_t num_blocks = cfg.rpo_blocks.size();
+  if (ft_pred == 0 || ft_pred >= num_blocks || absorbed[ft_pred] || is_addr_vec_target[ft_pred] ||
+      !block_has_label[ft_pred]) {
+    return std::nullopt;
+  }
+  const RtlBasicBlock& ft_blk = cfg.rpo_blocks[ft_pred];
+  if (ft_blk.instructions.empty() || !ft_blk.addr_vec_targets.empty() ||
+      ft_blk.successors.size() != 1 || ft_blk.successors[0] != join_b) {
+    return std::nullopt;
+  }
+  std::vector<RtlPatternAndNotes> ft_parsed;
+  ft_parsed.reserve(ft_blk.instructions.size());
+  for (const std::string& pat : ft_blk.instructions) {
+    auto parsed = ParsePatternAndNotes(pat);
+    if (!parsed.ok() || !IsCrossJumpableBodyInsn(*parsed)) {
+      return std::nullopt;
+    }
+    ft_parsed.push_back(std::move(*parsed));
+  }
+  std::vector<size_t> inner_preds;
+  for (size_t b = 0; b < num_blocks; ++b) {
+    if (!absorbed[b] &&
+        std::find(cfg.rpo_blocks[b].successors.begin(), cfg.rpo_blocks[b].successors.end(),
+                  ft_pred) != cfg.rpo_blocks[b].successors.end()) {
+      inner_preds.push_back(b);
+    }
+  }
+  size_t inner_layout_prev = ft_pred;
+  while (inner_layout_prev > 0 && absorbed[inner_layout_prev - 1]) {
+    --inner_layout_prev;
+  }
+  if (inner_preds.size() < 2 || inner_layout_prev == 0 ||
+      !AreValidCrossJumpPredecessors(cfg, inner_preds, ft_pred, inner_layout_prev - 1) ||
+      !HasJumpChainBlockedIdenticalPredTails(cfg, inner_preds, ft_pred, copied_starts)) {
+    return std::nullopt;
+  }
+  return NestedJumpChainFallthrough{
+      .inner_b = ft_pred,
+      .inner_preds = std::move(inner_preds),
+      .inner_parsed = std::move(ft_parsed),
+  };
+}
+
+// Mirrors `jump.c:1978-2001, 2371-2563, 2589-2607` (`find_cross_jump` +
+// `do_cross_jump`, `jump.c:2391-2393`, `jump.c:2469-2470`) and
+// `sched.c:1488, 2428` / `config/mips/mips.md:161` via `MachineModel`
+// (`IsUnitLatencyAluOrStore` / `IsExpandedPredSched2Achievable`).
 bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const RegFacts& facts,
                                                  const MachineModel& mm, bool runs_sched2,
                                                  std::vector<size_t>* uncross_copied_start_idx,
@@ -4151,12 +4442,15 @@ bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const
     std::vector<RtlPatternAndNotes> tail_parsed;
     tail_parsed.reserve(join_blk.instructions.size());
     bool all_body_ok = true;
+    bool all_unit_latency_body = true;
     for (const std::string& pat : join_blk.instructions) {
       auto parsed = ParsePatternAndNotes(pat);
-      if (!parsed.ok() || !IsCrossJumpableBodyInsn(*parsed) ||
-          !IsUnitLatencyAluOrStore(*parsed, mm)) {
+      if (!parsed.ok() || !IsCrossJumpableBodyInsn(*parsed)) {
         all_body_ok = false;
         break;
+      }
+      if (!IsUnitLatencyAluOrStore(*parsed, mm)) {
+        all_unit_latency_body = false;
       }
       tail_parsed.push_back(std::move(*parsed));
     }
@@ -4216,11 +4510,39 @@ bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const
         !AreValidCrossJumpPredecessors(*cfg, preds, join_b, layout_prev - 1)) {
       continue;
     }
+    // Mirrors `jump.c:1985` (`INSN_UID(JUMP_LABEL) >= max_uid`) and
+    // `jump.c:2391-2393` (`find_cross_jump` scanning past `CODE_LABEL`s in the
+    // target stream): when two unconditional-jump predecessors still carry
+    // identical cross-jumpable tails (either directly into `join_b` or via a
+    // nested jump-chain-proved pure-fallthrough join block `layout_prev - 1`),
+    // `join_b`'s label was synthesized by `do_cross_jump` regardless of
+    // instruction latency (e.g., multi-cycle FP arithmetic).
+    const absl::Span<const size_t> copied_starts =
+        uncross_copied_start_idx != nullptr ? absl::MakeConstSpan(*uncross_copied_start_idx)
+                                            : absl::Span<const size_t>{};
+    const bool has_direct_jump_chain_proof =
+        HasJumpChainBlockedIdenticalPredTails(*cfg, preds, join_b, copied_starts);
+    const std::optional<NestedJumpChainFallthrough> nested_ft =
+        FindNestedJumpChainFallthroughPred(*cfg, layout_prev - 1, join_b, absorbed,
+                                           is_addr_vec_target, block_has_label, copied_starts);
+    const bool has_jump_chain_proof = has_direct_jump_chain_proof || nested_ft.has_value();
+    if (!all_unit_latency_body && !has_jump_chain_proof) {
+      continue;
+    }
 
     const bool any_consumed_defined_by_all_preds =
         std::any_of(consumed_candidates.begin(), consumed_candidates.end(), [&](int cand_hr) {
           return std::all_of(preds.begin(), preds.end(), [&](size_t pred_b) {
-            return block_defines_hard_reg(cfg->rpo_blocks[pred_b], cand_hr);
+            if (block_defines_hard_reg(cfg->rpo_blocks[pred_b], cand_hr)) {
+              return true;
+            }
+            if (nested_ft.has_value() && pred_b == nested_ft->inner_b) {
+              return std::all_of(nested_ft->inner_preds.begin(), nested_ft->inner_preds.end(),
+                                 [&](size_t sub_b) {
+                                   return block_defines_hard_reg(cfg->rpo_blocks[sub_b], cand_hr);
+                                 });
+            }
+            return false;
           });
         });
     if (!any_consumed_defined_by_all_preds) {
@@ -4248,6 +4570,41 @@ bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const
         runs_sched2 ? BuildBlockLiveAtEnd(*cfg, join_b) : absl::btree_set<int>{};
     bool preds_ok = true;
     for (size_t pred_b : preds) {
+      if (nested_ft.has_value() && pred_b == nested_ft->inner_b) {
+        RtlBasicBlock& inner_blk = cfg->rpo_blocks[nested_ft->inner_b];
+        if (inner_blk.rtl_insns.size() != inner_blk.instructions.size()) {
+          inner_blk.SyncRtlInsnsFromInstructions();
+        }
+        if (preserved_dst_hr >= 0 && block_defines_hard_reg(inner_blk, preserved_dst_hr)) {
+          preds_ok = false;
+          break;
+        }
+        std::vector<RtlPatternAndNotes> combined_parsed = nested_ft->inner_parsed;
+        combined_parsed.insert(combined_parsed.end(), tail_parsed.begin(), tail_parsed.end());
+        std::vector<RtlInsn> combined_rtl = inner_blk.rtl_insns;
+        combined_rtl.insert(combined_rtl.end(), cfg->rpo_blocks[join_b].rtl_insns.begin(),
+                            cfg->rpo_blocks[join_b].rtl_insns.end());
+        for (size_t sub_b : nested_ft->inner_preds) {
+          const RtlBasicBlock& sub_blk = cfg->rpo_blocks[sub_b];
+          if (preserved_dst_hr >= 0) {
+            const bool sub_defines_dst = block_defines_hard_reg(sub_blk, preserved_dst_hr);
+            if (preserved_dst_rmw_dead_in_tail ? !sub_defines_dst : sub_defines_dst) {
+              preds_ok = false;
+              break;
+            }
+          }
+          if (runs_sched2 && !IsExpandedPredSched2Achievable(sub_blk, combined_parsed, combined_rtl,
+                                                             combined_parsed.size(), facts, mm,
+                                                             join_live_at_end)) {
+            preds_ok = false;
+            break;
+          }
+        }
+        if (!preds_ok) {
+          break;
+        }
+        continue;
+      }
       const auto& pred_blk = cfg->rpo_blocks[pred_b];
       if (preserved_dst_hr >= 0) {
         const bool pred_defines_dst = block_defines_hard_reg(pred_blk, preserved_dst_hr);
@@ -4270,10 +4627,11 @@ bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const
           }
         }
         const bool is_mem_store_head = head_parsed.pattern.SetDest().op == RtlOp::kMem;
-        if (!all_unit_latency && ((!preserved_dst_rmw_dead_in_tail && !is_mem_store_head) ||
-                                  !IsExpandedPredSched2Achievable(
-                                      pred_blk, tail_parsed, cfg->rpo_blocks[join_b].rtl_insns,
-                                      tail_parsed.size(), facts, mm, join_live_at_end))) {
+        if (!all_unit_latency &&
+            ((!preserved_dst_rmw_dead_in_tail && !is_mem_store_head && !has_jump_chain_proof) ||
+             !IsExpandedPredSched2Achievable(pred_blk, tail_parsed,
+                                             cfg->rpo_blocks[join_b].rtl_insns, tail_parsed.size(),
+                                             facts, mm, join_live_at_end))) {
           preds_ok = false;
           break;
         }
@@ -4388,20 +4746,126 @@ size_t SelectSurvivingRegDeadCrossJumpPrefixLen(absl::Span<const std::string> sh
   return min_prefix_len;
 }
 
+// Distinct from `sched_stage0_attribution.cc` (`0x53320100`..`0x53320700`) and
+// `sched_stage0_rmw_dead_notes.cc` (`0x53320800`).
+constexpr uint64_t kStage2JoinUncrossJumpChoicePrefix = uint64_t{0x53320900u} << 32;
+
+struct PendingJoinUncrossChoice {
+  uint64_t choice_id = 0;
+  size_t join_b = 0;
+  absl::btree_set<size_t> input_blocks;
+};
+
 // Un-merges cross-jumped shared prefixes from join blocks back into incoming
 // predecessors (`jump.c:1978, 2371-2563`) using `SelectSched2SafeSharedPrefixLen`.
+// Mirrors `jump.c:1978-2001, 2371-2432` (`jump_optimize` + `find_cross_jump`):
+// when two unconditional-jump predecessors `p1 != p2` of `join_b` still end
+// with matching cross-jumpable instructions before `(set (pc) (label_ref ...))`
+// (at least 2 insns, or 1 insn directly preceded by a block-head label),
+// `jump2` could ONLY have skipped cross-jumping `p1` and `p2` into each other
+// if `INSN_UID(JUMP_LABEL) >= max_uid` (`jump.c:1985`) — i.e., `join_b`'s
+// `CODE_LABEL` was newly synthesized by `do_cross_jump` during `jump2`.
+bool HasJumpChainBlockedIdenticalPredTails(const RtlControlFlowGraph& cfg,
+                                           absl::Span<const size_t> preds, size_t join_b,
+                                           absl::Span<const size_t> uncross_copied_start_idx) {
+  struct PredTail {
+    std::vector<RtlPatternAndNotes> body;
+    bool has_head_label = false;
+  };
+  auto extract_body = [&](size_t pb, bool strip_trailing_jump) -> std::optional<PredTail> {
+    const RtlBasicBlock& blk = cfg.rpo_blocks[pb];
+    size_t end = blk.instructions.size();
+    if (strip_trailing_jump) {
+      if (end == 0) return std::nullopt;
+      auto last_pn = ParsePatternAndNotes(blk.instructions.back());
+      if (!last_pn.ok() || !last_pn->pattern.IsSet() ||
+          last_pn->pattern.SetDest().op != RtlOp::kPc ||
+          last_pn->pattern.SetSrc().op != RtlOp::kLabelRef) {
+        return std::nullopt;
+      }
+      --end;
+    }
+    PredTail tail;
+    // Mirrors `jump.c:2406-2413` (`GET_CODE (p1) == CODE_LABEL`): only an actual
+    // block-head `CODE_LABEL` justifies 1-insn cross-jumping.
+    tail.has_head_label = blk.has_label;
+    for (size_t idx = 0; idx < end; ++idx) {
+      auto pn = ParsePatternAndNotes(blk.instructions[idx]);
+      if (!pn.ok()) return std::nullopt;
+      if (pn->pattern.op == RtlOp::kNote) continue;
+      if (idx < blk.rtl_insns.size() && blk.rtl_insns[idx].has_explicit_call_fusage &&
+          !pn->has_explicit_call_fusage) {
+        pn->has_explicit_call_fusage = true;
+        pn->call_fusage = blk.rtl_insns[idx].call_fusage;
+      }
+      tail.body.push_back(std::move(*pn));
+    }
+    return tail;
+  };
+  std::vector<PredTail> jump_preds;
+  for (size_t pb : preds) {
+    if (pb + 1 == join_b) continue;
+    // Predecessors whose tails were already expanded by an earlier un-cross-jump
+    // (e.g., `UnCrossJumpChainedPureFallthroughStoreTails`) jumped to that
+    // absorbed cross-jump label in `.jump2`, NOT directly to `join_b`, so their
+    // identical tails are witnesses for that earlier label, not `join_b`.
+    if (pb < uncross_copied_start_idx.size() && uncross_copied_start_idx[pb] != std::string::npos) {
+      continue;
+    }
+    std::optional<PredTail> tail = extract_body(pb, /*strip_trailing_jump=*/true);
+    if (tail.has_value() && !tail->body.empty() && IsCrossJumpableBodyInsn(tail->body.back())) {
+      jump_preds.push_back(std::move(*tail));
+    }
+  }
+  if (jump_preds.size() < 2) return false;
+  auto insns_match = [](const RtlPatternAndNotes& a, const RtlPatternAndNotes& b) -> bool {
+    if (!IsCrossJumpableBodyInsn(a) || !IsCrossJumpableBodyInsn(b) || a.pattern != b.pattern) {
+      return false;
+    }
+    if (ContainsCallInExpr(a.pattern)) {
+      return a.has_explicit_call_fusage == b.has_explicit_call_fusage &&
+             a.call_fusage == b.call_fusage;
+    }
+    return true;
+  };
+  for (size_t i = 0; i < jump_preds.size(); ++i) {
+    for (size_t j = i + 1; j < jump_preds.size(); ++j) {
+      const auto& a = jump_preds[i].body;
+      const auto& b = jump_preds[j].body;
+      size_t matched = 0;
+      while (matched < a.size() && matched < b.size() &&
+             insns_match(a[a.size() - 1 - matched], b[b.size() - 1 - matched])) {
+        ++matched;
+      }
+      if (matched >= 2 || (matched == 1 && ((a.size() == 1 && jump_preds[i].has_head_label) ||
+                                            (b.size() == 1 && jump_preds[j].has_head_label)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Because `do_cross_jump` is inherently many-to-one (identical shared prefix at
+// a join block may either have been cross-jumped from predecessors or lived in
+// the join block originally), records a 2-alternative `ChoicePoint`
+// (`alt = 0`: un-cross-jump; `alt = 1`: leave join block un-split) whenever a
+// heuristic prefix without surviving `REG_DEAD` proof is selected.
 void UnCrossJumpJoinBlockPrefixes(RtlControlFlowGraph* out, const CompilationProfile& profile,
                                   const MipsTargetConfig& mips_cfg, const RegFacts& facts,
                                   const MachineModel& mm, const HardRegSet& call_used,
-                                  bool runs_sched2, std::vector<size_t>* uncross_copied_start_idx,
-                                  BlockProvenance* provenance) {
+                                  bool runs_sched2, const StageAssignments& assignments,
+                                  std::vector<size_t>* uncross_copied_start_idx,
+                                  BlockProvenance* provenance,
+                                  std::vector<PendingJoinUncrossChoice>* pending_choices) {
   const size_t num_blocks = out->rpo_blocks.size();
   if (uncross_copied_start_idx->size() != num_blocks) {
     uncross_copied_start_idx->assign(num_blocks, std::string::npos);
   }
   std::vector<std::vector<size_t>> preds(num_blocks);
   std::vector<bool> is_addr_vec_target(num_blocks, false);
-  std::vector<bool> modified_blocks(num_blocks, false);
+  std::vector<bool> modified_head(num_blocks, false);
+  std::vector<bool> modified_tail(num_blocks, false);
   for (size_t b = 0; b < num_blocks; ++b) {
     for (size_t s : out->rpo_blocks[b].successors) {
       preds[s].push_back(b);
@@ -4412,10 +4876,10 @@ void UnCrossJumpJoinBlockPrefixes(RtlControlFlowGraph* out, const CompilationPro
   }
 
   for (size_t join_b = 1; join_b < num_blocks; ++join_b) {
-    if (preds[join_b].size() < 2 || is_addr_vec_target[join_b] || modified_blocks[join_b] ||
-        out->rpo_blocks[join_b].instructions.empty() ||
+    if (preds[join_b].size() < 2 || is_addr_vec_target[join_b] || modified_head[join_b] ||
+        modified_tail[join_b] || out->rpo_blocks[join_b].instructions.empty() ||
         std::any_of(preds[join_b].begin(), preds[join_b].end(),
-                    [&](size_t pb) { return modified_blocks[pb]; }) ||
+                    [&](size_t pb) { return modified_tail[pb]; }) ||
         !AreValidCrossJumpPredecessors(*out, preds[join_b], join_b, join_b - 1)) {
       continue;
     }
@@ -4534,6 +4998,14 @@ void UnCrossJumpJoinBlockPrefixes(RtlControlFlowGraph* out, const CompilationPro
       safe_len = reg_dead_len;
       is_fp_consumer_prefix = false;
     }
+    const bool jump_chain_blocked_proof =
+        safe_len == 0 && !shared_insns.empty() && !epilogue_insns.empty() &&
+        HasJumpChainBlockedIdenticalPredTails(*out, preds[join_b], join_b,
+                                              *uncross_copied_start_idx);
+    if (jump_chain_blocked_proof) {
+      safe_len = 1;
+      is_fp_consumer_prefix = false;
+    }
     if (safe_len == 0) {
       continue;
     }
@@ -4550,6 +5022,22 @@ void UnCrossJumpJoinBlockPrefixes(RtlControlFlowGraph* out, const CompilationPro
     if (shared_insns.empty() || epilogue_insns.empty()) {
       continue;
     }
+    if (reg_dead_len == 0 && !jump_chain_blocked_proof) {
+      const uint64_t choice_id = kStage2JoinUncrossJumpChoicePrefix | static_cast<uint64_t>(join_b);
+      if (pending_choices != nullptr) {
+        PendingJoinUncrossChoice pc;
+        pc.choice_id = choice_id;
+        pc.join_b = join_b;
+        pc.input_blocks.insert(join_b);
+        for (size_t pred_b : preds[join_b]) {
+          pc.input_blocks.insert(pred_b);
+        }
+        pending_choices->push_back(std::move(pc));
+      }
+      if (LookupChoiceAssignment(assignments, choice_id) == 1) {
+        continue;
+      }
+    }
 
     for (size_t pred_b : preds[join_b]) {
       auto& pred_blk = out->rpo_blocks[pred_b];
@@ -4564,11 +5052,11 @@ void UnCrossJumpJoinBlockPrefixes(RtlControlFlowGraph* out, const CompilationPro
         SinkPreExistingGprAluPastFpArithInUncrossedPred(&pred_blk, pred_uncross_start, facts, mm,
                                                         call_used);
       }
-      modified_blocks[pred_b] = true;
+      modified_tail[pred_b] = true;
     }
     join_blk.instructions = std::move(epilogue_insns);
     join_blk.rtl_insns = std::move(epilogue_rtl_insns);
-    modified_blocks[join_b] = true;
+    modified_head[join_b] = true;
   }
 }
 
@@ -4883,6 +5371,15 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x) {
 RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
                                       const CompilationProfile& profile,
                                       BlockProvenance* out_provenance) {
+  return InvertDoCrossJumpWithChoices(jump2_cfg_x, profile, /*assignments=*/{}, out_provenance,
+                                      /*out_choices=*/nullptr);
+}
+
+RtlControlFlowGraph InvertDoCrossJumpWithChoices(const RtlControlFlowGraph& jump2_cfg_x,
+                                                 const CompilationProfile& profile,
+                                                 const StageAssignments& assignments,
+                                                 BlockProvenance* out_provenance,
+                                                 std::vector<ChoicePoint>* out_choices) {
   if (!IsValidCfg(jump2_cfg_x, CfgEmptyBlockPolicy::kAllowTrailingTerminalEmptyBlockOnly)) {
     return RtlControlFlowGraph{};
   }
@@ -4897,6 +5394,7 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
   out.pass = RtlPassKind::kSched2;
   std::vector<size_t> uncross_copied_start_idx(out.rpo_blocks.size(), std::string::npos);
   BlockProvenance prov = MakeIdentityBlockProvenance(out.rpo_blocks.size());
+  std::vector<PendingJoinUncrossChoice> pending_join_choices;
 
   if (is_optimized) {
     RegFacts pre_facts = RegFacts::FromPrecomputedLiveness(out);
@@ -4905,7 +5403,8 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
       pre_facts = RegFacts::FromPrecomputedLiveness(out);
     }
     UnCrossJumpJoinBlockPrefixes(&out, profile, mips_cfg, pre_facts, mm, call_used,
-                                 flags.RunsSched2(), &uncross_copied_start_idx, &prov);
+                                 flags.RunsSched2(), assignments, &uncross_copied_start_idx, &prov,
+                                 out_choices != nullptr ? &pending_join_choices : nullptr);
     RestoreDeletedLabelBarriersForEquivInsns(&out, mm, call_used, &uncross_copied_start_idx, &prov);
   }
 
@@ -4941,6 +5440,29 @@ RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph& jump2_cfg_x,
     RestoreJump2DeletedNoopMoves(&out, profile);
   }
   RebuildCanonicalIdsAndPredecessors(&out);
+  if (out_choices != nullptr) {
+    for (const PendingJoinUncrossChoice& pc : pending_join_choices) {
+      ChoiceScope scope;
+      for (size_t out_b = 0; out_b < prov.size(); ++out_b) {
+        for (size_t in_b : prov[out_b]) {
+          if (pc.input_blocks.contains(in_b)) {
+            scope.block_indices.insert(out_b);
+            break;
+          }
+        }
+      }
+      if (scope.block_indices.empty()) {
+        scope.block_indices = pc.input_blocks;
+      }
+      out_choices->push_back(ChoicePoint{
+          .stage = PipelineStage::kStage2Jump2CrossJump,
+          .choice_id = pc.choice_id,
+          .scope = std::move(scope),
+          .num_alternatives = 2,
+          .debug_label = absl::StrCat("stage2_join_uncross_b", pc.join_b),
+      });
+    }
+  }
   if (out_provenance != nullptr) {
     *out_provenance = std::move(prov);
   }

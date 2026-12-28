@@ -3108,18 +3108,18 @@ int FunctionHooks::RunInvertJump(Rtx jump, Rtx nlabel) {
 namespace {
 
 // Preserves `regno_pointer_flag` across harness-only `restore_reg_data` +
-// `reg_scan` setup calls for scheduling and allocation passes: in genuine GCC
-// 2.7.2 (`toplev.c:3028-3128`), `schedule_insns`, `local_alloc`,
-// `global_alloc`, and `-O0` `reload` never invoke `restore_reg_data` or
-// `reg_scan`.
-void RestoreRegDataAndScanPreservingPointerFlags(Rtx head, int repeat) {
+// `reg_scan` setup calls for combine, scheduling, and allocation passes: in
+// genuine GCC 2.7.2 (`toplev.c:2983-3128`), `combine_instructions`,
+// `schedule_insns`, `local_alloc`, `global_alloc`, and `-O0` `reload` never
+// invoke `restore_reg_data` or `reg_scan`.
+void RestoreRegDataAndScanPreservingPointerFlags(Rtx head, int repeat, int min_nregs = 0) {
   std::vector<char> saved_pointer_flags;
   if (regno_pointer_flag != nullptr && regno_pointer_flag_length > 0) {
     saved_pointer_flags.assign(regno_pointer_flag,
                                regno_pointer_flag + static_cast<size_t>(regno_pointer_flag_length));
   }
   restore_reg_data(head);
-  max_regno = max_reg_num();
+  max_regno = (min_nregs > 0) ? std::max(min_nregs, max_reg_num()) : max_reg_num();
   reg_scan(head, max_regno, repeat);
   if (regno_pointer_flag != nullptr && regno_pointer_flag_length > 0) {
     std::memset(regno_pointer_flag, 0, static_cast<size_t>(regno_pointer_flag_length));
@@ -4227,10 +4227,8 @@ void FunctionHooks::PrepareCombineState(Rtx first) {
       prev_max_reg > 0) {
     saved_reg_n_sets.assign(reg_n_sets, reg_n_sets + prev_max_reg);
   }
-  restore_reg_data(first);
-  const int nregs = std::max({max_reg_num(), prev_max_reg, 256}) + 16;
-  max_regno = std::max(max_reg_num(), prev_max_reg);
-  reg_scan(first, max_regno, 0);
+  RestoreRegDataAndScanPreservingPointerFlags(first, /*repeat=*/0, prev_max_reg);
+  const int nregs = std::max(max_regno, 256) + 16;
   if (!saved_reg_n_sets.empty() && reg_n_sets != nullptr) {
     const int restore_count = std::min(static_cast<int>(saved_reg_n_sets.size()), max_regno);
     std::memcpy(reg_n_sets, saved_reg_n_sets.data(),
@@ -4329,10 +4327,8 @@ void FunctionHooks::RunCombineInstructions(Rtx first, int nregs) {
       prev_max_reg > 0) {
     saved_reg_n_sets.assign(reg_n_sets, reg_n_sets + prev_max_reg);
   }
-  restore_reg_data(head);
-  const int num_regs = nregs > 0 ? nregs : max_reg_num();
-  max_regno = num_regs;
-  reg_scan(head, num_regs, 0);
+  RestoreRegDataAndScanPreservingPointerFlags(head, /*repeat=*/0, nregs);
+  const int num_regs = max_regno;
   if (!saved_reg_n_sets.empty() && reg_n_sets != nullptr) {
     const int restore_count = std::min(static_cast<int>(saved_reg_n_sets.size()), num_regs);
     std::memcpy(reg_n_sets, saved_reg_n_sets.data(),
@@ -4379,10 +4375,8 @@ void FunctionHooks::ExecuteCombinePassGranular(Rtx first, int nregs) {
       prev_max_reg > 0) {
     saved_reg_n_sets.assign(reg_n_sets, reg_n_sets + prev_max_reg);
   }
-  restore_reg_data(head);
-  const int num_regs = nregs > 0 ? nregs : max_reg_num();
-  max_regno = num_regs;
-  reg_scan(head, num_regs, 0);
+  RestoreRegDataAndScanPreservingPointerFlags(head, /*repeat=*/0, nregs);
+  const int num_regs = max_regno;
   if (!saved_reg_n_sets.empty() && reg_n_sets != nullptr) {
     const int restore_count = std::min(static_cast<int>(saved_reg_n_sets.size()), num_regs);
     std::memcpy(reg_n_sets, saved_reg_n_sets.data(),

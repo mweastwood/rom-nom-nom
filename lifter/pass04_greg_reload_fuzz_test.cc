@@ -1178,6 +1178,98 @@ bool IsCallInsertionSafeAt(const RtlControlFlowGraph& cfg, size_t b, size_t pos,
   return live.IsEmpty();
 }
 
+// Repairs `.08.lreg` post-`local_alloc` in-image invariants after a mutator
+// inserts non-const `CALL_INSN`s and refreshes liveness:
+//  1. Clears `call_used` `reg_renumber` entries on pseudos that now cross a
+//     call (`reg_n_calls_crossed > 0`), handing them to `global_alloc`.
+//  2. Strips mutable (`!RTX_UNCHANGING_P`, non-`argp`) `REG_EQUIV (MEM)` notes
+//     on pseudos that now cross a call (`local-alloc.c:583-585`,
+//     `validate_equiv_mem`), preserving `const_int`/`const_double`/`mem/u` and
+//     `assign_parms` incoming-arg (`argp + off`, `function.c:3803-3835`) notes.
+void RepairPostCallInsertionInImageInvariants(RtlControlFlowGraph* cfg,
+                                              const MipsTargetConfig& mips_cfg) {
+  const HardRegSet call_used = CallUsedRegSet(mips_cfg);
+  std::vector<int> to_clear;
+  for (const auto& [p, hr] : cfg->sideband.reg_renumber) {
+    if (hr >= 0 && call_used.TestBit(hr)) {
+      const auto cit = cfg->sideband.reg_n_calls_crossed.find(p);
+      if (cit != cfg->sideband.reg_n_calls_crossed.end() && cit->second > 0) {
+        to_clear.push_back(p);
+      }
+    }
+  }
+  for (int p : to_clear) {
+    cfg->sideband.reg_renumber.erase(p);
+  }
+
+  auto is_argp_mem = [](const RtlExpr& mem) {
+    if (mem.op != RtlOp::kMem || mem.children.size() != 1) {
+      return false;
+    }
+    const RtlExpr& addr = mem.children[0];
+    return addr.IsArgPointerReg() ||
+           (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+            addr.children[0].IsArgPointerReg() && addr.children[1].IsConstInt());
+  };
+  auto single_set_pseudo = [](const RtlExpr& pat) -> int {
+    if (pat.op == RtlOp::kSet && pat.children.size() == 2 && pat.children[0].IsPseudoReg()) {
+      return pat.children[0].RegNo();
+    }
+    if (pat.op == RtlOp::kParallel) {
+      int dst_p = -1;
+      for (const RtlExpr& ch : pat.children) {
+        if (ch.op == RtlOp::kSet && ch.children.size() == 2) {
+          if (dst_p >= 0 || !ch.children[0].IsPseudoReg()) {
+            return -1;
+          }
+          dst_p = ch.children[0].RegNo();
+        }
+      }
+      return dst_p;
+    }
+    return -1;
+  };
+
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    bool changed = false;
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      if (ParseRtlLoopNoteKind(blk.instructions[i]).has_value()) {
+        continue;
+      }
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (!pn.ok() || pn->reg_notes.empty()) {
+        continue;
+      }
+      const int dst_p = single_set_pseudo(pn->pattern);
+      if (dst_p < kFirstPseudoRegister) {
+        continue;
+      }
+      const auto cit = cfg->sideband.reg_n_calls_crossed.find(dst_p);
+      if (cit == cfg->sideband.reg_n_calls_crossed.end() || cit->second <= 0) {
+        continue;
+      }
+      std::vector<RtlRegNote> kept;
+      kept.reserve(pn->reg_notes.size());
+      for (RtlRegNote& note : pn->reg_notes) {
+        const bool is_mutable_non_argp_mem_equiv =
+            note.kind == RtlMachineMode::kRegEquiv && note.datum.op == RtlOp::kMem &&
+            !note.datum.flags.unchanging && !is_argp_mem(note.datum);
+        if (!is_mutable_non_argp_mem_equiv) {
+          kept.push_back(std::move(note));
+        }
+      }
+      if (kept.size() != pn->reg_notes.size()) {
+        pn->reg_notes = std::move(kept);
+        blk.instructions[i] = FormatPn(*pn);
+        changed = true;
+      }
+    }
+    if (changed) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+  }
+}
+
 // Safely bumps `cfg->sideband.outgoing_args_size` to `target_out_args` (`>= old`),
 // shifting any pre-existing `$fp`-relative local stack offsets by `delta` so
 // `STARTING_FRAME_OFFSET` alignment remains exact. Returns false if an existing
@@ -1549,21 +1641,7 @@ bool ApplyMutationM42(RtlControlFlowGraph* cfg, const CompilationProfile& profil
   cfg->sideband.max_regno = std::max(cfg->sideband.max_regno, next_p);
   RefreshStage4Liveness(cfg, profile);
   if (inject_call && profile.optimize_level > 0) {
-    // Hand any previously locally-allocated call-used pseudo that now crosses
-    // our injected call to `global_alloc` so `.08.lreg` stays strictly in-image.
-    const HardRegSet call_used = CallUsedRegSet(mips_cfg);
-    std::vector<int> to_clear;
-    for (const auto& [p, hr] : cfg->sideband.reg_renumber) {
-      if (hr >= 0 && call_used.TestBit(hr)) {
-        const auto cit = cfg->sideband.reg_n_calls_crossed.find(p);
-        if (cit != cfg->sideband.reg_n_calls_crossed.end() && cit->second > 0) {
-          to_clear.push_back(p);
-        }
-      }
-    }
-    for (int p : to_clear) {
-      cfg->sideband.reg_renumber.erase(p);
-    }
+    RepairPostCallInsertionInImageInvariants(cfg, mips_cfg);
   }
   return true;
 }
@@ -1700,19 +1778,7 @@ bool ApplyMutationM44(RtlControlFlowGraph* cfg, const CompilationProfile& profil
   cfg->sideband.max_regno = std::max(cfg->sideband.max_regno, next_p);
   RefreshStage4Liveness(cfg, profile);
   if (call_safe && profile.optimize_level > 0) {
-    const HardRegSet call_used = CallUsedRegSet(mips_cfg);
-    std::vector<int> to_clear;
-    for (const auto& [p, hr] : cfg->sideband.reg_renumber) {
-      if (hr >= 0 && call_used.TestBit(hr)) {
-        const auto cit = cfg->sideband.reg_n_calls_crossed.find(p);
-        if (cit != cfg->sideband.reg_n_calls_crossed.end() && cit->second > 0) {
-          to_clear.push_back(p);
-        }
-      }
-    }
-    for (int p : to_clear) {
-      cfg->sideband.reg_renumber.erase(p);
-    }
+    RepairPostCallInsertionInImageInvariants(cfg, mips_cfg);
   }
   return true;
 }

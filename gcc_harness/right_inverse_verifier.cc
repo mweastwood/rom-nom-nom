@@ -1696,9 +1696,12 @@ RightInverseResult RightInverseVerifier::VerifyRelaxDelaySlotsRightInverse(
 
 RightInverseResult RightInverseVerifier::VerifyFillEagerDelaySlotsRightInverse(
     const RtlControlFlowGraph& scheduled_cfg_x) const {
+  const CompilationProfile profile = hooks_->ActiveCompilationProfile();
   return VerifyRtlPassRightInverse(
       scheduled_cfg_x,
-      [this](const RtlControlFlowGraph& x) { return inverses_->InvertFillEagerDelaySlots(x); },
+      [this, &profile](const RtlControlFlowGraph& x) {
+        return inverses_->InvertFillEagerDelaySlots(x, profile);
+      },
       [](GccContext* /*ctx*/, FunctionHooks* hooks) { hooks->RunFillEagerDelaySlots(); },
       RtlPassKind::kDbr);
 }
@@ -2171,11 +2174,14 @@ RightInverseResult RightInverseVerifier::VerifyTryCombineRightInverse(
 RightInverseResult RightInverseVerifier::VerifyCombineStageRightInverse(
     const RtlControlFlowGraph& combine_cfg_x) const {
   const CompilationProfile profile = hooks_->ActiveCompilationProfile();
+  return VerifyCombineStageRightInverse(combine_cfg_x,
+                                        inverses_->InvertTryCombine(combine_cfg_x, profile));
+}
+
+RightInverseResult RightInverseVerifier::VerifyCombineStageRightInverse(
+    const RtlControlFlowGraph& combine_cfg_x, const RtlControlFlowGraph& lifted_flow) const {
   return VerifyRtlPassRightInverse(
-      combine_cfg_x,
-      [this, &profile](const RtlControlFlowGraph& x) {
-        return inverses_->InvertTryCombine(x, profile);
-      },
+      combine_cfg_x, [&lifted_flow](const RtlControlFlowGraph&) { return lifted_flow; },
       [](GccContext* /*ctx*/, FunctionHooks* hooks) {
         if (optimize > 0) {
           hooks->RunCombineInstructions();
@@ -3100,7 +3106,7 @@ RightInverseResult RightInverseVerifier::VerifySubfunctionBoundaryRightInverse(
       cand_pre = inverses_->InvertFillSimpleDelaySlots(snap.post_state, snap_profile);
       break;
     case SubfunctionId::kFillEagerDelaySlots:
-      cand_pre = inverses_->InvertFillEagerDelaySlots(snap.post_state);
+      cand_pre = inverses_->InvertFillEagerDelaySlots(snap.post_state, snap_profile);
       break;
     case SubfunctionId::kRelaxDelaySlots:
       cand_pre = inverses_->InvertRelaxDelaySlots(snap.post_state);

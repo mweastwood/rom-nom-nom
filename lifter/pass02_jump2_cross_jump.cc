@@ -18,4 +18,13 @@ RtlControlFlowGraph InvertPass02Jump2CrossJump(const RtlControlFlowGraph& jump2_
   return InvertDoCrossJump(jump2_cfg_x, profile, out_provenance);
 }
 
+RtlControlFlowGraph InvertPass02Jump2CrossJumpWithChoices(const RtlControlFlowGraph& jump2_cfg_x,
+                                                          const CompilationProfile& profile,
+                                                          const StageAssignments& assignments,
+                                                          BlockProvenance* out_provenance,
+                                                          std::vector<ChoicePoint>* out_choices) {
+  return InvertDoCrossJumpWithChoices(jump2_cfg_x, profile, assignments, out_provenance,
+                                      out_choices);
+}
+
 }  // namespace rom_nom_nom::lifter

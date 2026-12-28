@@ -979,7 +979,7 @@ size_t CountUpstreamNonZeroChoicesForBlock(
 constexpr size_t kMaxGuidanceRefinementsPerBlock = 16;
 constexpr size_t kMaxGuidedRefinementsWithLocalChoice = 6;
 constexpr size_t kMaxGuidedRefinementsWithMultiChoices = 2;
-constexpr size_t kMaxGuidedRefinementsWithDeepMultiChoices = 1;
+constexpr size_t kMaxGuidedRefinementsWithDeepMultiChoices = 2;
 constexpr size_t kMaxGuidanceRefinementsSingleStageProbe = 6;
 constexpr size_t kMaxGuidedRefinementsSingleStageProbeWithLocalChoice = 1;
 constexpr size_t kMaxGuidedRefinementsSingleStageProbeWithUpstreamChoice = 2;
@@ -1021,6 +1021,139 @@ size_t GuidanceRefinementBudgetForBlock(
   return budget;
 }
 
+// Returns true iff stage `s` has an active `ChoicePoint` overlapping `blocks`
+// (in stage `s`'s output block space) with at least one untried alternative not
+// blocked by `bounds` or `nogoods`.
+bool StageHasUntriedChoiceForBlocks(
+    size_t s, const absl::btree_set<size_t>& blocks, const DiscrepancySearchBounds& bounds,
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs,
+    const std::vector<StageAssignments>& active_assignments, const NogoodSet& nogoods) {
+  if (s >= cached_outputs.size() || !cached_outputs[s].has_value() ||
+      cached_outputs[s]->choice_points.empty()) {
+    return false;
+  }
+  for (const ChoicePoint& cp : cached_outputs[s]->choice_points) {
+    const size_t effective_alts = (bounds.max_alts_per_choice > 0)
+                                      ? std::min(cp.num_alternatives, bounds.max_alts_per_choice)
+                                      : cp.num_alternatives;
+    if (effective_alts <= 1) {
+      continue;
+    }
+    if (!cp.scope.is_global && !SetsOverlap(cp.scope.block_indices, blocks)) {
+      continue;
+    }
+    const size_t cur_alt = LookupChoiceAssignment(active_assignments[s], cp.choice_id);
+    if (cur_alt + 1 >= effective_alts) {
+      continue;
+    }
+    if (bounds.max_overlapping_nonzero_choices > 0 ||
+        bounds.max_overlapping_nonzero_choices_per_stage > 0) {
+      const EarlierOverlappingChoiceCounts counts = CountEarlierNonZeroChoicesOverlappingScope(
+          s, cp.choice_id, cp.scope, cached_outputs, active_assignments);
+      if ((bounds.max_overlapping_nonzero_choices > 0 &&
+           counts.total >= bounds.max_overlapping_nonzero_choices) ||
+          (bounds.max_overlapping_nonzero_choices_per_stage > 0 &&
+           counts.same_stage >= bounds.max_overlapping_nonzero_choices_per_stage)) {
+        continue;
+      }
+    }
+    const NogoodKey target_key{s, cp.choice_id};
+    absl::btree_set<NogoodKey> prefix_keys;
+    for (size_t st = 0; st <= s; ++st) {
+      if (!cached_outputs[st].has_value()) continue;
+      for (const ChoicePoint& earlier : cached_outputs[st]->choice_points) {
+        const NogoodKey ek{st, earlier.choice_id};
+        if (ek <= target_key) {
+          prefix_keys.insert(ek);
+        }
+      }
+    }
+    for (size_t next_alt = cur_alt + 1; next_alt < effective_alts; ++next_alt) {
+      if (FindViolatedPrefixNogood(nogoods, active_assignments, prefix_keys,
+                                   std::make_pair(target_key, next_alt)) == nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Resets downstream `active_assignments` and `conf_keys` strictly after
+// `from_stage` whose scopes overlap the forward-propagated `initial_changed`
+// blocks so a guided restart at `from_stage` explores downstream choices from
+// `alt = 0` under the new guidance.
+void ClearDownstreamAssignmentsForBlocks(
+    size_t from_stage, const absl::btree_set<size_t>& initial_changed,
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs,
+    std::vector<StageAssignments>* active_assignments, ConflictKeyMap* conf_keys) {
+  absl::btree_set<size_t> cur_changed = initial_changed;
+  bool cur_global = false;
+  for (size_t i = from_stage + 1; i < active_assignments->size(); ++i) {
+    if (cur_global || !cached_outputs[i].has_value()) {
+      (*active_assignments)[i].clear();
+      for (auto it = conf_keys->begin(); it != conf_keys->end();) {
+        if (it->first.first == i) {
+          it = conf_keys->erase(it);
+        } else {
+          ++it;
+        }
+      }
+      cur_global = true;
+      continue;
+    }
+    if (!cached_outputs[i]->output_block_to_input_blocks.empty()) {
+      absl::btree_set<size_t> next_changed;
+      for (size_t out_b = 0; out_b < cached_outputs[i]->output_block_to_input_blocks.size();
+           ++out_b) {
+        for (size_t in_b : cached_outputs[i]->output_block_to_input_blocks[out_b]) {
+          if (cur_changed.contains(in_b)) {
+            next_changed.insert(out_b);
+            break;
+          }
+        }
+      }
+      cur_changed = std::move(next_changed);
+    } else if (!cached_outputs[i - 1].has_value() ||
+               cached_outputs[i]->cfg.rpo_blocks.size() !=
+                   cached_outputs[i - 1]->cfg.rpo_blocks.size()) {
+      cur_global = true;
+    }
+    for (const ChoicePoint& cp : cached_outputs[i]->choice_points) {
+      if (cur_global || cp.scope.is_global || SetsOverlap(cp.scope.block_indices, cur_changed)) {
+        (*active_assignments)[i].erase(cp.choice_id);
+        conf_keys->erase(NogoodKey{i, cp.choice_id});
+      }
+    }
+  }
+}
+
+bool HasUpstreamActiveOrderGuidanceFromEarlierStage(
+    size_t below_stage, size_t fail_stage_limit, const absl::btree_set<size_t>& stage_in_blocks,
+    const std::vector<bool>& supports_guidance,
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs,
+    const std::vector<StageGuidance>& stage_guidance,
+    const std::vector<absl::btree_map<size_t, size_t>>& guidance_source_stage) {
+  absl::btree_set<size_t> cur_blocks = stage_in_blocks;
+  for (size_t rev = below_stage; rev > 0 && !cur_blocks.empty(); --rev) {
+    const size_t u = rev - 1;
+    if (!cached_outputs[u].has_value()) {
+      break;
+    }
+    cur_blocks = MapBlocksOneStageBack(cur_blocks, cached_outputs[u]);
+    if (supports_guidance[u]) {
+      for (size_t b : cur_blocks) {
+        if (stage_guidance[u].preferred_input_insn_order.contains(b)) {
+          const auto sit = guidance_source_stage[u].find(b);
+          if (sit != guidance_source_stage[u].end() && sit->second < fail_stage_limit) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Attempts a pass-agnostic fixed-point refinement step by back-propagating
 // `conflict.preferred_block_insn_orders` to the deepest guidance-capable stage.
 // Returns `(stage_idx, block_idx)` if a fresh unvisited refinement was
@@ -1031,8 +1164,9 @@ std::optional<std::pair<size_t, size_t>> TryApplyInputOrderGuidance(
     const std::vector<bool>& supports_guidance, const DiscrepancySearchBounds& bounds,
     const std::optional<std::pair<size_t, size_t>>& last_guided_stage_block,
     const std::vector<std::optional<StageStepOutput>>& cached_outputs,
-    const std::vector<StageAssignments>& active_assignments,
+    const std::vector<StageAssignments>& active_assignments, const NogoodSet& nogoods,
     std::vector<StageGuidance>* stage_guidance,
+    std::vector<absl::btree_map<size_t, size_t>>* guidance_source_stage,
     std::vector<absl::btree_map<size_t, absl::btree_set<std::vector<size_t>>>>* seen_guidance,
     std::vector<absl::btree_map<size_t, std::deque<std::vector<size_t>>>>* pending_guidance,
     std::vector<absl::btree_map<size_t, size_t>>* guidance_rounds,
@@ -1068,6 +1202,7 @@ std::optional<std::pair<size_t, size_t>> TryApplyInputOrderGuidance(
         } else {
           ordered_blocks.assign(cur_blocks.begin(), cur_blocks.end());
         }
+        bool cleared_any = false;
         for (size_t b : ordered_blocks) {
           const auto git = (*stage_guidance)[s].preferred_input_insn_order.find(b);
           if (git == (*stage_guidance)[s].preferred_input_insn_order.end() ||
@@ -1105,7 +1240,15 @@ std::optional<std::pair<size_t, size_t>> TryApplyInputOrderGuidance(
             if (rounds > 0) --rounds;
           }
           (*stage_guidance)[s].preferred_input_insn_order.erase(git);
+          (*guidance_source_stage)[s].erase(b);
+          cleared_any = true;
         }
+        if (cleared_any) {
+          return std::nullopt;
+        }
+      }
+      if (StageHasUntriedChoiceForBlocks(s, cur_blocks, bounds, cached_outputs, active_assignments,
+                                         nogoods)) {
         return std::nullopt;
       }
       cur_blocks = MapBlocksOneStageBack(cur_blocks, cached_outputs[s]);
@@ -1117,16 +1260,34 @@ std::optional<std::pair<size_t, size_t>> TryApplyInputOrderGuidance(
   }
   absl::btree_map<size_t, std::vector<std::vector<size_t>>> cur_pref =
       conflict.preferred_block_insn_orders;
+  bool saw_deeper_untried_choice = false;
   for (size_t rev = fail_stage_limit; rev > 0; --rev) {
     const size_t s = rev - 1;
     if (!cached_outputs[s].has_value()) {
       break;
+    }
+    absl::btree_set<size_t> stage_out_blocks;
+    for (const auto& [out_b, _] : cur_pref) {
+      stage_out_blocks.insert(out_b);
     }
     cur_pref = PropagatePreferredOrdersBackward(cur_pref, *cached_outputs[s]);
     if (cur_pref.empty()) {
       break;
     }
     if (!supports_guidance[s]) {
+      if (StageHasUntriedChoiceForBlocks(s, stage_out_blocks, bounds, cached_outputs,
+                                         active_assignments, nogoods)) {
+        saw_deeper_untried_choice = true;
+        absl::btree_set<size_t> stage_in_blocks;
+        for (const auto& [in_b, _] : cur_pref) {
+          stage_in_blocks.insert(in_b);
+        }
+        if (HasUpstreamActiveOrderGuidanceFromEarlierStage(
+                s, fail_stage_limit, stage_in_blocks, supports_guidance, cached_outputs,
+                *stage_guidance, *guidance_source_stage)) {
+          return std::nullopt;
+        }
+      }
       continue;
     }
     for (const auto& [b, candidates] : cur_pref) {
@@ -1170,13 +1331,50 @@ std::optional<std::pair<size_t, size_t>> TryApplyInputOrderGuidance(
         if (seen.insert(next).second) {
           ++rounds;
           (*stage_guidance)[s].preferred_input_insn_order[b] = std::move(next);
+          (*guidance_source_stage)[s][b] = fail_stage_limit;
           return std::make_pair(s, b);
         }
       }
-      (*stage_guidance)[s].preferred_input_insn_order.erase(b);
+      if (!saw_deeper_untried_choice) {
+        (*stage_guidance)[s].preferred_input_insn_order.erase(b);
+        (*guidance_source_stage)[s].erase(b);
+      }
+    }
+    if (StageHasUntriedChoiceForBlocks(s, stage_out_blocks, bounds, cached_outputs,
+                                       active_assignments, nogoods)) {
+      return std::nullopt;
     }
   }
   return std::nullopt;
+}
+
+bool TryApplyDeadNoteOrderGuidance(
+    const ConflictWitness& conflict, size_t fail_stage_limit,
+    std::vector<StageGuidance>* stage_guidance,
+    std::vector<
+        absl::btree_map<size_t, absl::btree_set<absl::btree_map<size_t, std::vector<int>>>>>*
+        seen_dead_note_guidance,
+    size_t* target_stage_out) {
+  if (conflict.preferred_block_dead_note_orders.empty() || fail_stage_limit == 0) {
+    return false;
+  }
+  const size_t s = fail_stage_limit - 1;
+  bool any_installed = false;
+  for (const auto& [b, insn_map] : conflict.preferred_block_dead_note_orders) {
+    if (insn_map.empty()) {
+      continue;
+    }
+    auto& seen = (*seen_dead_note_guidance)[s][b];
+    if (seen.size() >= kMaxGuidanceRefinementsPerBlock || !seen.insert(insn_map).second) {
+      continue;
+    }
+    (*stage_guidance)[s].preferred_output_dead_note_orders[b] = insn_map;
+    any_installed = true;
+  }
+  if (any_installed) {
+    *target_stage_out = s;
+  }
+  return any_installed;
 }
 
 // Returns true if any guidance-capable stage before `fail_stage_limit` still
@@ -1191,7 +1389,8 @@ bool ConflictHasActiveGuidanceOnBlamedBlocks(
     const std::vector<StageGuidance>& stage_guidance) {
   if (conflict.is_global_conflict) {
     for (size_t s = 0; s < fail_stage_limit; ++s) {
-      if (supports_guidance[s] && !stage_guidance[s].preferred_input_insn_order.empty()) {
+      if ((supports_guidance[s] && !stage_guidance[s].preferred_input_insn_order.empty()) ||
+          !stage_guidance[s].preferred_output_dead_note_orders.empty()) {
         return true;
       }
     }
@@ -1203,11 +1402,10 @@ bool ConflictHasActiveGuidanceOnBlamedBlocks(
     if (!cached_outputs[s].has_value()) {
       break;
     }
-    if (supports_guidance[s]) {
-      for (size_t b : cur_blocks) {
-        if (stage_guidance[s].preferred_input_insn_order.contains(b)) {
-          return true;
-        }
+    for (size_t b : cur_blocks) {
+      if ((supports_guidance[s] && stage_guidance[s].preferred_input_insn_order.contains(b)) ||
+          stage_guidance[s].preferred_output_dead_note_orders.contains(b)) {
+        return true;
       }
     }
     cur_blocks = MapBlocksOneStageBack(cur_blocks, cached_outputs[s]);
@@ -1216,6 +1414,128 @@ bool ConflictHasActiveGuidanceOnBlamedBlocks(
     }
   }
   return false;
+}
+
+// Clears per-block guidance state on stages strictly downstream of
+// `from_stage`, propagating `initial_changed` forward via block provenance so
+// already-converged guidance on unrelated blocks survives.
+void ClearDownstreamStageGuidance(
+    size_t from_stage, const absl::btree_set<size_t>& initial_changed, bool initial_global,
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs,
+    std::vector<StageGuidance>* stage_guidance,
+    std::vector<absl::btree_map<size_t, size_t>>* guidance_source_stage,
+    std::vector<absl::btree_map<size_t, absl::btree_set<std::vector<size_t>>>>* seen_guidance,
+    std::vector<absl::btree_map<size_t, std::deque<std::vector<size_t>>>>* pending_guidance,
+    std::vector<absl::btree_map<size_t, size_t>>* guidance_rounds,
+    std::vector<absl::btree_map<size_t, size_t>>* empty_order_fallbacks,
+    std::vector<absl::btree_map<size_t, absl::btree_set<std::vector<std::string>>>>*
+        seen_guided_block_insns,
+    std::vector<absl::btree_map<size_t, size_t>>* guidance_noop_skips,
+    std::vector<
+        absl::btree_map<size_t, absl::btree_set<absl::btree_map<size_t, std::vector<int>>>>>*
+        seen_dead_note_guidance) {
+  const size_t num_stages = stage_guidance->size();
+  absl::btree_set<size_t> cur_changed = initial_changed;
+  bool cur_global = initial_global;
+  for (size_t i = from_stage + 1; i < num_stages; ++i) {
+    if (cur_global) {
+      (*stage_guidance)[i].preferred_input_insn_order.clear();
+      (*stage_guidance)[i].preferred_output_dead_note_orders.clear();
+      (*guidance_source_stage)[i].clear();
+      (*seen_guidance)[i].clear();
+      (*pending_guidance)[i].clear();
+      (*guidance_rounds)[i].clear();
+      (*empty_order_fallbacks)[i].clear();
+      (*seen_guided_block_insns)[i].clear();
+      (*guidance_noop_skips)[i].clear();
+      (*seen_dead_note_guidance)[i].clear();
+    } else {
+      for (size_t cb : cur_changed) {
+        (*stage_guidance)[i].preferred_input_insn_order.erase(cb);
+        (*stage_guidance)[i].preferred_output_dead_note_orders.erase(cb);
+        (*guidance_source_stage)[i].erase(cb);
+        (*seen_guidance)[i].erase(cb);
+        (*pending_guidance)[i].erase(cb);
+        (*guidance_rounds)[i].erase(cb);
+        (*empty_order_fallbacks)[i].erase(cb);
+        (*seen_guided_block_insns)[i].erase(cb);
+        (*guidance_noop_skips)[i].erase(cb);
+        (*seen_dead_note_guidance)[i].erase(cb);
+      }
+      if (cached_outputs[i].has_value() &&
+          !cached_outputs[i]->output_block_to_input_blocks.empty()) {
+        absl::btree_set<size_t> next_changed;
+        for (size_t out_b = 0; out_b < cached_outputs[i]->output_block_to_input_blocks.size();
+             ++out_b) {
+          for (size_t in_b : cached_outputs[i]->output_block_to_input_blocks[out_b]) {
+            if (cur_changed.contains(in_b)) {
+              next_changed.insert(out_b);
+              break;
+            }
+          }
+        }
+        cur_changed = std::move(next_changed);
+      } else if (!cached_outputs[i].has_value() || !cached_outputs[i - 1].has_value() ||
+                 cached_outputs[i]->cfg.rpo_blocks.size() !=
+                     cached_outputs[i - 1]->cfg.rpo_blocks.size()) {
+        cur_global = true;
+      }
+    }
+  }
+}
+
+void PopulateSkipOrderGuidanceBlocks(
+    size_t stage_idx, size_t num_input_blocks, const std::vector<bool>& supports_guidance,
+    const DiscrepancySearchBounds& bounds,
+    const std::vector<std::optional<StageStepOutput>>& cached_outputs,
+    const std::vector<StageAssignments>& active_assignments,
+    const std::vector<absl::btree_map<size_t, size_t>>& guidance_rounds, StageGuidance* out) {
+  bool any_upstream_guided = false;
+  for (size_t rev = stage_idx; rev > 0; --rev) {
+    if (supports_guidance[rev - 1] && cached_outputs[rev - 1].has_value()) {
+      any_upstream_guided = true;
+      break;
+    }
+  }
+  if (!any_upstream_guided) {
+    return;
+  }
+  for (size_t b = 0; b < num_input_blocks; ++b) {
+    absl::btree_set<size_t> mapped = {b};
+    bool saw_mapped_guided_stage = false;
+    bool any_budget_remaining = false;
+    for (size_t rev = stage_idx; rev > 0 && !mapped.empty(); --rev) {
+      const size_t gs = rev - 1;
+      if (!cached_outputs[gs].has_value()) {
+        break;
+      }
+      if (supports_guidance[gs]) {
+        saw_mapped_guided_stage = true;
+        const auto& gs_rounds = guidance_rounds[gs];
+        for (size_t gb : mapped) {
+          if (StageHasGuidanceOverridingChoiceForBlock(*cached_outputs[gs], active_assignments[gs],
+                                                       gb)) {
+            continue;
+          }
+          const auto rit = gs_rounds.find(gb);
+          const size_t rounds = (rit != gs_rounds.end()) ? rit->second : 0;
+          const size_t max_rounds =
+              GuidanceRefinementBudgetForBlock(gs, gb, bounds, cached_outputs, active_assignments);
+          if (rounds < max_rounds) {
+            any_budget_remaining = true;
+            break;
+          }
+        }
+        if (any_budget_remaining) {
+          break;
+        }
+      }
+      mapped = MapBlocksOneStageBack(mapped, cached_outputs[gs]);
+    }
+    if (saw_mapped_guided_stage && !any_budget_remaining) {
+      out->skip_order_guidance_blocks.insert(b);
+    }
+  }
 }
 
 PipelineSearchResult SolvePipelineImpl(
@@ -1236,6 +1556,7 @@ PipelineSearchResult SolvePipelineImpl(
 
   std::vector<StageAssignments> active_assignments(num_stages);
   std::vector<StageGuidance> stage_guidance(num_stages);
+  std::vector<absl::btree_map<size_t, size_t>> guidance_source_stage(num_stages);
   std::vector<absl::btree_map<size_t, absl::btree_set<std::vector<size_t>>>> seen_guidance(
       num_stages);
   std::vector<absl::btree_map<size_t, std::deque<std::vector<size_t>>>> pending_guidance(
@@ -1245,6 +1566,8 @@ PipelineSearchResult SolvePipelineImpl(
   std::vector<absl::btree_map<size_t, absl::btree_set<std::vector<std::string>>>>
       seen_guided_block_insns(num_stages);
   std::vector<absl::btree_map<size_t, size_t>> guidance_noop_skips(num_stages);
+  std::vector<absl::btree_map<size_t, absl::btree_set<absl::btree_map<size_t, std::vector<int>>>>>
+      seen_dead_note_guidance(num_stages);
   std::optional<std::pair<size_t, size_t>> last_guided_stage_block;
   std::optional<StageStepOutput> precomputed_step;
   size_t precomputed_stage = 0;
@@ -1293,45 +1616,10 @@ PipelineSearchResult SolvePipelineImpl(
             }
           }
         }
-        if (!supports_guidance[s] && s > 0 && prev_cfg != nullptr) {
-          std::optional<size_t> deepest_guided;
-          for (size_t rev = s; rev > 0; --rev) {
-            if (supports_guidance[rev - 1] && cached_outputs[rev - 1].has_value()) {
-              deepest_guided = rev - 1;
-              break;
-            }
-          }
-          if (deepest_guided.has_value()) {
-            const size_t gs = *deepest_guided;
-            const auto& gs_rounds = guidance_rounds[gs];
-            for (size_t b = 0; b < prev_cfg->rpo_blocks.size(); ++b) {
-              absl::btree_set<size_t> mapped = {b};
-              for (size_t rev = s; rev > gs + 1 && !mapped.empty(); --rev) {
-                mapped = MapBlocksOneStageBack(mapped, cached_outputs[rev - 1]);
-              }
-              if (mapped.empty()) {
-                continue;
-              }
-              bool all_exhausted = true;
-              for (size_t gb : mapped) {
-                if (StageHasGuidanceOverridingChoiceForBlock(*cached_outputs[gs],
-                                                             active_assignments[gs], gb)) {
-                  continue;
-                }
-                const auto rit = gs_rounds.find(gb);
-                const size_t rounds = (rit != gs_rounds.end()) ? rit->second : 0;
-                const size_t max_rounds = GuidanceRefinementBudgetForBlock(
-                    gs, gb, bounds, cached_outputs, active_assignments);
-                if (rounds < max_rounds) {
-                  all_exhausted = false;
-                  break;
-                }
-              }
-              if (all_exhausted) {
-                effective_guidance.skip_order_guidance_blocks.insert(b);
-              }
-            }
-          }
+        if (s > 0 && prev_cfg != nullptr) {
+          PopulateSkipOrderGuidanceBlocks(s, prev_cfg->rpo_blocks.size(), supports_guidance, bounds,
+                                          cached_outputs, active_assignments, guidance_rounds,
+                                          &effective_guidance);
         }
         step = run_stage(s, prev_cfg, active_assignments[s], effective_guidance);
       }
@@ -1394,14 +1682,31 @@ PipelineSearchResult SolvePipelineImpl(
     }
 
     if (!has_seeded_explain) {
+      size_t dead_note_stage = 0;
+      if (TryApplyDeadNoteOrderGuidance(current_conflict, fail_stage_limit, &stage_guidance,
+                                        &seen_dead_note_guidance, &dead_note_stage)) {
+        ++result.stats.backtracks;
+        precomputed_step.reset();
+        for (size_t i = dead_note_stage; i < num_stages; ++i) {
+          cached_outputs[i].reset();
+          cached_must_precede[i].clear();
+        }
+        start_stage = dead_note_stage;
+        continue;
+      }
       const bool from_multi_block_empty_order =
           current_conflict.preferred_block_insn_orders.empty() &&
           current_conflict.blamed_blocks.size() > 1;
-      const std::optional<std::pair<size_t, size_t>> guided_target = TryApplyInputOrderGuidance(
-          current_conflict, fail_stage_limit, supports_guidance, bounds, last_guided_stage_block,
-          cached_outputs, active_assignments, &stage_guidance, &seen_guidance, &pending_guidance,
-          &guidance_rounds, &empty_order_fallbacks, &seen_guided_block_insns);
-      if (guided_target.has_value()) {
+      bool applied_guided_step = false;
+      while (true) {
+        const std::optional<std::pair<size_t, size_t>> guided_target = TryApplyInputOrderGuidance(
+            current_conflict, fail_stage_limit, supports_guidance, bounds, last_guided_stage_block,
+            cached_outputs, active_assignments, nogoods, &stage_guidance, &guidance_source_stage,
+            &seen_guidance, &pending_guidance, &guidance_rounds, &empty_order_fallbacks,
+            &seen_guided_block_insns);
+        if (!guided_target.has_value()) {
+          break;
+        }
         const size_t guided_stage = guided_target->first;
         const size_t gb = guided_target->second;
         const RtlControlFlowGraph* prev_cfg =
@@ -1421,6 +1726,11 @@ PipelineSearchResult SolvePipelineImpl(
                 effective_guidance.suppress_choice_blocks.insert(b);
               }
             }
+          }
+          if (guided_stage > 0 && prev_cfg != nullptr) {
+            PopulateSkipOrderGuidanceBlocks(
+                guided_stage, prev_cfg->rpo_blocks.size(), supports_guidance, bounds,
+                cached_outputs, active_assignments, guidance_rounds, &effective_guidance);
           }
           if (result.stats.stage_evals >= options.max_stage_evaluations) {
             result.stats.budget_exhausted = true;
@@ -1463,6 +1773,7 @@ PipelineSearchResult SolvePipelineImpl(
           }
           if (!installed_next) {
             stage_guidance[guided_stage].preferred_input_insn_order.erase(gb);
+            guidance_source_stage[guided_stage].erase(gb);
             if (!from_multi_block_empty_order) {
               guidance_rounds[guided_stage][gb] = kMaxGuidanceRefinementsPerBlock;
             }
@@ -1474,13 +1785,24 @@ PipelineSearchResult SolvePipelineImpl(
           last_guided_stage_block = std::make_pair(guided_stage, gb);
           precomputed_stage = guided_stage;
           precomputed_step = std::move(*fresh_step);
+          ClearDownstreamStageGuidance(guided_stage, {gb}, /*initial_global=*/false, cached_outputs,
+                                       &stage_guidance, &guidance_source_stage, &seen_guidance,
+                                       &pending_guidance, &guidance_rounds, &empty_order_fallbacks,
+                                       &seen_guided_block_insns, &guidance_noop_skips,
+                                       &seen_dead_note_guidance);
+          ClearDownstreamAssignmentsForBlocks(guided_stage, {gb}, cached_outputs,
+                                              &active_assignments, &conf_keys);
           for (size_t i = guided_stage; i < num_stages; ++i) {
             cached_outputs[i].reset();
             cached_must_precede[i].clear();
           }
           start_stage = guided_stage;
-          continue;
+          applied_guided_step = true;
+          break;
         }
+      }
+      if (applied_guided_step) {
+        continue;
       }
       last_guided_stage_block.reset();
     }
@@ -1530,15 +1852,20 @@ PipelineSearchResult SolvePipelineImpl(
       }
       if (global_changed) {
         stage_guidance[*resume_stage].preferred_input_insn_order.clear();
+        stage_guidance[*resume_stage].preferred_output_dead_note_orders.clear();
+        guidance_source_stage[*resume_stage].clear();
         seen_guidance[*resume_stage].clear();
         pending_guidance[*resume_stage].clear();
         guidance_rounds[*resume_stage].clear();
         empty_order_fallbacks[*resume_stage].clear();
         seen_guided_block_insns[*resume_stage].clear();
         guidance_noop_skips[*resume_stage].clear();
+        seen_dead_note_guidance[*resume_stage].clear();
       } else {
         for (size_t cb : changed_blocks) {
           stage_guidance[*resume_stage].preferred_input_insn_order.erase(cb);
+          stage_guidance[*resume_stage].preferred_output_dead_note_orders.erase(cb);
+          guidance_source_stage[*resume_stage].erase(cb);
           seen_guidance[*resume_stage].erase(cb);
           pending_guidance[*resume_stage].erase(cb);
           guidance_rounds[*resume_stage].erase(cb);
@@ -1548,52 +1875,15 @@ PipelineSearchResult SolvePipelineImpl(
           // output of block `cb` already evaluated and rejected downstream is
           // guaranteed by Markovian determinism to fail identically again.
           guidance_noop_skips[*resume_stage].erase(cb);
+          seen_dead_note_guidance[*resume_stage].erase(cb);
         }
       }
     }
-    // Propagate affected blocks forward through downstream stages' block
-    // provenance so already-converged guidance on unrelated blocks survives.
-    absl::btree_set<size_t> cur_changed = changed_blocks;
-    bool cur_global = global_changed;
-    for (size_t i = *resume_stage + 1; i < num_stages; ++i) {
-      if (cur_global) {
-        stage_guidance[i].preferred_input_insn_order.clear();
-        seen_guidance[i].clear();
-        pending_guidance[i].clear();
-        guidance_rounds[i].clear();
-        empty_order_fallbacks[i].clear();
-        seen_guided_block_insns[i].clear();
-        guidance_noop_skips[i].clear();
-      } else {
-        for (size_t cb : cur_changed) {
-          stage_guidance[i].preferred_input_insn_order.erase(cb);
-          seen_guidance[i].erase(cb);
-          pending_guidance[i].erase(cb);
-          guidance_rounds[i].erase(cb);
-          empty_order_fallbacks[i].erase(cb);
-          seen_guided_block_insns[i].erase(cb);
-          guidance_noop_skips[i].erase(cb);
-        }
-        if (cached_outputs[i].has_value() &&
-            !cached_outputs[i]->output_block_to_input_blocks.empty()) {
-          absl::btree_set<size_t> next_changed;
-          for (size_t out_b = 0; out_b < cached_outputs[i]->output_block_to_input_blocks.size();
-               ++out_b) {
-            for (size_t in_b : cached_outputs[i]->output_block_to_input_blocks[out_b]) {
-              if (cur_changed.contains(in_b)) {
-                next_changed.insert(out_b);
-                break;
-              }
-            }
-          }
-          cur_changed = std::move(next_changed);
-        } else if (!cached_outputs[i].has_value() || !cached_outputs[i - 1].has_value() ||
-                   cached_outputs[i]->cfg.rpo_blocks.size() !=
-                       cached_outputs[i - 1]->cfg.rpo_blocks.size()) {
-          cur_global = true;
-        }
-      }
-    }
+    ClearDownstreamStageGuidance(*resume_stage, changed_blocks, global_changed, cached_outputs,
+                                 &stage_guidance, &guidance_source_stage, &seen_guidance,
+                                 &pending_guidance, &guidance_rounds, &empty_order_fallbacks,
+                                 &seen_guided_block_insns, &guidance_noop_skips,
+                                 &seen_dead_note_guidance);
     for (size_t i = *resume_stage; i < num_stages; ++i) {
       cached_outputs[i].reset();
       cached_must_precede[i].clear();
@@ -1641,23 +1931,23 @@ PipelineSearchResult SolvePipelineWithDiscrepancyProbe(
       return probe_res;
     }
 
-    // Pass 2 (bounded discrepancy-2 LDS probe): when an earlier stage emits
-    // choices AND a deeper stage has a wide tail (`> kLdsAltCap` alternatives),
-    // explore top-ranked cross-stage pairs before unrestricted DFS so deep
-    // single-stage tails cannot starve earlier-stage combinations.
+    // Pass 2 (bounded discrepancy-2 LDS probe): when 2+ stages emit choices
+    // and any stage has a wide tail (`> kLdsAltCap` alternatives), explore
+    // top-ranked cross-stage pairs (at most 1 non-zero choice per stage,
+    // capped guidance rounds) before unrestricted DFS so wide single-stage
+    // tails or deep guidance/multi-choice nests cannot starve cross-stage pairs.
     constexpr size_t kLdsAltCap = 8;
-    bool has_wide_deeper_stage = false;
+    bool has_wide_stage = false;
     if (max_alts_by_stage.size() >= 2) {
-      const size_t earliest_choice_stage = max_alts_by_stage.begin()->first;
       for (const auto& [s, max_alts] : max_alts_by_stage) {
-        if (s > earliest_choice_stage && max_alts > kLdsAltCap) {
-          has_wide_deeper_stage = true;
+        if (max_alts > kLdsAltCap) {
+          has_wide_stage = true;
           break;
         }
       }
     }
     std::optional<PipelineSearchStats> lds_stats;
-    if (has_wide_deeper_stage) {
+    if (has_wide_stage) {
       PipelineSearchOptions lds_opts = options;
       lds_opts.max_backtracks = std::min(options.max_backtracks, size_t{192});
       lds_opts.max_stage_evaluations = std::min(options.max_stage_evaluations, size_t{768});
@@ -1676,12 +1966,10 @@ PipelineSearchResult SolvePipelineWithDiscrepancyProbe(
       lds_stats = std::move(lds_res.stats);
 
       // Pass 2b (bounded discrepancy-3 LDS probe): when 3+ distinct stages emit
-      // choices and a deeper stage has a wide tail (`> kLdsAltCap`), probe
-      // top-ranked cross-stage triples (`alt < kLds3AltCap`, <= 1 choice per
-      // stage) before unrestricted DFS so wide intermediate tails cannot starve
-      // earlier-stage combinations.
+      // choices and any stage has a wide tail (`> kLdsAltCap`), probe
+      // top-ranked cross-stage triples before unrestricted DFS so wide
+      // intermediate tails cannot starve combinations.
       if (max_alts_by_stage.size() >= 3) {
-        constexpr size_t kLds3AltCap = 4;
         PipelineSearchOptions lds3_opts = options;
         lds3_opts.max_backtracks = std::min(options.max_backtracks, size_t{128});
         lds3_opts.max_stage_evaluations = std::min(options.max_stage_evaluations, size_t{768});
@@ -1690,7 +1978,7 @@ PipelineSearchResult SolvePipelineWithDiscrepancyProbe(
                               DiscrepancySearchBounds{
                                   .max_overlapping_nonzero_choices = 3,
                                   .max_overlapping_nonzero_choices_per_stage = 1,
-                                  .max_alts_per_choice = kLds3AltCap,
+                                  .max_alts_per_choice = kLdsAltCap,
                                   .max_guidance_rounds_override = 2,
                               });
         if (lds3_res.ok) {

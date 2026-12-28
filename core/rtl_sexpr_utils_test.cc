@@ -373,5 +373,95 @@ TEST(RtlSexprUtilsTest, SkipsTopLevelInsnDeletedEntriesWhilePreservingUserVarReg
   EXPECT_TRUE(parsed_first->pattern.SetDest().flags.volatil);
 }
 
+TEST(RtlSexprUtilsTest, DeduplicatesAddrVecSuccessorsAcrossAliasedBlockLabels) {
+  // Positive (`jump.c:1032` consecutive `CODE_LABEL`s on one basic block):
+  // when an `addr_vec` references two distinct `CODE_LABEL` UIDs that both
+  // head the same basic block, `addr_vec_targets` preserves every vector slot
+  // while `successors` deduplicates by resolved block index.
+  constexpr std::string_view kAliasedTableDump = R"(
+;; Function aliased_switch
+
+(note 1 0 2 "" NOTE_INSN_FUNCTION_BEG)
+
+(jump_insn 2 1 3 (parallel[ (set (pc) (reg:SI 4 a0)) (use (label_ref 4)) ] ) -1 (nil) (nil))
+
+(barrier 3 2 4)
+
+(code_label 4 3 5 1 "" [num_refs: 1])
+
+(jump_insn 5 4 6 (addr_vec:SI [ (label_ref 10) (label_ref 11) (label_ref 12) ] ) -1 (nil) (nil))
+
+(barrier 6 5 10)
+
+(code_label 10 6 11 2 "" [num_refs: 1])
+
+(code_label 11 10 13 3 "" [num_refs: 1])
+
+(insn 13 11 14 (set (reg/i:SI 2 v0) (const_int 1)) -1 (nil) (nil))
+
+(jump_insn 14 13 15 (return) -1 (nil) (nil))
+
+(barrier 15 14 12)
+
+(code_label 12 15 16 4 "" [num_refs: 1])
+
+(insn 16 12 17 (set (reg/i:SI 2 v0) (const_int 2)) -1 (nil) (nil))
+
+(jump_insn 17 16 18 (return) -1 (nil) (nil))
+
+(barrier 18 17 0)
+)";
+
+  const RtlPassDump pos_dump = ParseRtlPassDump(RtlPassKind::kJump2, kAliasedTableDump);
+  const RtlFunctionDump* pos_fn = pos_dump.FindFunction("aliased_switch");
+  ASSERT_NE(pos_fn, nullptr);
+  const RtlControlFlowGraph pos_cfg = BuildCanonicalCfgFromRtlDump(*pos_fn);
+  ASSERT_EQ(pos_cfg.rpo_blocks.size(), 3u);
+  EXPECT_EQ(pos_cfg.rpo_blocks[0].addr_vec_targets, (std::vector<size_t>{1, 1, 2}));
+  EXPECT_EQ(pos_cfg.rpo_blocks[0].successors, (std::vector<size_t>{1, 2}));
+
+  // Negative: distinct `addr_vec` target blocks remain intact and non-tablejump
+  // blocks keep their normal successor list unchanged.
+  constexpr std::string_view kDistinctTableDump = R"(
+;; Function distinct_switch
+
+(note 1 0 2 "" NOTE_INSN_FUNCTION_BEG)
+
+(jump_insn 2 1 3 (parallel[ (set (pc) (reg:SI 4 a0)) (use (label_ref 4)) ] ) -1 (nil) (nil))
+
+(barrier 3 2 4)
+
+(code_label 4 3 5 1 "" [num_refs: 1])
+
+(jump_insn 5 4 6 (addr_vec:SI [ (label_ref 10) (label_ref 12) ] ) -1 (nil) (nil))
+
+(barrier 6 5 10)
+
+(code_label 10 6 13 2 "" [num_refs: 1])
+
+(insn 13 10 14 (set (reg/i:SI 2 v0) (const_int 1)) -1 (nil) (nil))
+
+(jump_insn 14 13 15 (return) -1 (nil) (nil))
+
+(barrier 15 14 12)
+
+(code_label 12 15 16 4 "" [num_refs: 1])
+
+(insn 16 12 17 (set (reg/i:SI 2 v0) (const_int 2)) -1 (nil) (nil))
+
+(jump_insn 17 16 18 (return) -1 (nil) (nil))
+
+(barrier 18 17 0)
+)";
+
+  const RtlPassDump neg_dump = ParseRtlPassDump(RtlPassKind::kJump2, kDistinctTableDump);
+  const RtlFunctionDump* neg_fn = neg_dump.FindFunction("distinct_switch");
+  ASSERT_NE(neg_fn, nullptr);
+  const RtlControlFlowGraph neg_cfg = BuildCanonicalCfgFromRtlDump(*neg_fn);
+  ASSERT_EQ(neg_cfg.rpo_blocks.size(), 3u);
+  EXPECT_EQ(neg_cfg.rpo_blocks[0].addr_vec_targets, (std::vector<size_t>{1, 2}));
+  EXPECT_EQ(neg_cfg.rpo_blocks[0].successors, (std::vector<size_t>{1, 2}));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom
