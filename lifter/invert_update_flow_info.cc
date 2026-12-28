@@ -1016,8 +1016,43 @@ void RestorePreSched1FlowLiveness(RtlControlFlowGraph* cfg, const CompilationPro
     }
   }
 
+  // Mirrors `sched.c:3191-3214, 3532-3827`: instructions in block 0's leading
+  // hard-reg-source prefix are skipped by `schedule_block` (`head` advances
+  // past them) and never passed to `attach_deaths_insn`, so `sched1` preserves
+  // their exact `REG_NOTES` order verbatim. Save those prefix insns so
+  // `CanonicalizeCfgLivenessNoteOrder` does not reorder their `REG_DEAD` notes.
+  std::vector<std::pair<size_t, std::string>> saved_b0_prefix_insns;
+  if (!cfg->rpo_blocks.empty()) {
+    const sched_model::ParsedSchedRegion b0_region = sched_model::ParseBlockForSchedModel(
+        cfg->rpo_blocks[0], /*block_idx=*/0, sched_model::Phase::kSched1);
+    if (b0_region.valid && !b0_region.prefix_orig_indices.empty()) {
+      for (size_t idx : b0_region.prefix_orig_indices) {
+        if (idx < cfg->rpo_blocks[0].instructions.size()) {
+          saved_b0_prefix_insns.emplace_back(idx, cfg->rpo_blocks[0].instructions[idx]);
+        }
+      }
+    }
+  }
+
   CanonicalizeCfgLivenessNoteOrder(cfg, profile, /*sched_note_order=*/false,
                                    /*reload_completed=*/false);
+
+  if (!saved_b0_prefix_insns.empty()) {
+    RtlBasicBlock& blk0 = cfg->rpo_blocks[0];
+    bool restored_any = false;
+    for (const auto& [idx, orig_text] : saved_b0_prefix_insns) {
+      if (idx < blk0.instructions.size() && blk0.instructions[idx] != orig_text) {
+        blk0.instructions[idx] = orig_text;
+        if (idx < blk0.rtl_insns.size()) {
+          blk0.rtl_insns[idx].canonical_pattern = orig_text;
+        }
+        restored_any = true;
+      }
+    }
+    if (restored_any && blk0.rtl_insns.size() != blk0.instructions.size()) {
+      blk0.SyncRtlInsnsFromInstructions();
+    }
+  }
 }
 
 RtlControlFlowGraph InvertUpdateFlowInfoForSched1Replay(const RtlControlFlowGraph& unsched_cfg,

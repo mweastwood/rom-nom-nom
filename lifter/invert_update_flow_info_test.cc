@@ -5,6 +5,7 @@
 
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
+#include "core/rtl_expr.h"
 #include "gtest/gtest.h"
 #include "lifter/sched_model.h"
 
@@ -105,6 +106,78 @@ TEST(InvertUpdateFlowInfoTest, ForSched1ReplayRestoresRegNSetsOnRevertedBlocksOn
   ASSERT_EQ(out.rpo_blocks[1].instructions.size(), b1.instructions.size());
   ASSERT_TRUE(out.sideband.reg_n_sets.contains(73));
   EXPECT_EQ(out.sideband.reg_n_sets.at(73), 2);
+}
+
+// Positive + Negative unit test for `RestorePreSched1FlowLiveness` preserving
+// block-0 `sched.c:3191-3214` unscheduled hard-reg-source prefix `REG_DEAD`
+// note order while canonicalizing scheduled-region insns to `flow.c` order.
+TEST(InvertUpdateFlowInfoTest, PreservesBlock0Sched1PrefixRegDeadOrderOnly) {
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  auto dead_reg_order = [](const std::string& insn_text) -> std::vector<int> {
+    std::vector<int> regs;
+    const auto pn = ParsePatternAndNotes(insn_text);
+    if (!pn.ok()) {
+      return regs;
+    }
+    for (const RtlRegNote& note : pn->reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.IsReg()) {
+        regs.push_back(note.datum.RegNo());
+      }
+    }
+    return regs;
+  };
+
+  // Positive: multi-insn block 0 whose leading insn is a hard-reg-source store
+  // (`SET_SRC == (reg:HI 5 a1)` skipped by `sched.c:3197-3214`) with `combine`
+  // note order `[4, 5]` (`REG_DEAD a0`, `REG_DEAD a1`). `sched1` preserves that
+  // exact order verbatim, so `RestorePreSched1FlowLiveness` must NOT flip it to
+  // `flow.c`'s `[5, 4]`. Meanwhile, a non-prefix store after a non-absorbable
+  // insn (inside the scheduled region) IS canonicalized to `flow.c` `[7, 6]`.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kSched;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+  cfg.sideband.max_regno = 76;
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.AddPatternOnly(
+      "(set (mem/s:HI (plus:SI (reg:SI 4 a0) (const_int 6))) (reg:HI 5 a1)) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:HI 5 a1) (nil)))");
+  b0.AddPatternOnly("(set (reg:SI 72) (const_int 11))");
+  b0.AddPatternOnly(
+      "(set (mem:SI (symbol_ref:SI (\"__uinfo_sink\"))) (reg:SI 72)) "
+      "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+  b0.AddPatternOnly(
+      "(set (mem/s:HI (plus:SI (reg:SI 6 a2) (const_int 8))) (reg:HI 7 a3)) "
+      "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:HI 7 a3) (nil)))");
+  b0.SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks = {b0};
+
+  const RtlControlFlowGraph out = InvertUpdateFlowInfoForSched1Replay(cfg, cfg, o2_mips1);
+  ASSERT_EQ(out.rpo_blocks.size(), 1u);
+  ASSERT_EQ(out.rpo_blocks[0].instructions.size(), 4u);
+  EXPECT_EQ(dead_reg_order(out.rpo_blocks[0].instructions[0]), (std::vector<int>{4, 5}));
+  EXPECT_EQ(dead_reg_order(out.rpo_blocks[0].instructions[3]), (std::vector<int>{7, 6}));
+
+  // Negative: single-insn block 0 (`head == tail` at `sched.c:3197`, NOT skipped
+  // by `schedule_block`) MUST still be canonicalized to `flow.c` order `[5, 4]`.
+  RtlControlFlowGraph single_cfg;
+  single_cfg.pass = RtlPassKind::kSched;
+  single_cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+  single_cfg.sideband.max_regno = 72;
+  RtlBasicBlock single_b0;
+  single_b0.id = 0;
+  single_b0.AddPatternOnly(
+      "(set (mem/s:HI (plus:SI (reg:SI 4 a0) (const_int 6))) (reg:HI 5 a1)) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:HI 5 a1) (nil)))");
+  single_b0.SyncRtlInsnsFromInstructions();
+  single_cfg.rpo_blocks = {single_b0};
+
+  const RtlControlFlowGraph single_out =
+      InvertUpdateFlowInfoForSched1Replay(single_cfg, single_cfg, o2_mips1);
+  ASSERT_EQ(single_out.rpo_blocks.size(), 1u);
+  ASSERT_EQ(single_out.rpo_blocks[0].instructions.size(), 1u);
+  EXPECT_EQ(dead_reg_order(single_out.rpo_blocks[0].instructions[0]), (std::vector<int>{5, 4}));
 }
 
 }  // namespace

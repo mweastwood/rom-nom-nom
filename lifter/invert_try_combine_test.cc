@@ -1,5 +1,6 @@
 #include "lifter/invert_try_combine.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -3683,6 +3684,153 @@ TEST_F(InvertTryCombineTest, CrossBlockDyingConsumerSplitClearsSignBitCopies) {
     const StageStepOutput step = InvertTryCombineWithChoices(
         neg, mips2_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
     EXPECT_FALSE(step.ok) << step.cfg.FormatSummary();
+  }
+}
+
+TEST_F(InvertTryCombineTest, EmitsOrderGuidanceForNonAliasingMemLoadsAndCallCrossingPseudos) {
+  const CompilationProfile mips1_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // Positive 1 (`combine.c:917` + `sched.c:775-778`): 3-insn narrow sign-extend
+  // (`i1: mem(symbol_ref "g_src")`, `i2: ashift`, `i3: ashiftrt`) preceded by a
+  // non-aliasing distinct-symbol store (`__other_sink`). Stage 7 emits order
+  // guidance hoisting `i1` ahead of the store (or sinking the store between
+  // `i1` and `i3`) so `mem_last_set` blocks re-combining `i1` into `i3`.
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (symbol_ref:SI (\"__other_sink\"))) (reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_src\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {5, 29};
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(step.conflict.preferred_block_insn_orders.at(0).empty());
+    // Every emitted permutation must separate store(0) between load(1) and ashiftrt(3).
+    bool saw_separated = false;
+    for (const std::vector<size_t>& perm : step.conflict.preferred_block_insn_orders.at(0)) {
+      const size_t pos_store =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 0u) - perm.begin());
+      const size_t pos_load =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 1u) - perm.begin());
+      const size_t pos_ashiftrt =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 3u) - perm.begin());
+      if (pos_load < pos_store && pos_store < pos_ashiftrt) {
+        saw_separated = true;
+      }
+    }
+    EXPECT_TRUE(saw_separated);
+  }
+
+  // Positive 2 (`combine.c:917` + `sched.c:828-863`): `mem/s/u:QI` (`RTX_UNCHANGING_P`)
+  // load + `zero_extend` preceded by a non-unchanging scalar store emits valid
+  // order guidance separating them.
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:SI (symbol_ref:SI (\"__other_sink\"))) (reg:SI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+            "(set (reg:QI 72) (mem/s/u:QI (plus:SI (reg:SI 4 a0) (const_int 1)))) "
+            "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+            "(set (reg/i:SI 2 v0) (zero_extend:SI (reg:QI 72))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29};
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    EXPECT_FALSE(step.conflict.preferred_block_insn_orders.at(0).empty());
+  }
+
+  // Positive 3 (`combine.c:929` + `sched.c:2222-2258`): pure pseudo ALU pair
+  // `(plus 83 5)` -> `(plus 85 27)` immediately after a `CALL_INSN` emits order
+  // guidance hoisting the pure pseudo producer ahead of the `CALL_INSN` so
+  // `INSN_CUID(i2) < last_call_cuid` blocks re-combination.
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (reg:SI 83) (mem:SI (symbol_ref:SI (\"__in_val\"))))",
+            "(parallel[ (call (mem:QI (symbol_ref:SI (\"__void_fn\"))) (const_int 0)) "
+            "(clobber (reg:SI 31 ra)) ] )",
+            "(set (reg:SI 85) (plus:SI (reg:SI 83) (const_int 5)))",
+            "(set (reg:SI 86) (plus:SI (reg:SI 85) (const_int 27))) "
+            "(expr_list:REG_DEAD (reg:SI 85) (nil))",
+            "(set (reg/i:SI 2 v0) (xor:SI (reg:SI 86) (reg:SI 83))) "
+            "(expr_list:REG_DEAD (reg:SI 86) (expr_list:REG_DEAD (reg:SI 83) (nil)))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/90);
+    cfg.rpo_blocks[0].rtl_insns[1].has_explicit_call_fusage = true;
+    cfg.sideband.basic_block_live_at_start[0] = {29};
+    const StageStepOutput step = InvertTryCombineWithChoices(
+        cfg, mips1_o2, /*assignments=*/{}, /*guidance=*/{}, /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(step.ok);
+    ASSERT_TRUE(step.conflict.preferred_block_insn_orders.contains(0));
+    bool hoisted_before_call = false;
+    for (const std::vector<size_t>& perm : step.conflict.preferred_block_insn_orders.at(0)) {
+      const size_t pos_call =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 1u) - perm.begin());
+      const size_t pos_prod =
+          static_cast<size_t>(std::find(perm.begin(), perm.end(), 2u) - perm.begin());
+      if (pos_prod < pos_call) {
+        hoisted_before_call = true;
+      }
+    }
+    EXPECT_TRUE(hoisted_before_call);
+  }
+
+  // Negative: when the earlier store aliases the SAME symbol (`g_same`), Stage 7
+  // MUST NOT emit an illegal permutation moving the load past the aliasing store;
+  // and when an ALU producer reads a hard register (`$a0`), Stage 7 MUST NOT
+  // hoist it across a `CALL_INSN` (`sched.c:2223-2234`).
+  {
+    RtlControlFlowGraph same_sym = MakeSingleBlockCombineCfg(
+        {
+            "(set (mem:QI (symbol_ref:SI (\"g_same\"))) (reg:QI 5 a1)) "
+            "(expr_list:REG_DEAD (reg:QI 5 a1) (nil))",
+            "(set (reg:QI 72) (mem:QI (symbol_ref:SI (\"g_same\"))))",
+            "(set (reg:SI 74) (ashift:SI (subreg:SI (reg:QI 72) 0) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:QI 72) (nil))",
+            "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 74) (const_int 24))) "
+            "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    same_sym.sideband.basic_block_live_at_start[0] = {5, 29};
+    const StageStepOutput sym_step =
+        InvertTryCombineWithChoices(same_sym, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(sym_step.ok);
+    EXPECT_FALSE(sym_step.conflict.preferred_block_insn_orders.contains(0));
+
+    RtlControlFlowGraph hard_after_call = MakeSingleBlockCombineCfg(
+        {
+            "(parallel[ (call (mem:QI (symbol_ref:SI (\"__void_fn\"))) (const_int 0)) "
+            "(clobber (reg:SI 31 ra)) ] )",
+            "(set (reg:SI 85) (plus:SI (reg:SI 16 s0) (const_int 5)))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 85) (const_int 27))) "
+            "(expr_list:REG_DEAD (reg:SI 85) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/90);
+    hard_after_call.rpo_blocks[0].rtl_insns[0].has_explicit_call_fusage = true;
+    hard_after_call.sideband.basic_block_live_at_start[0] = {16, 29};
+    const StageStepOutput call_step =
+        InvertTryCombineWithChoices(hard_after_call, mips1_o2, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    EXPECT_FALSE(call_step.ok);
+    EXPECT_FALSE(call_step.conflict.preferred_block_insn_orders.contains(0));
   }
 }
 

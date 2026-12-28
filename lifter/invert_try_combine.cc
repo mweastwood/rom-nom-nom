@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2773,9 +2774,17 @@ absl::btree_set<int> FindCrossBlockSingleSetPseudosInBlock(size_t b, const RtlCo
 
 struct MemAccessSummary {
   bool known_base_offset = false;
+  bool is_frame_or_sp = false;
   int base_regno = -1;
+  bool known_symbol = false;
+  std::string symbol_name;
   int64_t offset = 0;
   int64_t size = 0;
+  RtlMachineMode mode = RtlMachineMode::kNone;
+  bool is_unchanging = false;
+  bool in_struct = false;
+  bool is_volatile = false;
+  bool addr_varies = true;
 };
 
 int64_t ByteSizeForReorderMemMode(RtlMachineMode mode) {
@@ -2795,32 +2804,125 @@ int64_t ByteSizeForReorderMemMode(RtlMachineMode mode) {
   }
 }
 
+// Mirrors `rtlanal.c:76-116` (`rtx_varies_p`) for pre-reload memory addresses.
+bool RtxVariesPForReorder(const RtlExpr& expr) {
+  switch (expr.op) {
+    case RtlOp::kMem:
+      return true;
+    case RtlOp::kConst:
+    case RtlOp::kConstInt:
+    case RtlOp::kConstDouble:
+    case RtlOp::kSymbolRef:
+    case RtlOp::kLabelRef:
+      return false;
+    case RtlOp::kReg:
+      return !(expr.IsArgPointerReg() || expr.RegNo() == 30);
+    case RtlOp::kLoSum:
+      return expr.children.size() < 2 || RtxVariesPForReorder(expr.children[1]);
+    default:
+      for (const RtlExpr& ch : expr.children) {
+        if (RtxVariesPForReorder(ch)) {
+          return true;
+        }
+      }
+      return false;
+  }
+}
+
 MemAccessSummary ExtractMemAccessSummary(const RtlExpr& mem_expr) {
   MemAccessSummary access;
+  access.mode = mem_expr.mode;
   access.size = ByteSizeForReorderMemMode(mem_expr.mode);
-  if (access.size <= 0 || mem_expr.children.size() != 1) {
+  access.is_unchanging = mem_expr.flags.unchanging;
+  access.in_struct = mem_expr.flags.in_struct;
+  access.is_volatile = mem_expr.flags.volatil;
+  if (mem_expr.children.size() != 1) {
     return access;
   }
   const RtlExpr& addr = mem_expr.children[0];
-  if (addr.IsReg()) {
+  // Mirrors `rtlanal.c:174-175` (`rtx_addr_varies_p`).
+  access.addr_varies = (mem_expr.mode == RtlMachineMode::kBlk) || RtxVariesPForReorder(addr);
+
+  const RtlExpr* unwrapped = &addr;
+  if (unwrapped->op == RtlOp::kConst && unwrapped->children.size() == 1) {
+    unwrapped = &unwrapped->children[0];
+  }
+  if (unwrapped->IsSymbolRef()) {
+    access.known_symbol = true;
+    access.symbol_name = unwrapped->SymbolName();
+    access.offset = 0;
+  } else if (unwrapped->op == RtlOp::kPlus && unwrapped->children.size() == 2 &&
+             unwrapped->children[0].IsSymbolRef() && unwrapped->children[1].IsConstInt()) {
+    access.known_symbol = true;
+    access.symbol_name = unwrapped->children[0].SymbolName();
+    access.offset = unwrapped->children[1].int_val;
+  } else if (addr.IsReg()) {
     access.known_base_offset = true;
     access.base_regno = addr.IsArgPointerReg() ? 0 : addr.RegNo();
+    access.is_frame_or_sp =
+        addr.IsArgPointerReg() || access.base_regno == 29 || access.base_regno == 30;
     access.offset = 0;
   } else if (addr.op == RtlOp::kPlus && addr.children.size() == 2 && addr.children[0].IsReg() &&
              addr.children[1].IsConstInt()) {
     access.known_base_offset = true;
     access.base_regno = addr.children[0].IsArgPointerReg() ? 0 : addr.children[0].RegNo();
+    access.is_frame_or_sp =
+        addr.children[0].IsArgPointerReg() || access.base_regno == 29 || access.base_regno == 30;
     access.offset = addr.children[1].int_val;
   }
   return access;
 }
 
-// Conservative same-base constant-offset memory disambiguation mirroring
-// `sched.c:632-693` (`memrefs_conflict_p`).
-bool MemAccessesMayOverlap(const MemAccessSummary& x, const MemAccessSummary& y) {
-  if (x.known_base_offset && y.known_base_offset && x.size > 0 && y.size > 0 &&
-      x.base_regno == y.base_regno) {
-    return !(x.offset + x.size <= y.offset || y.offset + y.size <= x.offset);
+bool ByteRangesOverlap(int64_t off_x, int64_t size_x, int64_t off_y, int64_t size_y) {
+  if (size_x <= 0 || size_y <= 0) {
+    return true;
+  }
+  return !(off_x + size_x <= off_y || off_y + size_y <= off_x);
+}
+
+// Memory disambiguation mirroring `sched.c:632-882` (`memrefs_conflict_p`,
+// `true_dependence`, `anti_dependence`, `output_dependence`).
+bool MemAccessPairMayConflict(const MemAccessSummary& first, bool first_is_write,
+                              const MemAccessSummary& second, bool second_is_write) {
+  if (!first_is_write && !second_is_write) {
+    return first.is_volatile && second.is_volatile;
+  }
+  if (first_is_write && !second_is_write && second.is_unchanging && !first.is_unchanging) {
+    return false;
+  }
+  if (!first_is_write && second_is_write && first.is_unchanging) {
+    return false;
+  }
+  if (first.is_volatile && second.is_volatile) {
+    return true;
+  }
+  // `sched.c:834-839, 858-863, 876-881`: varying non-`QImode` `MEM_IN_STRUCT`
+  // cannot alias a fixed non-`MEM_IN_STRUCT` scalar.
+  if (first.in_struct && first.addr_varies && first.mode != RtlMachineMode::kQi &&
+      !second.in_struct && !second.addr_varies) {
+    return false;
+  }
+  if (second.in_struct && second.addr_varies && second.mode != RtlMachineMode::kQi &&
+      !first.in_struct && !first.addr_varies) {
+    return false;
+  }
+  // `sched.c:645-666`: `$sp`/`$fp`/`$argp` never conflicts with a constant symbol.
+  if ((first.is_frame_or_sp && second.known_symbol) ||
+      (second.is_frame_or_sp && first.known_symbol)) {
+    return false;
+  }
+  // `sched.c:762-778`: distinct constant symbols never conflict; same symbol
+  // conflicts iff constant offset ranges overlap.
+  if (first.known_symbol && second.known_symbol) {
+    if (first.symbol_name != second.symbol_name) {
+      return false;
+    }
+    return ByteRangesOverlap(first.offset, first.size, second.offset, second.size);
+  }
+  // `sched.c:632-634, 653-661, 689-692`: same base reg with constant offsets.
+  if (first.known_base_offset && second.known_base_offset &&
+      first.base_regno == second.base_regno) {
+    return ByteRangesOverlap(first.offset, first.size, second.offset, second.size);
   }
   return true;
 }
@@ -2958,25 +3060,45 @@ bool RegSetsOverlap(const absl::btree_set<int>& a, const absl::btree_set<int>& b
   return false;
 }
 
+bool TouchesAnyHardReg(const InsnReorderSummary& s) {
+  auto has_hard = [](const absl::btree_set<int>& regs) {
+    return !regs.empty() && *regs.begin() < kMipsFirstPseudoRegister;
+  };
+  return has_hard(s.read_regs) || has_hard(s.write_regs);
+}
+
+// Mirrors `sched.c:632-882, 2222-2258`: checks dataflow/memory/call dependence
+// between an earlier instruction `a` and a later instruction `d`.
 bool InsnsConflictForReorder(const InsnReorderSummary& a, const InsnReorderSummary& d) {
-  if (!a.movable || !d.movable || a.is_call || d.is_call) {
+  if (a.is_call && d.is_call) {
+    return true;
+  }
+  if (a.is_call) {
+    // `sched.c:2222-2258`: a `CALL_INSN` conflicts with memory accesses and
+    // hard-register uses/defs, but not with pure pseudo-register ALU insns.
+    return !d.movable || d.reads_mem || d.writes_mem || TouchesAnyHardReg(d);
+  }
+  if (d.is_call) {
+    return !a.movable || a.reads_mem || a.writes_mem || TouchesAnyHardReg(a);
+  }
+  if (!a.movable || !d.movable) {
     return true;
   }
   for (const MemAccessSummary& w : a.mem_writes) {
     for (const MemAccessSummary& r : d.mem_reads) {
-      if (MemAccessesMayOverlap(w, r)) {
+      if (MemAccessPairMayConflict(w, /*first_is_write=*/true, r, /*second_is_write=*/false)) {
         return true;
       }
     }
     for (const MemAccessSummary& w2 : d.mem_writes) {
-      if (MemAccessesMayOverlap(w, w2)) {
+      if (MemAccessPairMayConflict(w, /*first_is_write=*/true, w2, /*second_is_write=*/true)) {
         return true;
       }
     }
   }
-  for (const MemAccessSummary& w : d.mem_writes) {
-    for (const MemAccessSummary& r : a.mem_reads) {
-      if (MemAccessesMayOverlap(w, r)) {
+  for (const MemAccessSummary& r : a.mem_reads) {
+    for (const MemAccessSummary& w : d.mem_writes) {
+      if (MemAccessPairMayConflict(r, /*first_is_write=*/false, w, /*second_is_write=*/true)) {
         return true;
       }
     }
@@ -3186,13 +3308,29 @@ std::vector<std::vector<size_t>> ComputePreferredOrdersForBlock(
     events.insert(events.end(), ctx.base_full_replay.successes.begin(),
                   ctx.base_full_replay.successes.end());
   }
-  absl::btree_set<std::pair<int, int>> seen_pairs;
+  auto try_add_order = [&](const std::vector<size_t>& order) {
+    if (perms.size() >= kMaxOrderGuidancePerms || seen_perms.contains(order)) {
+      return;
+    }
+    RtlControlFlowGraph trial = combine_cfg_x;
+    trial.rpo_blocks[b].instructions.clear();
+    trial.rpo_blocks[b].rtl_insns.clear();
+    for (size_t idx : order) {
+      trial.rpo_blocks[b].AddInsn(parsed[idx].orig_insn);
+    }
+    if (ReplayMatchesBothModes(trial, trial, profile, require_full_mode)) {
+      seen_perms.insert(order);
+      perms.push_back(order);
+    }
+  };
+
+  absl::btree_set<std::tuple<int, int, int>> seen_triples;
   for (const auto& ev : events) {
     if (ev.block_idx != b || ev.i2_orig_idx < 0 || ev.i3_orig_idx < 0 ||
         ev.i2_orig_idx >= ev.i3_orig_idx) {
       continue;
     }
-    if (!seen_pairs.insert({ev.i2_orig_idx, ev.i3_orig_idx}).second) {
+    if (!seen_triples.insert({ev.i1_orig_idx, ev.i2_orig_idx, ev.i3_orig_idx}).second) {
       continue;
     }
     const size_t pos_a = static_cast<size_t>(ev.i2_orig_idx);
@@ -3214,46 +3352,37 @@ std::vector<std::vector<size_t>> ComputePreferredOrdersForBlock(
       if (perms.size() >= kMaxOrderGuidancePerms) {
         break;
       }
-      if (c == pos_a || c == pos_b || !CanMoveInsnBeforePos(sums, c, pos_b)) {
+      if (c == pos_a || c == pos_b ||
+          (ev.i1_orig_idx >= 0 && c == static_cast<size_t>(ev.i1_orig_idx)) ||
+          !CanMoveInsnBeforePos(sums, c, pos_b)) {
         continue;
       }
-      std::vector<size_t> order = BuildMoveBeforePermutation(m, c, pos_b);
-      if (seen_perms.contains(order)) {
-        continue;
-      }
-      RtlControlFlowGraph trial = combine_cfg_x;
-      trial.rpo_blocks[b].instructions.clear();
-      trial.rpo_blocks[b].rtl_insns.clear();
-      for (size_t idx : order) {
-        trial.rpo_blocks[b].AddInsn(parsed[idx].orig_insn);
-      }
-      if (ReplayMatchesBothModes(trial, trial, profile, require_full_mode)) {
-        seen_perms.insert(order);
-        perms.push_back(std::move(order));
-      }
+      try_add_order(BuildMoveBeforePermutation(m, c, pos_b));
     }
-    // Also try hoisting a `MEM`-reading `pos_a` ahead of an earlier
-    // non-aliasing `MEM` store `s < pos_a` so `combine.c:917`
-    // (`use_crosses_set_p` / `mem_last_set`) blocks folding `pos_a` into
-    // `pos_b`.
-    if (sums[pos_a].reads_mem && !sums[pos_a].writes_mem && sums[pos_a].movable) {
-      for (size_t s = pos_a; s-- > 0 && perms.size() < kMaxOrderGuidancePerms;) {
-        if (!sums[s].writes_mem || !CanMoveInsnBeforePos(sums, pos_a, s)) {
-          continue;
+    // Try hoisting a `MEM`-reading `i1` or `i2` ahead of an earlier non-aliasing
+    // `MEM` store `s` (`combine.c:917` `use_crosses_set_p` / `mem_last_set`),
+    // OR hoisting a non-constant pure pseudo `i1`/`i2` ahead of an earlier
+    // `CALL_INSN` `s` (`combine.c:929` `INSN_CUID(insn) < last_call_cuid`).
+    std::vector<size_t> hoist_cands;
+    if (ev.i1_orig_idx >= 0 && ev.i1_orig_idx < ev.i2_orig_idx) {
+      hoist_cands.push_back(static_cast<size_t>(ev.i1_orig_idx));
+    }
+    hoist_cands.push_back(pos_a);
+    for (size_t h_pos : hoist_cands) {
+      if (!sums[h_pos].movable || perms.size() >= kMaxOrderGuidancePerms) {
+        continue;
+      }
+      if (sums[h_pos].reads_mem && !sums[h_pos].writes_mem) {
+        for (size_t s = h_pos; s-- > 0 && perms.size() < kMaxOrderGuidancePerms;) {
+          if (sums[s].writes_mem && CanMoveInsnBeforePos(sums, h_pos, s)) {
+            try_add_order(BuildMoveBeforePermutation(m, h_pos, s));
+          }
         }
-        std::vector<size_t> order = BuildMoveBeforePermutation(m, pos_a, s);
-        if (seen_perms.contains(order)) {
-          continue;
-        }
-        RtlControlFlowGraph trial = combine_cfg_x;
-        trial.rpo_blocks[b].instructions.clear();
-        trial.rpo_blocks[b].rtl_insns.clear();
-        for (size_t idx : order) {
-          trial.rpo_blocks[b].AddInsn(parsed[idx].orig_insn);
-        }
-        if (ReplayMatchesBothModes(trial, trial, profile, require_full_mode)) {
-          seen_perms.insert(order);
-          perms.push_back(std::move(order));
+      } else if (!sums[h_pos].reads_mem && !sums[h_pos].writes_mem) {
+        for (size_t s = h_pos; s-- > 0 && perms.size() < kMaxOrderGuidancePerms;) {
+          if (sums[s].is_call && CanMoveInsnBeforePos(sums, h_pos, s)) {
+            try_add_order(BuildMoveBeforePermutation(m, h_pos, s));
+          }
         }
       }
     }

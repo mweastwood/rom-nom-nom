@@ -218,6 +218,47 @@ TEST_F(InvertSimplifyRtxTest, InvertsWholeCfgAndVerifiesSubfunctionBoundarySnaps
   EXPECT_TRUE(snap_res.matches) << snap_res.diff_detail;
 }
 
+TEST_F(InvertSimplifyRtxTest, RespectsHostBitsPerWideIntGuardForDiModeShifts) {
+  SimplifyRtxOnlyInverseProvider provider;
+  RightInverseVerifier verifier(ctx, hooks, &provider);
+
+  const CompilationProfile mips3_64{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips3", "-mgp64", "-mfp64"}};
+  ctx->BeginFunction("simplify_di_shift_guard");
+  hooks->ApplyCompilationProfile(mips3_64);
+  regclass_init();
+
+  // Positive (`combine.c:7893-7894`): `DImode` (`bit_size == 64 > 32 == HOST_BITS_PER_WIDE_INT`)
+  // must NOT split into nested shifts (which GCC `simplify_shift_const` refuses to merge), and
+  // instead falls through to `if_then_else` (`combine.c:4025-4026`), matching live GCC.
+  for (std::string_view di_shift : {
+           "(lshiftrt:DI (reg:DI 79) (const_int 32))",
+           "(ashift:DI (reg:DI 79) (const_int 32))",
+           "(ashiftrt:DI (reg:DI 79) (const_int 17))",
+       }) {
+    const absl::StatusOr<RtlExpr> parsed = RtlExpr::Parse(di_shift);
+    ASSERT_TRUE(parsed.ok()) << di_shift;
+    const absl::StatusOr<RtlExpr> inv = InvertSimplifyRtxExpr(*parsed);
+    ASSERT_TRUE(inv.ok()) << di_shift << ": " << inv.status();
+    EXPECT_EQ(inv->op, RtlOp::kIfThenElse) << di_shift << " -> " << inv->ToSexprString();
+    const RightInverseResult res = verifier.VerifySimplifyRtxRightInverse(di_shift);
+    EXPECT_TRUE(res.matches) << di_shift << ": " << res.diff_detail;
+  }
+
+  // Contrast / Negative: `SImode` (`bit_size == 32 <= HOST_BITS_PER_WIDE_INT`) still uses
+  // nested-shift un-simplification (`combine.c:7960-7970`) and replays cleanly.
+  const std::string si_shift = "(lshiftrt:SI (reg:SI 79) (const_int 16))";
+  const absl::StatusOr<RtlExpr> si_parsed = RtlExpr::Parse(si_shift);
+  ASSERT_TRUE(si_parsed.ok());
+  const absl::StatusOr<RtlExpr> si_inv = InvertSimplifyRtxExpr(*si_parsed);
+  ASSERT_TRUE(si_inv.ok());
+  EXPECT_EQ(si_inv->op, RtlOp::kLshiftrt) << si_inv->ToSexprString();
+  ASSERT_EQ(si_inv->children.size(), 2u);
+  EXPECT_EQ(si_inv->children[0].op, RtlOp::kLshiftrt);
+  const RightInverseResult si_res = verifier.VerifySimplifyRtxRightInverse(si_shift);
+  EXPECT_TRUE(si_res.matches) << si_res.diff_detail;
+}
+
 // =============================================================================
 // Negative Tests
 // =============================================================================
