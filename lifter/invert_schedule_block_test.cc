@@ -14769,6 +14769,229 @@ TEST_F(InvertScheduleBlockTest, InheritedMultiConsumerConstIntGprSpillReloadSink
   EXPECT_LT(neg_ci + 1, neg_c1) << neg.FormatSummary();
 }
 
+TEST_F(InvertScheduleBlockTest, RegClobberScopedTwoRegRoundRobinOrderAndPreimageChoice) {
+  // Mirrors `sched.c:1658-1735, 2026-2027` (`sched_analyze_insn` ->
+  // `sched_analyze_1`), `rtlanal.c:1035-1070` (`note_stores`),
+  // `optabs.c:2485-2525` (`emit_no_conflict_block`), and `reload1.c:4812-4848`
+  // (`allocate_reload_reg` round-robin 2-register spill pool):
+  // - Positive: a disjoint bare `(clobber (reg:DI 10 t2)) (REG_LIBCALL)` between
+  //   an inverted 2-reg GPR spill pair (`$t9` `[sp+20]` before `$t8` `[sp+28]`,
+  //   followed by `$t8` `[sp+36]`) is register-scoped, so `alt=0` swaps `$t8`
+  //   ahead of `$t9` AND `EnumerateVerifiedSched2PreimagesForBlock` exposes the
+  //   distinct verified clobber-barrier order as a `ChoicePoint` alternative.
+  // - Negative A: a non-register `(clobber (mem:BLK (scratch)))` remains a full
+  //   barrier and blocks the swap.
+  // - Negative B: an overlapping `(clobber (reg:DI 24 t8))` collides with `$t8`
+  //   (`sched.c:1658-1735`) and blocks the swap.
+  const CompilationProfile o2_mips1{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips1", "-funsigned-char", "-Wa,-O2"},
+  };
+  auto find_idx = [](const RtlBasicBlock& blk, absl::string_view needle) {
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      if (blk.instructions[i].find(needle) != std::string::npos) return static_cast<int>(i);
+    }
+    return -1;
+  };
+  auto build_pre_sched2_cfg = [&](std::string_view middle_clobber, bool inverted_order) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+    cfg.sideband.basic_block_live_at_start[0] = {2, 3, 4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {2, 3, 4, 5, 6, 7, 10, 11, 29, 31};
+    cfg.rpo_blocks.resize(2);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 4 a0) (const_int 4)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 9 t1))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 5 a1) (const_int 8)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 9 t1))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 6 a2) (const_int 12)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 9 t1))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 7 a3) (const_int 16)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 9 t1))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    // True pre-`sched2` reload sequence alternates `$t9 -> $t8 -> $t9 -> $t8`
+    // (`[sp+44] -> [sp+28] -> [sp+20] -> [sp+36]`, `reload1.c:4757-4860`).
+    // Because `g1` (`$t9`, `[sp+20]`) feeds a 12-cycle MIPS1 `mulsi3_internal`
+    // (`mult` -> `mflo`), GCC 2.7.2 `sched2` (`sched.c:2601-2604`) hoists `g1`
+    // ahead of `middle_clobber` and `g2` (`$t8`, `[sp+28]`), creating a
+    // `$t9 -> $t9 -> $t8 -> $t8` round-robin parity violation across
+    // `middle_clobber`.
+    // Read `v0` before `g0` so `(clobber (reg:DI 2 v0))` stays attached to
+    // `g1` (`[sp+20]`) and `middle_clobber` stays strictly between `g1` and
+    // `g2` (`[sp+28]`).
+    b1.AddPatternOnly("(set (reg:SI 14 t6) (xor:SI (reg:SI 4 a0) (reg:SI 2 v0)))");
+    b1.AddPatternOnly("(set (reg:SI 25 t9) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))");
+    b1.AddPatternOnly(
+        "(set (reg:SI 14 t6) (plus:SI (reg:SI 14 t6) (reg:SI 25 t9))) "
+        "(expr_list:REG_DEAD (reg:SI 25 t9) (nil))");
+    if (inverted_order) {
+      // Inverted `$t9 -> $t9 -> $t8 -> $t8` order separated by `middle_clobber`.
+      b1.AddPatternOnly("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))");
+      b1.AddPatternOnly("(set (reg:SI 25 t9) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 3 v1) (zero_extend:SI (mem:QI (reg:SI 25 t9)))) "
+          "(expr_list:REG_DEAD (reg:SI 25 t9) (nil))");
+      b1.AddPatternOnly("(set (reg:SI 2 v0) (const_int 0))");
+      b1.AddPatternOnly(
+          "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 3 v1) (reg:SI 6 a2))) "
+          "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+      b1.AddPatternOnly(std::string(middle_clobber));
+      b1.AddPatternOnly("(set (reg:SI 10 t2) (plus:SI (reg:SI 5 a1) (const_int 7)))");
+      b1.AddPatternOnly("(set (reg:SI 24 t8) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 8 t0) (plus:SI (reg:SI 24 t8) (reg:SI 7 a3))) "
+          "(expr_list:REG_DEAD (reg:SI 24 t8) (nil))");
+    } else {
+      // True pre-`sched2` alternating `$t9 -> $t8 -> $t9 -> $t8` order.
+      b1.AddPatternOnly(std::string(middle_clobber));
+      b1.AddPatternOnly("(set (reg:SI 10 t2) (plus:SI (reg:SI 5 a1) (const_int 7)))");
+      b1.AddPatternOnly("(set (reg:SI 24 t8) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 8 t0) (plus:SI (reg:SI 24 t8) (reg:SI 7 a3))) "
+          "(expr_list:REG_DEAD (reg:SI 24 t8) (nil))");
+      b1.AddPatternOnly("(clobber (reg:DI 2 v0)) (insn_list:REG_LIBCALL (nil))");
+      b1.AddPatternOnly("(set (reg:SI 25 t9) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
+      b1.AddPatternOnly(
+          "(set (reg:SI 3 v1) (zero_extend:SI (mem:QI (reg:SI 25 t9)))) "
+          "(expr_list:REG_DEAD (reg:SI 25 t9) (nil))");
+      b1.AddPatternOnly("(set (reg:SI 2 v0) (const_int 0))");
+      b1.AddPatternOnly(
+          "(parallel[ (set (reg:SI 65 lo) (mult:SI (reg:SI 3 v1) (reg:SI 6 a2))) "
+          "(clobber (reg:SI 64 hi)) (clobber (reg:SI 66 accum)) ] )");
+    }
+    b1.AddPatternOnly("(set (reg:SI 24 t8) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))))");
+    b1.AddPatternOnly(
+        "(set (reg:SI 12 t4) (plus:SI (reg:SI 24 t8) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 24 t8) (nil))");
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (reg:SI 65 lo))");
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (plus:SI (reg:SI 3 v1) (reg:SI 2 v0)))");
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (plus:SI (reg:SI 3 v1) (reg:SI 14 t6)))");
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (xor:SI (reg:SI 3 v1) (reg:SI 10 t2)))");
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0)))");
+    b1.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 12 t4)))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  auto replay_sched2_via_gcc = [&](const RtlControlFlowGraph& pre) {
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    return hooks_.ExecuteSubfunctionBoundary(gcc_harness::SubfunctionId::kScheduleBlockSched2, pre,
+                                             {}, 2, o2_mips1.c_flags);
+  };
+
+  // Positive: disjoint `(clobber (reg:DI 10 t2)) (REG_LIBCALL)` allows the swap
+  // (`[sp+28]` before `(clobber (reg:DI 2 v0))` and `[sp+20]`), AND emits a
+  // verified clobber-barrier `ChoicePoint` alternative preserving `[sp+20]` first.
+  {
+    const RtlControlFlowGraph sched_cfg = build_pre_sched2_cfg(
+        "(clobber (reg:DI 10 t2)) (insn_list:REG_LIBCALL (nil))", /*inverted_order=*/false);
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = replay_sched2_via_gcc(sched_cfg);
+    const RtlControlFlowGraph& target = fwd.post_state;
+    // Confirm `sched2` scheduled `$t9` (`[sp+20]`) ahead of `(clobber (reg:DI 10 t2))`,
+    // and `(clobber (reg:DI 10 t2))` ahead of `$t8` (`[sp+28]`).
+    ASSERT_LT(find_idx(target.rpo_blocks[1], "(const_int 20)))"),
+              find_idx(target.rpo_blocks[1], "(clobber (reg:DI 10 t2))"))
+        << target.FormatSummary();
+    ASSERT_LT(find_idx(target.rpo_blocks[1], "(clobber (reg:DI 10 t2))"),
+              find_idx(target.rpo_blocks[1], "(const_int 28)))"))
+        << target.FormatSummary();
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph alt0 =
+        InvertScheduleBlockWithChoices(target, o2_mips1, /*assignments=*/{}, &choices);
+    ASSERT_EQ(alt0.rpo_blocks.size(), 2u);
+    const int sp28 = find_idx(alt0.rpo_blocks[1], "(const_int 28)))");
+    const int clob_v0 = find_idx(alt0.rpo_blocks[1], "(clobber (reg:DI 2 v0))");
+    const int sp20 = find_idx(alt0.rpo_blocks[1], "(const_int 20)))");
+    ASSERT_GE(sp28, 0) << alt0.FormatSummary();
+    ASSERT_GE(clob_v0, 0) << alt0.FormatSummary();
+    ASSERT_GE(sp20, 0) << alt0.FormatSummary();
+    EXPECT_LT(sp28, clob_v0) << alt0.FormatSummary();
+    EXPECT_LT(sp28, sp20) << alt0.FormatSummary();
+    const gcc_harness::RightInverseResult res0 =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res0.matches) << res0.diff_detail;
+
+    const ChoicePoint* b1_preimage_cp = nullptr;
+    for (const ChoicePoint& cp : choices) {
+      if (cp.debug_label == "stage3_sched2_preimage_b1") {
+        b1_preimage_cp = &cp;
+        break;
+      }
+    }
+    ASSERT_NE(b1_preimage_cp, nullptr);
+    ASSERT_GE(b1_preimage_cp->num_alternatives, 2u);
+
+    const StageAssignments pick_alt1 = {{b1_preimage_cp->choice_id, 1u}};
+    const RtlControlFlowGraph alt1 =
+        InvertScheduleBlockWithChoices(target, o2_mips1, pick_alt1, /*out_choices=*/nullptr);
+    ASSERT_EQ(alt1.rpo_blocks.size(), 2u);
+    EXPECT_NE(alt1.rpo_blocks[1].instructions, alt0.rpo_blocks[1].instructions);
+    EXPECT_LT(find_idx(alt1.rpo_blocks[1], "(const_int 20)))"),
+              find_idx(alt1.rpo_blocks[1], "(const_int 28)))"))
+        << alt1.FormatSummary();
+    const gcc_harness::SubfunctionBoundarySnapshot alt1_replay = replay_sched2_via_gcc(alt1);
+    EXPECT_EQ(alt1_replay.post_state.rpo_blocks[1].instructions, target.rpo_blocks[1].instructions);
+  }
+
+  // Negative A: `(clobber (mem:BLK (scratch)))` is a non-register barrier and
+  // blocks swapping `[sp+28]` across it.
+  {
+    const RtlControlFlowGraph sched_cfg =
+        build_pre_sched2_cfg("(clobber (mem:BLK (scratch)))", /*inverted_order=*/true);
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = replay_sched2_via_gcc(sched_cfg);
+    ASSERT_LT(find_idx(fwd.post_state.rpo_blocks[1], "(const_int 20)))"),
+              find_idx(fwd.post_state.rpo_blocks[1], "(clobber (mem:BLK (scratch)))"))
+        << fwd.post_state.FormatSummary();
+    ASSERT_LT(find_idx(fwd.post_state.rpo_blocks[1], "(clobber (mem:BLK (scratch)))"),
+              find_idx(fwd.post_state.rpo_blocks[1], "(const_int 28)))"))
+        << fwd.post_state.FormatSummary();
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 2u);
+    EXPECT_LT(find_idx(lifted.rpo_blocks[1], "(const_int 20)))"),
+              find_idx(lifted.rpo_blocks[1], "(const_int 28)))"))
+        << lifted.FormatSummary();
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Negative B: `(clobber (reg:DI 24 t8))` collides with `$t8` (`[sp+28]`) and
+  // blocks swapping `[sp+28]` across it.
+  {
+    const RtlControlFlowGraph sched_cfg = build_pre_sched2_cfg(
+        "(clobber (reg:DI 24 t8)) (insn_list:REG_LIBCALL (nil))", /*inverted_order=*/true);
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = replay_sched2_via_gcc(sched_cfg);
+    ASSERT_LT(find_idx(fwd.post_state.rpo_blocks[1], "(const_int 20)))"),
+              find_idx(fwd.post_state.rpo_blocks[1], "(clobber (reg:DI 24 t8))"))
+        << fwd.post_state.FormatSummary();
+    ASSERT_LT(find_idx(fwd.post_state.rpo_blocks[1], "(clobber (reg:DI 24 t8))"),
+              find_idx(fwd.post_state.rpo_blocks[1], "(const_int 28)))"))
+        << fwd.post_state.FormatSummary();
+    const RtlControlFlowGraph lifted = InvertScheduleBlock(fwd.post_state, o2_mips1);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 2u);
+    EXPECT_LT(find_idx(lifted.rpo_blocks[1], "(const_int 20)))"),
+              find_idx(lifted.rpo_blocks[1], "(const_int 28)))"))
+        << lifted.FormatSummary();
+    const gcc_harness::RightInverseResult res =
+        verifier_.VerifySubfunctionBoundaryRightInverse(fwd);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

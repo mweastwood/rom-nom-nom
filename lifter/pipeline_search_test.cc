@@ -3629,5 +3629,257 @@ TEST(PipelineSearchTest, UntriedDeeperChoicePreservesUpstreamActiveGuidanceAndMu
   }
 }
 
+TEST(PipelineSearchTest,
+     Pass2LdsTriggersWhenEarlierStageIsWideAndDeepMultiChoiceGetsTwoGuidanceRounds) {
+  // 1. Positive + Negative: when an EARLIER stage has a wide tail (`> 8` alts)
+  //    and a deeper stage has only small choices (`<= 8` alts) plus guidance
+  //    refinement, Pass 2 LDS (`has_wide_stage`) solves a cross-stage pair
+  //    `(Stage 2 alt = 5, Stage 3 cid=302 alt = 1)` within a tight backtrack
+  //    budget, whereas disabling the discrepancy probe starves inside Stage 3's
+  //    multi-choice + guidance subtree under `Stage 2 alt = 0..4`.
+  {
+    auto build_solver = []() {
+      auto stage0 =
+          MakeStage0Adapter([](const Stage0FunctionInput& /*in*/, const StageAssignments& /*a*/) {
+            StageStepOutput out;
+            out.ok = true;
+            out.cfg = MakeTaggedCfg(1, {0}, RtlPassKind::kDbr);
+            return out;
+          });
+      std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+      stages.push_back(MakePipelineStageAdapter(
+          PipelineStage::kStage2Jump2CrossJump,
+          [](const RtlControlFlowGraph& in, const StageAssignments& assign) {
+            const size_t s2 = LookupChoiceAssignment(assign, 200);
+            StageStepOutput out;
+            out.ok = true;
+            out.cfg = in;
+            out.cfg.pass = RtlPassKind::kSched2;
+            out.cfg.sideband.reg_n_sets[200] = static_cast<int>(s2);
+            ChoicePoint cp;
+            cp.stage = PipelineStage::kStage2Jump2CrossJump;
+            cp.choice_id = 200;
+            cp.scope.block_indices = {0};
+            cp.num_alternatives = 20;  // Wide earlier stage (`> kLdsAltCap = 8`).
+            out.choice_points.push_back(std::move(cp));
+            return out;
+          }));
+      stages.push_back(MakeGuidedPipelineStageAdapter(
+          PipelineStage::kStage3Sched2PostReload,
+          [](const RtlControlFlowGraph& in, const StageAssignments& assign,
+             const StageGuidance& g) {
+            const size_t c1 = LookupChoiceAssignment(assign, 301);
+            const size_t c2 = LookupChoiceAssignment(assign, 302);
+            StageStepOutput out;
+            out.ok = true;
+            out.cfg = in;
+            out.cfg.pass = RtlPassKind::kGreg;
+            out.cfg.rpo_blocks[0].instructions = {"i0", "i1", "i2", "i3"};
+            if (const auto git = g.preferred_input_insn_order.find(0);
+                git != g.preferred_input_insn_order.end() && git->second.size() == 4) {
+              std::vector<std::string> reordered;
+              reordered.reserve(4);
+              for (size_t idx : git->second) {
+                reordered.push_back(out.cfg.rpo_blocks[0].instructions[idx]);
+              }
+              out.cfg.rpo_blocks[0].instructions = std::move(reordered);
+            }
+            out.cfg.sideband.reg_n_sets[301] = static_cast<int>(c1);
+            out.cfg.sideband.reg_n_sets[302] = static_cast<int>(c2);
+            // Two small choices (`<= kLdsAltCap = 8`) in the deeper stage.
+            ChoicePoint cp1;
+            cp1.stage = PipelineStage::kStage3Sched2PostReload;
+            cp1.choice_id = 301;
+            cp1.scope.block_indices = {0};
+            cp1.num_alternatives = 8;
+            ChoicePoint cp2;
+            cp2.stage = PipelineStage::kStage3Sched2PostReload;
+            cp2.choice_id = 302;
+            cp2.scope.block_indices = {0};
+            cp2.num_alternatives = 2;
+            out.choice_points.push_back(std::move(cp1));
+            out.choice_points.push_back(std::move(cp2));
+            return out;
+          },
+          /*accepts_order_refinement=*/true));
+      stages.push_back(MakeGuidedPipelineStageAdapter(
+          PipelineStage::kStage6Sched1PreAlloc,
+          [](const RtlControlFlowGraph& in, const StageAssignments& /*a*/,
+             const StageGuidance& /*g*/) {
+            StageStepOutput out;
+            const int s2 = in.sideband.reg_n_sets.at(200);
+            const int c1 = in.sideband.reg_n_sets.at(301);
+            const int c2 = in.sideband.reg_n_sets.at(302);
+            if (s2 == 7 && c1 == 0 && c2 == 1) {
+              out.ok = true;
+              out.cfg = in;
+              out.cfg.pass = RtlPassKind::kCombine;
+              return out;
+            }
+            out.ok = false;
+            out.conflict.failing_stage = PipelineStage::kStage6Sched1PreAlloc;
+            out.conflict.blamed_blocks = {0};
+            out.conflict.reason = "needs (s2=7, c1=0, c2=1)";
+            // Emit decoy order-guidance permutations so unrestricted DFS burns
+            // guidance + multi-choice rounds on every `s2 < 7`.
+            out.conflict.preferred_block_insn_orders[0] = {
+                {1, 0, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {0, 2, 1, 3}};
+            return out;
+          },
+          /*accepts_order_refinement=*/false));
+      return PipelineSolver(std::move(stage0), std::move(stages));
+    };
+
+    PipelineSearchOptions tight_opts;
+    tight_opts.max_backtracks = 96;
+    tight_opts.max_stage_evaluations = 800;
+
+    // Positive: Pass 2 LDS (`enable_discrepancy_first_probe = true`) solves cleanly.
+    tight_opts.enable_discrepancy_first_probe = true;
+    const PipelineSearchResult pos =
+        build_solver().SolveFromStage0(Stage0FunctionInput{}, tight_opts);
+    ASSERT_TRUE(pos.ok) << pos.last_conflict.reason;
+    EXPECT_EQ(LookupChoiceAssignment(
+                  pos.chosen_assignments.at(PipelineStage::kStage2Jump2CrossJump), 200),
+              7u);
+    EXPECT_EQ(LookupChoiceAssignment(
+                  pos.chosen_assignments.at(PipelineStage::kStage3Sched2PostReload), 302),
+              1u);
+
+    // Negative: without discrepancy-first LDS, the same tight budget exhausts.
+    tight_opts.enable_discrepancy_first_probe = false;
+    const PipelineSearchResult neg =
+        build_solver().SolveFromStage0(Stage0FunctionInput{}, tight_opts);
+    EXPECT_FALSE(neg.ok);
+    EXPECT_TRUE(neg.stats.budget_exhausted);
+  }
+
+  // 2. Positive + Negative: deep multi-choice (`total_nonzero_choices == 3`:
+  //    1 upstream choice + 2 local Stage 3 choices) receives 2 order-guidance
+  //    refinement rounds (`kMaxGuidedRefinementsWithDeepMultiChoices == 2`),
+  //    converging when 2 rounds suffice and stopping cleanly when 3 are needed.
+  {
+    auto run_deep_guidance = [](size_t required_rounds) {
+      auto stage0 =
+          MakeStage0Adapter([](const Stage0FunctionInput& /*in*/, const StageAssignments& /*a*/) {
+            StageStepOutput out;
+            out.ok = true;
+            out.cfg = MakeTaggedCfg(1, {0}, RtlPassKind::kDbr);
+            return out;
+          });
+      std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+      stages.push_back(MakePipelineStageAdapter(
+          PipelineStage::kStage2Jump2CrossJump,
+          [](const RtlControlFlowGraph& in, const StageAssignments& assign) {
+            const size_t s2 = LookupChoiceAssignment(assign, 200);
+            StageStepOutput out;
+            out.ok = true;
+            out.cfg = in;
+            out.cfg.pass = RtlPassKind::kSched2;
+            out.cfg.sideband.reg_n_sets[200] = static_cast<int>(s2);
+            ChoicePoint cp;
+            cp.stage = PipelineStage::kStage2Jump2CrossJump;
+            cp.choice_id = 200;
+            cp.scope.block_indices = {0};
+            cp.num_alternatives = 2;
+            out.choice_points.push_back(std::move(cp));
+            return out;
+          }));
+      stages.push_back(MakeGuidedPipelineStageAdapter(
+          PipelineStage::kStage3Sched2PostReload,
+          [](const RtlControlFlowGraph& in, const StageAssignments& assign,
+             const StageGuidance& g) {
+            const size_t c1 = LookupChoiceAssignment(assign, 301);
+            const size_t c2 = LookupChoiceAssignment(assign, 302);
+            StageStepOutput out;
+            out.ok = true;
+            out.cfg = in;
+            out.cfg.pass = RtlPassKind::kGreg;
+            std::vector<std::string> base = {"a", "b", "c", "d"};
+            if (const auto git = g.preferred_input_insn_order.find(0);
+                git != g.preferred_input_insn_order.end() && git->second.size() == 4) {
+              std::vector<std::string> reordered;
+              reordered.reserve(4);
+              for (size_t idx : git->second) {
+                reordered.push_back(base[idx]);
+              }
+              out.cfg.rpo_blocks[0].instructions = std::move(reordered);
+            } else {
+              out.cfg.rpo_blocks[0].instructions = std::move(base);
+            }
+            out.cfg.sideband.reg_n_sets[301] = static_cast<int>(c1);
+            out.cfg.sideband.reg_n_sets[302] = static_cast<int>(c2);
+            ChoicePoint cp1;
+            cp1.stage = PipelineStage::kStage3Sched2PostReload;
+            cp1.choice_id = 301;
+            cp1.scope.block_indices = {0};
+            cp1.num_alternatives = 2;
+            ChoicePoint cp2;
+            cp2.stage = PipelineStage::kStage3Sched2PostReload;
+            cp2.choice_id = 302;
+            cp2.scope.block_indices = {0};
+            cp2.num_alternatives = 2;
+            out.choice_points.push_back(std::move(cp1));
+            out.choice_points.push_back(std::move(cp2));
+            return out;
+          },
+          /*accepts_order_refinement=*/true));
+      stages.push_back(MakeGuidedPipelineStageAdapter(
+          PipelineStage::kStage6Sched1PreAlloc,
+          [required_rounds](const RtlControlFlowGraph& in, const StageAssignments& /*a*/,
+                            const StageGuidance& /*g*/) {
+            StageStepOutput out;
+            const int s2 = in.sideband.reg_n_sets.at(200);
+            const int c1 = in.sideband.reg_n_sets.at(301);
+            const int c2 = in.sideband.reg_n_sets.at(302);
+            const auto& insns = in.rpo_blocks[0].instructions;
+            const std::vector<std::string> r1 = {"b", "a", "c", "d"};
+            const std::vector<std::string> r2 = {"c", "b", "a", "d"};
+            const std::vector<std::string> r3 = {"d", "c", "b", "a"};
+            const std::vector<std::string>& goal = (required_rounds == 2) ? r2 : r3;
+            if (s2 == 1 && c1 == 1 && c2 == 1 && insns == goal) {
+              out.ok = true;
+              out.cfg = in;
+              out.cfg.pass = RtlPassKind::kCombine;
+              return out;
+            }
+            out.ok = false;
+            out.conflict.failing_stage = PipelineStage::kStage6Sched1PreAlloc;
+            out.conflict.blamed_blocks = {0};
+            out.conflict.reason = "needs deep multi-choice guidance convergence";
+            if (s2 == 1 && c1 == 1 && c2 == 1) {
+              if (insns == std::vector<std::string>{"a", "b", "c", "d"}) {
+                out.conflict.preferred_block_insn_orders[0] = {{1, 0, 2, 3}};
+              } else if (insns == r1) {
+                out.conflict.preferred_block_insn_orders[0] = {{2, 1, 0, 3}};
+              } else if (insns == r2) {
+                out.conflict.preferred_block_insn_orders[0] = {{3, 2, 1, 0}};
+              }
+            }
+            return out;
+          },
+          /*accepts_order_refinement=*/false));
+      PipelineSolver solver(std::move(stage0), std::move(stages));
+      return solver.SolveFromStage0(Stage0FunctionInput{});
+    };
+
+    const PipelineSearchResult pos = run_deep_guidance(/*required_rounds=*/2);
+    ASSERT_TRUE(pos.ok) << pos.last_conflict.reason;
+    EXPECT_EQ(LookupChoiceAssignment(
+                  pos.chosen_assignments.at(PipelineStage::kStage2Jump2CrossJump), 200),
+              1u);
+    EXPECT_EQ(LookupChoiceAssignment(
+                  pos.chosen_assignments.at(PipelineStage::kStage3Sched2PostReload), 301),
+              1u);
+    EXPECT_EQ(LookupChoiceAssignment(
+                  pos.chosen_assignments.at(PipelineStage::kStage3Sched2PostReload), 302),
+              1u);
+
+    const PipelineSearchResult neg = run_deep_guidance(/*required_rounds=*/3);
+    EXPECT_FALSE(neg.ok);
+    EXPECT_FALSE(neg.stats.budget_exhausted);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

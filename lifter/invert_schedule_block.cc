@@ -963,20 +963,30 @@ int FindMinProvenGprReloadSpillReg(const std::vector<std::vector<ParsedBlockInsn
 // `a`/`b` is a non-schedulable barrier/control instruction).
 std::vector<std::vector<bool>> BuildSched2HazardMatrix(const std::vector<ParsedBlockInsn>& insns,
                                                        const sched_model::RegFacts& facts_s2,
-                                                       const sched_model::MachineModel& mm) {
+                                                       const sched_model::MachineModel& mm,
+                                                       bool allow_reg_clobber_bypass = false) {
   const size_t n = insns.size();
   std::vector<std::vector<bool>> has_dep(n, std::vector<bool>(n, false));
   if (n <= 1) {
     return has_dep;
   }
-  auto is_barrier_op = [](const ParsedBlockInsn& insn) {
+  auto is_barrier_op = [allow_reg_clobber_bypass](const ParsedBlockInsn& insn) {
     const RtlExpr& pat = insn.parsed.pattern;
     const RtlOp op = pat.op;
+    // Mirrors `sched.c:1658-1735, 2026-2027` (`sched_analyze_insn` ->
+    // `sched_analyze_1`) and `rtlanal.c:1035-1070` (`note_stores`): a bare
+    // `(clobber (reg ...))` (such as an `optabs.c:2485-2525` `REG_LIBCALL`
+    // multi-word clobber) is a write hazard solely on the clobbered register
+    // span (already captured in `g.log_links` via `sched_model::Analyze`),
+    // not a global scheduling barrier. Non-register clobbers (e.g.,
+    // `(clobber (mem ...))` or `(clobber (scratch ...))`) remain barriers.
+    const bool is_reg_clobber = allow_reg_clobber_bypass && op == RtlOp::kClobber &&
+                                pat.children.size() == 1 && pat.children[0].IsReg();
     return insn.has_side_effects || op == RtlOp::kCodeLabel || op == RtlOp::kBarrier ||
            op == RtlOp::kAddrVec || op == RtlOp::kAddrDiffVec || op == RtlOp::kNote ||
-           op == RtlOp::kUse || op == RtlOp::kClobber || op == RtlOp::kSequence ||
-           op == RtlOp::kAsmOperands || op == RtlOp::kUnspecVolatile || ContainsCallInExpr(pat) ||
-           IsJumpOrReturnExpr(pat);
+           op == RtlOp::kUse || (op == RtlOp::kClobber && !is_reg_clobber) ||
+           op == RtlOp::kSequence || op == RtlOp::kAsmOperands || op == RtlOp::kUnspecVolatile ||
+           ContainsCallInExpr(pat) || IsJumpOrReturnExpr(pat);
   };
 
   std::vector<sched_model::Insn> model_block;
@@ -2495,15 +2505,39 @@ bool TryApplyTwoRegRoundRobinGroupStep(
         (g2.fpr == -2 && g2.first_in_fpr == g1.fpr && g2.last_out_fpr >= 0 &&
          g2.last_out_fpr != g1.fpr && (prev_fpr < 0 || prev_fpr != g2.first_in_fpr));
     if (single_pair_violation || leading_pair_violation || single_before_two_reg_violation) {
+      // Mirrors `optabs.c:2485-2525` (`emit_no_conflict_block`): if `g1` is
+      // immediately preceded by a bare `(clobber (reg ...))` whose clobbered
+      // register is written by `g1`, keep that opening clobber attached to `g1`
+      // so hoisting `g2` ahead of `g1` does not trap `g2` inside `g1`'s
+      // `REG_LIBCALL` multi-word block.
+      size_t effective_g1_start = g1.start;
+      if (g1.start > body_start && !group_occupied[g1.start - 1]) {
+        const RtlExpr& prev_pat = insns[g1.start - 1].parsed.pattern;
+        if (prev_pat.op == RtlOp::kClobber && prev_pat.children.size() == 1 &&
+            prev_pat.children[0].IsReg()) {
+          for (size_t k = g1.start; k < g1.end; ++k) {
+            if (!SetsAreDisjoint(insns[g1.start - 1].write_regs, insns[k].write_regs)) {
+              effective_g1_start = g1.start - 1;
+              break;
+            }
+          }
+        }
+      }
       // Direction 1: hoist `g2` (with minimal backward dep closure inside
       // `[g1.end, g2.end)`) ahead of `g1`.
-      if (TryHoistRoundRobinGroupWithDepClosure(g1.start, g1.end, g2.start, g2.end, gp64, fp64,
-                                                has_dep, verify_cand, &insns)) {
+      if (TryHoistRoundRobinGroupWithDepClosure(effective_g1_start, g1.end, g2.start, g2.end, gp64,
+                                                fp64, has_dep, verify_cand, &insns) ||
+          (effective_g1_start != g1.start &&
+           TryHoistRoundRobinGroupWithDepClosure(g1.start, g1.end, g2.start, g2.end, gp64, fp64,
+                                                 has_dep, verify_cand, &insns))) {
         return true;
       }
       // Direction 2: sink `g1` immediately after `g2`.
-      if (TrySinkRoundRobinGroupPast(g1.start, g1.end, g2.start, g2.end, has_dep, verify_cand,
-                                     &insns)) {
+      if (TrySinkRoundRobinGroupPast(effective_g1_start, g1.end, g2.start, g2.end, has_dep,
+                                     verify_cand, &insns) ||
+          (effective_g1_start != g1.start &&
+           TrySinkRoundRobinGroupPast(g1.start, g1.end, g2.start, g2.end, has_dep, verify_cand,
+                                      &insns))) {
         return true;
       }
     }
@@ -2734,14 +2768,12 @@ absl::btree_set<int> CollectOtherBankSpillRegs(const RtlControlFlowGraph& cfg, s
 }
 
 template <typename VerifyFn>
-bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b, bool gp64,
-                                       bool fp64, bool is_fp_bank,
-                                       const absl::btree_set<int64_t>& proven_spill_offsets,
-                                       const absl::btree_set<int>& cfg_proven_fp_spill_regs,
-                                       const sched_model::RegFacts& facts_s2,
-                                       const sched_model::MachineModel& mm,
-                                       const VerifyFn& verify_cand,
-                                       std::vector<ParsedBlockInsn>* insns_ptr) {
+bool RestoreRoundRobinTwoRegSpillOrder(
+    const RtlControlFlowGraph& cfg, size_t b, bool gp64, bool fp64, bool is_fp_bank,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const absl::btree_set<int>& cfg_proven_fp_spill_regs, const sched_model::RegFacts& facts_s2,
+    const sched_model::MachineModel& mm, const VerifyFn& verify_cand,
+    std::vector<ParsedBlockInsn>* insns_ptr, bool allow_reg_clobber_bypass = true) {
   auto& insns = *insns_ptr;
   if (insns.size() < 4) {
     return false;
@@ -3138,7 +3170,8 @@ bool RestoreRoundRobinTwoRegSpillOrder(const RtlControlFlowGraph& cfg, size_t b,
       ++idx;
     }
 
-    const std::vector<std::vector<bool>> has_dep = BuildSched2HazardMatrix(insns, facts_s2, mm);
+    const std::vector<std::vector<bool>> has_dep =
+        BuildSched2HazardMatrix(insns, facts_s2, mm, allow_reg_clobber_bypass);
     const bool applied = TryApplyTwoRegRoundRobinGroupStep(
         body_start, is_fp_bank, spill_regs, gp64, fp64, mm, groups, has_dep, match_in_reload,
         match_out_reload, touched_spill_regs, verify_cand, &insns);
@@ -6347,6 +6380,7 @@ struct EnumBlockMemoKey {
   RtlBasicBlock target_blk;
   RtlBasicBlock pre_unsched_blk;
   RtlBasicBlock after_unsched_blk;
+  RtlBasicBlock rr_clobber_barrier_blk;
 
   bool operator==(const EnumBlockMemoKey& o) const {
     return b == o.b && live_frame_pointer_needed == o.live_frame_pointer_needed && mm == o.mm &&
@@ -6355,7 +6389,8 @@ struct EnumBlockMemoKey {
            other_blocks == o.other_blocks && SameStage3BasicBlock(canonical_blk, o.canonical_blk) &&
            SameStage3BasicBlock(target_blk, o.target_blk) &&
            SameStage3BasicBlock(pre_unsched_blk, o.pre_unsched_blk) &&
-           SameStage3BasicBlock(after_unsched_blk, o.after_unsched_blk);
+           SameStage3BasicBlock(after_unsched_blk, o.after_unsched_blk) &&
+           SameStage3BasicBlock(rr_clobber_barrier_blk, o.rr_clobber_barrier_blk);
   }
 
   uint64_t Hash() const {
@@ -6375,6 +6410,7 @@ struct EnumBlockMemoKey {
     HashStage3BasicBlock(target_blk, &h);
     HashStage3BasicBlock(pre_unsched_blk, &h);
     HashStage3BasicBlock(after_unsched_blk, &h);
+    HashStage3BasicBlock(rr_clobber_barrier_blk, &h);
     return h;
   }
 };
@@ -11906,10 +11942,10 @@ ForcedReplayDagInfo BuildBlockForcedReplayDag(absl::Span<const sched_model::Insn
 
 std::vector<RtlBasicBlock> EnumerateVerifiedSched2PreimagesForBlock(
     const RtlBasicBlock& canonical_blk, const RtlBasicBlock& target_blk,
-    const RtlBasicBlock& pre_unsched_blk, const RtlBasicBlock& after_unsched_blk, size_t b,
-    const sched_model::MachineModel& mm, const sched_model::RegFacts& facts_s2,
-    const sched_model::PostReloadStackBounds& stack_bounds, const RtlControlFlowGraph& live_cfg,
-    const PostReloadFrameSlotClassification& frame_slots,
+    const RtlBasicBlock& pre_unsched_blk, const RtlBasicBlock& after_unsched_blk,
+    const RtlBasicBlock& rr_clobber_barrier_blk, size_t b, const sched_model::MachineModel& mm,
+    const sched_model::RegFacts& facts_s2, const sched_model::PostReloadStackBounds& stack_bounds,
+    const RtlControlFlowGraph& live_cfg, const PostReloadFrameSlotClassification& frame_slots,
     const OtherBlockTouchSummary* precomputed_other_blocks = nullptr) {
   std::vector<RtlBasicBlock> cands;
   cands.push_back(canonical_blk);
@@ -11943,7 +11979,8 @@ std::vector<RtlBasicBlock> EnumerateVerifiedSched2PreimagesForBlock(
   const ForcedReplayDagInfo dag =
       BuildBlockForcedReplayDag(target_reg.sched_block, bounds, facts_s2, mm, live_at_end_s2);
   if (dag.is_rigid && canonical_blk.instructions == pre_unsched_blk.instructions &&
-      canonical_blk.instructions == after_unsched_blk.instructions) {
+      canonical_blk.instructions == after_unsched_blk.instructions &&
+      canonical_blk.instructions == rr_clobber_barrier_blk.instructions) {
     return cands;
   }
 
@@ -12016,6 +12053,16 @@ std::vector<RtlBasicBlock> EnumerateVerifiedSched2PreimagesForBlock(
 
   // 1. Targeted GCC structural preimages first so they are never starved by
   //    generic unschedule fallbacks:
+  // 1.0 Register-clobber-barrier round-robin block (`rr_clobber_barrier_blk`):
+  //     when exact `sched.c:2026-2027` register-scoped `(clobber (reg ...))`
+  //     bypass reordered a 2-reg spill group across a `REG_LIBCALL` clobber
+  //     (`optabs.c:2485-2525`), expose the distinct verified clobber-barrier
+  //     round-robin preimage as an alternative so `PipelineSolver` can choose
+  //     between both valid `kSched2` preimages.
+  if (cands.size() < kMaxStage3BlockPreimageAlts &&
+      rr_clobber_barrier_blk.instructions != canonical_blk.instructions) {
+    try_add_block(rr_clobber_barrier_blk);
+  }
   // 1a. Block-0 displaced entry-arg copy hoist (`function.c:assign_parms`).
   if (b == 0 && cands.size() < kMaxStage3BlockPreimageAlts) {
     const absl::btree_set<int> excl = sched_model::FindInterleavedPrologueSaveBodyIndices(
@@ -16279,13 +16326,72 @@ bool RestoreSunkCallRetSpillStoreBeforeInheritedRead(
   return any_modified;
 }
 
+// Mirrors `sched.c:1658-1735, 2026-2027` (`sched_analyze_insn` ->
+// `sched_analyze_1`) and `reload1.c:4812-4848`: after conservative
+// `REG_LIBCALL`-barrier round-robin passes finish, applies exact
+// register-clobber-scoped 2-register spill round-robin restoration only on
+// blocks containing a standalone `(clobber (reg ...))`.
+template <typename VerifyAndBuildFn>
+void ApplyVerifiedRegClobberBypassRoundRobinForBlock(
+    const RtlControlFlowGraph& live_cfg, size_t b, bool gp64, bool fp64,
+    const absl::btree_set<int64_t>& proven_spill_offsets,
+    const absl::btree_set<int>& cfg_proven_fp_spill_regs, const sched_model::RegFacts& facts_s2,
+    const sched_model::MachineModel& mm, const VerifyAndBuildFn& build_and_verify_s2,
+    RtlBasicBlock* blk) {
+  if (blk == nullptr || proven_spill_offsets.empty() || blk->instructions.size() < 4) {
+    return;
+  }
+  std::vector<ParsedBlockInsn> parsed_insns;
+  parsed_insns.reserve(blk->instructions.size());
+  bool has_reg_clobber = false;
+  for (size_t i = 0; i < blk->instructions.size(); ++i) {
+    auto parsed = ParsePatternAndNotes(blk->instructions[i]);
+    if (!parsed.ok()) {
+      return;
+    }
+    const RtlExpr& pat = parsed->pattern;
+    if (pat.op == RtlOp::kClobber && pat.children.size() == 1 && pat.children[0].IsReg()) {
+      has_reg_clobber = true;
+    }
+    std::optional<RtlInsn> orig_insn =
+        (i < blk->rtl_insns.size()) ? std::optional<RtlInsn>(blk->rtl_insns[i]) : std::nullopt;
+    if (orig_insn.has_value() && orig_insn->has_explicit_call_fusage &&
+        !parsed->has_explicit_call_fusage) {
+      parsed->has_explicit_call_fusage = true;
+      parsed->call_fusage = orig_insn->call_fusage;
+    }
+    parsed_insns.push_back(BuildParsedBlockInsn(std::move(*parsed), gp64, fp64, orig_insn));
+  }
+  if (!has_reg_clobber) {
+    return;
+  }
+  for (bool is_fp_bank : {true, false}) {
+    if (RestoreRoundRobinTwoRegSpillOrder(
+            live_cfg, b, gp64, fp64, is_fp_bank, proven_spill_offsets, cfg_proven_fp_spill_regs,
+            facts_s2, mm,
+            [&](const std::vector<ParsedBlockInsn>& cand) {
+              return build_and_verify_s2(cand, nullptr);
+            },
+            &parsed_insns, /*allow_reg_clobber_bypass=*/true)) {
+      RtlBasicBlock cand_blk;
+      if (build_and_verify_s2(parsed_insns, &cand_blk)) {
+        *blk = std::move(cand_blk);
+      }
+    }
+  }
+}
+
 void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
                                    const RtlControlFlowGraph& scheduled_cfg,
                                    const CompilationProfile& profile, bool gp64, bool fp64,
                                    const absl::btree_set<size_t>* only_blocks = nullptr,
                                    bool two_reg_spill_only = false,
                                    const absl::btree_set<size_t>* restore_hoisted_blocks = nullptr,
-                                   const Stage3RoundRobinCache* rr_cache = nullptr) {
+                                   const Stage3RoundRobinCache* rr_cache = nullptr,
+                                   RtlControlFlowGraph* out_clobber_barrier_cfg = nullptr) {
+  if (out_clobber_barrier_cfg != nullptr) {
+    *out_clobber_barrier_cfg = *out;
+  }
   const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
   const bool use_cached =
       (rr_cache != nullptr && two_reg_spill_only && only_blocks != nullptr &&
@@ -16543,7 +16649,7 @@ void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
               [&](const std::vector<ParsedBlockInsn>& cand) {
                 return build_and_verify_s2(cand, nullptr);
               },
-              &parsed_insns)) {
+              &parsed_insns, /*allow_reg_clobber_bypass=*/false)) {
         RtlBasicBlock cand_blk;
         if (build_and_verify_s2(parsed_insns, &cand_blk)) {
           blk = std::move(cand_blk);
@@ -16648,7 +16754,8 @@ void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
       for (bool is_fp_bank : {true, false}) {
         if (RestoreRoundRobinTwoRegSpillOrder(
                 live_cfg, b, gp64, fp64, is_fp_bank, frame_slots.proven_reload_spill_offsets,
-                cfg_proven_fp_spill_regs, facts_s2, mm, verify_hoisted_dying_use, &parsed_insns)) {
+                cfg_proven_fp_spill_regs, facts_s2, mm, verify_hoisted_dying_use, &parsed_insns,
+                /*allow_reg_clobber_bypass=*/false)) {
           RtlBasicBlock rr_blk;
           if (build_and_verify_s2(parsed_insns, &rr_blk)) {
             blk = std::move(rr_blk);
@@ -16714,6 +16821,12 @@ void RunVerifiedRoundRobinPostPass(RtlControlFlowGraph* out,
         }
       }
     }
+    if (out_clobber_barrier_cfg != nullptr && b < out_clobber_barrier_cfg->rpo_blocks.size()) {
+      out_clobber_barrier_cfg->rpo_blocks[b] = blk;
+    }
+    ApplyVerifiedRegClobberBypassRoundRobinForBlock(
+        live_cfg, b, gp64, fp64, frame_slots.proven_reload_spill_offsets, cfg_proven_fp_spill_regs,
+        facts_s2, mm, build_and_verify_s2, &blk);
   }
 }
 
@@ -17425,12 +17538,13 @@ void StripPrologueAndFinalizeEntryBlock(
 
 struct ReconciledSingleBlockKey {
   bool is_guided = false;
+  bool skip_rr = false;
   std::vector<std::string> instructions;
   std::vector<std::pair<size_t, std::vector<std::string>>> call_fusage;
 
   bool operator<(const ReconciledSingleBlockKey& o) const {
-    return std::tie(is_guided, instructions, call_fusage) <
-           std::tie(o.is_guided, o.instructions, o.call_fusage);
+    return std::tie(is_guided, skip_rr, instructions, call_fusage) <
+           std::tie(o.is_guided, o.skip_rr, o.instructions, o.call_fusage);
   }
 };
 
@@ -17443,6 +17557,7 @@ struct Stage3Sched2MemoEntry {
   RtlControlFlowGraph base_out;
   RtlControlFlowGraph pre_unsched_cfg;
   RtlControlFlowGraph after_unsched_cfg;
+  RtlControlFlowGraph rr_clobber_barrier_cfg;
   bool facts_s2_ready = false;
   bool facts_computed = false;
   sched_model::RegFacts facts_s2;
@@ -17663,7 +17778,8 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
     const Stage3RoundRobinCache facts_only_rr_cache{.facts_s2 = &cache.facts_s2};
     RunVerifiedRoundRobinPostPass(out, scheduled_cfg, profile, gp64, fp64,
                                   /*only_blocks=*/nullptr, /*two_reg_spill_only=*/false,
-                                  /*restore_hoisted_blocks=*/nullptr, &facts_only_rr_cache);
+                                  /*restore_hoisted_blocks=*/nullptr, &facts_only_rr_cache,
+                                  &cache.rr_clobber_barrier_cfg);
     cache.base_out = *out;
     cache.facts_computed = false;
     cache.block_cands_computed.clear();
@@ -17729,6 +17845,7 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
   auto& enum_cache = ThreadLocalEnumBlockCache();
   absl::btree_set<size_t> reordered_blocks;
   absl::btree_set<size_t> guided_blocks;
+  absl::btree_set<size_t> skip_rr_blocks;
   for (size_t b = 0; b < num_blocks; ++b) {
     const uint64_t choice_id = kStage3BlockPreimageChoicePrefix | static_cast<uint64_t>(b);
     const auto ait = assignments.find(choice_id);
@@ -17755,6 +17872,7 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
             .target_blk = scheduled_cfg.rpo_blocks[b],
             .pre_unsched_blk = cache.pre_unsched_cfg.rpo_blocks[b],
             .after_unsched_blk = cache.after_unsched_cfg.rpo_blocks[b],
+            .rr_clobber_barrier_blk = cache.rr_clobber_barrier_cfg.rpo_blocks[b],
         };
         const uint64_t h = key.Hash();
         if (const std::vector<RtlBasicBlock>* hit = enum_cache.Lookup(h, key); hit != nullptr) {
@@ -17762,17 +17880,17 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
         } else {
           cache.per_block_cands[b] = EnumerateVerifiedSched2PreimagesForBlock(
               cache.base_out.rpo_blocks[b], scheduled_cfg.rpo_blocks[b],
-              cache.pre_unsched_cfg.rpo_blocks[b], cache.after_unsched_cfg.rpo_blocks[b], b, mm,
-              cache.facts_s2, cache.stack_bounds, cache.live_cfg, cache.frame_slots,
-              &cache.other_blocks);
+              cache.pre_unsched_cfg.rpo_blocks[b], cache.after_unsched_cfg.rpo_blocks[b],
+              cache.rr_clobber_barrier_cfg.rpo_blocks[b], b, mm, cache.facts_s2, cache.stack_bounds,
+              cache.live_cfg, cache.frame_slots, &cache.other_blocks);
           enum_cache.Insert(h, std::move(key), cache.per_block_cands[b]);
         }
       } else {
         cache.per_block_cands[b] = EnumerateVerifiedSched2PreimagesForBlock(
             cache.base_out.rpo_blocks[b], scheduled_cfg.rpo_blocks[b],
-            cache.pre_unsched_cfg.rpo_blocks[b], cache.after_unsched_cfg.rpo_blocks[b], b, mm,
-            cache.facts_s2, cache.stack_bounds, cache.live_cfg, cache.frame_slots,
-            &cache.other_blocks);
+            cache.pre_unsched_cfg.rpo_blocks[b], cache.after_unsched_cfg.rpo_blocks[b],
+            cache.rr_clobber_barrier_cfg.rpo_blocks[b], b, mm, cache.facts_s2, cache.stack_bounds,
+            cache.live_cfg, cache.frame_slots, &cache.other_blocks);
       }
       cache.block_cands_computed[b] = 1;
     }
@@ -17790,6 +17908,9 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
       if (alt > 0 && alt < cands.size()) {
         if (cands[alt].instructions != out->rpo_blocks[b].instructions) {
           reordered_blocks.insert(b);
+          if (cands[alt].instructions == cache.rr_clobber_barrier_cfg.rpo_blocks[b].instructions) {
+            skip_rr_blocks.insert(b);
+          }
         }
         out->rpo_blocks[b] = cands[alt];
       }
@@ -17820,6 +17941,7 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
         if (guided->instructions != out->rpo_blocks[b].instructions) {
           reordered_blocks.insert(b);
           guided_blocks.insert(b);
+          skip_rr_blocks.erase(b);
         }
         out->rpo_blocks[b] = std::move(*guided);
       }
@@ -17834,6 +17956,7 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
         cache.reconciled_single_block_cache.assign(num_blocks, {});
       }
       rkey.is_guided = guided_blocks.contains(single_b);
+      rkey.skip_rr = skip_rr_blocks.contains(single_b);
       rkey.instructions = out->rpo_blocks[single_b].instructions;
       for (size_t ii = 0; ii < out->rpo_blocks[single_b].rtl_insns.size(); ++ii) {
         const RtlInsn& insn = out->rpo_blocks[single_b].rtl_insns[ii];
@@ -17963,8 +18086,16 @@ void ApplyStage3Sched2WithMemoizedPreimages(RtlControlFlowGraph* out,
         .cfg_proven_fp_spill_regs = &cache.cfg_proven_fp_spill_regs,
         .target_sched_regions = &cache.target_sched_regions,
     };
-    RunVerifiedRoundRobinPostPass(out, scheduled_cfg, profile, gp64, fp64, &reordered_blocks,
-                                  /*two_reg_spill_only=*/true, &guided_blocks, &rr_cache);
+    absl::btree_set<size_t> rr_blocks;
+    for (size_t rb : reordered_blocks) {
+      if (!skip_rr_blocks.contains(rb)) {
+        rr_blocks.insert(rb);
+      }
+    }
+    if (!rr_blocks.empty()) {
+      RunVerifiedRoundRobinPostPass(out, scheduled_cfg, profile, gp64, fp64, &rr_blocks,
+                                    /*two_reg_spill_only=*/true, &guided_blocks, &rr_cache);
+    }
     if (!cache.synth_in_equivs_computed) {
       cache.synth_in_equivs_computed = true;
       RtlControlFlowGraph synth_in = scheduled_cfg;

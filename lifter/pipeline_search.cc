@@ -979,7 +979,7 @@ size_t CountUpstreamNonZeroChoicesForBlock(
 constexpr size_t kMaxGuidanceRefinementsPerBlock = 16;
 constexpr size_t kMaxGuidedRefinementsWithLocalChoice = 6;
 constexpr size_t kMaxGuidedRefinementsWithMultiChoices = 2;
-constexpr size_t kMaxGuidedRefinementsWithDeepMultiChoices = 1;
+constexpr size_t kMaxGuidedRefinementsWithDeepMultiChoices = 2;
 constexpr size_t kMaxGuidanceRefinementsSingleStageProbe = 6;
 constexpr size_t kMaxGuidedRefinementsSingleStageProbeWithLocalChoice = 1;
 constexpr size_t kMaxGuidedRefinementsSingleStageProbeWithUpstreamChoice = 2;
@@ -1931,23 +1931,23 @@ PipelineSearchResult SolvePipelineWithDiscrepancyProbe(
       return probe_res;
     }
 
-    // Pass 2 (bounded discrepancy-2 LDS probe): when an earlier stage emits
-    // choices AND a deeper stage has a wide tail (`> kLdsAltCap` alternatives),
-    // explore top-ranked cross-stage pairs before unrestricted DFS so deep
-    // single-stage tails cannot starve earlier-stage combinations.
+    // Pass 2 (bounded discrepancy-2 LDS probe): when 2+ stages emit choices
+    // and any stage has a wide tail (`> kLdsAltCap` alternatives), explore
+    // top-ranked cross-stage pairs (at most 1 non-zero choice per stage,
+    // capped guidance rounds) before unrestricted DFS so wide single-stage
+    // tails or deep guidance/multi-choice nests cannot starve cross-stage pairs.
     constexpr size_t kLdsAltCap = 8;
-    bool has_wide_deeper_stage = false;
+    bool has_wide_stage = false;
     if (max_alts_by_stage.size() >= 2) {
-      const size_t earliest_choice_stage = max_alts_by_stage.begin()->first;
       for (const auto& [s, max_alts] : max_alts_by_stage) {
-        if (s > earliest_choice_stage && max_alts > kLdsAltCap) {
-          has_wide_deeper_stage = true;
+        if (max_alts > kLdsAltCap) {
+          has_wide_stage = true;
           break;
         }
       }
     }
     std::optional<PipelineSearchStats> lds_stats;
-    if (has_wide_deeper_stage) {
+    if (has_wide_stage) {
       PipelineSearchOptions lds_opts = options;
       lds_opts.max_backtracks = std::min(options.max_backtracks, size_t{192});
       lds_opts.max_stage_evaluations = std::min(options.max_stage_evaluations, size_t{768});
