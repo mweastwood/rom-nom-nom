@@ -12515,10 +12515,13 @@ TEST_F(InvertReloadTest, FoldSpilledMemToMemOutputReloadPositiveAndNegative) {
   // bare store `(set (mem dst) r_rel)` with empty `REG_NOTES`. When `r_rel` is
   // dead after the store, `FoldSpilledMemToMemOutputReloadsAcrossCfg` folds
   // the pair back to `(set (mem dst) (subreg:SI (reg:DI p_sp) w))`. When
-  // `r_rel` is still read after the store, it MUST NOT fold.
+  // `r_rel` is still read after the store, OR when the load RHS is a non-`REG`
+  // expression (`label_ref`) whose `int_val` happens to match a reconstructed
+  // spill pseudo, it MUST NOT fold.
   const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
 
-  auto run_case = [&](bool r_rel_live_after_store) {
+  enum class Mode { kPositive, kLiveAfterStore, kNonRegLabelRefRhs };
+  auto run_case = [&](Mode mode) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
     cfg.sideband.frame_pointer_needed = false;
@@ -12534,15 +12537,22 @@ TEST_F(InvertReloadTest, FoldSpilledMemToMemOutputReloadPositiveAndNegative) {
     b0.id = 0;
     b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
     b0.AddPatternOnly("(set (reg:SI 73) (reg:SI 5 a1))");
-    // Spill slot `[sp+0..7]` holds a spilled `DImode` pseudo.
+    // Spill slot `[sp+0..7]` holds a spilled `DImode` pseudo (reconstructed as `r74`).
     b0.AddPatternOnly("(set (reg:DI 6 a2) (mem:DI (reg:SI 72)))");
     b0.AddPatternOnly("(set (mem:DI (reg:SI 29 sp)) (reg:DI 6 a2))");
-    // Mem-to-mem output reload of low/high `SImode` subreg from `[sp+4]`.
-    b0.AddPatternOnly(
-        "(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4)))) "
-        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
-    b0.AddPatternOnly("(set (mem:SI (reg:SI 73)) (reg:SI 6 a2))");
-    if (r_rel_live_after_store) {
+    if (mode == Mode::kNonRegLabelRefRhs) {
+      // Non-`REG` RHS `(label_ref:SI 74)` whose `int_val` equals reconstructed
+      // spill pseudo `74`: `SpilledExprBaseRegNo` MUST return `-1` and NOT fold.
+      b0.AddPatternOnly("(set (reg:SI 6 a2) (label_ref:SI 74))");
+      b0.AddPatternOnly("(set (mem:SI (reg:SI 73)) (reg:SI 6 a2))");
+    } else {
+      // Mem-to-mem output reload of low/high `SImode` subreg from `[sp+4]`.
+      b0.AddPatternOnly(
+          "(set (reg:SI 6 a2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4)))) "
+          "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+      b0.AddPatternOnly("(set (mem:SI (reg:SI 73)) (reg:SI 6 a2))");
+    }
+    if (mode == Mode::kLiveAfterStore) {
       b0.AddPatternOnly(
           "(set (reg/i:SI 2 v0) (reg:SI 6 a2)) (expr_list:REG_DEAD (reg:SI 6 a2) (nil))");
     } else {
@@ -12565,29 +12575,47 @@ TEST_F(InvertReloadTest, FoldSpilledMemToMemOutputReloadPositiveAndNegative) {
     }
     return false;
   };
+  auto has_folded_label_ref_mem_store = [](const RtlControlFlowGraph& g) {
+    for (const std::string& insn : g.rpo_blocks[0].instructions) {
+      const auto pn = ParsePatternAndNotes(insn);
+      if (pn.ok() && pn->pattern.IsSet() && pn->pattern.SetDest().op == RtlOp::kMem &&
+          pn->pattern.SetSrc().op == RtlOp::kLabelRef) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   // Positive: reload reg `$a2` is dead after the store, so the pair folds into
   // `(set (mem:SI (reg:SI 73)) (subreg:SI (reg:DI p_sp) 1))`.
-  const auto pos = run_case(/*r_rel_live_after_store=*/false);
+  const auto pos = run_case(Mode::kPositive);
   ASSERT_TRUE(pos.ok()) << pos.status();
   EXPECT_TRUE(has_folded_mem_subreg_store(*pos)) << pos->FormatSummary();
 
-  // Negative: `$a2` is still read after the store, so the pair MUST NOT fold.
-  const auto neg = run_case(/*r_rel_live_after_store=*/true);
+  // Negative 1: `$a2` is still read after the store, so the pair MUST NOT fold.
+  const auto neg = run_case(Mode::kLiveAfterStore);
   ASSERT_TRUE(neg.ok()) << neg.status();
   EXPECT_FALSE(has_folded_mem_subreg_store(*neg)) << neg->FormatSummary();
+
+  // Negative 2: non-`REG` RHS `(label_ref:SI 74)` whose `int_val` matches the
+  // reconstructed spill pseudo `74` MUST NOT fold into a direct `MEM` store.
+  const auto neg_label = run_case(Mode::kNonRegLabelRefRhs);
+  ASSERT_TRUE(neg_label.ok()) << neg_label.status();
+  EXPECT_FALSE(has_folded_label_ref_mem_store(*neg_label)) << neg_label->FormatSummary();
 }
 
 TEST_F(InvertReloadTest, FoldSpilledRegEquivMutableMemReusePositiveAndNegative) {
-  // Mirrors `reload1.c:550-585, 1917-1929` and `local-alloc.c:990-1000`:
-  // when a spilled pseudo has a mutable `REG_EQUIV (MEM)` (not `/u`), a first
-  // consumer lacking `REG_DEAD (mem ...)` proves the pseudo stayed live across
-  // calls and unrelated stores, so a subsequent reload of the same `MEM` in the
-  // same block reuses the same reconstructed pseudo. An intervening direct
-  // store to that `MEM` invalidates reuse via `InvalidateReusableEquivMemsOnInsn`.
+  // Mirrors `local-alloc.c:540-585`, `sched.c:614-840`, and
+  // `reload1.c:550-585, 1917-1929`: when a spilled pseudo has a mutable
+  // `REG_EQUIV (MEM)` (not `/u`), a first consumer lacking `REG_DEAD (mem ...)`
+  // reuses the same reconstructed pseudo across provably non-aliasing stores
+  // (e.g. a distinct symbol `g_other`), but `InvalidateReusableEquivMemsOnInsn`
+  // invalidates reuse on BOTH an aliasing indirect/overlapping store (or
+  // `(clobber (mem:BLK ...))`) AND a non-const `CALL_INSN`.
   const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
 
-  auto run_case = [&](bool store_to_same_mem_between) {
+  enum class BetweenOp { kNonAliasingStore, kAliasingIndirectStore, kNonConstCall };
+  auto run_case = [&](BetweenOp between) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kGreg;
     cfg.sideband.frame_pointer_needed = false;
@@ -12608,12 +12636,18 @@ TEST_F(InvertReloadTest, FoldSpilledRegEquivMutableMemReusePositiveAndNegative) 
     // First load of mutable `REG_EQUIV (MEM)`: consumer has NO `REG_DEAD (mem)`.
     b0.AddPatternOnly("(set (reg:SI 6 a2) (mem:SI (symbol_ref:SI (\"g_mut\"))))");
     b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (reg:SI 6 a2)))");
-    if (store_to_same_mem_between) {
-      b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_mut\"))) (reg:SI 73))");
-    } else {
-      b0.AddPatternOnly(
-          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"helper\"))) "
-          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    switch (between) {
+      case BetweenOp::kNonAliasingStore:
+        b0.AddPatternOnly("(set (mem:SI (symbol_ref:SI (\"g_other\"))) (reg:SI 73))");
+        break;
+      case BetweenOp::kAliasingIndirectStore:
+        b0.AddPatternOnly("(set (mem:SI (reg:SI 72)) (reg:SI 73))");
+        break;
+      case BetweenOp::kNonConstCall:
+        b0.AddPatternOnly(
+            "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"helper\"))) "
+            "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+        break;
     }
     // Second load of the same mutable `MEM`: consumer has `REG_DEAD (mem)`.
     b0.AddPatternOnly("(set (reg:SI 6 a2) (mem:SI (symbol_ref:SI (\"g_mut\"))))");
@@ -12646,29 +12680,35 @@ TEST_F(InvertReloadTest, FoldSpilledRegEquivMutableMemReusePositiveAndNegative) 
     return count;
   };
 
-  // Positive: across a `CALL_INSN` (no direct store to `g_mut`), both loads
-  // reuse a single reconstructed `REG_EQUIV (mem:SI (symbol_ref:SI ("g_mut")))`
-  // pseudo (exactly 1 `REG_EQUIV` def emitted).
-  const auto pos = run_case(/*store_to_same_mem_between=*/false);
+  // Positive: across a provably non-aliasing store to distinct symbol `g_other`,
+  // both loads reuse a single reconstructed `REG_EQUIV (MEM)` pseudo (1 def).
+  const auto pos = run_case(BetweenOp::kNonAliasingStore);
   ASSERT_TRUE(pos.ok()) << pos.status();
   EXPECT_EQ(count_g_mut_equiv_defs(*pos), 1) << pos->FormatSummary();
 
-  // Negative: an intervening direct store to `g_mut` invalidates reuse, so the
-  // second load MUST NOT reuse the first pseudo (produces 2 distinct defs).
-  const auto neg = run_case(/*store_to_same_mem_between=*/true);
-  ASSERT_TRUE(neg.ok()) << neg.status();
-  EXPECT_EQ(count_g_mut_equiv_defs(*neg), 2) << neg->FormatSummary();
+  // Negative 1: an intervening indirect pointer store may alias `g_mut`
+  // (`TrueDependence == true`), invalidating reuse (2 distinct defs).
+  const auto neg_alias = run_case(BetweenOp::kAliasingIndirectStore);
+  ASSERT_TRUE(neg_alias.ok()) << neg_alias.status();
+  EXPECT_EQ(count_g_mut_equiv_defs(*neg_alias), 2) << neg_alias->FormatSummary();
+
+  // Negative 2: an intervening non-const `CALL_INSN` invalidates mutable `MEM`
+  // reuse (`local-alloc.c:583-585`), producing 2 distinct defs.
+  const auto neg_call = run_case(BetweenOp::kNonConstCall);
+  ASSERT_TRUE(neg_call.ok()) << neg_call.status();
+  EXPECT_EQ(count_g_mut_equiv_defs(*neg_call), 2) << neg_call->FormatSummary();
 }
 
 TEST_F(InvertReloadTest,
        CleanupReversedReloadRegsOrphanBlockReclaimsTrailingPhantomPositiveAndNegative) {
   // Mirrors `reload1.c:6929-6974` (`delete_output_reload`) + `reload1.c:2331-2419`:
-  // when `CleanupReversedReloadRegsExplicitUses` reclaims an orphan
-  // `delete_output_reload` pseudo on a proven spill register (with `REG_DEAD`
-  // referencing the orphan pseudo on its consumer), the follow-up
-  // `ReclaimDeleteOutputReloadTrailingPhantoms` pass must drop the trailing
-  // unaccessed spill slot created by the deleted store. Without an orphan
-  // `delete_output_reload` reclaim, the trailing slot stays intact.
+  // when `CleanupReversedReloadRegsExplicitUses` reclaims a non-`REG_EQUIV`
+  // orphan `delete_output_reload` pseudo `r74` on a proven spill register in
+  // block B1 (with `REG_DEAD (reg:SI 74)` on its consumer), adding B1 to
+  // `delete_output_blocks` and running the follow-up
+  // `ReclaimDeleteOutputReloadTrailingPhantoms` pass genuinely reclaims the
+  // trailing unaccessed phantom slot (`count_unalloc_pseudos == 1`). Without
+  // the orphan reclaim, the trailing phantom stays intact (`>= 2`).
   const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
 
   auto run_case = [&](bool include_orphan_delete_output_reload) {
@@ -12676,10 +12716,11 @@ TEST_F(InvertReloadTest,
     cfg.pass = RtlPassKind::kGreg;
     cfg.sideband.frame_pointer_needed = false;
     // One accessed big-endian `SImode` slot `[sp+4]` (bucket `[0..7]`) plus
-    // one unaccessed trailing slot `[8..15]` (`frame_size_bytes = 16`).
+    // one unaccessed trailing phantom slot `[8..15]` (`frame_size_bytes = 16`).
     cfg.sideband.frame_size_bytes = 16;
     cfg.sideband.outgoing_args_size = 0;
     cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {16, 29, 31};
     cfg.sideband.reg_renumber = {{72, 16}, {73, 17}};
     if (include_orphan_delete_output_reload) {
       cfg.sideband.reg_renumber[74] = 22;
@@ -12688,29 +12729,37 @@ TEST_F(InvertReloadTest,
 
     RtlBasicBlock b0;
     b0.id = 0;
+    b0.successors = {1};
     b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
     // Prove `$22 s6` is a spill reg via big-endian `SImode` slot `[sp+4]`.
     b0.AddPatternOnly("(set (reg:SI 22 s6) (plus:SI (reg:SI 72) (const_int 3)))");
     b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))) (reg:SI 22 s6))");
+    b0.AddPatternOnly("(set (reg:SI 22 s6) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))))");
+    b0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 72) (reg:SI 22 s6)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.has_label = true;
     if (include_orphan_delete_output_reload) {
-      // Orphan `delete_output_reload` pattern on proven spill reg `$22 s6` with
-      // `REG_DEAD (reg:SI 74)` on the consumer.
-      b0.AddPatternOnly(
-          "(set (reg:SI 22 s6) (mem:SI (symbol_ref:SI (\"g_val\")))) "
-          "(expr_list:REG_EQUIV (mem:SI (symbol_ref:SI (\"g_val\"))) (nil))");
-      b0.AddPatternOnly(
+      // Non-`REG_EQUIV` `delete_output_reload` orphan `r74` on proven spill reg
+      // `$22 s6` (carrying `REG_EQUAL` so `FoldSpilledRegEquivReloads` skips it
+      // and `CleanupReversedReloadRegsExplicitUses` reclaims `r74` in B1).
+      b1.AddPatternOnly(
+          "(set (reg:SI 22 s6) (plus:SI (reg:SI 72) (const_int 7))) "
+          "(expr_list:REG_EQUAL (plus:SI (reg:SI 72) (const_int 7)) (nil))");
+      b1.AddPatternOnly(
           "(set (reg:SI 73) (plus:SI (reg:SI 72) (reg:SI 22 s6))) "
           "(expr_list:REG_DEAD (reg:SI 74) (nil))");
     } else {
-      b0.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 5)))");
+      b1.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 5)))");
     }
-    b0.AddPatternOnly("(set (reg:SI 22 s6) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))))");
-    b0.AddPatternOnly(
-        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 22 s6))) "
-        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
-    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
-    b0.SyncRtlInsnsFromInstructions();
-    cfg.rpo_blocks.push_back(std::move(b0));
+    b1.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73)) (expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
     return InvertReload(cfg, o2_prof);
   };
 
@@ -12724,20 +12773,18 @@ TEST_F(InvertReloadTest,
     return count;
   };
 
-  // Positive: reclaiming orphan `r74` in B0 triggers follow-up trailing phantom
-  // reclamation, reducing unallocated slots compared to the negative control.
+  // Positive: reclaiming non-`REG_EQUIV` orphan `r74` in B1 genuinely reclaims
+  // the trailing phantom slot, leaving only the 1 accessed spill slot unallocated.
   const auto pos = run_case(/*include_orphan_delete_output_reload=*/true);
   ASSERT_TRUE(pos.ok()) << pos.status();
   const auto neg = run_case(/*include_orphan_delete_output_reload=*/false);
   ASSERT_TRUE(neg.ok()) << neg.status();
-  // Negative control retains the trailing unaccessed slot as a phantom pseudo;
-  // positive reclaims it (accounting for `r74` itself being reclaimed).
-  EXPECT_LT(pos->sideband.frame_size_bytes, 16) << pos->FormatSummary();
+  EXPECT_EQ(count_unalloc_pseudos(*pos), 1) << pos->FormatSummary();
   EXPECT_GE(count_unalloc_pseudos(*neg), 2) << neg->FormatSummary();
 }
 
 TEST_F(InvertReloadTest, FoldEntryEquivMemOutputAndDirectReloadsPositiveAndNegative) {
-  // Mirrors `function.c:3608-3645` (`assign_parms`) + `reload1.c:5641-5920`:
+  // Mirrors `function.c:3803-3835` (`assign_parms`) + `reload1.c:5641-5920`:
   // an incoming-arg pseudo `p_arg` (`REG_EQUIV (mem:SI (plus argp off))`)
   // reconstructed in B0 can be redefined via an output reload `(set r_rel expr)`
   // + `(set (mem arg_slot) r_rel)` and read via a direct move
@@ -12871,14 +12918,15 @@ TEST_F(InvertReloadTest, UnallocateOrphanRegEquivFallbackSlotPositiveAndNegative
 
     RtlBasicBlock b0;
     b0.id = 0;
-    // Initialize every non-spill GPR occupant. In the positive case, `$17` has
-    // only 2 refs (`(2, 17) < (4, 6)` -> strictly cheaper peer!); in the
-    // negative case, every non-spill GPR gets >= 6 refs so `(4, 6)` is cheapest.
+    // Initialize every non-spill GPR occupant. In the positive case, `$3` (`v1`)
+    // has only 2 refs (`(2, 3) < (4, 6)` and still `(2, 3) < (2, 6)` after
+    // decrementing `hr_total_refs[6]` when `r96` is erased!); in the negative
+    // case, every non-spill GPR gets >= 6 refs so `(4, 6)` is strictly cheapest.
     for (size_t idx = 0; idx < non_spill_hrs.size(); ++idx) {
       const int p = 72 + static_cast<int>(idx);
       const int hr = non_spill_hrs[idx];
       b0.AddPatternOnly(absl::StrFormat("(set (reg:SI %d) (const_int %d))", p, hr));
-      if (!include_cheaper_non_spill_peer || hr != 17) {
+      if (!include_cheaper_non_spill_peer || hr != 3) {
         b0.AddPatternOnly(
             absl::StrFormat("(set (reg:SI %d) (plus:SI (reg:SI %d) (const_int 1)))", p, p));
         b0.AddPatternOnly(
@@ -12918,20 +12966,47 @@ TEST_F(InvertReloadTest, UnallocateOrphanRegEquivFallbackSlotPositiveAndNegative
     return InvertReload(cfg, o2_prof);
   };
 
-  // Positive: `$17` has strictly smaller `(uses, regno)` rank `(2, 17) < (4, 6)`,
-  // so both reclaimed `REG_EQUIV` orphans `r96` and `r97` are unallocated (and
-  // `r96` consumes the Pass-2 phantom slot).
+  auto count_phantom_pseudos = [](const RtlControlFlowGraph& g) {
+    absl::btree_set<int> mentioned;
+    for (const RtlBasicBlock& blk : g.rpo_blocks) {
+      for (const std::string& insn : blk.instructions) {
+        if (auto pn = ParsePatternAndNotes(insn); pn.ok()) {
+          pn->pattern.Visit([&](const RtlExpr& n) {
+            if (n.IsPseudoReg()) {
+              mentioned.insert(n.RegNo());
+            }
+          });
+        }
+      }
+    }
+    int count = 0;
+    for (const auto& [p, refs] : g.sideband.reg_n_refs) {
+      if (p >= kMipsFirstPseudoRegister && refs > 0 && !g.sideband.reg_renumber.contains(p) &&
+          !mentioned.contains(p)) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  // Positive: `$3` has strictly smaller `(uses, regno)` rank `(2, 3) < (4, 6)`
+  // and `< (2, 6)` even after decrementing `hr_total_refs[6]`, so both
+  // reclaimed `REG_EQUIV` orphans `r96` and `r97` are unallocated AND `r96`
+  // explicitly consumes the Pass-2 phantom slot (`0` phantom pseudos left).
   const auto pos = run_case(/*include_cheaper_non_spill_peer=*/true);
   ASSERT_TRUE(pos.ok()) << pos.status();
   EXPECT_FALSE(pos->sideband.reg_renumber.contains(96)) << pos->FormatSummary();
   EXPECT_FALSE(pos->sideband.reg_renumber.contains(97)) << pos->FormatSummary();
+  EXPECT_EQ(count_phantom_pseudos(*pos), 0) << pos->FormatSummary();
 
   // Negative: every non-spill GPR has strictly more refs than `$a2` (`6`), so
-  // `order_regs_for_reload` is NOT contradicted and `r96`/`r97` stay allocated.
+  // `order_regs_for_reload` is NOT contradicted, `r96`/`r97` stay allocated,
+  // and the Pass-2 phantom slot remains unconsumed (`1` phantom pseudo left).
   const auto neg = run_case(/*include_cheaper_non_spill_peer=*/false);
   ASSERT_TRUE(neg.ok()) << neg.status();
   EXPECT_TRUE(neg->sideband.reg_renumber.contains(96)) << neg->FormatSummary();
   EXPECT_TRUE(neg->sideband.reg_renumber.contains(97)) << neg->FormatSummary();
+  EXPECT_EQ(count_phantom_pseudos(*neg), 1) << neg->FormatSummary();
 }
 
 TEST_F(InvertReloadTest,
@@ -13026,26 +13101,54 @@ TEST_F(InvertReloadTest,
     return InvertReload(cfg, o2_prof);
   };
 
+  auto find_const_equiv_pseudo = [](const RtlControlFlowGraph& g, int64_t val) -> int {
+    for (const RtlBasicBlock& blk : g.rpo_blocks) {
+      for (const std::string& insn : blk.instructions) {
+        if (auto pn = ParsePatternAndNotes(insn);
+            pn.ok() && pn->pattern.IsSet() && pn->pattern.SetDest().IsPseudoReg()) {
+          for (const RtlRegNote& note : pn->reg_notes) {
+            if (note.kind == RtlMachineMode::kRegEquiv && note.datum.op == RtlOp::kConstInt &&
+                note.datum.int_val == val) {
+              return pn->pattern.SetDest().RegNo();
+            }
+          }
+        }
+      }
+    }
+    return -1;
+  };
+
   // Positive: with 2 proven GPR spill regs whose only 2-reload insn uses both
   // stack slots, attaching either stack slot would drop max reload need below
-  // 2 — so `RestoreTailSpilledHardRegOccupantsForBank` rejects tail attachment
-  // and attaches `r96` and `r97` (`REG_EQUIV (const_int)`) to `s6`/`s7` instead.
+  // 2 — so `RestoreTailSpilledHardRegOccupantsForBank` declines tail attachment
+  // and `RestoreSpilledRegEquivSpillRegOccupants` attaches the `const_int`
+  // `REG_EQUIV` pseudos (`70001`, `70002`) onto `s6`/`s7` instead.
   const auto pos = run_case(/*need_two_simultaneous_gpr_reloads=*/true);
   ASSERT_TRUE(pos.ok()) << pos.status();
-  EXPECT_TRUE(pos->sideband.reg_renumber.contains(96) &&
-              (pos->sideband.reg_renumber.at(96) == 22 || pos->sideband.reg_renumber.at(96) == 23))
+  const int p1_pos = find_const_equiv_pseudo(*pos, 70001);
+  const int p2_pos = find_const_equiv_pseudo(*pos, 70002);
+  ASSERT_GE(p1_pos, kMipsFirstPseudoRegister) << pos->FormatSummary();
+  ASSERT_GE(p2_pos, kMipsFirstPseudoRegister) << pos->FormatSummary();
+  EXPECT_TRUE(
+      pos->sideband.reg_renumber.contains(p1_pos) &&
+      (pos->sideband.reg_renumber.at(p1_pos) == 22 || pos->sideband.reg_renumber.at(p1_pos) == 23))
       << pos->FormatSummary();
-  EXPECT_TRUE(pos->sideband.reg_renumber.contains(97) &&
-              (pos->sideband.reg_renumber.at(97) == 22 || pos->sideband.reg_renumber.at(97) == 23))
+  EXPECT_TRUE(
+      pos->sideband.reg_renumber.contains(p2_pos) &&
+      (pos->sideband.reg_renumber.at(p2_pos) == 22 || pos->sideband.reg_renumber.at(p2_pos) == 23))
       << pos->FormatSummary();
 
   // Negative: with 1 proven GPR spill reg (`s6`) and 2 independent 1-reload
   // stack slots, attaching the tail stack slot preserves `max_needs >= 1`, so
-  // `r96`/`r97` are NOT needed as fallback occupants.
+  // `70001`/`70002` are NOT attached as fallback occupants.
   const auto neg = run_case(/*need_two_simultaneous_gpr_reloads=*/false);
   ASSERT_TRUE(neg.ok()) << neg.status();
-  EXPECT_FALSE(neg->sideband.reg_renumber.contains(96)) << neg->FormatSummary();
-  EXPECT_FALSE(neg->sideband.reg_renumber.contains(97)) << neg->FormatSummary();
+  const int p1_neg = find_const_equiv_pseudo(*neg, 70001);
+  const int p2_neg = find_const_equiv_pseudo(*neg, 70002);
+  ASSERT_GE(p1_neg, kMipsFirstPseudoRegister) << neg->FormatSummary();
+  ASSERT_GE(p2_neg, kMipsFirstPseudoRegister) << neg->FormatSummary();
+  EXPECT_FALSE(neg->sideband.reg_renumber.contains(p1_neg)) << neg->FormatSummary();
+  EXPECT_FALSE(neg->sideband.reg_renumber.contains(p2_neg)) << neg->FormatSummary();
 }
 
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertReloadCorpusTest,

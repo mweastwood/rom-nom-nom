@@ -1388,6 +1388,31 @@ TEST(MipsRegAllocCommonTest, TryReconstructAlteredGprSubregAcrossCfgBlocksPositi
                      /*block_idx=*/1)
                      .has_value());
   }
+
+  // Negative 3 (`outer_nw == gpr_nw` full-width write guard): `SImode` pseudo
+  // `r72` (`$16 s0`, `outer_nw == 1`) defined in B0 is live entering B1 at
+  // `-O0`, but a full-width `(set (reg:SF 16 s0) ...)` (`gpr_nw == 1 ==
+  // outer_nw`) in B1 with no subsequent use of `r72` and no `REG_UNUSED` note
+  // MUST NOT be attributed to `r72` solely from `live_from_before`.
+  {
+    const std::vector<RtlBasicBlock> rpo = make_two_block_cfg();
+    const std::vector<std::vector<RtlPatternAndNotes>> blocks = {
+        {
+            MustParsePatternAndNotes("(set (reg:SI 72) (const_int 11))"),
+        },
+        {
+            MustParsePatternAndNotes("(set (reg:SF 16 s0) (reg:SF 44 $f12))"),
+            MustParsePatternAndNotes("(set (mem:SF (symbol_ref:SI (\"sink\"))) (reg:SF 16 s0))"),
+        },
+    };
+    const absl::flat_hash_map<int, int> reg_renumber = {{72, 16}};
+    EXPECT_FALSE(TryReconstructAlteredGprSubregInBlock(
+                     blocks[1], /*site_idx=*/0, /*is_write=*/true, reg_renumber,
+                     blocks[1][0].pattern.SetDest(), /*opt_level=*/0, /*gp64=*/false,
+                     /*fp64=*/false, /*frame_pointer_needed=*/false, &blocks, &rpo,
+                     /*block_idx=*/1)
+                     .has_value());
+  }
 }
 
 }  // namespace
