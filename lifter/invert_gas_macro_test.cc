@@ -362,6 +362,9 @@ TEST(InvertGasMacroTest, CollapseGasMacrosAndFlattenLinesStreamTests) {
          .line = "jr $31",
          .word = 0x03e00008u,
          .unswapped_from_branch = true},
+        // Active `.set reorder` hazard instruction before the next pair (so
+        // `prev_insn_unreordered` is cleared before `[addiu, jr]`):
+        {.kind = AsmItemKind::kReorderInsn, .line = "mfc1 $5,$f0", .word = 0x44050000u},
         // Un-swapped `[delay_item, branch_item]` preceded by active hazard ->
         // kept as reorder lines `[delay_line, branch_line]`:
         {.kind = AsmItemKind::kReorderInsn,
@@ -376,9 +379,9 @@ TEST(InvertGasMacroTest, CollapseGasMacrosAndFlattenLinesStreamTests) {
     };
     const std::vector<std::string> lines = CollapseGasMacrosAndFlattenLines(branch_items);
     const std::vector<std::string> expected = {
-        ".set\tnoreorder", "jal __callee_0",  "$L2:",   "addiu $4,$0,1",
-        ".set\treorder",   ".set\tnoreorder", "jr $31", "addiu $2,$4,5",
-        ".set\treorder",   "addiu $2,$4,9",   "jr $31",
+        ".set\tnoreorder", "jal __callee_0",  "$L2:",          "addiu $4,$0,1",
+        ".set\treorder",   ".set\tnoreorder", "jr $31",        "addiu $2,$4,5",
+        ".set\treorder",   "mfc1 $5,$f0",     "addiu $2,$4,9", "jr $31",
     };
     EXPECT_EQ(lines, expected);
   }
@@ -1192,6 +1195,86 @@ TEST(InvertGasMacroTest,
     };
     const auto alu_lines = flatten_words(alu_words, mips2_o2, {{3, "$L2"}});
     EXPECT_TRUE(has_line(alu_lines, ".set\tnoreorder")) << testing::PrintToString(alu_lines);
+  }
+
+  // Regression (C4, `gas/config/tc-mips.c:1562, 1735-1736, 6813-6821`):
+  // Consecutive `[beq $5,$0,$L1; addiu $2,$4,1]` + `[beq $7,$0,$L2; lw $8,0($6)]`
+  // must keep BOTH pairs unwrapped in `.set reorder` so GAS does not see
+  // `prev_prev_insn_unreordered == 1` after `.set reorder` and fail to swap
+  // `[lw, beq]`.
+  {
+    const std::vector<uint32_t> chained_words = {
+        0x10a00004u,  // 0: beq $5, $0, +4 (word 5: $L1)
+        0x24820001u,  // 1: addiu $2, $4, 1 (delay slot)
+        0x10e00004u,  // 2: beq $7, $0, +4 (word 7: $L2)
+        0x8cc80000u,  // 3: lw $8, 0($6)    (delay slot)
+        0x00481021u,  // 4: addu $2, $2, $8
+        0x03e00008u,  // 5: jr $ra ($L1)
+        0x00000000u,  // 6: nop
+        0x25020002u,  // 7: addiu $2, $8, 2 ($L2)
+        0x03e00008u,  // 8: jr $ra
+        0x00000000u,  // 9: nop
+    };
+    const auto chained_lines = flatten_words(chained_words, mips2_o2, {{5, "$L1"}, {7, "$L2"}});
+    ASSERT_GE(chained_lines.size(), 4u) << testing::PrintToString(chained_lines);
+    EXPECT_EQ((std::vector<std::string>(chained_lines.begin(), chained_lines.begin() + 4)),
+              (std::vector<std::string>{
+                  "addiu $2,$4,1",
+                  "beq $5,$0,$L2",
+                  "lw $8,0($6)",
+                  "beq $7,$0,$L3",
+              }))
+        << testing::PrintToString(chained_lines);
+
+    Stage0FunctionInput input;
+    input.profile = mips2_o2;
+    input.base_vram = 0x80020000u;
+    input.machine_words = chained_words;
+    hooks.ApplyCompilationProfile(mips2_o2);
+    const RightInverseResult res = verifier.VerifyFinalAndGasStageRightInverse(input);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // Converse (C4): when `[beq $7,$0,$L2; lw $8,0($6)]` immediately follows a
+  // `kNoreorderBranchSeq` (`bltzl $5,$L1; addiu $2,$4,1`) that ends with
+  // `.set\treorder`, `[lw, beq]` CANNOT swap in GAS if left bare -> it MUST
+  // wrap in `.set noreorder ... .set reorder` to preserve exact Stage 0
+  // right-inverse `f_0(g_0(x)) = x`.
+  {
+    const std::vector<uint32_t> after_noreorder_words = {
+        0x04a20004u,  // 0: bltzl $5, +4 (word 5: $L1; kNoreorderBranchSeq)
+        0x24820001u,  // 1: addiu $2, $4, 1 (delay slot)
+        0x10e00004u,  // 2: beq $7, $0, +4 (word 7: $L2)
+        0x8cc80000u,  // 3: lw $8, 0($6)    (delay slot)
+        0x00481021u,  // 4: addu $2, $2, $8
+        0x03e00008u,  // 5: jr $ra ($L1)
+        0x00000000u,  // 6: nop
+        0x25020002u,  // 7: addiu $2, $8, 2 ($L2)
+        0x03e00008u,  // 8: jr $ra
+        0x00000000u,  // 9: nop
+    };
+    const auto lines = flatten_words(after_noreorder_words, mips2_o2, {{5, "$L1"}, {7, "$L2"}});
+    ASSERT_GE(lines.size(), 8u) << testing::PrintToString(lines);
+    EXPECT_EQ((std::vector<std::string>(lines.begin(), lines.begin() + 8)),
+              (std::vector<std::string>{
+                  ".set\tnoreorder",
+                  "bltzl $5,$L2",
+                  "addiu $2,$4,1",
+                  ".set\treorder",
+                  ".set\tnoreorder",
+                  "beq $7,$0,$L3",
+                  "lw $8,0($6)",
+                  ".set\treorder",
+              }))
+        << testing::PrintToString(lines);
+
+    Stage0FunctionInput input;
+    input.profile = mips2_o2;
+    input.base_vram = 0x80020000u;
+    input.machine_words = after_noreorder_words;
+    hooks.ApplyCompilationProfile(mips2_o2);
+    const RightInverseResult res = verifier.VerifyFinalAndGasStageRightInverse(input);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
   }
 }
 

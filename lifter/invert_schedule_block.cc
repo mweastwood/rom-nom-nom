@@ -3686,20 +3686,20 @@ void UnscheduleSched1WithModel(RtlControlFlowGraph* cfg, const CompilationProfil
                           .update_reg_notes = false,
                           .preserve_phantom_pseudos = false,
                           .model_dead_insn_elimination = true});
-  // Mirror `RunScheduleInsns` (`InitializeSched1FlowSideband`,
-  // `flow.c:1478-1518, 1705-1796` `insn_dead_p`): only registers active in GCC
-  // `flow` (`reg_live_length > 0`) keep non-zero `reg_n_sets`, preventing dead
-  // pseudos from triggering `birthing_insn_p` (`sched.c:2492`).
+  // Mirror `RunScheduleInsns` (`flow.c:1478-1518, 1705-1796, 2040-2065` +
+  // `RestoreExistingFlowState` at `gcc_harness/function_hooks.cc:3260-3307`):
+  // `ReconstructRtlLiveness` with `model_dead_insn_elimination = true` already
+  // skips dead insns (`rtl_liveness.cc:1013-1015`) while preserving non-dead
+  // hard-register `reg_n_sets` (`sched.c:2490`). Keep the `active_in_gcc_flow`
+  // (`reg_live_length > 0`) guard strictly on the `cfg->sideband.reg_n_sets`
+  // overlay loop so dead pseudos cannot trigger `birthing_insn_p`
+  // (`sched.c:2490-2492`).
+  facts.reg_n_sets.clear();
+  facts.reg_n_sets.insert(live_cfg.sideband.reg_n_sets.begin(), live_cfg.sideband.reg_n_sets.end());
   auto active_in_gcc_flow = [&](int r) -> bool {
     const auto it = live_cfg.sideband.reg_live_length.find(r);
     return it != live_cfg.sideband.reg_live_length.end() && it->second > 0;
   };
-  facts.reg_n_sets.clear();
-  for (const auto& [r, sets] : live_cfg.sideband.reg_n_sets) {
-    if (active_in_gcc_flow(r)) {
-      facts.reg_n_sets[r] = sets;
-    }
-  }
   for (const auto& [r, sets] : cfg->sideband.reg_n_sets) {
     if (sets > 0 && active_in_gcc_flow(r)) {
       facts.reg_n_sets[r] = sets;

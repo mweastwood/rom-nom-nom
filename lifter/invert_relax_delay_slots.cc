@@ -2858,25 +2858,8 @@ FallthroughBridgeKind DetectFallthroughBridgeKind(const RtlControlFlowGraph& out
   if ((!ft_blk.has_label || ft_only_from_b) && !BlockHasActiveNonNoteInsn(ft_blk)) {
     return FallthroughBridgeKind::kNoteOnly;
   }
-  if (!ft_blk.has_label && ft_only_from_b) {
-    bool saw_use_or_clobber = false;
-    bool only_use_clobber_note = true;
-    for (const std::string& fs : ft_blk.instructions) {
-      auto fp = ParsePatternAndNotes(fs);
-      if (!fp.ok()) {
-        only_use_clobber_note = false;
-        break;
-      }
-      if (fp->pattern.op == RtlOp::kUse || fp->pattern.op == RtlOp::kClobber) {
-        saw_use_or_clobber = true;
-      } else if (fp->pattern.op != RtlOp::kNote) {
-        only_use_clobber_note = false;
-        break;
-      }
-    }
-    if (only_use_clobber_note && saw_use_or_clobber) {
-      return FallthroughBridgeKind::kUseOnly;
-    }
+  if (!ft_blk.has_label && ft_only_from_b && BlockHasOnlyUseOrClobberInsns(ft_blk)) {
+    return FallthroughBridgeKind::kUseOnly;
   }
   return FallthroughBridgeKind::kNone;
 }

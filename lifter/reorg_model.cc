@@ -783,10 +783,16 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
       }
       return IsSimpleMipsMemAddr(dst.children[0]);
     }
+    // `config/mips/mips.md:3497-3525` (`movdf_internal1` vs `movdf_internal1a`,
+    // `insn-attrtab.c:74-146, 3544-3680`): `DFmode` stores to `R` (`("R", "f")`
+    // alt 2, `("*R", "*d")` alt 11) have `length="1"` ONLY under
+    // `movdf_internal1a` (`TARGET_FLOAT64 && !TARGET_64BIT`); under
+    // `movdf_internal1` (`!(TARGET_FLOAT64 && !TARGET_64BIT)`, including
+    // `gp64 && fp64`), all `DFmode` store alternatives have `length="2"`.
     const bool mode_ok = dst.mode == RtlMachineMode::kQi || dst.mode == RtlMachineMode::kHi ||
                          dst.mode == RtlMachineMode::kSi || dst.mode == RtlMachineMode::kSf ||
                          (options.gp64 && dst.mode == RtlMachineMode::kDi) ||
-                         (options.fp64 && dst.mode == RtlMachineMode::kDf);
+                         (options.fp64 && !options.gp64 && dst.mode == RtlMachineMode::kDf);
     if (!mode_ok || dst.children.size() != 1) {
       return false;
     }
@@ -824,10 +830,12 @@ bool IsEligibleForMipsDelaySlot(const RtlExpr& pat, const MipsDelaySlotOptions& 
   }
 
   // GPR destination (`0..31`).
+  // `config/mips/mips.md:3497-3538` (`movdf_internal1/1a/2`,
+  // `insn-attrtab.c:53-146, 3544-3680`): no `DFmode` GPR-destination
+  // alternative has `dslot == "no" && length == 1` under any target flags.
   const bool gpr_mode_ok = dst.mode == RtlMachineMode::kQi || dst.mode == RtlMachineMode::kHi ||
                            dst.mode == RtlMachineMode::kSi || dst.mode == RtlMachineMode::kSf ||
-                           (options.gp64 && dst.mode == RtlMachineMode::kDi) ||
-                           (options.gp64 && options.fp64 && dst.mode == RtlMachineMode::kDf);
+                           (options.gp64 && dst.mode == RtlMachineMode::kDi);
   if (!gpr_mode_ok) {
     return false;
   }
@@ -1157,24 +1165,49 @@ MipsDelaySlotOptions MakeMipsDelaySlotOptions(const CompilationProfile& profile,
   const ParsedCompilerFlags flags = ParseProfileFlagsForReorg(profile);
   // `config/mips/mips.c:3160-3183`: GCC 2.7.2 `cc1` defaults `mips_isa` to 1
   // when no explicit `-mips1..4` flag is supplied (unlike GAS's default 3).
-  int mips_isa = 1;
+  // `config/mips/mips.h:683-685` (`CC1_SPEC`, mirroring
+  // `sched_model.cc:1224-1245`): `-mips3`/`-mips4` implicitly enable `-mgp64`
+  // and (unless `-msingle-float` or `-m4650`) `-mfp64`; explicit
+  // `-mgp32`/`-mgp64`/`-mfp32`/`-mfp64` override the ISA defaults.
+  int explicit_isa = 0;
   bool abicalls = false;
-  bool effective_gp64 = gp64;
-  bool effective_fp64 = fp64;
+  bool has_msingle_float = false;
+  bool has_m4650 = false;
   for (const std::string& tok : flags.raw_tokens) {
     if (tok == "-mips1") {
-      mips_isa = 1;
+      explicit_isa = 1;
     } else if (tok == "-mips2") {
-      mips_isa = 2;
+      explicit_isa = 2;
     } else if (tok == "-mips3") {
-      mips_isa = 3;
+      explicit_isa = 3;
     } else if (tok == "-mips4") {
-      mips_isa = 4;
+      explicit_isa = 4;
     } else if (tok == "-mabicalls") {
       abicalls = true;
     } else if (tok == "-mno-abicalls") {
       abicalls = false;
-    } else if (tok == "-mgp64") {
+    } else if (tok == "-msingle-float") {
+      has_msingle_float = true;
+    } else if (tok == "-mdouble-float") {
+      has_msingle_float = false;
+    } else if (tok == "-m4650") {
+      has_m4650 = true;
+    } else if (tok == "-mno-4650") {
+      has_m4650 = false;
+    }
+  }
+  const int mips_isa = (explicit_isa != 0) ? explicit_isa : 1;
+  bool effective_gp64 = gp64;
+  bool effective_fp64 = fp64;
+  if (explicit_isa == 3 || explicit_isa == 4) {
+    effective_gp64 = true;
+    effective_fp64 = !has_msingle_float && !has_m4650;
+  } else if (explicit_isa == 1 || explicit_isa == 2) {
+    effective_gp64 = false;
+    effective_fp64 = false;
+  }
+  for (const std::string& tok : flags.raw_tokens) {
+    if (tok == "-mgp64") {
       effective_gp64 = true;
     } else if (tok == "-mgp32") {
       effective_gp64 = false;

@@ -140,13 +140,16 @@ TEST(ReorgModelTest, MipsDelaySlotEligibilityPositiveAndNegativePatterns) {
   EXPECT_FALSE(
       IsEligibleForMipsDelaySlot(MustParse("(unspec_volatile [(const_int 0)] 0)"), mips1_o32));
 
-  // `DImode` / `DFmode` store eligibility respects `gp64` / `fp64`.
+  // `DImode` / `DFmode` store eligibility respects `gp64` / `fp64`
+  // (`config/mips/mips.md:3037-3072, 3497-3525`, `insn-attrtab.c:74-146`).
+  const MipsDelaySlotOptions mips3_fp64_only{.gp64 = false, .fp64 = true, .mips_isa = 3};
   const RtlExpr di_move = MustParse("(set (reg:DI 2 v0) (reg:DI 4 a0))");
   const RtlExpr df_store = MustParse("(set (mem:DF (reg:SI 4 a0)) (reg:DF 32 $f0))");
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(di_move, mips1_o32));
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(di_move, mips3_64));
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_store, mips1_o32));
-  EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_store, mips3_64));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_store, mips3_64));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_store, mips3_fp64_only));
 }
 
 TEST(ReorgModelTest, MostlyTrueJumpScoreMatchesReorgHeuristics) {
@@ -1862,25 +1865,37 @@ TEST(ReorgModelTest, BackwardSimpleDelayScanModelsVerbatimVolatileOverwrite) {
 }
 
 TEST(ReorgModelTest, IsEligibleForMipsDelaySlotConstDoubleZeroPositiveAndNegative) {
-  // Mirrors `config/mips/mips.h:1534-1536` (`CONST_DOUBLE_OK_FOR_LETTER_P(V, 'G')`
-  // == `CONST0_RTX`) and `config/mips/mips.md:3449-3525` (`movsf_internal1/2`,
-  // `movdf_internal1/1a/2`):
+  // Mirrors `config/mips/mips.h:683-685, 1534-1536` (`CC1_SPEC`,
+  // `CONST_DOUBLE_OK_FOR_LETTER_P(V, 'G')` == `CONST0_RTX`) and
+  // `config/mips/mips.md:3449-3525` (`movsf_internal1/2`,
+  // `movdf_internal1/1a/2`, `insn-attrtab.c:74-146, 3544-3680`):
   // - `CONST0_RTX(SFmode)` to `simple_memory_operand` (`R`) or GPR (`*d`) has
   //   `length="1"` (`sw $0,...` / `move $d,$0`) -> eligible;
-  // - `CONST0_RTX(DFmode)` to `R` has `length="1"` (`sd $0,...`) ONLY under
-  //   `movdf_internal1a` (`fp64 && !gp64`, `-mips2 -mfp64`);
+  // - `DFmode` stores (`CONST0_RTX(DFmode)` or register) to `R` have
+  //   `length="1"` ONLY under `movdf_internal1a` (`fp64 && !gp64`,
+  //   `-mips3 -mgp32 -mfp64`);
   // - Non-zero `const_double`, `-0.0`, FPR dest (`xfer`, `dslot="yes"`),
-  //   symbolic `mem`, `DFmode` under `!fp64` or `gp64 && fp64`, and `DFmode`
-  //   to GPR (`length="2"`) are all ineligible.
+  //   symbolic `mem`, `DFmode` stores under `!fp64` or `gp64 && fp64`
+  //   (`movdf_internal1` has `length="2"`), and `DFmode` to GPR (`length="2"`)
+  //   are all ineligible.
   const CompilationProfile mips2_fp32{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
-  const CompilationProfile mips2_fp64{.optimize_level = 2, .c_flags = {"-O2", "-mips2", "-mfp64"}};
+  const CompilationProfile mips3_fp64_only{.optimize_level = 2,
+                                           .c_flags = {"-O2", "-mips3", "-mgp32", "-mfp64"}};
   const CompilationProfile mips3_gp64_fp64{.optimize_level = 2, .c_flags = {"-O2", "-mips3"}};
+  const CompilationProfile mips3_single_float{.optimize_level = 2,
+                                              .c_flags = {"-O2", "-mips3", "-msingle-float"}};
   const MipsDelaySlotOptions opts_fp32 =
       MakeMipsDelaySlotOptions(mips2_fp32, MipsDelaySlotKind::kBranch);
   const MipsDelaySlotOptions opts_fp64_only =
-      MakeMipsDelaySlotOptions(mips2_fp64, MipsDelaySlotKind::kBranch);
+      MakeMipsDelaySlotOptions(mips3_fp64_only, MipsDelaySlotKind::kBranch);
   const MipsDelaySlotOptions opts_gp64_fp64 =
       MakeMipsDelaySlotOptions(mips3_gp64_fp64, MipsDelaySlotKind::kBranch);
+  const MipsDelaySlotOptions opts_single_float =
+      MakeMipsDelaySlotOptions(mips3_single_float, MipsDelaySlotKind::kBranch);
+  ASSERT_TRUE(!opts_fp32.gp64 && !opts_fp32.fp64);
+  ASSERT_TRUE(opts_fp64_only.fp64 && !opts_fp64_only.gp64);
+  ASSERT_TRUE(opts_gp64_fp64.fp64 && opts_gp64_fp64.gp64);
+  ASSERT_TRUE(opts_single_float.gp64 && !opts_single_float.fp64);
 
   auto parse_pat = [](std::string_view text) -> RtlExpr {
     auto p = ParsePatternAndNotes(text);
@@ -1894,12 +1909,15 @@ TEST(ReorgModelTest, IsEligibleForMipsDelaySlotConstDoubleZeroPositiveAndNegativ
   const RtlExpr sf_zero_to_gpr = parse_pat("(set (reg:SF 8 t0) (const_double:SF (cc0) 0 0))");
   const RtlExpr df_zero_to_mem = parse_pat(
       "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (const_double:DF (cc0) 0 0))");
+  const RtlExpr df_fpr_to_mem =
+      parse_pat("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DF 32 $f0))");
 
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_mem, opts_fp32));
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_mem, opts_fp64_only));
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_mem, opts_gp64_fp64));
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(sf_zero_to_gpr, opts_fp32));
   EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_zero_to_mem, opts_fp64_only));
+  EXPECT_TRUE(IsEligibleForMipsDelaySlot(df_fpr_to_mem, opts_fp64_only));
 
   // Negatives:
   const RtlExpr sf_nonzero_to_mem =
@@ -1910,6 +1928,7 @@ TEST(ReorgModelTest, IsEligibleForMipsDelaySlotConstDoubleZeroPositiveAndNegativ
   const RtlExpr sf_zero_to_sym_mem =
       parse_pat("(set (mem:SF (symbol_ref:SI (\"g_f\"))) (const_double:SF (cc0) 0 0))");
   const RtlExpr df_zero_to_gpr = parse_pat("(set (reg:DF 4 a0) (const_double:DF (cc0) 0 0))");
+  const RtlExpr df_gpr_to_gpr = parse_pat("(set (reg:DF 4 a0) (reg:DF 6 a2))");
 
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(sf_nonzero_to_mem, opts_fp32));
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(sf_negzero_to_mem, opts_fp32));
@@ -1917,7 +1936,10 @@ TEST(ReorgModelTest, IsEligibleForMipsDelaySlotConstDoubleZeroPositiveAndNegativ
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(sf_zero_to_sym_mem, opts_fp32));
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_zero_to_mem, opts_fp32));
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_zero_to_mem, opts_gp64_fp64));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_fpr_to_mem, opts_fp32));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_fpr_to_mem, opts_gp64_fp64));
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_zero_to_gpr, opts_fp64_only));
+  EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_gpr_to_gpr, opts_gp64_fp64));
 }
 
 }  // namespace

@@ -1665,6 +1665,57 @@ std::vector<AsmItem> CollapsePureWordPass2SymbolicMacros(absl::Span<const AsmIte
   return collapsed;
 }
 
+bool IsUnswappedBranchPair(absl::Span<const AsmItem> collapsed, size_t idx) {
+  return idx + 1 < collapsed.size() && collapsed[idx].kind == AsmItemKind::kReorderInsn &&
+         collapsed[idx].unswapped_from_branch &&
+         collapsed[idx + 1].kind == AsmItemKind::kReorderInsn &&
+         collapsed[idx + 1].unswapped_from_branch && !IsBranchOrJumpWord(collapsed[idx].word) &&
+         IsBranchOrJumpWord(collapsed[idx + 1].word);
+}
+
+bool StaysUnwrappedInReorder(absl::Span<const AsmItem> collapsed, size_t idx) {
+  const AsmItem& item = collapsed[idx];
+  const bool part_of_prev_float_si =
+      idx > 0 && collapsed[idx - 1].kind == AsmItemKind::kReorderInsn &&
+      (absl::StartsWith(collapsed[idx - 1].line, "mtc1 ") ||
+       absl::StartsWith(collapsed[idx - 1].line, "l.s ")) &&
+      (absl::StartsWith(item.line, "cvt.s.w ") || absl::StartsWith(item.line, "cvt.d.w "));
+  // `config/mips/mips.md:79-82, 125-138`: MIPS `type="load"` instructions
+  // have `dslot="yes"` and are never placed into a delay slot by GCC
+  // `reorg.c`; on MIPS2+ they only enter a branch/call delay slot via GAS
+  // `.set reorder` (`gas/config/tc-mips.c:1530-1665`). Keep them unswapped
+  // in `.set reorder` instead of re-wrapping them into `.set noreorder`.
+  // (`ld`, opcode `0x37`, has no `kInsnLoadMemoryDelay` flag in
+  // `mips_opcode_table.cc` and is checked explicitly.)
+  const bool is_gas_only_load_slot =
+      ((GetInsnPinfo(item.word) & (kInsnLoadMemoryDelay | kInsnCoprocMemoryDelay)) != 0u) ||
+      (Opcode(item.word) == 0x37u);
+  return item.preceded_by_active_hazard || part_of_prev_float_si || is_gas_only_load_slot;
+}
+
+bool FollowedByUnwrappedPairChain(absl::Span<const AsmItem> collapsed, size_t idx) {
+  for (size_t next = idx + 2; IsUnswappedBranchPair(collapsed, next); next += 2) {
+    if (StaysUnwrappedInReorder(collapsed, next)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `gas/config/tc-mips.c:1562, 1735-1736, 6813-6821, 7384-7388`:
+// `.set reorder` sets `prev_insn_unreordered = 1` and labels do not clear it,
+// so any `[delay, branch]` emitted bare immediately after `.set reorder` will
+// see `prev_prev_insn_unreordered == 1` at `branch` and fail to swap in GAS.
+bool PrecededBySetReorder(absl::Span<const std::string> lines) {
+  for (size_t k = lines.size(); k-- > 0;) {
+    if (absl::EndsWith(lines[k], ":")) {
+      continue;
+    }
+    return lines[k] == ".set\treorder";
+  }
+  return false;
+}
+
 // Shared Pass 3: flatten collapsed `AsmItem`s into assembly lines, preserving
 // `.set noreorder` branch sequences and un-swapped `[delay_item, branch_item]`
 // pairs.
@@ -1688,26 +1739,11 @@ std::vector<std::string> FlattenCollapsedAsmItems(absl::Span<const AsmItem> coll
       continue;
     }
 
-    if (item.unswapped_from_branch && i + 1 < collapsed.size() &&
-        collapsed[i + 1].kind == AsmItemKind::kReorderInsn &&
-        collapsed[i + 1].unswapped_from_branch && !IsBranchOrJumpWord(item.word) &&
-        IsBranchOrJumpWord(collapsed[i + 1].word)) {
-      const bool part_of_prev_float_si =
-          i > 0 && collapsed[i - 1].kind == AsmItemKind::kReorderInsn &&
-          (absl::StartsWith(collapsed[i - 1].line, "mtc1 ") ||
-           absl::StartsWith(collapsed[i - 1].line, "l.s ")) &&
-          (absl::StartsWith(item.line, "cvt.s.w ") || absl::StartsWith(item.line, "cvt.d.w "));
-      // `config/mips/mips.md:79-82, 125-138`: MIPS `type="load"` instructions
-      // have `dslot="yes"` and are never placed into a delay slot by GCC
-      // `reorg.c`; on MIPS2+ they only enter a branch/call delay slot via GAS
-      // `.set reorder` (`gas/config/tc-mips.c:1530-1665`). Keep them unswapped
-      // in `.set reorder` instead of re-wrapping them into `.set noreorder`.
-      // (`ld`, opcode `0x37`, has no `kInsnLoadMemoryDelay` flag in
-      // `mips_opcode_table.cc` and is checked explicitly.)
-      const bool is_gas_only_load_slot =
-          ((GetInsnPinfo(item.word) & (kInsnLoadMemoryDelay | kInsnCoprocMemoryDelay)) != 0u) ||
-          (Opcode(item.word) == 0x37u);
-      if (!item.preceded_by_active_hazard && !part_of_prev_float_si && !is_gas_only_load_slot) {
+    if (IsUnswappedBranchPair(collapsed, i)) {
+      const bool preceded_by_set_reorder = PrecededBySetReorder(lines);
+      const bool stays_unwrapped = StaysUnwrappedInReorder(collapsed, i);
+      const bool followed_by_unwrapped = FollowedByUnwrappedPairChain(collapsed, i);
+      if (preceded_by_set_reorder || (!stays_unwrapped && !followed_by_unwrapped)) {
         lines.push_back(".set\tnoreorder");
         lines.push_back(collapsed[i + 1].line);
         lines.push_back(item.line);
@@ -1715,6 +1751,10 @@ std::vector<std::string> FlattenCollapsedAsmItems(absl::Span<const AsmItem> coll
         ++i;
         continue;
       }
+      lines.push_back(item.line);
+      lines.push_back(collapsed[i + 1].line);
+      ++i;
+      continue;
     }
 
     lines.push_back(item.line);

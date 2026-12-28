@@ -4991,8 +4991,9 @@ TEST(InvertFillEagerDelaySlotsTest,
   // competing eager delay candidate (positive), but MUST NOT invert when:
   // (1) `mostly_true_jump <= 0` and `B1` supplies a competing eligible eager
   //     candidate dead at `B3` (negative 1); or
-  // (2) `B0`'s non-annulled delay slot is a memory store (ineligible for
-  //     `reorg.c:3317-3377` non-annulled eager fill; negative 2).
+  // (2) `B0`'s non-annulled delay slot defines `$t0` (non-empty `slot_defs`,
+  //     live at `B3`) but is ineligible (`length == 2` large-int) or trapping
+  //     (load or FP ALU, `reorg.c:3317-3377`; negatives 2a/2b/2c).
   const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
 
   auto make_chain_cfg = [](const std::string& b0_slot, const std::string& b1_lead_insn) {
@@ -5062,18 +5063,57 @@ TEST(InvertFillEagerDelaySlotsTest,
         << neg_competing.FormatSummary();
   }
 
-  // Negative 2: a memory store delay slot `(set (mem:SI $a3) $a2)` cannot be
-  // stolen by non-annulled `fill_slots_from_thread` (`reorg.c:3317-3377`), so
-  // even without a competing `B1` candidate it must NOT restore to `B3`.
+  // Negative 2a: non-trapping `length == 2` large-int `(set $t0 0x12345678)`
+  // passes `slot_defs.empty()` (reg 8 is live at `B3`) and fails
+  // `!IsEligibleForMipsDelaySlot` -> `$t0` stays uninverted.
   {
-    const RtlControlFlowGraph neg_store =
-        InvertFillEagerDelaySlots(make_chain_cfg("(set (mem:SI (reg:SI 7 a3)) (reg:SI 6 a2))",
+    const RtlControlFlowGraph neg_large_int =
+        InvertFillEagerDelaySlots(make_chain_cfg("(set (reg:SI 8 t0) (const_int 305419896))",
                                                  "(set (reg:SI 9 t1) (mem:SI (reg:SI 4 a0)))"),
                                   o2_mips2);
-    ASSERT_EQ(neg_store.rpo_blocks.size(), 4u) << neg_store.FormatSummary();
-    EXPECT_EQ(neg_store.rpo_blocks[3].instructions[0],
+    ASSERT_EQ(neg_large_int.rpo_blocks.size(), 4u) << neg_large_int.FormatSummary();
+    EXPECT_EQ(neg_large_int.rpo_blocks[3].instructions[0],
               "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))")
-        << neg_store.FormatSummary();
+        << neg_large_int.FormatSummary();
+    EXPECT_NE(neg_large_int.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << neg_large_int.FormatSummary();
+  }
+
+  // Negative 2b: trapping load `(set $t0 (mem:SI $a3))` passes
+  // `slot_defs.empty()` (reg 8 is live at `B3`) and fails slot eligibility /
+  // `PatternMayTrapForReorg` -> `$t0` stays uninverted.
+  {
+    const RtlControlFlowGraph neg_load =
+        InvertFillEagerDelaySlots(make_chain_cfg("(set (reg:SI 8 t0) (mem:SI (reg:SI 7 a3)))",
+                                                 "(set (reg:SI 9 t1) (mem:SI (reg:SI 4 a0)))"),
+                                  o2_mips2);
+    ASSERT_EQ(neg_load.rpo_blocks.size(), 4u) << neg_load.FormatSummary();
+    EXPECT_EQ(neg_load.rpo_blocks[3].instructions[0],
+              "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))")
+        << neg_load.FormatSummary();
+    EXPECT_NE(neg_load.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << neg_load.FormatSummary();
+  }
+
+  // Negative 2c: delay-slot-eligible (`length == 1, dslot == no`) yet trapping
+  // FP ALU `(set (reg:SF 32 $f0) (plus:SF $f2 $f4))` passes both
+  // `slot_defs.empty()` and `IsEligibleForMipsDelaySlot`, exclusively hitting
+  // `PatternMayTrapForReorg` (`rtlanal.c:1613-1614`, `reorg.c:3376-3377`) ->
+  // `$f0` stays uninverted.
+  {
+    RtlControlFlowGraph fp_cfg =
+        make_chain_cfg("(set (reg:SF 32 $f0) (plus:SF (reg:SF 34 $f2) (reg:SF 36 $f4)))",
+                       "(set (reg:SI 9 t1) (mem:SI (reg:SI 4 a0)))");
+    fp_cfg.rpo_blocks[3].instructions[0] =
+        "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 38 $f6)))";
+    fp_cfg.rpo_blocks[3].instructions[1] = "(use (reg/i:SF 32 $f0))";
+    const RtlControlFlowGraph neg_fp = InvertFillEagerDelaySlots(fp_cfg, o2_mips2);
+    ASSERT_EQ(neg_fp.rpo_blocks.size(), 4u) << neg_fp.FormatSummary();
+    EXPECT_EQ(neg_fp.rpo_blocks[3].instructions[0],
+              "(set (reg/i:SF 32 $f0) (plus:SF (reg:SF 32 $f0) (reg:SF 38 $f6)))")
+        << neg_fp.FormatSummary();
+    EXPECT_NE(neg_fp.rpo_blocks[0].instructions.back().find("(sequence"), std::string::npos)
+        << neg_fp.FormatSummary();
   }
 }
 
