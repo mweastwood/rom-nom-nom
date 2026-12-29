@@ -608,6 +608,35 @@ TEST_F(InvertFindBasicBlocksTest, RejectsOutOfImageInputsWithMinimalConflictWitn
     EXPECT_TRUE(step.conflict.is_global_conflict);
     EXPECT_EQ(step.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
   }
+
+  // 6. Huge unsigned `L<k>` tokens (`2^63` and `2^64 - 1`) followed by `L1` must reject cleanly
+  //    with overflow-free unsigned arithmetic (no signed overflow UB or spurious wraparound).
+  for (const std::string_view huge_lbl : {"L9223372036854775808", "L18446744073709551615"}) {
+    RtlControlFlowGraph bad;
+    bad.pass = RtlPassKind::kFlow;
+    bad.sideband.max_regno = 76;
+    bad.rpo_blocks.resize(3);
+    for (size_t b = 0; b < 3; ++b) {
+      bad.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    bad.rpo_blocks[0].AddPatternOnly(
+        absl::StrCat("(set (pc) (if_then_else (eq (reg:SI 4 a0) (const_int 0)) (label_ref ",
+                     huge_lbl, ") (pc)))"));
+    bad.rpo_blocks[0].successors = {1, 1};
+    bad.rpo_blocks[1].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 5 a1) (const_int 0)) (label_ref L1) (pc)))");
+    bad.rpo_blocks[1].successors = {2, 2};
+    bad.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    bad.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    bad.rpo_blocks[2].has_trailing_barrier = true;
+
+    EXPECT_FALSE(InvertFindBasicBlocksCfg(bad, o2).ok()) << huge_lbl;
+    const StageStepOutput step = InvertFindBasicBlocksWithChoices(bad, o2, {});
+    EXPECT_FALSE(step.ok) << huge_lbl;
+    EXPECT_EQ(step.conflict.failing_stage, PipelineStage::kStage8Flow) << huge_lbl;
+    EXPECT_FALSE(step.conflict.is_global_conflict) << huge_lbl;
+    EXPECT_EQ(step.conflict.blamed_blocks, (absl::btree_set<size_t>{0})) << huge_lbl;
+  }
 }
 
 // =============================================================================

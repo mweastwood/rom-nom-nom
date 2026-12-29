@@ -598,9 +598,9 @@ LabelDeficitAnalysis AnalyzeLabelDeficitSegments(const RtlControlFlowGraph& cfg,
   for (const auto& [key, cur_obs] : anchors) {
     const size_t cur_c = (key.slot == AnchorSlot::kBlockHead) ? cur_before_head[key.block_idx]
                                                               : cur_before_tbl[key.block_idx];
-    const int64_t seg_deficit_signed =
-        (static_cast<int64_t>(cur_obs) - static_cast<int64_t>(prev_obs)) -
-        (static_cast<int64_t>(cur_c) - static_cast<int64_t>(prev_cur));
+    const size_t delta_c = cur_c - prev_cur;
+    const bool negative_deficit = (cur_obs < prev_obs) || ((cur_obs - prev_obs) < delta_c);
+    const size_t deficit = negative_deficit ? 0 : ((cur_obs - prev_obs) - delta_c);
 
     const size_t lo = has_prev ? (prev_b + 1) : 0;
     const bool has_window = (key.slot == AnchorSlot::kTableJumpAfterBlock)
@@ -615,15 +615,14 @@ LabelDeficitAnalysis AnalyzeLabelDeficitSegments(const RtlControlFlowGraph& cfg,
     prev_obs = cur_obs;
     prev_cur = cur_c;
 
-    if (seg_deficit_signed == 0) {
-      continue;
-    }
-    if (seg_deficit_signed < 0) {
+    if (negative_deficit) {
       result.has_unsolvable_deficit = true;
       continue;
     }
+    if (deficit == 0) {
+      continue;
+    }
 
-    const size_t deficit = static_cast<size_t>(seg_deficit_signed);
     std::vector<size_t> eligible;
     if (has_window) {
       for (size_t u = lo; u <= hi; ++u) {
