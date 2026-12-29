@@ -1627,126 +1627,6 @@ absl::Status PartitionGccBasicBlocks(LinearFlowProgram* prog, PartitionOptions o
 }
 
 // =============================================================================
-// `restore_reg_data` + `reg_scan` `pointer_regnos` Simulation
-// (`emit-rtl.c:3193-3195`, `regclass.c:1805-1832`, `gcc_context.cc:3515-3553, 3993-4000`)
-// =============================================================================
-
-std::vector<int> SimulateRestoreAndRegScanPointerRegnos(const RtlControlFlowGraph& pre_cfg,
-                                                        const LinearFlowProgram& prog) {
-  std::vector<uint8_t> ptr_flag(static_cast<size_t>(prog.nregs), 0);
-
-  // 0. Seed initial GCC pointer flags (`emit-rtl.c:3268-3276`,
-  // `gcc_harness/gcc_context.cc:2997-3007, 3518-3552`): stack/frame/arg
-  // pointers and virtual registers (`FIRST_VIRTUAL_REGISTER..LAST_VIRTUAL_REGISTER`).
-  for (int r : {kMipsArgPointerRegno, kMipsStackPointerRegno, kMipsFramePointerRegno,
-                kMipsFirstVirtualRegister + 0, kMipsFirstVirtualRegister + 1,
-                kMipsFirstVirtualRegister + 2, kMipsFirstVirtualRegister + 3}) {
-    if (r >= 0 && r < prog.nregs) {
-      ptr_flag[r] = 1;
-    }
-  }
-
-  // 1. Seed from `REG` `/f` (`frame_related`) flags and `pre_cfg.sideband.pointer_regnos`.
-  for (const ChainNode& node : prog.nodes) {
-    if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) continue;
-    auto mark_f = [&](const RtlExpr& expr) {
-      expr.Visit([&](const RtlExpr& n) {
-        if (n.IsReg() && n.flags.frame_related && n.RegNo() >= 0 && n.RegNo() < prog.nregs) {
-          ptr_flag[n.RegNo()] = 1;
-        }
-      });
-    };
-    mark_f(node.pn.pattern);
-    for (const RtlRegNote& note : node.pn.reg_notes) {
-      mark_f(note.datum);
-    }
-    for (const RtlExpr& fu : node.pn.call_fusage) {
-      mark_f(fu);
-    }
-  }
-  for (int r : pre_cfg.sideband.pointer_regnos) {
-    if (r >= 0 && r < prog.nregs) {
-      ptr_flag[r] = 1;
-    }
-  }
-
-  // 2. `restore_reg_data_1` (`emit-rtl.c:3193-3195`): bare `REG` inside `MEM` -> pointer.
-  for (const ChainNode& node : prog.nodes) {
-    if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) continue;
-    node.pn.pattern.Visit([&](const RtlExpr& n) {
-      if (n.IsMem() && !n.children.empty() && n.children[0].IsReg()) {
-        const int r = n.children[0].RegNo();
-        if (r >= 0 && r < prog.nregs) {
-          ptr_flag[r] = 1;
-        }
-      }
-    });
-  }
-
-  // 3. `reg_scan_mark_refs` (`regclass.c:1805-1832`): forward pass over insns.
-  auto is_addr_const = [](const RtlExpr& e) {
-    return e.op == RtlOp::kConst || e.op == RtlOp::kSymbolRef || e.op == RtlOp::kLabelRef;
-  };
-  auto scan_expr = [&](auto& self, const RtlExpr& x, const RtlPatternAndNotes& pn) -> void {
-    if (x.IsSet()) {
-      const RtlExpr& dst = x.SetDest();
-      const RtlExpr& src = x.SetSrc();
-      if (dst.IsReg() && dst.RegNo() >= kMipsFirstPseudoRegister && dst.RegNo() < prog.nregs &&
-          !dst.flags.volatil && ptr_flag[dst.RegNo()] == 0) {
-        bool mark = false;
-        if (src.IsReg() && src.RegNo() >= 0 && src.RegNo() < prog.nregs &&
-            ptr_flag[src.RegNo()] != 0) {
-          mark = true;
-        } else if ((src.op == RtlOp::kPlus || src.op == RtlOp::kLoSum) &&
-                   src.children.size() == 2 && src.children[1].IsConstInt() &&
-                   src.children[0].IsReg() && src.children[0].RegNo() >= 0 &&
-                   src.children[0].RegNo() < prog.nregs && ptr_flag[src.children[0].RegNo()] != 0) {
-          mark = true;
-        } else if (is_addr_const(src)) {
-          mark = true;
-        } else if (src.op == RtlOp::kHigh && !src.children.empty() &&
-                   is_addr_const(src.children[0])) {
-          mark = true;
-        } else if ((src.op == RtlOp::kPlus || src.op == RtlOp::kLoSum) &&
-                   src.children.size() == 2 && is_addr_const(src.children[1])) {
-          mark = true;
-        } else {
-          for (const RtlRegNote& note : pn.reg_notes) {
-            if (note.kind == RtlMachineMode::kRegEqual) {
-              if (is_addr_const(note.datum)) {
-                mark = true;
-              }
-              // `find_reg_note(insn, REG_EQUAL, 0)` (`regclass.c:1828`) tests
-              // only the first `REG_EQUAL` note.
-              break;
-            }
-          }
-        }
-        if (mark) {
-          ptr_flag[dst.RegNo()] = 1;
-        }
-      }
-    }
-    for (size_t i = x.children.size(); i > 0; --i) {
-      self(self, x.children[i - 1], pn);
-    }
-  };
-  for (const ChainNode& node : prog.nodes) {
-    if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) continue;
-    scan_expr(scan_expr, node.pn.pattern, node.pn);
-  }
-
-  // 4. Dematerialize sorted user pseudos `r >= 72` (`gcc_context.cc:3993-4000`).
-  std::vector<int> result;
-  for (int r = kMipsFirstUserPseudoRegister; r < prog.nregs; ++r) {
-    if (ptr_flag[r] != 0) {
-      result.push_back(r);
-    }
-  }
-  return result;
-}
-
-// =============================================================================
 // `-O1/-O2/-O3` `flow.c` Core (`dead_or_set_p`, `insn_dead_p`, `libcall_dead_p`,
 // `mark_set_1`, `mark_used_regs`, `propagate_block`, `life_analysis`)
 // =============================================================================
@@ -3238,10 +3118,11 @@ std::string DiffIntMap(std::string_view label, const MapT& actual, const MapT& e
   return absl::StrCat(label, "{", absl::StrJoin(diffs, ", "), "}");
 }
 
-// Mirrors `gcc_context.cc:1935-1937, 2997-3007, 3518-3552, 3997-4004`:
-// standalone `RunFindBasicBlocks` does NOT call `restore_reg_data`/`reg_scan`
-// after `MaterializeFromCfg`'s reset, so `pointer_regnos` contains strictly
-// user pseudos (`>= 72`) with `/f` on a `REG` or listed in `pre_cfg.sideband.pointer_regnos`.
+// Mirrors `toplev.c:2954-2990` and `gcc_context.cc:1935-1937, 2997-3007,
+// 3518-3552, 3997-4004`: genuine GCC Stage 8 (`flow_analysis` /
+// `stupid_life_analysis`) never invokes `restore_reg_data`/`reg_scan`, so
+// `pointer_regnos` contains strictly user pseudos (`>= 72`) carrying `/f` on a
+// `REG` or listed in `pre_cfg.sideband.pointer_regnos`.
 std::vector<int> CollectMaterializedExplicitPointerRegnos(const RtlControlFlowGraph& pre_cfg,
                                                           const LinearFlowProgram& prog) {
   std::vector<uint8_t> ptr_flag(static_cast<size_t>(prog.nregs), 0);
@@ -3511,7 +3392,7 @@ absl::StatusOr<FlowPassResult> RunFlowPass(const RtlControlFlowGraph& pre_cfg,
   if (absl::Status st = BuildLinearChain(pre_cfg, profile, &prog); !st.ok()) {
     return st;
   }
-  const std::vector<int> pointer_regnos = SimulateRestoreAndRegScanPointerRegnos(pre_cfg, prog);
+  const std::vector<int> pointer_regnos = CollectMaterializedExplicitPointerRegnos(pre_cfg, prog);
 
   if (prog.parsed_flags.opt_level <= 0) {
     return RunStupidFlowModel(pre_cfg, &prog, pointer_regnos, mode);

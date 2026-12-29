@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,14 +25,7 @@
 #include "lifter/pipeline_search.h"
 
 extern "C" {
-extern int g_obey_regdecls asm("obey_regdecls");
-extern int g_max_regno asm("max_regno");
-int GMaxRegNum(void) asm("max_reg_num");
-void GRestoreRegData(rtx_def* first) asm("restore_reg_data");
-void GRegScan(rtx_def* f, int nregs, int repeat) asm("reg_scan");
 void GRegclassInit(void) asm("regclass_init");
-void GRegclass(rtx_def* f, int nregs) asm("regclass");
-void GStupidLifeAnalysis(rtx_def* f, int nregs, FILE* file) asm("stupid_life_analysis");
 }
 
 namespace rom_nom_nom::lifter {
@@ -101,13 +93,7 @@ class InvertPropagateBlockTest : public ::testing::Test {
         hooks->RunLifeAnalysis(head, 0);
       }
     } else if (head != nullptr) {
-      g_obey_regdecls = 1;
-      GRestoreRegData(head);
-      g_max_regno = GMaxRegNum();
-      GRegScan(head, g_max_regno, 0);
-      GRegclassInit();
-      GRegclass(head, g_max_regno);
-      GStupidLifeAnalysis(head, g_max_regno, nullptr);
+      hooks->RunStupidLifeAnalysis(head, 0);
     }
     return ctx->DematerializeToCfg(ctx->GetInsns(), RtlPassKind::kFlow);
   }
@@ -747,39 +733,46 @@ TEST_F(InvertPropagateBlockTest, RejectsOutOfImageCfgsWithMinimalOneBlockConflic
     EXPECT_TRUE(InvertPropagateBlock(bad_o0, o0).rpo_blocks.empty());
   }
 
-  // 7) Single-block `.05.flow` deriving `r72` from `$sp` (`reg:SI 29 sp`) whose
-  //    `sideband.pointer_regnos` omits `72` -> rejected as out-of-image global conflict.
+  // 7) Explicit `(reg/f:SI 72)` with `sideband.pointer_regnos` omitting `72` ->
+  //    rejected with minimal 1-block blame pointing to the `/f` block (both
+  //    single-block B0 and 2-block B1).
   {
-    RtlControlFlowGraph sp_pre;
-    sp_pre.pass = RtlPassKind::kFlow;
-    sp_pre.sideband.max_regno = 74;
-    sp_pre.rpo_blocks.resize(1);
-    sp_pre.rpo_blocks[0].id = 0;
-    sp_pre.rpo_blocks[0].AddPatternOnly(
-        "(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))");
-    sp_pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
-    sp_pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    RtlControlFlowGraph ptr_pre;
+    ptr_pre.pass = RtlPassKind::kFlow;
+    ptr_pre.sideband.max_regno = 74;
+    ptr_pre.rpo_blocks.resize(1);
+    ptr_pre.rpo_blocks[0].id = 0;
+    ptr_pre.rpo_blocks[0].AddPatternOnly("(set (reg/f:SI 72) (reg:SI 4 a0))");
+    ptr_pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg/f:SI 72))");
+    ptr_pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
 
-    const RtlControlFlowGraph valid_sp_flow =
-        RunLiveGccForward(sp_pre, o2, FlowDispatchMode::kGranularPropagateBlock);
-    ASSERT_EQ(valid_sp_flow.sideband.pointer_regnos, (std::vector<int>{72}));
-    ASSERT_TRUE(InvertPropagateBlockWithChoices(valid_sp_flow, o2, {}).ok);
+    const RtlControlFlowGraph valid_ptr_flow =
+        RunLiveGccForward(ptr_pre, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_EQ(valid_ptr_flow.sideband.pointer_regnos, (std::vector<int>{72}));
+    ASSERT_TRUE(InvertPropagateBlockWithChoices(valid_ptr_flow, o2, {}).ok);
 
-    RtlControlFlowGraph bad = valid_sp_flow;
+    RtlControlFlowGraph bad = valid_ptr_flow;
+    const size_t pos = bad.rpo_blocks[0].instructions[0].find("(reg:SI 72)");
+    ASSERT_NE(pos, std::string::npos);
+    bad.rpo_blocks[0].instructions[0].replace(pos, std::string_view("(reg:SI 72)").size(),
+                                              "(reg/f:SI 72)");
+    bad.rpo_blocks[0].SyncRtlInsnsFromInstructions();
     bad.sideband.pointer_regnos.clear();
     EXPECT_FALSE(InvertPropagateBlockCfg(bad, o2).ok());
     EXPECT_TRUE(InvertPropagateBlock(bad, o2).rpo_blocks.empty());
     const StageStepOutput out = InvertPropagateBlockWithChoices(bad, o2, {});
     EXPECT_FALSE(out.ok);
     EXPECT_EQ(out.conflict.failing_stage, PipelineStage::kStage8Flow);
-    EXPECT_TRUE(out.conflict.is_global_conflict);
     EXPECT_EQ(out.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
   }
 
-  // 8) 2-block `.05.flow` where pointer pseudo `r72` is defined in block 1 and
-  //    `sideband.pointer_regnos` omits `72`: per-block RTL matches on BOTH blocks,
-  //    so `VerifyFlowReplay` keeps `mismatched_blocks` empty and
-  //    `BuildFlowConflictWitness` reports `is_global_conflict == true` (anchor B0).
+  // 8) 2-block `.05.flow` where per-block RTL matches on BOTH blocks verbatim,
+  //    while `sideband.pointer_regnos` carries an out-of-image virtual regno
+  //    `68` (never emitted by GCC Stage 8 `DematerializeToCfg`, which records
+  //    user pseudos `>= 72`): `VerifyFlowReplay` keeps `mismatched_blocks`
+  //    empty and `BuildFlowConflictWitness` reports `is_global_conflict == true`
+  //    (anchor B0). Also verify an explicit `(reg/f:SI 72)` with cleared
+  //    `pointer_regnos` in B1 blames `{1}`.
   {
     RtlControlFlowGraph two_blk_pre;
     two_blk_pre.pass = RtlPassKind::kFlow;
@@ -792,10 +785,9 @@ TEST_F(InvertPropagateBlockTest, RejectsOutOfImageCfgsWithMinimalOneBlockConflic
 
     two_blk_pre.rpo_blocks[1].id = 1;
     two_blk_pre.rpo_blocks[1].has_label = true;
+    two_blk_pre.rpo_blocks[1].AddPatternOnly("(set (reg/f:SI 72) (reg:SI 5 a1))");
     two_blk_pre.rpo_blocks[1].AddPatternOnly(
-        "(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))");
-    two_blk_pre.rpo_blocks[1].AddPatternOnly(
-        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73)))");
+        "(set (reg/i:SI 2 v0) (plus:SI (reg/f:SI 72) (reg:SI 73)))");
     two_blk_pre.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
 
     const RtlControlFlowGraph valid_two_blk =
@@ -804,16 +796,32 @@ TEST_F(InvertPropagateBlockTest, RejectsOutOfImageCfgsWithMinimalOneBlockConflic
     ASSERT_EQ(valid_two_blk.sideband.pointer_regnos, (std::vector<int>{72}));
     ASSERT_TRUE(InvertPropagateBlockWithChoices(valid_two_blk, o2, {}).ok);
 
-    RtlControlFlowGraph bad = valid_two_blk;
-    bad.sideband.pointer_regnos.clear();
-    EXPECT_FALSE(InvertPropagateBlockCfg(bad, o2).ok());
-    EXPECT_TRUE(InvertPropagateBlock(bad, o2).rpo_blocks.empty());
-    const StageStepOutput out = InvertPropagateBlockWithChoices(bad, o2, {});
-    EXPECT_FALSE(out.ok);
-    EXPECT_EQ(out.conflict.failing_stage, PipelineStage::kStage8Flow);
-    EXPECT_TRUE(out.conflict.is_global_conflict);
-    EXPECT_EQ(out.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
-    EXPECT_TRUE(out.conflict.blamed_pseudos.empty());
+    // 8a) Global-only sideband mismatch (`mismatched_blocks.empty()`).
+    RtlControlFlowGraph bad_global = valid_two_blk;
+    bad_global.sideband.pointer_regnos = {68, 72};
+    EXPECT_FALSE(InvertPropagateBlockCfg(bad_global, o2).ok());
+    EXPECT_TRUE(InvertPropagateBlock(bad_global, o2).rpo_blocks.empty());
+    const StageStepOutput out_global = InvertPropagateBlockWithChoices(bad_global, o2, {});
+    EXPECT_FALSE(out_global.ok);
+    EXPECT_EQ(out_global.conflict.failing_stage, PipelineStage::kStage8Flow);
+    EXPECT_TRUE(out_global.conflict.is_global_conflict);
+    EXPECT_EQ(out_global.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
+    EXPECT_TRUE(out_global.conflict.blamed_pseudos.empty());
+
+    // 8b) Explicit `(reg/f:SI 72)` in B1 with omitted `pointer_regnos` blames B1.
+    RtlControlFlowGraph bad_blk1 = valid_two_blk;
+    const size_t pos = bad_blk1.rpo_blocks[1].instructions[0].find("(reg:SI 72)");
+    ASSERT_NE(pos, std::string::npos);
+    bad_blk1.rpo_blocks[1].instructions[0].replace(pos, std::string_view("(reg:SI 72)").size(),
+                                                   "(reg/f:SI 72)");
+    bad_blk1.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    bad_blk1.sideband.pointer_regnos.clear();
+    EXPECT_FALSE(InvertPropagateBlockCfg(bad_blk1, o2).ok());
+    EXPECT_TRUE(InvertPropagateBlock(bad_blk1, o2).rpo_blocks.empty());
+    const StageStepOutput out_blk1 = InvertPropagateBlockWithChoices(bad_blk1, o2, {});
+    EXPECT_FALSE(out_blk1.ok);
+    EXPECT_EQ(out_blk1.conflict.failing_stage, PipelineStage::kStage8Flow);
+    EXPECT_EQ(out_blk1.conflict.blamed_blocks, (absl::btree_set<size_t>{1}));
   }
 }
 

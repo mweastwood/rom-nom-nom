@@ -1528,11 +1528,11 @@ RightInverseResult RightInverseVerifier::VerifySuffixRightInverse(
     y.pass = RtlPassKind::kFlow;
   }
   if (target_rank <= PassPipelineRank(RtlPassKind::kCse2)) {
+    y = inverses_->InvertPropagateBlock(y, effective_profile);
+    if (y.rpo_blocks.empty()) return step_fail("InvertPropagateBlock");
     if (opt_enabled) {
-      y = inverses_->InvertFindBasicBlocks(y);
+      y = inverses_->InvertFindBasicBlocks(y, effective_profile);
       if (y.rpo_blocks.empty()) return step_fail("InvertFindBasicBlocks");
-      y = inverses_->InvertPropagateBlock(y);
-      if (y.rpo_blocks.empty()) return step_fail("InvertPropagateBlock");
     }
     y.pass = RtlPassKind::kCse2;
   }
@@ -2218,20 +2218,12 @@ RightInverseResult RightInverseVerifier::VerifyPropagateBlockRightInverse(
       [this, &profile](const RtlControlFlowGraph& x) {
         return inverses_->InvertPropagateBlock(x, profile);
       },
-      [](GccContext* ctx, FunctionHooks* hooks) {
+      [](GccContext* /*ctx*/, FunctionHooks* hooks) {
         if (optimize > 0) {
           hooks->RunLifeAnalysis();
         } else {
-          Rtx head = ctx->GetInsns();
-          if (head != nullptr) {
-            obey_regdecls = 1;
-            restore_reg_data(head);
-            max_regno = max_reg_num();
-            reg_scan(head, max_regno, 0);
-            regclass_init();
-            regclass(head, max_regno);
-            stupid_life_analysis(head, max_regno, nullptr);
-          }
+          obey_regdecls = 1;
+          hooks->RunStupidLifeAnalysis();
         }
       },
       RtlPassKind::kFlow);
@@ -2239,12 +2231,32 @@ RightInverseResult RightInverseVerifier::VerifyPropagateBlockRightInverse(
 
 RightInverseResult RightInverseVerifier::VerifyFlowStageRightInverse(
     const RtlControlFlowGraph& flow_cfg_x) const {
+  const CompilationProfile profile = hooks_->ActiveCompilationProfile();
+  const RtlControlFlowGraph pre_life = inverses_->InvertPropagateBlock(flow_cfg_x, profile);
+  RtlControlFlowGraph lifted_cse2 = pre_life;
+  if (!pre_life.rpo_blocks.empty() && optimize > 0) {
+    lifted_cse2 = inverses_->InvertFindBasicBlocks(pre_life, profile);
+  }
+  if (!lifted_cse2.rpo_blocks.empty()) {
+    lifted_cse2.pass = RtlPassKind::kCse2;
+  }
+  return VerifyFlowStageRightInverse(flow_cfg_x, lifted_cse2);
+}
+
+RightInverseResult RightInverseVerifier::VerifyFlowStageRightInverse(
+    const RtlControlFlowGraph& flow_cfg_x, const RtlControlFlowGraph& lifted_cse2) const {
   return VerifyRtlPassRightInverse(
-      flow_cfg_x,
-      [this](const RtlControlFlowGraph& x) {
-        return inverses_->InvertPropagateBlock(inverses_->InvertFindBasicBlocks(x));
+      flow_cfg_x, [&lifted_cse2](const RtlControlFlowGraph&) { return lifted_cse2; },
+      [](GccContext* /*ctx*/, FunctionHooks* hooks) {
+        if (optimize > 0) {
+          obey_regdecls = 0;
+          regclass_init();
+          hooks->RunFlowAnalysis();
+        } else {
+          obey_regdecls = 1;
+          hooks->RunStupidLifeAnalysis();
+        }
       },
-      [](GccContext* /*ctx*/, FunctionHooks* hooks) { hooks->RunFlowAnalysis(); },
       RtlPassKind::kFlow);
 }
 

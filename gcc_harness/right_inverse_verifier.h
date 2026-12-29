@@ -196,10 +196,12 @@ class RightInverseVerifier {
   // 19. `flow.c:find_basic_blocks` right-inverse.
   RightInverseResult VerifyFindBasicBlocksRightInverse(const RtlControlFlowGraph& flow_cfg_x) const;
 
-  // 20. `flow.c:propagate_block` / `life_analysis` / `flow_analysis`
-  // right-inverse.
+  // 20. `flow.c:propagate_block` / `life_analysis` / `flow_analysis` /
+  // `stupid.c:stupid_life_analysis` right-inverse.
   RightInverseResult VerifyPropagateBlockRightInverse(const RtlControlFlowGraph& flow_cfg_x) const;
   RightInverseResult VerifyFlowStageRightInverse(const RtlControlFlowGraph& flow_cfg_x) const;
+  RightInverseResult VerifyFlowStageRightInverse(const RtlControlFlowGraph& flow_cfg_x,
+                                                 const RtlControlFlowGraph& lifted_cse2) const;
 
   // ---------------------------------------------------------------------------
   // Stage 9 & Stage 11: Common Subexpression Elimination (`cse.c`)

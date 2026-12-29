@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -16,17 +15,6 @@
 #include "gcc_harness/gcc_context.h"
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gtest/gtest.h"
-
-extern "C" {
-extern int g_obey_regdecls asm("obey_regdecls");
-extern int g_max_regno asm("max_regno");
-int GMaxRegNum(void) asm("max_reg_num");
-void GRestoreRegData(rtx_def* first) asm("restore_reg_data");
-void GRegScan(rtx_def* f, int nregs, int repeat) asm("reg_scan");
-void GRegclassInit(void) asm("regclass_init");
-void GRegclass(rtx_def* f, int nregs) asm("regclass");
-void GStupidLifeAnalysis(rtx_def* f, int nregs, FILE* file) asm("stupid_life_analysis");
-}
 
 namespace rom_nom_nom::lifter::flow_model {
 namespace {
@@ -65,13 +53,7 @@ class FlowModelDifferentialTest : public ::testing::Test {
     Rtx head = ctx->MaterializeFromCfg(pre_cfg);
     if (profile.optimize_level <= 0) {
       if (head != nullptr) {
-        g_obey_regdecls = 1;
-        GRestoreRegData(head);
-        g_max_regno = GMaxRegNum();
-        GRegScan(head, g_max_regno, 0);
-        GRegclassInit();
-        GRegclass(head, g_max_regno);
-        GStupidLifeAnalysis(head, g_max_regno, nullptr);
+        hooks->RunStupidLifeAnalysis(head, 0);
       }
     } else if (mode == FlowDispatchMode::kGccLifeAnalysis) {
       hooks->RunLifeAnalysis(head, 0);
@@ -1022,52 +1004,67 @@ TEST_F(FlowModelDifferentialTest,
   EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].instructions.size(), 3U);
 }
 
-TEST_F(FlowModelDifferentialTest, RegScanSeedsStackFrameArgAndVirtualPointerRegnos) {
+TEST_F(FlowModelDifferentialTest, FlowPassPreservesPointerRegnosVerbatimWithoutRegScanSynthesis) {
   const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
   const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
 
-  // 1) Derive pseudo `r72` from `$sp` (`reg:SI 29 sp`) with NO bare `(mem (reg 29))`
-  //    and empty initial `pointer_regnos`: `emit-rtl.c:3268-3276` seeds `$sp`, so
-  //    `reg_scan_mark_refs` must propagate `pointer_regnos == {72}` matching GCC.
+  // 1) In genuine GCC 2.7.2 (`toplev.c:2954-2990`), Stage 8 never invokes
+  //    `restore_reg_data` or `reg_scan`, so deriving `r72` from `$sp`, `r73`
+  //    from `$fp`, `r74` from virtual stack-vars `69`, or dereferencing bare
+  //    `(mem (reg 75))` must NOT hallucinate `pointer_regnos` entries, while
+  //    explicit `sideband.pointer_regnos` and `/f` on `REG` survive verbatim.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kFlow;
-    cfg.sideband.max_regno = 74;
+    cfg.sideband.max_regno = 78;
     cfg.rpo_blocks.resize(1);
     cfg.rpo_blocks[0].id = 0;
     cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))");
-    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 30 $fp) (const_int 8)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 69) (const_int 4)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 76) (mem:SI (reg:SI 75)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 72) (reg:SI 73)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 72) (reg:SI 74)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 76)))");
     cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
 
-    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "sp_ptr_seed_o2_gran");
-    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "sp_ptr_seed_o2_life");
-    AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGranularPropagateBlock, "sp_ptr_seed_o0_gran");
-    AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGccLifeAnalysis, "sp_ptr_seed_o0_life");
+    for (const std::vector<int>& expected_ptrs : std::vector<std::vector<int>>{{}, {75}}) {
+      cfg.sideband.pointer_regnos = expected_ptrs;
+      AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "ptr_pres_o2_gran");
+      AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "ptr_pres_o2_life");
+      AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccFlowAnalysis, "ptr_pres_o2_flow");
+      AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGranularPropagateBlock, "ptr_pres_o0_gran");
+      AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGccLifeAnalysis, "ptr_pres_o0_life");
+      AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGccFlowAnalysis, "ptr_pres_o0_flow");
 
-    for (FlowDispatchMode mode :
-         {FlowDispatchMode::kGranularPropagateBlock, FlowDispatchMode::kGccLifeAnalysis}) {
-      auto fwd = RunFlowPass(cfg, o2, mode);
-      ASSERT_TRUE(fwd.ok()) << fwd.status();
-      EXPECT_EQ(fwd->post_cfg.sideband.pointer_regnos, (std::vector<int>{72}));
+      for (FlowDispatchMode mode :
+           {FlowDispatchMode::kGranularPropagateBlock, FlowDispatchMode::kGccLifeAnalysis,
+            FlowDispatchMode::kGccFlowAnalysis}) {
+        auto fwd = RunFlowPass(cfg, o2, mode);
+        ASSERT_TRUE(fwd.ok()) << fwd.status();
+        EXPECT_EQ(fwd->post_cfg.sideband.pointer_regnos, expected_ptrs);
+      }
     }
   }
 
-  // 2) Also verify frame pointer (`reg:SI 30 fp`) and virtual stack-vars (`reg:SI 69`)
-  //    seed `REGNO_POINTER_FLAG` identically to live GCC.
+  // 2) Explicit `/f` (`REG_POINTER`) on a user pseudo in RTL (`reg/f:SI 73`)
+  //    combines with explicit `sideband.pointer_regnos = {72}` matching GCC.
   {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kFlow;
     cfg.sideband.max_regno = 76;
+    cfg.sideband.pointer_regnos = {72};
     cfg.rpo_blocks.resize(1);
     cfg.rpo_blocks[0].id = 0;
-    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 30 $fp) (const_int 8)))");
-    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 69) (const_int 4)))");
-    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/f:SI 73) (reg:SI 5 a1))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg/f:SI 73)))");
     cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
 
-    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "fp_virt_ptr_gran");
-    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "fp_virt_ptr_life");
-    auto fwd = RunFlowPass(cfg, o2, FlowDispatchMode::kGccLifeAnalysis);
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "explicit_f_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccFlowAnalysis, "explicit_f_flow");
+    auto fwd = RunFlowPass(cfg, o2, FlowDispatchMode::kGccFlowAnalysis);
     ASSERT_TRUE(fwd.ok()) << fwd.status();
     EXPECT_EQ(fwd->post_cfg.sideband.pointer_regnos, (std::vector<int>{72, 73}));
   }

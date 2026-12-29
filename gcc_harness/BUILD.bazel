@@ -152,6 +152,7 @@ cc_test(
         "//core:c_ast",
         "//core:rtl_cfg",
         "//core:rtl_expr",
+        "//core:rtl_sexpr_utils",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",

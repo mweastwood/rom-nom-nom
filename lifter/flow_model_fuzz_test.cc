@@ -2,7 +2,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <optional>
 #include <random>
 #include <string>
@@ -31,14 +30,7 @@
 #include "lifter/pipeline_search.h"
 
 extern "C" {
-extern int g_obey_regdecls asm("obey_regdecls");
-extern int g_max_regno asm("max_regno");
-int GMaxRegNum(void) asm("max_reg_num");
-void GRestoreRegData(rtx_def* first) asm("restore_reg_data");
-void GRegScan(rtx_def* f, int nregs, int repeat) asm("reg_scan");
 void GRegclassInit(void) asm("regclass_init");
-void GRegclass(rtx_def* f, int nregs) asm("regclass");
-void GStupidLifeAnalysis(rtx_def* f, int nregs, FILE* file) asm("stupid_life_analysis");
 }
 
 namespace rom_nom_nom::lifter {
@@ -178,13 +170,7 @@ RtlControlFlowGraph RunLiveGccForward(GccContext* ctx, FunctionHooks* hooks,
       hooks->RunLifeAnalysis(head, 0);
     }
   } else if (head != nullptr) {
-    g_obey_regdecls = 1;
-    GRestoreRegData(head);
-    g_max_regno = GMaxRegNum();
-    GRegScan(head, g_max_regno, 0);
-    GRegclassInit();
-    GRegclass(head, g_max_regno);
-    GStupidLifeAnalysis(head, g_max_regno, nullptr);
+    hooks->RunStupidLifeAnalysis(head, 0);
   }
   return ctx->DematerializeToCfg(ctx->GetInsns(), RtlPassKind::kFlow);
 }

@@ -247,11 +247,12 @@ class FunctionHooks {
   Rtx RunSimplifyRtx(Rtx x, int op0_mode = kVoidMode, int last = 0, int in_dest = 0);
 
   // ---------------------------------------------------------------------------
-  // Stage 8: Flow & Life Analysis (`flow.c`)
+  // Stage 8: Flow & Life Analysis (`flow.c`, `stupid.c`)
   // ---------------------------------------------------------------------------
   void RunFlowAnalysis(Rtx first = nullptr, int nregs = 0);
   void RunFindBasicBlocks(Rtx first = nullptr, Rtx nonlocal_label_list = nullptr);
   void RunLifeAnalysis(Rtx first = nullptr, int nregs = 0);
+  void RunStupidLifeAnalysis(Rtx first = nullptr, int nregs = 0);
   void RunPropagateBlock(Rtx old_live, Rtx first_insn, Rtx last_insn, int final_pass,
                          Rtx significant, int bnum);
 

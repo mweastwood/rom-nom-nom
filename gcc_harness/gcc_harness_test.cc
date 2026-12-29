@@ -11,6 +11,7 @@
 #include "core/c_ast.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "core/rtl_sexpr_utils.h"
 #include "gcc_harness/function_hooks.h"
 #include "gcc_harness/gcc_context.h"
 #include "gcc_harness/right_inverse_verifier.h"
@@ -5079,6 +5080,297 @@ int find_bb_profile_probe(int a, int b) {
     hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 0, .c_flags = o0_flags});
     EXPECT_FALSE(bogus_verifier.VerifyFindBasicBlocksRightInverse(snap->post_state).matches)
         << "VerifyFindBasicBlocksRightInverse at -O0 must reject injected dead blocks";
+  }
+}
+
+TEST(GccHarnessTest, Stage8FlowPointerRegnosPreservationAndVerifyFlowStageRightInverse) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  const std::vector<std::string> o2_flags = {"-O2", "-mips2"};
+  const std::vector<std::string> o0_flags = {"-O0", "-mips2"};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = o2_flags};
+  const CompilationProfile o0_prof{.optimize_level = 0, .c_flags = o0_flags};
+
+  // 1. In genuine GCC 2.7.2 (`toplev.c:2954-2990`), Stage 8 (`flow_analysis` and
+  //    `stupid_life_analysis`) never invokes `restore_reg_data` or `reg_scan`, so
+  //    `kFindBasicBlocks`, `kPropagateBlock`, `RunFlowAnalysis`, `RunLifeAnalysis`,
+  //    and `RunStupidLifeAnalysis` must preserve `sideband.pointer_regnos` verbatim
+  //    (neither dropping explicit flags nor synthesizing flags on `$sp + const`,
+  //    `symbol_ref`, or bare `(mem (reg P))`).
+  auto make_cse2_cfg = [](std::vector<int> pointer_regnos) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCse2;
+    cfg.sideband.max_regno = 82;
+    cfg.sideband.pointer_regnos = std::move(pointer_regnos);
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 75) (symbol_ref:SI (\"g_sym\")))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (mem:SI (reg:SI 72)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 77) (plus:SI (reg:SI 73) (reg:SI 74)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (xor:SI (reg:SI 77) (reg:SI 75)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    return cfg;
+  };
+
+  for (const std::vector<int>& expected_ptrs : std::vector<std::vector<int>>{{72}, {}}) {
+    const RtlControlFlowGraph cse2_cfg = make_cse2_cfg(expected_ptrs);
+
+    for (int opt : {2, 0}) {
+      const auto& flags = (opt > 0) ? o2_flags : o0_flags;
+      for (SubfunctionId sub_id :
+           {SubfunctionId::kFindBasicBlocks, SubfunctionId::kPropagateBlock}) {
+        ctx.BeginFunction("stage8_ptr_preserve_sub");
+        const SubfunctionBoundarySnapshot snap =
+            hooks.ExecuteSubfunctionBoundary(sub_id, cse2_cfg, {}, opt, flags);
+        EXPECT_EQ(snap.post_state.sideband.pointer_regnos, expected_ptrs)
+            << "opt=" << opt << " sub_id=" << static_cast<int>(sub_id);
+      }
+    }
+
+    ctx.BeginFunction("stage8_ptr_preserve_flow_analysis");
+    hooks.ApplyCompilationProfile(o2_prof);
+    ctx.MaterializeFromCfg(cse2_cfg);
+    hooks.RunFlowAnalysis(nullptr, 90);
+    const RtlControlFlowGraph post_flow =
+        ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kFlow);
+    EXPECT_EQ(post_flow.sideband.pointer_regnos, expected_ptrs);
+    EXPECT_GE(post_flow.sideband.max_regno, 90);
+
+    ctx.BeginFunction("stage8_ptr_preserve_life_analysis");
+    hooks.ApplyCompilationProfile(o2_prof);
+    ctx.MaterializeFromCfg(cse2_cfg);
+    hooks.RunLifeAnalysis(nullptr, 88);
+    const RtlControlFlowGraph post_life =
+        ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kFlow);
+    EXPECT_EQ(post_life.sideband.pointer_regnos, expected_ptrs);
+    EXPECT_GE(post_life.sideband.max_regno, 88);
+
+    ctx.BeginFunction("stage8_ptr_preserve_stupid_life");
+    hooks.ApplyCompilationProfile(o0_prof);
+    ctx.MaterializeFromCfg(cse2_cfg);
+    hooks.RunStupidLifeAnalysis(nullptr, 86);
+    const RtlControlFlowGraph post_stupid =
+        ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kFlow);
+    EXPECT_EQ(post_stupid.sideband.pointer_regnos, expected_ptrs);
+    EXPECT_GE(post_stupid.sideband.max_regno, 86);
+  }
+
+  // 2. 1-arg & 2-arg `VerifyFlowStageRightInverse` at `-O2` and `-O0`:
+  //    - At `-O2`: calls `InvertPropagateBlock` BEFORE `InvertFindBasicBlocks` with
+  //      exact active profile, replays `RunFlowAnalysis`, and rejects corrupted preimages.
+  //    - At `-O0`: calls `InvertPropagateBlock` ONLY (gating `InvertFindBasicBlocks` on
+  //      `optimize > 0`), replays `RunStupidLifeAnalysis`, and rejects stale `REG_DEAD` notes.
+  struct RecordingStage8Provider final : public SubfunctionInverseProvider {
+    mutable std::vector<std::string> call_log;
+    mutable std::vector<CompilationProfile> seen_profiles;
+    bool inject_stale_dead_note = false;
+
+    RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph& x,
+                                             const CompilationProfile& profile) const override {
+      call_log.push_back("InvertPropagateBlock");
+      seen_profiles.push_back(profile);
+      RtlControlFlowGraph out = x;
+      out.pass = RtlPassKind::kFlow;
+      out.sideband.basic_block_live_at_start.clear();
+      for (auto& blk : out.rpo_blocks) {
+        for (std::string& pat : blk.instructions) {
+          pat = StripTrailingRegNotesFromPattern(pat);
+        }
+        if (inject_stale_dead_note && !blk.instructions.empty()) {
+          blk.instructions[0] += " (expr_list:REG_DEAD (reg:SI 4 a0) (nil))";
+        }
+        blk.SyncRtlInsnsFromInstructions();
+      }
+      return out;
+    }
+
+    RtlControlFlowGraph InvertFindBasicBlocks(const RtlControlFlowGraph& x,
+                                              const CompilationProfile& profile) const override {
+      call_log.push_back("InvertFindBasicBlocks");
+      seen_profiles.push_back(profile);
+      RtlControlFlowGraph out = x;
+      out.pass = RtlPassKind::kCse2;
+      return out;
+    }
+  };
+
+  const RtlControlFlowGraph base_cse2 = make_cse2_cfg({});
+
+  // `-O2` positive + negative
+  {
+    ctx.BeginFunction("stage8_verify_o2_fwd");
+    hooks.ApplyCompilationProfile(o2_prof);
+    ctx.MaterializeFromCfg(base_cse2);
+    hooks.RunFlowAnalysis();
+    const RtlControlFlowGraph o2_flow = ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kFlow);
+
+    RecordingStage8Provider provider;
+    RightInverseVerifier verifier(&ctx, &hooks, &provider);
+    ctx.BeginFunction("stage8_verify_o2_1arg");
+    hooks.ApplyCompilationProfile(o2_prof);
+    const RightInverseResult res_1arg = verifier.VerifyFlowStageRightInverse(o2_flow);
+    EXPECT_TRUE(res_1arg.matches) << res_1arg.diff_detail;
+    EXPECT_EQ(provider.call_log,
+              (std::vector<std::string>{"InvertPropagateBlock", "InvertFindBasicBlocks"}));
+    ASSERT_EQ(provider.seen_profiles.size(), 2u);
+    EXPECT_EQ(provider.seen_profiles[0].optimize_level, 2);
+    EXPECT_EQ(provider.seen_profiles[0].c_flags, o2_flags);
+    EXPECT_EQ(provider.seen_profiles[1].optimize_level, 2);
+    EXPECT_EQ(provider.seen_profiles[1].c_flags, o2_flags);
+
+    ctx.BeginFunction("stage8_verify_o2_2arg");
+    hooks.ApplyCompilationProfile(o2_prof);
+    const RightInverseResult res_2arg = verifier.VerifyFlowStageRightInverse(o2_flow, base_cse2);
+    EXPECT_TRUE(res_2arg.matches) << res_2arg.diff_detail;
+
+    RtlControlFlowGraph bad_cse2 = base_cse2;
+    bad_cse2.rpo_blocks[0].instructions[0] = "(set (reg:SI 72) (const_int 999))";
+    bad_cse2.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    ctx.BeginFunction("stage8_verify_o2_2arg_neg");
+    hooks.ApplyCompilationProfile(o2_prof);
+    EXPECT_FALSE(verifier.VerifyFlowStageRightInverse(o2_flow, bad_cse2).matches);
+  }
+
+  // `-O0` positive + negative (stale REG_DEAD rejected; InvertFindBasicBlocks skipped)
+  {
+    ctx.BeginFunction("stage8_verify_o0_fwd");
+    hooks.ApplyCompilationProfile(o0_prof);
+    ctx.MaterializeFromCfg(base_cse2);
+    hooks.RunStupidLifeAnalysis();
+    const RtlControlFlowGraph o0_flow = ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kFlow);
+
+    RecordingStage8Provider provider;
+    RightInverseVerifier verifier(&ctx, &hooks, &provider);
+    ctx.BeginFunction("stage8_verify_o0_1arg");
+    hooks.ApplyCompilationProfile(o0_prof);
+    const RightInverseResult res_1arg = verifier.VerifyFlowStageRightInverse(o0_flow);
+    EXPECT_TRUE(res_1arg.matches) << res_1arg.diff_detail;
+    EXPECT_EQ(provider.call_log, (std::vector<std::string>{"InvertPropagateBlock"}));
+    ASSERT_EQ(provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(provider.seen_profiles[0].optimize_level, 0);
+    EXPECT_EQ(provider.seen_profiles[0].c_flags, o0_flags);
+
+    ctx.BeginFunction("stage8_verify_o0_2arg");
+    hooks.ApplyCompilationProfile(o0_prof);
+    const RightInverseResult res_2arg = verifier.VerifyFlowStageRightInverse(o0_flow, base_cse2);
+    EXPECT_TRUE(res_2arg.matches) << res_2arg.diff_detail;
+
+    provider.inject_stale_dead_note = true;
+    ctx.BeginFunction("stage8_verify_o0_stale_neg");
+    hooks.ApplyCompilationProfile(o0_prof);
+    EXPECT_FALSE(verifier.VerifyFlowStageRightInverse(o0_flow).matches)
+        << "VerifyFlowStageRightInverse at -O0 must reject stale REG_DEAD notes";
+  }
+
+  // 3. 2-arg `VerifySuffixRightInverse(RtlPassKind::kCse2, input_x)` must invoke
+  //    `InvertPropagateBlock` before `InvertFindBasicBlocks` (at `-O2`) and skip
+  //    `InvertFindBasicBlocks` at `-O0`, forwarding `effective_profile`.
+  {
+    constexpr std::string_view kSrc = "int s8_suffix_probe(int a) { return a + 3; }\n";
+    struct SuffixOrderProbeProvider final : public SubfunctionInverseProvider {
+      const FunctionCompilationTrace* trace = nullptr;
+      mutable std::vector<std::string> stage8_calls;
+      mutable std::vector<CompilationProfile> stage8_profiles;
+
+      RtlControlFlowGraph InvertFinalAndGasFunction(const Stage0FunctionInput&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kDbr);
+      }
+      RtlControlFlowGraph InvertDbrSchedule(const RtlControlFlowGraph&,
+                                            const CompilationProfile&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kJump2);
+      }
+      RtlControlFlowGraph InvertMakeReturnInsns(const RtlControlFlowGraph& x) const override {
+        return x;
+      }
+      RtlControlFlowGraph InvertRelaxDelaySlots(const RtlControlFlowGraph& x) const override {
+        return x;
+      }
+      RtlControlFlowGraph InvertFillEagerDelaySlots(const RtlControlFlowGraph& x,
+                                                    const CompilationProfile&) const override {
+        return x;
+      }
+      RtlControlFlowGraph InvertFillSimpleDelaySlots(const RtlControlFlowGraph&,
+                                                     const CompilationProfile&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kJump2);
+      }
+      RtlControlFlowGraph InvertDoCrossJump(const RtlControlFlowGraph&,
+                                            const CompilationProfile&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kSched2);
+      }
+      RtlControlFlowGraph InvertSched2PostReload(const RtlControlFlowGraph&,
+                                                 const CompilationProfile&, bool) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kGreg);
+      }
+      RtlControlFlowGraph InvertAlterReg(const RtlControlFlowGraph& x, const CompilationProfile&,
+                                         int) const override {
+        return x;
+      }
+      RtlControlFlowGraph InvertReload(const RtlControlFlowGraph& x,
+                                       const CompilationProfile&) const override {
+        return x;
+      }
+      RtlControlFlowGraph InvertGlobalAlloc(const RtlControlFlowGraph&,
+                                            const CompilationProfile&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kLreg);
+      }
+      RtlControlFlowGraph InvertBlockAlloc(const RtlControlFlowGraph& x,
+                                           const CompilationProfile&) const override {
+        return x;
+      }
+      RtlControlFlowGraph InvertUpdateEquivRegs(const RtlControlFlowGraph&,
+                                                const CompilationProfile&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kSched);
+      }
+      RtlControlFlowGraph InvertScheduleBlock(const RtlControlFlowGraph&,
+                                              const CompilationProfile&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kCombine);
+      }
+      RtlControlFlowGraph InvertTryCombine(const RtlControlFlowGraph&,
+                                           const CompilationProfile&) const override {
+        return trace->pass_snapshots.at(RtlPassKind::kFlow);
+      }
+      RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph&,
+                                               const CompilationProfile& profile) const override {
+        stage8_calls.push_back("InvertPropagateBlock");
+        stage8_profiles.push_back(profile);
+        return trace->pass_snapshots.at(RtlPassKind::kCse2);
+      }
+      RtlControlFlowGraph InvertFindBasicBlocks(const RtlControlFlowGraph& x,
+                                                const CompilationProfile& profile) const override {
+        stage8_calls.push_back("InvertFindBasicBlocks");
+        stage8_profiles.push_back(profile);
+        return x;
+      }
+    };
+
+    for (int opt : {2, 0}) {
+      const auto& flags = (opt > 0) ? o2_flags : o0_flags;
+      ctx.BeginFunction("s8_suffix_probe");
+      hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = opt, .c_flags = flags});
+      const FunctionCompilationTrace trace =
+          hooks.TraceForwardCompilation(kSrc, "s8_suffix_probe", flags, "s8_suffix_probe");
+      ASSERT_FALSE(trace.stage0_input.machine_words.empty());
+
+      SuffixOrderProbeProvider probe;
+      probe.trace = &trace;
+      RightInverseVerifier suffix_verifier(&ctx, &hooks, &probe);
+      const RightInverseResult res =
+          suffix_verifier.VerifySuffixRightInverse(RtlPassKind::kCse2, trace.stage0_input);
+      EXPECT_TRUE(res.matches) << "opt=" << opt << ": " << res.diff_detail;
+      if (opt > 0) {
+        EXPECT_EQ(probe.stage8_calls,
+                  (std::vector<std::string>{"InvertPropagateBlock", "InvertFindBasicBlocks"}));
+        ASSERT_EQ(probe.stage8_profiles.size(), 2u);
+        EXPECT_EQ(probe.stage8_profiles[0].optimize_level, 2);
+        EXPECT_EQ(probe.stage8_profiles[1].optimize_level, 2);
+      } else {
+        EXPECT_EQ(probe.stage8_calls, (std::vector<std::string>{"InvertPropagateBlock"}));
+        ASSERT_EQ(probe.stage8_profiles.size(), 1u);
+        EXPECT_EQ(probe.stage8_profiles[0].optimize_level, 0);
+      }
+    }
   }
 }
 
