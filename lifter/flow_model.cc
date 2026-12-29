@@ -1158,8 +1158,216 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
   return absl::OkStatus();
 }
 
-// Mirrors `flow.c:434-506` (`find_basic_blocks` block partitioning, loop depth,
-// `drops_in`, and `LABEL_REFS` edge wiring).
+// Mirrors `flow.c:765-790` (`uses_reg_or_mem` for computed-jump detection).
+bool UsesRegOrMemExpr(const RtlExpr& expr) {
+  if (expr.op == RtlOp::kReg || expr.op == RtlOp::kMem) {
+    return true;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (UsesRegOrMemExpr(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsComputedJumpExpr(const RtlExpr& pat) {
+  if (pat.IsParallel()) {
+    for (const RtlExpr& elem : pat.children) {
+      if (elem.op == RtlOp::kUse && !elem.children.empty() &&
+          elem.children[0].op == RtlOp::kLabelRef) {
+        return false;
+      }
+    }
+    for (const RtlExpr& elem : pat.children) {
+      if (elem.IsSet() && elem.SetDest().op == RtlOp::kPc && UsesRegOrMemExpr(elem.SetSrc())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return pat.IsSet() && pat.SetDest().op == RtlOp::kPc && UsesRegOrMemExpr(pat.SetSrc());
+}
+
+bool IsSimpleUncondJumpExpr(const RtlExpr& pat) {
+  return pat.IsSet() && pat.SetDest().op == RtlOp::kPc && pat.SetSrc().op == RtlOp::kLabelRef;
+}
+
+// Mirrors `flow.c:476-506, 522-729` (`find_basic_blocks` reachability,
+// `LABEL_REFS` wiring, fake reachability, unreachable block deletion, and
+// redundant jump-around-deleted-block removal).
+void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
+  const int n_bb = static_cast<int>(prog->gcc_blocks.size());
+  const int n_nodes = static_cast<int>(prog->nodes.size());
+  if (n_bb <= 0) {
+    return;
+  }
+
+  absl::btree_map<int, int> suid_to_bb;
+  for (int idx = 0; idx < n_nodes; ++idx) {
+    if (prog->nodes[idx].kind == ChainNodeKind::kCodeLabel && prog->nodes[idx].block_num >= 0) {
+      suid_to_bb[prog->nodes[idx].suid] = prog->nodes[idx].block_num;
+    }
+  }
+
+  // `flow.c:476-481, 499-501`: labels referenced by `REG_LABEL` notes stay live.
+  absl::btree_set<int> label_value_bbs;
+  for (const ChainNode& node : prog->nodes) {
+    if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) {
+      continue;
+    }
+    for (const RtlRegNote& note : node.pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegLabel && note.datum.op == RtlOp::kCodeLabel &&
+          !note.datum.generic_items.empty() &&
+          note.datum.generic_items[0].kind == RtlExpr::GenericItem::Kind::kInt) {
+        if (auto it = suid_to_bb.find(static_cast<int>(note.datum.generic_items[0].int_val));
+            it != suid_to_bb.end()) {
+          label_value_bbs.insert(it->second);
+        }
+      }
+    }
+  }
+
+  // Collect raw outgoing jump targets per block (before pruning unreachable blocks).
+  std::vector<std::vector<int>> raw_jump_targets(static_cast<size_t>(n_bb));
+  auto add_raw_target = [&](int b, int target_bb) {
+    if (target_bb < 0 || target_bb >= n_bb) {
+      return;
+    }
+    auto& out_t = raw_jump_targets[b];
+    if (std::find(out_t.begin(), out_t.end(), target_bb) == out_t.end()) {
+      out_t.push_back(target_bb);
+    }
+  };
+  for (int b = 0; b < n_bb; ++b) {
+    const int end_idx = prog->gcc_blocks[b].end_node;
+    if (end_idx < 0) {
+      continue;
+    }
+    const ChainNode& end_node = prog->nodes[end_idx];
+    if (end_node.kind == ChainNodeKind::kJumpInsn) {
+      if (end_node.jump_target_rpo_block.has_value()) {
+        const size_t rpo_t = *end_node.jump_target_rpo_block;
+        if (rpo_t < prog->rpo_block_label_node.size() && prog->rpo_block_label_node[rpo_t] >= 0) {
+          add_raw_target(b, prog->nodes[prog->rpo_block_label_node[rpo_t]].block_num);
+        }
+      }
+      // Tablejump `(use (label_ref L_tbl))` links to the immediately following
+      // `CODE_LABEL + ADDR_VEC` GCC block (`flow.c:803-850`).
+      if (IsTableJumpExpr(end_node.pn.pattern)) {
+        for (int s = end_idx + 1; s < n_nodes; ++s) {
+          const ChainNode& sn = prog->nodes[s];
+          if (sn.kind == ChainNodeKind::kCodeLabel && sn.is_tablejump_label) {
+            add_raw_target(b, sn.block_num);
+            break;
+          }
+          if (sn.kind != ChainNodeKind::kBarrier && sn.kind != ChainNodeKind::kNote) {
+            break;
+          }
+        }
+      }
+      if (IsComputedJumpExpr(end_node.pn.pattern)) {
+        for (int lb : label_value_bbs) {
+          add_raw_target(b, lb);
+        }
+      }
+    } else if (end_node.kind == ChainNodeKind::kAddrVecJump) {
+      for (size_t rpo_t : end_node.addr_vec_target_rpo_blocks) {
+        if (rpo_t < prog->rpo_block_label_node.size() && prog->rpo_block_label_node[rpo_t] >= 0) {
+          add_raw_target(b, prog->nodes[prog->rpo_block_label_node[rpo_t]].block_num);
+        }
+      }
+    }
+  }
+
+  // `flow.c:597-617`: fixed-point reachability + `LABEL_REFS` edge wiring.
+  std::vector<uint8_t> block_live(static_cast<size_t>(n_bb), 0);
+  std::vector<uint8_t> block_marked(static_cast<size_t>(n_bb), 0);
+  block_live[0] = 1;
+  for (int lb : label_value_bbs) {
+    if (lb >= 0 && lb < n_bb) {
+      block_live[lb] = 1;
+    }
+  }
+  auto add_edge = [&](int b, int target_bb) {
+    auto& out_t = prog->gcc_blocks[b].jump_target_blocks;
+    if (std::find(out_t.begin(), out_t.end(), target_bb) == out_t.end()) {
+      out_t.push_back(target_bb);
+    }
+    auto& in_f = prog->gcc_blocks[target_bb].label_ref_from_blocks;
+    if (std::find(in_f.begin(), in_f.end(), b) == in_f.end()) {
+      in_f.push_back(b);
+    }
+  };
+  bool something_marked = true;
+  while (something_marked) {
+    something_marked = false;
+    for (int b = 0; b < n_bb; ++b) {
+      if (block_live[b] != 0 && block_marked[b] == 0) {
+        block_marked[b] = 1;
+        something_marked = true;
+        if (b + 1 < n_bb && prog->gcc_blocks[b + 1].drops_in) {
+          block_live[b + 1] = 1;
+        }
+        for (int target_bb : raw_jump_targets[b]) {
+          block_live[target_bb] = 1;
+          add_edge(b, target_bb);
+        }
+      }
+    }
+  }
+
+  // `flow.c:627-631`: fake drop-in for live-but-unreferenced preserved/REG_LABEL blocks.
+  for (int b = 1; b < n_bb; ++b) {
+    const int head_idx = prog->gcc_blocks[b].head_node;
+    if (block_live[b] != 0 && !prog->gcc_blocks[b].drops_in && head_idx >= 0 &&
+        prog->nodes[head_idx].kind == ChainNodeKind::kCodeLabel &&
+        prog->gcc_blocks[b].label_ref_from_blocks.empty()) {
+      prog->gcc_blocks[b].drops_in = true;
+    }
+  }
+
+  // `flow.c:638-729`: delete unreachable blocks and no-op jumps around them.
+  for (int b = 0; b < n_bb; ++b) {
+    if (block_live[b] != 0) {
+      continue;
+    }
+    const int head_idx = prog->gcc_blocks[b].head_node;
+    const int end_idx = prog->gcc_blocks[b].end_node;
+    for (int idx = head_idx; idx <= end_idx && idx < n_nodes; ++idx) {
+      if (prog->nodes[idx].kind != ChainNodeKind::kNote) {
+        prog->nodes[idx].is_deleted = true;
+      }
+    }
+    if (end_idx + 1 < n_nodes && prog->nodes[end_idx + 1].kind == ChainNodeKind::kBarrier) {
+      prog->nodes[end_idx + 1].is_deleted = true;
+    }
+    if (b > 0 && block_live[b - 1] != 0) {
+      for (int j = b + 1; j < n_bb; ++j) {
+        if (block_live[j] != 0) {
+          const int prev_end = prog->gcc_blocks[b - 1].end_node;
+          if (prev_end >= 0 && !prog->nodes[prev_end].is_deleted &&
+              prog->nodes[prev_end].kind == ChainNodeKind::kJumpInsn &&
+              IsSimpleUncondJumpExpr(prog->nodes[prev_end].pn.pattern)) {
+            const int target_uid =
+                static_cast<int>(prog->nodes[prev_end].pn.pattern.SetSrc().int_val);
+            if (auto it = suid_to_bb.find(target_uid); it != suid_to_bb.end() && it->second == j) {
+              prog->nodes[prev_end].is_deleted = true;
+              if (prev_end + 1 < n_nodes &&
+                  prog->nodes[prev_end + 1].kind == ChainNodeKind::kBarrier) {
+                prog->nodes[prev_end + 1].is_deleted = true;
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+
+// Mirrors `flow.c:434-757` (`find_basic_blocks` block partitioning, loop depth,
+// `drops_in`, reachability, unreachable block deletion, and `LABEL_REFS` wiring).
 absl::Status PartitionGccBasicBlocks(LinearFlowProgram* prog) {
   prog->gcc_blocks.clear();
   ChainNodeKind prev_kind = ChainNodeKind::kJumpInsn;
@@ -1213,61 +1421,18 @@ absl::Status PartitionGccBasicBlocks(LinearFlowProgram* prog) {
     prog->gcc_blocks[b].drops_in = (p >= 0 && prog->nodes[p].kind != ChainNodeKind::kBarrier);
   }
 
-  // Wire `LABEL_REFS` / outgoing jump targets between GCC basic blocks.
-  for (int b = 0; b < n_bb; ++b) {
-    const int end_idx = prog->gcc_blocks[b].end_node;
-    if (end_idx < 0) continue;
-    const ChainNode& end_node = prog->nodes[end_idx];
-    auto add_edge = [&](int target_bb) {
-      if (target_bb < 0 || target_bb >= n_bb) return;
-      auto& out_t = prog->gcc_blocks[b].jump_target_blocks;
-      if (std::find(out_t.begin(), out_t.end(), target_bb) == out_t.end()) {
-        out_t.push_back(target_bb);
-      }
-      auto& in_f = prog->gcc_blocks[target_bb].label_ref_from_blocks;
-      if (std::find(in_f.begin(), in_f.end(), b) == in_f.end()) {
-        in_f.push_back(b);
-      }
-    };
-    if (end_node.kind == ChainNodeKind::kJumpInsn) {
-      if (end_node.jump_target_rpo_block.has_value()) {
-        const size_t rpo_t = *end_node.jump_target_rpo_block;
-        if (rpo_t < prog->rpo_block_label_node.size() && prog->rpo_block_label_node[rpo_t] >= 0) {
-          add_edge(prog->nodes[prog->rpo_block_label_node[rpo_t]].block_num);
-        }
-      }
-      // Tablejump `(use (label_ref L_tbl))` links to the immediately following
-      // `CODE_LABEL + ADDR_VEC` GCC block (`flow.c:803-850`).
-      if (IsTableJumpExpr(end_node.pn.pattern)) {
-        for (int s = end_idx + 1; s < static_cast<int>(prog->nodes.size()); ++s) {
-          const ChainNode& sn = prog->nodes[s];
-          if (sn.kind == ChainNodeKind::kCodeLabel && sn.is_tablejump_label) {
-            add_edge(sn.block_num);
-            break;
-          }
-          if (sn.kind != ChainNodeKind::kBarrier && sn.kind != ChainNodeKind::kNote) {
-            break;
-          }
-        }
-      }
-    } else if (end_node.kind == ChainNodeKind::kAddrVecJump) {
-      for (size_t rpo_t : end_node.addr_vec_target_rpo_blocks) {
-        if (rpo_t < prog->rpo_block_label_node.size() && prog->rpo_block_label_node[rpo_t] >= 0) {
-          add_edge(prog->nodes[prog->rpo_block_label_node[rpo_t]].block_num);
-        }
-      }
-    }
-  }
+  WireReachableEdgesAndPruneUnreachableBlocks(prog);
 
   // Validate `propagate_block` trailing-note forward extension + full backward
   // loop-depth traversal (`flow.c:1396-1404, 1446-1454`).
   for (int b = 0; b < n_bb; ++b) {
     int ld = prog->gcc_blocks[b].loop_depth;
     int last = prog->gcc_blocks[b].end_node;
-    while (last + 1 < static_cast<int>(prog->nodes.size()) &&
-           prog->nodes[last + 1].kind == ChainNodeKind::kNote) {
+    while (
+        last + 1 < static_cast<int>(prog->nodes.size()) &&
+        (prog->nodes[last + 1].kind == ChainNodeKind::kNote || prog->nodes[last + 1].is_deleted)) {
       ++last;
-      if (prog->nodes[last].loop_note.has_value()) {
+      if (!prog->nodes[last].is_deleted && prog->nodes[last].loop_note.has_value()) {
         if (*prog->nodes[last].loop_note == RtlLoopNoteKind::kLoopBeg) {
           ++ld;
         } else if (*prog->nodes[last].loop_note == RtlLoopNoteKind::kLoopEnd) {
@@ -1276,7 +1441,8 @@ absl::Status PartitionGccBasicBlocks(LinearFlowProgram* prog) {
       }
     }
     for (int idx = last; idx >= prog->gcc_blocks[b].head_node; --idx) {
-      if (prog->nodes[idx].kind == ChainNodeKind::kNote && prog->nodes[idx].loop_note.has_value()) {
+      if (!prog->nodes[idx].is_deleted && prog->nodes[idx].kind == ChainNodeKind::kNote &&
+          prog->nodes[idx].loop_note.has_value()) {
         if (*prog->nodes[idx].loop_note == RtlLoopNoteKind::kLoopEnd) {
           ++ld;
         } else if (*prog->nodes[idx].loop_note == RtlLoopNoteKind::kLoopBeg) {
@@ -1913,12 +2079,13 @@ void PropagateBlock(LinearFlowProgram* prog, FlowState* st, int bnum, RegBitSet*
   int loop_depth = bb.loop_depth;
   std::optional<RtlExpr> last_mem_set;
 
-  // Include trailing notes after `end_node` (`flow.c:1396-1404`).
+  // Include trailing notes (and deleted-insn notes from `find_basic_blocks`)
+  // after `end_node` (`flow.c:1396-1404`).
   int last = bb.end_node;
   while (last + 1 < static_cast<int>(prog->nodes.size()) &&
-         prog->nodes[last + 1].kind == ChainNodeKind::kNote) {
+         (prog->nodes[last + 1].kind == ChainNodeKind::kNote || prog->nodes[last + 1].is_deleted)) {
     ++last;
-    if (prog->nodes[last].loop_note.has_value()) {
+    if (!prog->nodes[last].is_deleted && prog->nodes[last].loop_note.has_value()) {
       if (*prog->nodes[last].loop_note == RtlLoopNoteKind::kLoopBeg) {
         ++loop_depth;
       } else if (*prog->nodes[last].loop_note == RtlLoopNoteKind::kLoopEnd) {
@@ -2666,6 +2833,9 @@ FlowPassResult RunOptimizedFlowModel(const RtlControlFlowGraph& pre_cfg, LinearF
   // `kGccLifeAnalysis` and `kGccFlowAnalysis` ONLY — skipped by granular).
   if (mode != FlowDispatchMode::kGranularPropagateBlock) {
     for (ChainNode& node : prog->nodes) {
+      if (node.is_deleted) {
+        continue;
+      }
       if (node.kind == ChainNodeKind::kCallInsn) {
         node.insn_volatile = true;
       } else if (node.kind == ChainNodeKind::kInsn || node.kind == ChainNodeKind::kJumpInsn) {
@@ -2745,6 +2915,15 @@ FlowPassResult RunOptimizedFlowModel(const RtlControlFlowGraph& pre_cfg, LinearF
       }
       for (int from_bb : prog->gcc_blocks[i].label_ref_from_blocks) {
         if (from_bb >= 0 && from_bb < n_bb) {
+          // `ExecuteLifeAnalysisGranular` (`gcc_harness/function_hooks.cc:4758-4759`)
+          // follows jump edges via `basic_block_end[from_bb]->code == kJumpInsn`,
+          // which is false when `find_basic_blocks` (`flow.c:719`) turned a no-op
+          // jump around a deleted unreachable block into `NOTE_INSN_DELETED`.
+          if (mode == FlowDispatchMode::kGranularPropagateBlock &&
+              prog->gcc_blocks[from_bb].end_node >= 0 &&
+              prog->nodes[prog->gcc_blocks[from_bb].end_node].is_deleted) {
+            continue;
+          }
           new_live_at_end[from_bb].OrWith(live_at_start[i]);
         }
       }

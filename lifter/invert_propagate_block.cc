@@ -560,18 +560,66 @@ void CollectCrossBlockBlamedPseudos(const RtlControlFlowGraph& flow_cfg_x,
                                     const flow_model::FlowReplayResult& replay,
                                     absl::btree_set<int>* blamed_pseudos) {
   absl::btree_set<int> local_mismatched_pseudos;
+  absl::btree_set<size_t> deleted_indices_in_block;
+  auto record_dead_reg_dest = [&](const RtlExpr& elem) {
+    if (!elem.IsSet()) {
+      return;
+    }
+    const RtlExpr* dst = &elem.SetDest();
+    while ((dst->op == RtlOp::kSubreg || dst->op == RtlOp::kStrictLowPart ||
+            dst->op == RtlOp::kZeroExtract || dst->op == RtlOp::kSignExtract) &&
+           !dst->children.empty()) {
+      dst = &dst->children[0];
+    }
+    if (dst->IsReg() && dst->RegNo() >= kMipsFirstPseudoRegister) {
+      local_mismatched_pseudos.insert(dst->RegNo());
+    }
+  };
+  for (const flow_model::DeletedInsnEvent& ev : replay.deleted_insns) {
+    if (ev.block_idx != first_bad) {
+      continue;
+    }
+    deleted_indices_in_block.insert(ev.insn_idx);
+    if (ev.reason == flow_model::DeletedInsnReason::kDeadRegStore &&
+        ev.block_idx < candidate_pre.rpo_blocks.size() &&
+        ev.insn_idx < candidate_pre.rpo_blocks[ev.block_idx].instructions.size()) {
+      auto pn =
+          ParsePatternAndNotes(candidate_pre.rpo_blocks[ev.block_idx].instructions[ev.insn_idx]);
+      if (pn.ok()) {
+        if (pn->pattern.IsParallel()) {
+          for (const RtlExpr& elem : pn->pattern.children) {
+            record_dead_reg_dest(elem);
+          }
+        } else {
+          record_dead_reg_dest(pn->pattern);
+        }
+      }
+    }
+  }
+
   auto replayed_or = flow_model::RunFlowPass(candidate_pre, profile, failing_mode);
   if (replayed_or.ok() && first_bad < flow_cfg_x.rpo_blocks.size() &&
       first_bad < replayed_or->post_cfg.rpo_blocks.size()) {
     const auto& exp_insns = flow_cfg_x.rpo_blocks[first_bad].instructions;
     const auto& act_insns = replayed_or->post_cfg.rpo_blocks[first_bad].instructions;
-    const size_t min_n = std::min(exp_insns.size(), act_insns.size());
-    for (size_t i = 0; i < min_n; ++i) {
-      if (exp_insns[i] == act_insns[i]) {
+    // Align surviving instructions by skipping indices deleted during replay so
+    // an injected dead local store cannot shift-misalign subsequent insns and
+    // falsely blame unrelated cross-block pseudos.
+    size_t act_i = 0;
+    for (size_t exp_i = 0; exp_i < exp_insns.size(); ++exp_i) {
+      if (deleted_indices_in_block.contains(exp_i)) {
         continue;
       }
-      auto exp_pn = ParsePatternAndNotes(exp_insns[i]);
-      auto act_pn = ParsePatternAndNotes(act_insns[i]);
+      if (act_i >= act_insns.size()) {
+        break;
+      }
+      const std::string& exp_s = exp_insns[exp_i];
+      const std::string& act_s = act_insns[act_i++];
+      if (exp_s == act_s) {
+        continue;
+      }
+      auto exp_pn = ParsePatternAndNotes(exp_s);
+      auto act_pn = ParsePatternAndNotes(act_s);
       if (!exp_pn.ok() || !act_pn.ok()) {
         continue;
       }
@@ -588,19 +636,6 @@ void CollectCrossBlockBlamedPseudos(const RtlControlFlowGraph& flow_cfg_x,
         if (exp_counts[r] != cnt) {
           local_mismatched_pseudos.insert(r);
         }
-      }
-    }
-  }
-  // Include dead-reg-store destination pseudos deleted in `first_bad`.
-  for (const flow_model::DeletedInsnEvent& ev : replay.deleted_insns) {
-    if (ev.block_idx == first_bad && ev.reason == flow_model::DeletedInsnReason::kDeadRegStore &&
-        ev.block_idx < candidate_pre.rpo_blocks.size() &&
-        ev.insn_idx < candidate_pre.rpo_blocks[ev.block_idx].instructions.size()) {
-      auto pn =
-          ParsePatternAndNotes(candidate_pre.rpo_blocks[ev.block_idx].instructions[ev.insn_idx]);
-      if (pn.ok() && pn->pattern.IsSet() && pn->pattern.SetDest().IsReg() &&
-          pn->pattern.SetDest().RegNo() >= kMipsFirstPseudoRegister) {
-        local_mismatched_pseudos.insert(pn->pattern.SetDest().RegNo());
       }
     }
   }

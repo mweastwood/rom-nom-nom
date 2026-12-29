@@ -687,6 +687,39 @@ TEST_F(InvertPropagateBlockTest, RejectsOutOfImageCfgsWithMinimalOneBlockConflic
     EXPECT_TRUE(out.conflict.blamed_pseudos.empty());
   }
 
+  // 4b) Dead local scalar store inserted at index 0 BEFORE cross-block insns in B1:
+  //     surviving insns shift by -1 on replay, so `CollectCrossBlockBlamedPseudos` must
+  //     skip deleted indices and keep `blamed_pseudos` EMPTY (never falsely blaming r72/r73).
+  {
+    RtlControlFlowGraph bad = valid_flow;
+    const std::string dead_local = "(set (reg:SI 76) (const_int 1234))";
+    bad.rpo_blocks[1].instructions.insert(bad.rpo_blocks[1].instructions.begin(), dead_local);
+    RtlInsn dead_rinsn;
+    dead_rinsn.canonical_pattern = dead_local;
+    bad.rpo_blocks[1].rtl_insns.insert(bad.rpo_blocks[1].rtl_insns.begin(), dead_rinsn);
+
+    const StageStepOutput out = InvertPropagateBlockWithChoices(bad, o2, {});
+    EXPECT_FALSE(out.ok);
+    EXPECT_EQ(out.conflict.blamed_blocks, (absl::btree_set<size_t>{1}));
+    EXPECT_TRUE(out.conflict.blamed_pseudos.empty());
+  }
+
+  // 4c) Dead cross-block `(set (subreg:SI (reg:DI 72) 0) ...)` in B1 unwraps `SUBREG`
+  //     and accurately blames cross-block pseudo `72`.
+  {
+    RtlControlFlowGraph bad = valid_flow;
+    const std::string dead_subreg = "(set (subreg:SI (reg:DI 72) 0) (const_int 0))";
+    bad.rpo_blocks[1].instructions.insert(bad.rpo_blocks[1].instructions.begin() + 3, dead_subreg);
+    RtlInsn dead_rinsn;
+    dead_rinsn.canonical_pattern = dead_subreg;
+    bad.rpo_blocks[1].rtl_insns.insert(bad.rpo_blocks[1].rtl_insns.begin() + 3, dead_rinsn);
+
+    const StageStepOutput out = InvertPropagateBlockWithChoices(bad, o2, {});
+    EXPECT_FALSE(out.ok);
+    EXPECT_EQ(out.conflict.blamed_blocks, (absl::btree_set<size_t>{1}));
+    EXPECT_EQ(out.conflict.blamed_pseudos, (absl::btree_set<int>{72}));
+  }
+
   // 5) Redundant `MEM` store present in `.05.flow` (B1) -> rejected, blames B1.
   {
     RtlControlFlowGraph bad = valid_flow;

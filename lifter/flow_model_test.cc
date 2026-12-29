@@ -947,6 +947,44 @@ TEST_F(FlowModelDifferentialTest, AsmOperandsVectorFormattingDeadNotesAndMemoryC
   }
 }
 
+TEST_F(FlowModelDifferentialTest,
+       FindBasicBlocksPrunesUnreachableBlockAndRedundantJumpInBothModes) {
+  const CompilationProfile o1{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  // B0 jumps unconditionally over unreachable B1 to B2 (`L0`).
+  // `flow.c:638-729` deletes unreachable B1 AND deletes B0's now-redundant jump
+  // to `L0`, while `kGranularPropagateBlock` vs `kGccLifeAnalysis` diverge on
+  // `reg_live_length` of `$sp`/`$fp` because `ExecuteLifeAnalysisGranular`
+  // (`function_hooks.cc:4758-4759`) checks `basic_block_end[0]->code == kJumpInsn`.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kFlow;
+  cfg.sideband.max_regno = 76;
+  cfg.rpo_blocks.resize(3);
+
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].successors = {2};
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+  cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (pc) (label_ref L0))");
+
+  cfg.rpo_blocks[1].id = 1;
+  cfg.rpo_blocks[1].successors = {2};
+  cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 73) (const_int 99))");
+  cfg.rpo_blocks[1].AddPatternOnly("(use (reg:SI 73))");
+
+  cfg.rpo_blocks[2].id = 2;
+  cfg.rpo_blocks[2].has_label = true;
+
+  AssertParityWithGcc(cfg, o1, FlowDispatchMode::kGranularPropagateBlock, "unreach_prune_gran");
+  AssertParityWithGcc(cfg, o1, FlowDispatchMode::kGccLifeAnalysis, "unreach_prune_life");
+
+  auto fwd = RunFlowPass(cfg, o1, FlowDispatchMode::kGranularPropagateBlock);
+  ASSERT_TRUE(fwd.ok()) << fwd.status();
+  ASSERT_EQ(fwd->post_cfg.rpo_blocks.size(), 2U);
+  EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].instructions.size(), 3U);
+}
+
 // =============================================================================
 // 2. Full Shared Corpus Differential Parity (4,928 Cases, 32 Shards)
 // =============================================================================
