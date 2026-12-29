@@ -595,6 +595,13 @@ void CollectLabelRefTokensInExpr(const RtlExpr& expr, std::vector<std::string>* 
       } else {
         out->push_back(absl::StrCat(node.int_val));
       }
+    } else if (node.op == RtlOp::kCodeLabel && !node.generic_items.empty()) {
+      const RtlExpr::GenericItem& first = node.generic_items[0];
+      if (first.kind == RtlExpr::GenericItem::Kind::kBareAtom && !first.text.empty()) {
+        out->push_back(first.text);
+      } else if (first.kind == RtlExpr::GenericItem::Kind::kInt) {
+        out->push_back(absl::StrCat(first.int_val));
+      }
     }
   });
 }
@@ -634,6 +641,10 @@ struct ChainNode {
   std::optional<RtlLoopNoteKind> loop_note;
   bool is_function_beg_note = false;
   bool is_deleted = false;
+  // Distinguishes physically unlinked nodes (`flow_delete_insn` at `flow.c:664, 859-867`
+  // and `delete_insn(barrier)` at `jump.c:3437-3456`) from in-place `NOTE_INSN_DELETED`
+  // conversions (`flow.c:669-688, 719-721`) which remain in `NEXT_INSN`/`PREV_INSN`.
+  bool is_unlinked = false;
   bool insn_volatile = false;
   bool synthesized_uncond_jump = false;
   RtlPatternAndNotes pn;
@@ -1211,19 +1222,68 @@ bool IsSimpleUncondJumpExpr(const RtlExpr& pat) {
   return pat.IsSet() && pat.SetDest().op == RtlOp::kPc && pat.SetSrc().op == RtlOp::kLabelRef;
 }
 
+int NextInChain(const LinearFlowProgram& prog, int idx) {
+  const int n_nodes = static_cast<int>(prog.nodes.size());
+  for (int cur = idx + 1; cur < n_nodes; ++cur) {
+    if (!prog.nodes[cur].is_unlinked) {
+      return cur;
+    }
+  }
+  return -1;
+}
+
+int PrevInChain(const LinearFlowProgram& prog, int idx) {
+  for (int cur = idx - 1; cur >= 0; --cur) {
+    if (!prog.nodes[cur].is_unlinked) {
+      return cur;
+    }
+  }
+  return -1;
+}
+
+// Mirrors `jump.c:3393-3456` (`delete_insn`) when called on a `BARRIER` at
+// `optimize > 0`: unlinks `bar_idx` and (via a single `if`, never `while`,
+// matching `jump.c:3429-3433`) at most ONE immediately following non-deleted
+// `BARRIER`.
+void DeleteBarrierLikeJumpDeleteInsn(LinearFlowProgram* prog, int bar_idx) {
+  if (bar_idx < 0 || bar_idx >= static_cast<int>(prog->nodes.size()) ||
+      prog->nodes[bar_idx].is_deleted) {
+    return;
+  }
+  prog->nodes[bar_idx].is_deleted = true;
+  prog->nodes[bar_idx].is_unlinked = true;
+  const int next_idx = NextInChain(*prog, bar_idx);
+  if (next_idx >= 0 && !prog->nodes[next_idx].is_deleted &&
+      prog->nodes[next_idx].kind == ChainNodeKind::kBarrier) {
+    prog->nodes[next_idx].is_deleted = true;
+    prog->nodes[next_idx].is_unlinked = true;
+  }
+}
+
+struct PartitionOptions {
+  bool validate_propagate_loop_depth = true;
+  absl::btree_set<size_t>* pruned_unreachable_blocks = nullptr;
+  absl::btree_set<size_t>* deleted_redundant_jumps = nullptr;
+};
+
 // Mirrors `flow.c:476-506, 522-729` (`find_basic_blocks` reachability,
 // `LABEL_REFS` wiring, fake reachability, unreachable block deletion, and
 // redundant jump-around-deleted-block removal).
-void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
+absl::Status WireReachableEdgesAndPruneUnreachableBlocks(
+    LinearFlowProgram* prog, int* deleted_gcc_blocks_out,
+    absl::btree_set<size_t>* pruned_unreachable_blocks,
+    absl::btree_set<size_t>* deleted_redundant_jumps) {
+  *deleted_gcc_blocks_out = 0;
   const int n_bb = static_cast<int>(prog->gcc_blocks.size());
   const int n_nodes = static_cast<int>(prog->nodes.size());
   if (n_bb <= 0) {
-    return;
+    return absl::OkStatus();
   }
 
   absl::btree_map<int, int> suid_to_bb;
   for (int idx = 0; idx < n_nodes; ++idx) {
-    if (prog->nodes[idx].kind == ChainNodeKind::kCodeLabel && prog->nodes[idx].block_num >= 0) {
+    if (!prog->nodes[idx].is_deleted && prog->nodes[idx].kind == ChainNodeKind::kCodeLabel &&
+        prog->nodes[idx].block_num >= 0) {
       suid_to_bb[prog->nodes[idx].suid] = prog->nodes[idx].block_num;
     }
   }
@@ -1246,7 +1306,22 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
     }
   }
 
-  // Collect raw outgoing jump targets per block (before pruning unreachable blocks).
+  auto add_edge = [&](int b, int target_bb) {
+    if (b < 0 || b >= n_bb || target_bb < 0 || target_bb >= n_bb) {
+      return;
+    }
+    auto& out_t = prog->gcc_blocks[b].jump_target_blocks;
+    if (std::find(out_t.begin(), out_t.end(), target_bb) == out_t.end()) {
+      out_t.push_back(target_bb);
+    }
+    auto& in_f = prog->gcc_blocks[target_bb].label_ref_from_blocks;
+    if (std::find(in_f.begin(), in_f.end(), b) == in_f.end()) {
+      in_f.push_back(b);
+    }
+  };
+
+  // Collect raw outgoing jump targets per block and apply `flow.c:535-574`
+  // computed-jump `mark_label_ref` before the reachability fixed point.
   std::vector<std::vector<int>> raw_jump_targets(static_cast<size_t>(n_bb));
   auto add_raw_target = [&](int b, int target_bb) {
     if (target_bb < 0 || target_bb >= n_bb) {
@@ -1259,16 +1334,19 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
   };
   for (int b = 0; b < n_bb; ++b) {
     const int end_idx = prog->gcc_blocks[b].end_node;
-    if (end_idx < 0) {
+    if (end_idx < 0 || prog->nodes[end_idx].is_deleted) {
       continue;
     }
     const ChainNode& end_node = prog->nodes[end_idx];
     if (end_node.kind == ChainNodeKind::kJumpInsn) {
       if (IsTableJumpExpr(end_node.pn.pattern)) {
         // Tablejump `(use (label_ref L_tbl))` links to the immediately following
-        // `CODE_LABEL + ADDR_VEC` GCC block (`flow.c:803-850`).
+        // non-deleted `CODE_LABEL + ADDR_VEC` GCC block (`flow.c:803-850`).
         for (int s = end_idx + 1; s < n_nodes; ++s) {
           const ChainNode& sn = prog->nodes[s];
+          if (sn.is_deleted) {
+            continue;
+          }
           if (sn.kind == ChainNodeKind::kCodeLabel && sn.is_tablejump_label) {
             add_raw_target(b, sn.block_num);
             break;
@@ -1288,14 +1366,19 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
           }
         });
       }
+      // `flow.c:535-574`: every computed `JUMP_INSN` marks `label_value_list`
+      // targets onto `LABEL_REFS` before the reachability loop (affecting fake
+      // `basic_block_drops_in` at `flow.c:627-631` even if `b` is unreachable).
       if (IsComputedJumpExpr(end_node.pn.pattern)) {
         for (int lb : label_value_bbs) {
+          add_edge(b, lb);
           add_raw_target(b, lb);
         }
       }
     } else if (end_node.kind == ChainNodeKind::kAddrVecJump) {
       for (size_t rpo_t : end_node.addr_vec_target_rpo_blocks) {
-        if (rpo_t < prog->rpo_block_label_node.size() && prog->rpo_block_label_node[rpo_t] >= 0) {
+        if (rpo_t < prog->rpo_block_label_node.size() && prog->rpo_block_label_node[rpo_t] >= 0 &&
+            !prog->nodes[prog->rpo_block_label_node[rpo_t]].is_deleted) {
           add_raw_target(b, prog->nodes[prog->rpo_block_label_node[rpo_t]].block_num);
         }
       }
@@ -1311,16 +1394,6 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
       block_live[lb] = 1;
     }
   }
-  auto add_edge = [&](int b, int target_bb) {
-    auto& out_t = prog->gcc_blocks[b].jump_target_blocks;
-    if (std::find(out_t.begin(), out_t.end(), target_bb) == out_t.end()) {
-      out_t.push_back(target_bb);
-    }
-    auto& in_f = prog->gcc_blocks[target_bb].label_ref_from_blocks;
-    if (std::find(in_f.begin(), in_f.end(), b) == in_f.end()) {
-      in_f.push_back(b);
-    }
-  };
   bool something_marked = true;
   while (something_marked) {
     something_marked = false;
@@ -1343,6 +1416,7 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
   for (int b = 1; b < n_bb; ++b) {
     const int head_idx = prog->gcc_blocks[b].head_node;
     if (block_live[b] != 0 && !prog->gcc_blocks[b].drops_in && head_idx >= 0 &&
+        !prog->nodes[head_idx].is_deleted &&
         prog->nodes[head_idx].kind == ChainNodeKind::kCodeLabel &&
         prog->gcc_blocks[b].label_ref_from_blocks.empty()) {
       prog->gcc_blocks[b].drops_in = true;
@@ -1350,20 +1424,57 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
   }
 
   // `flow.c:638-729`: delete unreachable blocks and no-op jumps around them.
+  int deleted_gcc_blocks = 0;
   for (int b = 0; b < n_bb; ++b) {
     if (block_live[b] != 0) {
       continue;
     }
+    ++deleted_gcc_blocks;
     const int head_idx = prog->gcc_blocks[b].head_node;
     const int end_idx = prog->gcc_blocks[b].end_node;
-    for (int idx = head_idx; idx <= end_idx && idx < n_nodes; ++idx) {
-      if (prog->nodes[idx].kind != ChainNodeKind::kNote) {
+
+    // `flow.c:653-668`: physically unlink interior non-note insns (`flow_delete_insn`).
+    if (head_idx != end_idx) {
+      for (int idx = NextInChain(*prog, head_idx); idx >= 0 && idx != end_idx;
+           idx = NextInChain(*prog, idx)) {
+        if (prog->nodes[idx].is_deleted || prog->nodes[idx].kind == ChainNodeKind::kNote) {
+          continue;
+        }
+        if (prog->nodes[idx].kind == ChainNodeKind::kBarrier) {
+          return absl::InvalidArgumentError("flow.c:662 abort: BARRIER inside unreachable block");
+        }
+        if (pruned_unreachable_blocks != nullptr && prog->nodes[idx].orig_rpo_block.has_value()) {
+          pruned_unreachable_blocks->insert(*prog->nodes[idx].orig_rpo_block);
+        }
         prog->nodes[idx].is_deleted = true;
+        prog->nodes[idx].is_unlinked = true;
       }
     }
-    if (end_idx + 1 < n_nodes && prog->nodes[end_idx + 1].kind == ChainNodeKind::kBarrier) {
-      prog->nodes[end_idx + 1].is_deleted = true;
+    // `flow.c:669-688`: convert head and end in place to `NOTE_INSN_DELETED`
+    // (staying linked in the chain as notes, `is_unlinked = false`).
+    for (int boundary_idx : {head_idx, end_idx}) {
+      if (boundary_idx < 0 || boundary_idx >= n_nodes) {
+        continue;
+      }
+      ChainNode& bnode = prog->nodes[boundary_idx];
+      if (!bnode.is_deleted && bnode.kind != ChainNodeKind::kNote) {
+        if (bnode.kind == ChainNodeKind::kBarrier) {
+          return absl::InvalidArgumentError("flow.c:674/684 abort: BARRIER as block head/end");
+        }
+        if (pruned_unreachable_blocks != nullptr && bnode.orig_rpo_block.has_value()) {
+          pruned_unreachable_blocks->insert(*bnode.orig_rpo_block);
+        }
+        bnode.is_deleted = true;
+      }
     }
+    // `flow.c:694-696`: delete immediately following `BARRIER` via `jump.c:delete_insn`.
+    const int after_end = NextInChain(*prog, end_idx);
+    if (after_end >= 0 && !prog->nodes[after_end].is_deleted &&
+        prog->nodes[after_end].kind == ChainNodeKind::kBarrier) {
+      DeleteBarrierLikeJumpDeleteInsn(prog, after_end);
+    }
+
+    // `flow.c:702-728`: delete a `simplejump_p` around deleted unreachable blocks.
     if (b > 0 && block_live[b - 1] != 0) {
       for (int j = b + 1; j < n_bb; ++j) {
         if (block_live[j] != 0) {
@@ -1375,10 +1486,17 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
                 static_cast<int>(prog->nodes[prev_end].pn.pattern.SetSrc().int_val);
             if (auto it = suid_to_bb.find(target_uid); it != suid_to_bb.end() && it->second == j) {
               prog->nodes[prev_end].is_deleted = true;
-              if (prev_end + 1 < n_nodes &&
-                  prog->nodes[prev_end + 1].kind == ChainNodeKind::kBarrier) {
-                prog->nodes[prev_end + 1].is_deleted = true;
+              if (deleted_redundant_jumps != nullptr &&
+                  prog->nodes[prev_end].orig_rpo_block.has_value()) {
+                deleted_redundant_jumps->insert(*prog->nodes[prev_end].orig_rpo_block);
               }
+              const int after_jmp = NextInChain(*prog, prev_end);
+              if (after_jmp < 0 || prog->nodes[after_jmp].is_deleted ||
+                  prog->nodes[after_jmp].kind != ChainNodeKind::kBarrier) {
+                return absl::InvalidArgumentError(
+                    "flow.c:722 abort: redundant simplejump not immediately followed by BARRIER");
+              }
+              DeleteBarrierLikeJumpDeleteInsn(prog, after_jmp);
             }
           }
           break;
@@ -1386,74 +1504,102 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
       }
     }
   }
+  *deleted_gcc_blocks_out = deleted_gcc_blocks;
+  return absl::OkStatus();
 }
 
 // Mirrors `flow.c:434-757` (`find_basic_blocks` block partitioning, loop depth,
-// `drops_in`, reachability, unreachable block deletion, and `LABEL_REFS` wiring).
-absl::Status PartitionGccBasicBlocks(LinearFlowProgram* prog) {
-  prog->gcc_blocks.clear();
-  ChainNodeKind prev_kind = ChainNodeKind::kJumpInsn;
-  int cur_bb = -1;
-  int depth = 1;
+// `drops_in`, reachability, unreachable block deletion, `LABEL_REFS` wiring, and
+// pathological `deleted > 200` second-pass restart).
+absl::Status PartitionGccBasicBlocks(LinearFlowProgram* prog, PartitionOptions opts = {}) {
+  for (int pass = 1; pass <= 2; ++pass) {
+    prog->gcc_blocks.clear();
+    ChainNodeKind prev_kind = ChainNodeKind::kJumpInsn;
+    int cur_bb = -1;
+    int depth = 1;
 
-  for (int idx = 0; idx < static_cast<int>(prog->nodes.size()); ++idx) {
-    ChainNode& node = prog->nodes[idx];
-    if (node.kind == ChainNodeKind::kNote) {
-      if (node.loop_note.has_value()) {
-        if (*node.loop_note == RtlLoopNoteKind::kLoopBeg) {
-          ++depth;
-        } else if (*node.loop_note == RtlLoopNoteKind::kLoopEnd) {
-          --depth;
-          if (depth < 1) {
-            return absl::InvalidArgumentError(
-                "Unbalanced NOTE_INSN_LOOP_END drops loop_depth below 1");
+    for (int idx = 0; idx < static_cast<int>(prog->nodes.size()); ++idx) {
+      ChainNode& node = prog->nodes[idx];
+      if (node.is_unlinked) {
+        node.block_num = -1;
+        continue;
+      }
+      if (node.kind == ChainNodeKind::kNote || node.is_deleted) {
+        if (!node.is_deleted && node.loop_note.has_value()) {
+          if (*node.loop_note == RtlLoopNoteKind::kLoopBeg) {
+            ++depth;
+          } else if (*node.loop_note == RtlLoopNoteKind::kLoopEnd) {
+            --depth;
+            if (opts.validate_propagate_loop_depth && depth < 1) {
+              return absl::InvalidArgumentError(
+                  "Unbalanced NOTE_INSN_LOOP_END drops loop_depth below 1");
+            }
           }
         }
+        node.block_num = cur_bb;
+        continue;
+      }
+      const bool is_real =
+          (node.kind == ChainNodeKind::kInsn || node.kind == ChainNodeKind::kJumpInsn ||
+           node.kind == ChainNodeKind::kCallInsn || node.kind == ChainNodeKind::kAddrVecJump);
+      if (node.kind == ChainNodeKind::kCodeLabel ||
+          (is_real &&
+           (prev_kind == ChainNodeKind::kJumpInsn || prev_kind == ChainNodeKind::kAddrVecJump ||
+            prev_kind == ChainNodeKind::kBarrier))) {
+        FlowBasicBlock bb;
+        bb.head_node = idx;
+        bb.end_node = idx;
+        bb.loop_depth = depth;
+        prog->gcc_blocks.push_back(std::move(bb));
+        cur_bb = static_cast<int>(prog->gcc_blocks.size()) - 1;
+      } else if (is_real && cur_bb >= 0) {
+        prog->gcc_blocks[cur_bb].end_node = idx;
+        prog->gcc_blocks[cur_bb].loop_depth = depth;
       }
       node.block_num = cur_bb;
+      prev_kind = node.kind;
+    }
+
+    const int n_bb = static_cast<int>(prog->gcc_blocks.size());
+    for (int b = 0; b < n_bb; ++b) {
+      int p = PrevInChain(*prog, prog->gcc_blocks[b].head_node);
+      while (p >= 0 && (prog->nodes[p].kind == ChainNodeKind::kNote || prog->nodes[p].is_deleted)) {
+        p = PrevInChain(*prog, p);
+      }
+      prog->gcc_blocks[b].drops_in = (p >= 0 && prog->nodes[p].kind != ChainNodeKind::kBarrier);
+    }
+
+    int deleted_gcc_blocks = 0;
+    if (absl::Status st = WireReachableEdgesAndPruneUnreachableBlocks(
+            prog, &deleted_gcc_blocks, opts.pruned_unreachable_blocks,
+            opts.deleted_redundant_jumps);
+        !st.ok()) {
+      return st;
+    }
+    // `flow.c:746-756`: pathological >200 deleted blocks triggers a second pass.
+    if (pass == 1 && deleted_gcc_blocks > 200) {
       continue;
     }
-    const bool is_real =
-        (node.kind == ChainNodeKind::kInsn || node.kind == ChainNodeKind::kJumpInsn ||
-         node.kind == ChainNodeKind::kCallInsn || node.kind == ChainNodeKind::kAddrVecJump);
-    if (node.kind == ChainNodeKind::kCodeLabel ||
-        (is_real &&
-         (prev_kind == ChainNodeKind::kJumpInsn || prev_kind == ChainNodeKind::kAddrVecJump ||
-          prev_kind == ChainNodeKind::kBarrier))) {
-      FlowBasicBlock bb;
-      bb.head_node = idx;
-      bb.end_node = idx;
-      bb.loop_depth = depth;
-      prog->gcc_blocks.push_back(std::move(bb));
-      cur_bb = static_cast<int>(prog->gcc_blocks.size()) - 1;
-    } else if (is_real && cur_bb >= 0) {
-      prog->gcc_blocks[cur_bb].end_node = idx;
-      prog->gcc_blocks[cur_bb].loop_depth = depth;
-    }
-    node.block_num = cur_bb;
-    prev_kind = node.kind;
+    break;
   }
 
-  const int n_bb = static_cast<int>(prog->gcc_blocks.size());
-  for (int b = 0; b < n_bb; ++b) {
-    int p = prog->gcc_blocks[b].head_node - 1;
-    while (p >= 0 && prog->nodes[p].kind == ChainNodeKind::kNote) {
-      --p;
-    }
-    prog->gcc_blocks[b].drops_in = (p >= 0 && prog->nodes[p].kind != ChainNodeKind::kBarrier);
+  if (!opts.validate_propagate_loop_depth) {
+    return absl::OkStatus();
   }
-
-  WireReachableEdgesAndPruneUnreachableBlocks(prog);
 
   // Validate `propagate_block` trailing-note forward extension + full backward
   // loop-depth traversal (`flow.c:1396-1404, 1446-1454`).
+  const int n_bb = static_cast<int>(prog->gcc_blocks.size());
   for (int b = 0; b < n_bb; ++b) {
     int ld = prog->gcc_blocks[b].loop_depth;
     int last = prog->gcc_blocks[b].end_node;
-    while (
-        last + 1 < static_cast<int>(prog->nodes.size()) &&
-        (prog->nodes[last + 1].kind == ChainNodeKind::kNote || prog->nodes[last + 1].is_deleted)) {
-      ++last;
+    while (true) {
+      const int nxt = NextInChain(*prog, last);
+      if (nxt < 0 ||
+          (prog->nodes[nxt].kind != ChainNodeKind::kNote && !prog->nodes[nxt].is_deleted)) {
+        break;
+      }
+      last = nxt;
       if (!prog->nodes[last].is_deleted && prog->nodes[last].loop_note.has_value()) {
         if (*prog->nodes[last].loop_note == RtlLoopNoteKind::kLoopBeg) {
           ++ld;
@@ -1462,7 +1608,7 @@ absl::Status PartitionGccBasicBlocks(LinearFlowProgram* prog) {
         }
       }
     }
-    for (int idx = last; idx >= prog->gcc_blocks[b].head_node; --idx) {
+    for (int idx = last; idx >= prog->gcc_blocks[b].head_node; idx = PrevInChain(*prog, idx)) {
       if (!prog->nodes[idx].is_deleted && prog->nodes[idx].kind == ChainNodeKind::kNote &&
           prog->nodes[idx].loop_note.has_value()) {
         if (*prog->nodes[idx].loop_note == RtlLoopNoteKind::kLoopEnd) {
@@ -3072,7 +3218,8 @@ bool ExtractPreferredDeadNoteOrderIfPermutationOnly(std::string_view flow_actual
 }
 
 template <typename MapT>
-std::string DiffIntMap(std::string_view label, const MapT& actual, const MapT& expected) {
+std::string DiffIntMap(std::string_view label, const MapT& actual, const MapT& expected,
+                       int default_val = 0) {
   absl::btree_set<int> keys;
   for (const auto& [k, _] : actual) keys.insert(k);
   for (const auto& [k, _] : expected) keys.insert(k);
@@ -3080,8 +3227,8 @@ std::string DiffIntMap(std::string_view label, const MapT& actual, const MapT& e
   for (int k : keys) {
     auto a_it = actual.find(k);
     auto e_it = expected.find(k);
-    const int av = (a_it != actual.end()) ? a_it->second : 0;
-    const int ev = (e_it != expected.end()) ? e_it->second : 0;
+    const int av = (a_it != actual.end()) ? a_it->second : default_val;
+    const int ev = (e_it != expected.end()) ? e_it->second : default_val;
     if (av != ev) {
       diffs.push_back(absl::StrFormat("r%d: got %d != exp %d", k, av, ev));
       if (diffs.size() >= 8) break;
@@ -3089,6 +3236,164 @@ std::string DiffIntMap(std::string_view label, const MapT& actual, const MapT& e
   }
   if (diffs.empty()) return "";
   return absl::StrCat(label, "{", absl::StrJoin(diffs, ", "), "}");
+}
+
+// Mirrors `gcc_context.cc:1935-1937, 2997-3007, 3518-3552, 3997-4004`:
+// standalone `RunFindBasicBlocks` does NOT call `restore_reg_data`/`reg_scan`
+// after `MaterializeFromCfg`'s reset, so `pointer_regnos` contains strictly
+// user pseudos (`>= 72`) with `/f` on a `REG` or listed in `pre_cfg.sideband.pointer_regnos`.
+std::vector<int> CollectMaterializedExplicitPointerRegnos(const RtlControlFlowGraph& pre_cfg,
+                                                          const LinearFlowProgram& prog) {
+  std::vector<uint8_t> ptr_flag(static_cast<size_t>(prog.nregs), 0);
+  auto mark_f = [&](const RtlExpr& expr) {
+    expr.Visit([&](const RtlExpr& n) {
+      if (n.IsReg() && n.flags.frame_related && n.RegNo() >= 0 && n.RegNo() < prog.nregs) {
+        ptr_flag[n.RegNo()] = 1;
+      }
+    });
+  };
+  for (const ChainNode& node : prog.nodes) {
+    if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) {
+      continue;
+    }
+    mark_f(node.pn.pattern);
+    for (const RtlRegNote& note : node.pn.reg_notes) {
+      mark_f(note.datum);
+    }
+    for (const RtlExpr& fu : node.pn.call_fusage) {
+      mark_f(fu);
+    }
+  }
+  for (int r : pre_cfg.sideband.pointer_regnos) {
+    if (r >= 0 && r < prog.nregs) {
+      ptr_flag[r] = 1;
+    }
+  }
+  std::vector<int> result;
+  for (int r = kMipsFirstUserPseudoRegister; r < prog.nregs; ++r) {
+    if (ptr_flag[r] != 0) {
+      result.push_back(r);
+    }
+  }
+  return result;
+}
+
+// Mirrors `gcc_context.cc:2848-2903` (`PopulateMaterializedSidebandState`):
+// computes `regs_ever_live[0..67]` from `pre_cfg` sideband and `SET`/`CLOBBER`
+// hard-reg destinations BEFORE `find_basic_blocks` deletes unreachable blocks.
+std::vector<uint8_t> CollectMaterializedRegsEverLive(const RtlControlFlowGraph& pre_cfg,
+                                                     const LinearFlowProgram& prog) {
+  std::vector<uint8_t> regs_ever_live(kMipsFirstPseudoRegister, 0);
+  for (int gpr : pre_cfg.sideband.saved_gpr_regnos) {
+    if (gpr >= 0 && gpr < kMipsFirstPseudoRegister) {
+      regs_ever_live[gpr] = 1;
+    }
+  }
+  for (int fpr : pre_cfg.sideband.saved_fpr_regnos) {
+    if (fpr >= 0 && fpr < kMipsFirstPseudoRegister) {
+      regs_ever_live[fpr] = 1;
+    }
+  }
+  for (const auto& [_, hard_reg] : pre_cfg.sideband.reg_renumber) {
+    if (hard_reg >= 0 && hard_reg < kMipsFirstPseudoRegister) {
+      regs_ever_live[hard_reg] = 1;
+    }
+  }
+  auto mark_one = [&](const RtlExpr& x) {
+    if ((x.op != RtlOp::kSet && x.op != RtlOp::kClobber) || x.children.empty()) {
+      return;
+    }
+    const RtlExpr* dst = &x.children[0];
+    if (dst->op == RtlOp::kSubreg && !dst->children.empty()) {
+      dst = &dst->children[0];
+    }
+    if (dst->IsReg() && dst->RegNo() >= 0 && dst->RegNo() < kMipsFirstPseudoRegister) {
+      regs_ever_live[dst->RegNo()] = 1;
+    }
+  };
+  auto mark_pat = [&](const RtlExpr& pat) {
+    if (pat.IsParallel()) {
+      for (const RtlExpr& elem : pat.children) {
+        mark_one(elem);
+      }
+    } else {
+      mark_one(pat);
+    }
+  };
+  for (const ChainNode& node : prog.nodes) {
+    if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) {
+      continue;
+    }
+    if (node.pn.pattern.op == RtlOp::kSequence) {
+      for (const RtlExpr& sub : node.pn.pattern.children) {
+        if (!sub.children.empty()) {
+          mark_pat(sub.children[0]);
+        }
+      }
+    } else {
+      mark_pat(node.pn.pattern);
+    }
+  }
+  return regs_ever_live;
+}
+
+// Mirrors `gcc_context.cc:2757-2846, 4006-4143` + `function_hooks.cc:4646-4649`
+// for standalone `kFindBasicBlocks` (preserving materialized sideband arrays
+// untouched by `find_basic_blocks`, resetting `cse_jumps_altered = false`, and
+// clearing `basic_block_live_at_start` at `-O1+` where `RunFindBasicBlocks`
+// allocates all-zero bitsets).
+void CopyMaterializedSidebandForFindBasicBlocks(const RtlControlFlowGraph& pre_cfg,
+                                                const LinearFlowProgram& prog, int opt_level,
+                                                RtlSidebandState* post_sb) {
+  post_sb->cse_jumps_altered = false;
+  for (const auto& [r, hard_reg] : pre_cfg.sideband.reg_renumber) {
+    if (r >= kMipsFirstPseudoRegister && r < prog.nregs && hard_reg >= 0) {
+      post_sb->reg_renumber[r] = hard_reg;
+    }
+  }
+  for (const auto& [r, val] : pre_cfg.sideband.reg_n_sets) {
+    if (r >= 0 && r < prog.nregs && val != 0) {
+      post_sb->reg_n_sets[r] = val;
+    }
+  }
+  const bool has_any_flow_sideband =
+      !pre_cfg.sideband.reg_n_refs.empty() || !pre_cfg.sideband.reg_n_deaths.empty() ||
+      !pre_cfg.sideband.reg_live_length.empty() || !pre_cfg.sideband.reg_n_calls_crossed.empty() ||
+      !pre_cfg.sideband.basic_block_live_at_start.empty();
+  if (has_any_flow_sideband) {
+    for (const auto& [r, val] : pre_cfg.sideband.reg_n_refs) {
+      if (r >= 0 && r < prog.nregs && val != 0) {
+        post_sb->reg_n_refs[r] = val;
+      }
+    }
+    for (const auto& [r, val] : pre_cfg.sideband.reg_n_deaths) {
+      if (r >= 0 && r < prog.nregs && val != 0) {
+        post_sb->reg_n_deaths[r] = val;
+      }
+    }
+    for (const auto& [r, val] : pre_cfg.sideband.reg_live_length) {
+      if (r >= 0 && r < prog.nregs && val != 0) {
+        post_sb->reg_live_length[r] = val;
+      }
+    }
+    for (const auto& [r, val] : pre_cfg.sideband.reg_n_calls_crossed) {
+      if (r >= 0 && r < prog.nregs && val > 0) {
+        post_sb->reg_n_calls_crossed[r] = val;
+      }
+    }
+  }
+  if (opt_level <= 0 && !pre_cfg.sideband.basic_block_live_at_start.empty()) {
+    for (const auto& [bb_idx, live_set] : pre_cfg.sideband.basic_block_live_at_start) {
+      if (bb_idx < 0) {
+        continue;
+      }
+      for (int r : live_set) {
+        if (r >= 0 && r < prog.nregs) {
+          post_sb->basic_block_live_at_start[bb_idx].insert(r);
+        }
+      }
+    }
+  }
 }
 
 std::string DiffFlowSideband(const RtlSidebandState& actual, const RtlSidebandState& expected) {
@@ -3158,6 +3463,45 @@ std::string DiffFlowSideband(const RtlSidebandState& actual, const RtlSidebandSt
   return absl::StrJoin(parts, " | ");
 }
 
+std::string DiffFindBasicBlocksSideband(const RtlControlFlowGraph& actual_cfg,
+                                        const RtlControlFlowGraph& expected_cfg) {
+  std::vector<std::string> parts;
+  if (std::string base = DiffFlowSideband(actual_cfg.sideband, expected_cfg.sideband);
+      !base.empty()) {
+    parts.push_back(std::move(base));
+  }
+  if (actual_cfg.sideband.pointer_regnos != expected_cfg.sideband.pointer_regnos) {
+    parts.push_back(absl::StrFormat("pointer_regnos got [%s] != exp [%s]",
+                                    absl::StrJoin(actual_cfg.sideband.pointer_regnos, ","),
+                                    absl::StrJoin(expected_cfg.sideband.pointer_regnos, ",")));
+  }
+  if (std::string d = DiffIntMap("reg_renumber", actual_cfg.sideband.reg_renumber,
+                                 expected_cfg.sideband.reg_renumber, /*default_val=*/-1);
+      !d.empty()) {
+    parts.push_back(std::move(d));
+  }
+  if (actual_cfg.sideband.cse_jumps_altered != expected_cfg.sideband.cse_jumps_altered) {
+    parts.push_back(absl::StrFormat("cse_jumps_altered got %s != exp %s",
+                                    actual_cfg.sideband.cse_jumps_altered ? "true" : "false",
+                                    expected_cfg.sideband.cse_jumps_altered ? "true" : "false"));
+  }
+  if (actual_cfg.rpo_blocks.size() != expected_cfg.rpo_blocks.size()) {
+    parts.push_back(absl::StrFormat("addr_vec_targets block_count got %zu != exp %zu",
+                                    actual_cfg.rpo_blocks.size(), expected_cfg.rpo_blocks.size()));
+  } else {
+    for (size_t b = 0; b < actual_cfg.rpo_blocks.size(); ++b) {
+      if (actual_cfg.rpo_blocks[b].addr_vec_targets !=
+          expected_cfg.rpo_blocks[b].addr_vec_targets) {
+        parts.push_back(
+            absl::StrFormat("B%zu addr_vec_targets got [%s] != exp [%s]", b,
+                            absl::StrJoin(actual_cfg.rpo_blocks[b].addr_vec_targets, ","),
+                            absl::StrJoin(expected_cfg.rpo_blocks[b].addr_vec_targets, ",")));
+      }
+    }
+  }
+  return absl::StrJoin(parts, " | ");
+}
+
 }  // namespace
 
 absl::StatusOr<FlowPassResult> RunFlowPass(const RtlControlFlowGraph& pre_cfg,
@@ -3220,6 +3564,111 @@ FlowReplayResult VerifyFlowReplay(const RtlControlFlowGraph& candidate_pre_cfg,
                                                                eb.instructions[i], &dead_order)) {
               res.preferred_block_dead_note_orders[b][i] = std::move(dead_order);
             }
+          }
+          const bool a_has_fu =
+              (i < ab.rtl_insns.size()) && ab.rtl_insns[i].has_explicit_call_fusage;
+          const bool e_has_fu =
+              (i < eb.rtl_insns.size()) && eb.rtl_insns[i].has_explicit_call_fusage;
+          if (a_has_fu != e_has_fu ||
+              (a_has_fu && ab.rtl_insns[i].call_fusage != eb.rtl_insns[i].call_fusage)) {
+            blk_bad = true;
+          }
+        }
+      }
+      if (blk_bad) {
+        res.mismatched_blocks.insert(b);
+      }
+    }
+    for (size_t b = min_n; b < std::max(act_n, exp_n); ++b) {
+      res.mismatched_blocks.insert(b);
+    }
+  }
+  return res;
+}
+
+absl::StatusOr<FindBasicBlocksPassResult> RunFindBasicBlocksPass(
+    const RtlControlFlowGraph& pre_cfg, const CompilationProfile& profile) {
+  LinearFlowProgram prog;
+  if (absl::Status st = BuildLinearChain(pre_cfg, profile, &prog); !st.ok()) {
+    return st;
+  }
+  const std::vector<int> pointer_regnos = CollectMaterializedExplicitPointerRegnos(pre_cfg, prog);
+  const std::vector<uint8_t> regs_ever_live = CollectMaterializedRegsEverLive(pre_cfg, prog);
+
+  FindBasicBlocksPassResult out;
+  if (prog.parsed_flags.opt_level > 0) {
+    PartitionOptions opts;
+    opts.validate_propagate_loop_depth = false;
+    opts.pruned_unreachable_blocks = &out.pruned_unreachable_blocks;
+    opts.deleted_redundant_jumps = &out.deleted_redundant_jumps;
+    if (absl::Status st = PartitionGccBasicBlocks(&prog, opts); !st.ok()) {
+      return st;
+    }
+    out.block_loop_depth.reserve(prog.gcc_blocks.size());
+    out.block_drops_in.reserve(prog.gcc_blocks.size());
+    for (const FlowBasicBlock& bb : prog.gcc_blocks) {
+      out.block_loop_depth.push_back(bb.loop_depth);
+      out.block_drops_in.push_back(bb.drops_in);
+    }
+  }
+
+  FlowPassResult tmp;
+  DematerializeLinearChain(pre_cfg, prog, /*bb_live_at_start=*/nullptr, regs_ever_live,
+                           pointer_regnos, /*strip_call_notes=*/true, &tmp);
+  CopyMaterializedSidebandForFindBasicBlocks(pre_cfg, prog, prog.parsed_flags.opt_level,
+                                             &tmp.post_cfg.sideband);
+  out.post_cfg = std::move(tmp.post_cfg);
+  out.out_block_to_in_block = std::move(tmp.out_block_to_in_block);
+  return out;
+}
+
+FindBasicBlocksReplayResult VerifyFindBasicBlocksReplay(
+    const RtlControlFlowGraph& candidate_pre_cfg, const RtlControlFlowGraph& expected_post_cfg,
+    const CompilationProfile& profile) {
+  FindBasicBlocksReplayResult res;
+  absl::StatusOr<FindBasicBlocksPassResult> run =
+      RunFindBasicBlocksPass(candidate_pre_cfg, profile);
+  if (!run.ok()) {
+    res.exact_rtl_match = false;
+    res.exact_sideband_match = false;
+    res.first_diff_detail = std::string(run.status().message());
+    return res;
+  }
+
+  res.pruned_unreachable_blocks = run->pruned_unreachable_blocks;
+  res.deleted_redundant_jumps = run->deleted_redundant_jumps;
+
+  const RtlControlFlowGraph& actual = run->post_cfg;
+  const RtlCfgPassComparison cmp = actual.CompareAgainst(expected_post_cfg);
+  res.exact_rtl_match = cmp.MatchesExactly();
+  res.first_diff_detail = cmp.mismatch_detail;
+
+  const std::string sb_diff = DiffFindBasicBlocksSideband(actual, expected_post_cfg);
+  res.exact_sideband_match = sb_diff.empty();
+  res.sideband_diff_detail = sb_diff;
+
+  if (!res.exact_rtl_match) {
+    // Blame pruned unreachable input blocks directly ONLY when `candidate_pre_cfg`
+    // and `expected_post_cfg` share identical block-index coordinates.
+    if (!run->pruned_unreachable_blocks.empty() &&
+        candidate_pre_cfg.rpo_blocks.size() == expected_post_cfg.rpo_blocks.size()) {
+      res.mismatched_blocks = run->pruned_unreachable_blocks;
+      return res;
+    }
+    const size_t act_n = actual.rpo_blocks.size();
+    const size_t exp_n = expected_post_cfg.rpo_blocks.size();
+    const size_t min_n = std::min(act_n, exp_n);
+    for (size_t b = 0; b < min_n; ++b) {
+      const RtlBasicBlock& ab = actual.rpo_blocks[b];
+      const RtlBasicBlock& eb = expected_post_cfg.rpo_blocks[b];
+      bool blk_bad = (ab.successors != eb.successors) ||
+                     (ab.instructions.size() != eb.instructions.size()) ||
+                     (ab.LoopNotes() != eb.LoopNotes());
+      if (!blk_bad) {
+        for (size_t i = 0; i < ab.instructions.size(); ++i) {
+          if (CanonicalizeRtlPattern(ab.instructions[i]) !=
+              CanonicalizeRtlPattern(eb.instructions[i])) {
+            blk_bad = true;
           }
           const bool a_has_fu =
               (i < ab.rtl_insns.size()) && ab.rtl_insns[i].has_explicit_call_fusage;

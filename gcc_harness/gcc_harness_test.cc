@@ -4881,5 +4881,206 @@ TEST(GccContextTest, EmptyFormatERtvecAllocatesZeroLengthVectorAndSurvivesFlow) 
   EXPECT_EQ(flow_out.rpo_blocks[0].instructions.size(), 6u);
 }
 
+TEST(GccHarnessTest, InvertFindBasicBlocksForwardsProfileAndGatesO0NoOp) {
+  auto to_cse2_identity = [](const RtlControlFlowGraph& x) {
+    RtlControlFlowGraph out = x;
+    out.pass = RtlPassKind::kCse2;
+    return out;
+  };
+
+  class RecordingFindBasicBlocksProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit RecordingFindBasicBlocksProvider(
+        std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> fn)
+        : fn_(std::move(fn)) {}
+
+    RtlControlFlowGraph InvertFindBasicBlocks(const RtlControlFlowGraph& x,
+                                              const CompilationProfile& profile) const override {
+      seen_profiles.push_back(profile);
+      return fn_(x);
+    }
+
+    mutable std::vector<CompilationProfile> seen_profiles;
+
+   private:
+    std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> fn_;
+  };
+
+  class LegacyOneArgFindBasicBlocksProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit LegacyOneArgFindBasicBlocksProvider(
+        std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> fn)
+        : fn_(std::move(fn)) {}
+
+    RtlControlFlowGraph InvertFindBasicBlocks(const RtlControlFlowGraph& x) const override {
+      ++one_arg_calls;
+      return fn_(x);
+    }
+
+    mutable int one_arg_calls = 0;
+
+   private:
+    std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> fn_;
+  };
+
+  class BogusDeadBlockProvider final : public SubfunctionInverseProvider {
+   public:
+    RtlControlFlowGraph InvertFindBasicBlocks(
+        const RtlControlFlowGraph& x, const CompilationProfile& /*profile*/) const override {
+      RtlControlFlowGraph out = x;
+      out.pass = RtlPassKind::kCse2;
+      if (!out.rpo_blocks.empty()) {
+        out.rpo_blocks.back().has_trailing_barrier = true;
+      }
+      RtlBasicBlock dead_blk;
+      dead_blk.id = static_cast<uint32_t>(out.rpo_blocks.size());
+      dead_blk.AddPatternOnly("(set (reg:SI 72) (const_int 1234))");
+      dead_blk.AddPatternOnly("(use (reg:SI 72))");
+      out.rpo_blocks.push_back(std::move(dead_blk));
+      return out;
+    }
+  };
+
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  RecordingFindBasicBlocksProvider recording_provider(to_cse2_identity);
+  RightInverseVerifier recording_verifier(&ctx, &hooks, &recording_provider);
+
+  static constexpr std::string_view kSrc = R"c(
+int find_bb_profile_probe(int a, int b) {
+  if (a > 0) {
+    return a + b;
+  }
+  return a - b;
+}
+)c";
+
+  auto find_fbb_snap = [](const FunctionCompilationTrace& trace) {
+    for (const SubfunctionBoundarySnapshot& s : trace.subfunction_snapshots) {
+      if (s.subfunction_id == SubfunctionId::kFindBasicBlocks) {
+        return &s;
+      }
+    }
+    return static_cast<const SubfunctionBoundarySnapshot*>(nullptr);
+  };
+
+  // Explicit 2-block CFG whose second block is unreachable after a `return` + `BARRIER`.
+  RtlControlFlowGraph unreach_cfg;
+  unreach_cfg.pass = RtlPassKind::kFlow;
+  unreach_cfg.sideband.max_regno = 76;
+  unreach_cfg.rpo_blocks.resize(2);
+  unreach_cfg.rpo_blocks[0].id = 0;
+  unreach_cfg.rpo_blocks[0].has_trailing_barrier = true;
+  unreach_cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+  unreach_cfg.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  unreach_cfg.rpo_blocks[1].id = 1;
+  unreach_cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 72) (const_int 99))");
+  unreach_cfg.rpo_blocks[1].AddPatternOnly("(use (reg:SI 72))");
+
+  // 1. `-O2 -mips3`: both `VerifySubfunctionBoundaryRightInverse(kFindBasicBlocks)` and
+  //    `VerifyFindBasicBlocksRightInverse` forward the exact `CompilationProfile`,
+  //    legacy 1-arg fallback works in both paths, and `RunFindBasicBlocks()` executes
+  //    (rejecting an out-of-image unreachable block under an identity inverse).
+  {
+    const std::vector<std::string> o2_flags = {"-O2", "-mips3"};
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "find_bb_profile_probe", o2_flags, "fbb_prof_o2");
+    const SubfunctionBoundarySnapshot* snap = find_fbb_snap(trace);
+    ASSERT_NE(snap, nullptr);
+
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult boundary_res =
+        recording_verifier.VerifySubfunctionBoundaryRightInverse(*snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 2);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o2_flags);
+
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = o2_flags});
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult direct_res =
+        recording_verifier.VerifyFindBasicBlocksRightInverse(snap->post_state);
+    EXPECT_TRUE(direct_res.matches) << direct_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 2);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o2_flags);
+
+    // Legacy 1-arg `InvertFindBasicBlocks(x)` virtual fallback works in both paths.
+    LegacyOneArgFindBasicBlocksProvider legacy_provider(to_cse2_identity);
+    RightInverseVerifier legacy_verifier(&ctx, &hooks, &legacy_provider);
+    EXPECT_TRUE(legacy_verifier.VerifySubfunctionBoundaryRightInverse(*snap).matches);
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = o2_flags});
+    EXPECT_TRUE(legacy_verifier.VerifyFindBasicBlocksRightInverse(snap->post_state).matches);
+    EXPECT_EQ(legacy_provider.one_arg_calls, 2);
+
+    // Negative `-O2`: an out-of-image target CFG containing an unreachable block MUST
+    // fail under an identity inverse because `RunFindBasicBlocks()` prunes block 1.
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = o2_flags});
+    const RightInverseResult o2_unreach_res =
+        recording_verifier.VerifyFindBasicBlocksRightInverse(unreach_cfg);
+    EXPECT_FALSE(o2_unreach_res.matches)
+        << "VerifyFindBasicBlocksRightInverse at -O2 must execute RunFindBasicBlocks and reject "
+           "out-of-image unreachable blocks";
+  }
+
+  // 2. `-O0 -mips1`: both paths forward `-O0`, skip `RunFindBasicBlocks` matching
+  //    `toplev.c:2954-2984` & `function_hooks.cc:7298` (unreachable blocks survive!),
+  //    and reject a buggy inverse that injects an extra synthetic dead block.
+  {
+    const std::vector<std::string> o0_flags = {"-O0", "-mips1"};
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "find_bb_profile_probe", o0_flags, "fbb_prof_o0");
+    const SubfunctionBoundarySnapshot* snap = find_fbb_snap(trace);
+    ASSERT_NE(snap, nullptr);
+
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult boundary_res =
+        recording_verifier.VerifySubfunctionBoundaryRightInverse(*snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 0);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o0_flags);
+
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 0, .c_flags = o0_flags});
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult direct_res =
+        recording_verifier.VerifyFindBasicBlocksRightInverse(snap->post_state);
+    EXPECT_TRUE(direct_res.matches) << direct_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 0);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o0_flags);
+
+    // Positive `-O0` unreachable-block survival in both boundary and direct paths.
+    const SubfunctionBoundarySnapshot o0_unreach_snap = hooks.ExecuteSubfunctionBoundary(
+        SubfunctionId::kFindBasicBlocks, unreach_cfg, {}, 0, o0_flags, {});
+    ASSERT_EQ(o0_unreach_snap.post_state.rpo_blocks.size(), 2u);
+
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult o0_unreach_boundary =
+        recording_verifier.VerifySubfunctionBoundaryRightInverse(o0_unreach_snap);
+    EXPECT_TRUE(o0_unreach_boundary.matches) << o0_unreach_boundary.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 0);
+
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 0, .c_flags = o0_flags});
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult o0_unreach_direct =
+        recording_verifier.VerifyFindBasicBlocksRightInverse(o0_unreach_snap.post_state);
+    EXPECT_TRUE(o0_unreach_direct.matches) << o0_unreach_direct.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 0);
+
+    // Negative `-O0`: injecting a bogus unreachable block MUST fail in both paths
+    // because `-O0` does not run `find_basic_blocks` to prune it.
+    BogusDeadBlockProvider bogus_provider;
+    RightInverseVerifier bogus_verifier(&ctx, &hooks, &bogus_provider);
+    EXPECT_FALSE(bogus_verifier.VerifySubfunctionBoundaryRightInverse(*snap).matches)
+        << "VerifySubfunctionBoundaryRightInverse at -O0 must reject injected dead blocks";
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 0, .c_flags = o0_flags});
+    EXPECT_FALSE(bogus_verifier.VerifyFindBasicBlocksRightInverse(snap->post_state).matches)
+        << "VerifyFindBasicBlocksRightInverse at -O0 must reject injected dead blocks";
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::gcc_harness

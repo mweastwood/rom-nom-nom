@@ -2196,10 +2196,17 @@ RightInverseResult RightInverseVerifier::VerifyCombineStageRightInverse(
 
 RightInverseResult RightInverseVerifier::VerifyFindBasicBlocksRightInverse(
     const RtlControlFlowGraph& flow_cfg_x) const {
+  const CompilationProfile profile = hooks_->ActiveCompilationProfile();
   return VerifyRtlPassRightInverse(
       flow_cfg_x,
-      [this](const RtlControlFlowGraph& x) { return inverses_->InvertFindBasicBlocks(x); },
-      [](GccContext* /*ctx*/, FunctionHooks* hooks) { hooks->RunFindBasicBlocks(); },
+      [this, &profile](const RtlControlFlowGraph& x) {
+        return inverses_->InvertFindBasicBlocks(x, profile);
+      },
+      [](GccContext* /*ctx*/, FunctionHooks* hooks) {
+        if (optimize > 0) {
+          hooks->RunFindBasicBlocks();
+        }
+      },
       RtlPassKind::kFlow);
 }
 
@@ -2972,7 +2979,7 @@ RightInverseResult RightInverseVerifier::VerifySubfunctionBoundaryRightInverse(
       break;
     }
     case SubfunctionId::kFindBasicBlocks:
-      cand_pre = inverses_->InvertFindBasicBlocks(snap.post_state);
+      cand_pre = inverses_->InvertFindBasicBlocks(snap.post_state, snap_profile);
       break;
     case SubfunctionId::kPropagateBlock:
       cand_pre = inverses_->InvertPropagateBlock(snap.post_state, snap_profile);

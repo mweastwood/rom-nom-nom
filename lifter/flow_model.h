@@ -88,6 +88,51 @@ FlowReplayResult VerifyFlowReplay(
     const CompilationProfile& profile,
     FlowDispatchMode mode = FlowDispatchMode::kGranularPropagateBlock);
 
+struct FindBasicBlocksPassResult {
+  RtlControlFlowGraph post_cfg;
+  // Input RPO block indices whose non-note instructions were deleted as
+  // unreachable (`flow.c:638-696`; empty at `-O0`).
+  absl::btree_set<size_t> pruned_unreachable_blocks;
+  // Input RPO block indices whose trailing redundant `simplejump_p` around
+  // deleted unreachable blocks was deleted (`flow.c:702-728`; empty at `-O0`).
+  absl::btree_set<size_t> deleted_redundant_jumps;
+  // Per-output-block mapping `out_b -> orig_b` (`0..pre_cfg.BlockCount()-1`).
+  std::vector<size_t> out_block_to_in_block;
+  // Per-GCC-block `basic_block_loop_depth` (`flow.c:456, 471`; empty at `-O0`).
+  std::vector<int> block_loop_depth;
+  // Per-GCC-block `basic_block_drops_in` (`flow.c:509-516, 627-631`; empty at `-O0`).
+  std::vector<bool> block_drops_in;
+};
+
+struct FindBasicBlocksReplayResult {
+  // Matches `CompareAgainst`: blocks, edges, insns, all `REG_NOTES`, loop notes,
+  // explicit `call_fusage`, and `pointer_regnos`.
+  bool exact_rtl_match = false;
+  // Matches full `kFindBasicBlocks` sideband (`max_regno`, `pointer_regnos`,
+  // `basic_block_live_at_start`, `reg_n_refs`, `reg_n_sets`, `reg_n_deaths`,
+  // `reg_live_length`, `reg_n_calls_crossed`, `reg_renumber`, `saved_gpr_regnos`,
+  // `saved_fpr_regnos`, `cse_jumps_altered`) + per-block `addr_vec_targets`.
+  bool exact_sideband_match = false;
+  absl::btree_set<size_t> mismatched_blocks;
+  absl::btree_set<size_t> pruned_unreachable_blocks;
+  absl::btree_set<size_t> deleted_redundant_jumps;
+  std::string first_diff_detail;
+  std::string sideband_diff_detail;
+};
+
+// Runs the deterministic forward GCC 2.7.2 `flow.c:find_basic_blocks` model
+// (`ExecuteSubfunctionBoundary(SubfunctionId::kFindBasicBlocks)` /
+// `RunFindBasicBlocks` gated on `optimize_level > 0`, `toplev.c:2954-2984`).
+absl::StatusOr<FindBasicBlocksPassResult> RunFindBasicBlocksPass(const RtlControlFlowGraph& pre_cfg,
+                                                                 const CompilationProfile& profile);
+
+// Replays `RunFindBasicBlocksPass(candidate_pre_cfg, profile)` and compares
+// against `expected_post_cfg` with per-block RTL/edge/note diffs, gated
+// pruned-block attribution, and full sideband + `addr_vec_targets` comparison.
+FindBasicBlocksReplayResult VerifyFindBasicBlocksReplay(
+    const RtlControlFlowGraph& candidate_pre_cfg, const RtlControlFlowGraph& expected_post_cfg,
+    const CompilationProfile& profile);
+
 // Strips `flow`-generated `REG_DEAD`/`REG_UNUSED` notes (preserving all non-liveness
 // notes and `CALL_INSN` strings/`call_fusage`) and clears flow-generated sideband maps
 // while preserving `max_regno`, `pointer_regnos`, and frame/prologue/constant-pool metadata.

@@ -345,6 +345,11 @@ class SubfunctionInverseProvider {
     return {};
   }
 
+  virtual RtlControlFlowGraph InvertFindBasicBlocks(const RtlControlFlowGraph& x,
+                                                    const CompilationProfile& /*profile*/) const {
+    return InvertFindBasicBlocks(x);
+  }
+
   // 20. Inverse of `flow.c:propagate_block` / `life_analysis` / `flow_analysis`.
   virtual RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph& /*x*/) const {
     return {};
