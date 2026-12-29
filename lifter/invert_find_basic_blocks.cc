@@ -3,18 +3,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
-#include <queue>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include "absl/container/btree_map.h"
-#include "absl/container/btree_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "core/compiler_flags.h"
@@ -31,26 +28,6 @@ namespace {
 constexpr size_t kMaxLabelPlacementAlternatives = 8;
 constexpr size_t kMaxCandidateSubsetTrials = 32;
 
-enum class AnchorSlot : uint8_t {
-  kBlockHead = 0,
-  kTableJumpAfterBlock = 1,
-};
-
-struct AnchorKey {
-  size_t block_idx = 0;
-  AnchorSlot slot = AnchorSlot::kBlockHead;
-
-  bool operator<(const AnchorKey& other) const {
-    if (block_idx != other.block_idx) {
-      return block_idx < other.block_idx;
-    }
-    return static_cast<uint8_t>(slot) < static_cast<uint8_t>(other.slot);
-  }
-  bool operator==(const AnchorKey& other) const {
-    return block_idx == other.block_idx && slot == other.slot;
-  }
-};
-
 enum class FindBasicBlocksChoiceKind : uint8_t {
   kPlaceUnreferencedBlockLabel = 1,
 };
@@ -58,7 +35,7 @@ enum class FindBasicBlocksChoiceKind : uint8_t {
 // Namespaces Step 41 choice IDs with top byte `0x8B` and `AnchorSlot` so
 // Stage 8b choices are strictly disjoint from Step 40 choices on
 // `PipelineStage::kStage8Flow`.
-uint64_t MakeFindBasicBlocksChoiceId(size_t anchor_block, AnchorSlot anchor_slot,
+uint64_t MakeFindBasicBlocksChoiceId(size_t anchor_block, flow_model::AnchorSlot anchor_slot,
                                      FindBasicBlocksChoiceKind kind) {
   return (uint64_t{0x8B} << 56) | (static_cast<uint64_t>(anchor_block) << 16) |
          (static_cast<uint64_t>(anchor_slot) << 8) | static_cast<uint64_t>(kind);
@@ -119,46 +96,6 @@ bool IsJumpPatternAst(const RtlExpr& pat) {
     return true;
   }
   return false;
-}
-
-void CollectLabelAndCodeLabelTokens(const RtlExpr& expr, std::vector<std::string>* out) {
-  expr.Visit([&](const RtlExpr& node) {
-    if (node.op == RtlOp::kLabelRef) {
-      if (!node.str_val.empty()) {
-        out->push_back(node.str_val);
-      } else {
-        out->push_back(absl::StrCat(node.int_val));
-      }
-    } else if (node.op == RtlOp::kCodeLabel && !node.generic_items.empty()) {
-      const RtlExpr::GenericItem& first = node.generic_items[0];
-      if (first.kind == RtlExpr::GenericItem::Kind::kBareAtom && !first.text.empty()) {
-        out->push_back(first.text);
-      } else if (first.kind == RtlExpr::GenericItem::Kind::kInt) {
-        out->push_back(absl::StrCat(first.int_val));
-      }
-    }
-  });
-}
-
-std::string ExtractTablejumpLabelTokenAst(const RtlExpr& pat) {
-  if (!pat.IsParallel()) {
-    return "";
-  }
-  for (const RtlExpr& ch : pat.children) {
-    if (ch.op == RtlOp::kUse && !ch.children.empty() && ch.children[0].op == RtlOp::kLabelRef) {
-      const RtlExpr& lr = ch.children[0];
-      return !lr.str_val.empty() ? lr.str_val : absl::StrCat(lr.int_val);
-    }
-  }
-  return "";
-}
-
-bool ParseCanonicalLabelToken(std::string_view tok, size_t* out_idx) {
-  if (tok.size() < 2 || tok[0] != 'L') {
-    return false;
-  }
-  tok.remove_prefix(1);
-  return absl::SimpleAtoi(tok, out_idx);
 }
 
 struct ParsedFindBasicBlocksCfg {
@@ -367,338 +304,9 @@ absl::StatusOr<ParsedFindBasicBlocksCfg> ValidateFindBasicBlocksInputCfg(
   return out;
 }
 
-struct LabelDeficitSegment {
-  AnchorKey anchor;
-  size_t deficit = 0;
-  // Deterministically ranked eligible blocks for placing `deficit` unreferenced `CODE_LABEL`s.
-  std::vector<size_t> eligible_ranked;
-  size_t scope_min_block = 0;
-  size_t scope_max_block = 0;
-};
-
-struct LabelDeficitAnalysis {
-  std::vector<LabelDeficitSegment> segments;
-  bool has_conflicting_anchors = false;
-  bool has_unsolvable_deficit = false;
-};
-
-// Mirrors `MaterializeFromCfg:3069-3145, 3334-3346` and `DematerializeToCfg:3745-3778`
-// to detect sequential `L<k>` label-index deficits caused by unreferenced `CODE_LABEL`s
-// stripped by `BuildCanonicalCfgFromFlatRtlItems` (`core/rtl_sexpr_utils.cc:1075-1077`).
-LabelDeficitAnalysis AnalyzeLabelDeficitSegments(const RtlControlFlowGraph& cfg,
-                                                 const ParsedFindBasicBlocksCfg& parsed,
-                                                 int opt_level) {
-  LabelDeficitAnalysis result;
-  const size_t n_blocks = cfg.rpo_blocks.size();
-  std::vector<bool> block_needs_label(n_blocks, false);
-  std::vector<bool> has_tablejump_label(n_blocks, false);
-  std::vector<bool> emits_trailing_barrier(n_blocks, false);
-  std::vector<bool> ends_with_cond_jump(n_blocks, false);
-  std::vector<bool> is_note_only(n_blocks, false);
-  absl::btree_set<std::string> tablejump_label_tokens;
-  absl::btree_map<std::string, size_t> token_to_block;
-  absl::btree_set<size_t> reg_label_target_blocks;
-  absl::btree_set<size_t> protected_unlabeled_indices;
-  absl::btree_map<AnchorKey, size_t> anchors;
-
-  auto record_anchor = [&](AnchorKey key, size_t obs_idx) {
-    auto [it, inserted] = anchors.try_emplace(key, obs_idx);
-    if (!inserted && it->second != obs_idx) {
-      result.has_conflicting_anchors = true;
-    }
-  };
-
-  // Pass 1: jump targets, tablejump labels, and trailing-barrier emission.
-  for (size_t b = 0; b < n_blocks; ++b) {
-    const RtlBasicBlock& blk = cfg.rpo_blocks[b];
-    if (blk.has_label) {
-      block_needs_label[b] = true;
-    }
-    if (!blk.instructions.empty()) {
-      is_note_only[b] = std::all_of(parsed.is_note_blocks[b].begin(),
-                                    parsed.is_note_blocks[b].end(), [](bool v) { return v; });
-    }
-    bool emitted_any_jump = false;
-    bool ends_with_uncond = false;
-    if (!blk.instructions.empty() && !parsed.is_note_blocks[b].back()) {
-      const RtlPatternAndNotes& last_pn = parsed.parsed_blocks[b].back();
-      const bool last_is_call =
-          last_pn.has_explicit_call_fusage || IsCallPatternAst(last_pn.pattern);
-      if (!last_is_call && IsJumpPatternAst(last_pn.pattern)) {
-        emitted_any_jump = true;
-        ends_with_uncond = IsUncondJumpOrReturnOrTableJumpTopExpr(last_pn.pattern);
-        ends_with_cond_jump[b] = !ends_with_uncond;
-        if (IsTableJumpExpr(last_pn.pattern)) {
-          const std::string tbl_tok = ExtractTablejumpLabelTokenAst(last_pn.pattern);
-          if (!tbl_tok.empty()) {
-            has_tablejump_label[b] = true;
-            tablejump_label_tokens.insert(tbl_tok);
-            size_t obs_k = 0;
-            if (ParseCanonicalLabelToken(tbl_tok, &obs_k)) {
-              record_anchor(AnchorKey{b, AnchorSlot::kTableJumpAfterBlock}, obs_k);
-            }
-          }
-          for (size_t t : blk.addr_vec_targets) {
-            block_needs_label[t] = true;
-          }
-        } else {
-          std::vector<std::string> refs;
-          CollectLabelAndCodeLabelTokens(last_pn.pattern, &refs);
-          if (!refs.empty() && !blk.successors.empty()) {
-            size_t target_b = blk.successors[0];
-            if (blk.successors.size() >= 2 && blk.successors[0] == b + 1) {
-              target_b = blk.successors[1];
-            }
-            block_needs_label[target_b] = true;
-            token_to_block.try_emplace(refs[0], target_b);
-            size_t obs_k = 0;
-            if (ParseCanonicalLabelToken(refs[0], &obs_k)) {
-              record_anchor(AnchorKey{target_b, AnchorSlot::kBlockHead}, obs_k);
-            }
-          }
-        }
-      }
-    }
-    for (size_t s : blk.successors) {
-      if (s != b + 1 || ends_with_uncond) {
-        block_needs_label[s] = true;
-      }
-    }
-    const bool synthesized_uncond = !ends_with_uncond && !emitted_any_jump &&
-                                    blk.successors.size() == 1 && blk.successors[0] != b + 1 &&
-                                    block_needs_label[blk.successors[0]];
-    emits_trailing_barrier[b] = ends_with_uncond || synthesized_uncond || blk.has_trailing_barrier;
-  }
-
-  // Pass 2: non-jump `(label_ref L<k>)` and `REG_LABEL (code_label L<k>)` anchors
-  // (`gcc_context.cc:3118-3145`).
-  for (size_t b = 0; b < n_blocks; ++b) {
-    const RtlBasicBlock& blk = cfg.rpo_blocks[b];
-    for (size_t i = 0; i < blk.instructions.size(); ++i) {
-      if (parsed.is_note_blocks[b][i]) {
-        continue;
-      }
-      const RtlPatternAndNotes& pn = parsed.parsed_blocks[b][i];
-      if (i + 1 == blk.instructions.size() && blk.successors.empty() &&
-          IsJumpPatternAst(pn.pattern)) {
-        continue;
-      }
-      auto process_token = [&](const std::string& tok, bool is_reg_label) {
-        if (tablejump_label_tokens.contains(tok)) {
-          return;
-        }
-        if (auto it = token_to_block.find(tok); it != token_to_block.end()) {
-          if (is_reg_label) {
-            reg_label_target_blocks.insert(it->second);
-          }
-          size_t obs_k = 0;
-          if (ParseCanonicalLabelToken(tok, &obs_k)) {
-            record_anchor(AnchorKey{it->second, AnchorSlot::kBlockHead}, obs_k);
-          }
-          return;
-        }
-        std::string_view num_part = tok;
-        if (!num_part.empty() && num_part[0] == 'L') {
-          num_part.remove_prefix(1);
-        }
-        size_t idx = 0;
-        if (absl::SimpleAtoi(num_part, &idx) && idx < n_blocks) {
-          const bool shifted_unlabeled = (idx + 1 < n_blocks && !block_needs_label[idx]);
-          const size_t target_b = shifted_unlabeled ? (idx + 1) : idx;
-          if (shifted_unlabeled) {
-            protected_unlabeled_indices.insert(idx);
-          }
-          block_needs_label[target_b] = true;
-          token_to_block.try_emplace(tok, target_b);
-          if (is_reg_label) {
-            reg_label_target_blocks.insert(target_b);
-          }
-          size_t obs_k = 0;
-          if (ParseCanonicalLabelToken(tok, &obs_k)) {
-            record_anchor(AnchorKey{target_b, AnchorSlot::kBlockHead}, obs_k);
-          }
-        }
-      };
-
-      std::vector<std::string> pat_refs;
-      CollectLabelAndCodeLabelTokens(pn.pattern, &pat_refs);
-      for (const std::string& tok : pat_refs) {
-        process_token(tok, /*is_reg_label=*/false);
-      }
-      for (const RtlRegNote& note : pn.reg_notes) {
-        std::vector<std::string> note_refs;
-        CollectLabelAndCodeLabelTokens(note.datum, &note_refs);
-        const bool is_rl = (note.kind == RtlMachineMode::kRegLabel);
-        for (const std::string& tok : note_refs) {
-          process_token(tok, is_rl);
-        }
-      }
-    }
-  }
-
-  if (result.has_conflicting_anchors || anchors.empty()) {
-    return result;
-  }
-
-  std::vector<bool> emits_label(n_blocks, false);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    emits_label[b] = block_needs_label[b] || cfg.rpo_blocks[b].has_unreachable_entry_label;
-  }
-
-  // Compute `-O1+` reachability seeded from `{0}` U `reg_label_target_blocks`
-  // (`flow.c:426-427, 477-481, 499-501`).
-  std::vector<bool> reachable(n_blocks, false);
-  if (opt_level > 0 && n_blocks > 0) {
-    std::queue<size_t> q;
-    auto mark_live = [&](size_t b) {
-      if (b < n_blocks && !reachable[b]) {
-        reachable[b] = true;
-        q.push(b);
-      }
-    };
-    mark_live(0);
-    for (size_t rl_b : reg_label_target_blocks) {
-      mark_live(rl_b);
-    }
-    while (!q.empty()) {
-      const size_t b = q.front();
-      q.pop();
-      for (size_t s : cfg.rpo_blocks[b].successors) {
-        mark_live(s);
-      }
-      for (size_t t : cfg.rpo_blocks[b].addr_vec_targets) {
-        mark_live(t);
-      }
-      if (!emits_trailing_barrier[b] && b + 1 < n_blocks) {
-        mark_live(b + 1);
-      }
-    }
-  }
-
-  // Precompute cumulative emitted-label counts before each anchor slot.
-  std::vector<size_t> cur_before_head(n_blocks, 0);
-  std::vector<size_t> cur_before_tbl(n_blocks, 0);
-  size_t running_lbl = 0;
-  for (size_t b = 0; b < n_blocks; ++b) {
-    cur_before_head[b] = running_lbl;
-    if (emits_label[b]) {
-      ++running_lbl;
-    }
-    cur_before_tbl[b] = running_lbl;
-    if (has_tablejump_label[b]) {
-      ++running_lbl;
-    }
-  }
-
-  // Partition anchors starting from pre-block-0 sentinel so B0 is included in `[0, first_anchor)`.
-  bool has_prev = false;
-  size_t prev_b = 0;
-  size_t prev_obs = 0;
-  size_t prev_cur = 0;
-  for (const auto& [key, cur_obs] : anchors) {
-    const size_t cur_c = (key.slot == AnchorSlot::kBlockHead) ? cur_before_head[key.block_idx]
-                                                              : cur_before_tbl[key.block_idx];
-    const size_t delta_c = cur_c - prev_cur;
-    const bool negative_deficit = (cur_obs < prev_obs) || ((cur_obs - prev_obs) < delta_c);
-    const size_t deficit = negative_deficit ? 0 : ((cur_obs - prev_obs) - delta_c);
-
-    const size_t lo = has_prev ? (prev_b + 1) : 0;
-    const bool has_window = (key.slot == AnchorSlot::kTableJumpAfterBlock)
-                                ? (lo <= key.block_idx)
-                                : (key.block_idx > 0 && lo < key.block_idx);
-    const size_t hi = (key.slot == AnchorSlot::kTableJumpAfterBlock)
-                          ? key.block_idx
-                          : (key.block_idx > 0 ? key.block_idx - 1 : 0);
-
-    has_prev = true;
-    prev_b = key.block_idx;
-    prev_obs = cur_obs;
-    prev_cur = cur_c;
-
-    if (negative_deficit) {
-      result.has_unsolvable_deficit = true;
-      continue;
-    }
-    if (deficit == 0) {
-      continue;
-    }
-
-    std::vector<size_t> eligible;
-    if (has_window) {
-      for (size_t u = lo; u <= hi; ++u) {
-        if (emits_label[u] || protected_unlabeled_indices.contains(u)) {
-          continue;
-        }
-        // Exclude `u > 0` preceded by an empty label-only block with no trailing barrier
-        // (avoids consecutive-`CODE_LABEL` coalescing in `gcc_context.cc:3755-3777`).
-        if (u > 0 && cfg.rpo_blocks[u - 1].instructions.empty() && emits_label[u - 1] &&
-            !emits_trailing_barrier[u - 1]) {
-          continue;
-        }
-        if (opt_level > 0) {
-          if (!reachable[u]) {
-            continue;
-          }
-          if (is_note_only[u] && u > 0 && emits_trailing_barrier[u - 1]) {
-            continue;
-          }
-        }
-        eligible.push_back(u);
-      }
-    }
-
-    if (eligible.size() < deficit) {
-      result.has_unsolvable_deficit = true;
-      continue;
-    }
-
-    const size_t min_u = eligible.front();
-    const size_t max_u = eligible.back();
-    auto rank_tier = [&](size_t u) -> int {
-      if (u > 0 && ends_with_cond_jump[u - 1]) return 0;
-      if (u > 0 && emits_trailing_barrier[u - 1]) return 1;
-      if (u == 0) return 2;
-      return 3;
-    };
-    std::sort(eligible.begin(), eligible.end(), [&](size_t a, size_t b) {
-      const int ta = rank_tier(a);
-      const int tb = rank_tier(b);
-      return (ta != tb) ? (ta < tb) : (a < b);
-    });
-
-    result.segments.push_back(LabelDeficitSegment{
-        .anchor = key,
-        .deficit = deficit,
-        .eligible_ranked = std::move(eligible),
-        .scope_min_block = (min_u > 0) ? (min_u - 1) : 0,
-        .scope_max_block = max_u,
-    });
-  }
-  return result;
-}
-
-void EnumerateRankedSubsetsDfs(const std::vector<size_t>& eligible, size_t k, size_t start_idx,
-                               size_t max_subsets, std::vector<size_t>* current,
-                               std::vector<std::vector<size_t>>* out) {
-  if (out->size() >= max_subsets) {
-    return;
-  }
-  if (current->size() == k) {
-    out->push_back(*current);
-    return;
-  }
-  const size_t need = k - current->size();
-  for (size_t i = start_idx; i + need <= eligible.size() && out->size() < max_subsets; ++i) {
-    current->push_back(eligible[i]);
-    EnumerateRankedSubsetsDfs(eligible, k, i + 1, max_subsets, current, out);
-    current->pop_back();
-  }
-}
-
 RtlControlFlowGraph PrepareCanonicalBasePreCfg(const RtlControlFlowGraph& flow_cfg_x,
-                                               const ParsedFindBasicBlocksCfg& parsed,
                                                const CompilationProfile& profile,
-                                               LabelDeficitAnalysis* out_analysis) {
+                                               flow_model::LabelDeficitAnalysis* out_analysis) {
   const ParsedCompilerFlags flags = ParseCompilationProfileFlags(profile);
   RtlControlFlowGraph cand_pre = flow_cfg_x;
   cand_pre.pass = RtlPassKind::kCse2;
@@ -713,9 +321,10 @@ RtlControlFlowGraph PrepareCanonicalBasePreCfg(const RtlControlFlowGraph& flow_c
 
   // Step B: detect and apply canonical `alt == 0` unreferenced `CODE_LABEL` placements
   // witnessed by sequential `L<k>` label-index deficits.
-  LabelDeficitAnalysis analysis = AnalyzeLabelDeficitSegments(cand_pre, parsed, flags.opt_level);
+  flow_model::LabelDeficitAnalysis analysis =
+      flow_model::AnalyzeLabelDeficitSegments(cand_pre, flags.opt_level);
   if (!analysis.has_conflicting_anchors) {
-    for (const LabelDeficitSegment& seg : analysis.segments) {
+    for (const flow_model::LabelDeficitSegment& seg : analysis.segments) {
       for (size_t i = 0; i < seg.deficit && i < seg.eligible_ranked.size(); ++i) {
         cand_pre.rpo_blocks[seg.eligible_ranked[i]].has_label = true;
       }
@@ -768,8 +377,7 @@ absl::StatusOr<RtlControlFlowGraph> InvertFindBasicBlocksCfg(const RtlControlFlo
   if (!parsed_or.ok()) {
     return parsed_or.status();
   }
-  const RtlControlFlowGraph cand_pre =
-      PrepareCanonicalBasePreCfg(flow_cfg_x, *parsed_or, profile, nullptr);
+  const RtlControlFlowGraph cand_pre = PrepareCanonicalBasePreCfg(flow_cfg_x, profile, nullptr);
   const flow_model::FindBasicBlocksReplayResult replay =
       flow_model::VerifyFindBasicBlocksReplay(cand_pre, flow_cfg_x, profile);
   if (!replay.exact_rtl_match) {
@@ -785,10 +393,10 @@ RtlControlFlowGraph InvertFindBasicBlocks(const RtlControlFlowGraph& flow_cfg_x,
   return res.ok() ? std::move(*res) : RtlControlFlowGraph{};
 }
 
-StageStepOutput InvertFindBasicBlocksWithChoices(const RtlControlFlowGraph& flow_cfg_x,
-                                                 const CompilationProfile& profile,
-                                                 const StageAssignments& assignments,
-                                                 const StageGuidance& guidance) {
+StageStepOutput InvertFindBasicBlocksWithChoices(
+    const RtlControlFlowGraph& flow_cfg_x, const CompilationProfile& profile,
+    const StageAssignments& assignments, const StageGuidance& guidance,
+    std::function<bool(const RtlControlFlowGraph&)> candidate_accept_fn) {
   StageStepOutput out;
   auto parsed_or = ValidateFindBasicBlocksInputCfg(flow_cfg_x);
   if (!parsed_or.ok()) {
@@ -802,9 +410,8 @@ StageStepOutput InvertFindBasicBlocksWithChoices(const RtlControlFlowGraph& flow
     return out;
   }
 
-  LabelDeficitAnalysis analysis;
-  const RtlControlFlowGraph base_pre =
-      PrepareCanonicalBasePreCfg(flow_cfg_x, *parsed_or, profile, &analysis);
+  flow_model::LabelDeficitAnalysis analysis;
+  const RtlControlFlowGraph base_pre = PrepareCanonicalBasePreCfg(flow_cfg_x, profile, &analysis);
   const flow_model::FindBasicBlocksReplayResult base_replay =
       flow_model::VerifyFindBasicBlocksReplay(base_pre, flow_cfg_x, profile);
   if (!base_replay.exact_rtl_match) {
@@ -815,14 +422,14 @@ StageStepOutput InvertFindBasicBlocksWithChoices(const RtlControlFlowGraph& flow
   }
 
   // Enumerate bounded, segment-scoped `kPlaceUnreferencedBlockLabel` choices ONLY
-  // for ambiguous deficit segments (`eligible.size() > deficit`), starting each
-  // per-segment trial from `base_pre` with all other segments' canonical `alt == 0`
-  // placements intact.
+  // for ambiguous deficit segments (`eligible.size() > deficit`), seeding each
+  // per-segment trial from the accumulated `cand_pre` so any earlier segment's
+  // promoted `active_subsets[0]` or active assignment stays intact.
   RtlControlFlowGraph cand_pre = base_pre;
-  bool any_nonzero_assignment = false;
+  bool cand_modified_from_base = false;
 
   if (!analysis.has_conflicting_anchors) {
-    for (const LabelDeficitSegment& seg : analysis.segments) {
+    for (const flow_model::LabelDeficitSegment& seg : analysis.segments) {
       if (seg.eligible_ranked.size() <= seg.deficit) {
         continue;
       }
@@ -834,31 +441,64 @@ StageStepOutput InvertFindBasicBlocksWithChoices(const RtlControlFlowGraph& flow
           suppressed = true;
         }
       }
-      if (suppressed) {
+      if (suppressed && !candidate_accept_fn) {
         continue;
       }
 
-      std::vector<std::vector<size_t>> raw_subsets;
-      std::vector<size_t> cur_subset;
-      EnumerateRankedSubsetsDfs(seg.eligible_ranked, seg.deficit, /*start_idx=*/0,
-                                kMaxCandidateSubsetTrials, &cur_subset, &raw_subsets);
-      std::vector<std::vector<size_t>> verified_subsets;
+      const std::vector<std::vector<size_t>> raw_subsets =
+          flow_model::EnumerateRankedLabelDeficitSubsets(seg.eligible_ranked, seg.deficit,
+                                                         kMaxCandidateSubsetTrials);
+      std::vector<std::vector<size_t>> fbb_verified;
+      std::vector<std::vector<size_t>> flow_verified;
       for (const std::vector<size_t>& subset : raw_subsets) {
-        if (verified_subsets.size() >= kMaxLabelPlacementAlternatives) {
-          break;
-        }
-        RtlControlFlowGraph trial = base_pre;
+        RtlControlFlowGraph trial = cand_pre;
         for (size_t i = 0; i < seg.deficit; ++i) {
           trial.rpo_blocks[seg.eligible_ranked[i]].has_label = false;
         }
         for (size_t u : subset) {
           trial.rpo_blocks[u].has_label = true;
         }
-        if (flow_model::VerifyFindBasicBlocksReplay(trial, flow_cfg_x, profile).exact_rtl_match) {
-          verified_subsets.push_back(subset);
+        if (!flow_model::VerifyFindBasicBlocksReplay(trial, flow_cfg_x, profile).exact_rtl_match) {
+          continue;
+        }
+        if (fbb_verified.size() < kMaxLabelPlacementAlternatives) {
+          fbb_verified.push_back(subset);
+        }
+        if (candidate_accept_fn) {
+          if (candidate_accept_fn(trial)) {
+            flow_verified.push_back(subset);
+            if (flow_verified.size() >= kMaxLabelPlacementAlternatives) {
+              break;
+            }
+          }
+        } else if (fbb_verified.size() >= kMaxLabelPlacementAlternatives) {
+          break;
         }
       }
-      if (verified_subsets.size() < 2) {
+
+      const std::vector<std::vector<size_t>>& active_subsets =
+          (candidate_accept_fn && !flow_verified.empty()) ? flow_verified : fbb_verified;
+      if (active_subsets.empty()) {
+        continue;
+      }
+
+      // Apply `active_subsets[0]` BEFORE checking `suppressed` or
+      // `active_subsets.size() < 2`, so `suppress_choice_blocks` suppresses only
+      // `ChoicePoint` emission (`alt >= 1`), not promoting a flow-valid `S1`
+      // over a `last_mem_set`-breaking `S0` at `alt == 0`.
+      const std::vector<size_t> canonical_s0(seg.eligible_ranked.begin(),
+                                             seg.eligible_ranked.begin() + seg.deficit);
+      if (active_subsets[0] != canonical_s0) {
+        cand_modified_from_base = true;
+        for (size_t u : canonical_s0) {
+          cand_pre.rpo_blocks[u].has_label = false;
+        }
+        for (size_t u : active_subsets[0]) {
+          cand_pre.rpo_blocks[u].has_label = true;
+        }
+      }
+
+      if (suppressed || active_subsets.size() < 2) {
         continue;
       }
 
@@ -869,20 +509,20 @@ StageStepOutput InvertFindBasicBlocksWithChoices(const RtlControlFlowGraph& flow
       cp.stage = PipelineStage::kStage8Flow;
       cp.choice_id = choice_id;
       cp.scope = std::move(scope);
-      cp.num_alternatives = verified_subsets.size();
+      cp.num_alternatives = active_subsets.size();
       cp.debug_label =
           absl::StrFormat("place_unreferenced_label_seg_b%zu_s%u_d%zu", seg.anchor.block_idx,
                           static_cast<unsigned>(seg.anchor.slot), seg.deficit);
       out.choice_points.push_back(std::move(cp));
 
       const size_t alt =
-          std::min(LookupChoiceAssignment(assignments, choice_id), verified_subsets.size() - 1);
+          std::min(LookupChoiceAssignment(assignments, choice_id), active_subsets.size() - 1);
       if (alt > 0) {
-        any_nonzero_assignment = true;
-        for (size_t i = 0; i < seg.deficit; ++i) {
-          cand_pre.rpo_blocks[seg.eligible_ranked[i]].has_label = false;
+        cand_modified_from_base = true;
+        for (size_t u : active_subsets[0]) {
+          cand_pre.rpo_blocks[u].has_label = false;
         }
-        for (size_t u : verified_subsets[alt]) {
+        for (size_t u : active_subsets[alt]) {
           cand_pre.rpo_blocks[u].has_label = true;
         }
       }
@@ -891,9 +531,9 @@ StageStepOutput InvertFindBasicBlocksWithChoices(const RtlControlFlowGraph& flow
 
   PopulateIdentityInsnProvenance(cand_pre, &out);
 
-  // Re-verify assembled `cand_pre` whenever any non-zero assignment is active
+  // Re-verify assembled `cand_pre` whenever `cand_pre` differs from `base_pre`
   // (guards against multi-segment interactions).
-  if (any_nonzero_assignment) {
+  if (cand_modified_from_base) {
     const flow_model::FindBasicBlocksReplayResult active_replay =
         flow_model::VerifyFindBasicBlocksReplay(cand_pre, flow_cfg_x, profile);
     if (!active_replay.exact_rtl_match) {

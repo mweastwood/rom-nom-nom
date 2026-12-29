@@ -709,14 +709,89 @@ ConflictWitness BuildFlowConflictWitness(
   return w;
 }
 
-// Strips `flow`-generated notes & sideband and restores implicit unreferenced
+constexpr size_t kMaxLabelDeficitFallbackTrials = 32;
+
+// Strips `flow`-generated notes & sideband, restores implicit unreferenced
 // `CODE_LABEL`s omitted by `BuildCanonicalCfgFromFlatRtlItems` on `pass == kFlow`
-// (`core/rtl_sexpr_utils.cc:1076-1078`) for empty blocks and fallthrough-split
-// blocks (post-barrier blocks are already split by `BARRIER` and must not gain
-// spurious `CODE_LABEL`s that shift sequential `L<k>` numbering at `-O0`).
-RtlControlFlowGraph PrepareCanonicalPreFlowCfg(const RtlControlFlowGraph& flow_cfg_x) {
+// (`core/rtl_sexpr_utils.cc:1076-1078`), and (when `restore_label_deficits` is
+// true) restores sequential `L<k>` label-index deficits with ranked-subset
+// fallback if canonical `S0` breaks `flow.c:1395` `last_mem_set` tracking.
+RtlControlFlowGraph PrepareCanonicalPreFlowCfgAndVerify(
+    const RtlControlFlowGraph& flow_cfg_x, const CompilationProfile& profile,
+    flow_model::FlowDispatchMode mode, bool require_both_dispatch_modes,
+    bool restore_label_deficits, flow_model::FlowReplayResult* out_replay,
+    flow_model::FlowDispatchMode* out_failing_mode) {
   RtlControlFlowGraph cand_pre = flow_model::StripFlowNotesAndSideband(flow_cfg_x);
   RestoreImplicitUnreferencedBlockLabels(&cand_pre, /*include_unreachable_blocks=*/false);
+
+  flow_model::LabelDeficitAnalysis deficit_analysis;
+  if (restore_label_deficits) {
+    const ParsedCompilerFlags flags = ParseCompilationProfileFlags(profile);
+    deficit_analysis = flow_model::AnalyzeLabelDeficitSegments(cand_pre, flags.opt_level);
+    if (!deficit_analysis.has_conflicting_anchors) {
+      for (const flow_model::LabelDeficitSegment& seg : deficit_analysis.segments) {
+        for (size_t i = 0; i < seg.deficit && i < seg.eligible_ranked.size(); ++i) {
+          cand_pre.rpo_blocks[seg.eligible_ranked[i]].has_label = true;
+        }
+      }
+    }
+  }
+
+  *out_failing_mode = mode;
+  *out_replay = VerifyRequiredDispatchModes(cand_pre, flow_cfg_x, profile, mode,
+                                            require_both_dispatch_modes, out_failing_mode);
+  if (out_replay->exact_rtl_match || !restore_label_deficits ||
+      deficit_analysis.has_conflicting_anchors || deficit_analysis.segments.empty()) {
+    return cand_pre;
+  }
+
+  // Fallback when canonical `S0` splits a `last_mem_set` block (`flow.c:1395`):
+  // try ranked subsets per ambiguous segment, promoting any subset that passes
+  // exact replay or strictly eliminates mismatches inside that segment's scope.
+  auto count_scope_mismatches = [](const absl::btree_set<size_t>& bad_blocks,
+                                   const flow_model::LabelDeficitSegment& seg) -> size_t {
+    size_t count = 0;
+    for (size_t b : bad_blocks) {
+      if (b >= seg.scope_min_block && b <= seg.scope_max_block) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  for (const flow_model::LabelDeficitSegment& seg : deficit_analysis.segments) {
+    if (seg.eligible_ranked.size() <= seg.deficit) {
+      continue;
+    }
+    const std::vector<std::vector<size_t>> subsets = flow_model::EnumerateRankedLabelDeficitSubsets(
+        seg.eligible_ranked, seg.deficit, kMaxLabelDeficitFallbackTrials);
+    const size_t cur_scope_bad = count_scope_mismatches(out_replay->mismatched_blocks, seg);
+    const size_t cur_total_bad = out_replay->mismatched_blocks.size();
+    for (size_t s_idx = 1; s_idx < subsets.size(); ++s_idx) {
+      RtlControlFlowGraph trial = cand_pre;
+      for (size_t i = 0; i < seg.deficit; ++i) {
+        trial.rpo_blocks[seg.eligible_ranked[i]].has_label = false;
+      }
+      for (size_t u : subsets[s_idx]) {
+        trial.rpo_blocks[u].has_label = true;
+      }
+      flow_model::FlowDispatchMode trial_fail_mode = mode;
+      flow_model::FlowReplayResult trial_replay = VerifyRequiredDispatchModes(
+          trial, flow_cfg_x, profile, mode, require_both_dispatch_modes, &trial_fail_mode);
+      if (trial_replay.exact_rtl_match) {
+        *out_replay = std::move(trial_replay);
+        *out_failing_mode = trial_fail_mode;
+        return trial;
+      }
+      if (cur_scope_bad > 0 && count_scope_mismatches(trial_replay.mismatched_blocks, seg) == 0 &&
+          trial_replay.mismatched_blocks.size() < cur_total_bad) {
+        cand_pre = std::move(trial);
+        *out_replay = std::move(trial_replay);
+        *out_failing_mode = trial_fail_mode;
+        break;
+      }
+    }
+  }
   return cand_pre;
 }
 
@@ -729,9 +804,11 @@ absl::StatusOr<RtlControlFlowGraph> InvertPropagateBlockCfg(const RtlControlFlow
   if (!parsed_or.ok()) {
     return parsed_or.status();
   }
-  RtlControlFlowGraph cand_pre = PrepareCanonicalPreFlowCfg(flow_cfg_x);
-  const flow_model::FlowReplayResult replay =
-      flow_model::VerifyFlowReplay(cand_pre, flow_cfg_x, profile, mode);
+  flow_model::FlowReplayResult replay;
+  flow_model::FlowDispatchMode failing_mode = mode;
+  RtlControlFlowGraph cand_pre = PrepareCanonicalPreFlowCfgAndVerify(
+      flow_cfg_x, profile, mode, /*require_both_dispatch_modes=*/false,
+      /*restore_label_deficits=*/true, &replay, &failing_mode);
   if (!replay.exact_rtl_match) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Input CFG is not in the image of propagate_block: ", replay.first_diff_detail));
@@ -756,7 +833,8 @@ StageStepOutput InvertPropagateBlockWithChoices(const RtlControlFlowGraph& flow_
                                                 const StageAssignments& assignments,
                                                 const StageGuidance& guidance,
                                                 flow_model::FlowDispatchMode mode,
-                                                bool require_both_dispatch_modes) {
+                                                bool require_both_dispatch_modes,
+                                                bool restore_label_deficits) {
   StageStepOutput out;
   auto parsed_or = ValidatePropagateBlockInputCfg(flow_cfg_x);
   if (!parsed_or.ok()) {
@@ -768,13 +846,14 @@ StageStepOutput InvertPropagateBlockWithChoices(const RtlControlFlowGraph& flow_
   }
 
   const size_t n_blocks = flow_cfg_x.rpo_blocks.size();
-  const RtlControlFlowGraph base_pre = PrepareCanonicalPreFlowCfg(flow_cfg_x);
 
   // Verify the canonical `alt == 0` fast path first. If the input `.05.flow`
   // is already out-of-image, emit a minimal 1-block `ConflictWitness` right away.
+  flow_model::FlowReplayResult base_replay;
   flow_model::FlowDispatchMode failing_mode = mode;
-  const flow_model::FlowReplayResult base_replay = VerifyRequiredDispatchModes(
-      base_pre, flow_cfg_x, profile, mode, require_both_dispatch_modes, &failing_mode);
+  const RtlControlFlowGraph base_pre =
+      PrepareCanonicalPreFlowCfgAndVerify(flow_cfg_x, profile, mode, require_both_dispatch_modes,
+                                          restore_label_deficits, &base_replay, &failing_mode);
   if (!base_replay.exact_rtl_match) {
     out.ok = false;
     out.output_block_to_input_blocks = MakeIdentityBlockProvenance(n_blocks);

@@ -40,11 +40,18 @@ RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph& flow_cfg_x,
 // When `require_both_dispatch_modes` is true, requires the candidate pre-flow
 // CFG to match BOTH `mode` and its paired dispatch mode
 // (`kGranularPropagateBlock` <-> `kGccLifeAnalysis`).
+//
+// When `restore_label_deficits` is true (default), automatically detects and
+// restores sequential `L<k>` unreferenced `CODE_LABEL` deficits stripped by
+// `BuildCanonicalCfgFromFlatRtlItems` on `pass == kFlow` (with ranked-subset
+// fallback if canonical `S0` splits a `last_mem_set` block). Pass `false` when
+// Stage 8b (`InvertFindBasicBlocksWithChoices`) has already selected `has_label`
+// placements on the input CFG.
 StageStepOutput InvertPropagateBlockWithChoices(
     const RtlControlFlowGraph& flow_cfg_x, const CompilationProfile& profile,
     const StageAssignments& assignments, const StageGuidance& guidance = {},
     flow_model::FlowDispatchMode mode = flow_model::FlowDispatchMode::kGranularPropagateBlock,
-    bool require_both_dispatch_modes = false);
+    bool require_both_dispatch_modes = false, bool restore_label_deficits = true);
 
 }  // namespace rom_nom_nom::lifter
 

@@ -1022,6 +1022,66 @@ TEST_F(InvertPropagateBlockTest,
   }
 }
 
+TEST_F(InvertPropagateBlockTest, RestoresLabelDeficitsByDefaultAndRespectsDisableFlag) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Build a valid `.04.cse2` CFG with an unreferenced `CODE_LABEL` (`L0`) on B1
+  // before targeted B2 (`L1`). `DematerializeToCfg(kFlow)` clears `has_label`,
+  // leaving shifted `(label_ref L1)` on B0.
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kCse2;
+  pre.sideband.max_regno = 76;
+  pre.rpo_blocks.resize(3);
+  for (size_t b = 0; b < 3; ++b) {
+    pre.rpo_blocks[b].id = static_cast<uint32_t>(b);
+  }
+  pre.rpo_blocks[0].AddPatternOnly(
+      "(set (pc) (if_then_else (eq (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+  pre.rpo_blocks[0].successors = {2, 1};
+
+  pre.rpo_blocks[1].has_label = true;  // Unreferenced `L0`.
+  pre.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+  pre.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+  pre.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  pre.rpo_blocks[1].has_trailing_barrier = true;
+
+  pre.rpo_blocks[2].has_label = true;  // Targeted `L1`.
+  pre.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 2))");
+  pre.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+  pre.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  pre.rpo_blocks[2].has_trailing_barrier = true;
+
+  const RtlControlFlowGraph flow_post =
+      RunLiveGccForward(pre, o2, FlowDispatchMode::kGranularPropagateBlock);
+  ASSERT_EQ(flow_post.rpo_blocks.size(), 3u);
+  ASSERT_FALSE(flow_post.rpo_blocks[0].has_label);
+  ASSERT_FALSE(flow_post.rpo_blocks[1].has_label);
+
+  // Default (`restore_label_deficits = true`): succeeds and replays bit-exact
+  // through live GCC in both granular and life_analysis modes.
+  const StageStepOutput step_default = InvertPropagateBlockWithChoices(
+      flow_post, o2, {}, {}, FlowDispatchMode::kGranularPropagateBlock,
+      /*require_both_dispatch_modes=*/true);
+  ASSERT_TRUE(step_default.ok) << step_default.conflict.reason;
+  EXPECT_TRUE(step_default.cfg.rpo_blocks[1].has_label);
+  const RtlControlFlowGraph rep_gran =
+      RunLiveGccForward(step_default.cfg, o2, FlowDispatchMode::kGranularPropagateBlock);
+  EXPECT_TRUE(rep_gran.CompareAgainst(flow_post).MatchesExactly());
+  const RtlControlFlowGraph rep_life =
+      RunLiveGccForward(step_default.cfg, o2, FlowDispatchMode::kGccLifeAnalysis);
+  EXPECT_TRUE(rep_life.CompareAgainst(flow_post).MatchesExactly());
+  EXPECT_FALSE(InvertPropagateBlock(flow_post, o2).rpo_blocks.empty());
+
+  // With `restore_label_deficits = false`: preserves incoming `has_label` mask
+  // verbatim, so the shifted `(label_ref L1)` mismatches B0 (`L0 != L1`).
+  const StageStepOutput step_disabled = InvertPropagateBlockWithChoices(
+      flow_post, o2, {}, {}, FlowDispatchMode::kGranularPropagateBlock,
+      /*require_both_dispatch_modes=*/false, /*restore_label_deficits=*/false);
+  EXPECT_FALSE(step_disabled.ok);
+  EXPECT_EQ(step_disabled.conflict.failing_stage, PipelineStage::kStage8Flow);
+  EXPECT_EQ(step_disabled.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
+}
+
 // =============================================================================
 // 5. Full 4,928 Shared Corpus Right-Inverse Verification (32 Shards)
 // =============================================================================

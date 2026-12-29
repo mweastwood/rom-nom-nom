@@ -1,6 +1,8 @@
 #ifndef ROM_NOM_NOM_LIFTER_INVERT_FIND_BASIC_BLOCKS_H_
 #define ROM_NOM_NOM_LIFTER_INVERT_FIND_BASIC_BLOCKS_H_
 
+#include <functional>
+
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
 #include "lifter/pipeline_search.h"
@@ -35,10 +37,15 @@ RtlControlFlowGraph InvertFindBasicBlocks(const RtlControlFlowGraph& flow_cfg_x,
 // injective CFGs emits zero choices (`backtracks == 0`). Emits exact identity
 // block/instruction provenance and minimal 1-block (or global) `ConflictWitness`
 // on failure.
-StageStepOutput InvertFindBasicBlocksWithChoices(const RtlControlFlowGraph& flow_cfg_x,
-                                                 const CompilationProfile& profile,
-                                                 const StageAssignments& assignments,
-                                                 const StageGuidance& guidance = {});
+// When `candidate_accept_fn` is non-empty, each `find_basic_blocks`-verified
+// label-placement subset is also filtered through `candidate_accept_fn` (e.g.,
+// full `flow_model::VerifyFlowReplay` when composed inside Stage 8), promoting
+// the first accepted subset to `alt == 0` even when choices are suppressed or
+// only one subset passes.
+StageStepOutput InvertFindBasicBlocksWithChoices(
+    const RtlControlFlowGraph& flow_cfg_x, const CompilationProfile& profile,
+    const StageAssignments& assignments, const StageGuidance& guidance = {},
+    std::function<bool(const RtlControlFlowGraph&)> candidate_accept_fn = {});
 
 }  // namespace rom_nom_nom::lifter
 

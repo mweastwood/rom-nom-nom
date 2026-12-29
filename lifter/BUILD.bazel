@@ -2831,6 +2831,49 @@ cc_test(
 )
 
 cc_library(
+    name = "pass08_flow_analysis",
+    srcs = ["pass08_flow_analysis.cc"],
+    hdrs = ["pass08_flow_analysis.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":flow_model",
+        ":invert_find_basic_blocks",
+        ":invert_propagate_block",
+        ":mips_reg_alloc_common",
+        ":pipeline_search",
+        "//core:compiler_flags",
+        "//core:rtl_cfg",
+    ],
+)
+
+cc_test(
+    name = "pass08_flow_analysis_test",
+    size = "medium",
+    srcs = ["pass08_flow_analysis_test.cc"],
+    linkstatic = True,
+    shard_count = 32,
+    deps = [
+        ":invert_find_basic_blocks",
+        ":invert_propagate_block",
+        ":mips_reg_alloc_common",
+        ":pass08_flow_analysis",
+        ":pipeline_search",
+        "//core:compiler_flags",
+        "//core:round_trip_test_cases",
+        "//core:rtl_cfg",
+        "//gcc_harness:function_hooks",
+        "//gcc_harness:gcc_context",
+        "//gcc_harness:right_inverse_verifier",
+        "//gcc_harness:shared_corpus_trace_loader",
+        "//gcc_harness:subfunction_inverse_provider",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status:statusor",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "dominator_tree",
     srcs = ["dominator_tree.cc"],
     hdrs = ["dominator_tree.h"],

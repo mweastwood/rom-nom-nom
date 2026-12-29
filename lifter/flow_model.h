@@ -2,6 +2,7 @@
 #define ROM_NOM_NOM_LIFTER_FLOW_MODEL_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -137,6 +138,54 @@ FindBasicBlocksReplayResult VerifyFindBasicBlocksReplay(
 // notes and `CALL_INSN` strings/`call_fusage`) and clears flow-generated sideband maps
 // while preserving `max_regno`, `pointer_regnos`, and frame/prologue/constant-pool metadata.
 RtlControlFlowGraph StripFlowNotesAndSideband(const RtlControlFlowGraph& flow_cfg);
+
+// Identifies whether a canonical sequential `L<k>` label anchor resides at a
+// basic-block head or at the tablejump label immediately following a block.
+enum class AnchorSlot : uint8_t {
+  kBlockHead = 0,
+  kTableJumpAfterBlock = 1,
+};
+
+struct AnchorKey {
+  size_t block_idx = 0;
+  AnchorSlot slot = AnchorSlot::kBlockHead;
+
+  bool operator<(const AnchorKey& other) const {
+    if (block_idx != other.block_idx) {
+      return block_idx < other.block_idx;
+    }
+    return static_cast<uint8_t>(slot) < static_cast<uint8_t>(other.slot);
+  }
+  bool operator==(const AnchorKey& other) const {
+    return block_idx == other.block_idx && slot == other.slot;
+  }
+};
+
+struct LabelDeficitSegment {
+  AnchorKey anchor;
+  size_t deficit = 0;
+  // Deterministically ranked eligible blocks for placing `deficit` unreferenced `CODE_LABEL`s.
+  std::vector<size_t> eligible_ranked;
+  size_t scope_min_block = 0;
+  size_t scope_max_block = 0;
+};
+
+struct LabelDeficitAnalysis {
+  std::vector<LabelDeficitSegment> segments;
+  bool has_conflicting_anchors = false;
+  bool has_unsolvable_deficit = false;
+};
+
+// Mirrors `MaterializeFromCfg` and `DematerializeToCfg` to detect sequential
+// `L<k>` label-index deficits caused by unreferenced `CODE_LABEL`s stripped by
+// `BuildCanonicalCfgFromFlatRtlItems` on `pass == RtlPassKind::kFlow`
+// (`core/rtl_sexpr_utils.cc:1075-1077`).
+LabelDeficitAnalysis AnalyzeLabelDeficitSegments(const RtlControlFlowGraph& cfg, int opt_level);
+
+// Deterministically enumerates up to `max_subsets` k-element subsets of
+// `eligible_ranked` (`k == deficit`) in ranked lexicographic index order.
+std::vector<std::vector<size_t>> EnumerateRankedLabelDeficitSubsets(
+    const std::vector<size_t>& eligible_ranked, size_t deficit, size_t max_subsets);
 
 }  // namespace rom_nom_nom::lifter::flow_model
 

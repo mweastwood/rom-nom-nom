@@ -749,6 +749,136 @@ TEST_F(InvertFindBasicBlocksTest, AmbiguousLabelDeficitChoicePointScopeSuppressi
   }
 }
 
+TEST_F(InvertFindBasicBlocksTest,
+       CandidateAcceptFnPromotesValidSubsetUnderSuppressionAndMultiSegment) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Reuse a 6-block two-segment CFG where seg0 has eligible_ranked `[1, 0]` and
+  // seg1 has eligible_ranked `[3, 4]`.
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kCse2;
+  pre.sideband.max_regno = 76;
+  pre.rpo_blocks.resize(6);
+  for (size_t b = 0; b < 6; ++b) {
+    pre.rpo_blocks[b].id = static_cast<uint32_t>(b);
+  }
+  pre.rpo_blocks[0].AddPatternOnly(
+      "(set (pc) (if_then_else (eq (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+  pre.rpo_blocks[0].successors = {2, 1};
+  pre.rpo_blocks[1].has_label = true;
+  pre.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+  pre.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  pre.rpo_blocks[1].has_trailing_barrier = true;
+  pre.rpo_blocks[2].has_label = true;
+  pre.rpo_blocks[2].AddPatternOnly(
+      "(set (pc) (if_then_else (eq (reg:SI 5 a1) (const_int 0)) (label_ref L3) (pc)))");
+  pre.rpo_blocks[2].successors = {5, 3};
+  pre.rpo_blocks[3].AddPatternOnly(
+      "(set (pc) (if_then_else (lt (reg:SI 5 a1) (const_int 0)) (label_ref L3) (pc)))");
+  pre.rpo_blocks[3].successors = {5, 4};
+  pre.rpo_blocks[4].has_label = true;
+  pre.rpo_blocks[4].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 2))");
+  pre.rpo_blocks[4].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  pre.rpo_blocks[4].has_trailing_barrier = true;
+  pre.rpo_blocks[5].has_label = true;
+  pre.rpo_blocks[5].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 3))");
+  pre.rpo_blocks[5].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  pre.rpo_blocks[5].has_trailing_barrier = true;
+
+  const RtlControlFlowGraph post = RunLiveGccFindBasicBlocks(pre, o2);
+  ASSERT_EQ(post.rpo_blocks.size(), 6u);
+
+  // 1) Reject seg0's canonical `S0 = {1}` via `candidate_accept_fn` while suppressing
+  //    seg0 via `suppress_choice_blocks`: `S1 = {0}` MUST still be promoted to `alt == 0`
+  //    BEFORE checking `suppressed || size() < 2`, AND seg1's trials MUST see `B0.has_label`
+  //    (proving accumulated `cand_pre` seeding rather than stale `base_pre`)!
+  {
+    StageGuidance guidance;
+    guidance.suppress_choice_blocks.insert(0);
+    bool saw_seg1_with_promoted_seg0 = false;
+    auto accept_fn = [&](const RtlControlFlowGraph& cand) -> bool {
+      if (cand.rpo_blocks[1].has_label) {
+        return false;  // Reject seg0's S0 = {1}.
+      }
+      if (cand.rpo_blocks[0].has_label && cand.rpo_blocks[4].has_label) {
+        saw_seg1_with_promoted_seg0 = true;
+      }
+      return true;
+    };
+    const StageStepOutput step =
+        InvertFindBasicBlocksWithChoices(post, o2, {}, guidance, accept_fn);
+    ASSERT_TRUE(step.ok) << step.conflict.reason;
+    EXPECT_TRUE(saw_seg1_with_promoted_seg0);
+    EXPECT_TRUE(step.cfg.rpo_blocks[0].has_label);
+    EXPECT_FALSE(step.cfg.rpo_blocks[1].has_label);
+    // Only seg1 emits a `ChoicePoint` (seg0 had 1 accepted subset & was suppressed).
+    ASSERT_EQ(step.choice_points.size(), 1u);
+    EXPECT_EQ(step.choice_points[0].scope.block_indices, (absl::btree_set<size_t>{2, 3, 4}));
+    VerifyCandidatePreAgainstPost(step.cfg, post, o2, "accept_fn_promote_suppressed");
+
+    // Activating seg1 `alt == 1` preserves seg0's promoted `B0` label!
+    StageAssignments asgn;
+    asgn[step.choice_points[0].choice_id] = 1;
+    const StageStepOutput step_alt1 =
+        InvertFindBasicBlocksWithChoices(post, o2, asgn, guidance, accept_fn);
+    ASSERT_TRUE(step_alt1.ok) << step_alt1.conflict.reason;
+    EXPECT_TRUE(step_alt1.cfg.rpo_blocks[0].has_label);
+    EXPECT_FALSE(step_alt1.cfg.rpo_blocks[1].has_label);
+    EXPECT_TRUE(step_alt1.cfg.rpo_blocks[4].has_label);
+    EXPECT_FALSE(step_alt1.cfg.rpo_blocks[3].has_label);
+    VerifyCandidatePreAgainstPost(step_alt1.cfg, post, o2, "accept_fn_seg1_alt1");
+  }
+
+  // 2) Single segment with 3 eligible blocks (`{1, 2, 0}` before B3 `L1`) where
+  //    `candidate_accept_fn` rejects `S0 = {1}` and accepts `S1 = {2}` and `S2 = {0}`:
+  //    `alt == 0` picks `S1 = {2}`, `alt == 1` clears `S1` and picks `S2 = {0}` cleanly!
+  {
+    RtlControlFlowGraph pre3;
+    pre3.pass = RtlPassKind::kCse2;
+    pre3.sideband.max_regno = 76;
+    pre3.rpo_blocks.resize(4);
+    for (size_t b = 0; b < 4; ++b) {
+      pre3.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    pre3.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    pre3.rpo_blocks[0].successors = {3, 1};
+    pre3.rpo_blocks[1].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 5 a1) (const_int 0)) (label_ref L1) (pc)))");
+    pre3.rpo_blocks[1].successors = {3, 2};
+    pre3.rpo_blocks[2].has_label = true;  // Unreferenced `L0`.
+    pre3.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+    pre3.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    pre3.rpo_blocks[2].has_trailing_barrier = true;
+    pre3.rpo_blocks[3].has_label = true;  // Targeted `L1`.
+    pre3.rpo_blocks[3].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 2))");
+    pre3.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    pre3.rpo_blocks[3].has_trailing_barrier = true;
+
+    const RtlControlFlowGraph post3 = RunLiveGccFindBasicBlocks(pre3, o2);
+    ASSERT_EQ(post3.rpo_blocks.size(), 4u);
+
+    auto reject_b1 = [](const RtlControlFlowGraph& cand) { return !cand.rpo_blocks[1].has_label; };
+    const StageStepOutput step0 = InvertFindBasicBlocksWithChoices(post3, o2, {}, {}, reject_b1);
+    ASSERT_TRUE(step0.ok) << step0.conflict.reason;
+    ASSERT_EQ(step0.choice_points.size(), 1u);
+    EXPECT_EQ(step0.choice_points[0].num_alternatives, 2u);
+    EXPECT_FALSE(step0.cfg.rpo_blocks[1].has_label);
+    EXPECT_TRUE(step0.cfg.rpo_blocks[2].has_label);
+    EXPECT_FALSE(step0.cfg.rpo_blocks[0].has_label);
+    VerifyCandidatePreAgainstPost(step0.cfg, post3, o2, "three_elig_alt0_s1");
+
+    StageAssignments asgn;
+    asgn[step0.choice_points[0].choice_id] = 1;
+    const StageStepOutput step1 = InvertFindBasicBlocksWithChoices(post3, o2, asgn, {}, reject_b1);
+    ASSERT_TRUE(step1.ok) << step1.conflict.reason;
+    EXPECT_FALSE(step1.cfg.rpo_blocks[1].has_label);
+    EXPECT_FALSE(step1.cfg.rpo_blocks[2].has_label);
+    EXPECT_TRUE(step1.cfg.rpo_blocks[0].has_label);
+    VerifyCandidatePreAgainstPost(step1.cfg, post3, o2, "three_elig_alt1_s2");
+  }
+}
+
 // =============================================================================
 // 5. Full Shared Corpus Right-Inverse Verification (4,928 Cases, 32 Shards)
 // =============================================================================
