@@ -1,7 +1,11 @@
 #include "lifter/flow_model.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -85,6 +89,39 @@ class FlowModelDifferentialTest : public ::testing::Test {
     EXPECT_TRUE(replay.exact_rtl_match) << label << " RTL mismatch: " << replay.first_diff_detail;
     EXPECT_TRUE(replay.exact_sideband_match)
         << label << " sideband mismatch: " << replay.sideband_diff_detail;
+  }
+
+  static RtlControlFlowGraph RunGccFindBasicBlocks(const RtlControlFlowGraph& pre_cfg,
+                                                   const CompilationProfile& profile) {
+    ctx->BeginFunction("flow_model_fbb_diff_fn");
+    hooks->ApplyCompilationProfile(profile);
+    Rtx head = ctx->MaterializeFromCfg(pre_cfg);
+    if (head != nullptr && profile.optimize_level > 0) {
+      hooks->RunFindBasicBlocks(head, nullptr);
+    }
+    return ctx->DematerializeToCfg(ctx->GetInsns(), RtlPassKind::kFlow);
+  }
+
+  static void AssertFindBasicBlocksParityWithGcc(const RtlControlFlowGraph& pre_cfg,
+                                                 const CompilationProfile& profile,
+                                                 const std::string& label) {
+    const SubfunctionBoundarySnapshot snap = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kFindBasicBlocks, pre_cfg, {}, profile.optimize_level, profile.c_flags,
+        profile.gp_symbol_sizes);
+    const FindBasicBlocksReplayResult snap_replay =
+        VerifyFindBasicBlocksReplay(pre_cfg, snap.post_state, profile);
+    EXPECT_TRUE(snap_replay.exact_rtl_match)
+        << label << " [boundary RTL]: " << snap_replay.first_diff_detail;
+    EXPECT_TRUE(snap_replay.exact_sideband_match)
+        << label << " [boundary sideband]: " << snap_replay.sideband_diff_detail;
+
+    const RtlControlFlowGraph live_out = RunGccFindBasicBlocks(pre_cfg, profile);
+    const FindBasicBlocksReplayResult live_replay =
+        VerifyFindBasicBlocksReplay(pre_cfg, live_out, profile);
+    EXPECT_TRUE(live_replay.exact_rtl_match)
+        << label << " [live RTL]: " << live_replay.first_diff_detail;
+    EXPECT_TRUE(live_replay.exact_sideband_match)
+        << label << " [live sideband]: " << live_replay.sideband_diff_detail;
   }
 
   static GccContext* ctx;
@@ -1074,6 +1111,469 @@ TEST_F(FlowModelDifferentialTest, HardRegOnlyCfgFloorsMaxRegnoAtFirstUserPseudoR
 }
 
 // =============================================================================
+// 1b. Standalone `find_basic_blocks` Targeted Differential Tests (`flow.c:403-792`)
+// =============================================================================
+
+TEST_F(FlowModelDifferentialTest, FindBasicBlocksUnreachableChainCycleJumpTableAndLoopNotes) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  // B0: reachable entry returning immediately (`BARRIER`).
+  // B1 -> B2: unreachable linear chain with nested `NOTE_INSN_LOOP_BEG`/`CONT`/`END`
+  //           (notes survive `flow.c:663-666`, non-note insns & labels deleted!).
+  // B3 <-> B4: unreachable 2-block cycle (`flow.c:634-696`).
+  // B5: unreachable tablejump targeting B6, B7 (`ADDR_VEC` + dead cases deleted!).
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCse2;
+  cfg.sideband.max_regno = 80;
+  cfg.rpo_blocks.resize(8);
+  for (size_t b = 0; b < 8; ++b) {
+    cfg.rpo_blocks[b].id = static_cast<uint32_t>(b);
+  }
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+  cfg.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  cfg.rpo_blocks[0].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[1].has_label = true;
+  cfg.rpo_blocks[1].AddLoopNote(RtlLoopNoteKind::kLoopBeg);
+  cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 72) (const_int 10))");
+  cfg.rpo_blocks[1].AddLoopNote(RtlLoopNoteKind::kLoopCont);
+  cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 1)))");
+  cfg.rpo_blocks[1].successors = {2};
+
+  cfg.rpo_blocks[2].has_label = true;
+  cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 74) (reg:SI 73))");
+  cfg.rpo_blocks[2].AddLoopNote(RtlLoopNoteKind::kLoopEnd);
+  cfg.rpo_blocks[2].AddPatternOnly("(set (pc) (label_ref L1))");
+  cfg.rpo_blocks[2].successors = {3};
+  cfg.rpo_blocks[2].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[3].has_label = true;
+  cfg.rpo_blocks[3].AddPatternOnly("(set (reg:SI 75) (plus:SI (reg:SI 75) (const_int 1)))");
+  cfg.rpo_blocks[3].AddPatternOnly("(set (pc) (label_ref L2))");
+  cfg.rpo_blocks[3].successors = {4};
+  cfg.rpo_blocks[3].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[4].has_label = true;
+  cfg.rpo_blocks[4].AddPatternOnly("(set (pc) (label_ref L1))");
+  cfg.rpo_blocks[4].successors = {3};
+  cfg.rpo_blocks[4].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[5].has_label = true;
+  cfg.rpo_blocks[5].AddPatternOnly(
+      "(parallel[ (set (pc) (reg:SI 72)) (use (label_ref L99)) (clobber (reg:SI 1 at)) ] )");
+  cfg.rpo_blocks[5].addr_vec_targets = {6, 7};
+  cfg.rpo_blocks[5].successors = {6, 7};
+  cfg.rpo_blocks[5].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[6].has_label = true;
+  cfg.rpo_blocks[6].AddPatternOnly("(set (reg:SI 76) (const_int 6))");
+  cfg.rpo_blocks[6].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  cfg.rpo_blocks[6].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[7].has_label = true;
+  cfg.rpo_blocks[7].AddPatternOnly("(set (reg:SI 77) (const_int 7))");
+  cfg.rpo_blocks[7].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  cfg.rpo_blocks[7].has_trailing_barrier = true;
+
+  AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_unreach_chain_cycle_table_o2");
+  AssertFindBasicBlocksParityWithGcc(cfg, o0, "fbb_unreach_chain_cycle_table_o0");
+
+  auto fwd_o2 = RunFindBasicBlocksPass(cfg, o2);
+  ASSERT_TRUE(fwd_o2.ok()) << fwd_o2.status();
+  EXPECT_EQ(fwd_o2->pruned_unreachable_blocks, (absl::btree_set<size_t>{1, 2, 3, 4, 5, 6, 7}));
+  // Surviving B0 + surviving loop-note-only block from B1/B2!
+  ASSERT_EQ(fwd_o2->post_cfg.rpo_blocks.size(), 2u);
+  EXPECT_EQ(fwd_o2->post_cfg.rpo_blocks[1].LoopNotes(),
+            (std::vector<RtlLoopNoteKind>{RtlLoopNoteKind::kLoopBeg, RtlLoopNoteKind::kLoopCont,
+                                          RtlLoopNoteKind::kLoopEnd}));
+
+  auto fwd_o0 = RunFindBasicBlocksPass(cfg, o0);
+  ASSERT_TRUE(fwd_o0.ok()) << fwd_o0.status();
+  EXPECT_TRUE(fwd_o0->pruned_unreachable_blocks.empty());
+  EXPECT_EQ(fwd_o0->post_cfg.rpo_blocks.size(), 8u);
+}
+
+TEST_F(FlowModelDifferentialTest, FindBasicBlocksRegLabelKeepsBlockLiveAndSetsFakeDropIn) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // B0 carries ONLY `(expr_list:REG_LABEL (code_label L0) (nil))` (no `(label_ref)` in
+  // pattern!) and returns (`BARRIER`). `flow.c:477-481, 499-501` keeps B1 live and
+  // `flow.c:627-631` sets fake `block_drops_in[1] = true`; B2 (no REG_LABEL) is deleted.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCse2;
+  cfg.sideband.max_regno = 76;
+  cfg.rpo_blocks.resize(3);
+  for (size_t b = 0; b < 3; ++b) {
+    cfg.rpo_blocks[b].id = static_cast<uint32_t>(b);
+  }
+  cfg.rpo_blocks[0].AddPatternOnly(
+      "(set (reg:SI 72) (const_int 1)) (expr_list:REG_LABEL (code_label L0) (nil))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+  cfg.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  cfg.rpo_blocks[0].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 42))");
+  cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  cfg.rpo_blocks[1].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 73) (const_int 99))");
+  cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  cfg.rpo_blocks[2].has_trailing_barrier = true;
+
+  AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_reg_label_only_o2");
+  auto fwd = RunFindBasicBlocksPass(cfg, o2);
+  ASSERT_TRUE(fwd.ok()) << fwd.status();
+  EXPECT_EQ(fwd->post_cfg.rpo_blocks.size(), 2u);
+  EXPECT_EQ(fwd->pruned_unreachable_blocks, (absl::btree_set<size_t>{2}));
+  ASSERT_GE(fwd->block_drops_in.size(), 2u);
+  EXPECT_TRUE(fwd->block_drops_in[1]);
+}
+
+TEST_F(FlowModelDifferentialTest, FindBasicBlocksComputedJumpRegMemVsConstantPoolMem) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto build_cfg = [](std::string jump_pat, bool jump_in_unreachable_block) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCse2;
+    cfg.sideband.max_regno = 76;
+    Stage0ConstantPoolEntry cp;
+    cp.label_name = ".LC0";
+    cp.section_name = ".rdata";
+    cp.byte_size = 4;
+    cp.words = {0x12345678u};
+    cfg.sideband.constant_pool.push_back(cp);
+    cfg.rpo_blocks.resize(jump_in_unreachable_block ? 3 : 2);
+    for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
+      cfg.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 72) (label_ref L0)) (expr_list:REG_LABEL (code_label L0) (nil))");
+    if (!jump_in_unreachable_block) {
+      cfg.rpo_blocks[0].AddPatternOnly(std::move(jump_pat));
+      cfg.rpo_blocks[0].has_trailing_barrier = true;
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 7))");
+      cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      cfg.rpo_blocks[1].has_trailing_barrier = true;
+    } else {
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+      cfg.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      cfg.rpo_blocks[0].has_trailing_barrier = true;
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 7))");
+      cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      cfg.rpo_blocks[1].has_trailing_barrier = true;
+      // Unreachable computed jump at B2 still marks `LABEL_REFS(L0)` before the
+      // reachability loop (`flow.c:535-574`), suppressing fake `drops_in[1]`!
+      cfg.rpo_blocks[2].AddPatternOnly(std::move(jump_pat));
+      cfg.rpo_blocks[2].has_trailing_barrier = true;
+    }
+    return cfg;
+  };
+
+  // 1. Computed jump via REG (`uses_reg_or_mem == 1`) -> fake drop-in suppressed.
+  {
+    const RtlControlFlowGraph cfg = build_cfg("(set (pc) (reg:SI 72))", false);
+    AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_computed_reg");
+    auto fwd = RunFindBasicBlocksPass(cfg, o2);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    ASSERT_EQ(fwd->block_drops_in.size(), 2u);
+    EXPECT_FALSE(fwd->block_drops_in[1]);
+  }
+
+  // 2. Computed jump via non-constant-pool MEM (`uses_reg_or_mem == 1`) -> fake drop-in suppressed.
+  {
+    const RtlControlFlowGraph cfg = build_cfg("(set (pc) (mem:SI (reg:SI 72)))", false);
+    AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_computed_mem");
+    auto fwd = RunFindBasicBlocksPass(cfg, o2);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    ASSERT_EQ(fwd->block_drops_in.size(), 2u);
+    EXPECT_FALSE(fwd->block_drops_in[1]);
+  }
+
+  // 3. Unreachable computed jump (`flow.c:535-574` pre-loop marking) -> B2 deleted,
+  //    B1 survives via B0's `REG_LABEL`, AND fake drop-in on B1 is suppressed!
+  {
+    const RtlControlFlowGraph cfg = build_cfg("(set (pc) (reg:SI 72))", true);
+    AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_unreach_computed_reg");
+    auto fwd = RunFindBasicBlocksPass(cfg, o2);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    EXPECT_EQ(fwd->post_cfg.rpo_blocks.size(), 2u);
+    EXPECT_EQ(fwd->pruned_unreachable_blocks, (absl::btree_set<size_t>{2}));
+    ASSERT_GE(fwd->block_drops_in.size(), 2u);
+    EXPECT_FALSE(fwd->block_drops_in[1]);
+  }
+
+  // 4. Constant-pool MEM `(mem:SI (symbol_ref/u:SI (".LC0")))` (`uses_reg_or_mem == 0`) ->
+  //    NOT a computed jump, so fake drop-in stays `true` (`flow.c:627-631, 773-775`).
+  {
+    const RtlControlFlowGraph cfg =
+        build_cfg("(set (pc) (mem:SI (symbol_ref/u:SI (\".LC0\"))))", false);
+    AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_const_pool_mem_jump");
+    auto fwd = RunFindBasicBlocksPass(cfg, o2);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    ASSERT_EQ(fwd->block_drops_in.size(), 2u);
+    EXPECT_TRUE(fwd->block_drops_in[1]);
+  }
+}
+
+TEST_F(FlowModelDifferentialTest, FindBasicBlocksRedundantSimplejumpAroundUnreachableVsDirectNext) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. Positive: `simplejump_p` around TWO unreachable blocks (`B1`, `B2`) is deleted
+  //    along with its `BARRIER` (`flow.c:702-728`), while `B3`'s `CODE_LABEL` survives.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCse2;
+    cfg.sideband.max_regno = 76;
+    cfg.rpo_blocks.resize(4);
+    for (size_t b = 0; b < 4; ++b) {
+      cfg.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (pc) (label_ref L0))");
+    cfg.rpo_blocks[0].successors = {3};
+    cfg.rpo_blocks[0].has_trailing_barrier = true;
+
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 73) (const_int 11))");
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 74) (const_int 22))");
+    cfg.rpo_blocks[2].has_trailing_barrier = true;
+
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks[3].has_trailing_barrier = true;
+
+    AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_redundant_jump_around_two_dead");
+    auto fwd = RunFindBasicBlocksPass(cfg, o2);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    EXPECT_EQ(fwd->pruned_unreachable_blocks, (absl::btree_set<size_t>{1, 2}));
+    EXPECT_EQ(fwd->deleted_redundant_jumps, (absl::btree_set<size_t>{0}));
+    ASSERT_EQ(fwd->post_cfg.rpo_blocks.size(), 2u);
+    EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].instructions.size(), 1u);
+    EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].successors, (std::vector<size_t>{1}));
+    EXPECT_FALSE(fwd->post_cfg.rpo_blocks[0].has_trailing_barrier);
+  }
+
+  // 2. Positive jump-only coalescing: labeled jump-only `B1` jumps around dead `B2` to `B3` ->
+  //    deleting `B1`'s jump leaves adjacent `CODE_LABEL`s which coalesce into `B3`!
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCse2;
+    cfg.sideband.max_regno = 76;
+    cfg.rpo_blocks.resize(4);
+    for (size_t b = 0; b < 4; ++b) {
+      cfg.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    cfg.rpo_blocks[0].successors = {3, 1};
+
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].AddPatternOnly("(set (pc) (label_ref L1))");
+    cfg.rpo_blocks[1].successors = {3};
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg:SI 73) (const_int 55))");
+    cfg.rpo_blocks[2].has_trailing_barrier = true;
+
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks[3].has_trailing_barrier = true;
+
+    AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_redundant_jump_only_coalesce");
+    auto fwd = RunFindBasicBlocksPass(cfg, o2);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    EXPECT_EQ(fwd->pruned_unreachable_blocks, (absl::btree_set<size_t>{2}));
+    EXPECT_EQ(fwd->deleted_redundant_jumps, (absl::btree_set<size_t>{1}));
+    EXPECT_EQ(fwd->post_cfg.rpo_blocks.size(), 2u);
+  }
+
+  // 3. Negative: direct `simplejump_p` `B0 -> B1` with NO intervening unreachable block
+  //    MUST survive (`flow.c:702-728` only runs inside `if (!block_live[i])`)!
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCse2;
+    cfg.sideband.max_regno = 76;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (pc) (label_ref L0))");
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].has_trailing_barrier = true;
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+
+    AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_direct_simplejump_survives");
+    auto fwd = RunFindBasicBlocksPass(cfg, o2);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    EXPECT_TRUE(fwd->pruned_unreachable_blocks.empty());
+    EXPECT_TRUE(fwd->deleted_redundant_jumps.empty());
+    EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].instructions.size(), 2u);
+  }
+
+  // 4. Negative `flow.c:722-723` guard: a malformed CFG with a `NOTE` between a redundant
+  //    `simplejump_p` and its trailing `BARRIER` returns `InvalidArgumentError` cleanly.
+  {
+    RtlControlFlowGraph bad;
+    bad.pass = RtlPassKind::kCse2;
+    bad.sideband.max_regno = 76;
+    bad.rpo_blocks.resize(3);
+    for (size_t b = 0; b < 3; ++b) {
+      bad.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    bad.rpo_blocks[0].AddPatternOnly("(set (pc) (label_ref L2))");
+    bad.rpo_blocks[0].AddLoopNote(RtlLoopNoteKind::kLoopEnd);
+    bad.rpo_blocks[0].successors = {2};
+    bad.rpo_blocks[0].has_trailing_barrier = true;
+
+    bad.rpo_blocks[1].AddPatternOnly("(set (reg:SI 72) (const_int 1))");
+    bad.rpo_blocks[1].has_trailing_barrier = true;
+
+    bad.rpo_blocks[2].has_label = true;
+    bad.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    bad.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    bad.rpo_blocks[2].has_trailing_barrier = true;
+
+    const auto bad_res = RunFindBasicBlocksPass(bad, o2);
+    EXPECT_FALSE(bad_res.ok());
+    EXPECT_NE(std::string(bad_res.status().message()).find("flow.c:722"), std::string::npos)
+        << bad_res.status();
+  }
+}
+
+TEST_F(FlowModelDifferentialTest, FindBasicBlocksPathologicalOver200DeletedBlocksPass2Restart) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 203 blocks: B0 live; B1..B201 unreachable (201 deleted > 200 threshold in `flow.c:747`!);
+  // B1 carries `(expr_list:REG_LABEL (code_label L202) (nil))` targeting B202.
+  // Pass 1 deletes B1..B201 while B202 stays live via B1's `REG_LABEL`; Pass 2 restarts
+  // (`flow.c:746-756`), sees B1 is deleted, and deletes B202 as well!
+  constexpr size_t kNumDeadPass1 = 201;
+  constexpr size_t kTotalBlocks = kNumDeadPass1 + 2;
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCse2;
+  cfg.sideband.max_regno = 76;
+  cfg.rpo_blocks.resize(kTotalBlocks);
+  for (size_t b = 0; b < kTotalBlocks; ++b) {
+    cfg.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    cfg.rpo_blocks[b].has_trailing_barrier = true;
+  }
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+  cfg.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+  cfg.rpo_blocks[1].AddPatternOnly(
+      "(set (reg:SI 72) (const_int 1)) (expr_list:REG_LABEL (code_label L202) (nil))");
+  for (size_t b = 2; b <= kNumDeadPass1; ++b) {
+    cfg.rpo_blocks[b].AddPatternOnly("(set (reg:SI 72) (const_int 2))");
+  }
+  cfg.rpo_blocks[kTotalBlocks - 1].has_label = true;
+  cfg.rpo_blocks[kTotalBlocks - 1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 99))");
+  cfg.rpo_blocks[kTotalBlocks - 1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+  AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_pass2_over_200_deleted");
+  auto fwd = RunFindBasicBlocksPass(cfg, o2);
+  ASSERT_TRUE(fwd.ok()) << fwd.status();
+  EXPECT_EQ(fwd->post_cfg.rpo_blocks.size(), 1u);
+  EXPECT_EQ(fwd->pruned_unreachable_blocks.size(), kNumDeadPass1 + 1);
+  EXPECT_TRUE(fwd->pruned_unreachable_blocks.contains(kTotalBlocks - 1));
+}
+
+TEST_F(FlowModelDifferentialTest, FindBasicBlocksStandaloneSidebandAndReplayBlameGating) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  // 1. Standalone sideband parity:
+  //    - `(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))` does NOT populate
+  //      `pointer_regnos` because standalone `RunFindBasicBlocks` skips `reg_scan`,
+  //      whereas explicit `pointer_regnos = {73}` and `/f` on `reg 74` DO survive!
+  //    - Hard reg `$3` (`v1`) written ONLY in unreachable B1 STILL appears in
+  //      `saved_gpr_regnos` because `PopulateMaterializedSidebandState` runs before pruning!
+  //    - `reg_n_sets` is preserved, `cse_jumps_altered` is reset to `false`, and
+  //      `basic_block_live_at_start` is cleared at `-O2` vs preserved at `-O0`.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kCse2;
+  cfg.sideband.max_regno = 76;
+  cfg.sideband.pointer_regnos = {73};
+  cfg.sideband.reg_n_sets[72] = 1;
+  cfg.sideband.cse_jumps_altered = true;
+  cfg.sideband.basic_block_live_at_start[0] = {4};
+  cfg.rpo_blocks.resize(2);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/f:SI 74) (reg:SI 72))");
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 74))");
+  cfg.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  cfg.rpo_blocks[0].has_trailing_barrier = true;
+
+  cfg.rpo_blocks[1].id = 1;
+  cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 3 v1) (const_int 999))");
+  cfg.rpo_blocks[1].has_trailing_barrier = true;
+
+  AssertFindBasicBlocksParityWithGcc(cfg, o2, "fbb_sideband_o2");
+  AssertFindBasicBlocksParityWithGcc(cfg, o0, "fbb_sideband_o0");
+
+  auto fwd_o2 = RunFindBasicBlocksPass(cfg, o2);
+  ASSERT_TRUE(fwd_o2.ok()) << fwd_o2.status();
+  EXPECT_EQ(fwd_o2->post_cfg.sideband.pointer_regnos, (std::vector<int>{73, 74}));
+  EXPECT_FALSE(fwd_o2->post_cfg.sideband.cse_jumps_altered);
+  EXPECT_TRUE(fwd_o2->post_cfg.sideband.basic_block_live_at_start.empty());
+  EXPECT_EQ(fwd_o2->post_cfg.sideband.reg_n_sets[72], 1);
+  EXPECT_NE(std::find(fwd_o2->post_cfg.sideband.saved_gpr_regnos.begin(),
+                      fwd_o2->post_cfg.sideband.saved_gpr_regnos.end(), 3),
+            fwd_o2->post_cfg.sideband.saved_gpr_regnos.end());
+
+  auto fwd_o0 = RunFindBasicBlocksPass(cfg, o0);
+  ASSERT_TRUE(fwd_o0.ok()) << fwd_o0.status();
+  EXPECT_EQ(fwd_o0->post_cfg.rpo_blocks.size(), 2u);
+  ASSERT_TRUE(fwd_o0->post_cfg.sideband.basic_block_live_at_start.contains(0));
+  EXPECT_TRUE(fwd_o0->post_cfg.sideband.basic_block_live_at_start.at(0).contains(4));
+
+  // 2. `VerifyFindBasicBlocksReplay` `mismatched_blocks` gating:
+  //    (a) Same block count (`3 == 3`) with interior unreachable B1 -> blames `{1}` directly.
+  RtlControlFlowGraph three_blk;
+  three_blk.pass = RtlPassKind::kCse2;
+  three_blk.sideband.max_regno = 76;
+  three_blk.rpo_blocks.resize(3);
+  for (size_t b = 0; b < 3; ++b) {
+    three_blk.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    three_blk.rpo_blocks[b].has_trailing_barrier = true;
+  }
+  three_blk.rpo_blocks[0].AddPatternOnly("(set (pc) (label_ref L0))");
+  three_blk.rpo_blocks[0].successors = {2};
+  three_blk.rpo_blocks[1].AddPatternOnly("(set (reg:SI 72) (const_int 1))");
+  three_blk.rpo_blocks[2].has_label = true;
+  three_blk.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+  three_blk.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+  const FindBasicBlocksReplayResult same_sz = VerifyFindBasicBlocksReplay(three_blk, three_blk, o2);
+  EXPECT_FALSE(same_sz.exact_rtl_match);
+  EXPECT_EQ(same_sz.mismatched_blocks, (absl::btree_set<size_t>{1}));
+
+  //    (b) Different block count (`3 != 1`) -> gated shortcut skipped; falls through to
+  //        per-block diffing against `expected_post_cfg` (blaming `{0}`, NOT out-of-range `{1}`).
+  RtlControlFlowGraph one_blk_exp;
+  one_blk_exp.pass = RtlPassKind::kFlow;
+  one_blk_exp.sideband.max_regno = 76;
+  one_blk_exp.rpo_blocks.resize(1);
+  one_blk_exp.rpo_blocks[0].id = 0;
+  one_blk_exp.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 999))");
+  one_blk_exp.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+  one_blk_exp.rpo_blocks[0].has_trailing_barrier = true;
+
+  const FindBasicBlocksReplayResult diff_sz =
+      VerifyFindBasicBlocksReplay(three_blk, one_blk_exp, o2);
+  EXPECT_FALSE(diff_sz.exact_rtl_match);
+  EXPECT_TRUE(diff_sz.mismatched_blocks.contains(0));
+}
+
+// =============================================================================
 // 2. Full Shared Corpus Differential Parity (4,928 Cases, 32 Shards)
 // =============================================================================
 
@@ -1113,6 +1613,45 @@ TEST_P(FlowModelRoundTripTest, FullSharedCorpusForwardParityBothModes) {
   // / `stupid_life_analysis` (`-O0`) (verifies BOTH exact RTL/notes AND full sideband).
   AssertParityWithGcc(prop_snap->pre_state, profile, FlowDispatchMode::kGccLifeAnalysis,
                       tc.test_name + " [life_analysis]");
+}
+
+TEST_P(FlowModelRoundTripTest, FullSharedCorpusFindBasicBlocksForwardParity) {
+  const RoundTripTestCase& tc = GetParam();
+  const absl::StatusOr<const FunctionCompilationTrace*> cached_trace =
+      gcc_harness::GetCachedSharedCorpusTrace(tc.test_name);
+  ASSERT_TRUE(cached_trace.ok()) << tc.test_name << ": " << cached_trace.status();
+  const FunctionCompilationTrace& trace = **cached_trace;
+  const CompilationProfile& profile = trace.stage0_input.profile;
+
+  const SubfunctionBoundarySnapshot* fbb_snap = nullptr;
+  for (const SubfunctionBoundarySnapshot& snap : trace.subfunction_snapshots) {
+    if (snap.subfunction_id == SubfunctionId::kFindBasicBlocks) {
+      fbb_snap = &snap;
+      break;
+    }
+  }
+  ASSERT_NE(fbb_snap, nullptr) << tc.test_name;
+
+  // 1. Cached `kFindBasicBlocks` snapshot parity (exact RTL + full sideband + `addr_vec_targets`).
+  {
+    const FindBasicBlocksReplayResult replay =
+        VerifyFindBasicBlocksReplay(fbb_snap->pre_state, fbb_snap->post_state, profile);
+    EXPECT_TRUE(replay.exact_rtl_match)
+        << tc.test_name << " [fbb snap RTL]: " << replay.first_diff_detail;
+    EXPECT_TRUE(replay.exact_sideband_match)
+        << tc.test_name << " [fbb snap sideband]: " << replay.sideband_diff_detail;
+  }
+
+  // 2. Live in-process `RunFindBasicBlocks()` (`-O1+`) / no-op (`-O0`) parity.
+  {
+    const RtlControlFlowGraph live_out = RunGccFindBasicBlocks(fbb_snap->pre_state, profile);
+    const FindBasicBlocksReplayResult live_replay =
+        VerifyFindBasicBlocksReplay(fbb_snap->pre_state, live_out, profile);
+    EXPECT_TRUE(live_replay.exact_rtl_match)
+        << tc.test_name << " [fbb live RTL]: " << live_replay.first_diff_detail;
+    EXPECT_TRUE(live_replay.exact_sideband_match)
+        << tc.test_name << " [fbb live sideband]: " << live_replay.sideband_diff_detail;
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, FlowModelRoundTripTest,
