@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
@@ -4652,6 +4653,185 @@ TEST(GccHarnessTest, MaterializeSharesRegEquivMemWithSetSrcForCombine) {
     EXPECT_EQ(summary.find("(zero_extend:SI (mem:HI (plus:SI (reg:SI 0 argp) (const_int 18))))"),
               std::string::npos)
         << summary;
+  }
+}
+
+TEST(GccHarnessTest, InvertPropagateBlockForwardsProfileAndDispatchesO0StupidLifeAnalysis) {
+  auto strip_liveness_notes = [](const RtlControlFlowGraph& x) {
+    RtlControlFlowGraph out = x;
+    out.pass = RtlPassKind::kFlow;
+    for (RtlBasicBlock& blk : out.rpo_blocks) {
+      for (std::string& pat : blk.instructions) {
+        absl::StatusOr<RtlPatternAndNotes> pn = ParsePatternAndNotes(pat);
+        if (!pn.ok()) {
+          continue;
+        }
+        pn->reg_notes.erase(std::remove_if(pn->reg_notes.begin(), pn->reg_notes.end(),
+                                           [](const RtlRegNote& n) {
+                                             return n.kind == RtlMachineMode::kRegDead ||
+                                                    n.kind == RtlMachineMode::kRegUnused;
+                                           }),
+                            pn->reg_notes.end());
+        pat = pn->ToSexprString();
+      }
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    return out;
+  };
+
+  class RecordingPropagateProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit RecordingPropagateProvider(
+        std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> strip_fn)
+        : strip_fn_(std::move(strip_fn)) {}
+
+    RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph& x,
+                                             const CompilationProfile& profile) const override {
+      seen_profiles.push_back(profile);
+      return strip_fn_(x);
+    }
+
+    mutable std::vector<CompilationProfile> seen_profiles;
+
+   private:
+    std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> strip_fn_;
+  };
+
+  class LegacyOneArgPropagateProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit LegacyOneArgPropagateProvider(
+        std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> strip_fn)
+        : strip_fn_(std::move(strip_fn)) {}
+
+    RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph& x) const override {
+      ++one_arg_calls;
+      return strip_fn_(x);
+    }
+
+    mutable int one_arg_calls = 0;
+
+   private:
+    std::function<RtlControlFlowGraph(const RtlControlFlowGraph&)> strip_fn_;
+  };
+
+  class StaleDeadNoteO0Provider final : public SubfunctionInverseProvider {
+   public:
+    RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph& x,
+                                             const CompilationProfile& /*profile*/) const override {
+      RtlControlFlowGraph out = x;
+      for (RtlBasicBlock& blk : out.rpo_blocks) {
+        for (std::string& pat : blk.instructions) {
+          absl::StatusOr<RtlPatternAndNotes> pn = ParsePatternAndNotes(pat);
+          if (pn.ok() && pn->pattern.op == RtlOp::kSet) {
+            RtlRegNote stale;
+            stale.kind = RtlMachineMode::kRegDead;
+            stale.list_op = RtlOp::kExprList;
+            stale.datum = RtlExpr::MakeReg(RtlMachineMode::kSi, 4);
+            pn->reg_notes.push_back(std::move(stale));
+            pat = pn->ToSexprString();
+            blk.SyncRtlInsnsFromInstructions();
+            return out;
+          }
+        }
+      }
+      return out;
+    }
+  };
+
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  RecordingPropagateProvider recording_provider(strip_liveness_notes);
+  RightInverseVerifier recording_verifier(&ctx, &hooks, &recording_provider);
+
+  static constexpr std::string_view kSrc = R"c(
+int propagate_profile_probe(int a, int b) {
+  int c = a + b;
+  if (c > 0) {
+    return c * 3;
+  }
+  return a - b;
+}
+)c";
+
+  auto find_propagate_snap = [](const FunctionCompilationTrace& trace) {
+    for (const SubfunctionBoundarySnapshot& s : trace.subfunction_snapshots) {
+      if (s.subfunction_id == SubfunctionId::kPropagateBlock) {
+        return &s;
+      }
+    }
+    return static_cast<const SubfunctionBoundarySnapshot*>(nullptr);
+  };
+
+  // 1. `-O2 -mips3`: both `VerifySubfunctionBoundaryRightInverse(kPropagateBlock)` and
+  //    `VerifyPropagateBlockRightInverse` forward the active `CompilationProfile`.
+  {
+    const std::vector<std::string> o2_flags = {"-O2", "-mips3"};
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "propagate_profile_probe", o2_flags, "prop_prof_o2");
+    const SubfunctionBoundarySnapshot* snap = find_propagate_snap(trace);
+    ASSERT_NE(snap, nullptr);
+
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult boundary_res =
+        recording_verifier.VerifySubfunctionBoundaryRightInverse(*snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 2);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o2_flags);
+
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = o2_flags});
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult stage_res =
+        recording_verifier.VerifyPropagateBlockRightInverse(snap->post_state);
+    EXPECT_TRUE(stage_res.matches) << stage_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 2);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o2_flags);
+
+    // Legacy 1-arg `InvertPropagateBlock(x)` virtual fallback works in both paths.
+    LegacyOneArgPropagateProvider legacy_provider(strip_liveness_notes);
+    RightInverseVerifier legacy_verifier(&ctx, &hooks, &legacy_provider);
+    EXPECT_TRUE(legacy_verifier.VerifySubfunctionBoundaryRightInverse(*snap).matches);
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = o2_flags});
+    EXPECT_TRUE(legacy_verifier.VerifyPropagateBlockRightInverse(snap->post_state).matches);
+    EXPECT_EQ(legacy_provider.one_arg_calls, 2);
+  }
+
+  // 2. `-O0 -mips1`: `VerifyPropagateBlockRightInverse` forwards `-O0` profile AND
+  //    dispatches `stupid_life_analysis` (`toplev.c:2969-2977`) without stripping
+  //    notes, passing on clean `-O0` `.05.flow` and rejecting stale `REG_DEAD` notes.
+  {
+    const std::vector<std::string> o0_flags = {"-O0", "-mips1"};
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "propagate_profile_probe", o0_flags, "prop_prof_o0");
+    const SubfunctionBoundarySnapshot* snap = find_propagate_snap(trace);
+    ASSERT_NE(snap, nullptr);
+
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult boundary_res =
+        recording_verifier.VerifySubfunctionBoundaryRightInverse(*snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 0);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o0_flags);
+
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 0, .c_flags = o0_flags});
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult o0_pass_res =
+        recording_verifier.VerifyPropagateBlockRightInverse(snap->post_state);
+    EXPECT_TRUE(o0_pass_res.matches) << o0_pass_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, 0);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, o0_flags);
+
+    // Negative: a buggy `-O0` inverse leaving stale `REG_DEAD` notes MUST fail.
+    StaleDeadNoteO0Provider stale_provider;
+    RightInverseVerifier stale_verifier(&ctx, &hooks, &stale_provider);
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 0, .c_flags = o0_flags});
+    const RightInverseResult o0_fail_res =
+        stale_verifier.VerifyPropagateBlockRightInverse(snap->post_state);
+    EXPECT_FALSE(o0_fail_res.matches)
+        << "VerifyPropagateBlockRightInverse at -O0 must reject stale REG_DEAD notes";
   }
 }
 

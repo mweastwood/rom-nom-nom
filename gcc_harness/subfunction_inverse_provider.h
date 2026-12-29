@@ -350,6 +350,11 @@ class SubfunctionInverseProvider {
     return {};
   }
 
+  virtual RtlControlFlowGraph InvertPropagateBlock(const RtlControlFlowGraph& x,
+                                                   const CompilationProfile& /*profile*/) const {
+    return InvertPropagateBlock(x);
+  }
+
   // ---------------------------------------------------------------------------
   // Stage 9 & Stage 11: Common Subexpression Elimination (`cse.c`)
   // ---------------------------------------------------------------------------
