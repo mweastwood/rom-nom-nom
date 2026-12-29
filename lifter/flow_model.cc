@@ -95,6 +95,218 @@ bool IsVectorFormattedOp(RtlOp op) {
          op == RtlOp::kAsmOperands;
 }
 
+bool ContainsGenericBracketedSlice(const RtlExpr& expr) {
+  bool found = false;
+  expr.Visit([&](const RtlExpr& node) {
+    if (found) {
+      return;
+    }
+    for (const RtlExpr::GenericItem& item : node.generic_items) {
+      if (item.kind == RtlExpr::GenericItem::Kind::kBracketedChildSlice) {
+        found = true;
+        return;
+      }
+    }
+  });
+  return found;
+}
+
+void AppendEscapedQuotedString(std::string_view text, std::string* out) {
+  out->push_back('"');
+  for (char c : text) {
+    switch (c) {
+      case '\n':
+        out->append("\\n");
+        break;
+      case '\r':
+        out->append("\\r");
+        break;
+      case '\t':
+        out->append("\\t");
+        break;
+      case '\\':
+        out->append("\\\\");
+        break;
+      case '"':
+        out->append("\\\"");
+        break;
+      default:
+        out->push_back(c);
+        break;
+    }
+  }
+  out->push_back('"');
+}
+
+void AppendRtlHeaderToken(const RtlExpr& expr, std::string* out) {
+  if (expr.op == RtlOp::kUnknown) {
+    out->append(expr.raw_op);
+  } else {
+    out->append(RtlExpr::OpToString(expr.op));
+  }
+  if (expr.flags.in_struct) {
+    out->append("/s");
+  }
+  if (expr.flags.volatil) {
+    out->append("/v");
+  }
+  if (expr.flags.unchanging) {
+    out->append("/u");
+  }
+  if (expr.flags.integrated) {
+    out->append("/i");
+  }
+  if (expr.flags.frame_related) {
+    out->append("/f");
+  }
+  if (expr.mode != RtlMachineMode::kNone) {
+    out->push_back(':');
+    if (expr.mode == RtlMachineMode::kUnknown) {
+      out->append(expr.raw_mode);
+    } else {
+      out->append(RtlExpr::ModeToString(expr.mode));
+    }
+  }
+}
+
+// Formats an `RtlExpr` matching GCC 2.7.2 `print-rtl.c:79-221`, including `'E'`/`'V'`
+// bracketed child vectors inside generic-item nodes such as `ASM_OPERANDS`
+// (`0[ (elem0) (elem1) ] [ (asm_input ...) ]` and empty `0[ ] [ ]`).
+void FormatExprGccPrintRtlExact(const RtlExpr& expr, std::string* out) {
+  if (!ContainsGenericBracketedSlice(expr)) {
+    out->append(expr.ToGccPrintRtlString());
+    return;
+  }
+  out->push_back('(');
+  AppendRtlHeaderToken(expr, out);
+  if (!expr.generic_items.empty()) {
+    bool sawclose = false;
+    for (const RtlExpr::GenericItem& item : expr.generic_items) {
+      switch (item.kind) {
+        case RtlExpr::GenericItem::Kind::kBracketedChildSlice:
+          if (sawclose) {
+            out->push_back(' ');
+          }
+          out->append("[ ");
+          for (size_t j = 0; j < item.child_count; ++j) {
+            if (j > 0) {
+              out->push_back(' ');
+            }
+            FormatExprGccPrintRtlExact(expr.children.at(item.child_index + j), out);
+          }
+          if (item.child_count > 0) {
+            out->push_back(' ');
+          }
+          out->append("] ");
+          sawclose = true;
+          break;
+        case RtlExpr::GenericItem::Kind::kChildExpr:
+          out->push_back(' ');
+          FormatExprGccPrintRtlExact(expr.children.at(item.child_index), out);
+          sawclose = true;
+          break;
+        case RtlExpr::GenericItem::Kind::kQuotedString:
+          out->push_back(' ');
+          AppendEscapedQuotedString(item.text, out);
+          sawclose = true;
+          break;
+        case RtlExpr::GenericItem::Kind::kParenQuotedString:
+          out->append(" (");
+          AppendEscapedQuotedString(item.text, out);
+          out->push_back(')');
+          sawclose = true;
+          break;
+        case RtlExpr::GenericItem::Kind::kInt:
+          absl::StrAppend(out, " ", item.int_val);
+          sawclose = false;
+          break;
+        case RtlExpr::GenericItem::Kind::kBareAtom:
+        case RtlExpr::GenericItem::Kind::kBracketedRaw:
+          out->push_back(' ');
+          out->append(item.text);
+          sawclose = false;
+          break;
+      }
+    }
+    out->push_back(')');
+    return;
+  }
+  if (expr.op == RtlOp::kParallel && expr.bracketed_children) {
+    out->append("[ ");
+    for (size_t i = 0; i < expr.children.size(); ++i) {
+      if (i > 0) {
+        out->push_back(' ');
+      }
+      FormatExprGccPrintRtlExact(expr.children[i], out);
+    }
+    out->append(" ] )");
+    return;
+  }
+  if ((expr.op == RtlOp::kSequence || expr.op == RtlOp::kAddrVec) && expr.bracketed_children) {
+    out->append(" [");
+    for (size_t i = 0; i < expr.children.size(); ++i) {
+      if (i > 0) {
+        out->push_back(' ');
+      }
+      FormatExprGccPrintRtlExact(expr.children[i], out);
+    }
+    out->append("])");
+    return;
+  }
+  if ((expr.op == RtlOp::kUnspec || expr.op == RtlOp::kUnspecVolatile) && expr.bracketed_children) {
+    out->append(" [");
+    for (size_t i = 0; i < expr.children.size(); ++i) {
+      if (i > 0) {
+        out->push_back(' ');
+      }
+      FormatExprGccPrintRtlExact(expr.children[i], out);
+    }
+    absl::StrAppend(out, "] ", expr.int_val, ")");
+    return;
+  }
+  for (const RtlExpr& child : expr.children) {
+    out->push_back(' ');
+    FormatExprGccPrintRtlExact(child, out);
+  }
+  out->push_back(')');
+}
+
+RtlExpr BuildRegNotesChain(const std::vector<RtlRegNote>& notes) {
+  RtlExpr chain = RtlExpr::MakeNil();
+  for (auto it = notes.rbegin(); it != notes.rend(); ++it) {
+    RtlExpr node;
+    node.op = it->list_op;
+    node.mode = it->kind;
+    node.raw_mode = it->raw_kind;
+    if (it->list_op == RtlOp::kInsnList && it->datum.IsNil()) {
+      node.int_val = it->insn_id;
+      node.children.push_back(std::move(chain));
+    } else {
+      node.children.push_back(it->datum);
+      node.children.push_back(std::move(chain));
+    }
+    chain = std::move(node);
+  }
+  return chain;
+}
+
+std::string FormatFlowPatternAndNotes(const RtlPatternAndNotes& pn) {
+  if (!ContainsGenericBracketedSlice(pn.pattern)) {
+    return CanonicalizeRtlPattern(FormatInsnWithoutCallFusage(pn));
+  }
+  std::string out;
+  FormatExprGccPrintRtlExact(pn.pattern, &out);
+  if (!pn.reg_notes.empty()) {
+    const RtlExpr chain = BuildRegNotesChain(pn.reg_notes);
+    if (pn.bracketed_notes) {
+      absl::StrAppend(&out, " [REG_NOTES: ", chain.ToGccPrintRtlString(), "]");
+    } else {
+      absl::StrAppend(&out, " ", chain.ToGccPrintRtlString());
+    }
+  }
+  return CanonicalizeRtlPattern(out);
+}
+
 RtlMachineMode RawModeForMipsHardReg(int regno, bool gp64, bool fp64) {
   if (regno >= 32 && regno < 64) {
     return fp64 ? RtlMachineMode::kDf : RtlMachineMode::kSf;
@@ -2103,7 +2315,7 @@ void DematerializeLinearChain(const RtlControlFlowGraph& pre_cfg, const LinearFl
         .kind = item_kind,
         .uid = node.suid,
         .raw_pattern_for_targets = raw_pat,
-        .pattern = CanonicalizeRtlPattern(FormatInsnWithoutCallFusage(canon_pn)),
+        .pattern = FormatFlowPatternAndNotes(canon_pn),
         .has_explicit_call_fusage =
             (node.kind == ChainNodeKind::kCallInsn) || node.pn.has_explicit_call_fusage,
         .call_fusage = std::move(canon_pn.call_fusage),
@@ -2849,7 +3061,7 @@ RtlControlFlowGraph StripFlowNotesAndSideband(const RtlControlFlowGraph& flow_cf
       const size_t before_n = pn->reg_notes.size();
       StripLivenessNotes(&pn->reg_notes);
       if (pn->reg_notes.size() != before_n) {
-        std::string formatted = CanonicalizeRtlPattern(FormatInsnWithoutCallFusage(*pn));
+        std::string formatted = FormatFlowPatternAndNotes(*pn);
         blk.instructions[i] = formatted;
         blk.rtl_insns[i].canonical_pattern = std::move(formatted);
       }

@@ -4835,5 +4835,51 @@ int propagate_profile_probe(int a, int b) {
   }
 }
 
+TEST(GccContextTest, EmptyFormatERtvecAllocatesZeroLengthVectorAndSurvivesFlow) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  ctx.BeginFunction("empty_asm_operands_rtvec_test");
+
+  Rtx asm_rtx = ctx.ParseRtx("(asm_operands/v (\"\") (\"\") 0[ ] [ ] (\"\") 1)");
+  ASSERT_NE(asm_rtx, nullptr);
+  ASSERT_NE(asm_rtx->fld[3].rtvec, nullptr);
+  ASSERT_NE(asm_rtx->fld[4].rtvec, nullptr);
+  EXPECT_EQ(asm_rtx->fld[3].rtvec->num_elem, 0);
+  EXPECT_EQ(asm_rtx->fld[4].rtvec->num_elem, 0);
+
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kFlow;
+  pre.sideband.max_regno = 75;
+  pre.sideband.pointer_regnos = {72};
+  pre.rpo_blocks.resize(1);
+  pre.rpo_blocks[0].id = 0;
+  pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+  pre.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 72)) (const_int 1))");
+  pre.rpo_blocks[0].AddPatternOnly(
+      "(parallel[ (asm_operands/v (\"\") (\"\") 0[ ] [ ] (\"\") 1) "
+      "(clobber (mem:BLK (scratch))) ] )");
+  pre.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 72)) (const_int 2))");
+  pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+  pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  const std::vector<std::string> o2_flags = {"-O2", "-mips2"};
+  const SubfunctionBoundarySnapshot snap =
+      hooks.ExecuteSubfunctionBoundary(SubfunctionId::kPropagateBlock, pre, {}, 2, o2_flags, {});
+  ASSERT_EQ(snap.post_state.rpo_blocks.size(), 1u);
+  EXPECT_EQ(snap.post_state.rpo_blocks[0].instructions.size(), 6u);
+  EXPECT_EQ(snap.post_state.rpo_blocks[0].instructions[2],
+            "(parallel[ (asm_operands/v (\"\") (\"\") 0[ ] [ ] (\"\") 1) "
+            "(clobber (mem:BLK (scratch))) ] )");
+
+  ctx.BeginFunction("empty_asm_operands_flow_analysis");
+  hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = o2_flags});
+  Rtx head = ctx.MaterializeFromCfg(pre);
+  ASSERT_NE(head, nullptr);
+  hooks.RunFlowAnalysis(head, 0);
+  const RtlControlFlowGraph flow_out = ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kFlow);
+  ASSERT_EQ(flow_out.rpo_blocks.size(), 1u);
+  EXPECT_EQ(flow_out.rpo_blocks[0].instructions.size(), 6u);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::gcc_harness

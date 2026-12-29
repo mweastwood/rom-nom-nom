@@ -872,6 +872,81 @@ TEST_F(FlowModelDifferentialTest,
   }
 }
 
+TEST_F(FlowModelDifferentialTest, AsmOperandsVectorFormattingDeadNotesAndMemoryClobberBarrier) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1) Non-empty `asm_operands/v` with 2 input operands, `REG_DEAD` notes, and
+  //    `(clobber (mem:BLK (scratch)))` separating identical stores (must preserve
+  //    BOTH stores AND match GCC `print-rtl.c:130-158` `0[ ... ] [ ... ]` spacing).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 76;
+    cfg.sideband.pointer_regnos = {72};
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 5 a1))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 74) (reg:SI 6 a2))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 72)) (reg:SI 73))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (asm_operands/v (\"\") (\"\") 0[ (reg:SI 73) (reg:SI 74) ] "
+        "[ (asm_input:SI (\"r\")) (asm_input:SI (\"r\")) ] (\"\") 10) "
+        "(clobber (mem:BLK (scratch))) ] )");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 72)) (reg:SI 73))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "asm_ops_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "asm_ops_life");
+
+    auto fwd = RunFlowPass(cfg, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    EXPECT_TRUE(fwd->deleted_insns.empty());
+    ASSERT_EQ(fwd->post_cfg.rpo_blocks[0].instructions.size(), 8U);
+    EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].instructions[4],
+              "(parallel[ (asm_operands/v (\"\") (\"\") 0[ (reg:SI 73) (reg:SI 74) ] "
+              "[ (asm_input:SI (\"r\")) (asm_input:SI (\"r\")) ] (\"\") 10) "
+              "(clobber (mem:BLK (scratch))) ] ) (expr_list:REG_DEAD (reg:SI 74) (nil))");
+
+    // Verify `StripFlowNotesAndSideband` preserves exact `print-rtl.c` `asm_operands` spacing.
+    const RtlControlFlowGraph stripped = StripFlowNotesAndSideband(fwd->post_cfg);
+    EXPECT_EQ(stripped.rpo_blocks[0].instructions[4],
+              "(parallel[ (asm_operands/v (\"\") (\"\") 0[ (reg:SI 73) (reg:SI 74) ] "
+              "[ (asm_input:SI (\"r\")) (asm_input:SI (\"r\")) ] (\"\") 10) "
+              "(clobber (mem:BLK (scratch))) ] )");
+  }
+
+  // 2) Pure 0-operand memory barrier `(asm_operands/v ("") ("") 0[ ] [ ] ("") 20)`:
+  //    preserves exact `0[ ] [ ]` formatting and blocks redundant store elimination.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 75;
+    cfg.sideband.pointer_regnos = {72};
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 72)) (const_int 1))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(parallel[ (asm_operands/v (\"\") (\"\") 0[ ] [ ] (\"\") 20) "
+        "(clobber (mem:BLK (scratch))) ] )");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 72)) (const_int 2))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "asm_ops_empty_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "asm_ops_empty_life");
+    auto fwd = RunFlowPass(cfg, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    EXPECT_TRUE(fwd->deleted_insns.empty());
+    ASSERT_EQ(fwd->post_cfg.rpo_blocks[0].instructions.size(), 6U);
+    EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].instructions[2],
+              "(parallel[ (asm_operands/v (\"\") (\"\") 0[ ] [ ] (\"\") 20) "
+              "(clobber (mem:BLK (scratch))) ] )");
+  }
+}
+
 // =============================================================================
 // 2. Full Shared Corpus Differential Parity (4,928 Cases, 32 Shards)
 // =============================================================================
