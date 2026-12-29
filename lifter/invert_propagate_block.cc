@@ -558,9 +558,10 @@ void CollectCrossBlockBlamedPseudos(const RtlControlFlowGraph& flow_cfg_x,
                                     const CompilationProfile& profile,
                                     flow_model::FlowDispatchMode failing_mode, size_t first_bad,
                                     const flow_model::FlowReplayResult& replay,
+                                    const std::vector<std::optional<size_t>>* insn_to_input,
                                     absl::btree_set<int>* blamed_pseudos) {
   absl::btree_set<int> local_mismatched_pseudos;
-  absl::btree_set<size_t> deleted_indices_in_block;
+  absl::btree_set<size_t> deleted_cand_indices;
   auto record_dead_reg_dest = [&](const RtlExpr& elem) {
     if (!elem.IsSet()) {
       return;
@@ -579,7 +580,7 @@ void CollectCrossBlockBlamedPseudos(const RtlControlFlowGraph& flow_cfg_x,
     if (ev.block_idx != first_bad) {
       continue;
     }
-    deleted_indices_in_block.insert(ev.insn_idx);
+    deleted_cand_indices.insert(ev.insn_idx);
     if (ev.reason == flow_model::DeletedInsnReason::kDeadRegStore &&
         ev.block_idx < candidate_pre.rpo_blocks.size() &&
         ev.insn_idx < candidate_pre.rpo_blocks[ev.block_idx].instructions.size()) {
@@ -599,22 +600,30 @@ void CollectCrossBlockBlamedPseudos(const RtlControlFlowGraph& flow_cfg_x,
 
   auto replayed_or = flow_model::RunFlowPass(candidate_pre, profile, failing_mode);
   if (replayed_or.ok() && first_bad < flow_cfg_x.rpo_blocks.size() &&
+      first_bad < candidate_pre.rpo_blocks.size() &&
       first_bad < replayed_or->post_cfg.rpo_blocks.size()) {
+    const auto& cand_insns = candidate_pre.rpo_blocks[first_bad].instructions;
     const auto& exp_insns = flow_cfg_x.rpo_blocks[first_bad].instructions;
     const auto& act_insns = replayed_or->post_cfg.rpo_blocks[first_bad].instructions;
-    // Align surviving instructions by skipping indices deleted during replay so
-    // an injected dead local store cannot shift-misalign subsequent insns and
-    // falsely blame unrelated cross-block pseudos.
+    const bool has_map = (insn_to_input != nullptr && insn_to_input->size() == cand_insns.size());
+    // Align surviving instructions in `candidate_pre` coordinate space, skipping
+    // indices deleted during replay (and mapping back via `insn_to_input` when
+    // `alt == 1` choice insertions are present) so neither dead-store deletions
+    // nor choice insertions shift-misalign subsequent insns.
     size_t act_i = 0;
-    for (size_t exp_i = 0; exp_i < exp_insns.size(); ++exp_i) {
-      if (deleted_indices_in_block.contains(exp_i)) {
+    for (size_t cand_i = 0; cand_i < cand_insns.size(); ++cand_i) {
+      if (deleted_cand_indices.contains(cand_i)) {
         continue;
       }
       if (act_i >= act_insns.size()) {
         break;
       }
-      const std::string& exp_s = exp_insns[exp_i];
       const std::string& act_s = act_insns[act_i++];
+      const std::optional<size_t> exp_i = has_map ? (*insn_to_input)[cand_i] : cand_i;
+      if (!exp_i.has_value() || *exp_i >= exp_insns.size()) {
+        continue;
+      }
+      const std::string& exp_s = exp_insns[*exp_i];
       if (exp_s == act_s) {
         continue;
       }
@@ -668,11 +677,11 @@ void CollectCrossBlockBlamedPseudos(const RtlControlFlowGraph& flow_cfg_x,
   }
 }
 
-ConflictWitness BuildFlowConflictWitness(const RtlControlFlowGraph& flow_cfg_x,
-                                         const RtlControlFlowGraph& candidate_pre,
-                                         const CompilationProfile& profile,
-                                         flow_model::FlowDispatchMode failing_mode,
-                                         const flow_model::FlowReplayResult& replay) {
+ConflictWitness BuildFlowConflictWitness(
+    const RtlControlFlowGraph& flow_cfg_x, const RtlControlFlowGraph& candidate_pre,
+    const CompilationProfile& profile, flow_model::FlowDispatchMode failing_mode,
+    const flow_model::FlowReplayResult& replay,
+    const std::vector<std::vector<std::optional<size_t>>>* output_insn_to_input_insn = nullptr) {
   ConflictWitness w;
   w.failing_stage = PipelineStage::kStage8Flow;
   if (!replay.mismatched_blocks.empty()) {
@@ -684,8 +693,12 @@ ConflictWitness BuildFlowConflictWitness(const RtlControlFlowGraph& flow_cfg_x,
         it != replay.preferred_block_dead_note_orders.end() && !it->second.empty()) {
       w.preferred_block_dead_note_orders[first_bad] = it->second;
     }
+    const std::vector<std::optional<size_t>>* block_insn_map =
+        (output_insn_to_input_insn != nullptr && first_bad < output_insn_to_input_insn->size())
+            ? &(*output_insn_to_input_insn)[first_bad]
+            : nullptr;
     CollectCrossBlockBlamedPseudos(flow_cfg_x, candidate_pre, profile, failing_mode, first_bad,
-                                   replay, &w.blamed_pseudos);
+                                   replay, block_insn_map, &w.blamed_pseudos);
   } else {
     w.is_global_conflict = true;
     if (!flow_cfg_x.rpo_blocks.empty()) {
@@ -846,8 +859,8 @@ StageStepOutput InvertPropagateBlockWithChoices(const RtlControlFlowGraph& flow_
         cand_pre, flow_cfg_x, profile, mode, require_both_dispatch_modes, &active_fail_mode);
     if (!active_replay.exact_rtl_match) {
       out.ok = false;
-      out.conflict =
-          BuildFlowConflictWitness(flow_cfg_x, cand_pre, profile, active_fail_mode, active_replay);
+      out.conflict = BuildFlowConflictWitness(flow_cfg_x, cand_pre, profile, active_fail_mode,
+                                              active_replay, &out.output_insn_to_input_insn);
       return out;
     }
   }

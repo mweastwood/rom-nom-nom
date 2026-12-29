@@ -985,6 +985,94 @@ TEST_F(FlowModelDifferentialTest,
   EXPECT_EQ(fwd->post_cfg.rpo_blocks[0].instructions.size(), 3U);
 }
 
+TEST_F(FlowModelDifferentialTest, RegScanSeedsStackFrameArgAndVirtualPointerRegnos) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  // 1) Derive pseudo `r72` from `$sp` (`reg:SI 29 sp`) with NO bare `(mem (reg 29))`
+  //    and empty initial `pointer_regnos`: `emit-rtl.c:3268-3276` seeds `$sp`, so
+  //    `reg_scan_mark_refs` must propagate `pointer_regnos == {72}` matching GCC.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 74;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "sp_ptr_seed_o2_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "sp_ptr_seed_o2_life");
+    AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGranularPropagateBlock, "sp_ptr_seed_o0_gran");
+    AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGccLifeAnalysis, "sp_ptr_seed_o0_life");
+
+    for (FlowDispatchMode mode :
+         {FlowDispatchMode::kGranularPropagateBlock, FlowDispatchMode::kGccLifeAnalysis}) {
+      auto fwd = RunFlowPass(cfg, o2, mode);
+      ASSERT_TRUE(fwd.ok()) << fwd.status();
+      EXPECT_EQ(fwd->post_cfg.sideband.pointer_regnos, (std::vector<int>{72}));
+    }
+  }
+
+  // 2) Also verify frame pointer (`reg:SI 30 fp`) and virtual stack-vars (`reg:SI 69`)
+  //    seed `REGNO_POINTER_FLAG` identically to live GCC.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 76;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 30 $fp) (const_int 8)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 69) (const_int 4)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "fp_virt_ptr_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "fp_virt_ptr_life");
+    auto fwd = RunFlowPass(cfg, o2, FlowDispatchMode::kGccLifeAnalysis);
+    ASSERT_TRUE(fwd.ok()) << fwd.status();
+    EXPECT_EQ(fwd->post_cfg.sideband.pointer_regnos, (std::vector<int>{72, 73}));
+  }
+}
+
+TEST_F(FlowModelDifferentialTest, HardRegOnlyCfgFloorsMaxRegnoAtFirstUserPseudoRegister) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  // Hard-reg-only CFG with `max_regno = 0`: mirrors `emit-rtl.c:83, 532-535`
+  // (`reg_rtx_no = LAST_VIRTUAL_REGISTER + 1 = 72`), so both `-O2` and `-O0`
+  // report `max_regno == 72` and `-O0` sets `reg_n_deaths[0..71] == 1`.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kFlow;
+  cfg.sideband.max_regno = 0;
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+  cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+  AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "hard_only_o2_gran");
+  AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "hard_only_o2_life");
+  AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGranularPropagateBlock, "hard_only_o0_gran");
+  AssertParityWithGcc(cfg, o0, FlowDispatchMode::kGccLifeAnalysis, "hard_only_o0_life");
+
+  auto fwd_o2 = RunFlowPass(cfg, o2, FlowDispatchMode::kGccLifeAnalysis);
+  ASSERT_TRUE(fwd_o2.ok()) << fwd_o2.status();
+  EXPECT_EQ(fwd_o2->post_cfg.sideband.max_regno, kMipsFirstUserPseudoRegister);
+
+  auto fwd_o0 = RunFlowPass(cfg, o0, FlowDispatchMode::kGccLifeAnalysis);
+  ASSERT_TRUE(fwd_o0.ok()) << fwd_o0.status();
+  EXPECT_EQ(fwd_o0->post_cfg.sideband.max_regno, kMipsFirstUserPseudoRegister);
+  EXPECT_EQ(fwd_o0->post_cfg.sideband.reg_n_deaths.size(),
+            static_cast<size_t>(kMipsFirstUserPseudoRegister));
+  for (int r = 0; r < kMipsFirstUserPseudoRegister; ++r) {
+    auto it = fwd_o0->post_cfg.sideband.reg_n_deaths.find(r);
+    ASSERT_NE(it, fwd_o0->post_cfg.sideband.reg_n_deaths.end())
+        << "missing reg_n_deaths[" << r << "]";
+    EXPECT_EQ(it->second, 1) << "reg_n_deaths[" << r << "]";
+  }
+}
+
 // =============================================================================
 // 2. Full Shared Corpus Differential Parity (4,928 Cases, 32 Shards)
 // =============================================================================

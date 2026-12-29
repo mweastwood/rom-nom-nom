@@ -746,6 +746,75 @@ TEST_F(InvertPropagateBlockTest, RejectsOutOfImageCfgsWithMinimalOneBlockConflic
     EXPECT_EQ(out.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
     EXPECT_TRUE(InvertPropagateBlock(bad_o0, o0).rpo_blocks.empty());
   }
+
+  // 7) Single-block `.05.flow` deriving `r72` from `$sp` (`reg:SI 29 sp`) whose
+  //    `sideband.pointer_regnos` omits `72` -> rejected as out-of-image global conflict.
+  {
+    RtlControlFlowGraph sp_pre;
+    sp_pre.pass = RtlPassKind::kFlow;
+    sp_pre.sideband.max_regno = 74;
+    sp_pre.rpo_blocks.resize(1);
+    sp_pre.rpo_blocks[0].id = 0;
+    sp_pre.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    sp_pre.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    sp_pre.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const RtlControlFlowGraph valid_sp_flow =
+        RunLiveGccForward(sp_pre, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_EQ(valid_sp_flow.sideband.pointer_regnos, (std::vector<int>{72}));
+    ASSERT_TRUE(InvertPropagateBlockWithChoices(valid_sp_flow, o2, {}).ok);
+
+    RtlControlFlowGraph bad = valid_sp_flow;
+    bad.sideband.pointer_regnos.clear();
+    EXPECT_FALSE(InvertPropagateBlockCfg(bad, o2).ok());
+    EXPECT_TRUE(InvertPropagateBlock(bad, o2).rpo_blocks.empty());
+    const StageStepOutput out = InvertPropagateBlockWithChoices(bad, o2, {});
+    EXPECT_FALSE(out.ok);
+    EXPECT_EQ(out.conflict.failing_stage, PipelineStage::kStage8Flow);
+    EXPECT_TRUE(out.conflict.is_global_conflict);
+    EXPECT_EQ(out.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
+  }
+
+  // 8) 2-block `.05.flow` where pointer pseudo `r72` is defined in block 1 and
+  //    `sideband.pointer_regnos` omits `72`: per-block RTL matches on BOTH blocks,
+  //    so `VerifyFlowReplay` keeps `mismatched_blocks` empty and
+  //    `BuildFlowConflictWitness` reports `is_global_conflict == true` (anchor B0).
+  {
+    RtlControlFlowGraph two_blk_pre;
+    two_blk_pre.pass = RtlPassKind::kFlow;
+    two_blk_pre.sideband.max_regno = 76;
+    two_blk_pre.rpo_blocks.resize(2);
+
+    two_blk_pre.rpo_blocks[0].id = 0;
+    two_blk_pre.rpo_blocks[0].successors = {1};
+    two_blk_pre.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (reg:SI 4 a0))");
+
+    two_blk_pre.rpo_blocks[1].id = 1;
+    two_blk_pre.rpo_blocks[1].has_label = true;
+    two_blk_pre.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 72) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    two_blk_pre.rpo_blocks[1].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73)))");
+    two_blk_pre.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    const RtlControlFlowGraph valid_two_blk =
+        RunLiveGccForward(two_blk_pre, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_EQ(valid_two_blk.rpo_blocks.size(), 2U);
+    ASSERT_EQ(valid_two_blk.sideband.pointer_regnos, (std::vector<int>{72}));
+    ASSERT_TRUE(InvertPropagateBlockWithChoices(valid_two_blk, o2, {}).ok);
+
+    RtlControlFlowGraph bad = valid_two_blk;
+    bad.sideband.pointer_regnos.clear();
+    EXPECT_FALSE(InvertPropagateBlockCfg(bad, o2).ok());
+    EXPECT_TRUE(InvertPropagateBlock(bad, o2).rpo_blocks.empty());
+    const StageStepOutput out = InvertPropagateBlockWithChoices(bad, o2, {});
+    EXPECT_FALSE(out.ok);
+    EXPECT_EQ(out.conflict.failing_stage, PipelineStage::kStage8Flow);
+    EXPECT_TRUE(out.conflict.is_global_conflict);
+    EXPECT_EQ(out.conflict.blamed_blocks, (absl::btree_set<size_t>{0}));
+    EXPECT_TRUE(out.conflict.blamed_pseudos.empty());
+  }
 }
 
 // =============================================================================

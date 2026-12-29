@@ -189,10 +189,13 @@ void FormatExprGccPrintRtlExact(const RtlExpr& expr, std::string* out) {
           }
           out->append("[ ");
           for (size_t j = 0; j < item.child_count; ++j) {
+            if (item.child_index + j >= expr.children.size()) {
+              break;
+            }
             if (j > 0) {
               out->push_back(' ');
             }
-            FormatExprGccPrintRtlExact(expr.children.at(item.child_index + j), out);
+            FormatExprGccPrintRtlExact(expr.children[item.child_index + j], out);
           }
           if (item.child_count > 0) {
             out->push_back(' ');
@@ -201,9 +204,11 @@ void FormatExprGccPrintRtlExact(const RtlExpr& expr, std::string* out) {
           sawclose = true;
           break;
         case RtlExpr::GenericItem::Kind::kChildExpr:
-          out->push_back(' ');
-          FormatExprGccPrintRtlExact(expr.children.at(item.child_index), out);
-          sawclose = true;
+          if (item.child_index < expr.children.size()) {
+            out->push_back(' ');
+            FormatExprGccPrintRtlExact(expr.children[item.child_index], out);
+            sawclose = true;
+          }
           break;
         case RtlExpr::GenericItem::Kind::kQuotedString:
           out->push_back(' ');
@@ -482,7 +487,8 @@ bool RtxEqualP(const RtlExpr& a, const RtlExpr& b) {
       break;
     case RtlOp::kScratch:
     case RtlOp::kConstDouble:
-      // Verbatim `rtlanal.c:954`: `else if (code == SCRATCH || code == CONST_DOUBLE) return 0;`.
+      // Verbatim `rtlanal.c:963-964`: `else if (code == SCRATCH || code == CONST_DOUBLE) return
+      // 0;`.
       return false;
     default:
       break;
@@ -657,7 +663,7 @@ struct LinearFlowProgram {
   std::vector<ChainNode> nodes;
   std::vector<FlowBasicBlock> gcc_blocks;
   std::vector<int> rpo_block_label_node;
-  int nregs = kMipsFirstPseudoRegister;
+  int nregs = kMipsFirstUserPseudoRegister;
   bool gp64 = false;
   bool fp64 = false;
   RtlMachineMode pmode = RtlMachineMode::kSi;
@@ -832,7 +838,7 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
   std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(n_blocks);
   std::vector<std::vector<bool>> is_note_blocks(n_blocks);
   std::vector<std::vector<std::optional<RtlLoopNoteKind>>> loop_note_blocks(n_blocks);
-  int max_seen_regno = kMipsFirstPseudoRegister - 1;
+  int max_seen_regno = kMipsFirstUserPseudoRegister - 1;
 
   for (size_t b = 0; b < n_blocks; ++b) {
     const RtlBasicBlock& blk = pre_cfg.rpo_blocks[b];
@@ -877,7 +883,11 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
     }
   }
 
-  out->nregs = std::max({pre_cfg.sideband.max_regno, kMipsFirstPseudoRegister, max_seen_regno + 1});
+  // Floor at `kMipsFirstUserPseudoRegister` (`LAST_VIRTUAL_REGISTER + 1 = 72`),
+  // mirroring `emit-rtl.c:83` (`reg_rtx_no = LAST_VIRTUAL_REGISTER + 1`) and
+  // `emit-rtl.c:532-535` (`max_reg_num()`).
+  out->nregs =
+      std::max({pre_cfg.sideband.max_regno, kMipsFirstUserPseudoRegister, max_seen_regno + 1});
   // Mirror `gcc_context.cc:3482-3507`: expand `max_regno` over every populated
   // sideband map/set so `regno` bounds match `EnsurePseudoRegsUpTo`.
   for (int r : pre_cfg.sideband.pointer_regnos) {
@@ -1254,15 +1264,9 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
     }
     const ChainNode& end_node = prog->nodes[end_idx];
     if (end_node.kind == ChainNodeKind::kJumpInsn) {
-      if (end_node.jump_target_rpo_block.has_value()) {
-        const size_t rpo_t = *end_node.jump_target_rpo_block;
-        if (rpo_t < prog->rpo_block_label_node.size() && prog->rpo_block_label_node[rpo_t] >= 0) {
-          add_raw_target(b, prog->nodes[prog->rpo_block_label_node[rpo_t]].block_num);
-        }
-      }
-      // Tablejump `(use (label_ref L_tbl))` links to the immediately following
-      // `CODE_LABEL + ADDR_VEC` GCC block (`flow.c:803-850`).
       if (IsTableJumpExpr(end_node.pn.pattern)) {
+        // Tablejump `(use (label_ref L_tbl))` links to the immediately following
+        // `CODE_LABEL + ADDR_VEC` GCC block (`flow.c:803-850`).
         for (int s = end_idx + 1; s < n_nodes; ++s) {
           const ChainNode& sn = prog->nodes[s];
           if (sn.kind == ChainNodeKind::kCodeLabel && sn.is_tablejump_label) {
@@ -1273,6 +1277,16 @@ void WireReachableEdgesAndPruneUnreachableBlocks(LinearFlowProgram* prog) {
             break;
           }
         }
+      } else {
+        // Mirrors `flow.c:614-615, 803-853` (`mark_label_ref`): walk every
+        // resolved `LABEL_REF` inside `PATTERN(end_node)` via `suid_to_bb`.
+        end_node.pn.pattern.Visit([&](const RtlExpr& expr) {
+          if (expr.op == RtlOp::kLabelRef && expr.children.empty()) {
+            if (auto it = suid_to_bb.find(static_cast<int>(expr.int_val)); it != suid_to_bb.end()) {
+              add_raw_target(b, it->second);
+            }
+          }
+        });
       }
       if (IsComputedJumpExpr(end_node.pn.pattern)) {
         for (int lb : label_value_bbs) {
@@ -1475,6 +1489,17 @@ std::vector<int> SimulateRestoreAndRegScanPointerRegnos(const RtlControlFlowGrap
                                                         const LinearFlowProgram& prog) {
   std::vector<uint8_t> ptr_flag(static_cast<size_t>(prog.nregs), 0);
 
+  // 0. Seed initial GCC pointer flags (`emit-rtl.c:3268-3276`,
+  // `gcc_harness/gcc_context.cc:2997-3007, 3518-3552`): stack/frame/arg
+  // pointers and virtual registers (`FIRST_VIRTUAL_REGISTER..LAST_VIRTUAL_REGISTER`).
+  for (int r : {kMipsArgPointerRegno, kMipsStackPointerRegno, kMipsFramePointerRegno,
+                kMipsFirstVirtualRegister + 0, kMipsFirstVirtualRegister + 1,
+                kMipsFirstVirtualRegister + 2, kMipsFirstVirtualRegister + 3}) {
+    if (r >= 0 && r < prog.nregs) {
+      ptr_flag[r] = 1;
+    }
+  }
+
   // 1. Seed from `REG` `/f` (`frame_related`) flags and `pre_cfg.sideband.pointer_regnos`.
   for (const ChainNode& node : prog.nodes) {
     if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) continue;
@@ -1582,7 +1607,7 @@ std::vector<int> SimulateRestoreAndRegScanPointerRegnos(const RtlControlFlowGrap
 
 struct FlowState {
   FlowDispatchMode mode = FlowDispatchMode::kGranularPropagateBlock;
-  int nregs = kMipsFirstPseudoRegister;
+  int nregs = kMipsFirstUserPseudoRegister;
   bool gp64 = false;
   bool fp64 = false;
   RtlMachineMode pmode = RtlMachineMode::kSi;
@@ -1855,6 +1880,9 @@ void MarkSet1(FlowState* st, const RtlExpr& x, const RegBitSet& needed, RegBitSe
             st->reg_n_deaths[regno] += 1;
           } else if (working_pn != nullptr) {
             for (int k = span - 1; k >= 0; --k) {
+              if (regno + k >= kMipsFirstPseudoRegister) {
+                continue;
+              }
               if (!needed.Test(regno + k)) {
                 PrependRegNote(&working_pn->reg_notes, RtlMachineMode::kRegUnused,
                                MakeGccHardReg(RawModeForMipsHardReg(regno + k, st->gp64, st->fp64),
@@ -1978,7 +2006,7 @@ void MarkUsedRegs(FlowState* st, const RtlExpr& expr, const RegBitSet& needed, R
           if (!all_needed && working_pn != nullptr &&
               !DeadOrSetP(*working_pn, is_call, *x, st->gp64, st->fp64)) {
             if (regno < kMipsFirstPseudoRegister && span > 1) {
-              for (int k = 0; k < span; ++k) {
+              for (int k = 0; k < span && regno + k < kMipsFirstPseudoRegister; ++k) {
                 if (DeadOrSetRegnoP(*working_pn, is_call, regno + k, st->gp64, st->fp64)) {
                   some_needed = true;
                 }
@@ -1989,6 +2017,9 @@ void MarkUsedRegs(FlowState* st, const RtlExpr& expr, const RegBitSet& needed, R
               st->reg_n_deaths[regno] += 1;
             } else {
               for (int k = span - 1; k >= 0; --k) {
+                if (regno + k >= kMipsFirstPseudoRegister) {
+                  continue;
+                }
                 if (!needed.Test(regno + k) &&
                     !DeadOrSetRegnoP(*working_pn, is_call, regno + k, st->gp64, st->fp64)) {
                   PrependRegNote(
@@ -2769,7 +2800,7 @@ FlowPassResult RunStupidFlowModel(const RtlControlFlowGraph& pre_cfg, LinearFlow
         }
       }
       // `CALL_INSN_FUNCTION_USAGE` is an `EXPR_LIST` chain scanned tail-to-head
-      // (`stupid.c:236, 540`).
+      // (`stupid.c:237, 547-550`).
       for (size_t fu_i = node.pn.call_fusage.size(); fu_i > 0; --fu_i) {
         StupidMarkRefs(node.pn.call_fusage[fu_i - 1], node.suid, last_call_suid, prog->gp64,
                        prog->fp64, &reg_where_born, &reg_where_dead, &regs_live, &refs,
@@ -3155,7 +3186,6 @@ FlowReplayResult VerifyFlowReplay(const RtlControlFlowGraph& candidate_pre_cfg,
   if (!run.ok()) {
     res.exact_rtl_match = false;
     res.exact_sideband_match = false;
-    res.mismatched_blocks.insert(0);
     res.first_diff_detail = std::string(run.status().message());
     return res;
   }
@@ -3207,9 +3237,6 @@ FlowReplayResult VerifyFlowReplay(const RtlControlFlowGraph& candidate_pre_cfg,
     }
     for (size_t b = min_n; b < std::max(act_n, exp_n); ++b) {
       res.mismatched_blocks.insert(b);
-    }
-    if (res.mismatched_blocks.empty()) {
-      res.mismatched_blocks.insert(0);
     }
   }
   return res;
