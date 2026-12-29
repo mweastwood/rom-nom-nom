@@ -2800,6 +2800,36 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "invert_find_basic_blocks_fuzz_test",
+    size = "medium",
+    srcs = ["invert_find_basic_blocks_fuzz_test.cc"],
+    linkstatic = True,
+    shard_count = 32,
+    testonly = True,
+    deps = [
+        ":flow_model",
+        ":fuzz_test_utils",
+        ":invert_find_basic_blocks",
+        ":pipeline_search",
+        "//core:round_trip_test_cases",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "//gcc_harness:function_hooks",
+        "//gcc_harness:gcc_context",
+        "//gcc_harness:right_inverse_verifier",
+        "//gcc_harness:shared_corpus_trace_loader",
+        "//gcc_harness:subfunction_inverse_provider",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "dominator_tree",
     srcs = ["dominator_tree.cc"],
