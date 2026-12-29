@@ -294,6 +294,14 @@ std::string CheckFullSidebandEqual(const RtlSidebandState& actual, const RtlSide
         return absl::StrCat("reg_live_length[r", r, "] mismatch");
       }
     }
+    for (const auto& [r, act_len] : actual.reg_live_length) {
+      if (r == 29 || r == 30) {
+        continue;
+      }
+      if (!expected.reg_live_length.contains(r)) {
+        return absl::StrCat("reg_live_length[r", r, "] unexpected extra key (", act_len, ")");
+      }
+    }
   }
   if (actual.reg_n_calls_crossed != expected.reg_n_calls_crossed) {
     return "reg_n_calls_crossed mismatch";

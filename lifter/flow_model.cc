@@ -1158,10 +1158,18 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
   return absl::OkStatus();
 }
 
-// Mirrors `flow.c:765-790` (`uses_reg_or_mem` for computed-jump detection).
+// Mirrors `flow.c:765-792` (`uses_reg_or_mem` for computed-jump detection).
 bool UsesRegOrMemExpr(const RtlExpr& expr) {
-  if (expr.op == RtlOp::kReg || expr.op == RtlOp::kMem) {
+  if (expr.op == RtlOp::kReg) {
     return true;
+  }
+  if (expr.op == RtlOp::kMem) {
+    const bool is_constant_pool_mem = !expr.children.empty() &&
+                                      expr.children[0].op == RtlOp::kSymbolRef &&
+                                      expr.children[0].flags.unchanging;
+    if (!is_constant_pool_mem) {
+      return true;
+    }
   }
   for (const RtlExpr& ch : expr.children) {
     if (UsesRegOrMemExpr(ch)) {
