@@ -1778,7 +1778,11 @@ Rtx GccContext::ParseRtxImpl(std::string_view text, size_t* pos) {
           }
           elems.push_back(ParseRtxImpl(text, pos));
         }
-        if (!elems.empty()) {
+        // Format `'E'` requires a non-NULL `rtvec` even when empty (`[ ]`),
+        // matching GCC 2.7.2 `stmt.c:1496-1497` (`rtvec_alloc(0)` for 0-input
+        // `ASM_OPERANDS`) and `flow.c:2668-2673` / `function.c` unconditional
+        // `XVECLEN(x, i)` reads on `'E'` operands (vs. optional nullable `'V'`).
+        if (!elems.empty() || f == 'E') {
           Rtvec vec = rtvec_alloc(static_cast<int>(elems.size()));
           for (size_t j = 0; j < elems.size(); ++j) {
             vec->elem[j].rtx = elems[j];
