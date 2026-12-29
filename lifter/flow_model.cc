@@ -20,6 +20,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "core/rtl_sexpr_utils.h"
 #include "lifter/hard_reg_dataflow.h"
 #include "lifter/mips_reg_alloc_common.h"
 #include "lifter/rtl_cfg_utils.h"
@@ -254,9 +255,6 @@ bool RtxEqualP(const RtlExpr& a, const RtlExpr& b) {
       return a.RegNo() == b.RegNo();
     case RtlOp::kConstInt:
       return a.int_val == b.int_val;
-    case RtlOp::kConstDouble:
-      return a.int_val == b.int_val && a.int_val_high == b.int_val_high &&
-             a.extra_ints == b.extra_ints;
     case RtlOp::kSymbolRef:
     case RtlOp::kConstString:
     case RtlOp::kAsmInput:
@@ -271,6 +269,8 @@ bool RtxEqualP(const RtlExpr& a, const RtlExpr& b) {
       }
       break;
     case RtlOp::kScratch:
+    case RtlOp::kConstDouble:
+      // Verbatim `rtlanal.c:954`: `else if (code == SCRATCH || code == CONST_DOUBLE) return 0;`.
       return false;
     default:
       break;
@@ -437,7 +437,6 @@ struct FlowBasicBlock {
   int end_node = -1;
   int loop_depth = 1;
   bool drops_in = false;
-  bool reachable = false;
   std::vector<int> label_ref_from_blocks;  // Predecessor GCC blocks jumping to `head_node`.
   std::vector<int> jump_target_blocks;     // Outgoing GCC block targets from `end_node`.
 };
@@ -513,6 +512,97 @@ bool DetectCallsAlloca(const RtlControlFlowGraph& cfg,
   return found;
 }
 
+// Resolves every `LABEL_REF` (and `CODE_LABEL` inside `REG_LABEL`) across `out->nodes`
+// to its unique materialized label UID (`gcc_context.cc:3146-3220, 3333-3342`).
+void ResolveChainLabelRefs(const RtlControlFlowGraph& pre_cfg,
+                           const absl::btree_map<std::string, size_t>& token_to_block,
+                           const absl::btree_set<std::string>& tablejump_label_tokens,
+                           const absl::btree_map<std::string, int>& tablejump_token_to_uid,
+                           LinearFlowProgram* out) {
+  const size_t n_blocks = pre_cfg.rpo_blocks.size();
+  absl::btree_map<std::string, int> token_to_uid;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    if (out->rpo_block_label_node[b] >= 0) {
+      token_to_uid[absl::StrFormat("__blk_%zu", b)] = out->nodes[out->rpo_block_label_node[b]].suid;
+    }
+  }
+  for (const auto& [tok, uid] : tablejump_token_to_uid) {
+    token_to_uid.try_emplace(tok, uid);
+  }
+  for (const auto& [tok, target_b] : token_to_block) {
+    if (target_b < n_blocks && out->rpo_block_label_node[target_b] >= 0) {
+      token_to_uid[tok] = out->nodes[out->rpo_block_label_node[target_b]].suid;
+    }
+  }
+  int next_unemitted_label_uid = static_cast<int>(out->nodes.size()) + 1000;
+  auto resolve_token = [&](const std::string& tok) -> int {
+    auto [it, inserted] = token_to_uid.try_emplace(tok, next_unemitted_label_uid);
+    if (inserted) {
+      ++next_unemitted_label_uid;
+    }
+    return it->second;
+  };
+  auto resolve_expr = [&](auto& self, RtlExpr* expr, std::optional<int> forced_jump_uid) -> void {
+    if (expr->op == RtlOp::kLabelRef && expr->children.empty()) {
+      const std::string tok = !expr->str_val.empty() ? expr->str_val : absl::StrCat(expr->int_val);
+      if (forced_jump_uid.has_value() && !tablejump_label_tokens.contains(tok)) {
+        expr->int_val = *forced_jump_uid;
+      } else {
+        expr->int_val = resolve_token(tok);
+      }
+      expr->str_val.clear();
+      return;
+    }
+    if (expr->op == RtlOp::kCodeLabel && !expr->generic_items.empty()) {
+      RtlExpr::GenericItem& first_item = expr->generic_items[0];
+      if (first_item.kind == RtlExpr::GenericItem::Kind::kBareAtom ||
+          first_item.kind == RtlExpr::GenericItem::Kind::kInt) {
+        const std::string tok = (first_item.kind == RtlExpr::GenericItem::Kind::kBareAtom)
+                                    ? first_item.text
+                                    : absl::StrCat(first_item.int_val);
+        const int uid = resolve_token(tok);
+        expr->generic_items.resize(1);
+        expr->generic_items[0].kind = RtlExpr::GenericItem::Kind::kInt;
+        expr->generic_items[0].int_val = uid;
+        expr->generic_items[0].text.clear();
+        return;
+      }
+    }
+    for (RtlExpr& child : expr->children) {
+      self(self, &child, forced_jump_uid);
+    }
+  };
+
+  for (ChainNode& node : out->nodes) {
+    if (!node.IsRealInsn() || node.kind == ChainNodeKind::kAddrVecJump) {
+      continue;
+    }
+    std::optional<int> forced_jump_uid;
+    if (node.synthesized_uncond_jump && node.jump_target_rpo_block.has_value()) {
+      const int lbl_node = out->rpo_block_label_node[*node.jump_target_rpo_block];
+      if (lbl_node >= 0) {
+        forced_jump_uid = out->nodes[lbl_node].suid;
+      }
+    } else if (node.kind == ChainNodeKind::kJumpInsn && node.orig_rpo_block.has_value() &&
+               node.orig_insn_idx.has_value() &&
+               *node.orig_insn_idx + 1 ==
+                   pre_cfg.rpo_blocks[*node.orig_rpo_block].instructions.size() &&
+               !IsTableJumpExpr(node.pn.pattern) && node.jump_target_rpo_block.has_value()) {
+      const int lbl_node = out->rpo_block_label_node[*node.jump_target_rpo_block];
+      if (lbl_node >= 0) {
+        forced_jump_uid = out->nodes[lbl_node].suid;
+      }
+    }
+    resolve_expr(resolve_expr, &node.pn.pattern, forced_jump_uid);
+    for (RtlRegNote& note : node.pn.reg_notes) {
+      resolve_expr(resolve_expr, &note.datum, std::nullopt);
+    }
+    for (RtlExpr& fu : node.pn.call_fusage) {
+      resolve_expr(resolve_expr, &fu, std::nullopt);
+    }
+  }
+}
+
 absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const CompilationProfile& profile,
                               LinearFlowProgram* out) {
   if (pre_cfg.rpo_blocks.empty()) {
@@ -576,8 +666,33 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
   }
 
   out->nregs = std::max({pre_cfg.sideband.max_regno, kMipsFirstPseudoRegister, max_seen_regno + 1});
+  // Mirror `gcc_context.cc:3482-3507`: expand `max_regno` over every populated
+  // sideband map/set so `regno` bounds match `EnsurePseudoRegsUpTo`.
   for (int r : pre_cfg.sideband.pointer_regnos) {
     out->nregs = std::max(out->nregs, r + 1);
+  }
+  for (const auto& [r, _] : pre_cfg.sideband.reg_renumber) {
+    out->nregs = std::max(out->nregs, r + 1);
+  }
+  for (const auto& [r, _] : pre_cfg.sideband.reg_n_refs) {
+    out->nregs = std::max(out->nregs, r + 1);
+  }
+  for (const auto& [r, _] : pre_cfg.sideband.reg_n_sets) {
+    out->nregs = std::max(out->nregs, r + 1);
+  }
+  for (const auto& [r, _] : pre_cfg.sideband.reg_n_deaths) {
+    out->nregs = std::max(out->nregs, r + 1);
+  }
+  for (const auto& [r, _] : pre_cfg.sideband.reg_live_length) {
+    out->nregs = std::max(out->nregs, r + 1);
+  }
+  for (const auto& [r, _] : pre_cfg.sideband.reg_n_calls_crossed) {
+    out->nregs = std::max(out->nregs, r + 1);
+  }
+  for (const auto& [_, live_set] : pre_cfg.sideband.basic_block_live_at_start) {
+    for (int r : live_set) {
+      out->nregs = std::max(out->nregs, r + 1);
+    }
   }
   out->calls_alloca = DetectCallsAlloca(pre_cfg, parsed_blocks, is_note_blocks,
                                         out->parsed_flags.flag_omit_frame_pointer);
@@ -677,6 +792,8 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
     push_node(std::move(beg_note));
   }
 
+  absl::btree_map<std::string, int> tablejump_token_to_uid;
+
   for (size_t b = 0; b < n_blocks; ++b) {
     const RtlBasicBlock& blk = pre_cfg.rpo_blocks[b];
     if (block_needs_label[b] || blk.has_unreachable_entry_label) {
@@ -759,7 +876,7 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
     }
 
     // Synthesize explicit unconditional jump when sole successor != b + 1
-    // (`gcc_context.cc:3333-3342`).
+    // (`gcc_context.cc:3333-3342`). Label target UID is bound in Step 3b.
     if (!emitted_uncond_or_ret && !emitted_any_jump && blk.successors.size() == 1 &&
         blk.successors[0] != b + 1 && block_needs_label[blk.successors[0]]) {
       ChainNode jmp;
@@ -767,9 +884,7 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
       jmp.orig_rpo_block = b;
       jmp.synthesized_uncond_jump = true;
       jmp.jump_target_rpo_block = blk.successors[0];
-      RtlExpr lbl_ref = RtlExpr::MakeLabelRef(static_cast<int>(blk.successors[0]));
-      lbl_ref.str_val = absl::StrCat("L", blk.successors[0]);
-      jmp.pn.pattern = RtlExpr::MakeSet(RtlExpr::MakePc(), std::move(lbl_ref));
+      jmp.pn.pattern = RtlExpr::MakeSet(RtlExpr::MakePc(), RtlExpr::MakeLabelRef(0));
       push_node(std::move(jmp));
       emitted_uncond_or_ret = true;
     }
@@ -783,7 +898,8 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
       ChainNode tbl_lbl;
       tbl_lbl.kind = ChainNodeKind::kCodeLabel;
       tbl_lbl.is_tablejump_label = true;
-      push_node(std::move(tbl_lbl));
+      const int tbl_lbl_idx = push_node(std::move(tbl_lbl));
+      tablejump_token_to_uid.try_emplace(block_tablejump_tokens[b], out->nodes[tbl_lbl_idx].suid);
 
       ChainNode av;
       av.kind = ChainNodeKind::kAddrVecJump;
@@ -796,6 +912,11 @@ absl::Status BuildLinearChain(const RtlControlFlowGraph& pre_cfg, const Compilat
       push_node(std::move(bar));
     }
   }
+
+  // Step 3b: Resolve every `LABEL_REF` (and `CODE_LABEL` inside `REG_LABEL`) to
+  // its unique materialized label UID (`gcc_context.cc:3146-3220, 3333-3342`).
+  ResolveChainLabelRefs(pre_cfg, token_to_block, tablejump_label_tokens, tablejump_token_to_uid,
+                        out);
 
   // Step 4: Resolve function-wide LIFO `REG_LIBCALL` <-> `REG_RETVAL` pairs
   // (`gcc_context.cc:3426-3449`).
@@ -982,6 +1103,9 @@ std::vector<int> SimulateRestoreAndRegScanPointerRegnos(const RtlControlFlowGrap
     for (const RtlRegNote& note : node.pn.reg_notes) {
       mark_f(note.datum);
     }
+    for (const RtlExpr& fu : node.pn.call_fusage) {
+      mark_f(fu);
+    }
   }
   for (int r : pre_cfg.sideband.pointer_regnos) {
     if (r >= 0 && r < prog.nregs) {
@@ -1031,8 +1155,12 @@ std::vector<int> SimulateRestoreAndRegScanPointerRegnos(const RtlControlFlowGrap
           mark = true;
         } else {
           for (const RtlRegNote& note : pn.reg_notes) {
-            if (note.kind == RtlMachineMode::kRegEqual && is_addr_const(note.datum)) {
-              mark = true;
+            if (note.kind == RtlMachineMode::kRegEqual) {
+              if (is_addr_const(note.datum)) {
+                mark = true;
+              }
+              // `find_reg_note(insn, REG_EQUAL, 0)` (`regclass.c:1828`) tests
+              // only the first `REG_EQUAL` note.
               break;
             }
           }
@@ -1075,7 +1203,8 @@ struct FlowState {
   MipsTargetConfig mips_cfg;
   HardRegSet call_used_set;
   HardRegSet elim_reg_set;
-  bool sp_live_at_exit = true;
+  bool sp_live_at_func_exit = true;
+  bool sp_live_at_return = true;
 
   std::vector<int> reg_n_refs;
   std::vector<int> reg_n_sets;
@@ -1532,7 +1661,9 @@ void MarkUsedRegs(FlowState* st, const RtlExpr& expr, const RegBitSet& needed, R
       }
 
       case RtlOp::kReturn:
-        if (st->sp_live_at_exit) {
+        // Verbatim `flow.c:2634-2639`: `case RETURN:` always checks
+        // `!FRAME_POINTER_REQUIRED && flag_omit_frame_pointer` in all modes.
+        if (st->sp_live_at_return) {
           live->Set(kMipsStackPointerRegno);
         }
         break;
@@ -1749,127 +1880,240 @@ void PropagateBlock(LinearFlowProgram* prog, FlowState* st, int bnum, RegBitSet*
 // (`gcc_context.cc:3810-4148`)
 // =============================================================================
 
+void CollectUnmappedLabelUidsInExpr(const RtlExpr& expr,
+                                    absl::btree_map<int, std::string>* label_map,
+                                    size_t* next_lbl_idx) {
+  if (expr.op == RtlOp::kLabelRef && expr.children.empty()) {
+    if (expr.int_val >= 0 && !label_map->contains(expr.int_val)) {
+      label_map->emplace(expr.int_val, absl::StrCat("L", (*next_lbl_idx)++));
+    }
+    return;
+  }
+  if (expr.op == RtlOp::kCodeLabel && !expr.generic_items.empty() &&
+      expr.generic_items[0].kind == RtlExpr::GenericItem::Kind::kInt) {
+    const int uid = static_cast<int>(expr.generic_items[0].int_val);
+    if (uid >= 0 && !label_map->contains(uid)) {
+      label_map->emplace(uid, absl::StrCat("L", (*next_lbl_idx)++));
+    }
+    return;
+  }
+  for (const RtlExpr& child : expr.children) {
+    CollectUnmappedLabelUidsInExpr(child, label_map, next_lbl_idx);
+  }
+}
+
+void ApplyLabelMapToExpr(RtlExpr* expr, const absl::btree_map<int, std::string>& label_map) {
+  if (expr->op == RtlOp::kReg) {
+    // GCC 2.7.2 `print-rtl.c` never prints `/f` on `REG` (`ParseRtxImpl` transfers
+    // `/f` into `regno_pointer_flag` at `gcc_context.cc:1931-1957`).
+    expr->flags.frame_related = false;
+    return;
+  }
+  if (expr->op == RtlOp::kLabelRef && expr->children.empty()) {
+    if (auto it = label_map.find(expr->int_val); it != label_map.end()) {
+      expr->str_val = it->second;
+    }
+    return;
+  }
+  if (expr->op == RtlOp::kCodeLabel && !expr->generic_items.empty() &&
+      expr->generic_items[0].kind == RtlExpr::GenericItem::Kind::kInt) {
+    const int uid = static_cast<int>(expr->generic_items[0].int_val);
+    if (auto it = label_map.find(uid); it != label_map.end()) {
+      expr->generic_items[0].kind = RtlExpr::GenericItem::Kind::kBareAtom;
+      expr->generic_items[0].text = it->second;
+      expr->generic_items[0].int_val = 0;
+    }
+    return;
+  }
+  for (RtlExpr& child : expr->children) {
+    ApplyLabelMapToExpr(&child, label_map);
+  }
+}
+
+std::string LoopNoteToString(RtlLoopNoteKind kind) {
+  switch (kind) {
+    case RtlLoopNoteKind::kLoopBeg:
+      return "(note NOTE_INSN_LOOP_BEG)";
+    case RtlLoopNoteKind::kLoopCont:
+      return "(note NOTE_INSN_LOOP_CONT)";
+    case RtlLoopNoteKind::kLoopEnd:
+      return "(note NOTE_INSN_LOOP_END)";
+    case RtlLoopNoteKind::kLoopVtop:
+      return "(note NOTE_INSN_LOOP_VTOP)";
+  }
+  return "(note NOTE_INSN_LOOP_BEG)";
+}
+
+// Mirrors `gcc_context.cc:3723-4176` (`DematerializeToCfg`) + delegates CFG and
+// edge construction to `BuildCanonicalCfgFromFlatRtlItems`.
 void DematerializeLinearChain(const RtlControlFlowGraph& pre_cfg, const LinearFlowProgram& prog,
                               const std::vector<RegBitSet>* bb_live_at_start,
                               const std::vector<uint8_t>& regs_ever_live,
                               const std::vector<int>& pointer_regnos, bool strip_call_notes,
                               FlowPassResult* result) {
-  const size_t orig_n = pre_cfg.rpo_blocks.size();
-  // Map each surviving original RPO block to its compacted output block index.
-  std::vector<int> orig_to_out(orig_n, -1);
-  std::vector<RtlBasicBlock> out_blocks;
-  std::vector<size_t> out_to_orig;
-  absl::btree_map<int, int> node_to_out_rpo;
+  const int n_nodes = static_cast<int>(prog.nodes.size());
+  auto is_deleted_entry = [&](int idx) -> bool {
+    const ChainNode& n = prog.nodes[idx];
+    return n.is_deleted &&
+           (n.kind == ChainNodeKind::kInsn || n.kind == ChainNodeKind::kJumpInsn ||
+            n.kind == ChainNodeKind::kCallInsn || n.kind == ChainNodeKind::kAddrVecJump ||
+            n.kind == ChainNodeKind::kCodeLabel || n.kind == ChainNodeKind::kBarrier);
+  };
+  auto next_non_deleted = [&](int idx) -> int {
+    int cur = idx + 1;
+    while (cur < n_nodes && is_deleted_entry(cur)) {
+      ++cur;
+    }
+    return cur < n_nodes ? cur : -1;
+  };
 
-  for (size_t b = 0; b < orig_n; ++b) {
-    const RtlBasicBlock& orig_blk = pre_cfg.rpo_blocks[b];
-    bool has_label_node = false;
-    std::vector<int> surviving_nodes;
-    for (int idx = 0; idx < static_cast<int>(prog.nodes.size()); ++idx) {
-      const ChainNode& node = prog.nodes[idx];
-      if (!node.orig_rpo_block.has_value() || *node.orig_rpo_block != b) {
+  // Pass 1: Canonical sequential label map (`L0`, `L1`, ...), merging
+  // consecutive non-tablejump `CODE_LABEL`s (`gcc_context.cc:3742-3798`).
+  absl::btree_map<int, std::string> label_map;
+  size_t next_lbl_idx = 0;
+  std::string current_group_label;
+  for (int idx = 0; idx < n_nodes; ++idx) {
+    if (is_deleted_entry(idx)) {
+      continue;
+    }
+    const ChainNode& node = prog.nodes[idx];
+    if (node.kind == ChainNodeKind::kCodeLabel) {
+      const int nxt = next_non_deleted(idx);
+      const bool is_tbl_lbl = (nxt >= 0 && prog.nodes[nxt].kind == ChainNodeKind::kAddrVecJump);
+      if (is_tbl_lbl || current_group_label.empty()) {
+        current_group_label = absl::StrCat("L", next_lbl_idx++);
+      }
+      label_map.try_emplace(node.suid, current_group_label);
+      if (is_tbl_lbl) {
+        current_group_label.clear();
+      }
+    } else if (node.kind == ChainNodeKind::kInsn || node.kind == ChainNodeKind::kJumpInsn ||
+               node.kind == ChainNodeKind::kCallInsn || node.kind == ChainNodeKind::kAddrVecJump ||
+               node.kind == ChainNodeKind::kBarrier ||
+               (node.kind == ChainNodeKind::kNote && node.loop_note.has_value())) {
+      current_group_label.clear();
+    }
+  }
+  for (int idx = 0; idx < n_nodes; ++idx) {
+    if (is_deleted_entry(idx)) {
+      continue;
+    }
+    const ChainNode& node = prog.nodes[idx];
+    if (node.kind != ChainNodeKind::kInsn && node.kind != ChainNodeKind::kJumpInsn &&
+        node.kind != ChainNodeKind::kCallInsn) {
+      continue;
+    }
+    CollectUnmappedLabelUidsInExpr(node.pn.pattern, &label_map, &next_lbl_idx);
+    for (const RtlRegNote& note : node.pn.reg_notes) {
+      CollectUnmappedLabelUidsInExpr(note.datum, &label_map, &next_lbl_idx);
+    }
+  }
+
+  // Pass 2: Flatten surviving nodes into `FlatRtlItem`s + tablejump side-entries
+  // (`gcc_context.cc:3824-3984`).
+  std::vector<FlatRtlItem> items;
+  std::vector<RtlInsnEntry> raw_tablejump_entries;
+  for (int idx = 0; idx < n_nodes; ++idx) {
+    if (is_deleted_entry(idx)) {
+      continue;
+    }
+    const ChainNode& node = prog.nodes[idx];
+    if (node.kind == ChainNodeKind::kNote) {
+      if (node.loop_note.has_value()) {
+        items.push_back(FlatRtlItem{
+            .kind = RtlInsnKind::kNote,
+            .uid = node.suid,
+            .pattern = LoopNoteToString(*node.loop_note),
+        });
+      }
+      continue;
+    }
+    if (node.kind == ChainNodeKind::kCodeLabel) {
+      const int nxt = next_non_deleted(idx);
+      if (nxt >= 0 && prog.nodes[nxt].kind == ChainNodeKind::kAddrVecJump) {
+        const ChainNode& av = prog.nodes[nxt];
+        raw_tablejump_entries.push_back(RtlInsnEntry{
+            .kind = RtlInsnKind::kCodeLabel,
+            .uid = node.suid,
+        });
+        std::vector<std::string> case_refs;
+        case_refs.reserve(av.addr_vec_target_rpo_blocks.size());
+        for (size_t t : av.addr_vec_target_rpo_blocks) {
+          const int case_uid =
+              (t < prog.rpo_block_label_node.size() && prog.rpo_block_label_node[t] >= 0)
+                  ? prog.nodes[prog.rpo_block_label_node[t]].suid
+                  : node.suid;
+          case_refs.push_back(absl::StrCat("(label_ref ", case_uid, ")"));
+        }
+        raw_tablejump_entries.push_back(RtlInsnEntry{
+            .kind = RtlInsnKind::kJumpInsn,
+            .uid = av.suid,
+            .raw_sexpr = absl::StrCat("(jump_insn ", av.suid, " 0 0 (addr_vec:SI [",
+                                      absl::StrJoin(case_refs, " "), "]))"),
+        });
+        idx = nxt;
+        while (true) {
+          const int maybe_bar = next_non_deleted(idx);
+          if (maybe_bar < 0 || prog.nodes[maybe_bar].kind != ChainNodeKind::kBarrier) {
+            break;
+          }
+          idx = maybe_bar;
+        }
         continue;
       }
-      if (node.kind == ChainNodeKind::kCodeLabel) {
-        has_label_node = true;
-        surviving_nodes.push_back(idx);
-      } else if (node.kind == ChainNodeKind::kNote && node.loop_note.has_value() &&
-                 !node.is_deleted) {
-        surviving_nodes.push_back(idx);
-      } else if (node.IsRealInsn() && node.kind != ChainNodeKind::kAddrVecJump) {
-        surviving_nodes.push_back(idx);
-      }
+      items.push_back(FlatRtlItem{
+          .kind = RtlInsnKind::kCodeLabel,
+          .uid = node.suid,
+      });
+      continue;
     }
-    if (surviving_nodes.empty()) {
+    if (node.kind == ChainNodeKind::kBarrier) {
+      items.push_back(FlatRtlItem{
+          .kind = RtlInsnKind::kBarrier,
+          .uid = node.suid,
+      });
+      continue;
+    }
+    if (node.kind != ChainNodeKind::kInsn && node.kind != ChainNodeKind::kJumpInsn &&
+        node.kind != ChainNodeKind::kCallInsn) {
       continue;
     }
 
-    const int out_b = static_cast<int>(out_blocks.size());
-    orig_to_out[b] = out_b;
-    out_to_orig.push_back(b);
-
-    RtlBasicBlock blk;
-    blk.id = static_cast<uint32_t>(out_b);
-    blk.start_vram = orig_blk.start_vram;
-    blk.end_vram = orig_blk.end_vram;
-    blk.has_label = has_label_node && orig_blk.has_label;
-    blk.has_trailing_barrier = orig_blk.has_trailing_barrier;
-    blk.has_unreachable_entry_label = orig_blk.has_unreachable_entry_label;
-
-    for (int idx : surviving_nodes) {
-      node_to_out_rpo[idx] = out_b;
-      const ChainNode& node = prog.nodes[idx];
-      if (node.kind == ChainNodeKind::kCodeLabel) {
-        continue;
+    const std::string raw_pat = node.pn.pattern.ToGccPrintRtlString();
+    RtlPatternAndNotes canon_pn = node.pn;
+    ApplyLabelMapToExpr(&canon_pn.pattern, label_map);
+    if (node.kind == ChainNodeKind::kCallInsn && strip_call_notes) {
+      // `gcc_context.cc:3963`: `CALL_INSN` strings never carry `REG_NOTES`.
+      canon_pn.reg_notes.clear();
+    } else {
+      for (RtlRegNote& note : canon_pn.reg_notes) {
+        ApplyLabelMapToExpr(&note.datum, label_map);
       }
-      if (node.kind == ChainNodeKind::kNote && node.loop_note.has_value()) {
-        blk.AddLoopNote(*node.loop_note);
-        continue;
-      }
-      if (node.synthesized_uncond_jump) {
-        blk.AddPatternOnly(FormatInsnWithoutCallFusage(node.pn));
-        continue;
-      }
-      RtlInsn rinsn;
-      if (node.orig_insn_idx.has_value() && *node.orig_insn_idx < orig_blk.rtl_insns.size()) {
-        rinsn = orig_blk.rtl_insns[*node.orig_insn_idx];
-      }
-      if (node.kind == ChainNodeKind::kCallInsn && strip_call_notes) {
-        // `gcc_context.cc:3963`: `CALL_INSN` strings never carry `REG_NOTES`.
-        RtlPatternAndNotes call_pn = node.pn;
-        call_pn.reg_notes.clear();
-        rinsn.canonical_pattern = CanonicalizeRtlPattern(FormatInsnWithoutCallFusage(call_pn));
-      } else {
-        rinsn.canonical_pattern = CanonicalizeRtlPattern(FormatInsnWithoutCallFusage(node.pn));
-      }
-      if (node.pn.has_explicit_call_fusage) {
-        rinsn.has_explicit_call_fusage = true;
-        rinsn.call_fusage = node.pn.call_fusage;
-      }
-      blk.AddInsn(std::move(rinsn));
     }
-    out_blocks.push_back(std::move(blk));
+    for (RtlExpr& fu : canon_pn.call_fusage) {
+      ApplyLabelMapToExpr(&fu, label_map);
+    }
+
+    const RtlInsnKind item_kind =
+        (node.kind == ChainNodeKind::kJumpInsn)
+            ? RtlInsnKind::kJumpInsn
+            : ((node.kind == ChainNodeKind::kCallInsn) ? RtlInsnKind::kCallInsn
+                                                       : RtlInsnKind::kInsn);
+    items.push_back(FlatRtlItem{
+        .kind = item_kind,
+        .uid = node.suid,
+        .raw_pattern_for_targets = raw_pat,
+        .pattern = CanonicalizeRtlPattern(FormatInsnWithoutCallFusage(canon_pn)),
+        .has_explicit_call_fusage =
+            (node.kind == ChainNodeKind::kCallInsn) || node.pn.has_explicit_call_fusage,
+        .call_fusage = std::move(canon_pn.call_fusage),
+    });
   }
 
-  // Remap successors, `addr_vec_targets`, and `predecessors` cleanly.
-  const size_t out_n = out_blocks.size();
-  for (size_t ob = 0; ob < out_n; ++ob) {
-    const RtlBasicBlock& orig_blk = pre_cfg.rpo_blocks[out_to_orig[ob]];
-    for (size_t s : orig_blk.successors) {
-      size_t cur = s;
-      while (cur < orig_n && orig_to_out[cur] < 0) {
-        ++cur;
-      }
-      if (cur < orig_n && orig_to_out[cur] >= 0) {
-        const size_t mapped = static_cast<size_t>(orig_to_out[cur]);
-        if (std::find(out_blocks[ob].successors.begin(), out_blocks[ob].successors.end(), mapped) ==
-            out_blocks[ob].successors.end()) {
-          out_blocks[ob].successors.push_back(mapped);
-        }
-      }
-    }
-    for (size_t t : orig_blk.addr_vec_targets) {
-      size_t cur = t;
-      while (cur < orig_n && orig_to_out[cur] < 0) {
-        ++cur;
-      }
-      if (cur < orig_n && orig_to_out[cur] >= 0) {
-        out_blocks[ob].addr_vec_targets.push_back(static_cast<size_t>(orig_to_out[cur]));
-      }
-    }
-  }
-  for (size_t ob = 0; ob < out_n; ++ob) {
-    for (size_t s : out_blocks[ob].successors) {
-      if (s < out_n) {
-        out_blocks[s].predecessors.push_back(ob);
-      }
-    }
-  }
-
-  RtlControlFlowGraph& post = result->post_cfg;
-  post = pre_cfg;
-  post.pass = RtlPassKind::kFlow;
-  post.rpo_blocks = std::move(out_blocks);
+  // Pass 3: Build canonical CFG & edges (`core/rtl_sexpr_utils.cc:918-1095`).
+  RtlControlFlowGraph post =
+      BuildCanonicalCfgFromFlatRtlItems(RtlPassKind::kFlow, items, raw_tablejump_entries);
+  post.sideband = pre_cfg.sideband;
   post.sideband.max_regno = prog.nregs;
   post.sideband.pointer_regnos = pointer_regnos;
   post.sideband.basic_block_live_at_start.clear();
@@ -1882,24 +2126,94 @@ void DematerializeLinearChain(const RtlControlFlowGraph& pre_cfg, const LinearFl
   post.sideband.saved_gpr_regnos.clear();
   post.sideband.saved_fpr_regnos.clear();
 
-  // Map `bb_live_at_start` back onto `out_blocks` via `uid_to_rpo` + backward
-  // single-successor propagation (`gcc_context.cc:4047-4138`).
+  // Pass 4: Build `uid_to_rpo` + `out_block_to_in_block` using the exact same
+  // block-grouping scan as `gcc_context.cc:4047-4098`.
+  absl::btree_map<int, int> uid_to_rpo;
+  std::vector<size_t> out_to_orig;
+  {
+    size_t idx = 0;
+    int cur_rpo = 0;
+    while (idx < items.size()) {
+      while (idx < items.size() && items[idx].kind == RtlInsnKind::kBarrier) {
+        ++idx;
+      }
+      if (idx >= items.size()) {
+        break;
+      }
+      bool has_content = false;
+      std::vector<int> blk_uids;
+      std::optional<size_t> first_label_orig;
+      std::optional<size_t> first_body_orig;
+      while (idx < items.size() && items[idx].kind == RtlInsnKind::kCodeLabel) {
+        blk_uids.push_back(items[idx].uid);
+        if (!first_label_orig.has_value() && items[idx].uid > 0 && items[idx].uid <= n_nodes) {
+          first_label_orig = prog.nodes[items[idx].uid - 1].orig_rpo_block;
+        }
+        has_content = true;
+        ++idx;
+      }
+      while (idx < items.size() && items[idx].kind != RtlInsnKind::kCodeLabel &&
+             items[idx].kind != RtlInsnKind::kBarrier) {
+        const FlatRtlItem& it = items[idx];
+        blk_uids.push_back(it.uid);
+        if (!first_body_orig.has_value() && it.uid > 0 && it.uid <= n_nodes) {
+          first_body_orig = prog.nodes[it.uid - 1].orig_rpo_block;
+        }
+        if (it.kind == RtlInsnKind::kInsn || it.kind == RtlInsnKind::kCallInsn ||
+            it.kind == RtlInsnKind::kNote) {
+          has_content = true;
+          ++idx;
+        } else if (it.kind == RtlInsnKind::kJumpInsn) {
+          has_content = true;
+          ++idx;
+          break;
+        } else {
+          ++idx;
+        }
+      }
+      while (idx < items.size() && items[idx].kind == RtlInsnKind::kBarrier) {
+        ++idx;
+      }
+      if (!has_content) {
+        continue;
+      }
+      for (int u : blk_uids) {
+        if (u >= 0) {
+          uid_to_rpo[u] = cur_rpo;
+        }
+      }
+      out_to_orig.push_back(first_body_orig.value_or(first_label_orig.value_or(0)));
+      ++cur_rpo;
+    }
+    if (out_to_orig.empty() && !post.rpo_blocks.empty()) {
+      out_to_orig.push_back(0);
+    }
+  }
+
+  // Pass 5: Map `bb_live_at_start` back onto `post.rpo_blocks` via `uid_to_rpo`
+  // + backward single-successor propagation (`gcc_context.cc:4099-4138`).
+  const size_t out_n = post.rpo_blocks.size();
   if (bb_live_at_start != nullptr && !bb_live_at_start->empty()) {
     std::vector<bool> assigned_rpo(out_n, false);
     const int n_bb = static_cast<int>(prog.gcc_blocks.size());
     for (int bb = 0; bb < n_bb; ++bb) {
       const int head = prog.gcc_blocks[bb].head_node;
-      if (head < 0) continue;
-      int dst_b = -1;
-      if (auto it = node_to_out_rpo.find(head); it != node_to_out_rpo.end()) {
-        dst_b = it->second;
-      } else if (bb == 0 && out_n > 0) {
-        dst_b = 0;
-      } else {
+      if (head < 0) {
         continue;
       }
-      if (dst_b < 0 || static_cast<size_t>(dst_b) >= out_n) continue;
-      assigned_rpo[dst_b] = true;
+      int dst_b = bb;
+      if (!uid_to_rpo.empty()) {
+        if (auto it = uid_to_rpo.find(prog.nodes[head].suid); it != uid_to_rpo.end()) {
+          dst_b = it->second;
+        } else if (bb == 0) {
+          dst_b = 0;
+        } else {
+          continue;
+        }
+      }
+      if (dst_b >= 0 && static_cast<size_t>(dst_b) < out_n) {
+        assigned_rpo[dst_b] = true;
+      }
       const RegBitSet& ls = (*bb_live_at_start)[bb];
       for (size_t w = 0; w < ls.words.size(); ++w) {
         uint64_t mask = ls.words[w];
@@ -1913,13 +2227,15 @@ void DematerializeLinearChain(const RtlControlFlowGraph& pre_cfg, const LinearFl
         }
       }
     }
-    for (int r = static_cast<int>(out_n) - 2; r >= 0; --r) {
-      if (!assigned_rpo[r] && post.rpo_blocks[r].successors.size() == 1) {
-        const int succ = static_cast<int>(post.rpo_blocks[r].successors[0]);
-        if (auto it = post.sideband.basic_block_live_at_start.find(succ);
-            it != post.sideband.basic_block_live_at_start.end()) {
-          auto live_copy = it->second;
-          post.sideband.basic_block_live_at_start[r] = std::move(live_copy);
+    if (!uid_to_rpo.empty()) {
+      for (int r = static_cast<int>(out_n) - 2; r >= 0; --r) {
+        if (!assigned_rpo[r] && post.rpo_blocks[r].successors.size() == 1) {
+          const int succ = static_cast<int>(post.rpo_blocks[r].successors[0]);
+          if (auto it = post.sideband.basic_block_live_at_start.find(succ);
+              it != post.sideband.basic_block_live_at_start.end()) {
+            auto live_copy = it->second;
+            post.sideband.basic_block_live_at_start[r] = std::move(live_copy);
+          }
         }
       }
     }
@@ -1940,6 +2256,7 @@ void DematerializeLinearChain(const RtlControlFlowGraph& pre_cfg, const LinearFl
       result->regs_ever_live.insert(r);
     }
   }
+  result->post_cfg = std::move(post);
   result->out_block_to_in_block = std::move(out_to_orig);
 }
 
@@ -2121,8 +2438,9 @@ FlowPassResult RunOptimizedFlowModel(const RtlControlFlowGraph& pre_cfg, LinearF
     st.elim_reg_set.SetBit(kMipsFramePointerRegno);
     st.elim_reg_set.SetBit(kMipsHiloRegno);
   }
-  st.sp_live_at_exit = (mode == FlowDispatchMode::kGranularPropagateBlock) ||
-                       (!prog->calls_alloca && prog->parsed_flags.flag_omit_frame_pointer);
+  st.sp_live_at_return = !prog->calls_alloca && prog->parsed_flags.flag_omit_frame_pointer;
+  st.sp_live_at_func_exit =
+      (mode == FlowDispatchMode::kGranularPropagateBlock) || st.sp_live_at_return;
 
   st.reg_n_refs.assign(static_cast<size_t>(st.nregs), 0);
   st.reg_n_sets.assign(static_cast<size_t>(st.nregs), 0);
@@ -2162,7 +2480,7 @@ FlowPassResult RunOptimizedFlowModel(const RtlControlFlowGraph& pre_cfg, LinearF
   std::vector<RegBitSet> significant(static_cast<size_t>(n_bb), RegBitSet(st.nregs));
 
   if (n_bb > 0) {
-    if (st.sp_live_at_exit) {
+    if (st.sp_live_at_func_exit) {
       live_at_end[n_bb - 1].Set(kMipsStackPointerRegno);
       new_live_at_end[n_bb - 1].Set(kMipsStackPointerRegno);
     }

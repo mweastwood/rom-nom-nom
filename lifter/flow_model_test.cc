@@ -659,6 +659,219 @@ TEST_F(FlowModelDifferentialTest,
   }
 }
 
+TEST_F(FlowModelDifferentialTest,
+       DematerializationLabelMergeDuplicateSuccsSynthJumpReturnSpAndSidebandEdgeCases) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1) Labeled fallthrough block emptied by dead-store deletion before another labeled block:
+  //    consecutive `CODE_LABEL`s `[L_B1, L_B2]` merge into ONE output block with canonical `L0`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 78;
+    cfg.rpo_blocks.resize(3);
+
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 72) (const_int 0)) (label_ref L1) (pc)))");
+
+    // B1: labeled fallthrough block whose ONLY insn is a dead store -> deleted!
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 75) (const_int 42))");
+
+    // B2: labeled target block merged with emptied B1's `CODE_LABEL`.
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "lbl_merge_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "lbl_merge_life");
+
+    auto res = RunFlowPass(cfg, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(res.ok()) << res.status();
+    EXPECT_EQ(res->post_cfg.rpo_blocks.size(), 2U);
+    EXPECT_EQ(res->post_cfg.rpo_blocks[0].successors, (std::vector<size_t>{1, 1}));
+    EXPECT_NE(res->post_cfg.rpo_blocks[0].instructions.back().find("(label_ref L0)"),
+              std::string::npos);
+  }
+
+  // 2) Unlabeled fallthrough dead-store block deleted after a conditional branch:
+  //    preserves duplicate `{1, 1}` successors (`taken == fallthrough`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 78;
+    cfg.rpo_blocks.resize(3);
+
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (ne (reg:SI 72) (const_int 0)) (label_ref L0) (pc)))");
+
+    // B1: unlabeled fallthrough dead store.
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = false;
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 75) (const_int 99))");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "dup_succ_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "dup_succ_life");
+
+    auto res = RunFlowPass(cfg, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(res.ok()) << res.status();
+    EXPECT_EQ(res->post_cfg.rpo_blocks.size(), 2U);
+    EXPECT_EQ(res->post_cfg.rpo_blocks[0].successors, (std::vector<size_t>{1, 1}));
+  }
+
+  // 3) Synthesized unconditional jump whose canonical sequential label `L1` != RPO index `3`
+  //    (unlabeled B0 & B1, labeled B2 = L0, labeled B3 = L1).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 78;
+    cfg.rpo_blocks.resize(4);
+
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 72) (const_int 0)) (label_ref L0) (pc)))");
+
+    // B1: unlabeled, sole successor = 3 != b + 1 -> synthesizes `(set (pc) (label_ref L1))`.
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].successors = {3};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 72) (const_int 1)))");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 7))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel [(return) (use (reg:SI 31 ra))])");
+
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].has_label = true;
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "synth_lbl_gran");
+    AssertParityWithGcc(cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "synth_lbl_life");
+
+    auto res = RunFlowPass(cfg, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(res.ok()) << res.status();
+    ASSERT_EQ(res->post_cfg.rpo_blocks.size(), 4U);
+    EXPECT_EQ(res->post_cfg.rpo_blocks[1].instructions.back(), "(set (pc) (label_ref L1))");
+  }
+
+  // 4) Non-last block ending with `(parallel [(return) (use (reg:SI 31 ra))])` under
+  //    `-O2 -fno-omit-frame-pointer`: in `kGranularPropagateBlock`, `$sp` is DEAD at
+  //    `RETURN` (`flow.c:2634-2639`) so B1's stack pop is DELETED, while `$sp` is LIVE
+  //    at function exit (`function_hooks.cc:4715-4718`) so B2's stack pop SURVIVES.
+  //    In `kGccLifeAnalysis`, BOTH stack pops are DELETED.
+  {
+    const CompilationProfile no_omit{.optimize_level = 2,
+                                     .c_flags = {"-O2", "-mips2", "-fno-omit-frame-pointer"}};
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kFlow;
+    cfg.sideband.max_regno = 76;
+    cfg.rpo_blocks.resize(3);
+
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 72) (const_int 0)) (label_ref L0) (pc)))");
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(parallel [(return) (use (reg:SI 31 ra))])");
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 16)))");
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(cfg, no_omit, FlowDispatchMode::kGranularPropagateBlock, "ret_sp_gran");
+    AssertParityWithGcc(cfg, no_omit, FlowDispatchMode::kGccLifeAnalysis, "ret_sp_life");
+
+    auto res_gran = RunFlowPass(cfg, no_omit, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(res_gran.ok()) << res_gran.status();
+    EXPECT_EQ(res_gran->post_cfg.rpo_blocks[1].instructions.size(), 3U);
+    EXPECT_EQ(res_gran->post_cfg.rpo_blocks[2].instructions.size(), 3U);
+
+    auto res_life = RunFlowPass(cfg, no_omit, FlowDispatchMode::kGccLifeAnalysis);
+    ASSERT_TRUE(res_life.ok()) << res_life.status();
+    EXPECT_EQ(res_life->post_cfg.rpo_blocks[1].instructions.size(), 3U);
+    EXPECT_EQ(res_life->post_cfg.rpo_blocks[2].instructions.size(), 2U);
+  }
+
+  // 5) All-dead single-block function returns 1 empty block (`core/rtl_sexpr_utils.cc:925`),
+  //    plus `reg_scan` first-`REG_EQUAL`-only, `call_fusage` `/f`, and `sideband` max_regno.
+  {
+    RtlControlFlowGraph all_dead;
+    all_dead.pass = RtlPassKind::kFlow;
+    all_dead.sideband.max_regno = 76;
+    all_dead.rpo_blocks.resize(1);
+    all_dead.rpo_blocks[0].id = 0;
+    all_dead.rpo_blocks[0].AddPatternOnly("(set (reg:SI 72) (const_int 1))");
+
+    AssertParityWithGcc(all_dead, o2, FlowDispatchMode::kGranularPropagateBlock, "all_dead_gran");
+    AssertParityWithGcc(all_dead, o2, FlowDispatchMode::kGccLifeAnalysis, "all_dead_life");
+    auto res_dead = RunFlowPass(all_dead, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(res_dead.ok()) << res_dead.status();
+    EXPECT_EQ(res_dead->post_cfg.rpo_blocks.size(), 1U);
+    EXPECT_TRUE(res_dead->post_cfg.rpo_blocks[0].instructions.empty());
+
+    // First-`REG_EQUAL`-only (`regclass.c:1828`) + `call_fusage` `/f` + `reg_n_sets` max_regno.
+    RtlControlFlowGraph ptr_cfg;
+    ptr_cfg.pass = RtlPassKind::kFlow;
+    ptr_cfg.sideband.max_regno = 78;
+    ptr_cfg.sideband.reg_n_sets[92] = 1;
+    ptr_cfg.rpo_blocks.resize(1);
+    ptr_cfg.rpo_blocks[0].id = 0;
+    // First REG_EQUAL is `(const_int 0)` (not addr const); second is `(symbol_ref "foo")`:
+    // `find_reg_note` checks ONLY the first, so pseudo 72 must NOT enter `pointer_regnos`.
+    ptr_cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 72) (reg:SI 4 a0)) "
+        "(expr_list:REG_EQUAL (const_int 0) "
+        "(expr_list:REG_EQUAL (symbol_ref:SI (\"foo\")) (nil)))");
+    RtlInsn call_insn;
+    call_insn.canonical_pattern =
+        "(parallel [(set (reg:SI 2 v0) (call (mem:QI (symbol_ref:SI (\"ext_fn\"))) (const_int 0))) "
+        "(clobber (reg:SI 31 ra))])";
+    call_insn.has_explicit_call_fusage = true;
+    auto fu_expr = RtlExpr::Parse("(use (reg/f:SI 75))");
+    ASSERT_TRUE(fu_expr.ok()) << fu_expr.status();
+    call_insn.call_fusage.push_back(*fu_expr);
+    ptr_cfg.rpo_blocks[0].AddInsn(std::move(call_insn));
+    ptr_cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 72)))");
+    ptr_cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    AssertParityWithGcc(ptr_cfg, o2, FlowDispatchMode::kGranularPropagateBlock, "ptr_edge_gran");
+    AssertParityWithGcc(ptr_cfg, o2, FlowDispatchMode::kGccLifeAnalysis, "ptr_edge_life");
+    auto res_ptr = RunFlowPass(ptr_cfg, o2, FlowDispatchMode::kGranularPropagateBlock);
+    ASSERT_TRUE(res_ptr.ok()) << res_ptr.status();
+    EXPECT_EQ(res_ptr->post_cfg.sideband.max_regno, 93);
+    EXPECT_EQ(res_ptr->post_cfg.sideband.pointer_regnos, (std::vector<int>{75}));
+  }
+}
+
 // =============================================================================
 // 2. Full Shared Corpus Differential Parity (4,928 Cases, 32 Shards)
 // =============================================================================

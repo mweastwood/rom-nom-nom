@@ -2645,6 +2645,7 @@ cc_library(
         "//core:compiler_flags",
         "//core:rtl_cfg",
         "//core:rtl_expr",
+        "//core:rtl_sexpr_utils",
         "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
