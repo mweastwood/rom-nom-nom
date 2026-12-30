@@ -17,6 +17,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/hard_reg_dataflow.h"
 #include "lifter/mips_idiom_utils.h"
 #include "lifter/pipeline_search.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
@@ -3537,12 +3538,74 @@ bool ComputeLoopVtopNeededForTargetSteal(const RtlControlFlowGraph& out,
   return true;
 }
 
+// Mirrors `reorg.c:2283-2306` (`update_reg_dead_notes`): when deleting a
+// `reorg`-synthesized compensation delay slot (`deleted_slot_pn`) that came
+// from a `(return)` `SEQUENCE` and carried `(REG_DEAD (const_int 0))`, restore
+// the stolen `(REG_DEAD (reg/i:M ret_reg))` onto any bare `(use (reg/i:M
+// ret_reg))` in `blk` whenever `HardRegReferencedInBody` matches and no later
+// non-note, non-return instruction in `blk` references `ret_reg`.
+void MaybeRestoreStolenReturnUseDeadNoteInBlock(RtlBasicBlock* blk,
+                                                const RtlPatternAndNotes& deleted_slot_pn,
+                                                const CompilationProfile& profile, bool gp64,
+                                                bool fp64) {
+  if (blk == nullptr || !ParseCompilationProfileFlags(profile).RunsOptimizerPasses() ||
+      CountConstZeroRegDeadNotes(deleted_slot_pn.reg_notes) == 0) {
+    return;
+  }
+  bool changed = false;
+  for (size_t i = 0; i < blk->instructions.size(); ++i) {
+    auto pn = ParsePatternAndNotes(blk->instructions[i]);
+    if (!pn.ok() || pn->pattern.op != RtlOp::kUse || pn->pattern.children.size() != 1 ||
+        !pn->pattern.children[0].IsHardReg() || pn->pattern.children[0].IsArgPointerReg() ||
+        !pn->pattern.children[0].flags.integrated || !pn->reg_notes.empty()) {
+      continue;
+    }
+    const RtlExpr& ret_reg = pn->pattern.children[0];
+    if (!HardRegReferencedInBody(ret_reg, deleted_slot_pn.pattern, gp64, fp64)) {
+      continue;
+    }
+    const HardRegMask ret_mask = HardRegBitMask(ret_reg.RegNo(), ret_reg.mode, gp64, fp64);
+    bool later_uses_ret = false;
+    for (size_t j = i + 1; j < blk->instructions.size(); ++j) {
+      auto jpn = ParsePatternAndNotes(blk->instructions[j]);
+      if (!jpn.ok() || jpn->pattern.op == RtlOp::kNote || IsReturnJumpPattern(jpn->pattern)) {
+        continue;
+      }
+      jpn->pattern.Visit([&](const RtlExpr& n) {
+        if (!later_uses_ret && n.IsHardReg() && !n.IsArgPointerReg() &&
+            (HardRegBitMask(n.RegNo(), n.mode, gp64, fp64) & ret_mask) != 0) {
+          later_uses_ret = true;
+        }
+      });
+    }
+    if (later_uses_ret) {
+      continue;
+    }
+    pn->reg_notes.push_back(RtlRegNote{
+        .kind = RtlMachineMode::kRegDead,
+        .list_op = RtlOp::kExprList,
+        .datum = ret_reg,
+    });
+    blk->instructions[i] = FormatGccPrintRtlPatternAndNotes(
+        pn->pattern, pn->reg_notes, pn->bracketed_notes, /*call_fusage=*/{});
+    if (blk->rtl_insns.size() == blk->instructions.size()) {
+      blk->rtl_insns[i].canonical_pattern = blk->instructions[i];
+    } else {
+      changed = true;
+    }
+  }
+  if (changed) {
+    blk->SyncRtlInsnsFromInstructions();
+  }
+}
+
 void TryRecoverMissingFallthroughCompensation(
     RtlControlFlowGraph* out_ptr, std::vector<bool>* entered_with_filled_end_jump_ptr,
     std::vector<EagerStolenSlotSite>* stolen_sites, BlockProvenance* provenance,
     size_t* rev_idx_ptr, size_t* b_ptr, size_t* target_b_ptr,
     std::vector<size_t>* same_slot_jumpers_ptr, std::vector<std::vector<size_t>>* preds_ptr,
-    bool* pred_falls_through_to_target_ptr, bool* need_loop_beg_ptr, const RtlExpr& orig_slot_pat) {
+    bool* pred_falls_through_to_target_ptr, bool* need_loop_beg_ptr, const RtlExpr& orig_slot_pat,
+    const CompilationProfile& profile) {
   if (!orig_slot_pat.IsSet()) {
     return;
   }
@@ -3575,6 +3638,10 @@ void TryRecoverMissingFallthroughCompensation(
     comp_src.op = (src_e.op == RtlOp::kPlus) ? RtlOp::kMinus : RtlOp::kPlus;
   }
   const RtlExpr comp_pat = RtlExpr::MakeSet(dst_e, std::move(comp_src));
+  bool gp64 = false;
+  bool fp64 = false;
+  DetectMipsRegisterWidthFlags(out, &profile, &gp64, &fp64);
+  const HardRegMask dst_mask = HardRegBitMask(dst_r, dst_e.mode, gp64, fp64);
   for (size_t j_idx = 0; j_idx < same_slot_jumpers.size(); ++j_idx) {
     const size_t p_blk = same_slot_jumpers[j_idx];
     const size_t ft_b = p_blk + 1;
@@ -3595,13 +3662,26 @@ void TryRecoverMissingFallthroughCompensation(
     auto& ft_blk = out.rpo_blocks[ft_b];
     ptrdiff_t comp_idx = -1;
     std::optional<std::string> comp_seq_unwrapped_jump;
+    std::optional<RtlPatternAndNotes> deleted_comp_slot_pn;
+    bool comp_seq_is_return = false;
     bool earlier_use_of_dst = false;
+    bool saw_ret_use_of_dst = false;
     for (size_t k = 0; k < ft_blk.instructions.size(); ++k) {
       auto kp = ParsePatternAndNotes(ft_blk.instructions[k]);
       if (!kp.ok() || IsLoopHeaderNote(kp->pattern) || kp->pattern.op == RtlOp::kClobber) {
         continue;
       }
       if (kp->pattern.op == RtlOp::kUse) {
+        if (kp->pattern.children.size() == 1 && kp->pattern.children[0].IsHardReg() &&
+            !kp->pattern.children[0].IsArgPointerReg() &&
+            kp->pattern.children[0].flags.integrated) {
+          const HardRegMask use_mask = HardRegBitMask(kp->pattern.children[0].RegNo(),
+                                                      kp->pattern.children[0].mode, gp64, fp64);
+          if ((use_mask & dst_mask) != 0) {
+            saw_ret_use_of_dst = true;
+          }
+          continue;
+        }
         if (dst_r != 31 && ExprReferencesRegInSrcOrMem(kp->pattern, dst_r)) {
           earlier_use_of_dst = true;
           break;
@@ -3611,6 +3691,7 @@ void TryRecoverMissingFallthroughCompensation(
       if (IsRealActiveInsn(kp->pattern)) {
         if (EqualIgnoringRegFlags(kp->pattern, comp_pat)) {
           comp_idx = static_cast<ptrdiff_t>(k);
+          deleted_comp_slot_pn = *kp;
         } else if (kp->pattern.op == RtlOp::kSequence && kp->pattern.children.size() == 2 &&
                    kp->pattern.children[0].op == RtlOp::kJumpInsn &&
                    !kp->pattern.children[0].flags.unchanging &&
@@ -3628,15 +3709,19 @@ void TryRecoverMissingFallthroughCompensation(
               EqualIgnoringRegFlags(seq_slot->pattern, comp_pat)) {
             comp_idx = static_cast<ptrdiff_t>(k);
             comp_seq_unwrapped_jump = seq_jump->ToGccPrintRtlString();
+            comp_seq_is_return = IsReturnExpr(seq_jump->pattern);
+            if (comp_seq_is_return) {
+              deleted_comp_slot_pn = *seq_slot;
+            }
           }
         }
         break;
       }
     }
-    if (earlier_use_of_dst || comp_idx < 0) {
+    if (earlier_use_of_dst || (saw_ret_use_of_dst && !comp_seq_is_return) || comp_idx < 0) {
       continue;
     }
-    bool live_after = false;
+    bool live_after = saw_ret_use_of_dst && comp_seq_is_return;
     bool killed_in_ft = false;
     auto is_call_clobbered_reg = [](int r) -> bool {
       return r == 1 || (r >= 2 && r <= 15) || r == 24 || r == 25 || r == 31 || (r >= 32 && r <= 51);
@@ -3736,9 +3821,17 @@ void TryRecoverMissingFallthroughCompensation(
     need_loop_beg = true;
     if (comp_seq_unwrapped_jump.has_value()) {
       ft_blk.instructions[static_cast<size_t>(comp_idx)] = *comp_seq_unwrapped_jump;
+      if (deleted_comp_slot_pn.has_value()) {
+        MaybeRestoreStolenReturnUseDeadNoteInBlock(&ft_blk, *deleted_comp_slot_pn, profile, gp64,
+                                                   fp64);
+      }
       continue;
     }
     ft_blk.instructions.erase(ft_blk.instructions.begin() + comp_idx);
+    if (deleted_comp_slot_pn.has_value()) {
+      MaybeRestoreStolenReturnUseDeadNoteInBlock(&ft_blk, *deleted_comp_slot_pn, profile, gp64,
+                                                 fp64);
+    }
     if (ft_blk.instructions.empty() && !ft_blk.has_label && ft_blk.successors.size() == 1 &&
         ft_blk.successors[0] == ft_b + 1) {
       for (size_t& succ : out.rpo_blocks[p_blk].successors) {
@@ -6854,9 +6947,10 @@ RtlControlFlowGraph InvertFillEagerDelaySlotsWithChoices(const RtlControlFlowGra
     bool need_loop_beg = false;
 
     // Invert `reorg.c:3528-3586` opposite-arithmetic fallthrough compensation.
-    TryRecoverMissingFallthroughCompensation(
-        &out, &entered_with_filled_end_jump, &stolen_sites, &prov, &rev_idx, &b, &target_b,
-        &same_slot_jumpers, &preds, &pred_falls_through_to_target, &need_loop_beg, orig_slot_pat);
+    TryRecoverMissingFallthroughCompensation(&out, &entered_with_filled_end_jump, &stolen_sites,
+                                             &prov, &rev_idx, &b, &target_b, &same_slot_jumpers,
+                                             &preds, &pred_falls_through_to_target, &need_loop_beg,
+                                             orig_slot_pat, profile);
 
     // Unpack the terminating `SEQUENCE` of every block in `same_slot_jumpers`.
     for (size_t p_blk : same_slot_jumpers) {

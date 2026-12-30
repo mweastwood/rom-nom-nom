@@ -695,6 +695,10 @@ struct Stage0MemEquivContext {
     const bool dead_is_noncall_seq_head =
         dead_s < bns && !bpi.steps[dead_s].in_slot && dead_s > 0 && bpi.steps[dead_s - 1].in_slot &&
         bpi.steps[dead_s - 1].insn_idx == bpi.steps[dead_s].insn_idx && !bes[dead_s].is_call;
+    const bool dead_is_return_seq_slot =
+        dead_s < bns && bpi.steps[dead_s].in_slot && dead_s + 1 < bns &&
+        bpi.steps[dead_s + 1].insn_idx == bpi.steps[dead_s].insn_idx &&
+        IsReturnJumpPattern(bpi.steps[dead_s + 1].pn->pattern);
     for (size_t k = start_s; k < dead_s && k < bns; ++k) {
       const bool is_dead_head_slot = dead_is_noncall_seq_head && k + 1 == dead_s;
       const RtlPatternAndNotes& kpn = *bpi.steps[k].pn;
@@ -710,6 +714,16 @@ struct Stage0MemEquivContext {
       }
       if (kpn.pattern.op == RtlOp::kNote || kpn.pattern.op == RtlOp::kCodeLabel ||
           kpn.pattern.op == RtlOp::kBarrier) {
+        continue;
+      }
+      // Mirrors `reorg.c:2908-2946`: a `(return)` `SEQUENCE`'s delay slot
+      // (`dead_s`) originally preceded the terminal `(use (reg/i:M ret_reg))`
+      // before `reorg` moved it into the `(return)` delay slot, so during
+      // `local-alloc.c:update_equiv_regs` that trailing return `USE` (and its
+      // `REG_DEAD` note) occurred after `dead_s`.
+      if (dead_is_return_seq_slot && kpn.pattern.op == RtlOp::kUse &&
+          kpn.pattern.children.size() == 1 && kpn.pattern.children[0].IsHardReg() &&
+          kpn.pattern.children[0].flags.integrated) {
         continue;
       }
       if (bes[k].is_call && !memref.flags.unchanging) {

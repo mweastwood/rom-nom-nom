@@ -439,14 +439,13 @@ TEST_F(Pass08FlowAnalysisTest, SimultaneousStage8aAndStage8bChoicesDisjointIdsAn
 TEST_F(Pass08FlowAnalysisTest, LabelDeficitLoopDepthPromotionAndOutOfImageRegDeadConflictWitness) {
   const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
 
-  // 1) Genuine GCC `flow.c:1396-1454` loop-note interaction on a label-deficit
-  //    `.05.flow` CFG where canonical `S0 = {1}` passes `VerifyFindBasicBlocksReplay`
-  //    (`validate_propagate_loop_depth == false`) yet breaks `VerifyFlowReplay`
-  //    (`NOTE_INSN_LOOP_BEG` inside B1 + trailing `NOTE_INSN_LOOP_END` in B2 would
-  //    drop `loop_depth` to `0` -> `flow.c:1454` `abort()`!), while `S1 = {2}` and
-  //    `S2 = {0}` BOTH pass live GCC `RunFlowAnalysis`!
-  //    `InvertPass08FlowAnalysisWithChoices` must promote `S1 = {2}` to `alt == 0`
-  //    (even under `suppress_choice_blocks`) and expose `S2 = {0}` as `alt == 1`.
+  // 1) Label-deficit `.05.flow` CFG with balanced `NOTE_INSN_LOOP_BEG` /
+  //    `NOTE_INSN_LOOP_END` across `B1 -> B2` where all 3 unreferenced label
+  //    placements (`{1}`, `{2}`, `{0}`) pass both `flow_model::VerifyFlowReplay`
+  //    and live GCC `RunFlowAnalysis`: `InvertPass08FlowAnalysisWithChoices`
+  //    must emit a `0x8B` `ChoicePoint` with `num_alternatives == 3` selecting
+  //    `{1}` as `alt == 0`, `{2}` as `alt == 1`, and `{0}` as `alt == 2`, and
+  //    suppress `0x8B` choice emission under `suppress_choice_blocks`.
   {
     RtlControlFlowGraph pre;
     pre.pass = RtlPassKind::kCse2;

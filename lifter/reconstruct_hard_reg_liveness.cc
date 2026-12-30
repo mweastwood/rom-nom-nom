@@ -209,51 +209,6 @@ void PropagateExitReturnNeedMasks(RtlControlFlowGraph* cfg, const HardRegDataflo
   }
 }
 
-// Mirrors `rtlanal.c:332-386` (`reg_referenced_p`) used by `reorg.c:2298`
-// (`update_reg_dead_notes`): true iff `body` reads any hard register overlapping
-// `reg_x` (including partial `SUBREG` / `MEM` address in `SET_DEST`).
-bool RegReferencedInBody(const RtlExpr& reg_x, const RtlExpr& body, bool gp64, bool fp64) {
-  if (!reg_x.IsHardReg() || reg_x.IsArgPointerReg()) return false;
-  const RegMask x_mask = HardRegBitMask(reg_x.RegNo(), reg_x.mode, gp64, fp64);
-  if (x_mask == 0) return false;
-  auto overlaps_expr = [&](const RtlExpr& e) -> bool {
-    bool hit = false;
-    e.Visit([&](const RtlExpr& node) {
-      if (!hit && node.IsHardReg() && !node.IsArgPointerReg()) {
-        if ((HardRegBitMask(node.RegNo(), node.mode, gp64, fp64) & x_mask) != 0) {
-          hit = true;
-        }
-      }
-    });
-    return hit;
-  };
-  switch (body.op) {
-    case RtlOp::kSet: {
-      if (body.children.size() < 2) return false;
-      if (overlaps_expr(body.SetSrc())) return true;
-      const RtlExpr& dst = body.SetDest();
-      if (dst.op == RtlOp::kCc0 || dst.op == RtlOp::kPc || dst.IsReg()) return false;
-      if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsHardReg()) {
-        const int inner_r = dst.children[0].RegNo();
-        if (MipsHardRegNregs(inner_r, dst.mode, gp64, fp64) ==
-            MipsHardRegNregs(inner_r, dst.children[0].mode, gp64, fp64)) {
-          return false;
-        }
-      }
-      return overlaps_expr(dst);
-    }
-    case RtlOp::kParallel:
-      for (const RtlExpr& ch : body.children) {
-        if (RegReferencedInBody(reg_x, ch, gp64, fp64)) return true;
-      }
-      return false;
-    case RtlOp::kClobber:
-      return false;
-    default:
-      return overlaps_expr(body);
-  }
-}
-
 void InsertTrailingReturnValueUseIfNeeded(RtlControlFlowGraph* cfg, const HardRegDataflowResult& df,
                                           RegMask exit_ret_mask, bool attach_notes,
                                           const CompilationProfile& profile,
@@ -316,7 +271,7 @@ void InsertTrailingReturnValueUseIfNeeded(RtlControlFlowGraph* cfg, const HardRe
     // `(expr_list:REG_DEAD (reg/i:M ret_reg) (nil))` through `.12.dbr`.
     if (emit_use_dead_note && ends_with_ret_seq && last_parsed->pattern.children.size() >= 2) {
       auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(last_parsed->pattern.children[1]);
-      if (slot_pn.ok() && RegReferencedInBody(ret_reg, slot_pn->pattern, df.gp64, df.fp64)) {
+      if (slot_pn.ok() && HardRegReferencedInBody(ret_reg, slot_pn->pattern, df.gp64, df.fp64)) {
         stolen_by_ret_seq = true;
       }
     }
@@ -1569,8 +1524,8 @@ void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
         if (seq_pn.ok() && seq_pn->pattern.op == RtlOp::kSequence &&
             IsReturnJumpPattern(seq_pn->pattern) && seq_pn->pattern.children.size() >= 2) {
           auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(seq_pn->pattern.children[1]);
-          if (slot_pn.ok() && RegReferencedInBody(use_pn->pattern.children[0], slot_pn->pattern,
-                                                  df.gp64, df.fp64)) {
+          if (slot_pn.ok() && HardRegReferencedInBody(use_pn->pattern.children[0], slot_pn->pattern,
+                                                      df.gp64, df.fp64)) {
             followed_by_stealing_ret_seq = true;
           }
         }

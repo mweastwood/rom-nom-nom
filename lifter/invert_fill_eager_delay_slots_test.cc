@@ -5117,5 +5117,80 @@ TEST(InvertFillEagerDelaySlotsTest,
   }
 }
 
+TEST(InvertFillEagerDelaySlotsUnitTest,
+     DeletedReturnCompensationSlotRestoresStolenReturnUseDeadNoteInAnyBlock) {
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile o0_mips2{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  // Non-last block `B1` (`B2` follows!) ends in a `(return)` `SEQUENCE` whose
+  // delay slot is opposite-arithmetic compensation for `B0`'s stolen `v0 += 1`.
+  // When that compensation slot carries `(REG_DEAD (const_int 0))` at `-O2`,
+  // standalone `InvertFillEagerDelaySlots` deletes the slot and restores
+  // `(REG_DEAD (reg/i:SI 2 v0))` onto `B1`'s bare `(use (reg/i:SI 2 v0))`
+  // (positive). When the slot has no `(const_int 0)` dead note or profile is
+  // `-O0`, no `REG_DEAD` note is added (negatives).
+  auto build_non_last_return_comp_cfg = [](bool has_const_zero_dead) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    const std::string comp_slot =
+        has_const_zero_dead ? "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int -1))) "
+                              "(expr_list:REG_DEAD (const_int 0) (nil)))"
+                            : "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int -1))))";
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (reg:SI 2 v0) (reg:SI 4 a0))",
+                   "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI (reg:SI 5 a1) "
+                   "(const_int 0)) (label_ref L1) (pc)))) "
+                   "(insn/s (set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 1))))])"},
+                  {2, 1}),
+        MakeBlock(1, false,
+                  {"(use (reg/i:SI 2 v0))",
+                   "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) " +
+                       comp_slot + "])"},
+                  {}),
+        MakeBlock(2, true,
+                  {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 3)))",
+                   "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.rpo_blocks[1].has_trailing_barrier = true;
+    cfg.rpo_blocks[2].has_trailing_barrier = true;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {2, 29, 31}}, {2, {2, 29, 31}}};
+    for (auto& blk : cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph pos = InvertFillEagerDelaySlots(
+        build_non_last_return_comp_cfg(/*has_const_zero_dead=*/true), o2_mips2);
+    ASSERT_GE(pos.rpo_blocks.size(), 3u) << pos.FormatSummary();
+    ASSERT_EQ(pos.rpo_blocks[1].instructions.size(), 2u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0],
+              "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))")
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[1], "(parallel[ (return) (use (reg:SI 31 ra)) ] )")
+        << pos.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_no_note = InvertFillEagerDelaySlots(
+        build_non_last_return_comp_cfg(/*has_const_zero_dead=*/false), o2_mips2);
+    ASSERT_GE(neg_no_note.rpo_blocks.size(), 3u) << neg_no_note.FormatSummary();
+    EXPECT_EQ(neg_no_note.rpo_blocks[1].instructions[0], "(use (reg/i:SI 2 v0))")
+        << neg_no_note.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg_o0 = InvertFillEagerDelaySlots(
+        build_non_last_return_comp_cfg(/*has_const_zero_dead=*/true), o0_mips2);
+    ASSERT_GE(neg_o0.rpo_blocks.size(), 3u) << neg_o0.FormatSummary();
+    EXPECT_EQ(neg_o0.rpo_blocks[1].instructions[0], "(use (reg/i:SI 2 v0))")
+        << neg_o0.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

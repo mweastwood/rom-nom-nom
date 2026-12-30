@@ -120,6 +120,26 @@ CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x, RtlP
     return chain;
   }
 
+  // Reclaim thread-local stage memo memory between distinct functions while
+  // preserving intra-function memo reuse across back-to-back relocatable `.o`
+  // and linked-ROM lifts of the same function (whose `effective_profile`
+  // differs only in `gp_symbol_sizes`, ignored by Stages 1..8 memo keys).
+  thread_local size_t last_word_count = 0;
+  thread_local int last_opt_level = -1;
+  thread_local std::vector<std::string> last_c_flags;
+  thread_local int same_key_calls = 0;
+  if (input_x.machine_words.size() != last_word_count ||
+      input_x.profile.optimize_level != last_opt_level || input_x.profile.c_flags != last_c_flags ||
+      same_key_calls >= 2) {
+    ClearStages0To6MemoCaches();
+    last_word_count = input_x.machine_words.size();
+    last_opt_level = input_x.profile.optimize_level;
+    last_c_flags = input_x.profile.c_flags;
+    same_key_calls = 1;
+  } else {
+    ++same_key_calls;
+  }
+
   const int target_rank = PipelineRank(target_pass);
   const RtlPassKind solver_target =
       (target_rank < PipelineRank(RtlPassKind::kCse2)) ? RtlPassKind::kCse2 : target_pass;
@@ -130,13 +150,22 @@ CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x, RtlP
   chain.search_stats = solved.stats;
   if (!solved.ok && (solved.last_conflict.failing_stage != PipelineStage::kStage0FinalAndGas ||
                      solved.stats.budget_exhausted)) {
-    // On search budget exhaustion or unresolvable schedule-replay conflict (not
-    // a hard Stage 0 failure), fall back to the fast-path pipeline with replay
-    // rejection disabled so callers still receive populated stage CFGs while
-    // preserving `chain.search_stats` from the exhausted search.
-    const PipelineSolver fallback_solver = MakeStages0To6PipelineSolver(
-        chain.effective_profile, solver_target, {.verify_sched_replay = false});
-    PipelineSearchResult fallback = fallback_solver.SolveFromStage0(input_x);
+    // On search budget exhaustion or unresolvable replay conflict (not a hard
+    // Stage 0 failure), fall back to a single-pass fast path with replay
+    // rejection and backtracking disabled so callers still receive populated
+    // stage CFGs without repeating the search budget.
+    const PipelineSolver fallback_solver =
+        MakeStages0To6PipelineSolver(chain.effective_profile, solver_target,
+                                     {.verify_sched_replay = false,
+                                      .verify_sched2_replay = false,
+                                      .verify_alloc_replay = false,
+                                      .verify_combine_replay = false,
+                                      .verify_flow_replay = false});
+    const PipelineSearchOptions no_backtrack_opts{
+        .max_backtracks = 0,
+        .enable_discrepancy_first_probe = false,
+    };
+    PipelineSearchResult fallback = fallback_solver.SolveFromStage0(input_x, no_backtrack_opts);
     if (fallback.ok) {
       solved = std::move(fallback);
     }

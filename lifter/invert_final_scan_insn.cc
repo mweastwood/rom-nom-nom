@@ -10202,6 +10202,104 @@ void AttributeBackwardScanVolatileBarrierMems(RtlControlFlowGraph* cfg,
   parsed_cfg.FlushDirtyBlocks(cfg);
 }
 
+// Mirrors `reload1.c:4544-4590` (`choose_reload_regs`) + `combine.c:10700`
+// (`distribute_notes`) at `-O1` (`!RunsSched1() && !RunsSched2()`): when an
+// FPR binary op `(set (reg:M r_fpr) (binop:M op0 r_fpr))` with both FPR inputs
+// dying is immediately followed by a cross-bank output-reload copy
+// `(set (reg:M gpr_dst) (reg:M r_fpr))` (no `REG_DEAD r_fpr` on the copy),
+// `reload` only chose dying operand 1 (`r_fpr`) over dying operand 0 (`op0`)
+// because `REG_DEAD r_fpr` preceded `REG_DEAD op0` in `REG_NOTES` (preserved
+// verbatim in `.09.greg`). Restore that exact `REG_DEAD` head priority after
+// `CanonicalizeCfgLivenessNoteOrder`.
+void RestoreO1FprOutputReloadDeadInputPriority(RtlControlFlowGraph* cfg) {
+  if (cfg == nullptr) {
+    return;
+  }
+  auto is_cross_bank_fpr_to_gpr_copy = [](const RtlPatternAndNotes& pn, int r_fpr,
+                                          RtlMachineMode mode) -> bool {
+    if (!pn.pattern.IsSet() || pn.pattern.children.size() < 2) {
+      return false;
+    }
+    const RtlExpr& dst = pn.pattern.SetDest();
+    const RtlExpr& src = pn.pattern.SetSrc();
+    if (!dst.IsHardReg() || dst.IsArgPointerReg() || dst.RegNo() >= 32 || dst.mode != mode ||
+        !src.IsHardReg() || src.IsArgPointerReg() || src.RegNo() != r_fpr || src.mode != mode) {
+      return false;
+    }
+    return !HasRegNote(pn.reg_notes, RtlMachineMode::kRegDead, r_fpr);
+  };
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    bool blk_changed = false;
+    for (size_t i = 0; i + 1 < blk.instructions.size(); ++i) {
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (!pn.ok() || !pn->pattern.IsSet() || pn->pattern.children.size() < 2) {
+        continue;
+      }
+      const RtlExpr& dst = pn->pattern.SetDest();
+      const RtlExpr& rhs = pn->pattern.SetSrc();
+      if (!dst.IsHardReg() || dst.IsArgPointerReg() || dst.RegNo() < 32 || dst.RegNo() >= 64 ||
+          (dst.mode != RtlMachineMode::kSf && dst.mode != RtlMachineMode::kDf) ||
+          rhs.children.size() != 2 || !rhs.children[0].IsHardReg() ||
+          rhs.children[0].IsArgPointerReg() || !rhs.children[1].IsHardReg() ||
+          rhs.children[1].IsArgPointerReg()) {
+        continue;
+      }
+      const int r_fpr = dst.RegNo();
+      const int op0_reg = rhs.children[0].RegNo();
+      const int op1_reg = rhs.children[1].RegNo();
+      if (op1_reg != r_fpr || op0_reg == r_fpr || op0_reg < 32 || op0_reg >= 64) {
+        continue;
+      }
+      // Check immediately following instruction (bare or inside a `SEQUENCE`).
+      auto next_pn = ParsePatternAndNotes(blk.instructions[i + 1]);
+      if (!next_pn.ok()) {
+        continue;
+      }
+      bool next_is_out_reload = is_cross_bank_fpr_to_gpr_copy(*next_pn, r_fpr, dst.mode);
+      if (!next_is_out_reload && next_pn->pattern.op == RtlOp::kSequence &&
+          next_pn->pattern.children.size() >= 2) {
+        auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(next_pn->pattern.children[1]);
+        if (slot_pn.ok() && !next_pn->pattern.children[1].flags.in_struct) {
+          next_is_out_reload = is_cross_bank_fpr_to_gpr_copy(*slot_pn, r_fpr, dst.mode);
+        }
+      }
+      if (!next_is_out_reload) {
+        continue;
+      }
+      size_t op0_note_idx = pn->reg_notes.size();
+      size_t op1_note_idx = pn->reg_notes.size();
+      for (size_t n = 0; n < pn->reg_notes.size(); ++n) {
+        const RtlRegNote& note = pn->reg_notes[n];
+        if (note.kind != RtlMachineMode::kRegDead || !note.datum.IsHardReg() ||
+            note.datum.IsArgPointerReg()) {
+          continue;
+        }
+        if (note.datum.RegNo() == op0_reg && op0_note_idx == pn->reg_notes.size()) {
+          op0_note_idx = n;
+        } else if (note.datum.RegNo() == r_fpr && op1_note_idx == pn->reg_notes.size()) {
+          op1_note_idx = n;
+        }
+      }
+      if (op0_note_idx < op1_note_idx && op1_note_idx < pn->reg_notes.size()) {
+        RtlRegNote prio = std::move(pn->reg_notes[op1_note_idx]);
+        pn->reg_notes.erase(pn->reg_notes.begin() + static_cast<ptrdiff_t>(op1_note_idx));
+        pn->reg_notes.insert(pn->reg_notes.begin() + static_cast<ptrdiff_t>(op0_note_idx),
+                             std::move(prio));
+        blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
+            pn->pattern, pn->reg_notes, pn->bracketed_notes, /*call_fusage=*/{});
+        if (blk.rtl_insns.size() == blk.instructions.size()) {
+          blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+        } else {
+          blk_changed = true;
+        }
+      }
+    }
+    if (blk_changed) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+  }
+}
+
 bool RunStage0PostParseCanonicalizations(RtlControlFlowGraph* cfg,
                                          const CompilationProfile& profile) {
   NormalizeMips12AdduZeroMoves(cfg);
@@ -10333,9 +10431,11 @@ bool RunStage0PostParseCanonicalizations(RtlControlFlowGraph* cfg,
     sched_model::ReconstructStage0ReloadSubregSpillMemUses(cfg, profile);
     StripJump2NoopMoveConsumedDeaths(cfg, profile);
     // At `-O1` (`!RunsSched1()`), `flow.c:1907-2676` produced every `REG_DEAD`/
-    // `REG_UNUSED` note; canonicalize to `flow.c` operand order.
+    // `REG_UNUSED` note; canonicalize to `flow.c` operand order, preserving
+    // `reload1.c:4544-4590` FPR output-reload dead-input-reuse priority.
     CanonicalizeCfgLivenessNoteOrder(cfg, profile, /*sched_note_order=*/false,
                                      /*reload_completed=*/true);
+    RestoreO1FprOutputReloadDeadInputPriority(cfg);
   }
   if (profile.optimize_level > 0) {
     bool gp64 = false;

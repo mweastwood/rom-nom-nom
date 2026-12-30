@@ -4195,4 +4195,81 @@ HardRegMask NonKillPartialMultiWordWriteMask(const RtlPatternAndNotes& pn, bool 
   return 0;
 }
 
+bool HardRegReferencedInBody(const RtlExpr& reg_x, const RtlExpr& body, bool gp64, bool fp64) {
+  if (!reg_x.IsHardReg() || reg_x.IsArgPointerReg()) {
+    return false;
+  }
+  const HardRegMask x_mask = HardRegBitMask(reg_x.RegNo(), reg_x.mode, gp64, fp64);
+  if (x_mask == 0) {
+    return false;
+  }
+  auto overlaps_expr = [&](const RtlExpr& e) -> bool {
+    bool hit = false;
+    e.Visit([&](const RtlExpr& node) {
+      if (!hit && node.IsHardReg() && !node.IsArgPointerReg()) {
+        if ((HardRegBitMask(node.RegNo(), node.mode, gp64, fp64) & x_mask) != 0) {
+          hit = true;
+        }
+      }
+    });
+    return hit;
+  };
+  switch (body.op) {
+    case RtlOp::kSet: {
+      if (body.children.size() < 2) {
+        return false;
+      }
+      if (overlaps_expr(body.SetSrc())) {
+        return true;
+      }
+      // Mirrors `rtlanal.c:344-357`: if `SET_DEST` is anything other than
+      // `CC0`, `PC`, `REG`, or a `SUBREG` of a `REG` occupying all words of
+      // the inner `REG`, the insn references `reg_x` if mentioned in `SET_DEST`.
+      const RtlExpr& dst = body.SetDest();
+      if (dst.op == RtlOp::kCc0 || dst.op == RtlOp::kPc || dst.IsReg()) {
+        return false;
+      }
+      if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsReg()) {
+        const int units_per_word = gp64 ? 8 : 4;
+        const int inner_bytes = MipsModeByteSize(dst.children[0].mode);
+        const int dst_bytes = MipsModeByteSize(dst.mode);
+        const int inner_words = (inner_bytes + units_per_word - 1) / units_per_word;
+        const int dst_words = (dst_bytes + units_per_word - 1) / units_per_word;
+        if (inner_words > 0 && inner_words == dst_words) {
+          return false;
+        }
+        if (dst.children[0].IsHardReg() && !dst.children[0].IsArgPointerReg()) {
+          const int inner_r = dst.children[0].RegNo();
+          if (MipsHardRegNregs(inner_r, dst.mode, gp64, fp64) ==
+              MipsHardRegNregs(inner_r, dst.children[0].mode, gp64, fp64)) {
+            return false;
+          }
+        }
+      }
+      return overlaps_expr(dst);
+    }
+    case RtlOp::kAsmOperands:
+      for (const RtlExpr& ch : body.children) {
+        if (overlaps_expr(ch)) {
+          return true;
+        }
+      }
+      return false;
+    case RtlOp::kCall:
+    case RtlOp::kUse:
+      return overlaps_expr(body);
+    case RtlOp::kUnspec:
+    case RtlOp::kUnspecVolatile:
+    case RtlOp::kParallel:
+      for (const RtlExpr& ch : body.children) {
+        if (HardRegReferencedInBody(reg_x, ch, gp64, fp64)) {
+          return true;
+        }
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
 }  // namespace rom_nom_nom::lifter

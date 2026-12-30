@@ -16116,5 +16116,73 @@ TEST(SchedStage0AttributionTest,
   }
 }
 
+TEST(SchedStage0AttributionTest,
+     MemEquivRuleBSkipsInterveningReturnUseBeforeReturnDelaySlotPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_case = [&](bool store_in_return_delay_slot, bool clobber_base_before_return) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (mem:SI (reg:SI 4 a0)))");
+    b0.AddPatternOnly("(set (reg:SI 3 v1) (mem:SI (reg:SI 2 v0)))");
+    if (clobber_base_before_return) {
+      b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    }
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    if (store_in_return_delay_slot) {
+      b0.AddPatternOnly(
+          "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+          "(insn (set (mem:SI (reg:SI 4 a0)) (reg:SI 3 v1)) "
+          "(expr_list:REG_DEAD (const_int 0) (expr_list:REG_DEAD (const_int 0) (nil))))])");
+    } else {
+      b0.AddPatternOnly(
+          "(set (mem:SI (reg:SI 4 a0)) (reg:SI 3 v1)) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 3 v1) (nil)))");
+      b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    }
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_prof);
+    return cfg;
+  };
+
+  // Positive: when `dead_s` is in `(return)`'s delay slot, Rule B skips the
+  // intervening `(use (reg/i:SI 2 v0)) (REG_DEAD v0)` and attaches both
+  // `(REG_EQUIV (mem:SI (reg:SI 4 a0)))` and `(REG_EQUIV (mem:SI (reg:SI 2 v0)))`.
+  {
+    const RtlControlFlowGraph pos =
+        run_case(/*store_in_return_delay_slot=*/true, /*clobber_base_before_return=*/false);
+    EXPECT_NE(pos.rpo_blocks[0].instructions[1].find("REG_EQUIV (mem:SI (reg:SI 2 v0))"),
+              std::string::npos)
+        << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions[1].find("REG_EQUIV (mem:SI (reg:SI 4 a0))"),
+              std::string::npos)
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: when `dead_s` is NOT in a `(return)` delay slot, `(REG_DEAD v0)`
+  // on the intervening `USE` still invalidates Rule B (`(mem:SI (reg:SI 2 v0))`).
+  {
+    const RtlControlFlowGraph neg_non_slot =
+        run_case(/*store_in_return_delay_slot=*/false, /*clobber_base_before_return=*/false);
+    EXPECT_EQ(neg_non_slot.rpo_blocks[0].instructions[1].find("REG_EQUIV (mem:SI (reg:SI 2 v0))"),
+              std::string::npos)
+        << neg_non_slot.FormatSummary();
+  }
+
+  // Negative 2: an intervening real overwrite of `$v0` before the `(return)`
+  // delay slot still invalidates Rule B.
+  {
+    const RtlControlFlowGraph neg_clobber =
+        run_case(/*store_in_return_delay_slot=*/true, /*clobber_base_before_return=*/true);
+    EXPECT_EQ(neg_clobber.rpo_blocks[0].instructions[1].find("REG_EQUIV (mem:SI (reg:SI 2 v0))"),
+              std::string::npos)
+        << neg_clobber.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

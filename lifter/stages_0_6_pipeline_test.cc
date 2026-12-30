@@ -1807,6 +1807,59 @@ TEST_F(Stages0To6PipelineTest,
     EXPECT_TRUE(flow_res.matches) << flow_res.diff_detail;
   }
 
+  // 1b) Case A with `verify_combine_replay = true`: Stage 7 splits MIPS4
+  //     `madd.s` (`fmadd_split`) into `t1 = f12 * f14; f0 = t1 + f2`, emitting
+  //     `sub1` with `REG_DEAD` order `(f2, t1)` while `flow.c` visits
+  //     `XEXP(1)=f2` before `XEXP(0)=t1` and expects `(t1, f2)`. Stage 8 sends
+  //     `preferred_block_dead_note_orders` back to Stage 7; Stage 7 reorders
+  //     `sub1` and replays `combine_model::RunCombinePass` cleanly because
+  //     `combine` folds `sub0+sub1` back into `madd.s` and drops `REG_DEAD t1`,
+  //     absorbing the `.05.flow` dead-note permutation (`backtracks == 1`),
+  //     passing BOTH live GCC `VerifyCombineStageRightInverse` and
+  //     `VerifyFlowStageRightInverse`.
+  {
+    ClearStages0To6MemoCaches();
+    const CompilationProfile mips4_o2{.optimize_level = 2, .c_flags = {"-O2", "-mips4"}};
+    RtlControlFlowGraph combine_in;
+    combine_in.pass = RtlPassKind::kCombine;
+    combine_in.sideband.is_leaf_function = true;
+    combine_in.sideband.max_regno = 72;
+    combine_in.sideband.basic_block_live_at_start = {{0, {29, 31, 34, 44, 46}}};
+    combine_in.rpo_blocks.resize(1);
+    combine_in.rpo_blocks[0].id = 0;
+    combine_in.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SF 32 $f0) (plus:SF (mult:SF (reg:SF 44 $f12) (reg:SF 46 $f14)) "
+        "(reg:SF 34 $f2))) "
+        "(expr_list:REG_DEAD (reg:SF 46 $f14) (expr_list:REG_DEAD (reg:SF 44 $f12) "
+        "(expr_list:REG_DEAD (reg:SF 34 $f2) (nil))))");
+    combine_in.rpo_blocks[0].AddPatternOnly(
+        "(use (reg:SF 32 $f0)) (expr_list:REG_DEAD (reg:SF 32 $f0) (nil))");
+
+    const PipelineSolver solver =
+        MakeStages0To6PipelineSolver(mips4_o2, RtlPassKind::kCse2,
+                                     {.verify_combine_replay = true,
+                                      .verify_flow_replay = true,
+                                      .start_pass = RtlPassKind::kCombine});
+    const PipelineSearchResult res = solver.SolveFromCfg(combine_in);
+    ASSERT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(res.stats.backtracks, 1u);
+    const RtlControlFlowGraph& p7 = res.stage_cfgs.at(PipelineStage::kStage7Combine);
+    const RtlControlFlowGraph& p8 = res.stage_cfgs.at(PipelineStage::kStage8Flow);
+    EXPECT_EQ(p8.pass, RtlPassKind::kCse2);
+
+    gcc_ctx->BeginFunction("s78_case_a_verified_combine");
+    hooks->ApplyCompilationProfile(mips4_o2);
+    const gcc_harness::RightInverseResult comb_res =
+        local_verifier.VerifyCombineStageRightInverse(combine_in, p7);
+    EXPECT_TRUE(comb_res.matches) << comb_res.diff_detail;
+
+    gcc_ctx->BeginFunction("s78_case_a_verified_flow");
+    hooks->ApplyCompilationProfile(mips4_o2);
+    const gcc_harness::RightInverseResult flow_res =
+        local_verifier.VerifyFlowStageRightInverse(p7, p8);
+    EXPECT_TRUE(flow_res.matches) << flow_res.diff_detail;
+  }
+
   // 2) Case B (2-hop passthrough repair: Stage 8 -> Stage 7 -> Stage 6 with full
   //    `verify_combine_replay = true` & `verify_flow_replay = true`):
   //    - Round 1: Stage 8 rejects reversed `(73, 72)` -> sends `(72, 73)` to Stage 7.

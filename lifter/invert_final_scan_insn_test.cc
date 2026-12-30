@@ -4539,6 +4539,42 @@ TEST(InvertFinalScanInsnUnitTest,
   }
 }
 
+TEST(InvertFinalScanInsnUnitTest,
+     O1FprOutputReloadPreservesDeadOperand1PriorityPositiveAndNegative) {
+  const CompilationProfile o1_mips2{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  RtlSidebandState sb;
+  sb.is_leaf_function = true;
+
+  // Positive: at `-O1`, `(set (reg:SF 32 $f0) (mult:SF (reg:SF 34 $f2) (reg:SF 32 $f0)))`
+  // immediately followed by cross-bank output-reload `mfc1 $2, $f0` (dest is
+  // dying operand 1 `$f0`) preserves `(REG_DEAD $f0)` before `(REG_DEAD $f2)`.
+  const std::vector<std::string> pos_lines = {
+      "lwc1\t$f2,0($4)", "lwc1\t$f0,0($5)", "mul.s\t$f0,$f2,$f0", "mfc1\t$2,$f0", "jr\t$31", "nop",
+  };
+  const std::string pos_out =
+      InvertFinalScanInsnLinesToCfg(pos_lines, sb, {}, {}, &o1_mips2).FormatSummary();
+  EXPECT_TRUE(absl::StrContains(
+      pos_out,
+      "(set (reg:SF 32 $f0) (mult:SF (reg:SF 34 $f2) (reg:SF 32 $f0))) "
+      "(expr_list:REG_DEAD (reg:SF 32 $f0) (expr_list:REG_DEAD (reg:SF 34 $f2) (nil)))"))
+      << pos_out;
+
+  // Negative: when the FPR destination is operand 0 (`mul.s $f0, $f0, $f2`),
+  // normal `flow.c` operand order `(REG_DEAD $f0)` before `(REG_DEAD $f2)` is kept;
+  // and when there is no cross-bank GPR copy after `mul.s $f0, $f2, $f0`,
+  // normal `flow.c` order `(REG_DEAD $f2)` before `(REG_DEAD $f0)` is preserved.
+  const std::vector<std::string> neg_no_copy_lines = {
+      "lwc1\t$f2,0($4)", "lwc1\t$f0,0($5)", "mul.s\t$f0,$f2,$f0", "jr\t$31", "nop",
+  };
+  const std::string neg_out =
+      InvertFinalScanInsnLinesToCfg(neg_no_copy_lines, sb, {}, {}, &o1_mips2).FormatSummary();
+  EXPECT_TRUE(absl::StrContains(
+      neg_out,
+      "(set (reg/i:SF 32 $f0) (mult:SF (reg:SF 34 $f2) (reg:SF 32 $f0))) "
+      "(expr_list:REG_DEAD (reg:SF 34 $f2) (expr_list:REG_DEAD (reg:SF 32 $f0) (nil)))"))
+      << neg_out;
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, InvertFinalScanInsnRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

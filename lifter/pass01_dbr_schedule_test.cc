@@ -900,11 +900,11 @@ TEST_F(Pass01DbrScheduleTest, StolenReturnUseDeadNoteSplitSubregPositiveAndZeroN
       .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
   };
 
-  // 1. Positive (`reorg.c:2283-2306`, `Int64BitwiseOps` pattern): a split
-  //    `SUBREG` return delay slot carrying a single stolen `(REG_DEAD (const_int 0))`
-  //    restores `(REG_DEAD (reg/i:DI 2 v0))` onto the intervening bare `USE`
-  //    without duplicating notes onto the unpacked delay slot, and passes live
-  //    GCC `VerifyDbrStageRightInverse`.
+  // 1. Positive (`reorg.c:2283-2306`): a split `SUBREG` return delay slot
+  //    carrying a single stolen `(REG_DEAD (const_int 0))` restores `(REG_DEAD
+  //    (reg/i:DI 2 v0))` onto the intervening bare `USE` without duplicating
+  //    notes onto the unpacked delay slot, and passes live GCC
+  //    `VerifyDbrStageRightInverse`.
   {
     RtlControlFlowGraph dbr_cfg;
     dbr_cfg.pass = RtlPassKind::kDbr;

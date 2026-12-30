@@ -96,6 +96,13 @@ struct HardRegDataflowResult {
 // Returns the bitmask of hard registers covered by `(regno, mode)`.
 HardRegMask HardRegBitMask(int regno, RtlMachineMode mode, bool gp64, bool fp64);
 
+// Mirrors `toolchain/gcc-2.7.2-src/rtlanal.c:332-383` (`reg_referenced_p`):
+// returns true iff `body` reads any hard register overlapping `reg_x`
+// (respecting multi-word hard-reg spans via `HardRegBitMask`/`MipsHardRegNregs`
+// and excluding `CC0`/`PC`/`REG` and full-width `(subreg (reg ...) ...)`
+// `SET_DEST` writes).
+bool HardRegReferencedInBody(const RtlExpr& reg_x, const RtlExpr& body, bool gp64, bool fp64);
+
 // Returns bit `(r / 2)` for every 32-bit even GPR `DImode` hard register
 // (`r in [2, 24]`, even) referenced anywhere in `expr` (0 when `gp64`).
 uint32_t CollectDiGprPairsInExpr(const RtlExpr& expr, bool gp64);

@@ -2291,7 +2291,7 @@ class BoundedFingerprintMemo {
  private:
   void MaybeReset() {
     if (generation_ != g_stage_memo_generation) {
-      slots_.clear();
+      std::vector<Entry>().swap(slots_);
       buckets_.clear();
       next_slot_ = 0;
       generation_ = g_stage_memo_generation;

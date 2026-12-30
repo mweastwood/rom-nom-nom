@@ -1111,5 +1111,53 @@ TEST(HardRegDataflowTest,
   }
 }
 
+TEST(HardRegDataflowTest, HardRegReferencedInBodyMatchesRtlanalSemantics) {
+  auto parse = [](std::string_view text) -> RtlExpr {
+    auto p = ParsePatternAndNotes(text);
+    EXPECT_TRUE(p.ok()) << text;
+    return p.ok() ? p->pattern : RtlExpr{};
+  };
+
+  const RtlExpr v0_di = RtlExpr::MakeReg(RtlMachineMode::kDi, 2);
+  const RtlExpr v0_si = RtlExpr::MakeReg(RtlMachineMode::kSi, 2);
+  const RtlExpr f0_df = RtlExpr::MakeReg(RtlMachineMode::kDf, 32);
+
+  // 1. Multi-word overlap (`gp32`/`fp32`): reading `$v1` (`3`) overlaps `(reg:DI 2 v0)`
+  //    on `-mgp32` (`gp64=false`) and does NOT overlap on `-mgp64` (`gp64=true`).
+  const RtlExpr read_v1 = parse("(set (reg:SI 8 t0) (plus:SI (reg:SI 3 v1) (const_int 1)))");
+  EXPECT_TRUE(HardRegReferencedInBody(v0_di, read_v1, /*gp64=*/false, /*fp64=*/false));
+  EXPECT_FALSE(HardRegReferencedInBody(v0_di, read_v1, /*gp64=*/true, /*fp64=*/false));
+
+  const RtlExpr read_f1 = parse("(set (reg:SF 34 $f2) (reg:SF 33 $f1))");
+  EXPECT_TRUE(HardRegReferencedInBody(f0_df, read_f1, /*gp64=*/false, /*fp64=*/false));
+  EXPECT_FALSE(HardRegReferencedInBody(f0_df, read_f1, /*gp64=*/false, /*fp64=*/true));
+
+  // 2. `rtlanal.c:344-357`: plain `REG` dest and full-width `(subreg:QI (reg:SI 2 v0) 0)`
+  //    dest do NOT count as reads, whereas narrowing `(subreg:SI (reg:DI 2 v0) 1)` on
+  //    `-mgp32` and `MEM` dest address DO count as reads.
+  const RtlExpr plain_set = parse("(set (reg:SI 2 v0) (const_int 7))");
+  EXPECT_FALSE(HardRegReferencedInBody(v0_si, plain_set, /*gp64=*/false, /*fp64=*/false));
+
+  const RtlExpr fullword_subreg_dst = parse("(set (subreg:QI (reg:SI 2 v0) 0) (const_int 1))");
+  EXPECT_FALSE(HardRegReferencedInBody(v0_si, fullword_subreg_dst, /*gp64=*/false, /*fp64=*/false));
+
+  const RtlExpr narrowing_di_subreg_dst = parse("(set (subreg:SI (reg:DI 2 v0) 1) (const_int 1))");
+  EXPECT_TRUE(
+      HardRegReferencedInBody(v0_di, narrowing_di_subreg_dst, /*gp64=*/false, /*fp64=*/false));
+  EXPECT_FALSE(
+      HardRegReferencedInBody(v0_di, narrowing_di_subreg_dst, /*gp64=*/true, /*fp64=*/false));
+
+  const RtlExpr mem_addr_dst = parse("(set (mem:SI (reg:SI 2 v0)) (const_int 0))");
+  EXPECT_TRUE(HardRegReferencedInBody(v0_si, mem_addr_dst, /*gp64=*/false, /*fp64=*/false));
+
+  // 3. `PARALLEL`, `USE`, `CALL`, and `CLOBBER` (non-read).
+  const RtlExpr clobber_v0 = parse("(clobber (reg:SI 2 v0))");
+  EXPECT_FALSE(HardRegReferencedInBody(v0_si, clobber_v0, /*gp64=*/false, /*fp64=*/false));
+
+  const RtlExpr parallel_use_v0 =
+      parse("(parallel[ (clobber (reg:SI 2 v0)) (use (reg:SI 2 v0)) ] )");
+  EXPECT_TRUE(HardRegReferencedInBody(v0_si, parallel_use_v0, /*gp64=*/false, /*fp64=*/false));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

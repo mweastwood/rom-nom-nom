@@ -1942,5 +1942,54 @@ TEST(ReorgModelTest, IsEligibleForMipsDelaySlotConstDoubleZeroPositiveAndNegativ
   EXPECT_FALSE(IsEligibleForMipsDelaySlot(df_gpr_to_gpr, opts_gp64_fp64));
 }
 
+TEST(ReorgModelTest, StolenReturnUseConstZeroRestorationRespectsInterveningSetAndOptLevel) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0_mips2{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  auto run_case = [](const std::string& mid_insn, const CompilationProfile& prof) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    RtlBasicBlock b0 =
+        MakeConstZeroTestBlock(0, false,
+                               {
+                                   "(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (const_int 1))) "
+                                   "(expr_list:REG_DEAD (const_int 0) (nil))",
+                                   mid_insn,
+                                   "(use (reg/i:SI 2 v0))",
+                                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                               },
+                               {});
+    cfg.rpo_blocks = {std::move(b0)};
+    ResolvePostReloadConstZeroRegDeadNotes(&cfg, prof);
+    return cfg;
+  };
+
+  // Positive: unrelated intervening insn allows restoring `(REG_DEAD (reg/i:SI 2 v0))`.
+  {
+    const RtlControlFlowGraph pos = run_case("(set (reg:SI 9 t1) (const_int 4))", o2_mips2);
+    EXPECT_TRUE(
+        TopLevelInsnHasRegNote(pos.rpo_blocks[0].instructions[2], RtlMachineMode::kRegDead, 2))
+        << pos.FormatSummary();
+  }
+
+  // Negative 1 (`reorg.c:2291`): intervening `SET` of `$v0` blocks stealing/restoration
+  // onto the later `(use (reg/i:SI 2 v0))`.
+  {
+    const RtlControlFlowGraph neg_redef =
+        run_case("(set (reg/i:SI 2 v0) (const_int 42))", o2_mips2);
+    EXPECT_FALSE(TopLevelInsnHasRegNote(neg_redef.rpo_blocks[0].instructions[2],
+                                        RtlMachineMode::kRegDead, 2))
+        << neg_redef.FormatSummary();
+  }
+
+  // Negative 2: `-O0` skips const-zero return-`USE` restoration completely.
+  {
+    const RtlControlFlowGraph neg_o0 = run_case("(set (reg:SI 9 t1) (const_int 4))", o0_mips2);
+    EXPECT_FALSE(
+        TopLevelInsnHasRegNote(neg_o0.rpo_blocks[0].instructions[2], RtlMachineMode::kRegDead, 2))
+        << neg_o0.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

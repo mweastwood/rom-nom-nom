@@ -12,6 +12,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/hard_reg_dataflow.h"
 #include "lifter/mips_idiom_utils.h"
 #include "lifter/reorg_model.h"
 #include "lifter/rtl_cfg_utils.h"
@@ -155,26 +156,6 @@ HardRegBitSet MakeMipsCallClobberMask() {
 
 bool IsControlTransferPattern(const RtlExpr& pat) {
   return IsAnyJumpOrReturnTopExpr(pat) || IsTableJumpExpr(pat);
-}
-
-bool HasRegNote(const std::vector<RtlRegNote>& notes, RtlMachineMode kind, int regno) {
-  for (const RtlRegNote& n : notes) {
-    if (n.kind == kind && n.datum.IsReg() && !n.datum.IsArgPointerReg() &&
-        n.datum.RegNo() == regno) {
-      return true;
-    }
-  }
-  return false;
-}
-
-size_t CountConstZeroRegDeadNotes(const std::vector<RtlRegNote>& notes) {
-  size_t count = 0;
-  for (const RtlRegNote& n : notes) {
-    if (n.kind == RtlMachineMode::kRegDead && n.datum.IsConstInt() && n.datum.int_val == 0) {
-      ++count;
-    }
-  }
-  return count;
 }
 
 std::string FormatInsnWithoutCallFusage(const RtlPatternAndNotes& pn) {
@@ -870,53 +851,6 @@ void SortCandidatesInSched1ReadOrder(const RtlExpr& ipat,
                    });
 }
 
-// Mirrors `rtlanal.c:332-386` (`reg_referenced_p`) for `reorg.c:2298`
-// (`update_reg_dead_notes`): true iff `body` reads any hard register
-// overlapping `reg_x` (including partial `SUBREG` / `MEM` address in
-// `SET_DEST`).
-bool RegReferencedInBodyForConstZero(const RtlExpr& reg_x, const RtlExpr& body, bool gp64,
-                                     bool fp64) {
-  if (!reg_x.IsHardReg() || reg_x.IsArgPointerReg()) return false;
-  const HardRegBitSet x_mask = MakeSpanBitSet(reg_x.RegNo(), reg_x.mode, gp64, fp64);
-  if (x_mask.lo == 0 && x_mask.hi == 0) return false;
-  auto overlaps_expr = [&](const RtlExpr& e) -> bool {
-    bool hit = false;
-    e.Visit([&](const RtlExpr& node) {
-      if (!hit && node.IsHardReg() && !node.IsArgPointerReg()) {
-        if (MakeSpanBitSet(node.RegNo(), node.mode, gp64, fp64).Intersects(x_mask)) {
-          hit = true;
-        }
-      }
-    });
-    return hit;
-  };
-  switch (body.op) {
-    case RtlOp::kSet: {
-      if (body.children.size() < 2) return false;
-      if (overlaps_expr(body.SetSrc())) return true;
-      const RtlExpr& dst = body.SetDest();
-      if (dst.op == RtlOp::kCc0 || dst.op == RtlOp::kPc || dst.IsReg()) return false;
-      if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsHardReg()) {
-        const int inner_r = dst.children[0].RegNo();
-        if (HardRegModeSpan(inner_r, dst.mode, gp64, fp64) ==
-            HardRegModeSpan(inner_r, dst.children[0].mode, gp64, fp64)) {
-          return false;
-        }
-      }
-      return overlaps_expr(dst);
-    }
-    case RtlOp::kParallel:
-      for (const RtlExpr& ch : body.children) {
-        if (RegReferencedInBodyForConstZero(reg_x, ch, gp64, fp64)) return true;
-      }
-      return false;
-    case RtlOp::kClobber:
-      return false;
-    default:
-      return overlaps_expr(body);
-  }
-}
-
 // Resolves `(REG_DEAD (const_int 0))` notes on instruction `i` in block `b`
 // (`reorg.c:918-920`) and restores notes shifted by `reorg.c:2282-2306`
 // (`update_reg_dead_notes`) onto intervening shared readers `j > i`.
@@ -1033,8 +967,9 @@ void ResolveSingleInsnConstZeroDeadNotes(
   // dead notes from split pieces, so a stolen `(const_int 0)` on an unpacked
   // delay-slot insn referencing `ret_reg` belongs to that bare `USE` first.
   size_t restored_to_return_use = 0;
-  if (num_const_zero > 0) {
+  if (flags.opt_level > 0 && num_const_zero > 0) {
     size_t remaining_budget = num_const_zero;
+    HardRegBitSet redefined_since_i;
     for (size_t j = i + 1; remaining_budget > 0 && j < block_sums->size(); ++j) {
       InsnSummary& jsum = (*block_sums)[j];
       if (!jsum.valid) continue;
@@ -1046,14 +981,19 @@ void ResolveSingleInsnConstZeroDeadNotes(
           auto head_pn = RtlPatternAndNotes::FromSequenceSubInsn(head_wrap);
           if (head_pn.ok() && IsControlTransferPattern(head_pn->pattern)) break;
         }
+        redefined_since_i.OrWith(jsum.head.defs);
+        redefined_since_i.OrWith(jsum.slot.defs);
         continue;
       }
       if (jsum.top_pn.pattern.op == RtlOp::kUse && jsum.top_pn.pattern.children.size() == 1 &&
           jsum.top_pn.pattern.children[0].IsHardReg() &&
           jsum.top_pn.pattern.children[0].flags.integrated) {
         const RtlExpr& ret_reg = jsum.top_pn.pattern.children[0];
-        if (!HasRegNote(jsum.top_pn.reg_notes, RtlMachineMode::kRegDead, ret_reg.RegNo()) &&
-            RegReferencedInBodyForConstZero(ret_reg, isum.top_pn.pattern, df.gp64, df.fp64)) {
+        const HardRegBitSet ret_mask =
+            MakeSpanBitSet(ret_reg.RegNo(), ret_reg.mode, df.gp64, df.fp64);
+        if (!redefined_since_i.Intersects(ret_mask) &&
+            !HasRegNote(jsum.top_pn.reg_notes, RtlMachineMode::kRegDead, ret_reg.RegNo()) &&
+            HardRegReferencedInBody(ret_reg, isum.top_pn.pattern, df.gp64, df.fp64)) {
           jsum.top_pn.reg_notes.push_back(RtlRegNote{
               .kind = RtlMachineMode::kRegDead,
               .list_op = RtlOp::kExprList,
@@ -1073,6 +1013,7 @@ void ResolveSingleInsnConstZeroDeadNotes(
       if (jsum.single.is_call || IsControlTransferPattern(jsum.top_pn.pattern)) {
         break;
       }
+      redefined_since_i.OrWith(jsum.single.defs);
     }
   }
 
