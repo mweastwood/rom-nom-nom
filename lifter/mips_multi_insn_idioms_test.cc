@@ -5,6 +5,7 @@
 
 #include "absl/strings/match.h"
 #include "core/rtl_cfg.h"
+#include "core/rtl_expr.h"
 #include "gtest/gtest.h"
 
 namespace rom_nom_nom::lifter {
@@ -69,6 +70,48 @@ TEST(MipsMultiInsnIdiomsTest, RestoreStage0DbrNoConflictExtendAndMuldi3AndGp64Ne
       << mul_cfg.FormatSummary();
   EXPECT_TRUE(absl::StrContains(mul_cfg.rpo_blocks[0].instructions[2], "REG_DEAD (reg:DI 2 v0)"))
       << mul_cfg.FormatSummary();
+}
+
+TEST(MipsMultiInsnIdiomsTest, PromoteReturnUseSiToDiUpdatesMatchingRegDeadNote) {
+  auto run_fold = [](bool trailing_si_overwrite) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(parallel[ (set (reg/i:DI 2 v0) (plus:DI (reg:DI 4 a0) (reg:DI 6 a2))) "
+        "(clobber (reg:SI 8 t0)) ] )",
+    };
+    if (trailing_si_overwrite) {
+      cfg.rpo_blocks[0].instructions.push_back("(set (reg/i:SI 2 v0) (const_int 0))");
+    }
+    cfg.rpo_blocks[0].instructions.push_back(
+        "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    std::vector<std::vector<RtlPatternAndNotes>> blocks(1);
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      auto parsed = ParsePatternAndNotes(insn);
+      EXPECT_TRUE(parsed.ok()) << insn;
+      blocks[0].push_back(std::move(*parsed));
+    }
+    TryFoldGp32DiWitnessedIdioms(cfg, /*frame_size=*/0, /*compare_di_pairs=*/{},
+                                 /*existing_di_regs=*/{2, 4, 6}, MipsWitnessedDiFoldOptions{},
+                                 &blocks);
+    return FormatGccPrintRtlPatternAndNotes(blocks[0].back().pattern, blocks[0].back().reg_notes,
+                                            blocks[0].back().bracketed_notes, /*call_fusage=*/{});
+  };
+
+  // Positive: defining `(reg/i:DI 2 v0)` in the exit block promotes both
+  // `(use (reg/i:SI 2 v0))` and its matching `(REG_DEAD (reg/i:SI 2 v0))` datum
+  // to `DImode`.
+  EXPECT_EQ(run_fold(/*trailing_si_overwrite=*/false),
+            "(use (reg/i:DI 2 v0)) (expr_list:REG_DEAD (reg/i:DI 2 v0) (nil))");
+
+  // Negative: when `$v0` is subsequently overwritten in `SImode`, neither the
+  // `USE` nor its `REG_DEAD` note is promoted to `DImode`.
+  EXPECT_EQ(run_fold(/*trailing_si_overwrite=*/true),
+            "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
 }
 
 }  // namespace

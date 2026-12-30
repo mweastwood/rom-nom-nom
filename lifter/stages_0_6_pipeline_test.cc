@@ -1750,5 +1750,135 @@ TEST(Stages0To6PipelineUnitTest, VerifySched1ReplaySidebandMatchPositiveAndNegat
   }
 }
 
+TEST_F(Stages0To6PipelineTest,
+       Stage7And8DeadNoteBackPropagationCaseACaseBAndStage8MemoDeterminism) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Build a `.07.sched` / `.06.combine` CFG where insn 2 has reversed `REG_DEAD`
+  // order `(73, 72)` while GCC `flow.c` emits `(72, 73)`.
+  auto make_reversed_dead_cfg = [](RtlPassKind pass) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = pass;
+    cfg.sideband.max_regno = 76;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5};
+    cfg.sideband.reg_n_refs[72] = 2;
+    cfg.sideband.reg_n_refs[73] = 2;
+    cfg.sideband.reg_n_sets[72] = 1;
+    cfg.sideband.reg_n_sets[73] = 1;
+    cfg.sideband.reg_n_deaths[72] = 1;
+    cfg.sideband.reg_n_deaths[73] = 1;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 72) (mem:SI (reg:SI 4 a0))) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 73) (mem:SI (reg:SI 5 a1))) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 72) (nil)))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    return cfg;
+  };
+
+  gcc_harness::RightInverseVerifier local_verifier(gcc_ctx, hooks, nullptr);
+
+  // 1) Case A (1-hop repair at Stage 7): Stage 8 emits `preferred_block_dead_note_orders`
+  //    to Stage 7 (`verify_combine_replay = false`), which reorders its `.05.flow`
+  //    output in place so Stage 8 converges in 1 backtrack and replays through live GCC.
+  {
+    ClearStages0To6MemoCaches();
+    const RtlControlFlowGraph combine_in = make_reversed_dead_cfg(RtlPassKind::kCombine);
+    const PipelineSolver solver = MakeStages0To6PipelineSolver(
+        o2_prof, RtlPassKind::kCse2,
+        {.verify_combine_replay = false, .start_pass = RtlPassKind::kCombine});
+    const PipelineSearchResult res = solver.SolveFromCfg(combine_in);
+    ASSERT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(res.stats.backtracks, 1u);
+    const RtlControlFlowGraph& p7 = res.stage_cfgs.at(PipelineStage::kStage7Combine);
+    const RtlControlFlowGraph& p8 = res.stage_cfgs.at(PipelineStage::kStage8Flow);
+    EXPECT_EQ(p8.pass, RtlPassKind::kCse2);
+
+    gcc_ctx->BeginFunction("s78_case_a_flow");
+    hooks->ApplyCompilationProfile(o2_prof);
+    const gcc_harness::RightInverseResult flow_res =
+        local_verifier.VerifyFlowStageRightInverse(p7, p8);
+    EXPECT_TRUE(flow_res.matches) << flow_res.diff_detail;
+  }
+
+  // 2) Case B (2-hop passthrough repair: Stage 8 -> Stage 7 -> Stage 6 with full
+  //    `verify_combine_replay = true` & `verify_flow_replay = true`):
+  //    - Round 1: Stage 8 rejects reversed `(73, 72)` -> sends `(72, 73)` to Stage 7.
+  //    - Round 2: Stage 7 reorders `p7`, replays `combine_model::RunCombinePass`,
+  //      catches mismatch against `in`, diffs `replayed` directly against `in`
+  //      (Case B), and forwards `(72, 73)` one hop back to Stage 6.
+  //    - Round 3: Stage 6 reorders `p6` to `(72, 73)` -> Stage 7 sees zero note
+  //      diff (fast-skip) -> Stage 8 converges in 2 backtracks, and BOTH
+  //      `VerifyCombineStageRightInverse(p6, p7)` and `VerifyFlowStageRightInverse(p7, p8)`
+  //      pass live GCC!
+  {
+    ClearStages0To6MemoCaches();
+    const RtlControlFlowGraph sched_in = make_reversed_dead_cfg(RtlPassKind::kSched);
+    const PipelineSolver solver = MakeStages0To6PipelineSolver(o1_prof, RtlPassKind::kCse2,
+                                                               {.verify_sched_replay = true,
+                                                                .verify_combine_replay = true,
+                                                                .verify_flow_replay = true,
+                                                                .start_pass = RtlPassKind::kSched});
+    const PipelineSearchResult res = solver.SolveFromCfg(sched_in);
+    ASSERT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(res.stats.backtracks, 2u);
+    const RtlControlFlowGraph& p6 = res.stage_cfgs.at(PipelineStage::kStage6Sched1PreAlloc);
+    const RtlControlFlowGraph& p7 = res.stage_cfgs.at(PipelineStage::kStage7Combine);
+    const RtlControlFlowGraph& p8 = res.stage_cfgs.at(PipelineStage::kStage8Flow);
+
+    gcc_ctx->BeginFunction("s78_case_b_combine");
+    hooks->ApplyCompilationProfile(o1_prof);
+    const gcc_harness::RightInverseResult comb_res =
+        local_verifier.VerifyCombineStageRightInverse(p6, p7);
+    EXPECT_TRUE(comb_res.matches) << comb_res.diff_detail;
+
+    gcc_ctx->BeginFunction("s78_case_b_flow");
+    hooks->ApplyCompilationProfile(o1_prof);
+    const gcc_harness::RightInverseResult flow_res =
+        local_verifier.VerifyFlowStageRightInverse(p7, p8);
+    EXPECT_TRUE(flow_res.matches) << flow_res.diff_detail;
+  }
+
+  // 3) Stage 8 `ClearStages0To6MemoCaches()` cold-vs-warm determinism across
+  //    a full Stages 0..8 solve (`kCse2`).
+  {
+    constexpr std::string_view kSrc =
+        "int s8_memo_probe(int a, int b) {\n"
+        "  int x = a + b;\n"
+        "  if (x > 3) return x ^ a;\n"
+        "  return x - b;\n"
+        "}\n";
+    const std::vector<std::string> flags = {"-O2", "-mips2"};
+    const FunctionCompilationTrace trace =
+        hooks->TraceForwardCompilation(kSrc, "s8_memo_probe", flags, "s8_memo_probe");
+    ASSERT_FALSE(trace.stage0_input.machine_words.empty());
+
+    ClearStages0To6MemoCaches();
+    const PipelineSolver solver =
+        MakeStages0To6PipelineSolver(trace.stage0_input.profile, RtlPassKind::kCse2);
+    const PipelineSearchResult cold = solver.SolveFromStage0(trace.stage0_input);
+    const PipelineSearchResult warm = solver.SolveFromStage0(trace.stage0_input);
+    ClearStages0To6MemoCaches();
+    const PipelineSearchResult reset = solver.SolveFromStage0(trace.stage0_input);
+
+    ASSERT_TRUE(cold.ok) << cold.last_conflict.reason;
+    ASSERT_TRUE(warm.ok) << warm.last_conflict.reason;
+    ASSERT_TRUE(reset.ok) << reset.last_conflict.reason;
+    EXPECT_EQ(cold.stats.backtracks, warm.stats.backtracks);
+    EXPECT_EQ(cold.stats.backtracks, reset.stats.backtracks);
+    const RtlControlFlowGraph& c8 = cold.stage_cfgs.at(PipelineStage::kStage8Flow);
+    const RtlControlFlowGraph& w8 = warm.stage_cfgs.at(PipelineStage::kStage8Flow);
+    const RtlControlFlowGraph& r8 = reset.stage_cfgs.at(PipelineStage::kStage8Flow);
+    EXPECT_TRUE(c8.CompareAgainst(w8).MatchesExactly());
+    EXPECT_TRUE(c8.CompareAgainst(r8).MatchesExactly());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

@@ -209,9 +209,56 @@ void PropagateExitReturnNeedMasks(RtlControlFlowGraph* cfg, const HardRegDataflo
   }
 }
 
+// Mirrors `rtlanal.c:332-386` (`reg_referenced_p`) used by `reorg.c:2298`
+// (`update_reg_dead_notes`): true iff `body` reads any hard register overlapping
+// `reg_x` (including partial `SUBREG` / `MEM` address in `SET_DEST`).
+bool RegReferencedInBody(const RtlExpr& reg_x, const RtlExpr& body, bool gp64, bool fp64) {
+  if (!reg_x.IsHardReg() || reg_x.IsArgPointerReg()) return false;
+  const RegMask x_mask = HardRegBitMask(reg_x.RegNo(), reg_x.mode, gp64, fp64);
+  if (x_mask == 0) return false;
+  auto overlaps_expr = [&](const RtlExpr& e) -> bool {
+    bool hit = false;
+    e.Visit([&](const RtlExpr& node) {
+      if (!hit && node.IsHardReg() && !node.IsArgPointerReg()) {
+        if ((HardRegBitMask(node.RegNo(), node.mode, gp64, fp64) & x_mask) != 0) {
+          hit = true;
+        }
+      }
+    });
+    return hit;
+  };
+  switch (body.op) {
+    case RtlOp::kSet: {
+      if (body.children.size() < 2) return false;
+      if (overlaps_expr(body.SetSrc())) return true;
+      const RtlExpr& dst = body.SetDest();
+      if (dst.op == RtlOp::kCc0 || dst.op == RtlOp::kPc || dst.IsReg()) return false;
+      if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsHardReg()) {
+        const int inner_r = dst.children[0].RegNo();
+        if (MipsHardRegNregs(inner_r, dst.mode, gp64, fp64) ==
+            MipsHardRegNregs(inner_r, dst.children[0].mode, gp64, fp64)) {
+          return false;
+        }
+      }
+      return overlaps_expr(dst);
+    }
+    case RtlOp::kParallel:
+      for (const RtlExpr& ch : body.children) {
+        if (RegReferencedInBody(reg_x, ch, gp64, fp64)) return true;
+      }
+      return false;
+    case RtlOp::kClobber:
+      return false;
+    default:
+      return overlaps_expr(body);
+  }
+}
+
 void InsertTrailingReturnValueUseIfNeeded(RtlControlFlowGraph* cfg, const HardRegDataflowResult& df,
                                           RegMask exit_ret_mask, bool attach_notes,
-                                          const CompilationProfile& profile) {
+                                          const CompilationProfile& profile,
+                                          bool* stolen_by_ret_seq_out) {
+  if (stolen_by_ret_seq_out != nullptr) *stolen_by_ret_seq_out = false;
   const size_t n_blocks = cfg->rpo_blocks.size();
   if (exit_ret_mask == 0 || !df.can_exit[n_blocks - 1] || HasExistingReturnUse(*cfg)) return;
   bool saw_r2_di = false;
@@ -251,17 +298,42 @@ void InsertTrailingReturnValueUseIfNeeded(RtlControlFlowGraph* cfg, const HardRe
   }
   if (ret_regno < 0) return;
 
-  std::string use_sexpr =
-      RtlExpr::MakeUse(RtlExpr::MakeReg(ret_mode, ret_regno, RtlFlags{.integrated = true}))
-          .ToGccPrintRtlString();
+  const RtlExpr ret_reg = RtlExpr::MakeReg(ret_mode, ret_regno, RtlFlags{.integrated = true});
   RtlBasicBlock& last_blk = cfg->rpo_blocks[n_blocks - 1];
   bool ends_with_ret_jump = false;
   bool ends_with_ret_seq = false;
+  bool stolen_by_ret_seq = false;
+  const bool emit_use_dead_note = attach_notes && !IsUnoptimizedProfile(&profile);
   if (!last_blk.instructions.empty()) {
     auto last_parsed = ParsePatternAndNotes(last_blk.instructions.back());
     ends_with_ret_jump = last_parsed.ok() && IsReturnJumpPattern(last_parsed->pattern);
     ends_with_ret_seq = ends_with_ret_jump && last_parsed->pattern.op == RtlOp::kSequence;
+    // Mirrors `reorg.c:2283-2306` (`update_reg_dead_notes`): when `reorg` moves
+    // an instruction referencing `ret_reg` past `(use (reg/i:M ret_reg))` into
+    // `(return)`'s delay slot, it steals `(REG_DEAD (reg/i:M ret_reg))` off the
+    // `USE` onto the delay-slot insn (zeroed to `(const_int 0)` by
+    // `emit_delay_sequence`). Otherwise (`flow.c:2505-2534`), the `USE` retains
+    // `(expr_list:REG_DEAD (reg/i:M ret_reg) (nil))` through `.12.dbr`.
+    if (emit_use_dead_note && ends_with_ret_seq && last_parsed->pattern.children.size() >= 2) {
+      auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(last_parsed->pattern.children[1]);
+      if (slot_pn.ok() && RegReferencedInBody(ret_reg, slot_pn->pattern, df.gp64, df.fp64)) {
+        stolen_by_ret_seq = true;
+      }
+    }
   }
+  std::string use_sexpr;
+  if (emit_use_dead_note && !stolen_by_ret_seq) {
+    const std::vector<RtlRegNote> use_notes = {RtlRegNote{
+        .kind = RtlMachineMode::kRegDead,
+        .list_op = RtlOp::kExprList,
+        .datum = ret_reg,
+    }};
+    use_sexpr = FormatGccPrintRtlPatternAndNotes(RtlExpr::MakeUse(ret_reg), use_notes,
+                                                 /*bracketed_notes=*/{}, /*call_fusage=*/{});
+  } else {
+    use_sexpr = RtlExpr::MakeUse(ret_reg).ToGccPrintRtlString();
+  }
+  if (stolen_by_ret_seq_out != nullptr) *stolen_by_ret_seq_out = stolen_by_ret_seq;
   bool all_jumpers_to_last_are_annulled_non_t1_steals = false;
   if (ends_with_ret_jump && !ends_with_ret_seq && last_blk.has_label && n_blocks >= 2) {
     const RtlBasicBlock& prev_check = cfg->rpo_blocks[n_blocks - 2];
@@ -1451,6 +1523,19 @@ void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
     }
   }
 
+  bool pre_reconstruct_ret_seq_has_zero_const_dead = false;
+  if (attach_notes && !IsUnoptimizedProfile(&profile) && !cfg->rpo_blocks.empty() &&
+      !cfg->rpo_blocks.back().instructions.empty()) {
+    auto last_parsed = ParsePatternAndNotes(cfg->rpo_blocks.back().instructions.back());
+    if (last_parsed.ok() && last_parsed->pattern.op == RtlOp::kSequence &&
+        IsReturnJumpPattern(last_parsed->pattern) && last_parsed->pattern.children.size() >= 2) {
+      auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(last_parsed->pattern.children[1]);
+      if (slot_pn.ok() && CountConstZeroRegDeadNotes(slot_pn->reg_notes) == 0) {
+        pre_reconstruct_ret_seq_has_zero_const_dead = true;
+      }
+    }
+  }
+
   const RegMask fixed_mask = (RegMask{1} << 0) | (RegMask{1} << 28) | (RegMask{1} << 29) |
                              (cfg->sideband.frame_pointer_needed ? (RegMask{1} << 30) : RegMask{0});
   const RegMask global_explicit_reg_mask =
@@ -1459,12 +1544,85 @@ void ReconstructPostDbrHardRegLivenessAndReturnUse(RtlControlFlowGraph* cfg,
       cfg, &df, profile, exit_ret_mask, fixed_mask, global_explicit_reg_mask, attach_notes,
       rewrite_at_fix_clobbers, has_smulsi3_highpart, ret_need_in, ret_need_out);
   ApplyMissingCallFusageFromDataflow(df, cfg);
-  InsertTrailingReturnValueUseIfNeeded(cfg, df, exit_ret_mask, attach_notes, profile);
+  bool stolen_by_ret_seq = false;
+  InsertTrailingReturnValueUseIfNeeded(cfg, df, exit_ret_mask, attach_notes, profile,
+                                       &stolen_by_ret_seq);
+  // If a prior `StripRegDeadAndUnusedNotesOnCfg` cleared `SEQUENCE` / `USE`
+  // notes while preserving an already-inserted `(use (reg/i:M ret_reg))`:
+  // - before a `ret_reg`-referencing `(return)` `SEQUENCE`, re-arm
+  //   `stolen_by_ret_seq` (`reorg.c:2283-2306`);
+  // - otherwise (when `attach_notes && !O0`), re-attach `(REG_DEAD (reg/i:M ret_reg))`
+  //   (`flow.c:2505-2534`).
+  if (attach_notes && !IsUnoptimizedProfile(&profile) && !cfg->rpo_blocks.empty()) {
+    RtlBasicBlock& last_blk = cfg->rpo_blocks.back();
+    const size_t n_insns = last_blk.instructions.size();
+    for (size_t idx = 0; idx < n_insns; ++idx) {
+      auto use_pn = ParsePatternAndNotes(last_blk.instructions[idx]);
+      if (!use_pn.ok() || use_pn->pattern.op != RtlOp::kUse ||
+          use_pn->pattern.children.size() != 1 || !use_pn->pattern.children[0].IsHardReg() ||
+          !use_pn->pattern.children[0].flags.integrated || !use_pn->reg_notes.empty()) {
+        continue;
+      }
+      bool followed_by_stealing_ret_seq = false;
+      if (idx + 1 < n_insns) {
+        auto seq_pn = ParsePatternAndNotes(last_blk.instructions[idx + 1]);
+        if (seq_pn.ok() && seq_pn->pattern.op == RtlOp::kSequence &&
+            IsReturnJumpPattern(seq_pn->pattern) && seq_pn->pattern.children.size() >= 2) {
+          auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(seq_pn->pattern.children[1]);
+          if (slot_pn.ok() && RegReferencedInBody(use_pn->pattern.children[0], slot_pn->pattern,
+                                                  df.gp64, df.fp64)) {
+            followed_by_stealing_ret_seq = true;
+          }
+        }
+      }
+      if (followed_by_stealing_ret_seq) {
+        if (pre_reconstruct_ret_seq_has_zero_const_dead) {
+          stolen_by_ret_seq = true;
+        }
+      } else {
+        const RtlExpr& ret_reg = use_pn->pattern.children[0];
+        use_pn->reg_notes.push_back(RtlRegNote{
+            .kind = RtlMachineMode::kRegDead,
+            .list_op = RtlOp::kExprList,
+            .datum = ret_reg,
+        });
+        last_blk.instructions[idx] = FormatInsnWithoutCallFusage(*use_pn);
+        last_blk.SyncRtlInsnsFromInstructions();
+      }
+    }
+  }
   if (attach_notes && !IsUnoptimizedProfile(&profile)) {
     if (cfg->rpo_blocks.size() != df.live_in.size()) {
       df = RunHardRegDataflow(*cfg, &profile);
     }
     sched_model::NormalizeStage0PostReloadRegNotes(cfg, df, profile, strip_jump2_consumed_deaths);
+    if (stolen_by_ret_seq && !cfg->rpo_blocks.empty() &&
+        !cfg->rpo_blocks.back().instructions.empty()) {
+      RtlBasicBlock& last_blk = cfg->rpo_blocks.back();
+      auto seq_pn = ParsePatternAndNotes(last_blk.instructions.back());
+      if (seq_pn.ok() && seq_pn->pattern.op == RtlOp::kSequence &&
+          seq_pn->pattern.children.size() == 2) {
+        auto head_pn = RtlPatternAndNotes::FromSequenceSubInsn(seq_pn->pattern.children[0]);
+        auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(seq_pn->pattern.children[1]);
+        if (head_pn.ok() && slot_pn.ok()) {
+          slot_pn->reg_notes.push_back(RtlRegNote{
+              .kind = RtlMachineMode::kRegDead,
+              .list_op = RtlOp::kExprList,
+              .datum = RtlExpr::MakeConstInt(0),
+          });
+          last_blk.instructions.back() =
+              RtlExpr::MakeSequence(
+                  {
+                      RtlExpr::MakeInsnWrapper(seq_pn->pattern.children[0].op,
+                                               seq_pn->pattern.children[0].flags, *head_pn),
+                      RtlExpr::MakeInsnWrapper(seq_pn->pattern.children[1].op,
+                                               seq_pn->pattern.children[1].flags, *slot_pn),
+                  })
+                  .ToGccPrintRtlString();
+          last_blk.SyncRtlInsnsFromInstructions();
+        }
+      }
+    }
   }
 }
 

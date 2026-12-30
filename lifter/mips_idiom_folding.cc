@@ -1824,6 +1824,12 @@ bool FoldGp32DiConstLoadsAndExitUse(const absl::btree_set<int>& compare_di_pairs
             pn.pattern.children[0].IsReg() && pn.pattern.children[0].RegNo() == 2 &&
             pn.pattern.children[0].mode == RtlMachineMode::kSi) {
           pn.pattern.children[0].mode = RtlMachineMode::kDi;
+          for (RtlRegNote& note : pn.reg_notes) {
+            if (note.kind == RtlMachineMode::kRegDead && note.datum.IsReg() &&
+                note.datum.RegNo() == 2 && note.datum.mode == RtlMachineMode::kSi) {
+              note.datum.mode = RtlMachineMode::kDi;
+            }
+          }
           changed = true;
         }
       }

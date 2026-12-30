@@ -60,8 +60,10 @@ RtlPassKind OutputPassForStage(PipelineStage stage) {
       return RtlPassKind::kCombine;
     case PipelineStage::kStage7Combine:
       return RtlPassKind::kFlow;
+    case PipelineStage::kStage8Flow:
+      return RtlPassKind::kCse2;
     default:
-      return RtlPassKind::kFlow;
+      return RtlPassKind::kCse2;
   }
 }
 
@@ -83,6 +85,8 @@ std::string FailureLabelForStage(PipelineStage stage) {
       return "Pass06 (kCombine)";
     case PipelineStage::kStage7Combine:
       return "Pass07 (kFlow)";
+    case PipelineStage::kStage8Flow:
+      return "Pass08 (kCse2)";
     default:
       return std::string(PipelineStageName(stage));
   }
@@ -118,7 +122,7 @@ CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x, RtlP
 
   const int target_rank = PipelineRank(target_pass);
   const RtlPassKind solver_target =
-      (target_rank < PipelineRank(RtlPassKind::kFlow)) ? RtlPassKind::kFlow : target_pass;
+      (target_rank < PipelineRank(RtlPassKind::kCse2)) ? RtlPassKind::kCse2 : target_pass;
 
   const PipelineSolver solver =
       MakeStages0To6PipelineSolver(chain.effective_profile, solver_target);
@@ -149,10 +153,10 @@ CumulativeLiftChain LiftCumulativeChain(const Stage0FunctionInput& input_x, RtlP
     chain.deepest_pass = pass;
   }
 
-  // Future stages 8..13 (`kCse2`, `kLoop`, `kCse`, `kJump`, `kRtl`)
+  // Future stages 9..13 (`kLoop`, `kCse`, `kJump`, `kRtl`)
   // extend directly via `MakeStages0To6PipelineSolver` as each pass comes online.
-  if (target_rank < PipelineRank(RtlPassKind::kFlow)) {
-    chain.failure_stage = "Unsupported target_pass deeper than kFlow";
+  if (target_rank < PipelineRank(RtlPassKind::kCse2)) {
+    chain.failure_stage = "Unsupported target_pass deeper than kCse2";
   }
   return chain;
 }

@@ -16,6 +16,8 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/combine_model.h"
+#include "lifter/flow_model.h"
 #include "lifter/invert_schedule_block.h"
 #include "lifter/local_alloc_model.h"
 #include "lifter/mips_idiom_utils.h"
@@ -28,6 +30,7 @@
 #include "lifter/pass05_lreg_local_alloc.h"
 #include "lifter/pass06_sched1_pre_alloc.h"
 #include "lifter/pass07_combine.h"
+#include "lifter/pass08_flow_analysis.h"
 #include "lifter/pipeline_search.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
 #include "lifter/rtl_cfg_utils.h"
@@ -2081,11 +2084,14 @@ uint64_t FingerprintStage6Input(const RtlControlFlowGraph& cfg, const Compilatio
 
 // Reorders only the existing `REG_DEAD` multiset on instructed outputs of a
 // stage (never adding, removing, or editing any note) when a downstream stage
-// reports a pure `REG_DEAD` note-order discrepancy.
-void ApplyPreferredOutputDeadNoteOrders(RtlControlFlowGraph* cfg, const StageGuidance& guidance) {
+// reports a pure `REG_DEAD` note-order discrepancy. Returns true iff at least
+// one instruction's `REG_DEAD` order actually changed.
+bool ApplyPreferredOutputDeadNoteOrdersImpl(RtlControlFlowGraph* cfg,
+                                            const StageGuidance& guidance) {
   if (cfg == nullptr || guidance.preferred_output_dead_note_orders.empty()) {
-    return;
+    return false;
   }
+  bool any_changed = false;
   for (const auto& [b, insn_map] : guidance.preferred_output_dead_note_orders) {
     if (b >= cfg->rpo_blocks.size()) {
       continue;
@@ -2145,8 +2151,89 @@ void ApplyPreferredOutputDeadNoteOrders(RtlControlFlowGraph* cfg, const StageGui
       if (idx < blk.rtl_insns.size()) {
         blk.rtl_insns[idx].canonical_pattern = std::move(formatted);
       }
+      any_changed = true;
     }
   }
+  return any_changed;
+}
+
+void ApplyPreferredOutputDeadNoteOrders(RtlControlFlowGraph* cfg, const StageGuidance& guidance) {
+  ApplyPreferredOutputDeadNoteOrdersImpl(cfg, guidance);
+}
+
+// Returns true iff `actual_pat` and `expected_pat` have identical main pattern,
+// identical non-`REG_DEAD` notes / `call_fusage`, and identical `REG_DEAD`
+// register multisets differing solely in `REG_DEAD` order; populates
+// `*out_actual_dead_order` with `actual_pat`'s `REG_DEAD` regno sequence.
+bool ExtractPreferredDeadNoteOrderIfPermutationOnly(std::string_view actual_pat,
+                                                    std::string_view expected_pat,
+                                                    std::vector<int>* out_actual_dead_order) {
+  auto a = ParsePatternAndNotes(actual_pat);
+  auto e = ParsePatternAndNotes(expected_pat);
+  if (!a.ok() || !e.ok() || a->pattern != e->pattern || a->bracketed_notes != e->bracketed_notes ||
+      a->call_fusage != e->call_fusage) {
+    return false;
+  }
+  std::vector<RtlRegNote> a_other;
+  std::vector<RtlRegNote> e_other;
+  std::vector<int> a_dead;
+  std::vector<int> e_dead;
+  for (const RtlRegNote& n : a->reg_notes) {
+    if (n.kind == RtlMachineMode::kRegDead && n.datum.IsReg()) {
+      a_dead.push_back(n.datum.RegNo());
+    } else {
+      a_other.push_back(n);
+    }
+  }
+  for (const RtlRegNote& n : e->reg_notes) {
+    if (n.kind == RtlMachineMode::kRegDead && n.datum.IsReg()) {
+      e_dead.push_back(n.datum.RegNo());
+    } else {
+      e_other.push_back(n);
+    }
+  }
+  if (a_other != e_other || a_dead.size() < 2 || a_dead.size() != e_dead.size() ||
+      a_dead == e_dead) {
+    return false;
+  }
+  std::vector<int> a_sorted = a_dead;
+  std::vector<int> e_sorted = e_dead;
+  std::sort(a_sorted.begin(), a_sorted.end());
+  std::sort(e_sorted.begin(), e_sorted.end());
+  if (a_sorted != e_sorted) {
+    return false;
+  }
+  *out_actual_dead_order = std::move(a_dead);
+  return true;
+}
+
+std::optional<size_t> FindFirstMismatchedCfgBlock(const RtlControlFlowGraph& actual,
+                                                  const RtlControlFlowGraph& expected) {
+  const size_t min_n = std::min(actual.rpo_blocks.size(), expected.rpo_blocks.size());
+  for (size_t b = 0; b < min_n; ++b) {
+    const RtlBasicBlock& ab = actual.rpo_blocks[b];
+    const RtlBasicBlock& eb = expected.rpo_blocks[b];
+    if (ab.successors != eb.successors || ab.instructions.size() != eb.instructions.size() ||
+        ab.LoopNotes() != eb.LoopNotes()) {
+      return b;
+    }
+    for (size_t k = 0; k < ab.instructions.size(); ++k) {
+      if (CanonicalizeRtlPattern(ab.instructions[k]) !=
+          CanonicalizeRtlPattern(eb.instructions[k])) {
+        return b;
+      }
+      const bool a_has_fu = (k < ab.rtl_insns.size()) && ab.rtl_insns[k].has_explicit_call_fusage;
+      const bool e_has_fu = (k < eb.rtl_insns.size()) && eb.rtl_insns[k].has_explicit_call_fusage;
+      if (a_has_fu != e_has_fu ||
+          (a_has_fu && ab.rtl_insns[k].call_fusage != eb.rtl_insns[k].call_fusage)) {
+        return b;
+      }
+    }
+  }
+  if (actual.rpo_blocks.size() != expected.rpo_blocks.size()) {
+    return min_n;
+  }
+  return std::nullopt;
 }
 
 // Stages 1..7 in `lifter/` read only `optimize_level` and `c_flags` (matching
@@ -2429,6 +2516,18 @@ uint64_t FingerprintStage7Input(const RtlControlFlowGraph& cfg, const Compilatio
   for (size_t sb : guidance.skip_order_guidance_blocks) {
     mix(static_cast<uint64_t>(sb));
   }
+  mix(0xd6e8feb86659fd93ULL);
+  for (const auto& [b, insn_map] : guidance.preferred_output_dead_note_orders) {
+    mix(static_cast<uint64_t>(b));
+    mix(insn_map.size());
+    for (const auto& [idx, regs] : insn_map) {
+      mix(static_cast<uint64_t>(idx));
+      mix(regs.size());
+      for (int r : regs) {
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(r)));
+      }
+    }
+  }
   return h;
 }
 
@@ -2445,6 +2544,7 @@ StageStepOutput EvaluateStage7CombineCached(const RtlControlFlowGraph& in,
     StageAssignments assignments;
     absl::btree_set<size_t> suppress_choice_blocks;
     absl::btree_set<size_t> skip_order_guidance_blocks;
+    absl::btree_map<size_t, absl::btree_map<size_t, std::vector<int>>> preferred_dead_notes;
     RtlControlFlowGraph in_cfg;
     StageStepOutput out_step;
   };
@@ -2460,6 +2560,7 @@ StageStepOutput EvaluateStage7CombineCached(const RtlControlFlowGraph& in,
                    entry.assignments == assignments &&
                    entry.suppress_choice_blocks == guidance.suppress_choice_blocks &&
                    entry.skip_order_guidance_blocks == guidance.skip_order_guidance_blocks &&
+                   entry.preferred_dead_notes == guidance.preferred_output_dead_note_orders &&
                    RtlCfgsStructurallyEqual(entry.in_cfg, in);
           });
       hit != nullptr) {
@@ -2474,6 +2575,58 @@ StageStepOutput EvaluateStage7CombineCached(const RtlControlFlowGraph& in,
     step.conflict = {};
   }
 
+  // Apply Stage 8 `preferred_output_dead_note_orders` guidance if present.
+  // Fast-skip redundant `combine_model` replay when no note actually changed
+  // (e.g., on the post-Stage-6 return round). On Case B mismatch, diff the
+  // replayed `.06.combine` directly against `in` (Stage 7 input coordinates)
+  // rather than blind many-to-one `output_insn_to_input_insn` mapping.
+  if (step.ok && !guidance.preferred_output_dead_note_orders.empty()) {
+    const bool dead_notes_changed = ApplyPreferredOutputDeadNoteOrdersImpl(&step.cfg, guidance);
+    if (dead_notes_changed && opt_enabled && verify_combine_replay) {
+      for (combine_model::DispatchMode mode :
+           {combine_model::DispatchMode::kGranularPass,
+            combine_model::DispatchMode::kGccCombineInstructions}) {
+        const combine_model::CombinePassResult replayed =
+            combine_model::RunCombinePass(step.cfg, profile, mode);
+        const RtlCfgPassComparison cmp = replayed.post_cfg.CompareAgainst(in);
+        if (cmp.MatchesExactly()) {
+          continue;
+        }
+        step.ok = false;
+        step.conflict = {};
+        step.conflict.failing_stage = PipelineStage::kStage7Combine;
+        const std::optional<size_t> first_bad = FindFirstMismatchedCfgBlock(replayed.post_cfg, in);
+        if (first_bad.has_value() && *first_bad < in.rpo_blocks.size() &&
+            *first_bad < replayed.post_cfg.rpo_blocks.size()) {
+          const size_t b = *first_bad;
+          step.conflict.blamed_blocks.insert(b);
+          const RtlBasicBlock& rep_blk = replayed.post_cfg.rpo_blocks[b];
+          const RtlBasicBlock& in_blk = in.rpo_blocks[b];
+          if (rep_blk.instructions.size() == in_blk.instructions.size()) {
+            for (size_t k = 0; k < rep_blk.instructions.size(); ++k) {
+              std::vector<int> replayed_order;
+              if (ExtractPreferredDeadNoteOrderIfPermutationOnly(
+                      rep_blk.instructions[k], in_blk.instructions[k], &replayed_order)) {
+                step.conflict.preferred_block_dead_note_orders[b][k] = std::move(replayed_order);
+              }
+            }
+          }
+          step.conflict.reason =
+              absl::StrCat("Pass07 (kCombine) REG_DEAD guidance replay mismatch in block ", b, ": ",
+                           cmp.mismatch_detail);
+        } else {
+          step.conflict.is_global_conflict = true;
+          if (!in.rpo_blocks.empty()) {
+            step.conflict.blamed_blocks.insert(0);
+          }
+          step.conflict.reason = absl::StrCat(
+              "Pass07 (kCombine) REG_DEAD guidance replay mismatch: ", cmp.mismatch_detail);
+        }
+        break;
+      }
+    }
+  }
+
   Stage7MemoEntry slot;
   slot.opt_enabled = opt_enabled;
   slot.verify_combine_replay = verify_combine_replay;
@@ -2481,6 +2634,77 @@ StageStepOutput EvaluateStage7CombineCached(const RtlControlFlowGraph& in,
   slot.assignments = assignments;
   slot.suppress_choice_blocks = guidance.suppress_choice_blocks;
   slot.skip_order_guidance_blocks = guidance.skip_order_guidance_blocks;
+  slot.preferred_dead_notes = guidance.preferred_output_dead_note_orders;
+  slot.in_cfg = in;
+  slot.out_step = step;
+  cache.Insert(fp, std::move(slot));
+  return step;
+}
+
+uint64_t FingerprintStage8Input(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
+                                const StageAssignments& assignments, bool verify_flow_replay,
+                                const StageGuidance& guidance) {
+  const uint64_t flags_salt = static_cast<uint64_t>(verify_flow_replay);
+  uint64_t h = FingerprintRtlCfg(cfg, profile, flags_salt);
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  for (const auto& [cid, alt] : assignments) {
+    mix(cid);
+    mix(static_cast<uint64_t>(alt));
+  }
+  for (size_t sb : guidance.suppress_choice_blocks) {
+    mix(static_cast<uint64_t>(sb));
+  }
+  return h;
+}
+
+StageStepOutput EvaluateStage8FlowCached(const RtlControlFlowGraph& in,
+                                         const CompilationProfile& profile,
+                                         const StageAssignments& assignments,
+                                         bool verify_flow_replay, const StageGuidance& guidance) {
+  struct Stage8MemoEntry {
+    uint64_t fingerprint = 0;
+    bool verify_flow_replay = false;
+    CompilationProfile profile;
+    StageAssignments assignments;
+    absl::btree_set<size_t> suppress_choice_blocks;
+    RtlControlFlowGraph in_cfg;
+    StageStepOutput out_step;
+  };
+  thread_local BoundedFingerprintMemo<Stage8MemoEntry, kStageMemoCapacity> cache;
+  const uint64_t fp =
+      FingerprintStage8Input(in, profile, assignments, verify_flow_replay, guidance);
+  if (const Stage8MemoEntry* hit =
+          cache.Find(fp,
+                     [&](const Stage8MemoEntry& entry) {
+                       return entry.verify_flow_replay == verify_flow_replay &&
+                              StageProfileFlagsEqual(entry.profile, profile) &&
+                              entry.assignments == assignments &&
+                              entry.suppress_choice_blocks == guidance.suppress_choice_blocks &&
+                              RtlCfgsStructurallyEqual(entry.in_cfg, in);
+                     });
+      hit != nullptr) {
+    return hit->out_step;
+  }
+
+  StageStepOutput step = InvertPass08FlowAnalysisWithChoices(in, profile, assignments, guidance,
+                                                             /*require_both_dispatch_modes=*/true);
+  if (!step.ok && !verify_flow_replay && !in.rpo_blocks.empty()) {
+    step.cfg = flow_model::StripFlowNotesAndSideband(in);
+    step.cfg.pass = RtlPassKind::kCse2;
+    step.cfg.sideband.cse_jumps_altered = false;
+    RestoreImplicitUnreferencedBlockLabels(&step.cfg, /*include_unreachable_blocks=*/false);
+    step.ok = true;
+    step.conflict = {};
+  }
+
+  Stage8MemoEntry slot;
+  slot.verify_flow_replay = verify_flow_replay;
+  slot.profile = profile;
+  slot.assignments = assignments;
+  slot.suppress_choice_blocks = guidance.suppress_choice_blocks;
   slot.in_cfg = in;
   slot.out_step = step;
   cache.Insert(fp, std::move(slot));
@@ -3578,6 +3802,7 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
   const bool verify_sched2_replay = verify_sched_replay && options.verify_sched2_replay;
   const bool verify_alloc_replay = verify_sched_replay && options.verify_alloc_replay;
   const bool verify_combine_replay = verify_sched_replay && options.verify_combine_replay;
+  const bool verify_flow_replay = verify_sched_replay && options.verify_flow_replay;
   const int start_rank = StagePassRank(options.start_pass);
   const int target_rank = StagePassRank(target_pass);
 
@@ -3616,7 +3841,7 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
   });
 
   std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
-  stages.reserve(7);
+  stages.reserve(8);
 
   if (start_rank >= StagePassRank(RtlPassKind::kDbr) &&
       target_rank <= StagePassRank(RtlPassKind::kJump2)) {
@@ -3711,6 +3936,18 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
             const StageGuidance& guidance) -> StageStepOutput {
           return EvaluateStage7CombineCached(in, profile, assignments, opt_enabled,
                                              verify_combine_replay, guidance);
+        },
+        /*accepts_order_refinement=*/false));
+  }
+
+  if (start_rank >= StagePassRank(RtlPassKind::kFlow) &&
+      target_rank <= StagePassRank(RtlPassKind::kCse2)) {
+    stages.push_back(MakeGuidedPipelineStageAdapter(
+        PipelineStage::kStage8Flow,
+        [profile, verify_flow_replay](const RtlControlFlowGraph& in,
+                                      const StageAssignments& assignments,
+                                      const StageGuidance& guidance) -> StageStepOutput {
+          return EvaluateStage8FlowCached(in, profile, assignments, verify_flow_replay, guidance);
         },
         /*accepts_order_refinement=*/false));
   }

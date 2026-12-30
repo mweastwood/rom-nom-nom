@@ -4055,6 +4055,15 @@ void StripStage0Jump2NoopMoveConsumedDeathsImpl(
         return true;
       }
       Stage0StepRef& pst = *run_steps[step_idx].ref;
+      // Mirrors `jump.c:455` + `reorg.c:2908-2946`: in `.11.jump2`, terminal
+      // `(use (reg/i:M ret_reg))` always follows any return-register move; only
+      // post-`jump2` `reorg` places `(set (reg/i:M ret_reg) src)` into a
+      // trailing `(return)` delay slot after the `USE`. Never strip the `USE`'s
+      // `REG_DEAD` note.
+      if (pst.pn->pattern.op == RtlOp::kUse && pst.pn->pattern.children.size() == 1 &&
+          pst.pn->pattern.children[0].IsHardReg() && pst.pn->pattern.children[0].flags.integrated) {
+        return false;
+      }
       auto dead_it = std::find_if(pst.pn->reg_notes.begin(), pst.pn->reg_notes.end(),
                                   [&](const RtlRegNote& n) {
                                     if (n.kind != RtlMachineMode::kRegDead ||

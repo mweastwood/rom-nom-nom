@@ -894,6 +894,76 @@ TEST_F(Pass01DbrScheduleTest,
   }
 }
 
+TEST_F(Pass01DbrScheduleTest, StolenReturnUseDeadNoteSplitSubregPositiveAndZeroNoteNegative) {
+  const CompilationProfile mips2_o2{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"},
+  };
+
+  // 1. Positive (`reorg.c:2283-2306`, `Int64BitwiseOps` pattern): a split
+  //    `SUBREG` return delay slot carrying a single stolen `(REG_DEAD (const_int 0))`
+  //    restores `(REG_DEAD (reg/i:DI 2 v0))` onto the intervening bare `USE`
+  //    without duplicating notes onto the unpacked delay slot, and passes live
+  //    GCC `VerifyDbrStageRightInverse`.
+  {
+    RtlControlFlowGraph dbr_cfg;
+    dbr_cfg.pass = RtlPassKind::kDbr;
+    dbr_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (subreg:SI (reg/i:DI 2 v0) 0) "
+                      "(xor:SI (subreg:SI (reg/v:DI 4 a0) 0) (subreg:SI (reg:DI 2 v0) 0)))",
+                      "(use (reg/i:DI 2 v0))",
+                      "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+                      "(insn (set (subreg:SI (reg/i:DI 2 v0) 1) "
+                      "(xor:SI (subreg:SI (reg/v:DI 4 a0) 1) (subreg:SI (reg:DI 2 v0) 1))) "
+                      "(expr_list:REG_DEAD (const_int 0) (nil)))])",
+                  },
+                  {}),
+    };
+    dbr_cfg.sideband.basic_block_live_at_start = {{0, {2, 3, 4, 5, 29, 31}}};
+    dbr_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    const RtlControlFlowGraph pre = InvertPass01DbrSchedule(dbr_cfg, mips2_o2);
+    ASSERT_EQ(pre.rpo_blocks.size(), 1u);
+    ASSERT_EQ(pre.rpo_blocks[0].instructions.size(), 4u);
+    EXPECT_EQ(pre.rpo_blocks[0].instructions[1].find("REG_DEAD"), std::string::npos)
+        << pre.rpo_blocks[0].instructions[1];
+    EXPECT_EQ(pre.rpo_blocks[0].instructions[2],
+              "(use (reg/i:DI 2 v0)) (expr_list:REG_DEAD (reg/i:DI 2 v0) (nil))");
+
+    hooks_.ApplyCompilationProfile(mips2_o2);
+    const RightInverseResult res = verifier_.VerifyDbrStageRightInverse(dbr_cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail << "\nexpected:\n"
+                             << res.expected_summary << "\nactual:\n"
+                             << res.actual_summary;
+  }
+
+  // 2. Negative: a bare `(use (reg/i:SI 2 v0))` before a `(return)` `SEQUENCE`
+  //    whose delay slot carries zero `(const_int 0)` notes and only defines `$v0`
+  //    must NOT receive a spurious `(REG_DEAD (reg/i:SI 2 v0))` note.
+  {
+    RtlControlFlowGraph dbr_cfg;
+    dbr_cfg.pass = RtlPassKind::kDbr;
+    dbr_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(use (reg/i:SI 2 v0))",
+                      "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+                      "(insn (set (reg/i:SI 2 v0) (const_int 7)))])",
+                  },
+                  {}),
+    };
+    dbr_cfg.sideband.basic_block_live_at_start = {{0, {29, 31}}};
+    dbr_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    const RtlControlFlowGraph pre = InvertPass01DbrSchedule(dbr_cfg, mips2_o2);
+    ASSERT_EQ(pre.rpo_blocks.size(), 1u);
+    ASSERT_EQ(pre.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_EQ(pre.rpo_blocks[0].instructions[1], "(use (reg/i:SI 2 v0))");
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, Pass01DbrScheduleRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

@@ -1,10 +1,13 @@
 #include "lifter/pass01_dbr_schedule.h"
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
+#include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
+#include "core/rtl_expr.h"
 #include "lifter/invert_fill_eager_delay_slots.h"
 #include "lifter/invert_fill_simple_delay_slots.h"
 #include "lifter/invert_make_return_insns.h"
@@ -24,6 +27,115 @@ void RemapChoiceScopesForward(std::vector<ChoicePoint>* choices, const BlockProv
     if (!cp.scope.block_indices.empty()) {
       cp.scope.block_indices = MapBlocksForward(cp.scope.block_indices, prov);
     }
+  }
+}
+
+bool IsReturnJumpTopExpr(const RtlExpr& pat) {
+  if (pat.op == RtlOp::kReturn) return true;
+  if (pat.IsParallel() && !pat.children.empty() && pat.children[0].op == RtlOp::kReturn) {
+    return true;
+  }
+  if (pat.op == RtlOp::kSequence && !pat.children.empty() &&
+      pat.children[0].op == RtlOp::kJumpInsn && !pat.children[0].children.empty()) {
+    return IsReturnJumpTopExpr(pat.children[0].children[0]);
+  }
+  return false;
+}
+
+bool RegReferencedInSlotPattern(const RtlExpr& reg, const RtlExpr& expr) {
+  if (expr.op == RtlOp::kSet && expr.children.size() >= 2) {
+    const RtlExpr& dst = expr.children[0];
+    if (dst.op == RtlOp::kMem || dst.op == RtlOp::kSubreg || dst.op == RtlOp::kZeroExtract ||
+        dst.op == RtlOp::kSignExtract || dst.op == RtlOp::kStrictLowPart) {
+      if (RegReferencedInSlotPattern(reg, dst)) return true;
+    }
+    return RegReferencedInSlotPattern(reg, expr.children[1]);
+  }
+  if (expr.op == RtlOp::kClobber) return false;
+  if (expr.IsHardReg() && !expr.IsArgPointerReg()) {
+    return expr.RegNo() == reg.RegNo();
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (RegReferencedInSlotPattern(reg, ch)) return true;
+  }
+  return false;
+}
+
+// Mirrors `reorg.c:2283-2306` (`update_reg_dead_notes`): detects a bare
+// `(use (reg/i:M ret_reg))` immediately preceding a trailing `(return)`
+// `SEQUENCE` whose delay slot references `ret_reg` and carries a `(REG_DEAD
+// (const_int 0))` note. If `InvertFillEagerDelaySlots` deletes a
+// `reorg`-synthesized compensation delay slot (e.g. `DoWhileSum`), the stolen
+// `(REG_DEAD (reg/i:M ret_reg))` must be restored onto the `USE` in `.11.jump2`.
+std::optional<RtlExpr> DetectStolenReturnUseRegInDbr(const RtlControlFlowGraph& dbr_cfg) {
+  if (dbr_cfg.rpo_blocks.empty()) return std::nullopt;
+  const auto& last_insns = dbr_cfg.rpo_blocks.back().instructions;
+  if (last_insns.size() < 2) return std::nullopt;
+  auto seq_pn = ParsePatternAndNotes(last_insns.back());
+  if (!seq_pn.ok() || seq_pn->pattern.op != RtlOp::kSequence ||
+      !IsReturnJumpTopExpr(seq_pn->pattern) || seq_pn->pattern.children.size() < 2) {
+    return std::nullopt;
+  }
+  auto use_pn = ParsePatternAndNotes(last_insns[last_insns.size() - 2]);
+  if (!use_pn.ok() || use_pn->pattern.op != RtlOp::kUse || use_pn->pattern.children.size() != 1 ||
+      !use_pn->pattern.children[0].IsHardReg() || !use_pn->pattern.children[0].flags.integrated ||
+      !use_pn->reg_notes.empty()) {
+    return std::nullopt;
+  }
+  const RtlExpr& ret_reg = use_pn->pattern.children[0];
+  auto slot_pn = RtlPatternAndNotes::FromSequenceSubInsn(seq_pn->pattern.children[1]);
+  if (!slot_pn.ok()) return std::nullopt;
+  bool has_const_zero_dead = false;
+  for (const RtlRegNote& n : slot_pn->reg_notes) {
+    if (n.kind == RtlMachineMode::kRegDead && n.datum.op == RtlOp::kConstInt &&
+        n.datum.int_val == 0) {
+      has_const_zero_dead = true;
+      break;
+    }
+  }
+  if (!has_const_zero_dead) return std::nullopt;
+  return RegReferencedInSlotPattern(ret_reg, slot_pn->pattern) ? std::optional<RtlExpr>(ret_reg)
+                                                               : std::nullopt;
+}
+
+void RestoreStolenReturnUseDeadNote(RtlControlFlowGraph* cfg, const RtlExpr& ret_reg) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty()) return;
+  for (RtlBasicBlock& blk : cfg->rpo_blocks) {
+    bool changed = false;
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (!pn.ok() || pn->pattern.op != RtlOp::kUse || pn->pattern.children.size() != 1 ||
+          !(pn->pattern.children[0] == ret_reg) || !pn->reg_notes.empty()) {
+        continue;
+      }
+      // Only restore if no later non-note instruction in the same block references `ret_reg`.
+      bool later_uses_ret = false;
+      for (size_t j = i + 1; j < blk.instructions.size(); ++j) {
+        auto jpn = ParsePatternAndNotes(blk.instructions[j]);
+        if (!jpn.ok() || jpn->pattern.op == RtlOp::kNote || IsReturnJumpTopExpr(jpn->pattern)) {
+          continue;
+        }
+        jpn->pattern.Visit([&](const RtlExpr& n) {
+          if (n.IsHardReg() && !n.IsArgPointerReg() && n.RegNo() == ret_reg.RegNo()) {
+            later_uses_ret = true;
+          }
+        });
+      }
+      if (later_uses_ret) continue;
+      pn->reg_notes.push_back(RtlRegNote{
+          .kind = RtlMachineMode::kRegDead,
+          .list_op = RtlOp::kExprList,
+          .datum = ret_reg,
+      });
+      blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
+          pn->pattern, pn->reg_notes, pn->bracketed_notes, /*call_fusage=*/{});
+      if (blk.rtl_insns.size() == blk.instructions.size()) {
+        blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) blk.SyncRtlInsnsFromInstructions();
   }
 }
 
@@ -47,6 +159,16 @@ StageStepOutput MakeStage1Failure(const char* reason) {
 StageStepOutput InvertPass01DbrScheduleWithChoices(const RtlControlFlowGraph& dbr_cfg_x,
                                                    const CompilationProfile& profile,
                                                    const StageAssignments& assignments) {
+  const bool opt_enabled = ParsedCompilerFlags::Parse([&]() {
+                             std::vector<std::string> eff;
+                             eff.reserve(profile.c_flags.size() + 1);
+                             eff.push_back("-O" + std::to_string(profile.optimize_level));
+                             eff.insert(eff.end(), profile.c_flags.begin(), profile.c_flags.end());
+                             return eff;
+                           }())
+                               .RunsOptimizerPasses();
+  const std::optional<RtlExpr> stolen_ret_use =
+      opt_enabled ? DetectStolenReturnUseRegInDbr(dbr_cfg_x) : std::nullopt;
   BlockProvenance prov;
   RtlControlFlowGraph cfg = InvertMakeReturnInsns(dbr_cfg_x, profile, &prov);
   if (cfg.rpo_blocks.empty()) {
@@ -122,6 +244,9 @@ StageStepOutput InvertPass01DbrScheduleWithChoices(const RtlControlFlowGraph& db
     if (cfg.CompareAgainst(prev).MatchesExactly()) {
       break;
     }
+  }
+  if (stolen_ret_use.has_value()) {
+    RestoreStolenReturnUseDeadNote(&cfg, *stolen_ret_use);
   }
   StageStepOutput step;
   step.ok = true;

@@ -4175,10 +4175,14 @@ bool UnexpandPostReloadTrailingReturnInsn(RtlControlFlowGraph* cfg,
                                                                   : RtlMachineMode::kSi)
                       : ((saw_integrated.TestBit(33) || saw_f0_df) ? RtlMachineMode::kDf
                                                                    : RtlMachineMode::kSf);
-      RtlInsn ret_use_insn;
-      ret_use_insn.SetFromExpr(
-          RtlExpr::MakeUse(RtlExpr::MakeReg(ret_mode, ret_regno, RtlFlags{.integrated = true})));
-      cfg->rpo_blocks.back().AddInsn(std::move(ret_use_insn));
+      const RtlExpr ret_reg = RtlExpr::MakeReg(ret_mode, ret_regno, RtlFlags{.integrated = true});
+      const std::vector<RtlRegNote> ret_use_notes = {RtlRegNote{
+          .kind = RtlMachineMode::kRegDead,
+          .list_op = RtlOp::kExprList,
+          .datum = ret_reg,
+      }};
+      cfg->rpo_blocks.back().AddPatternOnly(FormatGccPrintRtlPatternAndNotes(
+          RtlExpr::MakeUse(ret_reg), ret_use_notes, /*bracketed_notes=*/{}, /*call_fusage=*/{}));
     }
   }
 

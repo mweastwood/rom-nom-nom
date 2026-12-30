@@ -870,6 +870,53 @@ void SortCandidatesInSched1ReadOrder(const RtlExpr& ipat,
                    });
 }
 
+// Mirrors `rtlanal.c:332-386` (`reg_referenced_p`) for `reorg.c:2298`
+// (`update_reg_dead_notes`): true iff `body` reads any hard register
+// overlapping `reg_x` (including partial `SUBREG` / `MEM` address in
+// `SET_DEST`).
+bool RegReferencedInBodyForConstZero(const RtlExpr& reg_x, const RtlExpr& body, bool gp64,
+                                     bool fp64) {
+  if (!reg_x.IsHardReg() || reg_x.IsArgPointerReg()) return false;
+  const HardRegBitSet x_mask = MakeSpanBitSet(reg_x.RegNo(), reg_x.mode, gp64, fp64);
+  if (x_mask.lo == 0 && x_mask.hi == 0) return false;
+  auto overlaps_expr = [&](const RtlExpr& e) -> bool {
+    bool hit = false;
+    e.Visit([&](const RtlExpr& node) {
+      if (!hit && node.IsHardReg() && !node.IsArgPointerReg()) {
+        if (MakeSpanBitSet(node.RegNo(), node.mode, gp64, fp64).Intersects(x_mask)) {
+          hit = true;
+        }
+      }
+    });
+    return hit;
+  };
+  switch (body.op) {
+    case RtlOp::kSet: {
+      if (body.children.size() < 2) return false;
+      if (overlaps_expr(body.SetSrc())) return true;
+      const RtlExpr& dst = body.SetDest();
+      if (dst.op == RtlOp::kCc0 || dst.op == RtlOp::kPc || dst.IsReg()) return false;
+      if (dst.IsSubreg() && !dst.children.empty() && dst.children[0].IsHardReg()) {
+        const int inner_r = dst.children[0].RegNo();
+        if (HardRegModeSpan(inner_r, dst.mode, gp64, fp64) ==
+            HardRegModeSpan(inner_r, dst.children[0].mode, gp64, fp64)) {
+          return false;
+        }
+      }
+      return overlaps_expr(dst);
+    }
+    case RtlOp::kParallel:
+      for (const RtlExpr& ch : body.children) {
+        if (RegReferencedInBodyForConstZero(reg_x, ch, gp64, fp64)) return true;
+      }
+      return false;
+    case RtlOp::kClobber:
+      return false;
+    default:
+      return overlaps_expr(body);
+  }
+}
+
 // Resolves `(REG_DEAD (const_int 0))` notes on instruction `i` in block `b`
 // (`reorg.c:918-920`) and restores notes shifted by `reorg.c:2282-2306`
 // (`update_reg_dead_notes`) onto intervening shared readers `j > i`.
@@ -978,6 +1025,57 @@ void ResolveSingleInsnConstZeroDeadNotes(
   if (deferred_store_md_dead.has_value()) {
     candidates.push_back(*std::move(deferred_store_md_dead));
   }
+
+  // Invert `reorg.c:2283-2306` (`update_reg_dead_notes`) on function-return
+  // `(use (reg/i:M ret_reg))` before attributing self notes: at `-O1+`, a
+  // terminal `(use (reg/i:M ret_reg))` ALWAYS carries `(REG_DEAD (reg/i:M ret_reg))`
+  // in `.11.jump2` (`flow.c:2505-2534`), whereas `reorg` `split_insns` drops
+  // dead notes from split pieces, so a stolen `(const_int 0)` on an unpacked
+  // delay-slot insn referencing `ret_reg` belongs to that bare `USE` first.
+  size_t restored_to_return_use = 0;
+  if (num_const_zero > 0) {
+    size_t remaining_budget = num_const_zero;
+    for (size_t j = i + 1; remaining_budget > 0 && j < block_sums->size(); ++j) {
+      InsnSummary& jsum = (*block_sums)[j];
+      if (!jsum.valid) continue;
+      if (jsum.is_sequence) {
+        if (jsum.is_call_seq) break;
+        if (!jsum.top_pn.pattern.children.empty()) {
+          const RtlExpr& head_wrap = jsum.top_pn.pattern.children[0];
+          if (head_wrap.op == RtlOp::kJumpInsn) break;
+          auto head_pn = RtlPatternAndNotes::FromSequenceSubInsn(head_wrap);
+          if (head_pn.ok() && IsControlTransferPattern(head_pn->pattern)) break;
+        }
+        continue;
+      }
+      if (jsum.top_pn.pattern.op == RtlOp::kUse && jsum.top_pn.pattern.children.size() == 1 &&
+          jsum.top_pn.pattern.children[0].IsHardReg() &&
+          jsum.top_pn.pattern.children[0].flags.integrated) {
+        const RtlExpr& ret_reg = jsum.top_pn.pattern.children[0];
+        if (!HasRegNote(jsum.top_pn.reg_notes, RtlMachineMode::kRegDead, ret_reg.RegNo()) &&
+            RegReferencedInBodyForConstZero(ret_reg, isum.top_pn.pattern, df.gp64, df.fp64)) {
+          jsum.top_pn.reg_notes.push_back(RtlRegNote{
+              .kind = RtlMachineMode::kRegDead,
+              .list_op = RtlOp::kExprList,
+              .datum = ret_reg,
+          });
+          blk->instructions[j] = FormatInsnWithoutCallFusage(jsum.top_pn);
+          if (blk->rtl_insns.size() == blk->instructions.size()) {
+            blk->rtl_insns[j].canonical_pattern = blk->instructions[j];
+          } else {
+            *block_changed = true;
+          }
+          resolved_locs->insert((static_cast<uint64_t>(b) << 32) | static_cast<uint64_t>(j));
+          ++restored_to_return_use;
+          --remaining_budget;
+        }
+      }
+      if (jsum.single.is_call || IsControlTransferPattern(jsum.top_pn.pattern)) {
+        break;
+      }
+    }
+  }
+
   collect_tier(esum.uses.And(esum.defs).AndNot(fixed_mask));
   collect_tier(raw_pure_dying.AndNot(already_dead_earlier).And(jump2_consumed_pure));
 
@@ -986,7 +1084,10 @@ void ResolveSingleInsnConstZeroDeadNotes(
   // intervening instruction `j > i` between `trial` and `delayed_insn`.
   // Never cross past a `CALL_INSN` or control-transfer instruction into
   // subsequent instructions beyond `delayed_insn`.
-  size_t excess = (num_const_zero > candidates.size()) ? (num_const_zero - candidates.size()) : 0;
+  const size_t effective_self_const_zero = num_const_zero - restored_to_return_use;
+  size_t excess = (effective_self_const_zero > candidates.size())
+                      ? (effective_self_const_zero - candidates.size())
+                      : 0;
   for (size_t j = i + 1; excess > 0 && j + 1 < block_sums->size(); ++j) {
     InsnSummary& jsum = (*block_sums)[j];
     if (!jsum.valid) {
@@ -1043,12 +1144,13 @@ void ResolveSingleInsnConstZeroDeadNotes(
     collect_tier(esum.uses.AndNot(fixed_mask));
   }
 
-  const size_t sort_count = std::min(num_const_zero, candidates.size());
+  const size_t sort_count = std::min(effective_self_const_zero, candidates.size());
   if (sort_count >= 2 && flags.RunsSched1()) {
     SortCandidatesInSched1ReadOrder(isum.top_pn.pattern, cand_proxy_regs, sort_count, &candidates);
   }
 
   size_t cand_idx = 0;
+  size_t emitted_self_notes = 0;
   std::vector<RtlRegNote> updated_notes;
   updated_notes.reserve(isum.top_pn.reg_notes.size());
   auto already_has_dead_reg = [&](int regno) {
@@ -1063,9 +1165,10 @@ void ResolveSingleInsnConstZeroDeadNotes(
              already_has_dead_reg(candidates[cand_idx].RegNo())) {
         ++cand_idx;
       }
-      if (cand_idx < candidates.size()) {
+      if (emitted_self_notes < effective_self_const_zero && cand_idx < candidates.size()) {
         note.datum = candidates[cand_idx++];
         updated_notes.push_back(std::move(note));
+        ++emitted_self_notes;
       }
     } else {
       updated_notes.push_back(std::move(note));

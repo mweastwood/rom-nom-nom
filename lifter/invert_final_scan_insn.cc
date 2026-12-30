@@ -10332,6 +10332,10 @@ bool RunStage0PostParseCanonicalizations(RtlControlFlowGraph* cfg,
   } else {
     sched_model::ReconstructStage0ReloadSubregSpillMemUses(cfg, profile);
     StripJump2NoopMoveConsumedDeaths(cfg, profile);
+    // At `-O1` (`!RunsSched1()`), `flow.c:1907-2676` produced every `REG_DEAD`/
+    // `REG_UNUSED` note; canonicalize to `flow.c` operand order.
+    CanonicalizeCfgLivenessNoteOrder(cfg, profile, /*sched_note_order=*/false,
+                                     /*reload_completed=*/true);
   }
   if (profile.optimize_level > 0) {
     bool gp64 = false;

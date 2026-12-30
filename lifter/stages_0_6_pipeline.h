@@ -15,18 +15,19 @@ namespace rom_nom_nom::lifter {
 
 struct Stages0To6PipelineOptions {
   // When true (default), Stage 3 (`kSched2`), Stage 4 (`global_alloc`),
-  // Stage 5 (`local_alloc`), Stage 6 (`kSched1`), and Stage 7 (`combine`)
-  // verify forward replay and emit block-scoped `ConflictWitness`es on mismatch
-  // to drive `PipelineSolver` backtracking.
+  // Stage 5 (`local_alloc`), Stage 6 (`kSched1`), Stage 7 (`combine`), and
+  // Stage 8 (`flow`) verify forward replay and emit block-scoped
+  // `ConflictWitness`es on mismatch to drive `PipelineSolver` backtracking.
   bool verify_sched_replay = true;
 
   // Fine-grained gates (default true; also gated by `verify_sched_replay`)
-  // allowing targeted Stages 3..7 callers to disable Stage 3 `kSched2` replay,
-  // Stage 4/5 register-allocator replay, or Stage 7 `combine` replay while
-  // keeping other stage replay verification active.
+  // allowing targeted Stages 3..8 callers to disable Stage 3 `kSched2` replay,
+  // Stage 4/5 register-allocator replay, Stage 7 `combine` replay, or Stage 8
+  // `flow` replay while keeping other stage replay verification active.
   bool verify_sched2_replay = true;
   bool verify_alloc_replay = true;
   bool verify_combine_replay = true;
+  bool verify_flow_replay = true;
 
   // Input pass kind for `SolveFromCfg` (defaults to `kDbr`, starting at Stage 1).
   // Setting `start_pass = RtlPassKind::kSched2` constructs a Stages 3..N solver
@@ -38,8 +39,8 @@ struct Stages0To6PipelineOptions {
 // passes (`pass00_final_and_gas` -> `pass01_dbr_schedule` ->
 // `pass02_jump2_cross_jump` -> `pass03_sched2_post_reload` ->
 // `pass04_greg_reload` -> `pass05_lreg_local_alloc` ->
-// `pass06_sched1_pre_alloc` -> `pass07_combine`) up to `target_pass`, using
-// GCC 2.7.2 active-stage gating derived from `profile`.
+// `pass06_sched1_pre_alloc` -> `pass07_combine` -> `pass08_flow_analysis`) up
+// to `target_pass`, using GCC 2.7.2 active-stage gating derived from `profile`.
 PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
                                             RtlPassKind target_pass = RtlPassKind::kCombine,
                                             Stages0To6PipelineOptions options = {});

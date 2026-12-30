@@ -20,10 +20,12 @@
 #include "gcc_harness/shared_corpus_trace_loader.h"
 #include "gcc_harness/subfunction_inverse_provider.h"
 #include "gtest/gtest.h"
+#include "lifter/cumulative_lift_chain.h"
 #include "lifter/invert_find_basic_blocks.h"
 #include "lifter/invert_propagate_block.h"
 #include "lifter/mips_reg_alloc_common.h"
 #include "lifter/pipeline_search.h"
+#include "lifter/stage0_test_utils.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -434,10 +436,153 @@ TEST_F(Pass08FlowAnalysisTest, SimultaneousStage8aAndStage8bChoicesDisjointIdsAn
   }
 }
 
+TEST_F(Pass08FlowAnalysisTest, LabelDeficitLoopDepthPromotionAndOutOfImageRegDeadConflictWitness) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1) Genuine GCC `flow.c:1396-1454` loop-note interaction on a label-deficit
+  //    `.05.flow` CFG where canonical `S0 = {1}` passes `VerifyFindBasicBlocksReplay`
+  //    (`validate_propagate_loop_depth == false`) yet breaks `VerifyFlowReplay`
+  //    (`NOTE_INSN_LOOP_BEG` inside B1 + trailing `NOTE_INSN_LOOP_END` in B2 would
+  //    drop `loop_depth` to `0` -> `flow.c:1454` `abort()`!), while `S1 = {2}` and
+  //    `S2 = {0}` BOTH pass live GCC `RunFlowAnalysis`!
+  //    `InvertPass08FlowAnalysisWithChoices` must promote `S1 = {2}` to `alt == 0`
+  //    (even under `suppress_choice_blocks`) and expose `S2 = {0}` as `alt == 1`.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kCse2;
+    pre.sideband.max_regno = 76;
+    pre.rpo_blocks.resize(4);
+    for (size_t b = 0; b < 4; ++b) {
+      pre.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    pre.rpo_blocks[0].successors = {3, 1};
+
+    pre.rpo_blocks[1].AddPatternOnly("(note NOTE_INSN_LOOP_BEG)");
+    pre.rpo_blocks[1].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 5 a1) (const_int 0)) (label_ref L1) (pc)))");
+    pre.rpo_blocks[1].successors = {3, 2};
+
+    pre.rpo_blocks[2].has_label = true;  // Unreferenced `L0` (`S1`).
+    pre.rpo_blocks[2].AddPatternOnly("(note NOTE_INSN_LOOP_END)");
+    pre.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+    pre.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    pre.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    pre.rpo_blocks[2].has_trailing_barrier = true;
+
+    pre.rpo_blocks[3].has_label = true;  // Targeted `L1`.
+    pre.rpo_blocks[3].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 2))");
+    pre.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    pre.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    pre.rpo_blocks[3].has_trailing_barrier = true;
+
+    const RtlControlFlowGraph flow_post = RunLiveStage8Forward(pre, o2);
+    ASSERT_EQ(flow_post.rpo_blocks.size(), 4u);
+    ASSERT_FALSE(flow_post.rpo_blocks[0].has_label);
+    ASSERT_FALSE(flow_post.rpo_blocks[1].has_label);
+    ASSERT_FALSE(flow_post.rpo_blocks[2].has_label);
+
+    // 1-arg `VerifyFlowStageRightInverse` (using Stage 8a ranked-subset fallback)
+    // must also succeed on this CFG!
+    verify_ctx->BeginFunction("p08_loop_deficit_1arg");
+    verify_hooks->ApplyCompilationProfile(o2);
+    const RightInverseResult res_1arg = verifier->VerifyFlowStageRightInverse(flow_post);
+    EXPECT_TRUE(res_1arg.matches) << res_1arg.diff_detail;
+
+    // `InvertPass08FlowAnalysisWithChoices`: emits a `0x8B` `ChoicePoint` with
+    // all 3 flow-valid unreferenced label placements (`{1}`, `{2}`, `{0}`), and
+    // every alternative passes live GCC `VerifyFlowStageRightInverse`.
+    const StageStepOutput step0 = InvertPass08FlowAnalysisWithChoices(
+        flow_post, o2, {}, {}, /*require_both_dispatch_modes=*/true);
+    ASSERT_TRUE(step0.ok) << step0.conflict.reason;
+    EXPECT_TRUE(step0.cfg.rpo_blocks[1].has_label);
+    EXPECT_FALSE(step0.cfg.rpo_blocks[2].has_label);
+    EXPECT_FALSE(step0.cfg.rpo_blocks[0].has_label);
+    ASSERT_EQ(step0.choice_points.size(), 1u);
+    EXPECT_EQ(step0.choice_points[0].choice_id >> 56, uint64_t{0x8B});
+    EXPECT_EQ(step0.choice_points[0].num_alternatives, 3u);
+
+    verify_ctx->BeginFunction("p08_loop_deficit_alt0");
+    verify_hooks->ApplyCompilationProfile(o2);
+    EXPECT_TRUE(verifier->VerifyFlowStageRightInverse(flow_post, step0.cfg).matches);
+
+    for (size_t alt : {size_t{1}, size_t{2}}) {
+      StageAssignments asgn;
+      asgn[step0.choice_points[0].choice_id] = alt;
+      const StageStepOutput step_alt = InvertPass08FlowAnalysisWithChoices(
+          flow_post, o2, asgn, {}, /*require_both_dispatch_modes=*/true);
+      ASSERT_TRUE(step_alt.ok) << "alt=" << alt << ": " << step_alt.conflict.reason;
+      EXPECT_EQ(step_alt.cfg.rpo_blocks[2].has_label, alt == 1);
+      EXPECT_EQ(step_alt.cfg.rpo_blocks[0].has_label, alt == 2);
+      verify_ctx->BeginFunction("p08_loop_deficit_alt");
+      verify_hooks->ApplyCompilationProfile(o2);
+      EXPECT_TRUE(verifier->VerifyFlowStageRightInverse(flow_post, step_alt.cfg).matches);
+    }
+
+    // Under `suppress_choice_blocks`, `0x8B` choice emission is suppressed while
+    // `alt == 0` still succeeds against live GCC `VerifyFlowStageRightInverse`.
+    StageGuidance suppressed;
+    suppressed.suppress_choice_blocks.insert(1);
+    const StageStepOutput step_sup = InvertPass08FlowAnalysisWithChoices(
+        flow_post, o2, {}, suppressed, /*require_both_dispatch_modes=*/true);
+    ASSERT_TRUE(step_sup.ok) << step_sup.conflict.reason;
+    EXPECT_TRUE(step_sup.choice_points.empty());
+    verify_ctx->BeginFunction("p08_loop_deficit_sup");
+    verify_hooks->ApplyCompilationProfile(o2);
+    EXPECT_TRUE(verifier->VerifyFlowStageRightInverse(flow_post, step_sup.cfg).matches);
+  }
+
+  // 2) Out-of-image reversed `REG_DEAD` note on a label-deficit `.05.flow` CFG
+  //    must emit an exact 1-block `ConflictWitness` blaming B2 (with exact
+  //    `preferred_block_dead_note_orders`) rather than a spurious B0 label error.
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kCse2;
+    pre.sideband.max_regno = 76;
+    pre.rpo_blocks.resize(3);
+    for (size_t b = 0; b < 3; ++b) {
+      pre.rpo_blocks[b].id = static_cast<uint32_t>(b);
+    }
+    pre.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    pre.rpo_blocks[0].successors = {2, 1};
+
+    pre.rpo_blocks[1].has_label = true;  // Unreferenced `L0`.
+    pre.rpo_blocks[1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+    pre.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    pre.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    pre.rpo_blocks[1].has_trailing_barrier = true;
+
+    pre.rpo_blocks[2].has_label = true;  // Targeted `L1`.
+    pre.rpo_blocks[2].AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    pre.rpo_blocks[2].AddPatternOnly("(set (reg:SI 73) (reg:SI 5 a1))");
+    pre.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73)))");
+    pre.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    pre.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    pre.rpo_blocks[2].has_trailing_barrier = true;
+
+    RtlControlFlowGraph bad_flow = RunLiveStage8Forward(pre, o2);
+    ASSERT_EQ(bad_flow.rpo_blocks.size(), 3u);
+    bad_flow.rpo_blocks[2].instructions[2] =
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 72) (nil)))";
+    bad_flow.rpo_blocks[2].SyncRtlInsnsFromInstructions();
+
+    const StageStepOutput step = InvertPass08FlowAnalysisWithChoices(bad_flow, o2, {});
+    EXPECT_FALSE(step.ok);
+    EXPECT_EQ(step.conflict.failing_stage, PipelineStage::kStage8Flow);
+    EXPECT_EQ(step.conflict.blamed_blocks, (absl::btree_set<size_t>{2}));
+    ASSERT_TRUE(step.conflict.preferred_block_dead_note_orders.contains(2));
+    EXPECT_EQ(step.conflict.preferred_block_dead_note_orders.at(2).at(2),
+              (std::vector<int>{72, 73}));
+  }
+}
+
 class Pass08FlowAnalysisRoundTripTest : public Pass08FlowAnalysisTest,
                                         public ::testing::WithParamInterface<RoundTripTestCase> {};
 
-TEST_P(Pass08FlowAnalysisRoundTripTest, StandaloneStage08AcrossSharedCorpus) {
+TEST_P(Pass08FlowAnalysisRoundTripTest, Stage08AndCumulativeSuffixAcrossSharedCorpus) {
   const RoundTripTestCase& tc = GetParam();
   const absl::StatusOr<const FunctionCompilationTrace*> trace_or =
       gcc_harness::GetCachedSharedCorpusTrace(tc.test_name);
@@ -446,6 +591,8 @@ TEST_P(Pass08FlowAnalysisRoundTripTest, StandaloneStage08AcrossSharedCorpus) {
   ASSERT_FALSE(trace.stage0_input.machine_words.empty()) << tc.test_name;
   ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kFlow)) << tc.test_name;
 
+  // 1. Standalone Stage 8 right-inverse (`InvertPass08FlowAnalysis`, `kFindBasicBlocks`,
+  //    `kPropagateBlock`, and 1-arg / 2-arg `VerifyFlowStageRightInverse`).
   const RtlControlFlowGraph& flow_snap = trace.pass_snapshots.at(RtlPassKind::kFlow);
   const CompilationProfile& trace_prof = trace.stage0_input.profile;
   const RtlControlFlowGraph stitched_cse2 = InvertPass08FlowAnalysis(flow_snap, trace_prof);
@@ -509,6 +656,47 @@ TEST_P(Pass08FlowAnalysisRoundTripTest, StandaloneStage08AcrossSharedCorpus) {
         verifier->VerifyFlowStageRightInverse(full_flow_post, full_cse2);
     EXPECT_TRUE(full_2arg.matches) << "Full Stage 8 (2-arg) mismatch for " << tc.test_name << ":\n"
                                    << full_2arg.diff_detail;
+  }
+
+  // 2. Fresh Stage 0 -> 8 chain lifted once via `PipelineSolver` (with dual-mode Stage 8
+  //    contract) and verified at BOTH Stage 8 (`VerifyFlowStageRightInverse(p7, p8)`)
+  //    and cumulative Stages 8..0 (`VerifySuffixRightInverse(RtlPassKind::kCse2, ...)`).
+  const CumulativeLiftChain chain = LiftCumulativeChain(trace.stage0_input, RtlPassKind::kCse2);
+  ASSERT_TRUE(chain.Ok()) << "LiftCumulativeChain(kCse2) failed at " << chain.failure_stage
+                          << " for " << tc.test_name;
+  const RtlControlFlowGraph& p7 = chain.stages.at(RtlPassKind::kFlow);
+  const RtlControlFlowGraph& p8 = chain.stages.at(RtlPassKind::kCse2);
+  EXPECT_EQ(p8.pass, RtlPassKind::kCse2);
+
+  verify_ctx->BeginFunction("p08_fresh_stage8");
+  verify_hooks->ApplyCompilationProfile(chain.effective_profile);
+  const RightInverseResult fresh_stage_res = verifier->VerifyFlowStageRightInverse(p7, p8);
+  EXPECT_TRUE(fresh_stage_res.matches)
+      << "Fresh Stage 8 right-inverse mismatch for " << tc.test_name << ":\n"
+      << fresh_stage_res.diff_detail << "\nfresh_flow(p7):\n"
+      << p7.FormatSummary() << "\nactual:\n"
+      << fresh_stage_res.actual_summary << "\nfresh_cse2(p8):\n"
+      << p8.FormatSummary();
+
+  // 3. Cumulative fresh-GccContext `VerifySuffixRightInverse(RtlPassKind::kCse2, ...)` on
+  //    BOTH relocatable `.o` AND distinct linked-ROM inputs.
+  const RightInverseResult suffix_res =
+      verifier->VerifySuffixRightInverse(RtlPassKind::kCse2, trace.stage0_input, p8);
+  EXPECT_TRUE(suffix_res.matches) << "Stage 0..8 relocatable suffix mismatch for " << tc.test_name
+                                  << ":\n"
+                                  << suffix_res.diff_detail;
+
+  const Stage0FunctionInput linked_stage0 = BakeLinkedRomStage0Input(trace.stage0_input);
+  if (HasDistinctLinkedRomRepresentation(trace.stage0_input, linked_stage0)) {
+    const CumulativeLiftChain linked_chain = LiftCumulativeChain(linked_stage0, RtlPassKind::kCse2);
+    ASSERT_TRUE(linked_chain.Ok()) << "Linked LiftCumulativeChain(kCse2) failed at "
+                                   << linked_chain.failure_stage << " for " << tc.test_name;
+    const RtlControlFlowGraph& lp8 = linked_chain.stages.at(RtlPassKind::kCse2);
+    const RightInverseResult linked_suffix_res =
+        verifier->VerifySuffixRightInverse(RtlPassKind::kCse2, linked_stage0, lp8);
+    EXPECT_TRUE(linked_suffix_res.matches)
+        << "Stage 0..8 linked-ROM suffix mismatch for " << tc.test_name << ":\n"
+        << linked_suffix_res.diff_detail;
   }
 }
 

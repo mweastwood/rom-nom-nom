@@ -5263,5 +5263,111 @@ TEST(ReconstructHardRegLivenessTest, FprInputReloadTransfersSiModeDeadNoteForUni
   }
 }
 
+TEST(ReconstructHardRegLivenessTest, TerminalReturnUseDeadNoteAndReorgDelaySlotStealAndO0Negative) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  const CompilationProfile o0_prof{.optimize_level = 0,
+                                   .c_flags = {"-O0", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  // 1. Positive (`-O2`, `flow.c:2505-2534`): terminal `(use (reg/i:SI 2 v0))`
+  //    receives `(expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))` when followed by a
+  //    bare `(return)`, and re-running after `StripRegDeadAndUnusedNotesOnCfg`
+  //    restores it idempotently.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {MakeBlock(0, false,
+                                {
+                                    "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))",
+                                    "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                },
+                                {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1],
+              "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+
+    // Re-running after stripping `REG_DEAD` off `USE` restores it idempotently.
+    cfg.rpo_blocks[0].instructions[1] = "(use (reg/i:SI 2 v0))";
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1],
+              "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+  }
+
+  // 2. Positive (`reorg.c:2283-2306`, `update_reg_dead_notes`): when the
+  //    trailing `(return)` `SEQUENCE` delay slot references `ret_reg`, `reorg`
+  //    stole `(REG_DEAD (reg/i:SI 2 v0))` onto the delay slot as `(const_int 0)`,
+  //    leaving `USE` bare and adding `+1` `(REG_DEAD (const_int 0))` on the slot.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+                      "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+                      "(insn (set (reg/i:SI 2 v0) (minus:SI (reg:SI 2 v0) (reg:SI 5 a1))))])",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1], "(use (reg/i:SI 2 v0))");
+    const std::string& seq = cfg.rpo_blocks[0].instructions[2];
+    EXPECT_NE(seq.find("REG_DEAD (const_int 0)"), std::string::npos) << seq;
+
+    // Idempotent across stripping `SEQUENCE` notes + reconstructing.
+    const std::string seq_before = seq;
+    cfg.rpo_blocks[0].instructions[2] =
+        "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg/i:SI 2 v0) (minus:SI (reg:SI 2 v0) (reg:SI 5 a1))))])";
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1], "(use (reg/i:SI 2 v0))");
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[2], seq_before);
+  }
+
+  // 3. Negative (`rtlanal.c:332-386`): plain-def `(set (reg/i:SI 2 v0) (const_int 7))`
+  //    in `(return)`'s delay slot does NOT reference `$v0`, so `USE` keeps its
+  //    `REG_DEAD` note and the delay slot gets zero `(const_int 0)` notes.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+                      "(insn (set (reg:SI 2 v0) (const_int 7)))])",
+                  },
+                  {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 2u);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[0],
+              "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1].find("REG_DEAD (const_int 0)"), std::string::npos)
+        << cfg.rpo_blocks[0].instructions[1];
+  }
+
+  // 4. Negative (`-O0`, `toplev.c:2969-2977`): `stupid_life_analysis` never
+  //    emits `REG_DEAD` on terminal `(use (reg/i:SI 2 v0))`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks = {MakeBlock(0, false,
+                                {
+                                    "(set (reg:SI 2 v0) (reg:SI 4 a0))",
+                                    "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                                },
+                                {})};
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o0_prof);
+    ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1], "(use (reg/i:SI 2 v0))");
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter
