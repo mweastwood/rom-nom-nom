@@ -4104,5 +4104,100 @@ TEST(MipsIdiomUtilsTest, DiShift2ClobberSkipsExtendsidi2PartnerAcrossInPlaceSiRm
   }
 }
 
+TEST(MipsIdiomUtilsTest, ZeroExtendSidi2SiOverlapAndO1AndNonIntegratedDiRmwKill) {
+  // Mirrors `optabs.c:2429-2526` + `local-alloc.c:1317-1352`:
+  // 1. Overlapping `SImode` `zero_extendsidi2` (`move v1, v0; move v0, $0`)
+  //    wraps into `(clobber (reg:DI 2 v0)) (REG_LIBCALL)` + `(subreg:SI (reg:DI 2 v0) 1/0)`
+  //    when `v0` is live past the block (positive) and does NOT attach
+  //    `REG_NO_CONFLICT` when `v0` is killed in-block by a non-integrated
+  //    `DImode` RMW before exit (negative).
+  // 2. Under `-O1` (`runs_sched2 = false`), a non-overlapping `zero_extendsidi2`
+  //    (`move t1, a0; move t0, $0`) with `matched_hi_idx > lo_idx` wraps into
+  //    `(subreg:SI (reg:DI 8 t0) 1/0)` (positive), whereas inverted hi-before-lo
+  //    order at `-O1` does not wrap (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  auto run_overlap_zext = [&](bool kill_with_non_integrated_di_rmw) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        "(set (reg:SI 9 t1) (reg:SI 8 t0))",
+        "(set (reg:SI 8 t0) (const_int 0))",
+    };
+    if (kill_with_non_integrated_di_rmw) {
+      cfg.rpo_blocks[0].instructions.push_back(
+          "(set (reg:DI 8 t0) (xor:DI (reg:DI 8 t0) (reg:DI 6 a2)))");
+      cfg.rpo_blocks[0].instructions.push_back("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+    } else {
+      cfg.rpo_blocks[0].instructions.push_back("(set (mem:DI (reg:SI 5 a1)) (reg:DI 8 t0))");
+      cfg.rpo_blocks[0].instructions.push_back("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+    }
+    cfg.rpo_blocks[0].instructions.push_back("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true,
+                                    &o2_prof);
+    return cfg.FormatSummary();
+  };
+
+  // Positive: non-integrated `DImode` RMW kills `$8 t0` inside the block
+  // (`di_killed_in_block = true`), allowing `SImode` overlapping `zero_extendsidi2`
+  // to wrap into `(clobber (reg:DI 8 t0))` + `(subreg 1/0)` + `REG_NO_CONFLICT`.
+  // Negative: when `$2 v0` is live into `(use (reg/i:DI 2 v0))` without an
+  // in-block kill, `REG_NO_CONFLICT` is NOT attached.
+  const std::string killed = run_overlap_zext(/*kill_with_non_integrated_di_rmw=*/true);
+  EXPECT_NE(killed.find("REG_NO_CONFLICT (reg:SI 8 t0)"), std::string::npos) << killed;
+  {
+    RtlControlFlowGraph live_out_cfg;
+    live_out_cfg.pass = RtlPassKind::kSched2;
+    live_out_cfg.rpo_blocks.resize(1);
+    live_out_cfg.rpo_blocks[0].id = 0;
+    live_out_cfg.rpo_blocks[0].instructions = {
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        "(set (reg:SI 3 v1) (reg:SI 2 v0))",
+        "(set (reg:SI 2 v0) (const_int 0))",
+        "(use (reg/i:DI 2 v0))",
+    };
+    live_out_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&live_out_cfg, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/true, &o2_prof);
+    EXPECT_EQ(live_out_cfg.FormatSummary().find("REG_NO_CONFLICT"), std::string::npos)
+        << live_out_cfg.FormatSummary();
+  }
+
+  // Positive (`-O1`, `runs_sched2 == false`): `matched_hi_idx > lo_idx` wraps
+  // `(subreg:SI (reg:DI 8 t0) 1/0)`; negative (`hi` before `lo`): stays unwrapped.
+  auto run_o1_zext = [&](bool hi_after_lo) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    if (hi_after_lo) {
+      cfg.rpo_blocks[0].instructions = {
+          "(set (reg:SI 9 t1) (reg:SI 4 a0))",
+          "(set (reg:SI 8 t0) (const_int 0))",
+      };
+    } else {
+      cfg.rpo_blocks[0].instructions = {
+          "(set (reg:SI 8 t0) (const_int 0))",
+          "(set (reg:SI 9 t1) (reg:SI 4 a0))",
+      };
+    }
+    cfg.rpo_blocks[0].instructions.push_back("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+    cfg.rpo_blocks[0].instructions.push_back("(use (reg/i:DI 2 v0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/false,
+                                    &o1_prof);
+    return cfg.FormatSummary();
+  };
+  EXPECT_NE(run_o1_zext(/*hi_after_lo=*/true).find("(subreg:SI (reg:DI 8 t0) 1)"),
+            std::string::npos);
+  EXPECT_EQ(run_o1_zext(/*hi_after_lo=*/false).find("(subreg:SI (reg:DI 8 t0) 1)"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

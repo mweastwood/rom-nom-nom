@@ -1332,6 +1332,33 @@ bool VerifySingleBlockDiPairSubwordArgSelfMove(const ParsedCfgContext& ctx, size
       continue;
     }
 
+    // Mirrors `local-alloc.c:1435-1565` (`find_free_reg`): keeping `w_early`
+    // occupied across `[death_i0, death_i1]` can only explain `dst_hr > w_early`
+    // if `w_early` would otherwise be free across `dst_hr`'s live range. If
+    // `w_early` is already written or call-clobbered strictly before `dst_hr`
+    // dies, `dst_hr` already conflicts with `w_early` under `H0`.
+    size_t dst_end = *death_i0;
+    for (size_t j = *death_i0 + 1; j < ctx.parsed[0].size(); ++j) {
+      if (ctx.sums[0][j].read_regs.TestBit(dst_hr)) {
+        dst_end = j;
+        if (HasRegDeadForRegno(ctx.parsed[0][j], dst_hr)) {
+          break;
+        }
+      } else if (ctx.sums[0][j].written_regs.TestBit(dst_hr)) {
+        break;
+      }
+    }
+    bool w_early_conflicts_with_dst = false;
+    for (size_t j = *death_i0 + 1; j < dst_end; ++j) {
+      if (ctx.sums[0][j].is_call || ctx.sums[0][j].written_regs.TestBit(w_early)) {
+        w_early_conflicts_with_dst = true;
+        break;
+      }
+    }
+    if (w_early_conflicts_with_dst) {
+      continue;
+    }
+
     // Build H1 probe: insert `(set (reg:DI p_arg) (reg:DI arg_hr))` at `b0_pos`
     // and replace `SImode` mentions of `arg_hr`/`arg_hr+1` with
     // `(subreg:SI (reg:DI p_arg) 0|1)`. Verify `local_alloc_model` assigns
@@ -2926,7 +2953,8 @@ bool ExprHasDirectNonMemHardRegRead(const RtlExpr& expr, int hr, int span,
 }
 
 void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
-                                           const CompilationProfile& profile) {
+                                           const CompilationProfile& profile,
+                                           bool libcalls_only = false) {
   const ParsedCfgContext ctx = BuildParsedCfgContext(*cfg, profile);
   if (!ctx.valid) {
     return;
@@ -3175,6 +3203,9 @@ void RestorePreScheduleCallReturnNoopMoves(RtlControlFlowGraph* cfg,
         continue;
       }
       const bool call_is_libcall = IsGcc272OptabsLibcallPattern(ctx.parsed[b][call_i].pattern);
+      if (libcalls_only && !call_is_libcall) {
+        continue;
+      }
       if (matched_higher_copy_chain && first_use_idx.has_value()) {
         insertions.push_back(CallRetNoopInsert{
             .pos = *first_use_idx,
@@ -3499,6 +3530,7 @@ void RestoreDeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile&
         /*skip_block_end=*/false, /*only_block_end=*/runs_sched2);
     if (!runs_sched2) {
       RestorePreScheduleCallArgNoopMoves(cfg, profile, /*allow_interblock_def_and_read=*/true);
+      RestorePreScheduleCallReturnNoopMoves(cfg, profile, /*libcalls_only=*/true);
       RestoreNoConflictSignExtendNoopMoves(cfg, profile);
     }
     return;

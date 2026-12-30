@@ -16,6 +16,7 @@
 #include "lifter/mips_idiom_utils.h"
 #include "lifter/reorg_model.h"
 #include "lifter/rtl_cfg_utils.h"
+#include "lifter/rtl_liveness.h"
 #include "lifter/stack_frame_slot_classifier.h"
 
 namespace rom_nom_nom::lifter {
@@ -1469,6 +1470,386 @@ void ResolvePostReloadConstZeroRegDeadNotes(RtlControlFlowGraph* cfg,
 void ResolvePostReloadConstZeroRegDeadNotes(RtlControlFlowGraph* cfg) {
   const CompilationProfile default_profile{.optimize_level = 2};
   ResolvePostReloadConstZeroRegDeadNotes(cfg, default_profile);
+}
+
+void RepairPostStage1ChangedLivenessDeadNotes(const RtlControlFlowGraph& pre_cfg,
+                                              const CompilationProfile& profile,
+                                              const BlockProvenance& prov,
+                                              RtlControlFlowGraph* post_cfg) {
+  auto has_seq_or_epil = [](const RtlControlFlowGraph& cfg) {
+    if (cfg.sideband.epilogue_delay_pattern.has_value() &&
+        !cfg.sideband.epilogue_delay_pattern->empty()) {
+      return true;
+    }
+    return std::any_of(cfg.rpo_blocks.begin(), cfg.rpo_blocks.end(), [](const RtlBasicBlock& b) {
+      return std::any_of(b.instructions.begin(), b.instructions.end(),
+                         [](const std::string& s) { return s.rfind("(sequence", 0) == 0; });
+    });
+  };
+  if (post_cfg == nullptr || pre_cfg.pass != RtlPassKind::kDbr || profile.optimize_level <= 0 ||
+      post_cfg->rpo_blocks.empty() || has_seq_or_epil(*post_cfg) ||
+      post_cfg->CompareAgainst(pre_cfg).MatchesExactly()) {
+    return;
+  }
+  const ParsedCompilerFlags flags = ParseCompilationProfileFlags(profile);
+  const HardRegDataflowResult pre_df = RunHardRegDataflow(pre_cfg, &profile);
+  const HardRegDataflowResult post_df = RunHardRegDataflow(*post_cfg, &profile);
+  const bool gp64 = post_df.gp64;
+  const bool fp64 = post_df.fp64;
+  const HardRegMask fixed_mask =
+      (HardRegMask{1} << 0) | (HardRegMask{1} << 28) | (HardRegMask{1} << 29) |
+      (post_cfg->sideband.frame_pointer_needed ? (HardRegMask{1} << 30) : HardRegMask{0});
+
+  auto normalize_pat = [&](RtlExpr e) -> std::string {
+    auto walk = [&](const auto& self, RtlExpr& n) -> void {
+      if (!gp64 && n.op == RtlOp::kSubreg && !n.children.empty() && n.children[0].IsHardReg() &&
+          n.children[0].mode == RtlMachineMode::kDi && n.children[0].RegNo() < 32 &&
+          n.mode == RtlMachineMode::kSi && (n.int_val == 0 || n.int_val == 1)) {
+        n = lifter::MakeGccHardReg(RtlMachineMode::kSi, n.children[0].RegNo() + n.int_val);
+        return;
+      }
+      if (n.IsReg()) n.flags = {};
+      for (RtlExpr& ch : n.children) self(self, ch);
+    };
+    walk(walk, e);
+    return e.ToGccPrintRtlString();
+  };
+
+  const size_t npre = pre_cfg.rpo_blocks.size();
+  std::vector<absl::btree_set<std::string>> pre_standalone_pats(npre);
+  std::vector<absl::btree_map<std::string, HardRegMask>> pre_slot_live_after(npre);
+  std::vector<absl::btree_set<HardRegMask>> pre_bare_branch_uses(npre);
+  std::vector<bool> pre_block_has_const_zero_slot(npre, false);
+  std::vector<bool> pre_block_has_annulled_target_seq(npre, false);
+  for (size_t pb = 0; pb < npre; ++pb) {
+    HardRegMask pre_cur_live = pre_df.live_out[pb];
+    const auto& psums = pre_df.block_summaries[pb];
+    for (size_t rev = psums.size(); rev > 0; --rev) {
+      const HardRegInsnSummary& isum = psums[rev - 1];
+      if (!isum.valid) continue;
+      if (isum.is_sequence) {
+        if (!isum.head.is_note_or_pseudo) {
+          pre_standalone_pats[pb].insert(normalize_pat(isum.head_pn.pattern));
+        }
+        pre_block_has_const_zero_slot[pb] =
+            pre_block_has_const_zero_slot[pb] || HasRegDeadConstZeroNote(isum.slot_pn);
+        pre_block_has_annulled_target_seq[pb] =
+            pre_block_has_annulled_target_seq[pb] || isum.is_annulled_target_seq;
+        if (isum.is_call_seq) {
+          const HardRegMask after_slot = (pre_cur_live & ~isum.head.defs) | isum.head.uses;
+          if (!isum.slot.is_note_or_pseudo) {
+            pre_slot_live_after[pb][normalize_pat(isum.slot_pn.pattern)] |= after_slot;
+          }
+          pre_cur_live = (after_slot & ~isum.slot.defs) | isum.slot.uses;
+        } else {
+          if (!isum.slot.is_note_or_pseudo) {
+            pre_slot_live_after[pb][normalize_pat(isum.slot_pn.pattern)] |= pre_cur_live;
+          }
+          const HardRegMask before_slot = (pre_cur_live & ~isum.slot.defs) | isum.slot.uses;
+          pre_cur_live = isum.is_annulled_target_seq ? (pre_cur_live | before_slot) : before_slot;
+          pre_cur_live = (pre_cur_live & ~isum.head.defs) | isum.head.uses;
+        }
+      } else {
+        if (!isum.single.is_note_or_pseudo) {
+          pre_standalone_pats[pb].insert(normalize_pat(isum.top_pn.pattern));
+          if (IsControlTransferPattern(isum.top_pn.pattern)) {
+            pre_bare_branch_uses[pb].insert(isum.single.uses);
+          }
+        }
+        pre_cur_live = (pre_cur_live & ~isum.single.defs) | isum.single.uses;
+      }
+    }
+  }
+
+  HardRegMask prev_block_end_scratch = 0;
+  for (size_t b = 0; b < post_cfg->rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = post_cfg->rpo_blocks[b];
+    const auto& sums = post_df.block_summaries[b];
+    const size_t n = sums.size();
+    if (blk.has_label) prev_block_end_scratch = 0;
+    if (n == 0) continue;
+
+    HardRegMask pre_live_out_inter = ~HardRegMask{0};
+    HardRegMask pre_live_out_union = 0;
+    HardRegMask pre_live_in_inter = ~HardRegMask{0};
+    bool have_pre = false;
+    bool prov_had_const_zero_slot = false;
+    bool prov_had_annulled_target_seq = false;
+    if (b < prov.size()) {
+      for (size_t pb : prov[b]) {
+        if (pb < pre_df.live_out.size()) {
+          pre_live_out_inter &= pre_df.live_out[pb];
+          pre_live_out_union |= pre_df.live_out[pb];
+          pre_live_in_inter &= pre_df.live_in[pb];
+          prov_had_const_zero_slot = prov_had_const_zero_slot || pre_block_has_const_zero_slot[pb];
+          prov_had_annulled_target_seq =
+              prov_had_annulled_target_seq || pre_block_has_annulled_target_seq[pb];
+          have_pre = true;
+        }
+      }
+    }
+    if (!have_pre) {
+      pre_live_out_inter = 0;
+      pre_live_in_inter = 0;
+    }
+    const HardRegMask post_lo = post_df.live_out[b];
+    const HardRegMask newly_dead_at_exit = pre_live_out_inter & ~post_lo;
+    const HardRegMask newly_live_at_exit =
+        prov_had_const_zero_slot ? HardRegMask{0} : (post_lo & ~pre_live_out_union);
+    const HardRegMask newly_live_at_entry = post_df.live_in[b] & ~pre_live_in_inter;
+
+    std::vector<HardRegMask> live_after(n, 0);
+    HardRegMask cur_live = post_lo;
+    for (size_t rev = n; rev > 0; --rev) {
+      const size_t i = rev - 1;
+      live_after[i] = cur_live;
+      if (sums[i].valid && !sums[i].is_sequence) {
+        cur_live = (cur_live & ~sums[i].single.defs) | sums[i].single.uses;
+      }
+    }
+
+    auto compute_restored_newly_dead_mask = [&](const RtlExpr& pat, HardRegMask pat_uses,
+                                                HardRegMask const_int_mask) -> HardRegMask {
+      if (!have_pre || b >= prov.size()) return ~HardRegMask{0};
+      const bool is_branch = IsControlTransferPattern(pat);
+      const std::string pat_str = normalize_pat(pat);
+      std::string refolded_hi_half;
+      std::string refolded_lo_half;
+      if (!gp64 && pat.IsSet() && pat.children.size() == 2 && pat.SetSrc().IsHardReg() &&
+          pat.SetSrc().mode == RtlMachineMode::kDi && pat.SetSrc().RegNo() < 32) {
+        if (pat.SetDest().IsHardReg() && pat.SetDest().mode == RtlMachineMode::kDi &&
+            pat.SetDest().RegNo() < 32) {
+          refolded_hi_half = normalize_pat(
+              RtlExpr::MakeSet(lifter::MakeGccHardReg(RtlMachineMode::kSi, pat.SetDest().RegNo()),
+                               lifter::MakeGccHardReg(RtlMachineMode::kSi, pat.SetSrc().RegNo())));
+          refolded_lo_half = normalize_pat(RtlExpr::MakeSet(
+              lifter::MakeGccHardReg(RtlMachineMode::kSi, pat.SetDest().RegNo() + 1),
+              lifter::MakeGccHardReg(RtlMachineMode::kSi, pat.SetSrc().RegNo() + 1)));
+        } else if (pat.SetDest().IsMem() && pat.SetDest().mode == RtlMachineMode::kDi) {
+          RtlExpr hi_mem = pat.SetDest();
+          hi_mem.mode = RtlMachineMode::kSi;
+          refolded_hi_half = normalize_pat(
+              RtlExpr::MakeSet(std::move(hi_mem),
+                               lifter::MakeGccHardReg(RtlMachineMode::kSi, pat.SetSrc().RegNo())));
+        }
+      }
+      bool found_slot = false;
+      bool pre_had_bare_branch = false;
+      HardRegMask slot_pre_live = 0;
+      for (size_t pb : prov[b]) {
+        if (pb < pre_standalone_pats.size() &&
+            (pre_standalone_pats[pb].contains(pat_str) ||
+             (!refolded_hi_half.empty() && pre_standalone_pats[pb].contains(refolded_hi_half)) ||
+             (!refolded_lo_half.empty() && pre_standalone_pats[pb].contains(refolded_lo_half)))) {
+          return 0;
+        }
+        if (is_branch && pb < pre_bare_branch_uses.size() &&
+            pre_bare_branch_uses[pb].contains(pat_uses)) {
+          pre_had_bare_branch = true;
+        }
+        if (pb < pre_slot_live_after.size()) {
+          if (const auto it = pre_slot_live_after[pb].find(pat_str);
+              it != pre_slot_live_after[pb].end()) {
+            found_slot = true;
+            slot_pre_live |= it->second;
+          }
+        }
+      }
+      if (pre_had_bare_branch && !found_slot) return ~const_int_mask;
+      return found_slot ? (slot_pre_live | newly_live_at_entry) : ~HardRegMask{0};
+    };
+
+    // Mirrors `reload1.c:4558, 5595-5640`: track stack-load, cross-bank, and
+    // `const_double` reload scratches across label-free fallthrough blocks.
+    std::vector<HardRegMask> reload_scratch_before(n, 0);
+    std::vector<HardRegMask> const_int_before(n, 0);
+    {
+      HardRegMask cur_scratch = prev_block_end_scratch;
+      HardRegMask cur_const_int = 0;
+      for (size_t i = 0; i < n; ++i) {
+        reload_scratch_before[i] = cur_scratch;
+        const_int_before[i] = cur_const_int;
+        if (!sums[i].valid || sums[i].is_sequence) {
+          cur_scratch = 0;
+          cur_const_int = 0;
+          continue;
+        }
+        const HardRegElemSummary& esum = sums[i].single;
+        if (esum.is_call) {
+          cur_scratch = 0;
+          cur_const_int = 0;
+          continue;
+        }
+        cur_scratch &= ~esum.defs;
+        cur_const_int &= ~esum.defs;
+        const RtlExpr& pat = sums[i].top_pn.pattern;
+        if (pat.IsSet() && pat.children.size() == 2 && pat.SetDest().IsHardReg() &&
+            !pat.SetDest().IsArgPointerReg()) {
+          const int dr = pat.SetDest().RegNo();
+          const HardRegMask dm = HardRegBitMask(dr, pat.SetDest().mode, gp64, fp64);
+          const bool is_stack_load =
+              pat.SetSrc().IsMem() && !pat.SetSrc().flags.volatil &&
+              (ExtractSimpleSpSlotOffset(pat.SetSrc()).has_value() ||
+               (post_cfg->sideband.frame_pointer_needed && !pat.SetSrc().children.empty() &&
+                ((pat.SetSrc().children[0].IsHardReg() && pat.SetSrc().children[0].RegNo() == 30) ||
+                 (pat.SetSrc().children[0].op == RtlOp::kPlus &&
+                  pat.SetSrc().children[0].children.size() == 2 &&
+                  pat.SetSrc().children[0].children[0].IsHardReg() &&
+                  pat.SetSrc().children[0].children[0].RegNo() == 30 &&
+                  pat.SetSrc().children[0].children[1].IsConstInt()))));
+          const bool is_cross_bank_move = pat.SetSrc().IsHardReg() &&
+                                          !pat.SetSrc().IsArgPointerReg() &&
+                                          ((dr >= 32) != (pat.SetSrc().RegNo() >= 32));
+          if (is_stack_load || is_cross_bank_move || pat.SetSrc().op == RtlOp::kConstDouble) {
+            cur_scratch |= dm;
+          }
+          if (pat.SetSrc().IsConstInt()) cur_const_int |= dm;
+        }
+      }
+      prev_block_end_scratch = cur_scratch;
+    }
+
+    bool block_changed = false;
+    HardRegMask killed_after_in_block = 0;
+    for (size_t rev = n; rev > 0; --rev) {
+      const size_t i = rev - 1;
+      if (!sums[i].valid || sums[i].is_sequence) continue;
+      const HardRegElemSummary& esum = sums[i].single;
+      if (esum.is_note_or_pseudo || esum.is_call) {
+        killed_after_in_block |= esum.defs;
+        continue;
+      }
+      RtlPatternAndNotes pn = sums[i].top_pn;
+      if (pn.pattern.op == RtlOp::kReturn || pn.pattern.op == RtlOp::kClobber ||
+          (pn.pattern.IsParallel() && !pn.pattern.children.empty() &&
+           pn.pattern.children[0].op == RtlOp::kReturn)) {
+        killed_after_in_block |= esum.defs;
+        continue;
+      }
+
+      const HardRegMask restored_newly_dead =
+          compute_restored_newly_dead_mask(pn.pattern, esum.uses, const_int_before[i]);
+      const HardRegMask exit_newly_dead_here = newly_dead_at_exit & ~killed_after_in_block;
+      const bool skip_strip_on_annulled_jump =
+          prov_had_annulled_target_seq && IsControlTransferPattern(pn.pattern);
+      const HardRegMask exit_newly_live_here = skip_strip_on_annulled_jump
+                                                   ? HardRegMask{0}
+                                                   : (newly_live_at_exit & ~killed_after_in_block);
+      const HardRegMask la = live_after[i];
+      bool insn_changed = false;
+
+      // 1. Strip provably stale `REG_DEAD` notes on registers made live-out by
+      //    Stage 1 restoring a downstream reader (preserving `REG_DEAD` on
+      //    annulled target-steal jumps and const-zero-handled blocks).
+      if (exit_newly_live_here != 0) {
+        const size_t before_sz = pn.reg_notes.size();
+        pn.reg_notes.erase(
+            std::remove_if(pn.reg_notes.begin(), pn.reg_notes.end(),
+                           [&](const RtlRegNote& note) {
+                             if (note.kind != RtlMachineMode::kRegDead || !note.datum.IsHardReg() ||
+                                 note.datum.IsArgPointerReg()) {
+                               return false;
+                             }
+                             const HardRegMask nm =
+                                 HardRegBitMask(note.datum.RegNo(), note.datum.mode, gp64, fp64);
+                             if (nm == 0 || (nm & esum.defs) != 0) return false;
+                             return (nm & exit_newly_live_here) != 0 && (nm & la) == nm;
+                           }),
+            pn.reg_notes.end());
+        if (pn.reg_notes.size() != before_sz) {
+          insn_changed = true;
+        }
+      }
+
+      // 2. Attach missing `REG_DEAD` notes on instructions newly restored or
+      //    moved by Stage 1 (`restored_newly_dead`) and on registers whose
+      //    block-exit liveness flipped from live-out to dead-out
+      //    (`exit_newly_dead_here`), never fabricating notes on cross-bank
+      //    `mtc1`/`mfc1` input reload copies.
+      const HardRegMask pure_dying =
+          esum.uses & ~esum.defs & ~la & ~fixed_mask & ~reload_scratch_before[i];
+      const bool has_mem_dead =
+          std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [](const RtlRegNote& n) {
+            return n.kind == RtlMachineMode::kRegDead && n.datum.IsMem();
+          });
+      // Skip cross-bank `mtc1`/`mfc1` input reload copies whose `REG_DEAD` on
+      // the source register lives on the immediately following consumer.
+      const bool is_cross_bank_reg_copy =
+          pn.pattern.IsSet() && pn.pattern.children.size() == 2 &&
+          pn.pattern.SetDest().IsHardReg() && pn.pattern.SetSrc().IsHardReg() &&
+          ((pn.pattern.SetDest().RegNo() >= 32) != (pn.pattern.SetSrc().RegNo() >= 32));
+      const HardRegMask eligible_mask = restored_newly_dead | exit_newly_dead_here;
+      if (pure_dying != 0 && !has_mem_dead && !is_cross_bank_reg_copy && eligible_mask != 0) {
+        HardRegMask existing_dead_mask = 0;
+        for (const RtlRegNote& note : pn.reg_notes) {
+          if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
+              !note.datum.IsArgPointerReg()) {
+            existing_dead_mask |= HardRegBitMask(note.datum.RegNo(), note.datum.mode, gp64, fp64);
+          }
+        }
+        const HardRegMask eligible_missing = (pure_dying & ~existing_dead_mask) & eligible_mask;
+        if (eligible_missing != 0) {
+          for (int r = 1; r < kMipsFirstPseudoRegister;) {
+            if ((eligible_missing & (HardRegMask{1} << r)) == 0) {
+              ++r;
+              continue;
+            }
+            const RtlMachineMode mode = esum.use_modes[r];
+            const int span = std::max(1, MipsHardRegNregs(r, mode, gp64, fp64));
+            const HardRegMask full_m = HardRegBitMask(r, mode, gp64, fp64);
+            const bool full_dying = (full_m != 0) && ((full_m & pure_dying) == full_m);
+            const RtlMachineMode note_mode =
+                full_dying ? mode : ((gp64 && r < 32) ? RtlMachineMode::kDi : RtlMachineMode::kSi);
+            const int note_span = full_dying ? span : 1;
+            const HardRegMask note_m = HardRegBitMask(r, note_mode, gp64, fp64);
+            if (full_dying && (existing_dead_mask & full_m) != 0) {
+              // Upgrade a partial subword `REG_DEAD` (e.g. `(reg:SI 3 v1)`) to
+              // the full multi-word read `(reg:DI 2 v0)`.
+              pn.reg_notes.erase(
+                  std::remove_if(pn.reg_notes.begin(), pn.reg_notes.end(),
+                                 [&](const RtlRegNote& note) {
+                                   if (note.kind != RtlMachineMode::kRegDead ||
+                                       !note.datum.IsHardReg() || note.datum.IsArgPointerReg()) {
+                                     return false;
+                                   }
+                                   const HardRegMask nm = HardRegBitMask(
+                                       note.datum.RegNo(), note.datum.mode, gp64, fp64);
+                                   return (nm & full_m) == nm;
+                                 }),
+                  pn.reg_notes.end());
+            }
+            RtlExpr datum = lifter::MakeGccHardReg(note_mode, r);
+            if (full_dying && !esum.use_raw_modes[r].empty()) {
+              datum.raw_mode = esum.use_raw_modes[r];
+            }
+            pn.reg_notes.insert(pn.reg_notes.begin(), RtlRegNote{
+                                                          .kind = RtlMachineMode::kRegDead,
+                                                          .list_op = RtlOp::kExprList,
+                                                          .datum = std::move(datum),
+                                                      });
+            existing_dead_mask |= note_m;
+            insn_changed = true;
+            r += note_span;
+          }
+        }
+      }
+
+      if (insn_changed) {
+        CanonicalizeInsnLivenessNoteOrder(&pn, /*sched_note_order=*/flags.RunsSched1(), gp64, fp64,
+                                          /*reload_completed=*/true);
+        blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
+            pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
+        if (blk.rtl_insns.size() == blk.instructions.size()) {
+          blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+        }
+        block_changed = true;
+      }
+      killed_after_in_block |= esum.defs;
+    }
+    if (block_changed && blk.rtl_insns.size() != blk.instructions.size()) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+  }
 }
 
 }  // namespace rom_nom_nom::lifter

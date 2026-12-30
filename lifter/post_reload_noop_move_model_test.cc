@@ -1638,5 +1638,93 @@ TEST(PostReloadNoopMoveModelTest,
   EXPECT_EQ(neg_unread.size(), 2u);
 }
 
+TEST(PostReloadNoopMoveModelTest,
+     RestoreCallReturnNoopMoveAtO1Jump2AndRejectDiPairWhenEarlyArgConflicts) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. `-O1` `DeletionStage::kJump2` restores pre-schedule call-return noop
+  //    self-moves (`RestorePreScheduleCallReturnNoopMoves`), whereas `-O2`
+  //    `kJump2` leaves restoration to `kSched2PreSchedule`.
+  {
+    auto run_o1_call_ret = [&](const CompilationProfile& prof) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kJump2;
+      cfg.sideband.is_leaf_function = false;
+      cfg.sideband.basic_block_live_at_start = {{0, {4, 5, 6, 7, 29, 31}}};
+      cfg.rpo_blocks.resize(1);
+      auto& b0 = cfg.rpo_blocks[0];
+      b0.id = 0;
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__divdi3\"))) "
+          "(const_int 0))) (clobber (reg:SI 31 ra)) ] )");
+      b0.AddPatternOnly(
+          "(set (reg:DI 2 v0) (plus:DI (reg:DI 2 v0) (reg:DI 6 a2))) "
+          "(expr_list:REG_DEAD (reg:DI 2 v0) (nil))");
+      b0.AddPatternOnly(
+          "(set (reg:DI 4 a0) (reg:DI 2 v0)) (expr_list:REG_DEAD (reg:DI 2 v0) (nil))");
+      const size_t sink_call_idx = b0.instructions.size();
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"sink\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+      b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+      b0.SyncRtlInsnsFromInstructions();
+      b0.rtl_insns[sink_call_idx].has_explicit_call_fusage = true;
+      b0.rtl_insns[sink_call_idx].call_fusage.push_back(RtlExpr::MakeUnary(
+          RtlOp::kUse, RtlMachineMode::kNone, RtlExpr::MakeReg(RtlMachineMode::kDi, 4)));
+      RestoreDeletedNoopMoves(&cfg, prof, DeletionStage::kJump2);
+      return cfg.rpo_blocks[0].instructions;
+    };
+    const std::vector<std::string> o1_pos = run_o1_call_ret(o1_prof);
+    ASSERT_EQ(o1_pos.size(), 6u);
+    EXPECT_EQ(o1_pos[1],
+              "(set (reg:DI 2 v0) (reg:DI 2 v0)) "
+              "(expr_list:REG_DEAD (reg:DI 2 v0) (insn_list:REG_RETVAL (nil)))");
+    const std::vector<std::string> o2_neg = run_o1_call_ret(o2_prof);
+    EXPECT_EQ(o2_neg.size(), 5u);
+  }
+
+  // 2. `VerifySingleBlockDiPairSubwordArgSelfMove` (`local-alloc.c:1435-1565`):
+  //    rejects fabricating `(set (reg:DI 4 a0) (reg:DI 4 a0))` when `w_early`
+  //    (`$5 a1`) is overwritten strictly before `dst_hr` (`$8 t0`) dies
+  //    (negative), while accepting when `$5 a1` is untouched during `$8 t0`'s
+  //    live range (positive).
+  {
+    auto run_di_conflict_case = [&](bool overwrite_a1_during_t0) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kSched2;
+      cfg.sideband.basic_block_live_at_start = {{0, {4, 5, 29, 31}}};
+      cfg.rpo_blocks.resize(1);
+      auto& b0 = cfg.rpo_blocks[0];
+      b0.id = 0;
+      b0.AddPatternOnly("(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))");
+      b0.AddPatternOnly(
+          "(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1))) "
+          "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+      b0.AddPatternOnly(
+          "(set (mem:SI (reg:SI 4 a0)) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+      if (overwrite_a1_during_t0) {
+        b0.AddPatternOnly("(set (reg:SI 5 a1) (const_int 9))");
+        b0.AddPatternOnly(
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 5 a1))) "
+            "(expr_list:REG_DEAD (reg:SI 8 t0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+      } else {
+        b0.AddPatternOnly(
+            "(set (reg/i:SI 2 v0) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+      }
+      b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+      b0.SyncRtlInsnsFromInstructions();
+      RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PostSchedule);
+      return cfg.rpo_blocks[0].instructions;
+    };
+    const std::vector<std::string> pos = run_di_conflict_case(/*overwrite_a1_during_t0=*/false);
+    ASSERT_FALSE(pos.empty());
+    EXPECT_EQ(pos[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
+    const std::vector<std::string> neg = run_di_conflict_case(/*overwrite_a1_during_t0=*/true);
+    ASSERT_FALSE(neg.empty());
+    EXPECT_NE(neg[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::post_reload_noop_model

@@ -4064,6 +4064,89 @@ TEST_F(InvertTryCombineTest, FixTruncReversedScratchUnusedSplitAndForwardOrderPo
   EXPECT_NE(neg.cfg.rpo_blocks[0].instructions[0].find("(fix:SI (reg:DF 44 $f12))"),
             std::string::npos)
       << neg.cfg.rpo_blocks[0].instructions[0];
+
+  // Positive 2 (`parallel_hard_dest_i3_subst_into_i2`, `combine.c:2134-2160`):
+  // when reversed `REG_UNUSED (scratch:DF)(scratch:SI)` precedes `REG_DEAD` on
+  // a hard-reg-dest `PARALLEL`, Stage 7 splits into `i2 = PARALLEL(set t1 ...)`
+  // (with forward `REG_UNUSED`) + `i3 = (set (reg/i:SI 2 v0) t1)`.
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+            "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) "
+            "(expr_list:REG_UNUSED (scratch:DF) (expr_list:REG_UNUSED (scratch:SI) "
+            "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))))",
+            "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
+        },
+        /*max_regno=*/75);
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 45};
+    const StageStepOutput subst_pos = InvertTryCombineWithChoices(cfg, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(subst_pos.ok) << subst_pos.conflict.reason;
+    ASSERT_EQ(subst_pos.cfg.rpo_blocks[0].instructions.size(), 3u) << subst_pos.cfg.FormatSummary();
+    EXPECT_NE(subst_pos.cfg.rpo_blocks[0].instructions[0].find("(set (reg:SI 75) (fix:SI"),
+              std::string::npos)
+        << subst_pos.cfg.rpo_blocks[0].instructions[0];
+    EXPECT_NE(subst_pos.cfg.rpo_blocks[0].instructions[1].find("(set (reg/i:SI 2 v0) (reg:SI 75))"),
+              std::string::npos)
+        << subst_pos.cfg.rpo_blocks[0].instructions[1];
+  }
+
+  // Positive 3 (generalized reversed-scratch split for live-in pseudo source):
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(parallel[ (set (reg:SI 73) (fix:SI (reg:DF 72))) "
+            "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) "
+            "(expr_list:REG_DEAD (reg:DF 72) (expr_list:REG_UNUSED (scratch:DF) "
+            "(expr_list:REG_UNUSED (scratch:SI) (nil))))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 5 a1))) "
+            "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+            "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
+        },
+        /*max_regno=*/75);
+    cfg.sideband.basic_block_live_at_start[0] = {5, 29, 31, 72};
+    const StageStepOutput pseudo_src_pos =
+        InvertTryCombineWithChoices(cfg, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(pseudo_src_pos.ok) << pseudo_src_pos.conflict.reason;
+    ASSERT_EQ(pseudo_src_pos.cfg.rpo_blocks[0].instructions.size(), 4u)
+        << pseudo_src_pos.cfg.FormatSummary();
+    EXPECT_NE(pseudo_src_pos.cfg.rpo_blocks[0].instructions[1].find(
+                  "(expr_list:REG_UNUSED (scratch:SI) (expr_list:REG_UNUSED (scratch:DF) (nil)))"),
+              std::string::npos)
+        << pseudo_src_pos.cfg.rpo_blocks[0].instructions[1];
+  }
+
+  // Negative 2 (`fix_trunc_mem_i3_subst_into_i2` flow-order guard): a `MEM`-dest
+  // `fix:SI` `PARALLEL` with `flow.c` `[REG_DEAD, REG_UNUSED(fwd)]` order is
+  // NOT split into `i2`/`i3`, whereas `[REG_UNUSED(fwd), REG_DEAD]` (`combine.c`
+  // `i3_subst_into_i2` order) IS split.
+  auto run_fix_mem_case = [&](bool flow_order_unused) {
+    const std::string notes =
+        flow_order_unused
+            ? "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:SI 4 a0) "
+              "(expr_list:REG_UNUSED (scratch:SI) (expr_list:REG_UNUSED (scratch:DF) "
+              "(nil)))))"
+            : "(expr_list:REG_UNUSED (scratch:SI) (expr_list:REG_UNUSED (scratch:DF) "
+              "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_DEAD (reg:SI 4 a0) "
+              "(nil)))))";
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(parallel[ (set (mem:SI (reg:SI 4 a0)) (fix:SI (reg:DF 44 $f12))) "
+            "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) " +
+                notes,
+            "(set (reg/i:SI 2 v0) (const_int 0))",
+            "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
+        },
+        /*max_regno=*/75);
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 45};
+    return InvertTryCombineWithChoices(cfg, o1_prof, /*assignments=*/{});
+  };
+  const StageStepOutput mem_neg = run_fix_mem_case(/*flow_order_unused=*/true);
+  ASSERT_TRUE(mem_neg.ok) << mem_neg.conflict.reason;
+  EXPECT_EQ(mem_neg.cfg.rpo_blocks[0].instructions.size(), 3u) << mem_neg.cfg.FormatSummary();
+  const StageStepOutput mem_pos = run_fix_mem_case(/*flow_order_unused=*/false);
+  ASSERT_TRUE(mem_pos.ok) << mem_pos.conflict.reason;
+  EXPECT_EQ(mem_pos.cfg.rpo_blocks[0].instructions.size(), 4u) << mem_pos.cfg.FormatSummary();
 }
 
 }  // namespace

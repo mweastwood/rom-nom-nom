@@ -13652,6 +13652,70 @@ TEST_F(InvertScheduleBlockTest,
   EXPECT_EQ(non_ext_neg.FormatSummary().find("REG_EQUAL"), std::string::npos)
       << non_ext_neg.FormatSummary();
 
+  // Negative (F2 reaching-def guard, `optabs.c:2507-2524`): a plain unrelated
+  // `SImode` register `word0_src` (`(reg:SI 6 a2)`) with no reaching `ashiftrt
+  // 31` or `(const_int 0)` def in `block` MUST NOT fabricate a bogus
+  // `(REG_EQUAL (sign_extend:DI (reg:SI 4 a0)))` note.
+  const RtlControlFlowGraph plain_reg_neg = run_word0_case(
+      "(set (subreg:SI (reg:DI 18 s2) 0) (reg:SI 6 a2)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
+  EXPECT_NE(plain_reg_neg.FormatSummary().find(
+                "(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL (nil))"),
+            std::string::npos)
+      << plain_reg_neg.FormatSummary();
+  EXPECT_EQ(plain_reg_neg.FormatSummary().find("REG_EQUAL"), std::string::npos)
+      << plain_reg_neg.FormatSummary();
+
+  // Positive vs Negative (reaching-def tracing in `InferNoConflictDiRetvalRegEqual`):
+  // when `word0_src` (`$t2`) is defined by `(ashiftrt:SI (reg:SI 4 a0) (const_int 31))`
+  // or `(const_int 0)` earlier in the block without an intervening clobber,
+  // `REG_EQUAL` is inferred (`sign_extend:DI` / `zero_extend:DI`); an intervening
+  // clobber of `$t2` with an unrelated register suppresses `REG_EQUAL`.
+  auto run_reaching_word0_case = [&](const std::vector<std::string>& prefix_insns) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    for (const std::string& p : prefix_insns) {
+      b0.AddPatternOnly(p);
+    }
+    b0.AddPatternOnly("(clobber (reg:DI 18 s2)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 18 s2) 1) (reg:SI 4 a0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 18 s2) 0) (reg:SI 10 t2)) "
+        "(expr_list:REG_DEAD (reg:SI 10 t2) (expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil)))");
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__divdi3\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(set (mem:DI (reg:SI 5 a1)) (reg:DI 18 s2))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return InvertThreadPrologueAndEpilogueInsns(cfg, o2_prof);
+  };
+  const RtlControlFlowGraph reach_sign_pos =
+      run_reaching_word0_case({"(set (reg:SI 10 t2) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))"});
+  EXPECT_NE(reach_sign_pos.FormatSummary().find(
+                "(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL "
+                "(expr_list:REG_EQUAL (sign_extend:DI (reg:SI 4 a0)) (nil)))"),
+            std::string::npos)
+      << reach_sign_pos.FormatSummary();
+  const RtlControlFlowGraph reach_zero_pos =
+      run_reaching_word0_case({"(set (reg:SI 10 t2) (const_int 0))"});
+  EXPECT_NE(reach_zero_pos.FormatSummary().find(
+                "(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL "
+                "(expr_list:REG_EQUAL (zero_extend:DI (reg:SI 4 a0)) (nil)))"),
+            std::string::npos)
+      << reach_zero_pos.FormatSummary();
+  const RtlControlFlowGraph reach_clobbered_neg =
+      run_reaching_word0_case({"(set (reg:SI 10 t2) (ashiftrt:SI (reg:SI 4 a0) (const_int 31)))",
+                               "(set (reg:SI 10 t2) (reg:SI 6 a2))"});
+  EXPECT_EQ(reach_clobbered_neg.FormatSummary().find("REG_EQUAL"), std::string::npos)
+      << reach_clobbered_neg.FormatSummary();
+
   // Positive (later block `REG_RETVAL` without any call): `later_block_has_retval`
   // propagates backwards across blocks so B0 closes its unpaired `REG_LIBCALL`
   // before B1's `REG_RETVAL` (`gcc_context.cc:3427-3450`).
@@ -15452,6 +15516,46 @@ TEST_F(InvertScheduleBlockTest, Sched1UnscheduleModelsTrySplitEmptyLogLinksAndDe
     EXPECT_TRUE(res.matches) << (keep_a1_live ? "keep_a1_live=true: " : "keep_a1_live=false: ")
                              << res.diff_detail;
   }
+}
+
+TEST_F(InvertScheduleBlockTest,
+       Sched1RestoresReversedScratchUnusedBeforeDeadForHardDestParallelPositiveAndNegative) {
+  // Mirrors `combine.c:2134-2160` (`i3_subst_into_i2`) + `sched.c:2779-3018`:
+  // when `kSched` contains a hard-reg-dest `PARALLEL` with distinct-mode
+  // `(clobber (scratch:M))` arms whose `REG_UNUSED (scratch:M)` notes are
+  // reversed and follow `REG_DEAD`, `InvertScheduleBlock` restores the
+  // pre-`sched1` `[REG_UNUSED(rev scratch), REG_DEAD]` order (positive),
+  // whereas already-forward `REG_UNUSED` stays after `REG_DEAD` (negative).
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto run_case = [&](bool reversed_scratch) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 45};
+    cfg.sideband.max_regno = 76;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    const std::string notes =
+        reversed_scratch
+            ? "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_UNUSED (scratch:DF) "
+              "(expr_list:REG_UNUSED (scratch:SI) (nil))))"
+            : "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_UNUSED (scratch:SI) "
+              "(expr_list:REG_UNUSED (scratch:DF) (nil))))";
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+        "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) " +
+        notes);
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    return InvertScheduleBlock(cfg, o2_mips2).rpo_blocks[0].instructions[0];
+  };
+
+  const std::string pos = run_case(/*reversed_scratch=*/true);
+  EXPECT_LT(pos.find("REG_UNUSED (scratch:DF)"), pos.find("REG_DEAD (reg:DF 44 $f12)")) << pos;
+  EXPECT_LT(pos.find("REG_UNUSED (scratch:SI)"), pos.find("REG_DEAD (reg:DF 44 $f12)")) << pos;
+
+  const std::string neg = run_case(/*reversed_scratch=*/false);
+  EXPECT_LT(neg.find("REG_DEAD (reg:DF 44 $f12)"), neg.find("REG_UNUSED (scratch:SI)")) << neg;
 }
 
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,

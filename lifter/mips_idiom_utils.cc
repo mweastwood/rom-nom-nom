@@ -1711,13 +1711,12 @@ void ApplyExtendSubregAndNoConflictNotes(const RtlControlFlowGraph& cfg, bool gp
           insns[matched_hi_idx].parsed.pattern.SetSrc().children.size() == 2 &&
           insns[matched_hi_idx].parsed.pattern.SetSrc().children[1].IsConstInt() &&
           insns[matched_hi_idx].parsed.pattern.SetSrc().children[1].int_val == 31;
-      const bool is_overlap_subword_zext_hi_after_lo =
-          matched_hi_idx > i && match.src_mode != RtlMachineMode::kSi &&
-          insns[matched_hi_idx].parsed.pattern.IsSet() &&
+      const bool is_overlap_zext_hi_after_lo =
+          matched_hi_idx > i && insns[matched_hi_idx].parsed.pattern.IsSet() &&
           insns[matched_hi_idx].parsed.pattern.SetSrc().IsConstInt() &&
           insns[matched_hi_idx].parsed.pattern.SetSrc().int_val == 0;
       if (!dst_overlaps_src_with_prior_read &&
-          (is_overlap_sign_extend_hi_after_lo || is_overlap_subword_zext_hi_after_lo)) {
+          (is_overlap_sign_extend_hi_after_lo || is_overlap_zext_hi_after_lo)) {
         // `local-alloc.c:1317-1352, 1722-1838` (`combine_regs`): tying a dying
         // `SImode` input pseudo `r1` (`src_reg`) onto a `DImode` destination
         // `r0` (`matched_dh`) requires `r0` to be block-local.
@@ -1768,10 +1767,11 @@ void ApplyExtendSubregAndNoConflictNotes(const RtlControlFlowGraph& cfg, bool gp
           const RtlExpr* mset = extract_single_set(p);
           if (mset != nullptr && mset->SetDest().IsHardReg() &&
               mset->SetDest().mode == RtlMachineMode::kDi &&
-              mset->SetDest().RegNo() == matched_dh && mset->SetDest().flags.integrated &&
-              !mset->SetSrc().IsHardReg()) {
+              mset->SetDest().RegNo() == matched_dh && !mset->SetSrc().IsHardReg()) {
             di_killed_in_block = true;
-            di_killed_by_return_rmw = true;
+            if (mset->SetDest().flags.integrated) {
+              di_killed_by_return_rmw = true;
+            }
             break;
           }
           for (const RtlRegNote& rn : insns[m].parsed.reg_notes) {
@@ -1826,7 +1826,8 @@ void ApplyExtendSubregAndNoConflictNotes(const RtlControlFlowGraph& cfg, bool gp
         if (!di_live_past_block_or_return && prev_def_set != nullptr &&
             prev_def_set->SetDest().IsHardReg() && prev_def_set->SetDest().RegNo() == src_reg &&
             prev_def_set->SetDest().mode != RtlMachineMode::kDi &&
-            !(di_killed_by_return_rmw && prev_def_set->SetSrc().IsHardReg())) {
+            !(di_killed_by_return_rmw && prev_def_set->SetSrc().IsHardReg() &&
+              !is_overlap_sign_extend_hi_after_lo && !is_overlap_zext_hi_after_lo)) {
           dst_overlaps_src_with_prior_read = true;
         }
       }
@@ -1864,10 +1865,10 @@ void ApplyExtendSubregAndNoConflictNotes(const RtlControlFlowGraph& cfg, bool gp
                                insns[matched_hi_idx].parsed.pattern.SetSrc().IsConstInt() &&
                                insns[matched_hi_idx].parsed.pattern.SetSrc().int_val == 0;
   const bool is_zero_extend_hi_after_lo =
-      runs_sched2 && src_reg >= 0 && matched_dh != src_reg && matched_dh + 1 != src_reg &&
-      hi_is_zero_fill &&
-      ((src_defined_before_lo && matched_hi_idx > i) || src_read_after_lo ||
-       (match.src_mode != RtlMachineMode::kSi && matched_hi_idx > i));
+      src_reg >= 0 && matched_dh != src_reg && matched_dh + 1 != src_reg && hi_is_zero_fill &&
+      ((runs_sched2 && ((src_defined_before_lo && matched_hi_idx > i) || src_read_after_lo ||
+                        (match.src_mode != RtlMachineMode::kSi && matched_hi_idx > i))) ||
+       (!runs_sched2 && matched_hi_idx > i));
   // `optabs.c:2429-2526` + `reload1.c:1980-1988`: `MEM`-sourced
   // `zero_extendsidi2` wraps both subwords in `(subreg:SI (reg:DI dh) 1/0)`.
   const bool is_mem_zero_extend = src_reg < 0 && insns[matched_hi_idx].parsed.pattern.IsSet() &&

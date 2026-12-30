@@ -2134,5 +2134,32 @@ TEST(RtlLivenessTest, PostReloadTerminalReturnUseRegDeadPositiveAndNegative) {
             "(use (reg/i:SI 2 v0))");
 }
 
+TEST(RtlLivenessTest, CanonicalizePreservesUnusedBeforeDeadOnlyWhenSchedNoteOrderFalse) {
+  // Mirrors `combine.c:2134-2160` (`i3_subst_into_i2`) vs `sched.c:2779-3018`:
+  // when `sched_note_order == false` (no `sched1`), `CanonicalizeInsnLivenessNoteOrder`
+  // preserves pre-existing `REG_UNUSED`-before-`REG_DEAD` partition (positive),
+  // whereas `sched_note_order == true` moves `REG_DEAD` ahead of `REG_UNUSED`
+  // (negative).
+  const std::string input =
+      "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+      "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) "
+      "(expr_list:REG_UNUSED (scratch:DF) (expr_list:REG_UNUSED (scratch:SI) "
+      "(expr_list:REG_DEAD (reg:DF 44 $f12) (nil))))";
+
+  auto run_canon = [&](bool sched_note_order) {
+    auto parsed = ParsePatternAndNotes(input);
+    EXPECT_TRUE(parsed.ok());
+    CanonicalizeInsnLivenessNoteOrder(&*parsed, sched_note_order, /*gp64=*/false, /*fp64=*/false,
+                                      /*reload_completed=*/false);
+    return parsed->ToGccPrintRtlString();
+  };
+
+  const std::string pos = run_canon(/*sched_note_order=*/false);
+  EXPECT_LT(pos.find("REG_UNUSED (scratch:SI)"), pos.find("REG_DEAD (reg:DF 44 $f12)")) << pos;
+
+  const std::string neg = run_canon(/*sched_note_order=*/true);
+  EXPECT_LT(neg.find("REG_DEAD (reg:DF 44 $f12)"), neg.find("REG_UNUSED (scratch:DF)")) << neg;
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

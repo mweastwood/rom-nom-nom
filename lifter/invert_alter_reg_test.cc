@@ -14702,6 +14702,131 @@ TEST_F(InvertAlterRegTest, CoalescesNonCallCrossingCalleeSavedWebAndTwoStepSched
   }
 }
 
+TEST_F(InvertAlterRegTest, ProtectsO1RegEquivBeforeDeadAndUnunusedDiLibcallClobberPseudos) {
+  const CompilationProfile o1_mips2{1, {"-O1", "-mips2"}, {}};
+
+  // 1. `HasRegEquivBeforeRegDeadOnDef` at `-O1` (`!runs_sched1`,
+  //    `local-alloc.c:1019-1022`): when `b0[1]` (`3 v1`) steals `$2 v0` from
+  //    `b0[2]` (`2 v0`) via `combine_regs` (`qty_phys_sugg`), placing
+  //    `REG_EQUIV` before `REG_DEAD` on `b0[1]` keeps `b0[1]` lifted as a
+  //    pseudo and demotes `b0[2]` (positive), whereas placing `REG_DEAD` before
+  //    `REG_EQUIV` demotes `b0[1]` and keeps `b0[2]` lifted (negative).
+  auto run_o1_equiv_tiebreak = [&](bool equiv_before_dead_on_v1) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_pointer_needed = false;
+    cfg.sideband.max_regno = 72;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Cal\"))) (const_int 0))) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly(equiv_before_dead_on_v1
+                          ? "(set (reg:SI 3 v1) (plus:SI (reg:SI 2 v0) (const_int 1))) "
+                            "(expr_list:REG_EQUIV (mem:SI (reg:SI 17 s1)) "
+                            "(expr_list:REG_DEAD (reg:SI 2 v0) (nil)))"
+                          : "(set (reg:SI 3 v1) (plus:SI (reg:SI 2 v0) (const_int 1))) "
+                            "(expr_list:REG_DEAD (reg:SI 2 v0) "
+                            "(expr_list:REG_EQUIV (mem:SI (reg:SI 17 s1)) (nil)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 16 s0) (const_int 7))) "
+        "(expr_list:REG_EQUIV (mem:SI (plus:SI (reg:SI 17 s1) (const_int 4))) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 17 s1) (const_int 4))) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (reg:SI 17 s1)) (reg:SI 3 v1)) "
+        "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    cfg.rpo_blocks = {std::move(b0)};
+    SyncAllBlocks(&cfg);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o1_mips2, 72);
+    auto def_v1 = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[1]);
+    auto def_v0 = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[2]);
+    ASSERT_TRUE(def_v1.ok() && def_v0.ok()) << lifted.FormatSummary();
+    EXPECT_EQ(def_v1->pattern.SetDest().IsPseudoReg(), equiv_before_dead_on_v1)
+        << "equiv_before_dead_on_v1=" << equiv_before_dead_on_v1 << "\n"
+        << lifted.FormatSummary();
+    EXPECT_EQ(def_v0->pattern.SetDest().IsHardReg(), equiv_before_dead_on_v1)
+        << "equiv_before_dead_on_v1=" << equiv_before_dead_on_v1 << "\n"
+        << lifted.FormatSummary();
+  };
+  run_o1_equiv_tiebreak(/*equiv_before_dead_on_v1=*/true);
+  run_o1_equiv_tiebreak(/*equiv_before_dead_on_v1=*/false);
+
+  // 2. `IsProtectedNoConflictLibcallPseudo` overlap-input protection
+  //    (`flow.c:2103-2114`): even without explicit `REG_NO_CONFLICT` notes on
+  //    subword writes inside a `(clobber (reg:DI hr)) (REG_LIBCALL)` block, an
+  //    overlapping same-base-hard-reg `SI` input and `DI` output stay lifted
+  //    together (`a0_pseudos >= 2`, positive), whereas a non-overlapping `SI`
+  //    input (`4 a0`) into `(clobber (reg:DI 8 t0))` without `REG_NO_CONFLICT`
+  //    is not protected by the overlap rule (negative).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+                "(clobber (reg:DI 4 a0)) (insn_list:REG_LIBCALL (nil))",
+                "(set (subreg:SI (reg:DI 4 a0) 1) (reg:SI 4 a0))",
+                "(set (subreg:SI (reg:DI 4 a0) 0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+                "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                "(set (reg:DI 4 a0) (reg:DI 4 a0)) "
+                "(insn_list:REG_RETVAL "
+                "(expr_list:REG_EQUAL (sign_extend:DI (reg:SI 4 a0)) (nil)))",
+                "(set (mem:DI (reg:SI 6 a2)) (reg:DI 4 a0)) "
+                "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:DI 4 a0) (nil)))",
+                "(set (reg/i:SI 2 v0) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+                "(use (reg/i:SI 2 v0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o1_mips2, 72);
+    int a0_pseudos = 0;
+    for (const auto& [p, hr] : lifted.sideband.reg_renumber) {
+      if (p >= 72 && hr == 4) {
+        ++a0_pseudos;
+      }
+    }
+    EXPECT_GE(a0_pseudos, 2) << lifted.FormatSummary();
+  }
+  {
+    // Negative: when the `SI` input is on a non-overlapping hard reg (`8 t0`
+    // instead of `4 a0`) without `REG_NO_CONFLICT`, `overlap_input` does not
+    // protect `8 t0`, so `SelectLocalDemotionWithModel` demotes `8 t0` when
+    // `local_alloc` would otherwise assign it `$2 v0`.
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.rpo_blocks.push_back(RtlBasicBlock{
+        .id = 0,
+        .instructions =
+            {
+                "(set (reg:SI 8 t0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                "(clobber (reg:DI 4 a0)) (insn_list:REG_LIBCALL (nil))",
+                "(set (subreg:SI (reg:DI 4 a0) 1) (reg:SI 8 t0))",
+                "(set (subreg:SI (reg:DI 4 a0) 0) (ashiftrt:SI (reg:SI 8 t0) (const_int 31))) "
+                "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+                "(set (reg:DI 4 a0) (reg:DI 4 a0)) "
+                "(insn_list:REG_RETVAL "
+                "(expr_list:REG_EQUAL (sign_extend:DI (reg:SI 8 t0)) (nil)))",
+                "(set (mem:DI (reg:SI 6 a2)) (reg:DI 4 a0)) "
+                "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:DI 4 a0) (nil)))",
+                "(set (reg/i:SI 2 v0) (const_int 0))",
+                "(use (reg/i:SI 2 v0))",
+            },
+    });
+    SyncAllBlocks(&cfg);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o1_mips2, 72);
+    auto def_t0 = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[0]);
+    ASSERT_TRUE(def_t0.ok()) << lifted.FormatSummary();
+    EXPECT_TRUE(def_t0->pattern.SetDest().IsHardReg()) << lifted.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertAlterRegCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

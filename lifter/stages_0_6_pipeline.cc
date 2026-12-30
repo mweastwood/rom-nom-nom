@@ -33,6 +33,7 @@
 #include "lifter/pass08_flow_analysis.h"
 #include "lifter/pipeline_search.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
+#include "lifter/reorg_model.h"
 #include "lifter/rtl_cfg_utils.h"
 #include "lifter/rtl_liveness.h"
 #include "lifter/sched_model.h"
@@ -2778,6 +2779,8 @@ StageStepOutput EvaluateStage1DbrCached(const RtlControlFlowGraph& in,
   StageStepOutput step = InvertPass01DbrScheduleWithChoices(in, profile, assignments);
   if (step.ok && !step.cfg.rpo_blocks.empty()) {
     step.cfg.pass = RtlPassKind::kJump2;
+    RepairPostStage1ChangedLivenessDeadNotes(in, profile, step.output_block_to_input_blocks,
+                                             &step.cfg);
   } else {
     step.ok = false;
     step.conflict.failing_stage = PipelineStage::kStage1DbrSchedule;

@@ -2068,5 +2068,174 @@ TEST(ReorgModelTest, ResolveConstZeroDeadOrderO1VsO2AndShieldedJump2MovePositive
   }
 }
 
+TEST(ReorgModelTest, RepairPostStage1ChangedLivenessDeadNotesPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0_prof{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  // Positive 1: cross-block restored delay-slot insn in `post_cfg` receives
+  // missing `(REG_DEAD (reg:SI 8 t0))`, and a stale `REG_DEAD (reg:SI 9 t1)`
+  // on a register newly made live-out by Stage 1 is stripped.
+  {
+    RtlControlFlowGraph pre_cfg;
+    pre_cfg.pass = RtlPassKind::kDbr;
+    pre_cfg.sideband.is_leaf_function = true;
+    pre_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {
+                "(set (reg:SI 8 t0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                "(set (reg:SI 9 t1) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+                "(set (mem:SI (reg:SI 29 sp)) (reg:SI 9 t1)) "
+                "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))",
+                "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 8 t0) (const_int 0)) "
+                "(label_ref L0) (pc)))) (insn (set (reg:SI 2 v0) (const_int 1)))])",
+            },
+            {2, 1}),
+        MakeConstZeroTestBlock(1, false,
+                               {"(set (reg/i:SI 2 v0) (const_int 0))", "(use (reg/i:SI 2 v0))",
+                                "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                               {}),
+        MakeConstZeroTestBlock(
+            2, true, {"(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+
+    RtlControlFlowGraph post_cfg;
+    post_cfg.pass = RtlPassKind::kJump2;
+    post_cfg.sideband.is_leaf_function = true;
+    post_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {
+                "(set (reg:SI 8 t0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+                "(set (reg:SI 9 t1) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+                "(set (mem:SI (reg:SI 29 sp)) (reg:SI 9 t1)) "
+                "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))",
+                "(set (pc) (if_then_else (eq:SI (reg:SI 8 t0) (const_int 0)) (label_ref L0) (pc)))",
+            },
+            {2, 1}),
+        MakeConstZeroTestBlock(1, false,
+                               {"(set (reg/i:SI 2 v0) (const_int 0))", "(use (reg/i:SI 2 v0))",
+                                "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                               {}),
+        MakeConstZeroTestBlock(
+            2, true,
+            {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))", "(use (reg/i:SI 2 v0))",
+             "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+            {}),
+    };
+    const BlockProvenance prov = {{0}, {1}, {2}};
+    RepairPostStage1ChangedLivenessDeadNotes(pre_cfg, o2_prof, prov, &post_cfg);
+    // Stale `REG_DEAD (reg:SI 9 t1)` stripped in B0 because B2 now reads `$t1`.
+    EXPECT_EQ(post_cfg.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 9 t1)"),
+              std::string::npos)
+        << post_cfg.rpo_blocks[0].instructions[2];
+    // Restored insn in B2 receives missing `REG_DEAD` for `$t0` and `$t1`.
+    EXPECT_NE(post_cfg.rpo_blocks[2].instructions[0].find("REG_DEAD (reg:SI 8 t0)"),
+              std::string::npos)
+        << post_cfg.rpo_blocks[2].instructions[0];
+    EXPECT_NE(post_cfg.rpo_blocks[2].instructions[0].find("REG_DEAD (reg:SI 9 t1)"),
+              std::string::npos)
+        << post_cfg.rpo_blocks[2].instructions[0];
+
+    // Negative 1: `-O0` leaves `post_cfg` untouched.
+    RtlControlFlowGraph o0_post = post_cfg;
+    o0_post.rpo_blocks[2].instructions[0] =
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))";
+    o0_post.rpo_blocks[2].SyncRtlInsnsFromInstructions();
+    RepairPostStage1ChangedLivenessDeadNotes(pre_cfg, o0_prof, prov, &o0_post);
+    EXPECT_EQ(o0_post.rpo_blocks[2].instructions[0].find("REG_DEAD"), std::string::npos);
+  }
+
+  // Negative 2: a same-block `SEQUENCE` slot whose read register `$6 a2` was
+  // ALREADY dead after the slot in `pre_cfg` is NOT modified when unpacked.
+  {
+    RtlControlFlowGraph pre_cfg;
+    pre_cfg.pass = RtlPassKind::kDbr;
+    pre_cfg.sideband.is_leaf_function = true;
+    pre_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+             "(insn (set (reg/i:SI 2 v0) (reg:SI 6 a2)))])"},
+            {}),
+    };
+    RtlControlFlowGraph post_cfg;
+    post_cfg.pass = RtlPassKind::kJump2;
+    post_cfg.sideband.is_leaf_function = true;
+    post_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(set (reg/i:SI 2 v0) (reg:SI 6 a2))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+            {}),
+    };
+    const BlockProvenance prov = {{0}};
+    RepairPostStage1ChangedLivenessDeadNotes(pre_cfg, o2_prof, prov, &post_cfg);
+    EXPECT_EQ(post_cfg.rpo_blocks[0].instructions[0], "(set (reg/i:SI 2 v0) (reg:SI 6 a2))");
+  }
+
+  // Negative 3: GP32 `movdi` refolded from `(subreg:SI (reg:DI ...) 0|1)`
+  // halves, `const_double` spill-init stores, and an already-bare branch
+  // inverted by `relax_delay_slots` never get fabricated `REG_DEAD`.
+  {
+    RtlControlFlowGraph pre_cfg;
+    pre_cfg.pass = RtlPassKind::kDbr;
+    pre_cfg.sideband.is_leaf_function = true;
+    pre_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(set (reg:DI 24 t8) (const_double (const_int 0) 19 1))",
+             "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:DI 24 t8))",
+             "(set (subreg:SI (reg/v:DI 6 a2) 0) (subreg:SI (reg:DI 18 s2) 0))",
+             "(sequence [(jump_insn (set (pc) (label_ref L1))) "
+             "(insn (set (subreg:SI (reg/v:DI 6 a2) 1) (subreg:SI (reg:DI 18 s2) 1)))])"},
+            {1}),
+        MakeConstZeroTestBlock(
+            1, true,
+            {"(set (reg:SI 25 t9) (const_int 1))",
+             "(set (pc) (if_then_else (ne:SI (reg:SI 2 v0) (reg:SI 25 t9)) (label_ref L2) (pc))) "
+             "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))"},
+            {2, 3}),
+        MakeConstZeroTestBlock(
+            2, true, {"(use (reg/i:DI 6 a2))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+        MakeConstZeroTestBlock(3, false,
+                               {"(set (reg:SI 24 t8) (const_int 1))", "(use (reg/i:DI 6 a2))",
+                                "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                               {}),
+    };
+    RtlControlFlowGraph post_cfg;
+    post_cfg.pass = RtlPassKind::kJump2;
+    post_cfg.sideband.is_leaf_function = true;
+    post_cfg.rpo_blocks = {
+        MakeConstZeroTestBlock(
+            0, false,
+            {"(set (reg:DI 24 t8) (const_double (const_int 0) 19 1))",
+             "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:DI 24 t8))",
+             "(set (reg:DI 6 a2) (reg:DI 18 s2))", "(set (pc) (label_ref L1))"},
+            {1}),
+        MakeConstZeroTestBlock(
+            1, true,
+            {"(set (reg:SI 25 t9) (const_int 1))",
+             "(set (pc) (if_then_else (eq:SI (reg:SI 2 v0) (reg:SI 25 t9)) (label_ref L3) (pc))) "
+             "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))"},
+            {3, 2}),
+        MakeConstZeroTestBlock(
+            2, true, {"(use (reg/i:DI 6 a2))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+        MakeConstZeroTestBlock(3, true,
+                               {"(set (reg:SI 24 t8) (const_int 1))", "(use (reg/i:DI 6 a2))",
+                                "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                               {}),
+    };
+    const BlockProvenance prov = {{0}, {1}, {2}, {3}};
+    RepairPostStage1ChangedLivenessDeadNotes(pre_cfg, o2_prof, prov, &post_cfg);
+    EXPECT_EQ(post_cfg.rpo_blocks[0].instructions[1].find("REG_DEAD"), std::string::npos)
+        << post_cfg.rpo_blocks[0].instructions[1];
+    EXPECT_EQ(post_cfg.rpo_blocks[0].instructions[2].find("REG_DEAD"), std::string::npos)
+        << post_cfg.rpo_blocks[0].instructions[2];
+    EXPECT_EQ(post_cfg.rpo_blocks[1].instructions[1].find("REG_DEAD (reg:SI 25 t9)"),
+              std::string::npos)
+        << post_cfg.rpo_blocks[1].instructions[1];
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

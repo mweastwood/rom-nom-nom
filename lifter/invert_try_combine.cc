@@ -1030,9 +1030,37 @@ std::vector<SplitCandidate> EnumerateInsnSplitCandidates(const ParsedBlockInsn& 
         break;
       }
     }
+    std::vector<RtlMachineMode> arm_scratch_modes;
+    for (size_t i = 1; i < pat.children.size(); ++i) {
+      if (pat.children[i].op == RtlOp::kClobber && pat.children[i].children.size() == 1 &&
+          pat.children[i].children[0].op == RtlOp::kScratch) {
+        arm_scratch_modes.push_back(pat.children[i].children[0].mode);
+      }
+    }
+    std::vector<RtlMachineMode> note_scratch_modes;
+    bool seen_dead_note = false;
+    bool has_dead_before_scratch_unused = false;
+    for (const RtlRegNote& note : slot.pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead) {
+        seen_dead_note = true;
+      } else if (note.kind == RtlMachineMode::kRegUnused && note.datum.op == RtlOp::kScratch) {
+        if (seen_dead_note) has_dead_before_scratch_unused = true;
+        note_scratch_modes.push_back(note.datum.mode);
+      }
+    }
+    std::vector<RtlMachineMode> reversed_arm_modes(arm_scratch_modes.rbegin(),
+                                                   arm_scratch_modes.rend());
+    const bool has_distinct_scratch_clobbers =
+        arm_scratch_modes.size() >= 2 && reversed_arm_modes != arm_scratch_modes;
+    const bool has_reversed_scratch_unused =
+        has_distinct_scratch_clobbers && note_scratch_modes == reversed_arm_modes;
+    const bool has_flow_order_scratch_unused = has_distinct_scratch_clobbers &&
+                                               note_scratch_modes == arm_scratch_modes &&
+                                               has_dead_before_scratch_unused;
+
     if (all_rest_clobbers && set0.SetDest().op == RtlOp::kMem && !set0.SetDest().flags.volatil &&
         set0.SetSrc().op == RtlOp::kFix && set0.SetSrc().children.size() == 1 &&
-        set0.SetSrc().children[0].op == RtlOp::kReg) {
+        set0.SetSrc().children[0].op == RtlOp::kReg && !has_flow_order_scratch_unused) {
       const RtlMachineMode im = set0.SetDest().mode;
       const RtlMachineMode fm = set0.SetSrc().children[0].mode;
       if ((im == RtlMachineMode::kSi || (im == RtlMachineMode::kDi && cfg.target_64bit)) &&
@@ -1071,47 +1099,51 @@ std::vector<SplitCandidate> EnumerateInsnSplitCandidates(const ParsedBlockInsn& 
           .patterns = {std::move(i2_pat), std::move(i3_pat)},
           .temp_pseudos = {t1},
       });
-    } else if (all_rest_clobbers && set0.SetDest().op == RtlOp::kReg &&
-               set0.SetSrc().op == RtlOp::kFix && set0.SetSrc().children.size() == 1 &&
-               set0.SetSrc().children[0].IsHardReg()) {
-      // Mirrors `combine.c:2196-2278` (`distribute_notes`) + `flow.c:1921-1927`:
-      // combining `(set (reg:M t1) (reg:M hr)) (REG_DEAD hr)` into a `PARALLEL`
-      // with distinct-mode `(clobber (scratch:M))` arms reverses the `PARALLEL`'s
-      // `REG_UNUSED (scratch:M)` notes relative to forward arm order.
-      std::vector<RtlMachineMode> arm_scratch_modes;
-      for (size_t i = 1; i < pat.children.size(); ++i) {
-        if (pat.children[i].children.size() == 1 &&
-            pat.children[i].children[0].op == RtlOp::kScratch) {
-          arm_scratch_modes.push_back(pat.children[i].children[0].mode);
-        }
-      }
-      std::vector<RtlMachineMode> note_scratch_modes;
-      const RtlExpr& src_hr = set0.SetSrc().children[0];
-      bool has_dead_src_hr = false;
-      for (const RtlRegNote& note : slot.pn.reg_notes) {
-        if (note.kind == RtlMachineMode::kRegUnused && note.datum.op == RtlOp::kScratch) {
-          note_scratch_modes.push_back(note.datum.mode);
-        } else if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
-                   note.datum.RegNo() == src_hr.RegNo() && note.datum.mode == src_hr.mode) {
-          has_dead_src_hr = true;
-        }
-      }
-      std::vector<RtlMachineMode> reversed_arm_modes = arm_scratch_modes;
-      std::reverse(reversed_arm_modes.begin(), reversed_arm_modes.end());
-      if (has_dead_src_hr && arm_scratch_modes.size() >= 2 &&
-          note_scratch_modes == reversed_arm_modes && note_scratch_modes != arm_scratch_modes) {
+    } else if (all_rest_clobbers && has_reversed_scratch_unused &&
+               set0.SetDest().op == RtlOp::kReg && !set0.SetDest().IsArgPointerReg()) {
+      // Mirrors `combine.c:2134-2160` (`i3_subst_into_i2`) & `2196-2278`
+      // (`distribute_notes`) + `flow.c:1921-1927`: reversed distinct-mode
+      // `REG_UNUSED (scratch:M)` notes on a `PARALLEL` arise either from
+      // `i3_subst_into_i2` into a hard-reg dest (`i2 = PARALLEL(set t1 ...)` +
+      // `i3 = (set dst_hr t1)`) or from combining a dying source copy
+      // (`i2 = (set t1 src)` + `i3 = PARALLEL(... t1 ...)`).
+      if (set0.SetDest().IsHardReg() && !has_dead_before_scratch_unused) {
         const int t1 = alloc.PeekFresh(0);
-        const RtlExpr t1_reg = RtlExpr::MakeReg(src_hr.mode, t1);
-        RtlExpr i2_pat = RtlExpr::MakeSet(t1_reg, src_hr);
-        RtlExpr i3_pat = pat;
-        i3_pat.children[0].children[1].children[0] = t1_reg;
+        const RtlExpr t1_reg = RtlExpr::MakeReg(set0.SetDest().mode, t1);
+        RtlExpr i2_pat = pat;
+        i2_pat.children[0] = RtlExpr::MakeSet(t1_reg, set0.SetSrc());
+        RtlExpr i3_pat = RtlExpr::MakeSet(set0.SetDest(), t1_reg);
         out.push_back(SplitCandidate{
             .tier = 1,
-            .kind = 54,
-            .label = "fix_trunc_reversed_scratch_unused_split",
+            .kind = 55,
+            .label = "parallel_hard_dest_i3_subst_into_i2",
+            .is_i3_subst_into_i2 = true,
             .patterns = {std::move(i2_pat), std::move(i3_pat)},
             .temp_pseudos = {t1},
         });
+      }
+      if (set0.SetSrc().children.size() == 1 && set0.SetSrc().children[0].op == RtlOp::kReg &&
+          !set0.SetSrc().children[0].IsArgPointerReg()) {
+        const RtlExpr& src_op = set0.SetSrc().children[0];
+        const bool has_dead_src = std::any_of(
+            slot.pn.reg_notes.begin(), slot.pn.reg_notes.end(), [&](const RtlRegNote& note) {
+              return note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kReg &&
+                     note.datum.RegNo() == src_op.RegNo() && note.datum.mode == src_op.mode;
+            });
+        if (has_dead_src) {
+          const int t1 = alloc.PeekFresh(0);
+          const RtlExpr t1_reg = RtlExpr::MakeReg(src_op.mode, t1);
+          RtlExpr i2_pat = RtlExpr::MakeSet(t1_reg, src_op);
+          RtlExpr i3_pat = pat;
+          i3_pat.children[0].children[1].children[0] = t1_reg;
+          out.push_back(SplitCandidate{
+              .tier = 1,
+              .kind = 54,
+              .label = "fix_trunc_reversed_scratch_unused_split",
+              .patterns = {std::move(i2_pat), std::move(i3_pat)},
+              .temp_pseudos = {t1},
+          });
+        }
       }
     }
   } else if (pat.IsSet()) {

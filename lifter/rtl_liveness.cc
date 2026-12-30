@@ -2684,10 +2684,15 @@ bool CanonicalizeInsnLivenessNoteOrderWithSpillMap(
   std::vector<RtlRegNote> existing_dead;
   std::vector<RtlRegNote> existing_unused;
   std::vector<RtlRegNote> suffix_non_liveness;
+  std::optional<size_t> first_dead_pos;
+  std::optional<size_t> last_unused_pos;
   for (size_t i = 0; i < pn->reg_notes.size(); ++i) {
     const RtlRegNote& note = pn->reg_notes[i];
     if (note.kind == RtlMachineMode::kRegDead) {
       if (note.datum.IsReg() || note.datum.IsMem()) {
+        if (!first_dead_pos.has_value()) {
+          first_dead_pos = i;
+        }
         existing_dead.push_back(note);
       } else if (i < *first_liveness_pos) {
         prefix_non_liveness.push_back(note);
@@ -2695,6 +2700,7 @@ bool CanonicalizeInsnLivenessNoteOrderWithSpillMap(
         suffix_non_liveness.push_back(note);
       }
     } else if (note.kind == RtlMachineMode::kRegUnused) {
+      last_unused_pos = i;
       existing_unused.push_back(note);
     } else if (i < *first_liveness_pos) {
       prefix_non_liveness.push_back(note);
@@ -3020,16 +3026,32 @@ bool CanonicalizeInsnLivenessNoteOrderWithSpillMap(
     reordered_dead = std::move(existing_dead);
   }
 
+  // Mirrors `combine.c:2134-2160` (`i3_subst_into_i2`): when `sched` has not
+  // run (`!sched_note_order`), `combine` may leave `i2`'s `REG_UNUSED` notes
+  // ahead of `REG_DEAD` notes; preserve that relative partition.
+  const bool preserve_unused_before_dead = !sched_note_order && !reordered_unused.empty() &&
+                                           !reordered_dead.empty() && first_dead_pos.has_value() &&
+                                           last_unused_pos.has_value() &&
+                                           *last_unused_pos < *first_dead_pos;
   std::vector<RtlRegNote> new_notes;
   new_notes.reserve(pn->reg_notes.size());
   for (RtlRegNote& n : prefix_non_liveness) {
     new_notes.push_back(std::move(n));
   }
-  for (RtlRegNote& n : reordered_dead) {
-    new_notes.push_back(std::move(n));
-  }
-  for (RtlRegNote& n : reordered_unused) {
-    new_notes.push_back(std::move(n));
+  if (preserve_unused_before_dead) {
+    for (RtlRegNote& n : reordered_unused) {
+      new_notes.push_back(std::move(n));
+    }
+    for (RtlRegNote& n : reordered_dead) {
+      new_notes.push_back(std::move(n));
+    }
+  } else {
+    for (RtlRegNote& n : reordered_dead) {
+      new_notes.push_back(std::move(n));
+    }
+    for (RtlRegNote& n : reordered_unused) {
+      new_notes.push_back(std::move(n));
+    }
   }
   for (RtlRegNote& n : suffix_non_liveness) {
     new_notes.push_back(std::move(n));

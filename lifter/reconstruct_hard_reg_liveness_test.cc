@@ -5406,5 +5406,119 @@ TEST(ReconstructHardRegLivenessTest,
             std::string::npos);
 }
 
+TEST(ReconstructHardRegLivenessTest,
+     O1FixParallelUnusedBeforeDeadCrossBlockDiPairClobberAndMemEquivDelayDep) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. `-O1` (`!RunsSched2()`) `fix` `PARALLEL` with >= 2 clobbers places
+  //    reversed clobber `REG_UNUSED` ahead of `REG_DEAD` (`combine.c:2134-2160`),
+  //    whereas `-O2` places `REG_DEAD` ahead of `REG_UNUSED` (`sched.c:2779`).
+  {
+    auto run_fix_order = [&](const CompilationProfile& prof) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kDbr;
+      cfg.sideband.is_leaf_function = true;
+      cfg.rpo_blocks = {
+          MakeBlock(0, false,
+                    {
+                        "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+                        "(clobber (reg:SI 8 t0)) (clobber (reg:DF 32 $f0)) ] )",
+                        "(use (reg/i:SI 2 v0))",
+                        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                    },
+                    {}),
+      };
+      ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, prof);
+      return cfg.rpo_blocks[0].instructions[0];
+    };
+    const std::string o1_insn = run_fix_order(o1_prof);
+    EXPECT_LT(o1_insn.find("REG_UNUSED (reg:SI 8 t0)"), o1_insn.find("REG_DEAD (reg:DF 44 $f12)"))
+        << o1_insn;
+    const std::string o2_insn = run_fix_order(o2_prof);
+    EXPECT_LT(o2_insn.find("REG_DEAD (reg:DF 44 $f12)"), o2_insn.find("REG_UNUSED")) << o2_insn;
+  }
+
+  // 2. Cross-block `DImode` `extendsidi2` into `($a2/$a3)` (`config/mips/mips.h:1255`,
+  //    `optabs.c:2485-2526`): a subsequent single-word write to `$a2` in `B1`
+  //    clobbers stale `$a3` in `call_fusage` (positive), whereas independent
+  //    `SImode` writes to `$a2`/`$a3` retain `$a3` (negative).
+  {
+    auto run_cross_di_pair = [&](bool b0_is_extendsidi2) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kDbr;
+      std::vector<std::string> b0_insns;
+      if (b0_is_extendsidi2) {
+        b0_insns = {
+            "(set (reg:SI 7 a3) (ashiftrt:SI (reg:SI 16 s0) (const_int 16)))",
+            "(set (reg:SI 6 a2) (ashiftrt:SI (reg:SI 16 s0) (const_int 31)))",
+        };
+      } else {
+        b0_insns = {
+            "(set (reg:SI 7 a3) (plus:SI (reg:SI 16 s0) (const_int 3)))",
+            "(set (reg:SI 6 a2) (plus:SI (reg:SI 17 s1) (const_int 5)))",
+        };
+      }
+      cfg.rpo_blocks = {
+          MakeBlock(0, false, std::move(b0_insns), {1}),
+          MakeBlock(1, true,
+                    {
+                        "(set (reg:SI 4 a0) (reg:SI 16 s0))",
+                        "(set (reg:SI 5 a1) (reg:SI 17 s1))",
+                        "(set (reg:SI 6 a2) (const_int 7))",
+                        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"fn\"))) "
+                        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+                        "(use (reg/i:SI 2 v0))",
+                        "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                    },
+                    {}),
+      };
+      cfg.rpo_blocks[1].predecessors = {0};
+      ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+      for (const RtlExpr& fu : cfg.rpo_blocks[1].rtl_insns[3].call_fusage) {
+        if (fu.op == RtlOp::kUse && fu.children.size() == 1 && fu.children[0].IsHardReg() &&
+            fu.children[0].RegNo() == 7) {
+          return true;
+        }
+      }
+      return false;
+    };
+    EXPECT_FALSE(run_cross_di_pair(/*b0_is_extendsidi2=*/true));
+    EXPECT_TRUE(run_cross_di_pair(/*b0_is_extendsidi2=*/false));
+  }
+
+  // 3. `SynthesizeStage0MemRegEquivNotesForBlock` Rule A delay-slot fallback
+  //    (`local-alloc.c:559-603`, `reorg.c:2948`): when an intervening insn in
+  //    `[s_store, s_dead)` defines a non-`r` input (`$t0`) read by `s_dead`,
+  //    `s_dead` could never have preceded `s_store`, so `REG_EQUIV` is blocked
+  //    (negative); with no dependency on the intervening insn, `REG_EQUIV` is
+  //    synthesized (positive).
+  {
+    auto run_dep_case = [&](bool intervening_defs_slot_input) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kDbr;
+      cfg.rpo_blocks = {
+          MakeBlock(0, false,
+                    {
+                        "(set (reg:SI 3 v1) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+                        "(set (mem:SI (symbol_ref:SI (\"g_dep\"))) (reg:SI 3 v1))",
+                        intervening_defs_slot_input ? "(set (reg:SI 8 t0) (const_int 9))"
+                                                    : "(set (reg:SI 9 t1) (const_int 9))",
+                        "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+                        "(insn (set (reg/i:SI 2 v0) (plus:SI (reg:SI 3 v1) (reg:SI 8 t0))))])",
+                    },
+                    {}),
+      };
+      ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+      return cfg.rpo_blocks[0].instructions[0];
+    };
+    EXPECT_EQ(run_dep_case(/*intervening_defs_slot_input=*/true).find("REG_EQUIV"),
+              std::string::npos);
+    EXPECT_NE(
+        run_dep_case(/*intervening_defs_slot_input=*/false).find("REG_EQUIV (mem:SI (symbol_ref"),
+        std::string::npos);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

@@ -10,6 +10,7 @@
 #include "absl/types/span.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/rtl_cfg_utils.h"
 
 namespace rom_nom_nom::lifter {
 
@@ -187,6 +188,17 @@ bool HasAnyUnfilledTrivialSimpleDelaySlot(const RtlControlFlowGraph& cfg,
 void ResolvePostReloadConstZeroRegDeadNotes(RtlControlFlowGraph* cfg,
                                             const CompilationProfile& profile);
 void ResolvePostReloadConstZeroRegDeadNotes(RtlControlFlowGraph* cfg);
+
+// Mirrors `reorg.c:1090, 2282-2306, 3903-3915` + `flow.c:2485-2534`:
+// reconciles `REG_DEAD` notes after Stage 1 restores stolen delay-slot,
+// relaxed target, and epilogue-delay instructions into the `.11.jump2` CFG.
+// Touches ONLY instructions newly restored/moved by Stage 1 and hard-register
+// words whose block-exit or block-entry liveness flipped between `pre_cfg` and
+// `post_cfg`.
+void RepairPostStage1ChangedLivenessDeadNotes(const RtlControlFlowGraph& pre_cfg,
+                                              const CompilationProfile& profile,
+                                              const BlockProvenance& prov,
+                                              RtlControlFlowGraph* post_cfg);
 
 // Mirrors `reorg.c:3349-3368` (`fill_slots_from_thread` calling
 // `redundant_insn`): in a self-loop polling block

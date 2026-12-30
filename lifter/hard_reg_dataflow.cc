@@ -303,6 +303,7 @@ struct ArgScratchState {
   RegMask bit_test_scratch = 0;
   RegMask loop_iv_cand = 0;
   RegMask di_pair_even = 0;
+  std::array<int, 2> di_ext_odd_src_reg = {-1, -1};  // slot 0 -> $a1, slot 1 -> $a3
   bool block_has_backedge = false;
 };
 
@@ -706,11 +707,40 @@ struct CallArgFusageContext {
     // or `($a2/$a3)`. A subsequent single-word overwrite of the even half
     // destroys that 64-bit value, so the stale odd half cannot survive as an
     // independent trailing call argument register.
+    RegMask di_subreg_dest_even = 0;
+    if (!gp64 && pn.pattern.IsSet() && pn.pattern.SetDest().op == RtlOp::kSubreg &&
+        !pn.pattern.SetDest().children.empty() && pn.pattern.SetDest().children[0].IsHardReg() &&
+        pn.pattern.SetDest().children[0].mode == RtlMachineMode::kDi) {
+      const int dr = pn.pattern.SetDest().children[0].RegNo();
+      if (dr == 4 || dr == 6) {
+        di_subreg_dest_even = RegMask{1} << dr;
+      }
+    }
     if (!gp64) {
-      for (int even_gpr : {4, 6}) {
+      // Mirrors `optabs.c:2485-2526` (`extendsidi2` / `extendhidi2` /
+      // `extendqidi2`): before `RestoreStage0DbrNoConflictExtendClobbers` wraps
+      // `(subreg:SI (reg:DI even_gpr) 1/0)`, an `extendsidi2` into `($a0/$a1)`
+      // or `($a2/$a3)` writes `odd_gpr` from `x` (or `(ashiftrt:SI x 16|24)`)
+      // and then sign-fills `even_gpr = (ashiftrt:SI x 31)`. Track `x` so the
+      // sign-fill marks `di_pair_even` without clobbering `odd_gpr`.
+      for (int idx = 0; idx < 2; ++idx) {
+        const int even_gpr = (idx == 0) ? 4 : 6;
+        const int odd_gpr = even_gpr + 1;
         const RegMask even_bit = RegMask{1} << even_gpr;
-        const RegMask odd_bit = RegMask{1} << (even_gpr + 1);
-        if ((active_scratch->di_pair_even & even_bit) != 0 && (arg_explicit_sets & even_bit) != 0 &&
+        const RegMask odd_bit = RegMask{1} << odd_gpr;
+        if (pn.pattern.IsSet() && pn.pattern.SetDest().IsHardReg() &&
+            pn.pattern.SetDest().mode == RtlMachineMode::kSi &&
+            pn.pattern.SetDest().RegNo() == even_gpr &&
+            pn.pattern.SetSrc().op == RtlOp::kAshiftrt &&
+            pn.pattern.SetSrc().children.size() == 2 &&
+            pn.pattern.SetSrc().children[0].IsHardReg() &&
+            pn.pattern.SetSrc().children[1].IsConstInt() &&
+            pn.pattern.SetSrc().children[1].int_val == 31 &&
+            active_scratch->di_ext_odd_src_reg[idx] == pn.pattern.SetSrc().children[0].RegNo()) {
+          di_subreg_dest_even |= even_bit;
+        }
+        if ((active_scratch->di_pair_even & even_bit) != 0 &&
+            (di_subreg_dest_even & even_bit) == 0 && (arg_explicit_sets & even_bit) != 0 &&
             (arg_explicit_sets & odd_bit) == 0) {
           clobbered |= odd_bit;
         }
@@ -762,13 +792,37 @@ struct CallArgFusageContext {
     active_scratch->bit_test_scratch &= ~(clobbered | arg_explicit_sets);
     active_scratch->loop_iv_cand &= ~(clobbered | arg_explicit_sets);
     if (!gp64) {
-      for (int even_gpr : {4, 6}) {
-        const RegMask pair_mask = (RegMask{1} << even_gpr) | (RegMask{1} << (even_gpr + 1));
-        if (((clobbered | arg_explicit_sets) & pair_mask) != 0) {
-          active_scratch->di_pair_even &= ~(RegMask{1} << even_gpr);
+      for (int idx = 0; idx < 2; ++idx) {
+        const int even_gpr = (idx == 0) ? 4 : 6;
+        const int odd_gpr = even_gpr + 1;
+        const RegMask even_bit = RegMask{1} << even_gpr;
+        const RegMask odd_bit = RegMask{1} << odd_gpr;
+        const RegMask pair_mask = even_bit | odd_bit;
+        if (active_scratch->di_ext_odd_src_reg[idx] >= 0 &&
+            ((e.defs | clobbered) & (RegMask{1} << active_scratch->di_ext_odd_src_reg[idx])) != 0) {
+          active_scratch->di_ext_odd_src_reg[idx] = -1;
         }
-        if ((arg_explicit_sets & pair_mask) == pair_mask) {
-          active_scratch->di_pair_even |= (RegMask{1} << even_gpr);
+        if (((clobbered | arg_explicit_sets) & odd_bit) != 0) {
+          active_scratch->di_ext_odd_src_reg[idx] = -1;
+          if (pn.pattern.IsSet() && pn.pattern.SetDest().IsHardReg() &&
+              pn.pattern.SetDest().mode == RtlMachineMode::kSi &&
+              pn.pattern.SetDest().RegNo() == odd_gpr) {
+            const RtlExpr& s = pn.pattern.SetSrc();
+            if (s.IsHardReg() && s.mode == RtlMachineMode::kSi) {
+              active_scratch->di_ext_odd_src_reg[idx] = s.RegNo();
+            } else if (s.op == RtlOp::kAshiftrt && s.children.size() == 2 &&
+                       s.children[0].IsHardReg() && s.children[1].IsConstInt() &&
+                       (s.children[1].int_val == 16 || s.children[1].int_val == 24)) {
+              active_scratch->di_ext_odd_src_reg[idx] = s.children[0].RegNo();
+            }
+          }
+        }
+        if (((clobbered | arg_explicit_sets) & pair_mask) != 0 &&
+            (di_subreg_dest_even & even_bit) == 0) {
+          active_scratch->di_pair_even &= ~even_bit;
+        }
+        if ((arg_explicit_sets & pair_mask) == pair_mask || (di_subreg_dest_even & even_bit) != 0) {
+          active_scratch->di_pair_even |= even_bit;
         }
       }
     }
@@ -1191,9 +1245,11 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
     return (b < jt_index_clears.size() && i < jt_index_clears[b].size()) ? jt_index_clears[b][i]
                                                                          : RegMask{0};
   };
+  constexpr RegMask kDiArgPairEvenMask = (RegMask{1} << 4) | (RegMask{1} << 6);
   std::vector<RegMask> must_valid_in(n_blocks, ctx.is_unoptimized ? RegMask{0} : kArgRegMask);
   std::vector<RegMask> may_explicit_in(n_blocks, 0);
   std::vector<RegMask> may_unread_in(n_blocks, 0);
+  std::vector<RegMask> must_di_pair_in(n_blocks, 0);
   std::vector<bool> has_arg_init(n_blocks, ctx.is_unoptimized);
   if (!ctx.is_unoptimized && ctx.profile != nullptr && n_blocks > 0 && incoming_param_regs != 0) {
     must_valid_in[0] = incoming_param_regs;
@@ -1207,9 +1263,11 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
     std::vector<RegMask> next_valid_in(n_blocks, kArgRegMask);
     std::vector<RegMask> next_explicit_in(n_blocks, 0);
     std::vector<RegMask> next_unread_in(n_blocks, 0);
+    std::vector<RegMask> next_di_pair_in(n_blocks, kDiArgPairEvenMask);
     std::vector<bool> next_init(n_blocks, false);
     next_valid_in[0] = incoming_param_regs;
     next_explicit_in[0] = b0_forwarded_incoming_explicit;
+    next_di_pair_in[0] = 0;
     next_init[0] = true;
 
     for (size_t b = 0; b < n_blocks; ++b) {
@@ -1223,6 +1281,7 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
       RegMask cur_explicit = may_explicit_in[b];
       RegMask cur_unread = may_unread_in[b];
       ArgScratchState cur_scratch{
+          .di_pair_even = must_di_pair_in[b],
           .block_has_backedge = std::any_of(ctx.cfg.rpo_blocks[b].successors.begin(),
                                             ctx.cfg.rpo_blocks[b].successors.end(),
                                             [b](size_t sb) { return sb <= b; }),
@@ -1230,9 +1289,11 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
       RegMask ft_valid = 0;
       RegMask ft_explicit = 0;
       RegMask ft_unread = 0;
+      RegMask ft_di_pair = 0;
       RegMask taken_valid = 0;
       RegMask taken_explicit = 0;
       RegMask taken_unread = 0;
+      RegMask taken_di_pair = 0;
       bool split_edges = false;
       const size_t n_insns = res->block_summaries[b].size();
       const bool is_cond = (ctx.cfg.rpo_blocks[b].successors.size() >= 2);
@@ -1247,6 +1308,7 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
           ft_valid = cur_valid;
           ft_explicit = cur_explicit;
           ft_unread = cur_unread;
+          ft_di_pair = cur_scratch.di_pair_even;
           taken_valid = cur_valid;
           taken_explicit = cur_explicit;
           taken_unread = cur_unread;
@@ -1257,6 +1319,7 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
           ctx.StepArgElem(isum.slot, isum.slot_pn, &taken_saw_call, &taken_pending_saves,
                           &taken_active_saves, &taken_valid, &taken_explicit, &taken_unread,
                           &taken_scratch);
+          taken_di_pair = taken_scratch.di_pair_even;
           split_edges = true;
           break;
         }
@@ -1291,21 +1354,27 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
             split_edges ? ((sb == b + 1) ? ft_explicit : taken_explicit) : cur_explicit;
         const RegMask edge_unread =
             split_edges ? ((sb == b + 1) ? ft_unread : taken_unread) : cur_unread;
+        const RegMask edge_di_pair =
+            split_edges ? ((sb == b + 1) ? ft_di_pair : taken_di_pair) : cur_scratch.di_pair_even;
         next_valid_in[sb] &= edge_valid;
         next_explicit_in[sb] |= edge_explicit;
         next_unread_in[sb] |= edge_unread;
+        next_di_pair_in[sb] &= edge_di_pair;
         next_init[sb] = true;
       }
     }
 
     for (size_t b = 0; b < n_blocks; ++b) {
       if (!arg_reachable[b]) continue;
+      const RegMask next_dp = next_init[b] ? next_di_pair_in[b] : RegMask{0};
       if (next_init[b] != has_arg_init[b] || next_valid_in[b] != must_valid_in[b] ||
-          next_explicit_in[b] != may_explicit_in[b] || next_unread_in[b] != may_unread_in[b]) {
+          next_explicit_in[b] != may_explicit_in[b] || next_unread_in[b] != may_unread_in[b] ||
+          next_dp != must_di_pair_in[b]) {
         has_arg_init[b] = next_init[b];
         must_valid_in[b] = next_valid_in[b];
         may_explicit_in[b] = next_explicit_in[b];
         may_unread_in[b] = next_unread_in[b];
+        must_di_pair_in[b] = next_dp;
         changed_arg_fwd = true;
       }
     }
@@ -1328,6 +1397,7 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
       RegMask cur_unread = may_unread_in[b];
       RegMask cur_local_unread = 0;
       ArgScratchState cur_scratch{
+          .di_pair_even = must_di_pair_in[b],
           .block_has_backedge = std::any_of(ctx.cfg.rpo_blocks[b].successors.begin(),
                                             ctx.cfg.rpo_blocks[b].successors.end(),
                                             [b](size_t sb) { return sb <= b; }),
@@ -3927,12 +3997,25 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
     const bool reverse_clobbers =
         clobber_regs.size() >= 2 &&
         (has_pinned_low_set_dest || has_truncate || force_reverse_clobbers);
+    const size_t notes_before_clobbers = pn->reg_notes.size();
     if (reverse_clobbers) {
       for (auto it = clobber_regs.rbegin(); it != clobber_regs.rend(); ++it) {
         emit_unused_for_reg(*it);
       }
     } else {
       for (int cr : clobber_regs) emit_unused_for_reg(cr);
+    }
+    // Mirrors `combine.c:2134-2160` (`i3_subst_into_i2`): when neither `sched1`
+    // nor `sched2` runs (`-O1`, `!runs_sched2`), `combine` places the reversed
+    // `REG_UNUSED` clobber notes of a `fix_trunc*` `i3_subst_into_i2` `PARALLEL`
+    // ahead of `REG_DEAD` notes, and `local-alloc`/`reload` preserve that order.
+    const bool is_fix_parallel = !pn->pattern.children.empty() && pn->pattern.children[0].IsSet() &&
+                                 pn->pattern.children[0].SetSrc().op == RtlOp::kFix;
+    if (!runs_sched2 && reverse_clobbers && is_fix_parallel &&
+        pn->reg_notes.size() > notes_before_clobbers && notes_before_clobbers > 0) {
+      std::rotate(pn->reg_notes.begin(),
+                  pn->reg_notes.begin() + static_cast<ptrdiff_t>(notes_before_clobbers),
+                  pn->reg_notes.end());
     }
     // Mirrors `flow.c:2131-2136` (`mark_set_1`): unallocated `(clobber
     // (scratch:M))` arms (e.g., `*X` alternative on `fix_trunc*`) retain

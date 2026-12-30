@@ -3225,6 +3225,26 @@ void SynthesizeStage0MemRegEquivNotesForBlock(
         const RtlExpr& st_base = Stage0UnwrapMemBaseOffset(st_set->SetDest().children[0], &sym_off);
         const bool is_gp_lo_sum = st_set->SetDest().children[0].op == RtlOp::kLoSum;
         if (is_gp_lo_sum || !Stage0ConstantAddrBaseP(st_base)) continue;
+        // Mirrors `local-alloc.c:559-603, 990-1000` + `reorg.c:2948`:
+        // `validate_equiv_mem` rejects any store to `equiv_mem` while `r` is
+        // still live, so `s_store < s_dead` can only hold if `reorg` moved
+        // `s_dead` forward past `s_store` into the branch delay slot. Reject
+        // whenever a dependency in `[s_store, s_dead)` proves `s_dead` could
+        // never have preceded `s_store`.
+        bool dead_depends_on_intervening = false;
+        const RegMask dead_uses_non_r = esums[s_dead].uses & ~reg_m;
+        const RegMask dead_defs = esums[s_dead].defs;
+        for (size_t k = s_store; k < s_dead; ++k) {
+          if (steps[k].pn->pattern.op == RtlOp::kUse || steps[k].pn->pattern.op == RtlOp::kNote) {
+            continue;
+          }
+          if (esums[k].is_call || (esums[k].defs & dead_uses_non_r) != 0 ||
+              ((esums[k].uses | esums[k].defs) & dead_defs) != 0) {
+            dead_depends_on_intervening = true;
+            break;
+          }
+        }
+        if (dead_depends_on_intervening) continue;
         if (ctx.ValidateEquivMem(effective_init_s, s_store, effective_init_m, st_set->SetDest()) &&
             ctx.ValidateEquivMem(s_store + 1, s_dead, effective_init_m, st_set->SetDest()) &&
             !ctx.MemrefUsedBetween(st_set->SetDest(), effective_init_s, s_store) &&

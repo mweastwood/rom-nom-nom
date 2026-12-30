@@ -9354,9 +9354,75 @@ bool IsProtectedNoConflictLibcallPseudo(const std::vector<RtlPatternAndNotes>& b
             }
           }
         }
+        // Also protect same-base-hard-reg inputs consumed inside a multi-word
+        // `(clobber (reg:DI lc_dest)) (REG_LIBCALL)` subreg write sequence even
+        // when `REG_NO_CONFLICT` was absent on `blk[k]` (`flow.c:2103-2114`).
+        const RtlExpr& kp = blk[k].pattern;
+        if (kp.IsSet() && kp.children.size() == 2 && kp.SetDest().op == RtlOp::kSubreg &&
+            !kp.SetDest().children.empty() && kp.SetDest().children[0].IsPseudoReg() &&
+            kp.SetDest().children[0].RegNo() == lc_dest && d_it != target_hr_by_pseudo.end()) {
+          bool overlap_input = false;
+          kp.SetSrc().Visit([&](const RtlExpr& n) {
+            if (!n.IsPseudoReg()) return;
+            const auto q_it = target_hr_by_pseudo.find(n.RegNo());
+            if (q_it != target_hr_by_pseudo.end() &&
+                (q_it->second == d_it->second || q_it->second == d_it->second + 1)) {
+              if (lc_dest == p || (n.RegNo() == p && q_it->second == exp)) {
+                overlap_input = true;
+              }
+            }
+          });
+          if (overlap_input) {
+            return true;
+          }
+        }
         if (HasRegNoteKind(blk[k], RtlMachineMode::kRegRetval)) {
           break;
         }
+      }
+    }
+  }
+  return false;
+}
+
+// Mirrors `flow.c:2103-2114, 2599`: on a multi-word pseudo `p` (e.g. `DImode`
+// under `!gp64`), `(clobber (reg:DI p)) (REG_LIBCALL)` followed by `(subreg:SI
+// (reg:DI p) 0/1)` writes keeps `p` live without `REG_UNUSED`, whereas demoting
+// `p` to a hard register flattens the subregs to independent full-word writes
+// and causes `flow.c` to attach `(REG_UNUSED (reg:DI hr))` or delete earlier
+// definitions of `hr`.
+bool IsUnunusedMultiWordLibcallClobberPseudo(const std::vector<RtlPatternAndNotes>& blk, int p,
+                                             bool gp64) {
+  const int word_bytes = gp64 ? 8 : 4;
+  for (const RtlPatternAndNotes& pn : blk) {
+    if (pn.pattern.op == RtlOp::kClobber && pn.pattern.children.size() == 1 &&
+        pn.pattern.children[0].IsPseudoReg() && pn.pattern.children[0].RegNo() == p &&
+        MipsModeByteSize(pn.pattern.children[0].mode) > word_bytes &&
+        HasRegNoteKind(pn, RtlMachineMode::kRegLibcall) &&
+        !HasRegNoteKind(pn, RtlMachineMode::kRegUnused)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `sched.c:2770-2772, 3566-3611` + `local-alloc.c:1019-1022`: when a
+// block-local pseudo's defining insn carries `REG_EQUIV` ahead of `REG_DEAD`,
+// demoting it to a hard register prevents `InvertUpdateEquivRegs` from
+// stripping `REG_EQUIV`, leaving `(REG_EQUIV ...)(REG_DEAD ...)` outside
+// `Im(F_sched1)` and `Im(F_flow)`.
+bool HasRegEquivBeforeRegDeadOnDef(const std::vector<RtlPatternAndNotes>& blk, int regno) {
+  for (const RtlPatternAndNotes& pn : blk) {
+    const RtlExpr* ss = SingleSet(pn);
+    if (ss == nullptr || !ss->SetDest().IsPseudoReg() || ss->SetDest().RegNo() != regno) {
+      continue;
+    }
+    bool saw_equiv = false;
+    for (const RtlRegNote& n : pn.reg_notes) {
+      if (n.kind == RtlMachineMode::kRegEquiv) {
+        saw_equiv = true;
+      } else if (n.kind == RtlMachineMode::kRegDead && saw_equiv) {
+        return true;
       }
     }
   }
@@ -11681,29 +11747,6 @@ LocalResolutionAction TryBuildPoisonedConsumerJointDemotion(
   return LocalResolutionAction{.demotes = std::move(joint_demotes)};
 }
 
-// Mirrors `sched.c:2770-2772, 3566-3611` + `local-alloc.c:1019-1022`: when a
-// block-local pseudo's defining insn carries `REG_EQUIV` ahead of `REG_DEAD`,
-// demoting it to a hard register prevents `InvertUpdateEquivRegs` from
-// stripping `REG_EQUIV`, leaving `(REG_EQUIV ...)(REG_DEAD ...)` outside
-// `Im(F_sched1)`.
-bool HasRegEquivBeforeRegDeadOnDef(const std::vector<RtlPatternAndNotes>& blk, int regno) {
-  for (const RtlPatternAndNotes& pn : blk) {
-    const RtlExpr* ss = SingleSet(pn);
-    if (ss == nullptr || !ss->SetDest().IsPseudoReg() || ss->SetDest().RegNo() != regno) {
-      continue;
-    }
-    bool saw_equiv = false;
-    for (const RtlRegNote& n : pn.reg_notes) {
-      if (n.kind == RtlMachineMode::kRegEquiv) {
-        saw_equiv = true;
-      } else if (n.kind == RtlMachineMode::kRegDead && saw_equiv) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 // Selects the single best pseudo (or atomic candidate + poisoned-consumer
 // demotion/coalesce action) in block `b` using `local_alloc_model` trial
 // evaluation, `global_alloc_model` preference preservation, structural
@@ -12036,7 +12079,11 @@ LocalResolutionAction SelectLocalDemotionWithModel(
     const bool clean = !has_equiv && !multi_clob && !self_dead && !poisons_dn;
 
     const int breaks_sched1_equiv_order =
-        (mips_cfg.runs_sched1 && HasRegEquivBeforeRegDeadOnDef(raw_blk, cand.regno)) ? 1 : 0;
+        (HasRegEquivBeforeRegDeadOnDef(raw_blk, cand.regno) ||
+         (b < view->live_blocks.size() &&
+          IsUnunusedMultiWordLibcallClobberPseudo(view->live_blocks[b], cand.regno, gp64)))
+            ? 1
+            : 0;
     const CandidateRank rank{
         .global_pref_broken = 0,
         .callee_saved_with_bank_spills = cand.callee_saved_with_bank_spills,

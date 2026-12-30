@@ -12917,6 +12917,7 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
                                                        int lc_idx, int last_idx, int target_dh) {
   const RtlExpr* word1_src = nullptr;
   const RtlExpr* word0_src = nullptr;
+  int word0_idx = -1;
   for (int k = lc_idx + 1; k <= last_idx && k < static_cast<int>(block.size()); ++k) {
     const RtlExpr& pat = block[static_cast<size_t>(k)].pn.pattern;
     if (!pat.IsSet() || pat.children.size() != 2 || pat.SetDest().op != RtlOp::kSubreg ||
@@ -12930,13 +12931,76 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
       word1_src = &pat.SetSrc();
     } else if (pat.SetDest().int_val == 0 && word0_src == nullptr) {
       word0_src = &pat.SetSrc();
+      word0_idx = k;
     }
   }
-  if (word1_src == nullptr || word0_src == nullptr) {
+  if (word1_src == nullptr || word0_src == nullptr || word0_idx < 0) {
     return std::nullopt;
   }
-  const bool word0_is_zero = word0_src->IsConstInt() && word0_src->int_val == 0;
-  if (word0_is_zero) {
+  auto is_zero_fill = [](const RtlExpr& e) { return e.IsConstInt() && e.int_val == 0; };
+  auto is_sign_fill = [](const RtlExpr& e) {
+    return e.op == RtlOp::kAshiftrt && e.children.size() == 2 && e.children[0].IsReg() &&
+           e.children[0].mode == RtlMachineMode::kSi && e.children[1].IsConstInt() &&
+           e.children[1].int_val == 31;
+  };
+  auto is_trackable_word0_carrier = [](const RtlExpr& e) {
+    return (e.IsReg() && !e.IsArgPointerReg() && e.mode == RtlMachineMode::kSi) ||
+           (e.IsMem() && e.mode == RtlMachineMode::kSi && !e.flags.volatil);
+  };
+  auto expr_overwrites_carrier = [](const RtlExpr& pat, const RtlExpr& carrier) {
+    auto writes_dst = [&](const RtlExpr& raw) {
+      const RtlExpr& dst =
+          (raw.op == RtlOp::kSubreg && !raw.children.empty()) ? raw.children[0] : raw;
+      if (carrier.IsReg()) {
+        if (!dst.IsReg() || dst.IsArgPointerReg()) return false;
+        const int cr = carrier.RegNo(), dr = dst.RegNo();
+        const int span = (dr < kMipsFirstPseudoRegister &&
+                          (dst.mode == RtlMachineMode::kDi || dst.mode == RtlMachineMode::kDf))
+                             ? 2
+                             : 1;
+        return cr >= dr && cr < dr + span;
+      }
+      return dst.IsMem() ||
+             (dst.IsReg() && !dst.IsArgPointerReg() && carrier.ContainsReg(dst.RegNo()));
+    };
+    auto check_arm = [&](const RtlExpr& e) {
+      if (e.IsSet() && e.children.size() == 2) return writes_dst(e.SetDest());
+      if (e.op == RtlOp::kClobber && !e.children.empty()) return writes_dst(e.children[0]);
+      return false;
+    };
+    if (pat.op == RtlOp::kParallel) {
+      return std::any_of(pat.children.begin(), pat.children.end(), check_arm);
+    }
+    return check_arm(pat);
+  };
+  // Follow reaching defs in `block` (<= 3 hops, e.g. `ashiftrt 31 -> reg ->
+  // spill mem -> reg -> subreg 0`) so plain `REG`/`MEM` only match when proven
+  // to carry `(const_int 0)` or `(ashiftrt 31)`.
+  RtlExpr resolved_word0 = *word0_src;
+  int cur_idx = word0_idx;
+  for (int hop = 0; hop < 3 && !is_zero_fill(resolved_word0) && !is_sign_fill(resolved_word0) &&
+                    is_trackable_word0_carrier(resolved_word0);
+       ++hop) {
+    bool found_def = false;
+    for (int k = cur_idx - 1; k >= 0; --k) {
+      const sched_model::Insn& ki = block[static_cast<size_t>(k)];
+      const RtlExpr& kp = ki.pn.pattern;
+      if (kp.op == RtlOp::kNote || kp.op == RtlOp::kUse) continue;
+      if (ki.kind == sched_model::Insn::Kind::kCall || ki.kind == sched_model::Insn::Kind::kJump ||
+          kp.op == RtlOp::kReturn || kp.op == RtlOp::kSequence) {
+        break;
+      }
+      if (kp.IsSet() && kp.children.size() == 2 && kp.SetDest() == resolved_word0) {
+        resolved_word0 = kp.SetSrc();
+        cur_idx = k;
+        found_def = true;
+        break;
+      }
+      if (expr_overwrites_carrier(kp, resolved_word0)) break;
+    }
+    if (!found_def) break;
+  }
+  if (is_zero_fill(resolved_word0)) {
     if (word1_src->IsReg() && word1_src->mode == RtlMachineMode::kSi) {
       return RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi, *word1_src);
     }
@@ -12957,13 +13021,7 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
     }
     return std::nullopt;
   }
-  const bool word0_is_sign_fill =
-      (word0_src->op == RtlOp::kAshiftrt && word0_src->children.size() == 2 &&
-       word0_src->children[0].IsReg() && word0_src->children[0].mode == RtlMachineMode::kSi &&
-       word0_src->children[1].IsConstInt() && word0_src->children[1].int_val == 31) ||
-      (word0_src->IsReg() && word0_src->mode == RtlMachineMode::kSi) ||
-      (word0_src->IsMem() && word0_src->mode == RtlMachineMode::kSi && !word0_src->flags.volatil);
-  if (!word0_is_sign_fill) {
+  if (!is_sign_fill(resolved_word0)) {
     return std::nullopt;
   }
   if (word1_src->IsReg() && word1_src->mode == RtlMachineMode::kSi) {
@@ -18475,6 +18533,54 @@ RtlControlFlowGraph InvertScheduleBlockWithChoices(const RtlControlFlowGraph& sc
   if (ran_sched) {
     if (scheduled_cfg.pass == RtlPassKind::kSched) {
       UnscheduleSched1WithModel(&out, profile, guidance);
+      // Mirrors `combine.c:2134-2160` (`i3_subst_into_i2`) + `sched.c:2779-3018`:
+      // restore pre-`sched1` `[REG_UNUSED(rev scratch), REG_DEAD]` note order on
+      // hard-reg/`MEM`-dest `PARALLEL`s with distinct-mode `(clobber (scratch:M))`.
+      auto is_scratch_unused = [](const RtlRegNote& rn) {
+        return rn.kind == RtlMachineMode::kRegUnused && rn.datum.op == RtlOp::kScratch;
+      };
+      for (RtlBasicBlock& blk : out.rpo_blocks) {
+        const bool synced = (blk.rtl_insns.size() == blk.instructions.size());
+        for (size_t i = 0; i < blk.instructions.size(); ++i) {
+          auto parsed = ParsePatternAndNotes(blk.instructions[i]);
+          if (!parsed.ok() || !parsed->pattern.IsParallel() ||
+              parsed->pattern.children.size() < 3 || !parsed->pattern.children[0].IsSet()) {
+            continue;
+          }
+          const RtlExpr& dst = parsed->pattern.children[0].SetDest();
+          if (!dst.IsHardReg() && !dst.IsMem()) continue;
+          std::vector<RtlMachineMode> arm_modes;
+          for (size_t c = 1; c < parsed->pattern.children.size(); ++c) {
+            const RtlExpr& ch = parsed->pattern.children[c];
+            if (ch.op == RtlOp::kClobber && ch.children.size() == 1 &&
+                ch.children[0].op == RtlOp::kScratch) {
+              arm_modes.push_back(ch.children[0].mode);
+            }
+          }
+          if (arm_modes.size() < 2 ||
+              std::equal(arm_modes.begin(), arm_modes.end(), arm_modes.rbegin())) {
+            continue;
+          }
+          std::vector<RtlMachineMode> note_modes;
+          bool seen_dead = false, has_dead_before_scratch = false;
+          for (const RtlRegNote& rn : parsed->reg_notes) {
+            if (rn.kind == RtlMachineMode::kRegDead) seen_dead = true;
+            if (is_scratch_unused(rn)) {
+              has_dead_before_scratch = has_dead_before_scratch || seen_dead;
+              note_modes.push_back(rn.datum.mode);
+            }
+          }
+          if (!has_dead_before_scratch || note_modes.size() != arm_modes.size() ||
+              !std::equal(note_modes.begin(), note_modes.end(), arm_modes.rbegin())) {
+            continue;
+          }
+          std::stable_partition(parsed->reg_notes.begin(), parsed->reg_notes.end(),
+                                is_scratch_unused);
+          blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
+              parsed->pattern, parsed->reg_notes, parsed->bracketed_notes, /*call_fusage=*/{});
+          if (synced) blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+        }
+      }
     } else if (scheduled_cfg.pass == RtlPassKind::kSched2) {
       ApplyStage3Sched2WithMemoizedPreimages(&out, scheduled_cfg, profile, gp64, fp64,
                                              flags.RunsSched1(), emit_choices, assignments,

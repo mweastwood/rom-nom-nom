@@ -4082,7 +4082,9 @@ bool TryAttachStage0SpilledNoConflictDiRetvalNotes(
       if (dst.IsHardReg() && !dst.IsArgPointerReg()) {
         const int r = dst.RegNo();
         const int nr = std::max(1, StackSlotHardRegNregs(r, dst.mode, gp64, fp64));
-        if (r < tmp_hr + 2 && tmp_hr < r + nr) return false;
+        const int tmp_nr =
+            std::max(1, StackSlotHardRegNregs(tmp_hr, RtlMachineMode::kDi, gp64, fp64));
+        if (r < tmp_hr + tmp_nr && tmp_hr < r + nr) return false;
       }
       int64_t ko = 0, ks = 0;
       if (stage0_internal::ExtractStage0SpMem(dst, &ko, &ks) && ko < wide.off + 8 &&
