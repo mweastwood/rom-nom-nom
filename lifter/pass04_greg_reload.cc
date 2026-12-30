@@ -31,8 +31,10 @@ RtlControlFlowGraph InvertPass04GregReload(const RtlControlFlowGraph& greg_cfg_x
   if (!pre_reload.ok() || pre_reload->rpo_blocks.empty()) {
     return {};
   }
+  absl::btree_map<int, int> pseudo_remap;
   absl::StatusOr<RtlControlFlowGraph> pre_global =
-      InvertGlobalAlloc(*pre_reload, profile, replay_report);
+      InvertGlobalAlloc(*pre_reload, profile, replay_report,
+                        /*allow_pseudo_renumbering=*/true, &pseudo_remap);
   if (!pre_global.ok() || pre_global->rpo_blocks.empty()) {
     return {};
   }
@@ -48,6 +50,15 @@ RtlControlFlowGraph InvertPass04GregReload(const RtlControlFlowGraph& greg_cfg_x
       if (slot.recovered_pseudo_regno >= 0) {
         post_reload_target.sideband.reg_renumber.erase(slot.recovered_pseudo_regno);
       }
+    }
+    if (!pseudo_remap.empty()) {
+      RemapPseudoRegistersInCfg(pseudo_remap, &post_reload_target);
+      absl::btree_set<int> remapped_checked;
+      for (int p : checked_md_pseudos) {
+        const auto it = pseudo_remap.find(p);
+        remapped_checked.insert(it != pseudo_remap.end() ? it->second : p);
+      }
+      checked_md_pseudos = std::move(remapped_checked);
     }
     VerifyGlobalAllocPostReloadReplay(*pre_global, post_reload_target, profile, replay_report,
                                       &checked_md_pseudos);

@@ -1643,6 +1643,17 @@ void RestoreConsumedDeathForRegMove(const RtlControlFlowGraph& cfg,
               .move_b = insns[idx].b,
               .move_i = can_place_at_entry ? 0 : insns[idx].i,
           });
+        } else if (out_splits != nullptr && p_entry.b != insns[idx].b) {
+          // Cross-block surviving `REG_DEAD` across `NOTE_INSN_LOOP_END` with
+          // no intervening dying read (`jump.c:452-458, 664-669`): emit a
+          // Phase-2-deleted `CODE_LABEL` barrier at `insns[idx]` instead of
+          // duplicating `REG_DEAD` on `p_entry` (`sched.c:2842-2860`).
+          out_splits->push_back(SurvivingRegDeadSplit{
+              .pred_b = p_entry.b,
+              .pred_i = p_entry.i,
+              .move_b = insns[idx].b,
+              .move_i = insns[idx].i,
+          });
         } else {
           p_entry.parsed.reg_notes.insert(p_entry.parsed.reg_notes.begin(),
                                           p_entry.original_dead_notes[k]);

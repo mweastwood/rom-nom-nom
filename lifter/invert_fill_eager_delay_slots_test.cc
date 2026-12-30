@@ -5192,5 +5192,57 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
   }
 }
 
+TEST(InvertFillEagerDelaySlotsUnitTest,
+     PreservesLeadingLoopNoteOnTargetStealCaseT1PositiveAndNegative) {
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto make_cfg = [](bool with_leading_loop_note) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    std::vector<std::string> b2_insns;
+    if (with_leading_loop_note) {
+      b2_insns.push_back("(note NOTE_INSN_LOOP_BEG)");
+    }
+    b2_insns.push_back("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 1)))");
+    b2_insns.push_back("(use (reg/i:SI 2 v0))");
+    b2_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) "
+                   "(const_int 0)) (label_ref L1) (pc)))) "
+                   "(insn/s (set (reg:SI 8 t0) (reg:SI 5 a1)))])"},
+                  {2, 1}),
+        MakeBlock(1, false, {"(set (reg:SI 8 t0) (reg:SI 5 a1))"}, {2}),
+        MakeBlock(2, true, std::move(b2_insns), {}),
+    };
+    return cfg;
+  };
+
+  // Positive: with leading `(note NOTE_INSN_LOOP_BEG)` on `B2`, CaseT1 keeps
+  // the loop note at index 0 and restores `(set (reg:SI 8 t0) (reg:SI 5 a1))`
+  // immediately after it at index 1.
+  {
+    const RtlControlFlowGraph pos =
+        InvertFillEagerDelaySlots(make_cfg(/*with_leading_loop_note=*/true), o2_mips2);
+    ASSERT_EQ(pos.rpo_blocks.size(), 2u) << pos.FormatSummary();
+    ASSERT_GE(pos.rpo_blocks[1].instructions.size(), 2u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0], "(note NOTE_INSN_LOOP_BEG)")
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[1], "(set (reg:SI 8 t0) (reg:SI 5 a1))")
+        << pos.FormatSummary();
+  }
+
+  // Contrast/Negative: without a leading note on `B2`, the restored stolen insn
+  // lands directly at index 0.
+  {
+    const RtlControlFlowGraph neg =
+        InvertFillEagerDelaySlots(make_cfg(/*with_leading_loop_note=*/false), o2_mips2);
+    ASSERT_EQ(neg.rpo_blocks.size(), 2u) << neg.FormatSummary();
+    ASSERT_FALSE(neg.rpo_blocks[1].instructions.empty()) << neg.FormatSummary();
+    EXPECT_EQ(neg.rpo_blocks[1].instructions[0], "(set (reg:SI 8 t0) (reg:SI 5 a1))")
+        << neg.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

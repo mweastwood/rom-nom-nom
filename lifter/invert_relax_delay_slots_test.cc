@@ -3805,6 +3805,57 @@ TEST(InvertRelaxDelaySlotsTest,
   }
 }
 
+TEST(InvertRelaxDelaySlotsTest, LeadingLoopNoteIgnoredWhenCountingSingleInsnFallthroughBlock) {
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto make_cfg = [](bool add_second_real_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L1) (pc)))) (insn/s (set (reg:SI 2 v0) (const_int 1)))])");
+    cfg.rpo_blocks[0].successors = {2, 1};
+    cfg.rpo_blocks[1].AddPatternOnly("(note NOTE_INSN_LOOP_END)");
+    if (add_second_real_insn) {
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 8 t0) (const_int 3))");
+    }
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 2 v0) (const_int 2))");
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 1)))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return cfg;
+  };
+
+  // Positive: `B1` has leading `(note NOTE_INSN_LOOP_END)` plus 1 real insn
+  // (`CountNonNoteInsns == 1`), so Subcase 1b wraps the real insn into a
+  // jump-to-next `SEQUENCE` while keeping `(note NOTE_INSN_LOOP_END)` at index 0.
+  {
+    const RtlControlFlowGraph pos =
+        InvertRelaxDelaySlots(make_cfg(/*add_second_real_insn=*/false), o2_mips2);
+    ASSERT_EQ(pos.rpo_blocks.size(), 3u) << pos.FormatSummary();
+    ASSERT_EQ(pos.rpo_blocks[1].instructions.size(), 2u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0], "(note NOTE_INSN_LOOP_END)")
+        << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions[1], "(sequence ["))
+        << pos.FormatSummary();
+  }
+
+  // Negative: adding a second real insn makes `CountNonNoteInsns == 2`, so
+  // `B1` is NOT wrapped into a single-insn fallthrough `SEQUENCE`.
+  {
+    const RtlControlFlowGraph neg =
+        InvertRelaxDelaySlots(make_cfg(/*add_second_real_insn=*/true), o2_mips2);
+    ASSERT_EQ(neg.rpo_blocks.size(), 3u) << neg.FormatSummary();
+    EXPECT_EQ(neg.rpo_blocks[1].instructions[0], "(note NOTE_INSN_LOOP_END)")
+        << neg.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(neg.rpo_blocks[1].instructions.back(), "(sequence ["))
+        << neg.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, RelaxDelaySlotsCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

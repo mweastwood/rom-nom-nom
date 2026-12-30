@@ -445,6 +445,25 @@ bool TryRestoreTryMergeDelayInsnDiSubreg(RtlBasicBlock* blk, RtlBasicBlock* ft_b
   return true;
 }
 
+size_t FirstNonNoteInsnIndex(const RtlBasicBlock& blk) {
+  size_t i = 0;
+  while (i < blk.instructions.size()) {
+    auto p = ParsePatternAndNotes(blk.instructions[i]);
+    if (!p.ok() || p->pattern.op != RtlOp::kNote) break;
+    ++i;
+  }
+  return i;
+}
+
+size_t CountNonNoteInsns(const RtlBasicBlock& blk) {
+  size_t count = 0;
+  for (const std::string& s : blk.instructions) {
+    auto p = ParsePatternAndNotes(s);
+    if (!p.ok() || p->pattern.op != RtlOp::kNote) ++count;
+  }
+  return count;
+}
+
 void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
                                           std::vector<bool>* flavour_4a_restored_blocks_ptr,
                                           const CompilationProfile& profile) {
@@ -522,7 +541,7 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
           const RtlExpr& prev_jump_pat = prev_last->pattern.children[0].children[0];
           // Subcase 1a: `b - 1` ends with an unconditional `SEQUENCE` jump to
           // `b + 1` (e.g. switch decision tree arms or shared epilogue jumps).
-          if (blk.instructions.size() == 1 && BlockStartsWithUseInsn(out.rpo_blocks[b + 1]) &&
+          if (CountNonNoteInsns(blk) == 1 && BlockStartsWithUseInsn(out.rpo_blocks[b + 1]) &&
               IsSimpleUncondJumpExpr(prev_jump_pat) && prev_blk.successors.size() == 1 &&
               prev_blk.successors[0] == b + 1 && !HasRegDeadRegNote(*last_parsed)) {
             should_wrap_uncond_seq = true;
@@ -532,7 +551,7 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
           // setting the same destination register, where either `b`'s
           // instruction has `REG_DEAD (const_int 0)` or `b - 1` is annulled
           // (`/u`) or `b + 1` does not start with `(use ...)`.
-          if (!should_wrap_uncond_seq && blk.instructions.size() == 1 && !blk.has_label &&
+          if (!should_wrap_uncond_seq && CountNonNoteInsns(blk) == 1 && !blk.has_label &&
               IsCondJumpExpr(prev_jump_pat) && prev_last->pattern.children[1].flags.in_struct &&
               prev_blk.successors.size() == 2 &&
               ((prev_blk.successors[0] == b + 1 && prev_blk.successors[1] == b) ||
@@ -622,12 +641,13 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
           (ft_blk.successors.size() == 2 && ft_blk.successors[0] == fallthrough_b + 1)
               ? ft_blk.successors[1]
               : (ft_blk.successors.empty() ? num_blocks : ft_blk.successors[0]);
+      const size_t ft_first_idx = FirstNonNoteInsnIndex(ft_blk);
       if (!ft_blk.has_label && preds[fallthrough_b].size() == 1 && preds[fallthrough_b][0] == b &&
-          ft_blk.instructions.size() == 1 && ft_blk.successors.size() == 2 &&
-          ft_target_b == target_b &&
+          CountNonNoteInsns(ft_blk) == 1 && ft_first_idx < ft_blk.instructions.size() &&
+          ft_blk.successors.size() == 2 && ft_target_b == target_b &&
           !TargetStartsWithUnfilledCallAcceptingSlot(out.rpo_blocks[target_b],
                                                      slot_pat_notes->pattern, call_opts)) {
-        auto ft_parsed = ParsePatternAndNotes(ft_blk.instructions[0]);
+        auto ft_parsed = ParsePatternAndNotes(ft_blk.instructions[ft_first_idx]);
         if (ft_parsed.ok() && IsCondJumpExpr(ft_parsed->pattern) &&
             !ExprReferencesRegInSrcOrMem(ft_parsed->pattern, slot_dst_reg)) {
           bool slot_dst_live_on_ft_fallthrough = ExprHasMem(slot_pat_notes->pattern);
@@ -654,7 +674,7 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
 
           RtlFlags ft_slot_flags = slot_sub.flags;
           ft_slot_flags.in_struct = true;
-          ft_blk.instructions[0] =
+          ft_blk.instructions[ft_first_idx] =
               MakeJumpSequenceString(*ft_parsed, *slot_pat_notes, RtlFlags{}, ft_slot_flags);
           flavour_4a_restored_blocks[b] = true;
           flavour_4a_restored_blocks[fallthrough_b] = true;
@@ -676,8 +696,9 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
                       [](const RtlRegNote& n) {
                         return n.kind == RtlMachineMode::kRegDead && n.datum.IsReg();
                       });
-      if (!slot_kills_any_reg && target_is_own_thread && blk.instructions.size() >= 2 &&
-          tgt_blk.instructions.size() == 1 && tgt_blk.successors.size() == 2) {
+      const size_t tgt_first_idx = FirstNonNoteInsnIndex(tgt_blk);
+      if (!slot_kills_any_reg && target_is_own_thread && CountNonNoteInsns(blk) >= 2 &&
+          CountNonNoteInsns(tgt_blk) == 1 && tgt_blk.successors.size() == 2) {
         std::vector<int> slot_src_regs;
         slot_pat_notes->pattern.Visit([&](const RtlExpr& node) {
           if (node.IsReg() && !node.IsArgPointerReg()) {
@@ -719,8 +740,8 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
           }
         }
       }
-      if (target_is_own_thread && !slot_kills_any_reg && tgt_blk.instructions.size() == 1 &&
-          tgt_blk.successors.size() == 2 &&
+      if (target_is_own_thread && !slot_kills_any_reg && CountNonNoteInsns(tgt_blk) == 1 &&
+          tgt_first_idx < tgt_blk.instructions.size() && tgt_blk.successors.size() == 2 &&
           !ExprReferencesRegInSrcOrMem(slot_pat_notes->pattern, slot_dst_reg)) {
         bool slot_live_after_target = ExprHasMem(slot_pat_notes->pattern);
         if (!slot_live_after_target) {
@@ -732,10 +753,11 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
             }
           }
         }
-        auto tgt_parsed = ParsePatternAndNotes(tgt_blk.instructions[0]);
+        auto tgt_parsed = ParsePatternAndNotes(tgt_blk.instructions[tgt_first_idx]);
         if (slot_live_after_target && tgt_parsed.ok() && IsCondJumpExpr(tgt_parsed->pattern) &&
             !ExprReferencesRegInSrcOrMem(tgt_parsed->pattern, slot_dst_reg)) {
-          tgt_blk.instructions[0] = MakeJumpSequenceString(*tgt_parsed, *slot_pat_notes);
+          tgt_blk.instructions[tgt_first_idx] =
+              MakeJumpSequenceString(*tgt_parsed, *slot_pat_notes);
           flavour_4a_restored_blocks[b] = true;
           flavour_4a_restored_blocks[target_b] = true;
           continue;
@@ -782,7 +804,7 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
           if (!conflict && ft_last->pattern.op != RtlOp::kNote &&
               !ExprHasMem(slot_pat_notes->pattern) &&
               (ExprReferencesRegInSrcOrMem(jump_pat_notes->pattern, slot_dst_reg) ||
-               (blk.has_label && blk.instructions.size() == 1))) {
+               (blk.has_label && CountNonNoteInsns(blk) == 1))) {
             bool tgt_reads_slot_dst_first = false;
             for (const std::string& ts : tgt_blk.instructions) {
               auto tp = ParsePatternAndNotes(ts);
@@ -809,9 +831,10 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
           }
         }
 
-        if (target_b == b + 2 && !tgt_blk.instructions.empty()) {
-          auto ft_first = ParsePatternAndNotes(ft_blk.instructions.front());
-          auto tgt_first = ParsePatternAndNotes(tgt_blk.instructions.front());
+        if (target_b == b + 2 && ft_first_idx < ft_blk.instructions.size() &&
+            tgt_first_idx < tgt_blk.instructions.size()) {
+          auto ft_first = ParsePatternAndNotes(ft_blk.instructions[ft_first_idx]);
+          auto tgt_first = ParsePatternAndNotes(tgt_blk.instructions[tgt_first_idx]);
           // Mirrors `reorg.c:2901-2955, 4330-4333`: `fill_simple_delay_slots`
           // runs before `fill_eager_delay_slots`, so a branch-delay-slot-
           // eligible insn can only have sat ahead of `tgt_first` for eager
@@ -827,8 +850,9 @@ void InvertRelaxUncondAndMergedDelaySlots(RtlControlFlowGraph* out_ptr,
               new_b_slot_flags.in_struct = true;
               blk.instructions.back() = MakeJumpSequenceString(*jump_pat_notes, *slot_pat_notes,
                                                                jump_sub.flags, new_b_slot_flags);
-              ft_blk.instructions.insert(ft_blk.instructions.begin(),
-                                         slot_pat_notes->ToGccPrintRtlString());
+              ft_blk.instructions.insert(
+                  ft_blk.instructions.begin() + static_cast<ptrdiff_t>(ft_first_idx),
+                  slot_pat_notes->ToGccPrintRtlString());
               continue;
             }
           }

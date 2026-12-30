@@ -2036,13 +2036,16 @@ void CommitFlowBlockFinalNotesAndLiveAtStart(
   }
 }
 
-}  // namespace
+struct NaturalLoopBody {
+  size_t header = 0;
+  std::vector<uint8_t> in_loop;
+};
 
-std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg) {
+std::vector<NaturalLoopBody> ComputeNaturalLoopBodies(const RtlControlFlowGraph& cfg) {
   const size_t n_blocks = cfg.rpo_blocks.size();
-  std::vector<int> block_depth(n_blocks, 1);
+  std::vector<NaturalLoopBody> loops;
   if (n_blocks == 0) {
-    return block_depth;
+    return loops;
   }
 
   std::vector<std::vector<size_t>> succs(n_blocks);
@@ -2118,16 +2121,18 @@ std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg) {
     }
   }
   if (latches_by_header.empty()) {
-    return block_depth;
+    return loops;
   }
 
   for (const auto& [h, latches] : latches_by_header) {
-    std::vector<uint8_t> in_loop(n_blocks, 0);
+    NaturalLoopBody body;
+    body.header = h;
+    body.in_loop.assign(n_blocks, 0);
     std::vector<size_t> stack;
-    in_loop[h] = 1;
+    body.in_loop[h] = 1;
     for (size_t u : latches) {
-      if (in_loop[u] == 0) {
-        in_loop[u] = 1;
+      if (body.in_loop[u] == 0) {
+        body.in_loop[u] = 1;
         stack.push_back(u);
       }
     }
@@ -2135,19 +2140,66 @@ std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg) {
       const size_t cur = stack.back();
       stack.pop_back();
       for (size_t p : preds[cur]) {
-        if (reachable[p] != 0 && in_loop[p] == 0) {
-          in_loop[p] = 1;
+        if (reachable[p] != 0 && body.in_loop[p] == 0) {
+          body.in_loop[p] = 1;
           stack.push_back(p);
         }
       }
     }
+    loops.push_back(std::move(body));
+  }
+  return loops;
+}
+
+}  // namespace
+
+std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  std::vector<int> block_depth(n_blocks, 1);
+  for (const NaturalLoopBody& loop : ComputeNaturalLoopBodies(cfg)) {
     for (size_t b = 0; b < n_blocks; ++b) {
-      if (in_loop[b] != 0) {
+      if (loop.in_loop[b] != 0) {
         ++block_depth[b];
       }
     }
   }
   return block_depth;
+}
+
+std::vector<std::pair<size_t, size_t>> ComputeNaturalLoopBlockIntervals(
+    const RtlControlFlowGraph& cfg) {
+  std::vector<std::pair<size_t, size_t>> intervals;
+  for (const NaturalLoopBody& loop : ComputeNaturalLoopBodies(cfg)) {
+    size_t min_b = loop.header;
+    size_t max_b = loop.header;
+    for (size_t b = 0; b < loop.in_loop.size(); ++b) {
+      if (loop.in_loop[b] != 0) {
+        min_b = std::min(min_b, b);
+        max_b = std::max(max_b, b);
+      }
+    }
+    if (min_b == loop.header) {
+      intervals.emplace_back(loop.header, max_b);
+    } else if (max_b == loop.header) {
+      // Mirrors `stmt.c` / `jump.c` bottom-tested rotated loops: `B_pre -> B_test`
+      // where the dominating test block sits at `max_b` and the contiguous body
+      // `[min_b, max_b]` is bracketed by `NOTE_INSN_LOOP_BEG` / `NOTE_INSN_LOOP_END`.
+      bool contiguous = true;
+      for (size_t b = min_b; b <= max_b; ++b) {
+        if (loop.in_loop[b] == 0) {
+          contiguous = false;
+          break;
+        }
+      }
+      if (contiguous) {
+        intervals.emplace_back(min_b, max_b);
+      }
+    }
+  }
+  std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) {
+    return (a.first != b.first) ? (a.first < b.first) : (a.second > b.second);
+  });
+  return intervals;
 }
 
 void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& profile,

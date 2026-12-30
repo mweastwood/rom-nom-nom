@@ -14508,6 +14508,200 @@ TEST_F(InvertAlterRegTest, LocalDemotionEarlierPrefCatch22PositiveAndNegative) {
   }
 }
 
+TEST_F(InvertAlterRegTest, CoalescesNonCallCrossingCalleeSavedWebAndTwoStepSched1PositiveAndNeg) {
+  const CompilationProfile o2_mips1{2, {"-O2", "-mips1"}, {}};
+  const CompilationProfile o2_mips2{2, {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}, {}};
+
+  // 1. `CountNonCallCrossingCalleeSavedMismatches` (`global.c:find_reg`):
+  //    In `B0 -> B1`, web 1 (`$16 s0`) crosses a call (`calls_crossed = 1`)
+  //    and dies in `B0`, while disjoint global web 2 (`$16 s0`, live `B0 -> B1`)
+  //    crosses NO call (`calls_crossed = 0`). With call-used regs free,
+  //    `find_reg` cannot assign web 2 to `$16 s0` unless coalesced into web 1
+  //    (positive). When web 2 uses call-used `$8 t0` instead, the two webs stay
+  //    distinct (negative).
+  auto run_cs_case = [&](bool web2_uses_s0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.saved_gpr_regnos = {16, 31};
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {web2_uses_s0 ? 16 : 8, 29, 31};
+    const std::string w2_reg = web2_uses_s0 ? "(reg:SI 16 s0)" : "(reg:SI 8 t0)";
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 16 s0) (mem:SI (symbol_ref:SI (\"g_a\"))))",
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        "(set (mem:SI (symbol_ref:SI (\"out0\"))) (reg:SI 16 s0)) "
+        "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+        "(set " + w2_reg + " (mem:SI (symbol_ref:SI (\"g_b\"))))",
+    };
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg/i:SI 2 v0) (plus:SI " + w2_reg +
+            " (const_int 7))) "
+            "(expr_list:REG_DEAD " +
+            w2_reg + " (nil))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[1].has_explicit_call_fusage = true;
+    return cfg;
+  };
+  {
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const RtlControlFlowGraph cfg = run_cs_case(/*web2_uses_s0=*/true);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    auto pn0 = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[0]);
+    auto pn3 = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[3]);
+    ASSERT_TRUE(pn0.ok() && pn3.ok()) << lifted.FormatSummary();
+    ASSERT_TRUE(pn0->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+    ASSERT_TRUE(pn3->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+    EXPECT_EQ(pn0->pattern.SetDest().RegNo(), pn3->pattern.SetDest().RegNo())
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+  {
+    hooks_.ApplyCompilationProfile(o2_mips1);
+    const RtlControlFlowGraph cfg = run_cs_case(/*web2_uses_s0=*/false);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips1, 72);
+    auto pn0 = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[0]);
+    auto pn3 = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[3]);
+    ASSERT_TRUE(pn0.ok() && pn3.ok()) << lifted.FormatSummary();
+    ASSERT_TRUE(pn0->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+    ASSERT_TRUE(pn3->pattern.SetDest().IsPseudoReg()) << lifted.FormatSummary();
+    EXPECT_NE(pn0->pattern.SetDest().RegNo(), pn3->pattern.SetDest().RegNo())
+        << lifted.FormatSummary();
+  }
+
+  // 2. `TryComposeTwoStepSched1Coalesce` (`sched.c:2469-2549`):
+  //    `B0` contains TWO independent single-def `birthing_insn_p` conflicts
+  //    (`$2 v0` before multi-set `$16 s0`, and `$17 s1` before multi-set
+  //    `$18 s2`), each with a disjoint in-block same-hard-reg partner web.
+  //    Coalescing either pair alone leaves `B0` unachievable under `kSched1`,
+  //    so atomic 2-step composition coalesces BOTH pairs and passes live GCC
+  //    `VerifyAlterRegRightInverse` (positive). When `v0_b` carries `REG_EQUIV`
+  //    (`view->equiv_pseudos`), `v0_a` and `v0_b` are NOT coalesced (negative).
+  auto run_dual_birthing_case = [&](bool block_v0b_with_reg_equiv) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 18, 31};
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {16, 18, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {16, 18, 29, 31};
+    cfg.sideband.basic_block_live_at_start[3] = {16, 18, 29, 31};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {2, 1};
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1)))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 6 a2) (const_int 1)))");
+    b0.AddPatternOnly("(set (mem/s:SI (symbol_ref:SI (\"sink_s0\"))) (reg:SI 16 s0))");
+    b0.AddPatternOnly(
+        "(set (mem/s:SI (symbol_ref:SI (\"sink_v0a\"))) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly(block_v0b_with_reg_equiv
+                          ? "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 11))) "
+                            "(expr_list:REG_EQUIV (const_int 11) (nil))"
+                          : "(set (reg:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 11)))");
+    b0.AddPatternOnly(
+        "(set (mem/s:SI (symbol_ref:SI (\"sink_v0b\"))) (reg:SI 2 v0)) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))");
+    b0.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"barrier0\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (plus:SI (reg:SI 16 s0) (const_int 3)))");
+    b0.AddPatternOnly("(set (reg:SI 18 s2) (plus:SI (reg:SI 16 s0) (const_int 5)))");
+    b0.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"barrier1\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly(
+        "(set (mem/s:SI (symbol_ref:SI (\"sink_s1a\"))) (reg:SI 17 s1)) "
+        "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (plus:SI (reg:SI 16 s0) (const_int 13)))");
+    b0.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"barrier2\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly(
+        "(set (mem/s:SI (symbol_ref:SI (\"sink_s1b\"))) (reg:SI 17 s1)) "
+        "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))");
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 16 s0) (const_int 0)) (label_ref L0) (pc)))");
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {3};
+    b1.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (const_int 5)))");
+    b1.AddPatternOnly("(set (reg:SI 18 s2) (plus:SI (reg:SI 18 s2) (const_int 7)))");
+    b1.AddPatternOnly("(set (pc) (label_ref L1))");
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    b2.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 16 s0) (const_int 9)))");
+    b2.AddPatternOnly("(set (reg:SI 18 s2) (plus:SI (reg:SI 18 s2) (const_int 11)))");
+
+    RtlBasicBlock b3;
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 18 s2))) "
+        "(expr_list:REG_DEAD (reg:SI 16 s0) (expr_list:REG_DEAD (reg:SI 18 s2) (nil)))");
+    b3.AddPatternOnly("(use (reg/i:SI 2 v0))");
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
+    SyncAllBlocks(&cfg);
+    cfg.rpo_blocks[0].rtl_insns[6].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[0].rtl_insns[9].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[0].rtl_insns[12].has_explicit_call_fusage = true;
+    return cfg;
+  };
+  {
+    hooks_.ApplyCompilationProfile(o2_mips2);
+    const RtlControlFlowGraph cfg = run_dual_birthing_case(/*block_v0b_with_reg_equiv=*/false);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips2, 72);
+    auto v0_a = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[0]);
+    auto v0_b = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[4]);
+    auto s1_a = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[7]);
+    auto s1_b = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[11]);
+    ASSERT_TRUE(v0_a.ok() && v0_b.ok() && s1_a.ok() && s1_b.ok()) << lifted.FormatSummary();
+    ASSERT_TRUE(v0_a->pattern.SetDest().IsPseudoReg() && v0_b->pattern.SetDest().IsPseudoReg())
+        << lifted.FormatSummary();
+    ASSERT_TRUE(s1_a->pattern.SetDest().IsPseudoReg() && s1_b->pattern.SetDest().IsPseudoReg())
+        << lifted.FormatSummary();
+    EXPECT_EQ(v0_a->pattern.SetDest().RegNo(), v0_b->pattern.SetDest().RegNo())
+        << lifted.FormatSummary();
+    EXPECT_EQ(s1_a->pattern.SetDest().RegNo(), s1_b->pattern.SetDest().RegNo())
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+  {
+    hooks_.ApplyCompilationProfile(o2_mips2);
+    const RtlControlFlowGraph cfg = run_dual_birthing_case(/*block_v0b_with_reg_equiv=*/true);
+    const RtlControlFlowGraph lifted = InvertAlterReg(cfg, o2_mips2, 72);
+    auto v0_a = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[0]);
+    auto v0_b = ParsePatternAndNotes(lifted.rpo_blocks[0].instructions[4]);
+    ASSERT_TRUE(v0_a.ok() && v0_b.ok()) << lifted.FormatSummary();
+    EXPECT_FALSE(v0_a->pattern.SetDest().IsPseudoReg() && v0_b->pattern.SetDest().IsPseudoReg() &&
+                 v0_a->pattern.SetDest().RegNo() == v0_b->pattern.SetDest().RegNo())
+        << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyAlterRegRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(All4172Cases, InvertAlterRegCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

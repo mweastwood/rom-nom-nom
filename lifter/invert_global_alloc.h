@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/btree_set.h"
 #include "absl/status/statusor.h"
 #include "core/rtl_cfg.h"
@@ -51,10 +52,23 @@ struct GlobalAllocReplayReport {
 //   4. Transitions `pass` from `RtlPassKind::kGreg` back to `RtlPassKind::kLreg`
 //      so re-executing `ExecuteSubfunctionBoundary(SubfunctionId::kGlobalAlloc)`
 //      reproduces `greg_cfg` and `sideband.reg_renumber` bit-for-bit.
+//   5. When `allow_pseudo_renumbering` is true (e.g. full Stage 4
+//      `InvertPass04GregReload`), may apply a flow-invariant bijection over
+//      user pseudo register numbers (`>= kMipsFirstUserPseudoRegister`) so
+//      `global.c:allocno_compare` breaks equal-priority ties (`return *v1 - *v2`)
+//      without mutating `reg_n_refs` or `reg_live_length`, writing the applied
+//      old->new bijection to `*pseudo_remap_out` when non-null.
 absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(
     const RtlControlFlowGraph& greg_cfg, const CompilationProfile& profile,
-    GlobalAllocReplayReport* replay_report = nullptr);
+    GlobalAllocReplayReport* replay_report = nullptr, bool allow_pseudo_renumbering = false,
+    absl::btree_map<int, int>* pseudo_remap_out = nullptr);
 absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph& greg_cfg);
+
+// Applies an old->new pseudo-register bijection across all AST `(reg ...)`
+// nodes (`instructions`, `REG_NOTES`, `call_fusage`, `epilogue_delay_pattern`)
+// and pseudo-keyed `RtlSidebandState` tables while preserving `NOTE` insns
+// verbatim. Returns true iff at least one pseudo was remapped.
+bool RemapPseudoRegistersInCfg(const absl::btree_map<int, int>& remap, RtlControlFlowGraph* cfg);
 
 // Verifies that running `global.c:global_alloc` + `reload1.c` GR/MD
 // `spill_hard_reg` + `global.c:retry_global_alloc` on `lreg_cfg` reproduces

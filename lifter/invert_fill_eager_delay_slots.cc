@@ -3277,8 +3277,10 @@ FallthroughSequenceResult TryInvertFallthroughThreadSequence(
         TryInvertMergedTargetFallthroughChain(out, preds, b, fallthrough_b, cond_target_b, jump_pat,
                                               slot_pat_notes, slot_defs, profile)))) {
     blk.instructions.back() = jump_pat_notes.ToGccPrintRtlString();
+    const size_t ct_ins_pos = FirstNonNoteInsertPos(out.rpo_blocks[cond_target_b]);
     out.rpo_blocks[cond_target_b].instructions.insert(
-        out.rpo_blocks[cond_target_b].instructions.begin(), slot_pat_notes.ToGccPrintRtlString());
+        out.rpo_blocks[cond_target_b].instructions.begin() + static_cast<ptrdiff_t>(ct_ins_pos),
+        slot_pat_notes.ToGccPrintRtlString());
     union_prov_from_b(cond_target_b);
     return FallthroughSequenceResult::kHandledOrSkipped;
   }
@@ -5530,7 +5532,9 @@ void UnpackReturnSequenceCompensatingEagerDelaySlot(RtlControlFlowGraph* out_ptr
     return;
   }
   last_blk.instructions.erase(last_blk.instructions.begin() + static_cast<ptrdiff_t>(*seq_idx));
-  last_blk.instructions.insert(last_blk.instructions.begin(), slot_pn->ToGccPrintRtlString());
+  const size_t last_ins_pos = FirstNonNoteInsertPos(last_blk);
+  last_blk.instructions.insert(last_blk.instructions.begin() + static_cast<ptrdiff_t>(last_ins_pos),
+                               slot_pn->ToGccPrintRtlString());
   const size_t end_block_id = out.rpo_blocks.size();
   last_blk.successors = {end_block_id};
   last_blk.SyncRtlInsnsFromInstructions();
@@ -5795,9 +5799,16 @@ bool TryInvertTargetStealCaseT1(EagerTargetStealContext* ctx) {
     out.rpo_blocks[pred_b].has_label = true;
     if (!*ctx->has_other_jumpers) {
       auto& tgt_blk = out.rpo_blocks[target_b];
-      out.rpo_blocks[pred_b].instructions.insert(out.rpo_blocks[pred_b].instructions.end(),
-                                                 tgt_blk.instructions.begin(),
-                                                 tgt_blk.instructions.end());
+      const size_t leading_notes = FirstNonNoteInsertPos(tgt_blk);
+      if (leading_notes > 0) {
+        out.rpo_blocks[pred_b].instructions.insert(
+            out.rpo_blocks[pred_b].instructions.begin(), tgt_blk.instructions.begin(),
+            tgt_blk.instructions.begin() + static_cast<ptrdiff_t>(leading_notes));
+      }
+      out.rpo_blocks[pred_b].instructions.insert(
+          out.rpo_blocks[pred_b].instructions.end(),
+          tgt_blk.instructions.begin() + static_cast<ptrdiff_t>(leading_notes),
+          tgt_blk.instructions.end());
       out.rpo_blocks[pred_b].successors = tgt_blk.successors;
       out.rpo_blocks[pred_b].addr_vec_targets = tgt_blk.addr_vec_targets;
       ctx->EraseBlock(target_b, pred_b);
@@ -5817,7 +5828,9 @@ bool TryInvertTargetStealCaseT1(EagerTargetStealContext* ctx) {
     pred_blk.instructions.erase(pred_blk.instructions.begin() + static_cast<ptrdiff_t>(move_start),
                                 pred_blk.instructions.end());
     auto& tgt_blk = out.rpo_blocks[target_b];
-    const size_t t1_ins_pos = (moved_slice.size() == 1) ? FirstNonNoteInsertPos(tgt_blk) : 0;
+    const bool moved_starts_with_note =
+        !moved_slice.empty() && ParseRtlLoopNoteKind(moved_slice[0]).has_value();
+    const size_t t1_ins_pos = moved_starts_with_note ? 0 : FirstNonNoteInsertPos(tgt_blk);
     tgt_blk.instructions.insert(tgt_blk.instructions.begin() + static_cast<ptrdiff_t>(t1_ins_pos),
                                 moved_slice.begin(), moved_slice.end());
     if (ctx->provenance != nullptr && target_b < ctx->provenance->size() &&

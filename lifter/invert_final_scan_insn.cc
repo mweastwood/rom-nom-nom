@@ -10202,15 +10202,15 @@ void AttributeBackwardScanVolatileBarrierMems(RtlControlFlowGraph* cfg,
   parsed_cfg.FlushDirtyBlocks(cfg);
 }
 
-// Mirrors `reload1.c:4544-4590` (`choose_reload_regs`) + `combine.c:10700`
-// (`distribute_notes`) at `-O1` (`!RunsSched1() && !RunsSched2()`): when an
-// FPR binary op `(set (reg:M r_fpr) (binop:M op0 r_fpr))` with both FPR inputs
-// dying is immediately followed by a cross-bank output-reload copy
-// `(set (reg:M gpr_dst) (reg:M r_fpr))` (no `REG_DEAD r_fpr` on the copy),
-// `reload` only chose dying operand 1 (`r_fpr`) over dying operand 0 (`op0`)
-// because `REG_DEAD r_fpr` preceded `REG_DEAD op0` in `REG_NOTES` (preserved
-// verbatim in `.09.greg`). Restore that exact `REG_DEAD` head priority after
-// `CanonicalizeCfgLivenessNoteOrder`.
+// Mirrors `reload.c:1578-1605` (`combine_reloads`, before `reload1.c:4903`
+// `choose_reload_regs`) + `combine.c:10700` (`distribute_notes`) at `-O1`
+// (`!RunsSched1() && !RunsSched2()`): when an FPR binary op `(set (reg:M r_fpr)
+// (binop:M op0 r_fpr))` with both FPR inputs dying is immediately followed by a
+// cross-bank output-reload copy `(set (reg:M gpr_dst) (reg:M r_fpr))` (no
+// `REG_DEAD r_fpr` on the copy), `reload` only chose dying operand 1 (`r_fpr`)
+// over dying operand 0 (`op0`) because `REG_DEAD r_fpr` preceded `REG_DEAD op0`
+// in `REG_NOTES` (preserved verbatim in `.09.greg`). Restore that exact
+// `REG_DEAD` head priority after `CanonicalizeCfgLivenessNoteOrder`.
 void RestoreO1FprOutputReloadDeadInputPriority(RtlControlFlowGraph* cfg) {
   if (cfg == nullptr) {
     return;
@@ -10297,6 +10297,95 @@ void RestoreO1FprOutputReloadDeadInputPriority(RtlControlFlowGraph* cfg) {
     if (blk_changed) {
       blk.SyncRtlInsnsFromInstructions();
     }
+  }
+}
+
+// Mirrors `final.c:1283-1295` erasing `NOTE_INSN_LOOP_BEG`/`NOTE_INSN_LOOP_END`
+// (`flow.c:438-444, 1400-1454`, `local-alloc.c:725, 888, 972`,
+// `sched.c:2265, 3048, 3113`, `reorg.c:1356-1362`): restores balanced natural
+// loop notes on well-nested dominator-back-edge intervals whenever no loop
+// notes are already present.
+void RestoreStage0NaturalLoopNotes(RtlControlFlowGraph* cfg) {
+  if (cfg == nullptr || cfg->rpo_blocks.size() < 2) {
+    return;
+  }
+  for (const RtlBasicBlock& blk : cfg->rpo_blocks) {
+    for (const std::string& insn : blk.instructions) {
+      if (ParseRtlLoopNoteKind(insn).has_value()) {
+        return;
+      }
+    }
+  }
+  const size_t n_blocks = cfg->rpo_blocks.size();
+  auto is_safe_loop_header = [&](size_t h) {
+    for (const std::string& insn : cfg->rpo_blocks[h].instructions) {
+      if (ParseRtlLoopNoteKind(insn).has_value()) {
+        continue;
+      }
+      const absl::StatusOr<RtlPatternAndNotes> pn = ParsePatternAndNotes(insn);
+      if (!pn.ok()) {
+        return false;
+      }
+      const RtlExpr& pat = pn->pattern;
+      if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse || pat.op == RtlOp::kClobber) {
+        continue;
+      }
+      // Guard `jump.c:589` (avoid `NOTE_INSN_LOOP_BEG` before bare uncond jump).
+      auto is_uncond_jump_pat = [](const RtlExpr& e) {
+        return e.IsSet() && e.SetDest().op == RtlOp::kPc && e.SetSrc().op == RtlOp::kLabelRef;
+      };
+      if (is_uncond_jump_pat(pat)) {
+        return false;
+      }
+      if (pat.op == RtlOp::kSequence && !pat.children.empty() &&
+          pat.children[0].op == RtlOp::kJumpInsn) {
+        if (auto j0 = RtlPatternAndNotes::FromSequenceSubInsn(pat.children[0]);
+            j0.ok() && is_uncond_jump_pat(j0->pattern)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  };
+  std::vector<std::pair<size_t, size_t>> accepted;
+  for (const auto& [h, max_b] : ComputeNaturalLoopBlockIntervals(*cfg)) {
+    if (max_b + 1 >= n_blocks || !is_safe_loop_header(h)) {
+      continue;
+    }
+    bool nested_ok = true;
+    for (const auto& [ah, am] : accepted) {
+      const bool disjoint = (max_b < ah || am < h);
+      const bool a_in_b = (h <= ah && am <= max_b);
+      const bool b_in_a = (ah <= h && max_b <= am);
+      if (!disjoint && !a_in_b && !b_in_a) {
+        nested_ok = false;
+        break;
+      }
+    }
+    if (nested_ok) {
+      accepted.emplace_back(h, max_b);
+    }
+  }
+  auto prepend_loop_note = [](RtlBasicBlock* blk, RtlLoopNoteKind kind) {
+    const std::string sexpr(RtlLoopNoteKindToSexpr(kind));
+    const bool synced = (blk->rtl_insns.size() == blk->instructions.size());
+    blk->instructions.insert(blk->instructions.begin(), sexpr);
+    if (synced) {
+      RtlInsn note_insn;
+      note_insn.canonical_pattern = sexpr;
+      note_insn.loop_note_kind = kind;
+      blk->rtl_insns.insert(blk->rtl_insns.begin(), std::move(note_insn));
+    }
+  };
+  // Insert in reverse outer-to-inner order so outer `LOOP_BEG` precedes inner
+  // `LOOP_BEG` at shared headers and inner `LOOP_END` precedes outer `LOOP_END`
+  // at shared exit blocks.
+  for (auto it = accepted.rbegin(); it != accepted.rend(); ++it) {
+    prepend_loop_note(&cfg->rpo_blocks[it->first], RtlLoopNoteKind::kLoopBeg);
+  }
+  for (const auto& [h, max_b] : accepted) {
+    prepend_loop_note(&cfg->rpo_blocks[max_b + 1], RtlLoopNoteKind::kLoopEnd);
   }
 }
 
@@ -10432,7 +10521,7 @@ bool RunStage0PostParseCanonicalizations(RtlControlFlowGraph* cfg,
     StripJump2NoopMoveConsumedDeaths(cfg, profile);
     // At `-O1` (`!RunsSched1()`), `flow.c:1907-2676` produced every `REG_DEAD`/
     // `REG_UNUSED` note; canonicalize to `flow.c` operand order, preserving
-    // `reload1.c:4544-4590` FPR output-reload dead-input-reuse priority.
+    // `reload.c:1578-1605` (`combine_reloads`) FPR output-reload dead-input-reuse priority.
     CanonicalizeCfgLivenessNoteOrder(cfg, profile, /*sched_note_order=*/false,
                                      /*reload_completed=*/true);
     RestoreO1FprOutputReloadDeadInputPriority(cfg);
@@ -10449,6 +10538,9 @@ bool RunStage0PostParseCanonicalizations(RtlControlFlowGraph* cfg,
     if (ParseCompilationProfileFlags(profile).RunsSched2() && !gp64) {
       RealignNoConflictClobbersForSched2(cfg, gp64, fp64, &profile);
     }
+    // Mirrors `final.c:1283-1295` erasing `NOTE_INSN_LOOP_BEG`/`NOTE_INSN_LOOP_END`
+    // (`flow.c:438-444, 1400-1454`, `local-alloc.c:725, 888, 972`).
+    RestoreStage0NaturalLoopNotes(cfg);
   }
   return true;
 }

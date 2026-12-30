@@ -2047,5 +2047,60 @@ TEST(RtlLivenessTest, MarkUsedRegsWideDeathOnSingleWordDestReuseRespectsSched2) 
   }
 }
 
+TEST(RtlLivenessTest, ComputeNaturalLoopBlockIntervalsPositiveAndNegative) {
+  // Positive: nested natural loops `B1..B3` (outer) and `B2..B3` (inner)
+  // with exit `B4` produce intervals `{(1, 3), (2, 3)}` sorted by
+  // `(header asc, max_body desc)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(5);
+    for (size_t i = 0; i < 5; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[3].successors = {2, 1, 4};
+    const std::vector<std::pair<size_t, size_t>> expected = {{1, 3}, {2, 3}};
+    EXPECT_EQ(ComputeNaturalLoopBlockIntervals(cfg), expected);
+    EXPECT_EQ(ComputeNaturalLoopBlockDepths(cfg), (std::vector<int>{1, 2, 3, 3, 1}));
+  }
+
+  // Positive 2: bottom-tested rotated loop (`B0 -> B3`, `B3 -> {B1, B4}`,
+  // `B1 -> B2 -> B3`) has dominating header `B3 == max_b` with contiguous body
+  // `[1, 3]` and produces interval `(1, 3)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(5);
+    for (size_t i = 0; i < 5; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {3};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[3].successors = {1, 4};
+    const std::vector<std::pair<size_t, size_t>> expected = {{1, 3}};
+    EXPECT_EQ(ComputeNaturalLoopBlockIntervals(cfg), expected);
+    EXPECT_EQ(ComputeNaturalLoopBlockDepths(cfg), (std::vector<int>{1, 2, 2, 2, 1}));
+  }
+
+  // Negative 1: acyclic diamond CFG yields no loop intervals.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(4);
+    for (size_t i = 0; i < 4; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {1, 2};
+    cfg.rpo_blocks[1].successors = {3};
+    cfg.rpo_blocks[2].successors = {3};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(cfg).empty());
+  }
+
+  // Negative 2: unreachable self-loop is ignored by dominator back-edge scan.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(3);
+    for (size_t i = 0; i < 3; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[2].successors = {2};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(cfg).empty());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

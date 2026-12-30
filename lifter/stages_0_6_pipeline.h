@@ -115,6 +115,13 @@ bool VerifySched1ReplaySidebandMatch(const RtlControlFlowGraph& in,
                                      const RtlControlFlowGraph& replayed,
                                      ConflictWitness* conflict);
 
+// Computes full-length ranked `Phase::kSched1` instruction permutations for
+// `in_cfg.rpo_blocks[block_idx]`, preserving leading/trailing `prefix`/`suffix`
+// notes on any block index.
+std::vector<std::vector<size_t>> BuildSched1GuidancePermutations(
+    const RtlControlFlowGraph& in_cfg, const RtlControlFlowGraph& replayed_cfg, size_t block_idx,
+    const CompilationProfile& profile, const StageGuidance& guidance);
+
 }  // namespace stages_0_6_internal
 
 }  // namespace rom_nom_nom::lifter

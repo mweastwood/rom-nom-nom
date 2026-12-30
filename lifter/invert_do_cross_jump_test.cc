@@ -725,7 +725,8 @@ TEST_F(InvertDoCrossJumpTest,
   EXPECT_EQ(lifted.rpo_blocks[1].successors, std::vector<size_t>{3u});
   EXPECT_TRUE(lifted.rpo_blocks[3].has_label);
   ASSERT_EQ(lifted.rpo_blocks[3].instructions.size(), 1u);
-  EXPECT_EQ(lifted.rpo_blocks[3].instructions[0], "(use (reg/i:SI 2 v0))");
+  EXPECT_EQ(lifted.rpo_blocks[3].instructions[0],
+            "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
 
   const auto replayed = hooks_.ExecuteSubfunctionBoundary(SubfunctionId::kDoCrossJump, lifted, {},
                                                           2, {"-O2", "-mips2", "-mcpu=r4000"});
@@ -2378,22 +2379,26 @@ TEST_F(InvertDoCrossJumpTest, RestoreNoopMovesConsumedDeathsStopsStrictlyAtCodeL
     return cfg;
   };
 
-  // Positive: label-less fallthrough across `NOTE_INSN_LOOP_END` restores the
-  // compensating second `REG_DEAD (reg:SI 4 a0)` on `B0[0]`.
+  // Positive: label-less fallthrough across `NOTE_INSN_LOOP_END` emits a
+  // Phase-2-deleted `CODE_LABEL` barrier (`jump.c:664-669`) ahead of `(set a0 t0)`
+  // instead of duplicating `REG_DEAD (reg:SI 4 a0)` on `B0[0]`.
   {
     const RtlControlFlowGraph pos =
         InvertDoCrossJump(make_cfg(/*second_block_has_label=*/false), o2_prof);
-    ASSERT_GE(pos.rpo_blocks.size(), 2u);
-    EXPECT_EQ(count_substr(pos.rpo_blocks[0].instructions[0], "REG_DEAD (reg:SI 4 a0)"), 2)
+    ASSERT_EQ(pos.rpo_blocks.size(), 3u) << pos.FormatSummary();
+    ASSERT_EQ(pos.rpo_blocks[1].instructions.size(), 1u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0], "(set (pc) (label_ref L0))");
+    EXPECT_TRUE(pos.rpo_blocks[2].has_label) << pos.FormatSummary();
+    EXPECT_EQ(count_substr(pos.rpo_blocks[0].instructions[0], "REG_DEAD (reg:SI 4 a0)"), 1)
         << pos.FormatSummary();
   }
 
   // Negative: a `CODE_LABEL` on `B1` terminates `jump.c:453`'s scan so `B0[0]`
-  // retains only its single original `REG_DEAD (reg:SI 4 a0)`.
+  // retains only its single original `REG_DEAD (reg:SI 4 a0)` with no barrier split.
   {
     const RtlControlFlowGraph neg =
         InvertDoCrossJump(make_cfg(/*second_block_has_label=*/true), o2_prof);
-    ASSERT_GE(neg.rpo_blocks.size(), 2u);
+    ASSERT_EQ(neg.rpo_blocks.size(), 2u) << neg.FormatSummary();
     EXPECT_EQ(count_substr(neg.rpo_blocks[0].instructions[0], "REG_DEAD (reg:SI 4 a0)"), 1)
         << neg.FormatSummary();
   }
@@ -5257,6 +5262,87 @@ TEST_F(InvertDoCrossJumpTest, RestoreConsumedDeathMultiSetParallelUnusedWriteCov
     EXPECT_EQ(lifted.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SI 6 a2)"),
               std::string::npos)
         << lifted.FormatSummary();
+  }
+}
+
+TEST_F(InvertDoCrossJumpTest,
+       CrossBlockLoopEndSurvivingRegDeadEmitsLabelBarrierInsteadOfDuplicate) {
+  // Mirrors `jump.c:452-458, 664-669` + `sched.c:2842-2860`:
+  // 1) Positive: cross-block surviving `REG_DEAD (reg:SI 5 a1)` in loop body
+  //    `B1` followed by `NOTE_INSN_LOOP_END` and `(set (reg:SI 5 a1) (reg:SI 4 a0))`
+  //    in `B2` with no intervening dying read emits a Phase-2-deleted `CODE_LABEL`
+  //    barrier at `B2[1]` instead of duplicating `REG_DEAD (reg:SI 5 a1)` on `B1`.
+  auto build_cfg = [](bool with_intervening_dying_read) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    std::vector<std::string> b2_insns = {"(note NOTE_INSN_LOOP_END)"};
+    if (with_intervening_dying_read) {
+      b2_insns.push_back("(set (reg:SI 5 a1) (const_int 0))");
+      b2_insns.push_back("(set (mem:SI (reg:SI 6 a2)) (reg:SI 5 a1))");
+    }
+    b2_insns.push_back(
+        "(set (reg:SI 5 a1) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b2_insns.push_back(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b2_insns.push_back("(use (reg/i:SI 2 v0))");
+    b2_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 2 v0) (const_int 0))",
+                  },
+                  {1}),
+        MakeBlock(1, true,
+                  {
+                      "(note NOTE_INSN_LOOP_BEG)",
+                      "(set (reg:SI 5 a1) (plus:SI (reg:SI 6 a2) (reg:SI 7 a3)))",
+                      "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0)) "
+                      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+                      "(set (reg:SI 7 a3) (plus:SI (reg:SI 7 a3) (const_int -1)))",
+                      "(set (pc) (if_then_else (ne:SI (reg:SI 7 a3) (const_int 0)) "
+                      "(label_ref L0) (pc)))",
+                  },
+                  {1, 2}),
+        MakeBlock(2, false, std::move(b2_insns), {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 6, 7}},
+        {1, {2, 4, 6, 7}},
+        {2, {2, 4, 6}},
+    };
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph cfg = build_cfg(/*with_intervening_dying_read=*/false);
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 4u) << lifted.FormatSummary();
+    const std::string& store = lifted.rpo_blocks[1].instructions[2];
+    const size_t first = store.find("REG_DEAD (reg:SI 5 a1)");
+    ASSERT_NE(first, std::string::npos) << store;
+    EXPECT_EQ(store.find("REG_DEAD (reg:SI 5 a1)", first + 1), std::string::npos) << store;
+    EXPECT_TRUE(lifted.rpo_blocks[3].has_label) << lifted.FormatSummary();
+    const RightInverseResult res = verifier_.VerifyDoCrossJumpRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
+  }
+
+  // 2) Negative: when an intervening dying read of `$5` exists in `B2` ahead of
+  //    `(set (reg:SI 5 a1) (reg:SI 4 a0))`, restore `REG_DEAD (reg:SI 5 a1)` on
+  //    that nearer dying read without splitting `B2` or duplicating on `B1`.
+  {
+    const RtlControlFlowGraph cfg = build_cfg(/*with_intervening_dying_read=*/true);
+    const RtlControlFlowGraph lifted = InvertDoCrossJump(cfg);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 3u) << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[2].instructions[2].find("REG_DEAD (reg:SI 5 a1)"),
+              std::string::npos)
+        << lifted.FormatSummary();
+    const std::string& store = lifted.rpo_blocks[1].instructions[2];
+    const size_t first = store.find("REG_DEAD (reg:SI 5 a1)");
+    ASSERT_NE(first, std::string::npos) << store;
+    EXPECT_EQ(store.find("REG_DEAD (reg:SI 5 a1)", first + 1), std::string::npos) << store;
+    const RightInverseResult res = verifier_.VerifyDoCrossJumpRightInverse(cfg);
+    EXPECT_TRUE(res.matches) << res.diff_detail;
   }
 }
 

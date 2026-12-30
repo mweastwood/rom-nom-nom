@@ -530,21 +530,23 @@ std::vector<std::vector<size_t>> BuildSched1GuidancePermutations(
     }
     const std::vector<std::vector<int>> orders = sched_model::detail::CollectSched1GuidanceOrders(
         reg.sched_block, facts, mm, live_at_end, /*max_orders=*/16, must_precede);
-    // Preserve `sched.c:3191-3215` block-0 leading hard-reg-source parameter
-    // copies ahead of `reg.sched_block` so Stage 3 guidance never leaves them
-    // unranked and sinks them behind an earlier-ranked body instruction.
-    const size_t pinned_prefix_end =
-        (block_idx == 0 && !reg.sched_orig_indices.empty()) ? reg.sched_orig_indices.front() : 0;
+    // Preserve leading `prefix_orig_indices` (block-0 param copies and any
+    // leading `NOTE_INSN_LOOP_*` notes) ahead of `reg.sched_block`, and
+    // trailing `suffix_orig_indices` after `reg.sched_block`, so `perm` is a
+    // full-length permutation of `in_blk.instructions`.
     order_perms.reserve(orders.size());
     for (const std::vector<int>& ord : orders) {
       if (ord.size() != reg.sched_block.size()) continue;
       std::vector<size_t> perm;
-      perm.reserve(pinned_prefix_end + ord.size());
-      for (size_t pre = 0; pre < pinned_prefix_end; ++pre) {
+      perm.reserve(reg.prefix_orig_indices.size() + ord.size() + reg.suffix_orig_indices.size());
+      for (size_t pre : reg.prefix_orig_indices) {
         perm.push_back(pre);
       }
       for (int idx : ord) {
         perm.push_back(reg.sched_orig_indices[static_cast<size_t>(idx)]);
+      }
+      for (size_t suf : reg.suffix_orig_indices) {
+        perm.push_back(suf);
       }
       order_perms.push_back(std::move(perm));
     }
@@ -3997,6 +3999,13 @@ bool VerifySched1ReplaySidebandMatch(const RtlControlFlowGraph& in,
                                      const RtlControlFlowGraph& replayed,
                                      ConflictWitness* conflict) {
   return ::rom_nom_nom::lifter::VerifySched1ReplaySidebandMatchImpl(in, replayed, conflict);
+}
+
+std::vector<std::vector<size_t>> BuildSched1GuidancePermutations(
+    const RtlControlFlowGraph& in_cfg, const RtlControlFlowGraph& replayed_cfg, size_t block_idx,
+    const CompilationProfile& profile, const StageGuidance& guidance) {
+  return ::rom_nom_nom::lifter::BuildSched1GuidancePermutations(in_cfg, replayed_cfg, block_idx,
+                                                                profile, guidance);
 }
 
 }  // namespace stages_0_6_internal

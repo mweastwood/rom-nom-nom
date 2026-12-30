@@ -145,6 +145,12 @@ void CanonicalizeCfgLivenessNoteOrder(RtlControlFlowGraph* cfg, const Compilatio
 // reachable blocks, including tablejump `addr_vec_targets`).
 std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg);
 
+// Computes `[header, max_body]` block intervals for natural loops defined by
+// dominator back-edges over reachable blocks where `header` is the minimum
+// block index in the loop body, sorted by `(header asc, max_body desc)`.
+std::vector<std::pair<size_t, size_t>> ComputeNaturalLoopBlockIntervals(
+    const RtlControlFlowGraph& cfg);
+
 }  // namespace rom_nom_nom::lifter
 
 #endif  // LIFTER_RTL_LIVENESS_H_

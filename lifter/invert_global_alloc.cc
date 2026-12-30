@@ -85,14 +85,14 @@ int MaxLiveLengthForDensityFloor(int refs, double min_density) {
 bool ComputeValidLockedLengthRefBounds(int orig_refs, int orig_len, int size, int calls_crossed,
                                        bool preserve_cs_prof, double min_density,
                                        double max_density, bool lock_refs, int* valid_lo,
-                                       int* valid_hi) {
+                                       int* valid_hi, bool upward_only_refs = false) {
   if (orig_len <= 0) {
     return false;
   }
   const int eff_size = std::max(1, size);
   const bool orig_cs_prof =
       preserve_cs_prof && calls_crossed > 0 && (4 * calls_crossed < orig_refs);
-  int lo = lock_refs ? std::max(1, orig_refs) : 1;
+  int lo = (lock_refs || upward_only_refs) ? std::max(1, orig_refs) : 1;
   int hi =
       lock_refs ? std::max(1, orig_refs) : std::max({orig_refs * 64, 16384, 4 * calls_crossed + 8});
   if (preserve_cs_prof && calls_crossed > 0) {
@@ -233,7 +233,8 @@ bool FindBestRefsAndLengthInPriorityRange(int orig_refs, int orig_len, int size,
                                           bool caller_saves, double min_density, double max_density,
                                           int min_pri, int max_pri, int* out_refs, int* out_len,
                                           bool lock_refs = false, bool lock_len = false,
-                                          bool require_even_len = false) {
+                                          bool require_even_len = false,
+                                          bool upward_only_refs = false) {
   if (min_pri > max_pri) {
     return false;
   }
@@ -255,7 +256,8 @@ bool FindBestRefsAndLengthInPriorityRange(int orig_refs, int orig_len, int size,
     int lo = 0;
     int hi = 0;
     if (!ComputeValidLockedLengthRefBounds(orig_refs, orig_len, size, calls_crossed, caller_saves,
-                                           min_density, max_density, lock_refs, &lo, &hi)) {
+                                           min_density, max_density, lock_refs, &lo, &hi,
+                                           upward_only_refs)) {
       return false;
     }
     if (ComputeAllocnoPriority(hi, orig_len, size) < min_pri ||
@@ -294,7 +296,7 @@ bool FindBestRefsAndLengthInPriorityRange(int orig_refs, int orig_len, int size,
     return true;
   }
 
-  const int r_min = lock_refs ? std::max(1, orig_refs) : 1;
+  const int r_min = (lock_refs || upward_only_refs) ? std::max(1, orig_refs) : 1;
   const int max_refs_search =
       lock_refs ? std::max(1, orig_refs) : std::max({orig_refs * 4, 64, 4 * calls_crossed + 8});
   const int len_step = require_even_len ? 2 : 1;
@@ -381,7 +383,8 @@ bool FindBestRefsAndLengthInPriorityRange(int orig_refs, int orig_len, int size,
 bool FindLowestPriorityAtLeast(int orig_refs, int orig_len, int size, int calls_crossed,
                                bool caller_saves, double min_density, double max_density,
                                int min_pri, int* out_refs, int* out_len, bool lock_refs = false,
-                               bool lock_len = false, bool require_even_len = false) {
+                               bool lock_len = false, bool require_even_len = false,
+                               bool upward_only_refs = false) {
   const auto len_parity_ok = [&](int len) {
     return !require_even_len || (len >= 2 && (len % 2) == 0);
   };
@@ -389,7 +392,8 @@ bool FindLowestPriorityAtLeast(int orig_refs, int orig_len, int size, int calls_
     int lo = 0;
     int hi = 0;
     if (!ComputeValidLockedLengthRefBounds(orig_refs, orig_len, size, calls_crossed, caller_saves,
-                                           min_density, max_density, lock_refs, &lo, &hi)) {
+                                           min_density, max_density, lock_refs, &lo, &hi,
+                                           upward_only_refs)) {
       return false;
     }
     if (ComputeAllocnoPriority(hi, orig_len, size) < min_pri) {
@@ -423,7 +427,7 @@ bool FindLowestPriorityAtLeast(int orig_refs, int orig_len, int size, int calls_
   }
 
   const bool orig_cs_prof = caller_saves && calls_crossed > 0 && (4 * calls_crossed < orig_refs);
-  const int r_min = lock_refs ? std::max(1, orig_refs) : 1;
+  const int r_min = (lock_refs || upward_only_refs) ? std::max(1, orig_refs) : 1;
   const int max_refs_search =
       lock_refs ? std::max(1, orig_refs) : std::max({orig_refs * 4, 64, 4 * calls_crossed + 8});
   const int len_step = require_even_len ? 2 : 1;
@@ -2737,7 +2741,7 @@ void RealizeGlobalAllocOrder(
               m.allocno_n_refs[a], m.allocno_live_length[a], m.allocno_size[a],
               m.allocno_calls_crossed[a], needs_cs_prof_guard(a), min_density[a], max_density[a],
               min_pri, max_pri, &sched_refs, &sched_len, /*lock_refs=*/false, /*lock_len=*/true,
-              require_even_len_for(a)) &&
+              require_even_len_for(a), /*upward_only_refs=*/true) &&
           sched_len == m.allocno_live_length[a] &&
           !crosses_equiv_two_refs(regno, m.allocno_n_refs[a], sched_refs)) {
         GlobalAllocModel test_m = m;
@@ -2759,7 +2763,7 @@ void RealizeGlobalAllocOrder(
             m.allocno_calls_crossed[a], needs_cs_prof_guard(a), min_density[a], max_density[a],
             min_pri, max_pri, &new_refs, &new_len, lock_allocno_refs[a],
             lock_len_for(a, mips_cfg.runs_sched1, /*relax_locked_refs=*/false),
-            require_even_len_for(a))) {
+            require_even_len_for(a), /*upward_only_refs=*/true)) {
       const bool mutates_sched1_len = mips_cfg.runs_sched1 && m.allocno_live_length[a] > 0 &&
                                       has_cfg_sched_live_length(a) &&
                                       new_len != m.allocno_live_length[a];
@@ -2780,8 +2784,8 @@ void RealizeGlobalAllocOrder(
   // General path: realize `best_order` by minimally adjusting adjacent priority
   // inversions, with a right-to-left monotone fallback if discrete priority gaps
   // prevent local pairwise steps from converging.
-  auto solve_general_with_policy = [&](bool prefer_locked_len,
-                                       bool relax_locked_refs) -> GlobalAllocModel {
+  auto solve_general_with_policy = [&](bool prefer_locked_len, bool relax_locked_refs,
+                                       bool upward_only_refs) -> GlobalAllocModel {
     GlobalAllocModel cand_m = m;
     const int max_guard = m.max_allocno * m.max_allocno * 2 + 64;
     for (int guard = 0; guard < max_guard; ++guard) {
@@ -2801,27 +2805,30 @@ void RealizeGlobalAllocOrder(
           continue;
         }
 
-        // First try lowering `v` below `u` without crossing `best_order[k + 2]`.
-        int v_min_pri = 0;
-        if (k + 2 < m.max_allocno) {
-          const int w = best_order[k + 2];
-          const int pri_w = ComputeAllocnoPriority(
-              cand_m.allocno_n_refs[w], cand_m.allocno_live_length[w], cand_m.allocno_size[w]);
-          v_min_pri = pri_w + (v > w ? 1 : 0);
-        }
-        const int v_max_pri = pri_u - needed_gap;
+        // Unless `upward_only_refs`, first try lowering `v` below `u` without
+        // crossing `best_order[k + 2]`.
         int cand_refs = cand_m.allocno_n_refs[v];
         int cand_len = cand_m.allocno_live_length[v];
-        if (FindBestRefsAndLengthInPriorityRange(
-                m.allocno_n_refs[v], m.allocno_live_length[v], cand_m.allocno_size[v],
-                cand_m.allocno_calls_crossed[v], needs_cs_prof_guard(v), min_density[v],
-                max_density[v], v_min_pri, v_max_pri, &cand_refs, &cand_len,
-                lock_refs_for(v, relax_locked_refs),
-                lock_len_for(v, prefer_locked_len, relax_locked_refs), require_even_len_for(v))) {
-          cand_m.allocno_n_refs[v] = cand_refs;
-          cand_m.allocno_live_length[v] = cand_len;
-          changed = true;
-          break;
+        if (!upward_only_refs) {
+          int v_min_pri = 0;
+          if (k + 2 < m.max_allocno) {
+            const int w = best_order[k + 2];
+            const int pri_w = ComputeAllocnoPriority(
+                cand_m.allocno_n_refs[w], cand_m.allocno_live_length[w], cand_m.allocno_size[w]);
+            v_min_pri = pri_w + (v > w ? 1 : 0);
+          }
+          const int v_max_pri = pri_u - needed_gap;
+          if (FindBestRefsAndLengthInPriorityRange(
+                  m.allocno_n_refs[v], m.allocno_live_length[v], cand_m.allocno_size[v],
+                  cand_m.allocno_calls_crossed[v], needs_cs_prof_guard(v), min_density[v],
+                  max_density[v], v_min_pri, v_max_pri, &cand_refs, &cand_len,
+                  lock_refs_for(v, relax_locked_refs),
+                  lock_len_for(v, prefer_locked_len, relax_locked_refs), require_even_len_for(v))) {
+            cand_m.allocno_n_refs[v] = cand_refs;
+            cand_m.allocno_live_length[v] = cand_len;
+            changed = true;
+            break;
+          }
         }
 
         // Otherwise raise `u` above `v` (cascading leftward on subsequent
@@ -2841,13 +2848,13 @@ void RealizeGlobalAllocOrder(
                 m.allocno_n_refs[u], m.allocno_live_length[u], cand_m.allocno_size[u],
                 cand_m.allocno_calls_crossed[u], needs_cs_prof_guard(u), min_density[u],
                 max_density[u], pri_v + needed_gap, u_max_pri, &cand_refs, &cand_len, lock_u_refs,
-                lock_u_len, even_u) ||
+                lock_u_len, even_u, upward_only_refs) ||
             (u_max_pri < std::numeric_limits<int>::max() &&
              FindBestRefsAndLengthInPriorityRange(
                  m.allocno_n_refs[u], m.allocno_live_length[u], cand_m.allocno_size[u],
                  cand_m.allocno_calls_crossed[u], needs_cs_prof_guard(u), min_density[u],
                  max_density[u], pri_v + needed_gap, std::numeric_limits<int>::max(), &cand_refs,
-                 &cand_len, lock_u_refs, lock_u_len, even_u))) {
+                 &cand_len, lock_u_refs, lock_u_len, even_u, upward_only_refs))) {
           cand_m.allocno_n_refs[u] = cand_refs;
           cand_m.allocno_live_length[u] = cand_len;
           changed = true;
@@ -2876,17 +2883,18 @@ void RealizeGlobalAllocOrder(
         const bool lock_u_refs = lock_refs_for(u, relax_locked_refs);
         const bool lock_u_len = lock_len_for(u, prefer_locked_len, relax_locked_refs);
         const bool even_u = require_even_len_for(u);
-        if (!FindLowestPriorityAtLeast(
-                m.allocno_n_refs[u], m.allocno_live_length[u], mono_m.allocno_size[u],
-                mono_m.allocno_calls_crossed[u], needs_cs_prof_guard(u), min_density[u],
-                max_density[u], min_req, &cand_refs, &cand_len, lock_u_refs, lock_u_len, even_u) &&
+        if (!FindLowestPriorityAtLeast(m.allocno_n_refs[u], m.allocno_live_length[u],
+                                       mono_m.allocno_size[u], mono_m.allocno_calls_crossed[u],
+                                       needs_cs_prof_guard(u), min_density[u], max_density[u],
+                                       min_req, &cand_refs, &cand_len, lock_u_refs, lock_u_len,
+                                       even_u, upward_only_refs) &&
             (!lock_u_refs ||
              !FindLowestPriorityAtLeast(
                  m.allocno_n_refs[u], m.allocno_live_length[u], mono_m.allocno_size[u],
                  mono_m.allocno_calls_crossed[u], needs_cs_prof_guard(u), min_density[u],
                  max_density[u], min_req, &cand_refs, &cand_len, /*lock_refs=*/false,
                  prefer_locked_len && m.allocno_live_length[u] > 0 && has_cfg_sched_live_length(u),
-                 even_u))) {
+                 even_u, upward_only_refs))) {
           mono_ok = false;
           break;
         }
@@ -2898,10 +2906,7 @@ void RealizeGlobalAllocOrder(
       } else if (prefer_locked_len && SimScore(SimulateGlobalAlloc(
                                           cand_m, SortAllocnoOrder(cand_m))) > SimScore(best_sim)) {
         // Non-adjacent pairwise pass under locked `sched_reg_live_length`
-        // (`sched.c:4915-4947`, `global.c:586-608`): when an intermediate
-        // non-competing allocno `best_order[i + 1]` cannot be separated from
-        // `u = best_order[i]` due to `max_density[u]`, still raise `u` above
-        // lower-priority competitors `v = best_order[j]` (`j > i + 1`).
+        // (`sched.c:4915-4947`, `global.c:586-608`).
         for (int pass = 0; pass < m.max_allocno; ++pass) {
           bool pair_changed = false;
           for (int i = 0; i < m.max_allocno; ++i) {
@@ -2916,7 +2921,8 @@ void RealizeGlobalAllocOrder(
               if (pri_u >= pri_v + needed_gap) continue;
               int cand_refs = cand_m.allocno_n_refs[v];
               int cand_len = cand_m.allocno_live_length[v];
-              if (FindBestRefsAndLengthInPriorityRange(
+              if (!upward_only_refs &&
+                  FindBestRefsAndLengthInPriorityRange(
                       m.allocno_n_refs[v], m.allocno_live_length[v], cand_m.allocno_size[v],
                       cand_m.allocno_calls_crossed[v], needs_cs_prof_guard(v), min_density[v],
                       max_density[v], /*min_pri=*/0, pri_u - needed_gap, &cand_refs, &cand_len,
@@ -2936,7 +2942,7 @@ void RealizeGlobalAllocOrder(
                       max_density[u], pri_v + needed_gap, std::numeric_limits<int>::max(),
                       &cand_refs, &cand_len, lock_refs_for(u, relax_locked_refs),
                       lock_len_for(u, prefer_locked_len, relax_locked_refs),
-                      require_even_len_for(u))) {
+                      require_even_len_for(u), upward_only_refs)) {
                 cand_m.allocno_n_refs[u] = cand_refs;
                 cand_m.allocno_live_length[u] = cand_len;
                 pri_u =
@@ -2956,8 +2962,6 @@ void RealizeGlobalAllocOrder(
     return cand_m;
   };
 
-  GlobalAllocModel work_m =
-      solve_general_with_policy(mips_cfg.runs_sched1, /*relax_locked_refs=*/false);
   auto mutates_cfg_sched_len = [&](const GlobalAllocModel& cand_m) {
     for (int a = 0; a < m.max_allocno; ++a) {
       if (m.allocno_live_length[a] > 0 && has_cfg_sched_live_length(a) &&
@@ -2970,35 +2974,49 @@ void RealizeGlobalAllocOrder(
   auto achieves_best_sim = [&](const GlobalAllocModel& cand_m) {
     return SimScore(SimulateGlobalAlloc(cand_m, SortAllocnoOrder(cand_m))) <= SimScore(best_sim);
   };
-  if (mips_cfg.runs_sched1 && (!achieves_best_sim(work_m) || mutates_cfg_sched_len(work_m))) {
-    GlobalAllocModel sched1_safe_m =
-        solve_general_with_policy(/*prefer_locked_len=*/true, /*relax_locked_refs=*/true);
-    if (!mutates_cfg_sched_len(sched1_safe_m) && achieves_best_sim(sched1_safe_m)) {
-      absl::btree_map<int, int> modified_locked_refs;
-      bool equiv_ok = true;
-      for (int a = 0; a < m.max_allocno; ++a) {
-        if (sched1_safe_m.allocno_n_refs[a] != m.allocno_n_refs[a]) {
-          const int regno = m.allocno_reg[a];
-          if (crosses_equiv_two_refs(regno, m.allocno_n_refs[a], sched1_safe_m.allocno_n_refs[a])) {
-            equiv_ok = false;
-            break;
-          }
-          if (lock_allocno_refs[a]) {
-            modified_locked_refs[regno] = sched1_safe_m.allocno_n_refs[a];
-          }
+  auto preserves_local_and_equiv = [&](const GlobalAllocModel& cand_m) {
+    absl::btree_map<int, int> modified_locked_refs;
+    for (int a = 0; a < m.max_allocno; ++a) {
+      if (cand_m.allocno_n_refs[a] != m.allocno_n_refs[a]) {
+        const int regno = m.allocno_reg[a];
+        if (crosses_equiv_two_refs(regno, m.allocno_n_refs[a], cand_m.allocno_n_refs[a])) {
+          return false;
+        }
+        if (lock_allocno_refs[a]) {
+          modified_locked_refs[regno] = cand_m.allocno_n_refs[a];
         }
       }
-      if (equiv_ok &&
-          PreservesLocalBlockAllocForModifiedRefs(
-              *out, liveness_cfg, mips_cfg, live_at_any_block_start, pseudo_summaries, pseudo_modes,
-              float_pseudo_reg_classes, parsed_cache, modified_locked_refs)) {
-        work_m = std::move(sched1_safe_m);
-      }
     }
-    // If raising a locked single-block allocno perturbed `local_alloc`
-    // (`PreservesLocalBlockAllocForModifiedRefs == false`), try lowering only
-    // the competing lower-ranked allocnos `v` in `best_order` via locked-length
-    // `reg_n_refs` without raising `u` (`sched.c:4915-4947`, `global.c:586-608`).
+    return PreservesLocalBlockAllocForModifiedRefs(
+        *out, liveness_cfg, mips_cfg, live_at_any_block_start, pseudo_summaries, pseudo_modes,
+        float_pseudo_reg_classes, parsed_cache, modified_locked_refs);
+  };
+
+  // Prefer strictly non-decreasing `reg_n_refs` (`new_refs >= orig_refs`),
+  // matching `flow.c` + `combine.c` (`combine` never decrements live
+  // `reg_n_refs[r]`), falling back to unrestricted adjustments only when an
+  // upper cap (`max_density` / `CALLER_SAVE_PROFITABLE`) prevents raising `u`.
+  GlobalAllocModel work_m = solve_general_with_policy(
+      mips_cfg.runs_sched1, /*relax_locked_refs=*/false, /*upward_only_refs=*/true);
+  if (mips_cfg.runs_sched1 && (!achieves_best_sim(work_m) || mutates_cfg_sched_len(work_m))) {
+    GlobalAllocModel up_relaxed = solve_general_with_policy(
+        /*prefer_locked_len=*/true, /*relax_locked_refs=*/true, /*upward_only_refs=*/true);
+    if (!mutates_cfg_sched_len(up_relaxed) && achieves_best_sim(up_relaxed) &&
+        preserves_local_and_equiv(up_relaxed)) {
+      work_m = std::move(up_relaxed);
+    }
+  }
+  if (!achieves_best_sim(work_m) || (mips_cfg.runs_sched1 && mutates_cfg_sched_len(work_m))) {
+    work_m = solve_general_with_policy(mips_cfg.runs_sched1, /*relax_locked_refs=*/false,
+                                       /*upward_only_refs=*/false);
+  }
+  if (mips_cfg.runs_sched1 && (!achieves_best_sim(work_m) || mutates_cfg_sched_len(work_m))) {
+    GlobalAllocModel sched1_safe_m = solve_general_with_policy(
+        /*prefer_locked_len=*/true, /*relax_locked_refs=*/true, /*upward_only_refs=*/false);
+    if (!mutates_cfg_sched_len(sched1_safe_m) && achieves_best_sim(sched1_safe_m) &&
+        preserves_local_and_equiv(sched1_safe_m)) {
+      work_m = std::move(sched1_safe_m);
+    }
     if (!achieves_best_sim(work_m) || mutates_cfg_sched_len(work_m)) {
       GlobalAllocModel lower_m = m;
       bool any_lowered = false;
@@ -3023,9 +3041,6 @@ void RealizeGlobalAllocOrder(
                   max_density[v], /*min_pri=*/0, pri_u - needed_gap, &cand_refs, &cand_len,
                   /*lock_refs=*/false, /*lock_len=*/true, require_even_len_for(v)) &&
               cand_len == lower_m.allocno_live_length[v] && cand_refs < lower_m.allocno_n_refs[v];
-          // Avoid crossing `reg_n_refs == 2` on `REG_EQUIV`-doubled pseudos
-          // (`local-alloc.c:1058-1064`), which would invalidate the entire
-          // lowered candidate on unrelated non-competing allocnos.
           if (found_lower && crosses_equiv_two_refs(regno_v, m.allocno_n_refs[v], cand_refs)) {
             found_lower = false;
             if (cand_refs == 2 && m.allocno_n_refs[v] > 2) {
@@ -3051,40 +3066,21 @@ void RealizeGlobalAllocOrder(
           }
         }
       }
-      if (any_lowered && !mutates_cfg_sched_len(lower_m)) {
-        const std::vector<int> lower_order = SortAllocnoOrder(lower_m);
-        if (SimScore(SimulateGlobalAlloc(lower_m, lower_order)) <= SimScore(best_sim)) {
-          absl::btree_map<int, int> modified_locked_refs;
-          bool equiv_ok = true;
-          for (int a = 0; a < m.max_allocno; ++a) {
-            if (lower_m.allocno_n_refs[a] != m.allocno_n_refs[a]) {
-              const int regno = m.allocno_reg[a];
-              if (crosses_equiv_two_refs(regno, m.allocno_n_refs[a], lower_m.allocno_n_refs[a])) {
-                equiv_ok = false;
-                break;
-              }
-              if (lock_allocno_refs[a]) {
-                modified_locked_refs[regno] = lower_m.allocno_n_refs[a];
-              }
-            }
-          }
-          if (equiv_ok &&
-              PreservesLocalBlockAllocForModifiedRefs(
-                  *out, liveness_cfg, mips_cfg, live_at_any_block_start, pseudo_summaries,
-                  pseudo_modes, float_pseudo_reg_classes, parsed_cache, modified_locked_refs)) {
-            for (int a = 0; a < m.max_allocno; ++a) {
-              if (lower_m.allocno_n_refs[a] != m.allocno_n_refs[a]) {
-                out->sideband.reg_n_refs[m.allocno_reg[a]] = lower_m.allocno_n_refs[a];
-              }
-            }
-            return;
+      if (any_lowered && !mutates_cfg_sched_len(lower_m) &&
+          SimScore(SimulateGlobalAlloc(lower_m, SortAllocnoOrder(lower_m))) <= SimScore(best_sim) &&
+          preserves_local_and_equiv(lower_m)) {
+        for (int a = 0; a < m.max_allocno; ++a) {
+          if (lower_m.allocno_n_refs[a] != m.allocno_n_refs[a]) {
+            out->sideband.reg_n_refs[m.allocno_reg[a]] = lower_m.allocno_n_refs[a];
           }
         }
+        return;
       }
     }
   }
   if (mips_cfg.runs_sched1 && !achieves_best_sim(work_m)) {
-    work_m = solve_general_with_policy(/*prefer_locked_len=*/false, /*relax_locked_refs=*/false);
+    work_m = solve_general_with_policy(/*prefer_locked_len=*/false, /*relax_locked_refs=*/false,
+                                       /*upward_only_refs=*/false);
   }
 
   const std::vector<int> work_order = SortAllocnoOrder(work_m);
@@ -3641,6 +3637,9 @@ void ApplyPseudoRegnoRemap(const absl::btree_map<int, int>& remap,
     RtlBasicBlock& blk = cfg->rpo_blocks[b];
     for (size_t i = 0; i < (*parsed_blocks)[b].size(); ++i) {
       RtlPatternAndNotes& pn = (*parsed_blocks)[b][i];
+      if (pn.pattern.op == RtlOp::kNote) {
+        continue;
+      }
       pn.RewriteRegs(rewrite_reg);
       blk.instructions[i] = FormatGccPrintRtlPatternAndNotes(
           pn.pattern, pn.reg_notes, pn.bracketed_notes, /*call_fusage=*/{});
@@ -3726,44 +3725,13 @@ void ApplyPseudoRegnoRemap(const absl::btree_map<int, int>& remap,
   }
 }
 
-// Mirrors `emit-rtl.c:515-518` (`gen_reg_rtx`), `global.c:586-608`
-// (`allocno_compare` regno tie-breaker), and `reload1.c:657-658, 3463-3508`:
-// alpha-renames ONLY hard-register-allocated pseudos into strict RPO birth
-// order (leaving all Pass-1 unallocated spilled pseudos untouched and
-// preserving ascending order among all allocated pseudos whose hard-reg spans
-// overlap any Pass-2 spilled hard register).
-bool CanonicalizeAllocatedPseudoBirthOrder(const MipsTargetConfig& mips_cfg,
-                                           RtlControlFlowGraph* cfg) {
-  if (cfg == nullptr || cfg->rpo_blocks.empty()) {
-    return false;
-  }
-  auto is_alloc = [&](int p) {
-    const auto it = cfg->sideband.reg_renumber.find(p);
-    return p >= kFirstPseudoRegister && it != cfg->sideband.reg_renumber.end() && it->second >= 0 &&
-           it->second < kFirstPseudoRegister;
-  };
-  std::vector<int> alloc_birth_order;
-  absl::btree_set<int> alloc_seen;
-  absl::btree_map<int, RegModeInfo> pseudo_modes;
-  auto collect = [&](const RtlExpr& e) {
-    e.Visit([&](const RtlExpr& n) {
-      if (n.IsPseudoReg() && is_alloc(n.RegNo())) {
-        const int p = n.RegNo();
-        if (alloc_seen.insert(p).second) {
-          alloc_birth_order.push_back(p);
-        }
-        const RegModeInfo info{n.mode, n.raw_mode};
-        auto [it, inserted] = pseudo_modes.emplace(p, info);
-        if (!inserted && ModeByteSize(info) > ModeByteSize(it->second)) {
-          it->second = info;
-        }
-      }
-    });
-  };
-  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(cfg->rpo_blocks.size());
-  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
-    const RtlBasicBlock& blk = cfg->rpo_blocks[b];
-    parsed_blocks[b].reserve(blk.instructions.size());
+bool ParseBlocksForPseudoRemap(const RtlControlFlowGraph& cfg,
+                               std::vector<std::vector<RtlPatternAndNotes>>* parsed_blocks,
+                               std::optional<RtlPatternAndNotes>* epilogue_delay_pn) {
+  parsed_blocks->assign(cfg.rpo_blocks.size(), {});
+  for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& blk = cfg.rpo_blocks[b];
+    (*parsed_blocks)[b].reserve(blk.instructions.size());
     for (size_t i = 0; i < blk.instructions.size(); ++i) {
       auto pn = ParsePatternAndNotes(blk.instructions[i]);
       if (!pn.ok()) {
@@ -3774,46 +3742,73 @@ bool CanonicalizeAllocatedPseudoBirthOrder(const MipsTargetConfig& mips_cfg,
         pn->has_explicit_call_fusage = true;
         pn->call_fusage = blk.rtl_insns[i].call_fusage;
       }
-      collect(pn->pattern);
-      for (const RtlRegNote& note : pn->reg_notes) collect(note.datum);
-      for (const RtlExpr& fu : pn->call_fusage) collect(fu);
-      parsed_blocks[b].push_back(std::move(*pn));
+      (*parsed_blocks)[b].push_back(std::move(*pn));
     }
   }
-  std::optional<RtlPatternAndNotes> epilogue_delay_pn;
-  if (cfg->sideband.epilogue_delay_pattern.has_value() &&
-      !cfg->sideband.epilogue_delay_pattern->empty()) {
-    if (auto ep = ParsePatternAndNotes(*cfg->sideband.epilogue_delay_pattern); ep.ok()) {
-      collect(ep->pattern);
-      for (const RtlRegNote& note : ep->reg_notes) collect(note.datum);
-      epilogue_delay_pn = std::move(*ep);
+  epilogue_delay_pn->reset();
+  if (cfg.sideband.epilogue_delay_pattern.has_value() &&
+      !cfg.sideband.epilogue_delay_pattern->empty()) {
+    if (auto ep = ParsePatternAndNotes(*cfg.sideband.epilogue_delay_pattern); ep.ok()) {
+      *epilogue_delay_pn = std::move(*ep);
     }
   }
-  if (alloc_birth_order.size() < 2) {
-    return false;
-  }
-  std::vector<int> sorted_alloc_ids(alloc_seen.begin(), alloc_seen.end());
-  absl::btree_map<int, int> remap;
-  bool any_change = false;
-  for (size_t i = 0; i < sorted_alloc_ids.size(); ++i) {
-    remap[alloc_birth_order[i]] = sorted_alloc_ids[i];
-    if (alloc_birth_order[i] != sorted_alloc_ids[i]) {
-      any_change = true;
+  return true;
+}
+
+bool IsAllocatedPseudoReg(const RtlControlFlowGraph& cfg, int p) {
+  const auto it = cfg.sideband.reg_renumber.find(p);
+  return p >= kFirstPseudoRegister && it != cfg.sideband.reg_renumber.end() && it->second >= 0 &&
+         it->second < kFirstPseudoRegister;
+}
+
+bool HasNonIdentityRemap(const absl::btree_map<int, int>& remap) {
+  return std::any_of(remap.begin(), remap.end(),
+                     [](const auto& kv) { return kv.first != kv.second; });
+}
+
+void CollectAllocatedPseudoModesAndBirth(
+    const RtlControlFlowGraph& cfg,
+    const std::vector<std::vector<RtlPatternAndNotes>>& parsed_blocks,
+    const std::optional<RtlPatternAndNotes>& epilogue_delay_pn,
+    absl::btree_map<int, RegModeInfo>* pseudo_modes, std::vector<int>* alloc_birth_order,
+    absl::btree_set<int>* alloc_seen) {
+  auto collect = [&](const RtlExpr& e) {
+    e.Visit([&](const RtlExpr& n) {
+      if (!n.IsPseudoReg() || !IsAllocatedPseudoReg(cfg, n.RegNo())) return;
+      const int p = n.RegNo();
+      if (alloc_seen != nullptr && alloc_seen->insert(p).second && alloc_birth_order != nullptr) {
+        alloc_birth_order->push_back(p);
+      }
+      const RegModeInfo info{n.mode, n.raw_mode};
+      auto [it, inserted] = pseudo_modes->emplace(p, info);
+      if (!inserted && ModeByteSize(info) > ModeByteSize(it->second)) {
+        it->second = info;
+      }
+    });
+  };
+  for (const auto& blk_pns : parsed_blocks) {
+    for (const RtlPatternAndNotes& pn : blk_pns) {
+      collect(pn.pattern);
+      for (const RtlRegNote& note : pn.reg_notes) collect(note.datum);
+      for (const RtlExpr& fu : pn.call_fusage) collect(fu);
     }
   }
-  if (!any_change) {
-    return false;
+  if (epilogue_delay_pn.has_value()) {
+    collect(epilogue_delay_pn->pattern);
+    for (const RtlRegNote& note : epilogue_delay_pn->reg_notes) collect(note.datum);
   }
-  // Preserve ascending order among all allocated pseudos whose hard-register
-  // spans overlap any Pass-2 `spill_hard_reg` target (`reload1.c:3463-3508`).
+}
+
+// Collects all pseudos in `candidate_pseudos` whose hard-register span overlaps
+// any Pass-2 `spill_hard_reg` target (`reload1.c:3463-3508`), sorted ascending.
+std::vector<int> CollectPass2SpillOverlappingPseudos(
+    const RtlControlFlowGraph& cfg, const MipsTargetConfig& mips_cfg,
+    const absl::btree_map<int, RegModeInfo>& pseudo_modes,
+    const absl::btree_set<int>& candidate_pseudos) {
   auto hard_reg_span = [&](int p) {
     HardRegSet span;
-    const auto it = cfg->sideband.reg_renumber.find(p);
-    if (it == cfg->sideband.reg_renumber.end() || it->second < 0 ||
-        it->second >= kFirstPseudoRegister) {
-      return span;
-    }
-    const int hr = it->second;
+    if (!IsAllocatedPseudoReg(cfg, p)) return span;
+    const int hr = cfg.sideband.reg_renumber.at(p);
     const auto mit = pseudo_modes.find(p);
     const RegModeInfo mode = mit != pseudo_modes.end() ? mit->second : RegModeInfo{};
     const int nw = std::max(1, HardRegnoNregs(hr, mode, mips_cfg));
@@ -3824,17 +3819,15 @@ bool CanonicalizeAllocatedPseudoBirthOrder(const MipsTargetConfig& mips_cfg,
   };
   HardRegSet spilled_hard_regs;
   std::vector<int> alloc_spill_pseudos;
-  for (const RtlSpillSlotInfo& slot : cfg->sideband.spill_slots) {
+  for (const RtlSpillSlotInfo& slot : cfg.sideband.spill_slots) {
     const int p = slot.recovered_pseudo_regno;
-    if (is_alloc(p)) {
+    if (IsAllocatedPseudoReg(cfg, p)) {
       spilled_hard_regs.Ior(hard_reg_span(p));
-      if (remap.contains(p)) {
-        alloc_spill_pseudos.push_back(p);
-      }
+      if (candidate_pseudos.contains(p)) alloc_spill_pseudos.push_back(p);
     }
   }
   if (!spilled_hard_regs.IsEmpty()) {
-    for (const auto& [p, _] : remap) {
+    for (int p : candidate_pseudos) {
       const HardRegSet span = hard_reg_span(p);
       if ((span.lo & spilled_hard_regs.lo) != 0 ||
           ((span.hi & spilled_hard_regs.hi) & 0xfULL) != 0) {
@@ -3845,12 +3838,104 @@ bool CanonicalizeAllocatedPseudoBirthOrder(const MipsTargetConfig& mips_cfg,
   std::sort(alloc_spill_pseudos.begin(), alloc_spill_pseudos.end());
   alloc_spill_pseudos.erase(std::unique(alloc_spill_pseudos.begin(), alloc_spill_pseudos.end()),
                             alloc_spill_pseudos.end());
-  for (size_t i = 1; i < alloc_spill_pseudos.size(); ++i) {
-    if (remap[alloc_spill_pseudos[i]] <= remap[alloc_spill_pseudos[i - 1]]) {
-      return false;
+  return alloc_spill_pseudos;
+}
+
+// Mirrors `global.c:384-402, 586-608` (`allocno_compare` regno tie-breaker
+// `return *v1 - *v2`), `local-alloc.c:1598-1696` (`qty_compare_1` /
+// `qty_sugg_compare_1`, invariant under pseudo regno bijections), and
+// `reload1.c:654-658, 3463-3508`: permutes user pseudo register numbers
+// (`>= kMipsFirstUserPseudoRegister`) of allocated global allocnos so
+// ascending `regno` order matches `preferred_regno_order`, leaving virtual
+// registers `< 72`, Pass-1 unallocated spilled pseudos, local-only pseudos,
+// and Pass-2 `spill_hard_reg` ascending order intact.
+bool PermuteGlobalAllocnoRegnosToOrder(const MipsTargetConfig& mips_cfg,
+                                       const std::vector<int>& preferred_regno_order,
+                                       RtlControlFlowGraph* cfg,
+                                       absl::btree_map<int, int>* remap_out) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty() || preferred_regno_order.size() < 2) {
+    return false;
+  }
+  absl::btree_set<int> pointer_set(cfg->sideband.pointer_regnos.begin(),
+                                   cfg->sideband.pointer_regnos.end());
+  std::vector<int> movable_order;
+  absl::btree_set<int> movable_set;
+  for (int p : preferred_regno_order) {
+    if (p >= kMipsFirstUserPseudoRegister && IsAllocatedPseudoReg(*cfg, p) &&
+        !pointer_set.contains(p) && movable_set.insert(p).second) {
+      movable_order.push_back(p);
     }
   }
+  if (movable_order.size() < 2) return false;
+  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks;
+  std::optional<RtlPatternAndNotes> epilogue_delay_pn;
+  if (!ParseBlocksForPseudoRemap(*cfg, &parsed_blocks, &epilogue_delay_pn)) return false;
+  absl::btree_map<int, RegModeInfo> pseudo_modes;
+  CollectAllocatedPseudoModesAndBirth(*cfg, parsed_blocks, epilogue_delay_pn, &pseudo_modes,
+                                      nullptr, nullptr);
+  auto build_remap = [](const std::vector<int>& order, const absl::btree_set<int>& id_set) {
+    absl::btree_map<int, int> out;
+    std::vector<int> sorted_ids(id_set.begin(), id_set.end());
+    for (size_t i = 0; i < order.size(); ++i) out[order[i]] = sorted_ids[i];
+    return out;
+  };
+  absl::btree_map<int, int> remap = build_remap(movable_order, movable_set);
+  const std::vector<int> alloc_spill_pseudos =
+      CollectPass2SpillOverlappingPseudos(*cfg, mips_cfg, pseudo_modes, movable_set);
+  bool spill_order_inverted = false;
+  for (size_t i = 1; i < alloc_spill_pseudos.size(); ++i) {
+    if (remap[alloc_spill_pseudos[i]] <= remap[alloc_spill_pseudos[i - 1]]) {
+      spill_order_inverted = true;
+      break;
+    }
+  }
+  if (spill_order_inverted) {
+    absl::btree_set<int> pinned(alloc_spill_pseudos.begin(), alloc_spill_pseudos.end());
+    movable_order.erase(std::remove_if(movable_order.begin(), movable_order.end(),
+                                       [&](int p) { return pinned.contains(p); }),
+                        movable_order.end());
+    for (int p : pinned) movable_set.erase(p);
+    if (movable_order.size() < 2) return false;
+    remap = build_remap(movable_order, movable_set);
+  }
+  if (!HasNonIdentityRemap(remap)) return false;
   ApplyPseudoRegnoRemap(remap, &parsed_blocks, &epilogue_delay_pn, cfg);
+  if (remap_out != nullptr) *remap_out = std::move(remap);
+  return true;
+}
+
+// Mirrors `emit-rtl.c:515-518` (`gen_reg_rtx`), `global.c:586-608`
+// (`allocno_compare` regno tie-breaker), and `reload1.c:657-658, 3463-3508`:
+// alpha-renames ONLY hard-register-allocated pseudos into strict RPO birth
+// order (leaving all Pass-1 unallocated spilled pseudos untouched and
+// preserving ascending order among all allocated pseudos whose hard-reg spans
+// overlap any Pass-2 spilled hard register).
+bool CanonicalizeAllocatedPseudoBirthOrder(const MipsTargetConfig& mips_cfg,
+                                           RtlControlFlowGraph* cfg,
+                                           absl::btree_map<int, int>* remap_out = nullptr) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty()) return false;
+  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks;
+  std::optional<RtlPatternAndNotes> epilogue_delay_pn;
+  if (!ParseBlocksForPseudoRemap(*cfg, &parsed_blocks, &epilogue_delay_pn)) return false;
+  std::vector<int> alloc_birth_order;
+  absl::btree_set<int> alloc_seen;
+  absl::btree_map<int, RegModeInfo> pseudo_modes;
+  CollectAllocatedPseudoModesAndBirth(*cfg, parsed_blocks, epilogue_delay_pn, &pseudo_modes,
+                                      &alloc_birth_order, &alloc_seen);
+  if (alloc_birth_order.size() < 2) return false;
+  std::vector<int> sorted_alloc_ids(alloc_seen.begin(), alloc_seen.end());
+  absl::btree_map<int, int> remap;
+  for (size_t i = 0; i < sorted_alloc_ids.size(); ++i) {
+    remap[alloc_birth_order[i]] = sorted_alloc_ids[i];
+  }
+  if (!HasNonIdentityRemap(remap)) return false;
+  const std::vector<int> alloc_spill_pseudos =
+      CollectPass2SpillOverlappingPseudos(*cfg, mips_cfg, pseudo_modes, alloc_seen);
+  for (size_t i = 1; i < alloc_spill_pseudos.size(); ++i) {
+    if (remap[alloc_spill_pseudos[i]] <= remap[alloc_spill_pseudos[i - 1]]) return false;
+  }
+  ApplyPseudoRegnoRemap(remap, &parsed_blocks, &epilogue_delay_pn, cfg);
+  if (remap_out != nullptr) *remap_out = std::move(remap);
   return true;
 }
 
@@ -3871,48 +3956,27 @@ bool CanonicalizeO0StupidTieBreakOrder(RtlControlFlowGraph* cfg) {
   if (cfg == nullptr || cfg->rpo_blocks.empty()) {
     return false;
   }
+  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks;
+  std::optional<RtlPatternAndNotes> epilogue_delay_pn;
+  if (!ParseBlocksForPseudoRemap(*cfg, &parsed_blocks, &epilogue_delay_pn)) {
+    return false;
+  }
   absl::btree_set<int> pseudos;
   auto collect = [&](const RtlExpr& e) {
     e.Visit([&](const RtlExpr& n) {
-      if (n.IsPseudoReg()) {
-        pseudos.insert(n.RegNo());
-      }
+      if (n.IsPseudoReg()) pseudos.insert(n.RegNo());
     });
   };
-  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks(cfg->rpo_blocks.size());
-  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
-    const RtlBasicBlock& blk = cfg->rpo_blocks[b];
-    parsed_blocks[b].reserve(blk.instructions.size());
-    for (size_t i = 0; i < blk.instructions.size(); ++i) {
-      auto pn = ParsePatternAndNotes(blk.instructions[i]);
-      if (!pn.ok()) {
-        return false;
-      }
-      if (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage &&
-          !pn->has_explicit_call_fusage) {
-        pn->has_explicit_call_fusage = true;
-        pn->call_fusage = blk.rtl_insns[i].call_fusage;
-      }
-      collect(pn->pattern);
-      for (const RtlRegNote& note : pn->reg_notes) {
-        collect(note.datum);
-      }
-      for (const RtlExpr& fu : pn->call_fusage) {
-        collect(fu);
-      }
-      parsed_blocks[b].push_back(std::move(*pn));
+  for (const auto& blk_pns : parsed_blocks) {
+    for (const RtlPatternAndNotes& pn : blk_pns) {
+      collect(pn.pattern);
+      for (const RtlRegNote& note : pn.reg_notes) collect(note.datum);
+      for (const RtlExpr& fu : pn.call_fusage) collect(fu);
     }
   }
-  std::optional<RtlPatternAndNotes> epilogue_delay_pn;
-  if (cfg->sideband.epilogue_delay_pattern.has_value() &&
-      !cfg->sideband.epilogue_delay_pattern->empty()) {
-    if (auto ep = ParsePatternAndNotes(*cfg->sideband.epilogue_delay_pattern); ep.ok()) {
-      collect(ep->pattern);
-      for (const RtlRegNote& note : ep->reg_notes) {
-        collect(note.datum);
-      }
-      epilogue_delay_pn = std::move(*ep);
-    }
+  if (epilogue_delay_pn.has_value()) {
+    collect(epilogue_delay_pn->pattern);
+    for (const RtlRegNote& note : epilogue_delay_pn->reg_notes) collect(note.datum);
   }
   if (pseudos.size() < 2) {
     return false;
@@ -4559,7 +4623,8 @@ void ReconcileSingleBlockLocalPriorities(
   int max_sim_calls = 12000;
   auto budget_exhausted = [&]() { return sim_calls >= max_sim_calls; };
 
-  auto realize_local_order = [&](const std::vector<int>& ord, std::vector<int>* out_n_refs) -> int {
+  auto realize_local_order = [&](const std::vector<int>& ord, std::vector<int>* out_n_refs,
+                                 bool upward_only) -> int {
     for (int q = 0; q < nq; ++q) {
       scratch_work_m.qtys[q].n_refs = m.qtys[q].n_refs;
       scratch_pri[q] = orig_pri[q];
@@ -4589,8 +4654,11 @@ void ReconcileSingleBlockLocalPriorities(
           call_used.TestBit(thr)) {
         lo_r = std::max(lo_r, 4 * scratch_work_m.qtys[q].calls_crossed + 1);
       }
-      const int hi_r = std::max(lo_r, max_refs);
       const int orig_r = m.qtys[q].n_refs;
+      if (upward_only && orig_r <= max_refs) {
+        lo_r = std::max(lo_r, orig_r);
+      }
+      const int hi_r = std::max(lo_r, max_refs);
       int prev_competing = -1;
       for (int p_idx = k - 1; p_idx >= 0; --p_idx) {
         if (qtys_compete_in_priority(q, ord[p_idx])) {
@@ -4750,11 +4818,11 @@ void ReconcileSingleBlockLocalPriorities(
   };
 
   std::vector<int> cand(nq);
-  auto climb_local = [&](std::vector<int> cur_order) {
+  auto climb_local = [&](std::vector<int> cur_order, bool upward_only) {
     sim_calls = 0;
-    max_sim_calls = (nq > 32) ? 12000 : 8000;
+    max_sim_calls = upward_only ? ((nq > 32) ? 3000 : 2000) : ((nq > 32) ? 12000 : 8000);
     std::vector<int> cur_n_refs;
-    int cur_mis = realize_local_order(cur_order, &cur_n_refs);
+    int cur_mis = realize_local_order(cur_order, &cur_n_refs, upward_only);
     ++sim_calls;
     int cur_ideal_mis = SimulateLocalBlockAlloc(m, &cur_order, nullptr, nullptr, &m_sim_scratch);
     for (int iter = 0; iter < 64 && cur_mis > unavoidable_mis && !budget_exhausted(); ++iter) {
@@ -4801,7 +4869,7 @@ void ReconcileSingleBlockLocalPriorities(
           if (ideal_mis > step_mis && ideal_mis >= step_ideal_mis) {
             continue;
           }
-          const int real_mis = realize_local_order(cand, nullptr);
+          const int real_mis = realize_local_order(cand, nullptr, upward_only);
           if (real_mis < step_mis || (real_mis == step_mis && ideal_mis < step_ideal_mis)) {
             step_mis = real_mis;
             step_ideal_mis = ideal_mis;
@@ -4835,11 +4903,17 @@ void ReconcileSingleBlockLocalPriorities(
     }
   };
 
-  if (best_mismatches > unavoidable_mis) {
-    climb_local(initial_order);
-  }
-  if (best_mismatches > unavoidable_mis && target_seed != initial_order) {
-    climb_local(target_seed);
+  const bool skip_upward_local = class_exhausted[0] || class_exhausted[1];
+  for (bool upward_only : {true, false}) {
+    if (upward_only && skip_upward_local) {
+      continue;
+    }
+    if (best_mismatches > unavoidable_mis) {
+      climb_local(initial_order, upward_only);
+    }
+    if (best_mismatches > unavoidable_mis && target_seed != initial_order) {
+      climb_local(target_seed, upward_only);
+    }
   }
   LocalBlockAllocModel best_work_m = m;
   for (int q = 0; q < nq; ++q) {
@@ -4888,8 +4962,12 @@ void ReconcileSingleBlockLocalPriorities(
     for (int q = 0; q < nq; ++q) {
       if (qty_writable[q] && best_work_m.qtys[q].n_refs != m.qtys[q].n_refs) {
         const auto& members = best_work_m.qtys[q].member_regs;
+        const int delta = best_work_m.qtys[q].n_refs - m.qtys[q].n_refs;
         if (members.size() == 1) {
           dst_out->sideband.reg_n_refs[members[0]] = std::max(1, best_work_m.qtys[q].n_refs);
+        } else if (delta > 0) {
+          dst_out->sideband.reg_n_refs[members[0]] =
+              std::max(1, dst_out->sideband.reg_n_refs[members[0]] + delta);
         } else {
           int tail_sum = 0;
           for (size_t mi = 1; mi < members.size(); ++mi) {
@@ -10500,13 +10578,94 @@ bool RestoreSched1StaleCallsCrossed(
   return changed;
 }
 
+struct GlobalAllocRunDiagnostics {
+  int synthetic_ref_changes = 0;
+  int synthetic_len_changes = 0;
+  int ref_l1_delta = 0;
+  bool has_equal_priority_tie_inversion = false;
+  std::vector<int> preferred_global_regno_order;
+
+  int TotalSyntheticEdits() const { return synthetic_ref_changes + synthetic_len_changes; }
+};
+
+void ComputeGlobalAllocRunDiagnostics(const RtlControlFlowGraph& clean_pre_reconcile_cfg,
+                                      const RtlControlFlowGraph& final_cfg,
+                                      const GlobalAllocModel& fin_m,
+                                      const std::vector<int>& fin_order,
+                                      GlobalAllocRunDiagnostics* diag_out) {
+  if (diag_out == nullptr) {
+    return;
+  }
+  *diag_out = {};
+  auto diff_map = [](const absl::flat_hash_map<int, int>& clean_map,
+                     const absl::flat_hash_map<int, int>& final_map, int* count_out, int* l1_out) {
+    absl::btree_set<int> keys;
+    for (const auto& [r, _] : clean_map) {
+      if (r >= kFirstPseudoRegister) keys.insert(r);
+    }
+    for (const auto& [r, _] : final_map) {
+      if (r >= kFirstPseudoRegister) keys.insert(r);
+    }
+    for (int r : keys) {
+      const auto c_it = clean_map.find(r);
+      const auto f_it = final_map.find(r);
+      const int c_val = (c_it != clean_map.end()) ? c_it->second : 0;
+      const int f_val = (f_it != final_map.end()) ? f_it->second : 0;
+      if (c_val != f_val) {
+        ++(*count_out);
+        if (l1_out != nullptr) {
+          *l1_out += std::abs(f_val - c_val);
+        }
+      }
+    }
+  };
+  diff_map(clean_pre_reconcile_cfg.sideband.reg_n_refs, final_cfg.sideband.reg_n_refs,
+           &diag_out->synthetic_ref_changes, &diag_out->ref_l1_delta);
+  diff_map(clean_pre_reconcile_cfg.sideband.reg_live_length, final_cfg.sideband.reg_live_length,
+           &diag_out->synthetic_len_changes, nullptr);
+  if (fin_m.max_allocno <= 1) {
+    return;
+  }
+  diag_out->preferred_global_regno_order.reserve(fin_order.size());
+  std::vector<int> clean_pri;
+  clean_pri.reserve(fin_order.size());
+  for (int a : fin_order) {
+    const int r = fin_m.allocno_reg[a];
+    diag_out->preferred_global_regno_order.push_back(r);
+    const auto r_it = clean_pre_reconcile_cfg.sideband.reg_n_refs.find(r);
+    const auto l_it = clean_pre_reconcile_cfg.sideband.reg_live_length.find(r);
+    const int refs = (r_it != clean_pre_reconcile_cfg.sideband.reg_n_refs.end()) ? r_it->second : 0;
+    const int len =
+        (l_it != clean_pre_reconcile_cfg.sideband.reg_live_length.end()) ? l_it->second : 0;
+    clean_pri.push_back(ComputeAllocnoPriority(refs, len, fin_m.allocno_size[a]));
+  }
+  // Mirrors `global.c:605-607` (`allocno_compare`): permuting user pseudo
+  // register numbers (`>= kMipsFirstUserPseudoRegister`) only changes Stage-8
+  // flow-authentic tie-breaking when two allocnos have equal clean priority
+  // (`clean_pri[i] == clean_pri[j]`) yet `preferred_global_regno_order` places
+  // a higher-numbered pseudo ahead of a lower-numbered one.
+  for (size_t i = 0; i < fin_order.size() && !diag_out->has_equal_priority_tie_inversion; ++i) {
+    const int ru = diag_out->preferred_global_regno_order[i];
+    if (ru < kMipsFirstUserPseudoRegister || fin_m.target_hr[fin_order[i]] < 0) continue;
+    for (size_t j = i + 1; j < fin_order.size(); ++j) {
+      const int rv = diag_out->preferred_global_regno_order[j];
+      if (rv >= kMipsFirstUserPseudoRegister && fin_m.target_hr[fin_order[j]] >= 0 && ru > rv &&
+          clean_pri[i] == clean_pri[j]) {
+        diag_out->has_equal_priority_tie_inversion = true;
+        break;
+      }
+    }
+  }
+}
+
 void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cfg,
                                          const CompilationProfile& profile,
                                          const MipsTargetConfig& mips_cfg, int base_max_regno,
                                          RtlControlFlowGraph* dst_out,
                                          std::pair<int, int>* final_score_out = nullptr,
                                          GlobalAllocReplayReport* report_out = nullptr,
-                                         std::pair<int, int>* unavoidable_score_out = nullptr) {
+                                         std::pair<int, int>* unavoidable_score_out = nullptr,
+                                         GlobalAllocRunDiagnostics* diag_out = nullptr) {
   *dst_out = base_greg_cfg;
   dst_out->pass = RtlPassKind::kLreg;
   dst_out->sideband.max_regno = base_max_regno;
@@ -10928,12 +11087,15 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
       dst_out, liveness_cfg, orig_reg_n_refs, base_greg_cfg, mips_cfg, live_at_any_block_start,
       pseudo_summaries, pseudo_modes, float_pseudo_reg_classes, scratch_hard_regs, class_exhausted,
       strict_reload_order, &parsed_cfg);
-  if (final_score_out != nullptr || report_out != nullptr || unavoidable_score_out != nullptr) {
+  if (final_score_out != nullptr || report_out != nullptr || unavoidable_score_out != nullptr ||
+      diag_out != nullptr) {
     const GlobalAllocModel fin_m = BuildGlobalAllocModel(
         *dst_out, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries, pseudo_modes,
         float_pseudo_reg_classes, scratch_hard_regs, &parsed_cfg);
+    const std::vector<int> fin_order =
+        fin_m.max_allocno > 0 ? SortAllocnoOrder(fin_m) : std::vector<int>{};
     const SimResult fin_sim =
-        fin_m.max_allocno > 0 ? SimulateGlobalAlloc(fin_m, SortAllocnoOrder(fin_m)) : SimResult{};
+        fin_m.max_allocno > 0 ? SimulateGlobalAlloc(fin_m, fin_order) : SimResult{};
     if (final_score_out != nullptr) {
       *final_score_out = SimScore(fin_sim);
     }
@@ -10949,17 +11111,36 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
             /*blamed_pseudos_out=*/nullptr, &parsed_cfg);
       }
     }
+    ComputeGlobalAllocRunDiagnostics(clean_pre_reconcile_cfg, *dst_out, fin_m, fin_order, diag_out);
     PopulateGlobalAllocReplayReport(fin_m, fin_sim, pseudo_summaries, report_out);
   }
 }
 
 }  // namespace
 
+bool RemapPseudoRegistersInCfg(const absl::btree_map<int, int>& remap, RtlControlFlowGraph* cfg) {
+  if (cfg == nullptr || cfg->rpo_blocks.empty() || !HasNonIdentityRemap(remap)) {
+    return false;
+  }
+  std::vector<std::vector<RtlPatternAndNotes>> parsed_blocks;
+  std::optional<RtlPatternAndNotes> epilogue_delay_pn;
+  if (!ParseBlocksForPseudoRemap(*cfg, &parsed_blocks, &epilogue_delay_pn)) {
+    return false;
+  }
+  ApplyPseudoRegnoRemap(remap, &parsed_blocks, &epilogue_delay_pn, cfg);
+  return true;
+}
+
 absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph& greg_cfg,
                                                       const CompilationProfile& profile,
-                                                      GlobalAllocReplayReport* replay_report) {
+                                                      GlobalAllocReplayReport* replay_report,
+                                                      bool allow_pseudo_renumbering,
+                                                      absl::btree_map<int, int>* pseudo_remap_out) {
   if (replay_report != nullptr) {
     *replay_report = {};
+  }
+  if (pseudo_remap_out != nullptr) {
+    pseudo_remap_out->clear();
   }
   int max_seen_regno = kFirstPseudoRegister;
   if (absl::Status st = ValidateInvertGlobalAllocInput(greg_cfg, &max_seen_regno); !st.ok()) {
@@ -10977,15 +11158,47 @@ absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph&
   std::pair<int, int> score = {0, 0};
   std::pair<int, int> unavoidable_score = {0, 0};
   GlobalAllocReplayReport report;
+  GlobalAllocRunDiagnostics diag;
   RunOptimizingGlobalAllocInverseOnce(greg_cfg, profile, mips_cfg, max_seen_regno, &out, &score,
                                       replay_report != nullptr ? &report : nullptr,
-                                      &unavoidable_score);
+                                      &unavoidable_score,
+                                      allow_pseudo_renumbering ? &diag : nullptr);
   const bool skip_canon_for_exact_reject =
       (replay_report != nullptr && unavoidable_score.first > 0);
+  absl::btree_map<int, int> active_remap;
+  if (allow_pseudo_renumbering && !skip_canon_for_exact_reject &&
+      diag.has_equal_priority_tie_inversion &&
+      (diag.TotalSyntheticEdits() > 0 || score > unavoidable_score)) {
+    RtlControlFlowGraph cand_greg = greg_cfg;
+    absl::btree_map<int, int> step_remap;
+    if (PermuteGlobalAllocnoRegnosToOrder(mips_cfg, diag.preferred_global_regno_order, &cand_greg,
+                                          &step_remap)) {
+      RtlControlFlowGraph cand_out;
+      std::pair<int, int> cand_score = {0, 0};
+      GlobalAllocReplayReport cand_report;
+      GlobalAllocRunDiagnostics cand_diag;
+      RunOptimizingGlobalAllocInverseOnce(cand_greg, profile, mips_cfg, max_seen_regno, &cand_out,
+                                          &cand_score,
+                                          replay_report != nullptr ? &cand_report : nullptr,
+                                          /*unavoidable_score_out=*/nullptr, &cand_diag);
+      const auto cand_rank =
+          std::make_tuple(cand_score.first, cand_score.second, cand_diag.TotalSyntheticEdits(),
+                          cand_diag.synthetic_len_changes, cand_diag.ref_l1_delta);
+      const auto cur_rank = std::make_tuple(score.first, score.second, diag.TotalSyntheticEdits(),
+                                            diag.synthetic_len_changes, diag.ref_l1_delta);
+      if (cand_rank < cur_rank) {
+        out = std::move(cand_out);
+        score = cand_score;
+        report = std::move(cand_report);
+        active_remap = std::move(step_remap);
+      }
+    }
+  }
   if ((score.first > 0 || score.second > 0) && score > unavoidable_score &&
       !skip_canon_for_exact_reject) {
     RtlControlFlowGraph canon_greg = greg_cfg;
-    if (CanonicalizeAllocatedPseudoBirthOrder(mips_cfg, &canon_greg)) {
+    absl::btree_map<int, int> canon_remap;
+    if (CanonicalizeAllocatedPseudoBirthOrder(mips_cfg, &canon_greg, &canon_remap)) {
       RtlControlFlowGraph cand_out;
       std::pair<int, int> cand_score = {0, 0};
       GlobalAllocReplayReport cand_report;
@@ -10995,11 +11208,15 @@ absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph&
       if (cand_score < score) {
         out = std::move(cand_out);
         report = std::move(cand_report);
+        active_remap = std::move(canon_remap);
       }
     }
   }
   if (replay_report != nullptr) {
     *replay_report = std::move(report);
+  }
+  if (pseudo_remap_out != nullptr) {
+    *pseudo_remap_out = std::move(active_remap);
   }
   return out;
 }

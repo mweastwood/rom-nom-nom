@@ -1933,5 +1933,75 @@ TEST_F(Stages0To6PipelineTest,
   }
 }
 
+TEST_F(Stages0To6PipelineTest,
+       BuildSched1GuidancePermutationsPreservesLeadingAndTrailingNotesOnNonZeroBlock) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kSched;
+  cfg.sideband.max_regno = 76;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+  cfg.sideband.basic_block_live_at_start[1] = {4, 5, 6, 29, 31};
+  cfg.sideband.reg_n_refs = {{72, 2}, {73, 2}};
+  cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}};
+  cfg.sideband.reg_n_deaths = {{72, 1}, {73, 1}};
+  cfg.sideband.reg_live_length = {{72, 2}, {73, 2}};
+
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.instructions = {"(set (reg:SI 8 t0) (const_int 1))"};
+  b0.successors = {1};
+  b0.SyncRtlInsnsFromInstructions();
+
+  // Block `1` (non-zero!) has leading `NOTE_INSN_LOOP_BEG`, 3 schedulable insns,
+  // and trailing `NOTE_INSN_LOOP_END`.
+  RtlBasicBlock b1;
+  b1.id = 1;
+  b1.has_label = true;
+  b1.predecessors = {0};
+  b1.instructions = {
+      "(note NOTE_INSN_LOOP_BEG)",
+      "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+      "(set (reg:SI 73) (mem:SI (reg:SI 5 a1)))",
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+      "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))",
+      "(use (reg/i:SI 2 v0))",
+      "(note NOTE_INSN_LOOP_END)",
+  };
+  b1.SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+
+  // Positive: every guidance permutation on non-zero `block_idx = 1` keeps full
+  // instruction count, fixes index `0` (`NOTE_INSN_LOOP_BEG`) and trailing
+  // `(use)` + `NOTE_INSN_LOOP_END` indices in place, and forms a valid bijection.
+  {
+    StageGuidance guidance;
+    const std::vector<std::vector<size_t>> perms =
+        stages_0_6_internal::BuildSched1GuidancePermutations(cfg, cfg, /*block_idx=*/1, o2_prof,
+                                                             guidance);
+    ASSERT_FALSE(perms.empty());
+    const size_t n = cfg.rpo_blocks[1].instructions.size();
+    for (const std::vector<size_t>& perm : perms) {
+      ASSERT_EQ(perm.size(), n);
+      EXPECT_EQ(perm.front(), 0u);
+      EXPECT_EQ(perm.back(), n - 1);
+      std::vector<size_t> sorted = perm;
+      std::sort(sorted.begin(), sorted.end());
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(sorted[i], i);
+      }
+    }
+  }
+
+  // Negative: when `block_idx = 1` is suppressed via `skip_order_guidance_blocks`,
+  // no guidance permutations are emitted.
+  {
+    StageGuidance skipped;
+    skipped.skip_order_guidance_blocks.insert(1);
+    EXPECT_TRUE(stages_0_6_internal::BuildSched1GuidancePermutations(cfg, cfg, /*block_idx=*/1,
+                                                                     o2_prof, skipped)
+                    .empty());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

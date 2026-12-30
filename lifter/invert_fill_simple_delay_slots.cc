@@ -34,7 +34,7 @@ void PrependInsnToBlockAfterLeadingLoopNotes(RtlBasicBlock* blk, std::string ins
   size_t insert_pos = 0;
   while (insert_pos < blk->instructions.size()) {
     auto parsed = ParsePatternAndNotes(blk->instructions[insert_pos]);
-    if (parsed.ok() && IsLoopHeaderNote(parsed->pattern)) {
+    if (parsed.ok() && parsed->pattern.op == RtlOp::kNote) {
       ++insert_pos;
     } else {
       break;

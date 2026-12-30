@@ -4575,6 +4575,54 @@ TEST(InvertFinalScanInsnUnitTest,
       << neg_out;
 }
 
+TEST(InvertFinalScanInsnUnitTest, RestoreStage0NaturalLoopNotesPositiveAndNegative) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0_mips2{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+  RtlSidebandState sb;
+  sb.is_leaf_function = true;
+
+  const std::vector<std::string> loop_lines = {
+      "move\t$2,$0",    "$L2:", "addu\t$2,$2,$4", "addiu\t$4,$4,-1",
+      "bne\t$4,$0,$L2", "nop",  "jr\t$31",        "nop",
+  };
+
+  // Positive: at `-O2`, a well-nested natural loop restores balanced
+  // `(note NOTE_INSN_LOOP_BEG)` at the header and `(note NOTE_INSN_LOOP_END)`
+  // at the exit block.
+  {
+    const RtlControlFlowGraph pos =
+        InvertFinalScanInsnLinesToCfg(loop_lines, sb, {}, {}, &o2_mips2);
+    ASSERT_GE(pos.rpo_blocks.size(), 3u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions.front(), "(note NOTE_INSN_LOOP_BEG)")
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[2].instructions.front(), "(note NOTE_INSN_LOOP_END)")
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: at `-O0`, Stage 0 does NOT restore natural loop notes.
+  {
+    const RtlControlFlowGraph neg_o0 =
+        InvertFinalScanInsnLinesToCfg(loop_lines, sb, {}, {}, &o0_mips2);
+    const std::string sum = neg_o0.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(sum, "NOTE_INSN_LOOP_BEG")) << sum;
+    EXPECT_FALSE(absl::StrContains(sum, "NOTE_INSN_LOOP_END")) << sum;
+  }
+
+  // Negative 2 (`jump.c:589` guard): a loop header beginning with a bare
+  // unconditional jump does NOT receive `NOTE_INSN_LOOP_BEG`.
+  {
+    const std::vector<std::string> uncond_hdr_lines = {
+        "move\t$2,$0",     "$L2:",           "j\t$L3", "nop",     "$L3:",
+        "addiu\t$4,$4,-1", "bne\t$4,$0,$L2", "nop",    "jr\t$31", "nop",
+    };
+    const RtlControlFlowGraph neg_uncond =
+        InvertFinalScanInsnLinesToCfg(uncond_hdr_lines, sb, {}, {}, &o2_mips2);
+    const std::string sum = neg_uncond.FormatSummary();
+    EXPECT_FALSE(absl::StrContains(sum, "NOTE_INSN_LOOP_BEG")) << sum;
+    EXPECT_FALSE(absl::StrContains(sum, "NOTE_INSN_LOOP_END")) << sum;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, InvertFinalScanInsnRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {
