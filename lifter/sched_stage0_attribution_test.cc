@@ -16184,5 +16184,95 @@ TEST(SchedStage0AttributionTest,
   }
 }
 
+TEST(SchedStage0AttributionTest,
+     ReconstructStage0SpilledNoConflictDiRetvalNotesPositiveAndNegative) {
+  // Mirrors `optabs.c:2429-2526` + `reload1.c:5641-6679` + `flow.c:957-969`:
+  // a spilled `!gp64` `DImode` `no_conflict` sign-extend pair whose `REG_RETVAL`
+  // self-move was reloaded into load-then-store of `[sp+off]` receives
+  // `(insn_list:REG_RETVAL (expr_list:REG_EQUAL (sign_extend:DI src) (nil)))`
+  // on the load (positive), and omits those notes when there is no matching
+  // store-back (negative 1) or when `word0` is neither zero-fill nor sign-fill
+  // (negative 2).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_case = [&](bool include_store_back, bool sign_extend_word0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = false;
+    cfg.sideband.frame_size_bytes = 96;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -96)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))) (reg:SI 30 $fp))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 84))) (reg:SI 23 s7))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))) (reg:SI 22 s6))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))) (reg:SI 21 s5))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))) (reg:SI 20 s4))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 68))) (reg:SI 19 s3))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))) (reg:SI 18 s2))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))) (reg:SI 17 s1))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 4 a0))");
+    if (sign_extend_word0) {
+      b0.AddPatternOnly(
+          "(set (reg:SI 10 t2) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+      b0.AddPatternOnly(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 10 t2)) "
+          "(expr_list:REG_DEAD (reg:SI 10 t2) (nil))");
+    } else {
+      b0.AddPatternOnly("(set (reg:SI 10 t2) (const_int 7))");
+      b0.AddPatternOnly(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 10 t2)) "
+          "(expr_list:REG_DEAD (reg:SI 10 t2) (nil))");
+    }
+    b0.AddPatternOnly("(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))))");
+    if (include_store_back) {
+      b0.AddPatternOnly(
+          "(set (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:DI 8 t0)) "
+          "(expr_list:REG_DEAD (reg:DI 8 t0) (nil))");
+    }
+    b0.AddPatternOnly("(set (reg:DI 2 v0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40))))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 92))))");
+    b0.AddPatternOnly("(set (reg:SI 30 $fp) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 88))))");
+    b0.AddPatternOnly("(set (reg:SI 23 s7) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 84))))");
+    b0.AddPatternOnly("(set (reg:SI 22 s6) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 80))))");
+    b0.AddPatternOnly("(set (reg:SI 21 s5) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 76))))");
+    b0.AddPatternOnly("(set (reg:SI 20 s4) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 72))))");
+    b0.AddPatternOnly("(set (reg:SI 19 s3) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 68))))");
+    b0.AddPatternOnly("(set (reg:SI 18 s2) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 64))))");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 60))))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 56))))");
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 96)))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    ReconstructStage0ReloadSubregSpillMemUses(&cfg, o2_prof);
+    return cfg.FormatSummary();
+  };
+
+  {
+    const std::string pos = run_case(/*include_store_back=*/true, /*sign_extend_word0=*/true);
+    EXPECT_NE(pos.find("(set (reg:DI 8 t0) (mem:DI (plus:SI (reg:SI 29 sp) (const_int 40)))) "
+                       "(insn_list:REG_RETVAL (expr_list:REG_EQUAL (sign_extend:DI (reg:SI 4 a0)) "
+                       "(nil)))"),
+              std::string::npos)
+        << pos;
+  }
+  {
+    const std::string neg_no_store =
+        run_case(/*include_store_back=*/false, /*sign_extend_word0=*/true);
+    EXPECT_EQ(neg_no_store.find("REG_RETVAL"), std::string::npos) << neg_no_store;
+  }
+  {
+    const std::string neg_non_ext =
+        run_case(/*include_store_back=*/true, /*sign_extend_word0=*/false);
+    EXPECT_EQ(neg_non_ext.find("REG_RETVAL"), std::string::npos) << neg_non_ext;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

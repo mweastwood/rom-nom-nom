@@ -507,12 +507,39 @@ bool IsConstZeroDeadConsumedByLaterJump2Move(const RtlControlFlowGraph& cfg,
   const int nregs = HardRegModeSpan(regno, mode, df.gp64, df.fp64);
   const HardRegBitSet reg_mask = MakeSpanBitSet(regno, mode, df.gp64, df.fp64);
   const size_t nb = cfg.rpo_blocks.size();
+  // Mirrors `jump.c:452-458` (`remove_death` breaks at the first matching
+  // `REG_DEAD` note) + `flow.c:2505-2554`: track intervening pure dying reads
+  // of `reg_mask` whose own `REG_DEAD` notes shielded `(start_b, start_i)` from
+  // being consumed by a later reg-to-reg move setting `regno`.
+  int intervening_shields = 0;
+  bool redefined_by_cross_bank_mtc1 = false;
   for (size_t b = start_b; b < nb; ++b) {
     if (b > start_b &&
         (cfg.rpo_blocks[b].has_label || !cfg.rpo_blocks[b - 1].addr_vec_targets.empty())) {
       break;
     }
     const auto& bsums = df.block_summaries[b];
+    std::vector<HardRegBitSet> live_after_b(bsums.size());
+    HardRegBitSet cur_l = df.live_out[b];
+    for (size_t rev = bsums.size(); rev > 0; --rev) {
+      const size_t s = rev - 1;
+      live_after_b[s] = cur_l;
+      const InsnSummary& ssum = bsums[s];
+      if (!ssum.valid) {
+        continue;
+      }
+      if (ssum.is_sequence) {
+        if (ssum.is_call_seq) {
+          cur_l = cur_l.AndNot(ssum.head.defs).Or(ssum.head.uses);
+          cur_l = cur_l.AndNot(ssum.slot.defs).Or(ssum.slot.uses);
+        } else {
+          cur_l = cur_l.AndNot(ssum.slot.defs).Or(ssum.slot.uses);
+          cur_l = cur_l.AndNot(ssum.head.defs).Or(ssum.head.uses);
+        }
+      } else {
+        cur_l = cur_l.AndNot(ssum.single.defs).Or(ssum.single.uses);
+      }
+    }
     const size_t j_begin = (b == start_b) ? (start_i + 1) : 0;
     for (size_t j = j_begin; j < bsums.size(); ++j) {
       const InsnSummary& jsum = bsums[j];
@@ -536,6 +563,7 @@ bool IsConstZeroDeadConsumedByLaterJump2Move(const RtlControlFlowGraph& cfg,
         } else if (jsum.single.uses.Intersects(reg_mask)) {
           return false;
         }
+        redefined_by_cross_bank_mtc1 = false;
         continue;
       }
       for (const RtlRegNote& n : jsum.top_pn.reg_notes) {
@@ -550,8 +578,25 @@ bool IsConstZeroDeadConsumedByLaterJump2Move(const RtlControlFlowGraph& cfg,
         const int sreg = TrueRegnum(jpat.SetSrc());
         if (dreg >= 0 && dreg < kFirstHardPseudoReg && sreg >= 0 && sreg < kFirstHardPseudoReg &&
             dreg != sreg && dreg >= regno && dreg < regno + nregs) {
-          return true;
+          if (intervening_shields > 0) {
+            --intervening_shields;
+          } else {
+            return true;
+          }
         }
+      }
+      if (jpat.op != RtlOp::kUse && jpat.op != RtlOp::kClobber && !redefined_by_cross_bank_mtc1 &&
+          jsum.single.uses.Intersects(reg_mask) && !jsum.single.defs.Intersects(reg_mask) &&
+          !live_after_b[j].Intersects(reg_mask)) {
+        ++intervening_shields;
+      }
+      if (regno >= 32 && jpat.IsSet() && jpat.children.size() == 2 && jpat.SetDest().IsHardReg() &&
+          !jpat.SetDest().IsArgPointerReg() && jpat.SetSrc().IsHardReg() &&
+          !jpat.SetSrc().IsArgPointerReg() && jpat.SetDest().RegNo() >= regno &&
+          jpat.SetDest().RegNo() < regno + nregs && jpat.SetSrc().RegNo() < 32) {
+        redefined_by_cross_bank_mtc1 = true;
+      } else if (jsum.single.defs.Intersects(reg_mask)) {
+        redefined_by_cross_bank_mtc1 = false;
       }
     }
   }
@@ -795,12 +840,14 @@ void CollectSingleMdProxyCandidates(size_t i, const std::vector<InsnSummary>& bl
   }
 }
 
-// Orders selected delay-slot `REG_DEAD` candidates to match `sched1`
-// `attach_deaths` / `attach_deaths_insn` (`sched.c:2779-3018`).
-void SortCandidatesInSched1ReadOrder(const RtlExpr& ipat,
-                                     const std::vector<std::pair<int, int>>& cand_proxy_regs,
-                                     size_t sort_count, std::vector<RtlExpr>* candidates) {
-  auto sched1_read_rank = [&](const RtlExpr& cand) -> int {
+// Orders selected delay-slot `REG_DEAD` candidates to match either `sched1`
+// `attach_deaths_insn` (`sched.c:2779-3018`, `sched_note_order == true`) or
+// `flow.c:2589-2603` `mark_used_regs` (`sched_note_order == false`).
+void SortCandidatesInReadOrder(const RtlExpr& ipat,
+                               const std::vector<std::pair<int, int>>& cand_proxy_regs,
+                               size_t sort_count, bool sched_note_order,
+                               std::vector<RtlExpr>* candidates) {
+  auto read_rank = [&](const RtlExpr& cand) -> int {
     if (!cand.IsReg() || cand.IsArgPointerReg()) {
       return 1000000;
     }
@@ -819,9 +866,16 @@ void SortCandidatesInSched1ReadOrder(const RtlExpr& ipat,
       }
       if (e.IsSet() && e.children.size() >= 2) {
         // `attach_deaths_insn` (`sched.c:2978-2986`) visits `SET_SRC` then
-        // `SET_DEST` and prepends, so `SET_DEST` (`MEM` address) appears first.
-        self(self, e.SetDest(), true);
-        self(self, e.SetSrc(), false);
+        // `SET_DEST` and prepends (`SET_DEST` `MEM` address first), whereas
+        // `flow.c:2589-2603` (`mark_used_regs`) visits `SET_DEST` then
+        // `SET_SRC` right-to-left and prepends (`SET_SRC` left-to-right first).
+        if (sched_note_order) {
+          self(self, e.SetDest(), true);
+          self(self, e.SetSrc(), false);
+        } else {
+          self(self, e.SetSrc(), false);
+          self(self, e.SetDest(), true);
+        }
         return;
       }
       if (e.IsMem() && !e.children.empty()) {
@@ -845,10 +899,9 @@ void SortCandidatesInSched1ReadOrder(const RtlExpr& ipat,
     walk(walk, ipat, false);
     return found;
   };
-  std::stable_sort(candidates->begin(), candidates->begin() + static_cast<ptrdiff_t>(sort_count),
-                   [&](const RtlExpr& a, const RtlExpr& b_expr) {
-                     return sched1_read_rank(a) < sched1_read_rank(b_expr);
-                   });
+  std::stable_sort(
+      candidates->begin(), candidates->begin() + static_cast<ptrdiff_t>(sort_count),
+      [&](const RtlExpr& a, const RtlExpr& b_expr) { return read_rank(a) < read_rank(b_expr); });
 }
 
 // Resolves `(REG_DEAD (const_int 0))` notes on instruction `i` in block `b`
@@ -1086,8 +1139,9 @@ void ResolveSingleInsnConstZeroDeadNotes(
   }
 
   const size_t sort_count = std::min(effective_self_const_zero, candidates.size());
-  if (sort_count >= 2 && flags.RunsSched1()) {
-    SortCandidatesInSched1ReadOrder(isum.top_pn.pattern, cand_proxy_regs, sort_count, &candidates);
+  if (sort_count >= 2) {
+    SortCandidatesInReadOrder(isum.top_pn.pattern, cand_proxy_regs, sort_count, flags.RunsSched1(),
+                              &candidates);
   }
 
   size_t cand_idx = 0;

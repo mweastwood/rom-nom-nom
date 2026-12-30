@@ -12907,6 +12907,83 @@ void ApplyStage3CondExprNoopChoices(RtlControlFlowGraph* out,
   }
 }
 
+// Mirrors `optabs.c:2507-2524` (`emit_no_conflict_block`), `expr.c:940-985`
+// (`convert_move`), and `flow.c:957-969`: infers the `REG_EQUAL` expression
+// attached to a closing `(set (reg:DI target_dh) (reg:DI target_dh))
+// (REG_RETVAL)` self-move from its `subreg:SI 1` / `subreg:SI 0` writes in
+// `(lc_idx, last_idx]`. Without `REG_EQUAL`, `flow.c:957-969` deletes the
+// self-move unconditionally.
+std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_model::Insn> block,
+                                                       int lc_idx, int last_idx, int target_dh) {
+  const RtlExpr* word1_src = nullptr;
+  const RtlExpr* word0_src = nullptr;
+  for (int k = lc_idx + 1; k <= last_idx && k < static_cast<int>(block.size()); ++k) {
+    const RtlExpr& pat = block[static_cast<size_t>(k)].pn.pattern;
+    if (!pat.IsSet() || pat.children.size() != 2 || pat.SetDest().op != RtlOp::kSubreg ||
+        pat.SetDest().mode != RtlMachineMode::kSi || pat.SetDest().children.empty() ||
+        !pat.SetDest().children[0].IsReg() ||
+        pat.SetDest().children[0].mode != RtlMachineMode::kDi ||
+        pat.SetDest().children[0].RegNo() != target_dh) {
+      continue;
+    }
+    if (pat.SetDest().int_val == 1 && word1_src == nullptr) {
+      word1_src = &pat.SetSrc();
+    } else if (pat.SetDest().int_val == 0 && word0_src == nullptr) {
+      word0_src = &pat.SetSrc();
+    }
+  }
+  if (word1_src == nullptr || word0_src == nullptr) {
+    return std::nullopt;
+  }
+  const bool word0_is_zero = word0_src->IsConstInt() && word0_src->int_val == 0;
+  if (word0_is_zero) {
+    if (word1_src->IsReg() && word1_src->mode == RtlMachineMode::kSi) {
+      return RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi, *word1_src);
+    }
+    if (word1_src->op == RtlOp::kZeroExtend && word1_src->children.size() == 1) {
+      return RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi, word1_src->children[0]);
+    }
+    if (word1_src->op == RtlOp::kAnd && word1_src->children.size() == 2 &&
+        word1_src->children[0].IsReg() && word1_src->children[0].mode == RtlMachineMode::kSi &&
+        word1_src->children[1].IsConstInt() &&
+        (word1_src->children[1].int_val == 255 || word1_src->children[1].int_val == 65535)) {
+      const RtlMachineMode sub_mode =
+          (word1_src->children[1].int_val == 255) ? RtlMachineMode::kQi : RtlMachineMode::kHi;
+      return RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi,
+                                RtlExpr::MakeSubreg(sub_mode, word1_src->children[0], 0));
+    }
+    if (word1_src->IsMem() && word1_src->mode == RtlMachineMode::kSi && !word1_src->flags.volatil) {
+      return RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi, *word1_src);
+    }
+    return std::nullopt;
+  }
+  const bool word0_is_sign_fill =
+      (word0_src->op == RtlOp::kAshiftrt && word0_src->children.size() == 2 &&
+       word0_src->children[0].IsReg() && word0_src->children[0].mode == RtlMachineMode::kSi &&
+       word0_src->children[1].IsConstInt() && word0_src->children[1].int_val == 31) ||
+      (word0_src->IsReg() && word0_src->mode == RtlMachineMode::kSi) ||
+      (word0_src->IsMem() && word0_src->mode == RtlMachineMode::kSi && !word0_src->flags.volatil);
+  if (!word0_is_sign_fill) {
+    return std::nullopt;
+  }
+  if (word1_src->IsReg() && word1_src->mode == RtlMachineMode::kSi) {
+    return RtlExpr::MakeUnary(RtlOp::kSignExtend, RtlMachineMode::kDi, *word1_src);
+  }
+  if (word1_src->op == RtlOp::kAshiftrt && word1_src->children.size() == 2 &&
+      word1_src->children[0].IsReg() && word1_src->children[0].mode == RtlMachineMode::kSi &&
+      word1_src->children[1].IsConstInt() &&
+      (word1_src->children[1].int_val == 16 || word1_src->children[1].int_val == 24)) {
+    const RtlMachineMode sub_mode =
+        (word1_src->children[1].int_val == 16) ? RtlMachineMode::kHi : RtlMachineMode::kQi;
+    return RtlExpr::MakeUnary(RtlOp::kSignExtend, RtlMachineMode::kDi,
+                              RtlExpr::MakeSubreg(sub_mode, word1_src->children[0], 0));
+  }
+  if (word1_src->IsMem() && word1_src->mode == RtlMachineMode::kSi && !word1_src->flags.volatil) {
+    return RtlExpr::MakeUnary(RtlOp::kSignExtend, RtlMachineMode::kDi, *word1_src);
+  }
+  return std::nullopt;
+}
+
 // Restores `sched.c:4803-4818`-deleted `(set (reg:DI dh) (reg:DI dh))
 // (REG_RETVAL)` self-moves for any unpaired `!gp64` disjoint `no_conflict`
 // `(clobber (reg:DI dh)) (REG_LIBCALL)` whenever either:
@@ -13077,6 +13154,15 @@ void RestoreNestedUnpairedRegLibcallRetvals(RtlControlFlowGraph* out,
           .list_op = RtlOp::kInsnList,
           .datum = RtlExpr::MakeNil(),
       });
+      if (const std::optional<RtlExpr> reg_equal =
+              InferNoConflictDiRetvalRegEqual(region.sched_block, lc_orig, last_orig, target_dh);
+          reg_equal.has_value()) {
+        rv.reg_notes.push_back(RtlRegNote{
+            .kind = RtlMachineMode::kRegEqual,
+            .list_op = RtlOp::kExprList,
+            .datum = *reg_equal,
+        });
+      }
       insertions.emplace_back(ins_pos, rv.ToGccPrintRtlString());
     }
     if (insertions.empty()) continue;
@@ -13148,6 +13234,18 @@ void ApplyStage3DisjointRetvalRestoreChoices(RtlControlFlowGraph* out,
       if (last_orig < 0) continue;
       const int target_dh = expanded[ei].pn.pattern.SetDest().RegNo();
       if (target_dh < 0 || target_dh >= kMipsFirstPseudoRegister) continue;
+      int lc_orig = -1;
+      for (int k = last_orig; k >= 0; --k) {
+        const RtlPatternAndNotes& kpn = region.sched_block[static_cast<size_t>(k)].pn;
+        if (kpn.pattern.op == RtlOp::kClobber && kpn.pattern.children.size() == 1 &&
+            kpn.pattern.children[0].IsHardReg() && kpn.pattern.children[0].RegNo() == target_dh &&
+            std::any_of(kpn.reg_notes.begin(), kpn.reg_notes.end(), [](const RtlRegNote& rn) {
+              return rn.kind == RtlMachineMode::kRegLibcall;
+            })) {
+          lc_orig = k;
+          break;
+        }
+      }
       const size_t ins_pos = region.sched_orig_indices[static_cast<size_t>(last_orig)] + 1;
       RtlExpr reg_dh = RtlExpr::MakeReg(RtlMachineMode::kDi, target_dh);
       RtlPatternAndNotes rv;
@@ -13157,6 +13255,17 @@ void ApplyStage3DisjointRetvalRestoreChoices(RtlControlFlowGraph* out,
           .list_op = RtlOp::kInsnList,
           .datum = RtlExpr::MakeNil(),
       });
+      if (lc_orig >= 0) {
+        if (const std::optional<RtlExpr> reg_equal =
+                InferNoConflictDiRetvalRegEqual(region.sched_block, lc_orig, last_orig, target_dh);
+            reg_equal.has_value()) {
+          rv.reg_notes.push_back(RtlRegNote{
+              .kind = RtlMachineMode::kRegEqual,
+              .list_op = RtlOp::kExprList,
+              .datum = *reg_equal,
+          });
+        }
+      }
       insertions.emplace_back(ins_pos, rv.ToGccPrintRtlString());
     }
     if (insertions.empty()) continue;

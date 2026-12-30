@@ -4018,6 +4018,219 @@ void EraseWrittenRegsFromInheritedSubregMap(
   }
 }
 
+bool ExprHasVolatileSideEffectForSpillRetval(const RtlExpr& expr) {
+  if ((expr.IsMem() || expr.op == RtlOp::kAsmOperands) && expr.flags.volatil) {
+    return true;
+  }
+  if (expr.op == RtlOp::kUnspecVolatile) {
+    return true;
+  }
+  for (const RtlExpr& ch : expr.children) {
+    if (ExprHasVolatileSideEffectForSpillRetval(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `optabs.c:2507-2524` (`emit_no_conflict_block`), `expr.c:940-985`
+// (`convert_move`), `reload1.c:6237-6315`, and `flow.c:957-969`: when a spilled
+// `!gp64` `DImode` `no_conflict` block closes with a reload load-then-store
+// pair `(set (reg:DI T) (mem:DI [sp+off]))` -> `(set (mem:DI [sp+off]) (reg:DI T))`
+// (lowered from `(set (reg:DI p) (reg:DI p)) (REG_RETVAL (REG_EQUAL ...))`),
+// restore `REG_RETVAL` + `REG_EQUAL` onto the load instruction.
+bool TryAttachStage0SpilledNoConflictDiRetvalNotes(
+    const std::vector<std::optional<RtlPatternAndNotes>>& pns,
+    const absl::btree_set<int64_t>& effective_spill_offsets, const WideSpillSlotDesc& wide,
+    size_t w0_wr, size_t w1_wr, size_t full_rd, size_t full_wr, bool gp64, bool fp64,
+    RtlPatternAndNotes* full_rd_pn) {
+  if (full_rd_pn == nullptr || full_rd >= full_wr || full_wr >= pns.size() ||
+      !pns[full_wr].has_value() || !full_rd_pn->pattern.IsSet() ||
+      !full_rd_pn->pattern.SetDest().IsHardReg() ||
+      full_rd_pn->pattern.SetDest().IsArgPointerReg() ||
+      full_rd_pn->pattern.SetDest().mode != RtlMachineMode::kDi) {
+    return false;
+  }
+  for (const RtlRegNote& n : full_rd_pn->reg_notes) {
+    if (n.kind == RtlMachineMode::kRegRetval || n.kind == RtlMachineMode::kRegEqual ||
+        n.kind == RtlMachineMode::kRegEquiv) {
+      return false;
+    }
+  }
+  int64_t rd_off = 0, rd_sz = 0;
+  if (!stage0_internal::ExtractStage0SpMem(full_rd_pn->pattern.SetSrc(), &rd_off, &rd_sz) ||
+      rd_off != wide.off || rd_sz != 8) {
+    return false;
+  }
+  const int tmp_hr = full_rd_pn->pattern.SetDest().RegNo();
+  const RtlExpr& wr_pat = pns[full_wr]->pattern;
+  int64_t wr_off = 0, wr_sz = 0;
+  if (!wr_pat.IsSet() || !stage0_internal::ExtractStage0SpMem(wr_pat.SetDest(), &wr_off, &wr_sz) ||
+      wr_off != wide.off || wr_sz != 8 || !wr_pat.SetSrc().IsHardReg() ||
+      wr_pat.SetSrc().mode != RtlMachineMode::kDi || wr_pat.SetSrc().RegNo() != tmp_hr) {
+    return false;
+  }
+  for (size_t k = full_rd + 1; k < full_wr; ++k) {
+    if (!pns[k].has_value()) continue;
+    const RtlExpr& kp = pns[k]->pattern;
+    if (kp.op == RtlOp::kNote || kp.op == RtlOp::kUse) continue;
+    if (ExprHasCall(kp) || ExprIsJumpOrReturn(kp) || kp.op == RtlOp::kSequence) {
+      return false;
+    }
+    if (kp.IsSet() || kp.op == RtlOp::kClobber) {
+      const RtlExpr& dst = kp.IsSet() ? kp.SetDest() : kp.children[0];
+      if (dst.IsHardReg() && !dst.IsArgPointerReg()) {
+        const int r = dst.RegNo();
+        const int nr = std::max(1, StackSlotHardRegNregs(r, dst.mode, gp64, fp64));
+        if (r < tmp_hr + 2 && tmp_hr < r + nr) return false;
+      }
+      int64_t ko = 0, ks = 0;
+      if (stage0_internal::ExtractStage0SpMem(dst, &ko, &ks) && ko < wide.off + 8 &&
+          wide.off < ko + ks) {
+        return false;
+      }
+    }
+  }
+
+  auto resolve_subword_val = [&](size_t wr_idx, bool is_word0) -> std::optional<RtlExpr> {
+    if (wr_idx >= pns.size() || !pns[wr_idx].has_value()) return std::nullopt;
+    RtlPatternAndNotes wr_pn = *pns[wr_idx];
+    if (wr_pn.pattern.op == RtlOp::kSequence && wr_pn.pattern.children.size() == 2) {
+      auto spn = RtlPatternAndNotes::FromSequenceSubInsn(wr_pn.pattern.children[1]);
+      if (!spn.ok()) return std::nullopt;
+      wr_pn = std::move(*spn);
+    }
+    if (!wr_pn.pattern.IsSet()) return std::nullopt;
+    const RtlExpr& rhs = wr_pn.pattern.SetSrc();
+    if (rhs.IsConstInt()) return rhs;
+    if (!rhs.IsHardReg() || rhs.IsArgPointerReg() || rhs.mode != RtlMachineMode::kSi) {
+      return std::nullopt;
+    }
+    const int r = rhs.RegNo();
+    auto writes_reg = [&](const RtlExpr& pat) {
+      bool writes = false;
+      auto check_dst = [&](const RtlExpr& dst) {
+        if (dst.IsHardReg() && !dst.IsArgPointerReg()) {
+          const int dr = dst.RegNo();
+          const int dnr = std::max(1, StackSlotHardRegNregs(dr, dst.mode, gp64, fp64));
+          if (r >= dr && r < dr + dnr) writes = true;
+        }
+      };
+      if (pat.IsSet()) {
+        check_dst(pat.SetDest());
+      } else if (pat.op == RtlOp::kClobber && !pat.children.empty()) {
+        check_dst(pat.children[0]);
+      } else if (pat.op == RtlOp::kParallel) {
+        for (const RtlExpr& ch : pat.children) {
+          if (ch.IsSet()) {
+            check_dst(ch.SetDest());
+          } else if (ch.op == RtlOp::kClobber && !ch.children.empty()) {
+            check_dst(ch.children[0]);
+          }
+        }
+      }
+      return writes;
+    };
+    for (size_t j = wr_idx; j-- > 0;) {
+      if (!pns[j].has_value()) continue;
+      const RtlExpr& jp = pns[j]->pattern;
+      if (jp.op == RtlOp::kNote || jp.op == RtlOp::kUse) continue;
+      if (ExprHasCall(jp) || ExprIsJumpOrReturn(jp) || jp.op == RtlOp::kSequence) break;
+      if (jp.IsSet() && jp.SetDest().IsHardReg() && !jp.SetDest().IsArgPointerReg() &&
+          jp.SetDest().RegNo() == r && jp.SetDest().mode == RtlMachineMode::kSi) {
+        const RtlExpr& def_src = jp.SetSrc();
+        if (is_word0) {
+          return def_src;
+        }
+        int64_t so = 0, ss = 0;
+        if (stage0_internal::ExtractStage0SpMem(def_src, &so, &ss) && ss == 4 &&
+            effective_spill_offsets.contains(so) && !def_src.flags.volatil) {
+          return def_src;
+        }
+        if (def_src.IsConstInt() || (!def_src.IsReg() && def_src.mode == RtlMachineMode::kSi &&
+                                     !ExprHasVolatileSideEffectForSpillRetval(def_src))) {
+          bool read_after = false;
+          for (size_t f = wr_idx + 1; f < pns.size(); ++f) {
+            if (!pns[f].has_value()) continue;
+            const RtlExpr& fp = pns[f]->pattern;
+            if (fp.op == RtlOp::kNote) continue;
+            if (ExprHasCall(fp) || ExprIsJumpOrReturn(fp) || fp.op == RtlOp::kSequence) break;
+            if (writes_reg(fp) && !(fp.IsSet() && fp.SetSrc().ContainsReg(r))) {
+              break;
+            }
+            if (fp.ContainsReg(r)) {
+              read_after = true;
+              break;
+            }
+          }
+          if (!read_after) return def_src;
+        }
+        break;
+      }
+      if (writes_reg(jp)) break;
+    }
+    return rhs;
+  };
+
+  const std::optional<RtlExpr> w1_val = resolve_subword_val(w1_wr, /*is_word0=*/false);
+  const std::optional<RtlExpr> w0_val = resolve_subword_val(w0_wr, /*is_word0=*/true);
+  if (!w1_val.has_value() || !w0_val.has_value()) {
+    return false;
+  }
+  const bool w1_is_simple_operand =
+      (w1_val->IsReg() && w1_val->mode == RtlMachineMode::kSi) ||
+      (w1_val->IsMem() && w1_val->mode == RtlMachineMode::kSi && !w1_val->flags.volatil);
+  std::optional<RtlExpr> reg_equal;
+  if (w0_val->IsConstInt() && w0_val->int_val == 0) {
+    if (w1_val->op == RtlOp::kZeroExtend && w1_val->children.size() == 1 &&
+        !ExprHasVolatileSideEffectForSpillRetval(w1_val->children[0])) {
+      reg_equal = RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi, w1_val->children[0]);
+    } else if (w1_val->op == RtlOp::kAnd && w1_val->children.size() == 2 &&
+               w1_val->children[0].IsReg() && w1_val->children[0].mode == RtlMachineMode::kSi &&
+               w1_val->children[1].IsConstInt() &&
+               (w1_val->children[1].int_val == 255 || w1_val->children[1].int_val == 65535)) {
+      const RtlMachineMode sub_mode =
+          (w1_val->children[1].int_val == 255) ? RtlMachineMode::kQi : RtlMachineMode::kHi;
+      reg_equal = RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi,
+                                     RtlExpr::MakeSubreg(sub_mode, w1_val->children[0], 0));
+    } else if (w1_is_simple_operand) {
+      reg_equal = RtlExpr::MakeUnary(RtlOp::kZeroExtend, RtlMachineMode::kDi, *w1_val);
+    }
+  } else {
+    const bool w0_is_sign_fill =
+        w0_val->op == RtlOp::kAshiftrt && w0_val->children.size() == 2 &&
+        w0_val->children[0].IsReg() && w0_val->children[0].mode == RtlMachineMode::kSi &&
+        w0_val->children[1].IsConstInt() && w0_val->children[1].int_val == 31;
+    if (w0_is_sign_fill) {
+      if (w1_val->op == RtlOp::kAshiftrt && w1_val->children.size() == 2 &&
+          w1_val->children[0].IsReg() && w1_val->children[0].mode == RtlMachineMode::kSi &&
+          w1_val->children[1].IsConstInt() &&
+          (w1_val->children[1].int_val == 16 || w1_val->children[1].int_val == 24)) {
+        const RtlMachineMode sub_mode =
+            (w1_val->children[1].int_val == 16) ? RtlMachineMode::kHi : RtlMachineMode::kQi;
+        reg_equal = RtlExpr::MakeUnary(RtlOp::kSignExtend, RtlMachineMode::kDi,
+                                       RtlExpr::MakeSubreg(sub_mode, w1_val->children[0], 0));
+      } else if (w1_is_simple_operand) {
+        reg_equal = RtlExpr::MakeUnary(RtlOp::kSignExtend, RtlMachineMode::kDi, *w1_val);
+      }
+    }
+  }
+  if (!reg_equal.has_value()) {
+    return false;
+  }
+  full_rd_pn->reg_notes.push_back(RtlRegNote{
+      .kind = RtlMachineMode::kRegRetval,
+      .list_op = RtlOp::kInsnList,
+      .datum = RtlExpr::MakeNil(),
+  });
+  full_rd_pn->reg_notes.push_back(RtlRegNote{
+      .kind = RtlMachineMode::kRegEqual,
+      .list_op = RtlOp::kExprList,
+      .datum = std::move(*reg_equal),
+  });
+  return true;
+}
+
 }  // namespace
 
 void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
@@ -4284,6 +4497,15 @@ void ReconstructStage0ReloadSubregSpillMemUses(RtlControlFlowGraph* cfg,
               .access_idx = first_sub_wr,
               .use_str = FormatSpMemInvisibleInsn(wide, gp64, /*is_clobber=*/true),
           });
+          if (full_rd < full_wr && pns[full_rd].has_value() &&
+              TryAttachStage0SpilledNoConflictDiRetvalNotes(pns, effective_spill_offsets, wide,
+                                                            w0_wr, w1_wr, full_rd, full_wr, gp64,
+                                                            fp64, &(*pns[full_rd]))) {
+            blk.instructions[full_rd] = pns[full_rd]->ToGccPrintRtlString();
+            if (full_rd < blk.rtl_insns.size()) {
+              blk.rtl_insns[full_rd].canonical_pattern = blk.instructions[full_rd];
+            }
+          }
         }
       }
       if (!clobber_needs.empty()) {

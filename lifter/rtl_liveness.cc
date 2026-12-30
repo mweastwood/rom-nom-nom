@@ -2400,6 +2400,36 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
     }
   }
 
+  // Per `flow.c:1020-1075, 2505-2534` (`life_analysis` / `mark_used_regs`),
+  // return registers are NOT implicitly live in `basic_block_live_at_end`:
+  // an explicit terminal `(use (reg/i:M ret_reg))` (optionally followed only by
+  // a bare non-`SEQUENCE` `(return)`) keeps `ret_reg` live above the `USE` and
+  // receives `(REG_DEAD (reg/i:M ret_reg))`. Exclude those words from the
+  // synthetic `post_reload_exit_ret` exit seed when no epilogue delay slot
+  // executes after the `USE`.
+  std::vector<HardRegMask> block_explicit_ret_use_mask(n_blocks, 0);
+  if (options.reload_completed) {
+    for (size_t b = 0; b < n_blocks; ++b) {
+      if (!block_can_exit[b] || block_uses_epilogue_delay[b]) continue;
+      bool skipped_bare_return = false;
+      for (size_t k = block_slots[b].size(); k > 0; --k) {
+        const ParsedInsnSlot& s = block_slots[b][k - 1];
+        if (!s.valid || s.is_note) continue;
+        if (!skipped_bare_return && !s.is_sequence && IsReturnJumpPattern(s.top_pn.pattern)) {
+          skipped_bare_return = true;
+          continue;
+        }
+        if (!s.is_sequence && s.top_pn.pattern.op == RtlOp::kUse &&
+            s.top_pn.pattern.children.size() == 1 && s.top_pn.pattern.children[0].IsHardReg() &&
+            s.top_pn.pattern.children[0].flags.integrated) {
+          const RtlExpr& r = s.top_pn.pattern.children[0];
+          block_explicit_ret_use_mask[b] = HardRegBitMask(r.RegNo(), r.mode, gp64, fp64);
+        }
+        break;
+      }
+    }
+  }
+
   auto build_block_exit_live = [&](size_t b) -> std::pair<RegBitSet, uint32_t> {
     RegBitSet out(nregs);
     uint32_t out_di = 0;
@@ -2412,8 +2442,13 @@ void ReconstructRtlLiveness(RtlControlFlowGraph* cfg, const CompilationProfile& 
       }
       if (options.reload_completed) {
         out.Set(kMipsReturnAddressRegno);
-        out.OrWith(post_reload_exit_ret);
-        if (!gp64 && post_reload_exit_ret.Test(2) && post_reload_exit_ret.Test(3)) {
+        const HardRegMask explicit_ret_mask = block_explicit_ret_use_mask[b];
+        for (int r : {2, 3, 32, 33}) {
+          if (post_reload_exit_ret.Test(r) && (explicit_ret_mask & (HardRegMask{1} << r)) == 0) {
+            out.Set(r);
+          }
+        }
+        if (!gp64 && out.Test(2) && out.Test(3)) {
           out_di |= (uint32_t{1} << 1);
         }
         if (block_uses_epilogue_delay[b]) {

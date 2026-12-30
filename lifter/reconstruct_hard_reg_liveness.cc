@@ -1274,6 +1274,26 @@ void AttachPostDbrBlockRegNotesAndFixupScratches(
                 is_ft_stolen_slot = true;
                 slot_after_live = df->live_in[b + 1];
               }
+            } else if (!isum.seq_slot_wrap.flags.in_struct &&
+                       !isum.seq_head_wrap.flags.unchanging && b + 1 == n_blocks &&
+                       df->can_exit[b] && cfg->rpo_blocks[b].successors.size() == 1 &&
+                       IsConditionalJumpPattern(isum.head_pn.pattern)) {
+              // Mirrors `reorg.c:3025-3115, 3699-3713` (`fill_slots_from_thread`):
+              // before `InsertTrailingReturnValueUseIfNeeded` materializes the
+              // trailing `(use (reg/i:M ret_reg))` fallthrough block, a final-block
+              // conditional branch whose delay slot overwrites a branch-condition
+              // register live only on the implicit fallthrough exit must have been
+              // stolen from that fallthrough exit thread, so its post-slot liveness
+              // is `exit_live_for_block(b)` rather than the union with the taken edge.
+              const size_t target_b = static_cast<size_t>(cfg->rpo_blocks[b].successors[0]);
+              const RegMask taken_live = (target_b < n_blocks) ? df->live_in[target_b] : RegMask{0};
+              const RegMask exit_live = exit_live_for_block(b);
+              const RegMask slot_defs = isum.slot.explicit_sets;
+              if (slot_defs != 0 && (taken_live & slot_defs) == 0 && (exit_live & slot_defs) != 0 &&
+                  (isum.head.uses & slot_defs) != 0) {
+                is_ft_stolen_slot = true;
+                slot_after_live = exit_live;
+              }
             }
             cur_ret_need &= ~(isum.slot.defs | isum.slot.explicit_sets);
           }

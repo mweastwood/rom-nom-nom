@@ -5369,5 +5369,42 @@ TEST(ReconstructHardRegLivenessTest, TerminalReturnUseDeadNoteAndReorgDelaySlotS
   }
 }
 
+TEST(ReconstructHardRegLivenessTest,
+     TrailingExitFallthroughStolenCondBranchDelaySlotAttachesConstZeroDeadPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Trailing-exit fallthrough-stolen conditional branch delay slot
+  // (`reorg.c:3025-3115, 3699-3713`): when the final block's loop backedge
+  // branch tests `$v0` and its delay slot sets `$v0 = $s1`, `$s1` dies on the
+  // implicit fallthrough exit so the slot gets `(REG_DEAD (const_int 0))`
+  // (positive). When the branch instead tests `$t0` (delay slot does not
+  // clobber branch condition), `$s1` stays live across the backedge and the
+  // slot gets no `(REG_DEAD (const_int 0))` (negative).
+  auto run_tail_exit_slot_case = [&](bool branch_tests_v0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    const std::string cond_reg = branch_tests_v0 ? "(reg:SI 2 v0)" : "(reg:SI 8 t0)";
+    cfg.rpo_blocks = {
+        MakeBlock(0, false, {"(set (reg:SI 17 s1) (reg:SI 4 a0))"}, {1}),
+        MakeBlock(1, true,
+                  {
+                      "(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (const_int 1)))",
+                      "(set " + cond_reg + " (lt:SI (reg:SI 17 s1) (reg:SI 5 a1)))",
+                      "(sequence [(jump_insn (set (pc) (if_then_else (ne:SI " + cond_reg +
+                          " (const_int 0)) (label_ref L0) (pc)))) "
+                          "(insn (set (reg:SI 2 v0) (reg:SI 17 s1)))])",
+                  },
+                  {1}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    return cfg.rpo_blocks[1].instructions[2];
+  };
+  EXPECT_NE(run_tail_exit_slot_case(/*branch_tests_v0=*/true).find("REG_DEAD (const_int 0)"),
+            std::string::npos);
+  EXPECT_EQ(run_tail_exit_slot_case(/*branch_tests_v0=*/false).find("REG_DEAD (const_int 0)"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

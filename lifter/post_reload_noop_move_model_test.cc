@@ -333,6 +333,23 @@ TEST(PostReloadNoopMoveModelTest, SingleBlockLocalAllocCasesAndSched1MutatedArgG
     RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PostSchedule);
     ASSERT_EQ(cfg.rpo_blocks[0].instructions.size(), 6u);
     EXPECT_EQ(cfg.rpo_blocks[0].instructions[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
+
+    // Negative: if the high-word death insn also reads `dst_hr` (`$4 a0`) as an
+    // RMW input, `dst_hr` is not freshly born at `death_i0`, so no `DImode`
+    // entry self-move is fabricated.
+    RtlControlFlowGraph neg_di;
+    neg_di.pass = RtlPassKind::kSched2;
+    neg_di.sideband.basic_block_live_at_start = {{0, {4, 5, 29, 31}}};
+    neg_di.rpo_blocks.resize(1);
+    neg_di.rpo_blocks[0].id = 0;
+    neg_di.rpo_blocks[0].AddPatternOnly(
+        "(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    neg_di.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    neg_di.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    RestoreDeletedNoopMoves(&neg_di, o2_prof, DeletionStage::kSched2PostSchedule);
+    EXPECT_EQ(neg_di.rpo_blocks[0].instructions.size(), 3u);
   }
 
   // 3. Single-block first-insn `match_scratch` (`movstrsi_internal`).

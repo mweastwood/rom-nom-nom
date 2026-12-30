@@ -300,10 +300,133 @@ struct ArgScratchState {
   RegMask out_spill_cand = 0;
   RegMask addr_scratch = 0;
   RegMask cmp_scratch = 0;
+  RegMask bit_test_scratch = 0;
   RegMask loop_iv_cand = 0;
   RegMask di_pair_even = 0;
   bool block_has_backedge = false;
 };
+
+// Mirrors `stmt.c:4700-4900` (`expand_end_case` / `emit_case_nodes`) +
+// `config/mips/mips.md` (`tablejump`): identifies switch jump-table index scale
+// insns `(set dst (ashift idx (const_int 2|3)))` whose shifted output feeds a
+// `jt_table_labels` table load in the same block or the immediate fallthrough
+// jump-table block. Returns per-insn `$a0..$a3` masks to clear from
+// `may_explicit` (retaining `must_valid` for `CloseO32ArgPrefix`).
+std::vector<std::vector<RegMask>> CollectJumpTableIndexArgClears(
+    const RtlControlFlowGraph& cfg, const HardRegDataflowResult& res,
+    const absl::btree_set<std::string>& jt_table_labels) {
+  const size_t n_blocks = cfg.rpo_blocks.size();
+  std::vector<std::vector<RegMask>> clears(n_blocks);
+  for (size_t b = 0; b < n_blocks; ++b) {
+    clears[b].assign(res.block_summaries[b].size(), 0);
+  }
+  if (jt_table_labels.empty()) {
+    return clears;
+  }
+  auto is_jt_label = [&](const RtlExpr& e) {
+    return e.op == RtlOp::kLabelRef && jt_table_labels.contains(e.str_val);
+  };
+  auto match_jt_index_shift = [&](const RtlExpr& pat, int expected_dst) -> RegMask {
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || pat.SetDest().IsArgPointerReg() ||
+        pat.SetDest().RegNo() != expected_dst) {
+      return 0;
+    }
+    const RtlExpr& src = pat.SetSrc();
+    if (src.op != RtlOp::kAshift || src.children.size() != 2 || !src.children[0].IsHardReg() ||
+        src.children[0].IsArgPointerReg() || !src.children[1].IsConstInt()) {
+      return 0;
+    }
+    const int64_t sh = src.children[1].int_val;
+    if (sh != 2 && !(res.gp64 && sh == 3)) {
+      return 0;
+    }
+    const int idx_r = src.children[0].RegNo();
+    RegMask m = 0;
+    if (idx_r >= 4 && idx_r <= 7) {
+      m |= (RegMask{1} << idx_r);
+    }
+    if (expected_dst >= 4 && expected_dst <= 7) {
+      m |= (RegMask{1} << expected_dst);
+    }
+    return m;
+  };
+  for (size_t b = 0; b < n_blocks; ++b) {
+    if (cfg.rpo_blocks[b].addr_vec_targets.empty()) {
+      continue;
+    }
+    const auto& bsums = res.block_summaries[b];
+    RegMask jt_base_regs = 0;
+    for (size_t i = 0; i < bsums.size(); ++i) {
+      if (!bsums[i].valid || bsums[i].is_sequence) {
+        continue;
+      }
+      const RtlExpr& pat = bsums[i].top_pn.pattern;
+      if (!pat.IsSet()) {
+        continue;
+      }
+      if (pat.SetDest().IsHardReg() && !pat.SetDest().IsArgPointerReg() &&
+          PatternSrcContainsAnyLabelRef(pat, jt_table_labels) && !pat.SetSrc().IsMem()) {
+        const int br = pat.SetDest().RegNo();
+        if (br >= 0 && br < 64) {
+          jt_base_regs |= (RegMask{1} << br);
+        }
+        continue;
+      }
+      const RtlExpr* plus_expr = nullptr;
+      if (pat.SetSrc().IsMem() && !pat.SetSrc().children.empty() &&
+          pat.SetSrc().children[0].op == RtlOp::kPlus &&
+          pat.SetSrc().children[0].children.size() == 2) {
+        plus_expr = &pat.SetSrc().children[0];
+      } else if (pat.SetSrc().op == RtlOp::kPlus && pat.SetSrc().children.size() == 2) {
+        plus_expr = &pat.SetSrc();
+      }
+      if (plus_expr == nullptr) {
+        continue;
+      }
+      const RtlExpr& c0 = plus_expr->children[0];
+      const RtlExpr& c1 = plus_expr->children[1];
+      auto is_jt_base = [&](const RtlExpr& e) {
+        return is_jt_label(e) ||
+               (e.IsHardReg() && !e.IsArgPointerReg() && e.RegNo() >= 0 && e.RegNo() < 64 &&
+                (jt_base_regs & (RegMask{1} << e.RegNo())) != 0);
+      };
+      int scaled_r = -1;
+      if (c0.IsHardReg() && !c0.IsArgPointerReg() && is_jt_base(c1)) {
+        scaled_r = c0.RegNo();
+      } else if (c1.IsHardReg() && !c1.IsArgPointerReg() && is_jt_base(c0)) {
+        scaled_r = c1.RegNo();
+      }
+      if (scaled_r < 0 || scaled_r >= 64) {
+        continue;
+      }
+      bool found_def_in_b = false;
+      for (size_t k = i; k > 0;) {
+        --k;
+        if (!bsums[k].valid || bsums[k].is_sequence) {
+          continue;
+        }
+        if ((bsums[k].single.defs & (RegMask{1} << scaled_r)) != 0) {
+          clears[b][k] |= match_jt_index_shift(bsums[k].top_pn.pattern, scaled_r);
+          found_def_in_b = true;
+          break;
+        }
+      }
+      if (!found_def_in_b && b > 0 && !cfg.rpo_blocks[b].has_label &&
+          !res.block_summaries[b - 1].empty()) {
+        const size_t prev_last = res.block_summaries[b - 1].size() - 1;
+        const HardRegInsnSummary& psum = res.block_summaries[b - 1][prev_last];
+        if (psum.valid && psum.is_sequence && !psum.is_call_seq &&
+            !psum.seq_slot_wrap.flags.in_struct) {
+          clears[b - 1][prev_last] |= match_jt_index_shift(psum.slot_pn.pattern, scaled_r);
+        } else if (psum.valid && !psum.is_sequence) {
+          clears[b - 1][prev_last] |= match_jt_index_shift(psum.top_pn.pattern, scaled_r);
+        }
+      }
+      break;
+    }
+  }
+  return clears;
+}
 
 struct CallArgFusageContext {
   const RtlControlFlowGraph& cfg;
@@ -448,6 +571,39 @@ struct CallArgFusageContext {
     return RegMask{1} << dst_r;
   }
 
+  // Mirrors `dojump.c:520-580` (`do_jump` `case BIT_AND_EXPR`): a single-bit
+  // flag mask `(set a_r (and ... (const_int 1<<k)))` consumed directly by a
+  // zero-compare conditional branch `(if_then_else (eq|ne a_r 0) ...)` is a
+  // boolean branch temporary, so clear `*may_explicit` (retaining
+  // `*must_valid` for `CloseO32ArgPrefix`).
+  RegMask ClassifyBitTestScratchArgDef(const RtlExpr& pat) const {
+    if (profile == nullptr || is_unoptimized || !pat.IsSet() || !pat.SetDest().IsReg() ||
+        pat.SetDest().IsArgPointerReg()) {
+      return 0;
+    }
+    const int dst_r = pat.SetDest().RegNo();
+    const RtlExpr& src = pat.SetSrc();
+    if (dst_r < 4 || dst_r > 7 || src.op != RtlOp::kAnd || src.children.size() != 2 ||
+        !src.children[1].IsConstInt()) {
+      return 0;
+    }
+    const int64_t mask = src.children[1].int_val;
+    if (mask <= 0 || (mask & (mask - 1)) != 0) {
+      return 0;
+    }
+    return RegMask{1} << dst_r;
+  }
+
+  static bool IsZeroCompareCondBranchPattern(const RtlExpr& pat) {
+    if (!pat.IsSet() || pat.SetDest().op != RtlOp::kPc || pat.SetSrc().op != RtlOp::kIfThenElse ||
+        pat.SetSrc().children.empty()) {
+      return false;
+    }
+    const RtlExpr& cond = pat.SetSrc().children[0];
+    return (cond.op == RtlOp::kEq || cond.op == RtlOp::kNe) && cond.children.size() == 2 &&
+           cond.children[1].IsConstInt() && cond.children[1].int_val == 0;
+  }
+
   // Mirrors `caller-save.c:455-463, 536-543` (`save_call_clobbered_regs` +
   // `set_reg_live`): a genuine caller-save store `(set [sp+off] (reg r))` is
   // never followed by a redefinition of `r` before the `CALL_INSN`, and any
@@ -497,7 +653,8 @@ struct CallArgFusageContext {
                    bool* saw_call_in_block, absl::btree_set<uint64_t>* pending_saves,
                    absl::btree_set<uint64_t>* active_call_saves, RegMask* must_valid,
                    RegMask* may_explicit, RegMask* may_unread_explicit,
-                   ArgScratchState* active_scratch, RegMask* local_unread = nullptr) const {
+                   ArgScratchState* active_scratch, RegMask* local_unread = nullptr,
+                   RegMask jt_index_clear_mask = 0) const {
     if (e.is_call) {
       *saw_call_in_block = true;
       active_call_saves->insert(pending_saves->begin(), pending_saves->end());
@@ -531,7 +688,8 @@ struct CallArgFusageContext {
       }
     }
     const bool is_jt_base_set = PatternSrcContainsAnyLabelRef(pn.pattern, jt_table_labels);
-    const RegMask arg_explicit_sets = is_jt_base_set ? RegMask{0} : e.explicit_sets;
+    const RegMask arg_explicit_sets =
+        is_jt_base_set ? RegMask{0} : (e.explicit_sets & ~jt_index_clear_mask);
     const RegMask dead_notes = DeadArgMaskFromNotes(pn, gp64, fp64) & ~arg_explicit_sets;
     RegMask clobbered = (e.defs & ~arg_explicit_sets) | dead_notes;
     if (!fp64) {
@@ -576,16 +734,24 @@ struct CallArgFusageContext {
         const bool is_reg_copy = pn.pattern.IsSet() && pn.pattern.SetSrc().IsReg();
         const RegMask consumed_cmp_scratch =
             !is_reg_copy ? (active_scratch->cmp_scratch & read_without_set) : RegMask{0};
+        const RegMask consumed_bit_test =
+            IsZeroCompareCondBranchPattern(pn.pattern)
+                ? (active_scratch->bit_test_scratch & read_without_set)
+                : RegMask{0};
         const RegMask consumed_scratch = (active_scratch->in_scratch & read_without_set) |
                                          (active_scratch->out_spill_cand & spill_st_reg) |
                                          consumed_iv;
         const RegMask consumed_addr_scratch = active_scratch->addr_scratch & addr_only_read;
         *must_valid &= ~consumed_scratch;
-        *may_explicit &= ~(consumed_scratch | consumed_addr_scratch | consumed_cmp_scratch);
+        *may_explicit &= ~(consumed_scratch | consumed_addr_scratch | consumed_cmp_scratch |
+                           consumed_bit_test | jt_index_clear_mask);
+        *may_unread_explicit &= ~jt_index_clear_mask;
+        if (local_unread != nullptr) *local_unread &= ~jt_index_clear_mask;
         active_scratch->in_scratch &= ~read_without_set;
         active_scratch->out_spill_cand &= ~read_without_set;
         active_scratch->addr_scratch &= ~read_without_set;
         active_scratch->cmp_scratch &= ~read_without_set;
+        active_scratch->bit_test_scratch &= ~read_without_set;
         active_scratch->loop_iv_cand &= ~read_without_set;
       }
     }
@@ -593,6 +759,7 @@ struct CallArgFusageContext {
     active_scratch->out_spill_cand &= ~(clobbered | arg_explicit_sets);
     active_scratch->addr_scratch &= ~(clobbered | arg_explicit_sets);
     active_scratch->cmp_scratch &= ~(clobbered | arg_explicit_sets);
+    active_scratch->bit_test_scratch &= ~(clobbered | arg_explicit_sets);
     active_scratch->loop_iv_cand &= ~(clobbered | arg_explicit_sets);
     if (!gp64) {
       for (int even_gpr : {4, 6}) {
@@ -612,6 +779,7 @@ struct CallArgFusageContext {
     active_scratch->out_spill_cand |= ClassifyOutSpillScratchDef(pn.pattern);
     active_scratch->addr_scratch |= ClassifyAddrScratchArgDef(pn.pattern, gp64, fp64);
     active_scratch->cmp_scratch |= ClassifyCmpScratchArgDef(pn.pattern);
+    active_scratch->bit_test_scratch |= ClassifyBitTestScratchArgDef(pn.pattern);
     active_scratch->loop_iv_cand |=
         ClassifyLoopIvArgDef(pn.pattern, active_scratch->block_has_backedge);
     *may_explicit =
@@ -1015,6 +1183,14 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
                                const std::vector<std::vector<uint64_t>>& caller_saved_arg_masks,
                                HardRegDataflowResult* res) {
   const size_t n_blocks = ctx.cfg.rpo_blocks.size();
+  const std::vector<std::vector<RegMask>> jt_index_clears =
+      (!ctx.is_unoptimized && ctx.profile != nullptr)
+          ? CollectJumpTableIndexArgClears(ctx.cfg, *res, ctx.jt_table_labels)
+          : std::vector<std::vector<RegMask>>{};
+  auto jt_clear_at = [&](size_t b, size_t i) -> RegMask {
+    return (b < jt_index_clears.size() && i < jt_index_clears[b].size()) ? jt_index_clears[b][i]
+                                                                         : RegMask{0};
+  };
   std::vector<RegMask> must_valid_in(n_blocks, ctx.is_unoptimized ? RegMask{0} : kArgRegMask);
   std::vector<RegMask> may_explicit_in(n_blocks, 0);
   std::vector<RegMask> may_unread_in(n_blocks, 0);
@@ -1098,11 +1274,12 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
                             &cur_scratch);
             ctx.StepArgElem(isum.slot, isum.slot_pn, &saw_call_in_block, &pending_saves,
                             &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
-                            &cur_scratch);
+                            &cur_scratch, /*local_unread=*/nullptr, jt_clear_at(b, i));
           }
         } else {
           ctx.StepArgElem(isum.single, isum.top_pn, &saw_call_in_block, &pending_saves,
-                          &active_call_saves, &cur_valid, &cur_explicit, &cur_unread, &cur_scratch);
+                          &active_call_saves, &cur_valid, &cur_explicit, &cur_unread, &cur_scratch,
+                          /*local_unread=*/nullptr, jt_clear_at(b, i));
         }
       }
 
@@ -1236,14 +1413,14 @@ void SolveInterBlockCallFusage(const CallArgFusageContext& ctx,
                             &cur_scratch, &cur_local_unread);
             ctx.StepArgElem(isum.slot, isum.slot_pn, &saw_call_in_block, &pending_saves,
                             &active_call_saves, &cur_valid, &cur_explicit, &cur_unread,
-                            &cur_scratch, &cur_local_unread);
+                            &cur_scratch, &cur_local_unread, jt_clear_at(b, i));
           }
         } else if (isum.single.is_call) {
           process_call(&isum.single, isum.top_pn);
         } else {
           ctx.StepArgElem(isum.single, isum.top_pn, &saw_call_in_block, &pending_saves,
                           &active_call_saves, &cur_valid, &cur_explicit, &cur_unread, &cur_scratch,
-                          &cur_local_unread);
+                          &cur_local_unread, jt_clear_at(b, i));
         }
       }
     }
@@ -3725,6 +3902,7 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
       if (n.op == RtlOp::kTruncate) has_truncate = true;
     });
     std::vector<int> clobber_regs;
+    std::vector<RtlExpr> clobber_scratches;
     for (const RtlExpr& elem : pn->pattern.children) {
       if (elem.IsSet() && elem.SetDest().IsReg() && !elem.SetDest().IsArgPointerReg()) {
         const int sr = elem.SetDest().RegNo();
@@ -3741,6 +3919,9 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
         if (cr > 0 && cr < kMipsFirstPseudoRegister && cr != 31) {
           clobber_regs.push_back(cr);
         }
+      } else if (elem.op == RtlOp::kClobber && elem.children.size() == 1 &&
+                 elem.children[0].op == RtlOp::kScratch) {
+        clobber_scratches.push_back(elem.children[0]);
       }
     }
     const bool reverse_clobbers =
@@ -3752,6 +3933,29 @@ bool AttachHardRegNotesToElem(RtlPatternAndNotes* pn, const HardRegElemSummary& 
       }
     } else {
       for (int cr : clobber_regs) emit_unused_for_reg(cr);
+    }
+    // Mirrors `flow.c:2131-2136` (`mark_set_1`): unallocated `(clobber
+    // (scratch:M))` arms (e.g., `*X` alternative on `fix_trunc*`) retain
+    // `(REG_UNUSED (scratch:M))` in forward arm order.
+    if (!clobber_scratches.empty()) {
+      absl::btree_map<RtlMachineMode, size_t> existing_scratch_counts;
+      for (const RtlRegNote& note : pn->reg_notes) {
+        if (note.kind == RtlMachineMode::kRegUnused && note.datum.op == RtlOp::kScratch) {
+          ++existing_scratch_counts[note.datum.mode];
+        }
+      }
+      absl::btree_map<RtlMachineMode, size_t> seen_scratch_counts;
+      for (const RtlExpr& scr : clobber_scratches) {
+        const size_t idx = seen_scratch_counts[scr.mode]++;
+        if (idx >= existing_scratch_counts[scr.mode]) {
+          pn->reg_notes.push_back(RtlRegNote{
+              .kind = RtlMachineMode::kRegUnused,
+              .list_op = RtlOp::kExprList,
+              .datum = scr,
+          });
+          changed = true;
+        }
+      }
     }
   }
 

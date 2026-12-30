@@ -1071,6 +1071,48 @@ std::vector<SplitCandidate> EnumerateInsnSplitCandidates(const ParsedBlockInsn& 
           .patterns = {std::move(i2_pat), std::move(i3_pat)},
           .temp_pseudos = {t1},
       });
+    } else if (all_rest_clobbers && set0.SetDest().op == RtlOp::kReg &&
+               set0.SetSrc().op == RtlOp::kFix && set0.SetSrc().children.size() == 1 &&
+               set0.SetSrc().children[0].IsHardReg()) {
+      // Mirrors `combine.c:2196-2278` (`distribute_notes`) + `flow.c:1921-1927`:
+      // combining `(set (reg:M t1) (reg:M hr)) (REG_DEAD hr)` into a `PARALLEL`
+      // with distinct-mode `(clobber (scratch:M))` arms reverses the `PARALLEL`'s
+      // `REG_UNUSED (scratch:M)` notes relative to forward arm order.
+      std::vector<RtlMachineMode> arm_scratch_modes;
+      for (size_t i = 1; i < pat.children.size(); ++i) {
+        if (pat.children[i].children.size() == 1 &&
+            pat.children[i].children[0].op == RtlOp::kScratch) {
+          arm_scratch_modes.push_back(pat.children[i].children[0].mode);
+        }
+      }
+      std::vector<RtlMachineMode> note_scratch_modes;
+      const RtlExpr& src_hr = set0.SetSrc().children[0];
+      bool has_dead_src_hr = false;
+      for (const RtlRegNote& note : slot.pn.reg_notes) {
+        if (note.kind == RtlMachineMode::kRegUnused && note.datum.op == RtlOp::kScratch) {
+          note_scratch_modes.push_back(note.datum.mode);
+        } else if (note.kind == RtlMachineMode::kRegDead && note.datum.IsHardReg() &&
+                   note.datum.RegNo() == src_hr.RegNo() && note.datum.mode == src_hr.mode) {
+          has_dead_src_hr = true;
+        }
+      }
+      std::vector<RtlMachineMode> reversed_arm_modes = arm_scratch_modes;
+      std::reverse(reversed_arm_modes.begin(), reversed_arm_modes.end());
+      if (has_dead_src_hr && arm_scratch_modes.size() >= 2 &&
+          note_scratch_modes == reversed_arm_modes && note_scratch_modes != arm_scratch_modes) {
+        const int t1 = alloc.PeekFresh(0);
+        const RtlExpr t1_reg = RtlExpr::MakeReg(src_hr.mode, t1);
+        RtlExpr i2_pat = RtlExpr::MakeSet(t1_reg, src_hr);
+        RtlExpr i3_pat = pat;
+        i3_pat.children[0].children[1].children[0] = t1_reg;
+        out.push_back(SplitCandidate{
+            .tier = 1,
+            .kind = 54,
+            .label = "fix_trunc_reversed_scratch_unused_split",
+            .patterns = {std::move(i2_pat), std::move(i3_pat)},
+            .temp_pseudos = {t1},
+        });
+      }
     }
   } else if (pat.IsSet()) {
     const RtlExpr& dst = pat.SetDest();
@@ -1136,6 +1178,11 @@ std::optional<std::vector<std::vector<RtlRegNote>>> InvertDistributeNotes(
   } else {
     // Standard branch (`combine.c:2196-2278`):
     // `[reverse(i1_surviving)] ++ [reverse(i2_surviving)] ++ [reverse(i3_surviving)]`.
+    // Per `combine.c:8445-8446` (`recog_for_combine`) and `flow.c:1575-1584,
+    // 1921-1927`, `REG_UNUSED (scratch:M)` notes are freshly created on `i3`
+    // in `PARALLEL` forward arm order (after `REG_DEAD` notes), never reversed
+    // ahead of `REG_DEAD` notes on `i2`.
+    std::vector<RtlRegNote> scratch_unused_i2;
     for (const RtlRegNote& note : orig_pn.reg_notes) {
       if (note.kind == RtlMachineMode::kRegDead) {
         int owner = -1;
@@ -1151,10 +1198,14 @@ std::optional<std::vector<std::vector<RtlRegNote>>> InvertDistributeNotes(
         groups[static_cast<size_t>(owner)].push_back(note);
       } else if (note.kind == RtlMachineMode::kRegUnused) {
         if (note.datum.op == RtlOp::kScratch) {
-          // `recog_for_combine` (`combine.c:8445-8446`) recreates `REG_UNUSED (scratch)`
-          // via `new_i3_notes`; mirror onto `i2` when `i2` is a `PARALLEL` with clobbers.
           if (cand.patterns[0].op == RtlOp::kParallel) {
-            groups[0].push_back(note);
+            scratch_unused_i2.push_back(note);
+          } else if (cand.patterns[m - 1].op == RtlOp::kParallel) {
+            // `combine.c:2196-2278` reverses surviving `i3` `REG_UNUSED
+            // (scratch:M)` notes when `i3` itself was already a `PARALLEL`;
+            // pushing into `groups[m - 1]` lets `std::reverse` restore forward
+            // `PARALLEL` arm order (`flow.c:1921-1927`).
+            groups[m - 1].push_back(note);
           }
         } else if (RegSetP(note.datum, cand.patterns[m - 1], cfg)) {
           groups[m - 1].push_back(note);
@@ -1167,6 +1218,9 @@ std::optional<std::vector<std::vector<RtlRegNote>>> InvertDistributeNotes(
     }
     for (auto& g : groups) {
       std::reverse(g.begin(), g.end());
+    }
+    for (RtlRegNote& sn : scratch_unused_i2) {
+      groups[0].push_back(std::move(sn));
     }
   }
 
@@ -1209,11 +1263,15 @@ std::optional<std::vector<std::vector<RtlRegNote>>> InvertDistributeNotes(
     if (use_idx < 0) {
       return std::nullopt;
     }
-    groups[static_cast<size_t>(use_idx)].push_back(RtlRegNote{
-        .kind = RtlMachineMode::kRegDead,
-        .list_op = RtlOp::kExprList,
-        .datum = temp_reg,
+    std::vector<RtlRegNote>& use_notes = groups[static_cast<size_t>(use_idx)];
+    auto insert_it = std::find_if(use_notes.begin(), use_notes.end(), [](const RtlRegNote& n) {
+      return n.kind == RtlMachineMode::kRegUnused;
     });
+    use_notes.insert(insert_it, RtlRegNote{
+                                    .kind = RtlMachineMode::kRegDead,
+                                    .list_op = RtlOp::kExprList,
+                                    .datum = temp_reg,
+                                });
   }
   return groups;
 }

@@ -13606,6 +13606,52 @@ TEST_F(InvertScheduleBlockTest,
   const RtlControlFlowGraph neg = run_case(/*has_later_call=*/false);
   EXPECT_EQ(neg.FormatSummary().find("REG_RETVAL"), std::string::npos) << neg.FormatSummary();
 
+  // Positive (`optabs.c:2507-2524`, `expr.c:940-985`): restored `REG_RETVAL`
+  // self-move carries `(expr_list:REG_EQUAL (zero_extend:DI (reg:SI 4 a0)) (nil))`
+  // for zero-fill `word0`, `(sign_extend:DI (reg:SI 4 a0))` for `ashiftrt 31`,
+  // and omits `REG_EQUAL` for a non-extend `word0` (negative).
+  EXPECT_NE(pos.FormatSummary().find("(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL "
+                                     "(expr_list:REG_EQUAL (zero_extend:DI (reg:SI 4 a0)) (nil)))"),
+            std::string::npos)
+      << pos.FormatSummary();
+  auto run_word0_case = [&](std::string_view word0_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(clobber (reg:DI 18 s2)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly(
+        "(set (subreg:SI (reg:DI 18 s2) 1) (reg:SI 4 a0)) "
+        "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly(std::string(word0_insn));
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:DI 2 v0) (call (mem:SI (symbol_ref:SI (\"__divdi3\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(set (mem:DI (reg:SI 5 a1)) (reg:DI 18 s2))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    return InvertThreadPrologueAndEpilogueInsns(cfg, o2_prof);
+  };
+  const RtlControlFlowGraph sign_pos = run_word0_case(
+      "(set (subreg:SI (reg:DI 18 s2) 0) (ashiftrt:SI (reg:SI 4 a0) (const_int 31))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil)))");
+  EXPECT_NE(
+      sign_pos.FormatSummary().find("(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL "
+                                    "(expr_list:REG_EQUAL (sign_extend:DI (reg:SI 4 a0)) (nil)))"),
+      std::string::npos)
+      << sign_pos.FormatSummary();
+  const RtlControlFlowGraph non_ext_neg = run_word0_case(
+      "(set (subreg:SI (reg:DI 18 s2) 0) (const_int 7)) "
+      "(expr_list:REG_NO_CONFLICT (reg:SI 4 a0) (nil))");
+  EXPECT_NE(non_ext_neg.FormatSummary().find(
+                "(set (reg:DI 18 s2) (reg:DI 18 s2)) (insn_list:REG_RETVAL (nil))"),
+            std::string::npos)
+      << non_ext_neg.FormatSummary();
+  EXPECT_EQ(non_ext_neg.FormatSummary().find("REG_EQUAL"), std::string::npos)
+      << non_ext_neg.FormatSummary();
+
   // Positive (later block `REG_RETVAL` without any call): `later_block_has_retval`
   // propagates backwards across blocks so B0 closes its unpaired `REG_LIBCALL`
   // before B1's `REG_RETVAL` (`gcc_context.cc:3427-3450`).

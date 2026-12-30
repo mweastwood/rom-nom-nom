@@ -4012,5 +4012,59 @@ TEST_F(InvertTryCombineTest, EmitsOrderGuidanceForNonAliasingMemLoadsAndCallCros
   }
 }
 
+TEST_F(InvertTryCombineTest, FixTruncReversedScratchUnusedSplitAndForwardOrderPositiveAndNegative) {
+  // Mirrors `combine.c:2196-2278, 8445-8446` + `flow.c:1575-1584, 1921-1927`:
+  // a `fix_truncdfsi2_internal` `PARALLEL` reading a dying hard register with
+  // reversed `REG_UNUSED` `(scratch:DF)` before `(scratch:SI)` is split into
+  // `(set (reg:DF t1) (reg:DF $f12))` + `fix:SI` with `REG_DEAD t1` followed
+  // by forward-order `(REG_UNUSED (scratch:SI)) (REG_UNUSED (scratch:DF))`
+  // (positive), whereas an already-forward-order `fix:SI` `PARALLEL` is not
+  // split (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  auto run_fix_case = [&](bool reversed_unused_notes) {
+    const std::string notes =
+        reversed_unused_notes
+            ? "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_UNUSED (scratch:DF) "
+              "(expr_list:REG_UNUSED (scratch:SI) (nil))))"
+            : "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_UNUSED (scratch:SI) "
+              "(expr_list:REG_UNUSED (scratch:DF) (nil))))";
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+            "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) " +
+                notes,
+            "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
+        },
+        /*max_regno=*/75);
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 44, 45};
+    return InvertTryCombineWithChoices(cfg, o1_prof, /*assignments=*/{});
+  };
+
+  // Positive: reversed `REG_UNUSED` triggers split and restores forward
+  // `(REG_DEAD t1) -> (REG_UNUSED (scratch:SI)) -> (REG_UNUSED (scratch:DF))` order.
+  const StageStepOutput pos = run_fix_case(/*reversed_unused_notes=*/true);
+  ASSERT_TRUE(pos.ok) << pos.conflict.reason;
+  ASSERT_EQ(pos.cfg.rpo_blocks[0].instructions.size(), 3u) << pos.cfg.FormatSummary();
+  const std::string& i2 = pos.cfg.rpo_blocks[0].instructions[0];
+  const std::string& i3 = pos.cfg.rpo_blocks[0].instructions[1];
+  EXPECT_NE(i2.find("(reg:DF 44 $f12)) (expr_list:REG_DEAD (reg:DF 44 $f12) (nil))"),
+            std::string::npos)
+      << i2;
+  EXPECT_NE(i3.find("(fix:SI (reg:DF 75))"), std::string::npos) << i3;
+  EXPECT_NE(i3.find("(expr_list:REG_DEAD (reg:DF 75) (expr_list:REG_UNUSED (scratch:SI) "
+                    "(expr_list:REG_UNUSED (scratch:DF) (nil))))"),
+            std::string::npos)
+      << i3;
+
+  // Negative: forward-order `REG_UNUSED` does NOT trigger the reversed-order split.
+  const StageStepOutput neg = run_fix_case(/*reversed_unused_notes=*/false);
+  ASSERT_TRUE(neg.ok) << neg.conflict.reason;
+  ASSERT_EQ(neg.cfg.rpo_blocks[0].instructions.size(), 2u) << neg.cfg.FormatSummary();
+  EXPECT_NE(neg.cfg.rpo_blocks[0].instructions[0].find("(fix:SI (reg:DF 44 $f12))"),
+            std::string::npos)
+      << neg.cfg.rpo_blocks[0].instructions[0];
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

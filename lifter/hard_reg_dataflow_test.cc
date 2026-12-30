@@ -1159,5 +1159,134 @@ TEST(HardRegDataflowTest, HardRegReferencedInBodyMatchesRtlanalSemantics) {
   EXPECT_TRUE(HardRegReferencedInBody(v0_si, parallel_use_v0, /*gp64=*/false, /*fp64=*/false));
 }
 
+TEST(HardRegDataflowTest, AttachHardRegNotesEmitsScratchUnusedInForwardOrderPositiveAndNegative) {
+  // Mirrors `flow.c:2131-2136`: unallocated `(clobber (scratch:M))` arms in a
+  // `PARALLEL` receive `(REG_UNUSED (scratch:M))` in forward arm order
+  // (positive) without duplicating already-present `REG_UNUSED (scratch:M)`
+  // notes on re-attachment (negative).
+  auto parsed = ParsePatternAndNotes(
+      "(parallel[ (set (reg:SI 2 v0) (fix:SI (reg:DF 44 $f12))) "
+      "(clobber (scratch:DF)) (clobber (scratch:SI)) ] )");
+  ASSERT_TRUE(parsed.ok());
+  HardRegElemSummary esum;
+  AnalyzeHardRegPatternAst(parsed->pattern, /*gp64=*/false, /*fp64=*/false, &esum);
+
+  const HardRegMask live_after = (HardRegMask{1} << 2);
+  const bool changed_first =
+      AttachHardRegNotesToElem(&*parsed, esum, live_after, /*fixed_mask=*/0, /*gp64=*/false,
+                               /*fp64=*/false, /*in_delay_slot=*/false);
+  EXPECT_TRUE(changed_first);
+  const std::string formatted =
+      FormatGccPrintRtlPatternAndNotes(parsed->pattern, parsed->reg_notes, parsed->bracketed_notes);
+  EXPECT_NE(formatted.find("(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_UNUSED "
+                           "(scratch:DF) (expr_list:REG_UNUSED (scratch:SI) (nil))))"),
+            std::string::npos)
+      << formatted;
+
+  // Negative: re-running does not duplicate `(REG_UNUSED (scratch:M))` notes.
+  const bool changed_second =
+      AttachHardRegNotesToElem(&*parsed, esum, live_after, /*fixed_mask=*/0, /*gp64=*/false,
+                               /*fp64=*/false, /*in_delay_slot=*/false);
+  EXPECT_FALSE(changed_second);
+  EXPECT_EQ(parsed->reg_notes.size(), 3u);
+}
+
+TEST(HardRegDataflowTest, CallFusagePrunesJumpTableIndexAndBitTestBranchArgsPositiveAndNegative) {
+  const CompilationProfile o1{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  // 1. Switch jump-table index shift (`stmt.c:4700-4900`, `mips.md` `tablejump`):
+  //    `$a2` shifted by 2 into a jump-table load clears `$a2` from `may_explicit`
+  //    so a 2-arg call in a switch arm gets `{$a0, $a1}` (positive), while a
+  //    4-arg call explicitly writing `$a3` still closes `$a2` via `must_valid`
+  //    (negative).
+  {
+    auto run_jt_case = [&](bool write_a3_in_arm) {
+      RtlBasicBlock b0;
+      b0.id = 0;
+      b0.successors = {1};
+      b0.instructions = {
+          "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))",
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))",
+          "(set (reg:SI 16 s0) (reg:SI 4 a0))",
+          "(set (reg:SI 17 s1) (reg:SI 5 a1))",
+          "(set (reg:SI 6 a2) (plus:SI (reg:SI 6 a2) (const_int -10)))",
+      };
+      RtlBasicBlock b1;
+      b1.id = 1;
+      b1.successors = {2};
+      b1.addr_vec_targets = {2};
+      b1.instructions = {
+          "(set (reg:SI 2 v0) (ashift:SI (reg:SI 6 a2) (const_int 2)))",
+          "(set (reg:SI 2 v0) (mem:SI (plus:SI (reg:SI 2 v0) (label_ref L0))))",
+          "(parallel[ (set (pc) (reg:SI 2 v0)) (use (label_ref L0)) ] )",
+      };
+      RtlBasicBlock b2;
+      b2.id = 2;
+      b2.has_label = true;
+      b2.instructions = {
+          "(set (reg:SI 4 a0) (reg:SI 16 s0))",
+          "(set (reg:SI 5 a1) (reg:SI 17 s1))",
+      };
+      if (write_a3_in_arm) {
+        b2.instructions.push_back("(set (reg:SI 7 a3) (const_int 9))");
+      }
+      const size_t call_idx = b2.instructions.size();
+      b2.instructions.push_back(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"arm_callee\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+      b2.instructions.push_back("(use (reg/i:SI 2 v0))");
+      RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0, b1, b2});
+      cfg.sideband.is_leaf_function = false;
+      cfg.sideband.frame_size_bytes = 32;
+      cfg.sideband.saved_gpr_regnos = {31};
+      return RunHardRegDataflow(cfg, &o1).block_summaries[2][call_idx].single.arg_fusage_uses;
+    };
+    const HardRegMask pos_uses = run_jt_case(/*write_a3_in_arm=*/false);
+    EXPECT_NE(pos_uses & (HardRegMask{1} << 4), 0u);
+    EXPECT_NE(pos_uses & (HardRegMask{1} << 5), 0u);
+    EXPECT_EQ(pos_uses & (HardRegMask{1} << 6), 0u);
+
+    const HardRegMask neg_uses = run_jt_case(/*write_a3_in_arm=*/true);
+    EXPECT_NE(neg_uses & (HardRegMask{1} << 6), 0u);
+    EXPECT_NE(neg_uses & (HardRegMask{1} << 7), 0u);
+  }
+
+  // 2. Single-bit masked branch test (`dojump.c:520-580`): `(and $a0 1)` tested
+  //    against `0` by `(if_then_else (ne $a0 0) ...)` clears `$a0` from
+  //    `may_explicit` so a 0-arg call gets `{}` (positive), whereas a multi-bit
+  //    mask `(and $a0 3)` keeps `$a0` in `may_explicit` (negative).
+  {
+    auto run_bit_test_case = [&](int mask) {
+      RtlBasicBlock b0;
+      b0.id = 0;
+      b0.successors = {2, 1};
+      b0.instructions = {
+          "(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -24)))",
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 31 ra))",
+          "(set (reg:SI 4 a0) (and:SI (reg:SI 4 a0) (const_int " + std::to_string(mask) + ")))",
+          "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))",
+      };
+      RtlBasicBlock b1;
+      b1.id = 1;
+      b1.successors = {2};
+      b1.instructions = {
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"zero_arg_fn\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+      };
+      RtlBasicBlock b2;
+      b2.id = 2;
+      b2.has_label = true;
+      b2.instructions = {"(use (reg/i:SI 2 v0))"};
+      RtlControlFlowGraph cfg = MakeCfg(RtlPassKind::kDbr, {b0, b1, b2});
+      cfg.sideband.is_leaf_function = false;
+      cfg.sideband.frame_size_bytes = 24;
+      cfg.sideband.saved_gpr_regnos = {31};
+      return RunHardRegDataflow(cfg, &o1).block_summaries[1][0].single.arg_fusage_uses;
+    };
+    EXPECT_EQ(run_bit_test_case(/*mask=*/1) & (HardRegMask{1} << 4), 0u);
+    EXPECT_NE(run_bit_test_case(/*mask=*/3) & (HardRegMask{1} << 4), 0u);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

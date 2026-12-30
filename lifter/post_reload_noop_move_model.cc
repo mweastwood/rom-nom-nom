@@ -1296,7 +1296,8 @@ bool VerifySingleBlockDiPairSubwordArgSelfMove(const ParsedCfgContext& ctx, size
       continue;
     }
     const int dst_hr = s0->SetDest().RegNo();
-    if (!IsCallerSavedInClass(dst_hr, /*is_fpr=*/false, ctx.mips_cfg) || dst_hr <= w_early) {
+    if (!IsCallerSavedInClass(dst_hr, /*is_fpr=*/false, ctx.mips_cfg) || dst_hr <= w_early ||
+        ctx.sums[0][*death_i0].read_regs.TestBit(dst_hr)) {
       continue;
     }
     std::optional<size_t> death_i1;

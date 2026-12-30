@@ -1991,5 +1991,82 @@ TEST(ReorgModelTest, StolenReturnUseConstZeroRestorationRespectsInterveningSetAn
   }
 }
 
+TEST(ReorgModelTest, ResolveConstZeroDeadOrderO1VsO2AndShieldedJump2MovePositiveAndNegative) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. `SortCandidatesInReadOrder` (`flow.c:2589-2603` vs `sched.c:2978-2986`):
+  //    under `-O1` (`!RunsSched1()`), a store with two dying operands orders
+  //    `SET_SRC` (`$a1`) before `SET_DEST` address (`$a0`), whereas `-O2`
+  //    (`RunsSched1()`) orders `SET_DEST` (`$a0`) before `SET_SRC` (`$a1`).
+  {
+    auto run_order_case = [&](const CompilationProfile& prof) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kJump2;
+      cfg.sideband.is_leaf_function = true;
+      cfg.rpo_blocks = {MakeConstZeroTestBlock(
+          0, false,
+          {
+              "(set (mem:SI (reg:SI 4 a0)) (reg:SI 5 a1)) "
+              "(expr_list:REG_DEAD (const_int 0) (expr_list:REG_DEAD (const_int 0) (nil)))",
+              "(set (reg/i:SI 2 v0) (const_int 0))",
+              "(use (reg/i:SI 2 v0))",
+          },
+          {})};
+      ResolvePostReloadConstZeroRegDeadNotes(&cfg, prof);
+      return cfg.rpo_blocks[0].instructions[0];
+    };
+    EXPECT_EQ(run_order_case(o1_prof),
+              "(set (mem:SI (reg:SI 4 a0)) (reg:SI 5 a1)) "
+              "(expr_list:REG_DEAD (reg:SI 5 a1) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))");
+    EXPECT_EQ(run_order_case(o2_prof),
+              "(set (mem:SI (reg:SI 4 a0)) (reg:SI 5 a1)) "
+              "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+  }
+
+  // 2. `IsConstZeroDeadConsumedByLaterJump2Move` (`jump.c:452-458`): when a
+  //    single `(REG_DEAD (const_int 0))` remains on a 2-dying-reg store reading
+  //    `$a1` and `$a2`, an unshielded later `(set $a1 $v0)` marks `$a1`
+  //    jump2-consumed, whereas `$a2` redefined and killed by an intervening pure
+  //    dying read before `(set $a2 $s4)` is shielded and selected (positive).
+  //    Without that intervening dying read, both are jump2-consumed and the
+  //    fallback picks `$a1` first (negative).
+  {
+    auto run_shield_case = [&](bool shield_a2_with_dying_read) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kJump2;
+      cfg.sideband.is_leaf_function = true;
+      RtlBasicBlock b0 = MakeConstZeroTestBlock(
+          0, true,
+          {
+              "(set (reg:SI 5 a1) (plus:SI (reg:SI 16 s0) (const_int 4)))",
+              "(set (reg:SI 6 a2) (plus:SI (reg:SI 17 s1) (const_int 8)))",
+              "(set (mem:HI (plus:SI (reg:SI 5 a1) (const_int 16))) (subreg:HI (reg:SI 6 a2) 0)) "
+              "(expr_list:REG_DEAD (const_int 0) (nil))",
+              "(set (pc) (if_then_else (ne:SI (reg:SI 2 v0) (const_int 0)) (label_ref L0) (pc)))",
+          },
+          {0, 1});
+      std::vector<std::string> b1_insns = {
+          "(set (reg:SI 5 a1) (reg:SI 2 v0))",
+          "(set (reg:SI 6 a2) (ashiftrt:SI (reg:SI 2 v0) (const_int 31)))",
+      };
+      if (shield_a2_with_dying_read) {
+        b1_insns.push_back("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))");
+      }
+      b1_insns.push_back("(set (reg:SI 6 a2) (reg:SI 20 s4))");
+      b1_insns.push_back("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 5 a1) (reg:SI 6 a2)))");
+      b1_insns.push_back("(use (reg/i:SI 2 v0))");
+      RtlBasicBlock b1 = MakeConstZeroTestBlock(1, false, std::move(b1_insns), {});
+      cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+      ResolvePostReloadConstZeroRegDeadNotes(&cfg, o2_prof);
+      return cfg.rpo_blocks[0].instructions[2];
+    };
+    EXPECT_NE(run_shield_case(/*shield_a2_with_dying_read=*/true).find("REG_DEAD (reg:SI 6 a2)"),
+              std::string::npos);
+    EXPECT_NE(run_shield_case(/*shield_a2_with_dying_read=*/false).find("REG_DEAD (reg:SI 5 a1)"),
+              std::string::npos);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

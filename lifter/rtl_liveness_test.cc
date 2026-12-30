@@ -2102,5 +2102,37 @@ TEST(RtlLivenessTest, ComputeNaturalLoopBlockIntervalsPositiveAndNegative) {
   }
 }
 
+TEST(RtlLivenessTest, PostReloadTerminalReturnUseRegDeadPositiveAndNegative) {
+  // Mirrors `flow.c:1020-1075, 2505-2534`: post-reload liveness marks an
+  // explicit terminal `(use (reg/i:M ret_reg))` with `(REG_DEAD (reg/i:M ret_reg))`
+  // when no epilogue delay slot follows the block (positive), and omits
+  // `REG_DEAD` when the block exits through an epilogue delay slot (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_case = [&](std::optional<std::string> epilogue_delay_pattern) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.epilogue_delay_pattern = std::move(epilogue_delay_pattern);
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    ReconstructRtlLiveness(
+        &cfg, o2_prof,
+        {.reload_completed = true, .include_epilogue_delay_slot = true, .update_reg_notes = true});
+    return cfg.rpo_blocks[0].instructions[1];
+  };
+
+  // Positive: no epilogue delay slot -> terminal `USE` receives `REG_DEAD`.
+  EXPECT_EQ(run_case(std::nullopt),
+            "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+
+  // Negative: epilogue delay slot present -> `USE` keeps `$v0` live into epilogue.
+  EXPECT_EQ(run_case("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 16)))"),
+            "(use (reg/i:SI 2 v0))");
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter
