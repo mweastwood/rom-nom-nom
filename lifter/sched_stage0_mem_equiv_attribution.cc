@@ -1644,7 +1644,9 @@ struct Stage0MemEquivContext {
 // on a non-frame, non-`USE`, non-call consumer distinguishes allocated
 // cross-block pseudos from multi-def pseudos, direct hard-reg return/arg defs,
 // and note-less `reload`-emitted rematerializations. For `symbol_ref`/`const`/
-// `const_int`, additionally require `total_reads >= 2` (`reg_n_refs >= 3`) so
+// `label_ref`/`const_int`, additionally require either `total_reads >= 2` or at
+// least one read inside a live directed cycle (`loop.c:1708-1713`
+// `move_movables`, `flow.c:2067` `loop_depth >= 2` -> `reg_n_refs >= 3`) so
 // `local-alloc.c:1079` never substitutes and deletes the initializing insn.
 bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t s_def, int r,
                                         RegMask reg_m, const RtlExpr& dst, const RtlExpr& src,
@@ -1657,9 +1659,9 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
       src.op == RtlOp::kConstDouble && !ctx.df.gp64 && dst.mode == RtlMachineMode::kSi &&
       src.mode == RtlMachineMode::kNone && src.int_val < 0 && src.int_val_high == 0;
   const bool is_sym_or_const =
-      (src.op == RtlOp::kSymbolRef || src.op == RtlOp::kConst) &&
+      (src.op == RtlOp::kSymbolRef || src.op == RtlOp::kConst || src.op == RtlOp::kLabelRef) &&
       (dst.mode == RtlMachineMode::kSi || (ctx.df.gp64 && dst.mode == RtlMachineMode::kDi)) &&
-      src.mode == dst.mode;
+      (src.op == RtlOp::kLabelRef || src.mode == dst.mode);
   const bool is_const_int =
       src.op == RtlOp::kConstInt &&
       (dst.mode == RtlMachineMode::kSi || (ctx.df.gp64 && dst.mode == RtlMachineMode::kDi));
@@ -1716,15 +1718,19 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
   if (partial_or_back_to_def || visited.empty()) return false;
 
   bool saw_explicit_reg_dead = false;
+  bool saw_unannotated_block_death = false;
+  absl::btree_map<size_t, size_t> reads_by_block;
+  std::vector<std::pair<size_t, size_t>> annulled_slot_read_edges;
+  std::vector<size_t> stolen_slot_dup_preds;
   for (size_t qi = 0; qi < queue.size(); ++qi) {
     const size_t u = queue[qi];
     const Stage0BlockParsed& ubp = ctx.BlockParsed(u);
     const auto& ues = ctx.all_esums[u];
     const size_t uns = ubp.steps.size();
-    // Reject when `u` is a `fill_eager_delay_slots` target/join block whose
-    // first step is duplicated in another block's stolen delay slot reading
-    // `reg_m` (`reorg.c:3258-3760`): once Stage 1 un-steals that delay slot,
-    // both predecessors reach `u` with `reg_m` live-in (multi-def).
+    // Record any block `pb` whose stolen delay slot duplicates `u[0]` while
+    // reading `reg_m` (`reorg.c:3258-3760`): once Stage 1 un-steals that slot,
+    // `pb` feeds `reg_m` into `u`, which violates single-def iff `pb` is
+    // outside `{ctx.b} U pass_through`.
     if (!ubp.steps.empty() && ctx.cfg.rpo_blocks[u].successors.size() == 1) {
       const size_t next_b = ctx.cfg.rpo_blocks[u].successors[0];
       if (next_b < nb) {
@@ -1734,7 +1740,7 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
           if (pb != u && pns >= 2 && ctx.all_bp[pb].steps[pns - 2].in_slot &&
               ctx.IsStolenSlotIn(pb, pns - 2) && (ctx.all_esums[pb][pns - 2].uses & reg_m) != 0 &&
               ctx.all_bp[pb].steps[pns - 2].pn->pattern == u_first_pat) {
-            return false;
+            stolen_slot_dup_preds.push_back(pb);
           }
         }
       }
@@ -1787,8 +1793,47 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
     const size_t scan_limit = (u_dead < uns) ? (u_dead + 1) : uns;
     for (size_t k = 0; k < scan_limit; ++k) {
       if (ubp.steps[k].pn->pattern.op == RtlOp::kUse && (ues[k].uses & reg_m) != 0) return false;
-      if (!ctx.IsStolenSlotIn(u, k) && (ues[k].uses & reg_m) != 0) {
+      if (ctx.IsStolenSlotIn(u, k) && ubp.seq_head_wraps[ubp.steps[k].insn_idx].flags.unchanging &&
+          (ues[k].defs & reg_m) != 0) {
+        // Mirrors `reorg.c:1178, 1209, 1522`: an annulled branch-likely delay
+        // slot absorbed from the taken target that writes `reg_m` while `reg_m`
+        // is live (read-modify-write or live-in to `target_b`) is a second def
+        // of the same pseudo (`reg_n_sets >= 2`), never a single-def `REG_EQUIV`.
+        const auto& succs = ctx.cfg.rpo_blocks[u].successors;
+        const size_t target_b =
+            (succs.size() == 1)
+                ? succs[0]
+                : (succs.size() == 2 ? (succs[0] == u + 1 ? succs[1] : succs[0]) : nb);
+        if ((ues[k].uses & reg_m) != 0 ||
+            (target_b < nb && (ctx.df.live_in[target_b] & reg_m) != 0)) {
+          return false;
+        }
+      }
+      if ((ues[k].uses & reg_m) == 0) continue;
+      if (!ctx.IsStolenSlotIn(u, k)) {
         ++total_reads;
+        if (!ues[k].is_call) {
+          ++reads_by_block[u];
+        }
+      } else if (!ues[k].is_call && ubp.seq_head_wraps[ubp.steps[k].insn_idx].flags.unchanging) {
+        // Mirrors `reorg.c:1178, 1209, 1522` (`INSN_ANNULLED_BRANCH_P` +
+        // `INSN_FROM_TARGET_P`): when `fill_slots_from_thread` absorbs the sole
+        // instruction of a taken target block into an annulled branch-likely
+        // delay slot (not duplicated at `target_b[0]`), that read executes
+        // strictly along the taken edge `u -> target_b`.
+        const auto& succs = ctx.cfg.rpo_blocks[u].successors;
+        size_t target_b = nb;
+        if (succs.size() == 1) {
+          target_b = succs[0];
+        } else if (succs.size() == 2) {
+          target_b = (succs[0] == u + 1) ? succs[1] : succs[0];
+        }
+        if (target_b < nb &&
+            (ctx.BlockParsed(target_b).steps.empty() ||
+             ctx.BlockParsed(target_b).steps[0].pn->pattern != ubp.steps[k].pn->pattern)) {
+          ++total_reads;
+          annulled_slot_read_edges.emplace_back(u, target_b);
+        }
       }
     }
     if (u_dead < uns) {
@@ -1803,6 +1848,8 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
               : HasRegNote(ubp.steps[u_dead].pn->reg_notes, RtlMachineMode::kRegDead, r);
       if (explicit_dead) {
         saw_explicit_reg_dead = true;
+      } else {
+        saw_unannotated_block_death = true;
       }
       continue;
     }
@@ -1821,11 +1868,69 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
     }
   }
 
-  if (!saw_explicit_reg_dead) return false;
-  if ((is_sym_or_const || is_const_int) && total_reads < 2) return false;
+  // Mirrors `loop.c:1708-1713` (`move_movables`), `cse.c:6497-6505, 6923-6935`,
+  // and `local-alloc.c:1029-1082`: a loop-hoisted constant live around a real
+  // directed cycle in `pass_through` dies silently on loop-exit edges (so
+  // `saw_explicit_reg_dead` is false) and receives `loop_depth >= 2` ref weight
+  // (`reg_n_refs >= 3`) in `flow.c`. Distinguish real directed cycles from
+  // acyclic diamond DAGs by requiring exact self-reachability in `pass_through`.
+  auto reaches_in_pass_through = [&](size_t from, size_t goal) -> bool {
+    if (from == goal) return true;
+    absl::btree_set<size_t> seen;
+    std::vector<size_t> bfs;
+    seen.insert(from);
+    bfs.push_back(from);
+    for (size_t bi = 0; bi < bfs.size(); ++bi) {
+      bool hit = false;
+      ForEachStage0CfgSucc(ctx.cfg.rpo_blocks[bfs[bi]], nb, [&](size_t succ) {
+        if (succ == goal) {
+          hit = true;
+        } else if (pass_through.contains(succ) && seen.insert(succ).second) {
+          bfs.push_back(succ);
+        }
+      });
+      if (hit) return true;
+    }
+    return false;
+  };
+  size_t reads_in_cycle = 0;
+  for (size_t start : pass_through) {
+    const auto rit = reads_by_block.find(start);
+    if (rit == reads_by_block.end() || rit->second == 0) {
+      continue;
+    }
+    bool on_cycle = false;
+    ForEachStage0CfgSucc(ctx.cfg.rpo_blocks[start], nb, [&](size_t succ) {
+      if (!on_cycle && pass_through.contains(succ) && reaches_in_pass_through(succ, start)) {
+        on_cycle = true;
+      }
+    });
+    if (on_cycle) {
+      reads_in_cycle += rit->second;
+    }
+  }
+  for (const auto& [edge_u, edge_target] : annulled_slot_read_edges) {
+    if (pass_through.contains(edge_u) && pass_through.contains(edge_target) &&
+        reaches_in_pass_through(edge_target, edge_u)) {
+      ++reads_in_cycle;
+    }
+  }
+  // Mirrors `toplev.c:2956` (`flag_rerun_cse_after_loop` at `-O2+`),
+  // `loop.c:1673-1725`, and `local-alloc.c:1024-1032`: plain loop-hoisted
+  // constants receive `REG_EQUAL` -> `REG_EQUIV` when post-loop `cse2` runs,
+  // or at `-O1` when `>= 2` cycle reads share a CSE'd/coalesced constant.
+  const bool loop_carried_const = ((ctx.flags.RunsCse2() || reads_in_cycle >= 2) &&
+                                   reads_in_cycle >= 1 && !saw_unannotated_block_death);
+  if (!saw_explicit_reg_dead && !loop_carried_const) return false;
+  if ((is_sym_or_const || is_const_int) && total_reads < 2 && !loop_carried_const) return false;
   // Single-def reaching-definition check (`local-alloc.c:1021`): no block
   // outside `{ctx.b} U pass_through` may feed `reg_m` live-out into any block
-  // of `visited`.
+  // of `visited`, nor via an un-stolen duplicate delay slot.
+  for (size_t pb : stolen_slot_dup_preds) {
+    if (pb != ctx.b && !pass_through.contains(pb)) {
+      return false;
+    }
+  }
   for (size_t u : visited) {
     for (size_t pred : ctx.block_preds[u]) {
       if ((ctx.df.live_out[pred] & reg_m) != 0 && pred != ctx.b && !pass_through.contains(pred)) {
@@ -3222,7 +3327,7 @@ void SynthesizeStage0MemRegEquivNotesForBlock(
                                          src.int_val_high == 0;
     if (!added_incoming_param_equiv && effective_init_s == s_def && src.op == RtlOp::kConstDouble &&
         (is_fp_const_double || is_si_void_const_double) && !ctx.IsPostUeqFrameStep(b, s_dead) &&
-        steps[s_dead].pn->pattern.op != RtlOp::kUse &&
+        steps[s_dead].pn->pattern.op != RtlOp::kUse && !esums[s_dead].is_call &&
         HasRegNote(steps[s_dead].pn->reg_notes, RtlMachineMode::kRegDead, r)) {
       ctx.PrependRegEquiv(s_def, src);
     }

@@ -1515,6 +1515,37 @@ void TryLocalAllocGuidanceDirectionC(
       if (sb + 1 <= n) {
         try_shift_single(ob, sb + 1, /*prio=*/2);
       }
+      // Mirrors `local-alloc.c:1598-1623` (`qty_compare_1`) + `sched.c`: when
+      // `site` and `other` have equal span lengths and `sched2` moved both
+      // `site`'s birth (`sb`) past `other`'s birth (`ob`) and `site`'s death
+      // (`sd`) past `other`'s death (`od`), a single-insn shift either widens
+      // `site` or alters span lengths asymmetrically; simultaneously hoisting
+      // `sb` before `ob` and `sd` before `od` restores `site`'s earlier birth
+      // tie-break while preserving both span lengths.
+      if (sd > od && sb != od && sd != ob) {
+        std::vector<size_t> step_perm;
+        step_perm.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (i == sb || i == sd) continue;
+          if (i == ob) step_perm.push_back(sb);
+          if (i == od) step_perm.push_back(sd);
+          step_perm.push_back(i);
+        }
+        bool legal = (step_perm.size() == n);
+        for (size_t i = 0; i < n && legal; ++i) {
+          for (size_t j = i + 1; j < n; ++j) {
+            if (step_perm[i] > step_perm[j] &&
+                (dm.is_call_or_ctrl[step_perm[j]] || dm.is_call_or_ctrl[step_perm[i]] ||
+                 dm.InsnsConflict(step_perm[j], step_perm[i]))) {
+              legal = false;
+              break;
+            }
+          }
+        }
+        if (legal) {
+          evaluate_step(site, step_perm, /*prio=*/3, ob, /*allow_partial_rank=*/false);
+        }
+      }
     }
     if (od < sd) {
       if (sd + 1 <= n) {
@@ -1551,10 +1582,13 @@ void ExpandSingleStepLocalAllocGuidance(
   absl::btree_map<int, std::pair<size_t, size_t>> pseudo_span;
   CollectLocalAllocMismatchSites(dm, model, sim_hr, sim_scratch_hr, &mismatch_sites, &pseudo_span);
 
+  constexpr size_t kMaxZeroMisPerms = 2;
+  constexpr size_t kMaxMultiZeroBlockInsns = 48;
+  size_t zero_mis_count = 0;
   bool found_zero_mis = false;
   auto evaluate_step = [&](const LocalAllocMismatchSite& site, const std::vector<size_t>& step_perm,
                            int prio, size_t pos, bool allow_partial_rank) {
-    if (found_zero_mis || *eval_budget <= 0) return;
+    if (zero_mis_count >= kMaxZeroMisPerms || *eval_budget <= 0) return;
     std::vector<size_t> composed(n);
     for (size_t i = 0; i < n; ++i) composed[i] = cur_perm[step_perm[i]];
     if (!seen_perms->insert(composed).second) return;
@@ -1581,6 +1615,7 @@ void ExpandSingleStepLocalAllocGuidance(
           .perm = composed,
       });
       if (trial.mis == 0) {
+        ++zero_mis_count;
         found_zero_mis = true;
         return;
       }
@@ -1658,8 +1693,12 @@ void ExpandSingleStepLocalAllocGuidance(
            (a >= 32 && a < 64 && b_reg >= 32 && b_reg < 64);
   };
 
+  const bool allow_multi_zero_dir_c = allow_extended && (n <= kMaxMultiZeroBlockInsns);
   for (const LocalAllocMismatchSite& site : mismatch_sites) {
-    if (found_zero_mis || *eval_budget <= 0) break;
+    if ((allow_multi_zero_dir_c ? (zero_mis_count >= kMaxZeroMisPerms) : found_zero_mis) ||
+        *eval_budget <= 0) {
+      break;
+    }
     // When refining a cascaded `qty_compare_1` mismatch (`base_mis > 4`),
     // descend immediately once a strictly-improving site-fixing frontier is
     // found so remaining eval budget is reserved for the next independent
@@ -1674,16 +1713,29 @@ void ExpandSingleStepLocalAllocGuidance(
     // in the same register bank.
     const bool needs_block_lower =
         same_reg_bank(site.blocked_hr, site.exp_hr) && site.blocked_hr < site.exp_hr;
-    if (depth == 0 || needs_block_lower) {
+    auto evaluate_step_single_zero = [&](const LocalAllocMismatchSite& s,
+                                         const std::vector<size_t>& step_perm, int prio, size_t pos,
+                                         bool allow_partial_rank) {
+      if (found_zero_mis) return;
+      evaluate_step(s, step_perm, prio, pos, allow_partial_rank);
+    };
+    if ((depth == 0 || needs_block_lower) && !found_zero_mis) {
       TryLocalAllocGuidanceDirectionA(site, dm, sideband, model.mips_cfg, depth, allow_extended,
                                       needs_block_lower, found_zero_mis, *eval_budget,
-                                      evaluate_step);
+                                      evaluate_step_single_zero);
     }
-    if (allow_extended && needs_block_lower) {
-      TryLocalAllocGuidanceDirectionB(site, dm, found_zero_mis, *eval_budget, evaluate_step);
+    if (allow_extended && needs_block_lower && !found_zero_mis) {
+      TryLocalAllocGuidanceDirectionB(site, dm, found_zero_mis, *eval_budget,
+                                      evaluate_step_single_zero);
     }
-    if (allow_direction_c && site.pseudo >= 0 && site.exp_hr >= 0) {
-      TryLocalAllocGuidanceDirectionC(site, dm, model, sim_hr, pseudo_span, evaluate_step);
+    if (allow_direction_c && site.pseudo >= 0 && site.exp_hr >= 0 &&
+        (allow_multi_zero_dir_c ? (zero_mis_count < kMaxZeroMisPerms) : !found_zero_mis)) {
+      if (allow_multi_zero_dir_c) {
+        TryLocalAllocGuidanceDirectionC(site, dm, model, sim_hr, pseudo_span, evaluate_step);
+      } else {
+        TryLocalAllocGuidanceDirectionC(site, dm, model, sim_hr, pseudo_span,
+                                        evaluate_step_single_zero);
+      }
     }
   }
 }
@@ -2691,7 +2743,8 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
   constexpr int kMaxGuidedMaxRegno = 160;
   constexpr size_t kMaxGuidedBlockInsns = 48;
   constexpr size_t kMaxGuidedBlocks = 4;
-  constexpr size_t kMaxGuidedBlockPseudos = 4;
+  constexpr size_t kMaxGuidedBlockPseudos = 16;
+  constexpr size_t kMaxGuidedCallCrossingBlockPseudos = 6;
   if (!flags.RunsOptimizerPasses() || !flags.RunsSched2() || in.sideband.reg_n_refs.empty() ||
       !in.sideband.spill_slots.empty() || in.sideband.max_regno > kMaxGuidedMaxRegno) {
     return std::nullopt;
@@ -2716,9 +2769,9 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
       if (const std::optional<RtlLoopNoteKind> kind = ParseRtlLoopNoteKind(insn);
           kind.has_value()) {
         if (*kind == RtlLoopNoteKind::kLoopBeg) {
-          loop_depth = std::min(loop_depth * 10, 1000000);
+          ++loop_depth;
         } else if (*kind == RtlLoopNoteKind::kLoopEnd) {
-          loop_depth = std::max(1, loop_depth / 10);
+          loop_depth = std::max(1, loop_depth - 1);
         }
         continue;
       }
@@ -2779,7 +2832,13 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
         guidance.skip_order_guidance_blocks.contains(b)) {
       continue;
     }
-    if (pseudos.size() <= kMaxGuidedBlockPseudos &&
+    const bool has_call_crossing_pseudo = std::any_of(pseudos.begin(), pseudos.end(), [&](int p) {
+      const auto cc_it = flow_res->post_cfg.sideband.reg_n_calls_crossed.find(p);
+      return cc_it != flow_res->post_cfg.sideband.reg_n_calls_crossed.end() && cc_it->second > 0;
+    });
+    const size_t max_pseudos =
+        has_call_crossing_pseudo ? kMaxGuidedCallCrossingBlockPseudos : kMaxGuidedBlockPseudos;
+    if (pseudos.size() <= max_pseudos &&
         in.rpo_blocks[b].instructions.size() <= kMaxGuidedBlockInsns) {
       return Stage8LocalRefInflationConflict{.block = b, .pseudos = std::move(pseudos)};
     }
@@ -3704,7 +3763,8 @@ void ApplyStage4AuthenticLocalRefsChoicesImpl(
   constexpr int kMaxGuidedMaxRegno = 160;
   constexpr size_t kMaxGuidedBlockInsns = 48;
   constexpr size_t kMaxGuidedBlocks = 4;
-  constexpr size_t kMaxGuidedBlockPseudos = 4;
+  constexpr size_t kMaxGuidedBlockPseudos = 16;
+  constexpr size_t kMaxGuidedCallCrossingBlockPseudos = 6;
   const bool allow_guided_choice = lreg_cfg->sideband.spill_slots.empty() &&
                                    lreg_cfg->sideband.max_regno <= kMaxGuidedMaxRegno &&
                                    diffs_by_block.size() <= kMaxGuidedBlocks;
@@ -3742,7 +3802,14 @@ void ApplyStage4AuthenticLocalRefsChoicesImpl(
         *out_unpaired_libcall_conflict_block = b;
         return;
       }
-      if (diffs.size() <= kMaxGuidedBlockPseudos) {
+      const bool has_call_crossing_pseudo =
+          std::any_of(diffs.begin(), diffs.end(), [&](const std::pair<int, int>& d) {
+            const auto cc_it = liveness_cfg.sideband.reg_n_calls_crossed.find(d.first);
+            return cc_it != liveness_cfg.sideband.reg_n_calls_crossed.end() && cc_it->second > 0;
+          });
+      const size_t max_pseudos =
+          has_call_crossing_pseudo ? kMaxGuidedCallCrossingBlockPseudos : kMaxGuidedBlockPseudos;
+      if (diffs.size() <= max_pseudos) {
         const std::vector<std::vector<size_t>> perms =
             BuildLocalAllocGuidancePermutations(probe, liveness_cfg, b, mis, mips_cfg, summary,
                                                 *model, sim_hr, sim_scratch_hr, profile);
@@ -3855,6 +3922,151 @@ bool IsConstDoubleInitHoistBarrier(const RtlPatternAndNotes& pn, int pseudo,
     return true;
   }
   return IsUnallocatedRegEquivConstDoubleInit(pn, sideband, /*out_pseudo=*/nullptr);
+}
+
+void CanonicalizeStage4FlowNotesForCse2Impl(RtlControlFlowGraph* lreg_cfg,
+                                            const CompilationProfile& profile) {
+  if (lreg_cfg == nullptr || lreg_cfg->rpo_blocks.empty()) {
+    return;
+  }
+  const size_t num_blocks = lreg_cfg->rpo_blocks.size();
+  std::vector<std::vector<std::optional<RtlPatternAndNotes>>> parsed(num_blocks);
+  absl::btree_set<int> unalloc_cd_pseudos;
+  absl::btree_map<int, absl::btree_set<size_t>> pseudo_blocks;
+  for (size_t b = 0; b < num_blocks; ++b) {
+    RtlBasicBlock& blk = lreg_cfg->rpo_blocks[b];
+    parsed[b].resize(blk.instructions.size());
+    bool blk_changed = false;
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (!pn.ok()) {
+        continue;
+      }
+      int cd_p = -1;
+      if (IsUnallocatedRegEquivConstDoubleInit(*pn, lreg_cfg->sideband, &cd_p)) {
+        unalloc_cd_pseudos.insert(cd_p);
+      }
+      pn->pattern.Visit([&](const RtlExpr& node) {
+        if (node.IsPseudoReg()) {
+          pseudo_blocks[node.RegNo()].insert(b);
+        }
+      });
+      // Mirrors `flow.c:1907-1928, 2360` (`mark_set_regs` / `mark_set_1`):
+      // `flow` visits `PARALLEL` elements from last to first and prepends each
+      // `REG_UNUSED (scratch:M)`, so `REG_UNUSED (scratch:...)` notes always
+      // appear in ascending `PARALLEL` clobber order.
+      if (pn->pattern.IsParallel() && pn->reg_notes.size() >= 2) {
+        std::vector<RtlExpr> clobber_scratches;
+        for (const RtlExpr& ch : pn->pattern.children) {
+          if (ch.op == RtlOp::kClobber && ch.children.size() == 1 &&
+              ch.children[0].op == RtlOp::kScratch) {
+            clobber_scratches.push_back(ch.children[0]);
+          }
+        }
+        if (clobber_scratches.size() >= 2) {
+          std::vector<size_t> scratch_note_slots;
+          std::vector<RtlExpr> note_scratches;
+          for (size_t ni = 0; ni < pn->reg_notes.size(); ++ni) {
+            if (pn->reg_notes[ni].kind == RtlMachineMode::kRegUnused &&
+                pn->reg_notes[ni].datum.op == RtlOp::kScratch) {
+              scratch_note_slots.push_back(ni);
+              note_scratches.push_back(pn->reg_notes[ni].datum);
+            }
+          }
+          if (scratch_note_slots.size() == clobber_scratches.size() &&
+              note_scratches != clobber_scratches) {
+            auto sorted_a = note_scratches;
+            auto sorted_b = clobber_scratches;
+            auto cmp = [](const RtlExpr& a, const RtlExpr& b) {
+              return std::tie(a.mode, a.raw_mode) < std::tie(b.mode, b.raw_mode);
+            };
+            std::sort(sorted_a.begin(), sorted_a.end(), cmp);
+            std::sort(sorted_b.begin(), sorted_b.end(), cmp);
+            if (sorted_a == sorted_b) {
+              for (size_t k = 0; k < scratch_note_slots.size(); ++k) {
+                pn->reg_notes[scratch_note_slots[k]].datum = clobber_scratches[k];
+              }
+              blk.instructions[i] = pn->ToGccPrintRtlString();
+              blk_changed = true;
+            }
+          }
+        }
+      }
+      parsed[b][i] = std::move(*pn);
+    }
+    if (blk_changed) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+  }
+
+  // Mirrors `flow.c:2504-2520` + `reload1.c:569, 3948`: cross-block unallocated
+  // `REG_EQUIV (const_double)` pseudos carry `REG_DEAD` on their final
+  // consumers in `.07.combine` / `.08.sched` / `.09.lreg` (Stage 4's
+  // `FoldSpilledConstDoubleReloads` omits them when `.09.greg` lacks orphan
+  // pseudo notes). Restore their flow-authentic `REG_DEAD` notes for Stage 8.
+  absl::btree_set<int> cross_block_cd_pseudos;
+  for (int p : unalloc_cd_pseudos) {
+    if (const auto it = pseudo_blocks.find(p); it != pseudo_blocks.end() && it->second.size() > 1) {
+      cross_block_cd_pseudos.insert(p);
+    }
+  }
+  if (cross_block_cd_pseudos.empty()) {
+    return;
+  }
+  RtlControlFlowGraph live_cfg = *lreg_cfg;
+  live_cfg.sideband.reg_renumber.clear();
+  ReconstructRtlLiveness(&live_cfg, profile,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .preserve_phantom_pseudos = true,
+                          .apply_post_sched_and_equiv_live_length = true,
+                          .include_call_reg_notes = true,
+                          .infer_natural_loop_depth_if_no_notes =
+                              !lreg_cfg->sideband.basic_block_live_at_start.empty()});
+  for (size_t b = 0; b < num_blocks && b < live_cfg.rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = lreg_cfg->rpo_blocks[b];
+    const RtlBasicBlock& live_blk = live_cfg.rpo_blocks[b];
+    bool blk_changed = false;
+    for (size_t i = 0; i < blk.instructions.size() && i < live_blk.instructions.size(); ++i) {
+      if (!parsed[b][i].has_value()) {
+        continue;
+      }
+      auto live_pn = ParsePatternAndNotes(live_blk.instructions[i]);
+      if (!live_pn.ok()) {
+        continue;
+      }
+      RtlPatternAndNotes& pn = *parsed[b][i];
+      bool insn_changed = false;
+      for (const RtlRegNote& ln : live_pn->reg_notes) {
+        if (ln.kind != RtlMachineMode::kRegDead || !ln.datum.IsPseudoReg() ||
+            !cross_block_cd_pseudos.contains(ln.datum.RegNo())) {
+          continue;
+        }
+        const int p = ln.datum.RegNo();
+        const bool already_has =
+            std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& existing) {
+              return existing.kind == RtlMachineMode::kRegDead && existing.datum.IsPseudoReg() &&
+                     existing.datum.RegNo() == p;
+            });
+        if (already_has) {
+          continue;
+        }
+        auto ins_it = pn.reg_notes.begin();
+        while (ins_it != pn.reg_notes.end() && ins_it->kind == RtlMachineMode::kRegDead) {
+          ++ins_it;
+        }
+        pn.reg_notes.insert(ins_it, ln);
+        insn_changed = true;
+      }
+      if (insn_changed) {
+        blk.instructions[i] = pn.ToGccPrintRtlString();
+        blk_changed = true;
+      }
+    }
+    if (blk_changed) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+  }
 }
 
 void ApplyStage4ConstDoubleInitHoistChoicesImpl(RtlControlFlowGraph* lreg_cfg,
@@ -4111,6 +4323,7 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     }
     std::optional<size_t> unpaired_libcall_conflict_block;
     if (emit_stage4_authentic_local_refs) {
+      CanonicalizeStage4FlowNotesForCse2Impl(&y, profile);
       ApplyStage4AuthenticLocalRefsChoicesImpl(&y, profile, assignments, guidance,
                                                &step.choice_points,
                                                &unpaired_libcall_conflict_block);
@@ -4670,6 +4883,11 @@ void ApplyStage4AuthenticLocalRefsChoices(
     std::optional<size_t>* out_unpaired_libcall_conflict_block) {
   ::rom_nom_nom::lifter::ApplyStage4AuthenticLocalRefsChoicesImpl(
       lreg_cfg, profile, assignments, guidance, out_choices, out_unpaired_libcall_conflict_block);
+}
+
+void CanonicalizeStage4FlowNotesForCse2(RtlControlFlowGraph* lreg_cfg,
+                                        const CompilationProfile& profile) {
+  ::rom_nom_nom::lifter::CanonicalizeStage4FlowNotesForCse2Impl(lreg_cfg, profile);
 }
 
 std::optional<size_t> FindStage8LocalRefInflationConflictBlock(

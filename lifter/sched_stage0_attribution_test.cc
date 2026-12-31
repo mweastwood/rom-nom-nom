@@ -16492,5 +16492,178 @@ TEST(SchedStage0AttributionTest, ApplyStage0SpeculativeCallArgsChoicePositiveAnd
   }
 }
 
+TEST(SchedStage0AttributionTest, SynthesizeStage0ConstRegEquivCycleAnnulledSlotAndSingleBlock) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Positive 1 vs Negative 1: cross-block constant (`label_ref`) on a directed
+  // loop cycle without explicit `REG_DEAD` gets `REG_EQUIV` (positive), whereas
+  // an acyclic diamond DAG without `REG_DEAD` does NOT (negative).
+  {
+    RtlControlFlowGraph loop_cfg;
+    loop_cfg.pass = RtlPassKind::kDbr;
+    loop_cfg.rpo_blocks.resize(3);
+    loop_cfg.rpo_blocks[0].id = 0;
+    loop_cfg.rpo_blocks[0].successors = {1};
+    loop_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (label_ref L1))");
+    loop_cfg.rpo_blocks[1].id = 1;
+    loop_cfg.rpo_blocks[1].has_label = true;
+    loop_cfg.rpo_blocks[1].predecessors = {0, 1};
+    loop_cfg.rpo_blocks[1].successors = {1, 2};
+    loop_cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 9 t1) (plus:SI (reg:SI 8 t0) (reg:SI 4 a0)))");
+    loop_cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))");
+    loop_cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+    loop_cfg.rpo_blocks[2].id = 2;
+    loop_cfg.rpo_blocks[2].predecessors = {1};
+    loop_cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 9 t1))");
+    loop_cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    loop_cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    const HardRegDataflowResult df_loop = RunHardRegDataflow(loop_cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&loop_cfg, df_loop, o2_prof);
+    EXPECT_NE(loop_cfg.rpo_blocks[0].instructions[0].find("REG_EQUIV (label_ref L1)"),
+              std::string::npos)
+        << loop_cfg.FormatSummary();
+
+    RtlControlFlowGraph dag_cfg;
+    dag_cfg.pass = RtlPassKind::kDbr;
+    dag_cfg.rpo_blocks.resize(4);
+    dag_cfg.rpo_blocks[0].id = 0;
+    dag_cfg.rpo_blocks[0].successors = {2, 1};
+    dag_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (const_int 42))");
+    dag_cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    dag_cfg.rpo_blocks[1].id = 1;
+    dag_cfg.rpo_blocks[1].predecessors = {0};
+    dag_cfg.rpo_blocks[1].successors = {3};
+    dag_cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 5 a1) (reg:SI 8 t0)))");
+    dag_cfg.rpo_blocks[1].AddPatternOnly("(set (pc) (label_ref L3))");
+    dag_cfg.rpo_blocks[2].id = 2;
+    dag_cfg.rpo_blocks[2].has_label = true;
+    dag_cfg.rpo_blocks[2].predecessors = {0};
+    dag_cfg.rpo_blocks[2].successors = {3};
+    dag_cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    dag_cfg.rpo_blocks[3].id = 3;
+    dag_cfg.rpo_blocks[3].has_label = true;
+    dag_cfg.rpo_blocks[3].predecessors = {1, 2};
+    dag_cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    dag_cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    const HardRegDataflowResult df_dag = RunHardRegDataflow(dag_cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&dag_cfg, df_dag, o2_prof);
+    EXPECT_EQ(dag_cfg.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
+        << dag_cfg.FormatSummary();
+  }
+
+  // Positive 2 vs Negative 2 (`reorg.c:1178, 1209, 1522`): loop-hoisted
+  // constant whose sole cycle read lives inside an annulled branch-likely delay
+  // slot (`jump_insn/u` + `insn/s`) receives `REG_EQUIV` (positive), whereas a
+  // loop accumulator whose update lives in that annulled delay slot
+  // (`(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) ...))`) is multi-def and MUST
+  // NOT receive `REG_EQUIV` (negative).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (const_int 99))");
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0, 1};
+    cfg.rpo_blocks[1].successors = {1, 2};
+    cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))");
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(sequence[ (jump_insn/u (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L1) (pc)))) "
+        "(insn/s (set (reg:SI 9 t1) (plus:SI (reg:SI 9 t1) (reg:SI 8 t0)))) ] )");
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 9 t1))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_prof);
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[0].find("REG_EQUIV (const_int 99)"), std::string::npos)
+        << cfg.FormatSummary();
+
+    RtlControlFlowGraph accum_cfg;
+    accum_cfg.pass = RtlPassKind::kDbr;
+    accum_cfg.rpo_blocks.resize(3);
+    accum_cfg.rpo_blocks[0].id = 0;
+    accum_cfg.rpo_blocks[0].successors = {1};
+    accum_cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (const_int 0))");
+    accum_cfg.rpo_blocks[1].id = 1;
+    accum_cfg.rpo_blocks[1].has_label = true;
+    accum_cfg.rpo_blocks[1].predecessors = {0, 1};
+    accum_cfg.rpo_blocks[1].successors = {1, 2};
+    accum_cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))");
+    accum_cfg.rpo_blocks[1].AddPatternOnly(
+        "(sequence[ (jump_insn/u (set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L1) (pc)))) "
+        "(insn/s (set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 5 a1)))) ] )");
+    accum_cfg.rpo_blocks[2].id = 2;
+    accum_cfg.rpo_blocks[2].predecessors = {1};
+    accum_cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+    accum_cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    accum_cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    const HardRegDataflowResult df_acc = RunHardRegDataflow(accum_cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&accum_cfg, df_acc, o2_prof);
+    EXPECT_EQ(accum_cfg.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
+        << accum_cfg.FormatSummary();
+  }
+
+  // Positive 3 vs Negative 3 (`toplev.c:2956` `RunsCse2()` + `loop.c:1673-1725`):
+  // at `-O1` (where post-loop `cse2` does not run), a single cycle read of a
+  // loop-hoisted constant without explicit `REG_DEAD` does NOT receive
+  // `REG_EQUIV` (negative), whereas `>= 2` cycle reads sharing the hoisted
+  // constant DO receive `REG_EQUIV` (positive).
+  {
+    const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+    auto build_o1_loop = [](bool two_reads) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kDbr;
+      cfg.rpo_blocks.resize(3);
+      cfg.rpo_blocks[0].id = 0;
+      cfg.rpo_blocks[0].successors = {1};
+      cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 8 t0) (const_int 305419896))");
+      cfg.rpo_blocks[1].id = 1;
+      cfg.rpo_blocks[1].has_label = true;
+      cfg.rpo_blocks[1].predecessors = {0, 1};
+      cfg.rpo_blocks[1].successors = {1, 2};
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 9 t1) (xor:SI (reg:SI 9 t1) (reg:SI 8 t0)))");
+      if (two_reads) {
+        cfg.rpo_blocks[1].AddPatternOnly(
+            "(set (reg:SI 9 t1) (plus:SI (reg:SI 9 t1) (reg:SI 8 t0)))");
+      }
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L1) (pc)))");
+      cfg.rpo_blocks[2].id = 2;
+      cfg.rpo_blocks[2].predecessors = {1};
+      cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 9 t1))");
+      cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+      cfg.rpo_blocks[2].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      return cfg;
+    };
+
+    RtlControlFlowGraph neg_o1 = build_o1_loop(/*two_reads=*/false);
+    const HardRegDataflowResult df_neg = RunHardRegDataflow(neg_o1, &o1_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&neg_o1, df_neg, o1_prof);
+    EXPECT_EQ(neg_o1.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
+        << neg_o1.FormatSummary();
+
+    RtlControlFlowGraph pos_o1 = build_o1_loop(/*two_reads=*/true);
+    const HardRegDataflowResult df_pos = RunHardRegDataflow(pos_o1, &o1_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&pos_o1, df_pos, o1_prof);
+    EXPECT_NE(pos_o1.rpo_blocks[0].instructions[0].find("REG_EQUIV (const_int 305419896)"),
+              std::string::npos)
+        << pos_o1.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

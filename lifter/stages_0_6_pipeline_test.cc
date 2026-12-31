@@ -2426,30 +2426,41 @@ TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegativ
               std::nullopt);
   }
 
-  // Negative 4: cascading inflation across `> 4` single-block local pseudos in
-  // one block does not trigger a Stage-8 conflict.
+  // Positive 1b vs Negative 4 (`kMaxGuidedBlockPseudos = 16`): 13 inflated
+  // single-block local pseudos trigger a Stage-8 conflict on block 0
+  // (positive), whereas cascading inflation across `> 16` (17) pseudos in one
+  // block does not (negative).
   {
-    RtlControlFlowGraph pre_flow;
-    pre_flow.pass = RtlPassKind::kCse2;
-    pre_flow.sideband.max_regno = 80;
-    RtlBasicBlock b0;
-    b0.id = 0;
-    b0.instructions = {
-        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
-        "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 1)))",
-        "(set (reg:SI 74) (plus:SI (reg:SI 73) (const_int 1)))",
-        "(set (reg:SI 75) (plus:SI (reg:SI 74) (const_int 1)))",
-        "(set (reg:SI 76) (plus:SI (reg:SI 75) (const_int 1)))",
-        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 76) (const_int 1)))",
-        "(use (reg/i:SI 2 v0))",
+    auto build_n_pseudo_pair = [](int n_pseudos) {
+      RtlControlFlowGraph pre_flow;
+      pre_flow.pass = RtlPassKind::kCse2;
+      pre_flow.sideband.max_regno = 72 + n_pseudos + 2;
+      RtlBasicBlock b0;
+      b0.id = 0;
+      b0.instructions.push_back("(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+      for (int i = 1; i < n_pseudos; ++i) {
+        b0.instructions.push_back(absl::StrCat("(set (reg:SI ", 72 + i, ") (plus:SI (reg:SI ",
+                                               72 + i - 1, ") (const_int 1)))"));
+      }
+      b0.instructions.push_back(absl::StrCat("(set (reg/i:SI 2 v0) (plus:SI (reg:SI ",
+                                             72 + n_pseudos - 1, ") (const_int 1)))"));
+      b0.instructions.push_back("(use (reg/i:SI 2 v0))");
+      b0.SyncRtlInsnsFromInstructions();
+      pre_flow.rpo_blocks = {b0};
+      RtlControlFlowGraph post_flow = pre_flow;
+      post_flow.pass = RtlPassKind::kFlow;
+      for (int i = 0; i < n_pseudos; ++i) {
+        post_flow.sideband.reg_n_refs[72 + i] = 5;
+      }
+      return std::make_pair(std::move(post_flow), std::move(pre_flow));
     };
-    b0.SyncRtlInsnsFromInstructions();
-    pre_flow.rpo_blocks = {b0};
-    RtlControlFlowGraph post_flow = pre_flow;
-    post_flow.pass = RtlPassKind::kFlow;
-    post_flow.sideband.reg_n_refs = {{72, 5}, {73, 5}, {74, 5}, {75, 5}, {76, 5}};
-    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
-                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+    const auto [post13, pre13] = build_n_pseudo_pair(13);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post13, pre13, o2_prof,
+                                                                            StageGuidance{}),
+              std::optional<size_t>{0});
+    const auto [post17, pre17] = build_n_pseudo_pair(17);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post17, pre17, o2_prof,
+                                                                            StageGuidance{}),
               std::nullopt);
   }
 
@@ -2467,6 +2478,260 @@ TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegativ
     EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
                   post_flow, pre_flow, o2_prof, StageGuidance{}),
               std::optional<size_t>{0});
+  }
+
+  // Negative 6 vs Positive 3 (`flow.c:434-444, 1400-1404` additive `loop_depth`):
+  // inside a single loop (`NOTE_INSN_LOOP_BEG`, `loop_depth == 2`), `flow.c`
+  // counts `2 * 2 = 4` refs for `large_int` `r74` and the `sched1` split adds
+  // `2 * 2 = 4` (`expected_refs == 8`, NOT `4 + 20 = 24`). Thus `8` is accepted
+  // (negative) while `9` triggers the Stage-8 inflation conflict (positive).
+  {
+    RtlControlFlowGraph pre_flow;
+    pre_flow.pass = RtlPassKind::kCse2;
+    pre_flow.sideband.max_regno = 76;
+    pre_flow.rpo_blocks.resize(2);
+
+    RtlBasicBlock& b0 = pre_flow.rpo_blocks[0];
+    b0.id = 0;
+    b0.has_label = true;
+    b0.predecessors = {0};
+    b0.successors = {0, 1};
+    b0.instructions = {
+        "(note NOTE_INSN_LOOP_BEG)",
+        "(set (reg:SI 74) (const_int 305419896))",
+        "(set (reg:SI 73) (plus:SI (reg:SI 73) (reg:SI 74)))",
+        "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = pre_flow.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(note NOTE_INSN_LOOP_END)",
+        "(set (reg/i:SI 2 v0) (reg:SI 73))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlControlFlowGraph post_flow = pre_flow;
+    post_flow.pass = RtlPassKind::kFlow;
+    post_flow.sideband.reg_n_refs[74] = 8;
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::nullopt);
+    post_flow.sideband.reg_n_refs[74] = 9;
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::optional<size_t>{0});
+  }
+
+  // Positive + Negative 7: when any inflated pseudo crosses a call, the
+  // bounded cap is `6` (`<= 6` reports block 0; `7` returns `nullopt`).
+  {
+    auto build_call_crossing = [](int n_pseudos) {
+      RtlControlFlowGraph pre_flow;
+      pre_flow.pass = RtlPassKind::kCse2;
+      pre_flow.sideband.max_regno = 74 + n_pseudos;
+      RtlBasicBlock b0;
+      b0.id = 0;
+      for (int i = 0; i < n_pseudos; ++i) {
+        b0.instructions.push_back(absl::StrCat(
+            "(set (reg:SI ", 72 + i, ") (plus:SI (reg:SI 4 a0) (const_int ", i + 1, ")))"));
+      }
+      b0.instructions.push_back(
+          "(parallel[ (call (mem:SI (symbol_ref:SI (\"helper\"))) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )");
+      b0.instructions.push_back("(set (reg/i:SI 2 v0) (reg:SI 72))");
+      for (int i = 1; i < n_pseudos; ++i) {
+        b0.instructions.push_back(
+            absl::StrCat("(set (reg/i:SI 2 v0) (plus:SI (reg/i:SI 2 v0) (reg:SI ", 72 + i, ")))"));
+      }
+      b0.instructions.push_back("(use (reg/i:SI 2 v0))");
+      b0.SyncRtlInsnsFromInstructions();
+      pre_flow.rpo_blocks = {std::move(b0)};
+      RtlControlFlowGraph post_flow = pre_flow;
+      post_flow.pass = RtlPassKind::kFlow;
+      for (int i = 0; i < n_pseudos; ++i) {
+        post_flow.sideband.reg_n_refs[72 + i] = 8;
+      }
+      return std::make_pair(std::move(pre_flow), std::move(post_flow));
+    };
+
+    const auto [pre6, post6] = build_call_crossing(6);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post6, pre6, o2_prof,
+                                                                            StageGuidance{}),
+              std::optional<size_t>{0});
+
+    const auto [pre7, post7] = build_call_crossing(7);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post7, pre7, o2_prof,
+                                                                            StageGuidance{}),
+              std::nullopt);
+  }
+}
+
+TEST_F(Stages0To6PipelineTest, CanonicalizeStage4FlowNotesForCse2PositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Positive 1 (`flow.c:1907-1928, 2360`): reversed `PARALLEL` scratch
+  // `REG_UNUSED` notes are reordered to ascending clobber order.
+  // Negative 1: an already-ordered `PARALLEL` is left unchanged.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 76;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(parallel[ (set (reg:SI 72) (fix:SI (reg:DF 44 $f12))) "
+        "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) "
+        "(expr_list:REG_DEAD (reg:DF 44 $f12) (expr_list:REG_UNUSED (scratch:DF) "
+        "(expr_list:REG_UNUSED (scratch:SI) (nil))))",
+        "(parallel[ (set (reg/i:SI 2 v0) (fix:SI (reg:DF 46 $f14))) "
+        "(clobber (scratch:SI)) (clobber (scratch:DF)) ] ) "
+        "(expr_list:REG_DEAD (reg:DF 46 $f14) (expr_list:REG_UNUSED (scratch:SI) "
+        "(expr_list:REG_UNUSED (scratch:DF) (nil))))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    const std::string already_ordered = cfg.rpo_blocks[0].instructions[1];
+    stages_0_6_internal::CanonicalizeStage4FlowNotesForCse2(&cfg, o2_prof);
+    EXPECT_LT(cfg.rpo_blocks[0].instructions[0].find("REG_UNUSED (scratch:SI)"),
+              cfg.rpo_blocks[0].instructions[0].find("REG_UNUSED (scratch:DF)"))
+        << cfg.rpo_blocks[0].instructions[0];
+    EXPECT_EQ(cfg.rpo_blocks[0].instructions[1], already_ordered);
+  }
+
+  // Positive 2 vs Negative 2 (`flow.c:2504-2520`, `reload1.c:569, 3948`):
+  // cross-block unallocated `REG_EQUIV (const_double ...)` pseudo `r72` gets
+  // missing `REG_DEAD (reg:DF 72)` restored on its B1 consumer (positive),
+  // whereas an allocated pseudo (`reg_renumber[72] = 32`) or non-`const_double`
+  // `REG_EQUIV (const_int ...)` is untouched (negative).
+  auto build_cd_cfg = [](bool allocate_r72, bool use_const_int) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 76;
+    if (allocate_r72) {
+      cfg.sideband.reg_renumber[72] = use_const_int ? 8 : 32;
+    }
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].instructions = {
+        use_const_int ? "(set (reg:SI 72) (const_int 7)) (expr_list:REG_EQUIV (const_int 7) (nil))"
+                      : "(set (reg:DF 72) (const_double:DF (cc0) 0 0)) "
+                        "(expr_list:REG_EQUIV (const_double:DF (cc0) 0 0) (nil))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].instructions = {
+        use_const_int ? "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 72)))"
+                      : "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 44 $f12) (reg:DF 72)))",
+        use_const_int ? "(use (reg/i:SI 2 v0))" : "(use (reg/i:DF 32 $f0))",
+    };
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    RtlControlFlowGraph pos = build_cd_cfg(/*allocate_r72=*/false, /*use_const_int=*/false);
+    stages_0_6_internal::CanonicalizeStage4FlowNotesForCse2(&pos, o2_prof);
+    EXPECT_NE(pos.rpo_blocks[1].instructions[0].find("REG_DEAD (reg:DF 72)"), std::string::npos)
+        << pos.rpo_blocks[1].instructions[0];
+
+    RtlControlFlowGraph neg_alloc = build_cd_cfg(/*allocate_r72=*/true, /*use_const_int=*/false);
+    stages_0_6_internal::CanonicalizeStage4FlowNotesForCse2(&neg_alloc, o2_prof);
+    EXPECT_EQ(neg_alloc.rpo_blocks[1].instructions[0].find("REG_DEAD (reg:DF 72)"),
+              std::string::npos);
+
+    RtlControlFlowGraph neg_int = build_cd_cfg(/*allocate_r72=*/false, /*use_const_int=*/true);
+    stages_0_6_internal::CanonicalizeStage4FlowNotesForCse2(&neg_int, o2_prof);
+    EXPECT_EQ(neg_int.rpo_blocks[1].instructions[0].find("REG_DEAD (reg:SI 72)"),
+              std::string::npos);
+  }
+}
+
+TEST_F(Stages0To6PipelineTest, LocalAllocGuidanceSimultaneousBirthDeathSwapPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto build_equal_span_cfg = [](bool add_dep_between_births) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 90;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5};
+    cfg.sideband.basic_block_live_at_start[1] = {86, 87};
+    // Keep `$4 a0` and `$5 a1` live past both quantities and feed cross-block
+    // pseudos `r86`/`r87` so neither `r72` nor `r73` gets a Pass-1
+    // `qty_phys_sugg` (`local-alloc.c:1277-1305` pure Pass-2 tie).
+    // Equal-span interleaved pair (`r72` born 0 dies 2 -> span 2, `r73` born 1
+    // dies 3 -> span 2, both `reg_n_refs == 2`): `local_alloc` ties and gives
+    // `$2` to `r72` and `$3` to `r73`, whereas target wants `r72 -> $3` and
+    // `r73 -> $2`. Simultaneously swapping `(0,1)` and `(2,3)` yields
+    // `[1, 0, 3, 2, 4, 5]` (0 mismatches) iff no dependency links `0 -> 1`.
+    cfg.sideband.reg_renumber = {{72, 3}, {73, 2}, {86, 8}, {87, 9}};
+    cfg.sideband.reg_n_refs = {{72, add_dep_between_births ? 3 : 2}, {73, 2}, {86, 4}, {87, 4}};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 1}, {86, 2}, {87, 2}};
+    cfg.sideband.reg_n_deaths = {{72, 1}, {73, 1}, {86, 1}, {87, 1}};
+    cfg.sideband.reg_live_length = {{72, 2}, {73, 2}, {86, 4}, {87, 4}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        add_dep_between_births ? "(set (reg:SI 73) (plus:SI (reg:SI 72) (reg:SI 5 a1)))"
+                               : "(set (reg:SI 73) (plus:SI (reg:SI 5 a1) (const_int 2)))",
+        "(set (reg:SI 86) (plus:SI (reg:SI 72) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+        "(set (reg:SI 87) (plus:SI (reg:SI 73) (const_int 5))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+        "(set (reg:SI 86) (plus:SI (reg:SI 86) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+        "(set (reg:SI 87) (plus:SI (reg:SI 87) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 86) (reg:SI 87))) "
+        "(expr_list:REG_DEAD (reg:SI 86) (expr_list:REG_DEAD (reg:SI 87) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  // Positive: independent births & deaths emit simultaneous swap
+  // `[1, 0, 3, 2, 4, 5]` alongside single-step death swap (`>= 2` zero-mis
+  // guidance perms).
+  {
+    const RtlControlFlowGraph cfg = build_equal_span_cfg(/*add_dep_between_births=*/false);
+    const stages_0_6_internal::LocalAllocReplayCheckResult res =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(res.mismatch.has_value());
+    EXPECT_GE(res.mismatch->guidance_perms.size(), size_t{2});
+    const std::vector<size_t> expected_swap = {1, 0, 3, 2, 4, 5};
+    EXPECT_NE(std::find(res.mismatch->guidance_perms.begin(), res.mismatch->guidance_perms.end(),
+                        expected_swap),
+              res.mismatch->guidance_perms.end());
+  }
+
+  // Negative: true data dependence `0 -> 1` forbids swapping births (`1` before `0`).
+  {
+    const RtlControlFlowGraph cfg = build_equal_span_cfg(/*add_dep_between_births=*/true);
+    const stages_0_6_internal::LocalAllocReplayCheckResult res =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(res.mismatch.has_value());
+    for (const std::vector<size_t>& perm : res.mismatch->guidance_perms) {
+      const auto p0 = std::find(perm.begin(), perm.end(), size_t{0});
+      const auto p1 = std::find(perm.begin(), perm.end(), size_t{1});
+      EXPECT_LT(p0, p1);
+    }
   }
 }
 

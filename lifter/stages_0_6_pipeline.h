@@ -119,6 +119,13 @@ void ApplyStage4AuthenticLocalRefsChoices(
     std::vector<ChoicePoint>* out_choices,
     std::optional<size_t>* out_unpaired_libcall_conflict_block = nullptr);
 
+// Mirrors `flow.c:1907-1928, 2360, 2504-2520` and `reload1.c:569, 3948`:
+// canonicalizes `PARALLEL` multi-scratch `REG_UNUSED` order and restores
+// `REG_DEAD` on consumers of cross-block unallocated `REG_EQUIV (const_double)`
+// pseudos for Stage 4 -> Stage 8 `kCse2` chains.
+void CanonicalizeStage4FlowNotesForCse2(RtlControlFlowGraph* lreg_cfg,
+                                        const CompilationProfile& profile);
+
 // Mirrors `flow.c:1218-1226, 2185-2320`: checks strictly locally on Stage 8's
 // input `.05.flow` CFG `in` and inverted `.04.cse2` CFG `pre_flow_cfg` whether
 // any single-block local pseudo carries an inflated `reg_n_refs` above

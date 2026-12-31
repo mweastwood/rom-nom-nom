@@ -5409,13 +5409,14 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
     const std::vector<int>& prev_in_chain, const std::vector<int>& pref_rank) {
   std::vector<int> node_to_super(static_cast<size_t>(n), -1);
   std::vector<int> pos_in_chain(static_cast<size_t>(n), 0);
-  std::vector<std::vector<int>> members;
+  std::vector<int> chain_head;
+  chain_head.reserve(static_cast<size_t>(n));
   for (int v = 0; v < n; ++v) {
     if (prev_in_chain[static_cast<size_t>(v)] != -1) {
       continue;
     }
-    const int sid = static_cast<int>(members.size());
-    std::vector<int> chain;
+    const int sid = static_cast<int>(chain_head.size());
+    chain_head.push_back(v);
     int cur = v;
     int pos = 0;
     while (cur != -1) {
@@ -5424,10 +5425,8 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
       }
       node_to_super[static_cast<size_t>(cur)] = sid;
       pos_in_chain[static_cast<size_t>(cur)] = pos++;
-      chain.push_back(cur);
       cur = next_in_chain[static_cast<size_t>(cur)];
     }
-    members.push_back(std::move(chain));
   }
   for (int v = 0; v < n; ++v) {
     if (node_to_super[static_cast<size_t>(v)] == -1) {
@@ -5435,12 +5434,16 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
     }
   }
 
-  const int num_super = static_cast<int>(members.size());
-  std::vector<std::vector<int>> adj(static_cast<size_t>(num_super));
+  const int num_super = static_cast<int>(chain_head.size());
   std::vector<int> indeg(static_cast<size_t>(num_super), 0);
+  std::vector<int> adj_head(static_cast<size_t>(num_super), -1);
+  std::vector<int> adj_to;
+  std::vector<int> adj_next;
   if (num_super <= 2048) {
     const size_t words = (static_cast<size_t>(num_super) + 63) / 64;
     std::vector<uint64_t> has_edge(static_cast<size_t>(num_super) * words, 0);
+    adj_to.reserve(edges.size());
+    adj_next.reserve(edges.size());
     for (const auto& [u, v] : edges) {
       const int su = node_to_super[static_cast<size_t>(u)];
       const int sv = node_to_super[static_cast<size_t>(v)];
@@ -5454,11 +5457,16 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
       const uint64_t bit = uint64_t{1} << (sv & 63);
       if ((w & bit) == 0) {
         w |= bit;
-        adj[static_cast<size_t>(su)].push_back(sv);
+        const int ei = static_cast<int>(adj_to.size());
+        adj_to.push_back(sv);
+        adj_next.push_back(adj_head[static_cast<size_t>(su)]);
+        adj_head[static_cast<size_t>(su)] = ei;
         indeg[static_cast<size_t>(sv)] += 1;
       }
     }
   } else {
+    std::vector<std::pair<int, int>> super_edges;
+    super_edges.reserve(edges.size());
     for (const auto& [u, v] : edges) {
       const int su = node_to_super[static_cast<size_t>(u)];
       const int sv = node_to_super[static_cast<size_t>(v)];
@@ -5468,23 +5476,29 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
         }
         continue;
       }
-      adj[static_cast<size_t>(su)].push_back(sv);
+      super_edges.emplace_back(su, sv);
     }
-    for (int s = 0; s < num_super; ++s) {
-      auto& list = adj[static_cast<size_t>(s)];
-      std::sort(list.begin(), list.end());
-      list.erase(std::unique(list.begin(), list.end()), list.end());
-      for (int sv : list) {
-        indeg[static_cast<size_t>(sv)] += 1;
-      }
+    std::sort(super_edges.begin(), super_edges.end());
+    super_edges.erase(std::unique(super_edges.begin(), super_edges.end()), super_edges.end());
+    adj_to.reserve(super_edges.size());
+    adj_next.reserve(super_edges.size());
+    for (const auto& [su, sv] : super_edges) {
+      const int ei = static_cast<int>(adj_to.size());
+      adj_to.push_back(sv);
+      adj_next.push_back(adj_head[static_cast<size_t>(su)]);
+      adj_head[static_cast<size_t>(su)] = ei;
+      indeg[static_cast<size_t>(sv)] += 1;
     }
   }
 
   using HeapEntry = std::pair<int, int>;  // (pref_rank[chain_head], supernode_id)
-  std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> pq;
+  std::vector<HeapEntry> heap_buf;
+  heap_buf.reserve(static_cast<size_t>(num_super));
+  std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> pq(
+      std::greater<HeapEntry>{}, std::move(heap_buf));
   for (int s = 0; s < num_super; ++s) {
     if (indeg[static_cast<size_t>(s)] == 0) {
-      pq.push({pref_rank[static_cast<size_t>(members[static_cast<size_t>(s)][0])], s});
+      pq.push({pref_rank[static_cast<size_t>(chain_head[static_cast<size_t>(s)])], s});
     }
   }
 
@@ -5495,12 +5509,15 @@ std::optional<std::vector<int>> SolveSupernodeKahn(
     const int s = pq.top().second;
     pq.pop();
     ++popped_super;
-    for (int v : members[static_cast<size_t>(s)]) {
+    for (int v = chain_head[static_cast<size_t>(s)]; v != -1;
+         v = next_in_chain[static_cast<size_t>(v)]) {
       order.push_back(v);
     }
-    for (int nxt : adj[static_cast<size_t>(s)]) {
+    for (int ei = adj_head[static_cast<size_t>(s)]; ei != -1;
+         ei = adj_next[static_cast<size_t>(ei)]) {
+      const int nxt = adj_to[static_cast<size_t>(ei)];
       if (--indeg[static_cast<size_t>(nxt)] == 0) {
-        pq.push({pref_rank[static_cast<size_t>(members[static_cast<size_t>(nxt)][0])], nxt});
+        pq.push({pref_rank[static_cast<size_t>(chain_head[static_cast<size_t>(nxt)])], nxt});
       }
     }
   }
@@ -6325,7 +6342,11 @@ absl::btree_set<std::pair<int, int>> BuildForcedReplayEdgeSet(
   // Build supernode adjacency for `base_edges`, check acyclicity via Kahn, and
   // compute exact transitive reachability bitset in reverse topological order.
   const size_t words = (static_cast<size_t>(num_super) + 63) / 64;
-  std::vector<std::vector<int>> adj(static_cast<size_t>(num_super));
+  std::vector<int> adj_head(static_cast<size_t>(num_super), -1);
+  std::vector<int> adj_to;
+  std::vector<int> adj_next;
+  adj_to.reserve(base_edges.size());
+  adj_next.reserve(base_edges.size());
   std::vector<int> indeg(static_cast<size_t>(num_super), 0);
   std::vector<uint64_t> has_edge(static_cast<size_t>(num_super) * words, 0);
   for (const auto& [u, v] : base_edges) {
@@ -6341,7 +6362,10 @@ absl::btree_set<std::pair<int, int>> BuildForcedReplayEdgeSet(
     const uint64_t bit = uint64_t{1} << (sv & 63);
     if ((w & bit) == 0) {
       w |= bit;
-      adj[static_cast<size_t>(su)].push_back(sv);
+      const int ei = static_cast<int>(adj_to.size());
+      adj_to.push_back(sv);
+      adj_next.push_back(adj_head[static_cast<size_t>(su)]);
+      adj_head[static_cast<size_t>(su)] = ei;
       indeg[static_cast<size_t>(sv)] += 1;
     }
   }
@@ -6354,7 +6378,9 @@ absl::btree_set<std::pair<int, int>> BuildForcedReplayEdgeSet(
   }
   for (size_t head = 0; head < topo.size(); ++head) {
     const int s = topo[head];
-    for (int nxt : adj[static_cast<size_t>(s)]) {
+    for (int ei = adj_head[static_cast<size_t>(s)]; ei != -1;
+         ei = adj_next[static_cast<size_t>(ei)]) {
+      const int nxt = adj_to[static_cast<size_t>(ei)];
       if (--indeg[static_cast<size_t>(nxt)] == 0) {
         topo.push_back(nxt);
       }
@@ -6369,7 +6395,9 @@ absl::btree_set<std::pair<int, int>> BuildForcedReplayEdgeSet(
     const int s = topo[static_cast<size_t>(ti)];
     uint64_t* rs = &reach[static_cast<size_t>(s) * words];
     rs[static_cast<size_t>(s >> 6)] |= uint64_t{1} << (s & 63);
-    for (int nxt : adj[static_cast<size_t>(s)]) {
+    for (int ei = adj_head[static_cast<size_t>(s)]; ei != -1;
+         ei = adj_next[static_cast<size_t>(ei)]) {
+      const int nxt = adj_to[static_cast<size_t>(ei)];
       const uint64_t* rn = &reach[static_cast<size_t>(nxt) * words];
       for (size_t wi = 0; wi < words; ++wi) {
         rs[wi] |= rn[wi];
@@ -7538,22 +7566,8 @@ std::vector<int> ScheduleClosestSched1Order(absl::Span<const Insn> insns, const 
     identity_rank[static_cast<size_t>(i)] = i;
   }
 
-  absl::btree_set<std::pair<int, int>> constrained_edges = dag_edges;
-  for (const Constraint& c : replay.constraints) {
-    if (c.than < 0 || c.than >= n || c.must_have_greater_luid < 0 ||
-        c.must_have_greater_luid >= n || c.than == c.must_have_greater_luid) {
-      continue;
-    }
-    const std::pair<int, int> edge = {c.than, c.must_have_greater_luid};
-    if (constrained_edges.contains(edge)) {
-      continue;
-    }
-    constrained_edges.insert(edge);
-    if (!SolveSupernodeKahn(n, constrained_edges, hard_next, hard_prev, identity_rank)
-             .has_value()) {
-      constrained_edges.erase(edge);
-    }
-  }
+  const absl::btree_set<std::pair<int, int>> constrained_edges = BuildForcedReplayEdgeSet(
+      n, dag_edges, replay.constraints, hard_next, hard_prev, identity_rank);
   const std::optional<std::vector<int>> best_pre =
       SolveSupernodeKahn(n, constrained_edges, hard_next, hard_prev, identity_rank);
   if (!best_pre.has_value()) {
@@ -8854,20 +8868,8 @@ std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
   std::vector<int> identity_rank(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) identity_rank[static_cast<size_t>(i)] = i;
 
-  absl::btree_set<std::pair<int, int>> constrained_edges = dag_edges;
-  for (const Constraint& c : replay.constraints) {
-    if (c.than < 0 || c.than >= n || c.must_have_greater_luid < 0 ||
-        c.must_have_greater_luid >= n || c.than == c.must_have_greater_luid) {
-      continue;
-    }
-    const std::pair<int, int> edge = {c.than, c.must_have_greater_luid};
-    if (constrained_edges.contains(edge)) continue;
-    constrained_edges.insert(edge);
-    if (!SolveSupernodeKahn(n, constrained_edges, hard_next, hard_prev, identity_rank)
-             .has_value()) {
-      constrained_edges.erase(edge);
-    }
-  }
+  const absl::btree_set<std::pair<int, int>> constrained_edges = BuildForcedReplayEdgeSet(
+      n, dag_edges, replay.constraints, hard_next, hard_prev, identity_rank);
 
   absl::btree_set<std::pair<int, int>> joint_must_edges = dag_edges;
   if (!must_precede.empty()) {
@@ -8876,17 +8878,13 @@ std::vector<std::vector<int>> CollectSched1GuidanceOrdersImpl(
       joint_must_edges.insert({u, v});
     }
     if (!SolveSupernodeKahn(n, joint_must_edges, hard_next, hard_prev, identity_rank).has_value()) {
-      joint_must_edges = dag_edges;
+      std::vector<Constraint> must_constraints;
+      must_constraints.reserve(must_precede.size());
       for (const auto& [u, v] : must_precede) {
-        if (u < 0 || u >= n || v < 0 || v >= n || u == v || joint_must_edges.contains({u, v})) {
-          continue;
-        }
-        joint_must_edges.insert({u, v});
-        if (!SolveSupernodeKahn(n, joint_must_edges, hard_next, hard_prev, identity_rank)
-                 .has_value()) {
-          joint_must_edges.erase({u, v});
-        }
+        must_constraints.push_back(Constraint{.must_have_greater_luid = v, .than = u});
       }
+      joint_must_edges = BuildForcedReplayEdgeSet(n, dag_edges, must_constraints, hard_next,
+                                                  hard_prev, identity_rank);
     }
   }
 
