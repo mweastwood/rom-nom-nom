@@ -3210,6 +3210,191 @@ std::vector<std::vector<size_t>> BuildGlobalAllocGuidancePermutations(
   return out;
 }
 
+// Detects when Stage 4's `kLreg` output `y` contains trailing round-trip
+// `(set p $a_i) ... (set $a_i p)` entry call-arg copies before `B0`'s first
+// call (synthesized from speculative Stage-0 `save_hoisted_before_ra`
+// `call_fusage`) AND stripping Stage 4's synthetic `reg_n_refs`/`reg_live_length`
+// edits triggers a `global_alloc` mismatch involving a call-crossing pseudo in
+// the same register bank (or one of those round-trip pseudos). Returns the
+// trailing O32 argument hard registers to blame in Stage 0 via
+// `ConflictWitness::blamed_hard_regs` (1-step CBJ straight to
+// `s0_spec_call_args_b0` without touching Stage 1..4 choices on block 0).
+absl::btree_set<int> CollectSpeculativeB0RoundTripCallArgConflictRegs(
+    const RtlControlFlowGraph& y, const absl::btree_set<int>& auth_mismatched_pseudos,
+    const CompilationProfile& profile) {
+  if (y.rpo_blocks.empty()) return {};
+  const RtlBasicBlock& b0 = y.rpo_blocks[0];
+  const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);
+  auto is_callee_saved = [](int r) {
+    return (r >= 16 && r <= 23) || r == 30 || (r >= 52 && r <= 63);
+  };
+  auto has_call_node = [](const RtlExpr& e) {
+    bool found = false;
+    e.Visit([&](const RtlExpr& n) { found |= (n.op == RtlOp::kCall); });
+    return found;
+  };
+  auto is_ctrl = [](const RtlExpr& e) {
+    return (e.IsSet() && e.SetDest().op == RtlOp::kPc) || e.op == RtlOp::kReturn;
+  };
+  std::optional<size_t> first_call_i;
+  int64_t first_call_arg_bytes = 0;
+  std::vector<RtlPatternAndNotes> pre_pns;
+  for (size_t i = 0; i < b0.instructions.size(); ++i) {
+    auto pn = ParsePatternAndNotes(b0.instructions[i]);
+    if (!pn.ok()) return {};
+    if (is_ctrl(pn->pattern)) break;
+    if (has_call_node(pn->pattern)) {
+      first_call_i = i;
+      pn->pattern.Visit([&](const RtlExpr& n) {
+        if (n.op == RtlOp::kCall && n.children.size() >= 2 &&
+            n.children[1].op == RtlOp::kConstInt) {
+          first_call_arg_bytes = std::max(first_call_arg_bytes, n.children[1].int_val);
+        }
+      });
+      break;
+    }
+    pre_pns.push_back(std::move(*pn));
+  }
+  if (!first_call_i.has_value() || first_call_arg_bytes > 16 ||
+      *first_call_i >= b0.rtl_insns.size() ||
+      !b0.rtl_insns[*first_call_i].has_explicit_call_fusage) {
+    return {};
+  }
+  absl::btree_set<int> fusage_gprs;
+  for (const RtlExpr& fu : b0.rtl_insns[*first_call_i].call_fusage) {
+    if (fu.op == RtlOp::kUse && !fu.children.empty() && fu.children[0].IsHardReg()) {
+      const int r = fu.children[0].RegNo();
+      const int span = std::max(1, mm.HardRegNRegs(r, fu.children[0].mode));
+      for (int off = 0; off < span; ++off) {
+        if (r + off >= 4 && r + off <= 7) fusage_gprs.insert(r + off);
+      }
+    }
+  }
+  if (fusage_gprs.empty()) return {};
+
+  // Find `(set (reg:M p) (reg:M arg_r))` inits and matching `(set (reg:M arg_r) (reg:M p))`
+  // round-trip restores before `first_call_i`.
+  absl::btree_map<int, std::pair<size_t, int>> init_by_pseudo;  // p -> (idx, arg_r)
+  absl::btree_map<int, std::pair<size_t, int>> restore_by_arg;  // arg_r -> (idx, p)
+  absl::btree_set<int> non_roundtrip_arg_writes;
+  bool arg6_written_as_8byte = false;
+  for (size_t i = 0; i < pre_pns.size(); ++i) {
+    const RtlExpr& pat = pre_pns[i].pattern;
+    if (pat.IsSet() && pat.SetDest().IsPseudoReg() && pat.SetSrc().IsHardReg() &&
+        pat.SetDest().mode == pat.SetSrc().mode) {
+      const int ar = pat.SetSrc().RegNo();
+      const int span = std::max(1, mm.HardRegNRegs(ar, pat.SetSrc().mode));
+      if (ar >= 4 && ar + span - 1 <= 7) {
+        init_by_pseudo[pat.SetDest().RegNo()] = {i, ar};
+      }
+      continue;
+    }
+    if (pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetSrc().IsPseudoReg() &&
+        pat.SetDest().mode == pat.SetSrc().mode) {
+      const int ar = pat.SetDest().RegNo();
+      const int p = pat.SetSrc().RegNo();
+      const auto iit = init_by_pseudo.find(p);
+      const auto rit = y.sideband.reg_renumber.find(p);
+      if (iit != init_by_pseudo.end() && iit->second.second == ar &&
+          (rit == y.sideband.reg_renumber.end() || rit->second < 0 ||
+           is_callee_saved(rit->second))) {
+        restore_by_arg[ar] = {i, p};
+        continue;
+      }
+    }
+    if (pat.IsSet() && pat.SetDest().IsHardReg()) {
+      const int dr = pat.SetDest().RegNo();
+      const int span = std::max(1, mm.HardRegNRegs(dr, pat.SetDest().mode));
+      for (int off = 0; off < span; ++off) {
+        if (dr + off >= 4 && dr + off <= 7) non_roundtrip_arg_writes.insert(dr + off);
+      }
+      if (!mm.Target64Bit() && (dr == 6 || dr == 7)) {
+        arg6_written_as_8byte = dr == 6 && (pat.SetDest().mode == RtlMachineMode::kDf ||
+                                            pat.SetDest().mode == RtlMachineMode::kDi);
+      }
+    }
+  }
+  absl::btree_set<int> trailing_arg_regs;
+  absl::btree_set<int> roundtrip_pseudos;
+  for (const auto& [ar, idx_p] : restore_by_arg) {
+    const int p = idx_p.second;
+    const RtlExpr& rpat = pre_pns[idx_p.first].pattern;
+    const int aspan = std::max(1, mm.HardRegNRegs(ar, rpat.SetDest().mode));
+    bool all_in_fu = true;
+    for (int off = 0; off < aspan; ++off) {
+      if (!fusage_gprs.contains(ar + off) || non_roundtrip_arg_writes.contains(ar + off)) {
+        all_in_fu = false;
+      }
+    }
+    if (!all_in_fu) continue;
+    bool higher_written = false;
+    for (int r = ar + aspan; r <= 7; ++r) {
+      if (ar == 5 && aspan == 1 && arg6_written_as_8byte) break;
+      if (non_roundtrip_arg_writes.contains(r)) higher_written = true;
+    }
+    if (higher_written) continue;
+    for (int off = 0; off < aspan; ++off) trailing_arg_regs.insert(ar + off);
+    roundtrip_pseudos.insert(p);
+  }
+  if (trailing_arg_regs.empty()) return {};
+  bool relevant_mismatch = false;
+  for (int p : auth_mismatched_pseudos) {
+    if (roundtrip_pseudos.contains(p)) {
+      relevant_mismatch = true;
+      break;
+    }
+  }
+  if (!relevant_mismatch && !y.sideband.reg_renumber.empty()) {
+    // Also check single-block `local_alloc` replay on `B0`: fake pre-call
+    // `(set $a_r p)` copies inflate `qty_n_refs[p]` for `B0`-local call-crossing
+    // pseudos, forcing `ReconcileSingleBlockLocalPriorities` into synthetic
+    // `reg_n_refs` edits that `flow.c` wipes on `.cse2` replay.
+    RtlControlFlowGraph liveness_cfg = y;
+    liveness_cfg.sideband.reg_renumber.clear();
+    ReconstructRtlLiveness(
+        &liveness_cfg, profile,
+        {.reload_completed = false,
+         .update_reg_notes = true,
+         .preserve_phantom_pseudos = true,
+         .apply_post_sched_and_equiv_live_length = true,
+         .include_call_reg_notes = true,
+         .infer_natural_loop_depth_if_no_notes = !y.sideband.basic_block_live_at_start.empty()});
+    RtlControlFlowGraph probe = y;
+    bool any_b0_local_ref_diff = false;
+    for (const auto& [p, auth_refs] : liveness_cfg.sideband.reg_n_refs) {
+      if (p < kFirstPseudoRegister || auth_refs <= 0) continue;
+      const auto cur_it = probe.sideband.reg_n_refs.find(p);
+      if (cur_it != probe.sideband.reg_n_refs.end() && cur_it->second != auth_refs) {
+        probe.sideband.reg_n_refs[p] = auth_refs;
+        any_b0_local_ref_diff = true;
+      }
+    }
+    if (any_b0_local_ref_diff) {
+      const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(profile));
+      const MipsCfgRegAllocSummary summary = AnalyzeCfgForMipsRegAlloc(y, liveness_cfg, mips_cfg);
+      if (std::optional<LocalBlockAllocModel> model = BuildSingleBlockLocalAllocModel(
+              /*b=*/0, &probe, liveness_cfg, mips_cfg, summary.live_at_any_block_start,
+              summary.pseudo_summaries, summary.pseudo_modes, summary.float_pseudo_reg_classes,
+              /*bump_caller_saves_refs=*/false, /*include_scratch_only_blocks=*/true);
+          model.has_value()) {
+        absl::btree_map<int, int> sim_hr;
+        if (CountLocalAllocBlockMismatches(probe.rpo_blocks[0], *model, &sim_hr, nullptr) > 0) {
+          for (int p : roundtrip_pseudos) {
+            const auto tit = model->target_hr_by_pseudo.find(p);
+            const auto sit = sim_hr.find(p);
+            if (tit != model->target_hr_by_pseudo.end() &&
+                (sit == sim_hr.end() || sit->second != tit->second)) {
+              relevant_mismatch = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  return relevant_mismatch ? trailing_arg_regs : absl::btree_set<int>{};
+}
+
 constexpr uint64_t kStage4ConstDoubleInitHoistChoicePrefix = uint64_t{0x53340100u} << 32;
 constexpr uint64_t kStage4AuthenticLocalRefsChoicePrefix = uint64_t{0x53340200u} << 32;
 
@@ -3652,6 +3837,17 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     }
     step.conflict.reason = absl::StrCat("Pass04 (kGreg) global_alloc replay mismatch (",
                                         global_report.primary_mismatches, " mismatched pseudos)");
+  } else if (const absl::btree_set<int> spec_b0_arg_regs =
+                 emit_stage4_authentic_local_refs
+                     ? CollectSpeculativeB0RoundTripCallArgConflictRegs(
+                           y, global_report.authentic_global_mismatched_pseudos, profile)
+                     : absl::btree_set<int>{};
+             !spec_b0_arg_regs.empty()) {
+    step.ok = false;
+    step.conflict.failing_stage = PipelineStage::kStage4GregReload;
+    step.conflict.blamed_hard_regs = spec_b0_arg_regs;
+    step.conflict.reason =
+        "Pass04 (kGreg) authentic global_alloc mismatch with speculative B0 call-arg copy";
   } else {
     y.pass = RtlPassKind::kLreg;
     if (emit_stage4_choices) {
@@ -4205,6 +4401,13 @@ void ApplyStage4AuthenticLocalRefsChoices(RtlControlFlowGraph* lreg_cfg,
                                           std::vector<ChoicePoint>* out_choices) {
   ::rom_nom_nom::lifter::ApplyStage4AuthenticLocalRefsChoicesImpl(lreg_cfg, profile, assignments,
                                                                   guidance, out_choices);
+}
+
+absl::btree_set<int> CollectSpeculativeB0RoundTripCallArgConflictRegs(
+    const RtlControlFlowGraph& lreg_cfg, const absl::btree_set<int>& auth_mismatched_pseudos,
+    const CompilationProfile& profile) {
+  return ::rom_nom_nom::lifter::CollectSpeculativeB0RoundTripCallArgConflictRegs(
+      lreg_cfg, auth_mismatched_pseudos, profile);
 }
 
 bool VerifySched1ReplaySidebandMatch(const RtlControlFlowGraph& in,

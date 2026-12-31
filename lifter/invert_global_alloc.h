@@ -29,6 +29,11 @@ struct GlobalAllocReplayReport {
   bool from_post_reload_replay = false;
   absl::btree_set<size_t> mismatched_blocks;
   std::vector<GlobalAllocMismatchSite> mismatch_sites;
+  // Pseudos whose `global_alloc` hard-register assignment would fail if all
+  // synthetic `reg_n_refs`/`reg_live_length`/`reg_n_calls_crossed` edits were
+  // stripped back to authentic liveness counts (`flow.c`). Populated only when
+  // `primary_mismatches == 0` and synthetic edits were applied.
+  absl::btree_set<int> authentic_global_mismatched_pseudos;
 };
 
 // Reverses `global.c:global_alloc` (`SubfunctionId::kGlobalAlloc`, or

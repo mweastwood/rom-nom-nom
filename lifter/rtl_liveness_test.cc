@@ -2100,6 +2100,94 @@ TEST(RtlLivenessTest, ComputeNaturalLoopBlockIntervalsPositiveAndNegative) {
     cfg.rpo_blocks[2].successors = {2};
     EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(cfg).empty());
   }
+
+  // Positive 3 (2-entry rotated bottom-tested loop): preheader `B0` enters
+  // both top of body `B1` and bottom conditional test `B3`, `B1 -> B2 -> B3`,
+  // `B3 -> {B1, B4}`, with no external jump into interior `B2` -> emits `(1, 3)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(5);
+    for (size_t i = 0; i < 5; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {1, 3};
+    cfg.rpo_blocks[1].successors = {2};
+    cfg.rpo_blocks[2].successors = {3};
+    cfg.rpo_blocks[3].successors = {1, 4};
+    const std::vector<std::pair<size_t, size_t>> expected = {{1, 3}};
+    EXPECT_EQ(ComputeNaturalLoopBlockIntervals(cfg), expected);
+  }
+
+  // Negative 3 (2-entry cycle with external jump into interior `B2` or
+  // unconditional latch `B3 -> {B1}`): rejected.
+  {
+    RtlControlFlowGraph ext_mid;
+    ext_mid.rpo_blocks.resize(5);
+    for (size_t i = 0; i < 5; ++i) ext_mid.rpo_blocks[i].id = static_cast<int>(i);
+    ext_mid.rpo_blocks[0].successors = {1, 2, 3};
+    ext_mid.rpo_blocks[1].successors = {2};
+    ext_mid.rpo_blocks[2].successors = {3};
+    ext_mid.rpo_blocks[3].successors = {1, 4};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(ext_mid).empty());
+
+    RtlControlFlowGraph uncond_latch;
+    uncond_latch.rpo_blocks.resize(4);
+    for (size_t i = 0; i < 4; ++i) uncond_latch.rpo_blocks[i].id = static_cast<int>(i);
+    uncond_latch.rpo_blocks[0].successors = {1, 3};
+    uncond_latch.rpo_blocks[1].successors = {2};
+    uncond_latch.rpo_blocks[2].successors = {3};
+    uncond_latch.rpo_blocks[3].successors = {1};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(uncond_latch).empty());
+  }
+
+  // Positive 4 (bottom-tested dominator loop with interior early exit):
+  // `B0 -> B3`, `B3 -> {B1, B4}`, `B1 -> {B2, B3}`, `B2 -> B4` (early exit `B2`
+  // entered only from within `[1, 3]`) -> emits `(1, 3)`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.rpo_blocks.resize(5);
+    for (size_t i = 0; i < 5; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cfg.rpo_blocks[0].successors = {3};
+    cfg.rpo_blocks[1].successors = {2, 3};
+    cfg.rpo_blocks[2].successors = {4};
+    cfg.rpo_blocks[3].successors = {1, 4};
+    const std::vector<std::pair<size_t, size_t>> expected = {{1, 3}};
+    EXPECT_EQ(ComputeNaturalLoopBlockIntervals(cfg), expected);
+  }
+
+  // Positive 5 vs Negative 4 (`stmt.c` structured `while (1)` vs backward
+  // `goto` loops): a contiguous unconditional-latch loop `(1, 2)` is retained,
+  // whereas a non-contiguous unconditional-latch loop past exit block `B3` or
+  // an outer loop whose sole back-edge sits strictly inside an inner loop
+  // (`B2 -> B1` inside inner `[2, 3]`) is rejected while inner `[2, 3]` stays.
+  {
+    RtlControlFlowGraph while1_cfg;
+    while1_cfg.rpo_blocks.resize(4);
+    for (size_t i = 0; i < 4; ++i) while1_cfg.rpo_blocks[i].id = static_cast<int>(i);
+    while1_cfg.rpo_blocks[0].successors = {1};
+    while1_cfg.rpo_blocks[1].successors = {2, 3};
+    while1_cfg.rpo_blocks[2].successors = {1};
+    EXPECT_EQ(ComputeNaturalLoopBlockIntervals(while1_cfg),
+              (std::vector<std::pair<size_t, size_t>>{{1, 2}}));
+
+    RtlControlFlowGraph cold_goto_cfg;
+    cold_goto_cfg.rpo_blocks.resize(6);
+    for (size_t i = 0; i < 6; ++i) cold_goto_cfg.rpo_blocks[i].id = static_cast<int>(i);
+    cold_goto_cfg.rpo_blocks[0].successors = {1};
+    cold_goto_cfg.rpo_blocks[1].successors = {2, 3};
+    cold_goto_cfg.rpo_blocks[2].successors = {4, 3};
+    cold_goto_cfg.rpo_blocks[3].successors = {5};
+    cold_goto_cfg.rpo_blocks[4].successors = {1};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(cold_goto_cfg).empty());
+
+    RtlControlFlowGraph inner_goto_cfg;
+    inner_goto_cfg.rpo_blocks.resize(5);
+    for (size_t i = 0; i < 5; ++i) inner_goto_cfg.rpo_blocks[i].id = static_cast<int>(i);
+    inner_goto_cfg.rpo_blocks[0].successors = {1};
+    inner_goto_cfg.rpo_blocks[1].successors = {2, 4};
+    inner_goto_cfg.rpo_blocks[2].successors = {1, 3};
+    inner_goto_cfg.rpo_blocks[3].successors = {2, 4};
+    EXPECT_EQ(ComputeNaturalLoopBlockIntervals(inner_goto_cfg),
+              (std::vector<std::pair<size_t, size_t>>{{2, 3}}));
+  }
 }
 
 TEST(RtlLivenessTest, PostReloadTerminalReturnUseRegDeadPositiveAndNegative) {

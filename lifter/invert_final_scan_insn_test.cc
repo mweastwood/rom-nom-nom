@@ -1535,12 +1535,38 @@ TEST_F(InvertFinalScanInsnTest, RestoreNoConflictExtendClobbersZeroExtendHoistAn
         << cfg.FormatSummary();
   }
   {
+    // Positive (`local-alloc.c:1317-1352`): prior in-block `SImode` def of `t0`
+    // feeding an overlapping block-local `zero_extendsidi2` wraps both subregs
+    // with `REG_NO_CONFLICT (reg:SI 8 t0)`.
+    RtlControlFlowGraph pos_overlap;
+    pos_overlap.pass = RtlPassKind::kJump2;
+    RtlBasicBlock pos_blk;
+    pos_blk.id = 0;
+    pos_blk.instructions = {
+        "(set (reg:SI 8 t0) (reg:SI 5 a1))",
+        "(set (reg:SI 9 t1) (reg:SI 8 t0))",
+        "(set (reg:SI 8 t0) (const_int 0))",
+        "(parallel[ (set (reg:DI 2 v0) (plus:DI (reg:DI 6 a2) (reg:DI 8 t0))) (clobber (reg:SI 4 "
+        "a0)) ] )",
+    };
+    pos_blk.SyncRtlInsnsFromInstructions();
+    pos_overlap.rpo_blocks.push_back(std::move(pos_blk));
+    RestoreNoConflictExtendClobbers(&pos_overlap, /*gp64=*/false, /*fp64=*/false,
+                                    /*runs_sched2=*/true);
+    ASSERT_GE(pos_overlap.rpo_blocks[0].instructions.size(), 5u);
+    EXPECT_TRUE(absl::StrContains(pos_overlap.rpo_blocks[0].instructions[2], "subreg:SI"))
+        << pos_overlap.FormatSummary();
+    EXPECT_TRUE(
+        absl::StrContains(pos_overlap.rpo_blocks[0].instructions[2], "REG_NO_CONFLICT (reg:SI 8"))
+        << pos_overlap.FormatSummary();
+
+    // Negative: live-in `t0` (no prior in-block def) has no `REG_NO_CONFLICT`,
+    // so overlapping `dh == src_reg` leaves both words unwrapped.
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kJump2;
     RtlBasicBlock blk;
     blk.id = 0;
     blk.instructions = {
-        "(set (reg:SI 8 t0) (reg:SI 5 a1))",
         "(set (reg:SI 9 t1) (reg:SI 8 t0))",
         "(set (reg:SI 8 t0) (const_int 0))",
         "(parallel[ (set (reg:DI 2 v0) (plus:DI (reg:DI 6 a2) (reg:DI 8 t0))) (clobber (reg:SI 4 "
@@ -1549,10 +1575,10 @@ TEST_F(InvertFinalScanInsnTest, RestoreNoConflictExtendClobbersZeroExtendHoistAn
     blk.SyncRtlInsnsFromInstructions();
     cfg.rpo_blocks.push_back(std::move(blk));
     RestoreNoConflictExtendClobbers(&cfg, /*gp64=*/false, /*fp64=*/false, /*runs_sched2=*/true);
-    ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 5u);
-    EXPECT_FALSE(absl::StrContains(cfg.rpo_blocks[0].instructions[2], "subreg:SI"))
+    ASSERT_GE(cfg.rpo_blocks[0].instructions.size(), 4u);
+    EXPECT_FALSE(absl::StrContains(cfg.rpo_blocks[0].instructions[1], "subreg:SI"))
         << cfg.FormatSummary();
-    EXPECT_FALSE(absl::StrContains(cfg.rpo_blocks[0].instructions[3], "subreg:SI"))
+    EXPECT_FALSE(absl::StrContains(cfg.rpo_blocks[0].instructions[2], "subreg:SI"))
         << cfg.FormatSummary();
   }
 

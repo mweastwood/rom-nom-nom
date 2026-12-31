@@ -2036,86 +2036,103 @@ void CommitFlowBlockFinalNotesAndLiveAtStart(
   }
 }
 
-struct NaturalLoopBody {
-  size_t header = 0;
-  std::vector<uint8_t> in_loop;
+struct LoopCfgGraph {
+  size_t n_blocks = 0;
+  std::vector<std::vector<size_t>> succs;
+  std::vector<std::vector<size_t>> preds;
+  std::vector<uint8_t> reachable;
+  std::vector<RegBitSet> dom;
 };
 
-std::vector<NaturalLoopBody> ComputeNaturalLoopBodies(const RtlControlFlowGraph& cfg) {
-  const size_t n_blocks = cfg.rpo_blocks.size();
-  std::vector<NaturalLoopBody> loops;
-  if (n_blocks == 0) {
-    return loops;
+LoopCfgGraph BuildLoopCfgGraph(const RtlControlFlowGraph& cfg) {
+  LoopCfgGraph g;
+  g.n_blocks = cfg.rpo_blocks.size();
+  if (g.n_blocks == 0) {
+    return g;
   }
 
-  std::vector<std::vector<size_t>> succs(n_blocks);
-  std::vector<std::vector<size_t>> preds(n_blocks);
-  for (size_t b = 0; b < n_blocks; ++b) {
+  g.succs.resize(g.n_blocks);
+  g.preds.resize(g.n_blocks);
+  for (size_t b = 0; b < g.n_blocks; ++b) {
     absl::btree_set<size_t> unique_succs;
     for (size_t s : cfg.rpo_blocks[b].successors) {
-      if (s < n_blocks) unique_succs.insert(s);
+      if (s < g.n_blocks) unique_succs.insert(s);
     }
     for (size_t s : cfg.rpo_blocks[b].addr_vec_targets) {
-      if (s < n_blocks) unique_succs.insert(s);
+      if (s < g.n_blocks) unique_succs.insert(s);
     }
-    succs[b].assign(unique_succs.begin(), unique_succs.end());
-    for (size_t s : succs[b]) {
-      preds[s].push_back(b);
+    g.succs[b].assign(unique_succs.begin(), unique_succs.end());
+    for (size_t s : g.succs[b]) {
+      g.preds[s].push_back(b);
     }
   }
 
-  std::vector<uint8_t> reachable(n_blocks, 0);
+  g.reachable.assign(g.n_blocks, 0);
   std::vector<size_t> worklist;
-  reachable[0] = 1;
+  g.reachable[0] = 1;
   worklist.push_back(0);
   for (size_t wi = 0; wi < worklist.size(); ++wi) {
-    for (size_t s : succs[worklist[wi]]) {
-      if (reachable[s] == 0) {
-        reachable[s] = 1;
+    for (size_t s : g.succs[worklist[wi]]) {
+      if (g.reachable[s] == 0) {
+        g.reachable[s] = 1;
         worklist.push_back(s);
       }
     }
   }
 
-  RegBitSet all_reachable(static_cast<int>(n_blocks));
-  for (size_t b = 0; b < n_blocks; ++b) {
-    if (reachable[b] != 0) all_reachable.Set(static_cast<int>(b));
+  RegBitSet all_reachable(static_cast<int>(g.n_blocks));
+  for (size_t b = 0; b < g.n_blocks; ++b) {
+    if (g.reachable[b] != 0) all_reachable.Set(static_cast<int>(b));
   }
-  std::vector<RegBitSet> dom(n_blocks, all_reachable);
-  dom[0].Clear();
-  dom[0].Set(0);
+  g.dom.assign(g.n_blocks, all_reachable);
+  g.dom[0].Clear();
+  g.dom[0].Set(0);
   bool changed = true;
   while (changed) {
     changed = false;
-    for (size_t b = 1; b < n_blocks; ++b) {
-      if (reachable[b] == 0) continue;
-      RegBitSet inter(static_cast<int>(n_blocks));
+    for (size_t b = 1; b < g.n_blocks; ++b) {
+      if (g.reachable[b] == 0) continue;
+      RegBitSet inter(static_cast<int>(g.n_blocks));
       bool first = true;
-      for (size_t p : preds[b]) {
-        if (reachable[p] == 0) continue;
+      for (size_t p : g.preds[b]) {
+        if (g.reachable[p] == 0) continue;
         if (first) {
-          inter = dom[p];
+          inter = g.dom[p];
           first = false;
         } else {
           for (size_t w = 0; w < inter.words.size(); ++w) {
-            inter.words[w] &= dom[p].words[w];
+            inter.words[w] &= g.dom[p].words[w];
           }
         }
       }
       if (first) inter.Clear();
       inter.Set(static_cast<int>(b));
-      if (inter.words != dom[b].words) {
-        dom[b] = std::move(inter);
+      if (inter.words != g.dom[b].words) {
+        g.dom[b] = std::move(inter);
         changed = true;
       }
     }
   }
+  return g;
+}
+
+struct NaturalLoopBody {
+  size_t header = 0;
+  std::vector<size_t> latches;
+  std::vector<uint8_t> in_loop;
+};
+
+std::vector<NaturalLoopBody> ComputeNaturalLoopBodies(const LoopCfgGraph& g) {
+  std::vector<NaturalLoopBody> loops;
+  if (g.n_blocks == 0) {
+    return loops;
+  }
 
   absl::btree_map<size_t, std::vector<size_t>> latches_by_header;
-  for (size_t u = 0; u < n_blocks; ++u) {
-    if (reachable[u] == 0) continue;
-    for (size_t h : succs[u]) {
-      if (reachable[h] != 0 && dom[u].Test(static_cast<int>(h))) {
+  for (size_t u = 0; u < g.n_blocks; ++u) {
+    if (g.reachable[u] == 0) continue;
+    for (size_t h : g.succs[u]) {
+      if (g.reachable[h] != 0 && g.dom[u].Test(static_cast<int>(h))) {
         latches_by_header[h].push_back(u);
       }
     }
@@ -2127,7 +2144,8 @@ std::vector<NaturalLoopBody> ComputeNaturalLoopBodies(const RtlControlFlowGraph&
   for (const auto& [h, latches] : latches_by_header) {
     NaturalLoopBody body;
     body.header = h;
-    body.in_loop.assign(n_blocks, 0);
+    body.latches = latches;
+    body.in_loop.assign(g.n_blocks, 0);
     std::vector<size_t> stack;
     body.in_loop[h] = 1;
     for (size_t u : latches) {
@@ -2139,8 +2157,8 @@ std::vector<NaturalLoopBody> ComputeNaturalLoopBodies(const RtlControlFlowGraph&
     while (!stack.empty()) {
       const size_t cur = stack.back();
       stack.pop_back();
-      for (size_t p : preds[cur]) {
-        if (reachable[p] != 0 && body.in_loop[p] == 0) {
+      for (size_t p : g.preds[cur]) {
+        if (g.reachable[p] != 0 && body.in_loop[p] == 0) {
           body.in_loop[p] = 1;
           stack.push_back(p);
         }
@@ -2154,10 +2172,10 @@ std::vector<NaturalLoopBody> ComputeNaturalLoopBodies(const RtlControlFlowGraph&
 }  // namespace
 
 std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg) {
-  const size_t n_blocks = cfg.rpo_blocks.size();
-  std::vector<int> block_depth(n_blocks, 1);
-  for (const NaturalLoopBody& loop : ComputeNaturalLoopBodies(cfg)) {
-    for (size_t b = 0; b < n_blocks; ++b) {
+  const LoopCfgGraph g = BuildLoopCfgGraph(cfg);
+  std::vector<int> block_depth(g.n_blocks, 1);
+  for (const NaturalLoopBody& loop : ComputeNaturalLoopBodies(g)) {
+    for (size_t b = 0; b < g.n_blocks; ++b) {
       if (loop.in_loop[b] != 0) {
         ++block_depth[b];
       }
@@ -2168,8 +2186,29 @@ std::vector<int> ComputeNaturalLoopBlockDepths(const RtlControlFlowGraph& cfg) {
 
 std::vector<std::pair<size_t, size_t>> ComputeNaturalLoopBlockIntervals(
     const RtlControlFlowGraph& cfg) {
+  const LoopCfgGraph g = BuildLoopCfgGraph(cfg);
+  absl::btree_set<std::pair<size_t, size_t>> seen;
   std::vector<std::pair<size_t, size_t>> intervals;
-  for (const NaturalLoopBody& loop : ComputeNaturalLoopBodies(cfg)) {
+  auto add_interval = [&](size_t lo, size_t hi) {
+    if (seen.insert({lo, hi}).second) {
+      intervals.emplace_back(lo, hi);
+    }
+  };
+  auto has_no_external_interior_entry = [&](size_t lo, size_t hi) -> bool {
+    for (size_t b = lo + 1; b < hi; ++b) {
+      if (g.reachable[b] == 0) continue;
+      for (size_t p : g.preds[b]) {
+        if (g.reachable[p] != 0 && (p < lo || p > hi)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const std::vector<NaturalLoopBody> dom_loops = ComputeNaturalLoopBodies(g);
+  std::vector<std::pair<size_t, size_t>> dom_bounds;
+  dom_bounds.reserve(dom_loops.size());
+  for (const NaturalLoopBody& loop : dom_loops) {
     size_t min_b = loop.header;
     size_t max_b = loop.header;
     for (size_t b = 0; b < loop.in_loop.size(); ++b) {
@@ -2178,12 +2217,12 @@ std::vector<std::pair<size_t, size_t>> ComputeNaturalLoopBlockIntervals(
         max_b = std::max(max_b, b);
       }
     }
+    dom_bounds.emplace_back(min_b, max_b);
+  }
+  for (size_t li = 0; li < dom_loops.size(); ++li) {
+    const NaturalLoopBody& loop = dom_loops[li];
+    const auto [min_b, max_b] = dom_bounds[li];
     if (min_b == loop.header) {
-      intervals.emplace_back(loop.header, max_b);
-    } else if (max_b == loop.header) {
-      // Mirrors `stmt.c` / `jump.c` bottom-tested rotated loops: `B_pre -> B_test`
-      // where the dominating test block sits at `max_b` and the contiguous body
-      // `[min_b, max_b]` is bracketed by `NOTE_INSN_LOOP_BEG` / `NOTE_INSN_LOOP_END`.
       bool contiguous = true;
       for (size_t b = min_b; b <= max_b; ++b) {
         if (loop.in_loop[b] == 0) {
@@ -2191,8 +2230,80 @@ std::vector<std::pair<size_t, size_t>> ComputeNaturalLoopBlockIntervals(
           break;
         }
       }
-      if (contiguous) {
-        intervals.emplace_back(min_b, max_b);
+      const bool all_latches_unconditional =
+          !loop.latches.empty() && std::all_of(loop.latches.begin(), loop.latches.end(),
+                                               [&](size_t u) { return g.succs[u].size() == 1; });
+      // Mirrors `stmt.c` structured loops vs backward `goto` loops placed after
+      // a normal exit block: a structured loop with exclusively unconditional
+      // back-edges (`while (1)`) places its exit after `NOTE_INSN_LOOP_END`,
+      // whereas a cold backward `goto` after an exit block leaves an interior
+      // non-loop block before the latch.
+      if (!contiguous && all_latches_unconditional) {
+        continue;
+      }
+      // Mirrors C structured loop nesting (`stmt.c`): a structured outer loop
+      // cannot close solely via back-edges originating strictly inside an inner
+      // loop (`u < inner_max_b`) with no latch after the inner loop (which only
+      // arises from a backward `goto` jumping out of the inner loop, including
+      // after `reorg.c` folds the cold `goto` block into an annulled branch).
+      bool only_latched_inside_inner_loop = false;
+      for (size_t lj = 0; lj < dom_loops.size(); ++lj) {
+        if (lj == li || dom_loops[lj].header <= loop.header || dom_bounds[lj].first < loop.header) {
+          continue;
+        }
+        const size_t inner_max = dom_bounds[lj].second;
+        if (!loop.latches.empty() &&
+            std::all_of(loop.latches.begin(), loop.latches.end(),
+                        [&](size_t u) { return dom_loops[lj].in_loop[u] != 0 && u < inner_max; })) {
+          only_latched_inside_inner_loop = true;
+          break;
+        }
+      }
+      if (only_latched_inside_inner_loop) {
+        continue;
+      }
+      add_interval(loop.header, max_b);
+    } else if (max_b == loop.header) {
+      // Mirrors `stmt.c` / `jump.c` bottom-tested rotated loops: `B_pre -> B_test`
+      // where the dominating test block sits at `max_b` and `[min_b, max_b]`
+      // (including any interior early-exit blocks entered only from within the
+      // loop) is bracketed by `NOTE_INSN_LOOP_BEG` / `NOTE_INSN_LOOP_END`.
+      if (has_no_external_interior_entry(min_b, max_b)) {
+        add_interval(min_b, max_b);
+      }
+    }
+  }
+  // Mirrors `stmt.c` / `jump.c` 2-entry rotated bottom-tested loops where the
+  // preheader can enter either the top of the loop body (`h`) or the bottom
+  // conditional test (`u`), so neither `h` nor `u` dominates the other, yet
+  // `u` conditionally branches back to `h` / exits `[h, u]`, `u` is reachable
+  // from `h` within `[h, u]`, and no external edge enters `(h, u)`.
+  for (size_t u = 0; u < g.n_blocks; ++u) {
+    if (g.reachable[u] == 0 || g.succs[u].size() != 2) {
+      continue;
+    }
+    for (size_t si = 0; si < 2; ++si) {
+      const size_t h = g.succs[u][si];
+      const size_t exit_s = g.succs[u][1 - si];
+      if (h >= u || g.reachable[h] == 0 || g.dom[u].Test(static_cast<int>(h)) ||
+          g.dom[h].Test(static_cast<int>(u)) || (exit_s >= h && exit_s <= u) ||
+          !has_no_external_interior_entry(h, u)) {
+        continue;
+      }
+      std::vector<uint8_t> vis(u - h + 1, 0);
+      std::vector<size_t> q;
+      vis[0] = 1;
+      q.push_back(h);
+      for (size_t qi = 0; qi < q.size() && vis[u - h] == 0; ++qi) {
+        for (size_t s : g.succs[q[qi]]) {
+          if (s >= h && s <= u && vis[s - h] == 0) {
+            vis[s - h] = 1;
+            q.push_back(s);
+          }
+        }
+      }
+      if (vis[u - h] != 0) {
+        add_interval(h, u);
       }
     }
   }

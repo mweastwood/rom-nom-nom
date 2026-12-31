@@ -182,7 +182,13 @@ struct CombineAnalysisContext {
 int ComputeUnaccessedTopFrameBytes(const RtlControlFlowGraph& cfg,
                                    const std::vector<std::vector<ParsedBlockInsn>>& parsed_blocks) {
   const int frame_bytes = cfg.sideband.frame_size_bytes;
-  if (!cfg.sideband.spill_slots.empty() || frame_bytes < 4 || (frame_bytes % 4) != 0) {
+  const bool has_struct_prologue_arg =
+      std::any_of(cfg.sideband.prologue_args.begin(), cfg.sideband.prologue_args.end(),
+                  [](const MipsPrologueArgSpec& arg) {
+                    return arg.kind == MipsPrologueArgKind::kStructOrUnion;
+                  });
+  if (!cfg.sideband.spill_slots.empty() || cfg.sideband.returns_aggregate_in_memory ||
+      has_struct_prologue_arg || frame_bytes < 4 || (frame_bytes % 4) != 0) {
     return 0;
   }
   int64_t max_accessed_end = 0;
@@ -1353,9 +1359,6 @@ void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockI
     return;
   }
   std::sort(zero_cands.begin(), zero_cands.end(), [](const ZeroInitCand& a, const ZeroInitCand& b) {
-    if ((a.deficit > 0) != (b.deficit > 0)) {
-      return a.deficit > b.deficit;
-    }
     if (a.deficit != b.deficit) {
       return a.deficit > b.deficit;
     }

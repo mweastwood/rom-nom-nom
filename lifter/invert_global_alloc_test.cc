@@ -7712,6 +7712,73 @@ TEST_F(InvertGlobalAllocTest, PreferredOrderRegnoInversionReducesSyntheticRefInf
   }
 }
 
+TEST_F(InvertGlobalAllocTest, AuthenticGlobalMismatchedPseudosPositiveAndNegative) {
+  // Mirrors `flow.c:1679-1770` + `global.c:586-608`: when `InvertGlobalAlloc`
+  // satisfies `greg` only by synthetically inflating `reg_n_refs` on a longer-
+  // lived allocno (`r73 -> $s0 = 16` beating shorter `r72 -> $s1 = 17`),
+  // `authentic_global_mismatched_pseudos` records the mismatched pseudos under
+  // authentic pre-reconcile liveness (positive), while an already-authentic
+  // assignment leaves `authentic_global_mismatched_pseudos` empty (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto build_cfg = [](int r72_hr, int r73_hr) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.max_regno = 74;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+    cfg.sideband.reg_renumber[72] = r72_hr;
+    cfg.sideband.reg_renumber[73] = r73_hr;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {29, 31, 72, 73};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 73) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+        "(set (reg:SI 2 v0) (const_int 1))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 2)))",
+        "(set (reg:SI 72) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+        "(set (reg:SI 4 a0) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  // Positive: longer-lived `r73` assigned `$s0` (16) requires synthetic ref
+  // inflation, so `authentic_global_mismatched_pseudos` is non-empty.
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*r72_hr=*/17, /*r73_hr=*/16), o2_prof, &rep,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+    EXPECT_TRUE(rep.authentic_global_mismatched_pseudos.contains(73));
+  }
+  // Negative: shorter-lived `r72` naturally wins `$s0` (16) authentically -> empty.
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*r72_hr=*/16, /*r73_hr=*/17), o2_prof, &rep,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+    EXPECT_TRUE(rep.authentic_global_mismatched_pseudos.empty());
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllCases, InvertGlobalAllocCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

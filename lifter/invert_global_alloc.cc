@@ -11103,6 +11103,33 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
     }
     ComputeGlobalAllocRunDiagnostics(clean_pre_reconcile_cfg, *dst_out, fin_m, fin_order, diag_out);
     PopulateGlobalAllocReplayReport(fin_m, fin_sim, pseudo_summaries, report_out);
+    if (report_out != nullptr && fin_m.max_allocno > 0 && fin_sim.primary_mismatches == 0 &&
+        (clean_pre_reconcile_cfg.sideband.reg_n_refs != dst_out->sideband.reg_n_refs ||
+         clean_pre_reconcile_cfg.sideband.reg_live_length != dst_out->sideband.reg_live_length ||
+         clean_pre_reconcile_cfg.sideband.reg_n_calls_crossed !=
+             dst_out->sideband.reg_n_calls_crossed)) {
+      auto saved_refs = std::move(dst_out->sideband.reg_n_refs);
+      auto saved_len = std::move(dst_out->sideband.reg_live_length);
+      auto saved_cc = std::move(dst_out->sideband.reg_n_calls_crossed);
+      dst_out->sideband.reg_n_refs = clean_pre_reconcile_cfg.sideband.reg_n_refs;
+      dst_out->sideband.reg_live_length = clean_pre_reconcile_cfg.sideband.reg_live_length;
+      dst_out->sideband.reg_n_calls_crossed = clean_pre_reconcile_cfg.sideband.reg_n_calls_crossed;
+      const GlobalAllocModel auth_m = BuildGlobalAllocModel(
+          *dst_out, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries, pseudo_modes,
+          float_pseudo_reg_classes, scratch_hard_regs, &parsed_cfg);
+      dst_out->sideband.reg_n_refs = std::move(saved_refs);
+      dst_out->sideband.reg_live_length = std::move(saved_len);
+      dst_out->sideband.reg_n_calls_crossed = std::move(saved_cc);
+      const SimResult auth_sim = auth_m.max_allocno > 0
+                                     ? SimulateGlobalAlloc(auth_m, SortAllocnoOrder(auth_m))
+                                     : SimResult{};
+      for (int a = 0; a < auth_m.max_allocno; ++a) {
+        if (auth_m.target_hr[a] >= 0 && a < static_cast<int>(auth_sim.allocno_hr.size()) &&
+            auth_sim.allocno_hr[a] != auth_m.target_hr[a]) {
+          report_out->authentic_global_mismatched_pseudos.insert(auth_m.allocno_reg[a]);
+        }
+      }
+    }
   }
 }
 

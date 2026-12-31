@@ -2135,5 +2135,83 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
   }
 }
 
+TEST(Stages0To6PipelineUnitTest,
+     CollectSpeculativeB0RoundTripCallArgConflictRegsPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto make_lreg_cfg = [](bool with_roundtrip_a1, bool with_higher_a2_write) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 74;
+    cfg.sideband.reg_renumber[72] = -1;
+    cfg.sideband.reg_renumber[73] = -1;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg:SI 73) (reg:SI 5 a1))");
+    b0.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 72) (const_int 1)))");
+    if (with_roundtrip_a1) {
+      b0.AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 73))");
+    }
+    if (with_higher_a2_write) {
+      b0.AddPatternOnly("(set (reg:SI 6 a2) (const_int 9))");
+    }
+    const size_t call_i = b0.instructions.size();
+    b0.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    b0.rtl_insns[call_i].has_explicit_call_fusage = true;
+    b0.rtl_insns[call_i].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 5)),
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4)),
+    };
+    return cfg;
+  };
+
+  // Positive: trailing round-trip `(set r73 a1) ... (set a1 r73)` with `r73`
+  // in `auth_mismatched_pseudos` blames hard register `5` (`$a1`).
+  {
+    const RtlControlFlowGraph cfg = make_lreg_cfg(/*with_roundtrip_a1=*/true,
+                                                  /*with_higher_a2_write=*/false);
+    EXPECT_EQ(
+        stages_0_6_internal::CollectSpeculativeB0RoundTripCallArgConflictRegs(cfg, {73}, o2_prof),
+        (absl::btree_set<int>{5}));
+  }
+  // Negative 1: unrelated pseudo `72` mismatched (not in `roundtrip_pseudos`) -> empty.
+  {
+    const RtlControlFlowGraph cfg = make_lreg_cfg(/*with_roundtrip_a1=*/true,
+                                                  /*with_higher_a2_write=*/false);
+    EXPECT_TRUE(
+        stages_0_6_internal::CollectSpeculativeB0RoundTripCallArgConflictRegs(cfg, {72}, o2_prof)
+            .empty());
+  }
+  // Negative 2: no round-trip copy or higher explicit arg `$a2` written -> empty.
+  {
+    const RtlControlFlowGraph no_rt = make_lreg_cfg(/*with_roundtrip_a1=*/false,
+                                                    /*with_higher_a2_write=*/false);
+    EXPECT_TRUE(
+        stages_0_6_internal::CollectSpeculativeB0RoundTripCallArgConflictRegs(no_rt, {73}, o2_prof)
+            .empty());
+    const RtlControlFlowGraph hi_arg = make_lreg_cfg(/*with_roundtrip_a1=*/true,
+                                                     /*with_higher_a2_write=*/true);
+    EXPECT_TRUE(
+        stages_0_6_internal::CollectSpeculativeB0RoundTripCallArgConflictRegs(hi_arg, {73}, o2_prof)
+            .empty());
+    // Negative 3: outgoing stack args (`call_arg_bytes > 16`) -> empty.
+    RtlControlFlowGraph stack_arg = make_lreg_cfg(/*with_roundtrip_a1=*/true,
+                                                  /*with_higher_a2_write=*/false);
+    stack_arg.rpo_blocks[0].instructions.back() =
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 24)) "
+        "(clobber (reg:SI 31 ra)) ] )";
+    stack_arg.rpo_blocks[0].rtl_insns.back().canonical_pattern =
+        stack_arg.rpo_blocks[0].instructions.back();
+    EXPECT_TRUE(stages_0_6_internal::CollectSpeculativeB0RoundTripCallArgConflictRegs(stack_arg,
+                                                                                      {73}, o2_prof)
+                    .empty());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

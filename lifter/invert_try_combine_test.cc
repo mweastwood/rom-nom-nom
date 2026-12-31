@@ -4319,6 +4319,42 @@ TEST_F(InvertTryCombineTest, BranchZeroSccWithZeroInitMaterializesPhantomSpillPo
     EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 8);
     EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 2u) << out.cfg.FormatSummary();
   }
+
+  // Negative 5 + Positive 2: `returns_aggregate_in_memory` or `kStructOrUnion`
+  // `prologue_args` disable `ComputeUnaccessedTopFrameBytes` frame shrinkage,
+  // whereas `is_variadic` + `kGeneralWord` `prologue_args` keep
+  // `pretend_args_size` above `$ap` disjoint from local `var_size` so dead
+  // local frames (e.g. an eliminated `va_list`) still shrink cleanly.
+  for (int mode = 0; mode < 2; ++mode) {
+    RtlControlFlowGraph cfg =
+        build_cfg(/*frame_bytes=*/8, /*r73_target_refs=*/6, /*add_phantom_spill_91=*/false,
+                  /*add_intervening_independent_insn=*/false, /*escape_fp=*/false,
+                  /*modify_r73_between=*/false);
+    if (mode == 0) {
+      cfg.sideband.returns_aggregate_in_memory = true;
+    } else {
+      cfg.sideband.prologue_args.push_back(
+          MipsPrologueArgSpec{.kind = MipsPrologueArgKind::kStructOrUnion, .byte_size = 2});
+    }
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 8) << "mode=" << mode;
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 2u) << "mode=" << mode;
+  }
+  {
+    RtlControlFlowGraph variadic_cfg =
+        build_cfg(/*frame_bytes=*/8, /*r73_target_refs=*/6, /*add_phantom_spill_91=*/false,
+                  /*add_intervening_independent_insn=*/false, /*escape_fp=*/false,
+                  /*modify_r73_between=*/false);
+    variadic_cfg.sideband.is_variadic = true;
+    variadic_cfg.sideband.prologue_args.push_back(
+        MipsPrologueArgSpec{.kind = MipsPrologueArgKind::kGeneralWord, .byte_size = 4});
+    const StageStepOutput out =
+        InvertTryCombineWithChoices(variadic_cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 0);
+    EXPECT_GT(out.cfg.rpo_blocks[0].instructions.size(), 2u);
+  }
 }
 
 }  // namespace

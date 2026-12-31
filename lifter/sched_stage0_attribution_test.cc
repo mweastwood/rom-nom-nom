@@ -16363,5 +16363,134 @@ TEST(SchedStage0AttributionTest, CrossBlockSingleDefSymbolAndConstIntRegEquivPos
   }
 }
 
+TEST(SchedStage0AttributionTest, ApplyStage0SpeculativeCallArgsChoicePositiveAndNegative) {
+  // Mirrors `jump.c:434-465` + `sched.c`: trailing unmodified O32 args saved
+  // into callee-saved regs hoisted ahead of `sw $ra` emit a `K + 1`-alternative
+  // Stage-0 ChoicePoint keyed by `scope.hard_regs` (`alt = 0` preserves all `K`,
+  // `alt = 1..K` strips trailing args from `call_fusage`, removes call
+  // `REG_DEAD`, and restores `REG_DEAD` on copy insns unless consumed by a
+  // subsequent same-run move). `-O1`, non-hoisted saves, and `higher_arg_written`
+  // emit no ChoicePoint (negatives).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000"}};
+  auto make_cfg = [](bool hoist_saves, bool write_a2_after_a1, bool post_call_move_a1) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))");
+    if (!hoist_saves) {
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))");
+    }
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 5 a1))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 17 s1))");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (reg:SI 6 a2))");
+    b0.AddPatternOnly("(set (reg:SI 4 a0) (const_int 1))");
+    if (write_a2_after_a1) {
+      b0.AddPatternOnly("(set (reg:SI 6 a2) (const_int 2))");
+    }
+    if (hoist_saves) {
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))");
+    }
+    const size_t call_idx = b0.instructions.size();
+    b0.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] ) (expr_list:REG_DEAD (reg:SI 6 a2) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    if (post_call_move_a1) {
+      b0.AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 16 s0))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 32)))");
+    b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b0.SyncRtlInsnsFromInstructions();
+    b0.rtl_insns[call_idx].has_explicit_call_fusage = true;
+    b0.rtl_insns[call_idx].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 6)),
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 5)),
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4)),
+    };
+    return std::make_pair(std::move(cfg), call_idx);
+  };
+
+  // Positive 1: 2 speculative trailing args (`a1, a2`) emit 3-alt ChoicePoint
+  // with `hard_regs = {5, 6}`; `alt = 0` keeps both, `alt = 2` strips both from
+  // `call_fusage` and call `REG_DEAD` and restores `REG_DEAD` onto copies.
+  {
+    auto [cfg0, call_idx] = make_cfg(/*hoist_saves=*/true, /*write_a2=*/false, /*post_a1=*/false);
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&cfg0, o2_prof, /*assignments=*/{}, &choices);
+    ASSERT_EQ(choices.size(), 1u);
+    EXPECT_EQ(choices[0].num_alternatives, 3u);
+    EXPECT_EQ(choices[0].scope.hard_regs, (absl::btree_set<int>{5, 6}));
+    EXPECT_EQ(cfg0.rpo_blocks[0].rtl_insns[call_idx].call_fusage.size(), 3u);
+
+    auto [cfg2, call_idx2] = make_cfg(/*hoist_saves=*/true, /*write_a2=*/false, /*post_a1=*/false);
+    StageAssignments alt2;
+    alt2[choices[0].choice_id] = 2;
+    ApplyStage0FinalNoteChoices(&cfg2, o2_prof, alt2, /*out_choices=*/nullptr);
+    ASSERT_EQ(cfg2.rpo_blocks[0].rtl_insns[call_idx2].call_fusage.size(), 1u);
+    EXPECT_EQ(cfg2.rpo_blocks[0].instructions[call_idx2].find("REG_DEAD"), std::string::npos);
+    EXPECT_NE(cfg2.rpo_blocks[0].instructions[2].find("REG_DEAD (reg:SI 5 a1)"), std::string::npos);
+    EXPECT_NE(cfg2.rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SI 6 a2)"), std::string::npos);
+  }
+
+  // Positive 2 (`jump.c:452-463` guard): when a post-call same-run move
+  // `(set a1 s0)` follows the call, `alt = 2` does NOT re-attach `REG_DEAD(a1)`
+  // on `(set s0 a1)` (still attaches `REG_DEAD(a2)` on `(set s1 a2)`).
+  {
+    auto [cfg_probe, _] = make_cfg(/*hoist_saves=*/true, /*write_a2=*/false, /*post_a1=*/true);
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&cfg_probe, o2_prof, {}, &choices);
+    ASSERT_EQ(choices.size(), 1u);
+    auto [cfg2, _2] = make_cfg(/*hoist_saves=*/true, /*write_a2=*/false, /*post_a1=*/true);
+    StageAssignments alt2;
+    alt2[choices[0].choice_id] = 2;
+    ApplyStage0FinalNoteChoices(&cfg2, o2_prof, alt2, nullptr);
+    EXPECT_EQ(cfg2.rpo_blocks[0].instructions[2].find("REG_DEAD"), std::string::npos);
+    EXPECT_NE(cfg2.rpo_blocks[0].instructions[4].find("REG_DEAD (reg:SI 6 a2)"), std::string::npos);
+  }
+
+  // Negatives: `-O1` (`!RunsSched2()`), saves after `sw $ra`, and
+  // `higher_arg_written` (`a2` explicitly written) emit NO ChoicePoint.
+  {
+    auto [cfg_o1, _1] = make_cfg(/*hoist_saves=*/true, /*write_a2=*/false, /*post_a1=*/false);
+    std::vector<ChoicePoint> c1;
+    ApplyStage0FinalNoteChoices(&cfg_o1, o1_prof, {}, &c1);
+    EXPECT_TRUE(c1.empty());
+
+    auto [cfg_no_hoist, _2] =
+        make_cfg(/*hoist_saves=*/false, /*write_a2=*/false, /*post_a1=*/false);
+    std::vector<ChoicePoint> c2;
+    ApplyStage0FinalNoteChoices(&cfg_no_hoist, o2_prof, {}, &c2);
+    EXPECT_TRUE(c2.empty());
+
+    auto [cfg_hi, _3] = make_cfg(/*hoist_saves=*/true, /*write_a2=*/true, /*post_a1=*/false);
+    std::vector<ChoicePoint> c3;
+    ApplyStage0FinalNoteChoices(&cfg_hi, o2_prof, {}, &c3);
+    EXPECT_TRUE(c3.empty());
+
+    // Outgoing stack arguments (`call_arg_bytes > 16`) occupy all register arg
+    // slots under O32 ABI, so trailing `$a0-$a3` in `call_fusage` are real.
+    auto [cfg_stack_args, call_i_stack] =
+        make_cfg(/*hoist_saves=*/true, /*write_a2=*/false, /*post_a1=*/false);
+    cfg_stack_args.rpo_blocks[0].instructions[call_i_stack] =
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 24)) "
+        "(clobber (reg:SI 31 ra)) ] )";
+    cfg_stack_args.rpo_blocks[0].rtl_insns[call_i_stack].canonical_pattern =
+        cfg_stack_args.rpo_blocks[0].instructions[call_i_stack];
+    std::vector<ChoicePoint> c4;
+    ApplyStage0FinalNoteChoices(&cfg_stack_args, o2_prof, {}, &c4);
+    EXPECT_TRUE(c4.empty());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

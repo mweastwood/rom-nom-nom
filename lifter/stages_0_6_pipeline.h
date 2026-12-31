@@ -119,6 +119,14 @@ void ApplyStage4AuthenticLocalRefsChoices(RtlControlFlowGraph* lreg_cfg,
                                           const StageGuidance& guidance,
                                           std::vector<ChoicePoint>* out_choices);
 
+// Detects trailing speculative `B0` round-trip entry call-arg copies
+// (`(set p $a_i) ... (set $a_i p)`) in Stage 4's `kLreg` output when stripping
+// synthetic `reg_n_refs`/`reg_live_length` edits triggers an authentic
+// `global_alloc` or `B0` `local_alloc` mismatch on one of those pseudos.
+absl::btree_set<int> CollectSpeculativeB0RoundTripCallArgConflictRegs(
+    const RtlControlFlowGraph& lreg_cfg, const absl::btree_set<int>& auth_mismatched_pseudos,
+    const CompilationProfile& profile);
+
 // Mirrors `sched.c:4915-4965` and `local-alloc.c:1021-1064`: verifies in
 // O(|pseudos|) that replaying `kSched1` does not silently flip a pseudo's
 // `reg_n_sets == 1` predicate or clear a positive `reg_n_calls_crossed` count.

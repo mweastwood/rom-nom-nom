@@ -6992,6 +6992,349 @@ void ApplyStage0VolatileBaseChoices(RtlControlFlowGraph* cfg, const CompilationP
   }
 }
 
+// Mirrors `jump.c:434-465` (`noop_moves`) + `sched.c` backward scheduling:
+// `sched2` routinely schedules prologue `sw $s_i` ahead of `sw $ra` whenever
+// `(set $s_i $a_i)` precedes `B0`'s first `CALL_INSN`, whether or not the
+// callee actually consumed `$a_i` via a deleted noop `(set $a_i $s_i)`. Exposes
+// the ambiguous trailing prefix length (`K .. 0`) of those speculative O32
+// register args as a single Stage-0 `ChoicePoint` keyed by their `hard_regs`
+// scope (`alt = 0` keeps all `K`, `alt = 1..K` strips the top `alt` trailing
+// args from `call_fusage` and restores `REG_DEAD` onto their `B0` copy insns).
+void ApplyStage0SpeculativeCallArgsChoice(RtlControlFlowGraph* cfg,
+                                          const ParsedCompilerFlags& flags, const MachineModel& mm,
+                                          const StageAssignments& assignments,
+                                          std::vector<ChoicePoint>* out_choices) {
+  if (!flags.RunsSched2() || cfg->rpo_blocks.empty()) return;
+  RtlBasicBlock& b0 = cfg->rpo_blocks[0];
+  if (b0.instructions.empty()) return;
+  if (b0.rtl_insns.size() != b0.instructions.size()) {
+    b0.SyncRtlInsnsFromInstructions();
+  }
+  auto is_callee_saved = [](int r) {
+    return (r >= 16 && r <= 23) || r == 30 || (r >= 52 && r <= 63);
+  };
+  auto has_call_node = [](const RtlExpr& e) {
+    bool found = false;
+    e.Visit([&](const RtlExpr& n) { found |= (n.op == RtlOp::kCall); });
+    return found;
+  };
+  auto is_ctrl = [](const RtlExpr& e) {
+    return (e.IsSet() && e.SetDest().op == RtlOp::kPc) || e.op == RtlOp::kReturn;
+  };
+  struct PreElem {
+    size_t insn_idx = 0;
+    bool is_call_slot = false;
+    RtlPatternAndNotes pn;
+    absl::btree_set<int> reads;
+    absl::btree_set<int> defs;
+  };
+  auto make_pre_elem = [&](size_t idx, bool is_slot, RtlPatternAndNotes pn) {
+    Insn tmp;
+    tmp.pn = pn;
+    const InsnRegReadDefDeaths info = CollectInsnRegReadDefDeaths(tmp, mm);
+    return PreElem{.insn_idx = idx,
+                   .is_call_slot = is_slot,
+                   .pn = std::move(pn),
+                   .reads = info.reads,
+                   .defs = info.defs};
+  };
+  std::vector<PreElem> pre_elems;
+  std::optional<size_t> first_call_i;
+  bool first_call_is_seq = false;
+  RtlPatternAndNotes first_call_head_pn;
+  RtlExpr seq_head_wrap;
+  RtlExpr seq_slot_wrap;
+  for (size_t i = 0; i < b0.instructions.size(); ++i) {
+    auto pn = ParsePatternAndNotes(b0.instructions[i]);
+    if (!pn.ok()) return;
+    if (pn->pattern.op == RtlOp::kSequence) {
+      if (pn->pattern.children.size() == 2 && pn->pattern.children[0].op == RtlOp::kCallInsn) {
+        auto hpn = RtlPatternAndNotes::FromSequenceSubInsn(pn->pattern.children[0]);
+        auto spn = RtlPatternAndNotes::FromSequenceSubInsn(pn->pattern.children[1]);
+        if (!hpn.ok() || !spn.ok()) return;
+        pre_elems.push_back(make_pre_elem(i, /*is_slot=*/true, std::move(*spn)));
+        first_call_i = i;
+        first_call_is_seq = true;
+        first_call_head_pn = std::move(*hpn);
+        seq_head_wrap = pn->pattern.children[0];
+        seq_slot_wrap = pn->pattern.children[1];
+      }
+      break;
+    }
+    if (is_ctrl(pn->pattern)) break;
+    if (has_call_node(pn->pattern)) {
+      first_call_i = i;
+      first_call_head_pn = std::move(*pn);
+      break;
+    }
+    pre_elems.push_back(make_pre_elem(i, /*is_slot=*/false, std::move(*pn)));
+  }
+  if (!first_call_i.has_value() || !b0.rtl_insns[*first_call_i].has_explicit_call_fusage ||
+      b0.rtl_insns[*first_call_i].call_fusage.empty()) {
+    return;
+  }
+  // Under MIPS O32 ABI (`mips.c` `function_arg`), outgoing stack arguments
+  // (`call_arg_bytes > 16`) only occur once all 16 bytes of register arg slots
+  // are occupied; trailing `$a0-$a3` in `call_fusage` are not speculative.
+  int64_t call_arg_bytes = 0;
+  first_call_head_pn.pattern.Visit([&](const RtlExpr& n) {
+    if (n.op == RtlOp::kCall && n.children.size() >= 2 && n.children[1].op == RtlOp::kConstInt) {
+      call_arg_bytes = std::max(call_arg_bytes, n.children[1].int_val);
+    }
+  });
+  if (call_arg_bytes > 16) {
+    return;
+  }
+  absl::btree_set<int> fusage_gprs;
+  for (const RtlExpr& fu : b0.rtl_insns[*first_call_i].call_fusage) {
+    if (fu.op == RtlOp::kUse && !fu.children.empty() && fu.children[0].IsHardReg()) {
+      const int r = fu.children[0].RegNo();
+      const int span = std::max(1, mm.HardRegNRegs(r, fu.children[0].mode));
+      for (int off = 0; off < span; ++off) {
+        if (r + off >= 4 && r + off <= 7) fusage_gprs.insert(r + off);
+      }
+    }
+  }
+  if (fusage_gprs.empty()) return;
+
+  int ra_save_pos = -1;
+  absl::btree_map<int, size_t> callee_save_pos;
+  absl::btree_set<int> explicit_arg_writes;
+  bool arg6_written_as_8byte = false;
+  for (size_t idx = 0; idx < pre_elems.size(); ++idx) {
+    const RtlExpr& pat = pre_elems[idx].pn.pattern;
+    int64_t sp_off = 0;
+    if (pat.IsSet() && pat.SetDest().op == RtlOp::kMem && !pat.SetDest().children.empty() &&
+        TryExtractPlainStackSlotOffset(pat.SetDest().children[0], &sp_off) &&
+        pat.SetSrc().IsHardReg()) {
+      const int sr = pat.SetSrc().RegNo();
+      if (sr == 31 && ra_save_pos < 0) {
+        ra_save_pos = static_cast<int>(idx);
+      } else if (is_callee_saved(sr)) {
+        const int span = std::max(1, mm.HardRegNRegs(sr, pat.SetSrc().mode));
+        for (int off = 0; off < span; ++off) {
+          if (is_callee_saved(sr + off)) callee_save_pos.try_emplace(sr + off, idx);
+        }
+      }
+    }
+    for (int r = 4; r <= 7; ++r) {
+      if (pre_elems[idx].defs.contains(r)) explicit_arg_writes.insert(r);
+    }
+    if (!mm.Target64Bit() && (pre_elems[idx].defs.contains(6) || pre_elems[idx].defs.contains(7))) {
+      arg6_written_as_8byte =
+          pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().RegNo() == 6 &&
+          (pat.SetDest().mode == RtlMachineMode::kDf || pat.SetDest().mode == RtlMachineMode::kDi);
+    }
+  }
+  if (ra_save_pos < 0) return;
+
+  struct SpecCand {
+    size_t elem_idx = 0;
+    int arg_reg = -1;
+    int arg_span = 1;
+    RtlMachineMode src_mode = RtlMachineMode::kSi;
+  };
+  std::vector<SpecCand> spec_cands;
+  for (size_t idx = 0; idx < pre_elems.size(); ++idx) {
+    const RtlExpr& pat = pre_elems[idx].pn.pattern;
+    if (!pat.IsSet() || !pat.SetDest().IsHardReg() || !pat.SetSrc().IsHardReg()) continue;
+    const RtlMachineMode mode = pat.SetDest().mode;
+    if (mode != pat.SetSrc().mode || (mode != RtlMachineMode::kSi && mode != RtlMachineMode::kSf &&
+                                      mode != RtlMachineMode::kDi && mode != RtlMachineMode::kDf)) {
+      continue;
+    }
+    const int sr = pat.SetDest().RegNo();
+    const int ar = pat.SetSrc().RegNo();
+    const int sspan = std::max(1, mm.HardRegNRegs(sr, mode));
+    const int aspan = std::max(1, mm.HardRegNRegs(ar, mode));
+    if (!is_callee_saved(sr) || (sspan == 2 && !is_callee_saved(sr + 1)) || ar < 4 ||
+        ar + aspan - 1 > 7) {
+      continue;
+    }
+    bool all_in_fusage = true;
+    bool arg_clean = true;
+    for (int off = 0; off < aspan; ++off) {
+      const int r = ar + off;
+      if (!fusage_gprs.contains(r) || explicit_arg_writes.contains(r)) all_in_fusage = false;
+      for (size_t k = 0; k < pre_elems.size(); ++k) {
+        if (k == idx) continue;
+        if (pre_elems[k].defs.contains(r) || pre_elems[k].reads.contains(r)) arg_clean = false;
+      }
+    }
+    if (!all_in_fusage || !arg_clean) continue;
+    bool higher_written = false;
+    for (int r = ar + aspan; r <= 7; ++r) {
+      if (ar == 5 && aspan == 1 && arg6_written_as_8byte) break;
+      if (explicit_arg_writes.contains(r)) higher_written = true;
+    }
+    if (higher_written) continue;
+    bool sr_untouched_after = true;
+    bool hoisted = false;
+    for (int off = 0; off < sspan; ++off) {
+      const int r = sr + off;
+      if (auto it = callee_save_pos.find(r); it != callee_save_pos.end() &&
+                                             it->second < static_cast<size_t>(ra_save_pos) &&
+                                             it->second < idx) {
+        hoisted = true;
+      }
+      for (size_t k = idx + 1; k < pre_elems.size(); ++k) {
+        if (pre_elems[k].defs.contains(r) || pre_elems[k].reads.contains(r)) {
+          sr_untouched_after = false;
+        }
+      }
+    }
+    if (!sr_untouched_after || !hoisted) continue;
+    spec_cands.push_back(
+        SpecCand{.elem_idx = idx, .arg_reg = ar, .arg_span = aspan, .src_mode = mode});
+  }
+  if (spec_cands.empty()) return;
+  std::sort(spec_cands.begin(), spec_cands.end(),
+            [](const SpecCand& a, const SpecCand& b) { return a.arg_reg < b.arg_reg; });
+
+  constexpr uint64_t kStage0SpeculativeCallArgsChoicePrefix = uint64_t{0x53306200u} << 32;
+  const uint64_t cid = kStage0SpeculativeCallArgsChoicePrefix;
+  if (out_choices != nullptr) {
+    ChoiceScope scope;
+    scope.block_indices.insert(0);
+    for (const SpecCand& c : spec_cands) {
+      for (int off = 0; off < c.arg_span; ++off) scope.hard_regs.insert(c.arg_reg + off);
+    }
+    out_choices->push_back(ChoicePoint{
+        .stage = PipelineStage::kStage0FinalAndGas,
+        .choice_id = cid,
+        .scope = std::move(scope),
+        .num_alternatives = spec_cands.size() + 1,
+        .debug_label = "s0_spec_call_args_b0",
+    });
+  }
+  const size_t alt = LookupStage2ChoiceAlt(assignments, cid);
+  if (alt == 0 || alt > spec_cands.size()) return;
+
+  const size_t keep_count = spec_cands.size() - alt;
+  absl::btree_set<int> strip_gprs;
+  std::vector<SpecCand> stripped_cands(spec_cands.begin() + static_cast<ptrdiff_t>(keep_count),
+                                       spec_cands.end());
+  for (const SpecCand& c : stripped_cands) {
+    for (int off = 0; off < c.arg_span; ++off) strip_gprs.insert(c.arg_reg + off);
+  }
+  auto overlaps_strip = [&](const RtlExpr& reg_expr) -> bool {
+    if (!reg_expr.IsHardReg()) return false;
+    const int r = reg_expr.RegNo();
+    const int span = std::max(1, mm.HardRegNRegs(r, reg_expr.mode));
+    for (int off = 0; off < span; ++off) {
+      if (strip_gprs.contains(r + off)) return true;
+    }
+    return false;
+  };
+  auto& fusage = b0.rtl_insns[*first_call_i].call_fusage;
+  fusage.erase(std::remove_if(fusage.begin(), fusage.end(),
+                              [&](const RtlExpr& fu) {
+                                return fu.op == RtlOp::kUse && !fu.children.empty() &&
+                                       overlaps_strip(fu.children[0]);
+                              }),
+               fusage.end());
+  auto strip_call_dead_notes = [&](RtlPatternAndNotes* call_pn) -> bool {
+    const size_t before = call_pn->reg_notes.size();
+    call_pn->reg_notes.erase(std::remove_if(call_pn->reg_notes.begin(), call_pn->reg_notes.end(),
+                                            [&](const RtlRegNote& n) {
+                                              return n.kind == RtlMachineMode::kRegDead &&
+                                                     overlaps_strip(n.datum);
+                                            }),
+                             call_pn->reg_notes.end());
+    return call_pn->reg_notes.size() < before;
+  };
+  bool call_seq_dirty = false;
+  if (strip_call_dead_notes(&first_call_head_pn)) {
+    if (first_call_is_seq) {
+      call_seq_dirty = true;
+    } else {
+      first_call_head_pn.has_explicit_call_fusage = false;
+      first_call_head_pn.call_fusage.clear();
+      b0.instructions[*first_call_i] = first_call_head_pn.ToGccPrintRtlString();
+      b0.rtl_insns[*first_call_i].canonical_pattern = b0.instructions[*first_call_i];
+    }
+  }
+  // Mirrors `jump.c:452-463` (`remove_death` in `jump_optimize` with
+  // `noop_moves = 1`): if a subsequent reg-to-reg move `(set dst_r src_r)` in
+  // the same label-free run overwrites `c.arg_reg` (without an intervening
+  // `REG_DEAD` for `c.arg_reg` on a post-call insn), `jump2` already consumed
+  // `REG_DEAD(c.arg_reg)` from `elem` — do NOT re-attach it at Stage 0 or
+  // Stage 2's `RestoreNoopMovesConsumedDeaths` will infer a spurious
+  // `CODE_LABEL` barrier before that move.
+  auto consumed_by_later_run_move = [&](int arg_reg, int arg_span) -> bool {
+    const size_t nb = cfg->rpo_blocks.size();
+    for (size_t b = 0; b < nb; ++b) {
+      if (b > 0 &&
+          (cfg->rpo_blocks[b].has_label || !cfg->rpo_blocks[b - 1].addr_vec_targets.empty())) {
+        break;
+      }
+      const auto& insns = cfg->rpo_blocks[b].instructions;
+      const size_t start_i = (b == 0) ? (*first_call_i + 1) : 0;
+      for (size_t i = start_i; i < insns.size(); ++i) {
+        auto pn = ParsePatternAndNotes(insns[i]);
+        if (!pn.ok()) continue;
+        auto check_one = [&](const RtlPatternAndNotes& item) -> int {
+          for (int off = 0; off < arg_span; ++off) {
+            if (HasRegDeadNoteCovering(item.reg_notes, arg_reg + off, mm)) return -1;
+          }
+          const RtlExpr& p = item.pattern;
+          if (p.IsSet() && p.children.size() == 2 && p.SetDest().IsHardReg() &&
+              p.SetSrc().IsHardReg() && p.SetDest().RegNo() != p.SetSrc().RegNo()) {
+            const int dr = p.SetDest().RegNo();
+            const int dspan = std::max(1, mm.HardRegNRegs(dr, p.SetDest().mode));
+            if (dr < arg_reg + arg_span && arg_reg < dr + dspan) return 1;
+          }
+          return 0;
+        };
+        if (pn->pattern.op == RtlOp::kSequence && pn->pattern.children.size() == 2) {
+          for (size_t ci = 0; ci < 2; ++ci) {
+            if (auto sub = RtlPatternAndNotes::FromSequenceSubInsn(pn->pattern.children[ci]);
+                sub.ok()) {
+              const int r = check_one(*sub);
+              if (r != 0) return r > 0;
+            }
+          }
+        } else {
+          const int r = check_one(*pn);
+          if (r != 0) return r > 0;
+        }
+      }
+    }
+    return false;
+  };
+  for (const SpecCand& c : stripped_cands) {
+    PreElem& elem = pre_elems[c.elem_idx];
+    if (!HasRegDeadNoteCovering(elem.pn.reg_notes, c.arg_reg, mm) &&
+        !consumed_by_later_run_move(c.arg_reg, c.arg_span)) {
+      RtlRegNote dead;
+      dead.kind = RtlMachineMode::kRegDead;
+      dead.datum = RtlExpr::MakeReg(c.src_mode, c.arg_reg);
+      elem.pn.reg_notes.insert(elem.pn.reg_notes.begin(), std::move(dead));
+      if (elem.is_call_slot) {
+        call_seq_dirty = true;
+      } else {
+        b0.instructions[elem.insn_idx] = elem.pn.ToGccPrintRtlString();
+        b0.rtl_insns[elem.insn_idx].canonical_pattern = b0.instructions[elem.insn_idx];
+      }
+    }
+  }
+  if (first_call_is_seq && call_seq_dirty) {
+    RtlPatternAndNotes h_fmt = first_call_head_pn;
+    h_fmt.reg_notes.clear();
+    h_fmt.has_explicit_call_fusage = false;
+    h_fmt.call_fusage.clear();
+    const PreElem& slot_elem = pre_elems.back();
+    b0.instructions[*first_call_i] =
+        RtlExpr::MakeSequence(
+            {
+                RtlExpr::MakeInsnWrapper(seq_head_wrap.op, seq_head_wrap.flags, h_fmt),
+                RtlExpr::MakeInsnWrapper(seq_slot_wrap.op, seq_slot_wrap.flags, slot_elem.pn),
+            })
+            .ToGccPrintRtlString();
+    b0.rtl_insns[*first_call_i].canonical_pattern = b0.instructions[*first_call_i];
+  }
+}
+
 void ApplyStage0FinalNoteChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                                  const StageAssignments& assignments,
                                  std::vector<ChoicePoint>* out_choices) {
@@ -6999,6 +7342,8 @@ void ApplyStage0FinalNoteChoices(RtlControlFlowGraph* cfg, const CompilationProf
   const ParsedCompilerFlags flags = ParseStage2EffectiveFlags(profile);
   if (flags.opt_level <= 0) return;
   const MachineModel mm = MachineModel::FromProfile(profile);
+
+  ApplyStage0SpeculativeCallArgsChoice(cfg, flags, mm, assignments, out_choices);
 
   constexpr uint64_t kStage0LibcallNotesChoicePrefix = uint64_t{0x53306100u} << 32;
   int preexisting_open_libcalls = 0;

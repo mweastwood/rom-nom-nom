@@ -1826,8 +1826,7 @@ void ApplyExtendSubregAndNoConflictNotes(const RtlControlFlowGraph& cfg, bool gp
         if (!di_live_past_block_or_return && prev_def_set != nullptr &&
             prev_def_set->SetDest().IsHardReg() && prev_def_set->SetDest().RegNo() == src_reg &&
             prev_def_set->SetDest().mode != RtlMachineMode::kDi &&
-            !(di_killed_by_return_rmw && prev_def_set->SetSrc().IsHardReg() &&
-              !is_overlap_sign_extend_hi_after_lo && !is_overlap_zext_hi_after_lo)) {
+            !(di_killed_by_return_rmw && prev_def_set->SetSrc().IsHardReg())) {
           dst_overlaps_src_with_prior_read = true;
         }
       }
