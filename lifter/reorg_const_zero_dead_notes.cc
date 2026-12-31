@@ -1482,16 +1482,20 @@ void RepairPostStage1ChangedLivenessDeadNotes(const RtlControlFlowGraph& pre_cfg
       return true;
     }
     return std::any_of(cfg.rpo_blocks.begin(), cfg.rpo_blocks.end(), [](const RtlBasicBlock& b) {
-      return std::any_of(b.instructions.begin(), b.instructions.end(),
-                         [](const std::string& s) { return s.rfind("(sequence", 0) == 0; });
+      return std::any_of(b.instructions.begin(), b.instructions.end(), [](const std::string& s) {
+        const auto pn = ParsePatternAndNotes(s);
+        return pn.ok() && pn->pattern.op == RtlOp::kSequence;
+      });
     });
   };
-  if (post_cfg == nullptr || pre_cfg.pass != RtlPassKind::kDbr || profile.optimize_level <= 0 ||
-      post_cfg->rpo_blocks.empty() || has_seq_or_epil(*post_cfg) ||
-      post_cfg->CompareAgainst(pre_cfg).MatchesExactly()) {
+  if (post_cfg == nullptr || pre_cfg.pass != RtlPassKind::kDbr || post_cfg->rpo_blocks.empty()) {
     return;
   }
   const ParsedCompilerFlags flags = ParseCompilationProfileFlags(profile);
+  if (!flags.RunsOptimizerPasses() || has_seq_or_epil(*post_cfg) ||
+      post_cfg->CompareAgainst(pre_cfg).MatchesExactly()) {
+    return;
+  }
   const HardRegDataflowResult pre_df = RunHardRegDataflow(pre_cfg, &profile);
   const HardRegDataflowResult post_df = RunHardRegDataflow(*post_cfg, &profile);
   const bool gp64 = post_df.gp64;
@@ -1561,12 +1565,48 @@ void RepairPostStage1ChangedLivenessDeadNotes(const RtlControlFlowGraph& pre_cfg
     }
   }
 
+  auto prev_block_falls_through = [&](size_t b) -> bool {
+    if (b == 0 || post_cfg->rpo_blocks[b].has_label) {
+      return false;
+    }
+    const RtlBasicBlock& prev_blk = post_cfg->rpo_blocks[b - 1];
+    if (prev_blk.has_trailing_barrier) {
+      return false;
+    }
+    if (std::find(prev_blk.successors.begin(), prev_blk.successors.end(), b) ==
+        prev_blk.successors.end()) {
+      return false;
+    }
+    const auto& prev_sums = post_df.block_summaries[b - 1];
+    for (size_t rev = prev_sums.size(); rev > 0; --rev) {
+      const HardRegInsnSummary& ps = prev_sums[rev - 1];
+      if (!ps.valid) {
+        continue;
+      }
+      if (ps.is_sequence) {
+        return false;
+      }
+      if (ps.single.is_note_or_pseudo) {
+        continue;
+      }
+      const RtlExpr& ppat = ps.top_pn.pattern;
+      if (IsTableJumpExpr(ppat) || ppat.op == RtlOp::kReturn ||
+          (ppat.IsParallel() && !ppat.children.empty() && ppat.children[0].op == RtlOp::kReturn) ||
+          (ppat.IsSet() && ppat.children.size() == 2 && ppat.SetDest().op == RtlOp::kPc &&
+           ppat.SetSrc().op != RtlOp::kIfThenElse)) {
+        return false;
+      }
+      break;
+    }
+    return true;
+  };
+
   HardRegMask prev_block_end_scratch = 0;
   for (size_t b = 0; b < post_cfg->rpo_blocks.size(); ++b) {
     RtlBasicBlock& blk = post_cfg->rpo_blocks[b];
     const auto& sums = post_df.block_summaries[b];
     const size_t n = sums.size();
-    if (blk.has_label) prev_block_end_scratch = 0;
+    if (!prev_block_falls_through(b)) prev_block_end_scratch = 0;
     if (n == 0) continue;
 
     HardRegMask pre_live_out_inter = ~HardRegMask{0};

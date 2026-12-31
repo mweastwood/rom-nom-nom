@@ -2475,6 +2475,7 @@ cc_library(
         ":mips_reg_alloc_common",
         ":pipeline_search",
         ":rtl_cfg_utils",
+        ":rtl_liveness",
         "//core:rtl_cfg",
         "//core:rtl_expr",
         "@abseil-cpp//absl/container:btree",

@@ -14196,6 +14196,7 @@ void ReclaimDeleteOutputReloadTrailingPhantoms(
       for (const RtlRegNote& note : insn.reg_notes) {
         if (note.kind == RtlMachineMode::kRegEquiv &&
             (note.datum.op == RtlOp::kConstInt || note.datum.op == RtlOp::kConstDouble ||
+             note.datum.op == RtlOp::kSymbolRef || note.datum.op == RtlOp::kConst ||
              note.datum.op == RtlOp::kMem)) {
           has_reg_equiv = true;
           break;

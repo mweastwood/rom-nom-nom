@@ -16274,5 +16274,94 @@ TEST(SchedStage0AttributionTest,
   }
 }
 
+TEST(SchedStage0AttributionTest, CrossBlockSingleDefSymbolAndConstIntRegEquivPositiveAndNegative) {
+  // Mirrors `cse.c:6497-6505, 6923-6935` + `local-alloc.c:1019-1082`: a
+  // cross-block single-def GPR `symbol_ref` or `const_int` load with
+  // `total_reads >= 2` (`reg_n_refs >= 3`, so `local-alloc` doubles
+  // `reg_live_length` without substituting/deleting the init insn) receives
+  // `REG_EQUIV` (positive), whereas `total_reads == 1` or multi-def does NOT
+  // (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_const_case = [&](const std::string& rhs_expr, bool two_reads, bool multi_def) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 31};
+    cfg.rpo_blocks.resize(3);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1, 2};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) " + rhs_expr + ")");
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    if (two_reads) {
+      b1.AddPatternOnly("(set (reg:SI 4 a0) (reg:SI 16 s0))");
+    }
+    if (multi_def) {
+      b1.AddPatternOnly("(set (reg:SI 16 s0) (const_int 0))");
+    }
+    b1.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0, 1};
+    b2.AddPatternOnly(
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 16 s0) (const_int 4))) "
+        "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))))");
+    b2.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b2.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 32)))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_prof);
+    return cfg.rpo_blocks[0].instructions[3];
+  };
+
+  // Positive 1: `symbol_ref` with 2 cross-block reads receives `REG_EQUIV`.
+  {
+    const std::string pos_sym =
+        run_const_case("(symbol_ref:SI (\"g_sym\"))", /*two_reads=*/true, /*multi_def=*/false);
+    EXPECT_NE(pos_sym.find("REG_EQUIV (symbol_ref:SI (\"g_sym\"))"), std::string::npos) << pos_sym;
+  }
+  // Positive 2: `const_int` with 2 cross-block reads receives `REG_EQUIV`.
+  {
+    const std::string pos_ci =
+        run_const_case("(const_int 100000)", /*two_reads=*/true, /*multi_def=*/false);
+    EXPECT_NE(pos_ci.find("REG_EQUIV (const_int 100000)"), std::string::npos) << pos_ci;
+  }
+  // Negative 1: single read (`total_reads == 1`) does NOT attach `REG_EQUIV`.
+  {
+    const std::string neg_one_read =
+        run_const_case("(symbol_ref:SI (\"g_sym\"))", /*two_reads=*/false, /*multi_def=*/false);
+    EXPECT_EQ(neg_one_read.find("REG_EQUIV"), std::string::npos) << neg_one_read;
+  }
+  // Negative 2: multi-def (`s0` redefined in B1) does NOT attach `REG_EQUIV`.
+  {
+    const std::string neg_multi_def =
+        run_const_case("(symbol_ref:SI (\"g_sym\"))", /*two_reads=*/true, /*multi_def=*/true);
+    EXPECT_EQ(neg_multi_def.find("REG_EQUIV"), std::string::npos) << neg_multi_def;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

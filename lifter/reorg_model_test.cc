@@ -2137,13 +2137,90 @@ TEST(ReorgModelTest, RepairPostStage1ChangedLivenessDeadNotesPositiveAndNegative
               std::string::npos)
         << post_cfg.rpo_blocks[2].instructions[0];
 
-    // Negative 1: `-O0` leaves `post_cfg` untouched.
-    RtlControlFlowGraph o0_post = post_cfg;
-    o0_post.rpo_blocks[2].instructions[0] =
-        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))";
-    o0_post.rpo_blocks[2].SyncRtlInsnsFromInstructions();
-    RepairPostStage1ChangedLivenessDeadNotes(pre_cfg, o0_prof, prov, &o0_post);
-    EXPECT_EQ(o0_post.rpo_blocks[2].instructions[0].find("REG_DEAD"), std::string::npos);
+    // Negative 1: `-O0` (including `c_flags` `-O0` overriding `optimize_level = 2`)
+    // leaves `post_cfg` untouched.
+    for (const CompilationProfile& no_opt :
+         {o0_prof, CompilationProfile{.optimize_level = 2, .c_flags = {"-O0", "-mips2"}}}) {
+      RtlControlFlowGraph o0_post = post_cfg;
+      o0_post.rpo_blocks[2].instructions[0] =
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))";
+      o0_post.rpo_blocks[2].SyncRtlInsnsFromInstructions();
+      RepairPostStage1ChangedLivenessDeadNotes(pre_cfg, no_opt, prov, &o0_post);
+      EXPECT_EQ(o0_post.rpo_blocks[2].instructions[0].find("REG_DEAD"), std::string::npos);
+    }
+  }
+
+  // Positive 2 & Negative 4: `prev_block_end_scratch` resets across a
+  // non-fallthrough boundary (unconditional jump / trailing barrier) even when
+  // the next block lacks `has_label`, while still propagating across an actual
+  // label-free fallthrough edge.
+  {
+    auto run_scratch_carry_case = [&](bool prev_falls_through) {
+      RtlControlFlowGraph pre_cfg;
+      pre_cfg.pass = RtlPassKind::kDbr;
+      pre_cfg.sideband.is_leaf_function = true;
+      RtlBasicBlock pre_b0 =
+          prev_falls_through
+              ? MakeConstZeroTestBlock(
+                    0, false,
+                    {"(set (reg:SI 8 t0) (mem:SI (reg:SI 29 sp)))",
+                     "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) "
+                     "(const_int 0)) (label_ref L1) (pc)))) "
+                     "(insn (set (reg:SI 2 v0) (const_int 1)))])"},
+                    {2, 1})
+              : MakeConstZeroTestBlock(0, false,
+                                       {"(set (reg:SI 8 t0) (mem:SI (reg:SI 29 sp)))",
+                                        "(sequence [(jump_insn (set (pc) (label_ref L1))) "
+                                        "(insn (set (reg:SI 2 v0) (const_int 1)))])"},
+                                       {2});
+      pre_b0.has_trailing_barrier = !prev_falls_through;
+      pre_cfg.rpo_blocks = {
+          std::move(pre_b0),
+          MakeConstZeroTestBlock(
+              1, false, {"(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+              {}),
+          MakeConstZeroTestBlock(2, true,
+                                 {"(set (reg/i:SI 2 v0) (const_int 0))", "(use (reg/i:SI 2 v0))",
+                                  "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                                 {}),
+      };
+
+      RtlControlFlowGraph post_cfg;
+      post_cfg.pass = RtlPassKind::kJump2;
+      post_cfg.sideband.is_leaf_function = true;
+      RtlBasicBlock post_b0 =
+          prev_falls_through
+              ? MakeConstZeroTestBlock(
+                    0, false,
+                    {"(set (reg:SI 8 t0) (mem:SI (reg:SI 29 sp)))",
+                     "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                     "(label_ref L1) (pc)))"},
+                    {2, 1})
+              : MakeConstZeroTestBlock(
+                    0, false,
+                    {"(set (reg:SI 8 t0) (mem:SI (reg:SI 29 sp)))", "(set (pc) (label_ref L1))"},
+                    {2});
+      post_b0.has_trailing_barrier = !prev_falls_through;
+      post_cfg.rpo_blocks = {
+          std::move(post_b0),
+          MakeConstZeroTestBlock(
+              1, false,
+              {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (const_int 1)))",
+               "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+              {}),
+          MakeConstZeroTestBlock(2, true,
+                                 {"(set (reg/i:SI 2 v0) (const_int 0))", "(use (reg/i:SI 2 v0))",
+                                  "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                                 {}),
+      };
+      const BlockProvenance prov = {{0}, {1}, {2}};
+      RepairPostStage1ChangedLivenessDeadNotes(pre_cfg, o2_prof, prov, &post_cfg);
+      return post_cfg.rpo_blocks[1].instructions[0];
+    };
+    EXPECT_NE(run_scratch_carry_case(/*prev_falls_through=*/false).find("REG_DEAD (reg:SI 8 t0)"),
+              std::string::npos);
+    EXPECT_EQ(run_scratch_carry_case(/*prev_falls_through=*/true).find("REG_DEAD (reg:SI 8 t0)"),
+              std::string::npos);
   }
 
   // Negative 2: a same-block `SEQUENCE` slot whose read register `$6 a2` was

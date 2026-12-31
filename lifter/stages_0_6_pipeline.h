@@ -108,6 +108,17 @@ void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
                                             const StageAssignments& assignments,
                                             std::vector<ChoicePoint>* out_choices);
 
+// Mirrors `local-alloc.c:1600-1700` and `flow.c:2185-2320`: when Stage 4's
+// local-alloc priority reconciliation inflated `reg_n_refs` above authentic
+// `flow.c` counts, emits a Stage-4 `ChoicePoint` (`alt = 0` strips synthetic
+// local-block ref inflation so downstream `.cse2` flow replay stays authentic;
+// `alt = 1` falls back to Stage 4's reconciled refs).
+void ApplyStage4AuthenticLocalRefsChoices(RtlControlFlowGraph* lreg_cfg,
+                                          const CompilationProfile& profile,
+                                          const StageAssignments& assignments,
+                                          const StageGuidance& guidance,
+                                          std::vector<ChoicePoint>* out_choices);
+
 // Mirrors `sched.c:4915-4965` and `local-alloc.c:1021-1064`: verifies in
 // O(|pseudos|) that replaying `kSched1` does not silently flip a pseudo's
 // `reg_n_sets == 1` predicate or clear a positive `reg_n_calls_crossed` count.

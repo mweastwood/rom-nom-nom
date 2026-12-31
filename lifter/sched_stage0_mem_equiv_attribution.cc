@@ -1635,22 +1635,47 @@ struct Stage0MemEquivContext {
 // non-`USE`, non-call consumer distinguishes allocated cross-block pseudos from
 // multi-def pseudos, direct hard-reg return/arg defs, and note-less
 // `reload`-emitted rematerializations.
-bool IsSingleDefCrossBlockConstDoubleRegEquiv(const Stage0MemEquivContext& ctx, size_t s_def, int r,
-                                              RegMask reg_m, const RtlExpr& dst, const RtlExpr& src,
-                                              bool def_in_stolen_slot) {
-  if (def_in_stolen_slot || src.op != RtlOp::kConstDouble) return false;
+// Mirrors `cse.c:6497-6505, 6923-6935` + `local-alloc.c:1019-1082`:
+// `cse` attaches `(REG_EQUAL <const>)` on every single-set constant load
+// (`const_double`, `symbol_ref`, `const`, or `const_int`), and
+// `update_equiv_regs` promotes single-def pseudos (`reg_n_sets[r] == 1`) to
+// `(REG_EQUIV <const>)` and doubles `reg_live_length`. Requiring a clean
+// single-def reaching live component with at least one explicit `(REG_DEAD r)`
+// on a non-frame, non-`USE`, non-call consumer distinguishes allocated
+// cross-block pseudos from multi-def pseudos, direct hard-reg return/arg defs,
+// and note-less `reload`-emitted rematerializations. For `symbol_ref`/`const`/
+// `const_int`, additionally require `total_reads >= 2` (`reg_n_refs >= 3`) so
+// `local-alloc.c:1079` never substitutes and deletes the initializing insn.
+bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t s_def, int r,
+                                        RegMask reg_m, const RtlExpr& dst, const RtlExpr& src,
+                                        bool def_in_stolen_slot) {
+  if (def_in_stolen_slot) return false;
   const bool is_fp_const_double =
-      src.mode == dst.mode && (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf);
-  const bool is_si_void_const_double = !ctx.df.gp64 && dst.mode == RtlMachineMode::kSi &&
-                                       src.mode == RtlMachineMode::kNone && src.int_val < 0 &&
-                                       src.int_val_high == 0;
-  if (!is_fp_const_double && !is_si_void_const_double) return false;
+      src.op == RtlOp::kConstDouble && src.mode == dst.mode &&
+      (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf);
+  const bool is_si_void_const_double =
+      src.op == RtlOp::kConstDouble && !ctx.df.gp64 && dst.mode == RtlMachineMode::kSi &&
+      src.mode == RtlMachineMode::kNone && src.int_val < 0 && src.int_val_high == 0;
+  const bool is_sym_or_const =
+      (src.op == RtlOp::kSymbolRef || src.op == RtlOp::kConst) &&
+      (dst.mode == RtlMachineMode::kSi || (ctx.df.gp64 && dst.mode == RtlMachineMode::kDi)) &&
+      src.mode == dst.mode;
+  const bool is_const_int =
+      src.op == RtlOp::kConstInt &&
+      (dst.mode == RtlMachineMode::kSi || (ctx.df.gp64 && dst.mode == RtlMachineMode::kDi));
+  if (!is_fp_const_double && !is_si_void_const_double && !is_sym_or_const && !is_const_int) {
+    return false;
+  }
   const bool valid_fpr = r >= 32 && r < 64 && (ctx.df.fp64 || (r & 1) == 0) &&
                          (!ctx.flags.flag_single_float || dst.mode == RtlMachineMode::kSf);
   const bool valid_gpr =
       ((r >= 2 && r <= 25) || (r == 30 && !ctx.layout.frame_pointer_needed)) &&
       (dst.mode != RtlMachineMode::kDf || ctx.df.gp64 || ((r & 1) == 0 && r <= 24));
-  if (!valid_fpr && !valid_gpr) return false;
+  if (is_sym_or_const || is_const_int) {
+    if (!valid_gpr) return false;
+  } else if (!valid_fpr && !valid_gpr) {
+    return false;
+  }
 
   const size_t nb = ctx.cfg.rpo_blocks.size();
   const auto& b_steps = ctx.blk_bp->steps;
@@ -1662,8 +1687,12 @@ bool IsSingleDefCrossBlockConstDoubleRegEquiv(const Stage0MemEquivContext& ctx, 
        (ctx.df.uses_epilogue_delay_at_exit[ctx.b] && (ctx.df.epilogue_delay.uses & reg_m) != 0))) {
     return false;
   }
+  size_t total_reads = 0;
   for (size_t k = s_def + 1; k < ns; ++k) {
     if (b_steps[k].pn->pattern.op == RtlOp::kUse && (b_esums[k].uses & reg_m) != 0) return false;
+    if (!ctx.IsStolenSlotIn(ctx.b, k) && (b_esums[k].uses & reg_m) != 0) {
+      ++total_reads;
+    }
   }
 
   absl::btree_set<size_t> visited;
@@ -1758,6 +1787,9 @@ bool IsSingleDefCrossBlockConstDoubleRegEquiv(const Stage0MemEquivContext& ctx, 
     const size_t scan_limit = (u_dead < uns) ? (u_dead + 1) : uns;
     for (size_t k = 0; k < scan_limit; ++k) {
       if (ubp.steps[k].pn->pattern.op == RtlOp::kUse && (ues[k].uses & reg_m) != 0) return false;
+      if (!ctx.IsStolenSlotIn(u, k) && (ues[k].uses & reg_m) != 0) {
+        ++total_reads;
+      }
     }
     if (u_dead < uns) {
       if (ctx.IsPostUeqFrameStep(u, u_dead) || ubp.steps[u_dead].pn->pattern.op == RtlOp::kUse ||
@@ -1790,6 +1822,7 @@ bool IsSingleDefCrossBlockConstDoubleRegEquiv(const Stage0MemEquivContext& ctx, 
   }
 
   if (!saw_explicit_reg_dead) return false;
+  if ((is_sym_or_const || is_const_int) && total_reads < 2) return false;
   // Single-def reaching-definition check (`local-alloc.c:1021`): no block
   // outside `{ctx.b} U pass_through` may feed `reg_m` live-out into any block
   // of `visited`.
@@ -1991,10 +2024,10 @@ void TrySynthesizeStage0CrossBlockMemRegEquiv(const Stage0MemEquivContext& ctx, 
       }
     }
   }
-  // Case 1e: Cross-block single-def `const_double` load (`cse.c:6497-6505,
-  // 6923-6935`, `local-alloc.c:1019-1032, 1058-1064`).
-  if (effective_init_s == s_def && IsSingleDefCrossBlockConstDoubleRegEquiv(
-                                       ctx, s_def, r, reg_m, dst, src, def_in_stolen_slot)) {
+  // Case 1e: Cross-block single-def constant load (`cse.c:6497-6505,
+  // 6923-6935`, `local-alloc.c:1019-1082`).
+  if (effective_init_s == s_def &&
+      IsSingleDefCrossBlockConstRegEquiv(ctx, s_def, r, reg_m, dst, src, def_in_stolen_slot)) {
     ctx.PrependRegEquiv(s_def, src);
   }
 }

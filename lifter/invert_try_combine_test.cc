@@ -4149,5 +4149,177 @@ TEST_F(InvertTryCombineTest, FixTruncReversedScratchUnusedSplitAndForwardOrderPo
   EXPECT_EQ(mem_pos.cfg.rpo_blocks[0].instructions.size(), 4u) << mem_pos.cfg.FormatSummary();
 }
 
+TEST_F(InvertTryCombineTest, BranchZeroSccWithZeroInitMaterializesPhantomSpillPositiveAndNegative) {
+  // Mirrors `combine.c:1994-2022, 2306` + `regclass.c:253, 931` +
+  // `reload1.c:2331, 2352`: when `combine` folds 3 insns
+  //   i1: (set r_zero (const_int 0))
+  //   i2: (set t1 (lt r_zero X))
+  //   i3: (set (pc) (if_then_else (eq t1 0) L1 (pc))) [REG_DEAD t1]
+  // into `newi2pat = (set r_zero 0)` + `newpat = (if_then_else (le X 0) ...)`,
+  // `t1` keeps `reg_n_refs[t1] = 2` (unreferenced `ST_REGS` -> 8-byte aligned
+  // `alter_reg` slot) while `r_zero` keeps its pre-combine ref count.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  auto build_cfg = [](int frame_bytes, int r73_target_refs, bool add_phantom_spill_91,
+                      bool add_intervening_independent_insn, bool escape_fp,
+                      bool modify_r73_between) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.frame_size_bytes = frame_bytes;
+    cfg.sideband.max_regno = add_phantom_spill_91 ? 92 : 76;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 30, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {73, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {73, 29, 31};
+    cfg.sideband.reg_n_refs[73] = r73_target_refs;
+    cfg.sideband.reg_n_sets[73] = 1;
+    cfg.sideband.reg_live_length[73] = 4;
+    if (add_phantom_spill_91) {
+      cfg.sideband.reg_n_refs[91] = 2;
+      cfg.sideband.reg_live_length[91] = -1;
+    }
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {2, 1};
+    b0.AddPatternOnly("(set (reg:SI 73) (const_int 0))");
+    if (add_intervening_independent_insn) {
+      b0.AddPatternOnly("(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 7)))");
+      b0.AddPatternOnly(
+          "(set (mem:SI (reg:SI 5 a1)) (reg:SI 74)) "
+          "(expr_list:REG_DEAD (reg:SI 74) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    }
+    if (escape_fp) {
+      b0.AddPatternOnly("(set (reg:SI 75) (reg:SI 30 fp))");
+      b0.AddPatternOnly(
+          "(set (mem:SI (reg:SI 75)) (const_int 1)) "
+          "(expr_list:REG_DEAD (reg:SI 75) (nil))");
+    }
+    if (modify_r73_between) {
+      b0.AddPatternOnly("(set (mem:SI (reg:SI 5 a1)) (reg:SI 73))");
+      b0.AddPatternOnly(
+          "(set (reg:SI 73) (mem:SI (reg:SI 5 a1))) "
+          "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    }
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    b1.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 73) (const_int 5)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0, 1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73)) (expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return cfg;
+  };
+
+  // Positive 1: non-adjacent `r73 = 0` with `ref_deficit > 0` and 8 unaccessed
+  // top frame bytes hoists `(set t1 (lt r73 a0))` right after `r73 = 0`, reduces
+  // `frame_size_bytes` `8 -> 0`, and round-trips bit-for-bit through live GCC.
+  {
+    const RtlControlFlowGraph cfg =
+        build_cfg(/*frame_bytes=*/8, /*r73_target_refs=*/6, /*add_phantom_spill_91=*/false,
+                  /*add_intervening_independent_insn=*/true, /*escape_fp=*/false,
+                  /*modify_r73_between=*/false);
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 0);
+    ASSERT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 5u) << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[0].instructions[1].find("(lt:SI (reg:SI 73) (reg:SI 4 a0))"),
+              std::string::npos)
+        << out.cfg.rpo_blocks[0].instructions[1];
+    EXPECT_NE(out.cfg.rpo_blocks[0].instructions[4].find("(if_then_else (eq:SI"), std::string::npos)
+        << out.cfg.rpo_blocks[0].instructions[4];
+    ExpectStageAndGranularRightInverse(cfg, o2_prof, "branch_zero_scc_zero_reg_fresh",
+                                       /*expect_expand=*/true);
+  }
+
+  // Positive 2: existing `phantom_spill_pool` entry `r91` (`reg_n_refs = 2,
+  // reg_n_sets = 0, reg_live_length = -1`) is reused verbatim as `t1` without
+  // touching `frame_size_bytes`.
+  {
+    const RtlControlFlowGraph cfg =
+        build_cfg(/*frame_bytes=*/0, /*r73_target_refs=*/3, /*add_phantom_spill_91=*/true,
+                  /*add_intervening_independent_insn=*/false, /*escape_fp=*/false,
+                  /*modify_r73_between=*/false);
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 0);
+    EXPECT_NE(out.cfg.rpo_blocks[0].instructions[1].find("(set (reg:SI 91) (lt:SI (reg:SI 73)"),
+              std::string::npos)
+        << out.cfg.FormatSummary();
+    ExpectStageAndGranularRightInverse(cfg, o2_prof, "branch_zero_scc_zero_reg_phantom",
+                                       /*expect_expand=*/true);
+  }
+
+  // Negative 1: zero unaccessed frame bytes and no phantom spill pool -> no split.
+  {
+    const RtlControlFlowGraph cfg =
+        build_cfg(/*frame_bytes=*/0, /*r73_target_refs=*/6, /*add_phantom_spill_91=*/false,
+                  /*add_intervening_independent_insn=*/false, /*escape_fp=*/false,
+                  /*modify_r73_between=*/false);
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 2u) << out.cfg.FormatSummary();
+  }
+
+  // Negative 2: escaped `$fp` invalidates `ComputeUnaccessedTopFrameBytes` -> no split.
+  {
+    const RtlControlFlowGraph cfg =
+        build_cfg(/*frame_bytes=*/8, /*r73_target_refs=*/6, /*add_phantom_spill_91=*/false,
+                  /*add_intervening_independent_insn=*/false, /*escape_fp=*/true,
+                  /*modify_r73_between=*/false);
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 8);
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 4u) << out.cfg.FormatSummary();
+  }
+
+  // Negative 3: intervening modification of `r73` between `p1` and `k` blocks split.
+  {
+    const RtlControlFlowGraph cfg =
+        build_cfg(/*frame_bytes=*/8, /*r73_target_refs=*/6, /*add_phantom_spill_91=*/false,
+                  /*add_intervening_independent_insn=*/false, /*escape_fp=*/false,
+                  /*modify_r73_between=*/true);
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 8);
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 4u) << out.cfg.FormatSummary();
+  }
+
+  // Negative 4 (`combine.c:724-732, 2345`): multi-def cross-block `r73` with a
+  // downstream `ashiftrt` consumer in B2 blocks the `newi2pat = (set r73 0)`
+  // split so `kGranularPass` cannot poison `reg_sign_bit_copies[73] = 32`.
+  {
+    RtlControlFlowGraph cfg =
+        build_cfg(/*frame_bytes=*/8, /*r73_target_refs=*/6, /*add_phantom_spill_91=*/false,
+                  /*add_intervening_independent_insn=*/false, /*escape_fp=*/false,
+                  /*modify_r73_between=*/false);
+    cfg.sideband.reg_n_sets[73] = 2;
+    cfg.rpo_blocks[2].instructions = {
+        "(set (reg/i:SI 2 v0) (ashiftrt:SI (reg:SI 73) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+        "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
+    };
+    cfg.rpo_blocks[2].SyncRtlInsnsFromInstructions();
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.sideband.frame_size_bytes, 8);
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 2u) << out.cfg.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

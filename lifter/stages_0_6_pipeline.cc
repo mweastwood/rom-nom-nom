@@ -1510,11 +1510,23 @@ void TryLocalAllocGuidanceDirectionC(
         }
       }
     }
+    if (sb > ob) {
+      try_shift_single(sb, ob, /*prio=*/2);
+      if (sb + 1 <= n) {
+        try_shift_single(ob, sb + 1, /*prio=*/2);
+      }
+    }
     if (od < sd) {
       if (sd + 1 <= n) {
         try_shift_single(od, sd + 1, /*prio=*/2);
       }
       try_shift_single(sd, od, /*prio=*/2);
+    }
+    if (sd < od) {
+      try_shift_single(od, sd, /*prio=*/2);
+      if (od + 1 <= n) {
+        try_shift_single(sd, od + 1, /*prio=*/2);
+      }
     }
   }
 }
@@ -3199,6 +3211,159 @@ std::vector<std::vector<size_t>> BuildGlobalAllocGuidancePermutations(
 }
 
 constexpr uint64_t kStage4ConstDoubleInitHoistChoicePrefix = uint64_t{0x53340100u} << 32;
+constexpr uint64_t kStage4AuthenticLocalRefsChoicePrefix = uint64_t{0x53340200u} << 32;
+
+// Mirrors `flow.c:1679-1770` + `local-alloc.c:1277-1696`: when Stage 4's
+// `ReconcileSingleBlockLocalPriorities` synthetically altered `reg_n_refs` on
+// single-block `local-alloc` pseudos in block `b` (masking a `sched2` reorder
+// that Stage 5's `BuildLocalAllocGuidancePermutations` can unwind), emit a
+// per-block 2-alternative choice (`alt == 0`: flow-authentic `reg_n_refs` so
+// Stage 5 guides Stage 3 to an authentic order; `alt == 1`: keep Stage 4's
+// reconciled `reg_n_refs` as a 1-step CBJ fallback).
+void ApplyStage4AuthenticLocalRefsChoicesImpl(RtlControlFlowGraph* lreg_cfg,
+                                              const CompilationProfile& profile,
+                                              const StageAssignments& assignments,
+                                              const StageGuidance& guidance,
+                                              std::vector<ChoicePoint>* out_choices) {
+  if (lreg_cfg == nullptr || lreg_cfg->sideband.reg_renumber.empty()) {
+    return;
+  }
+  const size_t num_blocks = lreg_cfg->rpo_blocks.size();
+  absl::btree_map<int, size_t> local_pseudo_block;
+  absl::btree_set<int> multi_block_pseudos;
+  for (size_t b = 0; b < num_blocks; ++b) {
+    for (const std::string& insn : lreg_cfg->rpo_blocks[b].instructions) {
+      if (ParseRtlLoopNoteKind(insn).has_value()) {
+        continue;
+      }
+      const absl::StatusOr<RtlPatternAndNotes> pn = ParsePatternAndNotes(insn);
+      if (!pn.ok()) {
+        continue;
+      }
+      pn->pattern.Visit([&](const RtlExpr& node) {
+        if (!node.IsPseudoReg()) {
+          return;
+        }
+        const int p = node.RegNo();
+        const auto rit = lreg_cfg->sideband.reg_renumber.find(p);
+        if (rit == lreg_cfg->sideband.reg_renumber.end() || rit->second < 0) {
+          return;
+        }
+        const auto [it, inserted] = local_pseudo_block.emplace(p, b);
+        if (!inserted && it->second != b) {
+          multi_block_pseudos.insert(p);
+        }
+      });
+    }
+  }
+  for (int p : multi_block_pseudos) {
+    local_pseudo_block.erase(p);
+  }
+  if (local_pseudo_block.empty()) {
+    return;
+  }
+  RtlControlFlowGraph liveness_cfg = *lreg_cfg;
+  liveness_cfg.sideband.reg_renumber.clear();
+  ReconstructRtlLiveness(&liveness_cfg, profile,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .preserve_phantom_pseudos = true,
+                          .apply_post_sched_and_equiv_live_length = true,
+                          .include_call_reg_notes = true,
+                          .infer_natural_loop_depth_if_no_notes =
+                              !lreg_cfg->sideband.basic_block_live_at_start.empty()});
+  absl::btree_map<size_t, std::vector<std::pair<int, int>>> diffs_by_block;
+  for (const auto& [p, b] : local_pseudo_block) {
+    const auto auth_it = liveness_cfg.sideband.reg_n_refs.find(p);
+    if (auth_it == liveness_cfg.sideband.reg_n_refs.end() || auth_it->second <= 0) {
+      continue;
+    }
+    const auto cur_it = lreg_cfg->sideband.reg_n_refs.find(p);
+    const int cur_refs = (cur_it != lreg_cfg->sideband.reg_n_refs.end()) ? cur_it->second : 0;
+    if (cur_refs != auth_it->second) {
+      diffs_by_block[b].emplace_back(p, auth_it->second);
+    }
+  }
+  if (diffs_by_block.empty()) {
+    return;
+  }
+  const MipsTargetConfig mips_cfg = ExtractMipsTargetConfig(ParseProfileFlags(profile));
+  const MipsCfgRegAllocSummary summary =
+      AnalyzeCfgForMipsRegAlloc(*lreg_cfg, liveness_cfg, mips_cfg);
+  // Pre-screen each candidate block with single-block `local_alloc` replay:
+  //   1. If authentic refs already pass `block_alloc` (`mis == 0`), restore
+  //      them directly with zero ChoicePoints and zero solver backtracking.
+  //   2. If authentic refs trigger a `block_alloc` mismatch (`mis > 0`), only
+  //      emit a Stage-4 ChoicePoint when Stage 3 guidance actually produces a
+  //      valid reorder permutation AND Stage-4 re-evaluation cost is bounded
+  //      (no spill slots, moderate pseudo/block/choice counts).
+  constexpr int kMaxGuidedMaxRegno = 160;
+  constexpr size_t kMaxGuidedBlockInsns = 48;
+  constexpr size_t kMaxGuidedBlocks = 4;
+  const bool allow_guided_choice = lreg_cfg->sideband.spill_slots.empty() &&
+                                   lreg_cfg->sideband.max_regno <= kMaxGuidedMaxRegno &&
+                                   diffs_by_block.size() <= kMaxGuidedBlocks;
+  RtlControlFlowGraph probe = *lreg_cfg;
+  for (const auto& [b, diffs] : diffs_by_block) {
+    if (guidance.suppress_choice_blocks.contains(b)) {
+      continue;
+    }
+    std::vector<std::pair<int, std::optional<int>>> saved_refs;
+    saved_refs.reserve(diffs.size());
+    for (const auto& [p, auth_refs] : diffs) {
+      const auto it = probe.sideband.reg_n_refs.find(p);
+      saved_refs.emplace_back(
+          p, it != probe.sideband.reg_n_refs.end() ? std::optional<int>(it->second) : std::nullopt);
+      probe.sideband.reg_n_refs[p] = auth_refs;
+    }
+    std::optional<LocalBlockAllocModel> model = BuildSingleBlockLocalAllocModel(
+        b, &probe, liveness_cfg, mips_cfg, summary.live_at_any_block_start,
+        summary.pseudo_summaries, summary.pseudo_modes, summary.float_pseudo_reg_classes,
+        /*bump_caller_saves_refs=*/false, /*include_scratch_only_blocks=*/true);
+    int mis = 0;
+    absl::btree_map<int, int> sim_hr;
+    absl::btree_map<std::pair<size_t, size_t>, int> sim_scratch_hr;
+    if (model.has_value()) {
+      mis = CountLocalAllocBlockMismatches(probe.rpo_blocks[b], *model, &sim_hr, &sim_scratch_hr);
+    }
+    bool emit_choice = false;
+    if (mis == 0) {
+      for (const auto& [p, auth_refs] : diffs) {
+        lreg_cfg->sideband.reg_n_refs[p] = auth_refs;
+      }
+    } else if (allow_guided_choice &&
+               lreg_cfg->rpo_blocks[b].instructions.size() <= kMaxGuidedBlockInsns) {
+      const std::vector<std::vector<size_t>> perms = BuildLocalAllocGuidancePermutations(
+          probe, liveness_cfg, b, mis, mips_cfg, summary, *model, sim_hr, sim_scratch_hr, profile);
+      emit_choice = !perms.empty();
+    }
+    for (const auto& [p, orig] : saved_refs) {
+      if (orig.has_value()) {
+        probe.sideband.reg_n_refs[p] = *orig;
+      } else {
+        probe.sideband.reg_n_refs.erase(p);
+      }
+    }
+    if (!emit_choice) {
+      continue;
+    }
+    const uint64_t choice_id = kStage4AuthenticLocalRefsChoicePrefix | static_cast<uint64_t>(b);
+    if (out_choices != nullptr) {
+      out_choices->push_back(ChoicePoint{
+          .stage = PipelineStage::kStage4GregReload,
+          .choice_id = choice_id,
+          .scope = ChoiceScope{.block_indices = {b}},
+          .num_alternatives = 2,
+          .debug_label = absl::StrCat("stage4_authentic_local_refs_b", b),
+      });
+    }
+    if (LookupChoiceAssignment(assignments, choice_id) == 0) {
+      for (const auto& [p, auth_refs] : diffs) {
+        lreg_cfg->sideband.reg_n_refs[p] = auth_refs;
+      }
+    }
+  }
+}
 
 bool IsUnallocatedRegEquivConstDoubleInit(const RtlPatternAndNotes& pn,
                                           const RtlSidebandState& sideband, int* out_pseudo) {
@@ -3369,38 +3534,61 @@ void ApplyStage4ConstDoubleInitHoistChoicesImpl(RtlControlFlowGraph* lreg_cfg,
   }
 }
 
+uint64_t FingerprintStage4Input(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
+                                const StageAssignments& assignments, bool opt_enabled,
+                                bool verify_alloc_replay, bool track_insn_provenance,
+                                bool emit_stage4_choices, bool emit_stage4_authentic_local_refs,
+                                const StageGuidance& guidance) {
+  uint64_t h = FingerprintStage2Input(cfg, profile, assignments, opt_enabled, verify_alloc_replay,
+                                      track_insn_provenance, emit_stage4_choices,
+                                      emit_stage4_authentic_local_refs);
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  for (size_t sb : guidance.suppress_choice_blocks) {
+    mix(static_cast<uint64_t>(sb));
+  }
+  return h;
+}
+
 StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
                                          const CompilationProfile& profile,
                                          const StageAssignments& assignments, bool opt_enabled,
                                          bool verify_alloc_replay, bool track_insn_provenance,
-                                         bool emit_stage4_choices) {
+                                         bool emit_stage4_choices,
+                                         bool emit_stage4_authentic_local_refs,
+                                         const StageGuidance& guidance) {
   struct Stage4MemoEntry {
     uint64_t fingerprint = 0;
     bool opt_enabled = false;
     bool verify_alloc_replay = false;
     bool track_insn_provenance = false;
     bool emit_stage4_choices = false;
+    bool emit_stage4_authentic_local_refs = false;
     CompilationProfile profile;
     StageAssignments assignments;
+    absl::btree_set<size_t> suppress_choice_blocks;
     RtlControlFlowGraph in_cfg;
     StageStepOutput out_step;
   };
   thread_local BoundedFingerprintMemo<Stage4MemoEntry, kStageMemoCapacity> cache;
-  const uint64_t fp =
-      FingerprintStage2Input(in, profile, assignments, opt_enabled, verify_alloc_replay,
-                             track_insn_provenance, emit_stage4_choices,
-                             /*emit_stage3_and_birthing_choices=*/false);
-  if (const Stage4MemoEntry* hit =
-          cache.Find(fp,
-                     [&](const Stage4MemoEntry& entry) {
-                       return entry.opt_enabled == opt_enabled &&
-                              entry.verify_alloc_replay == verify_alloc_replay &&
-                              entry.track_insn_provenance == track_insn_provenance &&
-                              entry.emit_stage4_choices == emit_stage4_choices &&
-                              entry.assignments == assignments &&
-                              StageProfileFlagsEqual(entry.profile, profile) &&
-                              RtlCfgsStructurallyEqual(entry.in_cfg, in);
-                     });
+  const uint64_t fp = FingerprintStage4Input(
+      in, profile, assignments, opt_enabled, verify_alloc_replay, track_insn_provenance,
+      emit_stage4_choices, emit_stage4_authentic_local_refs, guidance);
+  if (const Stage4MemoEntry* hit = cache.Find(
+          fp,
+          [&](const Stage4MemoEntry& entry) {
+            return entry.opt_enabled == opt_enabled &&
+                   entry.verify_alloc_replay == verify_alloc_replay &&
+                   entry.track_insn_provenance == track_insn_provenance &&
+                   entry.emit_stage4_choices == emit_stage4_choices &&
+                   entry.emit_stage4_authentic_local_refs == emit_stage4_authentic_local_refs &&
+                   entry.assignments == assignments &&
+                   entry.suppress_choice_blocks == guidance.suppress_choice_blocks &&
+                   StageProfileFlagsEqual(entry.profile, profile) &&
+                   RtlCfgsStructurallyEqual(entry.in_cfg, in);
+          });
       hit != nullptr) {
     return hit->out_step;
   }
@@ -3469,6 +3657,10 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     if (emit_stage4_choices) {
       ApplyStage4ConstDoubleInitHoistChoicesImpl(&y, assignments, &step.choice_points);
     }
+    if (emit_stage4_authentic_local_refs) {
+      ApplyStage4AuthenticLocalRefsChoicesImpl(&y, profile, assignments, guidance,
+                                               &step.choice_points);
+    }
     if (track_insn_provenance) {
       step.output_insn_to_input_insn =
           BuildMonotonicInsnProvenance(in, y, /*use_reg_renumber=*/true);
@@ -3482,8 +3674,10 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
   slot.verify_alloc_replay = verify_alloc_replay;
   slot.track_insn_provenance = track_insn_provenance;
   slot.emit_stage4_choices = emit_stage4_choices;
+  slot.emit_stage4_authentic_local_refs = emit_stage4_authentic_local_refs;
   slot.profile = profile;
   slot.assignments = assignments;
+  slot.suppress_choice_blocks = guidance.suppress_choice_blocks;
   slot.in_cfg = in;
   slot.out_step = step;
   cache.Insert(fp, std::move(slot));
@@ -3862,6 +4056,9 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
   const bool emit_stage3_and_birthing_choices = (target_rank <= StagePassRank(RtlPassKind::kLreg));
   const bool emit_stage4_choices =
       opt_enabled && sched1_enabled && (target_rank <= StagePassRank(RtlPassKind::kCombine));
+  const bool emit_stage4_authentic_local_refs = opt_enabled && sched2_enabled &&
+                                                verify_alloc_replay &&
+                                                (target_rank <= StagePassRank(RtlPassKind::kCse2));
   const bool emit_stage5_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
   const bool emit_stage6_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
   const bool track_insn_provenance = (target_rank <= StagePassRank(RtlPassKind::kSched));
@@ -3894,14 +4091,17 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
 
   if (start_rank >= StagePassRank(RtlPassKind::kGreg) &&
       target_rank <= StagePassRank(RtlPassKind::kLreg)) {
-    stages.push_back(MakePipelineStageAdapter(
+    stages.push_back(MakeGuidedPipelineStageAdapter(
         PipelineStage::kStage4GregReload,
-        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance, emit_stage4_choices](
-            const RtlControlFlowGraph& in, const StageAssignments& assignments) -> StageStepOutput {
-          return EvaluateStage4GregCached(in, profile, assignments, opt_enabled,
-                                          verify_alloc_replay, track_insn_provenance,
-                                          emit_stage4_choices);
-        }));
+        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance, emit_stage4_choices,
+         emit_stage4_authentic_local_refs](const RtlControlFlowGraph& in,
+                                           const StageAssignments& assignments,
+                                           const StageGuidance& guidance) -> StageStepOutput {
+          return EvaluateStage4GregCached(
+              in, profile, assignments, opt_enabled, verify_alloc_replay, track_insn_provenance,
+              emit_stage4_choices, emit_stage4_authentic_local_refs, guidance);
+        },
+        /*accepts_order_refinement=*/false));
   }
 
   if (start_rank >= StagePassRank(RtlPassKind::kLreg) &&
@@ -3996,6 +4196,15 @@ void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
                                             std::vector<ChoicePoint>* out_choices) {
   ::rom_nom_nom::lifter::ApplyStage4ConstDoubleInitHoistChoicesImpl(lreg_cfg, assignments,
                                                                     out_choices);
+}
+
+void ApplyStage4AuthenticLocalRefsChoices(RtlControlFlowGraph* lreg_cfg,
+                                          const CompilationProfile& profile,
+                                          const StageAssignments& assignments,
+                                          const StageGuidance& guidance,
+                                          std::vector<ChoicePoint>* out_choices) {
+  ::rom_nom_nom::lifter::ApplyStage4AuthenticLocalRefsChoicesImpl(lreg_cfg, profile, assignments,
+                                                                  guidance, out_choices);
 }
 
 bool VerifySched1ReplaySidebandMatch(const RtlControlFlowGraph& in,

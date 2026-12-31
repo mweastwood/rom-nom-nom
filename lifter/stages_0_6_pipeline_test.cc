@@ -2003,5 +2003,137 @@ TEST_F(Stages0To6PipelineTest,
   }
 }
 
+TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Build a 2-block `.lreg` CFG where B0 has two overlapping single-block
+  // local pseudos (`r72` -> `$v1 = 3`, `r74` -> `$v0 = 2`) whose `local-alloc`
+  // `qty_compare_1` order is inverted at authentic `reg_n_refs = 2` (because
+  // `r72` has shorter live span `[0, 2]` than `r74`'s `[1, 4]`, so `r72` would
+  // steal `$v0 = 2` unless `r74`'s `reg_n_refs` was synthetically inflated to
+  // `5` OR Stage 3 reorders the block), plus cross-block global `r73` whose
+  // `reg_n_refs = 6` MUST NOT be touched.
+  auto make_guided_lreg_cfg = []() {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 76;
+    cfg.sideband.reg_renumber = {{72, 3}, {74, 2}, {73, 16}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {74, 5}, {73, 6}};
+    cfg.sideband.reg_n_sets = {{72, 1}, {74, 1}, {73, 1}};
+    cfg.sideband.reg_n_deaths = {{72, 1}, {74, 1}, {73, 1}};
+    cfg.sideband.reg_live_length = {{72, 2}, {74, 4}, {73, 6}};
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {4, 5, 73, 29, 31};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        "(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 2)))",
+        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
+        "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) (reg:SI 7 a3)) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))",
+        "(set (reg:SI 73) (plus:SI (reg:SI 74) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg:SI 75) (plus:SI (reg:SI 4 a0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 75))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 75) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  // Positive 1 (guided `mis > 0` with valid Stage-3 reorder): emits a
+  // 2-alternative ChoicePoint on B0, restores `r74` to authentic `2` at
+  // `alt == 0`, preserves `5` at `alt == 1`, and leaves cross-block `r73` at `6`.
+  {
+    RtlControlFlowGraph cfg = make_guided_lreg_cfg();
+    std::vector<ChoicePoint> choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
+                                                              StageGuidance{}, &choices);
+    ASSERT_EQ(choices.size(), 1u);
+    EXPECT_EQ(choices[0].stage, PipelineStage::kStage4GregReload);
+    EXPECT_EQ(choices[0].num_alternatives, 2u);
+    EXPECT_EQ(choices[0].scope.block_indices, (absl::btree_set<size_t>{0}));
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 2);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 6);
+
+    RtlControlFlowGraph fallback_cfg = make_guided_lreg_cfg();
+    StageAssignments alt1;
+    alt1[choices[0].choice_id] = 1;
+    std::vector<ChoicePoint> alt1_choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&fallback_cfg, o2_prof, alt1,
+                                                              StageGuidance{}, &alt1_choices);
+    ASSERT_EQ(alt1_choices.size(), 1u);
+    EXPECT_EQ(fallback_cfg.sideband.reg_n_refs.at(74), 5);
+    EXPECT_EQ(fallback_cfg.sideband.reg_n_refs.at(73), 6);
+  }
+
+  // Positive 2 (zero-cost `mis == 0`): when authentic refs already pass
+  // `local_alloc` on B0 (`r72 -> $v0 = 2`, `r74 -> $v1 = 3`), restores
+  // authentic `reg_n_refs[74] = 2` directly with zero ChoicePoints.
+  {
+    RtlControlFlowGraph cfg = make_guided_lreg_cfg();
+    cfg.sideband.reg_renumber[72] = 2;
+    cfg.sideband.reg_renumber[74] = 3;
+    std::vector<ChoicePoint> choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
+                                                              StageGuidance{}, &choices);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 2);
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 6);
+  }
+
+  // Negative 1: suppressing B0 via `guidance.suppress_choice_blocks` emits no
+  // ChoicePoint and leaves `reg_n_refs[74]` untouched.
+  {
+    RtlControlFlowGraph cfg = make_guided_lreg_cfg();
+    StageGuidance suppressed;
+    suppressed.suppress_choice_blocks.insert(0);
+    std::vector<ChoicePoint> choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
+                                                              suppressed, &choices);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
+  }
+
+  // Negative 2: spill-heavy functions (`!spill_slots.empty()`) skip guided
+  // ChoicePoints when `mis > 0` so Stage 4 is never re-entered on spill stress.
+  {
+    RtlControlFlowGraph cfg = make_guided_lreg_cfg();
+    cfg.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    std::vector<ChoicePoint> choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
+                                                              StageGuidance{}, &choices);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
+  }
+
+  // Negative 3: when single-block `r74` already has authentic `reg_n_refs == 2`,
+  // no ChoicePoint is emitted even if cross-block `r73` has inflated refs.
+  {
+    RtlControlFlowGraph cfg = make_guided_lreg_cfg();
+    cfg.sideband.reg_n_refs[74] = 2;
+    std::vector<ChoicePoint> choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
+                                                              StageGuidance{}, &choices);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 6);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

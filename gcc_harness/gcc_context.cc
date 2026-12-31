@@ -1924,7 +1924,7 @@ Rtx GccContext::ParseRtxImpl(std::string_view text, size_t* pos) {
     const bool is_argp_tok = (reg_name_tok == "argp" || reg_name_tok == "$arg");
     if (regno >= kFirstPseudoRegister) {
       if (regno_reg_rtx != nullptr) {
-        EnsurePseudoRegsUpTo(regno, mode);
+        EnsurePseudoRegsUpTo(regno);
         Rtx canon = regno_reg_rtx[regno];
         if (canon != nullptr) {
           canon->mode = mode;
@@ -1953,7 +1953,7 @@ Rtx GccContext::ParseRtxImpl(std::string_view text, size_t* pos) {
     } else {
       if (flag_f && regno >= 0 && regno_pointer_flag != nullptr) {
         if (regno >= regno_pointer_flag_length) {
-          EnsurePseudoRegsUpTo(regno, mode);
+          EnsurePseudoRegsUpTo(regno);
         }
         if (regno < regno_pointer_flag_length) {
           mark_reg_pointer(rt);

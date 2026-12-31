@@ -21,6 +21,7 @@
 #include "lifter/mips_reg_alloc_common.h"
 #include "lifter/pipeline_search.h"
 #include "lifter/rtl_cfg_utils.h"
+#include "lifter/rtl_liveness.h"
 
 namespace rom_nom_nom::lifter {
 namespace {
@@ -47,6 +48,7 @@ using combine_model::UHostWideInt;
 using combine_model::VerifyCombineReplay;
 
 inline constexpr int kStackPointerRegnum = 29;
+inline constexpr int kFramePointerRegnum = 30;
 inline constexpr size_t kMaxOrderGuidancePerms = 8;
 
 // Mirrors live GCC `recog(pat, insn, &num_clobbers) >= 0 && num_clobbers == 0`:
@@ -163,12 +165,74 @@ struct CombineAnalysisContext {
   CombineTargetConfig cfg;
   int next_fresh_reg = kMipsFirstUserPseudoRegister;
   std::vector<int> phantom_pointer_pool;
+  std::vector<int> phantom_spill_pool;
+  absl::btree_map<int, int> ref_deficit_by_pseudo;
+  int unaccessed_top_frame_bytes = 0;
   absl::btree_set<int> used_pseudos;
   std::vector<std::vector<ParsedBlockInsn>> parsed_blocks;
   std::vector<std::vector<CombineValueState>> insn_states;
   CombineReplayResult base_granular_replay;
   CombineReplayResult base_full_replay;
 };
+
+// Computes how many bytes at the top of `cfg.sideband.frame_size_bytes` are
+// strictly unreferenced by any instruction/note (only when no `spill_slots`
+// exist whose stack offsets could shift). Conservatively returns 0 whenever
+// `$fp` escapes outside direct `(mem (reg fp))` / `(mem (plus (reg fp) C))`.
+int ComputeUnaccessedTopFrameBytes(const RtlControlFlowGraph& cfg,
+                                   const std::vector<std::vector<ParsedBlockInsn>>& parsed_blocks) {
+  const int frame_bytes = cfg.sideband.frame_size_bytes;
+  if (!cfg.sideband.spill_slots.empty() || frame_bytes < 4 || (frame_bytes % 4) != 0) {
+    return 0;
+  }
+  int64_t max_accessed_end = 0;
+  bool escaped = false;
+  auto scan = [&](auto& self, const RtlExpr& expr, bool in_direct_mem_addr) -> void {
+    if (escaped) return;
+    if (expr.op == RtlOp::kMem && expr.children.size() == 1) {
+      const RtlExpr& addr = expr.children[0];
+      const int64_t access_bytes = std::max<int64_t>(1, ModeBitSize(expr.mode) / 8);
+      if (addr.op == RtlOp::kReg && addr.RegNo() == kFramePointerRegnum) {
+        max_accessed_end = std::max(max_accessed_end, access_bytes);
+        return;
+      }
+      if (addr.op == RtlOp::kPlus && addr.children.size() == 2 &&
+          addr.children[0].op == RtlOp::kReg && addr.children[0].RegNo() == kFramePointerRegnum &&
+          addr.children[1].op == RtlOp::kConstInt) {
+        const int64_t off = addr.children[1].int_val;
+        if (off >= 0) {
+          max_accessed_end = std::max(max_accessed_end, off + access_bytes);
+        } else {
+          escaped = true;
+        }
+        return;
+      }
+      self(self, addr, /*in_direct_mem_addr=*/false);
+      return;
+    }
+    if (!in_direct_mem_addr && expr.op == RtlOp::kReg && expr.RegNo() == kFramePointerRegnum) {
+      escaped = true;
+      return;
+    }
+    for (const RtlExpr& ch : expr.children) {
+      self(self, ch, /*in_direct_mem_addr=*/false);
+    }
+  };
+  for (const auto& blk : parsed_blocks) {
+    for (const ParsedBlockInsn& slot : blk) {
+      if (slot.is_loop_note) continue;
+      scan(scan, slot.pn.pattern, /*in_direct_mem_addr=*/false);
+      for (const RtlRegNote& note : slot.pn.reg_notes) {
+        scan(scan, note.datum, /*in_direct_mem_addr=*/false);
+      }
+      if (escaped) return 0;
+    }
+  }
+  if (max_accessed_end >= frame_bytes) {
+    return 0;
+  }
+  return static_cast<int>(frame_bytes - max_accessed_end);
+}
 
 CombineAnalysisContext AnalyzeCombineContext(const RtlControlFlowGraph& combine_cfg_x,
                                              const CompilationProfile& profile) {
@@ -226,6 +290,45 @@ CombineAnalysisContext AnalyzeCombineContext(const RtlControlFlowGraph& combine_
   ctx.phantom_pointer_pool.erase(
       std::unique(ctx.phantom_pointer_pool.begin(), ctx.phantom_pointer_pool.end()),
       ctx.phantom_pointer_pool.end());
+  const absl::btree_set<int> phantom_ptr_set(ctx.phantom_pointer_pool.begin(),
+                                             ctx.phantom_pointer_pool.end());
+  for (const auto& [r, refs] : combine_cfg_x.sideband.reg_n_refs) {
+    max_reg = std::max(max_reg, r + 1);
+    if (r < kMipsFirstUserPseudoRegister || refs <= 0 || ctx.used_pseudos.contains(r) ||
+        phantom_ptr_set.contains(r)) {
+      continue;
+    }
+    const auto sit = combine_cfg_x.sideband.reg_n_sets.find(r);
+    const int sets = (sit != combine_cfg_x.sideband.reg_n_sets.end()) ? sit->second : 0;
+    const auto lit = combine_cfg_x.sideband.reg_live_length.find(r);
+    if (sets == 0 && lit != combine_cfg_x.sideband.reg_live_length.end() && lit->second < 0) {
+      ctx.phantom_spill_pool.push_back(r);
+    }
+  }
+  std::sort(ctx.phantom_spill_pool.begin(), ctx.phantom_spill_pool.end());
+  ctx.phantom_spill_pool.erase(
+      std::unique(ctx.phantom_spill_pool.begin(), ctx.phantom_spill_pool.end()),
+      ctx.phantom_spill_pool.end());
+  if (!combine_cfg_x.sideband.reg_n_refs.empty()) {
+    RtlControlFlowGraph flow_probe = combine_cfg_x;
+    ReconstructRtlLiveness(&flow_probe, profile,
+                           {.reload_completed = false,
+                            .update_reg_notes = false,
+                            .preserve_phantom_pseudos = false,
+                            .infer_natural_loop_depth_if_no_notes =
+                                !combine_cfg_x.sideband.basic_block_live_at_start.empty()});
+    for (const auto& [r, target_refs] : combine_cfg_x.sideband.reg_n_refs) {
+      if (r < kMipsFirstUserPseudoRegister || !ctx.used_pseudos.contains(r)) {
+        continue;
+      }
+      const auto fit = flow_probe.sideband.reg_n_refs.find(r);
+      const int flow_refs = (fit != flow_probe.sideband.reg_n_refs.end()) ? fit->second : 0;
+      if (target_refs > flow_refs) {
+        ctx.ref_deficit_by_pseudo[r] = target_refs - flow_refs;
+      }
+    }
+  }
+  ctx.unaccessed_top_frame_bytes = ComputeUnaccessedTopFrameBytes(combine_cfg_x, ctx.parsed_blocks);
   ctx.next_fresh_reg = max_reg;
 
   // Compute per-instruction `CombineValueState` snapshots (`NonzeroBits` /
@@ -308,12 +411,18 @@ struct SplitCandidate {
   std::vector<RtlExpr> patterns;
   std::vector<int> temp_pseudos;
   std::vector<int> used_phantom_ptrs;
+  std::vector<int> used_phantom_spills;
+  std::optional<size_t> hoist_first_after_idx;
+  int frame_size_reduction_bytes = 0;
 };
 
 struct SplitTempAllocator {
   int next_fresh_reg = kMipsFirstUserPseudoRegister;
   const std::vector<int>* phantom_pool = nullptr;
   const absl::btree_set<int>* claimed_phantoms = nullptr;
+  const std::vector<int>* phantom_spill_pool = nullptr;
+  const absl::btree_set<int>* claimed_spill_phantoms = nullptr;
+  int remaining_unaccessed_frame_bytes = 0;
 
   int PeekFresh(int offset) const { return next_fresh_reg + offset; }
 
@@ -324,6 +433,23 @@ struct SplitTempAllocator {
     size_t seen = 0;
     for (int r : *phantom_pool) {
       if (claimed_phantoms != nullptr && claimed_phantoms->contains(r)) {
+        continue;
+      }
+      if (seen == nth) {
+        return r;
+      }
+      ++seen;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<int> PeekSpillPhantom(size_t nth) const {
+    if (phantom_spill_pool == nullptr) {
+      return std::nullopt;
+    }
+    size_t seen = 0;
+    for (int r : *phantom_spill_pool) {
+      if (claimed_spill_phantoms != nullptr && claimed_spill_phantoms->contains(r)) {
         continue;
       }
       if (seen == nth) {
@@ -1008,6 +1134,267 @@ void AddSccAndTier2Splits(const RtlExpr& dst, const RtlExpr& src, const CombineV
   }
 }
 
+// Mirrors `combine.c:724-732, 2345` + `function_hooks.cc:4441-4455`: in
+// `kGranularPass` (which skips the pre-pass `set_nonzero_bits_and_sign_copies`
+// scan), a 3-insn `try_combine` that emits `newi2pat = (set r_zero 0)` on a
+// multi-set cross-block pseudo (`reg_n_sets > 1 && reg_basic_block < 0`)
+// records `reg_sign_bit_copies[r_zero] = 32` for the remainder of the pass,
+// which can trigger spurious sign-bit simplifications in other blocks. Skip
+// `r_zero` whenever it is also written in another block and referenced in any
+// block containing a sign-bit-sensitive operator.
+bool MultiDefZeroRegHasSignBitSensitiveUse(const CombineAnalysisContext& ctx,
+                                           const RtlExpr& r_zero_reg,
+                                           const std::vector<ParsedBlockInsn>* def_block) {
+  auto is_sign_bit_sensitive = [](const RtlExpr& pat) -> bool {
+    bool found = false;
+    pat.Visit([&](const RtlExpr& n) {
+      if (found) return;
+      switch (n.op) {
+        case RtlOp::kAshiftrt:
+        case RtlOp::kLshiftrt:
+        case RtlOp::kSignExtend:
+        case RtlOp::kZeroExtend:
+        case RtlOp::kAnd:
+        case RtlOp::kIor:
+        case RtlOp::kXor:
+        case RtlOp::kDiv:
+        case RtlOp::kUdiv:
+        case RtlOp::kMod:
+        case RtlOp::kUmod:
+        case RtlOp::kMult:
+        case RtlOp::kSubreg:
+        case RtlOp::kZeroExtract:
+        case RtlOp::kSignExtract:
+          found = true;
+          break;
+        default:
+          break;
+      }
+    });
+    return found;
+  };
+  bool set_in_other_block = false;
+  bool sensitive_use = false;
+  const int r_zero = r_zero_reg.RegNo();
+  for (const auto& blk : ctx.parsed_blocks) {
+    if (&blk == def_block) continue;
+    absl::btree_set<int> tainted = {r_zero};
+    for (const ParsedBlockInsn& slot : blk) {
+      if (slot.is_loop_note) continue;
+      const RtlExpr& pat = slot.pn.pattern;
+      if (RegSetP(r_zero_reg, pat, ctx.cfg)) {
+        set_in_other_block = true;
+      }
+      const RtlExpr& rhs = (pat.IsSet() && pat.children.size() == 2) ? pat.SetSrc() : pat;
+      bool reads_tainted = false;
+      rhs.Visit([&](const RtlExpr& n) {
+        if (!reads_tainted && n.IsPseudoReg() && tainted.contains(n.RegNo())) {
+          reads_tainted = true;
+        }
+      });
+      if (reads_tainted) {
+        if (is_sign_bit_sensitive(rhs)) {
+          sensitive_use = true;
+        }
+        if (pat.IsSet() && pat.children.size() == 2 && pat.SetDest().IsPseudoReg()) {
+          tainted.insert(pat.SetDest().RegNo());
+        }
+      } else if (pat.IsSet() && pat.children.size() == 2 && pat.SetDest().IsPseudoReg()) {
+        tainted.erase(pat.SetDest().RegNo());
+      }
+    }
+  }
+  return set_in_other_block && sensitive_use;
+}
+
+// Mirrors `combine.c:1994-2022, 2306` + `regclass.c:253, 931` + `reload1.c:2331`:
+// when a conditional zero-comparison branch follows an earlier live
+// `(set (reg r_zero) (const_int 0))` in the same block, GCC's `stmt.c` + `cse`
+// emits `i2: (set t1 (lt/ltu r_zero X))` + `i3: (if_then_else (eq/ne t1 0))`
+// which 3-insn `try_combine(i3, i2, i1)` folds with `newi2pat = (set r_zero 0)`
+// (`added_sets_1 == 1`). Because `newi2pat != 0`, `combine.c:2306` leaves
+// `reg_n_refs[t1] = 2` (causing `reload1.c:2331` to allocate an unused stack
+// slot for `t1`), while `flow.c` authentically credits `r_zero` with `+loop_depth`
+// references. Emit Tier-1 candidates whenever a phantom spill slot needs
+// materialization or `r_zero` has a Stage-4 ref deficit backed by an unaccessed
+// top frame slot.
+void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockInsn>& parsed,
+                                        const CombineAnalysisContext& ctx,
+                                        const SplitTempAllocator& alloc,
+                                        std::vector<SplitCandidate>* out) {
+  if (k == 0 || k >= parsed.size() || !CanSplitInstruction(parsed[k])) {
+    return;
+  }
+  const RtlExpr& pat = parsed[k].pn.pattern;
+  if (!pat.IsSet() || pat.SetDest().op != RtlOp::kPc || pat.SetSrc().op != RtlOp::kIfThenElse ||
+      pat.SetSrc().children.size() != 3) {
+    return;
+  }
+  const RtlExpr& src = pat.SetSrc();
+  const RtlExpr& cond = src.children[0];
+  if (!cond.IsComparison() || cond.children.size() != 2 || cond.children[0].op != RtlOp::kReg ||
+      cond.children[1].op != RtlOp::kConstInt || cond.children[1].int_val != 0) {
+    return;
+  }
+  const RtlMachineMode cm = cond.mode;
+  if (cm != RtlMachineMode::kSi && !(cm == RtlMachineMode::kDi && ctx.cfg.target_64bit)) {
+    return;
+  }
+  RtlOp i2_cmp_op = RtlOp::kLt;
+  bool rzero_on_lhs = true;
+  RtlOp i3_branch_op = RtlOp::kEq;
+  switch (cond.op) {
+    case RtlOp::kLe:
+      i2_cmp_op = RtlOp::kLt;
+      rzero_on_lhs = true;
+      i3_branch_op = RtlOp::kEq;
+      break;
+    case RtlOp::kGt:
+      i2_cmp_op = RtlOp::kLt;
+      rzero_on_lhs = true;
+      i3_branch_op = RtlOp::kNe;
+      break;
+    case RtlOp::kLt:
+      i2_cmp_op = RtlOp::kLt;
+      rzero_on_lhs = false;
+      i3_branch_op = RtlOp::kNe;
+      break;
+    case RtlOp::kGe:
+      i2_cmp_op = RtlOp::kLt;
+      rzero_on_lhs = false;
+      i3_branch_op = RtlOp::kEq;
+      break;
+    case RtlOp::kEq:
+    case RtlOp::kLeu:
+      i2_cmp_op = RtlOp::kLtu;
+      rzero_on_lhs = true;
+      i3_branch_op = RtlOp::kEq;
+      break;
+    case RtlOp::kNe:
+    case RtlOp::kGtu:
+      i2_cmp_op = RtlOp::kLtu;
+      rzero_on_lhs = true;
+      i3_branch_op = RtlOp::kNe;
+      break;
+    default:
+      return;
+  }
+
+  // Mirrors `reload1.c:2352`: `alter_reg` passes `align = -1`
+  // (`BIGGEST_ALIGNMENT` = 8 bytes on MIPS) to `assign_stack_local`, so every
+  // fresh `combine`-eliminated `t1` consumes an 8-byte aligned frame slot.
+  const int slot_bytes = 8;
+  const std::optional<int> p_spill = alloc.PeekSpillPhantom(0);
+  const bool can_use_fresh =
+      !p_spill.has_value() && alloc.remaining_unaccessed_frame_bytes >= slot_bytes;
+  if (!p_spill.has_value() && !can_use_fresh) {
+    return;
+  }
+
+  const RtlExpr& cmp_reg = cond.children[0];
+  const bool cmp_reg_dies_at_k = std::any_of(
+      parsed[k].pn.reg_notes.begin(), parsed[k].pn.reg_notes.end(), [&](const RtlRegNote& note) {
+        return note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kReg &&
+               note.datum.RegNo() == cmp_reg.RegNo();
+      });
+
+  struct ZeroInitCand {
+    int deficit = 0;
+    size_t p1 = 0;
+    RtlExpr r_zero_reg;
+  };
+  std::vector<ZeroInitCand> zero_cands;
+  for (size_t rev = k; rev > 0; --rev) {
+    const size_t p1 = rev - 1;
+    if (parsed[p1].is_loop_note) {
+      continue;
+    }
+    const RtlExpr& p1_pat = parsed[p1].pn.pattern;
+    if (p1_pat.IsCallPattern() || IsVolatileInsnP(p1_pat)) {
+      break;
+    }
+    if (!p1_pat.IsSet() || !p1_pat.SetDest().IsPseudoReg() || p1_pat.SetDest().mode != cm ||
+        p1_pat.SetSrc().op != RtlOp::kConstInt || p1_pat.SetSrc().int_val != 0 ||
+        !parsed[p1].pn.reg_notes.empty()) {
+      continue;
+    }
+    const int r_zero = p1_pat.SetDest().RegNo();
+    if (r_zero < kMipsFirstUserPseudoRegister || r_zero == cmp_reg.RegNo()) {
+      continue;
+    }
+    const auto dit = ctx.ref_deficit_by_pseudo.find(r_zero);
+    const int deficit = (dit != ctx.ref_deficit_by_pseudo.end()) ? dit->second : 0;
+    if (!p_spill.has_value() && deficit <= 0) {
+      continue;
+    }
+    const RtlExpr r_zero_reg = p1_pat.SetDest();
+    if (MultiDefZeroRegHasSignBitSensitiveUse(ctx, r_zero_reg, &parsed)) {
+      continue;
+    }
+    bool intervening_ok = true;
+    for (size_t mid = p1 + 1; mid < k; ++mid) {
+      if (parsed[mid].is_loop_note) {
+        continue;
+      }
+      const RtlExpr& mp = parsed[mid].pn.pattern;
+      if (RegReferencedP(r_zero_reg, mp, ctx.cfg) || RegSetP(r_zero_reg, mp, ctx.cfg) ||
+          RegSetP(cmp_reg, mp, ctx.cfg) ||
+          (cmp_reg_dies_at_k && RegReferencedP(cmp_reg, mp, ctx.cfg))) {
+        intervening_ok = false;
+        break;
+      }
+    }
+    if (!intervening_ok) {
+      continue;
+    }
+    zero_cands.push_back(ZeroInitCand{.deficit = deficit, .p1 = p1, .r_zero_reg = r_zero_reg});
+  }
+  if (zero_cands.empty()) {
+    return;
+  }
+  std::sort(zero_cands.begin(), zero_cands.end(), [](const ZeroInitCand& a, const ZeroInitCand& b) {
+    if ((a.deficit > 0) != (b.deficit > 0)) {
+      return a.deficit > b.deficit;
+    }
+    if (a.deficit != b.deficit) {
+      return a.deficit > b.deficit;
+    }
+    return a.p1 > b.p1;
+  });
+
+  constexpr size_t kMaxZeroInitCands = 3;
+  const int t1 = p_spill.has_value() ? *p_spill : alloc.PeekFresh(0);
+  const RtlExpr t1_reg = RtlExpr::MakeReg(cm, t1);
+  for (size_t ci = 0; ci < std::min(zero_cands.size(), kMaxZeroInitCands); ++ci) {
+    const ZeroInitCand& zc = zero_cands[ci];
+    const RtlExpr i2_pat = RtlExpr::MakeSet(
+        t1_reg, RtlExpr::MakeBinary(i2_cmp_op, cm, rzero_on_lhs ? zc.r_zero_reg : cmp_reg,
+                                    rzero_on_lhs ? cmp_reg : zc.r_zero_reg));
+    RtlExpr new_ite = src;
+    new_ite.children[0] = RtlExpr::MakeBinary(i3_branch_op, cm, t1_reg, RtlExpr::MakeConstInt(0));
+    const RtlExpr i3_pat = RtlExpr::MakeSet(pat.SetDest(), std::move(new_ite));
+    if (!IsDirectlyRecognizableInsn(i2_pat, ctx.cfg) ||
+        !IsDirectlyRecognizableInsn(i3_pat, ctx.cfg)) {
+      continue;
+    }
+    SplitCandidate cand;
+    cand.tier = 1;
+    cand.kind = 76;
+    cand.label = "branch_zero_scc_zero_reg";
+    cand.patterns = {i2_pat, i3_pat};
+    cand.temp_pseudos = {t1};
+    if (p_spill.has_value()) {
+      cand.used_phantom_spills.push_back(*p_spill);
+    } else {
+      cand.frame_size_reduction_bytes = slot_bytes;
+    }
+    if (zc.p1 + 1 < k) {
+      cand.hoist_first_after_idx = zc.p1;
+    }
+    out->push_back(std::move(cand));
+  }
+}
+
 // Enumerates MIPS `mips.md` Tier-1 & Tier-2 split candidates (`step38_design.md` §4.2).
 std::vector<SplitCandidate> EnumerateInsnSplitCandidates(const ParsedBlockInsn& slot,
                                                          const CombineValueState& state,
@@ -1321,7 +1708,9 @@ struct BlockBuildResult {
   std::vector<std::pair<size_t, size_t>> must_precede;
   std::vector<int> added_temps;
   std::vector<int> used_phantoms;
+  std::vector<int> used_spill_phantoms;
   std::vector<int> extra_set_regs;
+  int frame_size_reduction_bytes = 0;
 };
 
 BlockBuildResult BuildBlockWithSplits(const RtlBasicBlock& orig_blk,
@@ -1332,9 +1721,46 @@ BlockBuildResult BuildBlockWithSplits(const RtlBasicBlock& orig_blk,
   res.block = orig_blk;
   res.block.instructions.clear();
   res.block.rtl_insns.clear();
+  struct HoistedSplitTail {
+    RtlInsn tail_insn;
+    const SplitCandidate* cand = nullptr;
+  };
+  absl::btree_map<size_t, std::vector<std::pair<size_t, RtlInsn>>> hoisted_after_idx;
+  absl::btree_map<size_t, HoistedSplitTail> hoisted_tail_at_k;
+  for (const auto& [k, cand] : active_splits) {
+    if (!cand.hoist_first_after_idx.has_value() || cand.patterns.size() != 2 ||
+        *cand.hoist_first_after_idx >= k || k >= parsed.size()) {
+      continue;
+    }
+    if (auto notes = InvertDistributeNotes(parsed[k].pn, cand, cfg); notes.has_value()) {
+      hoisted_after_idx[*cand.hoist_first_after_idx].emplace_back(
+          k, FormatSplitSubInsn(cand.patterns[0], (*notes)[0]));
+      hoisted_tail_at_k[k] = HoistedSplitTail{
+          .tail_insn = FormatSplitSubInsn(cand.patterns[1], (*notes)[1]),
+          .cand = &cand,
+      };
+    }
+  }
+  absl::btree_map<size_t, size_t> hoisted_out_pos_by_k;
   for (size_t k = 0; k < parsed.size(); ++k) {
-    const auto it = active_splits.find(k);
-    if (it != active_splits.end()) {
+    if (const auto tit = hoisted_tail_at_k.find(k); tit != hoisted_tail_at_k.end()) {
+      const size_t tail_out = res.block.instructions.size();
+      res.block.AddInsn(tit->second.tail_insn);
+      res.insn_prov.push_back(k);
+      if (const auto hit = hoisted_out_pos_by_k.find(k); hit != hoisted_out_pos_by_k.end()) {
+        res.must_precede.emplace_back(hit->second, tail_out);
+      }
+      const SplitCandidate& cand = *tit->second.cand;
+      res.added_temps.insert(res.added_temps.end(), cand.temp_pseudos.begin(),
+                             cand.temp_pseudos.end());
+      res.used_phantoms.insert(res.used_phantoms.end(), cand.used_phantom_ptrs.begin(),
+                               cand.used_phantom_ptrs.end());
+      res.used_spill_phantoms.insert(res.used_spill_phantoms.end(),
+                                     cand.used_phantom_spills.begin(),
+                                     cand.used_phantom_spills.end());
+      res.frame_size_reduction_bytes += cand.frame_size_reduction_bytes;
+    } else if (const auto it = active_splits.find(k);
+               it != active_splits.end() && !it->second.hoist_first_after_idx.has_value()) {
       const SplitCandidate& cand = it->second;
       if (auto notes = InvertDistributeNotes(parsed[k].pn, cand, cfg); notes.has_value()) {
         const size_t first_out = res.block.instructions.size();
@@ -1349,11 +1775,25 @@ BlockBuildResult BuildBlockWithSplits(const RtlBasicBlock& orig_blk,
                                cand.temp_pseudos.end());
         res.used_phantoms.insert(res.used_phantoms.end(), cand.used_phantom_ptrs.begin(),
                                  cand.used_phantom_ptrs.end());
-        continue;
+        res.used_spill_phantoms.insert(res.used_spill_phantoms.end(),
+                                       cand.used_phantom_spills.begin(),
+                                       cand.used_phantom_spills.end());
+        res.frame_size_reduction_bytes += cand.frame_size_reduction_bytes;
+      } else {
+        res.block.AddInsn(parsed[k].orig_insn);
+        res.insn_prov.push_back(k);
+      }
+    } else {
+      res.block.AddInsn(parsed[k].orig_insn);
+      res.insn_prov.push_back(k);
+    }
+    if (const auto hit = hoisted_after_idx.find(k); hit != hoisted_after_idx.end()) {
+      for (const auto& [src_k, i2_insn] : hit->second) {
+        hoisted_out_pos_by_k[src_k] = res.block.instructions.size();
+        res.block.AddInsn(i2_insn);
+        res.insn_prov.push_back(src_k);
       }
     }
-    res.block.AddInsn(parsed[k].orig_insn);
-    res.insn_prov.push_back(k);
   }
   return res;
 }
@@ -1361,9 +1801,14 @@ BlockBuildResult BuildBlockWithSplits(const RtlBasicBlock& orig_blk,
 void ReconstructPreCombineSideband(const RtlControlFlowGraph& combine_cfg_x,
                                    const std::vector<int>& added_temps,
                                    const std::vector<int>& extra_set_regs, int next_fresh_reg,
-                                   RtlControlFlowGraph* out_cfg) {
+                                   RtlControlFlowGraph* out_cfg,
+                                   int frame_size_reduction_bytes = 0) {
   out_cfg->pass = RtlPassKind::kFlow;
   out_cfg->sideband = combine_cfg_x.sideband;
+  if (frame_size_reduction_bytes > 0) {
+    out_cfg->sideband.frame_size_bytes =
+        std::max(0, out_cfg->sideband.frame_size_bytes - frame_size_reduction_bytes);
+  }
   int max_reg = std::max(out_cfg->sideband.max_regno, next_fresh_reg);
   for (int t : added_temps) {
     max_reg = std::max(max_reg, t + 1);
@@ -2305,11 +2750,14 @@ bool TryResolveCrossBlockNonzeroMasks(
                               RtlControlFlowGraph* cfg) {
     std::vector<int> all_temps;
     std::vector<int> all_extras;
+    int frame_reduction = 0;
     for (const BlockBuildResult& br : blocks) {
       all_temps.insert(all_temps.end(), br.added_temps.begin(), br.added_temps.end());
       all_extras.insert(all_extras.end(), br.extra_set_regs.begin(), br.extra_set_regs.end());
+      frame_reduction += br.frame_size_reduction_bytes;
     }
-    ReconstructPreCombineSideband(combine_cfg_x, all_temps, all_extras, next_reg, cfg);
+    ReconstructPreCombineSideband(combine_cfg_x, all_temps, all_extras, next_reg, cfg,
+                                  frame_reduction);
   };
 
   static constexpr int64_t kMaskConsts[] = {-2, -1, 0x55550000};
@@ -3552,6 +4000,8 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
        ctx.base_granular_replay.pointer_regnos_match == ctx.base_full_replay.pointer_regnos_match);
   int next_fresh_reg = ctx.next_fresh_reg;
   absl::btree_set<int> claimed_phantoms;
+  absl::btree_set<int> claimed_spill_phantoms;
+  int remaining_unaccessed_frame_bytes = ctx.unaccessed_top_frame_bytes;
 
   // Phase 1: Enumerate per-instruction split alternatives and pick active split
   // according to `assignments` (Tier-1 default at `alt == 0`, Tier-2 unsplit at `alt == 0`).
@@ -3563,9 +4013,12 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
     const bool suppress_choices = guidance.suppress_choice_blocks.contains(b);
     const std::vector<ParsedBlockInsn>& parsed = ctx.parsed_blocks[b];
     for (size_t k = 0; k < parsed.size(); ++k) {
-      const SplitTempAllocator alloc{next_fresh_reg, &ctx.phantom_pointer_pool, &claimed_phantoms};
+      const SplitTempAllocator alloc{next_fresh_reg,          &ctx.phantom_pointer_pool,
+                                     &claimed_phantoms,       &ctx.phantom_spill_pool,
+                                     &claimed_spill_phantoms, remaining_unaccessed_frame_bytes};
       std::vector<SplitCandidate> cands =
           EnumerateInsnSplitCandidates(parsed[k], ctx.insn_states[b][k], ctx.cfg, alloc);
+      AddBranchZeroSccWithZeroInitSplits(k, parsed, ctx, alloc, &cands);
       if (cands.empty()) {
         continue;
       }
@@ -3622,6 +4075,10 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
         const SplitCandidate& chosen = *menu[alt];
         next_fresh_reg += static_cast<int>(chosen.temp_pseudos.size());
         claimed_phantoms.insert(chosen.used_phantom_ptrs.begin(), chosen.used_phantom_ptrs.end());
+        claimed_spill_phantoms.insert(chosen.used_phantom_spills.begin(),
+                                      chosen.used_phantom_spills.end());
+        remaining_unaccessed_frame_bytes =
+            std::max(0, remaining_unaccessed_frame_bytes - chosen.frame_size_reduction_bytes);
         block_active_splits[b][k] = chosen;
       }
     }
@@ -3657,11 +4114,24 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
     }
     return extras;
   };
+  auto collect_frame_reduction_excluding = [&](std::optional<size_t> skip_b) {
+    int total = 0;
+    for (size_t bi = 0; bi < n; ++bi) {
+      if (skip_b.has_value() && bi == *skip_b) {
+        continue;
+      }
+      total += built_blocks[bi].frame_size_reduction_bytes;
+    }
+    return total;
+  };
   auto rebuild_claimed_phantoms = [&]() {
     claimed_phantoms.clear();
+    claimed_spill_phantoms.clear();
     for (size_t bi = 0; bi < n; ++bi) {
       claimed_phantoms.insert(built_blocks[bi].used_phantoms.begin(),
                               built_blocks[bi].used_phantoms.end());
+      claimed_spill_phantoms.insert(built_blocks[bi].used_spill_phantoms.begin(),
+                                    built_blocks[bi].used_spill_phantoms.end());
     }
   };
   all_added_temps = collect_temps_excluding(std::nullopt);
@@ -3673,7 +4143,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
     cand_cfg.rpo_blocks[b] = built_blocks[b].block;
   }
   ReconstructPreCombineSideband(combine_cfg_x, all_added_temps, all_extra_sets, next_fresh_reg,
-                                &cand_cfg);
+                                &cand_cfg, collect_frame_reduction_excluding(std::nullopt));
 
   absl::btree_map<size_t, absl::btree_map<size_t, std::vector<int>>> dead_note_diffs_by_block;
   // Fast path: 1 replay call verifies the entire function!
@@ -3759,7 +4229,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
       all_added_temps = collect_temps_excluding(std::nullopt);
       all_extra_sets = collect_extra_sets_excluding(std::nullopt);
       ReconstructPreCombineSideband(combine_cfg_x, all_added_temps, all_extra_sets, next_fresh_reg,
-                                    &cand_cfg);
+                                    &cand_cfg, collect_frame_reduction_excluding(std::nullopt));
     };
     absl::btree_map<size_t, absl::btree_map<size_t, SplitCandidate>> orig_splits_by_block;
     for (size_t b : rollback_blocks) {
@@ -3811,8 +4281,9 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
         std::vector<int> trial_extra_sets = collect_extra_sets_excluding(b);
         trial_extra_sets.insert(trial_extra_sets.end(), trial_br.extra_set_regs.begin(),
                                 trial_br.extra_set_regs.end());
-        ReconstructPreCombineSideband(combine_cfg_x, trial_temps, trial_extra_sets, next_fresh_reg,
-                                      &cand_cfg);
+        ReconstructPreCombineSideband(
+            combine_cfg_x, trial_temps, trial_extra_sets, next_fresh_reg, &cand_cfg,
+            collect_frame_reduction_excluding(b) + trial_br.frame_size_reduction_bytes);
         const CombineReplayResult rg =
             VerifyCombineReplay(cand_cfg, combine_cfg_x, profile, DispatchMode::kGranularPass);
         const bool ok_g = !rg.mismatched_blocks.contains(b) && rg.pointer_regnos_match &&

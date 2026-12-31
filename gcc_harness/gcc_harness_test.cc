@@ -5374,5 +5374,47 @@ TEST(GccHarnessTest, Stage8FlowPointerRegnosPreservationAndVerifyFlowStageRightI
   }
 }
 
+TEST(GccHarnessTest, GapPseudoBeforeDiModeUsesWordMode) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+
+  // Regression for `emit-rtl.c:3131-3133`: materializing `(reg:DI 92)` across
+  // an unreferenced gap pseudo `91` (`reg_n_refs[91] = 2`) must keep gap `91`
+  // in `SImode` (so `regclass` assigns `ST_REGS` and `global_alloc` leaves
+  // `91` unallocated instead of assigning `$hi/$lo = 64`).
+  {
+    RtlControlFlowGraph lreg;
+    lreg.pass = RtlPassKind::kLreg;
+    lreg.sideband.max_regno = 93;
+    lreg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    lreg.sideband.reg_n_refs[91] = 2;
+    lreg.sideband.reg_live_length[91] = 1;
+    lreg.sideband.reg_n_refs[92] = 2;
+    lreg.sideband.reg_n_sets[92] = 1;
+    lreg.sideband.reg_n_deaths[92] = 1;
+    lreg.sideband.reg_live_length[92] = 2;
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:DI 92) (mult:DI (sign_extend:DI (reg:SI 4 a0)) "
+        "(sign_extend:DI (reg:SI 5 a1)))) (clobber (scratch:SI)) ] ) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 5 a1) "
+        "(expr_list:REG_UNUSED (scratch:SI) (nil))))");
+    b0.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 92)) (expr_list:REG_DEAD (reg:DI 92) (nil))");
+    b0.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    lreg.rpo_blocks = {std::move(b0)};
+
+    GccContext ctx;
+    FunctionHooks hooks(&ctx);
+    ctx.BeginFunction("gap_pseudo_before_di_mode");
+    hooks.ApplyCompilationProfile(o2_prof);
+    const SubfunctionBoundarySnapshot snap = hooks.ExecuteSubfunctionBoundary(
+        SubfunctionId::kGlobalAlloc, lreg, {}, o2_prof.optimize_level, o2_prof.c_flags);
+    EXPECT_FALSE(snap.post_state.sideband.reg_renumber.contains(91));
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::gcc_harness

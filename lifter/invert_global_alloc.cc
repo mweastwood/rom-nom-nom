@@ -10582,7 +10582,7 @@ struct GlobalAllocRunDiagnostics {
   int synthetic_ref_changes = 0;
   int synthetic_len_changes = 0;
   int ref_l1_delta = 0;
-  bool has_equal_priority_tie_inversion = false;
+  bool has_preferred_order_regno_inversion = false;
   std::vector<int> preferred_global_regno_order;
 
   int TotalSyntheticEdits() const { return synthetic_ref_changes + synthetic_len_changes; }
@@ -10627,31 +10627,21 @@ void ComputeGlobalAllocRunDiagnostics(const RtlControlFlowGraph& clean_pre_recon
     return;
   }
   diag_out->preferred_global_regno_order.reserve(fin_order.size());
-  std::vector<int> clean_pri;
-  clean_pri.reserve(fin_order.size());
   for (int a : fin_order) {
-    const int r = fin_m.allocno_reg[a];
-    diag_out->preferred_global_regno_order.push_back(r);
-    const auto r_it = clean_pre_reconcile_cfg.sideband.reg_n_refs.find(r);
-    const auto l_it = clean_pre_reconcile_cfg.sideband.reg_live_length.find(r);
-    const int refs = (r_it != clean_pre_reconcile_cfg.sideband.reg_n_refs.end()) ? r_it->second : 0;
-    const int len =
-        (l_it != clean_pre_reconcile_cfg.sideband.reg_live_length.end()) ? l_it->second : 0;
-    clean_pri.push_back(ComputeAllocnoPriority(refs, len, fin_m.allocno_size[a]));
+    diag_out->preferred_global_regno_order.push_back(fin_m.allocno_reg[a]);
   }
   // Mirrors `global.c:605-607` (`allocno_compare`): permuting user pseudo
-  // register numbers (`>= kMipsFirstUserPseudoRegister`) only changes Stage-8
-  // flow-authentic tie-breaking when two allocnos have equal clean priority
-  // (`clean_pri[i] == clean_pri[j]`) yet `preferred_global_regno_order` places
-  // a higher-numbered pseudo ahead of a lower-numbered one.
-  for (size_t i = 0; i < fin_order.size() && !diag_out->has_equal_priority_tie_inversion; ++i) {
+  // register numbers (`>= kMipsFirstUserPseudoRegister`) into
+  // `preferred_global_regno_order` resolves both equal-priority tie-break
+  // inversions and strict-gap (`u > v`) synthetic ref inflation whenever a
+  // higher-numbered allocated pseudo precedes a lower-numbered one.
+  for (size_t i = 0; i < fin_order.size() && !diag_out->has_preferred_order_regno_inversion; ++i) {
     const int ru = diag_out->preferred_global_regno_order[i];
     if (ru < kMipsFirstUserPseudoRegister || fin_m.target_hr[fin_order[i]] < 0) continue;
     for (size_t j = i + 1; j < fin_order.size(); ++j) {
       const int rv = diag_out->preferred_global_regno_order[j];
-      if (rv >= kMipsFirstUserPseudoRegister && fin_m.target_hr[fin_order[j]] >= 0 && ru > rv &&
-          clean_pri[i] == clean_pri[j]) {
-        diag_out->has_equal_priority_tie_inversion = true;
+      if (rv >= kMipsFirstUserPseudoRegister && fin_m.target_hr[fin_order[j]] >= 0 && ru > rv) {
+        diag_out->has_preferred_order_regno_inversion = true;
         break;
       }
     }
@@ -11167,7 +11157,7 @@ absl::StatusOr<RtlControlFlowGraph> InvertGlobalAlloc(const RtlControlFlowGraph&
       (replay_report != nullptr && unavoidable_score.first > 0);
   absl::btree_map<int, int> active_remap;
   if (allow_pseudo_renumbering && !skip_canon_for_exact_reject &&
-      diag.has_equal_priority_tie_inversion &&
+      diag.has_preferred_order_regno_inversion &&
       (diag.TotalSyntheticEdits() > 0 || score > unavoidable_score)) {
     RtlControlFlowGraph cand_greg = greg_cfg;
     absl::btree_map<int, int> step_remap;

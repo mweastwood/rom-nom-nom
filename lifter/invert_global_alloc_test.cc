@@ -7601,6 +7601,117 @@ TEST_F(InvertGlobalAllocTest,
   }
 }
 
+TEST_F(InvertGlobalAllocTest, PreferredOrderRegnoInversionReducesSyntheticRefInflation) {
+  // Mirrors `global.c:605-607` (`allocno_compare` regno tie-breaker): when two
+  // conflicting call-crossing allocnos have unequal clean priorities
+  // (`r72 -> $s1 = 17` with `refs = 2, len = 4` -> `pri = 5000` vs
+  // `r73 -> $s0 = 16` with `refs = 2, len = 6` -> `pri = 3333`), renumbering
+  // `r73 -> 72, r72 -> 73` lets the earlier-preferred allocno win the tie at
+  // `pri = 5000` (`refs = 3`, L1 delta `1`) instead of requiring strict
+  // `pri > 5000` (`refs = 4`, L1 delta `2`).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto build_cfg = [](int r72_hr, int r73_hr, bool r73_longer) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+    cfg.sideband.max_regno = 76;
+    cfg.sideband.reg_renumber = {{72, r72_hr}, {73, r73_hr}};
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {72, 73, 29, 31};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    if (r73_longer) {
+      b0.instructions = {
+          "(set (reg:SI 73) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+          "(set (reg:SI 8 t0) (plus:SI (reg:SI 6 a2) (const_int 3))) "
+          "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
+          "(set (reg:SI 72) (plus:SI (reg:SI 5 a1) (const_int 2))) "
+          "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+          "(set (mem:SI (reg:SI 7 a3)) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+      };
+    } else {
+      b0.instructions = {
+          "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+          "(set (reg:SI 8 t0) (plus:SI (reg:SI 6 a2) (const_int 3))) "
+          "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
+          "(set (reg:SI 73) (plus:SI (reg:SI 5 a1) (const_int 2))) "
+          "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+          "(set (mem:SI (reg:SI 7 a3)) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+      };
+    }
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 72) (reg:SI 73))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  // Positive: `r73` (longer live length, lower clean priority, target `$s0 = 16`)
+  // has higher regno than `r72` (shorter live length, target `$s1 = 17`).
+  // With `allow_pseudo_renumbering = true`, swapping `73 <-> 72` strictly reduces
+  // `reg_n_refs` inflation (`4 -> 3`) while preserving 0 live-GCC mismatches.
+  {
+    const RtlControlFlowGraph greg = build_cfg(/*r72_hr=*/17, /*r73_hr=*/16, /*r73_longer=*/true);
+    GlobalAllocReplayReport rep_no_renum;
+    const auto lreg_no_renum =
+        InvertGlobalAlloc(greg, o2_prof, &rep_no_renum, /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg_no_renum.ok()) << lreg_no_renum.status();
+    EXPECT_EQ(rep_no_renum.primary_mismatches, 0);
+
+    GlobalAllocReplayReport rep_renum;
+    absl::btree_map<int, int> remap;
+    const auto lreg_renum =
+        InvertGlobalAlloc(greg, o2_prof, &rep_renum, /*allow_pseudo_renumbering=*/true, &remap);
+    ASSERT_TRUE(lreg_renum.ok()) << lreg_renum.status();
+    EXPECT_EQ(rep_renum.primary_mismatches, 0);
+    ASSERT_EQ(remap.at(73), 72);
+    ASSERT_EQ(remap.at(72), 73);
+    EXPECT_LT(lreg_renum->sideband.reg_n_refs.at(72), lreg_no_renum->sideband.reg_n_refs.at(73));
+
+    RtlControlFlowGraph expected_greg = greg;
+    ASSERT_TRUE(RemapPseudoRegistersInCfg(remap, &expected_greg));
+    ctx->BeginFunction("preferred_order_regno_inversion_live_gcc");
+    hooks->ApplyCompilationProfile(o2_prof);
+    regclass_init();
+    const SubfunctionBoundarySnapshot snap = hooks->ExecuteSubfunctionBoundary(
+        SubfunctionId::kGlobalAlloc, *lreg_renum, {}, o2_prof.optimize_level, o2_prof.c_flags,
+        o2_prof.gp_symbol_sizes);
+    EXPECT_EQ(snap.post_state.sideband.reg_renumber, expected_greg.sideband.reg_renumber);
+  }
+
+  // Negative: when the longer-lived `$s0 = 16` allocno already has the lower
+  // pseudo number (`r72 -> 16`, `r73 -> 17`), there is no preferred-order regno
+  // inversion and `InvertGlobalAlloc` emits an empty remap.
+  {
+    const RtlControlFlowGraph greg = build_cfg(/*r72_hr=*/16, /*r73_hr=*/17, /*r73_longer=*/false);
+    GlobalAllocReplayReport rep;
+    absl::btree_map<int, int> remap;
+    const auto lreg =
+        InvertGlobalAlloc(greg, o2_prof, &rep, /*allow_pseudo_renumbering=*/true, &remap);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+    EXPECT_TRUE(remap.empty());
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllCases, InvertGlobalAllocCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {
