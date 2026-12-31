@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -123,6 +124,7 @@ enum GccMachineMode {
   kDiMode = 6,
   kSfMode = 12,
   kDfMode = 13,
+  kBlkMode = 26,
   kCcMode = 27,
   kNumMachineModes = 32,
 };
@@ -356,7 +358,19 @@ class GccContext {
   };
 
  private:
+  struct LoweredCType {
+    void* unqualified_type = nullptr;
+    bool top_const = false;
+    bool top_volatile = false;
+  };
+
   static void EnsureGlobalInit();
+
+  LoweredCType LowerCType(const CType& c_type);
+  void* BuildRecordTypeTree(const std::shared_ptr<const CRecordType>& record);
+  void* BuildFunctionTypeTree(const CFunctionType& fn_type);
+  void* BuildIntegerConstantTree(int64_t value, bool is_unsigned, bool is_long_long, bool is_hex);
+  void* BuildVarDeclTreeImpl(const VariableDeclarationStatement& var_decl, bool build_initializer);
 
   Rtx RegisterConstantPoolEntry(int label_num, const Stage0ConstantPoolEntry& cp,
                                 int preferred_mode);
@@ -370,9 +384,12 @@ class GccContext {
   std::vector<MipsPrologueArgSpec> active_prologue_args_;
   absl::flat_hash_map<std::string, Rtx> label_map_;
   absl::flat_hash_map<std::string, void*> decl_map_;
+  absl::flat_hash_map<std::string, void*> record_type_map_;
+  absl::flat_hash_map<std::shared_ptr<const CRecordType>, void*> anon_record_type_map_;
   absl::flat_hash_map<std::string, void*> c_label_decl_map_;
   absl::flat_hash_map<std::string, Rtx> pool_symbol_map_;
   absl::flat_hash_map<int, int> insn_uid_to_rpo_block_;
+  int compound_depth_ = 0;
 };
 
 }  // namespace rom_nom_nom::gcc_harness
