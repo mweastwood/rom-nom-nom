@@ -322,7 +322,6 @@ extern int reorg_max_uid;
 extern int* uid_to_ruid;
 extern GccObstack unfilled_slots_obstack;
 extern rtx_def** unfilled_firstobj;
-void obstack_free(GccObstack* ob, void* obj);
 extern rtx_def* end_of_function_label;
 extern void** target_hash_table;
 extern int* bb_ticks;
@@ -2678,8 +2677,14 @@ void FunctionHooks::PrepareReorgState(Rtx first) {
   const int max_uid = get_max_uid() + 64;
   reorg_max_uid = max_uid;
   uid_to_ruid = AllocZeroed<int>(max_uid + 1);
+  GccContext::ResetReorgUnfilledSlotsObstack();
   gcc_obstack_begin(&unfilled_slots_obstack, 0, 0, reinterpret_cast<void* (*)(long)>(xmalloc),
                     std::free);
+  // Mirror `reorg.c:4221` (`obstack_alloc(..., 0)` -> `obstack.h:396`): keep
+  // `maybe_empty_object = 1` so `_obstack_newchunk` (`obstack.c:266-270`) never
+  // frees the first chunk containing `unfilled_firstobj` when > ~507 delay-slot
+  // insns are pushed.
+  unfilled_slots_obstack.maybe_empty_object = 1;
   unfilled_firstobj = reinterpret_cast<Rtx*>(unfilled_slots_obstack.object_base);
   int ruid = 0;
   for (Rtx insn = first; insn != nullptr; insn = insn->fld[2].rtx) {
@@ -2886,9 +2891,7 @@ void FunctionHooks::RunDbrSchedule(Rtx first) {
   RunFindBasicBlocks(head, nullptr);
   RefreshJumpLabelsAndNuses(head);
   RestoreBasicBlockLiveAtStartAfterFindBasicBlocks(saved_live, *ctx_);
-  if (unfilled_firstobj != nullptr) {
-    obstack_free(&unfilled_slots_obstack, unfilled_firstobj);
-  }
+  GccContext::ResetReorgUnfilledSlotsObstack();
   dbr_schedule(head, nullptr);
   CleanupReorgBlockMarkers(ctx_->GetInsns());
 }
@@ -6474,8 +6477,9 @@ InProcessCc1CompilationResult RunInProcessCc1Compilation(std::string_view c_sour
   in_section = 0;
   extern_head = nullptr;
   const_labelno = 0;
-  permanent_allocation(1);
   current_function_decl = nullptr;
+  GccContext::ResetReorgUnfilledSlotsObstack();
+  permanent_allocation(1);
   reload_completed = 0;
   void* saved_decls = getdecls();
   void* saved_tags = gettags();

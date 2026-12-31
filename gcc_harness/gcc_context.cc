@@ -147,6 +147,9 @@ void expand_end_case(void* orig_index);
 void expand_label(void* body);
 void expand_goto(void* body);
 void* _obstack_newchunk(GccObstack* ob, int length);
+void obstack_free(GccObstack* ob, void* obj);
+extern GccObstack unfilled_slots_obstack;
+extern rtx_def** unfilled_firstobj;
 void init_insn_lengths();
 int rtx_equal_p(rtx_def* x, rtx_def* y);
 
@@ -1052,6 +1055,14 @@ GccContext::GccContext() {
 
 GccContext::~GccContext() = default;
 
+void GccContext::ResetReorgUnfilledSlotsObstack() {
+  if (unfilled_firstobj != nullptr) {
+    obstack_free(&unfilled_slots_obstack, nullptr);
+    unfilled_slots_obstack.chunk = nullptr;
+    unfilled_firstobj = nullptr;
+  }
+}
+
 void GccContext::BeginFunction(std::string_view func_name) {
   current_func_name_ = std::string(func_name);
   active_is_variadic_ = false;
@@ -1072,6 +1083,7 @@ void GccContext::BeginFunction(std::string_view func_name) {
   init_insn_lengths();
   current_function_decl = nullptr;
   clear_const_double_mem();
+  ResetReorgUnfilledSlotsObstack();
   permanent_allocation(1);
   temporary_allocation();
 
@@ -1225,18 +1237,23 @@ void GccContext::DecayParamType(LoweredCType* lowered) {
   }
 }
 
+namespace {
+
+bool IsVoidParamType(const CType& type) {
+  return type.pointer_depth == 0 && type.record_type == nullptr && type.function_type == nullptr &&
+         type.array_dimensions.empty() && absl::StripAsciiWhitespace(type.name) == "void";
+}
+
+}  // namespace
+
 void* GccContext::BuildFunctionTypeTree(const CFunctionType& fn_type) {
   void* ret_type = BuildCTypeTree(fn_type.return_type);
   if (!fn_type.is_prototyped) {
     return build_function_type(ret_type, nullptr);
   }
   void* arg_types = fn_type.is_variadic ? nullptr : tree_cons(nullptr, void_type_node, nullptr);
-  const bool lone_void_param =
-      !fn_type.is_variadic && fn_type.parameter_types.size() == 1 &&
-      fn_type.parameter_types[0].pointer_depth == 0 &&
-      fn_type.parameter_types[0].record_type == nullptr &&
-      fn_type.parameter_types[0].function_type == nullptr &&
-      absl::StripAsciiWhitespace(fn_type.parameter_types[0].name) == "void";
+  const bool lone_void_param = !fn_type.is_variadic && fn_type.parameter_types.size() == 1 &&
+                               IsVoidParamType(fn_type.parameter_types[0]);
   if (!lone_void_param) {
     for (auto it = fn_type.parameter_types.rbegin(); it != fn_type.parameter_types.rend(); ++it) {
       LoweredCType lowered = LowerCType(*it);
@@ -1585,16 +1602,13 @@ void* GccContext::BeginFunctionFromAst(const FunctionDeclaration& func_decl,
   init_insn_lengths();
   current_function_decl = nullptr;
   clear_const_double_mem();
+  ResetReorgUnfilledSlotsObstack();
   permanent_allocation(1);
   temporary_allocation();
 
   void* ret_type = BuildCTypeTree(func_decl.ReturnType());
-  const bool has_lone_void_param = func_decl.Parameters().size() == 1 &&
-                                   func_decl.Parameters()[0].type.name == "void" &&
-                                   func_decl.Parameters()[0].type.pointer_depth == 0 &&
-                                   func_decl.Parameters()[0].type.record_type == nullptr &&
-                                   func_decl.Parameters()[0].type.function_type == nullptr &&
-                                   func_decl.Parameters()[0].type.array_dimensions.empty();
+  const bool has_lone_void_param = !func_decl.IsVariadic() && func_decl.Parameters().size() == 1 &&
+                                   IsVoidParamType(func_decl.Parameters()[0].type);
   const size_t effective_param_count = has_lone_void_param ? 0 : func_decl.Parameters().size();
   std::vector<LoweredCType> lowered_params;
   lowered_params.reserve(effective_param_count);

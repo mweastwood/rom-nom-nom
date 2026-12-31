@@ -353,6 +353,12 @@ class GccContext {
   // `force_const_mem` adds a constant-pool entry during `yyparse()`.
   static void SetCc1ConstantPoolCaptureTarget(std::vector<Stage0ConstantPoolEntry>* target);
 
+  // Frees all chunks of GCC `reorg.c`'s `unfilled_slots_obstack` and clears
+  // `unfilled_firstobj` so stale insn pointers from `PrepareReorgState` can
+  // never dangle across `permanent_allocation(1)` or subsequent `dbr_schedule`
+  // calls (`reorg.c:4218-4222`).
+  static void ResetReorgUnfilledSlotsObstack();
+
   // Scoped guard that intercepts GCC's `reload()` via `-Wl,--wrap=reload` and
   // returns `0` immediately without mutating `reg_renumber` or RTL. Used only
   // around `RunGlobalAlloc` inside `SubfunctionId::kGlobalAlloc` so

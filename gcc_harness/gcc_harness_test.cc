@@ -7127,5 +7127,60 @@ s32 diff_array_reg_guard_and_void_param(void) {
   }
 }
 
+TEST(GccContextDifferentialExpandTest, ReorgUnfilledSlotsObstackLifecycleAndChunkGrowth) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. Round 2 HIGH #1 regression: `RunFillSimpleDelaySlots(/*non_jumps_p=*/1)` leaves
+  //    an unfilled `JUMP_INSN` in `unfilled_slots_obstack`; immediately invoking
+  //    `TraceForwardCompilation` (`permanent_allocation(1)` + `cc1` `dbr_schedule`)
+  //    must reset `unfilled_slots_obstack` so `cc1` never dereferences freed RTL.
+  {
+    RtlControlFlowGraph jump_cfg;
+    jump_cfg.pass = RtlPassKind::kSched2;
+    jump_cfg.rpo_blocks.resize(2);
+    jump_cfg.rpo_blocks[0].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+    jump_cfg.rpo_blocks[0].AddPatternOnly("(set (pc) (label_ref L0))");
+    jump_cfg.rpo_blocks[0].successors = {1};
+    jump_cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    ctx.MaterializeFromCfg(jump_cfg);
+    hooks.RunFillSimpleDelaySlots(/*non_jumps_p=*/1);
+
+    const FunctionCompilationTrace trace = hooks.TraceForwardCompilation(
+        "int after_reorg_subpass(int a, int b) { if (a) return b + 1; return b - 1; }\n",
+        "after_reorg_subpass", {"-O2", "-mips3"}, "after_reorg_subpass");
+    ASSERT_TRUE(trace.pass_snapshots.contains(RtlPassKind::kDbr));
+    EXPECT_FALSE(trace.pass_snapshots.at(RtlPassKind::kDbr).rpo_blocks.empty());
+  }
+
+  // 2. Round 2 MEDIUM #2 regression: > 507 delay-slot insns overflow the initial 4096-byte
+  //    `unfilled_slots_obstack` chunk (`_obstack_newchunk`). Both `PrepareReorgState`
+  //    (`maybe_empty_object = 1`) and `RunDbrSchedule` must survive chunk growth and teardown
+  //    without `obstack_free` calling `abort()`.
+  {
+    constexpr size_t kNumBlocks = 535;
+    RtlControlFlowGraph big_cfg;
+    big_cfg.pass = RtlPassKind::kSched2;
+    big_cfg.rpo_blocks.resize(kNumBlocks);
+    for (size_t i = 0; i + 1 < kNumBlocks; ++i) {
+      big_cfg.rpo_blocks[i].AddPatternOnly(
+          "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L" +
+          std::to_string(i) + ") (pc)))");
+      big_cfg.rpo_blocks[i].successors = {i + 1, i + 1};
+    }
+    big_cfg.rpo_blocks[kNumBlocks - 1].AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    big_cfg.rpo_blocks[kNumBlocks - 1].AddPatternOnly(
+        "(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    ctx.MaterializeFromCfg(big_cfg);
+    hooks.RunFillSimpleDelaySlots(/*non_jumps_p=*/1);
+
+    ctx.MaterializeFromCfg(big_cfg);
+    hooks.RunDbrSchedule();
+    const RtlControlFlowGraph post_dbr = ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kDbr);
+    EXPECT_FALSE(post_dbr.rpo_blocks.empty());
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::gcc_harness
