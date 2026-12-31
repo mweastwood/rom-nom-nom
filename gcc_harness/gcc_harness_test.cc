@@ -5878,5 +5878,1024 @@ TEST(GccContextAstLoweringTest, SwitchUnsignedAnd64BitCasesAndVaListType) {
   }
 }
 
+void ExpectAstMatchesCc1InitialRtl(GccContext& ctx, FunctionHooks& hooks,
+                                   const FunctionDeclaration& ast_fn, std::string_view c_source,
+                                   const std::vector<std::string>& c_flags = {"-O2", "-mips3"},
+                                   bool check_post_instantiate = true) {
+  static constexpr std::string_view kBaseTypedefs = R"(
+typedef signed char s8;
+typedef unsigned char u8;
+typedef signed short s16;
+typedef unsigned short u16;
+typedef signed int s32;
+typedef unsigned int u32;
+typedef signed long long s64;
+typedef unsigned long long u64;
+typedef float f32;
+typedef double f64;
+typedef char* va_list;
+)";
+  std::string full_src(kBaseTypedefs);
+  full_src.push_back('\n');
+  full_src.append(c_source);
+
+  // 1. Pre-`instantiate_virtual_regs` `.00.rtl` comparison against `cc1`.
+  const FunctionCompilationTrace cc1_trace =
+      hooks.TraceForwardCompilation(full_src, ast_fn.Name(), c_flags, ast_fn.Name());
+  auto it = cc1_trace.pass_snapshots.find(RtlPassKind::kRtl);
+  ASSERT_NE(it, cc1_trace.pass_snapshots.end()) << "Missing cc1 .00.rtl for " << ast_fn.Name();
+  const RtlControlFlowGraph& cc1_pre = it->second;
+
+  hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = c_flags});
+  const RtlControlFlowGraph ast_pre =
+      hooks.RunExpandFunction(ctx, ast_fn, /*run_instantiate_virtual_regs=*/false);
+
+  const RtlCfgPassComparison pre_cmp = ast_pre.CompareAgainstAlphaEquivalent(cc1_pre);
+  EXPECT_TRUE(pre_cmp.MatchesExactly())
+      << "Pre-instantiate .00.rtl mismatch for `" << ast_fn.Name() << "`:\n"
+      << pre_cmp.mismatch_detail;
+  EXPECT_EQ(ast_pre.sideband.is_variadic, cc1_pre.sideband.is_variadic) << ast_fn.Name();
+  EXPECT_EQ(ast_pre.sideband.returns_aggregate_in_memory,
+            cc1_pre.sideband.returns_aggregate_in_memory)
+      << ast_fn.Name();
+  EXPECT_EQ(ast_pre.sideband.prologue_args, cc1_pre.sideband.prologue_args) << ast_fn.Name();
+  EXPECT_EQ(ast_pre.sideband.frame_size_bytes, cc1_pre.sideband.frame_size_bytes) << ast_fn.Name();
+
+  // 2. Post-`instantiate_virtual_regs` `.00.rtl` comparison against `cc1`.
+  if (check_post_instantiate) {
+    const RtlControlFlowGraph cc1_post =
+        hooks.CompileCSourceToInitialRtlCfg(full_src, ast_fn.Name(), c_flags);
+    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = c_flags});
+    const RtlControlFlowGraph ast_post =
+        hooks.RunExpandFunction(ctx, ast_fn, /*run_instantiate_virtual_regs=*/true);
+    const RtlCfgPassComparison post_cmp = ast_post.CompareAgainstAlphaEquivalent(cc1_post);
+    EXPECT_TRUE(post_cmp.MatchesExactly())
+        << "Post-instantiate .00.rtl mismatch for `" << ast_fn.Name() << "`:\n"
+        << post_cmp.mismatch_detail;
+    EXPECT_EQ(ast_post.sideband.is_variadic, cc1_post.sideband.is_variadic) << ast_fn.Name();
+    EXPECT_EQ(ast_post.sideband.returns_aggregate_in_memory,
+              cc1_post.sideband.returns_aggregate_in_memory)
+        << ast_fn.Name();
+    EXPECT_EQ(ast_post.sideband.prologue_args, cc1_post.sideband.prologue_args) << ast_fn.Name();
+  }
+}
+
+TEST(GccContextDifferentialExpandTest, ClassBFixesIntegerConstantExternShadowAndParamDecay) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. Non-`LL` constant `0x800266C0` (is_hex=false, is_unsigned=false) MUST stay 32-bit unsigned
+  //    `SImode` (`c-lex.c:1582-1589`), while explicit `is_long_long=true` produces `DImode`.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Return(CExpression::Binary(
+        "+", CExpression::Identifier("x"),
+        CExpression::Integer(0x800266C0LL, /*is_hex=*/false, /*is_unsigned=*/false,
+                             /*is_long_long=*/false))));
+    FunctionDeclaration fn(CType::U32(), "lit_u32_si", {{CType::U32(), "x"}}, std::move(body));
+    const std::string dump = ExpandAstBodyToRtlDump(ctx, fn);
+    EXPECT_FALSE(absl::StrContains(dump, ":DI")) << dump;
+    EXPECT_TRUE(absl::StrContains(dump, "-2147326272")) << dump;
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+u32 lit_u32_si(u32 x) { return x + 2147641024; }
+)");
+  }
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Return(CExpression::Binary(
+        "+", CExpression::Identifier("x"),
+        CExpression::Integer(0x800266C0LL, /*is_hex=*/false, /*is_unsigned=*/false,
+                             /*is_long_long=*/true))));
+    FunctionDeclaration fn(CType::S64(), "lit_s64_di", {{CType::S64(), "x"}}, std::move(body));
+    const std::string dump = ExpandAstBodyToRtlDump(ctx, fn);
+    EXPECT_TRUE(absl::StrContains(dump, ":DI")) << dump;
+    EXPECT_TRUE(absl::StrContains(dump, "(const_double (const_int 0) -2147326272 0)")) << dump;
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s64 lit_s64_di(s64 x) { return x + 2147641024LL; }
+)");
+  }
+
+  // 2. Local variable shadowing an `extern` global declared in `ExternalDeclarations()` must
+  //    allocate its own local decl instead of mutating `(symbol_ref "g_shadow")`.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "g_shadow",
+        CExpression::Binary("+", CExpression::Identifier("a"), CExpression::Integer(7))));
+    body->AddStatement(CStatement::Return(CExpression::Binary(
+        "+", CExpression::Identifier("g_shadow"), CExpression::Identifier("b"))));
+    FunctionDeclaration fn(CType::S32(), "shadow_extern_local",
+                           {{CType::S32(), "a"}, {CType::S32(), "b"}}, std::move(body));
+    fn.AddExternalDeclaration("g_shadow", CType::S32());
+    const RtlControlFlowGraph ast_cfg =
+        hooks.RunExpandFunction(ctx, fn, /*run_instantiate_virtual_regs=*/false);
+    // Must never emit a memory reference to external `g_shadow`.
+    for (const RtlBasicBlock& bb : ast_cfg.rpo_blocks) {
+      for (const std::string& insn : bb.instructions) {
+        EXPECT_FALSE(absl::StrContains(insn, "g_shadow")) << insn;
+      }
+    }
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+extern s32 g_shadow;
+s32 shadow_extern_local(s32 a, s32 b) {
+  s32 g_shadow = a + 7;
+  return g_shadow + b;
+}
+)");
+  }
+
+  // 3. Array & function parameter decay in `TYPE_ARG_TYPES` and function-pointer prototypes.
+  {
+    CType arr_param = CType::S32();
+    arr_param.array_dimensions = {4};
+    CType fn_param = CType::Function(CType::S32(), {CType::S32()});
+    auto body = std::make_unique<CompoundStatement>();
+    std::vector<std::unique_ptr<CExpression>> args;
+    args.push_back(
+        CExpression::ArrayIndex(CExpression::Identifier("arr"), CExpression::Integer(2)));
+    body->AddStatement(
+        CStatement::Return(CExpression::Call(CExpression::Identifier("cb"), std::move(args))));
+    FunctionDeclaration fn(CType::S32(), "decay_param_fn", {{arr_param, "arr"}, {fn_param, "cb"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 decay_param_fn(s32 arr[4], s32 cb(s32)) {
+  return cb(arr[2]);
+}
+)");
+  }
+}
+
+TEST(GccContextDifferentialExpandTest, Family1ComponentRefIndirectRefAndRecords) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // Nested struct + union + array-in-struct + `.` / `->` + `&obj.field` + `=` + `+=`.
+  auto sub_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "x", .type = CType::S16()},
+              CRecordField{.name = "y", .type = CType::S16()},
+          },
+  });
+  auto val_union = std::make_shared<CRecordType>(CRecordType{
+      .tag = "",
+      .is_union = true,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "i", .type = CType::S32()},
+              CRecordField{.name = "b", .type = CType::U8(), .array_dimensions = {4}},
+          },
+  });
+  auto box_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "Box",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "pt", .type = CType::Record(sub_rec)},
+              CRecordField{.name = "u", .type = CType::Record(val_union)},
+              CRecordField{.name = "arr", .type = CType::S32(), .array_dimensions = {3}},
+          },
+  });
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(CType::Record(box_rec), "local"));
+    body->AddStatement(CStatement::VariableDeclaration(CType::S32().MakePointer(), "pa"));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=",
+        CExpression::MemberAccess(
+            CExpression::MemberAccess(CExpression::Identifier("local"), "pt", false), "x", false),
+        CExpression::MemberAccess(
+            CExpression::MemberAccess(CExpression::Identifier("p"), "pt", true), "y", false))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "+=",
+        CExpression::MemberAccess(
+            CExpression::MemberAccess(CExpression::Identifier("p"), "u", true), "i", false),
+        CExpression::ArrayIndex(
+            CExpression::MemberAccess(CExpression::Identifier("p"), "arr", true),
+            CExpression::Integer(1)))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::Identifier("pa"),
+        CExpression::Unary(
+            "&", CExpression::ArrayIndex(
+                     CExpression::MemberAccess(CExpression::Identifier("local"), "arr", false),
+                     CExpression::Integer(2))))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::Unary("*", CExpression::Identifier("pa")),
+        CExpression::ArrayIndex(
+            CExpression::MemberAccess(
+                CExpression::MemberAccess(CExpression::Identifier("p"), "u", true), "b", false),
+            CExpression::Integer(3)))));
+    body->AddStatement(CStatement::Return(CExpression::Binary(
+        "+",
+        CExpression::MemberAccess(
+            CExpression::MemberAccess(CExpression::Identifier("local"), "pt", false), "x", false),
+        CExpression::Unary("*", CExpression::Identifier("pa")))));
+    FunctionDeclaration fn(CType::S32(), "diff_nested_box", {{CType::Record(box_rec, 1), "p"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+struct Box {
+  struct { s16 x; s16 y; } pt;
+  union { s32 i; u8 b[4]; } u;
+  s32 arr[3];
+};
+s32 diff_nested_box(struct Box* p) {
+  struct Box local;
+  s32* pa;
+  local.pt.x = p->pt.y;
+  p->u.i += p->arr[1];
+  pa = &local.arr[2];
+  *pa = p->u.b[3];
+  return local.pt.x + *pa;
+}
+)");
+  }
+
+  // Self-referential `struct Node { s32 val; struct Node* next; }`.
+  auto node_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "ListNode",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "val", .type = CType::S32()},
+              CRecordField{.name = "next", .type = CType{"struct ListNode", false, 1}},
+          },
+  });
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Return(CExpression::Binary(
+        "+", CExpression::MemberAccess(CExpression::Identifier("h"), "val", true),
+        CExpression::MemberAccess(
+            CExpression::MemberAccess(CExpression::Identifier("h"), "next", true), "val", true))));
+    FunctionDeclaration fn(CType::S32(), "diff_self_ref", {{CType::Record(node_rec, 1), "h"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+struct ListNode { s32 val; struct ListNode* next; };
+s32 diff_self_ref(struct ListNode* h) {
+  return h->val + h->next->val;
+}
+)");
+  }
+}
+
+TEST(GccContextDifferentialExpandTest, Family2BitfieldsSignedUnsignedCrossByteAndZeroPadding) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  auto bits_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "DiffBits",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "a", .type = CType::U32(), .bitfield_width = 3},
+              CRecordField{.name = "b", .type = CType::S32(), .bitfield_width = 5},
+              CRecordField{.name = "", .type = CType::U32(), .bitfield_width = 0},
+              CRecordField{.name = "c", .type = CType::U32(), .bitfield_width = 4},
+              CRecordField{.name = "d", .type = CType::U8(), .bitfield_width = 5},
+              CRecordField{.name = "e", .type = CType::U8(), .bitfield_width = 6},
+          },
+  });
+  auto body = std::make_unique<CompoundStatement>();
+  body->AddStatement(CStatement::Expression(CExpression::Assignment(
+      "=", CExpression::MemberAccess(CExpression::Identifier("p"), "b", true),
+      CExpression::Identifier("v"))));
+  body->AddStatement(CStatement::Expression(CExpression::Assignment(
+      "=", CExpression::MemberAccess(CExpression::Identifier("p"), "e", true),
+      CExpression::Identifier("v"))));
+  auto sum1 =
+      CExpression::Binary("+", CExpression::MemberAccess(CExpression::Identifier("p"), "a", true),
+                          CExpression::MemberAccess(CExpression::Identifier("p"), "b", true));
+  auto sum2 = CExpression::Binary(
+      "+", CExpression::MemberAccess(CExpression::Identifier("p"), "c", true),
+      CExpression::Binary("+", CExpression::MemberAccess(CExpression::Identifier("p"), "d", true),
+                          CExpression::MemberAccess(CExpression::Identifier("p"), "e", true)));
+  body->AddStatement(
+      CStatement::Return(CExpression::Binary("+", std::move(sum1), std::move(sum2))));
+  FunctionDeclaration fn(CType::S32(), "diff_bitfields",
+                         {{CType::Record(bits_rec, 1), "p"}, {CType::S32(), "v"}}, std::move(body));
+  ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+struct DiffBits {
+  u32 a : 3;
+  s32 b : 5;
+  u32 : 0;
+  u32 c : 4;
+  u8 d : 5;
+  u8 e : 6;
+};
+s32 diff_bitfields(struct DiffBits* p, s32 v) {
+  p->b = v;
+  p->e = v;
+  return (p->a + p->b) + (p->c + (p->d + p->e));
+}
+)");
+}
+
+TEST(GccContextDifferentialExpandTest, Family3VolatileAndConstVolatile) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  auto hw_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "DiffHw",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "ctrl", .type = CType::U32().MakeVolatile()},
+              CRecordField{.name = "data", .type = CType::U32()},
+          },
+  });
+  auto body = std::make_unique<CompoundStatement>();
+  body->AddStatement(CStatement::VariableDeclaration(CType::S32().MakeVolatile(), "lv",
+                                                     CExpression::Identifier("g_mmio")));
+  body->AddStatement(CStatement::VariableDeclaration(CType::Record(hw_rec), "local_hw"));
+  body->AddStatement(CStatement::Expression(
+      CExpression::Assignment("=", CExpression::Unary("*", CExpression::Identifier("hw")),
+                              CExpression::Unary("*", CExpression::Identifier("ro_hw")))));
+  body->AddStatement(CStatement::Expression(CExpression::Assignment(
+      "=", CExpression::MemberAccess(CExpression::Identifier("local_hw"), "ctrl", false),
+      CExpression::MemberAccess(CExpression::Identifier("dev"), "ctrl", true))));
+  body->AddStatement(CStatement::Return(CExpression::Binary(
+      "+",
+      CExpression::Binary(
+          "+", CExpression::Identifier("lv"),
+          CExpression::Cast(CType::S32(), CExpression::MemberAccess(
+                                              CExpression::Identifier("local_hw"), "ctrl", false))),
+      CExpression::Cast(CType::S32(),
+                        CExpression::MemberAccess(CExpression::Identifier("dev"), "data", true)))));
+
+  FunctionDeclaration fn(CType::S32(), "diff_volatile",
+                         {{CType::U32().MakeVolatile().MakePointer(), "hw"},
+                          {CType::U32().MakeConst().MakeVolatile().MakePointer(), "ro_hw"},
+                          {CType::Record(hw_rec, 1), "dev"}},
+                         std::move(body));
+  fn.AddExternalDeclaration("g_mmio", CType::S32().MakeVolatile());
+  ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+struct DiffHw { volatile u32 ctrl; u32 data; };
+extern volatile s32 g_mmio;
+s32 diff_volatile(volatile u32* hw, const volatile u32* ro_hw, struct DiffHw* dev) {
+  volatile s32 lv = g_mmio;
+  struct DiffHw local_hw;
+  *hw = *ro_hw;
+  local_hw.ctrl = dev->ctrl;
+  return (lv + (s32)local_hw.ctrl) + (s32)dev->data;
+}
+)");
+}
+
+TEST(GccContextDifferentialExpandTest, Family4IndirectCallsPrototypesAndFnPtrReturns) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  const CType bin_op_fp = CType::FunctionPointer(CType::S32(), {CType::S32(), CType::S32()});
+  const CType mixed_fp = CType::FunctionPointer(CType::F32(), {CType::F32(), CType::S64()});
+  auto vtable_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "DiffVtable",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "open", .type = bin_op_fp},
+              CRecordField{.name = "mix", .type = mixed_fp},
+          },
+  });
+
+  // 1. Param fn-ptr with `f32` + `s64` (NO spurious float->double), struct-field `vt->open`,
+  //    deref `(*cb)(...)`, fn-ptr array `table[idx](...)`, returned fn-ptr `GetOp(k)(a, b)`,
+  //    cast `((BinOpFn)raw)(a, b)`, and prototyped direct call `MixF32(f, d)`.
+  auto body = std::make_unique<CompoundStatement>();
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::F32(), "m1", CExpression::Call(CExpression::Identifier("cb"), [&] {
+        std::vector<std::unique_ptr<CExpression>> a;
+        a.push_back(CExpression::Identifier("f"));
+        a.push_back(CExpression::Identifier("d"));
+        return a;
+      }())));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::F32(), "m2",
+      CExpression::Call(
+          CExpression::Unary("*", CExpression::MemberAccess(CExpression::Identifier("vt"), "mix",
+                                                            /*is_arrow=*/true)),
+          [&] {
+            std::vector<std::unique_ptr<CExpression>> a;
+            a.push_back(CExpression::Identifier("m1"));
+            a.push_back(CExpression::Identifier("d"));
+            return a;
+          }())));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::F32(), "m3", CExpression::Call(CExpression::Identifier("MixF32"), [&] {
+        std::vector<std::unique_ptr<CExpression>> a;
+        a.push_back(CExpression::Identifier("m2"));
+        a.push_back(CExpression::Identifier("d"));
+        return a;
+      }())));
+  auto call_vt = CExpression::Call(
+      CExpression::MemberAccess(CExpression::Identifier("vt"), "open", true), [&] {
+        std::vector<std::unique_ptr<CExpression>> a;
+        a.push_back(CExpression::Identifier("k"));
+        a.push_back(CExpression::Cast(CType::S32(), CExpression::Identifier("m3")));
+        return a;
+      }());
+  auto call_table = CExpression::Call(
+      CExpression::ArrayIndex(CExpression::Identifier("g_table"), CExpression::Identifier("k")),
+      [&] {
+        std::vector<std::unique_ptr<CExpression>> a;
+        a.push_back(CExpression::Identifier("k"));
+        a.push_back(CExpression::Integer(3));
+        return a;
+      }());
+  auto call_returned =
+      CExpression::Call(CExpression::Call(CExpression::Identifier("GetOp"),
+                                          [&] {
+                                            std::vector<std::unique_ptr<CExpression>> a;
+                                            a.push_back(CExpression::Identifier("k"));
+                                            return a;
+                                          }()),
+                        [&] {
+                          std::vector<std::unique_ptr<CExpression>> a;
+                          a.push_back(CExpression::Identifier("k"));
+                          a.push_back(CExpression::Integer(5));
+                          return a;
+                        }());
+  auto call_cast =
+      CExpression::Call(CExpression::Cast(bin_op_fp, CExpression::Identifier("raw")), [&] {
+        std::vector<std::unique_ptr<CExpression>> a;
+        a.push_back(CExpression::Identifier("k"));
+        a.push_back(CExpression::Integer(7));
+        return a;
+      }());
+  body->AddStatement(CStatement::Return(CExpression::Binary(
+      "+", CExpression::Binary("+", std::move(call_vt), std::move(call_table)),
+      CExpression::Binary("+", std::move(call_returned), std::move(call_cast)))));
+
+  CType table_type = bin_op_fp;
+  table_type.array_dimensions = {4};
+  FunctionDeclaration fn(CType::S32(), "diff_indirect_calls",
+                         {{mixed_fp, "cb"},
+                          {CType::Record(vtable_rec, 1), "vt"},
+                          {CType::Void().MakePointer(), "raw"},
+                          {CType::S32(), "k"},
+                          {CType::F32(), "f"},
+                          {CType::S64(), "d"}},
+                         std::move(body));
+  fn.AddExternalDeclaration("g_table", table_type);
+  fn.AddExternalDeclaration("GetOp", CType::Function(bin_op_fp, {CType::S32()}));
+  fn.AddExternalDeclaration("MixF32", CType::Function(CType::F32(), {CType::F32(), CType::S64()}));
+
+  ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+typedef s32 (*BinOpFn)(s32, s32);
+typedef f32 (*MixFn)(f32, s64);
+struct DiffVtable {
+  BinOpFn open;
+  MixFn mix;
+};
+extern BinOpFn g_table[4];
+extern BinOpFn GetOp(s32);
+extern f32 MixF32(f32, s64);
+s32 diff_indirect_calls(MixFn cb, struct DiffVtable* vt, void* raw, s32 k, f32 f, s64 d) {
+  f32 m1 = cb(f, d);
+  f32 m2 = (*vt->mix)(m1, d);
+  f32 m3 = MixF32(m2, d);
+  return (vt->open(k, (s32)m3) + g_table[k](k, 3)) + (GetOp(k)(k, 5) + ((BinOpFn)raw)(k, 7));
+}
+)");
+}
+
+TEST(GccContextDifferentialExpandTest, Family5PostAndPreIncDec) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  auto pair_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "StepPair",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "a", .type = CType::S32()},
+              CRecordField{.name = "count", .type = CType::S32()},
+          },
+  });
+  auto body = std::make_unique<CompoundStatement>();
+  body->AddStatement(CStatement::Expression(CExpression::Assignment(
+      "=", CExpression::Unary("*", CExpression::Unary("++", CExpression::Identifier("dst"), false)),
+      CExpression::Binary(
+          "+",
+          CExpression::Binary(
+              "*",
+              CExpression::Unary("*",
+                                 CExpression::Unary("++", CExpression::Identifier("src"), false)),
+              CExpression::Integer(5)),
+          CExpression::Integer(10)))));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "old_c",
+      CExpression::Unary(
+          "++", CExpression::MemberAccess(CExpression::Identifier("p"), "count", true), false)));
+  body->AddStatement(
+      CStatement::Expression(CExpression::Unary("++", CExpression::Identifier("p"), false)));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "dec_a",
+      CExpression::Unary(
+          "--",
+          CExpression::ArrayIndex(CExpression::Identifier("dst"), CExpression::Identifier("i")),
+          false)));
+  body->AddStatement(CStatement::Return(CExpression::Binary(
+      "+",
+      CExpression::Binary("+", CExpression::Identifier("old_c"),
+                          CExpression::MemberAccess(CExpression::Identifier("p"), "a", true)),
+      CExpression::Identifier("dec_a"))));
+
+  FunctionDeclaration fn(CType::S32(), "diff_inc_dec",
+                         {{CType::S32().MakePointer(), "dst"},
+                          {CType::S32().MakePointer(), "src"},
+                          {CType::Record(pair_rec, 1), "p"},
+                          {CType::S32(), "i"}},
+                         std::move(body));
+  ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+struct StepPair { s32 a; s32 count; };
+s32 diff_inc_dec(s32* dst, s32* src, struct StepPair* p, s32 i) {
+  *dst++ = (*src++ * 5) + 10;
+  {
+    s32 old_c = p->count++;
+    p++;
+    {
+      s32 dec_a = dst[i]--;
+      return (old_c + p->a) + dec_a;
+    }
+  }
+}
+)");
+}
+
+TEST(GccContextDifferentialExpandTest, Family6CompoundExpr) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // Side-effecting comma, nested comma, pure-LHS elision, and `va_arg`-style comma.
+  auto body = std::make_unique<CompoundStatement>();
+  body->AddStatement(CStatement::VariableDeclaration(CType::S32(), "x"));
+  body->AddStatement(CStatement::VariableDeclaration(CType::S32(), "y"));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "v1",
+      CExpression::Binary(
+          ",",
+          CExpression::Assignment(
+              "=", CExpression::Identifier("x"),
+              CExpression::Binary("+", CExpression::Identifier("a"), CExpression::Integer(1))),
+          CExpression::Binary("*", CExpression::Identifier("x"), CExpression::Integer(2)))));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "v2",
+      CExpression::Binary(
+          ",",
+          CExpression::Binary(
+              ",",
+              CExpression::Assignment(
+                  "=", CExpression::Identifier("x"),
+                  CExpression::Binary("+", CExpression::Identifier("a"), CExpression::Integer(3))),
+              CExpression::Assignment(
+                  "=", CExpression::Identifier("y"),
+                  CExpression::Binary("+", CExpression::Identifier("b"), CExpression::Integer(4)))),
+          CExpression::Binary("+", CExpression::Identifier("x"), CExpression::Identifier("y")))));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "v3",
+      CExpression::Binary(
+          ",", CExpression::Binary("+", CExpression::Identifier("a"), CExpression::Integer(99)),
+          CExpression::Identifier("b"))));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "v4",
+      CExpression::Binary(
+          ",",
+          CExpression::Assignment("+=", CExpression::Identifier("ap"), CExpression::Integer(4)),
+          CExpression::Unary(
+              "*", CExpression::Cast(CType::S32().MakePointer(),
+                                     CExpression::Binary("-", CExpression::Identifier("ap"),
+                                                         CExpression::Integer(4)))))));
+  body->AddStatement(CStatement::Return(CExpression::Binary(
+      "+", CExpression::Binary("+", CExpression::Identifier("v1"), CExpression::Identifier("v2")),
+      CExpression::Binary("+", CExpression::Identifier("v3"), CExpression::Identifier("v4")))));
+
+  FunctionDeclaration fn(
+      CType::S32(), "diff_compound_expr",
+      {{CType::S32(), "a"}, {CType::S32(), "b"}, {CType::Named("va_list"), "ap"}}, std::move(body));
+  ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_compound_expr(s32 a, s32 b, va_list ap) {
+  s32 x;
+  s32 y;
+  s32 v1 = (x = a + 1, x * 2);
+  s32 v2 = ((x = a + 3, y = b + 4), x + y);
+  s32 v3 = (a + 99, b);
+  s32 v4 = (ap += 4, *(s32*)(ap - 4));
+  return (v1 + v2) + (v3 + v4);
+}
+)");
+}
+
+TEST(GccContextDifferentialExpandTest, Family7BlkModeParamsCopiesAndReturns) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. 2-byte `BytePair` + 3-byte `Color3` small struct params by value (proves `prologue_args`
+  //    sideband + big-endian MIPS small-struct shift parity!) and small struct return by value.
+  auto byte_pair = std::make_shared<CRecordType>(CRecordType{
+      .tag = "BytePair",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "a", .type = CType::U8()},
+              CRecordField{.name = "b", .type = CType::U8()},
+          },
+  });
+  auto color3 = std::make_shared<CRecordType>(CRecordType{
+      .tag = "Color3",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "r", .type = CType::U8()},
+              CRecordField{.name = "g", .type = CType::U8()},
+              CRecordField{.name = "b", .type = CType::U8()},
+          },
+  });
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(CType::Record(byte_pair), "out"));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::MemberAccess(CExpression::Identifier("out"), "a", false),
+        CExpression::Binary("+",
+                            CExpression::MemberAccess(CExpression::Identifier("bp"), "a", false),
+                            CExpression::MemberAccess(CExpression::Identifier("c"), "r", false)))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::MemberAccess(CExpression::Identifier("out"), "b", false),
+        CExpression::Binary("+",
+                            CExpression::MemberAccess(CExpression::Identifier("bp"), "b", false),
+                            CExpression::MemberAccess(CExpression::Identifier("c"), "b", false)))));
+    body->AddStatement(CStatement::Return(CExpression::Identifier("out")));
+    FunctionDeclaration fn(CType::Record(byte_pair), "diff_small_struct_by_val",
+                           {{CType::Record(byte_pair), "bp"}, {CType::Record(color3), "c"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+struct BytePair { u8 a; u8 b; };
+struct Color3 { u8 r; u8 g; u8 b; };
+struct BytePair diff_small_struct_by_val(struct BytePair bp, struct Color3 c) {
+  struct BytePair out;
+  out.a = bp.a + c.r;
+  out.b = bp.b + c.b;
+  return out;
+}
+)");
+  }
+
+  // 2. 8B `Vec2i` + 20B `Vec5i` params by value, local `BLKmode` copy `b = v5`, and 16B `Mat2x2`
+  //    struct return by value + caller receiving `Pos3i` struct return from `FetchPos(id)`.
+  auto vec2i = std::make_shared<CRecordType>(CRecordType{
+      .tag = "Vec2i",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "x", .type = CType::S32()},
+              CRecordField{.name = "y", .type = CType::S32()},
+          },
+  });
+  auto vec5i = std::make_shared<CRecordType>(CRecordType{
+      .tag = "Vec5i",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "v", .type = CType::S32(), .array_dimensions = {5}},
+          },
+  });
+  auto mat2x2 = std::make_shared<CRecordType>(CRecordType{
+      .tag = "Mat2x2",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "m00", .type = CType::S32()},
+              CRecordField{.name = "m01", .type = CType::S32()},
+              CRecordField{.name = "m10", .type = CType::S32()},
+              CRecordField{.name = "m11", .type = CType::S32()},
+          },
+  });
+  auto pos3i = std::make_shared<CRecordType>(CRecordType{
+      .tag = "Pos3i",
+      .is_union = false,
+      .is_packed = false,
+      .fields =
+          {
+              CRecordField{.name = "x", .type = CType::S32()},
+              CRecordField{.name = "y", .type = CType::S32()},
+              CRecordField{.name = "z", .type = CType::S32()},
+          },
+  });
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(CType::Record(vec5i), "copy5",
+                                                       CExpression::Identifier("v5")));
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::Record(pos3i), "p", CExpression::Call(CExpression::Identifier("FetchPos"), [&] {
+          std::vector<std::unique_ptr<CExpression>> a;
+          a.push_back(CExpression::MemberAccess(CExpression::Identifier("v2"), "x", false));
+          return a;
+        }())));
+    body->AddStatement(CStatement::VariableDeclaration(CType::Record(mat2x2), "res"));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::MemberAccess(CExpression::Identifier("res"), "m00", false),
+        CExpression::Binary(
+            "+", CExpression::MemberAccess(CExpression::Identifier("p"), "x", false),
+            CExpression::ArrayIndex(
+                CExpression::MemberAccess(CExpression::Identifier("copy5"), "v", false),
+                CExpression::Integer(0))))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::MemberAccess(CExpression::Identifier("res"), "m01", false),
+        CExpression::MemberAccess(CExpression::Identifier("p"), "y", false))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::MemberAccess(CExpression::Identifier("res"), "m10", false),
+        CExpression::MemberAccess(CExpression::Identifier("p"), "z", false))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::MemberAccess(CExpression::Identifier("res"), "m11", false),
+        CExpression::Binary(
+            "+", CExpression::MemberAccess(CExpression::Identifier("v2"), "y", false),
+            CExpression::ArrayIndex(
+                CExpression::MemberAccess(CExpression::Identifier("copy5"), "v", false),
+                CExpression::Integer(4))))));
+    body->AddStatement(CStatement::Return(CExpression::Identifier("res")));
+
+    FunctionDeclaration fn(CType::Record(mat2x2), "diff_blk_structs",
+                           {{CType::Record(vec2i), "v2"}, {CType::Record(vec5i), "v5"}},
+                           std::move(body));
+    fn.AddExternalDeclaration("FetchPos", CType::Function(CType::Record(pos3i), {CType::S32()}));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+struct Vec2i { s32 x; s32 y; };
+struct Vec5i { s32 v[5]; };
+struct Mat2x2 { s32 m00; s32 m01; s32 m10; s32 m11; };
+struct Pos3i { s32 x; s32 y; s32 z; };
+extern struct Pos3i FetchPos(s32);
+struct Mat2x2 diff_blk_structs(struct Vec2i v2, struct Vec5i v5) {
+  struct Vec5i copy5 = v5;
+  struct Pos3i p = FetchPos(v2.x);
+  struct Mat2x2 res;
+  res.m00 = p.x + copy5.v[0];
+  res.m01 = p.y;
+  res.m10 = p.z;
+  res.m11 = v2.y + copy5.v[4];
+  return res;
+}
+)");
+  }
+}
+
+TEST(GccContextDifferentialExpandTest, Family8VariadicVaListAndBuiltins) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. Variadic callee `s32 diff_sum_varargs(s32 count, ...)` using `__builtin_next_arg(count)`.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::Named("va_list"), "ap",
+        CExpression::Cast(CType::Named("va_list"),
+                          CExpression::Call(CExpression::Identifier("__builtin_next_arg"), [&] {
+                            std::vector<std::unique_ptr<CExpression>> a;
+                            a.push_back(CExpression::Identifier("count"));
+                            return a;
+                          }()))));
+    body->AddStatement(
+        CStatement::VariableDeclaration(CType::S32(), "sum", CExpression::Integer(0)));
+    body->AddStatement(CStatement::VariableDeclaration(CType::S32(), "i", CExpression::Integer(0)));
+    auto loop_body = std::make_unique<CompoundStatement>();
+    loop_body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "+=", CExpression::Identifier("sum"),
+        CExpression::Binary(
+            ",",
+            CExpression::Assignment("+=", CExpression::Identifier("ap"), CExpression::Integer(4)),
+            CExpression::Unary(
+                "*", CExpression::Cast(CType::S32().MakePointer(),
+                                       CExpression::Binary("-", CExpression::Identifier("ap"),
+                                                           CExpression::Integer(4))))))));
+    body->AddStatement(CStatement::For(
+        CStatement::Expression(
+            CExpression::Assignment("=", CExpression::Identifier("i"), CExpression::Integer(0))),
+        CExpression::Binary("<", CExpression::Identifier("i"), CExpression::Identifier("count")),
+        CExpression::Unary("++", CExpression::Identifier("i"), true), std::move(loop_body)));
+    body->AddStatement(CStatement::Return(CExpression::Identifier("sum")));
+
+    FunctionDeclaration fn(CType::S32(), "diff_sum_varargs", {{CType::S32(), "count"}},
+                           std::move(body), /*is_static=*/false, FunctionOptimizationMode::kAuto,
+                           /*is_variadic=*/true);
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_sum_varargs(s32 count, ...) {
+  va_list ap = (va_list)__builtin_next_arg(count);
+  s32 sum = 0;
+  s32 i = 0;
+  for (i = 0; i < count; ++i) {
+    sum += (ap += 4, *(s32*)(ap - 4));
+  }
+  return sum;
+}
+)");
+  }
+
+  // 2. Caller invoking variadic `extern s32 FormatSink(s32 ch, ...);` with `f32` argument
+  //    (proving default promotion `float -> double` on variadic args) + `__builtin_alloca` &
+  //    `__builtin_abs`.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32().MakePointer(), "buf",
+        CExpression::Cast(CType::S32().MakePointer(),
+                          CExpression::Call(CExpression::Identifier("__builtin_alloca"), [&] {
+                            std::vector<std::unique_ptr<CExpression>> a;
+                            a.push_back(CExpression::Identifier("n"));
+                            return a;
+                          }()))));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::ArrayIndex(CExpression::Identifier("buf"), CExpression::Integer(0)),
+        CExpression::Call(CExpression::Identifier("__builtin_abs"), [&] {
+          std::vector<std::unique_ptr<CExpression>> a;
+          a.push_back(CExpression::Identifier("ch"));
+          return a;
+        }()))));
+    body->AddStatement(
+        CStatement::Return(CExpression::Call(CExpression::Identifier("FormatSink"), [&] {
+          std::vector<std::unique_ptr<CExpression>> a;
+          a.push_back(
+              CExpression::ArrayIndex(CExpression::Identifier("buf"), CExpression::Integer(0)));
+          a.push_back(CExpression::Identifier("val"));
+          return a;
+        }())));
+
+    FunctionDeclaration fn(CType::S32(), "diff_variadic_caller_and_builtins",
+                           {{CType::S32(), "ch"}, {CType::U32(), "n"}, {CType::F32(), "val"}},
+                           std::move(body));
+    fn.AddExternalDeclaration("FormatSink",
+                              CType::Function(CType::S32(), {CType::S32()}, /*is_variadic=*/true));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+extern s32 FormatSink(s32 ch, ...);
+s32 diff_variadic_caller_and_builtins(s32 ch, u32 n, f32 val) {
+  s32* buf = (s32*)__builtin_alloca(n);
+  buf[0] = __builtin_abs(ch);
+  return FormatSink(buf[0], val);
+}
+)");
+  }
+}
+
+TEST(GccContextDifferentialExpandTest, Family9DiModeSfModeRegisterAsmSubwordReturnAndSwitch) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. DImode arithmetic/shifts/comparisons/literals.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S64(), "x",
+        CExpression::Binary("+", CExpression::Identifier("a"),
+                            CExpression::Integer(0x100000005LL, true, false, true))));
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::U64(), "y",
+        CExpression::Binary(
+            "^", CExpression::Identifier("u"),
+            CExpression::Integer(static_cast<int64_t>(0x00ff00ff55aa55aaULL), true, true, true))));
+    body->AddStatement(CStatement::If(
+        CExpression::Binary("<", CExpression::Identifier("x"),
+                            CExpression::Integer(-10000000000LL, false, false, true)),
+        CStatement::Return(CExpression::Cast(
+            CType::S64(),
+            CExpression::Binary(">>", CExpression::Identifier("y"), CExpression::Integer(33))))));
+    body->AddStatement(CStatement::Return(
+        CExpression::Binary(">>", CExpression::Identifier("x"), CExpression::Integer(5))));
+    FunctionDeclaration fn(CType::S64(), "diff_dimode", {{CType::S64(), "a"}, {CType::U64(), "u"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s64 diff_dimode(s64 a, u64 u) {
+  s64 x = a + 0x100000005LL;
+  u64 y = u ^ 0x00ff00ff55aa55aaULL;
+  if (x < -10000000000LL) {
+    return (s64)(y >> 33);
+  }
+  return x >> 5;
+}
+)");
+  }
+
+  // 2. `SFmode` float literal truncation (`1.1f`) & `DFmode` (`1.1`).
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Return(CExpression::Binary(
+        "+",
+        CExpression::Cast(CType::F64(),
+                          CExpression::Binary("+", CExpression::Identifier("f"),
+                                              CExpression::Float(1.1, /*is_float=*/true))),
+        CExpression::Binary("+", CExpression::Identifier("d"),
+                            CExpression::Float(1.1, /*is_float=*/false)))));
+    FunctionDeclaration fn(CType::F64(), "diff_float_trunc",
+                           {{CType::F32(), "f"}, {CType::F64(), "d"}}, std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+f64 diff_float_trunc(f32 f, f64 d) {
+  return (f64)(f + 1.1f) + (d + 1.1);
+}
+)");
+  }
+
+  // 3. `register s32 r asm("$16") = x + 1; return r;`.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "r",
+        CExpression::Binary("+", CExpression::Identifier("x"), CExpression::Integer(1)),
+        std::nullopt, "$16"));
+    body->AddStatement(CStatement::Return(CExpression::Identifier("r")));
+    FunctionDeclaration fn(CType::S32(), "diff_reg_asm", {{CType::S32(), "x"}}, std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_reg_asm(s32 x) {
+  register s32 r asm("$16") = x + 1;
+  return r;
+}
+)");
+  }
+
+  // 4. Subword `s16` and `u8` return value promotion (`c-decl.c:6131-6146`).
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Return(CExpression::Cast(
+        CType::S16(),
+        CExpression::Binary("+", CExpression::Identifier("a"), CExpression::Identifier("b")))));
+    FunctionDeclaration fn(CType::S16(), "diff_ret_s16", {{CType::S16(), "a"}, {CType::S16(), "b"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s16 diff_ret_s16(s16 a, s16 b) { return (s16)(a + b); }
+)");
+  }
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Return(CExpression::Cast(
+        CType::U8(),
+        CExpression::Binary("^", CExpression::Identifier("a"), CExpression::Integer(0x5A, true)))));
+    FunctionDeclaration fn(CType::U8(), "diff_ret_u8", {{CType::U8(), "a"}}, std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+u8 diff_ret_u8(u8 a) { return (u8)(a ^ 0x5A); }
+)");
+  }
+
+  // 5. 64-bit `s64` and unsigned `u32` `switch`.
+  {
+    std::vector<SwitchCase> cases;
+    auto c0 = std::make_unique<CompoundStatement>();
+    c0->AddStatement(CStatement::Return(CExpression::Integer(1)));
+    cases.push_back(SwitchCase{.case_values = {0}, .is_default = false, .body = std::move(c0)});
+    auto c1 = std::make_unique<CompoundStatement>();
+    c1->AddStatement(CStatement::Return(CExpression::Integer(2)));
+    cases.push_back(
+        SwitchCase{.case_values = {0x80000000LL}, .is_default = false, .body = std::move(c1)});
+    auto def = std::make_unique<CompoundStatement>();
+    def->AddStatement(CStatement::Return(CExpression::Integer(3)));
+    cases.push_back(SwitchCase{.case_values = {}, .is_default = true, .body = std::move(def)});
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Switch(CExpression::Identifier("u"), std::move(cases)));
+    FunctionDeclaration fn(CType::S32(), "diff_switch_u32", {{CType::U32(), "u"}}, std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_switch_u32(u32 u) {
+  switch (u) {
+    case 0: return 1;
+    case 0x80000000U: return 2;
+    default: return 3;
+  }
+}
+)");
+  }
+  {
+    std::vector<SwitchCase> cases;
+    auto c0 = std::make_unique<CompoundStatement>();
+    c0->AddStatement(CStatement::Return(CExpression::Integer(10)));
+    cases.push_back(SwitchCase{.case_values = {0}, .is_default = false, .body = std::move(c0)});
+    auto c1 = std::make_unique<CompoundStatement>();
+    c1->AddStatement(CStatement::Return(CExpression::Integer(20)));
+    cases.push_back(
+        SwitchCase{.case_values = {0x100000005LL}, .is_default = false, .body = std::move(c1)});
+    auto def = std::make_unique<CompoundStatement>();
+    def->AddStatement(CStatement::Return(CExpression::Integer(30)));
+    cases.push_back(SwitchCase{.case_values = {}, .is_default = true, .body = std::move(def)});
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Switch(CExpression::Identifier("v"), std::move(cases)));
+    FunctionDeclaration fn(CType::S32(), "diff_switch_s64", {{CType::S64(), "v"}}, std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_switch_s64(s64 v) {
+  switch (v) {
+    case 0: return 10;
+    case 0x100000005LL: return 20;
+    default: return 30;
+  }
+}
+)");
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::gcc_harness

@@ -606,6 +606,7 @@ extern GccObstack temp_obstack;
 extern FILE* loop_dump_stream;
 
 // Stage 13: Tree -> RTL Expansion (`function.c`, `stmt.c`, `expr.c`, `calls.c`).
+void expand_end_bindings(void* vars, int mark_ends, int dont_jump_in);
 void expand_function_end(char* filename, int line, int end_bindings);
 rtx_def* expand_expr(void* exp, rtx_def* target, int tmode, int modifier);
 rtx_def* expand_assignment(void* to, void* from, int want_value, int suggest_reg);
@@ -1846,7 +1847,7 @@ Stage0FunctionInput FunctionHooks::RunGasMdAssembleWithMetadata(std::string_view
         }
       }
       if (target_lbl.empty() && !last_arg.empty() &&
-          !(last_arg.front() == '$' && last_arg.size() > 1 && last_arg[1] != 'L') &&
+          (last_arg.front() != '$' || last_arg.size() <= 1 || last_arg[1] == 'L') &&
           !absl::ascii_isdigit(last_arg.front()) && last_arg.front() != '-') {
         target_lbl = std::string(last_arg);
       }
@@ -2348,7 +2349,7 @@ std::vector<uint32_t> FunctionHooks::RunGasAppendInsnReorder(
       std::string_view last_arg = absl::StripAsciiWhitespace(
           last_comma != std::string_view::npos ? line.substr(last_comma + 1) : line.substr(sp));
       if (!last_arg.empty() &&
-          !(last_arg.front() == '$' && last_arg.size() > 1 && last_arg[1] != 'L') &&
+          (last_arg.front() != '$' || last_arg.size() <= 1 || last_arg[1] == 'L') &&
           !absl::ascii_isdigit(last_arg.front()) && last_arg.front() != '-') {
         target_lbl = std::string(last_arg);
       }
@@ -2477,8 +2478,8 @@ void MarkReferencedHardRegsInEpilogueDelay(Rtx x, GccReorgResources* res) {
   if (code == kSet) {
     MarkReferencedHardRegsInEpilogueDelay(x->fld[1].rtx, res);
     if (x->fld[0].rtx != nullptr && x->fld[0].rtx->code != kReg &&
-        !(x->fld[0].rtx->code == kSubreg && x->fld[0].rtx->fld[0].rtx != nullptr &&
-          x->fld[0].rtx->fld[0].rtx->code == kReg)) {
+        (x->fld[0].rtx->code != kSubreg || x->fld[0].rtx->fld[0].rtx == nullptr ||
+         x->fld[0].rtx->fld[0].rtx->code != kReg)) {
       MarkReferencedHardRegsInEpilogueDelay(x->fld[0].rtx, res);
     }
     return;
@@ -5686,6 +5687,30 @@ RtlControlFlowGraph FunctionHooks::RunExpandFunctionStart(const FunctionDeclarat
   return RunExpandFunctionStart(*ctx_, func_decl);
 }
 
+RtlControlFlowGraph FunctionHooks::RunExpandFunction(GccContext& ctx,
+                                                     const FunctionDeclaration& func_decl,
+                                                     bool run_instantiate_virtual_regs) {
+  ctx.BeginFunctionFromAst(func_decl, /*run_expand_function_start=*/true,
+                           /*declare_body_locals=*/false);
+  ctx.ExpandCStatement(func_decl.Body());
+  expand_end_bindings(nullptr, 0, 0);
+  expand_function_end(const_cast<char*>("gcc_harness.c"), 1, 0);
+  if (run_instantiate_virtual_regs) {
+    Rtx head = ctx.GetInsns();
+    if (head != nullptr) {
+      unshare_all_rtl(head);
+      virtuals_instantiated = 0;
+      instantiate_virtual_regs(current_function_decl, head);
+    }
+  }
+  return ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kRtl);
+}
+
+RtlControlFlowGraph FunctionHooks::RunExpandFunction(const FunctionDeclaration& func_decl,
+                                                     bool run_instantiate_virtual_regs) {
+  return RunExpandFunction(*ctx_, func_decl, run_instantiate_virtual_regs);
+}
+
 // -----------------------------------------------------------------------------
 // In-Process Forward Compilation Tracer (`TraceRtlPipeline` &
 // `TraceForwardCompilation`)
@@ -6354,7 +6379,7 @@ bool IsGasMacroOnlyAsmLine(std::string_view insn_asm_line) {
   if (insn_error != nullptr || insn.insn_mo == nullptr || insn.insn_mo->pinfo != 0xffffffffUL) {
     return false;
   }
-  return !(insn.insn_mo->args != nullptr && std::strcmp(insn.insn_mo->args, "a") == 0);
+  return insn.insn_mo->args == nullptr || std::strcmp(insn.insn_mo->args, "a") != 0;
 }
 
 struct InProcessCc1CompilationResult {

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/types/span.h"
 #include "core/c_ast.h"
 #include "core/rtl_cfg.h"
 
@@ -261,6 +262,12 @@ class GccContext {
   // Declares or updates an external `FUNCTION_DECL` with `return_type` in the
   // active function's symbol map so `BuildCExprTree` builds typed `CALL_EXPR`s.
   void* DeclareExternalFunction(std::string_view name, const CType& return_type);
+  void* DeclareExternalFunction(std::string_view name, const CType& return_type,
+                                absl::Span<const CType> param_types, bool is_variadic = false);
+
+  // Declares or updates an external `VAR_DECL` with `type` in the active
+  // function's symbol map (preserving `const`/`volatile` and array dimensions).
+  void* DeclareExternalVariable(std::string_view name, const CType& type);
 
   // Expands a `CStatement` (`//core:c_ast`) into the active RTL instruction
   // chain using GCC 2.7.2's `stmt.c` / `expr.c` expansion routines.
@@ -366,11 +373,17 @@ class GccContext {
 
   static void EnsureGlobalInit();
 
+  static void DecayParamType(LoweredCType* lowered);
+
   LoweredCType LowerCType(const CType& c_type);
   void* BuildRecordTypeTree(const std::shared_ptr<const CRecordType>& record);
   void* BuildFunctionTypeTree(const CFunctionType& fn_type);
   void* BuildIntegerConstantTree(int64_t value, bool is_unsigned, bool is_long_long, bool is_hex);
+  void* DeclareExternalFunctionWithType(std::string_view name, void* fn_type);
   void* BuildVarDeclTreeImpl(const VariableDeclarationStatement& var_decl, bool build_initializer);
+  void* BuildCallExprTree(const CallExpression& call);
+  void CaptureActivePrologueSideband(void* ret_type, void* res_decl, void* parm_head,
+                                     bool is_variadic);
 
   Rtx RegisterConstantPoolEntry(int label_num, const Stage0ConstantPoolEntry& cp,
                                 int preferred_mode);
