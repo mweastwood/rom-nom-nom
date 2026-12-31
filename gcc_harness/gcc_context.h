@@ -3,11 +3,13 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/types/span.h"
 #include "core/c_ast.h"
 #include "core/rtl_cfg.h"
 
@@ -123,6 +125,7 @@ enum GccMachineMode {
   kDiMode = 6,
   kSfMode = 12,
   kDfMode = 13,
+  kBlkMode = 26,
   kCcMode = 27,
   kNumMachineModes = 32,
 };
@@ -242,6 +245,11 @@ class GccContext {
                              bool run_expand_function_start = true,
                              bool declare_body_locals = true);
 
+  // Closes the top-level lexical binding contour opened by `BeginFunctionFromAst`
+  // (`expand_end_bindings(vars, 0, 0)`), emitting `obey_regdecls` `(use ...)`
+  // insns for register locals and popping temporary stack slots.
+  void FinishFunctionBindings();
+
   // Materializes a `CType` (`//core:c_ast`) into a GCC `tree` type node
   // (`integer_type_node`, `unsigned_type_node`, `short_integer_type_node`,
   // `signed_char_type_node`, `float_type_node`, `double_type_node`, pointer
@@ -259,6 +267,12 @@ class GccContext {
   // Declares or updates an external `FUNCTION_DECL` with `return_type` in the
   // active function's symbol map so `BuildCExprTree` builds typed `CALL_EXPR`s.
   void* DeclareExternalFunction(std::string_view name, const CType& return_type);
+  void* DeclareExternalFunction(std::string_view name, const CType& return_type,
+                                absl::Span<const CType> param_types, bool is_variadic = false);
+
+  // Declares or updates an external `VAR_DECL` with `type` in the active
+  // function's symbol map (preserving `const`/`volatile` and array dimensions).
+  void* DeclareExternalVariable(std::string_view name, const CType& type);
 
   // Expands a `CStatement` (`//core:c_ast`) into the active RTL instruction
   // chain using GCC 2.7.2's `stmt.c` / `expr.c` expansion routines.
@@ -339,6 +353,12 @@ class GccContext {
   // `force_const_mem` adds a constant-pool entry during `yyparse()`.
   static void SetCc1ConstantPoolCaptureTarget(std::vector<Stage0ConstantPoolEntry>* target);
 
+  // Frees all chunks of GCC `reorg.c`'s `unfilled_slots_obstack` and clears
+  // `unfilled_firstobj` so stale insn pointers from `PrepareReorgState` can
+  // never dangle across `permanent_allocation(1)` or subsequent `dbr_schedule`
+  // calls (`reorg.c:4218-4222`).
+  static void ResetReorgUnfilledSlotsObstack();
+
   // Scoped guard that intercepts GCC's `reload()` via `-Wl,--wrap=reload` and
   // returns `0` immediately without mutating `reg_renumber` or RTL. Used only
   // around `RunGlobalAlloc` inside `SubfunctionId::kGlobalAlloc` so
@@ -356,7 +376,25 @@ class GccContext {
   };
 
  private:
+  struct LoweredCType {
+    void* unqualified_type = nullptr;
+    bool top_const = false;
+    bool top_volatile = false;
+  };
+
   static void EnsureGlobalInit();
+
+  static void DecayParamType(LoweredCType* lowered);
+
+  LoweredCType LowerCType(const CType& c_type);
+  void* BuildRecordTypeTree(const std::shared_ptr<const CRecordType>& record);
+  void* BuildFunctionTypeTree(const CFunctionType& fn_type);
+  void* BuildIntegerConstantTree(int64_t value, bool is_unsigned, bool is_long_long, bool is_hex);
+  void* DeclareExternalFunctionWithType(std::string_view name, void* fn_type);
+  void* BuildVarDeclTreeImpl(const VariableDeclarationStatement& var_decl, bool build_initializer);
+  void* BuildCallExprTree(const CallExpression& call);
+  void CaptureActivePrologueSideband(void* ret_type, void* res_decl, void* parm_head,
+                                     bool is_variadic);
 
   Rtx RegisterConstantPoolEntry(int label_num, const Stage0ConstantPoolEntry& cp,
                                 int preferred_mode);
@@ -370,9 +408,13 @@ class GccContext {
   std::vector<MipsPrologueArgSpec> active_prologue_args_;
   absl::flat_hash_map<std::string, Rtx> label_map_;
   absl::flat_hash_map<std::string, void*> decl_map_;
+  absl::flat_hash_map<std::string, void*> record_type_map_;
+  absl::flat_hash_map<std::shared_ptr<const CRecordType>, void*> anon_record_type_map_;
   absl::flat_hash_map<std::string, void*> c_label_decl_map_;
   absl::flat_hash_map<std::string, Rtx> pool_symbol_map_;
   absl::flat_hash_map<int, int> insn_uid_to_rpo_block_;
+  int compound_depth_ = 0;
+  std::vector<void*> binding_var_chains_;
 };
 
 }  // namespace rom_nom_nom::gcc_harness

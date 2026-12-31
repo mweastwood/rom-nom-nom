@@ -50,8 +50,12 @@ bool IsPureExpression(const CExpression& expression) {
       if (expr.IsPrefix() && expr.Op() == "*" &&
           expr.Operand().Kind() == CExpressionKind::kCastExpression) {
         const auto& cast = static_cast<const CastExpression&>(expr.Operand());
-        if (absl::StartsWith(cast.TargetType().name, "volatile ") &&
-            CountIdentifierOccurrencesInExpression(cast.Operand(), "sp") > 0) {
+        const bool legacy_volatile_name =
+            absl::StartsWith(cast.TargetType().name, "volatile ") ||
+            absl::StartsWith(cast.TargetType().name, "const volatile ");
+        if (cast.TargetType().is_volatile ||
+            (legacy_volatile_name &&
+             CountIdentifierOccurrencesInExpression(cast.Operand(), "sp") > 0)) {
           is_pure = false;
           Stop();
           return;

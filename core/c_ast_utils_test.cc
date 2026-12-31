@@ -37,6 +37,25 @@ TEST(CAstUtilsTest, ChecksPurityAndCommutability) {
 
   auto call_expr = CExpression::Call(CExpression::Identifier("foo"), {});
   EXPECT_FALSE(IsPureExpression(*call_expr));
+
+  auto vol_sp_deref = CExpression::Unary(
+      "*",
+      CExpression::Cast(CType::U32().MakeVolatile().MakePointer(), CExpression::Identifier("sp")));
+  EXPECT_FALSE(IsPureExpression(*vol_sp_deref));
+
+  auto vol_mmio_deref =
+      CExpression::Unary("*", CExpression::Cast(CType::U32().MakeVolatile().MakePointer(),
+                                                CExpression::Identifier("hw_reg")));
+  EXPECT_FALSE(IsPureExpression(*vol_mmio_deref));
+
+  auto legacy_const_vol_sp = CExpression::Unary(
+      "*", CExpression::Cast(CType{.name = "const volatile u32", .pointer_depth = 1},
+                             CExpression::Identifier("sp")));
+  EXPECT_FALSE(IsPureExpression(*legacy_const_vol_sp));
+
+  auto non_vol_sp_deref = CExpression::Unary(
+      "*", CExpression::Cast(CType::U32().MakePointer(), CExpression::Identifier("sp")));
+  EXPECT_TRUE(IsPureExpression(*non_vol_sp_deref));
 }
 
 TEST(CAstUtilsTest, DetectsCallsAndHandlesMathIntrinsicsFilter) {

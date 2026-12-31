@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -18,6 +20,36 @@
 
 namespace rom_nom_nom {
 namespace {
+
+bool IsUserPseudoReg(const RtlExpr& node) {
+  return node.IsReg() && !node.IsArgPointerReg() && node.RegNo() >= kMipsFirstUserPseudoRegister;
+}
+
+void CollectUserPseudoRegsInExpr(const RtlExpr& expr, absl::btree_set<int>* out_pseudos) {
+  expr.Visit([out_pseudos](const RtlExpr& node) {
+    if (IsUserPseudoReg(node)) {
+      out_pseudos->insert(node.RegNo());
+    }
+  });
+}
+
+void CollectUserPseudoRegsInPatternAndNotes(const RtlPatternAndNotes& parsed,
+                                            absl::btree_set<int>* out_pseudos) {
+  CollectUserPseudoRegsInExpr(parsed.pattern, out_pseudos);
+  for (const RtlRegNote& note : parsed.reg_notes) {
+    CollectUserPseudoRegsInExpr(note.datum, out_pseudos);
+  }
+  for (const RtlExpr& fusage_item : parsed.call_fusage) {
+    CollectUserPseudoRegsInExpr(fusage_item, out_pseudos);
+  }
+}
+
+void AppendMismatchDetail(std::string* detail, std::string_view msg) {
+  if (!detail->empty()) {
+    absl::StrAppend(detail, " || ");
+  }
+  absl::StrAppend(detail, msg);
+}
 
 bool ContainsCallInsnAst(std::string_view pat) {
   auto parsed = ParsePatternAndNotes(pat);
@@ -628,6 +660,136 @@ RtlCfgPassComparison RtlControlFlowGraph::CompareAgainst(
                           absl::StrJoin(act_ptr_regnos, ","), absl::StrJoin(exp_ptr_regnos, ","));
   }
   return cmp;
+}
+
+RtlControlFlowGraph CanonicalizeUserPseudosOrderPreserving(
+    const RtlControlFlowGraph& cfg, absl::flat_hash_map<int, int>* out_reg_map) {
+  absl::btree_set<int> referenced_pseudos;
+  std::vector<std::vector<std::optional<RtlPatternAndNotes>>> parsed_blocks(cfg.rpo_blocks.size());
+
+  // Pass 1: parse all instructions once and collect the sorted set of all
+  // referenced user pseudo-registers (`>= 72`, excluding `argp`) across
+  // patterns, `REG_NOTES`, inline `call_fusage`, and explicit `rtl_insns`
+  // `call_fusage`.
+  for (size_t b = 0; b < cfg.rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& blk = cfg.rpo_blocks[b];
+    parsed_blocks[b].resize(blk.instructions.size());
+    for (size_t k = 0; k < blk.instructions.size(); ++k) {
+      if (auto parsed = ParsePatternAndNotes(blk.instructions[k]); parsed.ok()) {
+        CollectUserPseudoRegsInPatternAndNotes(*parsed, &referenced_pseudos);
+        parsed_blocks[b][k] = std::move(*parsed);
+      }
+      if (k < blk.rtl_insns.size() && blk.rtl_insns[k].has_explicit_call_fusage) {
+        for (const RtlExpr& fusage_item : blk.rtl_insns[k].call_fusage) {
+          CollectUserPseudoRegsInExpr(fusage_item, &referenced_pseudos);
+        }
+      }
+    }
+  }
+
+  // Build the unique strictly increasing compression map `p_i -> 72 + i`.
+  absl::btree_map<int, int> reg_map;
+  int next_regno = kMipsFirstUserPseudoRegister;
+  for (int orig_reg : referenced_pseudos) {
+    reg_map.emplace(orig_reg, next_regno++);
+  }
+  if (out_reg_map != nullptr) {
+    out_reg_map->clear();
+    for (const auto& [orig_reg, canon_reg] : reg_map) {
+      (*out_reg_map)[orig_reg] = canon_reg;
+    }
+  }
+
+  auto rewrite_reg = [&reg_map](RtlExpr& reg) {
+    if (!IsUserPseudoReg(reg)) {
+      return;
+    }
+    if (auto it = reg_map.find(reg.RegNo()); it != reg_map.end()) {
+      reg.SetRegNo(it->second);
+    }
+  };
+
+  // Pass 2: rewrite only user pseudos (`>= 72`), preserving hard regs (`0..67`),
+  // `argp`, virtual regs (`68..71`), opcodes, modes, flags, notes, and labels.
+  RtlControlFlowGraph canon = cfg;
+  for (size_t b = 0; b < canon.rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = canon.rpo_blocks[b];
+    for (size_t k = 0; k < blk.instructions.size(); ++k) {
+      const bool insn_synced =
+          k < blk.rtl_insns.size() && blk.rtl_insns[k].canonical_pattern == blk.instructions[k];
+      if (parsed_blocks[b][k].has_value()) {
+        parsed_blocks[b][k]->RewriteRegs(rewrite_reg);
+        std::string rewritten = CanonicalizeRtlPattern(parsed_blocks[b][k]->ToGccPrintRtlString());
+        blk.instructions[k] = rewritten;
+        if (insn_synced) {
+          blk.rtl_insns[k].canonical_pattern = std::move(rewritten);
+        }
+      }
+      if (k < blk.rtl_insns.size() && blk.rtl_insns[k].has_explicit_call_fusage) {
+        for (RtlExpr& fusage_item : blk.rtl_insns[k].call_fusage) {
+          fusage_item.RewriteRegs(rewrite_reg);
+        }
+      }
+    }
+  }
+
+  // Canonicalize `sideband.pointer_regnos`: preserve virtual regs (`68..71`)
+  // verbatim, map referenced user pseudos through `reg_map`, and drop dead
+  // unreferenced user-pseudo entries (`>= 72`, not referenced in `cfg`).
+  absl::btree_set<int> canon_ptrs;
+  for (int r : cfg.sideband.pointer_regnos) {
+    if (r >= kMipsFirstVirtualRegister && r <= kMipsLastVirtualRegister) {
+      canon_ptrs.insert(r);
+    } else if (r >= kMipsFirstUserPseudoRegister) {
+      if (auto it = reg_map.find(r); it != reg_map.end()) {
+        canon_ptrs.insert(it->second);
+      }
+    }
+  }
+  canon.sideband.pointer_regnos.assign(canon_ptrs.begin(), canon_ptrs.end());
+  canon.sideband.max_regno = next_regno;
+  return canon;
+}
+
+RtlCfgPassComparison CompareRtlCfgsOrderPreservingAlphaEquiv(const RtlControlFlowGraph& actual,
+                                                             const RtlControlFlowGraph& expected) {
+  const RtlControlFlowGraph canon_actual = CanonicalizeUserPseudosOrderPreserving(actual);
+  const RtlControlFlowGraph canon_expected = CanonicalizeUserPseudosOrderPreserving(expected);
+  RtlCfgPassComparison cmp = canon_actual.CompareAgainst(canon_expected);
+  if (!cmp.block_count_matches) {
+    return cmp;
+  }
+
+  for (size_t b = 0; b < canon_actual.rpo_blocks.size(); ++b) {
+    const RtlBasicBlock& act_blk = canon_actual.rpo_blocks[b];
+    const RtlBasicBlock& exp_blk = canon_expected.rpo_blocks[b];
+    if (act_blk.addr_vec_targets != exp_blk.addr_vec_targets) {
+      cmp.successors_match = false;
+      AppendMismatchDetail(&cmp.mismatch_detail,
+                           absl::StrFormat("RPO blk %zu addr_vec_targets got [%s] != exp [%s]", b,
+                                           absl::StrJoin(act_blk.addr_vec_targets, ","),
+                                           absl::StrJoin(exp_blk.addr_vec_targets, ",")));
+    }
+    if (act_blk.has_label != exp_blk.has_label) {
+      cmp.successors_match = false;
+      AppendMismatchDetail(&cmp.mismatch_detail,
+                           absl::StrFormat("RPO blk %zu has_label got %d != exp %d", b,
+                                           act_blk.has_label ? 1 : 0, exp_blk.has_label ? 1 : 0));
+    }
+    if (act_blk.has_trailing_barrier != exp_blk.has_trailing_barrier) {
+      cmp.successors_match = false;
+      AppendMismatchDetail(&cmp.mismatch_detail,
+                           absl::StrFormat("RPO blk %zu has_trailing_barrier got %d != exp %d", b,
+                                           act_blk.has_trailing_barrier ? 1 : 0,
+                                           exp_blk.has_trailing_barrier ? 1 : 0));
+    }
+  }
+  return cmp;
+}
+
+RtlCfgPassComparison RtlControlFlowGraph::CompareAgainstAlphaEquivalent(
+    const RtlControlFlowGraph& expected) const {
+  return CompareRtlCfgsOrderPreservingAlphaEquiv(*this, expected);
 }
 
 std::string RtlControlFlowGraph::FormatSummary() const {

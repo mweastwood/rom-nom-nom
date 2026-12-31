@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -11,6 +12,7 @@
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 
@@ -22,22 +24,181 @@ std::string Indent(int level) {
   return std::string(level * 4, ' ');
 }
 
+std::string FormatPointerSuffix(int pointer_depth,
+                                const std::vector<CPointerQualifier>& pointer_qualifiers) {
+  std::string out;
+  for (int i = 0; i < pointer_depth; ++i) {
+    out += "*";
+    if (i < static_cast<int>(pointer_qualifiers.size())) {
+      const CPointerQualifier& q = pointer_qualifiers[i];
+      if (q.is_const) {
+        out += " const";
+      }
+      if (q.is_volatile) {
+        out += " volatile";
+      }
+    }
+  }
+  return out;
+}
+
+std::string FormatArraySuffix(const std::vector<size_t>& dimensions) {
+  std::string out;
+  for (size_t dim : dimensions) {
+    absl::StrAppend(&out, "[", dim, "]");
+  }
+  return out;
+}
+
+std::string FormatRecordBase(const CRecordType& record) {
+  const std::string_view keyword = record.is_union ? "union" : "struct";
+  if (!record.tag.empty()) {
+    return absl::StrCat(keyword, " ", record.tag);
+  }
+  std::vector<std::string> field_strs;
+  field_strs.reserve(record.fields.size());
+  for (const CRecordField& field : record.fields) {
+    CType effective_type = field.type;
+    if (effective_type.array_dimensions.empty() && !field.array_dimensions.empty()) {
+      effective_type.array_dimensions = field.array_dimensions;
+    }
+    std::string decl = effective_type.FormatDeclarator(field.name);
+    if (field.bitfield_width.has_value()) {
+      absl::StrAppend(&decl, " : ", *field.bitfield_width);
+    }
+    absl::StrAppend(&decl, ";");
+    field_strs.push_back(std::move(decl));
+  }
+  const std::string_view packed_suffix = record.is_packed ? " __attribute__((packed))" : "";
+  if (field_strs.empty()) {
+    return absl::StrCat(keyword, " {}", packed_suffix);
+  }
+  return absl::StrCat(keyword, " { ", absl::StrJoin(field_strs, " "), " }", packed_suffix);
+}
+
+std::string FormatFunctionParams(const CFunctionType& fn_type) {
+  if (!fn_type.is_prototyped) {
+    return "";
+  }
+  std::vector<std::string> parts;
+  parts.reserve(fn_type.parameter_types.size() + (fn_type.is_variadic ? 1 : 0));
+  for (const CType& param : fn_type.parameter_types) {
+    parts.push_back(param.ToString());
+  }
+  if (fn_type.is_variadic) {
+    parts.push_back("...");
+  } else if (parts.empty()) {
+    return "void";
+  }
+  return absl::StrJoin(parts, ", ");
+}
+
 }  // namespace
 
-std::string CType::ToString() const {
+std::string CType::FormatDeclarator(std::string_view declarator_name) const {
+  const std::string array_suffix = FormatArraySuffix(array_dimensions);
+  if (function_type != nullptr) {
+    const std::string params_str = FormatFunctionParams(*function_type);
+    const bool returns_fn_ptr = function_type->return_type.function_type != nullptr &&
+                                function_type->return_type.pointer_depth > 0;
+    if (pointer_depth > 0) {
+      const std::string ptr_str = FormatPointerSuffix(pointer_depth, pointer_qualifiers);
+      std::string inner = ptr_str;
+      if (!declarator_name.empty()) {
+        if (!inner.empty() && inner.back() != '*') {
+          inner += " ";
+        }
+        absl::StrAppend(&inner, declarator_name);
+      }
+      absl::StrAppend(&inner, array_suffix);
+      if (returns_fn_ptr) {
+        return function_type->return_type.FormatDeclarator(
+            absl::StrFormat("(%s)(%s)", inner, params_str));
+      }
+      return absl::StrFormat("%s (%s)(%s)", function_type->return_type.ToString(), inner,
+                             params_str);
+    }
+    if (returns_fn_ptr) {
+      return function_type->return_type.FormatDeclarator(
+          absl::StrFormat("%s(%s)", declarator_name, params_str));
+    }
+    if (!declarator_name.empty()) {
+      return absl::StrFormat("%s %s(%s)", function_type->return_type.ToString(), declarator_name,
+                             params_str);
+    }
+    return absl::StrFormat("%s (%s)", function_type->return_type.ToString(), params_str);
+  }
+
+  std::string base = (record_type != nullptr) ? FormatRecordBase(*record_type) : name;
+  bool has_leading_const = false;
+  bool has_leading_volatile = false;
+  std::string_view rem = base;
+  while (true) {
+    if (absl::StartsWith(rem, "const ")) {
+      has_leading_const = true;
+      rem.remove_prefix(6);
+    } else if (absl::StartsWith(rem, "volatile ")) {
+      has_leading_volatile = true;
+      rem.remove_prefix(9);
+    } else {
+      break;
+    }
+  }
   std::string result;
-  if (is_const) {
+  if (is_const && !has_leading_const) {
     result += "const ";
   }
-  result += name;
-  for (int i = 0; i < pointer_depth; ++i) {
-    result += "*";
+  if (is_volatile && !has_leading_volatile) {
+    result += "volatile ";
   }
+  result += base;
+  result += FormatPointerSuffix(pointer_depth, pointer_qualifiers);
+  if (!declarator_name.empty()) {
+    absl::StrAppend(&result, " ", declarator_name);
+  }
+  result += array_suffix;
   return result;
 }
 
-CType CType::MakePointer() const {
+std::string CType::ToString() const {
+  return FormatDeclarator("");
+}
+
+CType CType::MakeConst() const {
+  CType copy = *this;
+  if (copy.pointer_depth > 0) {
+    if (static_cast<int>(copy.pointer_qualifiers.size()) < copy.pointer_depth) {
+      copy.pointer_qualifiers.resize(copy.pointer_depth);
+    }
+    copy.pointer_qualifiers[copy.pointer_depth - 1].is_const = true;
+  } else {
+    copy.is_const = true;
+  }
+  return copy;
+}
+
+CType CType::MakeVolatile() const {
+  CType copy = *this;
+  if (copy.pointer_depth > 0) {
+    if (static_cast<int>(copy.pointer_qualifiers.size()) < copy.pointer_depth) {
+      copy.pointer_qualifiers.resize(copy.pointer_depth);
+    }
+    copy.pointer_qualifiers[copy.pointer_depth - 1].is_volatile = true;
+  } else {
+    copy.is_volatile = true;
+  }
+  return copy;
+}
+
+CType CType::MakePointer(bool ptr_const, bool ptr_volatile) const {
   CType ptr = *this;
+  if (ptr_const || ptr_volatile || !ptr.pointer_qualifiers.empty()) {
+    if (static_cast<int>(ptr.pointer_qualifiers.size()) < ptr.pointer_depth) {
+      ptr.pointer_qualifiers.resize(ptr.pointer_depth);
+    }
+    ptr.pointer_qualifiers.push_back(
+        CPointerQualifier{.is_const = ptr_const, .is_volatile = ptr_volatile});
+  }
   ptr.pointer_depth += 1;
   return ptr;
 }
@@ -70,6 +231,14 @@ CType CType::U32() {
   return CType{.name = "u32", .is_const = false, .pointer_depth = 0};
 }
 
+CType CType::S64() {
+  return CType{.name = "s64", .is_const = false, .pointer_depth = 0};
+}
+
+CType CType::U64() {
+  return CType{.name = "u64", .is_const = false, .pointer_depth = 0};
+}
+
 CType CType::F32() {
   return CType{.name = "f32", .is_const = false, .pointer_depth = 0};
 }
@@ -82,10 +251,45 @@ CType CType::Named(std::string type_name) {
   return CType{.name = std::move(type_name), .is_const = false, .pointer_depth = 0};
 }
 
+CType CType::Record(std::shared_ptr<const CRecordType> record, int pointer_depth) {
+  CType result;
+  if (record != nullptr) {
+    result.name = record->tag.empty()
+                      ? (record->is_union ? "union" : "struct")
+                      : absl::StrCat(record->is_union ? "union " : "struct ", record->tag);
+  }
+  result.pointer_depth = pointer_depth;
+  result.record_type = std::move(record);
+  return result;
+}
+
+CType CType::Function(CType return_type, std::vector<CType> parameter_types, bool is_variadic,
+                      bool is_prototyped) {
+  auto fn = std::make_shared<CFunctionType>();
+  fn->return_type = std::move(return_type);
+  fn->parameter_types = std::move(parameter_types);
+  fn->is_prototyped = is_prototyped;
+  fn->is_variadic = is_variadic;
+  CType result;
+  result.name.clear();
+  result.pointer_depth = 0;
+  result.function_type = std::move(fn);
+  return result;
+}
+
+CType CType::FunctionPointer(CType return_type, std::vector<CType> parameter_types,
+                             bool is_variadic, bool is_prototyped) {
+  CType result =
+      Function(std::move(return_type), std::move(parameter_types), is_variadic, is_prototyped);
+  result.pointer_depth = 1;
+  return result;
+}
+
 // --- CExpression Factory Implementations ---
 
-std::unique_ptr<CExpression> CExpression::Integer(int64_t value, bool is_hex, bool is_unsigned) {
-  return std::make_unique<IntegerLiteralExpression>(value, is_hex, is_unsigned);
+std::unique_ptr<CExpression> CExpression::Integer(int64_t value, bool is_hex, bool is_unsigned,
+                                                  bool is_long_long) {
+  return std::make_unique<IntegerLiteralExpression>(value, is_hex, is_unsigned, is_long_long);
 }
 
 std::unique_ptr<CExpression> CExpression::Float(double value, bool is_float) {
@@ -151,6 +355,19 @@ std::unique_ptr<CExpression> CExpression::Ternary(std::unique_ptr<CExpression> c
 // --- IntegerLiteralExpression ---
 
 std::string IntegerLiteralExpression::ToString() const {
+  if (is_long_long_) {
+    const std::string_view suffix = is_unsigned_ ? "ULL" : "LL";
+    if (is_hex_) {
+      return absl::StrFormat("0x%X%s", static_cast<uint64_t>(value_), suffix);
+    }
+    if (is_unsigned_) {
+      return absl::StrFormat("%u%s", static_cast<uint64_t>(value_), suffix);
+    }
+    if (value_ == std::numeric_limits<int64_t>::min()) {
+      return "(-9223372036854775807LL - 1)";
+    }
+    return absl::StrFormat("%d%s", value_, suffix);
+  }
   std::string suffix = is_unsigned_ ? "U" : "";
   if (is_hex_ || static_cast<uint64_t>(value_) >= 0x80000000ULL) {
     return absl::StrFormat("0x%X%s", static_cast<uint64_t>(value_), suffix);
@@ -159,7 +376,7 @@ std::string IntegerLiteralExpression::ToString() const {
 }
 
 std::unique_ptr<CExpression> IntegerLiteralExpression::Clone() const {
-  return std::make_unique<IntegerLiteralExpression>(value_, is_hex_, is_unsigned_);
+  return std::make_unique<IntegerLiteralExpression>(value_, is_hex_, is_unsigned_, is_long_long_);
 }
 
 // --- FloatLiteralExpression ---
@@ -245,6 +462,12 @@ std::string CallExpression::ToString() const {
   arg_strs.reserve(arguments_.size());
   for (const auto& arg : arguments_) {
     arg_strs.push_back(arg->ToString());
+  }
+  const CExpressionKind callee_kind = callee_->Kind();
+  if (callee_kind == CExpressionKind::kCastExpression ||
+      callee_kind == CExpressionKind::kUnaryExpression ||
+      callee_kind == CExpressionKind::kAssignmentExpression) {
+    return absl::StrFormat("(%s)(%s)", callee_->ToString(), absl::StrJoin(arg_strs, ", "));
   }
   return absl::StrFormat("%s(%s)", callee_->ToString(), absl::StrJoin(arg_strs, ", "));
 }
@@ -453,15 +676,16 @@ std::unique_ptr<CStatement> ExpressionStatement::Clone() const {
 
 std::string VariableDeclarationStatement::ToString(int indent_level) const {
   std::string result = Indent(indent_level);
-  if (register_annotation_.has_value() && !array_size_.has_value()) {
+  const bool has_array_dims = array_size_.has_value() || !type_.array_dimensions.empty();
+  if (register_annotation_.has_value() && !has_array_dims) {
     result += "register ";
   }
-  result += type_.ToString() + " " + name_;
-  if (array_size_.has_value()) {
-    absl::StrAppend(&result, "[", *array_size_, "]");
+  CType effective_type = type_;
+  if (effective_type.array_dimensions.empty() && array_size_.has_value()) {
+    effective_type.array_dimensions.push_back(*array_size_);
   }
-  if (register_annotation_.has_value() && !register_annotation_->empty() &&
-      !array_size_.has_value()) {
+  result += effective_type.FormatDeclarator(name_);
+  if (register_annotation_.has_value() && !register_annotation_->empty() && !has_array_dims) {
     absl::StrAppend(&result, " asm(\"", *register_annotation_, "\")");
   }
   if (initializer_ != nullptr) {
@@ -709,36 +933,46 @@ std::unique_ptr<CStatement> CommentStatement::Clone() const {
 // --- CParameter ---
 
 std::string CParameter::ToString() const {
-  return type.ToString() + " " + name;
+  return type.FormatDeclarator(name);
 }
 
 // --- FunctionDeclaration ---
 
-std::string FunctionDeclaration::Prototype() const {
+namespace {
+
+std::string FormatFunctionSignatureHeader(const CType& return_type, std::string_view name,
+                                          const std::vector<CParameter>& parameters, bool is_static,
+                                          bool is_variadic) {
   std::vector<std::string> parameter_strings;
-  parameter_strings.reserve(parameters_.size());
-  for (const auto& parameter : parameters_) {
+  parameter_strings.reserve(parameters.size() + (is_variadic ? 1 : 0));
+  for (const auto& parameter : parameters) {
     parameter_strings.push_back(parameter.ToString());
   }
-  std::string prefix = is_static_ ? "static " : "";
-  std::string parameters_joined =
+  if (is_variadic) {
+    parameter_strings.push_back("...");
+  }
+  const std::string_view prefix = is_static ? "static " : "";
+  const std::string parameters_joined =
       parameter_strings.empty() ? "void" : absl::StrJoin(parameter_strings, ", ");
-  return absl::StrFormat("%s%s %s(%s);\n", prefix, return_type_.ToString(), name_,
-                         parameters_joined);
+  if (return_type.function_type != nullptr && return_type.pointer_depth > 0) {
+    return absl::StrCat(
+        prefix, return_type.FormatDeclarator(absl::StrFormat("%s(%s)", name, parameters_joined)));
+  }
+  return absl::StrFormat("%s%s %s(%s)", prefix, return_type.ToString(), name, parameters_joined);
+}
+
+}  // namespace
+
+std::string FunctionDeclaration::Prototype() const {
+  return absl::StrCat(
+      FormatFunctionSignatureHeader(return_type_, name_, parameters_, is_static_, is_variadic_),
+      ";\n");
 }
 
 std::string FunctionDeclaration::ToString() const {
-  std::vector<std::string> parameter_strings;
-  parameter_strings.reserve(parameters_.size());
-  for (const auto& parameter : parameters_) {
-    parameter_strings.push_back(parameter.ToString());
-  }
-  std::string prefix = is_static_ ? "static " : "";
-  std::string parameters_joined =
-      parameter_strings.empty() ? "void" : absl::StrJoin(parameter_strings, ", ");
-  std::string header =
-      absl::StrFormat("%s%s %s(%s) ", prefix, return_type_.ToString(), name_, parameters_joined);
-  return header + body_->ToString(0);
+  return absl::StrCat(
+      FormatFunctionSignatureHeader(return_type_, name_, parameters_, is_static_, is_variadic_),
+      " ", body_->ToString(0));
 }
 
 FunctionDeclaration FunctionDeclaration::Clone() const {
@@ -748,7 +982,8 @@ FunctionDeclaration FunctionDeclaration::Clone() const {
         static_cast<CompoundStatement*>(body_->Clone().release()));
   }
   FunctionDeclaration cloned(return_type_, name_, parameters_, std::move(cloned_body), is_static_,
-                             optimization_mode_);
+                             optimization_mode_, is_variadic_);
+  cloned.MutableExternalDeclarations() = external_declarations_;
   cloned.SetSuppressAllCseBarriers(suppress_all_cse_barriers_);
   cloned.MutableSuppressedCseBarrierVars() = suppressed_cse_barrier_vars_;
   return cloned;
@@ -766,6 +1001,9 @@ bool IsValidCIdentifier(std::string_view name) {
 }
 
 bool IsKeywordOrBuiltin(std::string_view name) {
+  if (absl::StartsWith(name, "__builtin_")) {
+    return true;
+  }
   static const absl::flat_hash_set<std::string_view> k_builtins = {
       "sizeof", "NULL", "TRUE",   "FALSE",  "true",  "false",    "void", "s8",   "u8",
       "s16",    "u16",  "s32",    "u32",    "s64",   "u64",      "f32",  "f64",  "if",
@@ -830,30 +1068,60 @@ void CollectLocalVariablesFromStatement(const CStatement& stmt,
   }
 }
 
-void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
-                     const std::map<std::string, CType>& local_vars);
-void VisitStatement(const CStatement& stmt, ReferencedSymbols& symbols,
-                    const std::map<std::string, CType>& local_vars);
+bool IsDeclaredFunctionPointer(const std::string& name, const std::optional<CType>& symbol_type,
+                               const std::map<std::string, CType>& external_decls) {
+  auto is_fn_ptr = [](const CType& t) { return t.function_type != nullptr && t.pointer_depth > 0; };
+  if (symbol_type.has_value() && is_fn_ptr(*symbol_type)) {
+    return true;
+  }
+  auto it = external_decls.find(name);
+  return it != external_decls.end() && is_fn_ptr(it->second);
+}
+
+bool IsDeclaredDirectFunction(const std::string& name, const std::optional<CType>& symbol_type,
+                              const std::map<std::string, CType>& external_decls) {
+  auto is_direct_fn = [](const CType& t) {
+    return t.function_type != nullptr && t.pointer_depth == 0;
+  };
+  if (symbol_type.has_value() && is_direct_fn(*symbol_type)) {
+    return true;
+  }
+  auto it = external_decls.find(name);
+  return it != external_decls.end() && is_direct_fn(it->second);
+}
 
 void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
-                     const std::map<std::string, CType>& local_vars) {
+                     const std::map<std::string, CType>& local_vars,
+                     const std::map<std::string, CType>& external_decls);
+void VisitStatement(const CStatement& stmt, ReferencedSymbols& symbols,
+                    const std::map<std::string, CType>& local_vars,
+                    const std::map<std::string, CType>& external_decls);
+
+void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
+                     const std::map<std::string, CType>& local_vars,
+                     const std::map<std::string, CType>& external_decls) {
   switch (expr.Kind()) {
     case CExpressionKind::kIdentifier: {
       const auto& id = static_cast<const IdentifierExpression&>(expr);
       const std::string& name = id.Name();
       if (IsValidCIdentifier(name) && !IsKeywordOrBuiltin(name) &&
-          symbols.local_variables.count(name) == 0 && symbols.external_functions.count(name) == 0) {
-        symbols.external_data.insert(name);
-        if (id.SymbolType().has_value()) {
-          auto existing_it = symbols.inferred_data_types.find(name);
-          std::string new_type_str = id.SymbolType()->ToString();
-          if (existing_it == symbols.inferred_data_types.end() ||
-              existing_it->second.ToString() != absl::StrCat("volatile ", new_type_str)) {
-            symbols.inferred_data_types[name] = *id.SymbolType();
+          symbols.local_variables.count(name) == 0) {
+        if (IsDeclaredDirectFunction(name, id.SymbolType(), external_decls)) {
+          symbols.external_functions.insert(name);
+          symbols.external_data.erase(name);
+        } else if (symbols.external_functions.count(name) == 0) {
+          symbols.external_data.insert(name);
+          if (id.SymbolType().has_value()) {
+            auto existing_it = symbols.inferred_data_types.find(name);
+            std::string new_type_str = id.SymbolType()->ToString();
+            if (existing_it == symbols.inferred_data_types.end() ||
+                existing_it->second.ToString() != absl::StrCat("volatile ", new_type_str)) {
+              symbols.inferred_data_types[name] = *id.SymbolType();
+            }
           }
-        }
-        if (id.IsArraySymbol()) {
-          symbols.array_data_symbols.insert(name);
+          if (id.IsArraySymbol()) {
+            symbols.array_data_symbols.insert(name);
+          }
         }
       }
       break;
@@ -865,8 +1133,12 @@ void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
         const std::string& callee_name = id.Name();
         if (IsValidCIdentifier(callee_name) && !IsKeywordOrBuiltin(callee_name) &&
             symbols.local_variables.count(callee_name) == 0) {
-          symbols.external_functions.insert(callee_name);
-          symbols.external_data.erase(callee_name);
+          if (IsDeclaredFunctionPointer(callee_name, id.SymbolType(), external_decls)) {
+            VisitExpression(call.Callee(), symbols, local_vars, external_decls);
+          } else {
+            symbols.external_functions.insert(callee_name);
+            symbols.external_data.erase(callee_name);
+          }
         } else if (absl::StartsWith(callee_name, "((") && absl::EndsWith(callee_name, ")")) {
           size_t cast_end = callee_name.find("(*)())");
           if (cast_end != std::string::npos) {
@@ -895,24 +1167,24 @@ void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
           }
         }
       } else {
-        VisitExpression(call.Callee(), symbols, local_vars);
+        VisitExpression(call.Callee(), symbols, local_vars, external_decls);
       }
       for (const auto& arg : call.Arguments()) {
         if (arg != nullptr) {
-          VisitExpression(*arg, symbols, local_vars);
+          VisitExpression(*arg, symbols, local_vars, external_decls);
         }
       }
       break;
     }
     case CExpressionKind::kUnaryExpression: {
       const auto& unary = static_cast<const UnaryExpression&>(expr);
-      VisitExpression(unary.Operand(), symbols, local_vars);
+      VisitExpression(unary.Operand(), symbols, local_vars, external_decls);
       break;
     }
     case CExpressionKind::kBinaryExpression: {
       const auto& binary = static_cast<const BinaryExpression&>(expr);
-      VisitExpression(binary.Lhs(), symbols, local_vars);
-      VisitExpression(binary.Rhs(), symbols, local_vars);
+      VisitExpression(binary.Lhs(), symbols, local_vars, external_decls);
+      VisitExpression(binary.Rhs(), symbols, local_vars, external_decls);
       break;
     }
     case CExpressionKind::kAssignmentExpression: {
@@ -925,35 +1197,39 @@ void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
         const auto& call = static_cast<const CallExpression&>(*rhs);
         if (call.Callee().Kind() == CExpressionKind::kIdentifier) {
           const auto& callee_id = static_cast<const IdentifierExpression&>(call.Callee());
-          if (assign.Lhs().Kind() == CExpressionKind::kIdentifier) {
+          const std::string& callee_name = callee_id.Name();
+          if (IsValidCIdentifier(callee_name) && !IsKeywordOrBuiltin(callee_name) &&
+              symbols.local_variables.count(callee_name) == 0 &&
+              !IsDeclaredFunctionPointer(callee_name, callee_id.SymbolType(), external_decls) &&
+              assign.Lhs().Kind() == CExpressionKind::kIdentifier) {
             const auto& lhs_id = static_cast<const IdentifierExpression&>(assign.Lhs());
             auto it = local_vars.find(lhs_id.Name());
             if (it != local_vars.end()) {
-              symbols.inferred_function_return_types[callee_id.Name()] = it->second;
+              symbols.inferred_function_return_types[callee_name] = it->second;
             } else if (lhs_id.Name() == "f0_d" || absl::EndsWith(lhs_id.Name(), "_d")) {
-              symbols.inferred_function_return_types[callee_id.Name()] = CType::F64();
+              symbols.inferred_function_return_types[callee_name] = CType::F64();
             } else if (lhs_id.Name() == "f0" ||
                        (lhs_id.Name().size() >= 2 && lhs_id.Name()[0] == 'f' &&
                         std::isdigit(static_cast<unsigned char>(lhs_id.Name()[1])))) {
-              symbols.inferred_function_return_types[callee_id.Name()] = CType::F32();
+              symbols.inferred_function_return_types[callee_name] = CType::F32();
             } else if (lhs_id.Name() == "v0") {
-              symbols.inferred_function_return_types[callee_id.Name()] = CType::S32();
+              symbols.inferred_function_return_types[callee_name] = CType::S32();
             }
           }
         }
       }
-      VisitExpression(assign.Lhs(), symbols, local_vars);
-      VisitExpression(assign.Rhs(), symbols, local_vars);
+      VisitExpression(assign.Lhs(), symbols, local_vars, external_decls);
+      VisitExpression(assign.Rhs(), symbols, local_vars, external_decls);
       break;
     }
     case CExpressionKind::kCastExpression: {
       const auto& cast = static_cast<const CastExpression&>(expr);
-      VisitExpression(cast.Operand(), symbols, local_vars);
+      VisitExpression(cast.Operand(), symbols, local_vars, external_decls);
       break;
     }
     case CExpressionKind::kMemberAccessExpression: {
       const auto& member = static_cast<const MemberAccessExpression&>(expr);
-      VisitExpression(member.Object(), symbols, local_vars);
+      VisitExpression(member.Object(), symbols, local_vars, external_decls);
       break;
     }
     case CExpressionKind::kArrayIndexExpression: {
@@ -967,15 +1243,15 @@ void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
           symbols.array_data_symbols.insert(name);
         }
       }
-      VisitExpression(arr.Array(), symbols, local_vars);
-      VisitExpression(arr.Index(), symbols, local_vars);
+      VisitExpression(arr.Array(), symbols, local_vars, external_decls);
+      VisitExpression(arr.Index(), symbols, local_vars, external_decls);
       break;
     }
     case CExpressionKind::kTernaryExpression: {
       const auto& ternary = static_cast<const TernaryExpression&>(expr);
-      VisitExpression(ternary.Condition(), symbols, local_vars);
-      VisitExpression(ternary.TrueExpression(), symbols, local_vars);
-      VisitExpression(ternary.FalseExpression(), symbols, local_vars);
+      VisitExpression(ternary.Condition(), symbols, local_vars, external_decls);
+      VisitExpression(ternary.TrueExpression(), symbols, local_vars, external_decls);
+      VisitExpression(ternary.FalseExpression(), symbols, local_vars, external_decls);
       break;
     }
     case CExpressionKind::kIntegerLiteral:
@@ -986,20 +1262,21 @@ void VisitExpression(const CExpression& expr, ReferencedSymbols& symbols,
 }
 
 void VisitStatement(const CStatement& stmt, ReferencedSymbols& symbols,
-                    const std::map<std::string, CType>& local_vars) {
+                    const std::map<std::string, CType>& local_vars,
+                    const std::map<std::string, CType>& external_decls) {
   switch (stmt.Kind()) {
     case CStatementKind::kCompoundStatement: {
       const auto& comp = static_cast<const CompoundStatement&>(stmt);
       for (const auto& s : comp.Statements()) {
         if (s != nullptr) {
-          VisitStatement(*s, symbols, local_vars);
+          VisitStatement(*s, symbols, local_vars, external_decls);
         }
       }
       break;
     }
     case CStatementKind::kExpressionStatement: {
       const auto& expr_stmt = static_cast<const ExpressionStatement&>(stmt);
-      VisitExpression(expr_stmt.Expression(), symbols, local_vars);
+      VisitExpression(expr_stmt.Expression(), symbols, local_vars, external_decls);
       break;
     }
     case CStatementKind::kVariableDeclarationStatement: {
@@ -1013,61 +1290,66 @@ void VisitStatement(const CStatement& stmt, ReferencedSymbols& symbols,
           const auto& call = static_cast<const CallExpression&>(*init);
           if (call.Callee().Kind() == CExpressionKind::kIdentifier) {
             const auto& callee_id = static_cast<const IdentifierExpression&>(call.Callee());
-            symbols.inferred_function_return_types[callee_id.Name()] = var_decl.Type();
+            const std::string& callee_name = callee_id.Name();
+            if (IsValidCIdentifier(callee_name) && !IsKeywordOrBuiltin(callee_name) &&
+                symbols.local_variables.count(callee_name) == 0 &&
+                !IsDeclaredFunctionPointer(callee_name, callee_id.SymbolType(), external_decls)) {
+              symbols.inferred_function_return_types[callee_name] = var_decl.Type();
+            }
           }
         }
-        VisitExpression(*var_decl.Initializer(), symbols, local_vars);
+        VisitExpression(*var_decl.Initializer(), symbols, local_vars, external_decls);
       }
       break;
     }
     case CStatementKind::kReturnStatement: {
       const auto& ret = static_cast<const ReturnStatement&>(stmt);
       if (ret.ReturnValue() != nullptr) {
-        VisitExpression(*ret.ReturnValue(), symbols, local_vars);
+        VisitExpression(*ret.ReturnValue(), symbols, local_vars, external_decls);
       }
       break;
     }
     case CStatementKind::kIfStatement: {
       const auto& if_stmt = static_cast<const IfStatement&>(stmt);
-      VisitExpression(if_stmt.Condition(), symbols, local_vars);
-      VisitStatement(if_stmt.ThenBranch(), symbols, local_vars);
+      VisitExpression(if_stmt.Condition(), symbols, local_vars, external_decls);
+      VisitStatement(if_stmt.ThenBranch(), symbols, local_vars, external_decls);
       if (if_stmt.ElseBranch() != nullptr) {
-        VisitStatement(*if_stmt.ElseBranch(), symbols, local_vars);
+        VisitStatement(*if_stmt.ElseBranch(), symbols, local_vars, external_decls);
       }
       break;
     }
     case CStatementKind::kWhileStatement: {
       const auto& while_stmt = static_cast<const WhileStatement&>(stmt);
-      VisitExpression(while_stmt.Condition(), symbols, local_vars);
-      VisitStatement(while_stmt.Body(), symbols, local_vars);
+      VisitExpression(while_stmt.Condition(), symbols, local_vars, external_decls);
+      VisitStatement(while_stmt.Body(), symbols, local_vars, external_decls);
       break;
     }
     case CStatementKind::kDoWhileStatement: {
       const auto& do_while = static_cast<const DoWhileStatement&>(stmt);
-      VisitStatement(do_while.Body(), symbols, local_vars);
-      VisitExpression(do_while.Condition(), symbols, local_vars);
+      VisitStatement(do_while.Body(), symbols, local_vars, external_decls);
+      VisitExpression(do_while.Condition(), symbols, local_vars, external_decls);
       break;
     }
     case CStatementKind::kForStatement: {
       const auto& for_stmt = static_cast<const ForStatement&>(stmt);
       if (for_stmt.Init() != nullptr) {
-        VisitStatement(*for_stmt.Init(), symbols, local_vars);
+        VisitStatement(*for_stmt.Init(), symbols, local_vars, external_decls);
       }
       if (for_stmt.Condition() != nullptr) {
-        VisitExpression(*for_stmt.Condition(), symbols, local_vars);
+        VisitExpression(*for_stmt.Condition(), symbols, local_vars, external_decls);
       }
       if (for_stmt.Step() != nullptr) {
-        VisitExpression(*for_stmt.Step(), symbols, local_vars);
+        VisitExpression(*for_stmt.Step(), symbols, local_vars, external_decls);
       }
-      VisitStatement(for_stmt.Body(), symbols, local_vars);
+      VisitStatement(for_stmt.Body(), symbols, local_vars, external_decls);
       break;
     }
     case CStatementKind::kSwitchStatement: {
       const auto& switch_stmt = static_cast<const SwitchStatement&>(stmt);
-      VisitExpression(switch_stmt.Condition(), symbols, local_vars);
+      VisitExpression(switch_stmt.Condition(), symbols, local_vars, external_decls);
       for (const auto& c : switch_stmt.Cases()) {
         if (c.body != nullptr) {
-          VisitStatement(*c.body, symbols, local_vars);
+          VisitStatement(*c.body, symbols, local_vars, external_decls);
         }
       }
       break;
@@ -1095,14 +1377,18 @@ ReferencedSymbols CollectReferencedSymbols(const FunctionDeclaration& function) 
   }
 
   // 2. Collect declared local variables
-  CollectLocalVariablesFromStatement(function.Body(), local_var_types);
+  if (function.HasBody()) {
+    CollectLocalVariablesFromStatement(function.Body(), local_var_types);
+  }
   for (const auto& [name, type] : local_var_types) {
     symbols.local_variables.insert(name);
   }
 
   // 3. Traverse body expressions and statements to collect referenced external symbols and infer
   // types
-  VisitStatement(function.Body(), symbols, local_var_types);
+  if (function.HasBody()) {
+    VisitStatement(function.Body(), symbols, local_var_types, function.ExternalDeclarations());
+  }
 
   return symbols;
 }

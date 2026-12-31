@@ -346,6 +346,15 @@ class FunctionHooks {
   RtlControlFlowGraph RunExpandFunctionStart(GccContext& ctx, const FunctionDeclaration& func_decl);
   RtlControlFlowGraph RunExpandFunctionStart(const FunctionDeclaration& func_decl);
 
+  // Expands a complete `FunctionDeclaration` (`BeginFunctionFromAst` ->
+  // `ExpandCStatement(body)` -> `expand_end_bindings` -> `expand_function_end`,
+  // optionally followed by `unshare_all_rtl` + `instantiate_virtual_regs`) and
+  // returns the resulting `.00.rtl` canonical CFG.
+  RtlControlFlowGraph RunExpandFunction(GccContext& ctx, const FunctionDeclaration& func_decl,
+                                        bool run_instantiate_virtual_regs = false);
+  RtlControlFlowGraph RunExpandFunction(const FunctionDeclaration& func_decl,
+                                        bool run_instantiate_virtual_regs = false);
+
   // ---------------------------------------------------------------------------
   // In-Process Forward Compilation Tracer (`TraceRtlPipeline` &
   // `TraceForwardCompilation`)

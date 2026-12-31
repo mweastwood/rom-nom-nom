@@ -54,6 +54,7 @@ void init_recog();
 void init_alias_analysis();
 void init_final(char* filename);
 void clear_const_double_mem();
+void permanent_allocation(int function_end);
 void temporary_allocation();
 void init_function_start(void* subr, char* filename, int line);
 void expand_function_start(void* subr, int parms_have_cleanups);
@@ -72,11 +73,14 @@ void emit_queue();
 void emit_nop();
 rtx_def* emit_insn_before(rtx_def* pattern, rtx_def* before);
 rtx_def* emit_move_insn(rtx_def* x, rtx_def* y);
+void push_obstacks_nochange();
 void* make_node(int code);
 void* get_identifier(const char* text);
+void* lookup_name(void* name);
 void* build_decl(int code, void* name, void* type);
 void layout_decl(void* decl, unsigned int known_align);
 void layout_type(void* type);
+void* finish_struct(void* t, void* fieldlist, void* attributes);
 void* build_pointer_type(void* to_type);
 void* c_build_type_variant(void* type, int constp, int volatilep);
 void* build_array_type(void* elt_type, void* index_type);
@@ -86,25 +90,31 @@ void* tree_cons(void* purpose, void* value, void* chain);
 void* nreverse(void* t);
 void* chainon(void* op1, void* op2);
 void* build_int_2_wide(int low, int hi);
+int force_fit_type(void* t, int overflow);
+double real_value_truncate(int mode, double arg);
 void* build_real(void* type, double d);
 void* build_string(int len, const char* str);
 void* build(int code, void* tt, ...);
 void* build1(int code, void* type, void* node);
-void* fold(void* expr);
 void* convert(void* type, void* expr);
 void* convert_and_check(void* type, void* expr);
 void* default_conversion(void* exp);
 void* truthvalue_conversion(void* expr);
 void* check_case_value(void* value);
+int mark_addressable(void* exp);
+int aggregate_value_p(void* exp);
+int int_size_in_bytes(void* type);
 void* build_binary_op(int code, void* orig_op0, void* orig_op1, int convert_p);
 void* build_unary_op(int code, void* xarg, int noconvert);
 void* build_modify_expr(void* lhs, int modifycode, void* rhs);
+void* build_component_ref(void* datum, void* component);
 void* build_indirect_ref(void* ptr, const char* errorstring);
 void* build_array_ref(void* array, void* index);
 void* build_c_cast(void* type, void* expr);
 void* build_conditional_expr(void* ifexp, void* op1, void* op2);
 void* build_compound_expr(void* list);
 void* build_function_call(void* function, void* params);
+int decode_reg_name(const char* asmspec);
 void make_decl_rtl(void* decl, char* asmspec, int top_level);
 void expand_decl(void* decl);
 void expand_decl_init(void* decl);
@@ -130,12 +140,16 @@ int expand_exit_loop(void* whichloop);
 int expand_exit_something();
 void expand_end_loop();
 void expand_start_bindings(int exit_flag);
+void expand_end_bindings(void* vars, int mark_ends, int dont_jump_in);
 void c_expand_start_case(void* exp);
 int pushcase(void* value, void* (*converter)(void*, void*), void* label, void** duplicate);
 void expand_end_case(void* orig_index);
 void expand_label(void* body);
 void expand_goto(void* body);
 void* _obstack_newchunk(GccObstack* ob, int length);
+void obstack_free(GccObstack* ob, void* obj);
+extern GccObstack unfilled_slots_obstack;
+extern rtx_def** unfilled_firstobj;
 void init_insn_lengths();
 int rtx_equal_p(rtx_def* x, rtx_def* y);
 
@@ -232,6 +246,7 @@ extern int mips_optimize;
 
 // GCC 2.7.2 `varasm.c` constant-pool & `real.c` floating-point conversion symbols.
 extern int const_labelno;
+extern void* const_hash_table[1009];
 int get_pool_size();
 rtx_def* get_pool_constant(rtx_def* addr);
 int get_pool_mode(rtx_def* addr);
@@ -567,16 +582,23 @@ absl::flat_hash_map<int, int> InferPreferredPoolModesFromCfg(const RtlControlFlo
   return preferred;
 }
 
+// Verified `tree_code` enum constants (`toolchain/gcc-2.7.2-src/tree.def`).
 constexpr int kBlockCode = 5;
 constexpr int kVoidTypeCode = 6;
 constexpr int kIntegerTypeCode = 7;
+constexpr int kRealTypeCode = 8;
 constexpr int kEnumeralTypeCode = 10;
+constexpr int kArrayTypeCode = 18;
 constexpr int kRecordTypeCode = 20;
+constexpr int kUnionTypeCode = 21;
+constexpr int kQualUnionTypeCode = 22;
+constexpr int kFunctionTypeCode = 23;
 constexpr int kFunctionDeclCode = 29;
 constexpr int kLabelDeclCode = 30;
 constexpr int kVarDeclCode = 33;
 constexpr int kParmDeclCode = 34;
 constexpr int kResultDeclCode = 35;
+constexpr int kFieldDeclCode = 36;
 constexpr int kModifyExprCode = 45;
 constexpr int kPlusExprCode = 56;
 constexpr int kMinusExprCode = 57;
@@ -599,6 +621,7 @@ constexpr int kGtExprCode = 97;
 constexpr int kGeExprCode = 98;
 constexpr int kEqExprCode = 99;
 constexpr int kNeExprCode = 100;
+constexpr int kConvertExprCode = 105;
 constexpr int kNopExprCode = 106;
 constexpr int kAddrExprCode = 110;
 constexpr int kPredecrementExprCode = 117;
@@ -606,6 +629,10 @@ constexpr int kPreincrementExprCode = 118;
 constexpr int kPostdecrementExprCode = 119;
 constexpr int kPostincrementExprCode = 120;
 
+// Compiler-verified LP64 (`sizeof(void*) == 8`, `sizeof(int) == 4`) accessors
+// for `union tree_node` (`toolchain/gcc-2.7.2-src/tree.h` & `c-tree.h`).
+
+// `struct tree_common::code` (`tree.h:141`, byte offset 16).
 int TreeCodeOf(const void* node) {
   if (node == nullptr) {
     return 0;
@@ -613,6 +640,7 @@ int TreeCodeOf(const void* node) {
   return static_cast<int>(*reinterpret_cast<const uint8_t*>(static_cast<const char*>(node) + 16));
 }
 
+// `struct tree_common::type` (`tree.h:139`, byte offset 8).
 void* TreeTypeOf(const void* node) {
   if (node == nullptr) {
     return nullptr;
@@ -624,19 +652,24 @@ void SetTreeType(void* node, void* type) {
   *reinterpret_cast<void**>(static_cast<char*>(node) + 8) = type;
 }
 
+// `struct tree_common::chain` (`tree.h:138`, byte offset 0).
+void* TreeChainOf(const void* node) {
+  if (node == nullptr) {
+    return nullptr;
+  }
+  return *reinterpret_cast<void* const*>(static_cast<const char*>(node) + 0);
+}
+
 void SetTreeChain(void* node, void* chain) {
   *reinterpret_cast<void**>(static_cast<char*>(node) + 0) = chain;
 }
 
-void SetTreeAddressable(void* node, bool val) {
-  auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
-  if (val) {
-    *flags |= (1u << 11);
-  } else {
-    *flags &= ~(1u << 11);
-  }
+// `struct tree_block::supercontext` (`tree.h:551`, byte offset 56; verified in `finish_function`).
+void SetBlockSupercontext(void* block_node, void* superctx) {
+  *reinterpret_cast<void**>(static_cast<char*>(block_node) + 56) = superctx;
 }
 
+// `struct tree_common::side_effects_flag` (`tree.h:146`, bit 8 of uint32@16).
 void SetTreeSideEffects(void* node, bool val) {
   auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
   if (val) {
@@ -646,6 +679,27 @@ void SetTreeSideEffects(void* node, bool val) {
   }
 }
 
+// `struct tree_common::volatile_flag` (`tree.h:150`, bit 12 of uint32@16).
+void SetTreeThisVolatile(void* node, bool val) {
+  auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
+  if (val) {
+    *flags |= (1u << 12);
+  } else {
+    *flags &= ~(1u << 12);
+  }
+}
+
+// `struct tree_common::readonly_flag` (`tree.h:151`, bit 13 of uint32@16).
+void SetTreeReadonly(void* node, bool val) {
+  auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
+  if (val) {
+    *flags |= (1u << 13);
+  } else {
+    *flags &= ~(1u << 13);
+  }
+}
+
+// `struct tree_common::public_flag` (`tree.h:158`, bit 19 of uint32@16).
 void SetTreePublic(void* node, bool val) {
   auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
   if (val) {
@@ -653,6 +707,67 @@ void SetTreePublic(void* node, bool val) {
   } else {
     *flags &= ~(1u << 19);
   }
+}
+
+// `C_TYPE_FIELDS_VOLATILE` (`tree.h:164`, `c-tree.h:77`, `lang_flag_2` bit 24 of uint32@16).
+bool CTypeFieldsVolatileOf(const void* type_node) {
+  if (type_node == nullptr) {
+    return false;
+  }
+  const uint32_t flags =
+      *reinterpret_cast<const uint32_t*>(static_cast<const char*>(type_node) + 16);
+  return (flags & (1u << 24)) != 0;
+}
+
+// `struct tree_type::precision` (`tree.h:643`, byte offset 52).
+int TypePrecisionOf(const void* type_node) {
+  if (type_node == nullptr) {
+    return 0;
+  }
+  return static_cast<int>(
+      *reinterpret_cast<const uint8_t*>(static_cast<const char*>(type_node) + 52));
+}
+
+// `struct tree_type::mode` (`tree.h:645, 647`, byte offset 53).
+int TypeModeOf(const void* type_node) {
+  if (type_node == nullptr) {
+    return kSiMode;
+  }
+  return static_cast<int>(
+      *reinterpret_cast<const uint8_t*>(static_cast<const char*>(type_node) + 53));
+}
+
+// `struct tree_type::align` (`tree.h:664`, uint32@56).
+int TypeAlignOf(const void* type_node) {
+  if (type_node == nullptr) {
+    return 32;
+  }
+  return static_cast<int>(
+      *reinterpret_cast<const uint32_t*>(static_cast<const char*>(type_node) + 56));
+}
+
+// `struct tree_type::packed_flag` (`tree.h:654`, bit 20 of uint32@52).
+void SetTypePacked(void* type_node, bool val) {
+  auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(type_node) + 52);
+  if (val) {
+    *flags |= (1u << 20);
+  } else {
+    *flags &= ~(1u << 20);
+  }
+}
+
+// `struct tree_type::name` (`tree.h:668`, byte offset 88).
+void SetTypeName(void* type_node, void* name_id) {
+  *reinterpret_cast<void**>(static_cast<char*>(type_node) + 88) = name_id;
+}
+
+// `struct tree_decl::external_flag` (`tree.h:988`, bit 8 of uint32@52).
+bool DeclExternalOf(const void* decl) {
+  if (decl == nullptr) {
+    return false;
+  }
+  const uint32_t flags = *reinterpret_cast<const uint32_t*>(static_cast<const char*>(decl) + 52);
+  return (flags & (1u << 8)) != 0;
 }
 
 void SetDeclExternal(void* decl, bool val) {
@@ -664,6 +779,7 @@ void SetDeclExternal(void* decl, bool val) {
   }
 }
 
+// `struct tree_decl::regdecl_flag` (`tree.h:990`, bit 10 of uint32@52; shared by `DECL_PACKED`).
 void SetDeclRegister(void* decl, bool val) {
   auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(decl) + 52);
   if (val) {
@@ -673,12 +789,78 @@ void SetDeclRegister(void* decl, bool val) {
   }
 }
 
-int TypePrecisionOf(const void* type_node) {
-  if (type_node == nullptr) {
-    return 0;
+void SetDeclPacked(void* field_decl, bool val) {
+  SetDeclRegister(field_decl, val);
+}
+
+// `DECL_BUILT_IN` (`tree.h:935, 992`, `bit_field_flag` bit 12 of uint32@52).
+bool DeclBuiltInOf(const void* decl) {
+  if (decl == nullptr) {
+    return false;
   }
-  return static_cast<int>(
-      *reinterpret_cast<const uint8_t*>(static_cast<const char*>(type_node) + 52));
+  const uint32_t flags = *reinterpret_cast<const uint32_t*>(static_cast<const char*>(decl) + 52);
+  return (flags & (1u << 12)) != 0;
+}
+
+// `struct tree_decl::context` (`tree.h:1017`, byte offset 64).
+void SetDeclContext(void* decl, void* ctx) {
+  *reinterpret_cast<void**>(static_cast<char*>(decl) + 64) = ctx;
+}
+
+// `struct tree_decl::initial` (`tree.h:1020`, byte offset 88; shared by `DECL_ARG_TYPE`).
+void* DeclInitialOf(const void* decl) {
+  if (decl == nullptr) {
+    return nullptr;
+  }
+  return *reinterpret_cast<void* const*>(static_cast<const char*>(decl) + 88);
+}
+
+void SetDeclInitial(void* decl, void* init) {
+  *reinterpret_cast<void**>(static_cast<char*>(decl) + 88) = init;
+}
+
+// `struct tree_decl::assembler_name` (`tree.h:1022`, byte offset 104).
+void SetDeclAssemblerName(void* decl, void* id_node) {
+  *reinterpret_cast<void**>(static_cast<char*>(decl) + 104) = id_node;
+}
+
+// `struct tree_decl::rtl` (`tree.h:1025`, byte offset 128).
+Rtx DeclRtlOf(const void* decl) {
+  if (decl == nullptr) {
+    return nullptr;
+  }
+  return *reinterpret_cast<const Rtx*>(static_cast<const char*>(decl) + 128);
+}
+
+void SetDeclRtl(void* decl, Rtx rtl) {
+  *reinterpret_cast<Rtx*>(static_cast<char*>(decl) + 128) = rtl;
+}
+
+// Strips leading `"struct "` / `"union "` keywords so tagged record lookups share one key.
+std::string NormalizeRecordTag(std::string_view raw_tag) {
+  std::string_view s = absl::StripAsciiWhitespace(raw_tag);
+  if (absl::StartsWith(s, "struct ")) {
+    s = absl::StripAsciiWhitespace(s.substr(7));
+  } else if (absl::StartsWith(s, "union ")) {
+    s = absl::StripAsciiWhitespace(s.substr(6));
+  }
+  return std::string(s);
+}
+
+// Applies `const`/`volatile` qualifier flags onto a `VAR_DECL` or `PARM_DECL`
+// mirroring `c-decl.c:5001-5012`.
+void ApplyDeclQualifiers(void* decl, bool is_const, bool is_volatile) {
+  if (is_const) {
+    SetTreeReadonly(decl, true);
+  }
+  if (is_volatile) {
+    SetTreeSideEffects(decl, true);
+    SetTreeThisVolatile(decl, true);
+  }
+  void* decl_type = TreeTypeOf(decl);
+  if (decl_type != nullptr && CTypeFieldsVolatileOf(decl_type)) {
+    mark_addressable(decl);
+  }
 }
 
 void ResetVirtualRegisterFlags() {
@@ -873,6 +1055,14 @@ GccContext::GccContext() {
 
 GccContext::~GccContext() = default;
 
+void GccContext::ResetReorgUnfilledSlotsObstack() {
+  if (unfilled_firstobj != nullptr) {
+    obstack_free(&unfilled_slots_obstack, nullptr);
+    unfilled_slots_obstack.chunk = nullptr;
+    unfilled_firstobj = nullptr;
+  }
+}
+
 void GccContext::BeginFunction(std::string_view func_name) {
   current_func_name_ = std::string(func_name);
   active_is_variadic_ = false;
@@ -880,13 +1070,21 @@ void GccContext::BeginFunction(std::string_view func_name) {
   active_prologue_args_.clear();
   label_map_.clear();
   decl_map_.clear();
+  record_type_map_.clear();
+  anon_record_type_map_.clear();
   c_label_decl_map_.clear();
   pool_symbol_map_.clear();
   insn_uid_to_rpo_block_.clear();
+  compound_depth_ = 0;
+  binding_var_chains_.clear();
   const_labelno = 0;
+  std::memset(const_hash_table, 0, sizeof(const_hash_table));
   ResetVirtualRegisterFlags();
   init_insn_lengths();
+  current_function_decl = nullptr;
   clear_const_double_mem();
+  ResetReorgUnfilledSlotsObstack();
+  permanent_allocation(1);
   temporary_allocation();
 
   void* fn_decl = make_node(kFunctionDeclCode);
@@ -909,7 +1107,7 @@ void GccContext::BeginFunction(std::string_view func_name) {
 
   current_function_decl = fn_decl;
   // Reset `regclass.c`'s static `prefclass` pointer (`regclass.c:620-623`)
-  // after `temporary_allocation()` frees `rtl_obstack`, mirroring
+  // after `permanent_allocation(1)` frees temporary obstacks, mirroring
   // `toplev.c:2957`. Without this, `prefclass` dangles across functions and
   // `record_reg_classes` (`regclass.c:1299`) reads stale/freed obstack memory
   // on `pass == 0` under `-O1` (`flag_expensive_optimizations == 0`).
@@ -941,13 +1139,159 @@ void GccContext::BeginFunction(std::string_view func_name) {
   compute_frame_size(0);
 }
 
-void* GccContext::BuildCTypeTree(const CType& c_type) {
+void* GccContext::BuildRecordTypeTree(const std::shared_ptr<const CRecordType>& record) {
+  const std::string tag_key = record->tag.empty() ? std::string() : NormalizeRecordTag(record->tag);
+  if (!tag_key.empty()) {
+    if (auto it = record_type_map_.find(tag_key); it != record_type_map_.end()) {
+      return it->second;
+    }
+  } else if (auto it = anon_record_type_map_.find(record); it != anon_record_type_map_.end()) {
+    return it->second;
+  }
+
+  // Mirror `start_struct` (`c-decl.c:5336-5366`) without `pushtag` so tags never
+  // leak onto `global_binding_level->tags` across functions. `finish_struct`
+  // (`c-decl.c:5422-5749`) pairs this with `pop_obstacks()`.
+  push_obstacks_nochange();
+  void* rec_node = make_node(record->is_union ? kUnionTypeCode : kRecordTypeCode);
+  if (record->is_packed) {
+    SetTypePacked(rec_node, true);
+  }
+  if (!tag_key.empty()) {
+    SetTypeName(rec_node, get_identifier(tag_key.c_str()));
+    record_type_map_[tag_key] = rec_node;
+  } else {
+    anon_record_type_map_[record] = rec_node;
+  }
+
+  void* field_head = nullptr;
+  void* field_tail = nullptr;
+  for (const CRecordField& field : record->fields) {
+    LoweredCType lowered = LowerCType(field.type);
+    void* ftype = lowered.unqualified_type;
+    if (field.type.array_dimensions.empty() && !field.array_dimensions.empty()) {
+      if (lowered.top_const || lowered.top_volatile) {
+        ftype =
+            c_build_type_variant(ftype, lowered.top_const ? 1 : 0, lowered.top_volatile ? 1 : 0);
+      }
+      for (auto it = field.array_dimensions.rbegin(); it != field.array_dimensions.rend(); ++it) {
+        if (*it > 0) {
+          void* max_idx = build_int_2_wide(static_cast<int>(*it - 1), 0);
+          ftype = build_array_type(ftype, build_index_type(max_idx));
+          layout_type(ftype);
+        }
+      }
+    }
+    void* fid = field.name.empty() ? nullptr : get_identifier(field.name.c_str());
+    void* fdecl = build_decl(kFieldDeclCode, fid, ftype);
+    // Propagate cv qualifiers and packedness onto `FIELD_DECL` (`c-decl.c:4848-4875, 5001-5007`).
+    if (lowered.top_const) {
+      SetTreeReadonly(fdecl, true);
+    }
+    if (lowered.top_volatile) {
+      SetTreeSideEffects(fdecl, true);
+      SetTreeThisVolatile(fdecl, true);
+    }
+    if (record->is_packed) {
+      SetDeclPacked(fdecl, true);
+    }
+    // Mirror `grokfield` (`c-decl.c:5379-5396`): store bitfield width in `DECL_INITIAL`
+    // ONLY; `finish_struct` (`c-decl.c:5499-5572`) sets `DECL_BIT_FIELD`,
+    // `DECL_FIELD_SIZE`, clears `DECL_INITIAL`, and handles `: 0` alignment padding.
+    if (field.bitfield_width.has_value()) {
+      void* width_cst = build_int_2_wide(*field.bitfield_width, 0);
+      SetTreeType(width_cst, integer_type_node);
+      SetDeclInitial(fdecl, width_cst);
+    }
+    if (field_head == nullptr) {
+      field_head = fdecl;
+    } else {
+      SetTreeChain(field_tail, fdecl);
+    }
+    field_tail = fdecl;
+  }
+
+  return finish_struct(rec_node, field_head, nullptr);
+}
+
+// Mirror `c-decl.c:4798-4816`: array and function parameters decay to pointers.
+void GccContext::DecayParamType(LoweredCType* lowered) {
+  void* p_type = lowered->unqualified_type;
+  if (TreeCodeOf(p_type) == kArrayTypeCode) {
+    void* elem_type = TreeTypeOf(p_type);
+    if (lowered->top_const || lowered->top_volatile) {
+      elem_type = c_build_type_variant(elem_type, lowered->top_const ? 1 : 0,
+                                       lowered->top_volatile ? 1 : 0);
+    }
+    lowered->unqualified_type = build_pointer_type(elem_type);
+    lowered->top_const = false;
+    lowered->top_volatile = false;
+  } else if (TreeCodeOf(p_type) == kFunctionTypeCode) {
+    if (lowered->top_const || lowered->top_volatile) {
+      p_type =
+          c_build_type_variant(p_type, lowered->top_const ? 1 : 0, lowered->top_volatile ? 1 : 0);
+    }
+    lowered->unqualified_type = build_pointer_type(p_type);
+    lowered->top_const = false;
+    lowered->top_volatile = false;
+  }
+}
+
+namespace {
+
+bool IsVoidParamType(const CType& type) {
+  return type.pointer_depth == 0 && type.record_type == nullptr && type.function_type == nullptr &&
+         type.array_dimensions.empty() && absl::StripAsciiWhitespace(type.name) == "void";
+}
+
+}  // namespace
+
+void* GccContext::BuildFunctionTypeTree(const CFunctionType& fn_type) {
+  void* ret_type = BuildCTypeTree(fn_type.return_type);
+  if (!fn_type.is_prototyped) {
+    return build_function_type(ret_type, nullptr);
+  }
+  void* arg_types = fn_type.is_variadic ? nullptr : tree_cons(nullptr, void_type_node, nullptr);
+  const bool lone_void_param = !fn_type.is_variadic && fn_type.parameter_types.size() == 1 &&
+                               IsVoidParamType(fn_type.parameter_types[0]);
+  if (!lone_void_param) {
+    for (auto it = fn_type.parameter_types.rbegin(); it != fn_type.parameter_types.rend(); ++it) {
+      LoweredCType lowered = LowerCType(*it);
+      DecayParamType(&lowered);
+      arg_types = tree_cons(nullptr, lowered.unqualified_type, arg_types);
+    }
+  }
+  return build_function_type(ret_type, arg_types);
+}
+
+GccContext::LoweredCType GccContext::LowerCType(const CType& c_type) {
+  bool cur_const = c_type.is_const;
+  bool cur_volatile = c_type.is_volatile;
   std::string_view base = absl::StripAsciiWhitespace(c_type.name);
+  while (true) {
+    if (absl::StartsWith(base, "const ")) {
+      cur_const = true;
+      base = absl::StripAsciiWhitespace(base.substr(6));
+    } else if (absl::StartsWith(base, "volatile ")) {
+      cur_volatile = true;
+      base = absl::StripAsciiWhitespace(base.substr(9));
+    } else {
+      break;
+    }
+  }
+
   void* t = integer_type_node;
-  if (base == "void") {
+  if (c_type.record_type != nullptr) {
+    t = BuildRecordTypeTree(c_type.record_type);
+  } else if (c_type.function_type != nullptr) {
+    t = BuildFunctionTypeTree(*c_type.function_type);
+  } else if (base == "void") {
     t = void_type_node;
   } else if (base == "char") {
     t = char_type_node;
+  } else if (base == "va_list" || base == "__gnuc_va_list") {
+    // `ginclude/va-mips.h:16`: `typedef char *__gnuc_va_list;`
+    t = build_pointer_type(char_type_node);
   } else if (base == "s8" || base == "signed char" || base == "int8_t") {
     t = signed_char_type_node;
   } else if (base == "u8" || base == "unsigned char" || base == "uint8_t") {
@@ -975,34 +1319,216 @@ void* GccContext::BuildCTypeTree(const CType& c_type) {
     t = float_type_node;
   } else if (base == "f64" || base == "double") {
     t = double_type_node;
+  } else {
+    const std::string tag_key = NormalizeRecordTag(base);
+    if (auto it = record_type_map_.find(tag_key); it != record_type_map_.end()) {
+      t = it->second;
+    }
   }
-  if (c_type.is_const) {
-    t = c_build_type_variant(t, 1, 0);
-  }
+
+  // Apply pointer indirections innermost-to-outermost (`c-decl.c:4665-4695`).
   for (int i = 0; i < c_type.pointer_depth; ++i) {
+    if (cur_const || cur_volatile) {
+      t = c_build_type_variant(t, cur_const ? 1 : 0, cur_volatile ? 1 : 0);
+    }
     t = build_pointer_type(t);
+    if (i < static_cast<int>(c_type.pointer_qualifiers.size())) {
+      cur_const = c_type.pointer_qualifiers[i].is_const;
+      cur_volatile = c_type.pointer_qualifiers[i].is_volatile;
+    } else {
+      cur_const = false;
+      cur_volatile = false;
+    }
+  }
+
+  // Apply array dimensions outer-to-inner around the pointer type
+  // (`c-decl.c:4863-4867, 4947-4951`), pushing element cv-qualifiers onto the
+  // element type while preserving `top_const`/`top_volatile` for decl flags.
+  if (!c_type.array_dimensions.empty()) {
+    if (cur_const || cur_volatile) {
+      t = c_build_type_variant(t, cur_const ? 1 : 0, cur_volatile ? 1 : 0);
+    }
+    for (auto it = c_type.array_dimensions.rbegin(); it != c_type.array_dimensions.rend(); ++it) {
+      if (*it > 0) {
+        void* max_idx = build_int_2_wide(static_cast<int>(*it - 1), 0);
+        t = build_array_type(t, build_index_type(max_idx));
+        layout_type(t);
+      }
+    }
+  }
+
+  return LoweredCType{
+      .unqualified_type = t,
+      .top_const = cur_const,
+      .top_volatile = cur_volatile,
+  };
+}
+
+void* GccContext::BuildCTypeTree(const CType& c_type) {
+  LoweredCType lowered = LowerCType(c_type);
+  void* t = lowered.unqualified_type;
+  // For typenames, casts, pointer targets, and function parameter lists, apply
+  // outermost cv-qualifiers via `c_build_type_variant` (`c-decl.c:4761-4762`).
+  if ((lowered.top_const || lowered.top_volatile) && TreeCodeOf(t) != kArrayTypeCode) {
+    t = c_build_type_variant(t, lowered.top_const ? 1 : 0, lowered.top_volatile ? 1 : 0);
   }
   return t;
 }
 
-void* GccContext::DeclareExternalFunction(std::string_view name, const CType& return_type) {
+void* GccContext::BuildIntegerConstantTree(int64_t value, bool is_unsigned, bool is_long_long,
+                                           bool is_hex) {
+  const uint64_t uval = static_cast<uint64_t>(value);
+  const int low = static_cast<int>(static_cast<uint32_t>(uval & 0xFFFFFFFFULL));
+  int high = 0;
+  void* ctype = integer_type_node;
+
+  // Mirror `c-lex.c:1543-1642` and `tree.h:386-389` integer literal typing.
+  if (is_long_long) {
+    // `c-lex.c:1590-1597`: hex `LL` literals with bit 63 set overflow the signed
+    // sign bit and receive `long_long_unsigned_type_node`, whereas negative decimal
+    // `LL` literals (`is_hex == false`) remain signed `long_long_integer_type_node`.
+    ctype = (is_unsigned || (is_hex && value < 0)) ? long_long_unsigned_type_node
+                                                   : long_long_integer_type_node;
+    high = static_cast<int>(static_cast<uint32_t>(uval >> 32));
+  } else if (is_unsigned) {
+    if (uval > 0xFFFFFFFFULL) {
+      ctype = long_long_unsigned_type_node;
+      high = static_cast<int>(static_cast<uint32_t>(uval >> 32));
+    } else {
+      ctype = unsigned_type_node;
+      high = 0;
+    }
+  } else if (value >= INT32_MIN && value <= INT32_MAX) {
+    ctype = integer_type_node;
+    high = (low < 0) ? -1 : 0;
+  } else if (uval <= 0xFFFFFFFFULL) {
+    // `c-lex.c:1582-1589`: non-`LL` constants in `[0x80000000, 0xFFFFFFFF]` are
+    // 32-bit unsigned (`unsigned int` for hex/octal, `unsigned long` for decimal).
+    ctype = is_hex ? unsigned_type_node : long_unsigned_type_node;
+    high = 0;
+  } else {
+    ctype = (is_hex && value < 0) ? long_long_unsigned_type_node : long_long_integer_type_node;
+    high = static_cast<int>(static_cast<uint32_t>(uval >> 32));
+  }
+
+  void* cst = build_int_2_wide(low, high);
+  SetTreeType(cst, ctype);
+  force_fit_type(cst, 0);
+  return cst;
+}
+
+void* GccContext::DeclareExternalFunctionWithType(std::string_view name, void* fn_type) {
   std::string key(name);
-  void* ret_type = BuildCTypeTree(return_type);
-  void* fn_type = build_function_type(ret_type, nullptr);
   void* id_node = get_identifier(key.c_str());
   void* fn_decl = build_decl(kFunctionDeclCode, id_node, fn_type);
   SetDeclExternal(fn_decl, true);
   SetTreePublic(fn_decl, true);
-  *reinterpret_cast<void**>(static_cast<char*>(fn_decl) + 104) = id_node;
+  SetDeclAssemblerName(fn_decl, id_node);
   Rtx fn_mem = gen_rtx(kMem, kSiMode, gen_rtx(kSymbolRef, kSiMode, CopyStringToRtlObstack(key)));
-  *reinterpret_cast<Rtx*>(static_cast<char*>(fn_decl) + 128) = fn_mem;
+  SetDeclRtl(fn_decl, fn_mem);
   decl_map_[key] = fn_decl;
   return fn_decl;
 }
 
-void* GccContext::BuildVarDeclTree(const VariableDeclarationStatement& var_decl) {
-  void* var_type = BuildCTypeTree(var_decl.Type());
-  if (var_decl.ArraySize().has_value() && *var_decl.ArraySize() > 0) {
+void* GccContext::DeclareExternalFunction(std::string_view name, const CType& return_type) {
+  void* ret_type = BuildCTypeTree(return_type);
+  void* fn_type = build_function_type(ret_type, nullptr);
+  return DeclareExternalFunctionWithType(name, fn_type);
+}
+
+void* GccContext::DeclareExternalFunction(std::string_view name, const CType& return_type,
+                                          absl::Span<const CType> param_types, bool is_variadic) {
+  CFunctionType fn_sig{
+      .return_type = return_type,
+      .parameter_types = std::vector<CType>(param_types.begin(), param_types.end()),
+      .is_prototyped = true,
+      .is_variadic = is_variadic,
+  };
+  void* fn_type = BuildFunctionTypeTree(fn_sig);
+  return DeclareExternalFunctionWithType(name, fn_type);
+}
+
+void* GccContext::DeclareExternalVariable(std::string_view name, const CType& type) {
+  std::string key(name);
+  LoweredCType lowered = LowerCType(type);
+  void* id_node = get_identifier(key.c_str());
+  void* ext_decl = build_decl(kVarDeclCode, id_node, lowered.unqualified_type);
+  SetDeclExternal(ext_decl, true);
+  SetTreePublic(ext_decl, true);
+  SetDeclAssemblerName(ext_decl, id_node);
+  ApplyDeclQualifiers(ext_decl, lowered.top_const, lowered.top_volatile);
+  layout_decl(ext_decl, 0);
+  make_decl_rtl(ext_decl, nullptr, 1);
+  decl_map_[key] = ext_decl;
+  return ext_decl;
+}
+
+void GccContext::CaptureActivePrologueSideband(void* ret_type, void* res_decl, void* parm_head,
+                                               bool is_variadic) {
+  // Mirror `function_hooks.cc:6633-6726` (`mips_expand_prologue`, `mips.c:4891-5020`).
+  const bool returns_agg = (res_decl != nullptr && aggregate_value_p(res_decl) != 0) ||
+                           (ret_type != nullptr && aggregate_value_p(ret_type) != 0);
+  bool has_small_struct_arg = false;
+  std::vector<MipsPrologueArgSpec> cand_args;
+  for (void* parm = parm_head; parm != nullptr; parm = TreeChainOf(parm)) {
+    void* passed_type = DeclInitialOf(parm);
+    if (passed_type == nullptr) {
+      passed_type = TreeTypeOf(parm);
+    }
+    if (passed_type == nullptr || passed_type == void_type_node) {
+      continue;
+    }
+    const int tcode = TreeCodeOf(passed_type);
+    const int tmode = TypeModeOf(passed_type);
+    const int talign = TypeAlignOf(passed_type);
+    const int tsz = int_size_in_bytes(passed_type);
+
+    MipsPrologueArgSpec spec;
+    if (tcode == kRecordTypeCode || tcode == kUnionTypeCode || tcode == kQualUnionTypeCode) {
+      spec.kind = MipsPrologueArgKind::kStructOrUnion;
+      spec.byte_size = std::max(0, tsz);
+      spec.align_bits = std::max(8, talign);
+      spec.gcc_mode = tmode;
+      if (tsz > 0 && tsz < 4) {
+        has_small_struct_arg = true;
+      }
+    } else if (tcode == kRealTypeCode) {
+      spec.kind = (tsz == 4) ? MipsPrologueArgKind::kFloat32 : MipsPrologueArgKind::kFloat64;
+      spec.byte_size = (tsz == 4) ? 4 : 8;
+      spec.align_bits = std::max(32, talign);
+      spec.gcc_mode = tmode;
+    } else if (tsz == 8) {
+      spec.kind = MipsPrologueArgKind::kInt64;
+      spec.byte_size = 8;
+      spec.align_bits = 64;
+      spec.gcc_mode = kDiMode;
+    } else {
+      spec.kind = MipsPrologueArgKind::kGeneralWord;
+      spec.byte_size = 4;
+      spec.align_bits = 32;
+      spec.gcc_mode = kSiMode;
+    }
+    cand_args.push_back(spec);
+  }
+  if (is_variadic || has_small_struct_arg) {
+    active_is_variadic_ = is_variadic;
+    active_returns_aggregate_in_memory_ = returns_agg;
+    active_prologue_args_ = std::move(cand_args);
+  }
+}
+
+void* GccContext::BuildVarDeclTreeImpl(const VariableDeclarationStatement& var_decl,
+                                       bool build_initializer) {
+  LoweredCType lowered = LowerCType(var_decl.Type());
+  void* var_type = lowered.unqualified_type;
+  // Apply legacy `var_decl.ArraySize()` only when `Type().array_dimensions` is empty,
+  // folding cv-qualifiers onto the element type (`c-decl.c:4947-4951`).
+  if (var_decl.Type().array_dimensions.empty() && var_decl.ArraySize().has_value() &&
+      *var_decl.ArraySize() > 0) {
+    if (lowered.top_const || lowered.top_volatile) {
+      var_type =
+          c_build_type_variant(var_type, lowered.top_const ? 1 : 0, lowered.top_volatile ? 1 : 0);
+    }
     void* max_idx = build_int_2_wide(static_cast<int>(*var_decl.ArraySize() - 1), 0);
     void* idx_type = build_index_type(max_idx);
     var_type = build_array_type(var_type, idx_type);
@@ -1010,68 +1536,147 @@ void* GccContext::BuildVarDeclTree(const VariableDeclarationStatement& var_decl)
   }
   void* id_node = get_identifier(var_decl.Name().c_str());
   void* decl = build_decl(kVarDeclCode, id_node, var_type);
-  *reinterpret_cast<void**>(static_cast<char*>(decl) + 64) = current_function_decl;
-  if (var_decl.RegisterAnnotation().has_value()) {
+  SetDeclContext(decl, current_function_decl);
+  SetDeclAssemblerName(decl, id_node);
+  ApplyDeclQualifiers(decl, lowered.top_const, lowered.top_volatile);
+  const bool is_array = (TreeCodeOf(var_type) == kArrayTypeCode);
+  if (!is_array && var_decl.RegisterAnnotation().has_value()) {
     SetDeclRegister(decl, true);
   }
   layout_decl(decl, 0);
-  if (var_decl.Initializer() != nullptr) {
+  // Mirror `c-decl.c:3759` -> `toplev.c:2601-2610`: pin `register T x asm("$16")`
+  // directly via `make_decl_rtl` so callers skip `expand_decl` (`stmt.c:3316-3415`).
+  if (!is_array && var_decl.RegisterAnnotation().has_value() &&
+      !var_decl.RegisterAnnotation()->empty()) {
+    std::string reg_spec = *var_decl.RegisterAnnotation();
+    if (decode_reg_name(reg_spec.c_str()) >= 0) {
+      SetDeclRtl(decl, nullptr);
+      make_decl_rtl(decl, reg_spec.data(), 0);
+    }
+  }
+  if (build_initializer && var_decl.Initializer() != nullptr) {
     void* init_tree = BuildCExprTree(*var_decl.Initializer());
     if (init_tree != nullptr && TreeTypeOf(init_tree) != var_type) {
-      init_tree = convert(var_type, init_tree);
+      const int init_type_code = TreeCodeOf(TreeTypeOf(init_tree));
+      if (init_type_code == kArrayTypeCode || init_type_code == kFunctionTypeCode) {
+        init_tree = default_conversion(init_tree);
+      }
+      if (TreeTypeOf(init_tree) != var_type) {
+        init_tree = convert(var_type, init_tree);
+      }
     }
-    *reinterpret_cast<void**>(static_cast<char*>(decl) + 88) = init_tree;
+    SetDeclInitial(decl, init_tree);
+  }
+  if (!binding_var_chains_.empty()) {
+    // Mirror `c-decl.c:2297-2298, 2584-2587`: `getdecls()` chains local decls in
+    // reverse declaration order for `expand_end_bindings` (`stmt.c:3266-3272`).
+    SetTreeChain(decl, binding_var_chains_.back());
+    binding_var_chains_.back() = decl;
   }
   decl_map_[var_decl.Name()] = decl;
   return decl;
 }
 
+void* GccContext::BuildVarDeclTree(const VariableDeclarationStatement& var_decl) {
+  return BuildVarDeclTreeImpl(var_decl, /*build_initializer=*/true);
+}
+
 void* GccContext::BeginFunctionFromAst(const FunctionDeclaration& func_decl,
                                        bool run_expand_function_start, bool declare_body_locals) {
   current_func_name_ = func_decl.Name().empty() ? "harness_func" : func_decl.Name();
+  active_is_variadic_ = false;
+  active_returns_aggregate_in_memory_ = false;
+  active_prologue_args_.clear();
   label_map_.clear();
   decl_map_.clear();
+  record_type_map_.clear();
+  anon_record_type_map_.clear();
   c_label_decl_map_.clear();
   pool_symbol_map_.clear();
   insn_uid_to_rpo_block_.clear();
+  compound_depth_ = 0;
+  binding_var_chains_.clear();
   const_labelno = 0;
+  std::memset(const_hash_table, 0, sizeof(const_hash_table));
   ResetVirtualRegisterFlags();
   init_insn_lengths();
+  current_function_decl = nullptr;
   clear_const_double_mem();
+  ResetReorgUnfilledSlotsObstack();
+  permanent_allocation(1);
   temporary_allocation();
 
   void* ret_type = BuildCTypeTree(func_decl.ReturnType());
-  void* arg_types = tree_cons(nullptr, void_type_node, nullptr);
-  for (auto it = func_decl.Parameters().rbegin(); it != func_decl.Parameters().rend(); ++it) {
-    arg_types = tree_cons(nullptr, BuildCTypeTree(it->type), arg_types);
+  const bool has_lone_void_param = !func_decl.IsVariadic() && func_decl.Parameters().size() == 1 &&
+                                   IsVoidParamType(func_decl.Parameters()[0].type);
+  const size_t effective_param_count = has_lone_void_param ? 0 : func_decl.Parameters().size();
+  std::vector<LoweredCType> lowered_params;
+  lowered_params.reserve(effective_param_count);
+  for (size_t i = 0; i < effective_param_count; ++i) {
+    LoweredCType lowered = LowerCType(func_decl.Parameters()[i].type);
+    DecayParamType(&lowered);
+    lowered_params.push_back(lowered);
+  }
+
+  // Materialize file-scope `ExternalDeclarations()` before inserting parameters
+  // and `current_func_name_` so parameters/locals cleanly shadow externs.
+  for (const auto& [ext_name, ext_type] : func_decl.ExternalDeclarations()) {
+    if (ext_type.function_type != nullptr && ext_type.pointer_depth == 0) {
+      const CFunctionType& ft = *ext_type.function_type;
+      if (ft.is_prototyped) {
+        DeclareExternalFunction(ext_name, ft.return_type, ft.parameter_types, ft.is_variadic);
+      } else {
+        DeclareExternalFunction(ext_name, ft.return_type);
+      }
+    } else {
+      DeclareExternalVariable(ext_name, ext_type);
+    }
+  }
+
+  // Mirror `c-decl.c:5230-5234` & `function.c:3200-3205`: fixed-arg functions
+  // terminate `TYPE_ARG_TYPES` with `void_type_node`; variadic functions omit it.
+  void* arg_types = func_decl.IsVariadic() ? nullptr : tree_cons(nullptr, void_type_node, nullptr);
+  for (auto it = lowered_params.rbegin(); it != lowered_params.rend(); ++it) {
+    arg_types = tree_cons(nullptr, it->unqualified_type, arg_types);
   }
   void* fn_type = build_function_type(ret_type, arg_types);
   void* id_node = get_identifier(current_func_name_.c_str());
   void* fn_decl = build_decl(kFunctionDeclCode, id_node, fn_type);
   SetTreePublic(fn_decl, !func_decl.IsStatic());
 
-  void* res_decl = build_decl(kResultDeclCode, nullptr, ret_type);
-  *reinterpret_cast<void**>(static_cast<char*>(res_decl) + 64) = fn_decl;
+  // Mirror `c-decl.c:6131-6146`: promote subword integer `RESULT_DECL` to
+  // `integer_type_node` while `fn_type` retains the unpromoted `ret_type`.
+  void* res_type = ret_type;
+  const int ret_code = TreeCodeOf(res_type);
+  if ((ret_code == kIntegerTypeCode || ret_code == kEnumeralTypeCode) &&
+      TypePrecisionOf(res_type) < TypePrecisionOf(integer_type_node)) {
+    res_type = integer_type_node;
+  }
+  void* res_decl = build_decl(kResultDeclCode, nullptr, res_type);
+  SetDeclContext(res_decl, fn_decl);
   layout_decl(res_decl, 0);
 
   void* blk_node = make_node(kBlockCode);
+  SetBlockSupercontext(blk_node, fn_decl);
   *reinterpret_cast<void**>(static_cast<char*>(fn_decl) + 80) = res_decl;
   *reinterpret_cast<void**>(static_cast<char*>(fn_decl) + 88) = blk_node;
-  *reinterpret_cast<void**>(static_cast<char*>(fn_decl) + 104) = id_node;
+  SetDeclAssemblerName(fn_decl, id_node);
 
   Rtx fn_mem = gen_rtx(kMem, kSiMode,
                        gen_rtx(kSymbolRef, kSiMode, CopyStringToRtlObstack(current_func_name_)));
-  *reinterpret_cast<Rtx*>(static_cast<char*>(fn_decl) + 128) = fn_mem;
+  SetDeclRtl(fn_decl, fn_mem);
 
   void* parm_head = nullptr;
   void* parm_tail = nullptr;
-  for (size_t i = 0; i < func_decl.Parameters().size(); ++i) {
+  for (size_t i = 0; i < effective_param_count; ++i) {
     const CParameter& p = func_decl.Parameters()[i];
     std::string p_name = p.name.empty() ? absl::StrCat("arg", i) : p.name;
-    void* p_type = BuildCTypeTree(p.type);
+    const LoweredCType& lowered = lowered_params[i];
+    void* p_type = lowered.unqualified_type;
     void* p_id = get_identifier(p_name.c_str());
     void* parm = build_decl(kParmDeclCode, p_id, p_type);
-    *reinterpret_cast<void**>(static_cast<char*>(parm) + 64) = fn_decl;
+    SetDeclContext(parm, fn_decl);
+    ApplyDeclQualifiers(parm, lowered.top_const, lowered.top_volatile);
     layout_decl(parm, 0);
 
     // Set `DECL_ARG_TYPE(parm)` (`decl.initial` at offset 88), promoting subword
@@ -1082,7 +1687,7 @@ void* GccContext::BeginFunctionFromAst(const FunctionDeclaration& func_decl,
         TypePrecisionOf(p_type) < TypePrecisionOf(integer_type_node)) {
       arg_type = integer_type_node;
     }
-    *reinterpret_cast<void**>(static_cast<char*>(parm) + 88) = arg_type;
+    SetDeclInitial(parm, arg_type);
 
     if (parm_head == nullptr) {
       parm_head = parm;
@@ -1094,10 +1699,11 @@ void* GccContext::BeginFunctionFromAst(const FunctionDeclaration& func_decl,
   }
   *reinterpret_cast<void**>(static_cast<char*>(fn_decl) + 72) = parm_head;
   decl_map_[current_func_name_] = fn_decl;
+  CaptureActivePrologueSideband(ret_type, res_decl, parm_head, func_decl.IsVariadic());
 
   current_function_decl = fn_decl;
   // Reset `regclass.c`'s static `prefclass` pointer (`regclass.c:620-623`)
-  // after `temporary_allocation()` frees `rtl_obstack`, mirroring
+  // after `permanent_allocation(1)` frees temporary obstacks, mirroring
   // `toplev.c:2957`. Without this, `prefclass` dangles across functions and
   // `record_reg_classes` (`regclass.c:1299`) reads stale/freed obstack memory
   // on `pass == 0` under `-O1` (`flag_expensive_optimizations == 0`).
@@ -1130,34 +1736,89 @@ void* GccContext::BeginFunctionFromAst(const FunctionDeclaration& func_decl,
     emit_note(nullptr, kNoteInsnFunctionBeg);
   }
   expand_start_bindings(0);
+  binding_var_chains_.push_back(nullptr);
 
-  if (declare_body_locals && &func_decl.Body() != nullptr) {
+  if (declare_body_locals && func_decl.HasBody()) {
     for (const auto& stmt : func_decl.Body().Statements()) {
       if (stmt != nullptr && stmt->Kind() == CStatementKind::kVariableDeclarationStatement) {
         const auto& vdecl = static_cast<const VariableDeclarationStatement&>(*stmt);
-        void* d = BuildVarDeclTree(vdecl);
-        expand_decl(d);
+        void* d = BuildVarDeclTreeImpl(vdecl, /*build_initializer=*/false);
+        if (DeclRtlOf(d) == nullptr) {
+          expand_decl(d);
+        }
       }
     }
   }
   return fn_decl;
 }
 
+void GccContext::FinishFunctionBindings() {
+  void* top_level_vars = nullptr;
+  if (!binding_var_chains_.empty()) {
+    top_level_vars = binding_var_chains_.back();
+    binding_var_chains_.pop_back();
+  }
+  expand_end_bindings(top_level_vars, 0, 0);
+}
+
+void* GccContext::BuildCallExprTree(const CallExpression& call) {
+  void* fn_tree = nullptr;
+  if (call.Callee().Kind() == CExpressionKind::kIdentifier) {
+    const auto& callee_id = static_cast<const IdentifierExpression&>(call.Callee());
+    auto it = decl_map_.find(callee_id.Name());
+    if (it != decl_map_.end()) {
+      // Resolves both `FUNCTION_DECL` and local/param/global function-pointer decls.
+      fn_tree = it->second;
+    } else {
+      // Check GCC's registered builtins (`c-decl.c:2702-2712`, `tree.h:935`).
+      void* builtin_decl = lookup_name(get_identifier(callee_id.Name().c_str()));
+      if (builtin_decl != nullptr && TreeCodeOf(builtin_decl) == kFunctionDeclCode &&
+          DeclBuiltInOf(builtin_decl)) {
+        fn_tree = builtin_decl;
+      } else if (callee_id.SymbolType().has_value() &&
+                 callee_id.SymbolType()->function_type != nullptr &&
+                 callee_id.SymbolType()->pointer_depth == 0) {
+        const CFunctionType& ft = *callee_id.SymbolType()->function_type;
+        fn_tree = ft.is_prototyped ? DeclareExternalFunction(callee_id.Name(), ft.return_type,
+                                                             ft.parameter_types, ft.is_variadic)
+                                   : DeclareExternalFunction(callee_id.Name(), ft.return_type);
+      } else if (callee_id.SymbolType().has_value() &&
+                 callee_id.SymbolType()->function_type != nullptr &&
+                 callee_id.SymbolType()->pointer_depth > 0) {
+        fn_tree = DeclareExternalVariable(callee_id.Name(), *callee_id.SymbolType());
+      } else {
+        CType ret_t = callee_id.SymbolType().value_or(CType::S32());
+        fn_tree = DeclareExternalFunction(callee_id.Name(), ret_t);
+      }
+    }
+  } else {
+    fn_tree = BuildCExprTree(call.Callee());
+  }
+  // Pass raw argument trees straight to `build_function_call` (`c-typeck.c:1501-1580`)
+  // so `convert_arguments` (`c-typeck.c:1603-1757`) applies exact C89 prototype vs
+  // default-argument rules (preserving `SFmode` `float` on prototyped calls and passing
+  // `RECORD_TYPE` by value).
+  void* arg_list = nullptr;
+  for (const auto& arg : call.Arguments()) {
+    arg_list = tree_cons(nullptr, BuildCExprTree(*arg), arg_list);
+  }
+  arg_list = nreverse(arg_list);
+  return build_function_call(fn_tree, arg_list);
+}
+
 void* GccContext::BuildCExprTree(const CExpression& expr) {
   switch (expr.Kind()) {
     case CExpressionKind::kIntegerLiteral: {
       const auto& lit = static_cast<const IntegerLiteralExpression&>(expr);
-      const uint64_t uval = static_cast<uint64_t>(lit.Value());
-      const int low = static_cast<int>(static_cast<uint32_t>(uval & 0xFFFFFFFFULL));
-      const int high = static_cast<int>(static_cast<uint32_t>(uval >> 32));
-      void* cst = build_int_2_wide(low, high);
-      SetTreeType(cst, lit.IsUnsigned() ? unsigned_type_node : integer_type_node);
-      return cst;
+      return BuildIntegerConstantTree(lit.Value(), lit.IsUnsigned(), lit.IsLongLong(), lit.IsHex());
     }
     case CExpressionKind::kFloatLiteral: {
       const auto& flit = static_cast<const FloatLiteralExpression&>(expr);
-      void* ftype = flit.IsFloat() ? float_type_node : double_type_node;
-      return build_real(ftype, flit.Value());
+      if (flit.IsFloat()) {
+        // Truncate `float` literals to `SFmode` matching `c-lex.c:1376-1377`.
+        return build_real(float_type_node, real_value_truncate(kSfMode, flit.Value()));
+      }
+      return build_real(double_type_node, flit.Value());
     }
     case CExpressionKind::kStringLiteral: {
       const auto& slit = static_cast<const StringLiteralExpression&>(expr);
@@ -1172,9 +1833,26 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
       if (it != decl_map_.end()) {
         return it->second;
       }
-      void* sym_type =
-          id.SymbolType().has_value() ? BuildCTypeTree(*id.SymbolType()) : integer_type_node;
-      if (id.IsArraySymbol()) {
+      if (id.SymbolType().has_value() && id.SymbolType()->function_type != nullptr &&
+          id.SymbolType()->pointer_depth == 0) {
+        const CFunctionType& ft = *id.SymbolType()->function_type;
+        return ft.is_prototyped ? DeclareExternalFunction(id.Name(), ft.return_type,
+                                                          ft.parameter_types, ft.is_variadic)
+                                : DeclareExternalFunction(id.Name(), ft.return_type);
+      }
+      LoweredCType lowered;
+      if (id.SymbolType().has_value()) {
+        lowered = LowerCType(*id.SymbolType());
+      } else {
+        lowered.unqualified_type = integer_type_node;
+      }
+      void* sym_type = lowered.unqualified_type;
+      if (id.IsArraySymbol() &&
+          (!id.SymbolType().has_value() || id.SymbolType()->array_dimensions.empty())) {
+        if (lowered.top_const || lowered.top_volatile) {
+          sym_type = c_build_type_variant(sym_type, lowered.top_const ? 1 : 0,
+                                          lowered.top_volatile ? 1 : 0);
+        }
         void* idx_t = build_index_type(build_int_2_wide(255, 0));
         sym_type = build_array_type(sym_type, idx_t);
         layout_type(sym_type);
@@ -1183,7 +1861,8 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
       void* ext_decl = build_decl(kVarDeclCode, id_node, sym_type);
       SetDeclExternal(ext_decl, true);
       SetTreePublic(ext_decl, true);
-      *reinterpret_cast<void**>(static_cast<char*>(ext_decl) + 104) = id_node;
+      SetDeclAssemblerName(ext_decl, id_node);
+      ApplyDeclQualifiers(ext_decl, lowered.top_const, lowered.top_volatile);
       layout_decl(ext_decl, 0);
       make_decl_rtl(ext_decl, nullptr, 1);
       decl_map_[id.Name()] = ext_decl;
@@ -1193,21 +1872,25 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
       const auto& un = static_cast<const UnaryExpression&>(expr);
       void* op = BuildCExprTree(un.Operand());
       const std::string& op_str = un.Op();
+      if (op_str == "+") {
+        return build_unary_op(kConvertExprCode, op, 0);
+      }
       if (op_str == "-") {
-        return fold(build_unary_op(kNegateExprCode, op, 0));
+        return build_unary_op(kNegateExprCode, op, 0);
       }
       if (op_str == "~") {
-        return fold(build_unary_op(kBitNotExprCode, op, 0));
+        return build_unary_op(kBitNotExprCode, op, 0);
       }
       if (op_str == "!") {
-        return fold(build_unary_op(kTruthNotExprCode, op, 0));
+        return build_unary_op(kTruthNotExprCode, op, 0);
       }
       if (op_str == "*") {
         return build_indirect_ref(op, "unary *");
       }
       if (op_str == "&") {
-        SetTreeAddressable(op, true);
-        return build1(kAddrExprCode, build_pointer_type(TreeTypeOf(op)), op);
+        // Mirror `c-parse.y:364-365, 408-409` / `c-typeck.c:2987-3103`: handles `&obj.field`,
+        // `&arr[i]`, `&*p`, qualifiers, and `mark_addressable` -> `put_var_into_stack`.
+        return build_unary_op(kAddrExprCode, op, 0);
       }
       if (op_str == "++") {
         return build_unary_op(un.IsPrefix() ? kPreincrementExprCode : kPostincrementExprCode, op,
@@ -1264,7 +1947,9 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
       } else if (op == ",") {
         return build_compound_expr(tree_cons(nullptr, lhs, tree_cons(nullptr, rhs, nullptr)));
       }
-      return fold(build_binary_op(code, lhs, rhs, 1));
+      // `build_binary_op` already invokes `fold()` once (`c-typeck.c:2608`); an extra outer
+      // `fold()` is non-idempotent (e.g. collapsing `fold-const.c:3282-3330`'s `COND_EXPR`).
+      return build_binary_op(code, lhs, rhs, 1);
     }
     case CExpressionKind::kAssignmentExpression: {
       const auto& asgn = static_cast<const AssignmentExpression&>(expr);
@@ -1294,32 +1979,13 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
         modcode = kBitXorExprCode;
       }
       void* res = build_modify_expr(lhs, modcode, rhs);
-      SetTreeSideEffects(res, true);
+      if (res != nullptr && res != error_mark_node) {
+        SetTreeSideEffects(res, true);
+      }
       return res;
     }
-    case CExpressionKind::kCallExpression: {
-      const auto& call = static_cast<const CallExpression&>(expr);
-      void* fn_tree = nullptr;
-      if (call.Callee().Kind() == CExpressionKind::kIdentifier) {
-        const auto& callee_id = static_cast<const IdentifierExpression&>(call.Callee());
-        auto it = decl_map_.find(callee_id.Name());
-        if (it != decl_map_.end() && TreeCodeOf(it->second) == kFunctionDeclCode) {
-          fn_tree = it->second;
-        } else {
-          CType ret_t = callee_id.SymbolType().value_or(CType::S32());
-          fn_tree = DeclareExternalFunction(callee_id.Name(), ret_t);
-        }
-      } else {
-        fn_tree = BuildCExprTree(call.Callee());
-      }
-      void* arg_list = nullptr;
-      for (const auto& arg : call.Arguments()) {
-        void* a_tree = default_conversion(BuildCExprTree(*arg));
-        arg_list = tree_cons(nullptr, a_tree, arg_list);
-      }
-      arg_list = nreverse(arg_list);
-      return build_function_call(fn_tree, arg_list);
-    }
+    case CExpressionKind::kCallExpression:
+      return BuildCallExprTree(static_cast<const CallExpression&>(expr));
     case CExpressionKind::kCastExpression: {
       const auto& cast = static_cast<const CastExpression&>(expr);
       void* target_t = BuildCTypeTree(cast.TargetType());
@@ -1341,7 +2007,13 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
     }
     case CExpressionKind::kMemberAccessExpression: {
       const auto& mem = static_cast<const MemberAccessExpression&>(expr);
-      return BuildCExprTree(mem.Object());
+      // Mirror `c-parse.y:685-694`: `a->f` wraps `a` in `build_indirect_ref`,
+      // then both `a.f` and `a->f` lower via `build_component_ref`.
+      void* obj = BuildCExprTree(mem.Object());
+      if (mem.IsArrow()) {
+        obj = build_indirect_ref(obj, "->");
+      }
+      return build_component_ref(obj, get_identifier(mem.MemberName().c_str()));
     }
   }
   return integer_zero_node;
@@ -1351,9 +2023,47 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
   switch (stmt.Kind()) {
     case CStatementKind::kCompoundStatement: {
       const auto& comp = static_cast<const CompoundStatement&>(stmt);
+      const bool is_nested_block = (compound_depth_ > 0);
+      const bool open_binding_contour = is_nested_block && !comp.Statements().empty();
+      std::vector<std::pair<std::string, void*>> saved_bindings;
+      absl::flat_hash_set<std::string> block_locals;
+      if (open_binding_contour) {
+        // Mirror `c-parse.y:1411, 1453` (`stmt.c:2964-3016, 3266-3281`): each nested
+        // `{ ... }` opens a binding contour so temporary stack slots are popped on
+        // exit and `-O0` (`obey_regdecls`) emits `(use ...)` for block register locals.
+        expand_start_bindings(0);
+        binding_var_chains_.push_back(nullptr);
+      }
       for (const auto& s : comp.Statements()) {
-        if (s != nullptr) {
-          ExpandCStatement(*s);
+        if (s == nullptr) {
+          continue;
+        }
+        if (is_nested_block && s->Kind() == CStatementKind::kVariableDeclarationStatement) {
+          const auto& vdecl = static_cast<const VariableDeclarationStatement&>(*s);
+          if (block_locals.insert(vdecl.Name()).second) {
+            auto it = decl_map_.find(vdecl.Name());
+            saved_bindings.emplace_back(vdecl.Name(), it != decl_map_.end() ? it->second : nullptr);
+            if (it != decl_map_.end()) {
+              decl_map_.erase(it);
+            }
+          }
+        }
+        ++compound_depth_;
+        ExpandCStatement(*s);
+        --compound_depth_;
+      }
+      if (open_binding_contour) {
+        void* block_vars = binding_var_chains_.back();
+        binding_var_chains_.pop_back();
+        expand_end_bindings(block_vars, 0, 0);
+      }
+      if (is_nested_block) {
+        for (const auto& [name, prev_decl] : saved_bindings) {
+          if (prev_decl != nullptr) {
+            decl_map_[name] = prev_decl;
+          } else {
+            decl_map_.erase(name);
+          }
         }
       }
       break;
@@ -1370,19 +2080,28 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
       const auto& var_decl = static_cast<const VariableDeclarationStatement&>(stmt);
       void* decl = nullptr;
       auto it = decl_map_.find(var_decl.Name());
-      if (it != decl_map_.end() && TreeCodeOf(it->second) == kVarDeclCode) {
+      if (it != decl_map_.end() && TreeCodeOf(it->second) == kVarDeclCode &&
+          !DeclExternalOf(it->second)) {
         decl = it->second;
       } else {
-        decl = BuildVarDeclTree(var_decl);
-        expand_decl(decl);
+        decl = BuildVarDeclTreeImpl(var_decl, /*build_initializer=*/false);
+        if (DeclRtlOf(decl) == nullptr) {
+          expand_decl(decl);
+        }
       }
       if (var_decl.Initializer() != nullptr) {
         void* init_tree = BuildCExprTree(*var_decl.Initializer());
         void* var_type = TreeTypeOf(decl);
         if (init_tree != nullptr && var_type != nullptr && TreeTypeOf(init_tree) != var_type) {
-          init_tree = convert(var_type, init_tree);
+          const int init_type_code = TreeCodeOf(TreeTypeOf(init_tree));
+          if (init_type_code == kArrayTypeCode || init_type_code == kFunctionTypeCode) {
+            init_tree = default_conversion(init_tree);
+          }
+          if (TreeTypeOf(init_tree) != var_type) {
+            init_tree = convert(var_type, init_tree);
+          }
         }
-        *reinterpret_cast<void**>(static_cast<char*>(decl) + 88) = init_tree;
+        SetDeclInitial(decl, init_tree);
         expand_decl_init(decl);
       }
       break;
@@ -1391,11 +2110,13 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
       const auto& if_stmt = static_cast<const IfStatement&>(stmt);
       void* cond = truthvalue_conversion(BuildCExprTree(if_stmt.Condition()));
       expand_start_cond(cond, 0);
+      ++compound_depth_;
       ExpandCStatement(if_stmt.ThenBranch());
       if (if_stmt.ElseBranch() != nullptr) {
         expand_start_else();
         ExpandCStatement(*if_stmt.ElseBranch());
       }
+      --compound_depth_;
       expand_end_cond();
       break;
     }
@@ -1405,7 +2126,9 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
       expand_start_loop(1);
       void* cond = truthvalue_conversion(BuildCExprTree(while_stmt.Condition()));
       expand_exit_loop_if_false(nullptr, cond);
+      ++compound_depth_;
       ExpandCStatement(while_stmt.Body());
+      --compound_depth_;
       expand_end_loop();
       break;
     }
@@ -1413,7 +2136,9 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
       const auto& do_stmt = static_cast<const DoWhileStatement&>(stmt);
       emit_nop();
       expand_start_loop_continue_elsewhere(1);
+      ++compound_depth_;
       ExpandCStatement(do_stmt.Body());
+      --compound_depth_;
       expand_loop_continue_here();
       void* cond = truthvalue_conversion(BuildCExprTree(do_stmt.Condition()));
       expand_exit_loop_if_false(nullptr, cond);
@@ -1431,7 +2156,9 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
         void* cond = truthvalue_conversion(BuildCExprTree(*for_stmt.Condition()));
         expand_exit_loop_if_false(nullptr, cond);
       }
+      ++compound_depth_;
       ExpandCStatement(for_stmt.Body());
+      --compound_depth_;
       expand_loop_continue_here();
       if (for_stmt.Step() != nullptr) {
         c_expand_expr_stmt(BuildCExprTree(*for_stmt.Step()));
@@ -1482,8 +2209,8 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
       c_expand_start_case(idx_expr);
       for (const SwitchCase& sc : sw_stmt.Cases()) {
         for (int64_t val : sc.case_values) {
-          void* raw_cst = build_int_2_wide(static_cast<int>(val), static_cast<int>(val >> 32));
-          SetTreeType(raw_cst, integer_type_node);
+          void* raw_cst = BuildIntegerConstantTree(val, /*is_unsigned=*/false,
+                                                   /*is_long_long=*/false, /*is_hex=*/false);
           void* val_tree = check_case_value(raw_cst);
           void* label_decl = build_decl(kLabelDeclCode, nullptr, nullptr);
           void* duplicate = nullptr;
@@ -1495,7 +2222,15 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
           pushcase(nullptr, nullptr, label_decl, &duplicate);
         }
         if (sc.body != nullptr) {
-          ExpandCStatement(*sc.body);
+          // C89 `switch` cases share one enclosing compound statement; expand case
+          // statements directly so only explicit inner `{ ... }` blocks open contours.
+          for (const auto& s : sc.body->Statements()) {
+            if (s != nullptr) {
+              ++compound_depth_;
+              ExpandCStatement(*s);
+              --compound_depth_;
+            }
+          }
         }
       }
       expand_end_case(idx_expr);
@@ -1508,9 +2243,8 @@ void GccContext::ExpandCStatement(const CStatement& stmt) {
       if (cs.IsDefault()) {
         pushcase(nullptr, nullptr, label_decl, &duplicate);
       } else {
-        void* raw_cst =
-            build_int_2_wide(static_cast<int>(cs.Value()), static_cast<int>(cs.Value() >> 32));
-        SetTreeType(raw_cst, integer_type_node);
+        void* raw_cst = BuildIntegerConstantTree(cs.Value(), /*is_unsigned=*/false,
+                                                 /*is_long_long=*/false, /*is_hex=*/false);
         void* val_tree = check_case_value(raw_cst);
         pushcase(val_tree, convert_and_check, label_decl, &duplicate);
       }
@@ -3610,7 +4344,7 @@ Rtx GccContext::MaterializeFromCfg(const RtlControlFlowGraph& cfg, bool reset_fu
               src->fld[0].rtx->code == kReg && src->fld[0].rtx->fld[0].rtint == 29 &&
               src->fld[1].rtx != nullptr) {
             Rtx op1 = src->fld[1].rtx;
-            if (op1->code != kConstInt && !(op1->code == kReg && op1->fld[0].rtint == 12)) {
+            if (op1->code != kConstInt && (op1->code != kReg || op1->fld[0].rtint != 12)) {
               calls_alloca = 1;
               return;
             }
