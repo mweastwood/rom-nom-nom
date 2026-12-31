@@ -322,6 +322,7 @@ extern int reorg_max_uid;
 extern int* uid_to_ruid;
 extern GccObstack unfilled_slots_obstack;
 extern rtx_def** unfilled_firstobj;
+void obstack_free(GccObstack* ob, void* obj);
 extern rtx_def* end_of_function_label;
 extern void** target_hash_table;
 extern int* bb_ticks;
@@ -606,7 +607,6 @@ extern GccObstack temp_obstack;
 extern FILE* loop_dump_stream;
 
 // Stage 13: Tree -> RTL Expansion (`function.c`, `stmt.c`, `expr.c`, `calls.c`).
-void expand_end_bindings(void* vars, int mark_ends, int dont_jump_in);
 void expand_function_end(char* filename, int line, int end_bindings);
 rtx_def* expand_expr(void* exp, rtx_def* target, int tmode, int modifier);
 rtx_def* expand_assignment(void* to, void* from, int want_value, int suggest_reg);
@@ -2886,6 +2886,9 @@ void FunctionHooks::RunDbrSchedule(Rtx first) {
   RunFindBasicBlocks(head, nullptr);
   RefreshJumpLabelsAndNuses(head);
   RestoreBasicBlockLiveAtStartAfterFindBasicBlocks(saved_live, *ctx_);
+  if (unfilled_firstobj != nullptr) {
+    obstack_free(&unfilled_slots_obstack, unfilled_firstobj);
+  }
   dbr_schedule(head, nullptr);
   CleanupReorgBlockMarkers(ctx_->GetInsns());
 }
@@ -5692,8 +5695,10 @@ RtlControlFlowGraph FunctionHooks::RunExpandFunction(GccContext& ctx,
                                                      bool run_instantiate_virtual_regs) {
   ctx.BeginFunctionFromAst(func_decl, /*run_expand_function_start=*/true,
                            /*declare_body_locals=*/false);
-  ctx.ExpandCStatement(func_decl.Body());
-  expand_end_bindings(nullptr, 0, 0);
+  if (func_decl.HasBody()) {
+    ctx.ExpandCStatement(func_decl.Body());
+  }
+  ctx.FinishFunctionBindings();
   expand_function_end(const_cast<char*>("gcc_harness.c"), 1, 0);
   if (run_instantiate_virtual_regs) {
     Rtx head = ctx.GetInsns();

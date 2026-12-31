@@ -5881,7 +5881,7 @@ TEST(GccContextAstLoweringTest, SwitchUnsignedAnd64BitCasesAndVaListType) {
 void ExpectAstMatchesCc1InitialRtl(GccContext& ctx, FunctionHooks& hooks,
                                    const FunctionDeclaration& ast_fn, std::string_view c_source,
                                    const std::vector<std::string>& c_flags = {"-O2", "-mips3"},
-                                   bool check_post_instantiate = true) {
+                                   bool check_post_instantiate = true, int optimize_level = 2) {
   static constexpr std::string_view kBaseTypedefs = R"(
 typedef signed char s8;
 typedef unsigned char u8;
@@ -5906,14 +5906,17 @@ typedef char* va_list;
   ASSERT_NE(it, cc1_trace.pass_snapshots.end()) << "Missing cc1 .00.rtl for " << ast_fn.Name();
   const RtlControlFlowGraph& cc1_pre = it->second;
 
-  hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = c_flags});
+  hooks.ApplyCompilationProfile(
+      CompilationProfile{.optimize_level = optimize_level, .c_flags = c_flags});
   const RtlControlFlowGraph ast_pre =
       hooks.RunExpandFunction(ctx, ast_fn, /*run_instantiate_virtual_regs=*/false);
 
   const RtlCfgPassComparison pre_cmp = ast_pre.CompareAgainstAlphaEquivalent(cc1_pre);
   EXPECT_TRUE(pre_cmp.MatchesExactly())
       << "Pre-instantiate .00.rtl mismatch for `" << ast_fn.Name() << "`:\n"
-      << pre_cmp.mismatch_detail;
+      << pre_cmp.mismatch_detail << "\n--- AST ---\n"
+      << ast_pre.FormatSummary() << "\n--- CC1 ---\n"
+      << cc1_pre.FormatSummary();
   EXPECT_EQ(ast_pre.sideband.is_variadic, cc1_pre.sideband.is_variadic) << ast_fn.Name();
   EXPECT_EQ(ast_pre.sideband.returns_aggregate_in_memory,
             cc1_pre.sideband.returns_aggregate_in_memory)
@@ -5925,7 +5928,8 @@ typedef char* va_list;
   if (check_post_instantiate) {
     const RtlControlFlowGraph cc1_post =
         hooks.CompileCSourceToInitialRtlCfg(full_src, ast_fn.Name(), c_flags);
-    hooks.ApplyCompilationProfile(CompilationProfile{.optimize_level = 2, .c_flags = c_flags});
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = optimize_level, .c_flags = c_flags});
     const RtlControlFlowGraph ast_post =
         hooks.RunExpandFunction(ctx, ast_fn, /*run_instantiate_virtual_regs=*/true);
     const RtlCfgPassComparison post_cmp = ast_post.CompareAgainstAlphaEquivalent(cc1_post);
@@ -6892,6 +6896,232 @@ s32 diff_switch_s64(s64 v) {
     case 0x100000005LL: return 20;
     default: return 30;
   }
+}
+)");
+  }
+}
+
+TEST(GccContextDifferentialExpandTest, AdversarialReviewRound1Regressions) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. Sibling nested blocks at `-O2` must call `expand_start_bindings`/`expand_end_bindings`
+  //    so block 2 reuses block 1's 16-byte stack slot (`frame_size_bytes == 16`, not `32`).
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(
+        CStatement::VariableDeclaration(CType::S32(), "sum", CExpression::Integer(0)));
+
+    auto blk1 = std::make_unique<CompoundStatement>();
+    blk1->AddStatement(
+        CStatement::VariableDeclaration(CType::S32(), "a", nullptr, /*array_size=*/4));
+    blk1->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::ArrayIndex(CExpression::Identifier("a"), CExpression::Integer(0)),
+        CExpression::Identifier("k"))));
+    blk1->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "+=", CExpression::Identifier("sum"),
+        CExpression::ArrayIndex(CExpression::Identifier("a"), CExpression::Integer(0)))));
+    body->AddStatement(std::move(blk1));
+
+    auto blk2 = std::make_unique<CompoundStatement>();
+    blk2->AddStatement(
+        CStatement::VariableDeclaration(CType::S32(), "b", nullptr, /*array_size=*/4));
+    blk2->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::ArrayIndex(CExpression::Identifier("b"), CExpression::Integer(0)),
+        CExpression::Binary("+", CExpression::Identifier("k"), CExpression::Integer(1)))));
+    blk2->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "+=", CExpression::Identifier("sum"),
+        CExpression::ArrayIndex(CExpression::Identifier("b"), CExpression::Integer(0)))));
+    body->AddStatement(std::move(blk2));
+
+    body->AddStatement(CStatement::Return(CExpression::Identifier("sum")));
+    FunctionDeclaration fn(CType::S32(), "diff_sibling_blocks", {{CType::S32(), "k"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_sibling_blocks(s32 k) {
+  s32 sum = 0;
+  { s32 a[4]; a[0] = k; sum += a[0]; }
+  { s32 b[4]; b[0] = k + 1; sum += b[0]; }
+  return sum;
+}
+)");
+  }
+
+  // 2. `-O0` (`obey_regdecls == 1`) with multiple `register` and non-`register` locals:
+  //    `FinishFunctionBindings` and nested `expand_end_bindings` must emit `(use ...)`
+  //    in GCC's exact reverse-declaration (`getdecls()`) order.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "r1",
+        CExpression::Binary("+", CExpression::Identifier("a"), CExpression::Integer(1)),
+        std::nullopt, std::string("")));
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "r2",
+        CExpression::Binary("+", CExpression::Identifier("a"), CExpression::Integer(2)),
+        std::nullopt, std::string("")));
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "s",
+        CExpression::Binary("+", CExpression::Identifier("r1"), CExpression::Identifier("r2"))));
+    auto inner = std::make_unique<CompoundStatement>();
+    inner->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "inner_r",
+        CExpression::Binary("*", CExpression::Identifier("s"), CExpression::Integer(3)),
+        std::nullopt, std::string("")));
+    inner->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "+=", CExpression::Identifier("s"), CExpression::Identifier("inner_r"))));
+    body->AddStatement(std::move(inner));
+    body->AddStatement(CStatement::Return(CExpression::Identifier("s")));
+    FunctionDeclaration fn(CType::S32(), "diff_o0_reg_locals", {{CType::S32(), "a"}},
+                           std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_o0_reg_locals(s32 a) {
+  register s32 r1 = a + 1;
+  register s32 r2 = a + 2;
+  s32 s = r1 + r2;
+  {
+    register s32 inner_r = s * 3;
+    s += inner_r;
+  }
+  return s;
+}
+)",
+                                  {"-O0", "-mips3"}, /*check_post_instantiate=*/true,
+                                  /*optimize_level=*/0);
+  }
+
+  // 3. Two consecutive `RunExpandFunction` calls with overlapping string literals and NO
+  //    intervening `cc1` compilation must reset `const_hash_table` so `$LC0`/`$LC1` never collide.
+  {
+    CType str_sink_sig =
+        CType::Function(CType::S32(), {CType::Named("char").MakeConst().MakePointer(),
+                                       CType::Named("char").MakeConst().MakePointer()});
+
+    auto body1 = std::make_unique<CompoundStatement>();
+    std::vector<std::unique_ptr<CExpression>> args1;
+    args1.push_back(CExpression::String("alpha"));
+    args1.push_back(CExpression::String("beta"));
+    body1->AddStatement(CStatement::Return(
+        CExpression::Call(CExpression::Identifier("SinkPair"), std::move(args1))));
+    FunctionDeclaration fn1(CType::S32(), "diff_str_fn1", {}, std::move(body1));
+    fn1.AddExternalDeclaration("SinkPair", str_sink_sig);
+
+    auto body2 = std::make_unique<CompoundStatement>();
+    std::vector<std::unique_ptr<CExpression>> args2;
+    args2.push_back(CExpression::String("gamma"));
+    args2.push_back(CExpression::String("alpha"));
+    body2->AddStatement(CStatement::Return(
+        CExpression::Call(CExpression::Identifier("SinkPair"), std::move(args2))));
+    FunctionDeclaration fn2(CType::S32(), "diff_str_fn2", {}, std::move(body2));
+    fn2.AddExternalDeclaration("SinkPair", str_sink_sig);
+
+    // Run `fn1` then `fn2` back-to-back via `RunExpandFunction` without calling `cc1` in between.
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips3"}});
+    (void)hooks.RunExpandFunction(ctx, fn1, /*run_instantiate_virtual_regs=*/false);
+    const RtlControlFlowGraph fn2_back_to_back =
+        hooks.RunExpandFunction(ctx, fn2, /*run_instantiate_virtual_regs=*/false);
+
+    // Compare `fn2_back_to_back` directly against a fresh `cc1` compilation of `fn2`.
+    const std::string fn2_src = R"(
+typedef signed int s32;
+extern s32 SinkPair(const char*, const char*);
+s32 diff_str_fn2(void) { return SinkPair("gamma", "alpha"); }
+)";
+    const FunctionCompilationTrace cc1_trace =
+        hooks.TraceForwardCompilation(fn2_src, "diff_str_fn2", {"-O2", "-mips3"}, "diff_str_fn2");
+    ASSERT_TRUE(cc1_trace.pass_snapshots.contains(RtlPassKind::kRtl));
+    const RtlCfgPassComparison cmp = fn2_back_to_back.CompareAgainstAlphaEquivalent(
+        cc1_trace.pass_snapshots.at(RtlPassKind::kRtl));
+    EXPECT_TRUE(cmp.MatchesExactly()) << cmp.mismatch_detail;
+  }
+
+  // 4. Undeclared external global function pointer via `SymbolType()` (indirect call) and
+  //    undeclared external direct function passed as a callback argument + called.
+  {
+    CType cb_ptr_type = CType::FunctionPointer(CType::S32(), {CType::S32(), CType::S32()});
+    CType cb_fn_type = CType::Function(CType::S32(), {CType::S32(), CType::S32()});
+    CType reg_sig = CType::Function(CType::S32(), {cb_ptr_type});
+
+    auto body = std::make_unique<CompoundStatement>();
+    std::vector<std::unique_ptr<CExpression>> g_args;
+    g_args.push_back(CExpression::Identifier("a"));
+    g_args.push_back(CExpression::Identifier("b"));
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "r1",
+        CExpression::Call(CExpression::Identifier("g_cb", cb_ptr_type), std::move(g_args))));
+
+    std::vector<std::unique_ptr<CExpression>> reg_args;
+    reg_args.push_back(CExpression::Identifier("MyCallback", cb_fn_type));
+    body->AddStatement(CStatement::VariableDeclaration(
+        CType::S32(), "r2",
+        CExpression::Call(CExpression::Identifier("RegisterCb", reg_sig), std::move(reg_args))));
+
+    std::vector<std::unique_ptr<CExpression>> direct_args;
+    direct_args.push_back(CExpression::Identifier("r1"));
+    direct_args.push_back(CExpression::Identifier("r2"));
+    body->AddStatement(CStatement::Return(CExpression::Call(
+        CExpression::Identifier("MyCallback", cb_fn_type), std::move(direct_args))));
+
+    FunctionDeclaration fn(CType::S32(), "diff_extern_fnptr_and_cb",
+                           {{CType::S32(), "a"}, {CType::S32(), "b"}}, std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+extern s32 (*g_cb)(s32, s32);
+extern s32 MyCallback(s32, s32);
+extern s32 RegisterCb(s32 (*)(s32, s32));
+s32 diff_extern_fnptr_and_cb(s32 a, s32 b) {
+  s32 r1 = g_cb(a, b);
+  s32 r2 = RegisterCb(MyCallback);
+  return MyCallback(r1, r2);
+}
+)");
+  }
+
+  // 5. High-bit hex `LL` literal (`0x8000000000000000LL`) must be typed `unsigned long long`
+  //    (emitting unsigned `ltu:DI`) while negative decimal `LL` stays signed (`lt:DI`).
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::Return(CExpression::Binary(
+        "+",
+        CExpression::Binary("<", CExpression::Identifier("x"),
+                            CExpression::Integer(static_cast<int64_t>(0x8000000000000000ULL),
+                                                 /*is_hex=*/true, /*is_unsigned=*/false,
+                                                 /*is_long_long=*/true)),
+        CExpression::Binary("<", CExpression::Identifier("x"),
+                            CExpression::Integer(-10000000000LL, /*is_hex=*/false,
+                                                 /*is_unsigned=*/false,
+                                                 /*is_long_long=*/true)))));
+    FunctionDeclaration fn(CType::S32(), "diff_hex_hi64_cmp", {{CType::S64(), "x"}},
+                           std::move(body));
+    // Use native `int`/`long long` matching `BuildCTypeTree(S32/S64)` directly
+    // (a `typedef signed int s32` creates a distinct type variant in GCC 2.7.2
+    // that triggers `fold-const.c:3252-3261`'s `NOP_EXPR`-into-`COND_EXPR` push).
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+int diff_hex_hi64_cmp(long long x) {
+  return (x < 0x8000000000000000LL) + (x < -10000000000LL);
+}
+)");
+  }
+
+  // 6. Array declaration with a stray `register_annotation` must lower as a stack array
+  //    (matching `VariableDeclarationStatement::ToString` and `cc1`), and lone `CType::Void()`
+  //    parameter in `FunctionDeclaration` must lower as a zero-parameter function.
+  {
+    auto body = std::make_unique<CompoundStatement>();
+    body->AddStatement(CStatement::VariableDeclaration(CType::U8(), "buf", nullptr,
+                                                       /*array_size=*/4, std::string("$16")));
+    body->AddStatement(CStatement::Expression(CExpression::Assignment(
+        "=", CExpression::ArrayIndex(CExpression::Identifier("buf"), CExpression::Integer(0)),
+        CExpression::Integer(7))));
+    body->AddStatement(CStatement::Return(
+        CExpression::ArrayIndex(CExpression::Identifier("buf"), CExpression::Integer(0))));
+    FunctionDeclaration fn(CType::S32(), "diff_array_reg_guard_and_void_param",
+                           {{CType::Void(), ""}}, std::move(body));
+    ExpectAstMatchesCc1InitialRtl(ctx, hooks, fn, R"(
+s32 diff_array_reg_guard_and_void_param(void) {
+  u8 buf[4];
+  buf[0] = 7;
+  return buf[0];
 }
 )");
   }

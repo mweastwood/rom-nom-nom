@@ -245,6 +245,11 @@ class GccContext {
                              bool run_expand_function_start = true,
                              bool declare_body_locals = true);
 
+  // Closes the top-level lexical binding contour opened by `BeginFunctionFromAst`
+  // (`expand_end_bindings(vars, 0, 0)`), emitting `obey_regdecls` `(use ...)`
+  // insns for register locals and popping temporary stack slots.
+  void FinishFunctionBindings();
+
   // Materializes a `CType` (`//core:c_ast`) into a GCC `tree` type node
   // (`integer_type_node`, `unsigned_type_node`, `short_integer_type_node`,
   // `signed_char_type_node`, `float_type_node`, `double_type_node`, pointer
@@ -403,6 +408,7 @@ class GccContext {
   absl::flat_hash_map<std::string, Rtx> pool_symbol_map_;
   absl::flat_hash_map<int, int> insn_uid_to_rpo_block_;
   int compound_depth_ = 0;
+  std::vector<void*> binding_var_chains_;
 };
 
 }  // namespace rom_nom_nom::gcc_harness

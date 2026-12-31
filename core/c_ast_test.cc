@@ -701,7 +701,8 @@ TEST(CAstTest, CTypeFormatsRecordsUnionsBitfieldsAndSelfReferentialStructs) {
           },
   });
   EXPECT_EQ(CType::Record(bitfield_rec).ToString(),
-            "struct { u32 opcode : 6; u32 : 0; u16 half[2]; s32 (*cb[4])(s32); }");
+            "struct { u32 opcode : 6; u32 : 0; u16 half[2]; s32 (*cb[4])(s32); } "
+            "__attribute__((packed))");
 
   // Self-referential struct via tag name (no shared_ptr cycle) plus function-pointer field.
   auto cb_node = std::make_shared<CRecordType>(CRecordType{
@@ -881,6 +882,71 @@ TEST(CAstTest, CollectReferencedSymbolsExcludesBuiltinsAndLocalFunctionPointers)
   EXPECT_EQ(refs.inferred_function_return_types.count("fn"), 0u);
   ASSERT_EQ(refs.inferred_function_return_types.count("FormatPacketSink"), 1u);
   EXPECT_EQ(refs.inferred_function_return_types.at("FormatPacketSink").ToString(), "s32");
+}
+
+TEST(CAstTest, CallExpressionParenthesizesLowerPrecedenceCallees) {
+  std::vector<std::unique_ptr<CExpression>> deref_args;
+  deref_args.push_back(CExpression::Identifier("m1"));
+  deref_args.push_back(CExpression::Identifier("d"));
+  auto deref_call = CExpression::Call(
+      CExpression::Unary("*", CExpression::MemberAccess(CExpression::Identifier("vt"), "mix",
+                                                        /*is_arrow=*/true)),
+      std::move(deref_args));
+  EXPECT_EQ(deref_call->ToString(), "(*vt->mix)(m1, d)");
+
+  std::vector<std::unique_ptr<CExpression>> cast_args;
+  cast_args.push_back(CExpression::Identifier("k"));
+  cast_args.push_back(CExpression::Integer(7));
+  auto cast_call = CExpression::Call(
+      CExpression::Cast(CType::FunctionPointer(CType::S32(), {CType::S32(), CType::S32()}),
+                        CExpression::Identifier("raw")),
+      std::move(cast_args));
+  EXPECT_EQ(cast_call->ToString(), "((s32 (*)(s32, s32))raw)(k, 7)");
+
+  std::vector<std::unique_ptr<CExpression>> assign_args;
+  assign_args.push_back(CExpression::Identifier("x"));
+  auto assign_call = CExpression::Call(CExpression::Assignment("=", CExpression::Identifier("fp"),
+                                                               CExpression::Identifier("target")),
+                                       std::move(assign_args));
+  EXPECT_EQ(assign_call->ToString(), "(fp = target)(x)");
+}
+
+TEST(CAstTest, CollectReferencedSymbolsClassifiesExternFnPtrsAndCallbackValues) {
+  CType cb_ptr_type = CType::FunctionPointer(CType::S32(), {CType::S32()});
+  CType cb_fn_type = CType::Function(CType::S32(), {CType::S32()});
+
+  auto body = std::make_unique<CompoundStatement>();
+  // 1. External global function pointer declared via ExternalDeclarations().
+  std::vector<std::unique_ptr<CExpression>> args1;
+  args1.push_back(CExpression::Identifier("x"));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "r1",
+      CExpression::Call(CExpression::Identifier("g_cb_decl"), std::move(args1))));
+
+  // 2. External global function pointer tagged via IdentifierExpression::SymbolType().
+  std::vector<std::unique_ptr<CExpression>> args2;
+  args2.push_back(CExpression::Identifier("r1"));
+  body->AddStatement(CStatement::Expression(CExpression::Assignment(
+      "=", CExpression::Identifier("r1"),
+      CExpression::Call(CExpression::Identifier("g_cb_sym", cb_ptr_type), std::move(args2)))));
+
+  // 3. External direct function passed as a callback argument (non-call reference).
+  std::vector<std::unique_ptr<CExpression>> reg_args;
+  reg_args.push_back(CExpression::Identifier("MyCallback", cb_fn_type));
+  body->AddStatement(CStatement::Expression(
+      CExpression::Call(CExpression::Identifier("RegisterHook"), std::move(reg_args))));
+
+  body->AddStatement(CStatement::Return(CExpression::Identifier("r1")));
+
+  FunctionDeclaration func(CType::S32(), "DispatchGlobal", {{CType::S32(), "x"}}, std::move(body));
+  func.AddExternalDeclaration("g_cb_decl", cb_ptr_type);
+  EXPECT_TRUE(func.HasBody());
+
+  ReferencedSymbols refs = CollectReferencedSymbols(func);
+  EXPECT_EQ(refs.external_data, (std::set<std::string>{"g_cb_decl", "g_cb_sym"}));
+  EXPECT_EQ(refs.external_functions, (std::set<std::string>{"MyCallback", "RegisterHook"}));
+  EXPECT_EQ(refs.inferred_function_return_types.count("g_cb_decl"), 0u);
+  EXPECT_EQ(refs.inferred_function_return_types.count("g_cb_sym"), 0u);
 }
 
 }  // namespace

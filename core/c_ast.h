@@ -805,6 +805,7 @@ class FunctionDeclaration {
   const std::string& Name() const { return name_; }
   const std::vector<CParameter>& Parameters() const { return parameters_; }
   std::vector<CParameter>& MutableParameters() { return parameters_; }
+  bool HasBody() const { return body_ != nullptr; }
   const CompoundStatement& Body() const { return *body_; }
   CompoundStatement* MutableBody() { return body_.get(); }
   bool IsStatic() const { return is_static_; }
