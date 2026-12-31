@@ -624,5 +624,242 @@ TEST(CAstTest, VariableDeclarationWithRegisterAnnotation) {
   EXPECT_EQ(cloned->ToString(1), "    register s32 temp_s0 asm(\"$16\");\n");
 }
 
+TEST(CAstTest, CTypePreservesAggregateInitAndFormatsQualifiers) {
+  // Verify positional and designated aggregate initialization remain valid.
+  CType positional{"s32", false, 1};
+  EXPECT_EQ(positional.ToString(), "s32*");
+  EXPECT_FALSE(positional.is_volatile);
+  EXPECT_TRUE(positional.pointer_qualifiers.empty());
+  EXPECT_TRUE(positional.array_dimensions.empty());
+  EXPECT_EQ(positional.record_type, nullptr);
+  EXPECT_EQ(positional.function_type, nullptr);
+
+  CType designated{.name = "f32", .pointer_depth = 1};
+  EXPECT_EQ(designated.ToString(), "f32*");
+
+  EXPECT_EQ(CType::S64().ToString(), "s64");
+  EXPECT_EQ(CType::U64().ToString(), "u64");
+
+  CType cv_ptr = CType::U32().MakeConst().MakeVolatile().MakePointer();
+  EXPECT_EQ(cv_ptr.ToString(), "const volatile u32*");
+  EXPECT_EQ(cv_ptr.FormatDeclarator("reg"), "const volatile u32* reg");
+
+  CType const_ptr = CType::U32().MakePointer().MakeConst();
+  EXPECT_EQ(const_ptr.ToString(), "u32* const");
+  EXPECT_EQ(const_ptr.FormatDeclarator("p"), "u32* const p");
+
+  CType multi_ptr = CType::U32()
+                        .MakeConst()
+                        .MakePointer(/*ptr_const=*/true, /*ptr_volatile=*/false)
+                        .MakePointer(/*ptr_const=*/false, /*ptr_volatile=*/true);
+  EXPECT_EQ(multi_ptr.ToString(), "const u32* const* volatile");
+  EXPECT_EQ(multi_ptr.FormatDeclarator("pp"), "const u32* const* volatile pp");
+
+  // Legacy `"volatile "` prefix in `name` combined with `is_volatile` should not duplicate.
+  CType legacy_vol = CType::Named("volatile u32").MakeVolatile().MakePointer();
+  EXPECT_EQ(legacy_vol.ToString(), "volatile u32*");
+}
+
+TEST(CAstTest, CTypeFormatsRecordsUnionsBitfieldsAndSelfReferentialStructs) {
+  auto inner_struct = std::make_shared<CRecordType>(CRecordType{
+      .tag = "",
+      .is_union = false,
+      .fields =
+          {
+              CRecordField{.name = "hi", .type = CType::U32()},
+              CRecordField{.name = "lo", .type = CType::U32()},
+          },
+  });
+  auto dbl_union = std::make_shared<CRecordType>(CRecordType{
+      .tag = "DoubleWords",
+      .is_union = true,
+      .fields =
+          {
+              CRecordField{.name = "d", .type = CType::F64()},
+              CRecordField{.name = "w", .type = CType::Record(inner_struct)},
+          },
+  });
+  EXPECT_EQ(CType::Record(inner_struct).ToString(), "struct { u32 hi; u32 lo; }");
+  EXPECT_EQ(CType::Record(dbl_union).ToString(), "union DoubleWords");
+  EXPECT_EQ(CType::Record(dbl_union, /*pointer_depth=*/1).ToString(), "union DoubleWords*");
+
+  auto bitfield_rec = std::make_shared<CRecordType>(CRecordType{
+      .tag = "",
+      .is_union = false,
+      .is_packed = true,
+      .fields =
+          {
+              CRecordField{.name = "opcode", .type = CType::U32(), .bitfield_width = 6},
+              CRecordField{.name = "", .type = CType::U32(), .bitfield_width = 0},
+              CRecordField{.name = "half", .type = CType::U16(), .array_dimensions = {2}},
+          },
+  });
+  EXPECT_EQ(CType::Record(bitfield_rec).ToString(),
+            "struct { u32 opcode : 6; u32 : 0; u16 half[2]; }");
+
+  // Self-referential struct via tag name (no shared_ptr cycle) plus function-pointer field.
+  auto cb_node = std::make_shared<CRecordType>(CRecordType{
+      .tag = "CallbackNode",
+      .is_union = false,
+      .fields =
+          {
+              CRecordField{.name = "next",
+                           .type = CType{.name = "struct CallbackNode", .pointer_depth = 1}},
+              CRecordField{.name = "callback",
+                           .type = CType::FunctionPointer(CType::S32(), {CType::S32()})},
+          },
+  });
+  EXPECT_EQ(CType::Record(cb_node, 1).FormatDeclarator("node"), "struct CallbackNode* node");
+  EXPECT_EQ(cb_node->fields[1].type.FormatDeclarator("callback"), "s32 (*callback)(s32)");
+}
+
+TEST(CAstTest, CTypeFunctionPointersAndArrayDeclarators) {
+  CType bin_op = CType::FunctionPointer(CType::S32(), {CType::S32(), CType::S32()});
+  EXPECT_EQ(bin_op.ToString(), "s32 (*)(s32, s32)");
+  EXPECT_EQ(bin_op.FormatDeclarator("fn"), "s32 (*fn)(s32, s32)");
+
+  CType zero_arg = CType::FunctionPointer(CType::Void(), {});
+  EXPECT_EQ(zero_arg.ToString(), "void (*)(void)");
+
+  CType kr_unproto =
+      CType::FunctionPointer(CType::Void(), {}, /*is_variadic=*/false, /*is_prototyped=*/false);
+  EXPECT_EQ(kr_unproto.ToString(), "void (*)()");
+
+  CType variadic_fn = CType::Function(CType::S32(), {CType::S32()}, /*is_variadic=*/true);
+  EXPECT_EQ(variadic_fn.ToString(), "s32 (s32, ...)");
+  EXPECT_EQ(variadic_fn.FormatDeclarator("FormatSink"), "s32 FormatSink(s32, ...)");
+
+  CType const_fn_ptr = bin_op.MakeConst();
+  EXPECT_EQ(const_fn_ptr.FormatDeclarator("cb"), "s32 (* const cb)(s32, s32)");
+
+  CType fn_table = bin_op;
+  fn_table.array_dimensions = {4};
+  EXPECT_EQ(fn_table.ToString(), "s32 (*[4])(s32, s32)");
+  EXPECT_EQ(fn_table.FormatDeclarator("table"), "s32 (*table[4])(s32, s32)");
+
+  CType ptr_array = CType::S32().MakePointer();
+  ptr_array.array_dimensions = {4};
+  EXPECT_EQ(ptr_array.ToString(), "s32*[4]");
+  auto decl = CStatement::VariableDeclaration(ptr_array, "ptrs", nullptr, /*array_size=*/4);
+  EXPECT_EQ(decl->ToString(0), "s32* ptrs[4];\n");
+}
+
+TEST(CAstTest, IntegerLiteralLongLongFormattingAndCloning) {
+  auto zero_ll = CExpression::Integer(0, /*is_hex=*/false, /*is_unsigned=*/false,
+                                      /*is_long_long=*/true);
+  EXPECT_EQ(zero_ll->ToString(), "0LL");
+  EXPECT_TRUE(static_cast<const IntegerLiteralExpression&>(*zero_ll).IsLongLong());
+
+  auto zero_ull = CExpression::Integer(0, /*is_hex=*/false, /*is_unsigned=*/true,
+                                       /*is_long_long=*/true);
+  EXPECT_EQ(zero_ull->ToString(), "0ULL");
+
+  auto neg_ll = CExpression::Integer(-10000000000LL, /*is_hex=*/false, /*is_unsigned=*/false,
+                                     /*is_long_long=*/true);
+  EXPECT_EQ(neg_ll->ToString(), "-10000000000LL");
+
+  auto hex_ll = CExpression::Integer(0x100000005LL, /*is_hex=*/true, /*is_unsigned=*/false,
+                                     /*is_long_long=*/true);
+  EXPECT_EQ(hex_ll->ToString(), "0x100000005LL");
+
+  auto hex_ull = CExpression::Integer(static_cast<int64_t>(0x00ff00ff55aa55aaULL), /*is_hex=*/true,
+                                      /*is_unsigned=*/true, /*is_long_long=*/true);
+  EXPECT_EQ(hex_ull->ToString(), "0xFF00FF55AA55AAULL");
+
+  auto cloned = neg_ll->Clone();
+  const auto& cloned_int = static_cast<const IntegerLiteralExpression&>(*cloned);
+  EXPECT_EQ(cloned_int.Value(), -10000000000LL);
+  EXPECT_TRUE(cloned_int.IsLongLong());
+  EXPECT_FALSE(cloned_int.IsUnsigned());
+  EXPECT_FALSE(cloned_int.IsHex());
+  EXPECT_EQ(cloned->ToString(), "-10000000000LL");
+
+  // Existing non-LL negative literal formatting remains unchanged for lifter compatibility.
+  EXPECT_EQ(CExpression::Integer(-1)->ToString(), "0xFFFFFFFFFFFFFFFF");
+}
+
+TEST(CAstTest, FunctionDeclarationVariadicAndExternalDeclarations) {
+  auto body = std::make_unique<CompoundStatement>();
+  body->AddStatement(CStatement::Return(CExpression::Identifier("count")));
+  FunctionDeclaration func(CType::S32(), "SumVarargs", {CParameter{CType::S32(), "count"}},
+                           std::move(body), /*is_static=*/false, FunctionOptimizationMode::kAuto,
+                           /*is_variadic=*/true);
+  func.AddExternalDeclaration(
+      "FormatPacketSink",
+      CType::Function(CType::S32(), {CType::S32(), CType::S32()}, /*is_variadic=*/true));
+  func.AddExternalDeclaration("g_ready_flag", CType::S32().MakeVolatile());
+
+  EXPECT_TRUE(func.IsVariadic());
+  EXPECT_EQ(func.Prototype(), "s32 SumVarargs(s32 count, ...);\n");
+  EXPECT_THAT(func.ToString(), HasSubstr("s32 SumVarargs(s32 count, ...) {"));
+
+  FunctionDeclaration cloned = func.Clone();
+  EXPECT_TRUE(cloned.IsVariadic());
+  ASSERT_EQ(cloned.ExternalDeclarations().size(), 2u);
+  EXPECT_EQ(
+      cloned.ExternalDeclarations().at("FormatPacketSink").FormatDeclarator("FormatPacketSink"),
+      "s32 FormatPacketSink(s32, s32, ...)");
+  EXPECT_EQ(cloned.ExternalDeclarations().at("g_ready_flag").ToString(), "volatile s32");
+
+  // Function returning a function pointer formats valid C89 declarator.
+  auto ret_fn_body = std::make_unique<CompoundStatement>();
+  FunctionDeclaration resolver(CType::FunctionPointer(CType::S32(), {CType::S32(), CType::S32()}),
+                               "ResolveKernelOp", {CParameter{CType::S32(), "op"}},
+                               std::move(ret_fn_body));
+  EXPECT_EQ(resolver.Prototype(), "s32 (*ResolveKernelOp(s32 op))(s32, s32);\n");
+}
+
+TEST(CAstTest, CollectReferencedSymbolsExcludesBuiltinsAndLocalFunctionPointers) {
+  auto body = std::make_unique<CompoundStatement>();
+  std::vector<std::unique_ptr<CExpression>> next_arg_args;
+  next_arg_args.push_back(CExpression::Identifier("count"));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::Named("char").MakePointer(), "ap",
+      CExpression::Cast(CType::Named("char").MakePointer(),
+                        CExpression::Call(CExpression::Identifier("__builtin_next_arg"),
+                                          std::move(next_arg_args)))));
+
+  std::vector<std::unique_ptr<CExpression>> alloca_args;
+  alloca_args.push_back(CExpression::Integer(16));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::Void().MakePointer(), "scratch",
+      CExpression::Call(CExpression::Identifier("__builtin_alloca"), std::move(alloca_args))));
+
+  // Local function-pointer parameter invocation should not be classified as an external function.
+  std::vector<std::unique_ptr<CExpression>> cb_args;
+  cb_args.push_back(CExpression::Identifier("count"));
+  body->AddStatement(CStatement::VariableDeclaration(
+      CType::S32(), "local_res",
+      CExpression::Call(CExpression::Identifier("fn"), std::move(cb_args))));
+
+  std::vector<std::unique_ptr<CExpression>> cb_args2;
+  cb_args2.push_back(CExpression::Identifier("local_res"));
+  body->AddStatement(CStatement::Expression(CExpression::Assignment(
+      "=", CExpression::Identifier("local_res"),
+      CExpression::Call(CExpression::Identifier("fn"), std::move(cb_args2)))));
+
+  // Real external function call should still be collected.
+  std::vector<std::unique_ptr<CExpression>> ext_args;
+  ext_args.push_back(CExpression::Identifier("local_res"));
+  body->AddStatement(CStatement::Expression(CExpression::Assignment(
+      "=", CExpression::Identifier("local_res"),
+      CExpression::Call(CExpression::Identifier("FormatPacketSink"), std::move(ext_args)))));
+
+  FunctionDeclaration func(CType::S32(), "Dispatch",
+                           {CParameter{CType::S32(), "count"},
+                            CParameter{CType::FunctionPointer(CType::S32(), {CType::S32()}), "fn"}},
+                           std::move(body), /*is_static=*/false, FunctionOptimizationMode::kAuto,
+                           /*is_variadic=*/true);
+
+  ReferencedSymbols refs = CollectReferencedSymbols(func);
+  EXPECT_EQ(refs.external_functions, (std::set<std::string>{"FormatPacketSink"}));
+  EXPECT_TRUE(refs.external_data.empty());
+  EXPECT_EQ(refs.inferred_function_return_types.count("__builtin_next_arg"), 0u);
+  EXPECT_EQ(refs.inferred_function_return_types.count("__builtin_alloca"), 0u);
+  EXPECT_EQ(refs.inferred_function_return_types.count("fn"), 0u);
+  ASSERT_EQ(refs.inferred_function_return_types.count("FormatPacketSink"), 1u);
+  EXPECT_EQ(refs.inferred_function_return_types.at("FormatPacketSink").ToString(), "s32");
+}
+
 }  // namespace
 }  // namespace rom_nom_nom

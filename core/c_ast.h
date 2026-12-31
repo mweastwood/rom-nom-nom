@@ -14,14 +14,38 @@
 
 namespace rom_nom_nom {
 
-// Represents a C type (primitive, typedef, pointer, or array).
+struct CRecordType;
+struct CFunctionType;
+
+// Const/volatile qualifier pair for a single pointer indirection level
+// (index 0 is the innermost pointer closest to the pointee; index
+// `pointer_depth - 1` is the outermost pointer).
+struct CPointerQualifier {
+  bool is_const = false;
+  bool is_volatile = false;
+
+  bool operator==(const CPointerQualifier& other) const = default;
+};
+
+// Represents a C type (primitive, typedef, pointer, array, record, or function).
+// Kept as a C++ aggregate with default member initializers appended after
+// `pointer_depth` so existing positional (`CType{"s32", false, 1}`) and
+// designated initializers remain source-compatible.
 struct CType {
   std::string name = "void";
   bool is_const = false;
   int pointer_depth = 0;
+  bool is_volatile = false;
+  std::vector<CPointerQualifier> pointer_qualifiers;
+  std::vector<size_t> array_dimensions;
+  std::shared_ptr<const CRecordType> record_type;
+  std::shared_ptr<const CFunctionType> function_type;
 
   std::string ToString() const;
-  CType MakePointer() const;
+  std::string FormatDeclarator(std::string_view declarator_name) const;
+  CType MakeConst() const;
+  CType MakeVolatile() const;
+  CType MakePointer(bool ptr_const = false, bool ptr_volatile = false) const;
 
   static CType Void();
   static CType S8();
@@ -30,9 +54,40 @@ struct CType {
   static CType U16();
   static CType S32();
   static CType U32();
+  static CType S64();
+  static CType U64();
   static CType F32();
   static CType F64();
   static CType Named(std::string type_name);
+  static CType Record(std::shared_ptr<const CRecordType> record, int pointer_depth = 0);
+  static CType Function(CType return_type, std::vector<CType> parameter_types,
+                        bool is_variadic = false, bool is_prototyped = true);
+  static CType FunctionPointer(CType return_type, std::vector<CType> parameter_types,
+                               bool is_variadic = false, bool is_prototyped = true);
+};
+
+// Named (or unnamed padding bitfield) field inside a `struct` or `union`.
+struct CRecordField {
+  std::string name;
+  CType type;
+  std::optional<int> bitfield_width;
+  std::vector<size_t> array_dimensions;
+};
+
+// Definition of a C `struct` or `union` type (`RECORD_TYPE` / `UNION_TYPE`).
+struct CRecordType {
+  std::string tag;
+  bool is_union = false;
+  bool is_packed = false;
+  std::vector<CRecordField> fields;
+};
+
+// Definition of a C function signature (`FUNCTION_TYPE`).
+struct CFunctionType {
+  CType return_type;
+  std::vector<CType> parameter_types;
+  bool is_prototyped = true;
+  bool is_variadic = false;
 };
 
 // Classification of C expressions.
@@ -62,7 +117,7 @@ class CExpression {
 
   // Static helper factories
   static std::unique_ptr<CExpression> Integer(int64_t value, bool is_hex = false,
-                                              bool is_unsigned = false);
+                                              bool is_unsigned = false, bool is_long_long = false);
   static std::unique_ptr<CExpression> Float(double value, bool is_float = true);
   static std::unique_ptr<CExpression> String(std::string value);
   static std::unique_ptr<CExpression> Identifier(std::string name,
@@ -86,11 +141,12 @@ class CExpression {
                                               std::unique_ptr<CExpression> false_expression);
 };
 
-// Integer literal expression (e.g. 42, 0x801F2340).
+// Integer literal expression (e.g. 42, 0x801F2340, 0x100000005LL).
 class IntegerLiteralExpression : public CExpression {
  public:
-  explicit IntegerLiteralExpression(int64_t value, bool is_hex = false, bool is_unsigned = false)
-      : value_(value), is_hex_(is_hex), is_unsigned_(is_unsigned) {}
+  explicit IntegerLiteralExpression(int64_t value, bool is_hex = false, bool is_unsigned = false,
+                                    bool is_long_long = false)
+      : value_(value), is_hex_(is_hex), is_unsigned_(is_unsigned), is_long_long_(is_long_long) {}
 
   CExpressionKind Kind() const override { return CExpressionKind::kIntegerLiteral; }
   std::string ToString() const override;
@@ -99,11 +155,13 @@ class IntegerLiteralExpression : public CExpression {
   int64_t Value() const { return value_; }
   bool IsHex() const { return is_hex_; }
   bool IsUnsigned() const { return is_unsigned_; }
+  bool IsLongLong() const { return is_long_long_; }
 
  private:
   int64_t value_;
   bool is_hex_;
   bool is_unsigned_;
+  bool is_long_long_;
 };
 
 // Floating point literal expression (e.g. 1.0f).
@@ -732,13 +790,15 @@ class FunctionDeclaration {
  public:
   FunctionDeclaration(CType return_type, std::string name, std::vector<CParameter> parameters,
                       std::unique_ptr<CompoundStatement> body, bool is_static = false,
-                      FunctionOptimizationMode optimization_mode = FunctionOptimizationMode::kAuto)
+                      FunctionOptimizationMode optimization_mode = FunctionOptimizationMode::kAuto,
+                      bool is_variadic = false)
       : return_type_(std::move(return_type)),
         name_(std::move(name)),
         parameters_(std::move(parameters)),
         body_(std::move(body)),
         is_static_(is_static),
-        optimization_mode_(optimization_mode) {}
+        optimization_mode_(optimization_mode),
+        is_variadic_(is_variadic) {}
 
   const CType& ReturnType() const { return return_type_; }
   CType& MutableReturnType() { return return_type_; }
@@ -748,6 +808,15 @@ class FunctionDeclaration {
   const CompoundStatement& Body() const { return *body_; }
   CompoundStatement* MutableBody() { return body_.get(); }
   bool IsStatic() const { return is_static_; }
+  bool IsVariadic() const { return is_variadic_; }
+  void SetIsVariadic(bool is_variadic) { is_variadic_ = is_variadic; }
+  const std::map<std::string, CType>& ExternalDeclarations() const {
+    return external_declarations_;
+  }
+  std::map<std::string, CType>& MutableExternalDeclarations() { return external_declarations_; }
+  void AddExternalDeclaration(std::string name, CType type) {
+    external_declarations_[std::move(name)] = std::move(type);
+  }
   FunctionOptimizationMode OptimizationMode() const { return optimization_mode_; }
   void SetOptimizationMode(FunctionOptimizationMode mode) { optimization_mode_ = mode; }
   bool SuppressAllCseBarriers() const { return suppress_all_cse_barriers_; }
@@ -768,6 +837,8 @@ class FunctionDeclaration {
   std::unique_ptr<CompoundStatement> body_;
   bool is_static_;
   FunctionOptimizationMode optimization_mode_ = FunctionOptimizationMode::kAuto;
+  bool is_variadic_ = false;
+  std::map<std::string, CType> external_declarations_;
   bool suppress_all_cse_barriers_ = false;
   std::set<std::string> suppressed_cse_barrier_vars_;
 };

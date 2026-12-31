@@ -37,6 +37,15 @@ TEST(CAstUtilsTest, ChecksPurityAndCommutability) {
 
   auto call_expr = CExpression::Call(CExpression::Identifier("foo"), {});
   EXPECT_FALSE(IsPureExpression(*call_expr));
+
+  auto vol_sp_deref = CExpression::Unary(
+      "*",
+      CExpression::Cast(CType::U32().MakeVolatile().MakePointer(), CExpression::Identifier("sp")));
+  EXPECT_FALSE(IsPureExpression(*vol_sp_deref));
+
+  auto non_vol_sp_deref = CExpression::Unary(
+      "*", CExpression::Cast(CType::U32().MakePointer(), CExpression::Identifier("sp")));
+  EXPECT_TRUE(IsPureExpression(*non_vol_sp_deref));
 }
 
 TEST(CAstUtilsTest, DetectsCallsAndHandlesMathIntrinsicsFilter) {
