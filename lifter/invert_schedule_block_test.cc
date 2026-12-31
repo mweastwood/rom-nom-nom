@@ -15564,21 +15564,29 @@ TEST_F(InvertScheduleBlockTest,
   // when a loop-invariant `(ashiftrt:SI src 31)` sign-fill for an unpaired
   // `!gp64` `no_conflict` `REG_LIBCALL` extend is hoisted into a dominating
   // preheader block (either register-carried or reloaded from a non-aliased
-  // `$sp` spill slot past a disjoint `$sp` store), `InvertScheduleBlock`
+  // `$sp` spill slot past a disjoint `$sp` store or call), `InvertScheduleBlock`
   // attaches `(REG_EQUAL (sign_extend:DI word1_src))` to the restored
   // `REG_RETVAL` self-move (positive); when the loop body overwrites the
-  // sign-fill carrier, no bogus `REG_EQUAL` is attached (negative).
+  // carrier, `frame_pointer_needed` aliases `$sp` slots, or a call clobbers an
+  // outgoing call-arg home-area `$sp` slot, no bogus `REG_EQUAL` is attached
+  // (negative).
   const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
-  auto run_case = [&](bool spill_word1, bool clobber_fp_in_loop) {
+  auto run_case = [&](bool spill_word1, bool clobber_fp_in_loop, bool frame_pointer_needed = false,
+                      int spill_off = 20, bool call_in_loop = false) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kSched2;
     cfg.sideband.is_leaf_function = false;
     cfg.sideband.frame_size_bytes = 40;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.frame_pointer_needed = frame_pointer_needed;
     cfg.sideband.saved_gpr_regnos = {20, 21, 30, 31};
     cfg.sideband.basic_block_live_at_start[0] = {4, 5, 20, 21, 29, 30, 31};
     cfg.sideband.basic_block_live_at_start[1] = {4, 5, 20, 29, 30};
     cfg.sideband.basic_block_live_at_start[2] = {29};
     cfg.rpo_blocks.resize(3);
+
+    const std::string spill_mem =
+        absl::StrCat("(mem:SI (plus:SI (reg:SI 29 sp) (const_int ", spill_off, ")))");
 
     RtlBasicBlock& b0 = cfg.rpo_blocks[0];
     b0.id = 0;
@@ -15586,7 +15594,7 @@ TEST_F(InvertScheduleBlockTest,
     b0.AddPatternOnly("(set (reg:SI 20 s4) (mem/u:SI (reg:SI 4 a0)))");
     b0.AddPatternOnly("(set (reg:SI 30 fp) (ashiftrt:SI (reg:SI 20 s4) (const_int 31)))");
     if (spill_word1) {
-      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 20 s4))");
+      b0.AddPatternOnly(absl::StrCat("(set ", spill_mem, " (reg:SI 20 s4))"));
       b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 28))) (reg:SI 21 s5))");
     }
     b0.SyncRtlInsnsFromInstructions();
@@ -15597,8 +15605,7 @@ TEST_F(InvertScheduleBlockTest,
     b1.successors = {1, 2};
     b1.AddPatternOnly("(clobber (reg:DI 8 t0)) (insn_list:REG_LIBCALL (nil))");
     if (spill_word1) {
-      b1.AddPatternOnly(
-          "(set (subreg:SI (reg:DI 8 t0) 1) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
+      b1.AddPatternOnly(absl::StrCat("(set (subreg:SI (reg:DI 8 t0) 1) ", spill_mem, ")"));
     } else {
       b1.AddPatternOnly("(set (subreg:SI (reg:DI 8 t0) 1) (reg:SI 20 s4))");
     }
@@ -15607,6 +15614,11 @@ TEST_F(InvertScheduleBlockTest,
         "(set (mem:DI (reg:SI 5 a1)) (reg:DI 8 t0)) (expr_list:REG_DEAD (reg:DI 8 t0) (nil))");
     if (clobber_fp_in_loop) {
       b1.AddPatternOnly("(set (reg:SI 30 fp) (const_int 7))");
+    }
+    if (call_in_loop) {
+      b1.AddPatternOnly(
+          "(parallel[ (call (mem:SI (symbol_ref:SI (\"ping\"))) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )");
     }
     b1.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))");
     b1.AddPatternOnly(
@@ -15632,17 +15644,36 @@ TEST_F(InvertScheduleBlockTest,
             std::string::npos)
       << pos_reg;
 
-  // Positive 2: `word1` reloaded from `$sp+20` past disjoint `$sp+28` store.
-  const std::string pos_spill = run_case(/*spill_word1=*/true, /*clobber_fp_in_loop=*/false);
+  // Positive 2: `word1` reloaded from local spill slot `$sp+20` past disjoint
+  // `$sp+28` store and a loop call (`20 >= max(16, outgoing_args_size)`).
+  const std::string pos_spill =
+      run_case(/*spill_word1=*/true, /*clobber_fp_in_loop=*/false, /*frame_pointer_needed=*/false,
+               /*spill_off=*/20, /*call_in_loop=*/true);
   EXPECT_NE(pos_spill.find("REG_RETVAL (expr_list:REG_EQUAL (sign_extend:DI "
                            "(mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))"),
             std::string::npos)
       << pos_spill;
 
-  // Negative: overwriting `$fp` in the loop body invalidates loop-invariance.
-  const std::string neg = run_case(/*spill_word1=*/false, /*clobber_fp_in_loop=*/true);
-  EXPECT_NE(neg.find("REG_RETVAL"), std::string::npos) << neg;
-  EXPECT_EQ(neg.find("REG_EQUAL"), std::string::npos) << neg;
+  // Negative 1: overwriting `$fp` in the loop body invalidates loop-invariance.
+  const std::string neg_clobber = run_case(/*spill_word1=*/false, /*clobber_fp_in_loop=*/true);
+  EXPECT_NE(neg_clobber.find("REG_RETVAL"), std::string::npos) << neg_clobber;
+  EXPECT_EQ(neg_clobber.find("REG_EQUAL"), std::string::npos) << neg_clobber;
+
+  // Negative 2: `frame_pointer_needed == true` treats `$sp` slots as aliased,
+  // blocking resolution past the `$sp+28` store.
+  const std::string neg_fp = run_case(/*spill_word1=*/true, /*clobber_fp_in_loop=*/false,
+                                      /*frame_pointer_needed=*/true, /*spill_off=*/20,
+                                      /*call_in_loop=*/false);
+  EXPECT_NE(neg_fp.find("REG_RETVAL"), std::string::npos) << neg_fp;
+  EXPECT_EQ(neg_fp.find("REG_EQUAL"), std::string::npos) << neg_fp;
+
+  // Negative 3: `$sp+8` inside the outgoing call-arg home area (`< 16`) is
+  // treated as call-clobberable across the loop call.
+  const std::string neg_call_arg =
+      run_case(/*spill_word1=*/true, /*clobber_fp_in_loop=*/false, /*frame_pointer_needed=*/false,
+               /*spill_off=*/8, /*call_in_loop=*/true);
+  EXPECT_NE(neg_call_arg.find("REG_RETVAL"), std::string::npos) << neg_call_arg;
+  EXPECT_EQ(neg_call_arg.find("REG_EQUAL"), std::string::npos) << neg_call_arg;
 }
 
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,

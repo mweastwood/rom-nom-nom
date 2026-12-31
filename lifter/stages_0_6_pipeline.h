@@ -110,14 +110,22 @@ void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
 
 // Mirrors `local-alloc.c:1600-1700` and `flow.c:2185-2320`: when Stage 4's
 // local-alloc priority reconciliation inflated `reg_n_refs` above authentic
-// `flow.c` counts, emits a Stage-4 `ChoicePoint` (`alt = 0` strips synthetic
-// local-block ref inflation so downstream `.cse2` flow replay stays authentic;
-// `alt = 1` falls back to Stage 4's reconciled refs).
+// `flow.c` counts, emits a Stage-4 `ChoicePoint` (`alt = 0` keeps Stage 4's
+// reconciled refs so Stages 5/6 converge first; `alt = 1` strips synthetic
+// local-block ref inflation when Stage 8 reports a local-ref conflict).
 void ApplyStage4AuthenticLocalRefsChoices(
     RtlControlFlowGraph* lreg_cfg, const CompilationProfile& profile,
     const StageAssignments& assignments, const StageGuidance& guidance,
     std::vector<ChoicePoint>* out_choices,
     std::optional<size_t>* out_unpaired_libcall_conflict_block = nullptr);
+
+// Mirrors `flow.c:1218-1226, 2185-2320`: checks strictly locally on Stage 8's
+// input `.05.flow` CFG `in` and inverted `.04.cse2` CFG `pre_flow_cfg` whether
+// any single-block local pseudo carries an inflated `reg_n_refs` above
+// `flow.c`'s forward-computed count, returning the first such block index.
+std::optional<size_t> FindStage8LocalRefInflationConflictBlock(
+    const RtlControlFlowGraph& in, const RtlControlFlowGraph& pre_flow_cfg,
+    const CompilationProfile& profile, const StageGuidance& guidance);
 
 // Detects trailing speculative `B0` round-trip entry call-arg copies
 // (`(set p $a_i) ... (set $a_i p)`) in Stage 4's `kLreg` output when stripping

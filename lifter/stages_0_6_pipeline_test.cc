@@ -2012,12 +2012,8 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
   // `r72` has shorter live span `[0, 2]` than `r74`'s `[1, 4]`, so `r72` would
   // steal `$v0 = 2` unless `r74`'s `reg_n_refs` was synthetically inflated to
   // `5` OR Stage 3 reorders the block), plus cross-block global `r73` whose
-  // `reg_n_refs = 6` MUST NOT be touched. When `sched1_achievable == true`,
-  // `[0]` is a 2-cycle load and `[3]` aliases `[2]` at `(mem:SI (reg:SI 6 a2))`
-  // so `[0, 1, 2, 3, 4]` passes forward `kSched1` replay; when `false`, `[3]`
-  // writes an independent `4($a2)` slot with 2 `REG_DEAD`s so `kSched1` rejects
-  // B0's current order.
-  auto make_guided_lreg_cfg = [](bool sched1_achievable = true) {
+  // `reg_n_refs = 6` MUST NOT be touched.
+  auto make_guided_lreg_cfg = []() {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kLreg;
     cfg.sideband.max_regno = 76;
@@ -2033,24 +2029,14 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
     b0.id = 0;
     b0.successors = {1};
     b0.instructions = {
-        sched1_achievable ? "(set (reg:SI 72) (mem/u:SI (reg:SI 5 a1)))"
-                          : "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
-        sched1_achievable ? "(set (reg:SI 74) (mem/u:SI (reg:SI 4 a0)))"
-                          : "(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 2)))",
-        sched1_achievable
-            ? "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 3))) "
-              "(expr_list:REG_DEAD (reg:SI 72) (nil))"
-            : "(set (mem:SI (reg:SI 6 a2)) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
-        sched1_achievable
-            ? "(set (reg:SI 6 a2) (plus:SI (reg:SI 6 a2) (reg:SI 74))) "
-              "(expr_list:REG_DEAD (reg:SI 74) (nil))"
-            : "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) (reg:SI 7 a3)) "
-              "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))",
-        sched1_achievable
-            ? "(set (mem:SI (reg:SI 6 a2)) (reg:SI 7 a3)) "
-              "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))"
-            : "(set (reg:SI 73) (plus:SI (reg:SI 74) (const_int 3))) "
-              "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+        "(set (reg:SI 72) (mem/u:SI (reg:SI 5 a1)))",
+        "(set (reg:SI 74) (mem/u:SI (reg:SI 4 a0)))",
+        "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+        "(set (reg:SI 6 a2) (plus:SI (reg:SI 6 a2) (reg:SI 74))) "
+        "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 7 a3)) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))",
     };
     b0.SyncRtlInsnsFromInstructions();
 
@@ -2071,8 +2057,9 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
   };
 
   // Positive 1 (guided `mis > 0` with valid Stage-3 reorder): emits a
-  // 2-alternative ChoicePoint on B0, restores `r74` to authentic `2` at
-  // `alt == 0`, preserves `5` at `alt == 1`, and leaves cross-block `r73` at `6`.
+  // 2-alternative pseudo-scoped ChoicePoint on `r74`, preserves reconciled `5`
+  // at `alt == 0` so Stage 6 settles first, restores authentic `2` at
+  // `alt == 1`, and leaves cross-block `r73` at `6`.
   {
     RtlControlFlowGraph cfg = make_guided_lreg_cfg();
     std::vector<ChoicePoint> choices;
@@ -2081,31 +2068,35 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
     ASSERT_EQ(choices.size(), 1u);
     EXPECT_EQ(choices[0].stage, PipelineStage::kStage4GregReload);
     EXPECT_EQ(choices[0].num_alternatives, 2u);
-    EXPECT_EQ(choices[0].scope.block_indices, (absl::btree_set<size_t>{0}));
-    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 2);
+    EXPECT_TRUE(choices[0].scope.block_indices.empty());
+    EXPECT_EQ(choices[0].scope.pseudo_regs, (absl::btree_set<int>{74}));
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
     EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 6);
 
-    RtlControlFlowGraph fallback_cfg = make_guided_lreg_cfg();
+    RtlControlFlowGraph alt1_cfg = make_guided_lreg_cfg();
     StageAssignments alt1;
     alt1[choices[0].choice_id] = 1;
     std::vector<ChoicePoint> alt1_choices;
-    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&fallback_cfg, o2_prof, alt1,
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&alt1_cfg, o2_prof, alt1,
                                                               StageGuidance{}, &alt1_choices);
     ASSERT_EQ(alt1_choices.size(), 1u);
-    EXPECT_EQ(fallback_cfg.sideband.reg_n_refs.at(74), 5);
-    EXPECT_EQ(fallback_cfg.sideband.reg_n_refs.at(73), 6);
+    EXPECT_EQ(alt1_cfg.sideband.reg_n_refs.at(74), 2);
+    EXPECT_EQ(alt1_cfg.sideband.reg_n_refs.at(73), 6);
   }
 
   // Positive 2 (zero-cost `mis == 0`): when authentic refs already pass
   // `local_alloc` on B0 (`r72 -> $v0 = 2`, `r74 -> $v1 = 3`), restores
-  // authentic `reg_n_refs[74] = 2` directly with zero ChoicePoints.
+  // authentic `reg_n_refs[74] = 2` directly with zero ChoicePoints—even when
+  // `skip_order_guidance_blocks` contains B0.
   {
     RtlControlFlowGraph cfg = make_guided_lreg_cfg();
     cfg.sideband.reg_renumber[72] = 2;
     cfg.sideband.reg_renumber[74] = 3;
+    StageGuidance skip_order;
+    skip_order.skip_order_guidance_blocks.insert(0);
     std::vector<ChoicePoint> choices;
     stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
-                                                              StageGuidance{}, &choices);
+                                                              skip_order, &choices);
     EXPECT_TRUE(choices.empty());
     EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 2);
     EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 6);
@@ -2149,19 +2140,9 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
     EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 6);
   }
 
-  // Negative 4: when B0's current order fails `kSched1` replay, Stage 4 skips
-  // emitting `stage4_authentic_local_refs_b` so Stage 6 repairs `kSched1` first.
-  {
-    RtlControlFlowGraph cfg = make_guided_lreg_cfg(/*sched1_achievable=*/false);
-    std::vector<ChoicePoint> choices;
-    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
-                                                              StageGuidance{}, &choices);
-    EXPECT_TRUE(choices.empty());
-    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
-  }
-
-  // Negative 5: suppressing order guidance on B0 via
-  // `guidance.skip_order_guidance_blocks` suppresses the ChoicePoint.
+  // Negative 4: suppressing order guidance on B0 via
+  // `guidance.skip_order_guidance_blocks` suppresses the ChoicePoint when
+  // `mis > 0`.
   {
     RtlControlFlowGraph cfg = make_guided_lreg_cfg();
     StageGuidance skip_order;
@@ -2327,6 +2308,165 @@ TEST(Stages0To6PipelineUnitTest,
     EXPECT_TRUE(stages_0_6_internal::CollectSpeculativeB0RoundTripCallArgConflictRegs(stack_arg,
                                                                                       {73}, o2_prof)
                     .empty());
+  }
+}
+
+TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+
+  auto make_flow_pair = [&](std::string b0_r74_def =
+                                "(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 2)))") {
+    RtlControlFlowGraph pre_flow;
+    pre_flow.pass = RtlPassKind::kCse2;
+    pre_flow.sideband.max_regno = 76;
+    pre_flow.rpo_blocks.resize(2);
+
+    RtlBasicBlock& b0 = pre_flow.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        std::move(b0_r74_def),
+        "(set (reg:SI 73) (plus:SI (reg:SI 72) (reg:SI 74)))",
+        "(set (pc) (label_ref L1))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = pre_flow.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (const_int 7)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+
+    gcc_ctx->BeginFunction("stage8_local_ref_inflation_test");
+    hooks->ApplyCompilationProfile(o2_prof);
+    gcc_ctx->MaterializeFromCfg(pre_flow);
+    regclass_init();
+    hooks->RunFlowAnalysis();
+    RtlControlFlowGraph post_flow =
+        gcc_ctx->DematerializeToCfg(gcc_ctx->GetInsns(), RtlPassKind::kFlow);
+    post_flow.sideband.reg_n_refs[74] = 5;
+    post_flow.sideband.reg_n_refs[73] = 6;
+    return std::make_pair(std::move(post_flow), std::move(pre_flow));
+  };
+
+  // Positive 1: single-block local pseudo `r74` with inflated `reg_n_refs = 5`
+  // above `flow.c`'s count (`2`) is reported on block 0, and Stage 8 in
+  // `MakeStages0To6PipelineSolver` emits a strictly Markovian pseudo-scoped
+  // `kStage8Flow` conflict blaming `{74}` (`blamed_blocks` empty).
+  {
+    const auto [post_flow, pre_flow] = make_flow_pair();
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::optional<size_t>{0});
+
+    const PipelineSolver solver = MakeStages0To6PipelineSolver(o2_prof, RtlPassKind::kCse2,
+                                                               {.verify_sched_replay = true,
+                                                                .verify_flow_replay = true,
+                                                                .start_pass = RtlPassKind::kFlow});
+    const PipelineSearchResult res = solver.SolveFromCfg(post_flow, {.max_backtracks = 0});
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.last_conflict.failing_stage, PipelineStage::kStage8Flow);
+    EXPECT_TRUE(res.last_conflict.blamed_blocks.empty());
+    EXPECT_EQ(res.last_conflict.blamed_pseudos, (absl::btree_set<int>{74}));
+
+    // When `verify_flow_replay == false` (fallback fast path), Stage 8 accepts.
+    const PipelineSolver no_verify_solver =
+        MakeStages0To6PipelineSolver(o2_prof, RtlPassKind::kCse2,
+                                     {.verify_sched_replay = false,
+                                      .verify_flow_replay = false,
+                                      .start_pass = RtlPassKind::kFlow});
+    const PipelineSearchResult fallback_res =
+        no_verify_solver.SolveFromCfg(post_flow, {.max_backtracks = 0});
+    EXPECT_TRUE(fallback_res.ok);
+  }
+
+  // Negative 1: when single-block `r74` has authentic `reg_n_refs == 2`,
+  // inflated cross-block `r73` (`reg_n_refs = 6`) does not trigger a conflict.
+  {
+    auto [post_flow, pre_flow] = make_flow_pair();
+    post_flow.sideband.reg_n_refs[74] = 2;
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::nullopt);
+  }
+
+  // Negative 2: spill-heavy functions (`!spill_slots.empty()`) and `-O1`
+  // (`!RunsSched2()`) skip the local-ref inflation conflict.
+  {
+    auto [post_flow, pre_flow] = make_flow_pair();
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o1_prof, StageGuidance{}),
+              std::nullopt);
+    post_flow.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::nullopt);
+  }
+
+  // Negative 3: suppressing block 0 via `suppress_choice_blocks` or
+  // `skip_order_guidance_blocks` suppresses the conflict.
+  {
+    const auto [post_flow, pre_flow] = make_flow_pair();
+    StageGuidance g1;
+    g1.suppress_choice_blocks.insert(0);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post_flow, pre_flow,
+                                                                            o2_prof, g1),
+              std::nullopt);
+    StageGuidance g2;
+    g2.skip_order_guidance_blocks.insert(0);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post_flow, pre_flow,
+                                                                            o2_prof, g2),
+              std::nullopt);
+  }
+
+  // Negative 4: cascading inflation across `> 4` single-block local pseudos in
+  // one block does not trigger a Stage-8 conflict.
+  {
+    RtlControlFlowGraph pre_flow;
+    pre_flow.pass = RtlPassKind::kCse2;
+    pre_flow.sideband.max_regno = 80;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.instructions = {
+        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 1)))",
+        "(set (reg:SI 74) (plus:SI (reg:SI 73) (const_int 1)))",
+        "(set (reg:SI 75) (plus:SI (reg:SI 74) (const_int 1)))",
+        "(set (reg:SI 76) (plus:SI (reg:SI 75) (const_int 1)))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 76) (const_int 1)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+    pre_flow.rpo_blocks = {b0};
+    RtlControlFlowGraph post_flow = pre_flow;
+    post_flow.pass = RtlPassKind::kFlow;
+    post_flow.sideband.reg_n_refs = {{72, 5}, {73, 5}, {74, 5}, {75, 5}, {76, 5}};
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::nullopt);
+  }
+
+  // Negative 5 vs Positive 2 (`mips.md:3208-3221` `large_int` split allowance):
+  // `(set (reg:SI 74) (const_int 305419896))` (`0x12345678`) adds `+2` expected
+  // post-`sched1` appearances, so `reg_n_refs[74] == 4` (`flow 2 + 2`) is not
+  // flagged (negative), whereas `5` (`> 4`) is flagged on block 0 (positive).
+  {
+    auto [post_flow, pre_flow] = make_flow_pair("(set (reg:SI 74) (const_int 305419896))");
+    post_flow.sideband.reg_n_refs[74] = 4;
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::nullopt);
+    post_flow.sideband.reg_n_refs[74] = 5;
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::optional<size_t>{0});
   }
 }
 

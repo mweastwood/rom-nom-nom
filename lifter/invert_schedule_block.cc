@@ -12952,9 +12952,10 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
            (e.IsMem() && e.mode == RtlMachineMode::kSi && !e.flags.volatil);
   };
   // Mirrors `sched.c` / `reload1.c` stack-frame non-aliasing: when no insn in
-  // `cfg` computes a `$sp` pointer outside `MEM` addresses or `$sp` updates,
-  // a `$sp + off` stack slot only aliases overlapping `$sp + off'` stores.
-  bool sp_addr_taken = (cfg == nullptr);
+  // `cfg` computes a `$sp` pointer outside `MEM` addresses or `$sp` updates
+  // (and no frame pointer aliases stack slots), a `$sp + off` stack slot only
+  // aliases overlapping `$sp + off'` stores.
+  bool sp_addr_taken = (cfg == nullptr || cfg->sideband.frame_pointer_needed);
   if (cfg != nullptr) {
     for (const RtlBasicBlock& blk : cfg->rpo_blocks) {
       for (const std::string& raw : blk.instructions) {
@@ -13091,6 +13092,24 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
       }
     }
     const size_t n_blocks = cfg->rpo_blocks.size();
+    const int64_t call_arg_area_end =
+        std::max<int64_t>(16, static_cast<int64_t>(cfg->sideband.outgoing_args_size));
+    auto call_clobbers_carrier = [sp_addr_taken, call_arg_area_end](const RtlExpr& carrier) {
+      if (carrier.IsReg()) {
+        return carrier.RegNo() < kMipsFirstPseudoRegister &&
+               !((carrier.RegNo() >= 16 && carrier.RegNo() <= 23) || carrier.RegNo() == 30);
+      }
+      if (carrier.IsMem()) {
+        if (sp_addr_taken) return true;
+        int cbase = -1;
+        int64_t coff = 0, csz = 0;
+        if (!ExtractStackBaseDispMem(carrier, &cbase, &coff, &csz) || cbase != kMipsSpRegno) {
+          return true;
+        }
+        return coff < call_arg_area_end;
+      }
+      return false;
+    };
     auto block_overwrites = [&](size_t bi, const RtlExpr& carrier) {
       for (const std::string& raw : cfg->rpo_blocks[bi].instructions) {
         auto parsed = ParsePatternAndNotes(raw);
@@ -13098,8 +13117,7 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
         const RtlExpr& pat = parsed->pattern;
         if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse) continue;
         if (pat.IsCallPattern()) {
-          if (carrier.IsReg() && carrier.RegNo() < kMipsFirstPseudoRegister &&
-              !((carrier.RegNo() >= 16 && carrier.RegNo() <= 23) || carrier.RegNo() == 30)) {
+          if (call_clobbers_carrier(carrier)) {
             return true;
           }
           continue;
@@ -13151,16 +13169,11 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
         const RtlExpr& kp = parsed->pattern;
         if (kp.op == RtlOp::kNote || kp.op == RtlOp::kUse) continue;
         if (kp.IsCallPattern()) {
-          if (resolved_word0.IsReg() && resolved_word0.RegNo() < kMipsFirstPseudoRegister &&
-              !((resolved_word0.RegNo() >= 16 && resolved_word0.RegNo() <= 23) ||
-                resolved_word0.RegNo() == 30)) {
+          if (call_clobbers_carrier(resolved_word0)) {
             blocked_pred = true;
             break;
           }
-          if (word1_valid && resolved_word1.IsReg() &&
-              resolved_word1.RegNo() < kMipsFirstPseudoRegister &&
-              !((resolved_word1.RegNo() >= 16 && resolved_word1.RegNo() <= 23) ||
-                resolved_word1.RegNo() == 30)) {
+          if (word1_valid && call_clobbers_carrier(resolved_word1)) {
             word1_valid = false;
           }
           continue;
