@@ -2188,6 +2188,50 @@ TEST(RtlLivenessTest, ComputeNaturalLoopBlockIntervalsPositiveAndNegative) {
     EXPECT_EQ(ComputeNaturalLoopBlockIntervals(inner_goto_cfg),
               (std::vector<std::pair<size_t, size_t>>{{2, 3}}));
   }
+
+  // Positive 6 vs Negative 5 (2-entry rotated bottom-tested loop whose
+  // preheader enters the immediate `VTOP` comparison setup block `u - 1`):
+  // when `B0 -> {B1, B4}`, `B1 -> B2`, `B2 -> B3 -> B4 -> B5 -> {B2, B6}`
+  // (`h = 2, u = 5 >= h + 3`, `B4` has unique succ `B5` and interior in-loop
+  // pred `B3`, and preheader `B0` does not also target `B2`), emits `(2, 5)`.
+  // Rejects when `B0` also targets `B2`, when a post-loop block `B6` enters
+  // `B4`, or when `B0` jumps into an earlier interior block `B3 < u - 1`.
+  {
+    auto make_vtop_cfg = []() {
+      RtlControlFlowGraph cfg;
+      cfg.rpo_blocks.resize(7);
+      for (size_t i = 0; i < 7; ++i) cfg.rpo_blocks[i].id = static_cast<int>(i);
+      cfg.rpo_blocks[0].successors = {1, 4};
+      cfg.rpo_blocks[1].successors = {2};
+      cfg.rpo_blocks[2].successors = {3};
+      cfg.rpo_blocks[3].successors = {4};
+      cfg.rpo_blocks[4].successors = {5};
+      cfg.rpo_blocks[5].successors = {2, 6};
+      return cfg;
+    };
+    EXPECT_EQ(ComputeNaturalLoopBlockIntervals(make_vtop_cfg()),
+              (std::vector<std::pair<size_t, size_t>>{{2, 5}}));
+
+    RtlControlFlowGraph targets_both = make_vtop_cfg();
+    targets_both.rpo_blocks[0].successors = {2, 4};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(targets_both).empty());
+
+    RtlControlFlowGraph post_loop_entry;
+    post_loop_entry.rpo_blocks.resize(8);
+    for (size_t i = 0; i < 8; ++i) post_loop_entry.rpo_blocks[i].id = static_cast<int>(i);
+    post_loop_entry.rpo_blocks[0].successors = {1, 6};
+    post_loop_entry.rpo_blocks[1].successors = {2};
+    post_loop_entry.rpo_blocks[2].successors = {3};
+    post_loop_entry.rpo_blocks[3].successors = {4};
+    post_loop_entry.rpo_blocks[4].successors = {5};
+    post_loop_entry.rpo_blocks[5].successors = {2, 7};
+    post_loop_entry.rpo_blocks[6].successors = {4};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(post_loop_entry).empty());
+
+    RtlControlFlowGraph earlier_interior = make_vtop_cfg();
+    earlier_interior.rpo_blocks[0].successors = {1, 3};
+    EXPECT_TRUE(ComputeNaturalLoopBlockIntervals(earlier_interior).empty());
+  }
 }
 
 TEST(RtlLivenessTest, PostReloadTerminalReturnUseRegDeadPositiveAndNegative) {

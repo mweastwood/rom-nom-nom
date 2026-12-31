@@ -113,11 +113,11 @@ void ApplyStage4ConstDoubleInitHoistChoices(RtlControlFlowGraph* lreg_cfg,
 // `flow.c` counts, emits a Stage-4 `ChoicePoint` (`alt = 0` strips synthetic
 // local-block ref inflation so downstream `.cse2` flow replay stays authentic;
 // `alt = 1` falls back to Stage 4's reconciled refs).
-void ApplyStage4AuthenticLocalRefsChoices(RtlControlFlowGraph* lreg_cfg,
-                                          const CompilationProfile& profile,
-                                          const StageAssignments& assignments,
-                                          const StageGuidance& guidance,
-                                          std::vector<ChoicePoint>* out_choices);
+void ApplyStage4AuthenticLocalRefsChoices(
+    RtlControlFlowGraph* lreg_cfg, const CompilationProfile& profile,
+    const StageAssignments& assignments, const StageGuidance& guidance,
+    std::vector<ChoicePoint>* out_choices,
+    std::optional<size_t>* out_unpaired_libcall_conflict_block = nullptr);
 
 // Detects trailing speculative `B0` round-trip entry call-arg copies
 // (`(set p $a_i) ... (set $a_i p)`) in Stage 4's `kLreg` output when stripping

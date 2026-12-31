@@ -2012,8 +2012,12 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
   // `r72` has shorter live span `[0, 2]` than `r74`'s `[1, 4]`, so `r72` would
   // steal `$v0 = 2` unless `r74`'s `reg_n_refs` was synthetically inflated to
   // `5` OR Stage 3 reorders the block), plus cross-block global `r73` whose
-  // `reg_n_refs = 6` MUST NOT be touched.
-  auto make_guided_lreg_cfg = []() {
+  // `reg_n_refs = 6` MUST NOT be touched. When `sched1_achievable == true`,
+  // `[0]` is a 2-cycle load and `[3]` aliases `[2]` at `(mem:SI (reg:SI 6 a2))`
+  // so `[0, 1, 2, 3, 4]` passes forward `kSched1` replay; when `false`, `[3]`
+  // writes an independent `4($a2)` slot with 2 `REG_DEAD`s so `kSched1` rejects
+  // B0's current order.
+  auto make_guided_lreg_cfg = [](bool sched1_achievable = true) {
     RtlControlFlowGraph cfg;
     cfg.pass = RtlPassKind::kLreg;
     cfg.sideband.max_regno = 76;
@@ -2029,13 +2033,24 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
     b0.id = 0;
     b0.successors = {1};
     b0.instructions = {
-        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
-        "(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 2)))",
-        "(set (mem:SI (reg:SI 6 a2)) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
-        "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) (reg:SI 7 a3)) "
-        "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))",
-        "(set (reg:SI 73) (plus:SI (reg:SI 74) (const_int 3))) "
-        "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+        sched1_achievable ? "(set (reg:SI 72) (mem/u:SI (reg:SI 5 a1)))"
+                          : "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        sched1_achievable ? "(set (reg:SI 74) (mem/u:SI (reg:SI 4 a0)))"
+                          : "(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 2)))",
+        sched1_achievable
+            ? "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 3))) "
+              "(expr_list:REG_DEAD (reg:SI 72) (nil))"
+            : "(set (mem:SI (reg:SI 6 a2)) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
+        sched1_achievable
+            ? "(set (reg:SI 6 a2) (plus:SI (reg:SI 6 a2) (reg:SI 74))) "
+              "(expr_list:REG_DEAD (reg:SI 74) (nil))"
+            : "(set (mem:SI (plus:SI (reg:SI 6 a2) (const_int 4))) (reg:SI 7 a3)) "
+              "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))",
+        sched1_achievable
+            ? "(set (mem:SI (reg:SI 6 a2)) (reg:SI 7 a3)) "
+              "(expr_list:REG_DEAD (reg:SI 6 a2) (expr_list:REG_DEAD (reg:SI 7 a3) (nil)))"
+            : "(set (reg:SI 73) (plus:SI (reg:SI 74) (const_int 3))) "
+              "(expr_list:REG_DEAD (reg:SI 74) (nil))",
     };
     b0.SyncRtlInsnsFromInstructions();
 
@@ -2132,6 +2147,108 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
                                                               StageGuidance{}, &choices);
     EXPECT_TRUE(choices.empty());
     EXPECT_EQ(cfg.sideband.reg_n_refs.at(73), 6);
+  }
+
+  // Negative 4: when B0's current order fails `kSched1` replay, Stage 4 skips
+  // emitting `stage4_authentic_local_refs_b` so Stage 6 repairs `kSched1` first.
+  {
+    RtlControlFlowGraph cfg = make_guided_lreg_cfg(/*sched1_achievable=*/false);
+    std::vector<ChoicePoint> choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
+                                                              StageGuidance{}, &choices);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
+  }
+
+  // Negative 5: suppressing order guidance on B0 via
+  // `guidance.skip_order_guidance_blocks` suppresses the ChoicePoint.
+  {
+    RtlControlFlowGraph cfg = make_guided_lreg_cfg();
+    StageGuidance skip_order;
+    skip_order.skip_order_guidance_blocks.insert(0);
+    std::vector<ChoicePoint> choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
+                                                              skip_order, &choices);
+    EXPECT_TRUE(choices.empty());
+    EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
+  }
+
+  // Positive 3 vs Negative 6 (`BlockHasUnpairedDiLibcallRefDeficit`): when a
+  // single-block `!gp64` `DI` pseudo with `cur_refs > auth_refs` has an
+  // unpaired `(clobber (reg:DI p)) (REG_LIBCALL)` extend sequence and authentic
+  // refs trigger `mis > 0`, Stage 4 reports a block conflict so CBJ flips
+  // Stage 3's `stage3_disjoint_retval_b` (positive); once paired with
+  // `REG_RETVAL`, no unpaired-libcall conflict is reported (negative).
+  {
+    auto make_di_libcall_cfg = [&](bool paired_retval) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kLreg;
+      cfg.sideband.max_regno = 76;
+      cfg.sideband.reg_renumber = {{72, 2}, {74, 8}};
+      cfg.sideband.reg_n_refs = {{72, 4}, {74, 2}};
+      cfg.sideband.reg_n_sets = {{72, 2}, {74, 1}};
+      cfg.sideband.reg_n_deaths = {{72, 1}, {74, 1}};
+      cfg.sideband.reg_live_length = {{72, 4}, {74, 2}};
+      cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+      RtlBasicBlock b0;
+      b0.id = 0;
+      b0.instructions = {
+          "(clobber (reg:DI 72)) (insn_list:REG_LIBCALL (nil))",
+          "(set (subreg:SI (reg:DI 72) 1) (reg:SI 4 a0)) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+          "(set (subreg:SI (reg:DI 72) 0) (const_int 0))",
+      };
+      if (paired_retval) {
+        b0.instructions.push_back(
+            "(set (reg:DI 72) (reg:DI 72)) (insn_list:REG_RETVAL "
+            "(expr_list:REG_EQUAL (zero_extend:DI (reg:SI 4 a0)) (nil)))");
+      }
+      b0.instructions.push_back(
+          "(set (reg:SI 74) (plus:SI (reg:SI 5 a1) (const_int 1))) "
+          "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+      b0.instructions.push_back(
+          "(set (reg/i:SI 2 v0) (plus:SI (subreg:SI (reg:DI 72) 1) (reg:SI 74))) "
+          "(expr_list:REG_DEAD (reg:DI 72) (expr_list:REG_DEAD (reg:SI 74) (nil)))");
+      b0.instructions.push_back("(use (reg/i:SI 2 v0))");
+      b0.SyncRtlInsnsFromInstructions();
+      cfg.rpo_blocks = {std::move(b0)};
+      return cfg;
+    };
+
+    RtlControlFlowGraph unpaired = make_di_libcall_cfg(/*paired_retval=*/false);
+    // Authentic `r72` refs = 6 (`clobber` + 2x partial `subreg` read/write +
+    // read) < `10`; with target `r72 -> $8, r74 -> $2`, `local_alloc` assigns
+    // `r72 -> $2:$3` (`mis > 0`), triggering the unpaired `REG_LIBCALL` conflict.
+    unpaired.sideband.reg_renumber = {{72, 8}, {74, 2}};
+    unpaired.sideband.reg_n_refs = {{72, 10}, {74, 2}};
+    std::vector<ChoicePoint> pos_choices;
+    std::optional<size_t> pos_conflict;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(
+        &unpaired, o2_prof, /*assignments=*/{}, StageGuidance{}, &pos_choices, &pos_conflict);
+    EXPECT_EQ(pos_conflict, std::optional<size_t>{0});
+
+    RtlControlFlowGraph paired = make_di_libcall_cfg(/*paired_retval=*/true);
+    paired.sideband.reg_renumber = {{72, 8}, {74, 2}};
+    paired.sideband.reg_n_refs = {{72, 12}, {74, 2}};
+    std::vector<ChoicePoint> neg_choices;
+    std::optional<size_t> neg_conflict;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(
+        &paired, o2_prof, /*assignments=*/{}, StageGuidance{}, &neg_choices, &neg_conflict);
+    EXPECT_EQ(neg_conflict, std::nullopt);
+
+    // Negative 7: spill-heavy functions (`!spill_slots.empty()`) skip the
+    // unpaired `REG_LIBCALL` conflict so Stage 4 never triggers backtrack
+    // explosions on spill stress.
+    RtlControlFlowGraph spilled = make_di_libcall_cfg(/*paired_retval=*/false);
+    spilled.sideband.reg_renumber = {{72, 8}, {74, 2}};
+    spilled.sideband.reg_n_refs = {{72, 10}, {74, 2}};
+    spilled.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    std::vector<ChoicePoint> spill_choices;
+    std::optional<size_t> spill_conflict;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(
+        &spilled, o2_prof, /*assignments=*/{}, StageGuidance{}, &spill_choices, &spill_conflict);
+    EXPECT_EQ(spill_conflict, std::nullopt);
   }
 }
 

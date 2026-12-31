@@ -2275,9 +2275,44 @@ std::vector<std::pair<size_t, size_t>> ComputeNaturalLoopBlockIntervals(
   }
   // Mirrors `stmt.c` / `jump.c` 2-entry rotated bottom-tested loops where the
   // preheader can enter either the top of the loop body (`h`) or the bottom
-  // conditional test (`u`), so neither `h` nor `u` dominates the other, yet
-  // `u` conditionally branches back to `h` / exits `[h, u]`, `u` is reachable
-  // from `h` within `[h, u]`, and no external edge enters `(h, u)`.
+  // conditional test (`u`, or its immediate `VTOP` comparison setup block
+  // `u - 1` when `u >= h + 3` and `u - 1` uniquely falls through to `u`), so
+  // neither `h` nor `u` dominates the other, yet `u` conditionally branches
+  // back to `h` / exits `[h, u]`, `u` is reachable from `h` within `[h, u]`,
+  // no external edge enters `(h, u - 1)`, no post-loop edge (`p > u`) enters
+  // `(h, u)`, and any preheader entry (`p < h`) into `u - 1` comes from a
+  // preheader block not also targeting `h` while `u - 1` also has an interior
+  // in-loop predecessor strictly in `(h, u - 1)`.
+  auto has_only_preheader_bottom_test_entries = [&](size_t lo, size_t hi) -> bool {
+    const bool allow_vtop_pred_entry = hi >= lo + 3 && g.reachable[hi - 1] != 0 &&
+                                       g.succs[hi - 1].size() == 1 && g.succs[hi - 1][0] == hi;
+    for (size_t b = lo + 1; b < hi; ++b) {
+      if (g.reachable[b] == 0) continue;
+      bool has_preheader_pred = false;
+      bool has_interior_in_loop_pred = false;
+      for (size_t p : g.preds[b]) {
+        if (g.reachable[p] == 0) continue;
+        if (p > hi) {
+          return false;
+        }
+        if (p < lo) {
+          if (!allow_vtop_pred_entry || b != hi - 1) {
+            return false;
+          }
+          if (std::find(g.succs[p].begin(), g.succs[p].end(), lo) != g.succs[p].end()) {
+            return false;
+          }
+          has_preheader_pred = true;
+        } else if (p > lo && p < b) {
+          has_interior_in_loop_pred = true;
+        }
+      }
+      if (has_preheader_pred && !has_interior_in_loop_pred) {
+        return false;
+      }
+    }
+    return true;
+  };
   for (size_t u = 0; u < g.n_blocks; ++u) {
     if (g.reachable[u] == 0 || g.succs[u].size() != 2) {
       continue;
@@ -2287,7 +2322,7 @@ std::vector<std::pair<size_t, size_t>> ComputeNaturalLoopBlockIntervals(
       const size_t exit_s = g.succs[u][1 - si];
       if (h >= u || g.reachable[h] == 0 || g.dom[u].Test(static_cast<int>(h)) ||
           g.dom[h].Test(static_cast<int>(u)) || (exit_s >= h && exit_s <= u) ||
-          !has_no_external_interior_entry(h, u)) {
+          !has_only_preheader_bottom_test_entries(h, u)) {
         continue;
       }
       std::vector<uint8_t> vis(u - h + 1, 0);

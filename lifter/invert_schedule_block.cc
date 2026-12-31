@@ -12914,9 +12914,12 @@ void ApplyStage3CondExprNoopChoices(RtlControlFlowGraph* out,
 // `(lc_idx, last_idx]`. Without `REG_EQUAL`, `flow.c:957-969` deletes the
 // self-move unconditionally.
 std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_model::Insn> block,
-                                                       int lc_idx, int last_idx, int target_dh) {
+                                                       int lc_idx, int last_idx, int target_dh,
+                                                       const RtlControlFlowGraph* cfg = nullptr,
+                                                       size_t block_idx = 0) {
   const RtlExpr* word1_src = nullptr;
   const RtlExpr* word0_src = nullptr;
+  int word1_idx = -1;
   int word0_idx = -1;
   for (int k = lc_idx + 1; k <= last_idx && k < static_cast<int>(block.size()); ++k) {
     const RtlExpr& pat = block[static_cast<size_t>(k)].pn.pattern;
@@ -12929,12 +12932,13 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
     }
     if (pat.SetDest().int_val == 1 && word1_src == nullptr) {
       word1_src = &pat.SetSrc();
+      word1_idx = k;
     } else if (pat.SetDest().int_val == 0 && word0_src == nullptr) {
       word0_src = &pat.SetSrc();
       word0_idx = k;
     }
   }
-  if (word1_src == nullptr || word0_src == nullptr || word0_idx < 0) {
+  if (word1_src == nullptr || word0_src == nullptr || word1_idx < 0 || word0_idx < 0) {
     return std::nullopt;
   }
   auto is_zero_fill = [](const RtlExpr& e) { return e.IsConstInt() && e.int_val == 0; };
@@ -12947,7 +12951,35 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
     return (e.IsReg() && !e.IsArgPointerReg() && e.mode == RtlMachineMode::kSi) ||
            (e.IsMem() && e.mode == RtlMachineMode::kSi && !e.flags.volatil);
   };
-  auto expr_overwrites_carrier = [](const RtlExpr& pat, const RtlExpr& carrier) {
+  // Mirrors `sched.c` / `reload1.c` stack-frame non-aliasing: when no insn in
+  // `cfg` computes a `$sp` pointer outside `MEM` addresses or `$sp` updates,
+  // a `$sp + off` stack slot only aliases overlapping `$sp + off'` stores.
+  bool sp_addr_taken = (cfg == nullptr);
+  if (cfg != nullptr) {
+    for (const RtlBasicBlock& blk : cfg->rpo_blocks) {
+      for (const std::string& raw : blk.instructions) {
+        auto parsed = ParsePatternAndNotes(raw);
+        if (!parsed.ok()) {
+          sp_addr_taken = true;
+          break;
+        }
+        const RtlExpr& p = parsed->pattern;
+        if (!p.IsSet() || p.children.size() != 2) continue;
+        if (p.SetDest().IsHardReg() && p.SetDest().RegNo() == kMipsSpRegno) continue;
+        if (p.SetSrc().ContainsReg(kMipsSpRegno) && !p.SetSrc().IsMem()) {
+          sp_addr_taken = true;
+          break;
+        }
+      }
+      if (sp_addr_taken) break;
+    }
+  }
+  auto expr_overwrites_carrier = [sp_addr_taken](const RtlExpr& pat, const RtlExpr& carrier) {
+    int cbase = -1;
+    int64_t coff = 0, csz = 0;
+    const bool carrier_is_unaliased_sp_slot =
+        !sp_addr_taken && carrier.IsMem() &&
+        ExtractStackBaseDispMem(carrier, &cbase, &coff, &csz) && cbase == kMipsSpRegno;
     auto writes_dst = [&](const RtlExpr& raw) {
       const RtlExpr& dst =
           (raw.op == RtlOp::kSubreg && !raw.children.empty()) ? raw.children[0] : raw;
@@ -12960,8 +12992,18 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
                              : 1;
         return cr >= dr && cr < dr + span;
       }
-      return dst.IsMem() ||
-             (dst.IsReg() && !dst.IsArgPointerReg() && carrier.ContainsReg(dst.RegNo()));
+      if (dst.IsMem()) {
+        if (carrier_is_unaliased_sp_slot) {
+          int dbase = -1;
+          int64_t doff = 0, dsz = 0;
+          if (!ExtractStackBaseDispMem(dst, &dbase, &doff, &dsz) || dbase != kMipsSpRegno) {
+            return false;
+          }
+          return !(doff + dsz <= coff || coff + csz <= doff);
+        }
+        return true;
+      }
+      return dst.IsReg() && !dst.IsArgPointerReg() && carrier.ContainsReg(dst.RegNo());
     };
     auto check_arm = [&](const RtlExpr& e) {
       if (e.IsSet() && e.children.size() == 2) return writes_dst(e.SetDest());
@@ -12978,6 +13020,7 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
   // to carry `(const_int 0)` or `(ashiftrt 31)`.
   RtlExpr resolved_word0 = *word0_src;
   int cur_idx = word0_idx;
+  bool blocked_in_block = false;
   for (int hop = 0; hop < 3 && !is_zero_fill(resolved_word0) && !is_sign_fill(resolved_word0) &&
                     is_trackable_word0_carrier(resolved_word0);
        ++hop) {
@@ -12988,6 +13031,7 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
       if (kp.op == RtlOp::kNote || kp.op == RtlOp::kUse) continue;
       if (ki.kind == sched_model::Insn::Kind::kCall || ki.kind == sched_model::Insn::Kind::kJump ||
           kp.op == RtlOp::kReturn || kp.op == RtlOp::kSequence) {
+        blocked_in_block = true;
         break;
       }
       if (kp.IsSet() && kp.children.size() == 2 && kp.SetDest() == resolved_word0) {
@@ -12996,9 +13040,163 @@ std::optional<RtlExpr> InferNoConflictDiRetvalRegEqual(absl::Span<const sched_mo
         found_def = true;
         break;
       }
-      if (expr_overwrites_carrier(kp, resolved_word0)) break;
+      if (expr_overwrites_carrier(kp, resolved_word0)) {
+        blocked_in_block = true;
+        break;
+      }
     }
     if (!found_def) break;
+  }
+  // Mirrors `loop.c` invariant hoisting (`move_movables`): when the sign-fill
+  // `(ashiftrt:SI word1_src 31)` or zero-fill `(const_int 0)` was hoisted into
+  // a dominating preheader block before `block_idx` and `resolved_word0` is
+  // loop-invariant across any enclosing back-edge, resolve it along the unique
+  // forward predecessor chain (`<= 4` block hops), also tracking `word1_src`
+  // through reload spill/copy chains when `word1_src` is a trackable carrier.
+  if (!blocked_in_block && cfg != nullptr && block_idx < cfg->rpo_blocks.size() &&
+      !is_zero_fill(resolved_word0) && !is_sign_fill(resolved_word0) &&
+      is_trackable_word0_carrier(resolved_word0)) {
+    RtlExpr resolved_word1 = *word1_src;
+    bool word1_valid = is_trackable_word0_carrier(resolved_word1);
+    if (word1_valid) {
+      int cur_w1_idx = word1_idx;
+      for (int hop = 0; hop < 3 && is_trackable_word0_carrier(resolved_word1); ++hop) {
+        bool found_def = false;
+        for (int k = cur_w1_idx - 1; k >= 0; --k) {
+          const sched_model::Insn& ki = block[static_cast<size_t>(k)];
+          const RtlExpr& kp = ki.pn.pattern;
+          if (kp.op == RtlOp::kNote || kp.op == RtlOp::kUse) continue;
+          if (ki.kind == sched_model::Insn::Kind::kCall ||
+              ki.kind == sched_model::Insn::Kind::kJump || kp.op == RtlOp::kReturn ||
+              kp.op == RtlOp::kSequence) {
+            word1_valid = false;
+            break;
+          }
+          if (kp.IsSet() && kp.children.size() == 2 && kp.SetDest() == resolved_word1) {
+            if (is_trackable_word0_carrier(kp.SetSrc())) {
+              resolved_word1 = kp.SetSrc();
+              cur_w1_idx = k;
+              found_def = true;
+            } else {
+              word1_valid = false;
+            }
+            break;
+          }
+          if (expr_overwrites_carrier(kp, resolved_word1)) {
+            word1_valid = false;
+            break;
+          }
+        }
+        if (!found_def || !word1_valid) break;
+      }
+    }
+    const size_t n_blocks = cfg->rpo_blocks.size();
+    auto block_overwrites = [&](size_t bi, const RtlExpr& carrier) {
+      for (const std::string& raw : cfg->rpo_blocks[bi].instructions) {
+        auto parsed = ParsePatternAndNotes(raw);
+        if (!parsed.ok()) return true;
+        const RtlExpr& pat = parsed->pattern;
+        if (pat.op == RtlOp::kNote || pat.op == RtlOp::kUse) continue;
+        if (pat.IsCallPattern()) {
+          if (carrier.IsReg() && carrier.RegNo() < kMipsFirstPseudoRegister &&
+              !((carrier.RegNo() >= 16 && carrier.RegNo() <= 23) || carrier.RegNo() == 30)) {
+            return true;
+          }
+          continue;
+        }
+        if (expr_overwrites_carrier(pat, carrier)) return true;
+      }
+      return false;
+    };
+    size_t cur_b = block_idx;
+    for (int bhop = 0; bhop < 4 && !is_zero_fill(resolved_word0) && !is_sign_fill(resolved_word0) &&
+                       is_trackable_word0_carrier(resolved_word0);
+         ++bhop) {
+      std::vector<size_t> fwd_preds;
+      size_t max_back_pred = 0;
+      bool has_back_pred = false;
+      for (size_t p = 0; p < n_blocks; ++p) {
+        const auto& succs = cfg->rpo_blocks[p].successors;
+        if (std::find(succs.begin(), succs.end(), cur_b) == succs.end()) continue;
+        if (p < cur_b) {
+          fwd_preds.push_back(p);
+        } else {
+          has_back_pred = true;
+          max_back_pred = std::max(max_back_pred, p);
+        }
+      }
+      if (fwd_preds.size() != 1) break;
+      if (has_back_pred) {
+        bool inv = true;
+        for (size_t bi = cur_b; bi <= max_back_pred && bi < n_blocks; ++bi) {
+          if (block_overwrites(bi, resolved_word0)) {
+            inv = false;
+            break;
+          }
+          if (word1_valid && block_overwrites(bi, resolved_word1)) {
+            word1_valid = false;
+          }
+        }
+        if (!inv) break;
+      }
+      cur_b = fwd_preds[0];
+      const auto& pinsns = cfg->rpo_blocks[cur_b].instructions;
+      bool blocked_pred = false;
+      for (size_t rev = pinsns.size(); rev > 0; --rev) {
+        auto parsed = ParsePatternAndNotes(pinsns[rev - 1]);
+        if (!parsed.ok()) {
+          blocked_pred = true;
+          break;
+        }
+        const RtlExpr& kp = parsed->pattern;
+        if (kp.op == RtlOp::kNote || kp.op == RtlOp::kUse) continue;
+        if (kp.IsCallPattern()) {
+          if (resolved_word0.IsReg() && resolved_word0.RegNo() < kMipsFirstPseudoRegister &&
+              !((resolved_word0.RegNo() >= 16 && resolved_word0.RegNo() <= 23) ||
+                resolved_word0.RegNo() == 30)) {
+            blocked_pred = true;
+            break;
+          }
+          if (word1_valid && resolved_word1.IsReg() &&
+              resolved_word1.RegNo() < kMipsFirstPseudoRegister &&
+              !((resolved_word1.RegNo() >= 16 && resolved_word1.RegNo() <= 23) ||
+                resolved_word1.RegNo() == 30)) {
+            word1_valid = false;
+          }
+          continue;
+        }
+        if (kp.IsSet() && kp.children.size() == 2 && kp.SetDest() == resolved_word0) {
+          const RtlExpr& src = kp.SetSrc();
+          if (is_zero_fill(src) ||
+              (is_sign_fill(src) && (src.children[0] == *word1_src ||
+                                     (word1_valid && src.children[0] == resolved_word1)))) {
+            resolved_word0 = src;
+            break;
+          }
+          if (is_trackable_word0_carrier(src)) {
+            resolved_word0 = src;
+            continue;
+          }
+          blocked_pred = true;
+          break;
+        }
+        if (word1_valid && kp.IsSet() && kp.children.size() == 2 &&
+            kp.SetDest() == resolved_word1) {
+          if (is_trackable_word0_carrier(kp.SetSrc())) {
+            resolved_word1 = kp.SetSrc();
+          } else {
+            word1_valid = false;
+          }
+        } else if (word1_valid && expr_overwrites_carrier(kp, resolved_word1)) {
+          word1_valid = false;
+        }
+        if (expr_overwrites_carrier(kp, resolved_word0)) {
+          blocked_pred = true;
+          break;
+        }
+      }
+      if (blocked_pred) break;
+    }
   }
   if (is_zero_fill(resolved_word0)) {
     if (word1_src->IsReg() && word1_src->mode == RtlMachineMode::kSi) {
@@ -13212,8 +13410,8 @@ void RestoreNestedUnpairedRegLibcallRetvals(RtlControlFlowGraph* out,
           .list_op = RtlOp::kInsnList,
           .datum = RtlExpr::MakeNil(),
       });
-      if (const std::optional<RtlExpr> reg_equal =
-              InferNoConflictDiRetvalRegEqual(region.sched_block, lc_orig, last_orig, target_dh);
+      if (const std::optional<RtlExpr> reg_equal = InferNoConflictDiRetvalRegEqual(
+              region.sched_block, lc_orig, last_orig, target_dh, out, b);
           reg_equal.has_value()) {
         rv.reg_notes.push_back(RtlRegNote{
             .kind = RtlMachineMode::kRegEqual,
