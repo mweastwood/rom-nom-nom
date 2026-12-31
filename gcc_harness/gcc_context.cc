@@ -140,13 +140,11 @@ int expand_exit_loop(void* whichloop);
 int expand_exit_something();
 void expand_end_loop();
 void expand_start_bindings(int exit_flag);
-void expand_end_bindings(void* vars, int mark_ends, int dont_jump_in);
 void c_expand_start_case(void* exp);
 int pushcase(void* value, void* (*converter)(void*, void*), void* label, void** duplicate);
 void expand_end_case(void* orig_index);
 void expand_label(void* body);
 void expand_goto(void* body);
-void unshare_all_rtl(rtx_def* insn);
 void* _obstack_newchunk(GccObstack* ob, int length);
 void init_insn_lengths();
 int rtx_equal_p(rtx_def* x, rtx_def* y);
@@ -666,7 +664,7 @@ void SetBlockSupercontext(void* block_node, void* superctx) {
   *reinterpret_cast<void**>(static_cast<char*>(block_node) + 56) = superctx;
 }
 
-// `struct tree_common::side_effects_flag` (`tree.h:143`, bit 8 of uint32@16).
+// `struct tree_common::side_effects_flag` (`tree.h:146`, bit 8 of uint32@16).
 void SetTreeSideEffects(void* node, bool val) {
   auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
   if (val) {
@@ -676,7 +674,7 @@ void SetTreeSideEffects(void* node, bool val) {
   }
 }
 
-// `struct tree_common::volatile_flag` (`tree.h:147`, bit 12 of uint32@16).
+// `struct tree_common::volatile_flag` (`tree.h:150`, bit 12 of uint32@16).
 void SetTreeThisVolatile(void* node, bool val) {
   auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
   if (val) {
@@ -686,7 +684,7 @@ void SetTreeThisVolatile(void* node, bool val) {
   }
 }
 
-// `struct tree_common::readonly_flag` (`tree.h:148`, bit 13 of uint32@16).
+// `struct tree_common::readonly_flag` (`tree.h:151`, bit 13 of uint32@16).
 void SetTreeReadonly(void* node, bool val) {
   auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
   if (val) {
@@ -696,7 +694,7 @@ void SetTreeReadonly(void* node, bool val) {
   }
 }
 
-// `struct tree_common::public_flag` (`tree.h:154`, bit 19 of uint32@16).
+// `struct tree_common::public_flag` (`tree.h:158`, bit 19 of uint32@16).
 void SetTreePublic(void* node, bool val) {
   auto* flags = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 16);
   if (val) {
@@ -706,7 +704,7 @@ void SetTreePublic(void* node, bool val) {
   }
 }
 
-// `C_TYPE_FIELDS_VOLATILE` (`tree.h:163`, `c-tree.h:77`, `lang_flag_2` bit 24 of uint32@16).
+// `C_TYPE_FIELDS_VOLATILE` (`tree.h:164`, `c-tree.h:77`, `lang_flag_2` bit 24 of uint32@16).
 bool CTypeFieldsVolatileOf(const void* type_node) {
   if (type_node == nullptr) {
     return false;
@@ -716,7 +714,7 @@ bool CTypeFieldsVolatileOf(const void* type_node) {
   return (flags & (1u << 24)) != 0;
 }
 
-// `struct tree_type::precision` (`tree.h:642`, byte offset 52).
+// `struct tree_type::precision` (`tree.h:643`, byte offset 52).
 int TypePrecisionOf(const void* type_node) {
   if (type_node == nullptr) {
     return 0;
@@ -725,7 +723,7 @@ int TypePrecisionOf(const void* type_node) {
       *reinterpret_cast<const uint8_t*>(static_cast<const char*>(type_node) + 52));
 }
 
-// `struct tree_type::mode` (`tree.h:643`, byte offset 53).
+// `struct tree_type::mode` (`tree.h:645, 647`, byte offset 53).
 int TypeModeOf(const void* type_node) {
   if (type_node == nullptr) {
     return kSiMode;
@@ -734,7 +732,7 @@ int TypeModeOf(const void* type_node) {
       *reinterpret_cast<const uint8_t*>(static_cast<const char*>(type_node) + 53));
 }
 
-// `struct tree_type::align` (`tree.h:659`, uint32@56).
+// `struct tree_type::align` (`tree.h:664`, uint32@56).
 int TypeAlignOf(const void* type_node) {
   if (type_node == nullptr) {
     return 32;
@@ -753,7 +751,7 @@ void SetTypePacked(void* type_node, bool val) {
   }
 }
 
-// `struct tree_type::name` (`tree.h:667`, byte offset 88).
+// `struct tree_type::name` (`tree.h:668`, byte offset 88).
 void SetTypeName(void* type_node, void* name_id) {
   *reinterpret_cast<void**>(static_cast<char*>(type_node) + 88) = name_id;
 }
@@ -799,12 +797,12 @@ bool DeclBuiltInOf(const void* decl) {
   return (flags & (1u << 12)) != 0;
 }
 
-// `struct tree_decl::context` (`tree.h:1013`, byte offset 64).
+// `struct tree_decl::context` (`tree.h:1017`, byte offset 64).
 void SetDeclContext(void* decl, void* ctx) {
   *reinterpret_cast<void**>(static_cast<char*>(decl) + 64) = ctx;
 }
 
-// `struct tree_decl::initial` (`tree.h:1016`, byte offset 88; shared by `DECL_ARG_TYPE`).
+// `struct tree_decl::initial` (`tree.h:1020`, byte offset 88; shared by `DECL_ARG_TYPE`).
 void* DeclInitialOf(const void* decl) {
   if (decl == nullptr) {
     return nullptr;
@@ -816,12 +814,12 @@ void SetDeclInitial(void* decl, void* init) {
   *reinterpret_cast<void**>(static_cast<char*>(decl) + 88) = init;
 }
 
-// `struct tree_decl::assembler_name` (`tree.h:1018`, byte offset 104).
+// `struct tree_decl::assembler_name` (`tree.h:1022`, byte offset 104).
 void SetDeclAssemblerName(void* decl, void* id_node) {
   *reinterpret_cast<void**>(static_cast<char*>(decl) + 104) = id_node;
 }
 
-// `struct tree_decl::rtl` (`tree.h:1022`, byte offset 128).
+// `struct tree_decl::rtl` (`tree.h:1025`, byte offset 128).
 Rtx DeclRtlOf(const void* decl) {
   if (decl == nullptr) {
     return nullptr;
@@ -1440,7 +1438,7 @@ void* GccContext::DeclareExternalVariable(std::string_view name, const CType& ty
 
 void GccContext::CaptureActivePrologueSideband(void* ret_type, void* res_decl, void* parm_head,
                                                bool is_variadic) {
-  // Mirror `function_hooks.cc:6614-6700` (`mips_expand_prologue`, `mips.c:4891-5020`).
+  // Mirror `function_hooks.cc:6633-6726` (`mips_expand_prologue`, `mips.c:4891-5020`).
   const bool returns_agg = (res_decl != nullptr && aggregate_value_p(res_decl) != 0) ||
                            (ret_type != nullptr && aggregate_value_p(ret_type) != 0);
   bool has_small_struct_arg = false;
@@ -1739,9 +1737,10 @@ void* GccContext::BuildCallExprTree(const CallExpression& call) {
   } else {
     fn_tree = BuildCExprTree(call.Callee());
   }
-  // Pass raw argument trees straight to `build_function_call` so `convert_arguments`
-  // (`c-typeck.c:1497-1757`) applies exact C89 prototype vs default-argument rules
-  // (preserving `SFmode` `float` on prototyped calls and passing `RECORD_TYPE` by value).
+  // Pass raw argument trees straight to `build_function_call` (`c-typeck.c:1501-1580`)
+  // so `convert_arguments` (`c-typeck.c:1603-1757`) applies exact C89 prototype vs
+  // default-argument rules (preserving `SFmode` `float` on prototyped calls and passing
+  // `RECORD_TYPE` by value).
   void* arg_list = nullptr;
   for (const auto& arg : call.Arguments()) {
     arg_list = tree_cons(nullptr, BuildCExprTree(*arg), arg_list);
@@ -1825,7 +1824,7 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
         return build_indirect_ref(op, "unary *");
       }
       if (op_str == "&") {
-        // Mirror `c-parse.y:437` / `c-typeck.c:2987-3103`: handles `&obj.field`,
+        // Mirror `c-parse.y:364-365, 408-409` / `c-typeck.c:2987-3103`: handles `&obj.field`,
         // `&arr[i]`, `&*p`, qualifiers, and `mark_addressable` -> `put_var_into_stack`.
         return build_unary_op(kAddrExprCode, op, 0);
       }
@@ -1942,7 +1941,7 @@ void* GccContext::BuildCExprTree(const CExpression& expr) {
     }
     case CExpressionKind::kMemberAccessExpression: {
       const auto& mem = static_cast<const MemberAccessExpression&>(expr);
-      // Mirror `c-parse.y:689-694`: `a->f` wraps `a` in `build_indirect_ref`,
+      // Mirror `c-parse.y:685-694`: `a->f` wraps `a` in `build_indirect_ref`,
       // then both `a.f` and `a->f` lower via `build_component_ref`.
       void* obj = BuildCExprTree(mem.Object());
       if (mem.IsArrow()) {
