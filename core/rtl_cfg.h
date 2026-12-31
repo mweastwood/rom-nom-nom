@@ -489,6 +489,11 @@ struct RtlControlFlowGraph {
   // Compares `this` against `expected` for RPO block count, successor edges, and instruction count.
   RtlCfgPassComparison CompareAgainst(const RtlControlFlowGraph& expected) const;
 
+  // Strictly opt-in `.00.rtl` (Stage 13) comparator enforcing order-preserving
+  // (strictly increasing) user pseudo-register alpha-equivalence (`regno >= 72`).
+  // Never weakens or replaces `CompareAgainst` for Stages 0..12.
+  RtlCfgPassComparison CompareAgainstAlphaEquivalent(const RtlControlFlowGraph& expected) const;
+
   // Formats a human-readable multi-line summary of all RPO basic blocks, successor edges, and
   // instruction patterns (`"B0 (-> [1]): pat1 ; pat2\n..."`).
   std::string FormatSummary() const;
@@ -499,6 +504,25 @@ using RtlCanonicalCfg = RtlControlFlowGraph;
 
 // Collapses whitespace in a raw RTL pattern string while preserving all tokens verbatim.
 std::string CanonicalizeRtlPattern(std::string_view pattern);
+
+// Returns a copy of `cfg` in which the sorted set of referenced user pseudo-registers
+// (`regno >= kMipsFirstUserPseudoRegister`, excluding `argp`) `{p_0 < p_1 < ... < p_{m-1}}` is
+// mapped strictly monotonically onto `{72, 73, ..., 72 + m - 1}` across instruction patterns,
+// `REG_NOTES`, and `call_fusage`. Hard registers (`0..67`), `argp`, and virtual registers
+// (`68..71`) are never renamed. `sideband.pointer_regnos` preserves virtual registers (`68..71`)
+// verbatim, maps referenced user pseudos via the same bijection, and drops unreferenced dead
+// user-pseudo entries (`>= 72`).
+RtlControlFlowGraph CanonicalizeUserPseudosOrderPreserving(
+    const RtlControlFlowGraph& cfg, absl::flat_hash_map<int, int>* out_reg_map = nullptr);
+
+// Strictly opt-in `.00.rtl` order-preserving pseudo-register alpha-equivalence comparator:
+// enforces exact identity on CFG topology (`rpo_blocks`, `successors`, `addr_vec_targets`,
+// `has_label`, `has_trailing_barrier`), loop notes, `call_fusage`, opcodes, modes, flags,
+// constants, canonical labels, hard registers (`0..67`), `argp`, virtual registers (`68..71`),
+// and a strictly increasing bijection over referenced user pseudos (`>= 72`) and their induced
+// `sideband.pointer_regnos` membership.
+RtlCfgPassComparison CompareRtlCfgsOrderPreservingAlphaEquiv(const RtlControlFlowGraph& actual,
+                                                             const RtlControlFlowGraph& expected);
 
 // Recomputes Reverse Post-Order (RPO) from entry block 0, prunes unreachable blocks, and updates
 // `id`, `successors`, and `predecessors` across `cfg->rpo_blocks`.

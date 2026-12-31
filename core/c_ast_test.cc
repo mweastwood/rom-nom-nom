@@ -1,5 +1,6 @@
 #include "core/c_ast.h"
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -655,9 +656,11 @@ TEST(CAstTest, CTypePreservesAggregateInitAndFormatsQualifiers) {
   EXPECT_EQ(multi_ptr.ToString(), "const u32* const* volatile");
   EXPECT_EQ(multi_ptr.FormatDeclarator("pp"), "const u32* const* volatile pp");
 
-  // Legacy `"volatile "` prefix in `name` combined with `is_volatile` should not duplicate.
+  // Legacy `"volatile "` and `"const volatile "` prefixes should not duplicate qualifiers.
   CType legacy_vol = CType::Named("volatile u32").MakeVolatile().MakePointer();
   EXPECT_EQ(legacy_vol.ToString(), "volatile u32*");
+  CType legacy_cv = CType::Named("const volatile u32").MakeConst().MakeVolatile().MakePointer();
+  EXPECT_EQ(legacy_cv.ToString(), "const volatile u32*");
 }
 
 TEST(CAstTest, CTypeFormatsRecordsUnionsBitfieldsAndSelfReferentialStructs) {
@@ -692,10 +695,13 @@ TEST(CAstTest, CTypeFormatsRecordsUnionsBitfieldsAndSelfReferentialStructs) {
               CRecordField{.name = "opcode", .type = CType::U32(), .bitfield_width = 6},
               CRecordField{.name = "", .type = CType::U32(), .bitfield_width = 0},
               CRecordField{.name = "half", .type = CType::U16(), .array_dimensions = {2}},
+              CRecordField{.name = "cb",
+                           .type = CType::FunctionPointer(CType::S32(), {CType::S32()}),
+                           .array_dimensions = {4}},
           },
   });
   EXPECT_EQ(CType::Record(bitfield_rec).ToString(),
-            "struct { u32 opcode : 6; u32 : 0; u16 half[2]; }");
+            "struct { u32 opcode : 6; u32 : 0; u16 half[2]; s32 (*cb[4])(s32); }");
 
   // Self-referential struct via tag name (no shared_ptr cycle) plus function-pointer field.
   auto cb_node = std::make_shared<CRecordType>(CRecordType{
@@ -729,6 +735,13 @@ TEST(CAstTest, CTypeFunctionPointersAndArrayDeclarators) {
   EXPECT_EQ(variadic_fn.ToString(), "s32 (s32, ...)");
   EXPECT_EQ(variadic_fn.FormatDeclarator("FormatSink"), "s32 FormatSink(s32, ...)");
 
+  // Nested function pointer returning a function pointer.
+  CType fn_returning_fp = CType::FunctionPointer(bin_op, {CType::S32()});
+  EXPECT_EQ(fn_returning_fp.ToString(), "s32 (*(*)(s32))(s32, s32)");
+  EXPECT_EQ(fn_returning_fp.FormatDeclarator("factory"), "s32 (*(*factory)(s32))(s32, s32)");
+  CType direct_returning_fp = CType::Function(bin_op, {CType::S32()});
+  EXPECT_EQ(direct_returning_fp.FormatDeclarator("ResolveOp"), "s32 (*ResolveOp(s32))(s32, s32)");
+
   CType const_fn_ptr = bin_op.MakeConst();
   EXPECT_EQ(const_fn_ptr.FormatDeclarator("cb"), "s32 (* const cb)(s32, s32)");
 
@@ -736,6 +749,11 @@ TEST(CAstTest, CTypeFunctionPointersAndArrayDeclarators) {
   fn_table.array_dimensions = {4};
   EXPECT_EQ(fn_table.ToString(), "s32 (*[4])(s32, s32)");
   EXPECT_EQ(fn_table.FormatDeclarator("table"), "s32 (*table[4])(s32, s32)");
+
+  // VariableDeclarationStatement with legacy array_size_ on a function pointer formats validly.
+  auto fn_arr_decl = CStatement::VariableDeclaration(
+      CType::FunctionPointer(CType::S32(), {CType::S32()}), "cb", nullptr, /*array_size=*/4);
+  EXPECT_EQ(fn_arr_decl->ToString(0), "s32 (*cb[4])(s32);\n");
 
   CType ptr_array = CType::S32().MakePointer();
   ptr_array.array_dimensions = {4};
@@ -757,6 +775,10 @@ TEST(CAstTest, IntegerLiteralLongLongFormattingAndCloning) {
   auto neg_ll = CExpression::Integer(-10000000000LL, /*is_hex=*/false, /*is_unsigned=*/false,
                                      /*is_long_long=*/true);
   EXPECT_EQ(neg_ll->ToString(), "-10000000000LL");
+
+  auto min_ll = CExpression::Integer(std::numeric_limits<int64_t>::min(), /*is_hex=*/false,
+                                     /*is_unsigned=*/false, /*is_long_long=*/true);
+  EXPECT_EQ(min_ll->ToString(), "(-9223372036854775807LL - 1)");
 
   auto hex_ll = CExpression::Integer(0x100000005LL, /*is_hex=*/true, /*is_unsigned=*/false,
                                      /*is_long_long=*/true);

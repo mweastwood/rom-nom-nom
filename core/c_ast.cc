@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -57,10 +58,11 @@ std::string FormatRecordBase(const CRecordType& record) {
   std::vector<std::string> field_strs;
   field_strs.reserve(record.fields.size());
   for (const CRecordField& field : record.fields) {
-    std::string decl = field.type.FormatDeclarator(field.name);
-    if (field.type.array_dimensions.empty() && !field.array_dimensions.empty()) {
-      absl::StrAppend(&decl, FormatArraySuffix(field.array_dimensions));
+    CType effective_type = field.type;
+    if (effective_type.array_dimensions.empty() && !field.array_dimensions.empty()) {
+      effective_type.array_dimensions = field.array_dimensions;
     }
+    std::string decl = effective_type.FormatDeclarator(field.name);
     if (field.bitfield_width.has_value()) {
       absl::StrAppend(&decl, " : ", *field.bitfield_width);
     }
@@ -95,8 +97,9 @@ std::string FormatFunctionParams(const CFunctionType& fn_type) {
 std::string CType::FormatDeclarator(std::string_view declarator_name) const {
   const std::string array_suffix = FormatArraySuffix(array_dimensions);
   if (function_type != nullptr) {
-    const std::string ret_str = function_type->return_type.ToString();
     const std::string params_str = FormatFunctionParams(*function_type);
+    const bool returns_fn_ptr = function_type->return_type.function_type != nullptr &&
+                                function_type->return_type.pointer_depth > 0;
     if (pointer_depth > 0) {
       const std::string ptr_str = FormatPointerSuffix(pointer_depth, pointer_qualifiers);
       std::string inner = ptr_str;
@@ -107,20 +110,44 @@ std::string CType::FormatDeclarator(std::string_view declarator_name) const {
         absl::StrAppend(&inner, declarator_name);
       }
       absl::StrAppend(&inner, array_suffix);
-      return absl::StrFormat("%s (%s)(%s)", ret_str, inner, params_str);
+      if (returns_fn_ptr) {
+        return function_type->return_type.FormatDeclarator(
+            absl::StrFormat("(%s)(%s)", inner, params_str));
+      }
+      return absl::StrFormat("%s (%s)(%s)", function_type->return_type.ToString(), inner,
+                             params_str);
+    }
+    if (returns_fn_ptr) {
+      return function_type->return_type.FormatDeclarator(
+          absl::StrFormat("%s(%s)", declarator_name, params_str));
     }
     if (!declarator_name.empty()) {
-      return absl::StrFormat("%s %s(%s)", ret_str, declarator_name, params_str);
+      return absl::StrFormat("%s %s(%s)", function_type->return_type.ToString(), declarator_name,
+                             params_str);
     }
-    return absl::StrFormat("%s (%s)", ret_str, params_str);
+    return absl::StrFormat("%s (%s)", function_type->return_type.ToString(), params_str);
   }
 
   std::string base = (record_type != nullptr) ? FormatRecordBase(*record_type) : name;
+  bool has_leading_const = false;
+  bool has_leading_volatile = false;
+  std::string_view rem = base;
+  while (true) {
+    if (absl::StartsWith(rem, "const ")) {
+      has_leading_const = true;
+      rem.remove_prefix(6);
+    } else if (absl::StartsWith(rem, "volatile ")) {
+      has_leading_volatile = true;
+      rem.remove_prefix(9);
+    } else {
+      break;
+    }
+  }
   std::string result;
-  if (is_const && !absl::StartsWith(base, "const ")) {
+  if (is_const && !has_leading_const) {
     result += "const ";
   }
-  if (is_volatile && !absl::StartsWith(base, "volatile ")) {
+  if (is_volatile && !has_leading_volatile) {
     result += "volatile ";
   }
   result += base;
@@ -334,6 +361,9 @@ std::string IntegerLiteralExpression::ToString() const {
     }
     if (is_unsigned_) {
       return absl::StrFormat("%u%s", static_cast<uint64_t>(value_), suffix);
+    }
+    if (value_ == std::numeric_limits<int64_t>::min()) {
+      return "(-9223372036854775807LL - 1)";
     }
     return absl::StrFormat("%d%s", value_, suffix);
   }
@@ -643,10 +673,11 @@ std::string VariableDeclarationStatement::ToString(int indent_level) const {
   if (register_annotation_.has_value() && !has_array_dims) {
     result += "register ";
   }
-  result += type_.FormatDeclarator(name_);
-  if (type_.array_dimensions.empty() && array_size_.has_value()) {
-    absl::StrAppend(&result, "[", *array_size_, "]");
+  CType effective_type = type_;
+  if (effective_type.array_dimensions.empty() && array_size_.has_value()) {
+    effective_type.array_dimensions.push_back(*array_size_);
   }
+  result += effective_type.FormatDeclarator(name_);
   if (register_annotation_.has_value() && !register_annotation_->empty() && !has_array_dims) {
     absl::StrAppend(&result, " asm(\"", *register_annotation_, "\")");
   }

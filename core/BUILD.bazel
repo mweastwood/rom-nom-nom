@@ -145,6 +145,7 @@ cc_library(
     deps = [
         ":mips",
         ":rtl_expr",
+        "@abseil-cpp//absl/container:btree",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status:statusor",
@@ -162,6 +163,9 @@ cc_test(
         ":mips",
         ":rtl_cfg",
         ":rtl_expr",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings:str_format",
         "@googletest//:gtest_main",
     ],
 )
