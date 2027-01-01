@@ -4357,5 +4357,86 @@ TEST_F(InvertTryCombineTest, BranchZeroSccWithZeroInitMaterializesPhantomSpillPo
   }
 }
 
+TEST_F(InvertTryCombineTest, BranchZeroSccWithHeadUseSpillAnchorPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto build_cfg = [](bool extra_r120_use_in_b2) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.max_regno = 121;
+    cfg.sideband.frame_size_bytes = 0;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.reg_n_refs = {{72, 2}, {73, 4}, {120, 2}};
+    cfg.sideband.reg_n_sets = {{72, 1}, {73, 2}, {120, 1}};
+    cfg.sideband.reg_live_length = {{72, 4}, {73, 6}, {120, -1}};
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 29, 31}}, {1, {29, 31, 72}}, {2, {29, 31, 73}}, {3, {29, 31, 73}}};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {3, 2};
+    b1.AddPatternOnly("(use (reg:SI 120)) (expr_list:REG_DEAD (reg:SI 120) (nil))");
+    b1.AddPatternOnly("(set (reg:SI 73) (const_int 0))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (le:SI (reg:SI 72) (const_int 0)) (label_ref L1) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.predecessors = {1};
+    b2.successors = {3};
+    if (extra_r120_use_in_b2) {
+      b2.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 73) (reg:SI 120)))");
+    } else {
+      b2.AddPatternOnly("(set (reg:SI 73) (plus:SI (reg:SI 73) (const_int 5)))");
+    }
+    b2.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b3;
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73)) (expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b3.AddPatternOnly("(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    b3.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3)};
+    return cfg;
+  };
+
+  // Positive: `B1[0]` `(use (reg:SI 120))` with single CFG occurrence is
+  // dropped and reused as `t1` in `B1`, round-tripping through live GCC `combine`.
+  {
+    const RtlControlFlowGraph cfg = build_cfg(/*extra_r120_use_in_b2=*/false);
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    ASSERT_EQ(out.cfg.rpo_blocks[1].instructions.size(), 3u) << out.cfg.FormatSummary();
+    EXPECT_EQ(out.cfg.rpo_blocks[1].instructions[0], "(set (reg:SI 73) (const_int 0))");
+    EXPECT_NE(out.cfg.rpo_blocks[1].instructions[1].find("(set (reg:SI 120) (lt:SI (reg:SI 73)"),
+              std::string::npos)
+        << out.cfg.FormatSummary();
+    ExpectStageAndGranularRightInverse(cfg, o2_prof, "branch_zero_scc_head_use_anchor",
+                                       /*expect_expand=*/false);
+  }
+
+  // Negative: extra occurrence of `r120` in `B2` disqualifies `B1[0]` as a
+  // `combine.c:10839` spill anchor -> `B1[0]` is preserved verbatim.
+  {
+    const RtlControlFlowGraph cfg = build_cfg(/*extra_r120_use_in_b2=*/true);
+    const StageStepOutput out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    ASSERT_EQ(out.cfg.rpo_blocks[1].instructions.size(), 3u) << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[1].instructions[0].find("(use (reg:SI 120))"), std::string::npos);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

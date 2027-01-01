@@ -9651,6 +9651,22 @@ std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
   }
   const DepGraph g = Analyze(block, facts, mm, Phase::kSched1);
 
+  // Mirrors `combine.c:10836-10846`: a `b > 0` dead-pseudo `(use (reg:M p))
+  // (REG_DEAD (reg:M p))` anchor originates at block index 0 before `sched1`.
+  auto is_combine_head_use_anchor = [block_idx](const Insn& insn) -> bool {
+    if (block_idx == 0 || insn.kind != Insn::Kind::kInsn || insn.pn.pattern.op != RtlOp::kUse ||
+        insn.pn.pattern.children.size() != 1 || !insn.pn.pattern.children[0].IsPseudoReg()) {
+      return false;
+    }
+    const int p = insn.pn.pattern.children[0].RegNo();
+    return p >= kMipsFirstUserPseudoRegister &&
+           std::any_of(insn.pn.reg_notes.begin(), insn.pn.reg_notes.end(),
+                       [p](const RtlRegNote& n) {
+                         return n.kind == RtlMachineMode::kRegDead && n.datum.IsPseudoReg() &&
+                                n.datum.RegNo() == p;
+                       });
+  };
+
   // Pin `sched.c:3293-3325` tail (`CALL_INSN`/`JUMP_INSN`/`USE` + `SCHED_GROUP_P`).
   int tail_start = n;
   {
@@ -9659,7 +9675,8 @@ std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
       const Insn& insn = block[static_cast<size_t>(idx)];
       const bool is_tail_insn =
           insn.kind == Insn::Kind::kCall || insn.kind == Insn::Kind::kJump ||
-          (insn.kind == Insn::Kind::kInsn && insn.pn.pattern.op == RtlOp::kUse);
+          (insn.kind == Insn::Kind::kInsn && insn.pn.pattern.op == RtlOp::kUse &&
+           !is_combine_head_use_anchor(insn));
       if (!is_tail_insn) {
         break;
       }
@@ -9703,7 +9720,10 @@ std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
   for (int i = 0; i < n; ++i) {
     is_sink[static_cast<size_t>(i)] =
         (i >= tail_start) || is_side_effect_sink(block[static_cast<size_t>(i)]);
-    if (is_sink[static_cast<size_t>(i)]) {
+    if (is_combine_head_use_anchor(block[static_cast<size_t>(i)]) &&
+        g.log_links[static_cast<size_t>(i)].empty()) {
+      anchor_sink[static_cast<size_t>(i)] = -1;
+    } else if (is_sink[static_cast<size_t>(i)]) {
       anchor_sink[static_cast<size_t>(i)] = i;
     }
     ready_cost[static_cast<size_t>(i)] =

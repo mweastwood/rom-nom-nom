@@ -10425,6 +10425,56 @@ void PopulateGlobalAllocReplayReport(
   }
 }
 
+void PopulateAuthenticGlobalMismatchReport(
+    const RtlControlFlowGraph& clean_pre_reconcile_cfg, const RtlControlFlowGraph& liveness_cfg,
+    const RtlControlFlowGraph& base_greg_cfg, const MipsTargetConfig& mips_cfg,
+    const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
+    const absl::btree_map<int, RegModeInfo>& pseudo_modes,
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
+    const HardRegSet& scratch_hard_regs, const ParsedGlobalAllocCfg* parsed_cfg,
+    RtlControlFlowGraph* dst_out, GlobalAllocReplayReport* report_out) {
+  if (report_out == nullptr ||
+      (clean_pre_reconcile_cfg.sideband.reg_n_refs == dst_out->sideband.reg_n_refs &&
+       clean_pre_reconcile_cfg.sideband.reg_live_length == dst_out->sideband.reg_live_length &&
+       clean_pre_reconcile_cfg.sideband.reg_n_calls_crossed ==
+           dst_out->sideband.reg_n_calls_crossed)) {
+    return;
+  }
+  auto saved_refs = std::move(dst_out->sideband.reg_n_refs);
+  auto saved_len = std::move(dst_out->sideband.reg_live_length);
+  auto saved_cc = std::move(dst_out->sideband.reg_n_calls_crossed);
+  dst_out->sideband.reg_n_refs = clean_pre_reconcile_cfg.sideband.reg_n_refs;
+  dst_out->sideband.reg_live_length = clean_pre_reconcile_cfg.sideband.reg_live_length;
+  dst_out->sideband.reg_n_calls_crossed = clean_pre_reconcile_cfg.sideband.reg_n_calls_crossed;
+  const GlobalAllocModel auth_m =
+      BuildGlobalAllocModel(*dst_out, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries,
+                            pseudo_modes, float_pseudo_reg_classes, scratch_hard_regs, parsed_cfg);
+  dst_out->sideband.reg_n_refs = std::move(saved_refs);
+  dst_out->sideband.reg_live_length = std::move(saved_len);
+  dst_out->sideband.reg_n_calls_crossed = std::move(saved_cc);
+  const SimResult auth_sim =
+      auth_m.max_allocno > 0 ? SimulateGlobalAlloc(auth_m, SortAllocnoOrder(auth_m)) : SimResult{};
+  if (auth_sim.primary_mismatches == 0) {
+    return;
+  }
+  GlobalAllocReplayReport auth_report;
+  PopulateGlobalAllocReplayReport(auth_m, auth_sim, pseudo_summaries, &auth_report);
+  report_out->authentic_global_mismatched_blocks = std::move(auth_report.mismatched_blocks);
+  report_out->authentic_global_mismatch_sites = std::move(auth_report.mismatch_sites);
+  for (const GlobalAllocMismatchSite& site : report_out->authentic_global_mismatch_sites) {
+    report_out->authentic_global_mismatched_pseudos.insert(site.regno);
+  }
+  for (int a = 0; a < auth_m.max_allocno; ++a) {
+    const int p = auth_m.allocno_reg[a];
+    const auto cur_it = dst_out->sideband.reg_n_refs.find(p);
+    const auto clean_it = clean_pre_reconcile_cfg.sideband.reg_n_refs.find(p);
+    const int cur_refs = (cur_it != dst_out->sideband.reg_n_refs.end()) ? cur_it->second : 0;
+    const int clean_refs =
+        (clean_it != clean_pre_reconcile_cfg.sideband.reg_n_refs.end()) ? clean_it->second : 0;
+    if (cur_refs > clean_refs) report_out->inflated_global_pseudos.insert(p);
+  }
+}
+
 void PopulateUnavoidableGlobalAllocReplayReport(
     const GlobalAllocModel& init_m, const std::pair<int, int>& init_unav,
     const absl::btree_set<int>& blamed_pseudos,
@@ -10733,6 +10783,12 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
         }
       }
     }
+    absl::btree_set<int> base_spilled_pseudos;
+    for (const RtlSpillSlotInfo& slot : base_greg_cfg.sideband.spill_slots) {
+      if (slot.recovered_pseudo_regno >= kFirstPseudoRegister) {
+        base_spilled_pseudos.insert(slot.recovered_pseudo_regno);
+      }
+    }
     for (int p : use_insn_pseudos) {
       if (non_use_insn_pseudos.contains(p) || base_greg_cfg.sideband.reg_renumber.contains(p)) {
         continue;
@@ -10741,9 +10797,21 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
           s_it != dst_out->sideband.reg_n_sets.end() && s_it->second != 0) {
         continue;
       }
-      dst_out->sideband.reg_n_refs.erase(p);
-      dst_out->sideband.reg_live_length.erase(p);
-      dst_out->sideband.reg_n_calls_crossed.erase(p);
+      if (base_spilled_pseudos.contains(p)) {
+        // Mirrors `combine.c:2306, 10839` + `reload1.c:654, 2331`: a spilled
+        // `USE`-only anchor from `try_combine` retains `reg_n_refs = 2,
+        // reg_n_sets = 1` so `reload` allocates its stack slot, while staying
+        // unallocated (`reg_live_length = -1`) and excluded from cross-block
+        // `basic_block_live_at_start`.
+        dst_out->sideband.reg_n_refs[p] = 2;
+        dst_out->sideband.reg_n_sets[p] = 1;
+        dst_out->sideband.reg_live_length[p] = -1;
+        dst_out->sideband.reg_n_calls_crossed.erase(p);
+      } else {
+        dst_out->sideband.reg_n_refs.erase(p);
+        dst_out->sideband.reg_live_length.erase(p);
+        dst_out->sideband.reg_n_calls_crossed.erase(p);
+      }
       std::vector<int> empty_bbs;
       for (auto& [bb_id, live_set] : dst_out->sideband.basic_block_live_at_start) {
         live_set.erase(p);
@@ -11103,32 +11171,11 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
     }
     ComputeGlobalAllocRunDiagnostics(clean_pre_reconcile_cfg, *dst_out, fin_m, fin_order, diag_out);
     PopulateGlobalAllocReplayReport(fin_m, fin_sim, pseudo_summaries, report_out);
-    if (report_out != nullptr && fin_m.max_allocno > 0 && fin_sim.primary_mismatches == 0 &&
-        (clean_pre_reconcile_cfg.sideband.reg_n_refs != dst_out->sideband.reg_n_refs ||
-         clean_pre_reconcile_cfg.sideband.reg_live_length != dst_out->sideband.reg_live_length ||
-         clean_pre_reconcile_cfg.sideband.reg_n_calls_crossed !=
-             dst_out->sideband.reg_n_calls_crossed)) {
-      auto saved_refs = std::move(dst_out->sideband.reg_n_refs);
-      auto saved_len = std::move(dst_out->sideband.reg_live_length);
-      auto saved_cc = std::move(dst_out->sideband.reg_n_calls_crossed);
-      dst_out->sideband.reg_n_refs = clean_pre_reconcile_cfg.sideband.reg_n_refs;
-      dst_out->sideband.reg_live_length = clean_pre_reconcile_cfg.sideband.reg_live_length;
-      dst_out->sideband.reg_n_calls_crossed = clean_pre_reconcile_cfg.sideband.reg_n_calls_crossed;
-      const GlobalAllocModel auth_m = BuildGlobalAllocModel(
-          *dst_out, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries, pseudo_modes,
-          float_pseudo_reg_classes, scratch_hard_regs, &parsed_cfg);
-      dst_out->sideband.reg_n_refs = std::move(saved_refs);
-      dst_out->sideband.reg_live_length = std::move(saved_len);
-      dst_out->sideband.reg_n_calls_crossed = std::move(saved_cc);
-      const SimResult auth_sim = auth_m.max_allocno > 0
-                                     ? SimulateGlobalAlloc(auth_m, SortAllocnoOrder(auth_m))
-                                     : SimResult{};
-      for (int a = 0; a < auth_m.max_allocno; ++a) {
-        if (auth_m.target_hr[a] >= 0 && a < static_cast<int>(auth_sim.allocno_hr.size()) &&
-            auth_sim.allocno_hr[a] != auth_m.target_hr[a]) {
-          report_out->authentic_global_mismatched_pseudos.insert(auth_m.allocno_reg[a]);
-        }
-      }
+    if (report_out != nullptr && fin_m.max_allocno > 0 && fin_sim.primary_mismatches == 0) {
+      PopulateAuthenticGlobalMismatchReport(clean_pre_reconcile_cfg, liveness_cfg, base_greg_cfg,
+                                            mips_cfg, pseudo_summaries, pseudo_modes,
+                                            float_pseudo_reg_classes, scratch_hard_regs,
+                                            &parsed_cfg, dst_out, report_out);
     }
   }
 }

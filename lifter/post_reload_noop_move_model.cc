@@ -1348,6 +1348,9 @@ bool VerifySingleBlockDiPairSubwordArgSelfMove(const ParsedCfgContext& ctx, size
         break;
       }
     }
+    if (dst_end <= *death_i0) {
+      continue;
+    }
     bool w_early_conflicts_with_dst = false;
     for (size_t j = *death_i0 + 1; j < dst_end; ++j) {
       if (ctx.sums[0][j].is_call || ctx.sums[0][j].written_regs.TestBit(w_early)) {

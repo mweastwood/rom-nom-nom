@@ -5252,6 +5252,57 @@ TEST(SchedModelTest, MachineModelIsRecognizedDivAndDivmodOptimizeAndTarget64Gati
   EXPECT_FALSE(mm_o0_mips3.IsRecognized(udivmoddi4));  // optimize == 0
 }
 
+TEST(SchedModelTest,
+     BuildCanonicalPreSched1PreferenceOrderCombineHeadUseAnchorPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kSched;
+  cfg.sideband.max_regno = 121;
+  cfg.rpo_blocks.resize(1);
+  RtlBasicBlock& blk = cfg.rpo_blocks[0];
+  blk.id = 0;
+  blk.AddPatternOnly("(set (mem:SI (reg:SI 4 a0)) (const_int 1))");
+  blk.AddPatternOnly("(use (reg:SI 120)) (expr_list:REG_DEAD (reg:SI 120) (nil))");
+  blk.AddPatternOnly("(set (reg:SI 81) (const_int 0))");
+  blk.AddPatternOnly(
+      "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L0) (pc)))");
+  blk.SyncRtlInsnsFromInstructions();
+
+  const RegFacts facts = RegFacts::FromCfg(cfg, o2_prof, Phase::kSched1);
+  const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 1, Phase::kSched1);
+  ASSERT_TRUE(reg.valid);
+  ASSERT_EQ(reg.sched_block.size(), 4u);
+
+  // Positive: on `block_idx > 0`, dead-pseudo `(use (reg:SI 120))` is hoisted
+  // to index 0 ahead of the load while keeping the jump at the tail.
+  const std::vector<int> pos =
+      BuildCanonicalPreSched1PreferenceOrder(reg.sched_block, /*block_idx=*/1, facts, mm);
+  ASSERT_EQ(pos.size(), 4u);
+  EXPECT_EQ(pos[0], 1);
+  EXPECT_EQ(pos[3], 3);
+
+  // Negative 1: on `block_idx == 0`, `(use (reg:SI 120))` is not hoisted to 0.
+  const std::vector<int> neg_b0 =
+      BuildCanonicalPreSched1PreferenceOrder(reg.sched_block, /*block_idx=*/0, facts, mm);
+  ASSERT_EQ(neg_b0.size(), 4u);
+  EXPECT_EQ(neg_b0[0], 0);
+
+  // Negative 2: hard-reg epilogue `(use (reg/i:SI 2 v0))` stays pinned at tail.
+  RtlBasicBlock ep_blk;
+  ep_blk.id = 1;
+  ep_blk.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 1))");
+  ep_blk.AddPatternOnly("(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+  ep_blk.SyncRtlInsnsFromInstructions();
+  const ParsedSchedRegion ep_reg = ParseBlockForSchedModel(ep_blk, 1, Phase::kSched1);
+  ASSERT_TRUE(ep_reg.valid);
+  const std::vector<int> neg_hr =
+      BuildCanonicalPreSched1PreferenceOrder(ep_reg.sched_block, /*block_idx=*/1, facts, mm);
+  ASSERT_EQ(neg_hr.size(), 2u);
+  EXPECT_EQ(neg_hr[0], 0);
+  EXPECT_EQ(neg_hr[1], 1);
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

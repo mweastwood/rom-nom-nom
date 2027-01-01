@@ -7639,6 +7639,7 @@ bool PromoteGprAllocatedSfModeRegs(RtlControlFlowGraph* cfg, const CompilationPr
   const size_t nblocks = cfg->rpo_blocks.size();
   struct SfStep {
     size_t insn_idx = 0;
+    int seq_slot = -1;
     RtlExpr* pat = nullptr;
     MipsHardRegSet defs;
     MipsHardRegSet uses;
@@ -7647,18 +7648,18 @@ bool PromoteGprAllocatedSfModeRegs(RtlControlFlowGraph* cfg, const CompilationPr
   for (size_t b = 0; b < nblocks; ++b) {
     for (size_t i = 0; i < parsed_cfg.parsed[b].size(); ++i) {
       RtlExpr& top = parsed_cfg.parsed[b][i].pattern;
-      auto push_step = [&](RtlExpr* p) {
-        SfStep st{.insn_idx = i, .pat = p};
+      auto push_step = [&](RtlExpr* p, int seq_slot) {
+        SfStep st{.insn_idx = i, .seq_slot = seq_slot, .pat = p};
         CollectHardRegDefsAndUses(*p, gp64, fp64, &st.defs, &st.uses);
         all_steps[b].push_back(st);
       };
       if (IsValidTwoSlotSequence(top)) {
         if (!top.children[1].flags.in_struct) {
-          push_step(&top.children[1].children[0]);
+          push_step(&top.children[1].children[0], 1);
         }
-        push_step(&top.children[0].children[0]);
+        push_step(&top.children[0].children[0], 0);
       } else {
-        push_step(&top);
+        push_step(&top, -1);
       }
     }
   }
@@ -7759,6 +7760,33 @@ bool PromoteGprAllocatedSfModeRegs(RtlControlFlowGraph* cfg, const CompilationPr
     return false;
   }
 
+  auto update_promoted_equiv_notes = [&](size_t b, const SfStep& st, const RtlExpr& old_src,
+                                         const RtlExpr& new_src) {
+    auto patch = [&](std::vector<RtlRegNote>* notes) {
+      bool changed = false;
+      for (RtlRegNote& n : *notes) {
+        if (n.kind != RtlMachineMode::kRegEquiv && n.kind != RtlMachineMode::kRegEqual) continue;
+        if (n.datum == old_src) {
+          n.datum = new_src;
+          changed = true;
+        } else if (old_src.IsMem() && n.datum.IsMem() && n.datum.mode == RtlMachineMode::kSi) {
+          n.datum.mode = RtlMachineMode::kSf;
+          changed = true;
+        }
+      }
+      return changed;
+    };
+    if (st.seq_slot < 0) {
+      patch(&parsed_cfg.parsed[b][st.insn_idx].reg_notes);
+    } else {
+      RtlExpr& wrap = parsed_cfg.parsed[b][st.insn_idx].pattern.children[st.seq_slot];
+      if (auto sub = RtlPatternAndNotes::FromSequenceSubInsn(wrap);
+          sub.ok() && patch(&sub->reg_notes)) {
+        wrap = RtlExpr::MakeInsnWrapper(wrap.op, wrap.flags, *sub);
+      }
+    }
+  };
+
   bool any_changed = false;
   for (size_t b = 0; b < nblocks; ++b) {
     auto& steps = all_steps[b];
@@ -7775,8 +7803,10 @@ bool PromoteGprAllocatedSfModeRegs(RtlControlFlowGraph* cfg, const CompilationPr
         continue;
       }
       if (pat.SetSrc().IsMem() && pat.SetSrc().mode == RtlMachineMode::kSi) {
+        const RtlExpr old_src = pat.children[1];
         pat.children[0].mode = RtlMachineMode::kSf;
         pat.children[1].mode = RtlMachineMode::kSf;
+        update_promoted_equiv_notes(b, steps[s], old_src, pat.children[1]);
         parsed_cfg.CommitInsn(b, steps[s].insn_idx, cfg);
         any_changed = true;
       } else if (pat.SetSrc().op == RtlOp::kConstInt) {
@@ -7787,8 +7817,10 @@ bool PromoteGprAllocatedSfModeRegs(RtlControlFlowGraph* cfg, const CompilationPr
         const int32_t hi = static_cast<int32_t>(bits >> 32);
         auto cd_or = ParsePatternAndNotes(absl::StrFormat("(const_double:SF (cc0) %d %d)", lo, hi));
         if (cd_or.ok()) {
+          const RtlExpr old_src = pat.children[1];
           pat.children[0].mode = RtlMachineMode::kSf;
           pat.children[1] = std::move(cd_or->pattern);
+          update_promoted_equiv_notes(b, steps[s], old_src, pat.children[1]);
           parsed_cfg.CommitInsn(b, steps[s].insn_idx, cfg);
           any_changed = true;
         }

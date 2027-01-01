@@ -7759,7 +7759,8 @@ TEST_F(InvertGlobalAllocTest, AuthenticGlobalMismatchedPseudosPositiveAndNegativ
   };
 
   // Positive: longer-lived `r73` assigned `$s0` (16) requires synthetic ref
-  // inflation, so `authentic_global_mismatched_pseudos` is non-empty.
+  // inflation, so `authentic_global_mismatched_pseudos`, `mismatch_sites`,
+  // `mismatched_blocks`, and `inflated_global_pseudos` are populated.
   {
     GlobalAllocReplayReport rep;
     const auto lreg = InvertGlobalAlloc(build_cfg(/*r72_hr=*/17, /*r73_hr=*/16), o2_prof, &rep,
@@ -7767,6 +7768,10 @@ TEST_F(InvertGlobalAllocTest, AuthenticGlobalMismatchedPseudosPositiveAndNegativ
     ASSERT_TRUE(lreg.ok()) << lreg.status();
     EXPECT_EQ(rep.primary_mismatches, 0);
     EXPECT_TRUE(rep.authentic_global_mismatched_pseudos.contains(73));
+    EXPECT_FALSE(rep.authentic_global_mismatch_sites.empty());
+    EXPECT_TRUE(rep.authentic_global_mismatched_blocks.contains(0));
+    EXPECT_TRUE(rep.authentic_global_mismatched_blocks.contains(1));
+    EXPECT_FALSE(rep.inflated_global_pseudos.empty());
   }
   // Negative: shorter-lived `r72` naturally wins `$s0` (16) authentically -> empty.
   {
@@ -7776,6 +7781,67 @@ TEST_F(InvertGlobalAllocTest, AuthenticGlobalMismatchedPseudosPositiveAndNegativ
     ASSERT_TRUE(lreg.ok()) << lreg.status();
     EXPECT_EQ(rep.primary_mismatches, 0);
     EXPECT_TRUE(rep.authentic_global_mismatched_pseudos.empty());
+    EXPECT_TRUE(rep.authentic_global_mismatch_sites.empty());
+    EXPECT_TRUE(rep.authentic_global_mismatched_blocks.empty());
+    EXPECT_TRUE(rep.inflated_global_pseudos.empty());
+  }
+}
+
+TEST_F(InvertGlobalAllocTest, SpilledUseOnlyCombineAnchorPreservesSidebandPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto build_cfg = [](bool mark_r90_spilled) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.max_regno = 91;
+    cfg.sideband.frame_size_bytes = 0;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.reg_renumber[72] = 4;
+    if (mark_r90_spilled) {
+      cfg.sideband.spill_slots.push_back(
+          RtlSpillSlotInfo{.frame_offset = 4, .byte_size = 4, .recovered_pseudo_regno = 90});
+    }
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {4, 29, 31, 72};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {"(set (reg:SI 72) (reg:SI 4 a0))"};
+    b0.SyncRtlInsnsFromInstructions();
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(use (reg:SI 90)) (expr_list:REG_DEAD (reg:SI 90) (nil))",
+        "(set (reg/i:SI 2 v0) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+  // Positive: spilled `USE`-only anchor retains `reg_n_refs=2, reg_n_sets=1,
+  // reg_live_length=-1` and stays cleared from `basic_block_live_at_start`.
+  {
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*mark_r90_spilled=*/true), o2_prof, nullptr,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    ASSERT_TRUE(lreg->sideband.reg_n_refs.contains(90));
+    EXPECT_EQ(lreg->sideband.reg_n_refs.at(90), 2);
+    ASSERT_TRUE(lreg->sideband.reg_n_sets.contains(90));
+    EXPECT_EQ(lreg->sideband.reg_n_sets.at(90), 1);
+    ASSERT_TRUE(lreg->sideband.reg_live_length.contains(90));
+    EXPECT_EQ(lreg->sideband.reg_live_length.at(90), -1);
+    for (const auto& [_, live_set] : lreg->sideband.basic_block_live_at_start) {
+      EXPECT_FALSE(live_set.contains(90));
+    }
+  }
+  // Negative: non-spilled `USE`-only pseudo has its sideband cleared.
+  {
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*mark_r90_spilled=*/false), o2_prof, nullptr,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_FALSE(lreg->sideband.reg_n_refs.contains(90));
   }
 }
 

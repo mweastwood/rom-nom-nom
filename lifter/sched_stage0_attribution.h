@@ -42,7 +42,8 @@ void ApplyStage0VolatileBaseChoices(RtlControlFlowGraph* cfg, const CompilationP
 // notes around compiler `__*` libcalls.
 void ApplyStage0FinalNoteChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                                  const StageAssignments& assignments,
-                                 std::vector<ChoicePoint>* out_choices);
+                                 std::vector<ChoicePoint>* out_choices,
+                                 bool emit_combine_use_anchors = true);
 
 // Stage 2 per-block `emit_no_conflict_block` `REG_NO_CONFLICT` note choices
 // (`optabs.c:2485-2526`, `local-alloc.c:2282-2312`; prefix `0x53320800 << 32`).

@@ -119,7 +119,7 @@ void ApplyStage4AuthenticLocalRefsChoices(
     std::vector<ChoicePoint>* out_choices,
     std::optional<size_t>* out_unpaired_libcall_conflict_block = nullptr);
 
-// Mirrors `flow.c:1907-1928, 2360, 2504-2520` and `reload1.c:569, 3948`:
+// Mirrors `flow.c:1907-1928, 2131-2136, 2504-2520` and `reload1.c:569, 3948`:
 // canonicalizes `PARALLEL` multi-scratch `REG_UNUSED` order and restores
 // `REG_DEAD` on consumers of cross-block unallocated `REG_EQUIV (const_double)`
 // pseudos for Stage 4 -> Stage 8 `kCse2` chains.

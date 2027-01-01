@@ -2736,9 +2736,12 @@ bool TryRealignInvisibleClobbersForMemAliasCand(const ParsedSchedRegion& base_re
                        [](const RtlRegNote& n) { return n.kind == RtlMachineMode::kRegLibcall; });
   };
   auto is_mem_invisible_pn = [](const RtlPatternAndNotes& pn) {
-    return pn.pattern.children.size() == 1 && pn.pattern.children[0].IsMem() &&
-           (pn.pattern.op == RtlOp::kClobber ||
-            (pn.pattern.op == RtlOp::kUse && pn.reg_notes.empty()));
+    if (pn.pattern.children.size() != 1 || !pn.pattern.children[0].IsMem()) return false;
+    if (pn.pattern.op == RtlOp::kClobber) return true;
+    if (pn.pattern.op != RtlOp::kUse) return false;
+    return pn.reg_notes.empty() ||
+           (pn.reg_notes.size() == 1 && pn.reg_notes[0].kind == RtlMachineMode::kRegDead &&
+            pn.reg_notes[0].datum == pn.pattern.children[0]);
   };
 
   std::vector<size_t> cur_order(updated.size());
@@ -7335,15 +7338,341 @@ void ApplyStage0SpeculativeCallArgsChoice(RtlControlFlowGraph* cfg,
   }
 }
 
+// Mirrors `combine.c:1994-2022, 2306, 10836-10846` + `reload1.c:654, 2331, 2352`
+// + `final.c:1645`: reconstruct `final`-erased `b > 0` `(use (mem:M slot))
+// (REG_DEAD (mem:M slot))` anchors backed by unaccessed 8-byte spill slots.
+void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
+                                        const ParsedCompilerFlags& flags, const MachineModel& mm,
+                                        const StageAssignments& assignments,
+                                        std::vector<ChoicePoint>* out_choices) {
+  if (cfg == nullptr || flags.opt_level <= 0 || cfg->rpo_blocks.size() < 2 ||
+      cfg->sideband.frame_size_bytes < 8) {
+    return;
+  }
+  const int base_reg = cfg->sideband.frame_pointer_needed ? 30 : 29;
+  const int64_t start_off = cfg->sideband.outgoing_args_size;
+  const int64_t var_size = (cfg->sideband.frame_size_bytes + 7) & ~int64_t{7};
+  const int num_slots = static_cast<int>(var_size / 8);
+  if (num_slots <= 0) return;
+
+  auto mode_bytes = [](RtlMachineMode m) -> int64_t {
+    if (m == RtlMachineMode::kQi) return 1;
+    if (m == RtlMachineMode::kHi) return 2;
+    return (m == RtlMachineMode::kDi || m == RtlMachineMode::kDf) ? 8 : 4;
+  };
+  auto unpack_blk = [](const RtlBasicBlock& blk, bool drop_annulled_slot, size_t* seq_orig_idx) {
+    std::vector<std::pair<size_t, RtlPatternAndNotes>> out;
+    if (seq_orig_idx != nullptr) *seq_orig_idx = blk.instructions.size();
+    for (size_t j = 0; j < blk.instructions.size(); ++j) {
+      if (ParseRtlLoopNoteKind(blk.instructions[j]).has_value()) continue;
+      auto pn = ParsePatternAndNotes(blk.instructions[j]);
+      if (!pn.ok()) continue;
+      if (pn->pattern.op == RtlOp::kSequence && pn->pattern.children.size() == 2) {
+        if (seq_orig_idx != nullptr) *seq_orig_idx = j;
+        auto h = RtlPatternAndNotes::FromSequenceSubInsn(pn->pattern.children[0]);
+        auto s = RtlPatternAndNotes::FromSequenceSubInsn(pn->pattern.children[1]);
+        if (!h.ok() || !s.ok()) continue;
+        const bool annulled = drop_annulled_slot && pn->pattern.children[1].flags.in_struct;
+        if (!annulled && h->pattern.IsSet() && h->pattern.SetDest().op == RtlOp::kPc) {
+          out.emplace_back(j, std::move(*s));
+          out.emplace_back(j, std::move(*h));
+        } else {
+          out.emplace_back(j, std::move(*h));
+          if (!annulled) out.emplace_back(j, std::move(*s));
+        }
+      } else {
+        out.emplace_back(j, std::move(*pn));
+      }
+    }
+    return out;
+  };
+
+  std::vector<bool> accessed(num_slots, false);
+  bool b0_has_cand = false;
+  std::vector<std::pair<size_t, RtlMachineMode>> nonzero_cands;
+  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+    const auto flat = unpack_blk(cfg->rpo_blocks[b], /*drop_annulled_slot=*/false, nullptr);
+    absl::btree_map<int, int64_t> reg_const, reg_base_off;
+    auto mark_mems = [&](const RtlExpr& root) {
+      root.Visit([&](const RtlExpr& n) {
+        if (n.op != RtlOp::kMem || n.children.size() != 1) return;
+        const RtlExpr& a = n.children[0];
+        std::optional<int64_t> off;
+        const bool is_plus = a.op == RtlOp::kPlus && a.children.size() == 2 &&
+                             a.children[0].IsHardReg() && a.children[1].IsConstInt();
+        if (a.IsHardReg() || is_plus) {
+          const int ar = is_plus ? a.children[0].RegNo() : a.RegNo();
+          const int64_t disp = is_plus ? a.children[1].int_val : 0;
+          if (ar == base_reg) {
+            off = disp;
+          } else if (auto it = reg_base_off.find(ar); it != reg_base_off.end()) {
+            off = it->second + disp;
+          }
+        }
+        if (!off.has_value() || *off < start_off || *off >= start_off + var_size) return;
+        const int s_lo = static_cast<int>((*off - start_off) / 8);
+        const int s_hi =
+            static_cast<int>((std::max(*off, *off + mode_bytes(n.mode) - 1) - start_off) / 8);
+        for (int s = std::max(0, s_lo); s <= std::min(num_slots - 1, s_hi); ++s) accessed[s] = true;
+      });
+    };
+    for (const auto& [_, pn] : flat) {
+      mark_mems(pn.pattern);
+      for (const RtlRegNote& note : pn.reg_notes) mark_mems(note.datum);
+      bool has_call = false;
+      pn.pattern.Visit([&](const RtlExpr& n) { has_call |= (n.op == RtlOp::kCall); });
+      if (has_call) {
+        for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
+          if (mm.CallUsed(r)) {
+            reg_const.erase(r);
+            reg_base_off.erase(r);
+          }
+        }
+        continue;
+      }
+      if (!pn.pattern.IsSet() || pn.pattern.children.size() != 2 ||
+          !pn.pattern.SetDest().IsHardReg()) {
+        continue;
+      }
+      const int dr = pn.pattern.SetDest().RegNo();
+      const RtlExpr& rhs = pn.pattern.SetSrc();
+      std::optional<int64_t> nc, nb;
+      if (rhs.IsConstInt()) {
+        nc = rhs.int_val;
+      } else if (rhs.IsHardReg()) {
+        if (auto it = reg_const.find(rhs.RegNo()); it != reg_const.end()) nc = it->second;
+        if (auto it = reg_base_off.find(rhs.RegNo()); it != reg_base_off.end()) nb = it->second;
+      } else if (rhs.op == RtlOp::kIor && rhs.children.size() == 2 && rhs.children[0].IsHardReg() &&
+                 rhs.children[1].IsConstInt() && reg_const.contains(rhs.children[0].RegNo())) {
+        nc = reg_const[rhs.children[0].RegNo()] | rhs.children[1].int_val;
+      } else if (rhs.op == RtlOp::kPlus && rhs.children.size() == 2 &&
+                 rhs.children[0].IsHardReg()) {
+        const int r0 = rhs.children[0].RegNo();
+        if (rhs.children[1].IsConstInt()) {
+          const int64_t c = rhs.children[1].int_val;
+          if (r0 == base_reg) {
+            nb = c;
+          } else if (reg_base_off.contains(r0)) {
+            nb = reg_base_off[r0] + c;
+          }
+        } else if (rhs.children[1].IsHardReg()) {
+          const int r1 = rhs.children[1].RegNo();
+          if (r0 == base_reg && reg_const.contains(r1)) {
+            nb = reg_const[r1];
+          } else if (r1 == base_reg && reg_const.contains(r0)) {
+            nb = reg_const[r0];
+          }
+        }
+      }
+      reg_const.erase(dr);
+      reg_base_off.erase(dr);
+      if (nc.has_value()) reg_const[dr] = *nc;
+      if (nb.has_value()) reg_base_off[dr] = *nb;
+    }
+
+    if (flat.size() < 2) continue;
+    if (b > 0 && flat.front().second.pattern.op == RtlOp::kUse &&
+        flat.front().second.pattern.children.size() == 1 &&
+        flat.front().second.pattern.children[0].IsMem()) {
+      continue;
+    }
+    const RtlExpr& br = flat.back().second.pattern;
+    if (!br.IsSet() || br.SetDest().op != RtlOp::kPc || br.SetSrc().op != RtlOp::kIfThenElse ||
+        br.SetSrc().children.size() != 3) {
+      continue;
+    }
+    const RtlExpr& cond = br.SetSrc().children[0];
+    const RtlOp op = cond.op;
+    if (!(op == RtlOp::kLe || op == RtlOp::kGt || op == RtlOp::kLt || op == RtlOp::kGe ||
+          op == RtlOp::kEq || op == RtlOp::kNe || op == RtlOp::kLeu || op == RtlOp::kGtu) ||
+        cond.children.size() != 2 || !cond.children[0].IsHardReg() ||
+        !cond.children[1].IsConstInt() || cond.children[1].int_val != 0) {
+      continue;
+    }
+    const RtlMachineMode cm = cond.mode;
+    if (cm != RtlMachineMode::kSi && !(cm == RtlMachineMode::kDi && mm.Target64Bit())) continue;
+    const int cmp_r = cond.children[0].RegNo();
+    bool found_zero_init = false, saw_cmp_reload = false;
+    for (size_t rev = flat.size() - 1; rev > 0; --rev) {
+      const size_t idx = rev - 1;
+      const RtlExpr& pat = flat[idx].second.pattern;
+      bool is_call = false;
+      pat.Visit([&](const RtlExpr& n) { is_call |= (n.op == RtlOp::kCall); });
+      if (is_call) break;
+      if (pat.IsSet() && pat.children.size() == 2 && pat.SetDest().IsHardReg() &&
+          pat.SetDest().mode == cm && pat.SetSrc().IsConstInt() && pat.SetSrc().int_val == 0) {
+        const int rz = pat.SetDest().RegNo();
+        bool ok_mid =
+            ((rz >= 2 && rz <= 25) || (rz == 30 && !cfg->sideband.frame_pointer_needed)) &&
+            rz != cmp_r;
+        for (size_t mid = idx + 1; ok_mid && mid + 1 < flat.size(); ++mid) {
+          const RtlExpr& mp = flat[mid].second.pattern;
+          const bool is_cmp_reload = mp.IsSet() && mp.children.size() == 2 &&
+                                     mp.SetDest().IsHardReg() && mp.SetDest().RegNo() == cmp_r &&
+                                     mp.SetSrc().IsMem();
+          if (mp.ContainsReg(rz) || (!is_cmp_reload && mp.IsSet() && mp.SetDest().IsHardReg() &&
+                                     mp.SetDest().RegNo() == cmp_r)) {
+            ok_mid = false;
+          }
+        }
+        if (ok_mid) {
+          found_zero_init = true;
+          break;
+        }
+      }
+      if (pat.IsSet() && pat.SetDest().IsHardReg() && pat.SetDest().RegNo() == cmp_r) {
+        if (pat.SetSrc().IsMem() && !saw_cmp_reload) {
+          saw_cmp_reload = true;
+          continue;
+        }
+        break;
+      }
+    }
+    if (!found_zero_init) continue;
+    if (b == 0) {
+      b0_has_cand = true;
+    } else {
+      nonzero_cands.emplace_back(b, cm);
+    }
+  }
+  if (nonzero_cands.empty()) return;
+
+  constexpr int kMaxPlausibleGap = 16;
+  int last_accessed = -1;
+  for (int s = num_slots - 1; s >= 0 && last_accessed < 0; --s) {
+    if (accessed[s]) last_accessed = s;
+  }
+  if (last_accessed < 0 || (num_slots - 1 - last_accessed) >= kMaxPlausibleGap) return;
+  int first_spill_slot = 0;
+  for (int s = 0, run = 0; s <= last_accessed; ++s) {
+    if (!accessed[s]) {
+      ++run;
+    } else {
+      if (run >= kMaxPlausibleGap) first_spill_slot = s;
+      run = 0;
+    }
+  }
+  std::vector<int> unaccessed_slots;
+  for (int s = first_spill_slot; s < num_slots; ++s) {
+    if (!accessed[s]) unaccessed_slots.push_back(s);
+  }
+  if (unaccessed_slots.empty() || unaccessed_slots.size() > 4) return;
+
+  const size_t slot_start = (b0_has_cand && unaccessed_slots.size() > nonzero_cands.size()) ? 1 : 0;
+  const size_t assign_count = std::min(unaccessed_slots.size() - slot_start, nonzero_cands.size());
+  if (assign_count == 0) return;
+
+  constexpr uint64_t kCid = uint64_t{0x53306200u} << 32;
+  if (out_choices != nullptr) {
+    ChoiceScope scope;
+    for (size_t i = 0; i < assign_count; ++i) scope.block_indices.insert(nonzero_cands[i].first);
+    out_choices->push_back(ChoicePoint{.stage = PipelineStage::kStage0FinalAndGas,
+                                       .choice_id = kCid,
+                                       .scope = std::move(scope),
+                                       .num_alternatives = 2,
+                                       .debug_label = "s0_combine_use_anchors"});
+  }
+  if (LookupStage2ChoiceAlt(assignments, kCid) != 0) return;
+
+  const std::optional<RegFacts> facts_s2 =
+      flags.RunsSched2() ? std::optional<RegFacts>(RegFacts::FromCfg(*cfg, profile, Phase::kSched2))
+                         : std::nullopt;
+  for (size_t i = 0; i < assign_count; ++i) {
+    const size_t b = nonzero_cands[i].first;
+    const RtlMachineMode cm = nonzero_cands[i].second;
+    const int64_t mem_off =
+        start_off + 8 * int64_t{unaccessed_slots[slot_start + i]} + (8 - mode_bytes(cm));
+    const RtlExpr base_expr = RtlExpr::MakeReg(RtlMachineMode::kSi, base_reg);
+    const RtlExpr mem_expr = RtlExpr::MakeMem(
+        cm, mem_off == 0 ? base_expr
+                         : RtlExpr::MakeBinary(RtlOp::kPlus, RtlMachineMode::kSi, base_expr,
+                                               RtlExpr::MakeConstInt(mem_off)));
+    RtlPatternAndNotes use_pn;
+    use_pn.pattern = RtlExpr::MakeUnary(RtlOp::kUse, RtlMachineMode::kNone, mem_expr);
+    use_pn.reg_notes.push_back(RtlRegNote{.kind = RtlMachineMode::kRegDead, .datum = mem_expr});
+    const std::string use_str = use_pn.ToGccPrintRtlString();
+
+    RtlBasicBlock& blk = cfg->rpo_blocks[b];
+    size_t insert_pos = 0;
+    if (facts_s2.has_value() && !blk.instructions.empty()) {
+      constexpr size_t kNewUseSentinel = std::numeric_limits<size_t>::max();
+      size_t seq_orig_idx = blk.instructions.size();
+      const auto unpacked = unpack_blk(blk, /*drop_annulled_slot=*/true, &seq_orig_idx);
+      std::vector<size_t> orig_ids = {kNewUseSentinel};
+      RtlBasicBlock cand_blk = blk;
+      cand_blk.instructions = {use_str};
+      for (const auto& [oi, pn] : unpacked) {
+        orig_ids.push_back(oi);
+        cand_blk.instructions.push_back(pn.ToGccPrintRtlString());
+      }
+      cand_blk.SyncRtlInsnsFromInstructions();
+      const ParsedSchedRegion reg = ParseBlockForSchedModel(cand_blk, b, Phase::kSched2);
+      if (reg.valid && !reg.has_mid_block_loop_barrier &&
+          reg.sched_orig_indices.size() == orig_ids.size()) {
+        absl::btree_set<int> live_end;
+        for (int succ : blk.successors) {
+          if (auto it = cfg->sideband.basic_block_live_at_start.find(succ);
+              it != cfg->sideband.basic_block_live_at_start.end()) {
+            live_end.insert(it->second.begin(), it->second.end());
+          }
+        }
+        if (blk.successors.empty()) live_end.insert({2, 3, 32, 33});
+        std::vector<uint8_t> is_inv(reg.sched_block.size(), 0);
+        for (size_t s = 0; s < reg.sched_block.size(); ++s) {
+          is_inv[s] = (orig_ids[reg.sched_orig_indices[s]] == kNewUseSentinel) ? 1 : 0;
+        }
+        if (!IsAchievable(reg.sched_block, *facts_s2, mm, Phase::kSched2, live_end)) {
+          if (const auto perm = detail::AlignInvisibleNoConflictClobbersForSched2(
+                  reg.sched_block, is_inv, *facts_s2, mm, live_end, /*is_entry_block=*/false);
+              perm.has_value() && perm->size() == reg.sched_block.size()) {
+            bool seen_real = false;
+            for (size_t pi = 0; pi < perm->size(); ++pi) {
+              const size_t orig =
+                  orig_ids[reg.sched_orig_indices[static_cast<size_t>((*perm)[pi])]];
+              if (orig == kNewUseSentinel) {
+                if (seen_real) {
+                  insert_pos = seq_orig_idx;
+                  for (size_t pj = pi + 1; pj < perm->size(); ++pj) {
+                    const size_t no =
+                        orig_ids[reg.sched_orig_indices[static_cast<size_t>((*perm)[pj])]];
+                    if (no != kNewUseSentinel) {
+                      insert_pos = std::min(no, seq_orig_idx);
+                      break;
+                    }
+                  }
+                }
+                break;
+              }
+              seen_real = true;
+            }
+          }
+        }
+      }
+    }
+    const bool synced = (blk.rtl_insns.size() == blk.instructions.size());
+    blk.instructions.insert(blk.instructions.begin() + static_cast<ptrdiff_t>(insert_pos), use_str);
+    if (synced) {
+      RtlInsn ri;
+      ri.canonical_pattern = use_str;
+      blk.rtl_insns.insert(blk.rtl_insns.begin() + static_cast<ptrdiff_t>(insert_pos),
+                           std::move(ri));
+    }
+  }
+}
+
 void ApplyStage0FinalNoteChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                                  const StageAssignments& assignments,
-                                 std::vector<ChoicePoint>* out_choices) {
+                                 std::vector<ChoicePoint>* out_choices,
+                                 bool emit_combine_use_anchors) {
   if (cfg == nullptr || cfg->rpo_blocks.empty()) return;
   const ParsedCompilerFlags flags = ParseStage2EffectiveFlags(profile);
   if (flags.opt_level <= 0) return;
   const MachineModel mm = MachineModel::FromProfile(profile);
 
   ApplyStage0SpeculativeCallArgsChoice(cfg, flags, mm, assignments, out_choices);
+  if (emit_combine_use_anchors) {
+    ApplyStage0CombineUseAnchorChoices(cfg, profile, flags, mm, assignments, out_choices);
+  }
 
   constexpr uint64_t kStage0LibcallNotesChoicePrefix = uint64_t{0x53306100u} << 32;
   int preexisting_open_libcalls = 0;

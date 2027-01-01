@@ -1724,6 +1724,30 @@ TEST(PostReloadNoopMoveModelTest,
     ASSERT_FALSE(neg.empty());
     EXPECT_NE(neg[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
   }
+
+  // 3. `VerifySingleBlockDiPairSubwordArgSelfMove`: rejects immediately
+  //    clobbered `dst_hr` (`dst_end <= *death_i0`, e.g. `(clobber (reg:DI t0))`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 5, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    b0.AddPatternOnly("(clobber (reg:DI 8 t0)) (insn_list:REG_LIBCALL (nil))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (reg:SI 4 a0)) (const_int 0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PostSchedule);
+    ASSERT_FALSE(cfg.rpo_blocks[0].instructions.empty());
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
+  }
 }
 
 }  // namespace

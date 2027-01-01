@@ -16665,5 +16665,107 @@ TEST(SchedStage0AttributionTest, SynthesizeStage0ConstRegEquivCycleAnnulledSlotA
   }
 }
 
+TEST(SchedStage0AttributionTest, ApplyStage0FinalNoteChoicesCombineUseAnchorPositiveAndNegative) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0_prof{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  auto build_cfg = [](bool access_slot1, bool reload_cmp_before_branch, bool pre_has_use_mem) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 16;  // 2 8-byte slots at sp+4 and sp+12.
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {4, 29, 31}}, {2, {3, 29, 31}}};
+    cfg.rpo_blocks.resize(3);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))) (reg:SI 4 a0))");
+    if (access_slot1) {
+      cfg.rpo_blocks[0].AddPatternOnly(
+          "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))) (reg:SI 5 a1))");
+    }
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    cfg.rpo_blocks[1].successors = {2};
+    if (pre_has_use_mem) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12)))) "
+          "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))) (nil))");
+    }
+    if (reload_cmp_before_branch) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg:SI 8 t0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(sequence [(jump_insn (set (pc) (if_then_else (le:SI (reg:SI 8 t0) (const_int 0)) "
+          "(label_ref L2) (pc)))) (insn (set (reg:SI 3 v1) (const_int 0)))])");
+    } else {
+      cfg.rpo_blocks[1].AddPatternOnly("(set (reg:SI 3 v1) (const_int 0))");
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    }
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = true;
+    cfg.rpo_blocks[2].predecessors = {1};
+    cfg.rpo_blocks[2].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 3 v1))");
+    cfg.rpo_blocks[2].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[2].SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive 1 (-O1): unaccessed slot sp+12 inserts `(use (mem sp+12))` at B1[0],
+  // and `alt == 1` omits it for 1-step CBJ.
+  {
+    RtlControlFlowGraph cfg0 = build_cfg(/*access_slot1=*/false, /*reload_cmp=*/false, false);
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&cfg0, o1_prof, /*assignments=*/{}, &choices);
+    auto it = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+      return cp.debug_label == "s0_combine_use_anchors";
+    });
+    ASSERT_NE(it, choices.end());
+    EXPECT_EQ(it->num_alternatives, 2u);
+    ASSERT_EQ(cfg0.rpo_blocks[1].instructions.size(), 3u);
+    EXPECT_EQ(cfg0.rpo_blocks[1].instructions[0],
+              "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12)))) "
+              "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))) (nil))");
+
+    RtlControlFlowGraph cfg1 = build_cfg(/*access_slot1=*/false, /*reload_cmp=*/false, false);
+    StageAssignments alt1 = {{it->choice_id, 1}};
+    ApplyStage0FinalNoteChoices(&cfg1, o1_prof, alt1, nullptr);
+    EXPECT_EQ(cfg1.rpo_blocks[1].instructions.size(), 2u);
+  }
+
+  // Positive 2 (-O2): spilled `cmp_r` load before delay-slot branch aligns
+  // `(use (mem sp+12))` after the latency-2 load at B1[1] via `kSched2`.
+  {
+    RtlControlFlowGraph cfg2 = build_cfg(/*access_slot1=*/false, /*reload_cmp=*/true, false);
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&cfg2, o2_prof, /*assignments=*/{}, &choices);
+    ASSERT_EQ(cfg2.rpo_blocks[1].instructions.size(), 3u);
+    EXPECT_NE(cfg2.rpo_blocks[1].instructions[1].find(
+                  "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))))"),
+              std::string::npos)
+        << cfg2.FormatSummary();
+  }
+
+  // Negatives: -O0, all spill slots accessed, or preexisting `(use (mem ...))`.
+  for (int mode = 0; mode < 3; ++mode) {
+    RtlControlFlowGraph neg = build_cfg(/*access_slot1=*/(mode == 1), false,
+                                        /*pre_has_use_mem=*/(mode == 2));
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&neg, mode == 0 ? o0_prof : o2_prof, {}, &choices);
+    const bool has_cp = std::any_of(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+      return cp.debug_label == "s0_combine_use_anchors";
+    });
+    EXPECT_FALSE(has_cp) << "mode=" << mode;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

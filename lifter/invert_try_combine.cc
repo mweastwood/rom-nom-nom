@@ -161,11 +161,18 @@ struct ParsedBlockInsn {
   RtlPatternAndNotes pn;
 };
 
+struct HeadUseSpillAnchor {
+  size_t insn_idx = 0;
+  int regno = -1;
+  RtlMachineMode mode = RtlMachineMode::kSi;
+};
+
 struct CombineAnalysisContext {
   CombineTargetConfig cfg;
   int next_fresh_reg = kMipsFirstUserPseudoRegister;
   std::vector<int> phantom_pointer_pool;
   std::vector<int> phantom_spill_pool;
+  absl::btree_map<size_t, HeadUseSpillAnchor> head_use_spill_anchor_by_block;
   absl::btree_map<int, int> ref_deficit_by_pseudo;
   int unaccessed_top_frame_bytes = 0;
   absl::btree_set<int> used_pseudos;
@@ -335,6 +342,42 @@ CombineAnalysisContext AnalyzeCombineContext(const RtlControlFlowGraph& combine_
     }
   }
   ctx.unaccessed_top_frame_bytes = ComputeUnaccessedTopFrameBytes(combine_cfg_x, ctx.parsed_blocks);
+  // Mirrors `combine.c:10836-10846`: detect block-head `(use (reg:M p))
+  // (REG_DEAD (reg:M p))` anchors emitted by a 3-insn `try_combine` in `b > 0`
+  // where `p` has no other occurrence in the CFG and `reg_n_refs[p] > 0`.
+  absl::btree_map<int, int> pseudo_occ_count;
+  for (const auto& blk_parsed : ctx.parsed_blocks) {
+    for (const ParsedBlockInsn& slot : blk_parsed) {
+      if (slot.is_loop_note) continue;
+      slot.pn.pattern.Visit([&](const RtlExpr& node) {
+        if (node.IsPseudoReg()) ++pseudo_occ_count[node.RegNo()];
+      });
+    }
+  }
+  for (size_t b = 1; b < ctx.parsed_blocks.size(); ++b) {
+    const auto& blk_parsed = ctx.parsed_blocks[b];
+    for (size_t u_idx = 0; u_idx < blk_parsed.size(); ++u_idx) {
+      if (blk_parsed[u_idx].is_loop_note) continue;
+      const RtlPatternAndNotes& pn = blk_parsed[u_idx].pn;
+      if (pn.pattern.op == RtlOp::kUse && pn.pattern.children.size() == 1 &&
+          pn.pattern.children[0].IsPseudoReg()) {
+        const int p = pn.pattern.children[0].RegNo();
+        const RtlMachineMode pm = pn.pattern.children[0].mode;
+        const auto rit = combine_cfg_x.sideband.reg_n_refs.find(p);
+        const bool has_dead =
+            std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& n) {
+              return n.kind == RtlMachineMode::kRegDead && n.datum.IsPseudoReg() &&
+                     n.datum.RegNo() == p;
+            });
+        if (p >= kMipsFirstUserPseudoRegister && has_dead && pseudo_occ_count[p] == 1 &&
+            rit != combine_cfg_x.sideband.reg_n_refs.end() && rit->second > 0) {
+          ctx.head_use_spill_anchor_by_block[b] =
+              HeadUseSpillAnchor{.insn_idx = u_idx, .regno = p, .mode = pm};
+        }
+      }
+      break;
+    }
+  }
   ctx.next_fresh_reg = max_reg;
 
   // Compute per-instruction `CombineValueState` snapshots (`NonzeroBits` /
@@ -419,6 +462,7 @@ struct SplitCandidate {
   std::vector<int> used_phantom_ptrs;
   std::vector<int> used_phantom_spills;
   std::optional<size_t> hoist_first_after_idx;
+  std::optional<size_t> drop_insn_idx;
   int frame_size_reduction_bytes = 0;
 };
 
@@ -1140,68 +1184,39 @@ void AddSccAndTier2Splits(const RtlExpr& dst, const RtlExpr& src, const CombineV
   }
 }
 
-// Mirrors `combine.c:724-732, 2345` + `function_hooks.cc:4441-4455`: in
-// `kGranularPass` (which skips the pre-pass `set_nonzero_bits_and_sign_copies`
-// scan), a 3-insn `try_combine` that emits `newi2pat = (set r_zero 0)` on a
-// multi-set cross-block pseudo (`reg_n_sets > 1 && reg_basic_block < 0`)
-// records `reg_sign_bit_copies[r_zero] = 32` for the remainder of the pass,
-// which can trigger spurious sign-bit simplifications in other blocks. Skip
-// `r_zero` whenever it is also written in another block and referenced in any
-// block containing a sign-bit-sensitive operator.
+// Mirrors `combine.c:724-732, 2345`: in `kGranularPass`, emitting
+// `newi2pat = (set r_zero 0)` on a multi-set cross-block pseudo records
+// `reg_sign_bit_copies[r_zero] = 32` for the remainder of the pass.
 bool MultiDefZeroRegHasSignBitSensitiveUse(const CombineAnalysisContext& ctx,
                                            const RtlExpr& r_zero_reg,
                                            const std::vector<ParsedBlockInsn>* def_block) {
-  auto is_sign_bit_sensitive = [](const RtlExpr& pat) -> bool {
+  auto is_sensitive = [](const RtlExpr& pat) {
     bool found = false;
     pat.Visit([&](const RtlExpr& n) {
       if (found) return;
-      switch (n.op) {
-        case RtlOp::kAshiftrt:
-        case RtlOp::kLshiftrt:
-        case RtlOp::kSignExtend:
-        case RtlOp::kZeroExtend:
-        case RtlOp::kAnd:
-        case RtlOp::kIor:
-        case RtlOp::kXor:
-        case RtlOp::kDiv:
-        case RtlOp::kUdiv:
-        case RtlOp::kMod:
-        case RtlOp::kUmod:
-        case RtlOp::kMult:
-        case RtlOp::kSubreg:
-        case RtlOp::kZeroExtract:
-        case RtlOp::kSignExtract:
-          found = true;
-          break;
-        default:
-          break;
+      const RtlOp o = n.op;
+      if (o == RtlOp::kAshiftrt || o == RtlOp::kLshiftrt || o == RtlOp::kSignExtend ||
+          o == RtlOp::kZeroExtend) {
+        found = true;
       }
     });
     return found;
   };
-  bool set_in_other_block = false;
-  bool sensitive_use = false;
-  const int r_zero = r_zero_reg.RegNo();
+  bool set_other = false, sens = false;
+  const int rz = r_zero_reg.RegNo();
   for (const auto& blk : ctx.parsed_blocks) {
     if (&blk == def_block) continue;
-    absl::btree_set<int> tainted = {r_zero};
+    absl::btree_set<int> tainted = {rz};
     for (const ParsedBlockInsn& slot : blk) {
       if (slot.is_loop_note) continue;
       const RtlExpr& pat = slot.pn.pattern;
-      if (RegSetP(r_zero_reg, pat, ctx.cfg)) {
-        set_in_other_block = true;
-      }
+      if (RegSetP(r_zero_reg, pat, ctx.cfg)) set_other = true;
       const RtlExpr& rhs = (pat.IsSet() && pat.children.size() == 2) ? pat.SetSrc() : pat;
-      bool reads_tainted = false;
-      rhs.Visit([&](const RtlExpr& n) {
-        if (!reads_tainted && n.IsPseudoReg() && tainted.contains(n.RegNo())) {
-          reads_tainted = true;
-        }
-      });
-      if (reads_tainted) {
-        if (is_sign_bit_sensitive(rhs)) {
-          sensitive_use = true;
-        }
+      bool reads = false;
+      rhs.Visit(
+          [&](const RtlExpr& n) { reads |= (n.IsPseudoReg() && tainted.contains(n.RegNo())); });
+      if (reads) {
+        if (is_sensitive(rhs)) sens = true;
         if (pat.IsSet() && pat.children.size() == 2 && pat.SetDest().IsPseudoReg()) {
           tainted.insert(pat.SetDest().RegNo());
         }
@@ -1210,7 +1225,7 @@ bool MultiDefZeroRegHasSignBitSensitiveUse(const CombineAnalysisContext& ctx,
       }
     }
   }
-  return set_in_other_block && sensitive_use;
+  return set_other && sens;
 }
 
 // Mirrors `combine.c:1994-2022, 2306` + `regclass.c:253, 931` + `reload1.c:2331`:
@@ -1224,7 +1239,8 @@ bool MultiDefZeroRegHasSignBitSensitiveUse(const CombineAnalysisContext& ctx,
 // references. Emit Tier-1 candidates whenever a phantom spill slot needs
 // materialization or `r_zero` has a Stage-4 ref deficit backed by an unaccessed
 // top frame slot.
-void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockInsn>& parsed,
+void AddBranchZeroSccWithZeroInitSplits(size_t b, size_t k,
+                                        const std::vector<ParsedBlockInsn>& parsed,
                                         const CombineAnalysisContext& ctx,
                                         const SplitTempAllocator& alloc,
                                         std::vector<SplitCandidate>* out) {
@@ -1290,10 +1306,17 @@ void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockI
   // (`BIGGEST_ALIGNMENT` = 8 bytes on MIPS) to `assign_stack_local`, so every
   // fresh `combine`-eliminated `t1` consumes an 8-byte aligned frame slot.
   const int slot_bytes = 8;
-  const std::optional<int> p_spill = alloc.PeekSpillPhantom(0);
-  const bool can_use_fresh =
-      !p_spill.has_value() && alloc.remaining_unaccessed_frame_bytes >= slot_bytes;
-  if (!p_spill.has_value() && !can_use_fresh) {
+  std::optional<HeadUseSpillAnchor> use_anchor;
+  if (const auto ait = ctx.head_use_spill_anchor_by_block.find(b);
+      ait != ctx.head_use_spill_anchor_by_block.end() && ait->second.mode == cm &&
+      ait->second.insn_idx < k) {
+    use_anchor = ait->second;
+  }
+  const std::optional<int> p_spill =
+      use_anchor.has_value() ? std::nullopt : alloc.PeekSpillPhantom(0);
+  const bool can_use_fresh = !use_anchor.has_value() && !p_spill.has_value() &&
+                             alloc.remaining_unaccessed_frame_bytes >= slot_bytes;
+  if (!use_anchor.has_value() && !p_spill.has_value() && !can_use_fresh) {
     return;
   }
 
@@ -1304,8 +1327,28 @@ void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockI
                note.datum.RegNo() == cmp_reg.RegNo();
       });
 
+  auto is_compared_in_other_block = [&](int r_zero) -> bool {
+    for (size_t ob = 0; ob < ctx.parsed_blocks.size(); ++ob) {
+      if (ob == b) continue;
+      for (const ParsedBlockInsn& slot : ctx.parsed_blocks[ob]) {
+        if (slot.is_loop_note) continue;
+        bool hit = false;
+        slot.pn.pattern.Visit([&](const RtlExpr& n) {
+          if (hit || !n.IsComparison() || n.children.size() != 2) return;
+          if ((n.children[0].IsPseudoReg() && n.children[0].RegNo() == r_zero) ||
+              (n.children[1].IsPseudoReg() && n.children[1].RegNo() == r_zero)) {
+            hit = true;
+          }
+        });
+        if (hit) return true;
+      }
+    }
+    return false;
+  };
+
   struct ZeroInitCand {
     int deficit = 0;
+    bool is_loop_iv = false;
     size_t p1 = 0;
     RtlExpr r_zero_reg;
   };
@@ -1330,13 +1373,10 @@ void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockI
     }
     const auto dit = ctx.ref_deficit_by_pseudo.find(r_zero);
     const int deficit = (dit != ctx.ref_deficit_by_pseudo.end()) ? dit->second : 0;
-    if (!p_spill.has_value() && deficit <= 0) {
+    if (!use_anchor.has_value() && !p_spill.has_value() && deficit <= 0) {
       continue;
     }
     const RtlExpr r_zero_reg = p1_pat.SetDest();
-    if (MultiDefZeroRegHasSignBitSensitiveUse(ctx, r_zero_reg, &parsed)) {
-      continue;
-    }
     bool intervening_ok = true;
     for (size_t mid = p1 + 1; mid < k; ++mid) {
       if (parsed[mid].is_loop_note) {
@@ -1353,7 +1393,14 @@ void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockI
     if (!intervening_ok) {
       continue;
     }
-    zero_cands.push_back(ZeroInitCand{.deficit = deficit, .p1 = p1, .r_zero_reg = r_zero_reg});
+    if (!use_anchor.has_value() &&
+        MultiDefZeroRegHasSignBitSensitiveUse(ctx, r_zero_reg, &parsed)) {
+      continue;
+    }
+    zero_cands.push_back(ZeroInitCand{.deficit = deficit,
+                                      .is_loop_iv = is_compared_in_other_block(r_zero),
+                                      .p1 = p1,
+                                      .r_zero_reg = r_zero_reg});
   }
   if (zero_cands.empty()) {
     return;
@@ -1362,11 +1409,15 @@ void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockI
     if (a.deficit != b.deficit) {
       return a.deficit > b.deficit;
     }
+    if (a.is_loop_iv != b.is_loop_iv) {
+      return a.is_loop_iv;
+    }
     return a.p1 > b.p1;
   });
 
   constexpr size_t kMaxZeroInitCands = 3;
-  const int t1 = p_spill.has_value() ? *p_spill : alloc.PeekFresh(0);
+  const int t1 = use_anchor.has_value() ? use_anchor->regno
+                                        : (p_spill.has_value() ? *p_spill : alloc.PeekFresh(0));
   const RtlExpr t1_reg = RtlExpr::MakeReg(cm, t1);
   for (size_t ci = 0; ci < std::min(zero_cands.size(), kMaxZeroInitCands); ++ci) {
     const ZeroInitCand& zc = zero_cands[ci];
@@ -1386,7 +1437,9 @@ void AddBranchZeroSccWithZeroInitSplits(size_t k, const std::vector<ParsedBlockI
     cand.label = "branch_zero_scc_zero_reg";
     cand.patterns = {i2_pat, i3_pat};
     cand.temp_pseudos = {t1};
-    if (p_spill.has_value()) {
+    if (use_anchor.has_value()) {
+      cand.drop_insn_idx = use_anchor->insn_idx;
+    } else if (p_spill.has_value()) {
       cand.used_phantom_spills.push_back(*p_spill);
     } else {
       cand.frame_size_reduction_bytes = slot_bytes;
@@ -1730,7 +1783,11 @@ BlockBuildResult BuildBlockWithSplits(const RtlBasicBlock& orig_blk,
   };
   absl::btree_map<size_t, std::vector<std::pair<size_t, RtlInsn>>> hoisted_after_idx;
   absl::btree_map<size_t, HoistedSplitTail> hoisted_tail_at_k;
+  absl::btree_set<size_t> drop_indices;
   for (const auto& [k, cand] : active_splits) {
+    if (cand.drop_insn_idx.has_value()) {
+      drop_indices.insert(*cand.drop_insn_idx);
+    }
     if (!cand.hoist_first_after_idx.has_value() || cand.patterns.size() != 2 ||
         *cand.hoist_first_after_idx >= k || k >= parsed.size()) {
       continue;
@@ -1746,6 +1803,9 @@ BlockBuildResult BuildBlockWithSplits(const RtlBasicBlock& orig_blk,
   }
   absl::btree_map<size_t, size_t> hoisted_out_pos_by_k;
   for (size_t k = 0; k < parsed.size(); ++k) {
+    if (drop_indices.contains(k)) {
+      continue;
+    }
     if (const auto tit = hoisted_tail_at_k.find(k); tit != hoisted_tail_at_k.end()) {
       const size_t tail_out = res.block.instructions.size();
       res.block.AddInsn(tit->second.tail_insn);
@@ -4021,7 +4081,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
                                      &claimed_spill_phantoms, remaining_unaccessed_frame_bytes};
       std::vector<SplitCandidate> cands =
           EnumerateInsnSplitCandidates(parsed[k], ctx.insn_states[b][k], ctx.cfg, alloc);
-      AddBranchZeroSccWithZeroInitSplits(k, parsed, ctx, alloc, &cands);
+      AddBranchZeroSccWithZeroInitSplits(b, k, parsed, ctx, alloc, &cands);
       if (cands.empty()) {
         continue;
       }
@@ -4219,6 +4279,13 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
             }
           } else {
             check_set(pat);
+          }
+          if (!sets_bad_pseudo && cand.kind == 76 && !cand.patterns.empty()) {
+            cand.patterns[0].Visit([&](const RtlExpr& node) {
+              if (node.IsPseudoReg() && bad_referenced_pseudos.contains(node.RegNo())) {
+                sets_bad_pseudo = true;
+              }
+            });
           }
           if (sets_bad_pseudo) {
             rollback_blocks.insert(b);

@@ -2735,5 +2735,155 @@ TEST_F(Stages0To6PipelineTest, LocalAllocGuidanceSimultaneousBirthDeathSwapPosit
   }
 }
 
+TEST(Stages0To6PipelineUnitTest, O1Stage4AndStage5FlowNoteCanonicalizationPositiveAndNegative) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. `CanonicalizeStage4FlowNotesForCse2` runs under `-O1` too (F2 polish).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 74;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].instructions = {
+        "(parallel[ (set (reg:SI 72) (const_int 1)) (clobber (scratch:SI)) "
+        "(clobber (scratch:DF)) ] ) "
+        "(expr_list:REG_UNUSED (scratch:DF) (expr_list:REG_UNUSED (scratch:SI) (nil)))",
+        "(set (reg/i:SI 2 v0) (reg:SI 72)) (expr_list:REG_DEAD (reg:SI 72) (nil))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    stages_0_6_internal::CanonicalizeStage4FlowNotesForCse2(&cfg, o1_prof);
+    EXPECT_NE(cfg.rpo_blocks[0].instructions[0].find(
+                  "(expr_list:REG_UNUSED (scratch:SI) (expr_list:REG_UNUSED (scratch:DF) (nil)))"),
+              std::string::npos)
+        << cfg.rpo_blocks[0].instructions[0];
+  }
+
+  // 2. Stage 5 `-O1` hard-reg flow-note canonicalization deletes bare dead
+  //    self-moves / `REG_UNUSED` hard-reg moves, orders `REG_DEAD` ahead of
+  //    `REG_EQUIV`, and preserves `REG_RETVAL` self-moves (and no-ops on -O2).
+  {
+    auto build_lreg = []() {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kLreg;
+      cfg.sideband.max_regno = 73;
+      cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+      cfg.rpo_blocks.resize(1);
+      cfg.rpo_blocks[0].id = 0;
+      cfg.rpo_blocks[0].instructions = {
+          "(set (reg:SI 4 a0) (reg:SI 4 a0))",
+          "(set (reg:SI 8 t0) (reg:SI 5 a1)) (expr_list:REG_UNUSED (reg:SI 8 t0) (nil))",
+          "(set (reg/i:SI 2 v0) (reg:SI 4 a0)) "
+          "(expr_list:REG_EQUIV (const_int 7) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))",
+          "(set (reg/i:SI 2 v0) (reg/i:SI 2 v0)) (insn_list:REG_RETVAL (nil))",
+          "(use (reg/i:SI 2 v0))",
+      };
+      cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+      return cfg;
+    };
+    Stages0To6PipelineOptions opts;
+    opts.start_pass = RtlPassKind::kLreg;
+    opts.verify_sched_replay = false;
+    const PipelineSolver o1_solver =
+        MakeStages0To6PipelineSolver(o1_prof, RtlPassKind::kCse2, opts);
+    const PipelineSearchResult o1_res = o1_solver.SolveFromCfg(build_lreg(), {.max_backtracks = 0});
+    ASSERT_TRUE(o1_res.ok) << o1_res.last_conflict.reason;
+    const RtlControlFlowGraph& sched_o1 =
+        o1_res.stage_cfgs.at(PipelineStage::kStage5LregLocalAlloc);
+    // Bare self-move and `REG_UNUSED` move dropped; `REG_RETVAL` self-move kept;
+    // `REG_DEAD` moved ahead of `REG_EQUIV`.
+    ASSERT_EQ(sched_o1.rpo_blocks[0].instructions.size(), 3u) << sched_o1.FormatSummary();
+    EXPECT_LT(sched_o1.rpo_blocks[0].instructions[0].find("REG_DEAD"),
+              sched_o1.rpo_blocks[0].instructions[0].find("REG_EQUIV"))
+        << sched_o1.rpo_blocks[0].instructions[0];
+    EXPECT_NE(sched_o1.rpo_blocks[0].instructions[1].find("REG_RETVAL"), std::string::npos);
+
+    // Negative: under `-O2` (`RunsSched1()`), Stage 5 does NOT strip bare moves.
+    const PipelineSolver o2_solver =
+        MakeStages0To6PipelineSolver(o2_prof, RtlPassKind::kSched, opts);
+    const PipelineSearchResult o2_res = o2_solver.SolveFromCfg(build_lreg(), {.max_backtracks = 0});
+    ASSERT_TRUE(o2_res.ok) << o2_res.last_conflict.reason;
+    EXPECT_EQ(o2_res.final_cfg.rpo_blocks[0].instructions.size(), 5u);
+  }
+}
+
+TEST(Stages0To6PipelineUnitTest, Stage8ToStage4GlobalAllocAuthenticRefsCbjPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kGreg;
+  cfg.sideband.max_regno = 72;
+  cfg.sideband.frame_size_bytes = 0;
+  cfg.sideband.outgoing_args_size = 16;
+  cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+  cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+  cfg.sideband.basic_block_live_at_start[1] = {4, 16, 17, 29, 31};
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.successors = {1};
+  b0.instructions = {
+      "(set (reg:SI 16 s0) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+      "(set (reg:SI 2 v0) (const_int 1))",
+      "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 2)))",
+      "(set (reg:SI 17 s1) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+      "(set (reg:SI 4 a0) (reg:SI 2 v0)) (expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+  };
+  b0.SyncRtlInsnsFromInstructions();
+  RtlBasicBlock b1;
+  b1.id = 1;
+  b1.predecessors = {0};
+  b1.instructions = {
+      "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+      "(clobber (reg:SI 31 ra)) ] ) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 17 s1) (reg:SI 16 s0))) "
+      "(expr_list:REG_DEAD (reg:SI 17 s1) (expr_list:REG_DEAD (reg:SI 16 s0) (nil)))",
+      "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
+  };
+  b1.SyncRtlInsnsFromInstructions();
+  b1.rtl_insns[0].has_explicit_call_fusage = true;
+  b1.rtl_insns[0].call_fusage = {
+      RtlExpr::MakeUnary(RtlOp::kUse, RtlMachineMode::kNone,
+                         RtlExpr::MakeReg(RtlMachineMode::kSi, 4)),
+  };
+  cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+
+  // Positive (-O2): Stage 8 detects global ref inflation on `r73` and CBJs to
+  // Stage 4's `stage4_authentic_global_refs` ChoicePoint (`alt = 1`), emitting
+  // an authentic `global_alloc` replay mismatch conflict on Stage 4.
+  {
+    Stages0To6PipelineOptions opts;
+    opts.start_pass = RtlPassKind::kGreg;
+    opts.verify_sched_replay = true;
+    opts.verify_sched2_replay = false;
+    opts.verify_combine_replay = false;
+    opts.verify_flow_replay = true;
+    const PipelineSolver solver = MakeStages0To6PipelineSolver(o2_prof, RtlPassKind::kCse2, opts);
+    const PipelineSearchResult res = solver.SolveFromCfg(cfg, {.max_backtracks = 4});
+    EXPECT_FALSE(res.ok);
+    EXPECT_GE(res.stats.backtracks, size_t{1});
+    EXPECT_EQ(res.last_conflict.failing_stage, PipelineStage::kStage4GregReload);
+    EXPECT_NE(res.last_conflict.reason.find("authentic global_alloc replay mismatch"),
+              std::string::npos)
+        << res.last_conflict.reason;
+  }
+
+  // Negative (-O1, `!RunsSched2()`): Stage 8 does not fire global ref-inflation
+  // CBJ back to Stage 4, so `SolveFromCfg` succeeds without backtracking.
+  {
+    Stages0To6PipelineOptions opts;
+    opts.start_pass = RtlPassKind::kGreg;
+    opts.verify_sched_replay = true;
+    opts.verify_sched2_replay = false;
+    opts.verify_combine_replay = false;
+    opts.verify_flow_replay = true;
+    const PipelineSolver solver = MakeStages0To6PipelineSolver(o1_prof, RtlPassKind::kCse2, opts);
+    const PipelineSearchResult res = solver.SolveFromCfg(cfg, {.max_backtracks = 4});
+    EXPECT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(res.stats.backtracks, size_t{0});
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

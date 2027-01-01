@@ -34,6 +34,11 @@ struct GlobalAllocReplayReport {
   // stripped back to authentic liveness counts (`flow.c`). Populated only when
   // `primary_mismatches == 0` and synthetic edits were applied.
   absl::btree_set<int> authentic_global_mismatched_pseudos;
+  absl::btree_set<size_t> authentic_global_mismatched_blocks;
+  std::vector<GlobalAllocMismatchSite> authentic_global_mismatch_sites;
+  // Global allocno pseudos whose `reg_n_refs` was synthetically inflated above
+  // `flow.c`'s authentic count in `clean_pre_reconcile_cfg`.
+  absl::btree_set<int> inflated_global_pseudos;
 };
 
 // Reverses `global.c:global_alloc` (`SubfunctionId::kGlobalAlloc`, or

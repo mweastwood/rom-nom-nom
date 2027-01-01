@@ -1743,6 +1743,37 @@ TEST_F(InvertFinalScanInsnTest, PromotesPureSfModeCalleeSavedGprsAndLeavesIntege
   EXPECT_TRUE(absl::StrContains(summary, "(set (reg:SF 18 s2) (const_double:SF")) << summary;
   EXPECT_TRUE(absl::StrContains(summary, "(set (reg:SI 19 s3) (mem:SI")) << summary;
   EXPECT_FALSE(absl::StrContains(summary, "(reg:SF 19 s3)")) << summary;
+
+  // Loop-hoisted callee-saved GPR `const_double:SF` promotes both the `SET`
+  // pattern and any pre-existing `REG_EQUIV (const_int ...)` note to a single
+  // `REG_EQUIV (const_double:SF ...)` (no duplicate `REG_EQUIV`), while a
+  // loop-hoisted integer GPR keeps `REG_EQUIV (const_int ...)`.
+  const std::vector<std::string> loop_lines = {
+      "subu\t$sp,$sp,32", "sw\t$18,16($sp)",    "sw\t$19,20($sp)",
+      "lui\t$18,0x3e80",  "lui\t$19,0x3e80",    "$L2:",
+      "mtc1\t$18,$f4",    "add.s\t$f0,$f0,$f4", "addu\t$2,$2,$19",
+      "addiu\t$4,$4,-1",  "bne\t$4,$0,$L2",     "nop",
+      "lw\t$18,16($sp)",  "lw\t$19,20($sp)",
+  };
+  const RtlControlFlowGraph loop_cfg =
+      InvertFinalScanInsnLinesToCfg(loop_lines, sideband, {}, {}, &o2_prof);
+  ASSERT_GE(loop_cfg.rpo_blocks.size(), 2u);
+  bool saw_sf_s2 = false;
+  bool saw_si_s3 = false;
+  for (const std::string& insn : loop_cfg.rpo_blocks[0].instructions) {
+    if (absl::StrContains(insn, "(set (reg:SF 18 s2) (const_double:SF")) {
+      saw_sf_s2 = true;
+      EXPECT_TRUE(absl::StrContains(insn, "REG_EQUIV (const_double:SF")) << insn;
+      EXPECT_FALSE(absl::StrContains(insn, "REG_EQUIV (const_int")) << insn;
+    }
+    if (absl::StrContains(insn, "(set (reg:SI 19 s3) (const_int 1048576000))")) {
+      saw_si_s3 = true;
+      EXPECT_TRUE(absl::StrContains(insn, "REG_EQUIV (const_int 1048576000)")) << insn;
+      EXPECT_FALSE(absl::StrContains(insn, "const_double:SF")) << insn;
+    }
+  }
+  EXPECT_TRUE(saw_sf_s2) << loop_cfg.FormatSummary();
+  EXPECT_TRUE(saw_si_s3) << loop_cfg.FormatSummary();
 }
 
 TEST_F(InvertFinalScanInsnTest,

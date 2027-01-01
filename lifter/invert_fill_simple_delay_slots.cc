@@ -2800,8 +2800,12 @@ Sched2AchieveKind CheckSched2AchievableWithInvisibleClobberFallback(
         std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(),
                     [](const RtlRegNote& n) { return n.kind == RtlMachineMode::kRegLibcall; });
     const bool is_mem_invis =
-        c0.IsMem() && (pn.pattern.op == RtlOp::kClobber ||
-                       (pn.pattern.op == RtlOp::kUse && pn.reg_notes.empty()));
+        c0.IsMem() &&
+        (pn.pattern.op == RtlOp::kClobber ||
+         (pn.pattern.op == RtlOp::kUse &&
+          (pn.reg_notes.empty() ||
+           (pn.reg_notes.size() == 1 && pn.reg_notes[0].kind == RtlMachineMode::kRegDead &&
+            pn.reg_notes[0].datum == c0))));
     if (is_reg_libcall || is_mem_invis) {
       is_invisible[s] = 1;
       any_invisible = true;

@@ -2731,22 +2731,29 @@ uint64_t FingerprintStage8Input(const RtlControlFlowGraph& cfg, const Compilatio
   return h;
 }
 
-struct Stage8LocalRefInflationConflict {
+constexpr int kStage48MaxGuidedMaxRegno = 160;
+constexpr int kStage48MaxGuidedGlobalMaxRegno = 160;
+constexpr size_t kStage48MaxGuidedBlockInsns = 48;
+constexpr size_t kStage48MaxGuidedBlocks = 4;
+constexpr size_t kStage48MaxGuidedBlockPseudos = 16;
+constexpr size_t kStage48MaxGuidedCallCrossingBlockPseudos = 6;
+constexpr size_t kStage48MaxGuidedGlobalPseudos = 2;
+constexpr size_t kStage48MaxGuidedGlobalBlocks = 5;
+constexpr size_t kStage48MaxGuidedGlobalMismatchBlocks = 6;
+
+struct Stage8RefInflationConflict {
+  bool is_global = false;
   size_t block = 0;
   absl::btree_set<int> pseudos;
 };
 
-std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConflictImpl(
+std::optional<Stage8RefInflationConflict> FindStage8RefInflationConflictImpl(
     const RtlControlFlowGraph& in, const RtlControlFlowGraph& pre_flow_cfg,
-    const CompilationProfile& profile, const StageGuidance& guidance) {
+    const CompilationProfile& profile, const StageGuidance& guidance,
+    bool allow_global_conflict = true) {
   const ParsedCompilerFlags flags = ParseProfileFlags(profile);
-  constexpr int kMaxGuidedMaxRegno = 160;
-  constexpr size_t kMaxGuidedBlockInsns = 48;
-  constexpr size_t kMaxGuidedBlocks = 4;
-  constexpr size_t kMaxGuidedBlockPseudos = 16;
-  constexpr size_t kMaxGuidedCallCrossingBlockPseudos = 6;
   if (!flags.RunsOptimizerPasses() || !flags.RunsSched2() || in.sideband.reg_n_refs.empty() ||
-      !in.sideband.spill_slots.empty() || in.sideband.max_regno > kMaxGuidedMaxRegno) {
+      !in.sideband.spill_slots.empty() || in.sideband.max_regno > kStage48MaxGuidedMaxRegno) {
     return std::nullopt;
   }
   const absl::StatusOr<flow_model::FlowPassResult> flow_res = flow_model::RunFlowPass(
@@ -2756,6 +2763,7 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
   }
   const size_t num_blocks = in.rpo_blocks.size();
   absl::btree_map<int, size_t> local_pseudo_block;
+  absl::btree_map<int, absl::btree_set<size_t>> pseudo_blocks;
   absl::btree_set<int> multi_block_pseudos;
   // Mirrors `config/mips/mips.md:3208-3221` + `sched.c:4825-4848`: a 32-bit
   // non-16-bit `large_int` `(set (reg:SI p) (const_int C))` with nonzero low
@@ -2764,10 +2772,18 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
   // only the unsplit `const_int` def.
   absl::btree_map<int, int> large_int_split_ref_delta;
   int loop_depth = 1;
+  bool has_loop_notes = false;
+  bool has_back_edge = false;
   for (size_t b = 0; b < num_blocks; ++b) {
+    for (size_t succ : in.rpo_blocks[b].successors) {
+      if (succ <= b) {
+        has_back_edge = true;
+      }
+    }
     for (const std::string& insn : in.rpo_blocks[b].instructions) {
       if (const std::optional<RtlLoopNoteKind> kind = ParseRtlLoopNoteKind(insn);
           kind.has_value()) {
+        has_loop_notes = true;
         if (*kind == RtlLoopNoteKind::kLoopBeg) {
           ++loop_depth;
         } else if (*kind == RtlLoopNoteKind::kLoopEnd) {
@@ -2792,6 +2808,7 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
           return;
         }
         const int p = node.RegNo();
+        pseudo_blocks[p].insert(b);
         const auto [it, inserted] = local_pseudo_block.emplace(p, b);
         if (!inserted && it->second != b) {
           multi_block_pseudos.insert(p);
@@ -2802,15 +2819,56 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
   for (int p : multi_block_pseudos) {
     local_pseudo_block.erase(p);
   }
-  if (local_pseudo_block.empty()) {
+  if (flags.RunsSched2() && !local_pseudo_block.empty()) {
+    absl::btree_map<size_t, absl::btree_set<int>> inflated_by_block;
+    for (const auto& [p, b] : local_pseudo_block) {
+      const auto rbb_it = flow_res->reg_basic_block.find(p);
+      if (rbb_it == flow_res->reg_basic_block.end() || rbb_it->second < 0) {
+        continue;
+      }
+      const auto flow_it = flow_res->post_cfg.sideband.reg_n_refs.find(p);
+      if (flow_it == flow_res->post_cfg.sideband.reg_n_refs.end() || flow_it->second <= 0) {
+        continue;
+      }
+      const auto split_it = large_int_split_ref_delta.find(p);
+      const int expected_refs =
+          flow_it->second + ((split_it != large_int_split_ref_delta.end()) ? split_it->second : 0);
+      const auto in_it = in.sideband.reg_n_refs.find(p);
+      if (in_it == in.sideband.reg_n_refs.end() || in_it->second <= expected_refs) {
+        continue;
+      }
+      inflated_by_block[b].insert(p);
+    }
+    if (!inflated_by_block.empty() && inflated_by_block.size() <= kStage48MaxGuidedBlocks) {
+      for (auto& [b, pseudos] : inflated_by_block) {
+        if (guidance.suppress_choice_blocks.contains(b) ||
+            guidance.skip_order_guidance_blocks.contains(b)) {
+          continue;
+        }
+        const bool has_call_crossing_pseudo =
+            std::any_of(pseudos.begin(), pseudos.end(), [&](int p) {
+              const auto cc_it = flow_res->post_cfg.sideband.reg_n_calls_crossed.find(p);
+              return cc_it != flow_res->post_cfg.sideband.reg_n_calls_crossed.end() &&
+                     cc_it->second > 0;
+            });
+        const size_t max_pseudos = has_call_crossing_pseudo
+                                       ? kStage48MaxGuidedCallCrossingBlockPseudos
+                                       : kStage48MaxGuidedBlockPseudos;
+        if (pseudos.size() <= max_pseudos &&
+            in.rpo_blocks[b].instructions.size() <= kStage48MaxGuidedBlockInsns) {
+          return Stage8RefInflationConflict{
+              .is_global = false, .block = b, .pseudos = std::move(pseudos)};
+        }
+      }
+    }
+  }
+  if (!allow_global_conflict || in.sideband.max_regno > kStage48MaxGuidedGlobalMaxRegno ||
+      (has_back_edge && !has_loop_notes)) {
     return std::nullopt;
   }
-  absl::btree_map<size_t, absl::btree_set<int>> inflated_by_block;
-  for (const auto& [p, b] : local_pseudo_block) {
-    const auto rbb_it = flow_res->reg_basic_block.find(p);
-    if (rbb_it == flow_res->reg_basic_block.end() || rbb_it->second < 0) {
-      continue;
-    }
+  absl::btree_set<int> inflated_globals;
+  absl::btree_set<size_t> inflated_global_blocks;
+  for (int p : multi_block_pseudos) {
     const auto flow_it = flow_res->post_cfg.sideband.reg_n_refs.find(p);
     if (flow_it == flow_res->post_cfg.sideband.reg_n_refs.end() || flow_it->second <= 0) {
       continue;
@@ -2819,29 +2877,17 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
     const int expected_refs =
         flow_it->second + ((split_it != large_int_split_ref_delta.end()) ? split_it->second : 0);
     const auto in_it = in.sideband.reg_n_refs.find(p);
-    if (in_it == in.sideband.reg_n_refs.end() || in_it->second <= expected_refs) {
-      continue;
+    if (in_it != in.sideband.reg_n_refs.end() && in_it->second > expected_refs) {
+      inflated_globals.insert(p);
+      if (const auto bit = pseudo_blocks.find(p); bit != pseudo_blocks.end()) {
+        inflated_global_blocks.insert(bit->second.begin(), bit->second.end());
+      }
     }
-    inflated_by_block[b].insert(p);
   }
-  if (inflated_by_block.empty() || inflated_by_block.size() > kMaxGuidedBlocks) {
-    return std::nullopt;
-  }
-  for (auto& [b, pseudos] : inflated_by_block) {
-    if (guidance.suppress_choice_blocks.contains(b) ||
-        guidance.skip_order_guidance_blocks.contains(b)) {
-      continue;
-    }
-    const bool has_call_crossing_pseudo = std::any_of(pseudos.begin(), pseudos.end(), [&](int p) {
-      const auto cc_it = flow_res->post_cfg.sideband.reg_n_calls_crossed.find(p);
-      return cc_it != flow_res->post_cfg.sideband.reg_n_calls_crossed.end() && cc_it->second > 0;
-    });
-    const size_t max_pseudos =
-        has_call_crossing_pseudo ? kMaxGuidedCallCrossingBlockPseudos : kMaxGuidedBlockPseudos;
-    if (pseudos.size() <= max_pseudos &&
-        in.rpo_blocks[b].instructions.size() <= kMaxGuidedBlockInsns) {
-      return Stage8LocalRefInflationConflict{.block = b, .pseudos = std::move(pseudos)};
-    }
+  if (!inflated_globals.empty() && inflated_globals.size() <= kStage48MaxGuidedGlobalPseudos &&
+      !inflated_global_blocks.empty() &&
+      inflated_global_blocks.size() <= kStage48MaxGuidedGlobalBlocks) {
+    return Stage8RefInflationConflict{.is_global = true, .pseudos = std::move(inflated_globals)};
   }
   return std::nullopt;
 }
@@ -2849,9 +2895,9 @@ std::optional<Stage8LocalRefInflationConflict> FindStage8LocalRefInflationConfli
 std::optional<size_t> FindStage8LocalRefInflationConflictBlockImpl(
     const RtlControlFlowGraph& in, const RtlControlFlowGraph& pre_flow_cfg,
     const CompilationProfile& profile, const StageGuidance& guidance) {
-  const std::optional<Stage8LocalRefInflationConflict> c =
-      FindStage8LocalRefInflationConflictImpl(in, pre_flow_cfg, profile, guidance);
-  return c.has_value() ? std::optional<size_t>(c->block) : std::nullopt;
+  const std::optional<Stage8RefInflationConflict> c = FindStage8RefInflationConflictImpl(
+      in, pre_flow_cfg, profile, guidance, /*allow_global_conflict=*/false);
+  return (c.has_value() && !c->is_global) ? std::optional<size_t>(c->block) : std::nullopt;
 }
 
 StageStepOutput EvaluateStage8FlowCached(const RtlControlFlowGraph& in,
@@ -2888,8 +2934,8 @@ StageStepOutput EvaluateStage8FlowCached(const RtlControlFlowGraph& in,
   StageStepOutput step = InvertPass08FlowAnalysisWithChoices(in, profile, assignments, guidance,
                                                              /*require_both_dispatch_modes=*/true);
   if (step.ok && verify_flow_replay) {
-    if (std::optional<Stage8LocalRefInflationConflict> conflict =
-            FindStage8LocalRefInflationConflictImpl(in, step.cfg, profile, guidance);
+    if (std::optional<Stage8RefInflationConflict> conflict =
+            FindStage8RefInflationConflictImpl(in, step.cfg, profile, guidance);
         conflict.has_value()) {
       step.ok = false;
       step.choice_points.clear();
@@ -2897,8 +2943,10 @@ StageStepOutput EvaluateStage8FlowCached(const RtlControlFlowGraph& in,
       step.conflict.failing_stage = PipelineStage::kStage8Flow;
       step.conflict.blamed_pseudos = std::move(conflict->pseudos);
       step.conflict.reason =
-          absl::StrCat("Pass08 (kFlow) local pseudo reg_n_refs exceeds flow.c count (block ",
-                       conflict->block, ")");
+          conflict->is_global
+              ? "Pass08 (kFlow) global pseudo reg_n_refs exceeds flow.c count"
+              : absl::StrCat("Pass08 (kFlow) local pseudo reg_n_refs exceeds flow.c count (block ",
+                             conflict->block, ")");
     }
   } else if (!step.ok && !verify_flow_replay && !in.rpo_blocks.empty()) {
     step.cfg = flow_model::StripFlowNotesAndSideband(in);
@@ -3592,6 +3640,7 @@ absl::btree_set<int> CollectSpeculativeB0RoundTripCallArgConflictRegs(
 
 constexpr uint64_t kStage4ConstDoubleInitHoistChoicePrefix = uint64_t{0x53340100u} << 32;
 constexpr uint64_t kStage4AuthenticLocalRefsChoicePrefix = uint64_t{0x53340200u} << 32;
+constexpr uint64_t kStage4AuthenticGlobalRefsChoicePrefix = uint64_t{0x53340300u} << 32;
 
 // Mirrors `flow.c:1679-1770` + `local-alloc.c:1277-1696`: when Stage 4's
 // `ReconcileSingleBlockLocalPriorities` synthetically altered `reg_n_refs` on
@@ -3693,6 +3742,7 @@ void ApplyStage4AuthenticLocalRefsChoicesImpl(
   }
   const size_t num_blocks = lreg_cfg->rpo_blocks.size();
   absl::btree_map<int, size_t> local_pseudo_block;
+  absl::btree_map<int, absl::btree_set<size_t>> pseudo_blocks;
   absl::btree_set<int> multi_block_pseudos;
   for (size_t b = 0; b < num_blocks; ++b) {
     for (const std::string& insn : lreg_cfg->rpo_blocks[b].instructions) {
@@ -3760,14 +3810,9 @@ void ApplyStage4AuthenticLocalRefsChoicesImpl(
   //      emit a Stage-4 ChoicePoint when Stage 3 guidance actually produces a
   //      valid reorder permutation AND Stage-4 re-evaluation cost is bounded
   //      (no spill slots, moderate pseudo/block/choice counts).
-  constexpr int kMaxGuidedMaxRegno = 160;
-  constexpr size_t kMaxGuidedBlockInsns = 48;
-  constexpr size_t kMaxGuidedBlocks = 4;
-  constexpr size_t kMaxGuidedBlockPseudos = 16;
-  constexpr size_t kMaxGuidedCallCrossingBlockPseudos = 6;
   const bool allow_guided_choice = lreg_cfg->sideband.spill_slots.empty() &&
-                                   lreg_cfg->sideband.max_regno <= kMaxGuidedMaxRegno &&
-                                   diffs_by_block.size() <= kMaxGuidedBlocks;
+                                   lreg_cfg->sideband.max_regno <= kStage48MaxGuidedMaxRegno &&
+                                   diffs_by_block.size() <= kStage48MaxGuidedBlocks;
   RtlControlFlowGraph probe = *lreg_cfg;
   for (const auto& [b, diffs] : diffs_by_block) {
     std::vector<std::pair<int, std::optional<int>>> saved_refs;
@@ -3795,7 +3840,7 @@ void ApplyStage4AuthenticLocalRefsChoicesImpl(
       }
     } else if (allow_guided_choice && !guidance.suppress_choice_blocks.contains(b) &&
                !guidance.skip_order_guidance_blocks.contains(b) &&
-               lreg_cfg->rpo_blocks[b].instructions.size() <= kMaxGuidedBlockInsns) {
+               lreg_cfg->rpo_blocks[b].instructions.size() <= kStage48MaxGuidedBlockInsns) {
       if (out_unpaired_libcall_conflict_block != nullptr &&
           !out_unpaired_libcall_conflict_block->has_value() &&
           BlockHasUnpairedDiLibcallRefDeficit(*lreg_cfg, b, diffs, profile)) {
@@ -3807,8 +3852,9 @@ void ApplyStage4AuthenticLocalRefsChoicesImpl(
             const auto cc_it = liveness_cfg.sideband.reg_n_calls_crossed.find(d.first);
             return cc_it != liveness_cfg.sideband.reg_n_calls_crossed.end() && cc_it->second > 0;
           });
-      const size_t max_pseudos =
-          has_call_crossing_pseudo ? kMaxGuidedCallCrossingBlockPseudos : kMaxGuidedBlockPseudos;
+      const size_t max_pseudos = has_call_crossing_pseudo
+                                     ? kStage48MaxGuidedCallCrossingBlockPseudos
+                                     : kStage48MaxGuidedBlockPseudos;
       if (diffs.size() <= max_pseudos) {
         const std::vector<std::vector<size_t>> perms =
             BuildLocalAllocGuidancePermutations(probe, liveness_cfg, b, mis, mips_cfg, summary,
@@ -3924,6 +3970,149 @@ bool IsConstDoubleInitHoistBarrier(const RtlPatternAndNotes& pn, int pseudo,
   return IsUnallocatedRegEquivConstDoubleInit(pn, sideband, /*out_pseudo=*/nullptr);
 }
 
+bool IsBareDeadNoopOrUnusedHardRegMoveForFlow(const RtlPatternAndNotes& pn) {
+  const RtlExpr& pat = pn.pattern;
+  if (!pat.IsSet() || pat.children.size() != 2 || pat.SetDest().op != RtlOp::kReg ||
+      pat.SetSrc().op != RtlOp::kReg || pat.SetDest().IsArgPointerReg() ||
+      pat.SetSrc().IsArgPointerReg() || pat.SetDest().flags.volatil ||
+      pat.SetDest().flags.integrated) {
+    return false;
+  }
+  for (const RtlRegNote& n : pn.reg_notes) {
+    if (n.kind == RtlMachineMode::kRegRetval || n.kind == RtlMachineMode::kRegLibcall ||
+        n.kind == RtlMachineMode::kRegEqual || n.kind == RtlMachineMode::kRegEquiv ||
+        n.kind == RtlMachineMode::kRegNoConflict) {
+      return false;
+    }
+  }
+  // Mirrors `flow.c:1705-1739` (`insn_dead_p`): bare `(set X X)` or a pure
+  // move setting a non-fixed hard reg marked `REG_UNUSED` is dead in `flow`.
+  if (pat.SetDest().RegNo() == pat.SetSrc().RegNo() && pat.SetDest().mode == pat.SetSrc().mode) {
+    return true;
+  }
+  const int dr = pat.SetDest().RegNo();
+  if (!pat.SetDest().IsHardReg() || dr < 2 || dr == 28 || dr == 29 || dr == 30 || dr == 31) {
+    return false;
+  }
+  return std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& n) {
+    return n.kind == RtlMachineMode::kRegUnused && n.datum.IsHardReg() && n.datum.RegNo() == dr &&
+           n.datum.mode == pat.SetDest().mode;
+  });
+}
+
+void CanonicalizeStage5O1HardRegFlowNotesImpl(RtlControlFlowGraph* sched_cfg,
+                                              const CompilationProfile& profile) {
+  if (sched_cfg == nullptr || sched_cfg->rpo_blocks.empty() ||
+      ParseProfileFlags(profile).RunsSched1()) {
+    return;
+  }
+  const size_t num_blocks = sched_cfg->rpo_blocks.size();
+  std::vector<std::vector<std::optional<RtlPatternAndNotes>>> parsed(num_blocks);
+  for (size_t b = 0; b < num_blocks; ++b) {
+    RtlBasicBlock& blk = sched_cfg->rpo_blocks[b];
+    const bool synced = (blk.rtl_insns.size() == blk.instructions.size());
+    size_t write_i = 0;
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      auto pn = ParsePatternAndNotes(blk.instructions[i]);
+      if (pn.ok() && IsBareDeadNoopOrUnusedHardRegMoveForFlow(*pn)) continue;
+      if (write_i != i) {
+        blk.instructions[write_i] = std::move(blk.instructions[i]);
+        if (synced) blk.rtl_insns[write_i] = std::move(blk.rtl_insns[i]);
+      }
+      if (pn.ok()) {
+        // Mirrors `flow.c:2513`: keep `REG_DEAD`/`REG_UNUSED` before `REG_EQUIV`
+        // on hard-register `SET`s not stripped by `InvertUpdateEquivRegs`.
+        const RtlExpr* ss = pn->pattern.IsSet() ? &pn->pattern : nullptr;
+        if (ss == nullptr && pn->pattern.IsParallel()) {
+          for (const RtlExpr& ch : pn->pattern.children) {
+            if (ch.IsSet()) {
+              ss = (ss == nullptr) ? &ch : nullptr;
+              if (ss == nullptr) break;
+            }
+          }
+        }
+        if (ss != nullptr && ss->SetDest().IsHardReg() && pn->reg_notes.size() >= 2) {
+          const auto before = pn->reg_notes;
+          auto has_equiv = std::any_of(before.begin(), before.end(), [](const RtlRegNote& n) {
+            return n.kind == RtlMachineMode::kRegEquiv;
+          });
+          if (has_equiv) {
+            std::stable_partition(
+                pn->reg_notes.begin(), pn->reg_notes.end(), [](const RtlRegNote& n) {
+                  return n.kind == RtlMachineMode::kRegDead || n.kind == RtlMachineMode::kRegUnused;
+                });
+            if (pn->reg_notes != before) {
+              blk.instructions[write_i] = pn->ToGccPrintRtlString();
+              if (synced) blk.rtl_insns[write_i].canonical_pattern = blk.instructions[write_i];
+            }
+          }
+        }
+        parsed[b].push_back(std::move(*pn));
+      } else {
+        parsed[b].push_back(std::nullopt);
+      }
+      ++write_i;
+    }
+    blk.instructions.resize(write_i);
+    if (synced) blk.rtl_insns.resize(write_i);
+  }
+  RtlControlFlowGraph live_cfg = *sched_cfg;
+  live_cfg.sideband.reg_renumber.clear();
+  ReconstructRtlLiveness(&live_cfg, profile,
+                         {.reload_completed = false,
+                          .update_reg_notes = true,
+                          .preserve_phantom_pseudos = true,
+                          .apply_post_sched_and_equiv_live_length = true,
+                          .include_call_reg_notes = true,
+                          .infer_natural_loop_depth_if_no_notes =
+                              !sched_cfg->sideband.basic_block_live_at_start.empty()});
+  auto is_non_fixed_hr_du = [](const RtlRegNote& n) {
+    if ((n.kind != RtlMachineMode::kRegDead && n.kind != RtlMachineMode::kRegUnused) ||
+        !n.datum.IsHardReg() || n.datum.IsArgPointerReg()) {
+      return false;
+    }
+    const int r = n.datum.RegNo();
+    return r >= 2 && r != 28 && r != 29 && r != 30 && r != 31;
+  };
+  for (size_t b = 0; b < num_blocks && b < live_cfg.rpo_blocks.size(); ++b) {
+    RtlBasicBlock& blk = sched_cfg->rpo_blocks[b];
+    const RtlBasicBlock& live_blk = live_cfg.rpo_blocks[b];
+    const bool synced = (blk.rtl_insns.size() == blk.instructions.size());
+    for (size_t i = 0; i < blk.instructions.size() && i < live_blk.instructions.size(); ++i) {
+      if (!parsed[b][i].has_value()) continue;
+      auto live_pn = ParsePatternAndNotes(live_blk.instructions[i]);
+      if (!live_pn.ok()) continue;
+      RtlPatternAndNotes& pn = *parsed[b][i];
+      if (ContainsCallInExpr(pn.pattern) || pn.pattern.op == RtlOp::kUse) continue;
+      std::vector<RtlRegNote> cur_du, live_du;
+      for (const RtlRegNote& n : pn.reg_notes) {
+        if (is_non_fixed_hr_du(n)) cur_du.push_back(n);
+      }
+      for (const RtlRegNote& ln : live_pn->reg_notes) {
+        if (is_non_fixed_hr_du(ln)) live_du.push_back(ln);
+      }
+      if (cur_du == live_du) continue;
+      std::vector<RtlRegNote> rebuilt;
+      rebuilt.reserve(pn.reg_notes.size() + live_du.size());
+      for (const RtlRegNote& ln : live_du) {
+        if (ln.kind == RtlMachineMode::kRegDead) rebuilt.push_back(ln);
+      }
+      for (const RtlRegNote& n : pn.reg_notes) {
+        if (!is_non_fixed_hr_du(n) && n.kind == RtlMachineMode::kRegDead) rebuilt.push_back(n);
+      }
+      for (const RtlRegNote& ln : live_du) {
+        if (ln.kind == RtlMachineMode::kRegUnused) rebuilt.push_back(ln);
+      }
+      for (const RtlRegNote& n : pn.reg_notes) {
+        if (!is_non_fixed_hr_du(n) && n.kind != RtlMachineMode::kRegDead) rebuilt.push_back(n);
+      }
+      pn.reg_notes = std::move(rebuilt);
+      blk.instructions[i] = pn.ToGccPrintRtlString();
+      if (synced) blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+    }
+  }
+}
+
 void CanonicalizeStage4FlowNotesForCse2Impl(RtlControlFlowGraph* lreg_cfg,
                                             const CompilationProfile& profile) {
   if (lreg_cfg == nullptr || lreg_cfg->rpo_blocks.empty()) {
@@ -3935,8 +4124,8 @@ void CanonicalizeStage4FlowNotesForCse2Impl(RtlControlFlowGraph* lreg_cfg,
   absl::btree_map<int, absl::btree_set<size_t>> pseudo_blocks;
   for (size_t b = 0; b < num_blocks; ++b) {
     RtlBasicBlock& blk = lreg_cfg->rpo_blocks[b];
+    const bool synced_pass1 = (blk.rtl_insns.size() == blk.instructions.size());
     parsed[b].resize(blk.instructions.size());
-    bool blk_changed = false;
     for (size_t i = 0; i < blk.instructions.size(); ++i) {
       auto pn = ParsePatternAndNotes(blk.instructions[i]);
       if (!pn.ok()) {
@@ -3951,7 +4140,7 @@ void CanonicalizeStage4FlowNotesForCse2Impl(RtlControlFlowGraph* lreg_cfg,
           pseudo_blocks[node.RegNo()].insert(b);
         }
       });
-      // Mirrors `flow.c:1907-1928, 2360` (`mark_set_regs` / `mark_set_1`):
+      // Mirrors `flow.c:1907-1928, 2131-2136` (`mark_set_regs` / `mark_set_1`):
       // `flow` visits `PARALLEL` elements from last to first and prepends each
       // `REG_UNUSED (scratch:M)`, so `REG_UNUSED (scratch:...)` notes always
       // appear in ascending `PARALLEL` clobber order.
@@ -3987,15 +4176,14 @@ void CanonicalizeStage4FlowNotesForCse2Impl(RtlControlFlowGraph* lreg_cfg,
                 pn->reg_notes[scratch_note_slots[k]].datum = clobber_scratches[k];
               }
               blk.instructions[i] = pn->ToGccPrintRtlString();
-              blk_changed = true;
+              if (synced_pass1) {
+                blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+              }
             }
           }
         }
       }
       parsed[b][i] = std::move(*pn);
-    }
-    if (blk_changed) {
-      blk.SyncRtlInsnsFromInstructions();
     }
   }
 
@@ -4026,7 +4214,7 @@ void CanonicalizeStage4FlowNotesForCse2Impl(RtlControlFlowGraph* lreg_cfg,
   for (size_t b = 0; b < num_blocks && b < live_cfg.rpo_blocks.size(); ++b) {
     RtlBasicBlock& blk = lreg_cfg->rpo_blocks[b];
     const RtlBasicBlock& live_blk = live_cfg.rpo_blocks[b];
-    bool blk_changed = false;
+    const bool synced_pass2 = (blk.rtl_insns.size() == blk.instructions.size());
     for (size_t i = 0; i < blk.instructions.size() && i < live_blk.instructions.size(); ++i) {
       if (!parsed[b][i].has_value()) {
         continue;
@@ -4060,11 +4248,10 @@ void CanonicalizeStage4FlowNotesForCse2Impl(RtlControlFlowGraph* lreg_cfg,
       }
       if (insn_changed) {
         blk.instructions[i] = pn.ToGccPrintRtlString();
-        blk_changed = true;
+        if (synced_pass2) {
+          blk.rtl_insns[i].canonical_pattern = blk.instructions[i];
+        }
       }
-    }
-    if (blk_changed) {
-      blk.SyncRtlInsnsFromInstructions();
     }
   }
 }
@@ -4181,10 +4368,93 @@ void ApplyStage4ConstDoubleInitHoistChoicesImpl(RtlControlFlowGraph* lreg_cfg,
   }
 }
 
+void PopulateStage4GlobalAllocConflict(const RtlControlFlowGraph& in,
+                                       const CompilationProfile& profile,
+                                       const std::vector<GlobalAllocMismatchSite>& mismatch_sites,
+                                       const absl::btree_set<size_t>& mismatched_blocks,
+                                       int primary_mismatches, absl::string_view reason_prefix,
+                                       ConflictWitness* out_conflict) {
+  out_conflict->failing_stage = PipelineStage::kStage4GregReload;
+  if (!mismatched_blocks.empty()) {
+    out_conflict->blamed_blocks = mismatched_blocks;
+    // Mirrors `flow.c:1679-1686` and `global.c:364-398, 587-608` (`global_alloc`
+    // live-length computation and `allocno_compare` priority ordering): widen
+    // single-block Stage 3 live-length guidance (`kMaxGuidedGlobalBlocks = 1`)
+    // to `primary_mismatches == 2` when both pseudos received hard registers
+    // (`sim_hr >= 0`) in a direct cross-eviction pair (`s0.target_hr`
+    // overlaps `s1.sim_hr` or `s0.sim_hr` overlaps `s1.target_hr`) and both
+    // pseudos are referenced in the guided block `b`.
+    auto spans_overlap = [](int a_hr, int a_n, int b_hr, int b_n) {
+      return a_hr >= 0 && b_hr >= 0 && a_hr < b_hr + b_n && b_hr < a_hr + a_n;
+    };
+    const bool coupled_two_mismatch_pair =
+        mismatch_sites.size() == 2 && ([&]() {
+          const GlobalAllocMismatchSite& s0 = mismatch_sites[0];
+          const GlobalAllocMismatchSite& s1 = mismatch_sites[1];
+          return s0.sim_hr >= 0 && s1.sim_hr >= 0 &&
+                 (spans_overlap(s0.target_hr, s0.nregs, s1.sim_hr, s1.nregs) ||
+                  spans_overlap(s0.sim_hr, s0.nregs, s1.target_hr, s1.nregs));
+        })();
+    const int max_guided_global_mismatches = coupled_two_mismatch_pair ? 2 : 1;
+    constexpr size_t kMaxGuidedGlobalBlocks = 1;
+    if (ParseProfileFlags(profile).RunsSched2() &&
+        primary_mismatches <= max_guided_global_mismatches) {
+      for (size_t b : out_conflict->blamed_blocks) {
+        if (out_conflict->preferred_block_insn_orders.size() >= kMaxGuidedGlobalBlocks) {
+          break;
+        }
+        if (primary_mismatches == 2 && std::any_of(mismatch_sites.begin(), mismatch_sites.end(),
+                                                   [b](const GlobalAllocMismatchSite& ms) {
+                                                     return !ms.blocks_referenced.contains(b);
+                                                   })) {
+          continue;
+        }
+        std::vector<std::vector<size_t>> perms =
+            BuildGlobalAllocGuidancePermutations(in, b, mismatch_sites, profile);
+        if (!perms.empty()) {
+          out_conflict->preferred_block_insn_orders[b] = std::move(perms);
+        }
+      }
+    }
+  } else {
+    out_conflict->is_global_conflict = true;
+  }
+  out_conflict->reason =
+      absl::StrCat(reason_prefix, " (", primary_mismatches, " mismatched pseudos)");
+}
+
+uint64_t ComputeStage4GlobalMismatchChoiceId(const RtlControlFlowGraph& in,
+                                             const absl::btree_set<size_t>& blocks) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  mix(static_cast<uint64_t>(in.rpo_blocks.size()));
+  for (size_t b : blocks) {
+    mix(static_cast<uint64_t>(b));
+    if (b >= in.rpo_blocks.size()) {
+      continue;
+    }
+    for (size_t succ : in.rpo_blocks[b].successors) {
+      mix(static_cast<uint64_t>(succ));
+    }
+    mix(0xfeULL);
+    for (const std::string& insn : in.rpo_blocks[b].instructions) {
+      for (unsigned char c : insn) {
+        mix(static_cast<uint64_t>(c));
+      }
+      mix(0xffULL);
+    }
+  }
+  return kStage4AuthenticGlobalRefsChoicePrefix | (h & 0xffffffffULL);
+}
+
 uint64_t FingerprintStage4Input(const RtlControlFlowGraph& cfg, const CompilationProfile& profile,
                                 const StageAssignments& assignments, bool opt_enabled,
                                 bool verify_alloc_replay, bool track_insn_provenance,
-                                bool emit_stage4_choices, bool emit_stage4_authentic_local_refs,
+                                bool emit_stage4_choices, bool canonicalize_stage4_flow_notes,
+                                bool emit_stage4_authentic_local_refs,
                                 const StageGuidance& guidance) {
   uint64_t h = FingerprintStage2Input(cfg, profile, assignments, opt_enabled, verify_alloc_replay,
                                       track_insn_provenance, emit_stage4_choices,
@@ -4193,6 +4463,7 @@ uint64_t FingerprintStage4Input(const RtlControlFlowGraph& cfg, const Compilatio
     h ^= v;
     h *= 1099511628211ULL;
   };
+  mix(static_cast<uint64_t>(canonicalize_stage4_flow_notes));
   for (size_t sb : guidance.suppress_choice_blocks) {
     mix(static_cast<uint64_t>(sb));
   }
@@ -4203,19 +4474,18 @@ uint64_t FingerprintStage4Input(const RtlControlFlowGraph& cfg, const Compilatio
   return h;
 }
 
-StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
-                                         const CompilationProfile& profile,
-                                         const StageAssignments& assignments, bool opt_enabled,
-                                         bool verify_alloc_replay, bool track_insn_provenance,
-                                         bool emit_stage4_choices,
-                                         bool emit_stage4_authentic_local_refs,
-                                         const StageGuidance& guidance) {
+StageStepOutput EvaluateStage4GregCached(
+    const RtlControlFlowGraph& in, const CompilationProfile& profile,
+    const StageAssignments& assignments, bool opt_enabled, bool verify_alloc_replay,
+    bool track_insn_provenance, bool emit_stage4_choices, bool canonicalize_stage4_flow_notes,
+    bool emit_stage4_authentic_local_refs, const StageGuidance& guidance) {
   struct Stage4MemoEntry {
     uint64_t fingerprint = 0;
     bool opt_enabled = false;
     bool verify_alloc_replay = false;
     bool track_insn_provenance = false;
     bool emit_stage4_choices = false;
+    bool canonicalize_stage4_flow_notes = false;
     bool emit_stage4_authentic_local_refs = false;
     CompilationProfile profile;
     StageAssignments assignments;
@@ -4225,9 +4495,10 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     StageStepOutput out_step;
   };
   thread_local BoundedFingerprintMemo<Stage4MemoEntry, kStageMemoCapacity> cache;
-  const uint64_t fp = FingerprintStage4Input(
-      in, profile, assignments, opt_enabled, verify_alloc_replay, track_insn_provenance,
-      emit_stage4_choices, emit_stage4_authentic_local_refs, guidance);
+  const uint64_t fp = FingerprintStage4Input(in, profile, assignments, opt_enabled,
+                                             verify_alloc_replay, track_insn_provenance,
+                                             emit_stage4_choices, canonicalize_stage4_flow_notes,
+                                             emit_stage4_authentic_local_refs, guidance);
   if (const Stage4MemoEntry* hit = cache.Find(
           fp,
           [&](const Stage4MemoEntry& entry) {
@@ -4235,6 +4506,7 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
                    entry.verify_alloc_replay == verify_alloc_replay &&
                    entry.track_insn_provenance == track_insn_provenance &&
                    entry.emit_stage4_choices == emit_stage4_choices &&
+                   entry.canonicalize_stage4_flow_notes == canonicalize_stage4_flow_notes &&
                    entry.emit_stage4_authentic_local_refs == emit_stage4_authentic_local_refs &&
                    entry.assignments == assignments &&
                    entry.suppress_choice_blocks == guidance.suppress_choice_blocks &&
@@ -4257,54 +4529,10 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     step.conflict.reason = "Pass04 (kLreg) failed";
   } else if (opt_enabled && verify_alloc_replay && global_report.primary_mismatches > 0) {
     step.ok = false;
-    step.conflict.failing_stage = PipelineStage::kStage4GregReload;
-    if (!global_report.mismatched_blocks.empty()) {
-      step.conflict.blamed_blocks = std::move(global_report.mismatched_blocks);
-      // Mirrors `flow.c:1679-1686` and `global.c:364-398, 587-608` (`global_alloc`
-      // live-length computation and `allocno_compare` priority ordering): widen
-      // single-block Stage 3 live-length guidance (`kMaxGuidedGlobalBlocks = 1`)
-      // to `primary_mismatches == 2` when both pseudos received hard registers
-      // (`sim_hr >= 0`) in a direct cross-eviction pair (`s0.target_hr`
-      // overlaps `s1.sim_hr` or `s0.sim_hr` overlaps `s1.target_hr`) and both
-      // pseudos are referenced in the guided block `b`.
-      auto spans_overlap = [](int a_hr, int a_n, int b_hr, int b_n) {
-        return a_hr >= 0 && b_hr >= 0 && a_hr < b_hr + b_n && b_hr < a_hr + a_n;
-      };
-      const bool coupled_two_mismatch_pair =
-          global_report.mismatch_sites.size() == 2 && ([&]() {
-            const GlobalAllocMismatchSite& s0 = global_report.mismatch_sites[0];
-            const GlobalAllocMismatchSite& s1 = global_report.mismatch_sites[1];
-            return s0.sim_hr >= 0 && s1.sim_hr >= 0 &&
-                   (spans_overlap(s0.target_hr, s0.nregs, s1.sim_hr, s1.nregs) ||
-                    spans_overlap(s0.sim_hr, s0.nregs, s1.target_hr, s1.nregs));
-          })();
-      const int max_guided_global_mismatches = coupled_two_mismatch_pair ? 2 : 1;
-      constexpr size_t kMaxGuidedGlobalBlocks = 1;
-      if (ParseProfileFlags(profile).RunsSched2() &&
-          global_report.primary_mismatches <= max_guided_global_mismatches) {
-        for (size_t b : step.conflict.blamed_blocks) {
-          if (step.conflict.preferred_block_insn_orders.size() >= kMaxGuidedGlobalBlocks) {
-            break;
-          }
-          if (global_report.primary_mismatches == 2 &&
-              std::any_of(global_report.mismatch_sites.begin(), global_report.mismatch_sites.end(),
-                          [b](const GlobalAllocMismatchSite& ms) {
-                            return !ms.blocks_referenced.contains(b);
-                          })) {
-            continue;
-          }
-          std::vector<std::vector<size_t>> perms =
-              BuildGlobalAllocGuidancePermutations(in, b, global_report.mismatch_sites, profile);
-          if (!perms.empty()) {
-            step.conflict.preferred_block_insn_orders[b] = std::move(perms);
-          }
-        }
-      }
-    } else {
-      step.conflict.is_global_conflict = true;
-    }
-    step.conflict.reason = absl::StrCat("Pass04 (kGreg) global_alloc replay mismatch (",
-                                        global_report.primary_mismatches, " mismatched pseudos)");
+    PopulateStage4GlobalAllocConflict(
+        in, profile, global_report.mismatch_sites, global_report.mismatched_blocks,
+        global_report.primary_mismatches, "Pass04 (kGreg) global_alloc replay mismatch",
+        &step.conflict);
   } else if (const absl::btree_set<int> spec_b0_arg_regs =
                  emit_stage4_authentic_local_refs
                      ? CollectSpeculativeB0RoundTripCallArgConflictRegs(
@@ -4317,32 +4545,70 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
     step.conflict.reason =
         "Pass04 (kGreg) authentic global_alloc mismatch with speculative B0 call-arg copy";
   } else {
-    y.pass = RtlPassKind::kLreg;
-    if (emit_stage4_choices) {
-      ApplyStage4ConstDoubleInitHoistChoicesImpl(&y, assignments, &step.choice_points);
-    }
-    std::optional<size_t> unpaired_libcall_conflict_block;
-    if (emit_stage4_authentic_local_refs) {
-      CanonicalizeStage4FlowNotesForCse2Impl(&y, profile);
-      ApplyStage4AuthenticLocalRefsChoicesImpl(&y, profile, assignments, guidance,
-                                               &step.choice_points,
-                                               &unpaired_libcall_conflict_block);
-    }
-    if (unpaired_libcall_conflict_block.has_value()) {
-      step.ok = false;
-      step.choice_points.clear();
-      step.conflict.failing_stage = PipelineStage::kStage4GregReload;
-      step.conflict.blamed_blocks = {*unpaired_libcall_conflict_block};
-      step.conflict.reason =
-          absl::StrCat("Pass04 (kGreg) unpaired REG_LIBCALL authentic local_alloc mismatch (block ",
-                       *unpaired_libcall_conflict_block, ")");
-    } else {
-      if (track_insn_provenance) {
-        step.output_insn_to_input_insn =
-            BuildMonotonicInsnProvenance(in, y, /*use_reg_renumber=*/true);
+    bool reject_authentic_global = false;
+    if (emit_stage4_authentic_local_refs && opt_enabled && verify_alloc_replay &&
+        y.sideband.spill_slots.empty() && y.sideband.max_regno <= kStage48MaxGuidedGlobalMaxRegno &&
+        !global_report.authentic_global_mismatch_sites.empty() &&
+        !global_report.authentic_global_mismatched_blocks.empty() &&
+        global_report.authentic_global_mismatched_blocks.size() <=
+            kStage48MaxGuidedGlobalMismatchBlocks &&
+        !global_report.inflated_global_pseudos.empty() &&
+        global_report.inflated_global_pseudos.size() <= kStage48MaxGuidedGlobalPseudos) {
+      const uint64_t choice_id =
+          ComputeStage4GlobalMismatchChoiceId(in, global_report.authentic_global_mismatched_blocks);
+      if (LookupChoiceAssignment(assignments, choice_id) == 1) {
+        reject_authentic_global = true;
+        step.ok = false;
+        step.choice_points.clear();
+        PopulateStage4GlobalAllocConflict(
+            in, profile, global_report.authentic_global_mismatch_sites,
+            global_report.authentic_global_mismatched_blocks,
+            static_cast<int>(global_report.authentic_global_mismatch_sites.size()),
+            "Pass04 (kGreg) authentic global_alloc replay mismatch", &step.conflict);
+      } else {
+        ChoiceScope scope;
+        scope.pseudo_regs = global_report.authentic_global_mismatched_pseudos;
+        scope.pseudo_regs.insert(global_report.inflated_global_pseudos.begin(),
+                                 global_report.inflated_global_pseudos.end());
+        step.choice_points.push_back(ChoicePoint{
+            .stage = PipelineStage::kStage4GregReload,
+            .choice_id = choice_id,
+            .scope = std::move(scope),
+            .num_alternatives = 2,
+            .debug_label = "stage4_authentic_global_refs",
+        });
       }
-      step.ok = true;
-      step.cfg = std::move(y);
+    }
+    if (!reject_authentic_global) {
+      y.pass = RtlPassKind::kLreg;
+      if (emit_stage4_choices) {
+        ApplyStage4ConstDoubleInitHoistChoicesImpl(&y, assignments, &step.choice_points);
+      }
+      std::optional<size_t> unpaired_libcall_conflict_block;
+      if (canonicalize_stage4_flow_notes) {
+        CanonicalizeStage4FlowNotesForCse2Impl(&y, profile);
+      }
+      if (emit_stage4_authentic_local_refs) {
+        ApplyStage4AuthenticLocalRefsChoicesImpl(&y, profile, assignments, guidance,
+                                                 &step.choice_points,
+                                                 &unpaired_libcall_conflict_block);
+      }
+      if (unpaired_libcall_conflict_block.has_value()) {
+        step.ok = false;
+        step.choice_points.clear();
+        step.conflict.failing_stage = PipelineStage::kStage4GregReload;
+        step.conflict.blamed_blocks = {*unpaired_libcall_conflict_block};
+        step.conflict.reason = absl::StrCat(
+            "Pass04 (kGreg) unpaired REG_LIBCALL authentic local_alloc mismatch (block ",
+            *unpaired_libcall_conflict_block, ")");
+      } else {
+        if (track_insn_provenance) {
+          step.output_insn_to_input_insn =
+              BuildMonotonicInsnProvenance(in, y, /*use_reg_renumber=*/true);
+        }
+        step.ok = true;
+        step.cfg = std::move(y);
+      }
     }
   }
 
@@ -4351,6 +4617,7 @@ StageStepOutput EvaluateStage4GregCached(const RtlControlFlowGraph& in,
   slot.verify_alloc_replay = verify_alloc_replay;
   slot.track_insn_provenance = track_insn_provenance;
   slot.emit_stage4_choices = emit_stage4_choices;
+  slot.canonicalize_stage4_flow_notes = canonicalize_stage4_flow_notes;
   slot.emit_stage4_authentic_local_refs = emit_stage4_authentic_local_refs;
   slot.profile = profile;
   slot.assignments = assignments;
@@ -4366,23 +4633,24 @@ StageStepOutput EvaluateStage5LregCached(const RtlControlFlowGraph& in,
                                          const CompilationProfile& profile,
                                          const StageAssignments& assignments, bool opt_enabled,
                                          bool verify_alloc_replay, bool track_insn_provenance,
-                                         bool emit_stage5_choices) {
+                                         bool emit_stage5_choices,
+                                         bool canonicalize_o1_flow_notes) {
   struct Stage5MemoEntry {
     uint64_t fingerprint = 0;
     bool opt_enabled = false;
     bool verify_alloc_replay = false;
     bool track_insn_provenance = false;
     bool emit_stage5_choices = false;
+    bool canonicalize_o1_flow_notes = false;
     CompilationProfile profile;
     StageAssignments assignments;
     RtlControlFlowGraph in_cfg;
     StageStepOutput out_step;
   };
   thread_local BoundedFingerprintMemo<Stage5MemoEntry, kStageMemoCapacity> cache;
-  const uint64_t fp =
-      FingerprintStage2Input(in, profile, assignments, opt_enabled, verify_alloc_replay,
-                             track_insn_provenance, emit_stage5_choices,
-                             /*emit_stage3_and_birthing_choices=*/false);
+  const uint64_t fp = FingerprintStage2Input(in, profile, assignments, opt_enabled,
+                                             verify_alloc_replay, track_insn_provenance,
+                                             emit_stage5_choices, canonicalize_o1_flow_notes);
   if (const Stage5MemoEntry* hit =
           cache.Find(fp,
                      [&](const Stage5MemoEntry& entry) {
@@ -4390,6 +4658,7 @@ StageStepOutput EvaluateStage5LregCached(const RtlControlFlowGraph& in,
                               entry.verify_alloc_replay == verify_alloc_replay &&
                               entry.track_insn_provenance == track_insn_provenance &&
                               entry.emit_stage5_choices == emit_stage5_choices &&
+                              entry.canonicalize_o1_flow_notes == canonicalize_o1_flow_notes &&
                               entry.assignments == assignments &&
                               StageProfileFlagsEqual(entry.profile, profile) &&
                               RtlCfgsStructurallyEqual(entry.in_cfg, in);
@@ -4444,6 +4713,7 @@ StageStepOutput EvaluateStage5LregCached(const RtlControlFlowGraph& in,
       slot.verify_alloc_replay = verify_alloc_replay;
       slot.track_insn_provenance = track_insn_provenance;
       slot.emit_stage5_choices = emit_stage5_choices;
+      slot.canonicalize_o1_flow_notes = canonicalize_o1_flow_notes;
       slot.profile = profile;
       slot.assignments = assignments;
       slot.in_cfg = in;
@@ -4463,6 +4733,9 @@ StageStepOutput EvaluateStage5LregCached(const RtlControlFlowGraph& in,
     step.conflict.reason = "Pass05 (kSched) failed";
   } else {
     y.pass = RtlPassKind::kSched;
+    if (canonicalize_o1_flow_notes) {
+      CanonicalizeStage5O1HardRegFlowNotesImpl(&y, profile);
+    }
     if (track_insn_provenance) {
       step.output_insn_to_input_insn =
           BuildMonotonicInsnProvenance(in, y, /*use_reg_renumber=*/false);
@@ -4498,6 +4771,7 @@ StageStepOutput EvaluateStage5LregCached(const RtlControlFlowGraph& in,
   slot.verify_alloc_replay = verify_alloc_replay;
   slot.track_insn_provenance = track_insn_provenance;
   slot.emit_stage5_choices = emit_stage5_choices;
+  slot.canonicalize_o1_flow_notes = canonicalize_o1_flow_notes;
   slot.profile = profile;
   slot.assignments = assignments;
   slot.in_cfg = in;
@@ -4684,9 +4958,10 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
   const int target_rank = StagePassRank(target_pass);
 
   const bool emit_stage0_final_note_choices = (target_rank <= StagePassRank(RtlPassKind::kFlow));
+  const bool emit_stage0_combine_use_anchors = (target_rank <= StagePassRank(RtlPassKind::kCse2));
 
   auto stage0 = MakeStage0Adapter([profile, opt_enabled, sched1_enabled, sched2_enabled,
-                                   emit_stage0_final_note_choices](
+                                   emit_stage0_final_note_choices, emit_stage0_combine_use_anchors](
                                       const Stage0FunctionInput& input,
                                       const StageAssignments& assignments) -> StageStepOutput {
     StageStepOutput step;
@@ -4710,7 +4985,8 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
       sched_model::ApplyStage0VolatileBaseChoices(&y, profile, assignments, &step.choice_points);
     }
     if (opt_enabled && emit_stage0_final_note_choices) {
-      sched_model::ApplyStage0FinalNoteChoices(&y, profile, assignments, &step.choice_points);
+      sched_model::ApplyStage0FinalNoteChoices(&y, profile, assignments, &step.choice_points,
+                                               emit_stage0_combine_use_anchors);
     }
     step.ok = true;
     step.cfg = std::move(y);
@@ -4734,6 +5010,8 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
   const bool emit_stage3_and_birthing_choices = (target_rank <= StagePassRank(RtlPassKind::kLreg));
   const bool emit_stage4_choices =
       opt_enabled && sched1_enabled && (target_rank <= StagePassRank(RtlPassKind::kCombine));
+  const bool canonicalize_stage4_flow_notes =
+      opt_enabled && (target_rank <= StagePassRank(RtlPassKind::kCse2));
   const bool emit_stage4_authentic_local_refs = opt_enabled && sched2_enabled &&
                                                 verify_alloc_replay &&
                                                 (target_rank <= StagePassRank(RtlPassKind::kCse2));
@@ -4772,25 +5050,29 @@ PipelineSolver MakeStages0To6PipelineSolver(const CompilationProfile& profile,
     stages.push_back(MakeGuidedPipelineStageAdapter(
         PipelineStage::kStage4GregReload,
         [profile, opt_enabled, verify_alloc_replay, track_insn_provenance, emit_stage4_choices,
-         emit_stage4_authentic_local_refs](const RtlControlFlowGraph& in,
-                                           const StageAssignments& assignments,
-                                           const StageGuidance& guidance) -> StageStepOutput {
-          return EvaluateStage4GregCached(
-              in, profile, assignments, opt_enabled, verify_alloc_replay, track_insn_provenance,
-              emit_stage4_choices, emit_stage4_authentic_local_refs, guidance);
+         canonicalize_stage4_flow_notes, emit_stage4_authentic_local_refs](
+            const RtlControlFlowGraph& in, const StageAssignments& assignments,
+            const StageGuidance& guidance) -> StageStepOutput {
+          return EvaluateStage4GregCached(in, profile, assignments, opt_enabled,
+                                          verify_alloc_replay, track_insn_provenance,
+                                          emit_stage4_choices, canonicalize_stage4_flow_notes,
+                                          emit_stage4_authentic_local_refs, guidance);
         },
         /*accepts_order_refinement=*/false));
   }
 
   if (start_rank >= StagePassRank(RtlPassKind::kLreg) &&
       target_rank <= StagePassRank(RtlPassKind::kSched)) {
+    const bool canonicalize_o1_flow_notes =
+        opt_enabled && !sched1_enabled && (target_rank <= StagePassRank(RtlPassKind::kCse2));
     stages.push_back(MakePipelineStageAdapter(
         PipelineStage::kStage5LregLocalAlloc,
-        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance, emit_stage5_choices](
-            const RtlControlFlowGraph& in, const StageAssignments& assignments) -> StageStepOutput {
+        [profile, opt_enabled, verify_alloc_replay, track_insn_provenance, emit_stage5_choices,
+         canonicalize_o1_flow_notes](const RtlControlFlowGraph& in,
+                                     const StageAssignments& assignments) -> StageStepOutput {
           return EvaluateStage5LregCached(in, profile, assignments, opt_enabled,
                                           verify_alloc_replay, track_insn_provenance,
-                                          emit_stage5_choices);
+                                          emit_stage5_choices, canonicalize_o1_flow_notes);
         }));
   }
 
