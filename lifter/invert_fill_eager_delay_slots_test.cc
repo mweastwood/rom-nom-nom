@@ -5244,5 +5244,123 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
   }
 }
 
+TEST(InvertFillEagerDelaySlotsUnitTest,
+     BlockHasPriorSimpleDelaySlotCandidateUsesPatternsConflictForReorg) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto make_cfg = [](bool prior_is_mem_store) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {prior_is_mem_store
+                       ? "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 31 ra))"
+                       : "(set (reg:SI 8 t0) (const_int 7))",
+                   "(set (reg:SI 3 v1) (mem:SI (reg:SI 4 a0)))",
+                   "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 3 v1) "
+                   "(const_int 0)) (label_ref L2) (pc)))) "
+                   "(insn (set (reg:SI 2 v0) (const_int 1)))])"},
+                  {2, 1}),
+        MakeBlock(1, false, {"(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 5)))"}, {3}),
+        MakeBlock(2, true, {"(set (reg:SI 2 v0) (const_int 0))"}, {3}),
+        MakeBlock(3, true,
+                  {"(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 29, 31}}, {1, {2, 29, 31}}, {2, {29, 31}}, {3, {2, 29, 31}}};
+    for (auto& blk : cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    return cfg;
+  };
+
+  // Positive: `sw $ra, 16($sp)` conflicts with the intervening `lw $v1, 0($a0)`
+  // under `PatternsConflictForReorg`, so `B0` has no prior simple delay-slot
+  // candidate and `(set $v0 1)` is returned to fallthrough `B1`.
+  {
+    const RtlControlFlowGraph pos =
+        InvertFillEagerDelaySlots(make_cfg(/*prior_is_mem_store=*/true), o2_mips2);
+    ASSERT_EQ(pos.rpo_blocks.size(), 4u) << pos.FormatSummary();
+    ASSERT_FALSE(pos.rpo_blocks[1].instructions.empty()) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0], "(set (reg:SI 2 v0) (const_int 1))")
+        << pos.FormatSummary();
+  }
+
+  // Negative: an independent prior ALU insn `(set $t0 7)` IS a valid simple
+  // delay-slot candidate in `B0`, blocking fallthrough steal into `B1`.
+  {
+    const RtlControlFlowGraph neg =
+        InvertFillEagerDelaySlots(make_cfg(/*prior_is_mem_store=*/false), o2_mips2);
+    ASSERT_EQ(neg.rpo_blocks.size(), 4u) << neg.FormatSummary();
+    ASSERT_FALSE(neg.rpo_blocks[1].instructions.empty()) << neg.FormatSummary();
+    EXPECT_NE(neg.rpo_blocks[1].instructions[0], "(set (reg:SI 2 v0) (const_int 1))")
+        << neg.FormatSummary();
+  }
+}
+
+TEST(InvertFillEagerDelaySlotsUnitTest,
+     IsOwnFallthroughDeadOnTargetStealAcceptsConsumerBeforeFilledEndJump) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto make_cfg = [](bool ft_reads_slot_before_end_jump) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    std::vector<std::string> b1_insns;
+    if (ft_reads_slot_before_end_jump) {
+      b1_insns.push_back("(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (const_int 3)))");
+    } else {
+      b1_insns.push_back("(set (reg:SI 8 t0) (const_int 3))");
+    }
+    b1_insns.push_back(
+        "(sequence [(jump_insn (set (pc) (label_ref L3))) "
+        "(insn (set (reg:SI 9 t1) (const_int 9)))])");
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) "
+                   "(const_int 0)) (label_ref L2) (pc)))) "
+                   "(insn (set (reg:SI 2 v0) (const_int 1)))])"},
+                  {2, 1}),
+        MakeBlock(1, false, std::move(b1_insns), {3}),
+        MakeBlock(2, true,
+                  {"(set (reg:SI 2 v0) (const_int 0))", "(set (reg:SI 8 t0) (const_int 0))",
+                   "(set (reg:SI 9 t1) (const_int 0))"},
+                  {3}),
+        MakeBlock(3, true,
+                  {"(set (reg/i:SI 2 v0) (plus:SI (reg:SI 8 t0) (reg:SI 9 t1)))",
+                   "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 29, 31}}, {1, {2, 29, 31}}, {2, {29, 31}}, {3, {8, 9, 29, 31}}};
+    for (auto& blk : cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    return cfg;
+  };
+
+  // Positive: `B1` consumes `$v0` strictly before its trailing filled end jump
+  // (`ft_consumer_idx + 1 < ft_blk.instructions.size()`), so `(set $v0 1)` is
+  // returned to `B1[0]`.
+  {
+    const RtlControlFlowGraph pos =
+        InvertFillEagerDelaySlots(make_cfg(/*ft_reads_slot_before_end_jump=*/true), o2_mips2);
+    ASSERT_EQ(pos.rpo_blocks.size(), 4u) << pos.FormatSummary();
+    ASSERT_FALSE(pos.rpo_blocks[1].instructions.empty()) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0], "(set (reg:SI 2 v0) (const_int 1))")
+        << pos.FormatSummary();
+  }
+
+  // Negative: when `B1` does not read `$v0` before its filled end jump,
+  // `(set $v0 1)` is NOT returned to `B1[0]`.
+  {
+    const RtlControlFlowGraph neg =
+        InvertFillEagerDelaySlots(make_cfg(/*ft_reads_slot_before_end_jump=*/false), o2_mips2);
+    ASSERT_EQ(neg.rpo_blocks.size(), 4u) << neg.FormatSummary();
+    ASSERT_FALSE(neg.rpo_blocks[1].instructions.empty()) << neg.FormatSummary();
+    EXPECT_NE(neg.rpo_blocks[1].instructions[0], "(set (reg:SI 2 v0) (const_int 1))")
+        << neg.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

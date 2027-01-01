@@ -3856,6 +3856,111 @@ TEST(InvertRelaxDelaySlotsTest, LeadingLoopNoteIgnoredWhenCountingSingleInsnFall
   }
 }
 
+TEST(InvertRelaxDelaySlotsTest,
+     FallthroughMoveConsumedPredRegDeadMultiBlockRunPositiveAndNegative) {
+  // Mirrors `jump.c:453-458` + `reorg.c:3788-3819`: a plain reg-to-reg move
+  // `(set (reg:SI 16 s0) (reg:SI 5 a1))` in a later unlabeled block `B3` in the
+  // fallthrough run consumes `(REG_DEAD (reg:SI 16 s0))` from a predecessor
+  // block `B0` in the `CODE_LABEL`-free predecessor run (`B0..B1`) when `$s0`
+  // is dead at `B0` exit (`dead_at_pb_exit`). That proves `B2` (fallthrough of
+  // `B1`) had no `CODE_LABEL` during `jump2`, preventing false inversion of
+  // `B1`. Breaking the run with a `CODE_LABEL` on `B3` OR keeping `$s0` live
+  // out of `B0` removes the proof and allows inversion.
+  const CompilationProfile o2_mips1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  auto make_cfg = [](bool label_on_b3, bool keep_s0_live_out_of_b0) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks.resize(5);
+
+    // B0: defines `$s0`, consumes `$s0` WITHOUT `REG_DEAD` (stripped by B3's
+    // move), and conditionally branches to B4 or falls through to B1.
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    cfg.rpo_blocks[0].AddPatternOnly("(set (mem:SI (reg:SI 6 a2)) (reg:SI 16 s0))");
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L4) (pc)))");
+    cfg.rpo_blocks[0].successors = {4, 1};
+
+    // B1 (unlabeled, same CODE_LABEL-free pred run as B0): bare conditional
+    // jump to labeled B4 whose fallthrough B2 starts with a call (cannot fill
+    // B1's branch delay slot) so `full_stage_witness` holds.
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = false;
+    cfg.rpo_blocks[1].AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 5 a1) (const_int 0)) (label_ref L4) (pc)))");
+    cfg.rpo_blocks[1].successors = {4, 2};
+
+    // B2 (unlabeled fallthrough of B1): starts with a call (unusable as delay
+    // slot) and falls through to B3. In `keep_s0_live_out_of_b0`, reads
+    // callee-saved `$s0` after the call so `$s0` is live out of B0.
+    cfg.rpo_blocks[2].id = 2;
+    cfg.rpo_blocks[2].has_label = false;
+    cfg.rpo_blocks[2].AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    if (keep_s0_live_out_of_b0) {
+      cfg.rpo_blocks[2].AddPatternOnly("(set (mem:SI (reg:SI 6 a2)) (reg:SI 16 s0))");
+    }
+    cfg.rpo_blocks[2].successors = {3};
+
+    // B3 (immediately after B2; unlabeled in positive, labeled in negative 1):
+    // contains the plain reg-to-reg move `(set (reg:SI 16 s0) (reg:SI 5 a1))`.
+    cfg.rpo_blocks[3].id = 3;
+    cfg.rpo_blocks[3].has_label = label_on_b3;
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 5 a1))");
+    cfg.rpo_blocks[3].AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 16 s0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[3].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+
+    // B4 (labeled target of B0 and B1): starts with length-2 `l.d` (ineligible
+    // for delay slot under `-mips1`) + filled return `SEQUENCE` so
+    // `cfg_has_any_sequence == true` and `B4` cannot supply a delay slot.
+    cfg.rpo_blocks[4].id = 4;
+    cfg.rpo_blocks[4].has_label = true;
+    cfg.rpo_blocks[4].AddPatternOnly(
+        "(set (reg:DF 46 $f14) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    cfg.rpo_blocks[4].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[4].AddPatternOnly(
+        "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg/i:SI 2 v0) (const_int 0)))])");
+    for (auto& blk : cfg.rpo_blocks) {
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    return cfg;
+  };
+
+  // Positive: multi-block unlabeled runs `B0..B1` and `B2..B3` prove `B2` was
+  // unlabeled during `jump2`, so `B1` is NOT inverted (stays `(ne:SI ...)`).
+  {
+    const RtlControlFlowGraph pos = InvertRelaxDelaySlots(
+        make_cfg(/*label_on_b3=*/false, /*keep_s0_live_out_of_b0=*/false), o2_mips1);
+    ASSERT_GE(pos.rpo_blocks.size(), 2u) << pos.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(pos.rpo_blocks[1].instructions.back(), "(ne:SI"))
+        << pos.FormatSummary();
+  }
+
+  // Negative 1: `B3.has_label = true` breaks the `CODE_LABEL`-free run so
+  // `B3`'s move cannot reach `B0`; `B1` IS inverted to `(eq:SI ...)`.
+  {
+    const RtlControlFlowGraph neg_lbl = InvertRelaxDelaySlots(
+        make_cfg(/*label_on_b3=*/true, /*keep_s0_live_out_of_b0=*/false), o2_mips1);
+    ASSERT_GE(neg_lbl.rpo_blocks.size(), 2u) << neg_lbl.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_lbl.rpo_blocks[1].instructions.back(), "(eq:SI"))
+        << neg_lbl.FormatSummary();
+  }
+
+  // Negative 2: `$s0` live out of `B0` (read in `B2`) fails `dead_at_pb_exit`,
+  // so `B0` was never missing `REG_DEAD` and `B1` IS inverted to `(eq:SI ...)`.
+  {
+    const RtlControlFlowGraph neg_live = InvertRelaxDelaySlots(
+        make_cfg(/*label_on_b3=*/false, /*keep_s0_live_out_of_b0=*/true), o2_mips1);
+    ASSERT_GE(neg_live.rpo_blocks.size(), 2u) << neg_live.FormatSummary();
+    EXPECT_TRUE(absl::StrContains(neg_live.rpo_blocks[1].instructions.back(), "(eq:SI"))
+        << neg_live.FormatSummary();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, RelaxDelaySlotsCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

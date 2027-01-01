@@ -1152,6 +1152,38 @@ bool IsGeneralCombineRegsRmwSplitCandidate(
   const Insn& birth_insn =
       post_reload_block[static_cast<size_t>(core_to_orig_index[effective_birth_ci])];
   const RtlExpr* birth_s = SingleSetOf(birth_insn.pn.pattern);
+  // Mirrors `reload1.c:5641, 6490` (`emit_reload_insns`): an input-reload load
+  // from a stack spill slot (`r = [sp+off]`, no `REG_NOTES`) modified at `ci`
+  // and written back to the exact same spill slot without `(REG_DEAD r)` is an
+  // in-place reload RMW on a spilled pseudo, never a `local-alloc.c:1266`
+  // `combine_regs` pseudo merge.
+  if (spill_reloaded_regs.contains(r)) {
+    const std::optional<StackSlotAccess> birth_slot =
+        TryParsePlainStackSlotMove(birth_insn, stack_bounds.frame_pointer_needed);
+    if (birth_slot.has_value() && !birth_slot->is_store && birth_slot->regno == r &&
+        birth_insn.pn.reg_notes.empty()) {
+      const int m_body = static_cast<int>(core_to_orig_index.size());
+      for (int k = ci + 1; k < m_body; ++k) {
+        const Insn& later = post_reload_block[static_cast<size_t>(core_to_orig_index[k])];
+        if (later.kind == Insn::Kind::kCall) {
+          if (mm.CallUsed(r)) break;
+          continue;
+        }
+        const std::optional<StackSlotAccess> later_slot =
+            TryParsePlainStackSlotMove(later, stack_bounds.frame_pointer_needed);
+        if (later_slot.has_value() && later_slot->is_store && later_slot->regno == r &&
+            later_slot->key.base_regno == birth_slot->key.base_regno &&
+            later_slot->key.offset == birth_slot->key.offset &&
+            later_slot->key.mode == birth_slot->key.mode &&
+            !HasRegDeadNoteCovering(later.pn.reg_notes, r, mm)) {
+          return false;
+        }
+        absl::btree_set<int> lfdefs, lpdefs;
+        CollectHardRegDefSpans(later.pn.pattern, mm, &lfdefs, &lpdefs);
+        if (lfdefs.contains(r) || lpdefs.contains(r)) break;
+      }
+    }
+  }
   if (birth_s != nullptr && birth_s->SetDest().op == RtlOp::kReg &&
       birth_s->SetDest().mode != s->SetDest().mode) {
     return false;
@@ -2676,6 +2708,22 @@ bool CanMemAliasGroupAffectSchedDeps(absl::Span<const Insn> block, const MemAlia
       }
     });
   }
+  // Mirrors `sched.c:834-882` (`true_dependence`/`anti_dependence`/
+  // `output_dependence`): setting `MEM_IN_STRUCT_P` simultaneously on every
+  // non-`/s` read/store in a block preserves `MEM_IN_STRUCT_P(x) ==
+  // MEM_IN_STRUCT_P(y)` between edited accesses and cannot alter any memory
+  // dependence edge. Only opposing non-`/s` accesses left unedited by `group`
+  // can gain an `in_struct` mismatch.
+  absl::btree_set<int> group_struct_writes;
+  absl::btree_set<int> group_struct_reads;
+  for (const MemAliasFlagEdit& ed : group.edits) {
+    if (!ed.set_in_struct) continue;
+    if (ed.is_write) {
+      group_struct_writes.insert(ed.sched_idx);
+    } else {
+      group_struct_reads.insert(ed.sched_idx);
+    }
+  }
   for (const MemAliasFlagEdit& ed : group.edits) {
     bool has_non_unchanging_mem = false;
     ForEachStmtInPattern(
@@ -2693,16 +2741,16 @@ bool CanMemAliasGroupAffectSchedDeps(absl::Span<const Insn> block, const MemAlia
     if (ed.set_in_struct) {
       if (ed.is_write) {
         for (int other : non_struct_reads) {
-          if (other != ed.sched_idx) return true;
+          if (other != ed.sched_idx && !group_struct_reads.contains(other)) return true;
         }
         for (int other : non_struct_stores) {
-          if (other != ed.sched_idx) return true;
+          if (other != ed.sched_idx && !group_struct_writes.contains(other)) return true;
         }
       } else {
         const auto& relevant_stores =
             has_non_unchanging_mem ? non_struct_stores : non_struct_unchanging_stores;
         for (int other : relevant_stores) {
-          if (other != ed.sched_idx) return true;
+          if (other != ed.sched_idx && !group_struct_writes.contains(other)) return true;
         }
       }
     }
@@ -7339,8 +7387,9 @@ void ApplyStage0SpeculativeCallArgsChoice(RtlControlFlowGraph* cfg,
 }
 
 // Mirrors `combine.c:1994-2022, 2306, 10836-10846` + `reload1.c:654, 2331, 2352`
-// + `final.c:1645`: reconstruct `final`-erased `b > 0` `(use (mem:M slot))
-// (REG_DEAD (mem:M slot))` anchors backed by unaccessed 8-byte spill slots.
+// + `final.c:1602-1607` (`case USE: case CLOBBER: break;`): reconstruct
+// `final`-erased `b > 0` `(use (mem:M slot)) (REG_DEAD (mem:M slot))` anchors
+// backed by unaccessed 8-byte spill slots.
 void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                                         const ParsedCompilerFlags& flags, const MachineModel& mm,
                                         const StageAssignments& assignments,
@@ -7424,11 +7473,26 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
       if (has_call) {
         for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
           if (mm.CallUsed(r)) {
+            if (auto it = reg_base_off.find(r); it != reg_base_off.end() &&
+                                                it->second >= start_off &&
+                                                it->second < start_off + var_size) {
+              const int s = static_cast<int>((it->second - start_off) / 8);
+              if (s >= 0 && s < num_slots) accessed[s] = true;
+            }
             reg_const.erase(r);
             reg_base_off.erase(r);
           }
         }
         continue;
+      }
+      if (pn.pattern.IsSet() && pn.pattern.children.size() == 2 && pn.pattern.SetDest().IsMem() &&
+          pn.pattern.SetSrc().IsHardReg()) {
+        if (auto it = reg_base_off.find(pn.pattern.SetSrc().RegNo());
+            it != reg_base_off.end() && it->second >= start_off &&
+            it->second < start_off + var_size) {
+          const int s = static_cast<int>((it->second - start_off) / 8);
+          if (s >= 0 && s < num_slots) accessed[s] = true;
+        }
       }
       if (!pn.pattern.IsSet() || pn.pattern.children.size() != 2 ||
           !pn.pattern.SetDest().IsHardReg()) {
@@ -7562,17 +7626,18 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
   const size_t assign_count = std::min(unaccessed_slots.size() - slot_start, nonzero_cands.size());
   if (assign_count == 0) return;
 
-  constexpr uint64_t kCid = uint64_t{0x53306200u} << 32;
+  constexpr uint64_t kStage0CombineUseAnchorChoicePrefix = uint64_t{0x53306300u} << 32;
+  const uint64_t cid = kStage0CombineUseAnchorChoicePrefix;
   if (out_choices != nullptr) {
     ChoiceScope scope;
     for (size_t i = 0; i < assign_count; ++i) scope.block_indices.insert(nonzero_cands[i].first);
     out_choices->push_back(ChoicePoint{.stage = PipelineStage::kStage0FinalAndGas,
-                                       .choice_id = kCid,
+                                       .choice_id = cid,
                                        .scope = std::move(scope),
                                        .num_alternatives = 2,
                                        .debug_label = "s0_combine_use_anchors"});
   }
-  if (LookupStage2ChoiceAlt(assignments, kCid) != 0) return;
+  if (LookupStage2ChoiceAlt(assignments, cid) != 0) return;
 
   const std::optional<RegFacts> facts_s2 =
       flags.RunsSched2() ? std::optional<RegFacts>(RegFacts::FromCfg(*cfg, profile, Phase::kSched2))
@@ -7593,7 +7658,12 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
     const std::string use_str = use_pn.ToGccPrintRtlString();
 
     RtlBasicBlock& blk = cfg->rpo_blocks[b];
-    size_t insert_pos = 0;
+    size_t leading_notes = 0;
+    while (leading_notes < blk.instructions.size() &&
+           ParseRtlLoopNoteKind(blk.instructions[leading_notes]).has_value()) {
+      ++leading_notes;
+    }
+    size_t insert_pos = leading_notes;
     if (facts_s2.has_value() && !blk.instructions.empty()) {
       constexpr size_t kNewUseSentinel = std::numeric_limits<size_t>::max();
       size_t seq_orig_idx = blk.instructions.size();

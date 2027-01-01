@@ -983,7 +983,8 @@ bool HasZeroMismatchLowerRegDominance(
     bool will_run_reload_spills, int max_possible_gr_spill_need, bool allow_ref_changes,
     bool allow_partition_changes, const PartitionInvariantPrefSummary* pref_sum,
     absl::btree_set<int>* blamed_pseudos_out,
-    const absl::btree_set<int>* sched1_stale_call_allocnos = nullptr) {
+    const absl::btree_set<int>* sched1_stale_call_allocnos = nullptr,
+    GlobalAllocMismatchSite* dominated_site_out = nullptr) {
   if (m.max_allocno == 0 || !m.pruned_prefs_ready ||
       static_cast<int>(m.allocno_pref_base_used.size()) < m.max_allocno ||
       static_cast<int>(m.sym_conflict_neighbors.size()) < m.max_allocno) {
@@ -1018,9 +1019,13 @@ bool HasZeroMismatchLowerRegDominance(
     if (m.alt_class[a] != MipsRegClass::kNoRegs) {
       cls_b.Ior(RegClassContents(m.alt_class[a]));
     }
-    const bool b_caller_save_ok =
-        m.mips_cfg.caller_saves && m.allocno_calls_crossed[a] != 0 &&
-        (allow_ref_changes || 4 * m.allocno_calls_crossed[a] < m.allocno_n_refs[a]);
+    // Mirrors `global.c:1078-1095` (`find_reg` `CALLER_SAVE_PROFITABLE`) and
+    // `needs_cs_prof_guard` in `ReconcileGlobalAllocPriorities`: ref
+    // reconciliation preserves `CALLER_SAVE_PROFITABLE` parity on spilled
+    // allocnos (`target_hr[a] < 0`), so a non-profitable spilled call-crossing
+    // allocno cannot become caller-saved to absorb a lower register.
+    const bool b_caller_save_ok = m.mips_cfg.caller_saves && m.allocno_calls_crossed[a] != 0 &&
+                                  (4 * m.allocno_calls_crossed[a] < m.allocno_n_refs[a]);
     HardRegSet forbid_b = (m.allocno_calls_crossed[a] == 0)
                               ? m.fixed_regs
                               : (b_caller_save_ok ? m.call_fixed_regs : m.call_used_regs);
@@ -1405,6 +1410,23 @@ bool HasZeroMismatchLowerRegDominance(
     }
 
     if (dominated) {
+      if (dominated_site_out != nullptr) {
+        int dom_hr = -1;
+        for (int r = 0; r < kFirstPseudoRegister; ++r) {
+          if (block_span.TestBit(r)) {
+            dom_hr = r;
+            break;
+          }
+        }
+        if (dom_hr >= 0) {
+          *dominated_site_out = GlobalAllocMismatchSite{
+              .regno = p,
+              .target_hr = hr,
+              .sim_hr = dom_hr,
+              .nregs = std::max(1, m.allocno_size[a]),
+          };
+        }
+      }
       if (blamed_pseudos_out != nullptr) {
         blamed_pseudos_out->insert(p);
         for (int b : m.sym_conflict_neighbors[a]) {
@@ -1583,7 +1605,8 @@ int ComputeMaxPossibleGrSpillNeed(const GlobalAllocModel& m) {
 std::pair<int, int> ComputeUnavoidableGlobalMismatches(
     const GlobalAllocModel& m, bool allow_ref_changes = false, bool allow_partition_changes = false,
     absl::btree_set<int>* blamed_pseudos_out = nullptr,
-    const ParsedGlobalAllocCfg* parsed_cfg = nullptr) {
+    const ParsedGlobalAllocCfg* parsed_cfg = nullptr,
+    GlobalAllocMismatchSite* dominated_site_out = nullptr) {
   if (m.max_allocno == 0) {
     return {0, 0};
   }
@@ -1836,7 +1859,8 @@ std::pair<int, int> ComputeUnavoidableGlobalMismatches(
           m, target_spans, will_run_reload_spills, max_possible_gr_spill_need, allow_ref_changes,
           allow_partition_changes, part_pref_sum.has_value() ? &*part_pref_sum : nullptr,
           blamed_pseudos_out,
-          sched1_stale_call_allocnos.empty() ? nullptr : &sched1_stale_call_allocnos)) {
+          sched1_stale_call_allocnos.empty() ? nullptr : &sched1_stale_call_allocnos,
+          dominated_site_out)) {
     min_primary = 1;
   }
 
@@ -6906,50 +6930,59 @@ bool ErasePreferencePoisoningLocalPseudos(
       }
       return false;
     };
-    for (int p_loc : candidates) {
+    // Mirrors `global.c:1573-1618` (`set_preference`): only evict local
+    // preference feeders (singleton or multi-pseudo groups) when no
+    // `allocno_compare` priority ordering alone can resolve the poisoned global
+    // allocno `a` (`SearchBestGlobalAllocOrder` still leaves `a` mismatching),
+    // so clean `local_alloc` quantities are never evicted unnecessarily before
+    // `ReconcileGlobalAllocPriorities`.
+    if (candidates.empty()) {
+      break;
+    }
+    const SimResult best_order_sim =
+        SearchBestGlobalAllocOrder(cur_m, SortAllocnoOrder(cur_m), cur_sim).best_sim;
+    if (best_order_sim.primary_mismatches == 0) {
+      break;
+    }
+    absl::btree_set<int> unresolved_candidates;
+    for (const auto& [group_key, group_pseudos] : candidates_by_group) {
+      const int a = group_key.first;
+      if (best_order_sim.allocno_hr[a] != cur_m.target_hr[a]) {
+        unresolved_candidates.insert(group_pseudos.begin(), group_pseudos.end());
+      }
+    }
+    for (int p_loc : unresolved_candidates) {
       if (try_erase_set({p_loc})) {
         break;
       }
     }
-    // Mirrors `global.c:1573-1618` (`set_preference`): when multiple local
-    // pseudos assigned to the same `hr_loc` all feed the same mismatching
-    // global allocno `a`, erasing any single local leaves the remaining locals
-    // setting the exact same `hard_reg_preferences[a]` bit. Only erase multi-
-    // pseudo local groups when no `allocno_compare` priority ordering alone can
-    // resolve `a` (`SearchBestGlobalAllocOrder` still leaves `a` mismatching),
-    // so clean `local_alloc` quantities are never evicted unnecessarily before
-    // `ReconcileGlobalAllocPriorities`.
     if (!improved && !candidates_by_group.empty()) {
-      const SimResult best_order_sim =
-          SearchBestGlobalAllocOrder(cur_m, SortAllocnoOrder(cur_m), cur_sim).best_sim;
-      if (best_order_sim.primary_mismatches > 0) {
-        for (const auto& [group_key, group_pseudos] : candidates_by_group) {
-          const int a = group_key.first;
-          if (best_order_sim.allocno_hr[a] == cur_m.target_hr[a]) {
+      for (const auto& [group_key, group_pseudos] : candidates_by_group) {
+        const int a = group_key.first;
+        if (best_order_sim.allocno_hr[a] == cur_m.target_hr[a]) {
+          continue;
+        }
+        if (group_pseudos.size() >= 2 && try_erase_set(group_pseudos)) {
+          break;
+        }
+      }
+      // Mirrors `global.c:781-824, 1573-1618` (`expand_preferences` /
+      // `set_preference`): when a mismatching global allocno `a` has both
+      // poisoning local feeders (`hr_loc != target_hr[a]`) and same-target
+      // local feeders (`hr_loc == target_hr[a]`), erasing only the poisoning
+      // locals leaves `set_preference` pre-seeding `hard_reg_preferences[a] |=
+      // {target_hr[a]}` before `expand_preferences`, which then propagates
+      // `{target_hr[a]}` backward onto the newly globalized poisoning feeders.
+      // Try erasing all direct local feeders of `a` atomically.
+      if (!improved) {
+        for (int a : allocnos_with_poisoning_feeder) {
+          if (!allocnos_with_same_target_feeder.contains(a) ||
+              best_order_sim.allocno_hr[a] == cur_m.target_hr[a]) {
             continue;
           }
-          if (group_pseudos.size() >= 2 && try_erase_set(group_pseudos)) {
+          const auto& all_feeders = all_feeders_by_allocno[a];
+          if (all_feeders.size() >= 2 && try_erase_set(all_feeders)) {
             break;
-          }
-        }
-        // Mirrors `global.c:781-824, 1573-1618` (`expand_preferences` /
-        // `set_preference`): when a mismatching global allocno `a` has both
-        // poisoning local feeders (`hr_loc != target_hr[a]`) and same-target
-        // local feeders (`hr_loc == target_hr[a]`), erasing only the poisoning
-        // locals leaves `set_preference` pre-seeding `hard_reg_preferences[a] |=
-        // {target_hr[a]}` before `expand_preferences`, which then propagates
-        // `{target_hr[a]}` backward onto the newly globalized poisoning feeders.
-        // Try erasing all direct local feeders of `a` atomically.
-        if (!improved) {
-          for (int a : allocnos_with_poisoning_feeder) {
-            if (!allocnos_with_same_target_feeder.contains(a) ||
-                best_order_sim.allocno_hr[a] == cur_m.target_hr[a]) {
-              continue;
-            }
-            const auto& all_feeders = all_feeders_by_allocno[a];
-            if (all_feeders.size() >= 2 && try_erase_set(all_feeders)) {
-              break;
-            }
           }
         }
       }
@@ -9612,6 +9645,50 @@ bool SuppressSpuriousSingleSetRegEquivAllocnos(
   return false;
 }
 
+// Mirrors `local-alloc.c:470-478` (`block_alloc`) + `global.c:360, 580`:
+// after `RefineLocalVsGlobalPartition` reconciles global priorities, restore
+// any clean pre-reconcile local `reg_renumber` assignments (per-block) whose
+// re-insertion preserves `SimScore <= best_score`, so clean `local-alloc`
+// quantities are never left gratuitously demoted to `global_alloc`.
+void RestoreUnneededErasedLocals(
+    const RtlControlFlowGraph& clean_pre_reconcile_cfg, const RtlControlFlowGraph& liveness_cfg,
+    const RtlControlFlowGraph& base_greg_cfg, const MipsTargetConfig& mips_cfg,
+    const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
+    const absl::btree_map<int, RegModeInfo>& pseudo_modes,
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
+    const HardRegSet& scratch_hard_regs, const ParsedGlobalAllocCfg* parsed_cache,
+    std::pair<int, int> best_score, RtlControlFlowGraph* dst_out) {
+  absl::btree_map<size_t, std::vector<std::pair<int, int>>> erased_by_block;
+  for (const auto& [p, hr] : clean_pre_reconcile_cfg.sideband.reg_renumber) {
+    if (p < kFirstPseudoRegister || hr < 0 || dst_out->sideband.reg_renumber.contains(p)) {
+      continue;
+    }
+    const auto sit = pseudo_summaries.find(p);
+    if (sit == pseudo_summaries.end() || sit->second.blocks_referenced.size() != 1) {
+      continue;
+    }
+    erased_by_block[*sit->second.blocks_referenced.begin()].emplace_back(p, hr);
+  }
+  if (erased_by_block.empty()) {
+    return;
+  }
+  for (const auto& [b, entries] : erased_by_block) {
+    RtlControlFlowGraph cand = *dst_out;
+    for (const auto& [p, hr] : entries) {
+      cand.sideband.reg_renumber[p] = hr;
+    }
+    const GlobalAllocModel cm = BuildGlobalAllocModel(
+        cand, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries, pseudo_modes,
+        float_pseudo_reg_classes, scratch_hard_regs, parsed_cache);
+    const SimResult csim =
+        cm.max_allocno > 0 ? SimulateGlobalAlloc(cm, SortAllocnoOrder(cm)) : SimResult{};
+    if (SimScore(csim) <= best_score) {
+      *dst_out = std::move(cand);
+      best_score = SimScore(csim);
+    }
+  }
+}
+
 // Mirrors `global.c:388, 781-824, 834-886, 1102-1157, 1535-1619`: single-block
 // `deaths == 1` pseudos present in `.09.greg`'s `reg_renumber` may have been
 // allocated by `global_alloc` rather than `local-alloc`. Keeping such pseudos
@@ -10085,6 +10162,9 @@ void RefineLocalVsGlobalPartition(
 
   if (best_score < orig_score) {
     *dst_out = std::move(best_cfg);
+    RestoreUnneededErasedLocals(clean_pre_reconcile_cfg, liveness_cfg, base_greg_cfg, mips_cfg,
+                                pseudo_summaries, pseudo_modes, float_pseudo_reg_classes,
+                                scratch_hard_regs, parsed_cache, best_score, dst_out);
     // Preserve `local-alloc` block priority compatibility on surviving local
     // pseudos when doing so does not regress `global_alloc` simulation.
     RtlControlFlowGraph with_local_pri = *dst_out;
@@ -10479,7 +10559,7 @@ void PopulateUnavoidableGlobalAllocReplayReport(
     const GlobalAllocModel& init_m, const std::pair<int, int>& init_unav,
     const absl::btree_set<int>& blamed_pseudos,
     const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
-    GlobalAllocReplayReport* report) {
+    GlobalAllocReplayReport* report, const GlobalAllocMismatchSite* dominated_site = nullptr) {
   if (report == nullptr) {
     return;
   }
@@ -10487,6 +10567,18 @@ void PopulateUnavoidableGlobalAllocReplayReport(
       .primary_mismatches = init_unav.first,
       .secondary_mismatches = init_unav.second,
   };
+  int dominated_regno = -1;
+  if (dominated_site != nullptr && dominated_site->regno >= 0 && dominated_site->target_hr >= 0 &&
+      dominated_site->sim_hr >= 0) {
+    GlobalAllocMismatchSite site = *dominated_site;
+    if (const auto it = pseudo_summaries.find(site.regno); it != pseudo_summaries.end()) {
+      site.blocks_referenced = it->second.blocks_referenced;
+      report->mismatched_blocks.insert(site.blocks_referenced.begin(),
+                                       site.blocks_referenced.end());
+    }
+    dominated_regno = site.regno;
+    report->mismatch_sites.push_back(std::move(site));
+  }
   const SimResult init_sim =
       init_m.max_allocno > 0 ? SimulateGlobalAlloc(init_m, SortAllocnoOrder(init_m)) : SimResult{};
   for (int p : blamed_pseudos) {
@@ -10494,6 +10586,9 @@ void PopulateUnavoidableGlobalAllocReplayReport(
     if (const auto it = pseudo_summaries.find(p); it != pseudo_summaries.end()) {
       blks = it->second.blocks_referenced;
       report->mismatched_blocks.insert(blks.begin(), blks.end());
+    }
+    if (dominated_regno >= 0) {
+      continue;
     }
     const int a =
         (p >= 0 && p < static_cast<int>(init_m.reg_allocno.size())) ? init_m.reg_allocno[p] : -1;
@@ -10507,6 +10602,39 @@ void PopulateUnavoidableGlobalAllocReplayReport(
           .blocks_referenced = std::move(blks),
       });
     }
+  }
+}
+
+void FinalizeGlobalAllocReplayReport(
+    const RtlControlFlowGraph& clean_pre_reconcile_cfg, const RtlControlFlowGraph& liveness_cfg,
+    const RtlControlFlowGraph& base_greg_cfg, const MipsTargetConfig& mips_cfg,
+    const absl::btree_map<int, PseudoLivenessSummary>& pseudo_summaries,
+    const absl::btree_map<int, RegModeInfo>& pseudo_modes,
+    const absl::btree_map<int, PseudoRegClassChoice>& float_pseudo_reg_classes,
+    const HardRegSet& scratch_hard_regs, const GlobalAllocModel& fin_m, const SimResult& fin_sim,
+    const ParsedGlobalAllocCfg* parsed_cfg, RtlControlFlowGraph* dst_out,
+    GlobalAllocReplayReport* report_out) {
+  if (report_out == nullptr) {
+    return;
+  }
+  if (fin_m.max_allocno > 0 && fin_sim.primary_mismatches > 1) {
+    absl::btree_set<int> fin_blamed;
+    GlobalAllocMismatchSite dom_site;
+    const std::pair<int, int> fin_unav = ComputeUnavoidableGlobalMismatches(
+        fin_m, /*allow_ref_changes=*/true, /*allow_partition_changes=*/false, &fin_blamed,
+        parsed_cfg, &dom_site);
+    if (fin_unav.first > 0 && fin_unav.first < fin_sim.primary_mismatches && dom_site.regno >= 0 &&
+        !fin_blamed.empty()) {
+      PopulateUnavoidableGlobalAllocReplayReport(fin_m, fin_unav, fin_blamed, pseudo_summaries,
+                                                 report_out, &dom_site);
+      return;
+    }
+  }
+  PopulateGlobalAllocReplayReport(fin_m, fin_sim, pseudo_summaries, report_out);
+  if (fin_m.max_allocno > 0 && fin_sim.primary_mismatches == 0) {
+    PopulateAuthenticGlobalMismatchReport(
+        clean_pre_reconcile_cfg, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries,
+        pseudo_modes, float_pseudo_reg_classes, scratch_hard_regs, parsed_cfg, dst_out, report_out);
   }
 }
 
@@ -11063,9 +11191,10 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
         clean_pre_reconcile_cfg, liveness_cfg, base_greg_cfg, mips_cfg, pseudo_summaries,
         pseudo_modes, float_pseudo_reg_classes, scratch_hard_regs, &parsed_cfg);
     absl::btree_set<int> blamed_pseudos;
+    GlobalAllocMismatchSite dom_site;
     const std::pair<int, int> init_unav = ComputeUnavoidableGlobalMismatches(
         init_m, /*allow_ref_changes=*/true, /*allow_partition_changes=*/true, &blamed_pseudos,
-        &parsed_cfg);
+        &parsed_cfg, &dom_site);
     cached_clean_unav = init_unav;
     if (init_unav.first > 0) {
       if (final_score_out != nullptr) {
@@ -11075,7 +11204,8 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
         *unavoidable_score_out = init_unav;
       }
       PopulateUnavoidableGlobalAllocReplayReport(init_m, init_unav, blamed_pseudos,
-                                                 pseudo_summaries, report_out);
+                                                 pseudo_summaries, report_out,
+                                                 dom_site.regno >= 0 ? &dom_site : nullptr);
       return;
     }
   }
@@ -11170,13 +11300,10 @@ void RunOptimizingGlobalAllocInverseOnce(const RtlControlFlowGraph& base_greg_cf
       }
     }
     ComputeGlobalAllocRunDiagnostics(clean_pre_reconcile_cfg, *dst_out, fin_m, fin_order, diag_out);
-    PopulateGlobalAllocReplayReport(fin_m, fin_sim, pseudo_summaries, report_out);
-    if (report_out != nullptr && fin_m.max_allocno > 0 && fin_sim.primary_mismatches == 0) {
-      PopulateAuthenticGlobalMismatchReport(clean_pre_reconcile_cfg, liveness_cfg, base_greg_cfg,
-                                            mips_cfg, pseudo_summaries, pseudo_modes,
-                                            float_pseudo_reg_classes, scratch_hard_regs,
-                                            &parsed_cfg, dst_out, report_out);
-    }
+    FinalizeGlobalAllocReplayReport(clean_pre_reconcile_cfg, liveness_cfg, base_greg_cfg, mips_cfg,
+                                    pseudo_summaries, pseudo_modes, float_pseudo_reg_classes,
+                                    scratch_hard_regs, fin_m, fin_sim, &parsed_cfg, dst_out,
+                                    report_out);
   }
 }
 

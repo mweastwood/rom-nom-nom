@@ -636,6 +636,14 @@ Sched1InsnRegSummary SummarizeInsnForSched1Deaths(const RtlPatternAndNotes& pn, 
           self(self, x.children[0].children[0], false);
         }
         return;
+      case RtlOp::kUse:
+        // Mirrors `flow.c:2360` (`mark_used_regs` walking `USE` operands): a
+        // standalone `(use (reg:M p))` (such as a `combine.c:10839` spill
+        // anchor) reads `p`, so `REG_DEAD p` must be preserved.
+        if (!x.children.empty()) {
+          self(self, x.children[0], false);
+        }
+        return;
       default:
         for (const RtlExpr& ch : x.children) {
           self(self, ch, false);

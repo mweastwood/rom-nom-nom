@@ -7845,6 +7845,128 @@ TEST_F(InvertGlobalAllocTest, SpilledUseOnlyCombineAnchorPreservesSidebandPositi
   }
 }
 
+TEST_F(InvertGlobalAllocTest, SpilledCallCrossingCallerSaveParityReportsMinimalDominatedSite) {
+  // Mirrors `global.c:1078-1095` (`CALLER_SAVE_PROFITABLE`) +
+  // `HasZeroMismatchLowerRegDominance`: a spilled call-crossing pseudo `r73`
+  // (`target_hr = -1`, `calls_crossed = 1`, `n_refs = 2 <= 4`) cannot become
+  // caller-saved to absorb a strictly lower free register (`$4 a0`) dominating
+  // `r72` (`target_hr = 10 $t2`). Stage 4 reports the minimal 1-pseudo dominated
+  // site `r72 (target=10, sim=4)` rather than unreconciled noise.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips1", "-G", "0", "-Wa,-O2"}};
+  auto build_cfg = [](bool r73_profitable) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kGreg;
+    cfg.sideband.max_regno = 74;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.frame_pointer_needed = true;
+    cfg.sideband.saved_gpr_regnos = {16, 30, 31};
+    // `r72` targets `$10 t2` while `$4 a0` dies before `r72` and `r73` are born.
+    cfg.sideband.reg_renumber[72] = 10;
+    // `r73` is spilled (`target_hr = -1`), crosses 1 call, conflicts with `r72`.
+    cfg.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 16, .byte_size = 4, .recovered_pseudo_regno = 73});
+    // Hard regs `$2, $3, $5..$9` stay live across `r72`, and callee-saved
+    // `$16..$23, $30` stay live across `r73`, leaving only `$4 a0` free below
+    // `$10 t2` across both `r72` and `r73`.
+    cfg.sideband.basic_block_live_at_start[0] = {2,  3,  4,  5,  6,  7,  8,  9,  16, 17,
+                                                 18, 19, 20, 21, 22, 23, 29, 30, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {2,  3,  5,  6,  7,  8,  9,  11, 16, 17, 18,
+                                                 19, 20, 21, 22, 23, 29, 30, 31, 72, 73};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.instructions = {
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 4 a0) (const_int 1))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+        "(set (reg:SI 73) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 32))))",
+        "(set (reg:SI 72) (const_int 0))",
+    };
+    if (r73_profitable) {
+      b0.instructions.push_back("(set (reg:SI 73) (plus:SI (reg:SI 73) (const_int 1)))");
+      b0.instructions.push_back("(set (reg:SI 73) (plus:SI (reg:SI 73) (const_int 2)))");
+      b0.instructions.push_back("(set (reg:SI 73) (plus:SI (reg:SI 73) (const_int 3)))");
+    }
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 2 v0))) "
+        "(expr_list:REG_DEAD (reg:SI 2 v0) (nil))",
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 3 v1))) "
+        "(expr_list:REG_DEAD (reg:SI 3 v1) (nil))",
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 6 a2))) "
+        "(expr_list:REG_DEAD (reg:SI 6 a2) (nil))",
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 7 a3))) "
+        "(expr_list:REG_DEAD (reg:SI 7 a3) (nil))",
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 8 t0))) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))",
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 9 t1))) "
+        "(expr_list:REG_DEAD (reg:SI 9 t1) (nil))",
+        "(set (reg:SI 11 t3) (plus:SI (reg:SI 11 t3) (reg:SI 72))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+        "(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 11 t3)) "
+        "(expr_list:REG_DEAD (reg:SI 11 t3) (nil))",
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+        "(const_int 0))) (clobber (reg:SI 31 ra)) ] )",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 73))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 16 s0))) "
+        "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 17 s1))) "
+        "(expr_list:REG_DEAD (reg:SI 17 s1) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 18 s2))) "
+        "(expr_list:REG_DEAD (reg:SI 18 s2) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 19 s3))) "
+        "(expr_list:REG_DEAD (reg:SI 19 s3) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 20 s4))) "
+        "(expr_list:REG_DEAD (reg:SI 20 s4) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 21 s5))) "
+        "(expr_list:REG_DEAD (reg:SI 21 s5) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 22 s6))) "
+        "(expr_list:REG_DEAD (reg:SI 22 s6) (nil))",
+        "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 23 s7))) "
+        "(expr_list:REG_DEAD (reg:SI 23 s7) (nil))",
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 30 fp))) "
+        "(expr_list:REG_DEAD (reg:SI 30 fp) (nil))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    b1.rtl_insns[9].has_explicit_call_fusage = true;
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  // Positive: non-profitable spilled `r73` (`n_refs = 2 <= 4`) cannot absorb
+  // `$4 a0`, so `r72` is reported as the sole dominated mismatch `(10, 4)`.
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*r73_profitable=*/false), o2_prof, &rep,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 1);
+    ASSERT_EQ(rep.mismatch_sites.size(), 1u);
+    EXPECT_EQ(rep.mismatch_sites[0].regno, 72);
+    EXPECT_EQ(rep.mismatch_sites[0].target_hr, 10);
+    EXPECT_EQ(rep.mismatch_sites[0].sim_hr, 4);
+  }
+  // Contrast: when `r73` IS `CALLER_SAVE_PROFITABLE` (`n_refs = 8 > 4 * 1`),
+  // `r73` can legally absorb `$4 a0` so `r72` is NOT unavoidably dominated.
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*r73_profitable=*/true), o2_prof, &rep,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllCases, InvertGlobalAllocCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

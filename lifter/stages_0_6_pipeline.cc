@@ -2819,7 +2819,7 @@ std::optional<Stage8RefInflationConflict> FindStage8RefInflationConflictImpl(
   for (int p : multi_block_pseudos) {
     local_pseudo_block.erase(p);
   }
-  if (flags.RunsSched2() && !local_pseudo_block.empty()) {
+  if (!local_pseudo_block.empty()) {
     absl::btree_map<size_t, absl::btree_set<int>> inflated_by_block;
     for (const auto& [p, b] : local_pseudo_block) {
       const auto rbb_it = flow_res->reg_basic_block.find(p);
@@ -3342,13 +3342,39 @@ std::vector<std::vector<size_t>> BuildGlobalAllocGuidancePermutations(
         if (!has_fwd_dep) sink_leaves[j - k] = true;
       }
       std::vector<bool> sink_all(site_idx - k, false);
+      std::vector<bool> sink_keep_nonmem_leaves(site_idx - k, false);
+      bool has_nonmem_leaf_before_site = false;
       for (size_t j = k; j < site_idx; ++j) {
         sink_all[j - k] = !in_back[j - k];
+        if (in_back[j - k]) continue;
+        // Mirrors `sched.c:3525-3635` (`rank_for_schedule` LUID tie-break):
+        // keep independent non-memory leaf siblings ahead of `site_idx` so
+        // hoisting `site_idx` ahead of `k` preserves their relative pre-`sched2`
+        // LUID order while keeping `k` ahead of intervening loads/stores.
+        bool is_indep_nonmem_leaf = j > k && !dm.has_mem_read[j] && !dm.has_mem_write[j] &&
+                                    !dm.has_volatile_mem[j] && !dm.is_call_or_ctrl[j];
+        for (size_t u = k; u < j && is_indep_nonmem_leaf; ++u) {
+          if (dm.InsnsConflict(u, j)) is_indep_nonmem_leaf = false;
+        }
+        for (size_t u = j + 1; u <= site_idx && is_indep_nonmem_leaf; ++u) {
+          if (dm.InsnsConflict(j, u)) is_indep_nonmem_leaf = false;
+        }
+        if (is_indep_nonmem_leaf) {
+          has_nonmem_leaf_before_site = true;
+        } else {
+          sink_keep_nonmem_leaves[j - k] = true;
+        }
       }
       const LocalAllocMismatchSite dummy_site{.site_idx = site_idx};
       const size_t min_closure_size = allow_singleton_closure ? 1u : 2u;
-      for (const auto& mask_and_prio :
-           {std::make_pair(&sink_leaves, 0), std::make_pair(&sink_all, 1)}) {
+      std::vector<std::pair<const std::vector<bool>*, int>> masks = {
+          {&sink_leaves, 0},
+          {&sink_all, 1},
+      };
+      if (has_nonmem_leaf_before_site) {
+        masks.insert(masks.begin(), {&sink_keep_nonmem_leaves, 0});
+      }
+      for (const auto& mask_and_prio : masks) {
         const std::vector<bool>* mask = mask_and_prio.first;
         const int base_prio = mask_and_prio.second;
         std::vector<size_t> closure;
@@ -3991,7 +4017,8 @@ bool IsBareDeadNoopOrUnusedHardRegMoveForFlow(const RtlPatternAndNotes& pn) {
     return true;
   }
   const int dr = pat.SetDest().RegNo();
-  if (!pat.SetDest().IsHardReg() || dr < 2 || dr == 28 || dr == 29 || dr == 30 || dr == 31) {
+  if (!pat.SetDest().IsHardReg() || dr < 2 || dr == 26 || dr == 27 || dr == 28 || dr == 29 ||
+      dr == 30 || dr == 31 || dr >= 66) {
     return false;
   }
   return std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& n) {
@@ -4072,7 +4099,7 @@ void CanonicalizeStage5O1HardRegFlowNotesImpl(RtlControlFlowGraph* sched_cfg,
       return false;
     }
     const int r = n.datum.RegNo();
-    return r >= 2 && r != 28 && r != 29 && r != 30 && r != 31;
+    return r >= 2 && r != 26 && r != 27 && r != 28 && r != 29 && r != 30 && r != 31 && r < 66;
   };
   for (size_t b = 0; b < num_blocks && b < live_cfg.rpo_blocks.size(); ++b) {
     RtlBasicBlock& blk = sched_cfg->rpo_blocks[b];
@@ -4387,15 +4414,31 @@ void PopulateStage4GlobalAllocConflict(const RtlControlFlowGraph& in,
     auto spans_overlap = [](int a_hr, int a_n, int b_hr, int b_n) {
       return a_hr >= 0 && b_hr >= 0 && a_hr < b_hr + b_n && b_hr < a_hr + a_n;
     };
-    const bool coupled_two_mismatch_pair =
-        mismatch_sites.size() == 2 && ([&]() {
-          const GlobalAllocMismatchSite& s0 = mismatch_sites[0];
-          const GlobalAllocMismatchSite& s1 = mismatch_sites[1];
-          return s0.sim_hr >= 0 && s1.sim_hr >= 0 &&
-                 (spans_overlap(s0.target_hr, s0.nregs, s1.sim_hr, s1.nregs) ||
-                  spans_overlap(s0.sim_hr, s0.nregs, s1.target_hr, s1.nregs));
+    // Mirrors `global.c:960-1071` (`find_reg`): one missing interference can
+    // displace a chain of 2..3 pseudos (`target_0 -> free_hr`, `target_1 ->
+    // target_0`, `target_2 -> target_1`) where at most one root site moves into
+    // a hard register outside the displaced sites' `target_hr` set.
+    const bool coupled_mismatch_chain =
+        mismatch_sites.size() >= 2 && mismatch_sites.size() <= 3 && ([&]() {
+          int root_count = 0;
+          for (size_t i = 0; i < mismatch_sites.size(); ++i) {
+            const GlobalAllocMismatchSite& si = mismatch_sites[i];
+            if (si.sim_hr < 0) return false;
+            bool displaced_from_peer = false;
+            for (size_t j = 0; j < mismatch_sites.size(); ++j) {
+              if (i == j) continue;
+              if (spans_overlap(si.sim_hr, si.nregs, mismatch_sites[j].target_hr,
+                                mismatch_sites[j].nregs)) {
+                displaced_from_peer = true;
+                break;
+              }
+            }
+            if (!displaced_from_peer) ++root_count;
+          }
+          return root_count <= 1;
         })();
-    const int max_guided_global_mismatches = coupled_two_mismatch_pair ? 2 : 1;
+    const int max_guided_global_mismatches =
+        coupled_mismatch_chain ? static_cast<int>(mismatch_sites.size()) : 1;
     constexpr size_t kMaxGuidedGlobalBlocks = 1;
     if (ParseProfileFlags(profile).RunsSched2() &&
         primary_mismatches <= max_guided_global_mismatches) {
@@ -4403,7 +4446,7 @@ void PopulateStage4GlobalAllocConflict(const RtlControlFlowGraph& in,
         if (out_conflict->preferred_block_insn_orders.size() >= kMaxGuidedGlobalBlocks) {
           break;
         }
-        if (primary_mismatches == 2 && std::any_of(mismatch_sites.begin(), mismatch_sites.end(),
+        if (primary_mismatches >= 2 && std::any_of(mismatch_sites.begin(), mismatch_sites.end(),
                                                    [b](const GlobalAllocMismatchSite& ms) {
                                                      return !ms.blocks_referenced.contains(b);
                                                    })) {

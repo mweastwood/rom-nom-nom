@@ -1750,5 +1750,85 @@ TEST(PostReloadNoopMoveModelTest,
   }
 }
 
+TEST(PostReloadNoopMoveModelTest,
+     RestoreDeletedNoopMovesSingleConditionalWriteArgCombineGuardPositiveAndNegative) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const CompilationProfile o0_prof{.optimize_level = 0, .c_flags = {"-O0", "-mips2"}};
+
+  auto run_case = [&](const CompilationProfile& prof, bool non_const_override,
+                      bool second_cond_write, bool call_before_use) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.is_leaf_function = !call_before_use;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {5, 29, 31}}, {2, {4, 29, 31}}};
+    cfg.rpo_blocks.resize(3);
+
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {2, 1};
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (gt:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    auto& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    b1.AddPatternOnly(non_const_override ? "(set (reg:SI 4 a0) (reg:SI 5 a1))"
+                                         : "(set (reg:SI 4 a0) (const_int 0))");
+    if (second_cond_write) {
+      b1.AddPatternOnly("(set (reg:SI 4 a0) (const_int 1))");
+    }
+    b1.SyncRtlInsnsFromInstructions();
+
+    auto& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0, 1};
+    if (call_before_use) {
+      b2.AddPatternOnly(
+          "(parallel[ (call (mem:SI (symbol_ref:SI (\"barrier\"))) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )");
+    }
+    b2.AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (const_int 7))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    RestoreDeletedNoopMoves(&cfg, prof, DeletionStage::kSched2PreSchedule);
+    return cfg.rpo_blocks[0].instructions;
+  };
+
+  // Positive: single non-B0 conditional constant override of `$a0` feeding a
+  // later read restores `(set (reg:SI 4 a0) (reg:SI 4 a0))` at B0[0].
+  {
+    const std::vector<std::string> pos =
+        run_case(o2_prof, /*non_const=*/false, /*second_write=*/false, /*call=*/false);
+    ASSERT_FALSE(pos.empty());
+    EXPECT_NE(pos[0].find("(set (reg:SI 4 a0) (reg:SI 4 a0))"), std::string::npos) << pos[0];
+  }
+
+  // Negatives: non-constant override, two writes, intervening call, or -O0.
+  {
+    const std::vector<std::string> neg_nonconst =
+        run_case(o2_prof, /*non_const=*/true, /*second_write=*/false, /*call=*/false);
+    EXPECT_EQ(neg_nonconst[0].find("(set (reg:SI 4 a0) (reg:SI 4 a0))"), std::string::npos);
+
+    const std::vector<std::string> neg_two =
+        run_case(o2_prof, /*non_const=*/false, /*second_write=*/true, /*call=*/false);
+    EXPECT_EQ(neg_two[0].find("(set (reg:SI 4 a0) (reg:SI 4 a0))"), std::string::npos);
+
+    const std::vector<std::string> neg_call =
+        run_case(o2_prof, /*non_const=*/false, /*second_write=*/false, /*call=*/true);
+    EXPECT_EQ(neg_call[0].find("(set (reg:SI 4 a0) (reg:SI 4 a0))"), std::string::npos);
+
+    const std::vector<std::string> neg_o0 =
+        run_case(o0_prof, /*non_const=*/false, /*second_write=*/false, /*call=*/false);
+    EXPECT_EQ(neg_o0[0].find("(set (reg:SI 4 a0) (reg:SI 4 a0))"), std::string::npos);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::post_reload_noop_model

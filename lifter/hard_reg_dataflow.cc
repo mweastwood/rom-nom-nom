@@ -2233,6 +2233,85 @@ bool InferExitV0LivenessFromBlockReads(const RtlControlFlowGraph& cfg,
         }
       }
     }
+    // Mirrors `local-alloc.c:1277-1696` (`qty_compare_1`, `REG_ALLOC_ORDER`):
+    // in a single-block leaf function whose last non-return step stores `$v0`
+    // to memory, if an interfering pure-born `$v1` chain has higher local_alloc
+    // priority (`v1_refs >= v0_refs` and shorter span or equal span with earlier
+    // birth), `$v0` could only have claimed `REG_ALLOC_ORDER[0]` via a return
+    // `(set (reg/i:SI 2 v0) ...)` / `(use (reg/i:SI 2 v0))` preference.
+    if (n_blocks == 1 && b == 0 && def_v0_s < last_v0_s && pat.IsSet() &&
+        pat.SetDest().op == RtlOp::kMem &&
+        ((pat.SetSrc().IsHardReg() && pat.SetSrc().RegNo() == 2) ||
+         (pat.SetSrc().IsSubreg() && !pat.SetSrc().children.empty() &&
+          pat.SetSrc().children[0].IsHardReg() && pat.SetSrc().children[0].RegNo() == 2))) {
+      bool any_call_in_b = false;
+      bool active_after_v0_store = false;
+      for (size_t s = 0; s < b_steps.size(); ++s) {
+        if (b_steps[s].esum->is_call) {
+          any_call_in_b = true;
+          break;
+        }
+        if (s > last_v0_s && !b_steps[s].esum->is_note_or_pseudo &&
+            !IsReturnJumpPattern(*b_steps[s].pat)) {
+          active_after_v0_store = true;
+        }
+      }
+      auto is_reg_to_reg_copy_into = [](const RtlExpr& e, int r) {
+        return e.IsSet() && e.SetDest().IsHardReg() && e.SetDest().RegNo() == r &&
+               e.SetSrc().IsHardReg();
+      };
+      if (!any_call_in_b && !active_after_v0_store) {
+        size_t v0_first_def = b_steps.size();
+        size_t v1_first_def = b_steps.size();
+        size_t v1_last_use = b_steps.size();
+        int v0_refs = 0;
+        int v1_refs = 0;
+        bool v0_single_chain = true;
+        bool v1_single_chain = true;
+        for (size_t s = 0; s < b_steps.size(); ++s) {
+          const bool d2 = (b_steps[s].esum->defs & (RegMask{1} << 2)) != 0;
+          const bool u2 = (b_steps[s].esum->uses & (RegMask{1} << 2)) != 0;
+          if (d2) {
+            ++v0_refs;
+            if (v0_first_def == b_steps.size()) {
+              if (u2 || is_reg_to_reg_copy_into(*b_steps[s].pat, 2)) v0_single_chain = false;
+              v0_first_def = s;
+            } else if (!u2) {
+              v0_single_chain = false;
+            }
+          }
+          if (u2) {
+            ++v0_refs;
+            if (v0_first_def == b_steps.size()) v0_single_chain = false;
+          }
+          const bool d3 = (b_steps[s].esum->defs & (RegMask{1} << 3)) != 0;
+          const bool u3 = (b_steps[s].esum->uses & (RegMask{1} << 3)) != 0;
+          if (d3) {
+            ++v1_refs;
+            if (v1_first_def == b_steps.size()) {
+              if (u3 || is_reg_to_reg_copy_into(*b_steps[s].pat, 3)) v1_single_chain = false;
+              v1_first_def = s;
+            } else if (!u3) {
+              v1_single_chain = false;
+            }
+          }
+          if (u3) {
+            ++v1_refs;
+            if (v1_first_def == b_steps.size()) v1_single_chain = false;
+            v1_last_use = s;
+          }
+        }
+        if (v0_single_chain && v1_single_chain && v0_first_def < last_v0_s &&
+            v1_first_def < v1_last_use && v1_last_use < last_v0_s && v1_first_def < last_v0_s &&
+            v0_first_def < v1_last_use && v1_refs >= v0_refs) {
+          const size_t v0_span = last_v0_s - v0_first_def;
+          const size_t v1_span = v1_last_use - v1_first_def;
+          if (v1_span < v0_span || (v1_span == v0_span && v1_first_def < v0_first_def)) {
+            return true;
+          }
+        }
+      }
+    }
     if (!pat.IsSet() || !pat.SetDest().IsReg() || pat.SetDest().IsArgPointerReg() ||
         pat.SetDest().flags.integrated) {
       continue;

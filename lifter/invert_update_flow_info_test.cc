@@ -180,5 +180,52 @@ TEST(InvertUpdateFlowInfoTest, PreservesBlock0Sched1PrefixRegDeadOrderOnly) {
   EXPECT_EQ(dead_reg_order(single_out.rpo_blocks[0].instructions[0]), (std::vector<int>{5, 4}));
 }
 
+// Positive + Negative unit test for `SummarizeInsnForSched1Deaths` recording
+// `RtlOp::kUse` operands in `read_words` (`flow.c:2360`) so Stage 6 preserves
+// `(REG_DEAD (reg:SI p))` on combine spill `USE` anchors when `p` dies there,
+// while still stripping `REG_DEAD` if `p` is read later in the block.
+TEST(InvertUpdateFlowInfoTest, PreservesRegDeadOnCombineUseAnchorPositiveAndNegative) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_case = [&](bool read_later_in_block) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 100};
+    cfg.sideband.max_regno = 101;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(use (reg:SI 100)) (expr_list:REG_DEAD (reg:SI 100) (nil))");
+    if (read_later_in_block) {
+      b0.AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 100))) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (expr_list:REG_DEAD (reg:SI 100) (nil)))");
+    } else {
+      b0.AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    }
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {b0};
+    return InvertUpdateFlowInfoForSched1Replay(cfg, cfg, o2_mips2);
+  };
+
+  // Positive: `r100` dies at `(use (reg:SI 100))`, so `REG_DEAD` is preserved.
+  const RtlControlFlowGraph pos = run_case(/*read_later_in_block=*/false);
+  ASSERT_EQ(pos.rpo_blocks.size(), 1u);
+  ASSERT_EQ(pos.rpo_blocks[0].instructions.size(), 3u);
+  EXPECT_NE(pos.rpo_blocks[0].instructions[0].find("REG_DEAD (reg:SI 100)"), std::string::npos)
+      << pos.FormatSummary();
+
+  // Negative: `r100` is read later in `b0`, so `REG_DEAD` is stripped from `USE`
+  // and retained on the later real last-use instruction.
+  const RtlControlFlowGraph neg = run_case(/*read_later_in_block=*/true);
+  ASSERT_EQ(neg.rpo_blocks.size(), 1u);
+  ASSERT_EQ(neg.rpo_blocks[0].instructions.size(), 3u);
+  EXPECT_EQ(neg.rpo_blocks[0].instructions[0].find("REG_DEAD"), std::string::npos)
+      << neg.FormatSummary();
+  EXPECT_NE(neg.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:SI 100)"), std::string::npos)
+      << neg.FormatSummary();
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

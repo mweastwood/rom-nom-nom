@@ -5158,5 +5158,164 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
   }
 }
 
+TEST(InvertFillSimpleDelaySlotsUnitTest,
+     PreservesDeadMemCombineUseAnchorOnFoldedIdiomsAndUnpackPos) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Positive: `B0` triggers `folded_bare_si_multi_insn == true` via `high` +
+  // `lo_sum`, while `B1` has a dead-mem combine `USE` anchor immediately before
+  // a filled branch. `InvertFillSimpleDelaySlots` must preserve `(REG_DEAD
+  // (mem ...))` on the combine `USE` anchor AND unpack the delay slot AFTER it
+  // (not before it).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 29, 31}}, {1, {4, 29, 31}}, {2, {8, 29, 31}}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (high:SI (symbol_ref:SI (\"g_sym\"))))");
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (lo_sum:SI (reg:SI 9 t1) (symbol_ref:SI (\"g_sym\"))))");
+    b0.AddPatternOnly("(set (mem:SI (reg:SI 9 t1)) (reg:SI 4 a0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    b1.AddPatternOnly(
+        "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12)))) "
+        "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))) (nil))");
+    b1.AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L2) (pc)))) (insn (set (reg:SI 8 t0) (const_int 1)))])");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    const RtlControlFlowGraph out = InvertFillSimpleDelaySlots(cfg, o2_mips2);
+    ASSERT_EQ(out.rpo_blocks.size(), 3u) << out.FormatSummary();
+    ASSERT_EQ(out.rpo_blocks[1].instructions.size(), 3u) << out.FormatSummary();
+    EXPECT_EQ(out.rpo_blocks[1].instructions[0],
+              "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12)))) "
+              "(expr_list:REG_DEAD (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))) (nil))")
+        << out.FormatSummary();
+    EXPECT_NE(out.rpo_blocks[1].instructions[1].find("(set (reg:SI 8 t0) (const_int 1))"),
+              std::string::npos)
+        << out.FormatSummary();
+  }
+
+  // Negative/Contrast: an epilogue `(use (reg/i:SI 2 v0))` before a filled
+  // return still has the delay slot unpacked BEFORE the epilogue `USE`.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 29, 31}}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.AddPatternOnly(
+        "(sequence [(jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg:SI 8 t0) (const_int 1)))])");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+    const RtlControlFlowGraph out = InvertFillSimpleDelaySlots(cfg, o2_mips2);
+    ASSERT_EQ(out.rpo_blocks.size(), 1u) << out.FormatSummary();
+    ASSERT_GE(out.rpo_blocks[0].instructions.size(), 4u) << out.FormatSummary();
+    EXPECT_NE(out.rpo_blocks[0].instructions[1].find("(set (reg:SI 8 t0) (const_int 1))"),
+              std::string::npos)
+        << out.FormatSummary();
+    EXPECT_NE(out.rpo_blocks[0].instructions[2].find("(use (reg/i:SI 2 v0))"), std::string::npos)
+        << out.FormatSummary();
+  }
+}
+
+TEST(InvertFillSimpleDelaySlotsUnitTest,
+     FindConditionChainInsertPosHoistsAcrossLiveInResetShiftPositiveAndNegative) {
+  const CompilationProfile o2_mips2{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto run_case = [&](bool prior_def_slot_dst) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {4, 5, 29, 31}}, {2, {9, 29, 31}}};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 9 t1) (reg:SI 4 a0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    if (prior_def_slot_dst) {
+      b1.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 4 a0) (const_int 3)))");
+    }
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (lshiftrt:SI (reg:SI 5 a1) (const_int 16)))");
+    b1.AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (if_then_else (eq:SI (reg:SI 8 t0) (const_int 0)) "
+        "(label_ref L2) (pc)))) (insn (set (reg:SI 9 t1) (const_int 0)))])");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 9 t1))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return InvertFillSimpleDelaySlots(cfg, o2_mips2);
+  };
+
+  auto find_positions = [](const RtlBasicBlock& blk) -> std::pair<int, int> {
+    int slot_pos = -1;
+    int shift_pos = -1;
+    for (size_t i = 0; i < blk.instructions.size(); ++i) {
+      if (blk.instructions[i].find("(set (reg:SI 9 t1) (const_int 0))") != std::string::npos) {
+        slot_pos = static_cast<int>(i);
+      }
+      if (blk.instructions[i].find("(lshiftrt:SI") != std::string::npos) {
+        shift_pos = static_cast<int>(i);
+      }
+    }
+    return {slot_pos, shift_pos};
+  };
+
+  // Positive: `b > 0` with prior def of `$t1` hoists `(set $t1 0)` ahead of
+  // the condition-chain `lshiftrt:SI` insn.
+  {
+    const RtlControlFlowGraph pos = run_case(/*prior_def_slot_dst=*/true);
+    const auto [slot_pos, shift_pos] = find_positions(pos.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << pos.FormatSummary();
+    ASSERT_GE(shift_pos, 0) << pos.FormatSummary();
+    EXPECT_LT(slot_pos, shift_pos) << pos.FormatSummary();
+  }
+
+  // Negative: without a prior def of `$t1` in `B1`, `(set $t1 0)` is NOT
+  // hoisted ahead of the `lshiftrt:SI` insn.
+  {
+    const RtlControlFlowGraph neg = run_case(/*prior_def_slot_dst=*/false);
+    const auto [slot_pos, shift_pos] = find_positions(neg.rpo_blocks[1]);
+    ASSERT_GE(slot_pos, 0) << neg.FormatSummary();
+    ASSERT_GE(shift_pos, 0) << neg.FormatSummary();
+    EXPECT_GT(slot_pos, shift_pos) << neg.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

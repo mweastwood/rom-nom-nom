@@ -2885,5 +2885,86 @@ TEST(Stages0To6PipelineUnitTest, Stage8ToStage4GlobalAllocAuthenticRefsCbjPositi
   }
 }
 
+TEST(Stages0To6PipelineUnitTest, Stage5O1HardRegFlowNotesIgnoresFixedAndPseudoFixedRegs) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kLreg;
+  cfg.sideband.max_regno = 73;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+  cfg.rpo_blocks.resize(1);
+  cfg.rpo_blocks[0].id = 0;
+  cfg.rpo_blocks[0].instructions = {
+      "(set (reg:SI 26 k0) (reg:SI 4 a0)) (expr_list:REG_UNUSED (reg:SI 26 k0) (nil))",
+      "(set (reg:SI 8 t0) (reg:SI 5 a1)) (expr_list:REG_UNUSED (reg:SI 8 t0) (nil))",
+      "(set (reg/i:SI 2 v0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+      "(use (reg/i:SI 2 v0))",
+  };
+  cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+  Stages0To6PipelineOptions opts;
+  opts.start_pass = RtlPassKind::kLreg;
+  opts.verify_sched_replay = false;
+  const PipelineSolver o1_solver = MakeStages0To6PipelineSolver(o1_prof, RtlPassKind::kCse2, opts);
+  const PipelineSearchResult o1_res = o1_solver.SolveFromCfg(cfg, {.max_backtracks = 0});
+  ASSERT_TRUE(o1_res.ok) << o1_res.last_conflict.reason;
+  const RtlControlFlowGraph& sched_o1 = o1_res.stage_cfgs.at(PipelineStage::kStage5LregLocalAlloc);
+  // Fixed `$k0` (26) unused move is NOT stripped; normal `$t0` (8) unused move IS stripped.
+  ASSERT_EQ(sched_o1.rpo_blocks[0].instructions.size(), 3u) << sched_o1.FormatSummary();
+  EXPECT_NE(sched_o1.rpo_blocks[0].instructions[0].find("(set (reg:SI 26 k0)"), std::string::npos)
+      << sched_o1.FormatSummary();
+}
+
+TEST(Stages0To6PipelineUnitTest, GlobalAllocGuidanceKeepsPrecedingNonMemLeafSiblingsAheadOfSite) {
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips1", "-G", "0", "-Wa,-O2"}};
+  // Mirrors `sched.c:3525-3635`: hoisting `[4] (set $t2 0)` ahead of `[0] lw $t1,
+  // 44($a0) (REG_DEAD $a0)` must emit a top-ranked permutation keeping independent
+  // non-memory leaf `[3] (set $v1 0)` ahead of `[4] (set $t2 0)` while leaving
+  // `[0] lw` ahead of intervening memory loads/stores `[1..2]`.
+  RtlControlFlowGraph cfg;
+  cfg.pass = RtlPassKind::kGreg;
+  cfg.sideband.frame_size_bytes = 32;
+  cfg.sideband.outgoing_args_size = 16;
+  cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.instructions = {
+      "(set (reg:SI 9 t1) (mem/u:SI (plus:SI (reg:SI 4 a0) (const_int 44)))) "
+      "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+      "(set (reg:DF 34 $f2) (mem/u:DF (plus:SI (reg:SI 5 a1) (const_int 48))))",
+      "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DF 34 $f2))",
+      "(set (reg:SI 3 v1) (const_int 0))",
+      "(set (reg:SI 10 t2) (const_int 0))",
+      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 10 t2) (reg:SI 3 v1)))",
+      "(use (reg/i:SI 2 v0))",
+  };
+  b0.SyncRtlInsnsFromInstructions();
+  cfg.rpo_blocks = {std::move(b0)};
+
+  const std::vector<std::vector<size_t>> perms =
+      stages_0_6_internal::BuildGlobalAllocGuidanceForSingleMismatchSite(
+          cfg, /*b=*/0, /*regno=*/86, /*target_hr=*/10, /*sim_hr=*/4, /*nregs=*/1, o2_prof);
+  ASSERT_FALSE(perms.empty());
+  // Positive: first permutation keeps `[3] (set $v1 0)` then `[4] (set $t2 0)`
+  // ahead of `[0] lw $t1, 44($a0)` -> `[1]` -> `[2]`.
+  const std::vector<size_t> expected_front = {3, 4, 0, 1, 2, 5, 6};
+  EXPECT_EQ(perms[0], expected_front);
+
+  // Negative: when `[3]` depends on `[0]` (`(set $v1 (plus $t1 1))`), it is NOT
+  // an independent non-memory leaf and must NOT be hoisted ahead of `[0]`.
+  RtlControlFlowGraph dep_cfg = cfg;
+  dep_cfg.rpo_blocks[0].instructions[3] =
+      "(set (reg:SI 3 v1) (plus:SI (reg:SI 9 t1) (const_int 1)))";
+  dep_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+  const std::vector<std::vector<size_t>> dep_perms =
+      stages_0_6_internal::BuildGlobalAllocGuidanceForSingleMismatchSite(
+          dep_cfg, /*b=*/0, /*regno=*/86, /*target_hr=*/10, /*sim_hr=*/4, /*nregs=*/1, o2_prof);
+  for (const std::vector<size_t>& perm : dep_perms) {
+    auto pos0 = std::find(perm.begin(), perm.end(), size_t{0});
+    auto pos3 = std::find(perm.begin(), perm.end(), size_t{3});
+    EXPECT_LT(pos0, pos3);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

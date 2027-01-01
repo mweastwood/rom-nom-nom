@@ -1701,14 +1701,14 @@ bool BlockHasPriorSimpleDelaySlotCandidate(const RtlBasicBlock& blk, const RtlEx
         }
       });
     }
-    if (is_load || ExpressionsConflict(bp->pattern, jump_pat)) {
+    if (is_load || PatternsConflictForReorg(bp->pattern, jump_pat)) {
       continue;
     }
     bool blocked_later = false;
     for (size_t bj = bi + 1; bj + 1 < blk.instructions.size(); ++bj) {
       auto lp = ParsePatternAndNotes(blk.instructions[bj]);
       if (lp.ok() && IsRealActiveInsn(lp->pattern) &&
-          ExpressionsConflict(bp->pattern, lp->pattern)) {
+          PatternsConflictForReorg(bp->pattern, lp->pattern)) {
         blocked_later = true;
         break;
       }
@@ -2772,6 +2772,7 @@ bool IsOwnFallthroughDeadOnTargetSteal(
     });
   };
   bool ft_first_reads_slot_def = false;
+  size_t ft_consumer_idx = ft_blk.instructions.size();
   bool ft_consumer_is_noteless_stack_store = false;
   auto is_noteless_stack_store_of_slot_def = [&](const RtlPatternAndNotes& pn) -> bool {
     if (slot_defs.size() != 1 || !slot_pat_notes.pattern.IsSet() ||
@@ -2806,6 +2807,7 @@ bool IsOwnFallthroughDeadOnTargetSteal(
         if (auto sp = RtlPatternAndNotes::FromSequenceSubInsn(fp->pattern.children[ci]);
             sp.ok() && insn_reads_slot_def(*sp, fi)) {
           ft_first_reads_slot_def = true;
+          ft_consumer_idx = fi;
           ft_consumer_is_noteless_stack_store = is_noteless_stack_store_of_slot_def(*sp);
         }
       }
@@ -2813,6 +2815,7 @@ bool IsOwnFallthroughDeadOnTargetSteal(
     }
     if (insn_reads_slot_def(*fp, fi)) {
       ft_first_reads_slot_def = true;
+      ft_consumer_idx = fi;
       ft_consumer_is_noteless_stack_store = is_noteless_stack_store_of_slot_def(*fp);
       break;
     }
@@ -2865,7 +2868,8 @@ bool IsOwnFallthroughDeadOnTargetSteal(
   auto ft_last_p = ParsePatternAndNotes(ft_blk.instructions.back());
   if (ft_last_p.ok()) {
     if (entered_with_filled_end_jump[fallthrough_b]) {
-      ft_tail_shape_ok = ExpressionsConflict(slot_pat_notes.pattern, ft_last_p->pattern);
+      ft_tail_shape_ok = (ft_consumer_idx + 1 < ft_blk.instructions.size()) ||
+                         ExpressionsConflict(slot_pat_notes.pattern, ft_last_p->pattern);
     } else if (!ft_blk.addr_vec_targets.empty()) {
       // Mirrors `stmt.c:4991-5051` (`do_tablejump`) + `reorg.c:3633-3720`
       // (`fill_eager_delay_slots`): an unfilled `tablejump` dispatch block

@@ -16767,5 +16767,336 @@ TEST(SchedStage0AttributionTest, ApplyStage0FinalNoteChoicesCombineUseAnchorPosi
   }
 }
 
+TEST(SchedStage0AttributionTest,
+     ApplyStage0FinalNoteChoicesSpeculativeArgsAndCombineUseAnchorDistinctIds) {
+  // Both `ApplyStage0SpeculativeCallArgsChoice` (`0x53306200 << 32`) and
+  // `ApplyStage0CombineUseAnchorChoices` (`0x53306300 << 32`) trigger on the
+  // same CFG: verify distinct `choice_id`s and independent toggling.
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto make_both_cfg = []() {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;  // 4 8-byte slots starting at sp+16: 16, 24, 32, 40.
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6, 29, 31}}, {1, {16, 29, 31}}, {2, {2, 29, 31}}};
+    cfg.rpo_blocks.resize(3);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -48)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 36))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (reg:SI 16 s0) (reg:SI 5 a1))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))) (reg:SI 17 s1))");
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (reg:SI 6 a2))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:SI 4 a0))");
+    b0.AddPatternOnly("(set (reg:SI 4 a0) (const_int 1))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))) (reg:SI 31 ra))");
+    const size_t call_idx = b0.instructions.size();
+    b0.AddPatternOnly(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] ) (expr_list:REG_DEAD (reg:SI 6 a2) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil)))");
+    b0.SyncRtlInsnsFromInstructions();
+    b0.rtl_insns[call_idx].has_explicit_call_fusage = true;
+    b0.rtl_insns[call_idx].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 6)),
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 5)),
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4)),
+    };
+
+    // Unaccessed 8-byte slot at sp+24 triggers `s0_combine_use_anchors` in B1.
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (const_int 0))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (le:SI (reg:SI 16 s0) (const_int 0)) (label_ref L2) (pc)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 3 v1))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 44))))");
+    b2.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 48)))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+    return std::make_pair(std::move(cfg), call_idx);
+  };
+
+  auto [cfg_default, call_idx] = make_both_cfg();
+  std::vector<ChoicePoint> choices;
+  ApplyStage0FinalNoteChoices(&cfg_default, o2_prof, /*assignments=*/{}, &choices);
+  auto spec_it = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+    return cp.debug_label.find("s0_spec_call_args") != std::string::npos;
+  });
+  auto comb_it = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+    return cp.debug_label == "s0_combine_use_anchors";
+  });
+  ASSERT_NE(spec_it, choices.end());
+  ASSERT_NE(comb_it, choices.end());
+  EXPECT_NE(spec_it->choice_id, comb_it->choice_id);
+  EXPECT_EQ(cfg_default.rpo_blocks[0].rtl_insns[call_idx].call_fusage.size(), 3u);
+  EXPECT_EQ(cfg_default.rpo_blocks[1].instructions.size(), 3u);
+
+  // Toggle only `s0_spec_call_args` -> call_fusage shrinks to 1, combine anchor stays!
+  {
+    auto [cfg_spec_alt, cidx] = make_both_cfg();
+    StageAssignments assign = {{spec_it->choice_id, 2}};
+    ApplyStage0FinalNoteChoices(&cfg_spec_alt, o2_prof, assign, nullptr);
+    EXPECT_EQ(cfg_spec_alt.rpo_blocks[0].rtl_insns[cidx].call_fusage.size(), 1u);
+    EXPECT_EQ(cfg_spec_alt.rpo_blocks[1].instructions.size(), 3u);
+  }
+
+  // Toggle only `s0_combine_use_anchors` -> combine anchor omitted, call_fusage stays 3!
+  {
+    auto [cfg_comb_alt, cidx] = make_both_cfg();
+    StageAssignments assign = {{comb_it->choice_id, 1}};
+    ApplyStage0FinalNoteChoices(&cfg_comb_alt, o2_prof, assign, nullptr);
+    EXPECT_EQ(cfg_comb_alt.rpo_blocks[0].rtl_insns[cidx].call_fusage.size(), 3u);
+    EXPECT_EQ(cfg_comb_alt.rpo_blocks[1].instructions.size(), 2u);
+  }
+}
+
+TEST(SchedStage0AttributionTest, ApplyStage0CombineUseAnchorEscapeHardeningAndLeadingLoopNote) {
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  auto build_escape_cfg = [](int escape_mode, bool leading_loop_note) {
+    // escape_mode: 0 = un-escaped (positive), 1 = address passed to call in $a0,
+    //              2 = address stored to memory via (set (mem ...) $t0).
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 16;  // Slots: sp+0 (slot 0), sp+8 (slot 1).
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {4, 29, 31}}, {2, {3, 29, 31}}};
+    cfg.rpo_blocks.resize(3);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 4))) (reg:SI 4 a0))");
+    if (escape_mode == 1) {
+      b0.AddPatternOnly("(set (reg:SI 4 a0) (plus:SI (reg:SI 29 sp) (const_int 8)))");
+      b0.AddPatternOnly(
+          "(parallel[ (call (mem:SI (symbol_ref:SI (\"escape_fn\"))) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )");
+    } else if (escape_mode == 2) {
+      b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 29 sp) (const_int 8)))");
+      b0.AddPatternOnly("(set (mem:SI (reg:SI 5 a1)) (reg:SI 8 t0))");
+    }
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    if (leading_loop_note) {
+      b1.AddPatternOnly("(note NOTE_INSN_LOOP_END)");
+    }
+    b1.AddPatternOnly("(set (reg:SI 3 v1) (const_int 0))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (le:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 3 v1))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive: un-escaped slot 1 emits anchor AFTER leading `(note NOTE_INSN_LOOP_END)`.
+  {
+    RtlControlFlowGraph pos = build_escape_cfg(/*escape_mode=*/0, /*leading_loop_note=*/true);
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&pos, o1_prof, /*assignments=*/{}, &choices);
+    EXPECT_TRUE(std::any_of(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+      return cp.debug_label == "s0_combine_use_anchors";
+    }));
+    ASSERT_EQ(pos.rpo_blocks[1].instructions.size(), 4u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].instructions[0], "(note NOTE_INSN_LOOP_END)");
+    EXPECT_NE(pos.rpo_blocks[1].instructions[1].find(
+                  "(use (mem:SI (plus:SI (reg:SI 29 sp) (const_int 12))))"),
+              std::string::npos)
+        << pos.FormatSummary();
+  }
+
+  // Negative 1 (call escape) & Negative 2 (memory store escape): slot 1 marked accessed.
+  for (int mode : {1, 2}) {
+    RtlControlFlowGraph neg = build_escape_cfg(mode, /*leading_loop_note=*/false);
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&neg, o1_prof, /*assignments=*/{}, &choices);
+    EXPECT_FALSE(std::any_of(
+        choices.begin(), choices.end(),
+        [](const ChoicePoint& cp) { return cp.debug_label == "s0_combine_use_anchors"; }))
+        << "escape_mode=" << mode;
+    EXPECT_EQ(neg.rpo_blocks[1].instructions.size(), 2u);
+  }
+}
+
+TEST(SchedStage0AttributionTest, Stage2MemAliasAllEditedNoopAndReloadSpillRmwGuard) {
+  const CompilationProfile o2_mips1{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-G", "0", "-Wa,-O2"}};
+
+  // Part 1 (`CanMemAliasGroupAffectSchedDeps`, `sched.c:834-882`): when every
+  // memory access in a block belongs to the same `kLocalStackArray` edit group
+  // (`sp+16`, `sp+24`), setting `in_struct = true` on all of them cannot change
+  // any dependence edge (negative). Adding an opposing unedited pointer access
+  // `(mem:DF (reg:SI 4 a0))` in the same block DOES allow `mem/s` (positive).
+  auto has_mem_s_choice = [&](bool with_opposing_ptr_access) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 31};
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 32, 33};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))))");
+    b0.AddPatternOnly("(set (reg:DF 36 $f4) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b0.AddPatternOnly("(set (reg:DF 34 $f2) (plus:DF (reg:DF 34 $f2) (reg:DF 32 $f0)))");
+    b0.AddPatternOnly("(set (reg:DF 36 $f4) (plus:DF (reg:DF 36 $f4) (reg:DF 32 $f0)))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) (reg:DF 34 $f2))");
+    b0.AddPatternOnly("(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:DF 36 $f4))");
+    if (with_opposing_ptr_access) {
+      b0.AddPatternOnly("(set (reg:DF 38 $f6) (mem:DF (reg:SI 4 a0)))");
+      b0.AddPatternOnly("(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 32 $f0) (reg:DF 38 $f6)))");
+    }
+    b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+
+    std::vector<ChoicePoint> choices;
+    ApplyStage2MemAliasChoices(&cfg, o2_mips1, {}, &choices);
+    for (const ChoicePoint& cp : choices) {
+      for (size_t alt = 1; alt < cp.num_alternatives; ++alt) {
+        RtlControlFlowGraph trial = cfg;
+        StageAssignments asgn{{cp.choice_id, alt}};
+        ApplyStage2MemAliasChoices(&trial, o2_mips1, asgn, nullptr);
+        if (trial.FormatSummary().find("mem/s:DF") != std::string::npos) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  EXPECT_FALSE(has_mem_s_choice(/*with_opposing_ptr_access=*/false));
+  EXPECT_TRUE(has_mem_s_choice(/*with_opposing_ptr_access=*/true));
+
+  // Part 2 (`IsGeneralCombineRegsRmwSplitCandidate`, `reload1.c:5641, 6490`):
+  // an in-place reload spill RMW (`l.d $f2, 16(sp); add.d $f2, $f2, $f0; s.d
+  // $f2, 16(sp)` without `REG_DEAD $f2` on the store) must NOT emit a `S2RM`
+  // split candidate (negative), whereas adding `(REG_DEAD (reg:DF 34 $f2))` on
+  // the store (normal pseudo, not a reload output store) DOES allow `S2RM` (positive).
+  auto has_spill_rmw_split = [&](bool store_has_dead) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.frame_size_bytes = 64;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 31};
+    cfg.sideband.basic_block_live_at_start[0] = {29, 31, 32, 33};
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.AddPatternOnly("(set (reg:DF 34 $f2) (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))))");
+    b0.AddPatternOnly("(set (reg:DF 34 $f2) (plus:DF (reg:DF 34 $f2) (reg:DF 32 $f0)))");
+    b0.AddPatternOnly(store_has_dead ? "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) "
+                                       "(reg:DF 34 $f2)) (expr_list:REG_DEAD (reg:DF 34 $f2) (nil))"
+                                     : "(set (mem:DF (plus:SI (reg:SI 29 sp) (const_int 16))) "
+                                       "(reg:DF 34 $f2))");
+    b0.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+    b0.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0)};
+
+    std::vector<ChoicePoint> choices;
+    ApplyStage2CombineRmwChoices(&cfg, o2_mips1, {}, &choices);
+    for (const ChoicePoint& cp : choices) {
+      for (size_t alt = 1; alt < cp.num_alternatives; ++alt) {
+        RtlControlFlowGraph trial = cfg;
+        StageAssignments asgn{{cp.choice_id, alt}};
+        ApplyStage2CombineRmwChoices(&trial, o2_mips1, asgn, nullptr);
+        if (trial.rpo_blocks[0].instructions[1].find("REG_DEAD (reg:DF 34 $f2)") !=
+            std::string::npos) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  EXPECT_FALSE(has_spill_rmw_split(/*store_has_dead=*/false));
+  EXPECT_TRUE(has_spill_rmw_split(/*store_has_dead=*/true));
+}
+
+TEST(SchedStage0AttributionTest, DelaySlotMemRegEquivStolenPastFallthroughPrefix) {
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_stolen_past_prefix = [&](bool eq_branch, bool ft_has_label) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 32;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 31};
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.rpo_blocks.resize(3);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {2, 1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -32)))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))) (reg:SI 16 s0))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 31 ra))");
+    b0.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b0.AddPatternOnly(absl::StrCat(
+        "(sequence[ (jump_insn (set (pc) (if_then_else (", eq_branch ? "eq" : "ne",
+        ":SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))) "
+        "(insn (set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40))))) ] )"));
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = ft_has_label;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    // Prefix load reading/clobbering branch reg `$a0` prevents `reorg` from
+    // picking it, so `reorg` stole the subsequent incoming-arg load `(set $s0 [sp+40])`.
+    b1.AddPatternOnly("(set (reg:SI 4 a0) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))");
+    b1.instructions.push_back(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 16 s0) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 16 s0) (expr_list:REG_DEAD (reg:SI 4 a0) (nil)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0, 1};
+    b2.AddPatternOnly("(set (reg:SI 16 s0) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 20))))");
+    b2.AddPatternOnly("(set (reg:SI 31 ra) (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly(
+        "(sequence[ (jump_insn (parallel[ (return) (use (reg:SI 31 ra)) ] )) "
+        "(insn (set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 32)))) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips2);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o2_mips2);
+    return cfg.rpo_blocks[0].instructions.back().find(
+               "REG_EQUIV (mem:SI (plus:SI (reg:SI 29 sp) (const_int 40)))") != std::string::npos;
+  };
+  EXPECT_TRUE(run_stolen_past_prefix(/*eq_branch=*/true, /*ft_has_label=*/false));
+  EXPECT_FALSE(run_stolen_past_prefix(/*eq_branch=*/false, /*ft_has_label=*/false));
+  EXPECT_FALSE(run_stolen_past_prefix(/*eq_branch=*/true, /*ft_has_label=*/true));
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

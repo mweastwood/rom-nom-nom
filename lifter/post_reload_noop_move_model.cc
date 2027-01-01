@@ -2226,18 +2226,12 @@ std::optional<size_t> FindGlobalAllocPreheaderSplit(const ParsedCfgContext& ctx,
   return std::nullopt;
 }
 
-// Multi-block RMW-mutated entry argument check under `sched1`
-// (`function.c:3629-3641`, `sched.c:2469-2493` `birthing_insn_p`,
-// `local-alloc.c:2073-2217` `find_free_reg`): restores the entry self-move so
-// `reg_n_sets[p_arg] >= 2` is reconstructed for `sched1`, guarded via
-// `local_alloc_model` so no block-local pseudo in `W_arg`'s live blocks would
-// steal `arg_hr` (or contradict a higher-order observed local register).
-bool VerifySched1MutatedArgSafeUnderLocalAlloc(const ParsedCfgContext& ctx,
-                                               const EntryArgWebInfo& info, size_t b0_pos,
-                                               bool b0_needs_new_preheader) {
-  if (!ctx.flags.RunsSched1() || b0_needs_new_preheader || !info.has_rmw_mutation) {
-    return false;
-  }
+// Verifies via `local_alloc_model` (`local-alloc.c:2073-2217` `find_free_reg`)
+// that lifting `info`'s entry argument web to a multi-block pseudo `p_arg`
+// causes no block-local pseudo in `W_arg`'s live blocks to steal `arg_hr` or
+// contradict a higher-order observed local register.
+bool VerifyEntryArgLiftSafeUnderLocalAlloc(const ParsedCfgContext& ctx, const EntryArgWebInfo& info,
+                                           size_t b0_pos) {
   if (info.arg_mode != RtlMachineMode::kSi && info.arg_mode != RtlMachineMode::kDi &&
       info.arg_mode != RtlMachineMode::kSf && info.arg_mode != RtlMachineMode::kDf) {
     return false;
@@ -2346,6 +2340,94 @@ bool VerifySched1MutatedArgSafeUnderLocalAlloc(const ParsedCfgContext& ctx,
     }
   }
   return true;
+}
+
+// Multi-block RMW-mutated entry argument check under `sched1`
+// (`function.c:3629-3641`, `sched.c:2469-2493` `birthing_insn_p`,
+// `local-alloc.c:2073-2217` `find_free_reg`): restores the entry self-move so
+// `reg_n_sets[p_arg] >= 2` is reconstructed for `sched1`.
+bool VerifySched1MutatedArgSafeUnderLocalAlloc(const ParsedCfgContext& ctx,
+                                               const EntryArgWebInfo& info, size_t b0_pos,
+                                               bool b0_needs_new_preheader) {
+  if (!ctx.flags.RunsSched1() || b0_needs_new_preheader || !info.has_rmw_mutation) {
+    return false;
+  }
+  return VerifyEntryArgLiftSafeUnderLocalAlloc(ctx, info, b0_pos);
+}
+
+// Mirrors `function.c:3629-3641` + `flow.c:2047` + `combine.c:6889, 10033`:
+// when a multi-block incoming ABI argument `arg_hr` is overwritten by a single
+// non-entry constant assignment `(set arg_hr (const_int|const_double ...))` in
+// a conditional override block `b_write > 0` (`!info.live_web[b_write]`) whose
+// value flows into `W_arg` and is read in a later block `b_use > b_write`,
+// omitting the entry self-move leaves `reg_n_sets[arg_hr] == 1`, causing
+// `combine.c`'s `get_last_value`/`nonzero_bits` to unsoundly treat the
+// branch-local constant as globally invariant across labels. Restore the entry
+// self-move when safe under `local_alloc_model`.
+bool VerifySingleConditionalWriteArgCombineGuard(const ParsedCfgContext& ctx,
+                                                 const EntryArgWebInfo& info, size_t b0_pos,
+                                                 bool b0_needs_new_preheader) {
+  if (!ctx.flags.RunsOptimizerPasses() || b0_needs_new_preheader || info.written_in_b0 ||
+      info.written_in_web || info.crosses_call || !info.live_in_other) {
+    return false;
+  }
+  const RtlControlFlowGraph& cfg = *ctx.cfg;
+  const size_t n = cfg.rpo_blocks.size();
+  int total_writes = 0;
+  size_t b_write = n;
+  size_t i_write = 0;
+  for (size_t b = 0; b < n; ++b) {
+    for (size_t i = 0; i < ctx.sums[b].size(); ++i) {
+      if (HardRegSetIntersectsSpan(ctx.sums[b][i].written_regs, info.arg_hr, info.span)) {
+        ++total_writes;
+        b_write = b;
+        i_write = i;
+      }
+    }
+  }
+  if (total_writes != 1 || b_write == 0 || b_write >= n || info.live_web[b_write]) {
+    return false;
+  }
+  const RtlPatternAndNotes& wpn = ctx.parsed[b_write][i_write];
+  if (!wpn.pattern.IsSet() || wpn.pattern.children.size() != 2 ||
+      !(wpn.pattern.SetSrc().IsConstInt() || wpn.pattern.SetSrc().op == RtlOp::kConstDouble)) {
+    return false;
+  }
+  for (size_t i = i_write + 1; i < ctx.sums[b_write].size(); ++i) {
+    if (ctx.sums[b_write][i].is_call || HasRegDeadForRegno(ctx.parsed[b_write][i], info.arg_hr)) {
+      return false;
+    }
+  }
+  bool feeds_live_web = false;
+  for (size_t succ : cfg.rpo_blocks[b_write].successors) {
+    if (succ < n && info.live_web[succ]) {
+      feeds_live_web = true;
+      break;
+    }
+  }
+  if (!feeds_live_web) {
+    return false;
+  }
+  bool has_later_use = false;
+  for (size_t b = b_write + 1; b < n; ++b) {
+    for (size_t i = 0; i < ctx.sums[b].size(); ++i) {
+      if (ctx.sums[b][i].is_call) {
+        return false;
+      }
+      if (info.live_web[b] &&
+          HardRegSetIntersectsSpan(ctx.sums[b][i].read_regs, info.arg_hr, info.span)) {
+        has_later_use = true;
+        break;
+      }
+    }
+    if (has_later_use) {
+      break;
+    }
+  }
+  if (!has_later_use) {
+    return false;
+  }
+  return VerifyEntryArgLiftSafeUnderLocalAlloc(ctx, info, b0_pos);
 }
 
 struct RestoredB0Arg {
@@ -2599,7 +2681,9 @@ ArgSelfMoveRestorePlan PlanArgSelfMoveRestores(const ParsedCfgContext& ctx,
       continue;
     }
     if (!info->written_in_web) {
-      if (VerifyGlobalAllocUnmodifiedLoopArgPreference(ctx, *info, plan.b0_pos,
+      if (VerifySingleConditionalWriteArgCombineGuard(ctx, *info, plan.b0_pos,
+                                                      plan.b0_needs_new_preheader) ||
+          VerifyGlobalAllocUnmodifiedLoopArgPreference(ctx, *info, plan.b0_pos,
                                                        plan.b0_needs_new_preheader)) {
         plan.b0_restored_args.push_back({info->arg_hr, info->arg_mode, /*attach_reg_dead=*/true});
       }

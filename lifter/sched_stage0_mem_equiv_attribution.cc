@@ -2203,8 +2203,50 @@ bool TrySynthesizeStage0DelaySlotMemRegEquiv(const Stage0MemEquivContext& ctx, s
         const bool head_reads_def = (esums[s_def + 1].uses & reg_m) != 0;
         const bool head_is_annulled =
             ctx.blk_bp->seq_head_wraps[steps[s_def].insn_idx].flags.unchanging;
+        // Mirrors `reorg.c:3508-3645, 3674-3697` (`fill_slots_from_thread`,
+        // `mostly_true_jump`): on a forward `eq` branch (`mostly_false_fwd`),
+        // `fill_eager_delay_slots` scans `ft_b` past ineligible/branch-reading
+        // prefix insns (such as a load overwriting the branch condition reg) to
+        // steal `s_def` ahead of its `ft_b` consumer.
+        bool stolen_past_ft_prefix = false;
+        if (!head_reads_def && !head_is_annulled && target_b > ctx.b &&
+            !ctx.cfg.rpo_blocks[ft_b].has_label) {
+          const RtlExpr& br_pat = steps[s_def + 1].pn->pattern;
+          const bool is_eq_branch = br_pat.IsSet() && br_pat.SetDest().op == RtlOp::kPc &&
+                                    br_pat.SetSrc().op == RtlOp::kIfThenElse &&
+                                    !br_pat.SetSrc().children.empty() &&
+                                    br_pat.SetSrc().children[0].op == RtlOp::kEq;
+          if (is_eq_branch) {
+            const auto& ft_bp = ctx.all_bp[ft_b];
+            const auto& ft_esums = ctx.all_esums[ft_b];
+            const RegMask br_uses = esums[s_def + 1].uses;
+            const RegMask def_regs = esums[s_def].uses | reg_m;
+            bool prefix_ok = true;
+            for (size_t k = 0; k < ft_bp.steps.size() && k < ft_esums.size(); ++k) {
+              const RtlExpr& kp = ft_bp.steps[k].pn->pattern;
+              if (kp.op == RtlOp::kNote || kp.op == RtlOp::kCodeLabel || kp.op == RtlOp::kBarrier ||
+                  kp.op == RtlOp::kUse || kp.op == RtlOp::kClobber) {
+                continue;
+              }
+              if ((ft_esums[k].uses & reg_m) != 0) {
+                stolen_past_ft_prefix = prefix_ok;
+                break;
+              }
+              if (ft_esums[k].is_call || IsAnyControlTransferPattern(kp) ||
+                  (ft_esums[k].defs & def_regs) != 0 || (ft_esums[k].uses & reg_m) != 0) {
+                prefix_ok = false;
+                break;
+              }
+              const bool is_load = kp.IsSet() && kp.children.size() == 2 && kp.SetSrc().IsMem();
+              if (!is_load && (ft_esums[k].defs & br_uses) == 0) {
+                prefix_ok = false;
+                break;
+              }
+            }
+          }
+        }
         if (IsStage0FirstFtStepReadsMask(ctx.all_bp[ft_b], ctx.all_esums[ft_b], reg_m) ||
-            head_reads_def || head_is_annulled) {
+            head_reads_def || head_is_annulled || stolen_past_ft_prefix) {
           size_t ft_dead = 0;
           bool ft_bad = false;
           ctx.FindUniqueDeathInBlock(ft_b, 0, r, reg_m, &ft_dead, &ft_bad);

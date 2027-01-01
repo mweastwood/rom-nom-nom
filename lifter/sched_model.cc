@@ -7394,17 +7394,6 @@ std::optional<std::vector<int>> InvertBlockOrderImpl(
       ctx.dag_edges.insert({l.target, cons});
     }
   }
-  if (replay.last_tail >= 0) {
-    for (int u = 0; u < replay.last_tail; ++u) {
-      ctx.dag_edges.insert({u, replay.last_tail});
-    }
-    for (int k = replay.last_tail; k + 1 < n; ++k) {
-      ctx.dag_edges.insert({k, k + 1});
-    }
-  }
-  if (phase == Phase::kSched2) {
-    AddSched2NoopEndPinEdges(scheduled_block, &ctx.dag_edges);
-  }
   for (int i = 0; i < n; ++i) {
     ctx.identity_rank[static_cast<size_t>(i)] = i;
   }
@@ -7415,8 +7404,45 @@ std::optional<std::vector<int>> InvertBlockOrderImpl(
   } else {
     ctx.pref_rank = ctx.identity_rank;
   }
+  auto is_dead_user_pseudo_use = [&](int idx) -> bool {
+    if (phase != Phase::kSched1 || idx < 0 || idx >= n) return false;
+    const Insn& insn = scheduled_block[static_cast<size_t>(idx)];
+    if (insn.kind != Insn::Kind::kInsn || insn.pn.pattern.op != RtlOp::kUse ||
+        insn.pn.pattern.children.size() != 1 || !insn.pn.pattern.children[0].IsPseudoReg()) {
+      return false;
+    }
+    const int p = insn.pn.pattern.children[0].RegNo();
+    return p >= kMipsFirstUserPseudoRegister &&
+           std::any_of(insn.pn.reg_notes.begin(), insn.pn.reg_notes.end(),
+                       [p](const RtlRegNote& note) {
+                         return note.kind == RtlMachineMode::kRegDead && note.datum.IsPseudoReg() &&
+                                note.datum.RegNo() == p;
+                       });
+  };
+  int effective_last_tail = replay.last_tail;
+  while (effective_last_tail >= 0 && effective_last_tail + 1 < n &&
+         is_dead_user_pseudo_use(effective_last_tail) && has_valid_pref &&
+         ctx.pref_rank[static_cast<size_t>(effective_last_tail)] < effective_last_tail) {
+    ++effective_last_tail;
+  }
+  ctx.last_tail = effective_last_tail;
+  if (effective_last_tail >= 0) {
+    for (int u = 0; u < effective_last_tail; ++u) {
+      ctx.dag_edges.insert({u, effective_last_tail});
+    }
+    for (int k = effective_last_tail; k + 1 < n; ++k) {
+      ctx.dag_edges.insert({k, k + 1});
+    }
+  }
+  if (phase == Phase::kSched2) {
+    AddSched2NoopEndPinEdges(scheduled_block, &ctx.dag_edges);
+  }
   for (int i = 1; i < n; ++i) {
     if (target_graph.sched_group_p[static_cast<size_t>(i)]) {
+      if (is_dead_user_pseudo_use(i - 1) && has_valid_pref &&
+          ctx.pref_rank[static_cast<size_t>(i - 1)] + 1 != ctx.pref_rank[static_cast<size_t>(i)]) {
+        continue;
+      }
       ctx.hard_next[static_cast<size_t>(i - 1)] = i;
       ctx.hard_prev[static_cast<size_t>(i)] = i - 1;
     }
@@ -9680,7 +9706,8 @@ std::vector<int> BuildCanonicalPreSched1PreferenceOrder(
       if (!is_tail_insn) {
         break;
       }
-      while (idx > 0 && g.sched_group_p[static_cast<size_t>(idx)]) {
+      while (idx > 0 && g.sched_group_p[static_cast<size_t>(idx)] &&
+             !is_combine_head_use_anchor(block[static_cast<size_t>(idx - 1)])) {
         --idx;
       }
       tail_start = idx;

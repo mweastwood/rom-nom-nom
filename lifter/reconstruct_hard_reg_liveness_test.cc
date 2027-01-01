@@ -5520,5 +5520,107 @@ TEST(ReconstructHardRegLivenessTest,
   }
 }
 
+TEST(ReconstructHardRegLivenessTest,
+     InfersExitV0LivenessFromSingleBlockLeafLocalAllocPriorityWitness) {
+  // Mirrors `local-alloc.c:1277-1696` (`qty_compare_1`): in a single-block
+  // leaf function whose last non-return step stores `$v0`, an interfering
+  // pure-born `$v1` chain with higher local_alloc priority (`v1_refs >=
+  // v0_refs`, shorter span or equal span + earlier birth) witnesses that `$v0`
+  // is the return value (`(use (reg/i:SI 2 v0))`).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto has_return_v0_use = [](const RtlControlFlowGraph& cfg) {
+    for (const std::string& insn : cfg.rpo_blocks[0].instructions) {
+      if (insn.find("(use (reg/i:SI 2 v0))") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Positive: `$v0` spans [0..3] (2 refs), `$v1` spans [1..2] (2 refs, shorter
+  // span -> higher `local_alloc` priority than `$v0`).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+                      "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 3 v1))",
+                      "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    EXPECT_TRUE(has_return_v0_use(cfg)) << cfg.FormatSummary();
+  }
+
+  // Negative 1: `$v0` has shorter span than `$v1` (normal void function; `$v0`
+  // naturally wins `REG_ALLOC_ORDER[0]` without any return preference).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))",
+                      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+                      "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 3 v1))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    EXPECT_FALSE(has_return_v0_use(cfg)) << cfg.FormatSummary();
+  }
+
+  // Negative 2: non-leaf function with a call does NOT trigger the single-block
+  // leaf witness.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(parallel[ (call (mem:SI (symbol_ref:SI (\"prep\"))) (const_int 16)) "
+                      "(clobber (reg:SI 31 ra)) ] )",
+                      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+                      "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 3 v1))",
+                      "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    EXPECT_FALSE(has_return_v0_use(cfg)) << cfg.FormatSummary();
+  }
+
+  // Negative 3: extra active store after the `$v0` store (`active_after_v0_store`)
+  // does NOT trigger the witness.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+                      "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 3 v1))",
+                      "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 8))) (const_int 0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    EXPECT_FALSE(has_return_v0_use(cfg)) << cfg.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

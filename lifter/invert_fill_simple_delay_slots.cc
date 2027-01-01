@@ -532,12 +532,16 @@ size_t FindConditionChainInsertPos(const RtlControlFlowGraph& cfg, size_t b,
                                                   !cand->pattern.SetSrc().flags.volatil;
       const bool is_live_in_reset_cond_reg_copy =
           prior_def_before_cand && cand->pattern.SetSrc().IsReg();
+      const bool is_live_in_reset_cond_shift =
+          prior_def_before_cand && (cand->pattern.SetSrc().op == RtlOp::kLshiftrt ||
+                                    cand->pattern.SetSrc().op == RtlOp::kAshiftrt ||
+                                    cand->pattern.SetSrc().op == RtlOp::kAshift);
       if ((runs_sched2 && IsMipsFcmpExpr(cand->pattern)) ||
           (ExprHasMem(cand->pattern) && !is_non_sched2_stack_input_reload &&
            !is_live_in_reset_cond_mem_load) ||
           !(IsPureBranchCondChainSetSrc(cand->pattern.SetSrc()) ||
             is_non_sched2_stack_input_reload || is_live_in_reset_cond_mem_load ||
-            is_live_in_reset_cond_reg_copy ||
+            is_live_in_reset_cond_reg_copy || is_live_in_reset_cond_shift ||
             (runs_sched2 && cand->pattern.SetSrc().IsConstInt()))) {
         break;
       }
@@ -983,6 +987,44 @@ void StripNewlyFoldedEarlyclobberDiOutputReloadDeadNotes(
   }
 }
 
+bool IsDeadMemCombineUseAnchor(const RtlPatternAndNotes& pn) {
+  return pn.pattern.op == RtlOp::kUse && pn.pattern.children.size() == 1 &&
+         pn.pattern.children[0].IsMem() &&
+         std::any_of(pn.reg_notes.begin(), pn.reg_notes.end(), [&](const RtlRegNote& n) {
+           return n.kind == RtlMachineMode::kRegDead && n.datum == pn.pattern.children[0];
+         });
+}
+
+void RestorePreservedDeadMemCombineUseAnchors(
+    const std::vector<std::vector<bool>>& is_newly_folded,
+    const std::vector<std::vector<std::string>>& preserved_insns, RtlControlFlowGraph* cfg) {
+  for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+    if (cfg->rpo_blocks[b].instructions.size() != preserved_insns[b].size()) {
+      continue;
+    }
+    bool restored = false;
+    for (size_t i = 0; i < preserved_insns[b].size(); ++i) {
+      if (is_newly_folded[b][i] || cfg->rpo_blocks[b].instructions[i] == preserved_insns[b][i]) {
+        continue;
+      }
+      auto old_pn = ParsePatternAndNotes(preserved_insns[b][i]);
+      auto new_pn = ParsePatternAndNotes(cfg->rpo_blocks[b].instructions[i]);
+      if (old_pn.ok() && new_pn.ok() && old_pn->pattern == new_pn->pattern &&
+          IsDeadMemCombineUseAnchor(*old_pn)) {
+        cfg->rpo_blocks[b].instructions[i] = preserved_insns[b][i];
+        if (i < cfg->rpo_blocks[b].rtl_insns.size()) {
+          cfg->rpo_blocks[b].rtl_insns[i].canonical_pattern = cfg->rpo_blocks[b].instructions[i];
+        }
+        restored = true;
+      }
+    }
+    if (restored && cfg->rpo_blocks[b].rtl_insns.size() != cfg->rpo_blocks[b].instructions.size()) {
+      cfg->rpo_blocks[b].SyncRtlInsnsFromInstructions();
+    }
+  }
+}
+
+// Mirrors `reorg.c:2901-2955` + `reload1.c:2362` (keep dead-mem combine anchors).
 bool RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
                                std::optional<size_t> unpacked_epilogue_delay_idx,
                                absl::btree_set<size_t>* touched_blocks) {
@@ -1297,6 +1339,8 @@ bool RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
         }
       }
     }
+  } else {
+    RestorePreservedDeadMemCombineUseAnchors(is_newly_folded, preserved_insns, cfg);
   }
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
     if (stolen_return_use_di_regs[b].empty() ||
@@ -1683,7 +1727,8 @@ size_t ComputeSimpleDelaySlotUnpackPos(const RtlControlFlowGraph& out, size_t b,
   while (slot_insert_pos > 0) {
     auto prev_parsed = ParsePatternAndNotes(new_insns[slot_insert_pos - 1]);
     if (prev_parsed.ok() &&
-        (prev_parsed->pattern.op == RtlOp::kUse || prev_parsed->pattern.op == RtlOp::kClobber)) {
+        ((prev_parsed->pattern.op == RtlOp::kUse && !IsDeadMemCombineUseAnchor(*prev_parsed)) ||
+         prev_parsed->pattern.op == RtlOp::kClobber)) {
       --slot_insert_pos;
     } else {
       break;

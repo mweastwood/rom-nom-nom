@@ -5303,6 +5303,73 @@ TEST(SchedModelTest,
   EXPECT_EQ(neg_hr[1], 1);
 }
 
+TEST(SchedModelTest, InvertBlockOrderSched1HoistsDeadPseudoUseAnchorOutOfJumpTail) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+
+  // Positive: dead user-pseudo `(use (reg:SI 120))` adjacent to a branch has
+  // `sched_group_p` / tail position before the branch, yet both
+  // `BuildCanonicalPreSched1PreferenceOrder` and `InvertBlockOrder` hoist it
+  // to index 0 ahead of the preceding load.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.max_regno = 121;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& blk = cfg.rpo_blocks[0];
+    blk.id = 1;
+    blk.AddPatternOnly("(set (reg:SI 80) (mem:SI (reg:SI 4 a0)))");
+    blk.AddPatternOnly("(use (reg:SI 120)) (expr_list:REG_DEAD (reg:SI 120) (nil))");
+    blk.AddPatternOnly(
+        "(set (pc) (if_then_else (le:SI (reg:SI 80) (const_int 0)) (label_ref L0) (pc)))");
+    blk.SyncRtlInsnsFromInstructions();
+
+    const RegFacts facts = RegFacts::FromCfg(cfg, o2_prof, Phase::kSched1);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 1, Phase::kSched1);
+    ASSERT_TRUE(reg.valid);
+    ASSERT_EQ(reg.sched_block.size(), 3u);
+    const std::vector<int> pref =
+        BuildCanonicalPreSched1PreferenceOrder(reg.sched_block, /*block_idx=*/1, facts, mm);
+    ASSERT_EQ(pref.size(), 3u);
+    EXPECT_EQ(pref[0], 1);
+    EXPECT_EQ(pref[2], 2);
+    const std::optional<std::vector<int>> inv =
+        InvertBlockOrder(reg.sched_block, facts, mm, Phase::kSched1, /*live_at_end=*/{}, pref);
+    ASSERT_TRUE(inv.has_value());
+    ASSERT_EQ(inv->size(), 3u);
+    EXPECT_EQ((*inv)[0], 1);
+    EXPECT_EQ((*inv)[2], 2);
+  }
+
+  // Negative: hard-reg epilogue `(use (reg/i:SI 2 v0))` before `(return)` stays
+  // pinned at the tail (never hoisted ahead of the preceding instruction).
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched;
+    cfg.sideband.max_regno = 82;
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& blk = cfg.rpo_blocks[0];
+    blk.id = 1;
+    blk.AddPatternOnly("(set (reg:SI 80) (mem:SI (reg:SI 4 a0)))");
+    blk.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 80)) (expr_list:REG_DEAD (reg:SI 80) (nil))");
+    blk.AddPatternOnly("(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))");
+    blk.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    blk.SyncRtlInsnsFromInstructions();
+
+    const RegFacts facts = RegFacts::FromCfg(cfg, o2_prof, Phase::kSched1);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 1, Phase::kSched1);
+    ASSERT_TRUE(reg.valid);
+    ASSERT_EQ(reg.sched_block.size(), 4u);
+    const std::vector<int> pref = {2, 0, 1, 3};
+    const std::optional<std::vector<int>> inv =
+        InvertBlockOrder(reg.sched_block, facts, mm, Phase::kSched1, /*live_at_end=*/{2}, pref);
+    ASSERT_TRUE(inv.has_value());
+    ASSERT_EQ(inv->size(), 4u);
+    EXPECT_EQ((*inv)[2], 2);
+    EXPECT_EQ((*inv)[3], 3);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {
