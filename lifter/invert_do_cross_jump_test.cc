@@ -5346,6 +5346,161 @@ TEST_F(InvertDoCrossJumpTest,
   }
 }
 
+TEST_F(InvertDoCrossJumpTest,
+       ChainedFallthroughStoreTailWithLiveSrcAndIntraLoopStolenJoinAndCondBranchJoinClone) {
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // Part 1 (`jump.c:2371-2563`): `UnCrossJumpChainedPureFallthroughStoreTails`
+  // includes an allocatable `src` of `(set (mem ...) (reg src))` in
+  // `consumed_candidates` even when `src` stays live past `join_b` (positive),
+  // while a non-store insn reading live `src` without `REG_DEAD` is NOT
+  // absorbed (negative).
+  auto build_store_tail_cfg = [](bool join_is_store) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L2) (pc)))"},
+                  {2, 1}),
+        MakeBlock(1, false, {"(set (reg:SI 16 s0) (const_int 1))", "(set (pc) (label_ref L3))"},
+                  {3}),
+        MakeBlock(2, true, {"(set (reg:SI 16 s0) (const_int 2))"}, {3}),
+        MakeBlock(3, true,
+                  {join_is_store ? "(set (mem:SI (reg:SI 5 a1)) (reg:SI 16 s0))"
+                                 : "(set (reg:SI 8 t0) (plus:SI (reg:SI 16 s0) (const_int 3)))"},
+                  {4}),
+        MakeBlock(4, true,
+                  {"(set (reg/i:SI 2 v0) (reg:SI 16 s0))", "(use (reg/i:SI 2 v0))",
+                   "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}},  {1, {5, 29, 31}},  {2, {5, 29, 31}},
+        {3, {5, 16, 29, 31}}, {4, {16, 29, 31}},
+    };
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertDoCrossJump(build_store_tail_cfg(true), o2_prof);
+    EXPECT_EQ(pos.rpo_blocks.size(), 4u) << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[1].instructions[1].find("(set (mem:SI (reg:SI 5 a1)) (reg:SI 16 s0))"),
+              std::string::npos)
+        << pos.FormatSummary();
+    const RtlControlFlowGraph neg = InvertDoCrossJump(build_store_tail_cfg(false), o2_prof);
+    EXPECT_EQ(neg.rpo_blocks.size(), 5u) << neg.FormatSummary();
+  }
+
+  // Part 2 (`loop.c:duplicate_loop_exit_test` + `jump.c:2371-2563`):
+  // `UnCrossJumpIntraLoopStolenJoin` restores a peeled pre-loop conditional +
+  // `pre_exit_b` jump block and merges `join_b` back into `fall_b` when
+  // `after_b` has another loop-exit predecessor (positive); without another
+  // loop-exit predecessor on `after_b`, the CFG is left unchanged (negative).
+  auto build_stolen_join_cfg = [](bool with_other_loop_exit) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false, {"(set (reg:SI 2 v0) (const_int 0))", "(set (pc) (label_ref L3))"},
+                  {3}),
+        MakeBlock(
+            1, true,
+            {"(note NOTE_INSN_LOOP_BEG)",
+             with_other_loop_exit ? "(set (pc) (if_then_else (eq:SI (reg:SI 5 a1) (const_int 0)) "
+                                    "(label_ref L5) (pc)))"
+                                  : "(set (reg:SI 8 t0) (const_int 9))"},
+            with_other_loop_exit ? std::vector<size_t>{5, 2} : std::vector<size_t>{2}),
+        MakeBlock(2, false, {"(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (reg:SI 4 a0)))"}, {3}),
+        MakeBlock(3, true,
+                  {"(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))",
+                   "(set (pc) (if_then_else (ne:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L1) (pc)))"},
+                  {1, 4}),
+        MakeBlock(4, false, {"(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 7)))"}, {5}),
+        MakeBlock(5, true,
+                  {"(note NOTE_INSN_LOOP_END)", "(set (reg/i:SI 2 v0) (reg:SI 2 v0))",
+                   "(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"},
+                  {}),
+    };
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}},    {1, {2, 4, 5, 29, 31}}, {2, {2, 4, 5, 29, 31}},
+        {3, {2, 4, 5, 29, 31}}, {4, {2, 29, 31}},       {5, {2, 29, 31}},
+    };
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertDoCrossJump(build_stolen_join_cfg(true), o2_prof);
+    ASSERT_EQ(pos.rpo_blocks.size(), 6u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[0].successors, (std::vector<size_t>{2, 1})) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[1].successors, (std::vector<size_t>{5})) << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[0].instructions.back().find("if_then_else"), std::string::npos)
+        << pos.FormatSummary();
+
+    const RtlControlFlowGraph neg = InvertDoCrossJump(build_stolen_join_cfg(false), o2_prof);
+    EXPECT_EQ(neg.rpo_blocks[0].successors, (std::vector<size_t>{3})) << neg.FormatSummary();
+  }
+
+  // Part 3 (`jump.c:2406-2410, 2537-2563`): `UnCrossJumpCondBranchJoinBlocks`
+  // exposes a 2-alternative Stage 2 choice (`alt=0`: keep merged; `alt=1`:
+  // clone labeled uncond-jump tail with `REG_DEAD` allocatable hard reg at
+  // `join_b + 1` and retarget non-fallthrough cond-branch pred), and emits no
+  // choice when the tail lacks a `REG_DEAD` allocatable hard reg (negative).
+  auto build_cond_join_cfg = [](bool tail_has_dead_reg) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kJump2;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) "
+                   "(label_ref L2) (pc)))"},
+                  {2, 1}),
+        MakeBlock(1, false, {"(set (reg:SI 8 t0) (const_int 1))"}, {2}),
+        MakeBlock(2, true,
+                  {tail_has_dead_reg ? "(set (reg:SI 2 v0) (plus:SI (reg:SI 5 a1) (const_int 3))) "
+                                       "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))"
+                                     : "(set (reg:SI 2 v0) (const_int 3))",
+                   "(set (pc) (label_ref L4))"},
+                  {4}),
+        MakeBlock(3, true, {"(set (reg:SI 2 v0) (const_int 9))"}, {4}),
+        MakeBlock(4, true,
+                  {"(use (reg/i:SI 2 v0))", "(parallel[ (return) (use (reg:SI 31 ra)) ] )"}, {}),
+    };
+    cfg.rpo_blocks[2].has_trailing_barrier = true;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 29, 31}}, {1, {5, 29, 31}}, {2, {5, 29, 31}}, {3, {29, 31}}, {4, {2, 29, 31}},
+    };
+    for (auto& blk : cfg.rpo_blocks) blk.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+  {
+    const RtlControlFlowGraph pos_in = build_cond_join_cfg(/*tail_has_dead_reg=*/true);
+    std::vector<ChoicePoint> choices;
+    const RtlControlFlowGraph alt0 =
+        InvertDoCrossJumpWithChoices(pos_in, o2_prof, {}, nullptr, &choices);
+    EXPECT_EQ(alt0.rpo_blocks.size(), 5u) << alt0.FormatSummary();
+    auto cit = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+      return (cp.choice_id >> 32) == 0x53320A00u && cp.debug_label == "stage2_join_uncross_b2";
+    });
+    ASSERT_NE(cit, choices.end());
+    EXPECT_EQ(cit->num_alternatives, 2u);
+
+    StageAssignments asgn{{cit->choice_id, 1}};
+    const RtlControlFlowGraph alt1 =
+        InvertDoCrossJumpWithChoices(pos_in, o2_prof, asgn, nullptr, nullptr);
+    ASSERT_EQ(alt1.rpo_blocks.size(), 6u) << alt1.FormatSummary();
+    EXPECT_EQ(alt1.rpo_blocks[0].successors, (std::vector<size_t>{3, 1})) << alt1.FormatSummary();
+    EXPECT_EQ(alt1.rpo_blocks[1].successors, (std::vector<size_t>{2})) << alt1.FormatSummary();
+    EXPECT_EQ(alt1.rpo_blocks[3].successors, (std::vector<size_t>{5})) << alt1.FormatSummary();
+
+    const RtlControlFlowGraph neg_in = build_cond_join_cfg(/*tail_has_dead_reg=*/false);
+    std::vector<ChoicePoint> neg_choices;
+    InvertDoCrossJumpWithChoices(neg_in, o2_prof, {}, nullptr, &neg_choices);
+    EXPECT_TRUE(std::none_of(neg_choices.begin(), neg_choices.end(), [](const ChoicePoint& cp) {
+      return (cp.choice_id >> 32) == 0x53320A00u;
+    }));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, DoCrossJumpCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

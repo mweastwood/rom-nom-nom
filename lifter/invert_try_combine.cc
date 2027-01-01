@@ -1597,6 +1597,30 @@ std::vector<SplitCandidate> EnumerateInsnSplitCandidates(const ParsedBlockInsn& 
     AddAllocaAlignSplit(dst, src, alloc, &out);
     AddTarget64AndFpSplits(dst, src, cfg, alloc, &out);
     AddSccAndTier2Splits(dst, src, state, cfg, alloc, &out);
+
+    // Mirrors `flow.c:958-969` + `combine.c:1096` (`SMALL_REGISTER_CLASSES == 0`
+    // on MIPS): `flow` unconditionally deletes any `(set (reg r) (reg r))`
+    // lacking `REG_EQUAL`, so a bare allocatable hard-register self-move in
+    // `.combine` (such as an entry argument copied into a pseudo and copied
+    // straight back into the same call-argument register) must have been
+    // produced by `combine` folding `(set t1 hr) (REG_DEAD hr); (set hr t1)
+    // (REG_DEAD t1)`.
+    if (dst.IsHardReg() && src.IsHardReg() && dst.RegNo() == src.RegNo() && dst.mode == src.mode &&
+        !dst.flags.integrated && !src.flags.integrated && slot.pn.reg_notes.empty()) {
+      const int hr = dst.RegNo();
+      const bool is_allocatable_hr = (hr >= 2 && hr <= 25) || hr == 30 || (hr >= 32 && hr <= 63);
+      if (is_allocatable_hr) {
+        const int t1 = alloc.PeekFresh(0);
+        const RtlExpr t1_reg = RtlExpr::MakeReg(dst.mode, t1);
+        out.push_back(SplitCandidate{
+            .tier = 1,
+            .kind = 81,
+            .label = "hard_reg_self_move_split",
+            .patterns = {RtlExpr::MakeSet(t1_reg, src), RtlExpr::MakeSet(dst, t1_reg)},
+            .temp_pseudos = {t1},
+        });
+      }
+    }
   }
 
   // Unified pre-advertisement `recog` filter: retain a split candidate ONLY if
@@ -1747,6 +1771,25 @@ std::optional<std::vector<std::vector<RtlRegNote>>> InvertDistributeNotes(
                                     .list_op = RtlOp::kExprList,
                                     .datum = temp_reg,
                                 });
+  }
+  // Mirrors `combine.c:10716-10790` (`distribute_notes`): when `combine` folds
+  // `i2 = (set t1 hr) (REG_DEAD hr)` into `i3 = (set hr t1) (REG_DEAD t1)`,
+  // `REG_DEAD hr` is dropped because `i3` sets `hr`. Restore it on `i2` so
+  // `flow` replay matches `flow.c:1670-1710`.
+  if (cand.kind == 81 && m == 2 && cand.patterns[0].IsSet() &&
+      cand.patterns[0].SetSrc().IsHardReg()) {
+    const RtlExpr& src_hr = cand.patterns[0].SetSrc();
+    const bool already_has_dead =
+        std::any_of(groups[0].begin(), groups[0].end(), [&](const RtlRegNote& n) {
+          return n.kind == RtlMachineMode::kRegDead && RtxEqualP(n.datum, src_hr);
+        });
+    if (!already_has_dead) {
+      groups[0].push_back(RtlRegNote{
+          .kind = RtlMachineMode::kRegDead,
+          .list_op = RtlOp::kExprList,
+          .datum = src_hr,
+      });
+    }
   }
   return groups;
 }

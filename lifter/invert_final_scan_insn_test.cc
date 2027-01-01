@@ -4678,6 +4678,69 @@ TEST(InvertFinalScanInsnUnitTest, RestoreStage0NaturalLoopNotesPositiveAndNegati
     EXPECT_FALSE(absl::StrContains(sum, "NOTE_INSN_LOOP_BEG")) << sum;
     EXPECT_FALSE(absl::StrContains(sum, "NOTE_INSN_LOOP_END")) << sum;
   }
+
+  // Positive 2 (`stmt.c:2342` + `jump.c:2371-2563`): when a pre-loop
+  // unconditional jump enters the loop's latch `max_b` and `e = max_b + 1` is
+  // a straight-line `break` payload falling into `e + 1` (which also has
+  // another loop exit pred in `[h, max_b]`), `NOTE_INSN_LOOP_END` extends past
+  // `e` onto `e + 1`. Without the pre-loop jump into `max_b` (Negative 3),
+  // `NOTE_INSN_LOOP_END` stays at `max_b + 1`.
+  auto build_cross_jumped_loop = [](bool pre_loop_jumps_to_latch, bool exit_writes_return_reg) {
+    std::vector<std::string> lines = {"move\t$2,$0"};
+    if (pre_loop_jumps_to_latch) {
+      lines.push_back("j\t$L3");
+      lines.push_back("nop");
+    }
+    lines.insert(lines.end(), {
+                                  "$L2:",
+                                  "beq\t$5,$0,$L4",
+                                  "nop",
+                                  "addu\t$2,$2,$4",
+                                  "$L3:",
+                                  "addiu\t$4,$4,-1",
+                                  "bne\t$4,$0,$L2",
+                                  "nop",
+                                  exit_writes_return_reg ? "addiu\t$2,$2,7" : "sw\t$2,0($6)",
+                                  "$L4:",
+                                  "jr\t$31",
+                                  "nop",
+                              });
+    return lines;
+  };
+  {
+    const RtlControlFlowGraph pos = InvertFinalScanInsnLinesToCfg(
+        build_cross_jumped_loop(/*pre_loop_jumps_to_latch=*/true, /*exit_writes_return_reg=*/false),
+        sb, {}, {}, &o2_mips2);
+    ASSERT_GE(pos.rpo_blocks.size(), 7u) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[2].instructions.front(), "(note NOTE_INSN_LOOP_BEG)")
+        << pos.FormatSummary();
+    EXPECT_NE(pos.rpo_blocks[5].instructions.front(), "(note NOTE_INSN_LOOP_END)")
+        << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[6].instructions.front(), "(note NOTE_INSN_LOOP_END)")
+        << pos.FormatSummary();
+  }
+  {
+    const RtlControlFlowGraph neg =
+        InvertFinalScanInsnLinesToCfg(build_cross_jumped_loop(/*pre_loop_jumps_to_latch=*/false,
+                                                              /*exit_writes_return_reg=*/false),
+                                      sb, {}, {}, &o2_mips2);
+    ASSERT_GE(neg.rpo_blocks.size(), 6u) << neg.FormatSummary();
+    EXPECT_EQ(neg.rpo_blocks[1].instructions.front(), "(note NOTE_INSN_LOOP_BEG)")
+        << neg.FormatSummary();
+    EXPECT_EQ(neg.rpo_blocks[4].instructions.front(), "(note NOTE_INSN_LOOP_END)")
+        << neg.FormatSummary();
+  }
+  // Negative 4: a return-value payload writing `reg/i:SI 2 v0` is a post-loop
+  // return path, not a cross-jumped loop `break` payload, so `LOOP_END` stays
+  // on `max_b + 1`.
+  {
+    const RtlControlFlowGraph neg_ret = InvertFinalScanInsnLinesToCfg(
+        build_cross_jumped_loop(/*pre_loop_jumps_to_latch=*/true, /*exit_writes_return_reg=*/true),
+        sb, {}, {}, &o2_mips2);
+    ASSERT_GE(neg_ret.rpo_blocks.size(), 7u) << neg_ret.FormatSummary();
+    EXPECT_EQ(neg_ret.rpo_blocks[5].instructions.front(), "(note NOTE_INSN_LOOP_END)")
+        << neg_ret.FormatSummary();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, InvertFinalScanInsnRoundTripTest,

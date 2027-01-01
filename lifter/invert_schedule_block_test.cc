@@ -15676,6 +15676,94 @@ TEST_F(InvertScheduleBlockTest,
   EXPECT_EQ(neg_call_arg.find("REG_EQUAL"), std::string::npos) << neg_call_arg;
 }
 
+TEST_F(InvertScheduleBlockTest, B0CrossBankLiveOutFprIncomingArgCopyHoistPositiveAndNegative) {
+  // Mirrors `function.c:assign_parms` + `sched.c:3191-3215`: on `B0`, a
+  // displaced live-out cross-bank FPR incoming-arg copy `(set (reg:SF 52 $f20)
+  // (reg:SF 4 a0))` deferred by real GCC `sched2` behind a higher-priority GPR
+  // ALU chain is hoisted back to `B0[0]` (positive). When `$f20` is NOT
+  // live-out of `B0` (dies inside `B0`), it is NOT hoisted to `B0[0]`
+  // (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  auto run_case = [&](bool fpr_live_out) {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kGreg;
+    pre.sideband.is_leaf_function = true;
+    pre.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+    pre.rpo_blocks.resize(fpr_live_out ? 2 : 1);
+
+    RtlBasicBlock& b0 = pre.rpo_blocks[0];
+    b0.id = 0;
+    if (fpr_live_out) {
+      b0.successors = {1};
+    }
+    b0.AddPatternOnly(
+        "(set (reg:SF 52 $f20) (reg:SF 4 a0)) (expr_list:REG_DEAD (reg:SF 4 a0) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 5 a1) (const_int 7)))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 9 t1) (xor:SI (reg:SI 8 t0) (reg:SI 6 a2))) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 10 t2) (plus:SI (reg:SI 9 t1) (const_int 3)))");
+    if (fpr_live_out) {
+      b0.AddPatternOnly(
+          "(set (mem:SI (reg:SI 6 a2)) (reg:SI 10 t2)) "
+          "(expr_list:REG_DEAD (reg:SI 10 t2) (expr_list:REG_DEAD (reg:SI 9 t1) (nil)))");
+    } else {
+      b0.AddPatternOnly(
+          "(set (mem:SF (reg:SI 6 a2)) (reg:SF 52 $f20)) "
+          "(expr_list:REG_DEAD (reg:SF 52 $f20) (nil))");
+      b0.AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 10 t2) (reg:SI 9 t1))) "
+          "(expr_list:REG_DEAD (reg:SI 10 t2) (expr_list:REG_DEAD (reg:SI 9 t1) (nil)))");
+      b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+      b0.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    }
+    b0.SyncRtlInsnsFromInstructions();
+
+    if (fpr_live_out) {
+      pre.sideband.basic_block_live_at_start[1] = {29, 31, 52};
+      RtlBasicBlock& b1 = pre.rpo_blocks[1];
+      b1.id = 1;
+      b1.has_label = true;
+      b1.predecessors = {0};
+      b1.AddPatternOnly(
+          "(set (reg/i:SF 32 $f0) (reg:SF 52 $f20)) (expr_list:REG_DEAD (reg:SF 52 $f20) (nil))");
+      b1.AddPatternOnly("(use (reg/i:SF 32 $f0))");
+      b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+      b1.SyncRtlInsnsFromInstructions();
+    }
+
+    hooks_.ApplyCompilationProfile(o2_prof);
+    const gcc_harness::SubfunctionBoundarySnapshot fwd = hooks_.ExecuteSubfunctionBoundary(
+        gcc_harness::SubfunctionId::kScheduleBlockSched2, pre, {}, 2, o2_prof.c_flags);
+    RtlControlFlowGraph post = fwd.post_state;
+    post.sideband = pre.sideband;
+    const RtlControlFlowGraph inv = InvertScheduleBlock(post, o2_prof);
+    return std::make_pair(post.rpo_blocks[0].instructions, inv.rpo_blocks[0].instructions);
+  };
+
+  auto find_idx = [](const std::vector<std::string>& insns, std::string_view sub) -> int {
+    for (size_t i = 0; i < insns.size(); ++i) {
+      if (insns[i].find(sub) != std::string::npos) return static_cast<int>(i);
+    }
+    return -1;
+  };
+  constexpr std::string_view kFprCopy = "(set (reg:SF 52 $f20) (reg:SF 4 a0))";
+  constexpr std::string_view kAluHead = "(set (reg:SI 8 t0)";
+
+  const auto [pos_post, pos_inv] = run_case(/*fpr_live_out=*/true);
+  ASSERT_GE(find_idx(pos_post, kFprCopy), 0);
+  ASSERT_GE(find_idx(pos_post, kAluHead), 0);
+  ASSERT_GT(find_idx(pos_post, kFprCopy), find_idx(pos_post, kAluHead));
+  EXPECT_LT(find_idx(pos_inv, kFprCopy), find_idx(pos_inv, kAluHead));
+
+  const auto [neg_post, neg_inv] = run_case(/*fpr_live_out=*/false);
+  ASSERT_GE(find_idx(neg_post, kFprCopy), 0);
+  ASSERT_GE(find_idx(neg_post, kAluHead), 0);
+  ASSERT_GT(find_idx(neg_post, kFprCopy), find_idx(neg_post, kAluHead));
+  EXPECT_GT(find_idx(neg_inv, kFprCopy), find_idx(neg_inv, kAluHead));
+}
+
 INSTANTIATE_TEST_SUITE_P(AllRoundTripCases, InvertScheduleBlockCorpusTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

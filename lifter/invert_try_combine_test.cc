@@ -4438,5 +4438,59 @@ TEST_F(InvertTryCombineTest, BranchZeroSccWithHeadUseSpillAnchorPositiveAndNegat
   }
 }
 
+TEST_F(InvertTryCombineTest, BareHardRegSelfMoveSplitPositiveAndNegative) {
+  // Mirrors `combine.c:1357-2315` (`try_combine`): a bare allocatable hard-reg
+  // self-move `(set (reg:SI 4 a0) (reg:SI 4 a0))` with empty `reg_notes`
+  // (collapsed from `(set (reg:SI t) (reg:SI 4 a0)); (set (reg:SI 4 a0)
+  // (reg:SI t)) [REG_DEAD t]`) splits cleanly via Tier-1 `kind = 81` and
+  // replays identically through real GCC `combine` (positive). When `(REG_DEAD
+  // (reg:SI 4 a0))` is attached, the bare self-move split does not trigger
+  // (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto build_cfg = [](bool attach_reg_dead) {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            attach_reg_dead
+                ? "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))"
+                : "(set (reg:SI 4 a0) (reg:SI 4 a0))",
+            "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Helper\"))) "
+            "(const_int 16))) (clobber (reg:SI 31 ra)) ] )",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+    cfg.rpo_blocks[0].rtl_insns[1].has_explicit_call_fusage = true;
+    cfg.rpo_blocks[0].rtl_insns[1].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4))};
+    return cfg;
+  };
+
+  {
+    const RtlControlFlowGraph pos = build_cfg(/*attach_reg_dead=*/false);
+    const StageStepOutput out =
+        InvertTryCombineWithChoices(pos, o2_prof, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    ASSERT_TRUE(out.ok) << out.conflict.reason << "\ncfg:\n" << out.cfg.FormatSummary();
+    ASSERT_GE(out.cfg.rpo_blocks[0].instructions.size(), 4u) << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[0].instructions[0].find("(reg:SI 80)"), std::string::npos)
+        << out.cfg.FormatSummary();
+    ExpectStageAndGranularRightInverse(pos, o2_prof, "bare_hard_reg_self_move_split",
+                                       /*expect_expand=*/true);
+  }
+  {
+    const RtlControlFlowGraph neg = build_cfg(/*attach_reg_dead=*/true);
+    const StageStepOutput out =
+        InvertTryCombineWithChoices(neg, o2_prof, /*assignments=*/{}, /*guidance=*/{},
+                                    /*require_both_dispatch_modes=*/true);
+    // With `REG_DEAD` attached, `kind = 81` does not fire; if inverted at all,
+    // no fresh pseudo `80` bare-self-move pair is synthesized at slot 0.
+    if (out.ok) {
+      EXPECT_EQ(out.cfg.rpo_blocks[0].instructions[0].find("(set (reg:SI 80) (reg:SI 4 a0))"),
+                std::string::npos)
+          << out.cfg.FormatSummary();
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

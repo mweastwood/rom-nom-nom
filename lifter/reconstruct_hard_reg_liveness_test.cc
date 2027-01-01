@@ -5620,6 +5620,30 @@ TEST(ReconstructHardRegLivenessTest,
     ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
     EXPECT_FALSE(has_return_v0_use(cfg)) << cfg.FormatSummary();
   }
+
+  // Negative 4: duplicate RHS reads of `$v0` (`(plus:SI (reg:SI 2 v0) (reg:SI 2 v0))`)
+  // count as two AST occurrences in `reg_n_refs` (`local-alloc.c:1607-1623`), so
+  // `v0_refs = 4 > v1_refs = 3` does NOT trigger the witness.
+  {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {
+                      "(set (reg:SI 2 v0) (mem:SI (reg:SI 4 a0)))",
+                      "(set (reg:SI 3 v1) (mem:SI (plus:SI (reg:SI 4 a0) (const_int 4))))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 8))) (reg:SI 3 v1))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 3 v1))",
+                      "(set (reg:SI 8 t0) (plus:SI (reg:SI 2 v0) (reg:SI 2 v0)))",
+                      "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 12))) (reg:SI 8 t0))",
+                      "(set (mem:SI (reg:SI 5 a1)) (reg:SI 2 v0))",
+                      "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+                  },
+                  {}),
+    };
+    ReconstructPostDbrHardRegLivenessAndReturnUse(&cfg, o2_prof);
+    EXPECT_FALSE(has_return_v0_use(cfg)) << cfg.FormatSummary();
+  }
 }
 
 }  // namespace

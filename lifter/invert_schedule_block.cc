@@ -10995,8 +10995,18 @@ void FixInvertedRegDeadAndB0ArgsPureSched2(RtlBasicBlock* out_blk, const RtlBasi
                                        psrc->RegNo() <= sched_model::detail::kMipsArgRegLast) ||
                                       (psrc->RegNo() >= sched_model::detail::kMipsFpArgRegFirst &&
                                        psrc->RegNo() <= sched_model::detail::kMipsFpArgRegLast));
-            if (pr_fp == dr_fp && pr < dr &&
-                (dr_live_out ? live_at_end_s2.contains(pr) : prev_is_arg_copy)) {
+            // Mirrors `function.c:assign_parms` + `sched.c:3191-3215` +
+            // `mips.md:movsf_internal1`/`movdf_internal1` (`type = xfer`):
+            // a live-out cross-bank FPR copy from an incoming GPR arg reg
+            // (`mtc1 $a*, $f*`) precedes non-arg-copy body insns before
+            // `sched2` (`sched1` skips it before `NOTE_INSN_FUNCTION_BEG`),
+            // while `sched2` defers it behind lower-hazard GPR ALU ops.
+            const bool cross_bank_live_out_arg_copy =
+                dr_fp && dr_live_out && pat.SetSrc().IsHardReg() &&
+                pat.SetSrc().RegNo() < kMipsFirstFpr && !prev_is_arg_copy;
+            if ((pr_fp == dr_fp && pr < dr &&
+                 (dr_live_out ? live_at_end_s2.contains(pr) : prev_is_arg_copy)) ||
+                cross_bank_live_out_arg_copy) {
               prefer_hoist_b0_arg = true;
               break;
             }

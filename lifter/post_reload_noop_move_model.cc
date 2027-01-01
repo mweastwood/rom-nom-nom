@@ -2874,7 +2874,7 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
                                         bool allow_interblock_def_and_read = false) {
   const ParsedCfgContext ctx = BuildParsedCfgContext(*cfg, profile);
   const size_t n = cfg->rpo_blocks.size();
-  if (!ctx.valid || n < 2) {
+  if (!ctx.valid || n == 0) {
     return;
   }
   std::vector<HardRegSet> entry_unmodified_in(n);
@@ -2942,10 +2942,11 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
   }
 
   bool any_inserted = false;
-  for (size_t b = 1; b < n; ++b) {
+  for (size_t b = 0; b < n; ++b) {
     HardRegSet written_since_call;
     HardRegSet read_before_call_in_b;
     HardRegSet self_move_since_call;
+    bool before_first_call_in_b = true;
     std::vector<std::string> new_insns;
     std::vector<RtlInsn> new_rtl_insns;
     RtlBasicBlock& blk = cfg->rpo_blocks[b];
@@ -2962,30 +2963,50 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
       const std::vector<RtlExpr>& fusage =
           pn.has_explicit_call_fusage ? pn.call_fusage : blk.rtl_insns[i].call_fusage;
       if (s.is_call && has_fusage) {
-        std::vector<std::pair<int, RtlMachineMode>> call_self_moves;
+        struct PendingCallSelfMove {
+          int hr = 0;
+          RtlMachineMode mode = RtlMachineMode::kNone;
+          bool attach_reg_dead = true;
+        };
+        std::vector<PendingCallSelfMove> call_self_moves;
         for (const RtlExpr& item : fusage) {
           if (item.op != RtlOp::kUse || item.children.empty() || !item.children[0].IsHardReg()) {
             continue;
           }
           const int hr = item.children[0].RegNo();
           const RtlMachineMode mode = item.children[0].mode;
+          if (!IsMipsO32CallArgReg(hr) || written_since_call.TestBit(hr) ||
+              self_move_since_call.TestBit(hr) || !BlockLiveInContains(*cfg, b, hr)) {
+            continue;
+          }
+          // Mirrors `function.c:assign_parms` + `calls.c:479` + `combine.c` +
+          // `sched.c:4803-4821`: an incoming argument register passed straight
+          // through to the first call in `b == 0` with no prior reads or writes
+          // collapses in `combine` to `(set (reg:M hr) (reg:M hr))` (no
+          // `REG_DEAD`) right before the call and is deleted by `sched2`.
+          if (b == 0) {
+            if (before_first_call_in_b && !read_before_call_in_b.TestBit(hr)) {
+              call_self_moves.push_back(
+                  PendingCallSelfMove{.hr = hr, .mode = mode, .attach_reg_dead = false});
+            }
+            continue;
+          }
           const bool read_before_call =
               read_before_call_in_b.TestBit(hr) ||
               (allow_interblock_def_and_read && def_and_read_reaches_in[b].TestBit(hr));
-          if (!IsMipsO32CallArgReg(hr) || written_since_call.TestBit(hr) ||
-              self_move_since_call.TestBit(hr) || !BlockLiveInContains(*cfg, b, hr) ||
-              !def_reaches_in[b].TestBit(hr) || entry_unmodified_in[b].TestBit(hr) ||
+          if (!def_reaches_in[b].TestBit(hr) || entry_unmodified_in[b].TestBit(hr) ||
               !read_before_call) {
             continue;
           }
-          call_self_moves.emplace_back(hr, mode);
+          call_self_moves.push_back(
+              PendingCallSelfMove{.hr = hr, .mode = mode, .attach_reg_dead = true});
         }
-        std::sort(
-            call_self_moves.begin(), call_self_moves.end(), [](const auto& a, const auto& b_pair) {
-              return LookupAbiArgCanonicalOrder(a.first) < LookupAbiArgCanonicalOrder(b_pair.first);
-            });
-        for (const auto& [hr, mode] : call_self_moves) {
-          std::string mv_s = MakeNoopSelfMoveInsn(hr, mode);
+        std::sort(call_self_moves.begin(), call_self_moves.end(),
+                  [](const PendingCallSelfMove& a, const PendingCallSelfMove& b_item) {
+                    return LookupAbiArgCanonicalOrder(a.hr) < LookupAbiArgCanonicalOrder(b_item.hr);
+                  });
+        for (const PendingCallSelfMove& mv : call_self_moves) {
+          std::string mv_s = MakeNoopSelfMoveInsn(mv.hr, mv.mode, mv.attach_reg_dead);
           RtlInsn rinsn;
           rinsn.canonical_pattern = mv_s;
           rinsn.is_synthetic_rtl_expansion = true;
@@ -2994,10 +3015,14 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
           blk_changed = true;
           any_inserted = true;
         }
+        before_first_call_in_b = false;
         written_since_call.Clear();
         read_before_call_in_b.Clear();
         self_move_since_call.Clear();
       } else {
+        if (s.is_call) {
+          before_first_call_in_b = false;
+        }
         int self_hr = -1;
         RtlMachineMode self_mode = RtlMachineMode::kNone;
         if (IsLeadingNoopSelfMoveForReg(pn, &self_hr, &self_mode)) {

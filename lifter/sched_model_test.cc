@@ -5370,6 +5370,48 @@ TEST(SchedModelTest, InvertBlockOrderSched1HoistsDeadPseudoUseAnchorOutOfJumpTai
   }
 }
 
+TEST(SchedModelTest, ExtractSched2OutputMustPrecedeOmitsPureReaderRegDeadEdge) {
+  // Mirrors `sched.c:3764` (`reload_completed != 0`) + `sched_analyze_2`:
+  // post-reload `sched2` does not emit dependence edges between two pure
+  // readers of a hard register even when the later reader carries `REG_DEAD`.
+  // Positive: two disjoint `DF` loads reading `$a1` (second with `REG_DEAD $a1`)
+  // emit NO `(0, 1)` pure-reader edge in `ExtractSched2OutputMustPrecede`.
+  // Negative/contrast: when instruction 1 overwrites `$a1` (WAR dependence),
+  // `(0, 1)` IS emitted.
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  const MachineModel mm = MachineModel::FromProfile(o2_prof);
+  auto extract_edges = [&](const std::string& second_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.basic_block_live_at_start[0] = {5, 29, 31};
+    cfg.rpo_blocks.resize(1);
+    RtlBasicBlock& blk = cfg.rpo_blocks[0];
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:DF 34 $f2) (mem:DF (reg:SI 5 a1)))");
+    blk.AddPatternOnly(second_insn);
+    blk.SyncRtlInsnsFromInstructions();
+
+    const RegFacts facts = RegFacts::FromCfg(cfg, o2_prof, Phase::kSched2);
+    const ParsedSchedRegion reg = ParseBlockForSchedModel(blk, 0, Phase::kSched2);
+    EXPECT_TRUE(reg.valid);
+    const std::vector<int> identity = {0, 1};
+    return detail::ExtractSched2OutputMustPrecede(/*target_block=*/{}, reg.sched_block, identity,
+                                                  facts, facts, mm, /*live_at_end_target=*/{});
+  };
+
+  const std::vector<std::pair<int, int>> pure_reader_edges = extract_edges(
+      "(set (reg:DF 32 $f0) (mem:DF (plus:SI (reg:SI 5 a1) (const_int 8)))) "
+      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+  EXPECT_EQ(std::find(pure_reader_edges.begin(), pure_reader_edges.end(), std::make_pair(0, 1)),
+            pure_reader_edges.end());
+
+  const std::vector<std::pair<int, int>> war_writer_edges = extract_edges(
+      "(set (reg:SI 5 a1) (plus:SI (reg:SI 5 a1) (const_int 8))) "
+      "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+  EXPECT_NE(std::find(war_writer_edges.begin(), war_writer_edges.end(), std::make_pair(0, 1)),
+            war_writer_edges.end());
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, SchedModelDifferentialTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

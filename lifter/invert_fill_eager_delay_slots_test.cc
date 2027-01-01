@@ -5362,5 +5362,65 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
   }
 }
 
+TEST(InvertFillEagerDelaySlotsUnitTest,
+     PrependLoopVtopAndBegRelocatesExistingLeadingLoopBegWithoutDuplicating) {
+  // Mirrors `stmt.c:2171` + `reorg.c:1359-1363` + `flow.c:434-444`: when
+  // `hdr_b` already carries a balanced leading `(note NOTE_INSN_LOOP_BEG)`
+  // (paired with `(note NOTE_INSN_LOOP_END)` on the exit block), relocating it
+  // ahead of `hdr_b`'s `CODE_LABEL` must NOT emit a duplicate `LOOP_BEG` /
+  // `LOOP_END` pair that would inflate `basic_block_loop_depth` (positive).
+  // Without existing loop notes on `hdr_b`, a single fresh `LOOP_BEG` /
+  // `LOOP_END` pair is still emitted (contrast).
+  auto run_case = [](bool with_existing_loop_notes) {
+    RtlControlFlowGraph loop_cfg;
+    loop_cfg.pass = RtlPassKind::kDbr;
+    std::vector<std::string> b1_insns;
+    if (with_existing_loop_notes) b1_insns.push_back("(note NOTE_INSN_LOOP_BEG)");
+    b1_insns.push_back("(set (reg:SI 4 a0) (plus:SI (reg:SI 4 a0) (const_int -1)))");
+    b1_insns.push_back(
+        "(sequence [(jump_insn (set (pc) (if_then_else (gt:SI (reg:SI 4 a0) (const_int 0)) "
+        "(label_ref L0) (pc)))) "
+        "(insn/s (set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 3))))])");
+    std::vector<std::string> b2_insns;
+    if (with_existing_loop_notes) b2_insns.push_back("(note NOTE_INSN_LOOP_END)");
+    b2_insns.push_back("(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int -3)))");
+    b2_insns.push_back("(use (reg/i:SI 2 v0))");
+    b2_insns.push_back("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    loop_cfg.rpo_blocks = {
+        MakeBlock(0, false,
+                  {"(set (reg:SI 2 v0) (const_int 0))",
+                   "(set (reg:SI 2 v0) (plus:SI (reg:SI 2 v0) (const_int 3)))"},
+                  {1}),
+        MakeBlock(1, true, std::move(b1_insns), {1, 2}),
+        MakeBlock(2, false, std::move(b2_insns), {}),
+    };
+    const RtlControlFlowGraph lifted = InvertFillEagerDelaySlots(loop_cfg);
+    int beg_cnt = 0;
+    int end_cnt = 0;
+    for (const auto& blk : lifted.rpo_blocks) {
+      for (const std::string& s : blk.instructions) {
+        if (s == "(note NOTE_INSN_LOOP_BEG)") ++beg_cnt;
+        if (s == "(note NOTE_INSN_LOOP_END)") ++end_cnt;
+      }
+    }
+    return std::make_tuple(lifted, beg_cnt, end_cnt);
+  };
+
+  {
+    const auto [pos, beg_cnt, end_cnt] = run_case(/*with_existing_loop_notes=*/true);
+    EXPECT_EQ(beg_cnt, 1) << pos.FormatSummary();
+    EXPECT_EQ(end_cnt, 1) << pos.FormatSummary();
+    EXPECT_EQ(pos.rpo_blocks[0].instructions.back(), "(note NOTE_INSN_LOOP_BEG)")
+        << pos.FormatSummary();
+  }
+  {
+    const auto [contrast, beg_cnt, end_cnt] = run_case(/*with_existing_loop_notes=*/false);
+    EXPECT_EQ(beg_cnt, 1) << contrast.FormatSummary();
+    EXPECT_EQ(end_cnt, 1) << contrast.FormatSummary();
+    EXPECT_EQ(contrast.rpo_blocks[0].instructions.back(), "(note NOTE_INSN_LOOP_BEG)")
+        << contrast.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

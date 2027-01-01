@@ -4620,12 +4620,40 @@ void PrependLoopVtopAndBegIfNeeded(RtlControlFlowGraph* out,
   if (already_beg) {
     return;
   }
+  // Mirrors `stmt.c:2171` + `reorg.c:1359-1363` (`mostly_true_jump`): if a
+  // balanced leading `(note NOTE_INSN_LOOP_BEG)` already sits at the head of
+  // `hdr_b` (after its `CODE_LABEL`), relocate that single note ahead of
+  // `hdr_b`'s `CODE_LABEL` instead of duplicating it and inflating
+  // `basic_block_loop_depth` (`flow.c:434-444`).
+  bool relocated_existing_beg = false;
+  {
+    auto& hblk = out->rpo_blocks[hdr_b];
+    for (size_t i = 0; i < hblk.instructions.size(); ++i) {
+      if (auto lk = ParseRtlLoopNoteKind(hblk.instructions[i]); lk.has_value()) {
+        if (*lk == RtlLoopNoteKind::kLoopBeg) {
+          hblk.instructions.erase(hblk.instructions.begin() + static_cast<ptrdiff_t>(i));
+          if (hblk.rtl_insns.size() == hblk.instructions.size() + 1) {
+            hblk.rtl_insns.erase(hblk.rtl_insns.begin() + static_cast<ptrdiff_t>(i));
+          }
+          relocated_existing_beg = true;
+          break;
+        }
+        continue;
+      }
+      auto pp = ParsePatternAndNotes(hblk.instructions[i]);
+      if (!pp.ok() || pp->pattern.op != RtlOp::kNote) {
+        break;
+      }
+    }
+  }
   if (hdr_b > 0 && !prev_emits_jump && out->rpo_blocks[hdr_b - 1].successors.size() == 1 &&
       out->rpo_blocks[hdr_b - 1].successors[0] == hdr_b) {
     out->rpo_blocks[hdr_b - 1].instructions.push_back(
         RtlExpr::MakeNote("NOTE_INSN_LOOP_BEG").ToGccPrintRtlString());
-    AppendPairedLoopEndIfNeeded(out, entered_with_filled_end_jump, stolen_sites, provenance, hdr_b,
-                                b, rev_idx);
+    if (!relocated_existing_beg) {
+      AppendPairedLoopEndIfNeeded(out, entered_with_filled_end_jump, stolen_sites, provenance,
+                                  hdr_b, b, rev_idx);
+    }
     return;
   }
   bool prev_fell_through = false;
@@ -4663,8 +4691,10 @@ void PrependLoopVtopAndBegIfNeeded(RtlControlFlowGraph* out,
     ++(*rev_idx);
     ++actual_b;
   }
-  AppendPairedLoopEndIfNeeded(out, entered_with_filled_end_jump, stolen_sites, provenance,
-                              hdr_b + 1, actual_b, rev_idx);
+  if (!relocated_existing_beg) {
+    AppendPairedLoopEndIfNeeded(out, entered_with_filled_end_jump, stolen_sites, provenance,
+                                hdr_b + 1, actual_b, rev_idx);
+  }
 }
 
 size_t FirstNonNoteInsertPos(const RtlBasicBlock& blk) {

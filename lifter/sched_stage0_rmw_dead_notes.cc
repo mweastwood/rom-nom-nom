@@ -899,25 +899,144 @@ bool CheckStage0LocalOutTail(const Stage0RmwCtx& ctx, size_t blk_idx, size_t sta
   return true;
 }
 
-// Per `local-alloc.c:1762-1765`, `local-alloc.c:2106-2182`, and
+// Per `local-alloc.c:1598-1623, 1762-1765, 2106-2182`, and
 // `config/mips/mips.h:1186-1210`.
 bool HasLowerRegAllocOrderGprFreeAcrossLocalOutTail(const Stage0RmwCtx& ctx, size_t blk_idx,
                                                     size_t def_s, size_t start_k, int hr,
                                                     RtlMachineMode mode, RegMask hr_m,
                                                     bool is_callee_saved_hr) {
   const MipsTargetConfig target_cfg = ExtractMipsTargetConfig(ParseProfileFlags(ctx.profile));
+  const RegModeInfo mode_info{.mode = mode};
+  const bool is_single_word_int =
+      IsIntMode(mode_info) && HardRegnoNregs(hr, mode_info, target_cfg) == 1;
+  const auto& blk_steps = ctx.StepsOf(blk_idx);
+  if (!is_single_word_int || def_s >= blk_steps.size() || start_k >= blk_steps.size() ||
+      blk_idx != ctx.b || def_s >= ctx.live_after_step.size()) {
+    return false;
+  }
+  auto count_reg_occs = [](const RtlExpr& expr, int regno) {
+    int count = 0;
+    expr.Visit([&](const RtlExpr& node) {
+      if (node.IsHardReg() && !node.IsArgPointerReg() && node.RegNo() == regno) {
+        ++count;
+      }
+    });
+    return count;
+  };
+  auto floor_log2_pos = [](int v) {
+    int lg = 0;
+    while (v > 1) {
+      v >>= 1;
+      ++lg;
+    }
+    return lg;
+  };
+
+  if (is_callee_saved_hr) {
+    HardRegSet callee_saved_gr = RegClassContents(MipsRegClass::kGrRegs);
+    callee_saved_gr.AndCompl(FixedRegSet(target_cfg));
+    callee_saved_gr.AndCompl(CallUsedRegSet(target_cfg));
+    callee_saved_gr.ClearBit(kFramePointerRegnum);
+    if (!callee_saved_gr.TestBit(hr)) return false;
+
+    size_t last_use_k = blk_steps.size();
+    bool saw_call = false;
+    bool tail_crosses_call = false;
+    int tail_refs = 1;  // Def of the hypothesized local tail at `def_s`.
+    for (size_t k = start_k; k < blk_steps.size(); ++k) {
+      const HardRegElemSummary kes = ctx.SummaryOf(blk_idx, k);
+      if (kes.is_call) {
+        saw_call = true;
+        continue;
+      }
+      if ((kes.uses & hr_m) != 0) {
+        last_use_k = k;
+        if (saw_call) tail_crosses_call = true;
+        tail_refs += count_reg_occs(blk_steps[k].pn->pattern, hr);
+      }
+      if ((kes.defs & hr_m) != 0 && (kes.uses & hr_m) == 0) {
+        break;
+      }
+    }
+    if (!tail_crosses_call || last_use_k >= blk_steps.size() ||
+        last_use_k >= ctx.live_after_step.size() || tail_refs < 2) {
+      return false;
+    }
+    const bool last_use_is_simple_set = blk_steps[last_use_k].pn->pattern.IsSet();
+    auto is_cand_free = [&](int cand_r) {
+      const RegMask cand_m = RegMask{1} << cand_r;
+      if ((ctx.live_after_step[def_s] & cand_m) != 0) return false;
+      for (size_t k = start_k; k <= last_use_k; ++k) {
+        const HardRegElemSummary kes = ctx.SummaryOf(blk_idx, k);
+        if ((kes.uses & cand_m) != 0) return false;
+        if (k < last_use_k) {
+          if ((kes.defs & cand_m) != 0 || (ctx.live_after_step[k] & cand_m) != 0) return false;
+        } else if ((kes.defs & cand_m) != 0 && !last_use_is_simple_set) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const int64_t tail_span = static_cast<int64_t>(last_use_k - def_s);
+    const int64_t tail_num = static_cast<int64_t>(floor_log2_pos(tail_refs)) * tail_refs;
+    for (int cand_r = 0; cand_r < hr; ++cand_r) {
+      if (!callee_saved_gr.TestBit(cand_r) || !HardRegnoModeOk(cand_r, mode_info, target_cfg)) {
+        continue;
+      }
+      if (is_cand_free(cand_r)) return true;
+      const RegMask cand_m = RegMask{1} << cand_r;
+      if ((ctx.df.live_in[blk_idx] & cand_m) != 0 || (ctx.df.live_out[blk_idx] & cand_m) != 0) {
+        continue;
+      }
+      size_t c_def = blk_steps.size();
+      size_t c_last_use = blk_steps.size();
+      bool c_saw_call = false;
+      bool c_crosses_call = false;
+      bool c_single_web = true;
+      int c_refs = 0;
+      for (size_t k = 0; k < blk_steps.size(); ++k) {
+        const HardRegElemSummary kes = ctx.SummaryOf(blk_idx, k);
+        if (kes.is_call) {
+          if (c_def < blk_steps.size()) c_saw_call = true;
+          continue;
+        }
+        const bool uses_c = (kes.uses & cand_m) != 0;
+        const bool defs_c = (kes.defs & cand_m) != 0;
+        if (!uses_c && !defs_c) continue;
+        if (defs_c && !uses_c) {
+          if (c_def < blk_steps.size()) {
+            c_single_web = false;
+            break;
+          }
+          c_def = k;
+        } else if (uses_c) {
+          if (c_def >= blk_steps.size()) {
+            c_single_web = false;
+            break;
+          }
+          c_last_use = k;
+          if (c_saw_call) c_crosses_call = true;
+        }
+        c_refs += count_reg_occs(blk_steps[k].pn->pattern, cand_r);
+      }
+      if (c_single_web && c_crosses_call && c_def < c_last_use && c_def <= last_use_k &&
+          c_last_use >= def_s && c_refs >= 2 && tail_refs > c_refs) {
+        const int64_t c_span = static_cast<int64_t>(c_last_use - c_def);
+        const int64_t c_num = static_cast<int64_t>(floor_log2_pos(c_refs)) * c_refs;
+        if (tail_num * c_span > c_num * tail_span) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   HardRegSet caller_saved_gr = RegClassContents(MipsRegClass::kGrRegs);
   caller_saved_gr.AndCompl(FixedRegSet(target_cfg));
   HardRegSet non_call_used;
   non_call_used.IorCompl(CallUsedRegSet(target_cfg));
   caller_saved_gr.AndCompl(non_call_used);
-  const RegModeInfo mode_info{.mode = mode};
-  const bool is_single_word_int =
-      IsIntMode(mode_info) && HardRegnoNregs(hr, mode_info, target_cfg) == 1;
-  const auto& blk_steps = ctx.StepsOf(blk_idx);
-  if (is_callee_saved_hr || !caller_saved_gr.TestBit(hr) || !is_single_word_int ||
-      def_s >= blk_steps.size() || start_k >= blk_steps.size() || blk_idx != ctx.b ||
-      def_s >= ctx.live_after_step.size()) {
+  if (!caller_saved_gr.TestBit(hr)) {
     return false;
   }
   size_t last_use_k = blk_steps.size();

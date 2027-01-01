@@ -10399,6 +10399,84 @@ void RestoreStage0NaturalLoopNotes(RtlControlFlowGraph* cfg) {
       accepted.emplace_back(h, max_b);
     }
   }
+  // Mirrors `stmt.c:2342` (`expand_end_loop`) + `jump.c:2371-2563`
+  // (`do_cross_jump`): when a rotated loop's peeled pre-loop iteration was
+  // cross-jumped into the intra-loop latch `max_b` (leaving an external
+  // unconditional-jump predecessor `p < h` targeting `max_b`), the straight-line
+  // fallthrough `break` payload block `e = max_b + 1` (unique pred `max_b`,
+  // falling through into loop-exit target `e + 1` that also has another exit
+  // predecessor in `[h, max_b]`) sits inside `NOTE_INSN_LOOP_END`.
+  std::vector<std::vector<size_t>> preds(n_blocks);
+  for (size_t b = 0; b < n_blocks; ++b) {
+    for (size_t s : cfg->rpo_blocks[b].successors) {
+      if (s < n_blocks) {
+        preds[s].push_back(b);
+      }
+    }
+  }
+  for (size_t idx = 0; idx < accepted.size(); ++idx) {
+    const size_t h = accepted[idx].first;
+    const size_t max_b = accepted[idx].second;
+    const size_t e = max_b + 1;
+    if (e + 1 >= n_blocks || preds[e].size() != 1 || preds[e][0] != max_b) {
+      continue;
+    }
+    const RtlBasicBlock& exit_blk = cfg->rpo_blocks[e];
+    if (exit_blk.instructions.empty() || exit_blk.has_trailing_barrier ||
+        !exit_blk.addr_vec_targets.empty() || exit_blk.successors.size() != 1 ||
+        exit_blk.successors[0] != e + 1) {
+      continue;
+    }
+    const bool has_pre_loop_uncond_entry =
+        std::any_of(preds[max_b].begin(), preds[max_b].end(), [&](size_t p) {
+          return p < h && cfg->rpo_blocks[p].successors.size() == 1 &&
+                 cfg->rpo_blocks[p].successors[0] == max_b;
+        });
+    const bool has_other_loop_exit_to_after =
+        std::any_of(preds[e + 1].begin(), preds[e + 1].end(),
+                    [&](size_t q) { return q != e && q >= h && q <= max_b; });
+    if (!has_pre_loop_uncond_entry || !has_other_loop_exit_to_after) {
+      continue;
+    }
+    bool straight_line_exit = true;
+    for (const std::string& insn : exit_blk.instructions) {
+      if (ParseRtlLoopNoteKind(insn).has_value()) {
+        straight_line_exit = false;
+        break;
+      }
+      const absl::StatusOr<RtlPatternAndNotes> pn = ParsePatternAndNotes(insn);
+      if (!pn.ok() || pn->pattern.op == RtlOp::kSequence || pn->pattern.op == RtlOp::kNote ||
+          pn->pattern.op == RtlOp::kUse ||
+          (pn->pattern.IsSet() && pn->pattern.SetDest().IsHardReg() &&
+           pn->pattern.SetDest().flags.integrated) ||
+          IsAnyJumpOrReturnTopExpr(pn->pattern) || ContainsCallInExpr(pn->pattern)) {
+        straight_line_exit = false;
+        break;
+      }
+    }
+    if (!straight_line_exit) {
+      continue;
+    }
+    bool nested_ok = true;
+    for (size_t j = 0; j < accepted.size(); ++j) {
+      if (j == idx) continue;
+      const auto [ah, am] = accepted[j];
+      if (ah == e) {
+        nested_ok = false;
+        break;
+      }
+      const bool disjoint = (e < ah || am < h);
+      const bool a_in_b = (h <= ah && am <= e);
+      const bool b_in_a = (ah <= h && e <= am);
+      if (!disjoint && !a_in_b && !b_in_a) {
+        nested_ok = false;
+        break;
+      }
+    }
+    if (nested_ok) {
+      accepted[idx].second = e;
+    }
+  }
   auto prepend_loop_note = [](RtlBasicBlock* blk, RtlLoopNoteKind kind) {
     const std::string sexpr(RtlLoopNoteKindToSexpr(kind));
     const bool synced = (blk->rtl_insns.size() == blk->instructions.size());

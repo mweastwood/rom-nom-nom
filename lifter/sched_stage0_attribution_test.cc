@@ -17098,5 +17098,89 @@ TEST(SchedStage0AttributionTest, DelaySlotMemRegEquivStolenPastFallthroughPrefix
   EXPECT_FALSE(run_stolen_past_prefix(/*eq_branch=*/true, /*ft_has_label=*/true));
 }
 
+TEST(SchedStage0AttributionTest,
+     CalleeSavedLocalOutTailSuppressesRegDeadWhenLowerCalleeSavedFreeOrLowerPriority) {
+  // Mirrors `local-alloc.c:1598-1623, 2106-2182` + `config/mips/mips.h:1186-1210`:
+  // a global callee-saved `$s1 (17)` RMW in `B1` whose call-crossing tail dies
+  // inside `B1` MUST NOT receive a spurious `(REG_DEAD s1)` split when lower
+  // callee-saved `$s0 (16)` is either:
+  //   (1) free across `$s1`'s tail (Positive 1), or
+  //   (2) occupied by a strictly lower-priority single-block call-crossing local
+  //       (`c_refs = 3` vs `t_refs = 5`, Positive 2).
+  // Conversely, when `$s0 (16)` is occupied by a strictly higher-priority
+  // single-block call-crossing local overlapping `$s1`'s tail, `(REG_DEAD s1)`
+  // is still allowed (Negative).
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  enum class S0Mode { kFree, kLowerPriorityLocal, kHigherPriorityLocal };
+  auto run_case = [&](S0Mode s0_mode) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 48;
+    cfg.sideband.outgoing_args_size = 16;
+    cfg.sideband.saved_gpr_regnos = {16, 17, 31};
+    cfg.rpo_blocks.resize(2);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 17 s1) (reg:SI 4 a0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    if (s0_mode != S0Mode::kFree) {
+      b1.AddPatternOnly("(set (reg:SI 16 s0) (plus:SI (reg:SI 5 a1) (const_int 64)))");
+      b1.AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 16 s0))");
+    }
+    const size_t call1_idx = b1.instructions.size();
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Helper\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    const size_t rmw_idx = b1.instructions.size();
+    b1.AddPatternOnly("(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (reg:SI 2 v0)))");
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (and:SI (reg:SI 17 s1) (const_int 63)))");
+    b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 29 sp) (const_int 24))) (reg:SI 8 t0))");
+    if (s0_mode == S0Mode::kLowerPriorityLocal) {
+      b1.AddPatternOnly("(set (reg:SI 5 a1) (reg:SI 16 s0))");
+    } else if (s0_mode == S0Mode::kHigherPriorityLocal) {
+      b1.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 16 s0) (const_int 1)))");
+      b1.AddPatternOnly("(set (reg:SI 10 t2) (plus:SI (reg:SI 16 s0) (const_int 2)))");
+      b1.AddPatternOnly("(set (reg:SI 11 t3) (plus:SI (reg:SI 16 s0) (const_int 3)))");
+      b1.AddPatternOnly("(set (reg:SI 12 t4) (plus:SI (reg:SI 16 s0) (const_int 4)))");
+      b1.AddPatternOnly("(set (reg:SI 5 a1) (plus:SI (reg:SI 16 s0) (reg:SI 9 t1)))");
+      b1.AddPatternOnly("(set (reg:SI 6 a2) (plus:SI (reg:SI 10 t2) (reg:SI 11 t3)))");
+      b1.AddPatternOnly("(set (reg:SI 7 a3) (reg:SI 12 t4))");
+    }
+    const size_t call2_idx = b1.instructions.size();
+    b1.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"Helper\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b1.AddPatternOnly("(set (reg:SI 17 s1) (plus:SI (reg:SI 17 s1) (reg:SI 2 v0)))");
+    b1.AddPatternOnly("(set (reg/i:SI 2 v0) (plus:SI (reg:SI 17 s1) (const_int 5)))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b1.SyncRtlInsnsFromInstructions();
+    b1.rtl_insns[call1_idx].has_explicit_call_fusage = true;
+    b1.rtl_insns[call1_idx].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 5))};
+    b1.rtl_insns[call2_idx].has_explicit_call_fusage = true;
+    b1.rtl_insns[call2_idx].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 5))};
+
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o2_mips2);
+    NormalizeStage0PostReloadRegNotes(&cfg, df, o2_mips2, /*strip_jump2_consumed_deaths=*/false);
+    return cfg.rpo_blocks[1].instructions[rmw_idx];
+  };
+
+  EXPECT_EQ(run_case(S0Mode::kFree).find("REG_DEAD (reg:SI 17 s1)"), std::string::npos);
+  EXPECT_EQ(run_case(S0Mode::kLowerPriorityLocal).find("REG_DEAD (reg:SI 17 s1)"),
+            std::string::npos);
+  EXPECT_NE(run_case(S0Mode::kHigherPriorityLocal).find("REG_DEAD (reg:SI 17 s1)"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

@@ -2260,6 +2260,18 @@ bool InferExitV0LivenessFromBlockReads(const RtlControlFlowGraph& cfg,
         return e.IsSet() && e.SetDest().IsHardReg() && e.SetDest().RegNo() == r &&
                e.SetSrc().IsHardReg();
       };
+      auto count_hard_reg_refs = [&](const auto& self, const RtlExpr& e, int r) -> int {
+        if (e.IsHardReg()) {
+          return (HardRegBitMask(e.RegNo(), e.mode, res.gp64, res.fp64) & (RegMask{1} << r)) != 0
+                     ? 1
+                     : 0;
+        }
+        int n = 0;
+        for (const RtlExpr& c : e.children) {
+          n += self(self, c, r);
+        }
+        return n;
+      };
       if (!any_call_in_b && !active_after_v0_store) {
         size_t v0_first_def = b_steps.size();
         size_t v1_first_def = b_steps.size();
@@ -2271,8 +2283,10 @@ bool InferExitV0LivenessFromBlockReads(const RtlControlFlowGraph& cfg,
         for (size_t s = 0; s < b_steps.size(); ++s) {
           const bool d2 = (b_steps[s].esum->defs & (RegMask{1} << 2)) != 0;
           const bool u2 = (b_steps[s].esum->uses & (RegMask{1} << 2)) != 0;
+          if (d2 || u2) {
+            v0_refs += count_hard_reg_refs(count_hard_reg_refs, *b_steps[s].pat, 2);
+          }
           if (d2) {
-            ++v0_refs;
             if (v0_first_def == b_steps.size()) {
               if (u2 || is_reg_to_reg_copy_into(*b_steps[s].pat, 2)) v0_single_chain = false;
               v0_first_def = s;
@@ -2281,13 +2295,14 @@ bool InferExitV0LivenessFromBlockReads(const RtlControlFlowGraph& cfg,
             }
           }
           if (u2) {
-            ++v0_refs;
             if (v0_first_def == b_steps.size()) v0_single_chain = false;
           }
           const bool d3 = (b_steps[s].esum->defs & (RegMask{1} << 3)) != 0;
           const bool u3 = (b_steps[s].esum->uses & (RegMask{1} << 3)) != 0;
+          if (d3 || u3) {
+            v1_refs += count_hard_reg_refs(count_hard_reg_refs, *b_steps[s].pat, 3);
+          }
           if (d3) {
-            ++v1_refs;
             if (v1_first_def == b_steps.size()) {
               if (u3 || is_reg_to_reg_copy_into(*b_steps[s].pat, 3)) v1_single_chain = false;
               v1_first_def = s;
@@ -2296,14 +2311,13 @@ bool InferExitV0LivenessFromBlockReads(const RtlControlFlowGraph& cfg,
             }
           }
           if (u3) {
-            ++v1_refs;
             if (v1_first_def == b_steps.size()) v1_single_chain = false;
             v1_last_use = s;
           }
         }
         if (v0_single_chain && v1_single_chain && v0_first_def < last_v0_s &&
-            v1_first_def < v1_last_use && v1_last_use < last_v0_s && v1_first_def < last_v0_s &&
-            v0_first_def < v1_last_use && v1_refs >= v0_refs) {
+            v1_first_def < v1_last_use && v1_last_use < last_v0_s && v0_first_def < v1_last_use &&
+            v1_refs >= v0_refs) {
           const size_t v0_span = last_v0_s - v0_first_def;
           const size_t v1_span = v1_last_use - v1_first_def;
           if (v1_span < v0_span || (v1_span == v0_span && v1_first_def < v0_first_def)) {

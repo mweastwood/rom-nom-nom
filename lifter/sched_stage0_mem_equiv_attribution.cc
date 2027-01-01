@@ -2233,7 +2233,7 @@ bool TrySynthesizeStage0DelaySlotMemRegEquiv(const Stage0MemEquivContext& ctx, s
                 break;
               }
               if (ft_esums[k].is_call || IsAnyControlTransferPattern(kp) ||
-                  (ft_esums[k].defs & def_regs) != 0 || (ft_esums[k].uses & reg_m) != 0) {
+                  (ft_esums[k].defs & def_regs) != 0) {
                 prefix_ok = false;
                 break;
               }

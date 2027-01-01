@@ -9230,83 +9230,11 @@ std::vector<std::pair<int, int>> ExtractSched2OutputMustPrecede(
       out_succs[static_cast<size_t>(l.target)].push_back(cons);
     }
   }
-  // Include pure-reader `REG_DEAD` order edges on `out_block`.
-  std::vector<absl::btree_set<int>> out_reads(static_cast<size_t>(m));
-  std::vector<absl::btree_set<int>> out_defs(static_cast<size_t>(m));
-  auto add_reg_span = [&](int r, RtlMachineMode mode, absl::btree_set<int>* dst) {
-    if (r < 0) return;
-    const int nr = (r < kMipsFirstPseudoRegister) ? std::max(1, mm.HardRegNRegs(r, mode)) : 1;
-    for (int k = 0; k < nr; ++k) dst->insert(r + k);
-  };
-  for (int i = 0; i < m; ++i) {
-    auto walk = [&](const auto& self, const RtlExpr& e, bool in_dst) -> void {
-      if (e.op == RtlOp::kSet && e.children.size() == 2) {
-        if (e.SetDest().op == RtlOp::kMem) {
-          self(self, e.SetDest(), /*in_dst=*/false);
-        } else if (e.SetDest().op != RtlOp::kPc) {
-          self(self, e.SetDest(), /*in_dst=*/true);
-        }
-        self(self, e.SetSrc(), /*in_dst=*/false);
-        return;
-      }
-      if (e.op == RtlOp::kClobber && !e.children.empty()) {
-        self(self, e.children[0], /*in_dst=*/true);
-        return;
-      }
-      if (e.op == RtlOp::kSubreg && !e.children.empty() && e.children[0].op == RtlOp::kReg &&
-          !e.children[0].IsArgPointerReg()) {
-        const int r = e.children[0].RegNo();
-        add_reg_span(
-            r < kMipsFirstPseudoRegister ? r + static_cast<int>(e.int_val) : r,
-            r < kMipsFirstPseudoRegister ? e.mode : e.children[0].mode,
-            in_dst ? &out_defs[static_cast<size_t>(i)] : &out_reads[static_cast<size_t>(i)]);
-        return;
-      }
-      if (e.op == RtlOp::kReg && !e.IsArgPointerReg()) {
-        add_reg_span(
-            e.RegNo(), e.mode,
-            in_dst ? &out_defs[static_cast<size_t>(i)] : &out_reads[static_cast<size_t>(i)]);
-        return;
-      }
-      for (const RtlExpr& ch : e.children) self(self, ch, in_dst);
-    };
-    walk(walk, out_block[static_cast<size_t>(i)].pn.pattern, /*in_dst=*/false);
-    for (const RtlExpr& fu : out_block[static_cast<size_t>(i)].pn.call_fusage) {
-      if (fu.op == RtlOp::kUse) walk(walk, fu, /*in_dst=*/false);
-    }
-    if (out_block[static_cast<size_t>(i)].kind == Insn::Kind::kCall) {
-      for (int r = 0; r < kMipsFirstPseudoRegister; ++r) {
-        if (mm.CallUsed(r) && r != 0 && r != 28 && r != 29) {
-          out_defs[static_cast<size_t>(i)].insert(r);
-        }
-      }
-    }
-  }
-  for (int j = 0; j < m; ++j) {
-    for (const RtlRegNote& note : out_block[static_cast<size_t>(j)].pn.reg_notes) {
-      if (note.kind != RtlMachineMode::kRegDead || note.datum.op != RtlOp::kReg ||
-          note.datum.IsArgPointerReg()) {
-        continue;
-      }
-      absl::btree_set<int> dead_span;
-      add_reg_span(note.datum.RegNo(), note.datum.mode, &dead_span);
-      bool j_defs = false;
-      for (int r : dead_span) {
-        if (out_defs[static_cast<size_t>(j)].contains(r)) j_defs = true;
-      }
-      if (j_defs) continue;
-      for (int i = j - 1; i >= 0; --i) {
-        bool i_defs = false;
-        bool i_reads = false;
-        for (int r : dead_span) {
-          if (out_defs[static_cast<size_t>(i)].contains(r)) i_defs = true;
-          if (out_reads[static_cast<size_t>(i)].contains(r)) i_reads = true;
-        }
-        if (i_defs) break;
-        if (i_reads) out_succs[static_cast<size_t>(i)].push_back(j);
-      }
-    }
-  }
+  // Note: do NOT add pure-reader `REG_DEAD` ordering edges between independent
+  // readers in `out_block`. Mirrors `sched.c:3764` (`reload_completed != 0`)
+  // and `sched_analyze_2`: post-reload `sched2` neither emits dependencies
+  // between pure readers of a register nor recomputes `REG_DEAD` notes, so any
+  // required reader order is already captured by `RunForcedReplay(..., kSched2)`.
   for (int u = m - 1; u >= 0; --u) {
     reach_out[static_cast<size_t>(u)][static_cast<size_t>(u / 64)] |= (uint64_t{1} << (u % 64));
     for (int v : out_succs[static_cast<size_t>(u)]) {

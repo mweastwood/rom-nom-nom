@@ -1830,5 +1830,71 @@ TEST(PostReloadNoopMoveModelTest,
   }
 }
 
+TEST(PostReloadNoopMoveModelTest,
+     RestorePreScheduleCallArgNoopMovesSingleBlockB0PassthroughPositiveAndNegative) {
+  // Mirrors `function.c:assign_parms` + `calls.c:479` + `combine.c` +
+  // `sched.c:4803-4821`: an unmodified incoming argument `$a0` passed directly
+  // to the first call in a single-block (`n == 1`) `B0` restores
+  // `(set (reg:SI 4 a0) (reg:SI 4 a0))` without `REG_DEAD` before the call
+  // (positive). If `$a0` is read before the call, or on a second call after a
+  // prior call, no B0 passthrough self-move is inserted (negatives).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+  auto run_b0_call = [&](bool read_a0_before_call, bool second_call_only) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    cfg.sideband.basic_block_live_at_start = {{0, {4, 5, 29, 31}}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    if (read_a0_before_call) {
+      b0.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (const_int 1)))");
+    }
+    if (second_call_only) {
+      b0.AddPatternOnly(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"first_fn\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    }
+    const size_t target_call_idx = b0.instructions.size();
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"helper\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    if (second_call_only) {
+      b0.rtl_insns[0].has_explicit_call_fusage = true;
+      b0.rtl_insns[0].call_fusage = {RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 5))};
+    }
+    b0.rtl_insns[target_call_idx].has_explicit_call_fusage = true;
+    b0.rtl_insns[target_call_idx].call_fusage = {
+        RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, 4))};
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    return cfg.rpo_blocks[0].instructions;
+  };
+
+  // Positive: unmodified `$a0` at first call in `n == 1` `B0`.
+  {
+    const std::vector<std::string> pos =
+        run_b0_call(/*read_a0_before_call=*/false, /*second_call_only=*/false);
+    ASSERT_GE(pos.size(), 3u);
+    EXPECT_EQ(pos[0], "(set (reg:SI 4 a0) (reg:SI 4 a0))");
+  }
+  // Negative 1: `$a0` read before first call suppresses B0 passthrough self-move.
+  {
+    const std::vector<std::string> neg_read =
+        run_b0_call(/*read_a0_before_call=*/true, /*second_call_only=*/false);
+    for (const std::string& insn : neg_read) {
+      EXPECT_NE(insn, "(set (reg:SI 4 a0) (reg:SI 4 a0))") << insn;
+    }
+  }
+  // Negative 2: second call after an earlier call suppresses B0 passthrough self-move.
+  {
+    const std::vector<std::string> neg_second =
+        run_b0_call(/*read_a0_before_call=*/false, /*second_call_only=*/true);
+    for (const std::string& insn : neg_second) {
+      EXPECT_NE(insn, "(set (reg:SI 4 a0) (reg:SI 4 a0))") << insn;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::post_reload_noop_model

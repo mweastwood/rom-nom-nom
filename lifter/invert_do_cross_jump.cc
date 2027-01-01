@@ -4374,6 +4374,241 @@ std::optional<NestedJumpChainFallthrough> FindNestedJumpChainFallthroughPred(
 // `do_cross_jump`, `jump.c:2391-2393`, `jump.c:2469-2470`) and
 // `sched.c:1488, 2428` / `config/mips/mips.md:161` via `MachineModel`
 // (`IsUnitLatencyAluOrStore` / `IsExpandedPredSched2Achievable`).
+std::optional<std::pair<size_t, RtlPatternAndNotes>> LastNonNoteParsed(
+    const RtlBasicBlock& blk, size_t limit = std::string::npos) {
+  const size_t end = std::min(limit, blk.instructions.size());
+  for (size_t rev = end; rev > 0; --rev) {
+    if (ParseRtlLoopNoteKind(blk.instructions[rev - 1]).has_value()) continue;
+    auto p = ParsePatternAndNotes(blk.instructions[rev - 1]);
+    if (!p.ok()) return std::nullopt;
+    return std::make_pair(rev - 1, std::move(*p));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::vector<size_t>> CollectNonNoteIndices(const RtlBasicBlock& blk,
+                                                         bool forbid_loop_beg,
+                                                         bool forbid_loop_end) {
+  std::vector<size_t> indices;
+  for (size_t i = 0; i < blk.instructions.size(); ++i) {
+    if (auto lk = ParseRtlLoopNoteKind(blk.instructions[i]); lk.has_value()) {
+      if ((forbid_loop_beg && *lk == RtlLoopNoteKind::kLoopBeg) ||
+          (forbid_loop_end && *lk == RtlLoopNoteKind::kLoopEnd)) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    indices.push_back(i);
+  }
+  return indices;
+}
+
+void SyncBlockRtl(RtlBasicBlock& blk) {
+  if (blk.rtl_insns.size() != blk.instructions.size()) {
+    blk.SyncRtlInsnsFromInstructions();
+  }
+}
+
+// Mirrors `jump.c:2371-2563` (`find_cross_jump` / `do_cross_jump`) applied to a
+// peeled pre-loop iteration (`loop.c:duplicate_loop_exit_test`) whose trailing
+// conditional back-edge + loop-exit `break` payload + unconditional jump to the
+// post-loop label was cross-jumped into the matching intra-loop conditional
+// block `join_b` (`loop_hdr < join_b`) and its fallthrough `exit_b = join_b + 1`.
+// Restores the peeled pre-loop conditional + `pre_exit_b` jump block and merges
+// `join_b` back onto its unique remaining fallthrough predecessor `join_b - 1`.
+bool UnCrossJumpIntraLoopStolenJoin(RtlControlFlowGraph* cfg,
+                                    std::vector<size_t>* uncross_copied_start_idx,
+                                    BlockProvenance* provenance) {
+  if (cfg == nullptr || cfg->rpo_blocks.size() < 5) return false;
+  bool any_changed = false;
+  for (bool changed = true; changed;) {
+    changed = false;
+    const size_t num_blocks = cfg->rpo_blocks.size();
+    if (uncross_copied_start_idx != nullptr && uncross_copied_start_idx->size() != num_blocks) {
+      uncross_copied_start_idx->assign(num_blocks, std::string::npos);
+    }
+    std::vector<std::vector<size_t>> preds(num_blocks);
+    std::vector<bool> is_addr_vec_target(num_blocks, false);
+    for (size_t b = 0; b < num_blocks; ++b) {
+      for (size_t s : cfg->rpo_blocks[b].successors) {
+        if (s < num_blocks) preds[s].push_back(b);
+      }
+      for (size_t t : cfg->rpo_blocks[b].addr_vec_targets) {
+        if (t < num_blocks) is_addr_vec_target[t] = true;
+      }
+    }
+    auto has_loop_beg = [&](size_t b) {
+      return std::any_of(cfg->rpo_blocks[b].instructions.begin(),
+                         cfg->rpo_blocks[b].instructions.end(), [](const std::string& raw) {
+                           return ParseRtlLoopNoteKind(raw) == RtlLoopNoteKind::kLoopBeg;
+                         });
+    };
+
+    for (size_t join_b = 2; join_b + 2 < num_blocks; ++join_b) {
+      const size_t fall_b = join_b - 1, exit_b = join_b + 1, after_b = exit_b + 1;
+      if (is_addr_vec_target[join_b] || is_addr_vec_target[exit_b] || preds[join_b].size() != 2 ||
+          preds[exit_b].size() != 1 || preds[exit_b][0] != join_b) {
+        continue;
+      }
+      const size_t pred_b = preds[join_b][0] == fall_b
+                                ? preds[join_b][1]
+                                : (preds[join_b][1] == fall_b ? preds[join_b][0] : num_blocks);
+      if (pred_b >= fall_b) continue;
+
+      const RtlBasicBlock& join_blk = cfg->rpo_blocks[join_b];
+      const RtlBasicBlock& fall_blk = cfg->rpo_blocks[fall_b];
+      const RtlBasicBlock& exit_blk = cfg->rpo_blocks[exit_b];
+      const RtlBasicBlock& pred_blk = cfg->rpo_blocks[pred_b];
+      if (join_blk.instructions.empty() || join_blk.has_trailing_barrier ||
+          !join_blk.addr_vec_targets.empty() || join_blk.successors.size() != 2 ||
+          fall_blk.instructions.empty() || fall_blk.has_trailing_barrier ||
+          !fall_blk.addr_vec_targets.empty() ||
+          fall_blk.successors != std::vector<size_t>{join_b} || exit_blk.instructions.empty() ||
+          exit_blk.has_trailing_barrier || !exit_blk.addr_vec_targets.empty() ||
+          exit_blk.successors != std::vector<size_t>{after_b} || pred_blk.instructions.size() < 2 ||
+          !pred_blk.addr_vec_targets.empty() ||
+          pred_blk.successors != std::vector<size_t>{join_b}) {
+        continue;
+      }
+
+      const size_t loop_hdr =
+          join_blk.successors[0] == exit_b
+              ? join_blk.successors[1]
+              : (join_blk.successors[1] == exit_b ? join_blk.successors[0] : num_blocks);
+      if (loop_hdr <= pred_b || loop_hdr > fall_b ||
+          !std::any_of(preds[after_b].begin(), preds[after_b].end(),
+                       [&](size_t q) { return q != exit_b && q >= loop_hdr && q < join_b; }) ||
+          (!has_loop_beg(loop_hdr) && !has_loop_beg(loop_hdr - 1))) {
+        continue;
+      }
+
+      auto join_nn = CollectNonNoteIndices(join_blk, /*forbid_loop_beg=*/true,
+                                           /*forbid_loop_end=*/true);
+      auto exit_nn = CollectNonNoteIndices(exit_blk, /*forbid_loop_beg=*/true,
+                                           /*forbid_loop_end=*/false);
+      if (!join_nn.has_value() || join_nn->empty() || !exit_nn.has_value() || exit_nn->empty()) {
+        continue;
+      }
+      bool ok = true;
+      for (size_t k = 0; k < join_nn->size() && ok; ++k) {
+        auto p = ParsePatternAndNotes(join_blk.instructions[(*join_nn)[k]]);
+        ok = p.ok() &&
+             (k + 1 == join_nn->size() ? IsCondJumpExpr(p->pattern) : IsCrossJumpableBodyInsn(*p));
+      }
+      for (size_t idx : *exit_nn) {
+        auto p = ParsePatternAndNotes(exit_blk.instructions[idx]);
+        if (!p.ok() || !IsCrossJumpableBodyInsn(*p)) {
+          ok = false;
+          break;
+        }
+      }
+      auto pred_last = LastNonNoteParsed(pred_blk);
+      if (!ok || !pred_last.has_value() || pred_last->first == 0 ||
+          !IsSimpleUncondJumpExpr(pred_last->second.pattern)) {
+        continue;
+      }
+      const size_t pred_jump_idx = pred_last->first;
+      auto pred_prev = LastNonNoteParsed(pred_blk, pred_jump_idx);
+      auto fall_last = LastNonNoteParsed(fall_blk);
+      if (!pred_prev.has_value() || !fall_last.has_value() ||
+          pred_prev->second.pattern == fall_last->second.pattern) {
+        continue;
+      }
+
+      // 1. Copy `join_b` non-notes onto `pred_b`; 2. Insert `pre_exit_b` at `pred_b + 1`;
+      // 3. Merge `join_b` onto `fall_b` and erase `join_b`.
+      for (size_t b_sync : {pred_b, fall_b, join_b, exit_b}) SyncBlockRtl(cfg->rpo_blocks[b_sync]);
+      std::vector<std::string> trailing_notes(pred_blk.instructions.begin() + pred_jump_idx + 1,
+                                              pred_blk.instructions.end());
+      std::vector<RtlInsn> trailing_rtl(pred_blk.rtl_insns.begin() + pred_jump_idx + 1,
+                                        pred_blk.rtl_insns.end());
+
+      RtlBasicBlock pre_exit_blk;
+      for (size_t idx : *exit_nn) {
+        pre_exit_blk.instructions.push_back(exit_blk.instructions[idx]);
+        pre_exit_blk.rtl_insns.push_back(exit_blk.rtl_insns[idx]);
+      }
+      RtlInsn after_jmp;
+      after_jmp.SetFromExpr(
+          RtlExpr::MakeSet(RtlExpr::MakePc(), RtlExpr::MakeSymbolicLabelRef("L_after")));
+      pre_exit_blk.AddInsn(std::move(after_jmp));
+      pre_exit_blk.has_trailing_barrier = true;
+      pre_exit_blk.successors = {after_b};
+
+      std::vector<size_t> pred_new_succs;
+      for (size_t s : join_blk.successors) {
+        pred_new_succs.push_back(s == exit_b ? pred_b + 1 : loop_hdr + 1);
+      }
+      auto& pred_mut = cfg->rpo_blocks[pred_b];
+      pred_mut.instructions.resize(pred_jump_idx);
+      pred_mut.rtl_insns.resize(pred_jump_idx);
+      if (uncross_copied_start_idx != nullptr &&
+          (*uncross_copied_start_idx)[pred_b] == std::string::npos) {
+        (*uncross_copied_start_idx)[pred_b] = pred_mut.instructions.size();
+      }
+      for (size_t idx : *join_nn) {
+        pred_mut.instructions.push_back(join_blk.instructions[idx]);
+        pred_mut.rtl_insns.push_back(join_blk.rtl_insns[idx]);
+      }
+      pred_mut.has_trailing_barrier = false;
+      pred_mut.successors = std::move(pred_new_succs);
+
+      auto& fall_mut = cfg->rpo_blocks[fall_b];
+      fall_mut.instructions.insert(fall_mut.instructions.end(), join_blk.instructions.begin(),
+                                   join_blk.instructions.end());
+      fall_mut.rtl_insns.insert(fall_mut.rtl_insns.end(), join_blk.rtl_insns.begin(),
+                                join_blk.rtl_insns.end());
+      fall_mut.successors = join_blk.successors;
+      fall_mut.addr_vec_targets = join_blk.addr_vec_targets;
+      fall_mut.has_trailing_barrier = join_blk.has_trailing_barrier;
+
+      auto map_idx = [&](size_t& idx) {
+        if (idx > pred_b && idx < join_b) {
+          idx += 1;
+        } else if (idx == join_b) {
+          idx = fall_b + 1;
+        }
+      };
+      for (size_t b = 0; b < num_blocks; ++b) {
+        if (b == pred_b || b == join_b) continue;
+        for (size_t& s : cfg->rpo_blocks[b].successors) map_idx(s);
+        for (size_t& t : cfg->rpo_blocks[b].addr_vec_targets) map_idx(t);
+      }
+
+      if (provenance != nullptr && provenance->size() == num_blocks) {
+        (*provenance)[pred_b].insert((*provenance)[join_b].begin(), (*provenance)[join_b].end());
+        (*provenance)[fall_b].insert((*provenance)[join_b].begin(), (*provenance)[join_b].end());
+        absl::btree_set<size_t> pre_exit_prov = (*provenance)[pred_b];
+        pre_exit_prov.insert((*provenance)[exit_b].begin(), (*provenance)[exit_b].end());
+        provenance->erase(provenance->begin() + static_cast<ptrdiff_t>(join_b));
+        provenance->insert(provenance->begin() + static_cast<ptrdiff_t>(pred_b + 1),
+                           std::move(pre_exit_prov));
+      }
+      if (uncross_copied_start_idx != nullptr && uncross_copied_start_idx->size() == num_blocks) {
+        uncross_copied_start_idx->erase(uncross_copied_start_idx->begin() +
+                                        static_cast<ptrdiff_t>(join_b));
+        uncross_copied_start_idx->insert(
+            uncross_copied_start_idx->begin() + static_cast<ptrdiff_t>(pred_b + 1), size_t{0});
+      }
+      cfg->rpo_blocks.erase(cfg->rpo_blocks.begin() + static_cast<ptrdiff_t>(join_b));
+      cfg->rpo_blocks.insert(cfg->rpo_blocks.begin() + static_cast<ptrdiff_t>(pred_b + 1),
+                             std::move(pre_exit_blk));
+
+      if (!trailing_notes.empty() && pred_b + 1 == loop_hdr) {
+        auto& hdr_mut = cfg->rpo_blocks[loop_hdr + 1];
+        SyncBlockRtl(hdr_mut);
+        hdr_mut.instructions.insert(hdr_mut.instructions.begin(), trailing_notes.begin(),
+                                    trailing_notes.end());
+        hdr_mut.rtl_insns.insert(hdr_mut.rtl_insns.begin(), trailing_rtl.begin(),
+                                 trailing_rtl.end());
+      }
+      any_changed = changed = true;
+      break;
+    }
+  }
+  return any_changed;
+}
+
 bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const RegFacts& facts,
                                                  const MachineModel& mm, bool runs_sched2,
                                                  std::vector<size_t>* uncross_copied_start_idx,
@@ -4484,6 +4719,22 @@ bool UnCrossJumpChainedPureFallthroughStoreTails(RtlControlFlowGraph* cfg, const
                head_parsed.pattern.SetDest().ContainsReg(dr))) {
             consumed_candidates.push_back(dr);
           }
+        }
+      }
+      // Mirrors `flow.c:2506` + `jump.c:2371-2563` (`do_cross_jump`): a pure
+      // fallthrough store tail `(set (mem ...) (reg src))` cross-jumped across
+      // predecessors that each compute `src` may keep `src` live into `next_b`
+      // (no `REG_DEAD` on `src`, e.g., when only the base pointer dies here).
+      if (head_parsed.pattern.SetSrc().IsHardReg()) {
+        const int sr = head_parsed.pattern.SetSrc().RegNo();
+        const auto next_live_it = cfg->sideband.basic_block_live_at_start.find(next_b);
+        const bool sr_live_at_next =
+            next_live_it != cfg->sideband.basic_block_live_at_start.end() &&
+            next_live_it->second.contains(sr);
+        if (sr >= 2 && sr < 64 && sr != 28 && sr != 29 && sr_live_at_next &&
+            std::find(consumed_candidates.begin(), consumed_candidates.end(), sr) ==
+                consumed_candidates.end()) {
+          consumed_candidates.push_back(sr);
         }
       }
     } else if (head_parsed.pattern.SetDest().IsHardReg() &&
@@ -4764,12 +5015,132 @@ size_t SelectSurvivingRegDeadCrossJumpPrefixLen(absl::Span<const std::string> sh
 // Distinct from `sched_stage0_attribution.cc` (`0x53320100`..`0x53320700`) and
 // `sched_stage0_rmw_dead_notes.cc` (`0x53320800`).
 constexpr uint64_t kStage2JoinUncrossJumpChoicePrefix = uint64_t{0x53320900u} << 32;
+constexpr uint64_t kStage2CondBranchJoinCloneChoicePrefix = uint64_t{0x53320A00u} << 32;
 
 struct PendingJoinUncrossChoice {
   uint64_t choice_id = 0;
   size_t join_b = 0;
   absl::btree_set<size_t> input_blocks;
 };
+
+// Mirrors `jump.c:2406-2410, 2537-2563` (`find_cross_jump` / `do_cross_jump`):
+// when a labeled unconditional-jump tail block (`>= 1` body insn with a
+// `REG_DEAD` allocatable hard reg + unconditional jump) is targeted by both a
+// fallthrough predecessor `join_b - 1` and a non-fallthrough conditional branch
+// `p != join_b - 1`, `jump2` may have merged a distinct labeled copy for `p`
+// into `join_b` (reducing `minimum` at `CODE_LABEL`). Exposes a 2-alternative
+// choice (`alt = 0`: keep merged; `alt = 1`: clone `join_b` at `join_b + 1` for
+// non-fallthrough conditional-branch predecessors) so downstream `global_alloc`
+// conflicts can recover exact `reg_n_refs`/`reg_n_deaths`.
+void UnCrossJumpCondBranchJoinBlocks(RtlControlFlowGraph* out, const StageAssignments& assignments,
+                                     std::vector<size_t>* uncross_copied_start_idx,
+                                     BlockProvenance* provenance,
+                                     std::vector<PendingJoinUncrossChoice>* pending_choices) {
+  const size_t init_num_blocks = out->rpo_blocks.size();
+  if (init_num_blocks < 3) return;
+  for (size_t join_b = init_num_blocks - 1; join_b >= 1; --join_b) {
+    bool is_av_target = false;
+    std::vector<size_t> preds_of_join;
+    for (size_t b = 0; b < out->rpo_blocks.size(); ++b) {
+      for (size_t s : out->rpo_blocks[b].successors) {
+        if (s == join_b) preds_of_join.push_back(b);
+      }
+      for (size_t t : out->rpo_blocks[b].addr_vec_targets) {
+        if (t == join_b) is_av_target = true;
+      }
+    }
+    const RtlBasicBlock& join_blk = out->rpo_blocks[join_b];
+    if (is_av_target || preds_of_join.size() < 2 || join_blk.instructions.size() < 2 ||
+        !join_blk.addr_vec_targets.empty() || join_blk.successors.size() != 1 ||
+        join_blk.successors[0] == join_b + 1) {
+      continue;
+    }
+    auto non_note = CollectNonNoteIndices(join_blk, /*forbid_loop_beg=*/true,
+                                          /*forbid_loop_end=*/true);
+    if (!non_note.has_value() || non_note->size() < 2) continue;
+    bool join_ok = true;
+    bool has_dead_alloc_reg = false;
+    for (size_t k = 0; k < non_note->size() && join_ok; ++k) {
+      auto p = ParsePatternAndNotes(join_blk.instructions[(*non_note)[k]]);
+      if (!p.ok()) {
+        join_ok = false;
+      } else if (k + 1 == non_note->size()) {
+        join_ok = IsSimpleUncondJumpExpr(p->pattern);
+      } else if (!IsCrossJumpableBodyInsn(*p)) {
+        join_ok = false;
+      } else {
+        for (const RtlRegNote& rn : p->reg_notes) {
+          if (rn.kind == RtlMachineMode::kRegDead && rn.datum.IsHardReg()) {
+            const int hr = rn.datum.RegNo();
+            if (hr >= 2 && hr < 64 && hr != 28 && hr != 29) has_dead_alloc_reg = true;
+          }
+        }
+      }
+    }
+    if (!join_ok || !has_dead_alloc_reg) continue;
+
+    bool has_fall_pred = false;
+    std::vector<size_t> cond_preds;
+    for (size_t p : preds_of_join) {
+      auto last_p = LastNonNoteParsed(out->rpo_blocks[p]);
+      if (!last_p.has_value()) continue;
+      if (p == join_b - 1 && !out->rpo_blocks[p].has_trailing_barrier &&
+          !IsSimpleUncondJumpExpr(last_p->second.pattern)) {
+        has_fall_pred = true;
+      } else if (p != join_b - 1 && IsCondJumpExpr(last_p->second.pattern)) {
+        cond_preds.push_back(p);
+      }
+    }
+    if (!has_fall_pred || cond_preds.empty()) continue;
+
+    const uint64_t choice_id =
+        kStage2CondBranchJoinCloneChoicePrefix | static_cast<uint64_t>(join_b);
+    if (pending_choices != nullptr) {
+      absl::btree_set<size_t> in_blocks;
+      if (provenance != nullptr && join_b < provenance->size()) {
+        in_blocks.insert((*provenance)[join_b].begin(), (*provenance)[join_b].end());
+        for (size_t p : preds_of_join) {
+          if (p < provenance->size()) {
+            in_blocks.insert((*provenance)[p].begin(), (*provenance)[p].end());
+          }
+        }
+      } else {
+        in_blocks.insert(join_b);
+        in_blocks.insert(preds_of_join.begin(), preds_of_join.end());
+      }
+      pending_choices->push_back(PendingJoinUncrossChoice{choice_id, join_b, std::move(in_blocks)});
+    }
+    const auto ait = assignments.find(choice_id);
+    if (ait == assignments.end() || ait->second != 1) continue;
+
+    SyncBlockRtl(out->rpo_blocks[join_b]);
+    RtlBasicBlock clone_blk = out->rpo_blocks[join_b];
+    clone_blk.has_label = true;
+    clone_blk.has_trailing_barrier = true;
+    auto shift = [join_b](size_t& idx) {
+      if (idx > join_b) idx += 1;
+    };
+    for (auto& blk : out->rpo_blocks) {
+      for (size_t& s : blk.successors) shift(s);
+      for (size_t& t : blk.addr_vec_targets) shift(t);
+    }
+    for (size_t& s : clone_blk.successors) shift(s);
+    for (size_t p : cond_preds) {
+      for (size_t& s : out->rpo_blocks[p].successors) {
+        if (s == join_b) s = join_b + 1;
+      }
+    }
+    const auto insert_pos = static_cast<ptrdiff_t>(join_b + 1);
+    out->rpo_blocks.insert(out->rpo_blocks.begin() + insert_pos, std::move(clone_blk));
+    if (uncross_copied_start_idx != nullptr && join_b < uncross_copied_start_idx->size()) {
+      uncross_copied_start_idx->insert(uncross_copied_start_idx->begin() + insert_pos, size_t{0});
+    }
+    if (provenance != nullptr && join_b < provenance->size()) {
+      const absl::btree_set<size_t> src = (*provenance)[join_b];
+      provenance->insert(provenance->begin() + insert_pos, src);
+    }
+  }
+}
 
 // Un-merges cross-jumped shared prefixes from join blocks back into incoming
 // predecessors (`jump.c:1978, 2371-2563`) using `SelectSched2SafeSharedPrefixLen`.
@@ -5412,6 +5783,14 @@ RtlControlFlowGraph InvertDoCrossJumpWithChoices(const RtlControlFlowGraph& jump
   std::vector<PendingJoinUncrossChoice> pending_join_choices;
 
   if (is_optimized) {
+    if (UnCrossJumpIntraLoopStolenJoin(&out, &uncross_copied_start_idx, &prov)) {
+      SynchronizeCanonicalLabels(&out,
+                                 CanonicalLabelSyncOptions{.strip_call_fusage_on_rewrite = true});
+      for (auto& blk : out.rpo_blocks) {
+        blk.SyncRtlInsnsFromInstructions();
+      }
+      RecomputePostReloadLiveAtStart(&out, profile);
+    }
     RegFacts pre_facts = RegFacts::FromPrecomputedLiveness(out);
     if (UnCrossJumpChainedPureFallthroughStoreTails(&out, pre_facts, mm, flags.RunsSched2(),
                                                     &uncross_copied_start_idx, &prov)) {
@@ -5420,6 +5799,8 @@ RtlControlFlowGraph InvertDoCrossJumpWithChoices(const RtlControlFlowGraph& jump
     UnCrossJumpJoinBlockPrefixes(&out, profile, mips_cfg, pre_facts, mm, call_used,
                                  flags.RunsSched2(), assignments, &uncross_copied_start_idx, &prov,
                                  out_choices != nullptr ? &pending_join_choices : nullptr);
+    UnCrossJumpCondBranchJoinBlocks(&out, assignments, &uncross_copied_start_idx, &prov,
+                                    out_choices != nullptr ? &pending_join_choices : nullptr);
     RestoreDeletedLabelBarriersForEquivInsns(&out, mm, call_used, &uncross_copied_start_idx, &prov);
   }
 
