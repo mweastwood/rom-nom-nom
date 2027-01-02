@@ -2564,8 +2564,9 @@ RightInverseResult RightInverseVerifier::VerifyExpandFunctionEndRightInverse(
   if (!lifted_y.ok()) {
     return BuildFailedStage13Result(post_cfg_x, lifted_y.status());
   }
-  const RtlControlFlowGraph actual_fx =
-      hooks_->RunExpandFunctionEnd(*ctx_, lifted_y->body_cfg, lifted_y->func_decl);
+  const RtlControlFlowGraph actual_fx = hooks_->RunExpandFunctionEnd(
+      *ctx_, lifted_y->body_cfg, lifted_y->func_decl, lifted_y->save_expr_regnos,
+      lifted_y->save_expr_birth_insn_index);
   return BuildCfgRightInverseResult(post_cfg_x, actual_fx);
 }
 

@@ -774,6 +774,7 @@ class CommentStatement : public CStatement {
 struct CParameter {
   CType type;
   std::string name;
+  bool is_register = false;
 
   std::string ToString() const;
 };

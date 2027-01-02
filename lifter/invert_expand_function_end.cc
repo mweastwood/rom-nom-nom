@@ -32,7 +32,6 @@ using expand_function_end_model::ExpandFunctionEndTargetConfig;
 using expand_function_end_model::VerifyExpandFunctionEndReplay;
 
 inline constexpr uint8_t kExpandFunctionEndChoiceNamespace = 0xD2;
-inline constexpr size_t kMaxObeyUseAlternatives = 16;
 
 enum class ExpandFunctionEndChoiceKind : uint8_t {
   kRetainCoalescedEndLabel = 1,
@@ -340,6 +339,9 @@ bool ValidateAndParsePostCfg(const RtlControlFlowGraph& post_cfg_x, ParsedPostCf
       for (const RtlRegNote& note : insn.pn.reg_notes) {
         check_expr(note.datum);
       }
+      for (const RtlExpr& fu : insn.pn.call_fusage) {
+        check_expr(fu);
+      }
       if (!bad_tok.empty()) {
         *conflict = MakeBlocksConflict(
             {b}, absl::StrFormat("Non-canonical or un-emitted label_ref '%s' in block %zu insn %zu",
@@ -464,50 +466,105 @@ struct TrailingUseInfo {
   int regno = 0;
   RtlMachineMode mode = RtlMachineMode::kSi;
   RtlFlags flags;
+
+  bool operator==(const TrailingUseInfo& other) const {
+    return regno == other.regno && mode == other.mode && flags == other.flags;
+  }
+  bool operator!=(const TrailingUseInfo& other) const { return !(*this == other); }
 };
 
+struct ObeyUseSuffixInfo {
+  std::vector<TrailingUseInfo> parm_uses;
+  std::vector<TrailingUseInfo> save_expr_uses;
+  size_t save_expr_birth_insn_index = 0;
+};
+
+std::optional<TrailingUseInfo> ExtractPlainPseudoUseInfo(const ParsedPostInsn& insn) {
+  if (insn.is_loop_note || !insn.pn.reg_notes.empty() || insn.has_explicit_call_fusage) {
+    return std::nullopt;
+  }
+  const RtlExpr& pat = insn.pn.pattern;
+  if (pat.op != RtlOp::kUse || pat.children.size() != 1) {
+    return std::nullopt;
+  }
+  const RtlExpr& reg = pat.children[0];
+  if (reg.op != RtlOp::kReg || reg.IsArgPointerReg() ||
+      reg.int_val < kMipsFirstUserPseudoRegister) {
+    return std::nullopt;
+  }
+  return TrailingUseInfo{
+      .regno = static_cast<int>(reg.int_val),
+      .mode = reg.mode,
+      .flags = reg.flags,
+  };
+}
+
+// Finds the matching reversed `use_variable_after(..., parm_birth_insn)` run
+// `[save_expr_uses.back(), ..., save_expr_uses.front()]` inside block 0
+// (`function.c:5328-5332`). When `n_blocks == 2`, restricts the search to the
+// prefix strictly before `max_b0_end` so birth USEs never overlap trailing USEs.
+std::optional<size_t> FindReversedSaveExprBirthRunInBlock0(
+    const ParsedPostCfg& parsed, absl::Span<const TrailingUseInfo> save_expr_uses,
+    size_t max_b0_end) {
+  const size_t s = save_expr_uses.size();
+  if (s == 0 || parsed.blocks.empty() || max_b0_end < s) {
+    return std::nullopt;
+  }
+  const auto& b0 = parsed.blocks[0];
+  const size_t limit = std::min(b0.size(), max_b0_end);
+  if (limit < s) {
+    return std::nullopt;
+  }
+  for (size_t pos = 0; pos + s <= limit; ++pos) {
+    bool all_match = true;
+    for (size_t j = 0; j < s; ++j) {
+      const std::optional<TrailingUseInfo> info = ExtractPlainPseudoUseInfo(b0[pos + j]);
+      if (!info.has_value() || *info != save_expr_uses[s - 1 - j]) {
+        all_match = false;
+        break;
+      }
+    }
+    if (all_match) {
+      return pos;
+    }
+  }
+  return std::nullopt;
+}
+
 // Finds the longest contiguous suffix of plain `(use (reg... r))` instructions
-// at the end of `B_{last_idx - 1}` whose regnos form an exact ascending
-// sequence `72, 73, ..., 72 + m - 1`.
-std::vector<TrailingUseInfo> FindMaxAscendingObeyUseSuffix(const RtlControlFlowGraph& post_cfg_x,
-                                                           const ParsedPostCfg& parsed) {
+// at the end of `B_{last_idx - 1}` forming either:
+//  1. Pure ascending parameter USEs `72, 73, ..., 72 + m - 1`, OR
+//  2. Ascending parameter USEs `72..72+m-1` (`m >= 1`) followed by `s >= 1`
+//     `save_expr_regs` USEs whose exact reversed run appears in block 0
+//     (`function.c:5320-5332`).
+ObeyUseSuffixInfo FindObeyUseSuffixAndSaveExprs(const RtlControlFlowGraph& post_cfg_x,
+                                                const ParsedPostCfg& parsed) {
+  ObeyUseSuffixInfo out;
   const size_t n_blocks = post_cfg_x.rpo_blocks.size();
   if (n_blocks < 2) {
-    return {};
+    return out;
   }
   const size_t prev_idx = n_blocks - 2;
   const RtlBasicBlock& prev_blk = post_cfg_x.rpo_blocks[prev_idx];
   const auto& prev_insns = parsed.blocks[prev_idx];
   if (prev_blk.has_trailing_barrier || prev_insns.empty()) {
-    return {};
+    return out;
   }
   if (!prev_insns.back().is_loop_note && IsJumpPatternAst(prev_insns.back().pn.pattern)) {
-    return {};
+    return out;
   }
 
   std::vector<TrailingUseInfo> tail_uses;
   for (size_t k = prev_insns.size(); k > 0; --k) {
-    const ParsedPostInsn& insn = prev_insns[k - 1];
-    if (insn.is_loop_note || !insn.pn.reg_notes.empty() || insn.has_explicit_call_fusage) {
+    const std::optional<TrailingUseInfo> info = ExtractPlainPseudoUseInfo(prev_insns[k - 1]);
+    if (!info.has_value()) {
       break;
     }
-    const RtlExpr& pat = insn.pn.pattern;
-    if (pat.op != RtlOp::kUse || pat.children.size() != 1) {
-      break;
-    }
-    const RtlExpr& reg = pat.children[0];
-    if (reg.op != RtlOp::kReg || reg.IsArgPointerReg() ||
-        reg.int_val < kMipsFirstUserPseudoRegister) {
-      break;
-    }
-    tail_uses.push_back(TrailingUseInfo{
-        .regno = static_cast<int>(reg.int_val),
-        .mode = reg.mode,
-        .flags = reg.flags,
-    });
+    tail_uses.push_back(*info);
   }
   std::reverse(tail_uses.begin(), tail_uses.end());
 
+  // 1. Pure ascending parameter USE suffix `72..72+m-1` with no trailing SAVE_EXPRs.
   for (size_t start = 0; start < tail_uses.size(); ++start) {
     bool matches = true;
     for (size_t j = start; j < tail_uses.size(); ++j) {
@@ -517,11 +574,44 @@ std::vector<TrailingUseInfo> FindMaxAscendingObeyUseSuffix(const RtlControlFlowG
       }
     }
     if (matches) {
-      return std::vector<TrailingUseInfo>(tail_uses.begin() + static_cast<ptrdiff_t>(start),
-                                          tail_uses.end());
+      out.parm_uses.assign(tail_uses.begin() + static_cast<ptrdiff_t>(start), tail_uses.end());
+      return out;
     }
   }
-  return {};
+
+  // 2. Ascending `72..72+m-1` followed by `s >= 1` `save_expr_regs` USEs paired
+  //    with their reversed `use_variable_after(..., parm_birth_insn)` run in `B0`.
+  for (size_t start = 0; start < tail_uses.size(); ++start) {
+    if (tail_uses[start].regno != kMipsFirstUserPseudoRegister) {
+      continue;
+    }
+    size_t max_m = 1;
+    while (start + max_m < tail_uses.size() &&
+           tail_uses[start + max_m].regno ==
+               kMipsFirstUserPseudoRegister + static_cast<int>(max_m)) {
+      ++max_m;
+    }
+    for (size_t m = max_m; m >= 1; --m) {
+      const size_t se_start = start + m;
+      if (se_start >= tail_uses.size()) {
+        continue;
+      }
+      const size_t se_count = tail_uses.size() - se_start;
+      const absl::Span<const TrailingUseInfo> cand_se(tail_uses.data() + se_start, se_count);
+      const size_t max_b0_end =
+          (prev_idx == 0) ? (prev_insns.size() - (m + se_count)) : parsed.blocks[0].size();
+      const std::optional<size_t> birth_pos =
+          FindReversedSaveExprBirthRunInBlock0(parsed, cand_se, max_b0_end);
+      if (birth_pos.has_value()) {
+        out.parm_uses.assign(tail_uses.begin() + static_cast<ptrdiff_t>(start),
+                             tail_uses.begin() + static_cast<ptrdiff_t>(se_start));
+        out.save_expr_uses.assign(cand_se.begin(), cand_se.end());
+        out.save_expr_birth_insn_index = *birth_pos;
+        return out;
+      }
+    }
+  }
+  return out;
 }
 
 // Pop trailing instructions directly from BOTH `instructions` and `rtl_insns`
@@ -535,6 +625,27 @@ void PopTrailingInstructionsPreservingMetadata(RtlBasicBlock* blk, size_t count)
   if (blk->rtl_insns.size() > keep) {
     blk->rtl_insns.resize(keep);
   }
+}
+
+void EraseInstructionRangePreservingMetadata(RtlBasicBlock* blk, size_t pos, size_t count) {
+  if (count == 0 || pos >= blk->instructions.size()) {
+    return;
+  }
+  const size_t end = std::min(blk->instructions.size(), pos + count);
+  blk->instructions.erase(blk->instructions.begin() + static_cast<ptrdiff_t>(pos),
+                          blk->instructions.begin() + static_cast<ptrdiff_t>(end));
+  if (pos < blk->rtl_insns.size()) {
+    const size_t rtl_end = std::min(blk->rtl_insns.size(), pos + count);
+    blk->rtl_insns.erase(blk->rtl_insns.begin() + static_cast<ptrdiff_t>(pos),
+                         blk->rtl_insns.begin() + static_cast<ptrdiff_t>(rtl_end));
+  }
+}
+
+size_t MapBodyInsnToInputInsn(size_t b, size_t i, size_t b0_erased_pos, size_t b0_erased_count) {
+  if (b == 0 && b0_erased_count > 0 && i >= b0_erased_pos) {
+    return i + b0_erased_count;
+  }
+  return i;
 }
 
 void PruneSuccessorsAndRebuildPredecessors(RtlControlFlowGraph* cfg) {
@@ -561,13 +672,15 @@ bool BlockEndsInJumpOrBarrier(const RtlControlFlowGraph& cfg, const ParsedPostCf
   return !insns.empty() && !insns.back().is_loop_note && IsJumpPatternAst(insns.back().pn.pattern);
 }
 
-// Constructs a candidate `body_cfg` by stripping `k` trailing `-O0` USEs from
-// `B_{last_idx - 1}` and either stripping `B_end` (`retain_end_label == false`)
-// or retaining empty labeled `B_end` (`retain_end_label == true`, only valid
-// when `k == 0`).
+// Constructs a candidate `body_cfg` by stripping `k + save_expr_count` trailing
+// `-O0` USEs from `B_{last_idx - 1}` (plus any paired `save_expr_count` birth
+// USEs at `save_expr_birth_insn_index` in `B0`) and either stripping `B_end`
+// (`retain_end_label == false`) or retaining empty labeled `B_end`
+// (`retain_end_label == true`, only valid when `k == 0`).
 RtlControlFlowGraph BuildCandidateBodyCfg(const RtlControlFlowGraph& post_cfg_x,
                                           const ParsedPostCfg& parsed, size_t k,
-                                          bool retain_end_label) {
+                                          bool retain_end_label, size_t save_expr_count = 0,
+                                          size_t save_expr_birth_insn_index = 0) {
   RtlControlFlowGraph body = post_cfg_x;
   const size_t n = body.rpo_blocks.size();
   const size_t last_idx = n - 1;
@@ -575,7 +688,11 @@ RtlControlFlowGraph BuildCandidateBodyCfg(const RtlControlFlowGraph& post_cfg_x,
   if (k > 0) {
     // When `k > 0`, `B_end` is ALWAYS stripped.
     RtlBasicBlock& prev = body.rpo_blocks[last_idx - 1];
-    PopTrailingInstructionsPreservingMetadata(&prev, k);
+    PopTrailingInstructionsPreservingMetadata(&prev, k + save_expr_count);
+    if (save_expr_count > 0) {
+      EraseInstructionRangePreservingMetadata(&body.rpo_blocks[0], save_expr_birth_insn_index,
+                                              save_expr_count);
+    }
     body.rpo_blocks.pop_back();
     if (prev.instructions.empty() && !prev.has_label && (last_idx - 1) > 0 &&
         BlockEndsInJumpOrBarrier(post_cfg_x, parsed, last_idx - 2)) {
@@ -605,7 +722,8 @@ RtlControlFlowGraph BuildCandidateBodyCfg(const RtlControlFlowGraph& post_cfg_x,
 }
 
 absl::btree_set<int> CollectMentionedPseudosInBody(const RtlControlFlowGraph& body_cfg,
-                                                   const ParsedPostCfg& parsed) {
+                                                   const ParsedPostCfg& parsed,
+                                                   size_t b0_erased_pos, size_t b0_erased_count) {
   absl::btree_set<int> mentioned;
   auto visit_expr = [&](const RtlExpr& expr) {
     expr.Visit([&](const RtlExpr& node) {
@@ -619,7 +737,8 @@ absl::btree_set<int> CollectMentionedPseudosInBody(const RtlControlFlowGraph& bo
   for (size_t b = 0; b < n; ++b) {
     const size_t m = body_cfg.rpo_blocks[b].instructions.size();
     for (size_t i = 0; i < m; ++i) {
-      const ParsedPostInsn& insn = parsed.blocks[b][i];
+      const size_t in_i = MapBodyInsnToInputInsn(b, i, b0_erased_pos, b0_erased_count);
+      const ParsedPostInsn& insn = parsed.blocks[b][in_i];
       if (insn.is_loop_note) {
         continue;
       }
@@ -659,8 +778,20 @@ CType MakeCanonicalSmallBlk3ParamType() {
   return CType::Record(std::move(rec));
 }
 
+CType MakeCanonicalSmallBlk5ParamType() {
+  auto rec = std::make_shared<CRecordType>();
+  rec->tag = "__parm_blk5";
+  rec->fields = {
+      {.name = "a", .type = CType::S8()}, {.name = "b", .type = CType::S8()},
+      {.name = "c", .type = CType::S8()}, {.name = "d", .type = CType::S8()},
+      {.name = "e", .type = CType::S8()},
+  };
+  return CType::Record(std::move(rec));
+}
+
 CType RecoverCanonicalReturnType(const RtlControlFlowGraph& body_cfg, const ParsedPostCfg& parsed,
-                                 bool returns_struct) {
+                                 bool returns_struct, size_t b0_erased_pos,
+                                 size_t b0_erased_count) {
   if (returns_struct) {
     return MakeCanonicalAggregateReturnType();
   }
@@ -669,7 +800,8 @@ CType RecoverCanonicalReturnType(const RtlControlFlowGraph& body_cfg, const Pars
   for (size_t b = 0; b < n && !ret_mode.has_value(); ++b) {
     const size_t m = body_cfg.rpo_blocks[b].instructions.size();
     for (size_t i = 0; i < m && !ret_mode.has_value(); ++i) {
-      const ParsedPostInsn& insn = parsed.blocks[b][i];
+      const size_t in_i = MapBodyInsnToInputInsn(b, i, b0_erased_pos, b0_erased_count);
+      const ParsedPostInsn& insn = parsed.blocks[b][in_i];
       if (insn.is_loop_note) {
         continue;
       }
@@ -707,63 +839,154 @@ FunctionDeclaration BuildCandidateFuncDecl(const RtlControlFlowGraph& body_cfg,
                                            const ExpandFunctionEndTargetConfig& cfg,
                                            bool returns_struct, size_t k,
                                            absl::Span<const TrailingUseInfo> suffix_uses,
-                                           std::string_view function_name) {
-  CType ret_type = RecoverCanonicalReturnType(body_cfg, parsed, returns_struct);
+                                           bool prefer_small_blk3_sideband, size_t b0_erased_pos,
+                                           size_t b0_erased_count, std::string_view function_name) {
+  CType ret_type =
+      RecoverCanonicalReturnType(body_cfg, parsed, returns_struct, b0_erased_pos, b0_erased_count);
   std::string name = function_name.empty() ? "harness_func" : std::string(function_name);
 
   std::vector<CParameter> params;
   const size_t k_min = returns_struct ? 1u : 0u;
   if (cfg.obey_regdecls && k > k_min) {
-    const absl::btree_set<int> mentioned = CollectMentionedPseudosInBody(body_cfg, parsed);
+    const absl::btree_set<int> mentioned =
+        CollectMentionedPseudosInBody(body_cfg, parsed, b0_erased_pos, b0_erased_count);
     const size_t extra_params = k - k_min;
     const size_t suffix_offset = suffix_uses.size() - k;
     int arg_words = returns_struct ? 1 : 0;
     params.reserve(extra_params);
-    for (size_t i = 0; i < extra_params; ++i) {
+    size_t i = 0;
+    const bool mint64_64bit = cfg.target_int64 && cfg.combine_cfg.target_64bit;
+    while (i < extra_params) {
       const TrailingUseInfo& slot_use = suffix_uses[suffix_offset + k_min + i];
+      const bool is_mentioned = mentioned.contains(slot_use.regno);
+      if (!is_mentioned && slot_use.flags.volatil) {
+        // Unmentioned `REG_USERVAR_P = 1` (`/v`) parameter slot at `-O0`:
+        // comes from a `register` parameter (`DECL_REGISTER`, `function.c:3605`).
+        // Sub-`int` (`QI`/`HI`) `register` params allocate:
+        // - 2 slots `[r:QI/HI /v, r+1:SI]` when `!mint64_64bit`, or
+        // - 3 slots `[r:QI/HI /v, r+1:DI, r+2:QI/HI]` when `mint64_64bit`
+        //   (`mips.md:2028-2044` `truncdiqi2`/`truncdihi2` temp).
+        if (slot_use.mode == RtlMachineMode::kQi || slot_use.mode == RtlMachineMode::kHi) {
+          if (mint64_64bit && i + 2 < extra_params) {
+            const TrailingUseInfo& next_use = suffix_uses[suffix_offset + k_min + i + 1];
+            const TrailingUseInfo& trunc_use = suffix_uses[suffix_offset + k_min + i + 2];
+            if (next_use.mode == RtlMachineMode::kDi && !next_use.flags.volatil &&
+                trunc_use.mode == slot_use.mode && !trunc_use.flags.volatil) {
+              CType ptype = (slot_use.mode == RtlMachineMode::kQi) ? CType::S8() : CType::S16();
+              params.push_back(CParameter{std::move(ptype), absl::StrCat("p", params.size()),
+                                          /*is_register=*/true});
+              ++arg_words;
+              i += 3;
+              continue;
+            }
+          } else if (!mint64_64bit && i + 1 < extra_params) {
+            const TrailingUseInfo& next_use = suffix_uses[suffix_offset + k_min + i + 1];
+            if (next_use.mode == cfg.IntMode() && !next_use.flags.volatil) {
+              CType ptype = (slot_use.mode == RtlMachineMode::kQi) ? CType::S8() : CType::S16();
+              params.push_back(CParameter{std::move(ptype), absl::StrCat("p", params.size()),
+                                          /*is_register=*/true});
+              ++arg_words;
+              i += 2;
+              continue;
+            }
+          }
+        }
+        std::optional<CType> reg_type;
+        switch (slot_use.mode) {
+          case RtlMachineMode::kSi:
+            if (!cfg.target_int64) {
+              reg_type = CType::S32();
+            }
+            break;
+          case RtlMachineMode::kDi:
+            reg_type = CType::S64();
+            break;
+          case RtlMachineMode::kSf:
+            if (!cfg.flag_float_store) {
+              reg_type = CType::F32();
+            }
+            break;
+          case RtlMachineMode::kDf:
+            if (!cfg.flag_float_store) {
+              reg_type = CType::F64();
+            }
+            break;
+          default:
+            break;
+        }
+        if (reg_type.has_value()) {
+          if (!cfg.combine_cfg.target_64bit &&
+              (slot_use.mode == RtlMachineMode::kDi || slot_use.mode == RtlMachineMode::kDf)) {
+            arg_words += (arg_words & 1);
+            arg_words += 2;
+          } else {
+            ++arg_words;
+          }
+          params.push_back(CParameter{std::move(*reg_type), absl::StrCat("p", params.size()),
+                                      /*is_register=*/true});
+          ++i;
+          continue;
+        }
+      }
+      // Under `-mips3 -mint64 -O0`, a non-`register` `s8`/`s16` parameter
+      // allocates 2 consecutive non-`/v` slots `[r:DI, r+1:QI/HI]` (`truncdiqi2`/`truncdihi2`).
+      if (mint64_64bit && !slot_use.flags.volatil && i + 1 < extra_params) {
+        const TrailingUseInfo& next_use = suffix_uses[suffix_offset + k_min + i + 1];
+        if (!next_use.flags.volatil &&
+            (next_use.mode == RtlMachineMode::kQi || next_use.mode == RtlMachineMode::kHi ||
+             mentioned.contains(next_use.regno))) {
+          CType ptype = (next_use.mode == RtlMachineMode::kHi) ? CType::S16() : CType::S8();
+          params.push_back(CParameter{std::move(ptype), absl::StrCat("p", params.size())});
+          ++arg_words;
+          i += 2;
+          continue;
+        }
+      }
       // If `slot_use.regno` is unmentioned in `body_cfg`, `assign_parms` owns its
-      // initial mode (`SI` for `s8` `tempreg`, or `DI` under `-mips3` big-endian
-      // (`expr.c:1754` `BYTES_BIG_ENDIAN`) for a 3-byte `BLKmode` arg-reg struct
-      // shift pseudo). If it IS mentioned in `body_cfg` (pattern, `REG_NOTES`, or
-      // `call_fusage`), `ParseRtx` / `restore_reg_data` updates `regno_reg_rtx[r]`
-      // from `body_cfg`.
-      if (!mentioned.contains(slot_use.regno) && slot_use.mode == RtlMachineMode::kDi &&
-          !slot_use.flags.Any() && cfg.combine_cfg.target_64bit &&
-          cfg.combine_cfg.target_big_endian && arg_words < 4) {
-        params.push_back(CParameter{MakeCanonicalSmallBlk3ParamType(), absl::StrCat("p", i)});
+      // initial mode (`IntMode()` for `s8` `tempreg`, or `DI` under `-mips3`
+      // big-endian (`expr.c:1754` `BYTES_BIG_ENDIAN`) for a small `BLKmode`
+      // arg-reg struct shift pseudo: 5-byte by default to preserve
+      // `has_small_struct_arg == false`, or 3-byte when `post_cfg_x` carries
+      // small-struct prologue sideband). If it IS mentioned in `body_cfg`,
+      // `ParseRtx` / `restore_reg_data` updates `regno_reg_rtx[r]` from `body_cfg`.
+      if (!is_mentioned && slot_use.mode == RtlMachineMode::kDi && !slot_use.flags.Any() &&
+          cfg.combine_cfg.target_64bit && cfg.combine_cfg.target_big_endian && arg_words < 4) {
+        params.push_back(CParameter{prefer_small_blk3_sideband ? MakeCanonicalSmallBlk3ParamType()
+                                                               : MakeCanonicalSmallBlk5ParamType(),
+                                    absl::StrCat("p", params.size())});
+      } else if (mint64_64bit && slot_use.flags.volatil) {
+        params.push_back(
+            CParameter{CType::S64(), absl::StrCat("p", params.size()), /*is_register=*/true});
       } else {
-        params.push_back(CParameter{CType::S8(), absl::StrCat("p", i)});
+        params.push_back(CParameter{CType::S8(), absl::StrCat("p", params.size())});
       }
       ++arg_words;
+      ++i;
     }
   }
   return FunctionDeclaration(std::move(ret_type), std::move(name), std::move(params),
                              std::make_unique<CompoundStatement>());
 }
 
-std::vector<size_t> BuildBoundedObeyKCandidates(size_t k_min, size_t max_k) {
+// Because `parm_uses` is strictly ascending `72..72+max_k-1`, any intermediate
+// `0 < k < max_k` would leave `72 + max_k - k - 1` at the tail of `body_cfg`
+// and append `72..72+k-1` on replay (`72 != 72 + max_k - k`), which cannot match.
+// Thus only `{max_k}` (when `max_k >= k_min`) and `{0}` (when `k_min == 0`) are
+// mathematically feasible.
+std::vector<size_t> BuildFeasibleObeyKCandidates(size_t k_min, size_t max_k) {
   std::vector<size_t> candidates;
   if (max_k < k_min) {
     return candidates;
   }
-  const size_t total = max_k - k_min + 1;
-  if (total <= kMaxObeyUseAlternatives) {
-    candidates.reserve(total);
-    for (size_t offset = 0; offset < total; ++offset) {
-      candidates.push_back(max_k - offset);
-    }
-    return candidates;
+  candidates.push_back(max_k);
+  if (k_min == 0 && max_k > 0) {
+    candidates.push_back(0);
   }
-  candidates.reserve(kMaxObeyUseAlternatives);
-  for (size_t offset = 0; offset + 1 < kMaxObeyUseAlternatives; ++offset) {
-    candidates.push_back(max_k - offset);
-  }
-  candidates.push_back(k_min);
   return candidates;
 }
 
 void PopulateProvenance(size_t input_num_blocks, const RtlControlFlowGraph& body_cfg,
-                        StageStepOutput* out) {
+                        size_t b0_erased_pos, size_t b0_erased_count, StageStepOutput* out) {
   const size_t m = body_cfg.rpo_blocks.size();
   out->output_block_to_input_blocks.clear();
   out->output_block_to_input_blocks.resize(m);
@@ -784,7 +1007,8 @@ void PopulateProvenance(size_t input_num_blocks, const RtlControlFlowGraph& body
     const size_t n_insns = body_cfg.rpo_blocks[b].instructions.size();
     out->output_insn_to_input_insn[b].reserve(n_insns);
     for (size_t i = 0; i < n_insns; ++i) {
-      out->output_insn_to_input_insn[b].push_back(i);
+      out->output_insn_to_input_insn[b].push_back(
+          MapBodyInsnToInputInsn(b, i, b0_erased_pos, b0_erased_count));
     }
   }
 }
@@ -837,10 +1061,14 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
   }
 
   const bool has_non_return_jump_ref = HasNonReturnJumpRefToEndBlock(post_cfg_x, parsed);
+  const bool prefer_small_blk3_sideband =
+      post_cfg_x.sideband.returns_aggregate_in_memory || !post_cfg_x.sideband.prologue_args.empty();
 
-  // Step 1: Analyze `-O0` (`obey_regdecls`) trailing ascending parameter USEs.
+  // Step 1: Analyze `-O0` (`obey_regdecls`) trailing ascending parameter USEs
+  // and optional `save_expr_regs` suffix paired with block-0 birth USEs.
   const size_t k_min = (cfg.obey_regdecls && returns_struct) ? 1u : 0u;
-  std::vector<TrailingUseInfo> suffix_uses;
+  ObeyUseSuffixInfo obey_suffix;
+  std::vector<int> candidate_save_expr_regnos;
   if (cfg.obey_regdecls) {
     if (n_blocks == 1) {
       if (returns_struct) {
@@ -852,8 +1080,12 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
         return out;
       }
     } else {
-      suffix_uses = FindMaxAscendingObeyUseSuffix(post_cfg_x, parsed);
-      if (suffix_uses.size() < k_min) {
+      obey_suffix = FindObeyUseSuffixAndSaveExprs(post_cfg_x, parsed);
+      candidate_save_expr_regnos.reserve(obey_suffix.save_expr_uses.size());
+      for (const TrailingUseInfo& u : obey_suffix.save_expr_uses) {
+        candidate_save_expr_regnos.push_back(u.regno);
+      }
+      if (obey_suffix.parm_uses.size() < k_min) {
         out.ok = false;
         out.conflict = MakeBlocksConflict(
             {last_idx - 1, last_idx},
@@ -864,14 +1096,20 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     }
   }
 
-  // Helper: test whether `k` has at least one replay-verified candidate.
+  // Helper: test whether `(k, retain_end_label)` replays identically.
   auto verify_candidate = [&](size_t k, bool retain_end_label,
                               ExpandFunctionEndReplayResult* last_replay) -> bool {
-    RtlControlFlowGraph trial_body = BuildCandidateBodyCfg(post_cfg_x, parsed, k, retain_end_label);
-    FunctionDeclaration trial_decl = BuildCandidateFuncDecl(trial_body, parsed, cfg, returns_struct,
-                                                            k, suffix_uses, function_name);
-    ExpandFunctionEndReplayResult replay =
-        VerifyExpandFunctionEndReplay(trial_body, trial_decl, post_cfg_x, profile);
+    const absl::Span<const int> se_regs =
+        (k > 0) ? absl::MakeConstSpan(candidate_save_expr_regnos) : absl::Span<const int>{};
+    const size_t se_birth =
+        (k > 0 && !se_regs.empty()) ? obey_suffix.save_expr_birth_insn_index : 0;
+    RtlControlFlowGraph trial_body =
+        BuildCandidateBodyCfg(post_cfg_x, parsed, k, retain_end_label, se_regs.size(), se_birth);
+    FunctionDeclaration trial_decl =
+        BuildCandidateFuncDecl(trial_body, parsed, cfg, returns_struct, k, obey_suffix.parm_uses,
+                               prefer_small_blk3_sideband, se_birth, se_regs.size(), function_name);
+    ExpandFunctionEndReplayResult replay = VerifyExpandFunctionEndReplay(
+        trial_body, trial_decl, post_cfg_x, profile, se_regs, se_birth);
     const bool matched = replay.exact_match;
     if (last_replay != nullptr) {
       *last_replay = std::move(replay);
@@ -892,7 +1130,8 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     const bool suppress_kind2 =
         guidance.suppress_choice_blocks.contains(use_input_blk) && (explicit_alt2 == 0);
 
-    const std::vector<size_t> k_candidates = BuildBoundedObeyKCandidates(k_min, suffix_uses.size());
+    const std::vector<size_t> k_candidates =
+        BuildFeasibleObeyKCandidates(k_min, obey_suffix.parm_uses.size());
     std::vector<size_t> verified_k;
     for (size_t cand_k : k_candidates) {
       bool ok_k = false;
@@ -937,6 +1176,9 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
       const size_t max_verified_k = verified_k.front();
       for (size_t r = 0; r < max_verified_k; ++r) {
         cp.scope.pseudo_regs.insert(kMipsFirstUserPseudoRegister + static_cast<int>(r));
+      }
+      for (int r : candidate_save_expr_regnos) {
+        cp.scope.pseudo_regs.insert(r);
       }
       cp.debug_label =
           absl::StrFormat("obey_regdecls_use_count_b%zu_max%zu", use_input_blk, max_verified_k);
@@ -1000,40 +1242,74 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     selected_retain_end = verified_retain_opts[alt1];
   }
 
-  // Step 3: Materialize final preimage, attach output-space choice scopes &
-  // provenance, and run mandatory final local replay verification.
+  // Step 3: Materialize final preimage, attach exact output-space choice scopes
+  // & provenance, and run mandatory final local replay verification.
+  const std::vector<int> selected_save_expr_regnos =
+      (selected_k > 0) ? candidate_save_expr_regnos : std::vector<int>{};
+  const size_t selected_save_expr_birth =
+      (!selected_save_expr_regnos.empty()) ? obey_suffix.save_expr_birth_insn_index : 0;
   RtlControlFlowGraph body_cfg =
-      BuildCandidateBodyCfg(post_cfg_x, parsed, selected_k, selected_retain_end);
-  FunctionDeclaration func_decl = BuildCandidateFuncDecl(body_cfg, parsed, cfg, returns_struct,
-                                                         selected_k, suffix_uses, function_name);
+      BuildCandidateBodyCfg(post_cfg_x, parsed, selected_k, selected_retain_end,
+                            selected_save_expr_regnos.size(), selected_save_expr_birth);
+  FunctionDeclaration func_decl = BuildCandidateFuncDecl(
+      body_cfg, parsed, cfg, returns_struct, selected_k, obey_suffix.parm_uses,
+      prefer_small_blk3_sideband, selected_save_expr_birth, selected_save_expr_regnos.size(),
+      function_name);
 
   const ExpandFunctionEndReplayResult final_replay =
-      VerifyExpandFunctionEndReplay(body_cfg, func_decl, post_cfg_x, profile);
+      VerifyExpandFunctionEndReplay(body_cfg, func_decl, post_cfg_x, profile,
+                                    selected_save_expr_regnos, selected_save_expr_birth);
   if (!final_replay.exact_match) {
     out.ok = false;
     out.conflict = BuildConflictFromReplay(final_replay, last_idx);
     return out;
   }
 
-  const size_t output_boundary_blk = body_cfg.rpo_blocks.size() - 1;
+  const size_t output_n = body_cfg.rpo_blocks.size();
+  const size_t output_boundary_blk = output_n - 1;
+  auto block_has_successor = [&](size_t blk_idx, size_t target) {
+    const auto& succs = post_cfg_x.rpo_blocks[blk_idx].successors;
+    return std::find(succs.begin(), succs.end(), target) != succs.end();
+  };
   if (pending_kind2_choice.has_value()) {
+    pending_kind2_choice->scope.block_indices.insert(output_boundary_blk);
     if (last_idx > 0) {
       pending_kind2_choice->scope.block_indices.insert(std::min(last_idx - 1, output_boundary_blk));
     }
-    pending_kind2_choice->scope.block_indices.insert(output_boundary_blk);
+    if (!candidate_save_expr_regnos.empty()) {
+      pending_kind2_choice->scope.block_indices.insert(0);
+    }
+    // Include every surviving predecessor whose `successors` changes when
+    // stripping/retaining `B_end` (`last_idx`) or empty `B_{last_idx - 1}`.
+    for (size_t p = 0; p < output_n; ++p) {
+      if (block_has_successor(p, last_idx) ||
+          (last_idx > 0 && block_has_successor(p, last_idx - 1))) {
+        pending_kind2_choice->scope.block_indices.insert(p);
+      }
+    }
     out.choice_points.push_back(std::move(*pending_kind2_choice));
   }
   if (pending_kind1_choice.has_value()) {
     pending_kind1_choice->scope.block_indices.insert(output_boundary_blk);
+    // Include every surviving predecessor of `B_end` (`last_idx`) whose
+    // `successors` mutates between `alt == 0` (stripped) and `alt == 1` (retained).
+    for (size_t p = 0; p < output_n; ++p) {
+      if (block_has_successor(p, last_idx)) {
+        pending_kind1_choice->scope.block_indices.insert(p);
+      }
+    }
     out.choice_points.push_back(std::move(*pending_kind1_choice));
   }
 
-  PopulateProvenance(n_blocks, body_cfg, &out);
+  PopulateProvenance(n_blocks, body_cfg, selected_save_expr_birth, selected_save_expr_regnos.size(),
+                     &out);
 
   out.ok = true;
   if (out_preimage != nullptr) {
     out_preimage->body_cfg = body_cfg;
     out_preimage->func_decl = std::move(func_decl);
+    out_preimage->save_expr_regnos = selected_save_expr_regnos;
+    out_preimage->save_expr_birth_insn_index = selected_save_expr_birth;
   }
   out.cfg = std::move(body_cfg);
   return out;

@@ -933,7 +933,8 @@ std::unique_ptr<CStatement> CommentStatement::Clone() const {
 // --- CParameter ---
 
 std::string CParameter::ToString() const {
-  return type.FormatDeclarator(name);
+  return is_register ? absl::StrCat("register ", type.FormatDeclarator(name))
+                     : type.FormatDeclarator(name);
 }
 
 // --- FunctionDeclaration ---

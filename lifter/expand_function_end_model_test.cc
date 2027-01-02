@@ -1043,6 +1043,87 @@ TEST_F(ExpandFunctionEndModelDifferentialTest,
   }
 }
 
+TEST_F(ExpandFunctionEndModelDifferentialTest,
+       AdversarialRound1ImplicitCallFusageMint64RegisterParmsSaveExprRnamesAndDupVolatile) {
+  const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const CompilationProfile o0_mint64{.optimize_level = 0, .c_flags = {"-O0", "-mips3", "-mint64"}};
+  const CompilationProfile o2_mint64_reg{
+      .optimize_level = 2, .c_flags = {"-O2", "-mips3", "-mint64", "-freg-struct-return"}};
+  const CompilationProfile o0_rnames{.optimize_level = 0, .c_flags = {"-O0", "-mips1", "-mrnames"}};
+
+  // 1. Implicit `CALL_INSN` (`has_explicit_call_fusage == false`) reaching-def reconstruction.
+  {
+    const FunctionDeclaration void_fn = MakeFn(CType::Void());
+    RtlControlFlowGraph body;
+    body.pass = RtlPassKind::kRtl;
+    body.sideband.max_regno = 73;
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly("(set (reg:SI 4 a0) (const_int 7))");
+    blk.AddPatternOnly("(set (reg:SI 5 a1) (const_int 9))");
+    blk.AddPatternOnly("(set (reg:DF 44 $f12) (const_double:DF (cc0) 0 0))");
+    blk.AddPatternOnly("(call (mem:QI (symbol_ref:SI (\"callee\"))) (const_int 16))");
+    body.rpo_blocks.push_back(std::move(blk));
+    ExpectExactLiveGccParity(body, void_fn, o2, "implicit_call_fusage_multi_arg_and_df");
+  }
+
+  // 2. `-mint64`: `int` = 64-bit `DImode`, `struct { int a; int b; }` = 16B `BLKmode`,
+  //    and `-O0` `s8` parameter promotes to `DImode`.
+  {
+    const CType pair_int = MakeRecord("PairIntMint64", {{.name = "a", .type = CType::S32()},
+                                                        {.name = "b", .type = CType::S32()}});
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(73);
+    ExpectExactLiveGccParity(empty_body, MakeFn(pair_int, {{CType::S8(), "c"}}), o0_mint64,
+                             "mint64_pair_int_and_s8_o0");
+    ExpectExactLiveGccParity(empty_body, MakeFn(pair_int), o2_mint64_reg,
+                             "mint64_pair_int_blk_reg_return");
+  }
+
+  // 3. `CParameter::is_register` + `save_expr_regnos` live GCC parity.
+  {
+    RtlControlFlowGraph body = MakeSingleBlockBodyCfg(
+        {"(set (reg:SI 73) (const_int 1))", "(set (reg:SI 74) (const_int 2))",
+         "(set (reg:SI 75) (const_int 3))"},
+        /*has_label=*/false, /*has_trailing_barrier=*/false, /*max_regno=*/76);
+    const FunctionDeclaration reg_fn =
+        MakeFn(CType::Void(), {{CType::S32(), "x", /*is_register=*/true}});
+    const std::vector<int> se_regs = {74, 75};
+    hooks->ApplyCompilationProfile(o0);
+    const RtlControlFlowGraph live_post =
+        hooks->RunExpandFunctionEnd(*ctx, body, reg_fn, se_regs, 1);
+    const ExpandFunctionEndPassResult model_res =
+        RunExpandFunctionEndPass(body, reg_fn, o0, se_regs, 1);
+    ASSERT_TRUE(model_res.ok) << model_res.error_detail;
+    const RtlCfgPassComparison cmp = model_res.post_cfg.CompareAgainst(live_post);
+    EXPECT_TRUE(cmp.MatchesExactly()) << cmp.mismatch_detail;
+  }
+
+  // 4. `-mrnames`: `$s0` is pinned (0 pseudos) under `-mrnames` and unpinned (1 pseudo) without.
+  {
+    std::vector<std::unique_ptr<CStatement>> stmts;
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(
+        CType::S32(), "r_s0", /*initializer=*/nullptr, /*array_size=*/std::nullopt,
+        /*register_annotation=*/std::string("$s0")));
+    const FunctionDeclaration fn(CType::Void(), "harness_func", {},
+                                 std::make_unique<CompoundStatement>(std::move(stmts)));
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(kMipsFirstUserPseudoRegister);
+    ExpectExactLiveGccParity(empty_body, fn, o0_rnames, "rnames_dollar_s0_pinned");
+    ExpectExactLiveGccParity(empty_body, fn, o0, "non_rnames_dollar_s0_unpinned");
+  }
+
+  // 5. Duplicate field name with `volatile` on the second occurrence propagates volatile.
+  {
+    CType vol_s32 = CType::S32();
+    vol_s32.is_volatile = true;
+    const CType dup_vol =
+        MakeRecord("DupVol", {{.name = "x", .type = CType::S32()}, {.name = "x", .type = vol_s32}});
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(kMipsFirstUserPseudoRegister);
+    ExpectExactLiveGccParity(empty_body, MakeFn(CType::Void(), {{dup_vol, "p"}}), o2,
+                             "dup_field_second_volatile");
+  }
+}
+
 // =============================================================================
 // Full Shared Corpus Differential Parity Sweep (4,928 Cases, 32 Shards)
 // =============================================================================

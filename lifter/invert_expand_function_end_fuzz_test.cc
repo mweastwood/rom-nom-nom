@@ -70,6 +70,8 @@ class FuzzExpandFunctionEndProvider final : public SubfunctionInverseProvider {
     ExpandFunctionEndInput out;
     out.body_cfg = std::move(lifted->body_cfg);
     out.func_decl = std::move(lifted->func_decl);
+    out.save_expr_regnos = std::move(lifted->save_expr_regnos);
+    out.save_expr_birth_insn_index = lifted->save_expr_birth_insn_index;
     return out;
   }
 };
@@ -77,14 +79,21 @@ class FuzzExpandFunctionEndProvider final : public SubfunctionInverseProvider {
 class FixedPreimageExpandFunctionEndProvider final : public SubfunctionInverseProvider {
  public:
   FixedPreimageExpandFunctionEndProvider(RtlControlFlowGraph body_cfg,
-                                         FunctionDeclaration func_decl)
-      : body_cfg_(std::move(body_cfg)), func_decl_(std::move(func_decl)) {}
+                                         FunctionDeclaration func_decl,
+                                         std::vector<int> save_expr_regnos = {},
+                                         size_t save_expr_birth_insn_index = 0)
+      : body_cfg_(std::move(body_cfg)),
+        func_decl_(std::move(func_decl)),
+        save_expr_regnos_(std::move(save_expr_regnos)),
+        save_expr_birth_insn_index_(save_expr_birth_insn_index) {}
 
   absl::StatusOr<ExpandFunctionEndInput> InvertExpandFunctionEnd(
       const RtlControlFlowGraph& /*x*/) const override {
     ExpandFunctionEndInput out;
     out.body_cfg = body_cfg_;
     out.func_decl = func_decl_.Clone();
+    out.save_expr_regnos = save_expr_regnos_;
+    out.save_expr_birth_insn_index = save_expr_birth_insn_index_;
     return out;
   }
 
@@ -96,6 +105,8 @@ class FixedPreimageExpandFunctionEndProvider final : public SubfunctionInversePr
  private:
   RtlControlFlowGraph body_cfg_;
   FunctionDeclaration func_decl_;
+  std::vector<int> save_expr_regnos_;
+  size_t save_expr_birth_insn_index_ = 0;
 };
 
 RtlExpr MustParseExpr(std::string_view sexpr) {
@@ -1042,7 +1053,9 @@ std::string VerifyPreimageLive(GccContext* ctx, FunctionHooks* hooks,
                                const RtlControlFlowGraph& expected_post_cfg,
                                const CompilationProfile& profile, std::string_view tag) {
   hooks->ApplyCompilationProfile(profile);
-  FixedPreimageExpandFunctionEndProvider fixed(preimage.body_cfg, preimage.func_decl.Clone());
+  FixedPreimageExpandFunctionEndProvider fixed(preimage.body_cfg, preimage.func_decl.Clone(),
+                                               preimage.save_expr_regnos,
+                                               preimage.save_expr_birth_insn_index);
   RightInverseVerifier fixed_verifier(ctx, hooks, &fixed);
   const RightInverseResult res =
       fixed_verifier.VerifyExpandFunctionEndRightInverse(expected_post_cfg);
@@ -1050,15 +1063,21 @@ std::string VerifyPreimageLive(GccContext* ctx, FunctionHooks* hooks,
     return absl::StrCat(tag, " [live_ri]: ", res.diff_detail);
   }
   const RtlControlFlowGraph replayed =
-      hooks->RunExpandFunctionEnd(*ctx, preimage.body_cfg, preimage.func_decl);
+      hooks->RunExpandFunctionEnd(*ctx, preimage.body_cfg, preimage.func_decl,
+                                  preimage.save_expr_regnos, preimage.save_expr_birth_insn_index);
   if (replayed.sideband.max_regno != expected_post_cfg.sideband.max_regno) {
     return absl::StrFormat("%s [max_regno]: got=%d exp=%d", tag, replayed.sideband.max_regno,
                            expected_post_cfg.sideband.max_regno);
   }
-  if (std::string err = CheckExactModelVsLiveParity(preimage.body_cfg, preimage.func_decl, profile,
-                                                    replayed, /*out_model=*/nullptr);
-      !err.empty()) {
-    return absl::StrCat(tag, " [preimage_model_parity]: ", err);
+  const ExpandFunctionEndPassResult model_res =
+      RunExpandFunctionEndPass(preimage.body_cfg, preimage.func_decl, profile,
+                               preimage.save_expr_regnos, preimage.save_expr_birth_insn_index);
+  if (!model_res.ok) {
+    return absl::StrCat(tag, " [preimage_model_parity]: ", model_res.error_detail);
+  }
+  if (const RtlCfgPassComparison cmp = model_res.post_cfg.CompareAgainst(replayed);
+      !cmp.MatchesExactly()) {
+    return absl::StrCat(tag, " [preimage_model_parity]: ", cmp.mismatch_detail);
   }
   return "";
 }
@@ -1096,8 +1115,9 @@ EfeOracleOutcome EvaluateEfeOracles(const GeneratedEfeFuzzCase& gen, GccContext*
   }
 
   // 4) `InvertExpandFunctionEndWithChoices`: `ok == true`, valid `0xD2` ChoicePoints,
-  //    strictly empty `hard_regs`, `choice_id` invariance, exact provenance maps, AND
-  //    live `RightInverseVerifier` replay on EVERY `alt` in `0..num_alternatives-1`!
+  //    strictly empty `hard_regs`, `choice_id` invariance, exact provenance maps,
+  //    complete pairwise `ChoiceScope::block_indices` coverage, AND live
+  //    `RightInverseVerifier` replay on EVERY `alt` in `0..num_alternatives-1`!
   ExpandFunctionEndPreImage base_pre;
   const StageStepOutput step0 = InvertExpandFunctionEndWithChoices(
       post_cfg, gen.profile, /*assignments=*/{}, /*guidance=*/{}, &base_pre);
@@ -1140,6 +1160,10 @@ EfeOracleOutcome EvaluateEfeOracles(const GeneratedEfeFuzzCase& gen, GccContext*
       out.detail = absl::StrCat("ChoicePoint ", cp.debug_label, " has non-empty hard_regs");
       return out;
     }
+    std::vector<RtlControlFlowGraph> alt_cfgs;
+    std::vector<ChoiceScope> alt_scopes;
+    alt_cfgs.reserve(cp.num_alternatives);
+    alt_scopes.reserve(cp.num_alternatives);
     for (size_t alt = 0; alt < cp.num_alternatives; ++alt) {
       StageAssignments assign;
       assign[cp.choice_id] = alt;
@@ -1159,6 +1183,7 @@ EfeOracleOutcome EvaluateEfeOracles(const GeneratedEfeFuzzCase& gen, GccContext*
         return out;
       }
       bool saw_same_id = false;
+      ChoiceScope alt_scope;
       for (const ChoicePoint& alt_cp : step_alt.choice_points) {
         if (alt_cp.choice_id == cp.choice_id) {
           saw_same_id = true;
@@ -1168,6 +1193,7 @@ EfeOracleOutcome EvaluateEfeOracles(const GeneratedEfeFuzzCase& gen, GccContext*
             out.detail = absl::StrCat(cp.debug_label, " drifted at alt=", alt);
             return out;
           }
+          alt_scope = alt_cp.scope;
         }
       }
       if (!saw_same_id) {
@@ -1176,6 +1202,8 @@ EfeOracleOutcome EvaluateEfeOracles(const GeneratedEfeFuzzCase& gen, GccContext*
         out.detail = absl::StrCat(cp.debug_label, " disappeared at alt=", alt);
         return out;
       }
+      alt_cfgs.push_back(step_alt.cfg);
+      alt_scopes.push_back(std::move(alt_scope));
       if (std::string err = VerifyPreimageLive(ctx, hooks, alt_pre, post_cfg, gen.profile,
                                                absl::StrCat(cp.debug_label, "_alt", alt));
           !err.empty()) {
@@ -1185,6 +1213,50 @@ EfeOracleOutcome EvaluateEfeOracles(const GeneratedEfeFuzzCase& gen, GccContext*
         return out;
       }
       ++out.choice_alts_verified;
+    }
+
+    // Verify every block mutated across any pair of alternatives `(a, b)` is
+    // covered by `ChoiceScope::block_indices` on both `a` and `b` (CDBJ soundness).
+    for (size_t a = 0; a < alt_cfgs.size(); ++a) {
+      for (size_t b = a + 1; b < alt_cfgs.size(); ++b) {
+        const size_t na = alt_cfgs[a].rpo_blocks.size();
+        const size_t nb = alt_cfgs[b].rpo_blocks.size();
+        const size_t common = std::min(na, nb);
+        for (size_t i = 0; i < common; ++i) {
+          const RtlBasicBlock& ba = alt_cfgs[a].rpo_blocks[i];
+          const RtlBasicBlock& bb = alt_cfgs[b].rpo_blocks[i];
+          const bool differs = ba.instructions != bb.instructions ||
+                               ba.successors != bb.successors || ba.has_label != bb.has_label ||
+                               ba.has_trailing_barrier != bb.has_trailing_barrier ||
+                               ba.addr_vec_targets != bb.addr_vec_targets;
+          if (differs && (!alt_scopes[a].block_indices.contains(i) ||
+                          !alt_scopes[b].block_indices.contains(i))) {
+            out.failed = true;
+            out.oracle_name = "choice_scope_incomplete";
+            out.detail = absl::StrFormat("%s alt=%zu vs alt=%zu mutated B%zu missing from scope",
+                                         cp.debug_label, a, b, i);
+            return out;
+          }
+        }
+        for (size_t i = common; i < na; ++i) {
+          if (!alt_scopes[a].block_indices.contains(i)) {
+            out.failed = true;
+            out.oracle_name = "choice_scope_incomplete";
+            out.detail =
+                absl::StrFormat("%s alt=%zu extra B%zu missing from scope", cp.debug_label, a, i);
+            return out;
+          }
+        }
+        for (size_t i = common; i < nb; ++i) {
+          if (!alt_scopes[b].block_indices.contains(i)) {
+            out.failed = true;
+            out.oracle_name = "choice_scope_incomplete";
+            out.detail =
+                absl::StrFormat("%s alt=%zu extra B%zu missing from scope", cp.debug_label, b, i);
+            return out;
+          }
+        }
+      }
     }
 
     // Verify `suppress_choice_blocks` hides `cp` when unassigned AND honors explicit `alt = 1`.

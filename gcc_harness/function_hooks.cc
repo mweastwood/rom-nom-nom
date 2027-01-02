@@ -127,6 +127,7 @@ extern char global_regs[];
 extern int reg_class_size[];
 extern rtx_def* current_function_epilogue_delay_list;
 rtx_def* delete_insn(rtx_def* insn);
+void set_last_insn(rtx_def* insn);
 void init_alias_analysis();
 void init_recog();
 void init_recog_no_volatile();
@@ -206,6 +207,8 @@ extern void* float_type_node;
 extern void* double_type_node;
 extern void* long_double_type_node;
 extern void* wchar_type_node;
+extern void* signed_wchar_type_node;
+extern void* unsigned_wchar_type_node;
 extern void* ptr_type_node;
 extern void* const_ptr_type_node;
 extern void* string_type_node;
@@ -216,6 +219,9 @@ extern void* size_zero_node;
 extern void* size_one_node;
 extern void* void_type_node;
 extern void* error_mark_node;
+extern char mips_reg_names[68][8];
+extern rtx_def* save_expr_regs;
+void layout_type(void* type);
 int int_size_in_bytes(void* type);
 int aggregate_value_p(void* exp);
 int get_pool_size();
@@ -5463,20 +5469,96 @@ RtlControlFlowGraph FunctionHooks::RunInstantiateVirtualRegs(const RtlControlFlo
 
 RtlControlFlowGraph FunctionHooks::RunExpandFunctionEnd(GccContext& ctx,
                                                         const RtlControlFlowGraph& body_cfg,
-                                                        const FunctionDeclaration& func_decl) {
+                                                        const FunctionDeclaration& func_decl,
+                                                        absl::Span<const int> save_expr_regnos,
+                                                        size_t save_expr_birth_insn_index) {
   ctx.BeginFunctionFromAst(func_decl, /*run_expand_function_start=*/true,
                            /*declare_body_locals=*/true);
   RtlControlFlowGraph rtl_body = body_cfg;
   rtl_body.pass = RtlPassKind::kRtl;
   ctx.MaterializeFromCfg(rtl_body, /*reset_function=*/false);
   ctx.SyncReturnLabelFromMaterializedCfg();
+
+  save_expr_regs = nullptr;
+  if (!save_expr_regnos.empty()) {
+    // Locate `expand_function_start`'s preserved `NOTE_INSN_FUNCTION_BEG`
+    // (`parm_birth_insn`) and position it right before block 0 instruction
+    // `save_expr_birth_insn_index` so `expand_function_end`'s
+    // `use_variable_after(..., parm_birth_insn)` (`function.c:5331`) inserts at
+    // the exact pre-body birth point.
+    Rtx fn_beg_note = nullptr;
+    for (Rtx insn = get_insns(); insn != nullptr; insn = insn->fld[2].rtx) {
+      if (insn->code == kNote && insn->fld[4].rtint == kNoteInsnFunctionBeg) {
+        fn_beg_note = insn;
+        break;
+      }
+    }
+    if (fn_beg_note != nullptr) {
+      Rtx anchor = fn_beg_note;
+      Rtx cur = fn_beg_note->fld[2].rtx;
+      if (cur != nullptr && cur->code == kCodeLabel) {
+        anchor = cur;
+        cur = cur->fld[2].rtx;
+      }
+      size_t seen = 0;
+      while (cur != nullptr && seen < save_expr_birth_insn_index) {
+        if (cur->code == kCodeLabel || cur->code == kBarrier) {
+          break;
+        }
+        const bool is_b0_item =
+            (cur->code == kInsn || cur->code == kJumpInsn || cur->code == kCallInsn) ||
+            (cur->code == kNote &&
+             (cur->fld[4].rtint == kNoteInsnLoopBeg || cur->fld[4].rtint == kNoteInsnLoopCont ||
+              cur->fld[4].rtint == kNoteInsnLoopEnd || cur->fld[4].rtint == kNoteInsnLoopVtop));
+        if (is_b0_item) {
+          anchor = cur;
+          ++seen;
+        }
+        cur = cur->fld[2].rtx;
+      }
+      if (anchor != fn_beg_note) {
+        Rtx old_prev = fn_beg_note->fld[1].rtx;
+        Rtx old_next = fn_beg_note->fld[2].rtx;
+        if (old_prev != nullptr) {
+          old_prev->fld[2].rtx = old_next;
+        }
+        if (old_next != nullptr) {
+          old_next->fld[1].rtx = old_prev;
+        }
+        Rtx after_next = anchor->fld[2].rtx;
+        fn_beg_note->fld[1].rtx = anchor;
+        fn_beg_note->fld[2].rtx = after_next;
+        anchor->fld[2].rtx = fn_beg_note;
+        if (after_next != nullptr) {
+          after_next->fld[1].rtx = fn_beg_note;
+        } else {
+          set_last_insn(fn_beg_note);
+        }
+      }
+    }
+    Rtx se_list = nullptr;
+    const int nregs = max_reg_num();
+    for (auto it = save_expr_regnos.rbegin(); it != save_expr_regnos.rend(); ++it) {
+      const int r = *it;
+      if (r >= kFirstPseudoRegister && r < nregs && regno_reg_rtx != nullptr &&
+          regno_reg_rtx[r] != nullptr) {
+        se_list = gen_rtx(kExprList, kVoidMode, regno_reg_rtx[r], se_list);
+      }
+    }
+    save_expr_regs = se_list;
+  }
+
   expand_function_end(const_cast<char*>("harness.c"), 1, 0);
+  save_expr_regs = nullptr;
   return ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kRtl);
 }
 
 RtlControlFlowGraph FunctionHooks::RunExpandFunctionEnd(const RtlControlFlowGraph& body_cfg,
-                                                        const FunctionDeclaration& func_decl) {
-  return RunExpandFunctionEnd(*ctx_, body_cfg, func_decl);
+                                                        const FunctionDeclaration& func_decl,
+                                                        absl::Span<const int> save_expr_regnos,
+                                                        size_t save_expr_birth_insn_index) {
+  return RunExpandFunctionEnd(*ctx_, body_cfg, func_decl, save_expr_regnos,
+                              save_expr_birth_insn_index);
 }
 
 RtlControlFlowGraph FunctionHooks::RunExpandFunctionEnd(GccContext& ctx,
@@ -5835,16 +5917,21 @@ void SyncBuiltinTypesForProfile() {
     }
   }
 
-  // Synchronize `long_integer_type_node` / `long_unsigned_type_node` (and their
-  // `TYPE_NEXT_VARIANT` chains), `sizetype` / `ptrdiff_type_node`, and all
-  // cached permanent `POINTER_TYPE` / `REFERENCE_TYPE` nodes reachable via
-  // `TYPE_NEXT_VARIANT` (+112), `TYPE_MAIN_VARIANT` (+120), and
-  // `TYPE_POINTER_TO` (+64) with `TARGET_LONG64` / `ptr_mode`
-  // (`c-decl.c:2799-2829, 2957-2988`, `stor-layout.c:733-739, 986-995`,
-  // `tree.c:3638-3653`).
+  // Synchronize `integer_type_node` / `unsigned_type_node` / `wchar_type_node`
+  // (`TARGET_INT64`), `long_integer_type_node` / `long_unsigned_type_node`
+  // (`TARGET_LONG64`), `sizetype` / `ptrdiff_type_node`, and all cached
+  // permanent types reachable from builtins and `type_hash_table[59]`
+  // (`POINTER_TYPE`, `REFERENCE_TYPE`, index-range `INTEGER_TYPE`,
+  // `FUNCTION_TYPE` / `METHOD_TYPE`, and inner-to-outer `ARRAY_TYPE` nodes)
+  // via `TREE_TYPE` (+8), `TYPE_DOMAIN`/`TYPE_ARG_TYPES` (+24),
+  // `TYPE_POINTER_TO` (+64), `TYPE_REFERENCE_TO` (+72), `TYPE_NEXT_VARIANT`
+  // (+112), and `TYPE_MAIN_VARIANT` (+120)
+  // (`c-decl.c:2799-2829, 2928-2988`, `stor-layout.c:660-825`,
+  // `tree.c:3229-3337, 3675-3844`).
+  const bool target_int64 = (target_flags & 0x0001) != 0;
   const bool target_long64 = (target_flags & 0x0002) != 0;
   auto sync_integer_type_variants = [](void* dst_main, void* src_type) {
-    if (dst_main == nullptr || src_type == nullptr) {
+    if (dst_main == nullptr || src_type == nullptr || dst_main == src_type) {
       return;
     }
     void* src_size = *reinterpret_cast<void**>(static_cast<char*>(src_type) + 32);
@@ -5863,10 +5950,30 @@ void SyncBuiltinTypesForProfile() {
       *reinterpret_cast<void**>(static_cast<char*>(v) + 104) = src_max;
     }
   };
+  sync_integer_type_variants(integer_type_node, target_int64 ? intDI_type_node : intSI_type_node);
+  sync_integer_type_variants(unsigned_type_node,
+                             target_int64 ? unsigned_intDI_type_node : unsigned_intSI_type_node);
   sync_integer_type_variants(long_integer_type_node,
-                             target_long64 ? long_long_integer_type_node : integer_type_node);
+                             target_long64 ? intDI_type_node : intSI_type_node);
   sync_integer_type_variants(long_unsigned_type_node,
-                             target_long64 ? long_long_unsigned_type_node : unsigned_type_node);
+                             target_long64 ? unsigned_intDI_type_node : unsigned_intSI_type_node);
+  // On MIPS at 32-bit startup, `c-decl.c:2931-2932` sets `signed_wchar_type_node` /
+  // `unsigned_wchar_type_node` via `signed_type`/`unsigned_type`, which alias
+  // `long_integer_type_node` / `long_unsigned_type_node` when `INT_TYPE_SIZE == LONG_TYPE_SIZE`.
+  // Only sync wchar nodes that are distinct from `long_*_type_node`.
+  if (wchar_type_node != long_integer_type_node && wchar_type_node != long_unsigned_type_node) {
+    sync_integer_type_variants(wchar_type_node, target_int64 ? intDI_type_node : intSI_type_node);
+  }
+  if (signed_wchar_type_node != long_integer_type_node &&
+      signed_wchar_type_node != long_unsigned_type_node) {
+    sync_integer_type_variants(signed_wchar_type_node,
+                               target_int64 ? intDI_type_node : intSI_type_node);
+  }
+  if (unsigned_wchar_type_node != long_integer_type_node &&
+      unsigned_wchar_type_node != long_unsigned_type_node) {
+    sync_integer_type_variants(unsigned_wchar_type_node,
+                               target_int64 ? unsigned_intDI_type_node : unsigned_intSI_type_node);
+  }
 
   if (long_unsigned_type_node != nullptr && unsigned_type_node != nullptr) {
     sizetype = target_long64 ? long_unsigned_type_node : unsigned_type_node;
@@ -5881,14 +5988,28 @@ void SyncBuiltinTypesForProfile() {
     ptrdiff_type_node = target_long64 ? long_integer_type_node : integer_type_node;
   }
 
-  if (unsigned_type_node != nullptr && long_long_unsigned_type_node != nullptr) {
+  if (unsigned_intSI_type_node != nullptr && unsigned_intDI_type_node != nullptr) {
     void* ptr_size_node = *reinterpret_cast<void**>(
-        static_cast<char*>(target_long64 ? long_long_unsigned_type_node : unsigned_type_node) + 32);
+        static_cast<char*>(target_long64 ? unsigned_intDI_type_node : unsigned_intSI_type_node) +
+        32);
     const uint8_t ptr_prec = target_long64 ? 64 : 32;
     const uint8_t ptr_mode_val = static_cast<uint8_t>(ptr_mode);
     const uint32_t ptr_align = target_long64 ? 64u : 32u;
+    constexpr uint8_t kTreeListCode = 3;
+    constexpr uint8_t kIntegerTypeCode = 7;
     constexpr uint8_t kPointerTypeCode = 13;
     constexpr uint8_t kReferenceTypeCode = 15;
+    constexpr uint8_t kMethodTypeCode = 16;
+    constexpr uint8_t kArrayTypeCode = 18;
+    constexpr uint8_t kFunctionTypeCode = 23;
+    constexpr uint8_t kIntegerCstCode = 25;
+
+    auto sync_pointer_fields = [&](void* t) {
+      *reinterpret_cast<void**>(static_cast<char*>(t) + 32) = ptr_size_node;
+      *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 52) = ptr_prec;
+      *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 53) = ptr_mode_val;
+      *reinterpret_cast<uint32_t*>(static_cast<char*>(t) + 56) = ptr_align;
+    };
 
     absl::flat_hash_set<void*> visited_types;
     std::vector<void*> worklist = {
@@ -5916,21 +6037,29 @@ void SyncBuiltinTypesForProfile() {
         double_type_node,
         long_double_type_node,
         wchar_type_node,
+        signed_wchar_type_node,
+        unsigned_wchar_type_node,
         ptr_type_node,
         const_ptr_type_node,
         string_type_node,
         const_string_type_node,
     };
-    // Seed permanent `FUNCTION_TYPE` / `ARRAY_TYPE` / index-range entries from
-    // `type_hash_table[59]` (`tree.c:3229-3333`) so cached function pointers
-    // (e.g. `int (*)(int)` on `int_ftype_int`) also resync under `-mlong64`.
+    absl::flat_hash_set<void*> hashed_index_types;
     for (GccTypeHash* bucket : type_hash_table) {
       for (GccTypeHash* h = bucket; h != nullptr; h = h->next) {
         if (h->type != nullptr) {
           worklist.push_back(h->type);
+          const uint8_t code = *reinterpret_cast<uint8_t*>(static_cast<char*>(h->type) + 16);
+          if (code == kIntegerTypeCode &&
+              *reinterpret_cast<void**>(static_cast<char*>(h->type) + 8) == nullptr) {
+            hashed_index_types.insert(h->type);
+          }
         }
       }
     }
+
+    std::vector<void*> permanent_function_types;
+    std::vector<void*> permanent_array_types;
     while (!worklist.empty()) {
       void* t = worklist.back();
       worklist.pop_back();
@@ -5938,16 +6067,45 @@ void SyncBuiltinTypesForProfile() {
         continue;
       }
       const uint8_t code = *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 16);
+      auto* type_obstack = *reinterpret_cast<GccObstack**>(static_cast<char*>(t) + 152);
+      const bool is_permanent = (type_obstack == &permanent_obstack);
+
       if (code == kPointerTypeCode || code == kReferenceTypeCode) {
-        *reinterpret_cast<void**>(static_cast<char*>(t) + 32) = ptr_size_node;
-        *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 52) = ptr_prec;
-        *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 53) = ptr_mode_val;
-        *reinterpret_cast<uint32_t*>(static_cast<char*>(t) + 56) = ptr_align;
+        sync_pointer_fields(t);
+      } else if (code == kIntegerTypeCode && hashed_index_types.contains(t) &&
+                 sizetype != nullptr) {
+        *reinterpret_cast<void**>(static_cast<char*>(t) + 32) =
+            *reinterpret_cast<void**>(static_cast<char*>(sizetype) + 32);
+        *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 52) =
+            *reinterpret_cast<uint8_t*>(static_cast<char*>(sizetype) + 52);
+        *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 53) =
+            *reinterpret_cast<uint8_t*>(static_cast<char*>(sizetype) + 53);
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(t) + 56) =
+            *reinterpret_cast<uint32_t*>(static_cast<char*>(sizetype) + 56);
+        for (size_t bound_off : {size_t{96}, size_t{104}}) {
+          void* bound = *reinterpret_cast<void**>(static_cast<char*>(t) + bound_off);
+          if (bound != nullptr &&
+              *reinterpret_cast<uint8_t*>(static_cast<char*>(bound) + 16) == kIntegerCstCode) {
+            void* btype = *reinterpret_cast<void**>(static_cast<char*>(bound) + 8);
+            if (btype == unsigned_type_node || btype == long_unsigned_type_node) {
+              *reinterpret_cast<void**>(static_cast<char*>(bound) + 8) = sizetype;
+            }
+          }
+        }
+      } else if ((code == kFunctionTypeCode || code == kMethodTypeCode) && is_permanent) {
+        permanent_function_types.push_back(t);
+      } else if (code == kArrayTypeCode && is_permanent) {
+        permanent_array_types.push_back(t);
       }
+
+      void* elem_or_ret = *reinterpret_cast<void**>(static_cast<char*>(t) + 8);
       void* ptr_to = *reinterpret_cast<void**>(static_cast<char*>(t) + 64);
       void* ref_to = *reinterpret_cast<void**>(static_cast<char*>(t) + 72);
       void* next_var = *reinterpret_cast<void**>(static_cast<char*>(t) + 112);
       void* main_var = *reinterpret_cast<void**>(static_cast<char*>(t) + 120);
+      if (elem_or_ret != nullptr) {
+        worklist.push_back(elem_or_ret);
+      }
       if (ptr_to != nullptr) {
         worklist.push_back(ptr_to);
       }
@@ -5960,6 +6118,63 @@ void SyncBuiltinTypesForProfile() {
       if (main_var != nullptr) {
         worklist.push_back(main_var);
       }
+      if (code == kArrayTypeCode) {
+        void* domain = *reinterpret_cast<void**>(static_cast<char*>(t) + 24);
+        if (domain != nullptr) {
+          worklist.push_back(domain);
+        }
+      } else if (code == kFunctionTypeCode || code == kMethodTypeCode) {
+        for (void* arg = *reinterpret_cast<void**>(static_cast<char*>(t) + 24);
+             arg != nullptr &&
+             *reinterpret_cast<uint8_t*>(static_cast<char*>(arg) + 16) == kTreeListCode;
+             arg = *reinterpret_cast<void**>(static_cast<char*>(arg) + 0)) {
+          void* arg_type = *reinterpret_cast<void**>(static_cast<char*>(arg) + 32);
+          if (arg_type != nullptr) {
+            worklist.push_back(arg_type);
+          }
+        }
+      }
+    }
+
+    auto relayout_permanent_type = [](void* t) {
+      if (t == nullptr || *reinterpret_cast<void**>(static_cast<char*>(t) + 32) == nullptr) {
+        return;
+      }
+      auto* type_obstack = *reinterpret_cast<GccObstack**>(static_cast<char*>(t) + 152);
+      if (type_obstack != &permanent_obstack) {
+        return;
+      }
+      *reinterpret_cast<void**>(static_cast<char*>(t) + 32) = nullptr;
+      *reinterpret_cast<uint32_t*>(static_cast<char*>(t) + 56) = 0;
+      *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 54) &= ~uint8_t{0x02};
+      layout_type(t);
+    };
+
+    for (void* ft : permanent_function_types) {
+      relayout_permanent_type(ft);
+    }
+
+    // Re-layout permanent `ARRAY_TYPE` nodes inner-to-outer so nested arrays
+    // (`long[2][3]`, `void*[2][4]`) compute updated element sizes/modes first.
+    absl::flat_hash_set<void*> array_relayout_done;
+    auto relayout_array_postorder = [&](auto&& self, void* arr) -> void {
+      if (arr == nullptr || !array_relayout_done.insert(arr).second) {
+        return;
+      }
+      void* elem = *reinterpret_cast<void**>(static_cast<char*>(arr) + 8);
+      if (elem != nullptr &&
+          *reinterpret_cast<uint8_t*>(static_cast<char*>(elem) + 16) == kArrayTypeCode) {
+        self(self, elem);
+      }
+      relayout_permanent_type(arr);
+      void* ptr_to = *reinterpret_cast<void**>(static_cast<char*>(arr) + 64);
+      if (ptr_to != nullptr &&
+          *reinterpret_cast<uint8_t*>(static_cast<char*>(ptr_to) + 16) == kPointerTypeCode) {
+        sync_pointer_fields(ptr_to);
+      }
+    };
+    for (void* arr : permanent_array_types) {
+      relayout_array_postorder(relayout_array_postorder, arr);
     }
   }
 }
@@ -6022,6 +6237,29 @@ void ApplyOptimizeLevelFlags(int optimize_level) {
 }
 
 void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize_level) {
+  // Capture startup defaults of all 39 `f_options` variables and default
+  // hardware `mips_reg_names` once so profile switches never leak non-`-O`
+  // flags (`-fpack-struct`, `-freg-struct-return`, `-ffloat-store`,
+  // `-fvolatile`, `-ffast-math`, etc.) or `-mrnames` register tables.
+  static const std::array<int, 39> startup_f_options_defaults = []() {
+    std::array<int, 39> vals{};
+    for (size_t i = 0; i < 39; ++i) {
+      vals[i] = (f_options[i].variable != nullptr) ? *f_options[i].variable : 0;
+    }
+    return vals;
+  }();
+  static const std::array<std::array<char, 8>, 68> startup_mips_reg_names = []() {
+    std::array<std::array<char, 8>, 68> names{};
+    std::memcpy(names.data(), mips_reg_names, sizeof(mips_reg_names));
+    return names;
+  }();
+  for (size_t i = 0; i < 39; ++i) {
+    if (f_options[i].variable != nullptr) {
+      *f_options[i].variable = startup_f_options_defaults[i];
+    }
+  }
+  std::memcpy(mips_reg_names, startup_mips_reg_names.data(), sizeof(mips_reg_names));
+
   flag_signed_char = 1;
   flag_pic = 0;
   SetGccFOption("pcc-struct-return", 1);
@@ -6101,9 +6339,9 @@ void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize
         g_switch_set = 1;
         g_switch_value = gval;
       }
-    } else if (flag == "-funsigned-char") {
+    } else if (flag == "-funsigned-char" || flag == "-fno-signed-char") {
       flag_signed_char = 0;
-    } else if (flag == "-fsigned-char") {
+    } else if (flag == "-fsigned-char" || flag == "-fno-unsigned-char") {
       flag_signed_char = 1;
     } else if (absl::StartsWith(flag, "-fno-")) {
       SetGccFOption(flag.substr(5), 0);

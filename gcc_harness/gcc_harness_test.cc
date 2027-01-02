@@ -21,7 +21,10 @@
 
 extern "C" {
 extern char call_fixed_regs[];
+extern char mips_reg_names[68][8];
 extern int flag_pic;
+extern int flag_signed_char;
+extern int flag_volatile;
 extern int flag_pcc_struct_return;
 extern int flag_pack_struct;
 extern int flag_float_store;
@@ -7801,6 +7804,152 @@ TEST(GccHarnessTest, ApplyCompilerFlagsSafelyIgnoresUnrecognizedFOptionsWithinBo
   EXPECT_EQ(flag_pcc_struct_return, 1);
   EXPECT_EQ(flag_pack_struct, 0);
   EXPECT_EQ(flag_float_store, 0);
+}
+
+TEST(GccHarnessTest,
+     SyncBuiltinTypesHandlesPermanentArraysMint64NegatedCharFlagsRnamesAndFOptions) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. Populate permanent `ARRAY_TYPE`s (`long[1]`, `long[2]`, `void*[2]`, `long[2][3]`)
+  //    into `type_hash_table[59]` via file-scope declarations under 32-bit `-mips1`.
+  const std::string c_src = R"(
+long g_arr1[1];
+long g_arr2[2];
+void *g_parr2[2];
+long g_mat[2][3];
+int SeedPermanentArrays(void) { return (int)(g_arr1[0] + g_arr2[0]); }
+)";
+  (void)hooks.CompileCSourceToInitialRtlCfg(c_src, "SeedPermanentArrays", {"-O2", "-mips1"});
+
+  auto make_array_type = [](CType elem, std::vector<size_t> dims) {
+    elem.array_dimensions = std::move(dims);
+    return elem;
+  };
+  auto make_wrap_struct = [](std::string tag, CType field_type) {
+    auto rec = std::make_shared<CRecordType>();
+    rec->tag = std::move(tag);
+    rec->fields = {{.name = "f", .type = std::move(field_type)}};
+    return CType::Record(std::move(rec));
+  };
+  CType t_long;
+  t_long.name = "long";
+  CType t_void_ptr = CType::Void();
+  t_void_ptr.pointer_depth = 1;
+  const CType t_long_1 = make_array_type(t_long, {1});
+  const CType t_long_2 = make_array_type(t_long, {2});
+  const CType t_vptr_2 = make_array_type(t_void_ptr, {2});
+  const CType t_long_2x3 = make_array_type(t_long, {2, 3});
+  CType t_fn_int = CType::Void();
+  t_fn_int.function_type = std::make_shared<CFunctionType>(CFunctionType{
+      .return_type = CType::S32(),
+      .parameter_types = {CType::S32()},
+      .is_prototyped = true,
+      .is_variadic = false,
+  });
+
+  // Switch to `-mips3 -mlong64 -freg-struct-return`: cached permanent arrays & function types
+  // must re-layout to 64-bit sizes/modes (`long[1]=8B`, `long[2]=16B`, `void*[2]=16B`,
+  // `long[2][3]=48B`, `int(int)=16B`).
+  const CompilationProfile mips3_long64_reg{
+      .optimize_level = 2,
+      .c_flags = {"-O2", "-mips3", "-mlong64", "-freg-struct-return"},
+  };
+  hooks.ApplyCompilationProfile(mips3_long64_reg);
+  ctx.BeginFunction("perm_arr_64");
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WL1_64", t_long_1))), 8);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WL2_64", t_long_2))), 16);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WP2_64", t_vptr_2))), 16);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WM_64", t_long_2x3))), 48);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(t_fn_int)), 16);
+
+  RtlControlFlowGraph empty_body;
+  empty_body.pass = RtlPassKind::kRtl;
+  empty_body.sideband.max_regno = 73;
+  empty_body.rpo_blocks.push_back(RtlBasicBlock{});
+  const FunctionDeclaration ret_w2(make_wrap_struct("WL2Ret", t_long_2), "rw2", {},
+                                   std::make_unique<CompoundStatement>());
+  const RtlControlFlowGraph post_w2_64 = hooks.RunExpandFunctionEnd(ctx, empty_body, ret_w2);
+  ASSERT_EQ(post_w2_64.rpo_blocks.size(), 1u);
+  ASSERT_EQ(post_w2_64.rpo_blocks[0].instructions.size(), 2u);
+  EXPECT_EQ(post_w2_64.rpo_blocks[0].instructions[0], "(set (reg/i:DI 2 v0) (reg/v:DI 72))");
+
+  // Switch back to `-mips1 -freg-struct-return`: cached permanent arrays must revert to 32-bit!
+  hooks.ApplyCompilationProfile(
+      {.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-freg-struct-return"}});
+  ctx.BeginFunction("perm_arr_32");
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WL1_32", t_long_1))), 4);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WL2_32", t_long_2))), 8);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WP2_32", t_vptr_2))), 8);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WM_32", t_long_2x3))), 24);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(t_fn_int)), 8);
+
+  // 2. `-mint64`: `int` becomes 64-bit (`8B`, `DImode`), and reverts cleanly to 4B under `-mips3`.
+  hooks.ApplyCompilationProfile({.optimize_level = 0, .c_flags = {"-O0", "-mips3", "-mint64"}});
+  ctx.BeginFunction("mint64_probe");
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::S32())), 8);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::U32())), 8);
+  const FunctionDeclaration s8_param_fn(CType::Void(), "f", {{CType::S8(), "c"}},
+                                        std::make_unique<CompoundStatement>());
+  const RtlControlFlowGraph post_mint64 = hooks.RunExpandFunctionEnd(ctx, empty_body, s8_param_fn);
+  ASSERT_EQ(post_mint64.rpo_blocks.size(), 2u);
+  ASSERT_EQ(post_mint64.rpo_blocks[0].instructions.size(), 2u);
+  EXPECT_EQ(post_mint64.rpo_blocks[0].instructions[0], "(use (reg:DI 72))");
+  EXPECT_EQ(post_mint64.rpo_blocks[0].instructions[1], "(use (reg:QI 73))");
+
+  hooks.ApplyCompilationProfile({.optimize_level = 0, .c_flags = {"-O0", "-mips3"}});
+  ctx.BeginFunction("mint32_reverted");
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::S32())), 4);
+
+  // 3. `-fno-signed-char` / `-fno-unsigned-char`, `-mrnames`, and non-`-O` `f_options`
+  // (`-fvolatile`).
+  hooks.ApplyCompilationProfile(
+      {.optimize_level = 2,
+       .c_flags = {"-O2", "-mips1", "-fno-signed-char", "-fvolatile", "-mrnames"}});
+  EXPECT_EQ(flag_signed_char, 0);
+  EXPECT_EQ(flag_volatile, 1);
+  EXPECT_EQ(std::string_view(mips_reg_names[0]), "$zero");
+
+  hooks.ApplyCompilationProfile(
+      {.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fno-unsigned-char"}});
+  EXPECT_EQ(flag_signed_char, 1);
+  EXPECT_EQ(flag_volatile, 0);
+  EXPECT_EQ(std::string_view(mips_reg_names[0]), "$0");
+}
+
+TEST(GccHarnessTest, RunExpandFunctionEndSupportsRegisterParamsAndSaveExprRegs) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+  hooks.ApplyCompilationProfile({.optimize_level = 0, .c_flags = {"-O0", "-mips1"}});
+
+  // `register int x` at `-O0` allocates pseudo 72 with `REG_USERVAR_P = 1` (`/v`).
+  RtlControlFlowGraph body;
+  body.pass = RtlPassKind::kRtl;
+  body.sideband.max_regno = 76;
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.AddPatternOnly("(set (reg:SI 73) (const_int 1))");
+  b0.AddPatternOnly("(set (reg:SI 74) (const_int 2))");
+  b0.AddPatternOnly("(set (reg:SI 75) (const_int 3))");
+  body.rpo_blocks.push_back(std::move(b0));
+
+  const FunctionDeclaration reg_fn(CType::Void(), "reg_fn",
+                                   {{CType::S32(), "x", /*is_register=*/true}},
+                                   std::make_unique<CompoundStatement>());
+  const RtlControlFlowGraph post = hooks.RunExpandFunctionEnd(
+      ctx, body, reg_fn, /*save_expr_regnos=*/{74, 75}, /*save_expr_birth_insn_index=*/1);
+  ASSERT_EQ(post.rpo_blocks.size(), 2u);
+  // `use_variable_after` inserts reversed `[75, 74]` at index 1 in B0, and `use_variable`
+  // appends `[72 (/v), 74, 75]` at the end of B0.
+  ASSERT_EQ(post.rpo_blocks[0].instructions.size(), 8u);
+  EXPECT_EQ(post.rpo_blocks[0].instructions[0], "(set (reg:SI 73) (const_int 1))");
+  EXPECT_EQ(post.rpo_blocks[0].instructions[1], "(use (reg:SI 75))");
+  EXPECT_EQ(post.rpo_blocks[0].instructions[2], "(use (reg:SI 74))");
+  EXPECT_EQ(post.rpo_blocks[0].instructions[3], "(set (reg:SI 74) (const_int 2))");
+  EXPECT_EQ(post.rpo_blocks[0].instructions[4], "(set (reg:SI 75) (const_int 3))");
+  EXPECT_EQ(post.rpo_blocks[0].instructions[5], "(use (reg/v:SI 72))");
+  EXPECT_EQ(post.rpo_blocks[0].instructions[6], "(use (reg:SI 74))");
+  EXPECT_EQ(post.rpo_blocks[0].instructions[7], "(use (reg:SI 75))");
 }
 
 }  // namespace

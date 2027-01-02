@@ -1,6 +1,7 @@
 #include "lifter/expand_function_end_model.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -280,16 +281,16 @@ GccTypeLayout LayoutRecordOrUnion(const CRecordType& record,
   std::vector<FieldLayoutState> fields;
   absl::btree_set<std::string> seen_names;
   for (const CRecordField& raw_field : record.fields) {
+    LoweredTypeLayout lowered = LowerCTypeLayout(raw_field.type, cfg, cache);
+    if (lowered.top_volatile) {
+      result.has_volatile_field = true;
+    }
     if (!raw_field.name.empty() && !seen_names.insert(raw_field.name).second) {
       continue;
     }
-    LoweredTypeLayout lowered = LowerCTypeLayout(raw_field.type, cfg, cache);
     GccTypeLayout ftype = lowered.layout;
     if (raw_field.type.array_dimensions.empty() && !raw_field.array_dimensions.empty()) {
       ftype = ApplyArrayDimensions(ftype, raw_field.array_dimensions);
-    }
-    if (lowered.top_volatile) {
-      result.has_volatile_field = true;
     }
 
     FieldLayoutState st;
@@ -533,9 +534,11 @@ LoweredTypeLayout LowerCTypeLayout(const CType& c_type, const ExpandFunctionEndT
              base == "uint16_t") {
     t = {GccTypeLayout::Kind::kInteger, RtlMachineMode::kHi, 16, 16, 16, true, false, false};
   } else if (base == "s32" || base == "int" || base == "signed int" || base == "int32_t") {
-    t = {GccTypeLayout::Kind::kInteger, RtlMachineMode::kSi, 32, 32, 32, false, false, false};
+    const int bits = cfg.IntSizeBits();
+    t = {GccTypeLayout::Kind::kInteger, cfg.IntMode(), bits, bits, bits, false, false, false};
   } else if (base == "u32" || base == "unsigned int" || base == "unsigned" || base == "uint32_t") {
-    t = {GccTypeLayout::Kind::kInteger, RtlMachineMode::kSi, 32, 32, 32, true, false, false};
+    const int bits = cfg.IntSizeBits();
+    t = {GccTypeLayout::Kind::kInteger, cfg.IntMode(), bits, bits, bits, true, false, false};
   } else if (base == "long" || base == "long int" || base == "signed long") {
     const int bits = cfg.combine_cfg.target_long64 ? 64 : 32;
     const RtlMachineMode mode =
@@ -560,7 +563,8 @@ LoweredTypeLayout LowerCTypeLayout(const CType& c_type, const ExpandFunctionEndT
     if (auto it = cache->by_tag.find(tag_key); it != cache->by_tag.end()) {
       t = it->second;
     } else {
-      t = {GccTypeLayout::Kind::kInteger, RtlMachineMode::kSi, 32, 32, 32, false, false, false};
+      const int bits = cfg.IntSizeBits();
+      t = {GccTypeLayout::Kind::kInteger, cfg.IntMode(), bits, bits, bits, false, false, false};
     }
   }
 
@@ -609,6 +613,7 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
     GccTypeLayout nominal;
     GccTypeLayout passed;
     bool top_volatile = false;
+    bool is_register = false;
     bool is_result_decl = false;
   };
   std::vector<ParmSpec> parms;
@@ -618,10 +623,13 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
         .nominal = ptr_layout,
         .passed = ptr_layout,
         .top_volatile = false,
+        .is_register = false,
         .is_result_decl = true,
     });
   }
 
+  const int int_bits = cfg.IntSizeBits();
+  const RtlMachineMode int_mode = cfg.IntMode();
   const bool has_lone_void = !func_decl.IsVariadic() && func_decl.Parameters().size() == 1 &&
                              IsVoidParamType(func_decl.Parameters()[0].type);
   if (!has_lone_void) {
@@ -630,9 +638,15 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
       DecayParamLayout(&lowered, cfg);
       GccTypeLayout passed = lowered.layout;
       // Mirrors `gcc_context.cc:1684-1690` (`PROMOTE_PROTOTYPES`).
-      if (passed.kind == GccTypeLayout::Kind::kInteger && passed.precision_bits < 32) {
-        passed = {
-            GccTypeLayout::Kind::kInteger, RtlMachineMode::kSi, 32, 32, 32, false, false, false};
+      if (passed.kind == GccTypeLayout::Kind::kInteger && passed.precision_bits < int_bits) {
+        passed = {GccTypeLayout::Kind::kInteger,
+                  int_mode,
+                  int_bits,
+                  int_bits,
+                  int_bits,
+                  false,
+                  false,
+                  false};
       }
       if (out_has_small_struct_arg != nullptr && (passed.kind == GccTypeLayout::Kind::kRecord ||
                                                   passed.kind == GccTypeLayout::Kind::kUnion)) {
@@ -645,6 +659,7 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
           .nominal = lowered.layout,
           .passed = passed,
           .top_volatile = lowered.top_volatile,
+          .is_register = p.is_register,
           .is_result_decl = false,
       });
     }
@@ -730,8 +745,13 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
       continue;
     }
 
+    const bool needs_trunc_temp =
+        cfg.combine_cfg.target_64bit && promoted_mode == RtlMachineMode::kDi &&
+        (nominal_mode == RtlMachineMode::kQi || nominal_mode == RtlMachineMode::kHi ||
+         nominal_mode == RtlMachineMode::kSi);
     const bool forced_to_stack =
-        cfg.obey_regdecls || parm.top_volatile || parm.nominal.has_volatile_field ||
+        (cfg.obey_regdecls && !parm.is_register) || parm.top_volatile ||
+        parm.nominal.has_volatile_field ||
         (cfg.flag_float_store && parm.nominal.kind == GccTypeLayout::Kind::kReal);
     if (!forced_to_stack || parm.is_result_decl) {
       slots.push_back(AssignParmsPseudoSlot{
@@ -745,6 +765,13 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
             .mode = promoted_mode,
             .user_var = false,
         });
+        if (needs_trunc_temp) {
+          slots.push_back(AssignParmsPseudoSlot{
+              .regno = next_regno++,
+              .mode = nominal_mode,
+              .user_var = false,
+          });
+        }
       }
     } else if (promoted_mode != nominal_mode) {
       slots.push_back(AssignParmsPseudoSlot{
@@ -752,15 +779,22 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
           .mode = promoted_mode,
           .user_var = false,
       });
+      if (needs_trunc_temp) {
+        slots.push_back(AssignParmsPseudoSlot{
+            .regno = next_regno++,
+            .mode = nominal_mode,
+            .user_var = false,
+        });
+      }
     }
   }
   return slots;
 }
 
-// Mirrors GCC 2.7.2 `varasm.c:379-445` (`decode_reg_name`) on default MIPS
-// (`config/mips/mips.c:239-250` `mips_reg_names`,
+// Mirrors GCC 2.7.2 `varasm.c:379-445` (`decode_reg_name`) on MIPS
+// (`config/mips/mips.c:239-265, 3351-3352` `mips_reg_names` / `mips_sw_reg_names`,
 // `config/mips/mips.h:3162-3232` `ADDITIONAL_REGISTER_NAMES`).
-bool IsValidMipsDecodeRegName(std::string_view spec) {
+bool IsValidMipsDecodeRegName(std::string_view spec, bool target_name_regs) {
   if (spec.empty()) {
     return false;
   }
@@ -808,6 +842,18 @@ bool IsValidMipsDecodeRegName(std::string_view spec) {
       return true;
     }
   }
+  if (target_name_regs) {
+    // Under `-mrnames`, `mips.c:3352` overwrites `mips_reg_names` with `mips_sw_reg_names`.
+    static constexpr std::string_view kMipsSwRegNames[] = {
+        "$zero", "$at", "$v0", "$v1", "$a0", "$a1", "$a2", "$a3", "$t0", "$t1",
+        "$t2",   "$t3", "$t4", "$t5", "$t6", "$t7", "$s0", "$s1", "$s2", "$s3",
+        "$s4",   "$s5", "$s6", "$s7", "$t8", "$t9", "$k0", "$k1", "$gp", "$ra"};
+    for (std::string_view valid : kMipsSwRegNames) {
+      if (spec == valid) {
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -838,7 +884,7 @@ std::vector<AssignParmsPseudoSlot> CollectBodyLocalPseudoSlots(
     const bool is_register = (!is_array && vdecl.RegisterAnnotation().has_value());
     // Mirrors `gcc_context.cc:1549-1556`: pinned valid hard reg skips `expand_decl`.
     if (is_register && !vdecl.RegisterAnnotation()->empty() &&
-        IsValidMipsDecodeRegName(*vdecl.RegisterAnnotation())) {
+        IsValidMipsDecodeRegName(*vdecl.RegisterAnnotation(), cfg.target_name_regs)) {
       continue;
     }
     // Mirrors `stmt.c:3357-3391`: `DECL_MODE != BLKmode`, not `-ffloat-store` real,
@@ -1131,6 +1177,253 @@ bool ParseBodyCfgInstructions(const RtlControlFlowGraph& body_cfg,
     }
   }
   return true;
+}
+
+// Mirrors `gcc_context.cc:3237-3535` (`ReconstructCallInsnFunctionUsage`) using
+// pure `RtlExpr` ASTs and deterministic `absl::btree_*` containers when any
+// `CALL_INSN` in `body_cfg` lacks explicit `call_fusage`.
+void ReconstructImplicitCallFusage(const RtlControlFlowGraph& body_cfg,
+                                   std::vector<std::vector<ParsedBodyInsn>>* parsed_blocks) {
+  constexpr std::array<int, 8> kMipsArgRegnos = {4, 5, 6, 7, 44, 45, 46, 47};
+  auto arg_reg_index = [](int regno) -> int {
+    if (regno >= 4 && regno <= 7) {
+      return regno - 4;
+    }
+    if (regno >= 44 && regno <= 47) {
+      return 4 + (regno - 44);
+    }
+    return -1;
+  };
+
+  const size_t num_blocks = parsed_blocks->size();
+  bool has_unpopulated_call = false;
+  for (size_t b = 0; b < num_blocks && !has_unpopulated_call; ++b) {
+    for (const ParsedBodyInsn& insn : (*parsed_blocks)[b]) {
+      if (!insn.is_loop_note && !IsJumpPatternAst(insn.pn.pattern) &&
+          insn.pn.pattern.IsCallPattern() && !insn.pn.has_explicit_call_fusage) {
+        has_unpopulated_call = true;
+        break;
+      }
+    }
+  }
+  if (!has_unpopulated_call) {
+    return;
+  }
+
+  using ArgState = std::array<std::optional<RtlMachineMode>, 8>;
+  const ArgState empty_state{};
+
+  auto kill_arg_reg = [&](ArgState* st, int regno, RtlMachineMode mode) {
+    const int idx = arg_reg_index(regno);
+    if (idx >= 0) {
+      (*st)[idx].reset();
+      if ((mode == RtlMachineMode::kDi || mode == RtlMachineMode::kDf) && (regno % 2 == 0) &&
+          idx + 1 < 8) {
+        (*st)[idx + 1].reset();
+      }
+    }
+    if ((regno % 2 == 1) && idx > 0 &&
+        ((*st)[idx - 1] == RtlMachineMode::kDi || (*st)[idx - 1] == RtlMachineMode::kDf)) {
+      (*st)[idx - 1] = (regno >= 44) ? RtlMachineMode::kSf : RtlMachineMode::kSi;
+    }
+  };
+
+  auto def_arg_reg = [&](ArgState* st, int regno, RtlMachineMode mode) {
+    const int idx = arg_reg_index(regno);
+    if (idx < 0) {
+      return;
+    }
+    if ((regno % 2 == 1) && idx > 0 &&
+        ((*st)[idx - 1] == RtlMachineMode::kDi || (*st)[idx - 1] == RtlMachineMode::kDf)) {
+      (*st)[idx - 1] = (regno >= 44) ? RtlMachineMode::kSf : RtlMachineMode::kSi;
+    }
+    (*st)[idx] = mode;
+    if ((mode == RtlMachineMode::kDi || mode == RtlMachineMode::kDf) && (regno % 2 == 0) &&
+        idx + 1 < 8) {
+      (*st)[idx + 1].reset();
+    }
+  };
+
+  auto step_non_call = [&](const ParsedBodyInsn& insn, ArgState* st) {
+    if (insn.is_loop_note) {
+      return;
+    }
+    for (const RtlRegNote& note : insn.pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kReg &&
+          !note.datum.IsArgPointerReg()) {
+        kill_arg_reg(st, static_cast<int>(note.datum.int_val), note.datum.mode);
+      }
+    }
+    if (!IsJumpPatternAst(insn.pn.pattern)) {
+      auto apply_elem = [&](const RtlExpr& x) {
+        if (x.op == RtlOp::kClobber && !x.children.empty()) {
+          const RtlExpr* dst = &x.children[0];
+          if (dst->op == RtlOp::kSubreg && !dst->children.empty()) {
+            dst = &dst->children[0];
+          }
+          if (dst->op == RtlOp::kReg && !dst->IsArgPointerReg()) {
+            kill_arg_reg(st, static_cast<int>(dst->int_val), dst->mode);
+          }
+        } else if (x.IsSet()) {
+          const RtlExpr& dst = x.SetDest();
+          if (dst.op == RtlOp::kReg && !dst.IsArgPointerReg()) {
+            def_arg_reg(st, static_cast<int>(dst.int_val), dst.mode);
+          } else if (dst.op == RtlOp::kSubreg && !dst.children.empty() &&
+                     dst.children[0].op == RtlOp::kReg && !dst.children[0].IsArgPointerReg()) {
+            const int base_regno =
+                static_cast<int>(dst.children[0].int_val) + static_cast<int>(dst.int_val);
+            def_arg_reg(st, base_regno, dst.mode);
+          }
+        }
+      };
+      if (insn.pn.pattern.op == RtlOp::kParallel) {
+        for (const RtlExpr& elem : insn.pn.pattern.children) {
+          apply_elem(elem);
+        }
+      } else {
+        apply_elem(insn.pn.pattern);
+      }
+    }
+    for (const RtlRegNote& note : insn.pn.reg_notes) {
+      if (note.kind == RtlMachineMode::kRegUnused && note.datum.op == RtlOp::kReg &&
+          !note.datum.IsArgPointerReg()) {
+        kill_arg_reg(st, static_cast<int>(note.datum.int_val), note.datum.mode);
+      }
+    }
+  };
+
+  std::vector<ArgState> seed_in(num_blocks, empty_state);
+  std::vector<bool> has_explicit_seed(num_blocks, false);
+  for (size_t b = 0; b < num_blocks; ++b) {
+    auto live_it = body_cfg.sideband.basic_block_live_at_start.find(static_cast<int>(b));
+    if (live_it == body_cfg.sideband.basic_block_live_at_start.end()) {
+      continue;
+    }
+    has_explicit_seed[b] = true;
+    absl::btree_set<int> eff_live;
+    for (int raw_r : live_it->second) {
+      if (raw_r < kMipsFirstVirtualRegister) {
+        eff_live.insert(raw_r);
+      }
+    }
+    for (int r : eff_live) {
+      const int idx = arg_reg_index(r);
+      if (idx < 0) {
+        continue;
+      }
+      if (r >= 44) {
+        if ((r % 2 == 1) && eff_live.contains(r - 1)) {
+          continue;
+        }
+        seed_in[b][idx] =
+            (eff_live.contains(r + 1) && (r % 2 == 0)) ? RtlMachineMode::kDf : RtlMachineMode::kSf;
+      } else {
+        seed_in[b][idx] = RtlMachineMode::kSi;
+      }
+    }
+  }
+
+  auto join_states = [](const ArgState& a, const ArgState& b_st) -> ArgState {
+    ArgState joined = a;
+    for (size_t i = 0; i < 8; ++i) {
+      if (!b_st[i].has_value()) {
+        continue;
+      }
+      if (!joined[i].has_value() || *b_st[i] == RtlMachineMode::kDi ||
+          *b_st[i] == RtlMachineMode::kDf) {
+        joined[i] = b_st[i];
+        if ((*b_st[i] == RtlMachineMode::kDi || *b_st[i] == RtlMachineMode::kDf) && (i % 2 == 0) &&
+            i + 1 < 8) {
+          joined[i + 1].reset();
+        }
+      }
+    }
+    for (size_t i = 0; i < 8; i += 2) {
+      if (joined[i] == RtlMachineMode::kDi || joined[i] == RtlMachineMode::kDf) {
+        joined[i + 1].reset();
+      }
+    }
+    return joined;
+  };
+
+  std::vector<std::vector<size_t>> preds(num_blocks);
+  for (size_t p = 0; p < num_blocks; ++p) {
+    for (size_t succ : body_cfg.rpo_blocks[p].successors) {
+      if (succ < num_blocks) {
+        preds[succ].push_back(p);
+      }
+    }
+  }
+
+  std::vector<ArgState> in_state = seed_in;
+  std::vector<ArgState> out_state(num_blocks, empty_state);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t b = 0; b < num_blocks; ++b) {
+      ArgState cur_in = seed_in[b];
+      if (!has_explicit_seed[b]) {
+        for (size_t pred_b : preds[b]) {
+          cur_in = join_states(cur_in, out_state[pred_b]);
+        }
+      }
+      if (cur_in != in_state[b]) {
+        in_state[b] = cur_in;
+        changed = true;
+      }
+      ArgState cur = cur_in;
+      for (const ParsedBodyInsn& insn : (*parsed_blocks)[b]) {
+        if (!insn.is_loop_note && !IsJumpPatternAst(insn.pn.pattern) &&
+            insn.pn.pattern.IsCallPattern()) {
+          cur = empty_state;
+        } else {
+          step_non_call(insn, &cur);
+        }
+      }
+      if (cur != out_state[b]) {
+        out_state[b] = cur;
+        changed = true;
+      }
+    }
+  }
+
+  for (size_t b = 0; b < num_blocks; ++b) {
+    ArgState cur = in_state[b];
+    for (ParsedBodyInsn& insn : (*parsed_blocks)[b]) {
+      if (!insn.is_loop_note && !IsJumpPatternAst(insn.pn.pattern) &&
+          insn.pn.pattern.IsCallPattern()) {
+        if (!insn.pn.has_explicit_call_fusage) {
+          absl::btree_map<int, RtlMachineMode> arg_regs;
+          for (size_t i = 0; i < 8; ++i) {
+            if (cur[i].has_value()) {
+              arg_regs.emplace(kMipsArgRegnos[i], *cur[i]);
+            }
+          }
+          for (const RtlRegNote& note : insn.pn.reg_notes) {
+            if (note.kind == RtlMachineMode::kRegDead && note.datum.op == RtlOp::kReg &&
+                !note.datum.IsArgPointerReg()) {
+              const int r = static_cast<int>(note.datum.int_val);
+              if (arg_reg_index(r) >= 0) {
+                arg_regs.emplace(r, note.datum.mode);
+              }
+            }
+          }
+          insn.pn.call_fusage.clear();
+          insn.pn.call_fusage.reserve(arg_regs.size());
+          // Matches `gcc_context.cc:3522-3527`: prepending in ascending regno order
+          // yields descending regno order in `CALL_INSN_FUNCTION_USAGE`.
+          for (auto it = arg_regs.rbegin(); it != arg_regs.rend(); ++it) {
+            insn.pn.call_fusage.push_back(RtlExpr::MakeUnary(
+                RtlOp::kUse, RtlMachineMode::kNone, RtlExpr::MakeReg(it->second, it->first)));
+          }
+          insn.pn.has_explicit_call_fusage = true;
+        }
+        cur = empty_state;
+      } else {
+        step_non_call(insn, &cur);
+      }
+    }
+  }
 }
 
 // Mirrors `gcc_context.cc:3821-4160` (`MaterializeFromCfg(..., false)`) and
@@ -1672,6 +1965,8 @@ ExpandFunctionEndTargetConfig ExpandFunctionEndTargetConfig::FromProfile(
   cfg.flag_pcc_struct_return = true;
   cfg.flag_pack_struct = false;
   cfg.flag_float_store = false;
+  cfg.target_int64 = false;
+  cfg.target_name_regs = false;
 
   for (std::string_view flag : profile.c_flags) {
     if (flag == "-fpcc-struct-return" || flag == "-fno-reg-struct-return") {
@@ -1686,6 +1981,13 @@ ExpandFunctionEndTargetConfig ExpandFunctionEndTargetConfig::FromProfile(
       cfg.flag_float_store = true;
     } else if (flag == "-fno-float-store") {
       cfg.flag_float_store = false;
+    } else if (flag == "-mint64") {
+      cfg.target_int64 = true;
+      cfg.combine_cfg.target_long64 = true;
+    } else if (flag == "-mrnames") {
+      cfg.target_name_regs = true;
+    } else if (flag == "-mno-rnames") {
+      cfg.target_name_regs = false;
     }
   }
   return cfg;
@@ -1709,7 +2011,9 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsObeyRegdeclsSlots(
 
 ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& body_cfg,
                                                      const FunctionDeclaration& func_decl,
-                                                     const CompilationProfile& profile) {
+                                                     const CompilationProfile& profile,
+                                                     absl::Span<const int> save_expr_regnos,
+                                                     size_t save_expr_birth_insn_index) {
   ExpandFunctionEndPassResult result;
   const ExpandFunctionEndTargetConfig cfg = ExpandFunctionEndTargetConfig::FromProfile(profile);
 
@@ -1718,6 +2022,7 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
     result.ok = false;
     return result;
   }
+  ReconstructImplicitCallFusage(body_cfg, &parsed_blocks);
 
   LayoutCache layout_cache;
   bool returns_struct = false;
@@ -1788,19 +2093,61 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
   BuildMaterializedChain(body_cfg, parsed_blocks, &chain, &canon_regs, &max_regno, &ptr_regnos,
                          &return_label_uid);
 
-  // `function.c:5320-5336`: `if (obey_regdecls)` emit `(use regno_reg_rtx[i])`.
+  // Locate block 0 `parm_birth_insn` insertion slot before appending end-of-body
+  // `obey_regdecls` USEs (`function.c:5331`).
+  size_t birth_chain_pos = 0;
+  if (cfg.obey_regdecls && !save_expr_regnos.empty()) {
+    size_t idx = 0;
+    if (idx < chain.size() && chain[idx].kind == SimChainNode::Kind::kCodeLabel) {
+      ++idx;
+    }
+    size_t seen = 0;
+    while (idx < chain.size() && seen < save_expr_birth_insn_index) {
+      const SimChainNode::Kind k = chain[idx].kind;
+      if (k == SimChainNode::Kind::kCodeLabel || k == SimChainNode::Kind::kBarrier) {
+        break;
+      }
+      if (k == SimChainNode::Kind::kInsn || k == SimChainNode::Kind::kJumpInsn ||
+          k == SimChainNode::Kind::kCallInsn || k == SimChainNode::Kind::kLoopNote) {
+        ++seen;
+      }
+      ++idx;
+    }
+    birth_chain_pos = idx;
+  }
+
+  // `function.c:5320-5336`: `if (obey_regdecls)` emit `(use regno_reg_rtx[i])`
+  // for `72..max_parm_reg-1` and then `save_expr_regs` (`use_variable` +
+  // `use_variable_after(..., parm_birth_insn)`).
   int obey_uses = 0;
   if (cfg.obey_regdecls) {
-    for (int r = kMipsFirstUserPseudoRegister; r < max_parm_reg; ++r) {
+    auto make_use_node = [&](int r) {
       const CanonPseudoReg& creg = canon_regs[r];
       RtlExpr reg = RtlExpr::MakeReg(creg.mode, r, creg.flags);
       reg.raw_mode = creg.raw_mode;
       reg.flags.frame_related = false;
-      chain.push_back(SimChainNode{
+      return SimChainNode{
           .kind = SimChainNode::Kind::kInsn,
           .pattern = RtlExpr::MakeUnary(RtlOp::kUse, RtlMachineMode::kNone, std::move(reg)),
-      });
+      };
+    };
+    for (int r = kMipsFirstUserPseudoRegister; r < max_parm_reg; ++r) {
+      chain.push_back(make_use_node(r));
       ++obey_uses;
+    }
+    std::vector<SimChainNode> birth_uses;
+    for (int r : save_expr_regnos) {
+      if (r < kMipsFirstUserPseudoRegister || r >= max_regno || !canon_regs.contains(r)) {
+        continue;
+      }
+      chain.push_back(make_use_node(r));
+      birth_uses.push_back(make_use_node(r));
+    }
+    if (!birth_uses.empty()) {
+      std::reverse(birth_uses.begin(), birth_uses.end());
+      chain.insert(chain.begin() + static_cast<ptrdiff_t>(birth_chain_pos),
+                   std::make_move_iterator(birth_uses.begin()),
+                   std::make_move_iterator(birth_uses.end()));
     }
   }
 
@@ -1849,10 +2196,11 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
 
 ExpandFunctionEndReplayResult VerifyExpandFunctionEndReplay(
     const RtlControlFlowGraph& body_cfg, const FunctionDeclaration& func_decl,
-    const RtlControlFlowGraph& expected_post_cfg, const CompilationProfile& profile) {
+    const RtlControlFlowGraph& expected_post_cfg, const CompilationProfile& profile,
+    absl::Span<const int> save_expr_regnos, size_t save_expr_birth_insn_index) {
   ExpandFunctionEndReplayResult out;
-  const ExpandFunctionEndPassResult pass_res =
-      RunExpandFunctionEndPass(body_cfg, func_decl, profile);
+  const ExpandFunctionEndPassResult pass_res = RunExpandFunctionEndPass(
+      body_cfg, func_decl, profile, save_expr_regnos, save_expr_birth_insn_index);
   if (!pass_res.ok) {
     out.exact_match = false;
     out.first_diff_detail = pass_res.error_detail;

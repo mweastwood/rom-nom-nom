@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "absl/container/btree_set.h"
+#include "absl/types/span.h"
 #include "core/c_ast.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
@@ -22,14 +23,20 @@ struct ExpandFunctionEndTargetConfig {
   bool flag_pcc_struct_return = true;
   bool flag_pack_struct = false;
   bool flag_float_store = false;
+  bool target_int64 = false;
+  bool target_name_regs = false;
 
   int BitsPerUnit() const { return 8; }
   int UnitsPerWord() const { return combine_cfg.UnitsPerWord(); }
   int BitsPerWord() const { return combine_cfg.BitsPerWord(); }
+  int IntSizeBits() const { return target_int64 ? 64 : 32; }
   int PointerSizeBits() const { return combine_cfg.target_long64 ? 64 : 32; }
   int PointerBoundaryBits() const { return combine_cfg.target_long64 ? 64 : 32; }
   int EmptyFieldBoundaryBits() const { return combine_cfg.target_long64 ? 64 : 32; }
   int ParmBoundaryBits() const { return combine_cfg.target_64bit ? 64 : 32; }
+  RtlMachineMode IntMode() const {
+    return target_int64 ? RtlMachineMode::kDi : RtlMachineMode::kSi;
+  }
   RtlMachineMode WordMode() const {
     return combine_cfg.target_64bit ? RtlMachineMode::kDi : RtlMachineMode::kSi;
   }
@@ -83,14 +90,17 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsObeyRegdeclsSlots(
 // `DematerializeToCfg(..., RtlPassKind::kRtl)`.
 ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& body_cfg,
                                                      const FunctionDeclaration& func_decl,
-                                                     const CompilationProfile& profile = {});
+                                                     const CompilationProfile& profile = {},
+                                                     absl::Span<const int> save_expr_regnos = {},
+                                                     size_t save_expr_birth_insn_index = 0);
 
 // Runs `RunExpandFunctionEndPass` and verifies exact structural and RTL parity
 // against `expected_post_cfg` (checking `CompareAgainst().MatchesExactly()` as
 // well as per-block `has_label`, `has_trailing_barrier`, and `addr_vec_targets`).
 ExpandFunctionEndReplayResult VerifyExpandFunctionEndReplay(
     const RtlControlFlowGraph& body_cfg, const FunctionDeclaration& func_decl,
-    const RtlControlFlowGraph& expected_post_cfg, const CompilationProfile& profile = {});
+    const RtlControlFlowGraph& expected_post_cfg, const CompilationProfile& profile = {},
+    absl::Span<const int> save_expr_regnos = {}, size_t save_expr_birth_insn_index = 0);
 
 }  // namespace rom_nom_nom::lifter::expand_function_end_model
 

@@ -109,6 +109,8 @@ class ProductionExpandFunctionEndInverseProvider final : public SubfunctionInver
     ExpandFunctionEndInput out;
     out.body_cfg = std::move(lifted->body_cfg);
     out.func_decl = std::move(lifted->func_decl);
+    out.save_expr_regnos = std::move(lifted->save_expr_regnos);
+    out.save_expr_birth_insn_index = lifted->save_expr_birth_insn_index;
     return out;
   }
 };
@@ -116,14 +118,21 @@ class ProductionExpandFunctionEndInverseProvider final : public SubfunctionInver
 class FixedPreimageExpandFunctionEndInverseProvider final : public SubfunctionInverseProvider {
  public:
   FixedPreimageExpandFunctionEndInverseProvider(RtlControlFlowGraph body_cfg,
-                                                FunctionDeclaration func_decl)
-      : body_cfg_(std::move(body_cfg)), func_decl_(std::move(func_decl)) {}
+                                                FunctionDeclaration func_decl,
+                                                std::vector<int> save_expr_regnos = {},
+                                                size_t save_expr_birth_insn_index = 0)
+      : body_cfg_(std::move(body_cfg)),
+        func_decl_(std::move(func_decl)),
+        save_expr_regnos_(std::move(save_expr_regnos)),
+        save_expr_birth_insn_index_(save_expr_birth_insn_index) {}
 
   absl::StatusOr<ExpandFunctionEndInput> InvertExpandFunctionEnd(
       const RtlControlFlowGraph& /*x*/) const override {
     ExpandFunctionEndInput out;
     out.body_cfg = body_cfg_;
     out.func_decl = func_decl_.Clone();
+    out.save_expr_regnos = save_expr_regnos_;
+    out.save_expr_birth_insn_index = save_expr_birth_insn_index_;
     return out;
   }
 
@@ -135,7 +144,46 @@ class FixedPreimageExpandFunctionEndInverseProvider final : public SubfunctionIn
  private:
   RtlControlFlowGraph body_cfg_;
   FunctionDeclaration func_decl_;
+  std::vector<int> save_expr_regnos_;
+  size_t save_expr_birth_insn_index_ = 0;
 };
+
+bool BlocksStructurallyEqual(const RtlBasicBlock& a, const RtlBasicBlock& b) {
+  return a.instructions == b.instructions && a.successors == b.successors &&
+         a.has_label == b.has_label && a.has_trailing_barrier == b.has_trailing_barrier &&
+         a.addr_vec_targets == b.addr_vec_targets;
+}
+
+void ExpectPairwiseChoiceScopeCoverage(absl::Span<const RtlControlFlowGraph> alt_cfgs,
+                                       absl::Span<const ChoiceScope> alt_scopes,
+                                       std::string_view label) {
+  ASSERT_EQ(alt_cfgs.size(), alt_scopes.size()) << label;
+  for (size_t a = 0; a < alt_cfgs.size(); ++a) {
+    for (size_t b = a + 1; b < alt_cfgs.size(); ++b) {
+      const size_t na = alt_cfgs[a].rpo_blocks.size();
+      const size_t nb = alt_cfgs[b].rpo_blocks.size();
+      const size_t common = std::min(na, nb);
+      for (size_t i = 0; i < common; ++i) {
+        if (!BlocksStructurallyEqual(alt_cfgs[a].rpo_blocks[i], alt_cfgs[b].rpo_blocks[i])) {
+          EXPECT_TRUE(alt_scopes[a].block_indices.contains(i))
+              << label << " alt=" << a << " vs alt=" << b << " missing mutated block " << i
+              << " on alt=" << a;
+          EXPECT_TRUE(alt_scopes[b].block_indices.contains(i))
+              << label << " alt=" << a << " vs alt=" << b << " missing mutated block " << i
+              << " on alt=" << b;
+        }
+      }
+      for (size_t i = common; i < na; ++i) {
+        EXPECT_TRUE(alt_scopes[a].block_indices.contains(i))
+            << label << " alt=" << a << " missing extra block " << i;
+      }
+      for (size_t i = common; i < nb; ++i) {
+        EXPECT_TRUE(alt_scopes[b].block_indices.contains(i))
+            << label << " alt=" << b << " missing extra block " << i;
+      }
+    }
+  }
+}
 
 class InvertExpandFunctionEndTest : public ::testing::Test {
  protected:
@@ -159,17 +207,21 @@ class InvertExpandFunctionEndTest : public ::testing::Test {
 
   static RtlControlFlowGraph RunLiveForward(const RtlControlFlowGraph& body_cfg,
                                             const FunctionDeclaration& func_decl,
-                                            const CompilationProfile& profile) {
+                                            const CompilationProfile& profile,
+                                            absl::Span<const int> save_expr_regnos = {},
+                                            size_t save_expr_birth_insn_index = 0) {
     hooks->ApplyCompilationProfile(profile);
-    return hooks->RunExpandFunctionEnd(*ctx, body_cfg, func_decl);
+    return hooks->RunExpandFunctionEnd(*ctx, body_cfg, func_decl, save_expr_regnos,
+                                       save_expr_birth_insn_index);
   }
 
   static void VerifyPreimageLive(const ExpandFunctionEndPreImage& preimage,
                                  const RtlControlFlowGraph& expected_post_cfg,
                                  const CompilationProfile& profile, std::string_view label) {
     hooks->ApplyCompilationProfile(profile);
-    FixedPreimageExpandFunctionEndInverseProvider fixed(preimage.body_cfg,
-                                                        preimage.func_decl.Clone());
+    FixedPreimageExpandFunctionEndInverseProvider fixed(
+        preimage.body_cfg, preimage.func_decl.Clone(), preimage.save_expr_regnos,
+        preimage.save_expr_birth_insn_index);
     RightInverseVerifier fixed_verifier(ctx, hooks, &fixed);
     const RightInverseResult res =
         fixed_verifier.VerifyExpandFunctionEndRightInverse(expected_post_cfg);
@@ -203,6 +255,10 @@ class InvertExpandFunctionEndTest : public ::testing::Test {
       EXPECT_TRUE(cp.scope.hard_regs.empty())
           << label << " " << cp.debug_label << " must keep hard_regs empty for CDBJ";
       EXPECT_GE(cp.num_alternatives, 2u) << label << " " << cp.debug_label;
+      std::vector<RtlControlFlowGraph> alt_cfgs;
+      std::vector<ChoiceScope> alt_scopes;
+      alt_cfgs.reserve(cp.num_alternatives);
+      alt_scopes.reserve(cp.num_alternatives);
       for (size_t alt = 0; alt < cp.num_alternatives; ++alt) {
         StageAssignments assign;
         assign[cp.choice_id] = alt;
@@ -212,19 +268,25 @@ class InvertExpandFunctionEndTest : public ::testing::Test {
         ASSERT_TRUE(step.ok) << label << " " << cp.debug_label << " alt=" << alt << ": "
                              << step.conflict.reason;
         bool saw_same_choice_id = false;
+        ChoiceScope alt_scope;
         for (const ChoicePoint& alt_cp : step.choice_points) {
           if (alt_cp.choice_id == cp.choice_id) {
             saw_same_choice_id = true;
             EXPECT_EQ(alt_cp.num_alternatives, cp.num_alternatives)
                 << label << " " << cp.debug_label << " alt=" << alt;
             EXPECT_TRUE(alt_cp.scope.hard_regs.empty());
+            alt_scope = alt_cp.scope;
           }
         }
         EXPECT_TRUE(saw_same_choice_id)
             << label << " choice_id must stay invariant across alt=" << alt;
+        alt_cfgs.push_back(step.cfg);
+        alt_scopes.push_back(std::move(alt_scope));
         VerifyPreimageLive(alt_pre, post_cfg, profile,
                            absl::StrCat(label, " ", cp.debug_label, " alt=", alt));
       }
+      ExpectPairwiseChoiceScopeCoverage(alt_cfgs, alt_scopes,
+                                        absl::StrCat(label, " ", cp.debug_label));
     }
   }
 
@@ -703,8 +765,180 @@ TEST_F(InvertExpandFunctionEndTest, O0ObeyRegdeclsUsesBlockDeletionCallFusageAnd
     ASSERT_EQ(step_k0_retain.choice_points.size(), 2u);
     EXPECT_EQ(step_k0_retain.choice_points[0].choice_id, step.choice_points[0].choice_id);
     EXPECT_EQ(step_k0_retain.choice_points[0].scope.block_indices, absl::btree_set<size_t>({0, 1}));
-    EXPECT_EQ(step_k0_retain.choice_points[1].scope.block_indices, absl::btree_set<size_t>({1}));
+    EXPECT_EQ(step_k0_retain.choice_points[1].scope.block_indices, absl::btree_set<size_t>({0, 1}));
     VerifyProductionAndAllChoicesLive(post, o0_m1, "o0_ambiguous_kind2_retain_scope");
+  }
+}
+
+TEST_F(InvertExpandFunctionEndTest,
+       AdversarialRound1ChoiceScopesSaveExprRegisterParmsBlk5Mint64AndCallFusageLabelRef) {
+  const CompilationProfile o0_m1{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
+  const CompilationProfile o2_m1{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const CompilationProfile o0_m3_eb{.optimize_level = 0, .c_flags = {"-O0", "-mips3", "-meb"}};
+  const CompilationProfile o0_mint64_el{.optimize_level = 0,
+                                        .c_flags = {"-O0", "-mips3", "-mint64", "-mel"}};
+
+  // 1a. HIGH-1 Kind 1 multi-predecessor CDBJ scope: `int foo(int x) { if (x) return 1; return 2; }`
+  {
+    const RtlControlFlowGraph post = hooks->CompileCSourceToInitialRtlCfg(
+        "int MultiReturnScope(int x) { if (x) return 1; return 2; }\n", "MultiReturnScope",
+        o2_m1.c_flags);
+    ASSERT_GE(post.rpo_blocks.size(), 4u);
+    VerifyProductionAndAllChoicesLive(post, o2_m1, "high1_kind1_multi_pred_scope");
+  }
+
+  // 1b. HIGH-1 Kind 2 predecessor scope when empty `B_{last_idx - 1}` is popped on `k > 0`.
+  {
+    const FunctionDeclaration s8_fn = MakeFn(CType::Void(), {{CType::S8(), "c"}});
+    RtlControlFlowGraph body;
+    body.pass = RtlPassKind::kRtl;
+    body.sideband.max_regno = 74;
+    body.rpo_blocks.resize(2);
+    body.rpo_blocks[0].id = 0;
+    body.rpo_blocks[0].AddPatternOnly(
+        "(set (pc) (if_then_else (eq (reg:SI 73) (const_int 0)) (label_ref L0) (pc)))");
+    body.rpo_blocks[0].successors = {1};
+    body.rpo_blocks[1].id = 1;
+    body.rpo_blocks[1].has_label = true;
+    const RtlControlFlowGraph post = RunLiveForward(body, s8_fn, o0_m1);
+    VerifyProductionAndAllChoicesLive(post, o0_m1, "high1_kind2_pop_prev_pred_scope");
+  }
+
+  // 2a. HIGH-3 Repro A: Real live `cc1 -O0 -mips1` struct return with 1 and 2 `SAVE_EXPR`s.
+  {
+    const std::string c_src = R"(
+extern int idx(void);
+struct Big { int a, b, c, d, e; };
+struct Big FooWithRealSaveExpr1(int *p) {
+  struct Big r;
+  p[idx()] += 1;
+  r.a = *p;
+  return r;
+}
+struct Big FooWithRealSaveExpr2(int *p, int *q) {
+  struct Big r;
+  p[idx()] += 1;
+  q[idx()] += 2;
+  r.a = *p + *q;
+  return r;
+}
+)";
+    const RtlControlFlowGraph post1 =
+        hooks->CompileCSourceToInitialRtlCfg(c_src, "FooWithRealSaveExpr1", o0_m1.c_flags);
+    VerifyProductionAndAllChoicesLive(post1, o0_m1, "high3_real_save_expr_1_struct_o0");
+    ExpandFunctionEndPreImage pre1;
+    const StageStepOutput step1 = InvertExpandFunctionEndWithChoices(post1, o0_m1, {}, {}, &pre1);
+    ASSERT_TRUE(step1.ok) << step1.conflict.reason;
+    EXPECT_FALSE(pre1.save_expr_regnos.empty());
+
+    const RtlControlFlowGraph post2 =
+        hooks->CompileCSourceToInitialRtlCfg(c_src, "FooWithRealSaveExpr2", o0_m1.c_flags);
+    VerifyProductionAndAllChoicesLive(post2, o0_m1, "high3_real_save_expr_2_struct_o0");
+    ExpandFunctionEndPreImage pre2;
+    const StageStepOutput step2 = InvertExpandFunctionEndWithChoices(post2, o0_m1, {}, {}, &pre2);
+    ASSERT_TRUE(step2.ok) << step2.conflict.reason;
+    EXPECT_GE(pre2.save_expr_regnos.size(), 2u);
+  }
+
+  // 2b. HIGH-3 Repro B: Real live `cc1` and synthetic unmentioned `register` params at `-O0`.
+  {
+    const std::string c_src = R"(
+struct Big { int a, b, c, d, e; };
+struct Big FooWithUnusedRegParm(register int x) {
+  struct Big r;
+  r.a = 0;
+  return r;
+}
+)";
+    const RtlControlFlowGraph post_cc1 =
+        hooks->CompileCSourceToInitialRtlCfg(c_src, "FooWithUnusedRegParm", o0_m1.c_flags);
+    VerifyProductionAndAllChoicesLive(post_cc1, o0_m1, "high3_cc1_unused_reg_parm_o0");
+
+    // Synthetic unmentioned `register int`, `register float`, `register double`, `register char`.
+    const CType big20 = MakeRecord("BigReg20", {{.name = "a", .type = CType::S32()},
+                                                {.name = "b", .type = CType::S32()},
+                                                {.name = "c", .type = CType::S32()},
+                                                {.name = "d", .type = CType::S32()},
+                                                {.name = "e", .type = CType::S32()}});
+    const FunctionDeclaration fn_unmentioned_reg =
+        MakeFn(big20, {{CType::S32(), "rx", /*is_register=*/true},
+                       {CType::F32(), "rf", /*is_register=*/true},
+                       {CType::S8(), "rc", /*is_register=*/true}});
+    const RtlControlFlowGraph body_min =
+        MakeSingleBlockBodyCfg({"(set (reg:SI 80) (const_int 1))"}, false, false, 81);
+    const RtlControlFlowGraph post_synth = RunLiveForward(body_min, fn_unmentioned_reg, o0_m1);
+    VerifyProductionAndAllChoicesLive(post_synth, o0_m1, "high3_synth_unmentioned_reg_parms_o0");
+  }
+
+  // 3. MEDIUM-1: `-O0 -mips3 -meb` unmentioned 5-byte `BLKmode` param keeps
+  //    `returns_aggregate_in_memory == false` and `prologue_args.empty()` on replay.
+  {
+    const CType big20 = MakeRecord("BigBlk5", {{.name = "a", .type = CType::S32()},
+                                               {.name = "b", .type = CType::S32()},
+                                               {.name = "c", .type = CType::S32()},
+                                               {.name = "d", .type = CType::S32()},
+                                               {.name = "e", .type = CType::S32()}});
+    const CType blk5 = MakeRecord("S5", {{.name = "b0", .type = CType::S8()},
+                                         {.name = "b1", .type = CType::S8()},
+                                         {.name = "b2", .type = CType::S8()},
+                                         {.name = "b3", .type = CType::S8()},
+                                         {.name = "b4", .type = CType::S8()}});
+    const RtlControlFlowGraph body =
+        MakeSingleBlockBodyCfg({"(set (reg:SI 75) (const_int 1))"}, false, false, 76);
+    const RtlControlFlowGraph post = RunLiveForward(body, MakeFn(big20, {{blk5, "s"}}), o0_m3_eb);
+    ASSERT_FALSE(post.sideband.returns_aggregate_in_memory);
+    ASSERT_TRUE(post.sideband.prologue_args.empty());
+    VerifyProductionAndAllChoicesLive(post, o0_m3_eb, "medium1_mips3_blk5_sideband");
+    const auto lifted = InvertExpandFunctionEnd(post, o0_m3_eb);
+    ASSERT_TRUE(lifted.ok()) << lifted.status();
+    const RtlControlFlowGraph replayed =
+        RunLiveForward(lifted->body_cfg, lifted->func_decl, o0_m3_eb, lifted->save_expr_regnos,
+                       lifted->save_expr_birth_insn_index);
+    EXPECT_FALSE(replayed.sideband.returns_aggregate_in_memory);
+    EXPECT_TRUE(replayed.sideband.prologue_args.empty());
+  }
+
+  // 4. MEDIUM-3: `-O0 -mips3 -mint64 -mel` `s8` parameter promotes to `DImode`.
+  {
+    const CType big40 = MakeRecord("BigMint64", {{.name = "a", .type = CType::S32()},
+                                                 {.name = "b", .type = CType::S32()},
+                                                 {.name = "c", .type = CType::S32()},
+                                                 {.name = "d", .type = CType::S32()},
+                                                 {.name = "e", .type = CType::S32()}});
+    const RtlControlFlowGraph body =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 75) (const_int 1))"}, false, false, 76);
+    const RtlControlFlowGraph post_v =
+        RunLiveForward(body, MakeFn(CType::Void(), {{CType::S8(), "c"}}), o0_mint64_el);
+    VerifyProductionAndAllChoicesLive(post_v, o0_mint64_el, "medium3_mint64_mel_void_s8");
+    const RtlControlFlowGraph post_s =
+        RunLiveForward(body, MakeFn(big40, {{CType::S8(), "c"}}), o0_mint64_el);
+    VerifyProductionAndAllChoicesLive(post_s, o0_mint64_el, "medium3_mint64_mel_struct_s8");
+  }
+
+  // 5. LOW-2: Bogus `(label_ref L99)` inside `call_fusage` is rejected cleanly.
+  {
+    RtlControlFlowGraph bad_post;
+    bad_post.pass = RtlPassKind::kRtl;
+    bad_post.sideband.max_regno = 73;
+    RtlBasicBlock b0;
+    b0.id = 0;
+    RtlInsn call_insn;
+    call_insn.canonical_pattern = "(call (mem:QI (symbol_ref:SI (\"f\"))) (const_int 0))";
+    call_insn.has_explicit_call_fusage = true;
+    call_insn.call_fusage = {
+        *RtlExpr::Parse("(use (label_ref:SI L99))"),
+    };
+    b0.AddInsn(std::move(call_insn));
+    b0.successors = {1};
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    bad_post.rpo_blocks.push_back(std::move(b0));
+    bad_post.rpo_blocks.push_back(std::move(b1));
+    const StageStepOutput bad_step = InvertExpandFunctionEndWithChoices(bad_post, o2_m1, {});
+    EXPECT_FALSE(bad_step.ok);
+    EXPECT_EQ(bad_step.conflict.blamed_blocks, absl::btree_set<size_t>({0u}));
   }
 }
 
@@ -2348,10 +2582,12 @@ class InvertExpandFunctionEndBlindHeldOutF3Test
                                            const CompilationProfile& profile,
                                            std::string_view label) {
     const RtlControlFlowGraph live_post =
-        RunLiveForward(preimage.body_cfg, preimage.func_decl, profile);
+        RunLiveForward(preimage.body_cfg, preimage.func_decl, profile, preimage.save_expr_regnos,
+                       preimage.save_expr_birth_insn_index);
     const expand_function_end_model::ExpandFunctionEndPassResult model_res =
         expand_function_end_model::RunExpandFunctionEndPass(preimage.body_cfg, preimage.func_decl,
-                                                            profile);
+                                                            profile, preimage.save_expr_regnos,
+                                                            preimage.save_expr_birth_insn_index);
     ASSERT_TRUE(model_res.ok) << label << " [fwd_model ok]: " << model_res.error_detail;
     const RtlCfgPassComparison cmp = model_res.post_cfg.CompareAgainst(live_post);
     EXPECT_TRUE(cmp.MatchesExactly()) << label << " [fwd_model rtl]: " << cmp.mismatch_detail;
@@ -2431,6 +2667,8 @@ TEST_P(InvertExpandFunctionEndBlindHeldOutF3Test,
           << tc.test_name << " [cp_hard_regs] " << cp.debug_label;
       EXPECT_GE(cp.num_alternatives, 2u) << tc.test_name << " [cp_num_alts] " << cp.debug_label;
       total_choice_alts += cp.num_alternatives;
+      std::vector<RtlControlFlowGraph> alt_cfgs;
+      std::vector<ChoiceScope> alt_scopes;
       for (size_t alt = 0; alt < cp.num_alternatives; ++alt) {
         StageAssignments assign;
         assign[cp.choice_id] = alt;
@@ -2441,22 +2679,28 @@ TEST_P(InvertExpandFunctionEndBlindHeldOutF3Test,
                              << ": " << step.conflict.reason;
         if (step.ok) {
           bool saw_same_choice_id = false;
+          ChoiceScope alt_scope;
           for (const ChoicePoint& alt_cp : step.choice_points) {
             if (alt_cp.choice_id == cp.choice_id) {
               saw_same_choice_id = true;
               EXPECT_EQ(alt_cp.num_alternatives, cp.num_alternatives)
                   << tc.test_name << " " << cp.debug_label << " alt=" << alt;
               EXPECT_TRUE(alt_cp.scope.hard_regs.empty());
+              alt_scope = alt_cp.scope;
             }
           }
           EXPECT_TRUE(saw_same_choice_id)
               << tc.test_name << " choice_id must stay invariant across alt=" << alt;
+          alt_cfgs.push_back(step.cfg);
+          alt_scopes.push_back(std::move(alt_scope));
           const std::string alt_label =
               absl::StrCat(tc.test_name, " ", cp.debug_label, " alt=", alt);
           VerifyPreimageLive(alt_pre, post_cfg, profile, alt_label);
           ExpectForwardModelLiveParity(alt_pre, profile, alt_label);
         }
       }
+      ExpectPairwiseChoiceScopeCoverage(alt_cfgs, alt_scopes,
+                                        absl::StrCat(tc.test_name, " ", cp.debug_label));
     }
   }
 

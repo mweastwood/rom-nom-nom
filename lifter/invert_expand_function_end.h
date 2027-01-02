@@ -1,8 +1,10 @@
 #ifndef ROM_NOM_NOM_LIFTER_INVERT_EXPAND_FUNCTION_END_H_
 #define ROM_NOM_NOM_LIFTER_INVERT_EXPAND_FUNCTION_END_H_
 
+#include <cstddef>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 #include "absl/status/statusor.h"
 #include "core/c_ast.h"
@@ -17,6 +19,11 @@ struct ExpandFunctionEndPreImage {
   RtlControlFlowGraph body_cfg;
   FunctionDeclaration func_decl =
       FunctionDeclaration(CType::Void(), "harness_func", {}, std::make_unique<CompoundStatement>());
+  // Optional `-O0` (`obey_regdecls`) `SAVE_EXPR` pseudo-register list
+  // (`function.c:5328-5332`) in `save_expr_regs` traversal order, plus the
+  // instruction index in block 0 where `parm_birth_insn` sits.
+  std::vector<int> save_expr_regnos;
+  size_t save_expr_birth_insn_index = 0;
 };
 
 // Inverts GCC 2.7.2 `function.c:expand_function_end` (Stage 13:
