@@ -71,6 +71,7 @@ struct LayoutCache {
   absl::btree_map<std::string, GccTypeLayout> by_tag;
   absl::btree_map<const CRecordType*, GccTypeLayout> by_anon_ptr;
   absl::btree_set<const CRecordType*> active_stack;
+  absl::btree_set<const CFunctionType*> active_func_stack;
 };
 
 std::string NormalizeRecordTag(std::string_view raw_tag) {
@@ -134,11 +135,36 @@ int ModeAlignmentBits(RtlMachineMode mode) {
   return bits > 0 ? std::min(kBiggestAlignmentBits, bits) : 8;
 }
 
+int64_t SaturatingAddInt64(int64_t a, int64_t b) {
+  if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return a + b;
+}
+
+int64_t SaturatingMulInt64(int64_t a, size_t b) {
+  if (a <= 0 || b == 0) {
+    return 0;
+  }
+  const uint64_t max_i64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (b > max_i64 / static_cast<uint64_t>(a)) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return static_cast<int64_t>(static_cast<uint64_t>(a) * b);
+}
+
 int64_t RoundUpBits(int64_t value, int align_bits) {
   if (align_bits <= 1 || value <= 0) {
     return value;
   }
-  return ((value + align_bits - 1) / align_bits) * align_bits;
+  const int64_t rem = value % align_bits;
+  if (rem == 0) {
+    return value;
+  }
+  return SaturatingAddInt64(value, align_bits - rem);
 }
 
 GccTypeLayout ApplyArrayDimensions(GccTypeLayout elem, absl::Span<const size_t> dims) {
@@ -148,7 +174,7 @@ GccTypeLayout ApplyArrayDimensions(GccTypeLayout elem, absl::Span<const size_t> 
     }
     GccTypeLayout arr;
     arr.kind = GccTypeLayout::Kind::kArray;
-    arr.size_bits = elem.size_bits * static_cast<int64_t>(*it);
+    arr.size_bits = SaturatingMulInt64(elem.size_bits, *it);
     arr.align_bits = std::max(elem.align_bits, 8);
     arr.mode = RtlMachineMode::kBlk;
     arr.no_force_blk = false;
@@ -333,8 +359,8 @@ GccTypeLayout LayoutRecordOrUnion(const CRecordType& record,
       // `stor-layout.c:420-445`: non-packed bitfield cannot span its type's alignment unit.
       if (f.decl_bit_field_type && !f.decl_packed && !cfg.flag_pack_struct && f.decl_size != 0) {
         const int type_align = f.type.align_bits;
-        if (type_align > 0 &&
-            (const_size / type_align) != ((const_size + f.decl_size - 1) / type_align)) {
+        if (type_align > 0 && (const_size / type_align) !=
+                                  (SaturatingAddInt64(const_size, f.decl_size - 1) / type_align)) {
           const_size = RoundUpBits(const_size, type_align);
         }
       }
@@ -343,7 +369,7 @@ GccTypeLayout LayoutRecordOrUnion(const CRecordType& record,
       if (known_align != const_size) {
         LayoutFieldDecl(&f, const_size, cfg);
       }
-      const_size += f.decl_size;
+      const_size = SaturatingAddInt64(const_size, f.decl_size);
     }
 
     result.align_bits = std::max(1, record_align);
@@ -359,7 +385,8 @@ GccTypeLayout LayoutRecordOrUnion(const CRecordType& record,
         record_lost = true;
         break;
       }
-      if ((f.bitpos / bpw) != ((f.decl_size + f.bitpos - 1) / bpw) && (f.decl_size % bpw) == 0) {
+      const int64_t end_bit = SaturatingAddInt64(SaturatingAddInt64(f.bitpos, f.decl_size), -1);
+      if ((f.bitpos / bpw) != (end_bit / bpw) && (f.decl_size % bpw) == 0) {
         record_lost = true;
         break;
       }
@@ -423,6 +450,24 @@ GccTypeLayout LayoutRecordOrUnion(const CRecordType& record,
   return result;
 }
 
+void RegisterFunctionTypeLayouts(const CFunctionType& fn_type,
+                                 const ExpandFunctionEndTargetConfig& cfg, LayoutCache* cache) {
+  if (!cache->active_func_stack.insert(&fn_type).second) {
+    return;
+  }
+  (void)LowerCTypeLayout(fn_type.return_type, cfg, cache);
+  if (fn_type.is_prototyped) {
+    const bool lone_void_param = !fn_type.is_variadic && fn_type.parameter_types.size() == 1 &&
+                                 IsVoidParamType(fn_type.parameter_types[0]);
+    if (!lone_void_param) {
+      for (auto it = fn_type.parameter_types.rbegin(); it != fn_type.parameter_types.rend(); ++it) {
+        (void)LowerCTypeLayout(*it, cfg, cache);
+      }
+    }
+  }
+  cache->active_func_stack.erase(&fn_type);
+}
+
 LoweredTypeLayout LowerCTypeLayout(const CType& c_type, const ExpandFunctionEndTargetConfig& cfg,
                                    LayoutCache* cache) {
   bool cur_const = c_type.is_const;
@@ -442,11 +487,13 @@ LoweredTypeLayout LowerCTypeLayout(const CType& c_type, const ExpandFunctionEndT
 
   GccTypeLayout t;
   if (c_type.pointer_depth > 0) {
-    // Still register any non-active nested record definition in `cache` so sibling fields
-    // referencing the tag by name find its layout (`gcc_context.cc:1284-1285`), without
-    // recursing into self-referential pointer fields.
+    // Still register any non-active nested record or function signature types in `cache`
+    // so sibling fields and later tag-only references find their layouts
+    // (`gcc_context.cc:1284-1287`), without recursing into self-referential pointer fields.
     if (c_type.record_type != nullptr && !cache->active_stack.contains(c_type.record_type.get())) {
       LayoutRecordOrUnion(*c_type.record_type, cfg, cache);
+    } else if (c_type.function_type != nullptr) {
+      RegisterFunctionTypeLayouts(*c_type.function_type, cfg, cache);
     }
     t = MakePointerLayout(cfg);
     if (c_type.pointer_depth - 1 < static_cast<int>(c_type.pointer_qualifiers.size())) {
@@ -459,6 +506,7 @@ LoweredTypeLayout LowerCTypeLayout(const CType& c_type, const ExpandFunctionEndT
   } else if (c_type.record_type != nullptr) {
     t = LayoutRecordOrUnion(*c_type.record_type, cfg, cache);
   } else if (c_type.function_type != nullptr) {
+    RegisterFunctionTypeLayouts(*c_type.function_type, cfg, cache);
     t.kind = GccTypeLayout::Kind::kFunction;
     t.size_bits = 2 * cfg.PointerSizeBits();
     t.mode = ModeForSizeInt(t.size_bits, /*limit=*/false);
@@ -1072,8 +1120,7 @@ bool ParseBodyCfgInstructions(const RtlControlFlowGraph& body_cfg,
             absl::StrFormat("Block %zu insn %zu parse failure: %s", b, k, pn.status().message());
         return false;
       }
-      if (!pn->has_explicit_call_fusage && has_rtl_insn &&
-          blk.rtl_insns[k].has_explicit_call_fusage) {
+      if (has_rtl_insn && blk.rtl_insns[k].has_explicit_call_fusage) {
         pn->has_explicit_call_fusage = true;
         pn->call_fusage = blk.rtl_insns[k].call_fusage;
       }
@@ -1677,6 +1724,12 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
   bool has_small_struct_arg = false;
   const std::vector<AssignParmsPseudoSlot> assign_slots = ComputeAssignParmsAllSlots(
       func_decl, cfg, &returns_struct, &has_small_struct_arg, &layout_cache);
+  // Mirrors `gcc_context.cc:1623-1634`: register record layouts referenced by
+  // `ExternalDeclarations()` before lowering body locals so tag-only local
+  // structs match `GccContext::record_type_map_`.
+  for (const auto& [_, ext_type] : func_decl.ExternalDeclarations()) {
+    (void)LowerCTypeLayout(ext_type, cfg, &layout_cache);
+  }
   const int max_parm_reg = kMipsFirstUserPseudoRegister + static_cast<int>(assign_slots.size());
   const std::vector<AssignParmsPseudoSlot> body_local_slots =
       CollectBodyLocalPseudoSlots(func_decl, cfg, max_parm_reg, &layout_cache);

@@ -972,6 +972,77 @@ TEST_F(ExpandFunctionEndModelDifferentialTest, DecodeRegNameParityMatchesDefault
   }
 }
 
+TEST_F(ExpandFunctionEndModelDifferentialTest,
+       TechnicalReviewExternalDeclsSaturationAndCallFusagePrecedence) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. Huge multi-dimensional array does not trigger signed int64_t overflow UB
+  // and cleanly classifies as BLKmode (`AggregateValueP == true`).
+  {
+    CType huge_arr = CType::S32();
+    huge_arr.array_dimensions = {1 << 30, 1 << 30};
+    const ExpandFunctionEndTargetConfig cfg = ExpandFunctionEndTargetConfig::FromProfile(o2);
+    EXPECT_TRUE(AggregateValueP(huge_arr, cfg));
+  }
+
+  // 2. `ExternalDeclarations()` (both variable and prototyped function) seed
+  // `layout_cache` so a tag-only body local `struct ExtBig20` resolves to 20B
+  // `BLKmode` (0 body-local pseudos) rather than falling back to `SImode` (1 pseudo).
+  {
+    const CType ext_big20 = MakeRecord("ExtBig20", {{.name = "a", .type = CType::S32()},
+                                                    {.name = "b", .type = CType::S32()},
+                                                    {.name = "c", .type = CType::S32()},
+                                                    {.name = "d", .type = CType::S32()},
+                                                    {.name = "e", .type = CType::S32()}});
+    CType ext_fn_type = CType::Void();
+    ext_fn_type.function_type = std::make_shared<CFunctionType>(CFunctionType{
+        .return_type = CType::Void(),
+        .parameter_types = {ext_big20},
+        .is_prototyped = true,
+        .is_variadic = false,
+    });
+    CType tag_only_big20;
+    tag_only_big20.name = "struct ExtBig20";
+
+    std::vector<std::unique_ptr<CStatement>> stmts;
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(tag_only_big20, "local_ext_big",
+                                                                   /*initializer=*/nullptr));
+    FunctionDeclaration fn(CType::Void(), "harness_func", {},
+                           std::make_unique<CompoundStatement>(std::move(stmts)));
+    fn.AddExternalDeclaration("ext_consumer", ext_fn_type);
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(kMipsFirstUserPseudoRegister);
+    ExpectExactLiveGccParity(empty_body, fn, o2, "external_decl_fn_tag_only_local_o2");
+    EXPECT_EQ(RunExpandFunctionEndPass(empty_body, fn, o2).post_cfg.sideband.max_regno,
+              kMipsFirstUserPseudoRegister);
+  }
+
+  // 3. Structured `RtlInsn::has_explicit_call_fusage = true` takes unconditional
+  // precedence over any inline untyped `(expr_list ...)` `call_fusage` in `instructions[k]`.
+  {
+    const FunctionDeclaration void_fn = MakeFn(CType::Void());
+    auto make_call_body = [](std::vector<RtlExpr> structured_fusage) {
+      RtlControlFlowGraph call_body;
+      call_body.pass = RtlPassKind::kRtl;
+      call_body.sideband.max_regno = 73;
+      RtlBasicBlock blk;
+      blk.id = 0;
+      RtlInsn call_insn;
+      call_insn.canonical_pattern =
+          "(set (reg:SI 2 v0) (call (mem:QI (symbol_ref:SI (\"ext_fn\"))) (const_int 0))) "
+          "(expr_list (use (reg:SI 4 a0)) (nil))";
+      call_insn.has_explicit_call_fusage = true;
+      call_insn.call_fusage = std::move(structured_fusage);
+      blk.AddInsn(std::move(call_insn));
+      call_body.rpo_blocks.push_back(std::move(blk));
+      return call_body;
+    };
+    ExpectExactLiveGccParity(make_call_body({MustParse("(use (reg:SI 5 a1))")}), void_fn, o2,
+                             "structured_call_fusage_overrides_inline_nonempty");
+    ExpectExactLiveGccParity(make_call_body({}), void_fn, o2,
+                             "structured_call_fusage_overrides_inline_empty");
+  }
+}
+
 // =============================================================================
 // Full Shared Corpus Differential Parity Sweep (4,928 Cases, 32 Shards)
 // =============================================================================

@@ -690,6 +690,21 @@ TEST_F(InvertExpandFunctionEndTest, O0ObeyRegdeclsUsesBlockDeletionCallFusageAnd
     EXPECT_EQ(step_k0.choice_points[0].choice_id, step.choice_points[0].choice_id);
     EXPECT_EQ(ChoiceKindByte(step_k0.choice_points[1].choice_id), kChoiceKindRetainEndLabel);
     EXPECT_EQ(step_k0.cfg.rpo_blocks[0].instructions.size(), 2u);
+
+    // When `cid2` selects `k = 0` AND `cid1` selects `alt = 1` (retaining empty labeled `B_end`
+    // at index 1), `cid2`'s scope must cover BOTH output block 0 (where the controlled USE sits)
+    // and output block 1 (`output_boundary_blk`).
+    StageAssignments k0_retain_assign = alt1_assign;
+    k0_retain_assign[step_k0.choice_points[1].choice_id] = 1;
+    const StageStepOutput step_k0_retain =
+        InvertExpandFunctionEndWithChoices(post, o0_m1, k0_retain_assign);
+    ASSERT_TRUE(step_k0_retain.ok);
+    ASSERT_EQ(step_k0_retain.cfg.rpo_blocks.size(), 2u);
+    ASSERT_EQ(step_k0_retain.choice_points.size(), 2u);
+    EXPECT_EQ(step_k0_retain.choice_points[0].choice_id, step.choice_points[0].choice_id);
+    EXPECT_EQ(step_k0_retain.choice_points[0].scope.block_indices, absl::btree_set<size_t>({0, 1}));
+    EXPECT_EQ(step_k0_retain.choice_points[1].scope.block_indices, absl::btree_set<size_t>({1}));
+    VerifyProductionAndAllChoicesLive(post, o0_m1, "o0_ambiguous_kind2_retain_scope");
   }
 }
 
@@ -767,6 +782,30 @@ TEST_F(InvertExpandFunctionEndTest, TrailingDoWhileFallthroughExposesKind1AndStr
     ASSERT_TRUE(step.ok) << step.conflict.reason;
     EXPECT_TRUE(step.choice_points.empty());
     EXPECT_EQ(step.cfg.rpo_blocks.size(), 3u);
+  }
+
+  // Contrast: a trailing NON-jump instruction referencing `end_label` (e.g., taking the
+  // address of `L_end` via `label_ref`) MUST force `B_end` to be retained rather than
+  // exposing a broken `alt == 0` strip alternative.
+  {
+    RtlControlFlowGraph body;
+    body.pass = RtlPassKind::kRtl;
+    body.sideband.max_regno = 74;
+    body.rpo_blocks.resize(2);
+    body.rpo_blocks[0].id = 0;
+    body.rpo_blocks[0].AddPatternOnly("(set (reg:SI 73) (label_ref:SI L0))");
+    body.rpo_blocks[0].successors = {1};
+    body.rpo_blocks[1].id = 1;
+    body.rpo_blocks[1].has_label = true;
+
+    const RtlControlFlowGraph post = RunLiveForward(body, void_fn, o2);
+    ASSERT_EQ(post.rpo_blocks.size(), 2u);
+    VerifyProductionAndAllChoicesLive(post, o2, "non_jump_final_insn_label_ref_end_o2");
+
+    const StageStepOutput step = InvertExpandFunctionEndWithChoices(post, o2, {});
+    ASSERT_TRUE(step.ok) << step.conflict.reason;
+    EXPECT_TRUE(step.choice_points.empty());
+    EXPECT_EQ(step.cfg.rpo_blocks.size(), 2u);
   }
 }
 

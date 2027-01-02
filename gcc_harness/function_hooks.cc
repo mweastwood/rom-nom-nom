@@ -106,6 +106,13 @@ struct GccLangIndepOption {
 };
 extern GccLangIndepOption f_options[39];
 
+struct GccTypeHash {
+  GccTypeHash* next;
+  int hashcode;
+  void* type;
+};
+extern GccTypeHash* type_hash_table[59];
+
 extern rtx_def* pc_rtx;
 extern rtx_def* stack_pointer_rtx;
 extern rtx_def* frame_pointer_rtx;
@@ -5914,6 +5921,16 @@ void SyncBuiltinTypesForProfile() {
         string_type_node,
         const_string_type_node,
     };
+    // Seed permanent `FUNCTION_TYPE` / `ARRAY_TYPE` / index-range entries from
+    // `type_hash_table[59]` (`tree.c:3229-3333`) so cached function pointers
+    // (e.g. `int (*)(int)` on `int_ftype_int`) also resync under `-mlong64`.
+    for (GccTypeHash* bucket : type_hash_table) {
+      for (GccTypeHash* h = bucket; h != nullptr; h = h->next) {
+        if (h->type != nullptr) {
+          worklist.push_back(h->type);
+        }
+      }
+    }
     while (!worklist.empty()) {
       void* t = worklist.back();
       worklist.pop_back();
@@ -5928,10 +5945,14 @@ void SyncBuiltinTypesForProfile() {
         *reinterpret_cast<uint32_t*>(static_cast<char*>(t) + 56) = ptr_align;
       }
       void* ptr_to = *reinterpret_cast<void**>(static_cast<char*>(t) + 64);
+      void* ref_to = *reinterpret_cast<void**>(static_cast<char*>(t) + 72);
       void* next_var = *reinterpret_cast<void**>(static_cast<char*>(t) + 112);
       void* main_var = *reinterpret_cast<void**>(static_cast<char*>(t) + 120);
       if (ptr_to != nullptr) {
         worklist.push_back(ptr_to);
+      }
+      if (ref_to != nullptr) {
+        worklist.push_back(ref_to);
       }
       if (next_var != nullptr) {
         worklist.push_back(next_var);

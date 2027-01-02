@@ -7676,6 +7676,8 @@ TEST(GccHarnessTest, ApplyCompilerFlagsSyncsLongAndCachedPointerTypesForMlong64)
   const CType t_const_int_ptr = CType::S32().MakeConst().MakePointer();
   const CType t_void_ptr = CType::Void().MakePointer();
   const CType t_const_void_ptr = CType::Void().MakeConst().MakePointer();
+  const CType t_fn_ptr_int = CType::FunctionPointer(CType::S32(), {CType::S32()});
+  const CType t_fn_ptr_void = CType::FunctionPointer(CType::Void(), {});
 
   auto make_wrap_struct = [](std::string tag, CType field_type) {
     auto rec = std::make_shared<CRecordType>();
@@ -7687,28 +7689,37 @@ TEST(GccHarnessTest, ApplyCompilerFlagsSyncsLongAndCachedPointerTypesForMlong64)
   ptr_and_int->tag = "PtrAndInt";
   ptr_and_int->fields.push_back(CRecordField{.name = "p", .type = t_int_ptr});
   ptr_and_int->fields.push_back(CRecordField{.name = "n", .type = CType::S32()});
+  auto fn_ptr_and_int = std::make_shared<CRecordType>();
+  fn_ptr_and_int->tag = "FnPtrAndInt";
+  fn_ptr_and_int->fields.push_back(CRecordField{.name = "cb", .type = t_fn_ptr_int});
+  fn_ptr_and_int->fields.push_back(CRecordField{.name = "n", .type = CType::S32()});
 
   RtlControlFlowGraph empty_body;
   empty_body.pass = RtlPassKind::kRtl;
   const FunctionDeclaration ret_ptr_and_int_fn(CType::Record(ptr_and_int), "ret_pi", {},
                                                std::make_unique<CompoundStatement>());
+  const FunctionDeclaration ret_fn_ptr_and_int_fn(CType::Record(fn_ptr_and_int), "ret_fpi", {},
+                                                  std::make_unique<CompoundStatement>());
 
-  // Step 1: Populate permanent cached pointers & qualified variants under 32-bit `-mips3`.
+  // Step 1: Populate permanent cached pointers (including `type_hash_table` function pointers)
+  // & qualified variants under 32-bit `-mips3`.
   hooks.ApplyCompilationProfile(mips3_32);
   ctx.BeginFunction("long64_probe_32a");
   for (const CType& t : {t_long, t_ulong, t_const_long, t_int_ptr, t_int_ptr_ptr, t_const_int_ptr,
-                         t_void_ptr, t_const_void_ptr}) {
+                         t_void_ptr, t_const_void_ptr, t_fn_ptr_int, t_fn_ptr_void}) {
     EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(t)), 4) << t.ToString();
   }
   EXPECT_EQ(TreeTypeSizeBytes(sizetype), 4);
   EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::Record(ptr_and_int))), 8);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::Record(fn_ptr_and_int))), 8);
 
   // Step 2: Switch to `-mips3 -mlong64` — previously cached `long`, `T*`, `T**`, `const T*`,
-  // `sizetype` must all widen to 8 bytes while `s32` (`int`) remains 4 bytes.
+  // function pointers (`type_hash_table`), and `sizetype` must all widen to 8 bytes while `s32`
+  // remains 4 bytes.
   hooks.ApplyCompilationProfile(mips3_long64);
   ctx.BeginFunction("long64_probe_64");
   for (const CType& t : {t_long, t_ulong, t_const_long, t_int_ptr, t_int_ptr_ptr, t_const_int_ptr,
-                         t_void_ptr, t_const_void_ptr}) {
+                         t_void_ptr, t_const_void_ptr, t_fn_ptr_int, t_fn_ptr_void}) {
     EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(t)), 8) << t.ToString();
   }
   EXPECT_EQ(TreeTypeSizeBytes(sizetype), 8);
@@ -7717,7 +7728,9 @@ TEST(GccHarnessTest, ApplyCompilerFlagsSyncsLongAndCachedPointerTypesForMlong64)
   EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WPtr", t_int_ptr))), 8);
   EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WPtr2", t_int_ptr_ptr))), 8);
   EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WCPtr", t_const_int_ptr))), 8);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(make_wrap_struct("WFnPtr", t_fn_ptr_int))), 8);
   EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::Record(ptr_and_int))), 16);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::Record(fn_ptr_and_int))), 16);
 
   const RtlControlFlowGraph post_64 =
       hooks.RunExpandFunctionEnd(ctx, empty_body, ret_ptr_and_int_fn);
@@ -7726,27 +7739,39 @@ TEST(GccHarnessTest, ApplyCompilerFlagsSyncsLongAndCachedPointerTypesForMlong64)
   EXPECT_EQ(post_64.rpo_blocks[0].instructions[0], "(set (reg/i:DI 2 v0) (reg/v:DI 72))");
   EXPECT_EQ(post_64.rpo_blocks[0].instructions[1], "(use (reg/i:DI 2 v0))");
 
-  // Under `-mips3 -mlong64 -freg-struct-return`, single-word 64-bit `struct { const int* p; }`
-  // and `struct { long f; }` have `DImode` (returned in register, 0 struct-return insns).
+  // Under `-mips3 -mlong64 -freg-struct-return`, single-word 64-bit `struct { const int* p; }`,
+  // `struct { long f; }`, and `struct { int (*cb)(int); }` have `DImode` (returned in register),
+  // whereas 16-byte `struct { int (*cb)(int); int n; }` is `BLKmode` (returned in memory).
   hooks.ApplyCompilationProfile(mips3_long64_regret);
   const FunctionDeclaration ret_wlong(make_wrap_struct("WLongR", t_long), "rl", {},
                                       std::make_unique<CompoundStatement>());
   const FunctionDeclaration ret_wcptr(make_wrap_struct("WCPtrR", t_const_int_ptr), "rp", {},
                                       std::make_unique<CompoundStatement>());
+  const FunctionDeclaration ret_wfnptr(make_wrap_struct("WFnPtrR", t_fn_ptr_int), "rf", {},
+                                       std::make_unique<CompoundStatement>());
   EXPECT_TRUE(
       hooks.RunExpandFunctionEnd(ctx, empty_body, ret_wlong).rpo_blocks[0].instructions.empty());
   EXPECT_TRUE(
       hooks.RunExpandFunctionEnd(ctx, empty_body, ret_wcptr).rpo_blocks[0].instructions.empty());
+  EXPECT_TRUE(
+      hooks.RunExpandFunctionEnd(ctx, empty_body, ret_wfnptr).rpo_blocks[0].instructions.empty());
+  const RtlControlFlowGraph post_fpi_64 =
+      hooks.RunExpandFunctionEnd(ctx, empty_body, ret_fn_ptr_and_int_fn);
+  ASSERT_EQ(post_fpi_64.rpo_blocks.size(), 1u);
+  ASSERT_EQ(post_fpi_64.rpo_blocks[0].instructions.size(), 2u);
+  EXPECT_EQ(post_fpi_64.rpo_blocks[0].instructions[0], "(set (reg/i:DI 2 v0) (reg/v:DI 72))");
+  EXPECT_EQ(post_fpi_64.rpo_blocks[0].instructions[1], "(use (reg/i:DI 2 v0))");
 
   // Step 3: Switch BACK to 32-bit `-mips3` — all cached types must revert cleanly to 4 bytes.
   hooks.ApplyCompilationProfile(mips3_32);
   ctx.BeginFunction("long64_probe_32b");
   for (const CType& t : {t_long, t_ulong, t_const_long, t_int_ptr, t_int_ptr_ptr, t_const_int_ptr,
-                         t_void_ptr, t_const_void_ptr}) {
+                         t_void_ptr, t_const_void_ptr, t_fn_ptr_int, t_fn_ptr_void}) {
     EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(t)), 4) << t.ToString();
   }
   EXPECT_EQ(TreeTypeSizeBytes(sizetype), 4);
   EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::Record(ptr_and_int))), 8);
+  EXPECT_EQ(TreeTypeSizeBytes(ctx.BuildCTypeTree(CType::Record(fn_ptr_and_int))), 8);
 
   const RtlControlFlowGraph post_32 =
       hooks.RunExpandFunctionEnd(ctx, empty_body, ret_ptr_and_int_fn);

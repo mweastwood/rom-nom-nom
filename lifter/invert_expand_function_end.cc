@@ -446,7 +446,8 @@ bool HasNonReturnJumpRefToEndBlock(const RtlControlFlowGraph& post_cfg_x,
       if (insns[i].is_loop_note) {
         continue;
       }
-      if (i + 1 < insns.size() && ExprReferencesLabelToken(insns[i].pn.pattern, end_label)) {
+      if ((i + 1 < insns.size() || !IsJumpPatternAst(insns[i].pn.pattern)) &&
+          ExprReferencesLabelToken(insns[i].pn.pattern, end_label)) {
         return true;
       }
       for (const RtlRegNote& note : insns[i].pn.reg_notes) {
@@ -1016,6 +1017,9 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
 
   const size_t output_boundary_blk = body_cfg.rpo_blocks.size() - 1;
   if (pending_kind2_choice.has_value()) {
+    if (last_idx > 0) {
+      pending_kind2_choice->scope.block_indices.insert(std::min(last_idx - 1, output_boundary_blk));
+    }
     pending_kind2_choice->scope.block_indices.insert(output_boundary_blk);
     out.choice_points.push_back(std::move(*pending_kind2_choice));
   }
