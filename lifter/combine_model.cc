@@ -48,12 +48,6 @@ int RegWordCount(RtlMachineMode mode, const CombineTargetConfig& cfg) {
   return (ModeByteSizeForCombine(mode) + unit - 1) / unit;
 }
 
-bool IsConstantP(const RtlExpr& expr) {
-  return expr.op == RtlOp::kConstInt || expr.op == RtlOp::kConstDouble ||
-         expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef || expr.op == RtlOp::kConst ||
-         expr.op == RtlOp::kHigh;
-}
-
 bool IsCompareOp(const RtlExpr& expr) {
   return expr.op == RtlOp::kUnknown && expr.raw_op == "compare";
 }
@@ -1266,7 +1260,7 @@ int TrySplitThreeIntoTwo(TryCombineWork* w, const HardRegSet& newpat_used_regs,
       bool i3_stripped = false;
       const int i2_code = RecogForCombine(&cand_i2, w->i2_idx, &cand_i2_notes, newpat_used_regs,
                                           *stream, *state, cfg);
-      if (i2_code >= 0 && !(split_code == RtlOp::kMult && !w->have_mult)) {
+      if (i2_code >= 0 && (split_code != RtlOp::kMult || w->have_mult)) {
         const int i3_code = RecogForCombine(&split_pat, w->i3_idx, &cand_i3_notes, newpat_used_regs,
                                             *stream, *state, cfg, &i3_stripped);
         if (i3_code >= 0) {
@@ -1307,8 +1301,8 @@ int TrySplitThreeIntoTwo(TryCombineWork* w, const HardRegSet& newpat_used_regs,
       RtxEqualP(s1.SetSrc(), s0.SetSrc().children[0]) &&
       !state->UseCrossesSetP(s1.SetSrc(), i2.cuid, cfg) && s1.SetDest().op != RtlOp::kZeroExtract &&
       s1.SetDest().op != RtlOp::kStrictLowPart && !has_narrow_zero_nz(s1.SetDest()) &&
-      !(s1.SetDest().op == RtlOp::kSubreg && !s1.SetDest().children.empty() &&
-        has_narrow_zero_nz(s1.SetDest().children[0])) &&
+      (s1.SetDest().op != RtlOp::kSubreg || s1.SetDest().children.empty() ||
+       !has_narrow_zero_nz(s1.SetDest().children[0])) &&
       !RegOverlapMentionedP(s1.SetDest(), s1.SetSrc(), cfg) &&
       !FindRegNote(stream->nodes[w->i3_idx].reg_notes, RtlMachineMode::kRegUnused, &s0.SetDest())) {
     RtlExpr cand_i2 = s0;

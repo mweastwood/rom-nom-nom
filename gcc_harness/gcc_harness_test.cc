@@ -21,6 +21,7 @@
 
 extern "C" {
 extern char call_fixed_regs[];
+extern int flag_pic;
 }  // extern "C"
 
 namespace rom_nom_nom::gcc_harness {
@@ -7179,6 +7180,268 @@ TEST(GccContextDifferentialExpandTest, ReorgUnfilledSlotsObstackLifecycleAndChun
     hooks.RunDbrSchedule();
     const RtlControlFlowGraph post_dbr = ctx.DematerializeToCfg(ctx.GetInsns(), RtlPassKind::kDbr);
     EXPECT_FALSE(post_dbr.rpo_blocks.empty());
+  }
+}
+
+TEST(GccHarnessTest, InvertInstantiateVirtualRegsForwardsCompilationProfile) {
+  class RecordingVirtualRegsProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit RecordingVirtualRegsProvider(RtlControlFlowGraph preimage)
+        : preimage_(std::move(preimage)) {}
+
+    RtlControlFlowGraph InvertInstantiateVirtualRegs(
+        const RtlControlFlowGraph& /*x*/, const CompilationProfile& profile) const override {
+      seen_profiles.push_back(profile);
+      return preimage_;
+    }
+
+    mutable std::vector<CompilationProfile> seen_profiles;
+
+   private:
+    RtlControlFlowGraph preimage_;
+  };
+
+  class LegacyOneArgVirtualRegsProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit LegacyOneArgVirtualRegsProvider(RtlControlFlowGraph preimage)
+        : preimage_(std::move(preimage)) {}
+
+    RtlControlFlowGraph InvertInstantiateVirtualRegs(
+        const RtlControlFlowGraph& /*x*/) const override {
+      ++one_arg_calls;
+      return preimage_;
+    }
+
+    mutable int one_arg_calls = 0;
+
+   private:
+    RtlControlFlowGraph preimage_;
+  };
+
+  static constexpr std::string_view kSrc = R"c(
+int vreg_profile_probe(int a, int b) {
+  int local = a + b;
+  return local;
+}
+)c";
+
+  auto find_vreg_snap = [](const FunctionCompilationTrace& trace) {
+    for (const SubfunctionBoundarySnapshot& s : trace.subfunction_snapshots) {
+      if (s.subfunction_id == SubfunctionId::kInstantiateVirtualRegs) {
+        return &s;
+      }
+    }
+    return static_cast<const SubfunctionBoundarySnapshot*>(nullptr);
+  };
+
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  const std::vector<std::pair<int, std::vector<std::string>>> profiles = {
+      {2, {"-O2", "-mips3"}},
+      {0, {"-O0", "-mips1", "-mabicalls"}},
+  };
+  for (const auto& [opt_level, flags] : profiles) {
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "vreg_profile_probe", flags, "vreg_prof");
+    const SubfunctionBoundarySnapshot* snap = find_vreg_snap(trace);
+    ASSERT_NE(snap, nullptr);
+
+    RecordingVirtualRegsProvider recording_provider(snap->pre_state);
+    RightInverseVerifier recording_verifier(&ctx, &hooks, &recording_provider);
+
+    const RightInverseResult boundary_res =
+        recording_verifier.VerifySubfunctionBoundaryRightInverse(*snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, opt_level);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, flags);
+
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = opt_level, .c_flags = flags});
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult direct_res =
+        recording_verifier.VerifyInstantiateVirtualRegsRightInverse(snap->post_state);
+    EXPECT_TRUE(direct_res.matches) << direct_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, opt_level);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, flags);
+
+    // Backward-compatible 1-arg virtual fallback works in both verifier entry points.
+    LegacyOneArgVirtualRegsProvider legacy_provider(snap->pre_state);
+    RightInverseVerifier legacy_verifier(&ctx, &hooks, &legacy_provider);
+    EXPECT_TRUE(legacy_verifier.VerifySubfunctionBoundaryRightInverse(*snap).matches);
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = opt_level, .c_flags = flags});
+    EXPECT_TRUE(legacy_verifier.VerifyInstantiateVirtualRegsRightInverse(snap->post_state).matches);
+    EXPECT_EQ(legacy_provider.one_arg_calls, 2);
+
+    // `CaptureSubfunctionBoundary` captures the identical `kInstantiateVirtualRegs`
+    // pre/post boundary without executing downstream passes.
+    RoundTripTestCase tc;
+    tc.test_name = "vreg_capture_probe";
+    tc.function_name = "vreg_profile_probe";
+    tc.original_c = std::string(kSrc);
+    tc.options.c_flags = flags;
+    const SubfunctionBoundarySnapshot captured =
+        hooks.CaptureSubfunctionBoundary(SubfunctionId::kInstantiateVirtualRegs, tc);
+    EXPECT_EQ(captured.subfunction_id, SubfunctionId::kInstantiateVirtualRegs);
+    EXPECT_EQ(captured.optimize_level, snap->optimize_level);
+    EXPECT_EQ(captured.c_flags, snap->c_flags);
+    EXPECT_TRUE(captured.pre_state.CompareAgainst(snap->pre_state).MatchesExactly());
+    EXPECT_TRUE(captured.post_state.CompareAgainst(snap->post_state).MatchesExactly());
+  }
+}
+
+TEST(GccHarnessTest, MultiOutputParallelAsmOperandsSharedInputVecValidation) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. Positive: valid 2-output `PARALLEL` `ASM_OPERANDS` with identical template,
+  //    input vector, and input-constraint vector shares `fld[3]`/`fld[4]` pointers
+  //    (`stmt.c:1500`) and executes `RunInstantiateVirtualRegs` under `-mdebuga`
+  //    emitting a single S3 split sequence (`3` insns, `max_regno == 77`).
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kRtl;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.max_regno = 74;
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly(
+        "(parallel[ "
+        "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+        "[ (mem:SI (plus:SI (reg:SI 69) (const_int 32760))) ] "
+        "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+        "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+        "[ (mem:SI (plus:SI (reg:SI 69) (const_int 32760))) ] "
+        "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+        "] )");
+    pre.rpo_blocks.push_back(std::move(blk));
+
+    Rtx first = ctx.MaterializeFromCfg(pre, /*reset_function=*/true);
+    ASSERT_NE(first, nullptr);
+    Rtx insn = first;
+    while (insn != nullptr && insn->code != kInsn) {
+      insn = insn->fld[2].rtx;
+    }
+    ASSERT_NE(insn, nullptr);
+    Rtx pat = insn->fld[3].rtx;
+    ASSERT_NE(pat, nullptr);
+    ASSERT_EQ(pat->code, kParallel);
+    ASSERT_EQ(pat->fld[0].rtvec->num_elem, 2);
+    Rtx asm0 = pat->fld[0].rtvec->elem[0].rtx->fld[1].rtx;
+    Rtx asm1 = pat->fld[0].rtvec->elem[1].rtx->fld[1].rtx;
+    EXPECT_EQ(asm1->fld[3].rtvec, asm0->fld[3].rtvec);
+    EXPECT_EQ(asm1->fld[4].rtvec, asm0->fld[4].rtvec);
+
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mdebuga"}});
+    const RtlControlFlowGraph post = hooks.RunInstantiateVirtualRegs(ctx, pre);
+    ASSERT_EQ(post.rpo_blocks.size(), 1u);
+    EXPECT_EQ(post.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_EQ(post.sideband.max_regno, 77);
+  }
+
+  // 2. Negative: malformed `PARALLEL` combining two `ASM_OPERANDS` with different
+  //    input expressions, different input constraints, or different templates MUST
+  //    NOT share or overwrite `fld[3]`/`fld[4]`.
+  const std::vector<std::string> mismatched_parallels = {
+      // Mismatched input expression (`reg 69` vs `plus reg 69 4`).
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+      "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+      "[ (mem:SI (plus:SI (reg:SI 69) (const_int 4))) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+      "] )",
+      // Mismatched input constraint (`"m"` vs `"r"`).
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "] )",
+      // Mismatched template string (`"nop"` vs `"move %0,%1"`).
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands/v:SI (\"move %0,%1\") (\"=r\") 1 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "] )",
+  };
+  for (size_t idx = 0; idx < mismatched_parallels.size(); ++idx) {
+    RtlControlFlowGraph bad;
+    bad.pass = RtlPassKind::kRtl;
+    bad.sideband.max_regno = 75;
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly(mismatched_parallels[idx]);
+    bad.rpo_blocks.push_back(std::move(blk));
+
+    Rtx first = ctx.MaterializeFromCfg(bad, /*reset_function=*/true);
+    ASSERT_NE(first, nullptr) << "case " << idx;
+    Rtx insn = first;
+    while (insn != nullptr && insn->code != kInsn) {
+      insn = insn->fld[2].rtx;
+    }
+    ASSERT_NE(insn, nullptr) << "case " << idx;
+    Rtx pat = insn->fld[3].rtx;
+    ASSERT_NE(pat, nullptr) << "case " << idx;
+    ASSERT_EQ(pat->code, kParallel) << "case " << idx;
+    ASSERT_EQ(pat->fld[0].rtvec->num_elem, 2) << "case " << idx;
+    Rtx asm0 = pat->fld[0].rtvec->elem[0].rtx->fld[1].rtx;
+    Rtx asm1 = pat->fld[0].rtvec->elem[1].rtx->fld[1].rtx;
+    EXPECT_NE(asm1->fld[3].rtvec, asm0->fld[3].rtvec) << "case " << idx;
+    EXPECT_NE(asm1->fld[4].rtvec, asm0->fld[4].rtvec) << "case " << idx;
+    if (idx == 0) {
+      EXPECT_NE(ctx.FormatRtx(asm0->fld[3].rtvec->elem[0].rtx),
+                ctx.FormatRtx(asm1->fld[3].rtvec->elem[0].rtx));
+    }
+  }
+}
+
+TEST(GccHarnessTest, ApplyCompilerFlagsResetsFlagPicAcrossProfiles) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  const CompilationProfile non_pic{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const std::vector<std::pair<std::string, CompilationProfile>> pic_profiles = {
+      {"mabicalls",
+       CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mabicalls"}}},
+      {"fpic", CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fpic"}}},
+      {"membedded_pic",
+       CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-membedded-pic"}}},
+  };
+
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kRtl;
+  pre.sideband.outgoing_args_size = 0;
+  pre.sideband.max_regno = 73;
+  RtlBasicBlock blk;
+  blk.id = 0;
+  blk.AddPatternOnly(
+      "(set (reg:SI 72) (plus:SI (reg:SI 69) "
+      "(const:SI (plus:SI (symbol_ref:SI (\"g_arr\")) (const_int 40000)))))");
+  pre.rpo_blocks.push_back(std::move(blk));
+
+  for (const auto& [label, pic_prof] : pic_profiles) {
+    hooks.ApplyCompilationProfile(pic_prof);
+    EXPECT_NE(flag_pic, 0) << label;
+
+    hooks.ApplyCompilationProfile(non_pic);
+    EXPECT_EQ(flag_pic, 0) << label << " leaked flag_pic into non-PIC profile";
+
+    const RtlControlFlowGraph post = hooks.RunInstantiateVirtualRegs(ctx, pre);
+    ASSERT_EQ(post.rpo_blocks.size(), 1u) << label;
+    ASSERT_EQ(post.rpo_blocks[0].instructions.size(), 2u) << label;
+    EXPECT_EQ(post.rpo_blocks[0].instructions[0],
+              "(set (reg:SI 73) "
+              "(const:SI (plus:SI (symbol_ref:SI (\"g_arr\")) (const_int 40000))))")
+        << label;
+    EXPECT_EQ(post.rpo_blocks[0].instructions[1],
+              "(set (reg:SI 72) (plus:SI (reg:SI 30 $fp) (reg:SI 73)))")
+        << label;
+    EXPECT_EQ(post.sideband.max_regno, 74) << label;
   }
 }
 

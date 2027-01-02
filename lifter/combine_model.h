@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/container/btree_map.h"
@@ -55,6 +56,12 @@ struct CombineTargetConfig {
   bool target_debug_h = false;
   bool is_r4000 = false;
   bool is_r4650 = false;
+  // Mirrors `recog.c` `volatile_ok`: `0` in `combine.c:491` (`init_recog_no_volatile`),
+  // `1` in `function.c:2468` (`init_recog`).
+  bool volatile_ok = false;
+  // Mirrors `toplev.c:3395` (`flag_force_mem`, default `optimize_level >= 2`,
+  // overridden by `-fforce-mem` / `-fno-force-mem`).
+  bool flag_force_mem = true;
 
   int UnitsPerWord() const { return target_64bit ? 8 : 4; }
   int BitsPerWord() const { return target_64bit ? 64 : 32; }
@@ -156,10 +163,56 @@ bool IsConstantAddressP(const RtlExpr& expr, const CombineTargetConfig& cfg);
 bool IsLegitimateAddress(RtlMachineMode mem_mode, const RtlExpr& addr,
                          const CombineTargetConfig& cfg);
 
+// Mirrors `rtl.h:CONSTANT_P`, `CONST0_RTX`, `mips.c:pic_address_needs_scratch`,
+// `mips.c:mips_const_double_ok`, and `recog.c` / `mips.c` operand predicates
+// (honoring `cfg.volatile_ok` with `reload_completed = 0`).
+bool IsConstantP(const RtlExpr& expr);
+bool IsConstZero(const RtlExpr& expr, RtlMachineMode mode);
+bool PicAddressNeedsScratch(const RtlExpr& x);
+bool MipsConstDoubleOk(const RtlExpr& op, RtlMachineMode mode);
+bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+bool IsRegisterOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+bool IsRegOr0Operand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+bool IsArithOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+
 // Verbatim MIPS `define_insn` recognizer for `combine.c:recog_for_combine`
-// (`combine.c:8368-8455`) with `volatile_ok = 0` (`combine.c:491`) and
-// `reload_completed = 0`.
+// (`combine.c:8368-8455`) with `cfg.volatile_ok` (`false` in `combine.c:491`,
+// `true` in `function.c:2468`) and `reload_completed = 0`.
 RecognizedInsn RecogMipsInsnForCombine(const RtlExpr& pat, const CombineTargetConfig& cfg);
+
+// Recursive semantic equality mirroring `rtlanal.c:rtx_equal_p` while also
+// distinguishing `arg_pointer_rtx` (`argp`) from `$0` at every AST depth.
+bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b);
+
+// Structured view of the template string, input operand vector (`XVEC(x, 3)`),
+// and input-constraint vector (`XVEC(x, 4)`) of a `kAsmOperands` `RtlExpr`
+// (`rtl.def:417`, format `"ssiEEsi"`).
+struct AsmOperandsParts {
+  std::string_view template_str;
+  size_t input_start = 0;
+  size_t input_count = 0;
+  size_t constraint_start = 0;
+  size_t constraint_count = 0;
+};
+
+// Extracts the template string (`generic_items[0]`), input operand slice (first
+// `kBracketedChildSlice`), and input-constraint slice (second
+// `kBracketedChildSlice`) from a `kAsmOperands` expression.
+std::optional<AsmOperandsParts> ExtractAsmOperandsParts(const RtlExpr& asm_op);
+
+// Checks full 3-way sharing equivalence between two `kAsmOperands` arms of a
+// multi-output `PARALLEL` (`stmt.c:1500`, `recog.c:1179-1180`):
+// 1. Identical template string (`generic_items[0].text`),
+// 2. Identical input vector under `IsArgPointerReg()`-aware `StrictRtxEqualP`,
+// 3. Identical input-constraint vector (count, mode, `str_val`/`generic_items`).
+bool SameSharedAsmOperands(const RtlExpr& a, const RtlExpr& b);
+
+// Verbatim pre-reload (`reload_completed = 0`) validation for `validate_change`
+// / `apply_change_group` (`recog.c:108-128, 236-286`): accepts strict `recog`
+// matches (`added_clobbers.empty()`), `ASM_OPERANDS` via `check_asm_operands`,
+// `USE`/`CLOBBER` insns, and iterative trailing-`CLOBBER` stripping on non-asm
+// `PARALLEL` patterns (mutating `*pat` only on acceptance).
+bool ValidateMipsInsnForChange(RtlExpr* pat, const CombineTargetConfig& cfg);
 
 // Verbatim pre-reload (`reload_completed == 0`) MIPS `define_split` patterns:
 // - `large_int` `movsi` (`config/mips/mips.md:3208-3221`, `!TARGET_DEBUG_D_MODE`)

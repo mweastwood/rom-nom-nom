@@ -405,6 +405,13 @@ class FunctionHooks {
   // Convenience overload tracing a `RoundTripTestCase` in-process.
   FunctionCompilationTrace TraceForwardCompilation(const RoundTripTestCase& test_case);
 
+  // Compiles `test_case` in-process from C to pre-`instantiate_virtual_regs`
+  // `.00.rtl` and steps forward through `AllSubfunctionIds()` up to and
+  // including `target_id`, returning that boundary snapshot without running
+  // subsequent stages.
+  SubfunctionBoundarySnapshot CaptureSubfunctionBoundary(SubfunctionId target_id,
+                                                         const RoundTripTestCase& test_case);
+
  private:
   void PrepareReorgState(Rtx first);
   absl::flat_hash_map<int, absl::flat_hash_set<int>> CapturePostReorgLiveAtStart(Rtx first);

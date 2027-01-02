@@ -18,21 +18,6 @@
 namespace rom_nom_nom::lifter::combine_model {
 namespace {
 
-bool IsConstantP(const RtlExpr& expr) {
-  return expr.op == RtlOp::kConstInt || expr.op == RtlOp::kConstDouble ||
-         expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef || expr.op == RtlOp::kConst ||
-         expr.op == RtlOp::kHigh;
-}
-
-bool IsConstZero(const RtlExpr& expr, RtlMachineMode mode) {
-  if (expr.op == RtlOp::kConstInt) {
-    return expr.int_val == 0;
-  }
-  return expr.op == RtlOp::kConstDouble && expr.int_val == 0 && expr.int_val_high == 0 &&
-         (mode == RtlMachineMode::kVoid || expr.mode == RtlMachineMode::kVoid ||
-          expr.mode == RtlMachineMode::kNone || expr.mode == mode);
-}
-
 bool IsGpRegOrPseudoNonStrict(const RtlExpr& expr) {
   return expr.op == RtlOp::kReg &&
          (expr.RegNo() >= kFirstPseudoRegister || (expr.RegNo() >= 0 && expr.RegNo() < 32));
@@ -43,110 +28,6 @@ bool IsFpModeSupported(RtlMachineMode m, const CombineTargetConfig& cfg) {
          (m == RtlMachineMode::kSf || (m == RtlMachineMode::kDf && cfg.target_double_float));
 }
 
-// Mirrors `config/mips/mips.c:1672-1682` (`pic_address_needs_scratch`).
-bool PicAddressNeedsScratch(const RtlExpr& x) {
-  return x.op == RtlOp::kConst && !x.children.empty() && x.children[0].op == RtlOp::kPlus &&
-         x.children[0].children.size() == 2 && x.children[0].children[0].op == RtlOp::kSymbolRef &&
-         x.children[0].children[1].op == RtlOp::kConstInt &&
-         !IsSmallInt(x.children[0].children[1].int_val);
-}
-
-// Mirrors `config/mips/mips.c:470-514` (`mips_const_double_ok`, `ABI_64BIT == 0`).
-bool MipsConstDoubleOk(const RtlExpr& op, RtlMachineMode mode) {
-  if (op.op != RtlOp::kConstDouble) {
-    return false;
-  }
-  if (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone) {
-    return true;
-  }
-  if (mode != RtlMachineMode::kSf && mode != RtlMachineMode::kDf) {
-    return false;
-  }
-  const uint32_t lo = static_cast<uint32_t>(static_cast<HostWideInt>(op.int_val));
-  const uint32_t hi = static_cast<uint32_t>(static_cast<HostWideInt>(op.int_val_high));
-  if (lo == 0 && hi == 0) {
-    return true;
-  }
-  const uint64_t bits = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
-  double d = 0.0;
-  std::memcpy(&d, &bits, sizeof(d));
-  if (std::isnan(d)) {
-    return false;
-  }
-  if (d < 0.0) {
-    d = -d;
-  }
-  if (mode == RtlMachineMode::kDf) {
-    return d < 1.0e300 && 1.0e-300 < d;
-  }
-  return d < 1.0e38 && 1.0e-38 < d;
-}
-
-// Mirrors `recog.c:755-819` (`general_operand`, `volatile_ok = 0`, `reload_completed = 0`).
-bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  if (IsConstantP(op)) {
-    const bool op_void = op.mode == RtlMachineMode::kVoid || op.mode == RtlMachineMode::kNone;
-    if (op.op == RtlOp::kConstInt && mode != RtlMachineMode::kVoid && !IsIntModeForCombine(mode)) {
-      return false;
-    }
-    if (mode != RtlMachineMode::kVoid && !op_void && op.mode != mode) {
-      return false;
-    }
-    if (cfg.flag_pic && PicAddressNeedsScratch(op)) {
-      return false;
-    }
-    if (op.op == RtlOp::kConstDouble && !MipsConstDoubleOk(op, op.mode)) {
-      return false;
-    }
-    return true;
-  }
-  if (mode != RtlMachineMode::kVoid && op.mode != mode) {
-    return false;
-  }
-  const RtlExpr* cur = &op;
-  if (cur->op == RtlOp::kSubreg) {
-    if (cur->children.empty()) {
-      return false;
-    }
-    const RtlExpr& inner = cur->children[0];
-    // `recog.c:785-787` (`INSN_SCHEDULING`): reject paradoxical `SUBREG(MEM)`.
-    if (inner.op == RtlOp::kMem &&
-        ModeByteSizeForCombine(mode != RtlMachineMode::kVoid ? mode : cur->mode) >
-            ModeByteSizeForCombine(inner.mode)) {
-      return false;
-    }
-    cur = &inner;
-  }
-  if (cur->op == RtlOp::kReg) {
-    return cur->RegNo() >= kFirstPseudoRegister ||
-           RegNoRegClass(cur->RegNo()) != MipsRegClass::kNoRegs;
-  }
-  // `combine.c:491` (`init_recog_no_volatile` -> `volatile_ok = 0`, `recog.c:807`).
-  if (cur->op == RtlOp::kMem) {
-    return !cur->flags.volatil && !cur->children.empty() &&
-           IsLegitimateAddress(cur->mode, cur->children[0], cfg);
-  }
-  return false;
-}
-
-bool IsRegisterOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  if (mode != RtlMachineMode::kVoid && op.mode != mode) {
-    return false;
-  }
-  const RtlExpr* cur = &op;
-  if (cur->op == RtlOp::kSubreg) {
-    if (cur->children.empty()) {
-      return false;
-    }
-    if (cur->children[0].op == RtlOp::kMem) {
-      return IsGeneralOperand(op, mode, cfg);
-    }
-    cur = &cur->children[0];
-  }
-  return cur->op == RtlOp::kReg && (cur->RegNo() >= kFirstPseudoRegister ||
-                                    RegNoRegClass(cur->RegNo()) != MipsRegClass::kNoRegs);
-}
-
 bool IsMemoryOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
   return op.op == RtlOp::kMem && IsGeneralOperand(op, mode, cfg);
 }
@@ -155,20 +36,9 @@ bool IsNonImmediateOperand(const RtlExpr& op, RtlMachineMode mode, const Combine
   return !IsConstantP(op) && IsGeneralOperand(op, mode, cfg);
 }
 
-bool IsArithOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  return (op.op == RtlOp::kConstInt && IsSmallInt(op.int_val)) || IsRegisterOperand(op, mode, cfg);
-}
-
 bool IsUnsArithOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
   return (op.op == RtlOp::kConstInt && IsSmallIntUnsigned(op.int_val)) ||
          IsRegisterOperand(op, mode, cfg);
-}
-
-bool IsRegOr0Operand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  if (op.op == RtlOp::kConstInt || op.op == RtlOp::kConstDouble) {
-    return IsConstZero(op, mode);
-  }
-  return (op.op == RtlOp::kReg || op.op == RtlOp::kSubreg) && IsRegisterOperand(op, mode, cfg);
 }
 
 bool IsEqualityOp(const RtlExpr& op) {
@@ -189,7 +59,7 @@ bool IsCallInsnOperand(const RtlExpr& op, const CombineTargetConfig& cfg) {
     return true;
   }
   return addr.op == RtlOp::kReg && !addr.IsArgPointerReg() &&
-         !(addr.RegNo() >= kMipsFirstVirtualRegister && addr.RegNo() <= kMipsLastVirtualRegister);
+         (addr.RegNo() < kMipsFirstVirtualRegister || addr.RegNo() > kMipsLastVirtualRegister);
 }
 
 // Mirrors `call_internal{1,2,3a,3b,4a,4b}` / `call_value_internal*` call target
@@ -909,7 +779,254 @@ int RecogPatternOnce(const RtlExpr& pat, const CombineTargetConfig& cfg,
   return RecogSingleSetCore(pat, e0, cfg, added_clobbers);
 }
 
+// Mirrors `recog.c:1137-1202` (`asm_noperands`).
+int AsmNOperands(const RtlExpr& body) {
+  if (body.op == RtlOp::kAsmOperands) {
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(body);
+    return parts.has_value() ? static_cast<int>(parts->input_count) : -1;
+  }
+  if (body.IsSet() && body.SetSrc().op == RtlOp::kAsmOperands) {
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(body.SetSrc());
+    return parts.has_value() ? static_cast<int>(parts->input_count + 1) : -1;
+  }
+  if (body.op == RtlOp::kParallel && !body.children.empty() && body.children[0].IsSet() &&
+      body.children[0].SetSrc().op == RtlOp::kAsmOperands) {
+    size_t i = body.children.size();
+    for (; i > 0; --i) {
+      if (body.children[i - 1].IsSet()) {
+        break;
+      }
+      if (body.children[i - 1].op != RtlOp::kClobber) {
+        return -1;
+      }
+    }
+    const size_t n_sets = i;
+    const RtlExpr& first_asm = body.children[0].SetSrc();
+    const std::optional<AsmOperandsParts> first_parts = ExtractAsmOperandsParts(first_asm);
+    if (!first_parts.has_value()) {
+      return -1;
+    }
+    for (size_t k = 1; k < n_sets; ++k) {
+      const RtlExpr& elt = body.children[k];
+      if (!elt.IsSet() || elt.SetSrc().op != RtlOp::kAsmOperands ||
+          !SameSharedAsmOperands(elt.SetSrc(), first_asm)) {
+        return -1;
+      }
+    }
+    return static_cast<int>(first_parts->input_count + n_sets);
+  }
+  if (body.op == RtlOp::kParallel && !body.children.empty() &&
+      body.children[0].op == RtlOp::kAsmOperands) {
+    for (size_t i = body.children.size() - 1; i > 0; --i) {
+      if (body.children[i].op != RtlOp::kClobber) {
+        return -1;
+      }
+    }
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(body.children[0]);
+    return parts.has_value() ? static_cast<int>(parts->input_count) : -1;
+  }
+  return -1;
+}
+
+// Mirrors `recog.c:108-128, 1215-1345` (`check_asm_operands` + `decode_asm_operands`).
+bool CheckAsmOperands(const RtlExpr& body, const CombineTargetConfig& cfg) {
+  const int noperands = AsmNOperands(body);
+  if (noperands < 0) {
+    return false;
+  }
+  if (noperands == 0) {
+    return true;
+  }
+  auto check_inputs = [&](const RtlExpr& asm_op) {
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(asm_op);
+    if (!parts.has_value()) {
+      return false;
+    }
+    for (size_t i = 0; i < parts->input_count; ++i) {
+      if (!IsGeneralOperand(asm_op.children[parts->input_start + i], RtlMachineMode::kVoid, cfg)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (body.op == RtlOp::kAsmOperands) {
+    return check_inputs(body);
+  }
+  if (body.IsSet() && body.SetSrc().op == RtlOp::kAsmOperands) {
+    return IsGeneralOperand(body.SetDest(), RtlMachineMode::kVoid, cfg) &&
+           check_inputs(body.SetSrc());
+  }
+  if (body.op == RtlOp::kParallel && !body.children.empty() && body.children[0].IsSet()) {
+    for (const RtlExpr& elt : body.children) {
+      if (elt.op == RtlOp::kClobber) {
+        break;
+      }
+      if (!IsGeneralOperand(elt.SetDest(), RtlMachineMode::kVoid, cfg)) {
+        return false;
+      }
+    }
+    return check_inputs(body.children[0].SetSrc());
+  }
+  if (body.op == RtlOp::kParallel && !body.children.empty() &&
+      body.children[0].op == RtlOp::kAsmOperands) {
+    return check_inputs(body.children[0]);
+  }
+  return false;
+}
+
+bool StrictRtxEqualPImpl(const RtlExpr& a, const RtlExpr& b, bool check_flags) {
+  if (a.op != b.op) {
+    return false;
+  }
+  if (check_flags && a.flags != b.flags) {
+    return false;
+  }
+  if (a.op == RtlOp::kScratch) {
+    return false;
+  }
+  auto norm_mode = [](RtlMachineMode m) {
+    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
+  };
+  if (a.op == RtlOp::kReg) {
+    return a.RegNo() == b.RegNo() && norm_mode(a.mode) == norm_mode(b.mode) &&
+           a.raw_mode == b.raw_mode && a.IsArgPointerReg() == b.IsArgPointerReg();
+  }
+  if (a.op == RtlOp::kConstInt) {
+    return static_cast<HostWideInt>(a.int_val) == static_cast<HostWideInt>(b.int_val);
+  }
+  if (a.op == RtlOp::kConstDouble) {
+    return norm_mode(a.mode) == norm_mode(b.mode) && a.raw_mode == b.raw_mode &&
+           a.int_val == b.int_val && a.int_val_high == b.int_val_high;
+  }
+  if (a.op == RtlOp::kSymbolRef || a.op == RtlOp::kConstString || a.op == RtlOp::kAsmInput) {
+    return norm_mode(a.mode) == norm_mode(b.mode) && a.raw_mode == b.raw_mode &&
+           a.str_val == b.str_val;
+  }
+  if (a.op == RtlOp::kLabelRef) {
+    if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
+        a.int_val != b.int_val || a.str_val != b.str_val ||
+        a.children.size() != b.children.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (!StrictRtxEqualPImpl(a.children[i], b.children[i], check_flags)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.op == RtlOp::kSubreg) {
+    return norm_mode(a.mode) == norm_mode(b.mode) && a.raw_mode == b.raw_mode &&
+           a.int_val == b.int_val && a.children.size() == b.children.size() &&
+           (a.children.empty() || StrictRtxEqualPImpl(a.children[0], b.children[0], check_flags));
+  }
+  if (a.op == RtlOp::kUnspec || a.op == RtlOp::kUnspecVolatile) {
+    if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
+        a.int_val != b.int_val || a.children.size() != b.children.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (!StrictRtxEqualPImpl(a.children[i], b.children[i], check_flags)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
+      (a.op == RtlOp::kUnknown && a.raw_op != b.raw_op) || a.children.size() != b.children.size()) {
+    return false;
+  }
+  if ((a.op == RtlOp::kAsmOperands || a.op == RtlOp::kUnknown || !a.generic_items.empty() ||
+       !b.generic_items.empty()) &&
+      a.generic_items != b.generic_items) {
+    return false;
+  }
+  for (size_t i = 0; i < a.children.size(); ++i) {
+    if (!StrictRtxEqualPImpl(a.children[i], b.children[i], check_flags)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
+  return StrictRtxEqualPImpl(a, b, /*check_flags=*/false);
+}
+
+std::optional<AsmOperandsParts> ExtractAsmOperandsParts(const RtlExpr& asm_op) {
+  if (asm_op.op != RtlOp::kAsmOperands || asm_op.generic_items.empty()) {
+    return std::nullopt;
+  }
+  const RtlExpr::GenericItem& tmpl = asm_op.generic_items[0];
+  if (tmpl.kind != RtlExpr::GenericItem::Kind::kQuotedString &&
+      tmpl.kind != RtlExpr::GenericItem::Kind::kParenQuotedString) {
+    return std::nullopt;
+  }
+  AsmOperandsParts parts;
+  parts.template_str = tmpl.text;
+  int found_slices = 0;
+  for (const RtlExpr::GenericItem& item : asm_op.generic_items) {
+    if (item.kind != RtlExpr::GenericItem::Kind::kBracketedChildSlice) {
+      continue;
+    }
+    if (item.child_index + item.child_count > asm_op.children.size()) {
+      return std::nullopt;
+    }
+    if (found_slices == 0) {
+      parts.input_start = item.child_index;
+      parts.input_count = item.child_count;
+      ++found_slices;
+    } else if (found_slices == 1) {
+      parts.constraint_start = item.child_index;
+      parts.constraint_count = item.child_count;
+      ++found_slices;
+      break;
+    }
+  }
+  if (found_slices < 2 || parts.input_count != parts.constraint_count) {
+    return std::nullopt;
+  }
+  return parts;
+}
+
+bool SameSharedAsmOperands(const RtlExpr& a, const RtlExpr& b) {
+  const std::optional<AsmOperandsParts> pa = ExtractAsmOperandsParts(a);
+  const std::optional<AsmOperandsParts> pb = ExtractAsmOperandsParts(b);
+  if (!pa.has_value() || !pb.has_value()) {
+    return false;
+  }
+  if (pa->template_str != pb->template_str || pa->input_count != pb->input_count ||
+      pa->constraint_count != pb->constraint_count) {
+    return false;
+  }
+  // Match `gcc_context.cc:2671` (`FormatRtx` equality on `ASM_OPERANDS_INPUT_VEC`
+  // and `ASM_OPERANDS_INPUT_CONSTRAINT_VEC`), including RTL header flags (`/v`,
+  // `/u`, `/s`, `/i`, `/f`).
+  for (size_t i = 0; i < pa->input_count; ++i) {
+    if (!StrictRtxEqualPImpl(a.children[pa->input_start + i], b.children[pb->input_start + i],
+                             /*check_flags=*/true)) {
+      return false;
+    }
+  }
+  auto norm_mode = [](RtlMachineMode m) {
+    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
+  };
+  for (size_t i = 0; i < pa->constraint_count; ++i) {
+    const RtlExpr& ca = a.children[pa->constraint_start + i];
+    const RtlExpr& cb = b.children[pb->constraint_start + i];
+    if (ca.op != cb.op || ca.flags != cb.flags || norm_mode(ca.mode) != norm_mode(cb.mode) ||
+        ca.raw_mode != cb.raw_mode || ca.str_val != cb.str_val ||
+        ca.generic_items != cb.generic_items) {
+      return false;
+    }
+    if (ca.op != RtlOp::kAsmInput && !StrictRtxEqualPImpl(ca, cb, /*check_flags=*/true)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 CombineTargetConfig CombineTargetConfig::FromProfile(const CompilationProfile& profile) {
   const ParsedCompilerFlags flags = ParseProfileFlags(profile);
@@ -917,6 +1034,7 @@ CombineTargetConfig CombineTargetConfig::FromProfile(const CompilationProfile& p
   cfg.mips_cfg = ExtractMipsTargetConfig(flags);
   cfg.optimize_level = flags.opt_level;
   cfg.flag_expensive_optimizations = flags.flag_expensive_optimizations;
+  cfg.flag_force_mem = (cfg.optimize_level >= 2);
 
   int cc1_isa = 0;
   bool has_single_float = false;
@@ -966,6 +1084,10 @@ CombineTargetConfig CombineTargetConfig::FromProfile(const CompilationProfile& p
       {"-mel", &CombineTargetConfig::target_big_endian, false},
       {"-fpic", &CombineTargetConfig::flag_pic, true},
       {"-fPIC", &CombineTargetConfig::flag_pic, true},
+      {"-fno-pic", &CombineTargetConfig::flag_pic, false},
+      {"-fno-PIC", &CombineTargetConfig::flag_pic, false},
+      {"-fforce-mem", &CombineTargetConfig::flag_force_mem, true},
+      {"-fno-force-mem", &CombineTargetConfig::flag_force_mem, false},
       {"-mdebuga", &CombineTargetConfig::target_debug_a, true},
       {"-mdebugc", &CombineTargetConfig::target_debug_c, true},
       {"-mdebugd", &CombineTargetConfig::target_debug_d, true},
@@ -1095,7 +1217,8 @@ bool IsLegitimateAddress(RtlMachineMode mem_mode, const RtlExpr& addr,
       if (x1->op == RtlOp::kConstInt) {
         const int64_t off = static_cast<HostWideInt>(x1->int_val);
         const int size = ModeByteSizeForCombine(mem_mode);
-        if (off >= -32768 && off + (size > 0 ? size : 1) - 1 <= 32767) return true;
+        // Verbatim `config/mips/mips.h:2319-2320` (`GET_MODE_SIZE(BLKmode) == 0`).
+        if (off >= -32768 && off + size - 1 <= 32767) return true;
       }
       if (!cfg.target_debug_a && IsConstantAddressP(*x1, cfg) &&
           (!cfg.target_embedded_pic || x1->op != RtlOp::kConst || x1->children.empty() ||
@@ -1105,6 +1228,142 @@ bool IsLegitimateAddress(RtlMachineMode mem_mode, const RtlExpr& addr,
     }
   }
   return false;
+}
+
+bool IsConstantP(const RtlExpr& expr) {
+  return expr.op == RtlOp::kConstInt || expr.op == RtlOp::kConstDouble ||
+         expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef || expr.op == RtlOp::kConst ||
+         expr.op == RtlOp::kHigh;
+}
+
+bool IsConstZero(const RtlExpr& expr, RtlMachineMode mode) {
+  if (expr.op == RtlOp::kConstInt) {
+    return expr.int_val == 0;
+  }
+  return expr.op == RtlOp::kConstDouble && expr.int_val == 0 && expr.int_val_high == 0 &&
+         (mode == RtlMachineMode::kVoid || expr.mode == RtlMachineMode::kVoid ||
+          expr.mode == RtlMachineMode::kNone || expr.mode == mode);
+}
+
+// Mirrors `config/mips/mips.c:1672-1682` (`pic_address_needs_scratch`).
+bool PicAddressNeedsScratch(const RtlExpr& x) {
+  return x.op == RtlOp::kConst && !x.children.empty() && x.children[0].op == RtlOp::kPlus &&
+         x.children[0].children.size() == 2 && x.children[0].children[0].op == RtlOp::kSymbolRef &&
+         x.children[0].children[1].op == RtlOp::kConstInt &&
+         !IsSmallInt(x.children[0].children[1].int_val);
+}
+
+// Mirrors `config/mips/mips.c:470-514` (`mips_const_double_ok`, `ABI_64BIT == 0`).
+bool MipsConstDoubleOk(const RtlExpr& op, RtlMachineMode mode) {
+  if (op.op != RtlOp::kConstDouble) {
+    return false;
+  }
+  if (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone) {
+    return true;
+  }
+  if (mode != RtlMachineMode::kSf && mode != RtlMachineMode::kDf) {
+    return false;
+  }
+  const uint32_t lo = static_cast<uint32_t>(static_cast<HostWideInt>(op.int_val));
+  const uint32_t hi = static_cast<uint32_t>(static_cast<HostWideInt>(op.int_val_high));
+  if (lo == 0 && hi == 0) {
+    return true;
+  }
+  const uint64_t bits = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+  double d = 0.0;
+  std::memcpy(&d, &bits, sizeof(d));
+  if (std::isnan(d)) {
+    return false;
+  }
+  if (d < 0.0) {
+    d = -d;
+  }
+  if (mode == RtlMachineMode::kDf) {
+    return d < 1.0e300 && 1.0e-300 < d;
+  }
+  return d < 1.0e38 && 1.0e-38 < d;
+}
+
+// Mirrors `recog.c:755-819` (`general_operand`, honoring `cfg.volatile_ok`,
+// `reload_completed = 0`).
+bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
+  const bool mode_void = (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone);
+  const bool op_void = (op.mode == RtlMachineMode::kVoid || op.mode == RtlMachineMode::kNone);
+  // `recog.c:762-765`: reject any `VOIDmode` constant (`CONST_INT`, `VOIDmode`
+  // `CONST_DOUBLE`, `LABEL_REF`, `VOIDmode` `CONST`, etc.) when caller requires
+  // a non-integer mode (e.g. `SFmode`/`DFmode`).
+  if (op_void && !mode_void && !IsIntModeForCombine(mode)) {
+    return false;
+  }
+  if (IsConstantP(op)) {
+    if (!mode_void && !op_void && op.mode != mode) {
+      return false;
+    }
+    if (cfg.flag_pic && PicAddressNeedsScratch(op)) {
+      return false;
+    }
+    if (op.op == RtlOp::kConstDouble && !MipsConstDoubleOk(op, op.mode)) {
+      return false;
+    }
+    return true;
+  }
+  if (!mode_void && op.mode != mode) {
+    return false;
+  }
+  const RtlExpr* cur = &op;
+  if (cur->op == RtlOp::kSubreg) {
+    if (cur->children.empty()) {
+      return false;
+    }
+    const RtlExpr& inner = cur->children[0];
+    // `recog.c:785-787` (`INSN_SCHEDULING`): reject paradoxical `SUBREG(MEM)`.
+    if (inner.op == RtlOp::kMem && ModeByteSizeForCombine(!mode_void ? mode : cur->mode) >
+                                       ModeByteSizeForCombine(inner.mode)) {
+      return false;
+    }
+    cur = &inner;
+  }
+  if (cur->op == RtlOp::kReg) {
+    return cur->RegNo() >= kFirstPseudoRegister ||
+           RegNoRegClass(cur->RegNo()) != MipsRegClass::kNoRegs;
+  }
+  // `recog.c:807`: `if (! volatile_ok && MEM_VOLATILE_P (op)) return 0;`
+  // (`volatile_ok = 0` in `combine.c:491`, `1` in `function.c:2468`).
+  if (cur->op == RtlOp::kMem) {
+    return (cfg.volatile_ok || !cur->flags.volatil) && !cur->children.empty() &&
+           IsLegitimateAddress(cur->mode, cur->children[0], cfg);
+  }
+  return false;
+}
+
+bool IsRegisterOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
+  const bool mode_void = (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone);
+  if (!mode_void && op.mode != mode) {
+    return false;
+  }
+  const RtlExpr* cur = &op;
+  if (cur->op == RtlOp::kSubreg) {
+    if (cur->children.empty()) {
+      return false;
+    }
+    if (cur->children[0].op == RtlOp::kMem) {
+      return IsGeneralOperand(op, mode, cfg);
+    }
+    cur = &cur->children[0];
+  }
+  return cur->op == RtlOp::kReg && (cur->RegNo() >= kFirstPseudoRegister ||
+                                    RegNoRegClass(cur->RegNo()) != MipsRegClass::kNoRegs);
+}
+
+bool IsRegOr0Operand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
+  if (op.op == RtlOp::kConstInt || op.op == RtlOp::kConstDouble) {
+    return IsConstZero(op, mode);
+  }
+  return (op.op == RtlOp::kReg || op.op == RtlOp::kSubreg) && IsRegisterOperand(op, mode, cfg);
+}
+
+bool IsArithOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
+  return (op.op == RtlOp::kConstInt && IsSmallInt(op.int_val)) || IsRegisterOperand(op, mode, cfg);
 }
 
 RecognizedInsn RecogMipsInsnForCombine(const RtlExpr& pat, const CombineTargetConfig& cfg) {
@@ -1138,6 +1397,48 @@ RecognizedInsn RecogMipsInsnForCombine(const RtlExpr& pat, const CombineTargetCo
   return out;
 }
 
+bool ValidateMipsInsnForChange(RtlExpr* pat, const CombineTargetConfig& cfg) {
+  if (pat == nullptr) {
+    return false;
+  }
+  std::vector<RtlExpr> added_clobbers;
+  auto is_accepted_directly = [&](const RtlExpr& expr) {
+    added_clobbers.clear();
+    if (RecogPatternOnce(expr, cfg, &added_clobbers) >= 0 && added_clobbers.empty()) {
+      return true;
+    }
+    if (AsmNOperands(expr) >= 0 && CheckAsmOperands(expr, cfg)) {
+      return true;
+    }
+    return expr.op == RtlOp::kUse || expr.op == RtlOp::kClobber;
+  };
+  if (is_accepted_directly(*pat)) {
+    return true;
+  }
+  // Mirrors `recog.c:251-279`: strip trailing `CLOBBER` elements from non-asm
+  // `PARALLEL` patterns one by one, committing the stripped pattern only if
+  // re-validation succeeds.
+  if (pat->op != RtlOp::kParallel || pat->children.size() < 2 ||
+      pat->children.back().op != RtlOp::kClobber || AsmNOperands(*pat) >= 0) {
+    return false;
+  }
+  RtlExpr cand = *pat;
+  while (cand.op == RtlOp::kParallel && cand.children.size() >= 2 &&
+         cand.children.back().op == RtlOp::kClobber && AsmNOperands(cand) < 0) {
+    if (cand.children.size() == 2) {
+      RtlExpr single = std::move(cand.children[0]);
+      cand = std::move(single);
+    } else {
+      cand.children.pop_back();
+    }
+    if (is_accepted_directly(cand)) {
+      *pat = std::move(cand);
+      return true;
+    }
+  }
+  return false;
+}
+
 std::optional<std::vector<RtlExpr>> SplitInsnsForCombine(const RtlExpr& pat,
                                                          const CombineTargetConfig& cfg) {
   if (cfg.target_debug_d || !pat.IsSet()) return std::nullopt;
@@ -1158,7 +1459,7 @@ std::optional<std::vector<RtlExpr>> SplitInsnsForCombine(const RtlExpr& pat,
   // !TARGET_DEBUG_D_MODE`).
   const RtlMachineMode m = dst.mode;
   if (!cfg.target_debug_c || src.children.size() != 2 ||
-      (m != RtlMachineMode::kSi && !(m == RtlMachineMode::kDi && cfg.target_64bit)) ||
+      (m != RtlMachineMode::kSi && (m != RtlMachineMode::kDi || !cfg.target_64bit)) ||
       !IsRegisterOperand(dst, m, cfg) || src.mode != m ||
       !IsRegisterOperand(src.children[0], m, cfg)) {
     return std::nullopt;

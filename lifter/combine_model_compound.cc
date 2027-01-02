@@ -89,12 +89,6 @@ bool IsConstOneRtx(const RtlExpr& expr, RtlMachineMode mode) {
   return IsConstIntVal(expr, 1);
 }
 
-bool IsConstantP(const RtlExpr& expr) {
-  return expr.op == RtlOp::kConstInt || expr.op == RtlOp::kConstDouble ||
-         expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef || expr.op == RtlOp::kConst ||
-         expr.op == RtlOp::kHigh;
-}
-
 bool IsCompareOp(const RtlExpr& expr) {
   return expr.op == RtlOp::kUnknown && expr.raw_op == "compare";
 }
@@ -1372,8 +1366,8 @@ std::optional<RtlExpr> SimplifyRelationalOperation(RtlOp op, RtlMachineMode mode
     return std::nullopt;
   }
   if (IsIntModeForCombine(mode) && !IsConstIntVal(op1, 0) &&
-      !((op0.op == RtlOp::kReg || op0.op == RtlOp::kConstInt) &&
-        (op1.op == RtlOp::kReg || op1.op == RtlOp::kConstInt)) &&
+      ((op0.op != RtlOp::kReg && op0.op != RtlOp::kConstInt) ||
+       (op1.op != RtlOp::kReg && op1.op != RtlOp::kConstInt)) &&
       op != RtlOp::kGtu && op != RtlOp::kGeu && op != RtlOp::kLtu && op != RtlOp::kLeu) {
     if (std::optional<RtlExpr> tem = SimplifyBinaryOperation(RtlOp::kMinus, mode, op0, op1);
         tem.has_value()) {
@@ -1611,8 +1605,8 @@ RtlExpr GenLowpartForCombine(RtlMachineMode mode, const RtlExpr& x_in,
   const int unit = cfg.UnitsPerWord();
   const bool x_void = x_in.mode == RtlMachineMode::kVoid || x_in.mode == RtlMachineMode::kNone;
   if (ModeByteSizeForCombine(mode) > unit &&
-      !((x_void && (x_in.op == RtlOp::kConstInt || x_in.op == RtlOp::kConstDouble)) ||
-        ModeByteSizeForCombine(x_in.mode) == ModeByteSizeForCombine(mode))) {
+      (!x_void || (x_in.op != RtlOp::kConstInt && x_in.op != RtlOp::kConstDouble)) &&
+      ModeByteSizeForCombine(x_in.mode) != ModeByteSizeForCombine(mode)) {
     return MakeClobberZero(x_in.mode);
   }
   const RtlExpr* x = &x_in;
@@ -1758,7 +1752,7 @@ std::optional<RtlExpr> MakeExtraction(RtlMachineMode mode, const RtlExpr& inner_
                            (pos % ModeBitSize(tmode)) == 0 &&
                            ModeBitSize(inner_mode) >= ModeBitSize(tmode) &&
                            (inner_mode == tmode || !inner.flags.volatil);
-  if (tmode != RtlMachineMode::kBlk && !(spans_byte && inner_mode != tmode) &&
+  if (tmode != RtlMachineMode::kBlk && (!spans_byte || inner_mode == tmode) &&
       ((pos_rtx == nullptr && pos == 0 && inner.op != RtlOp::kMem && !in_dest) || mem_aligned)) {
     RtlExpr res;
     if (inner.op == RtlOp::kMem && !inner.children.empty()) {
@@ -2604,10 +2598,10 @@ RtlExpr SimplifyShiftConst(const RtlExpr* x_in, RtlOp code, RtlMachineMode resul
         AssignDetached(&varop, std::move(varop.children[0]));
         continue;
       }
-      if (code != RtlOp::kAshiftrt && !(code == RtlOp::kRotate && first_code == RtlOp::kAshiftrt) &&
-          !(varop.mode != result_mode &&
-            (first_code == RtlOp::kAshiftrt || first_code == RtlOp::kLshiftrt ||
-             first_code == RtlOp::kRotate || code == RtlOp::kRotate))) {
+      if (code != RtlOp::kAshiftrt && (code != RtlOp::kRotate || first_code != RtlOp::kAshiftrt) &&
+          (varop.mode == result_mode ||
+           (first_code != RtlOp::kAshiftrt && first_code != RtlOp::kLshiftrt &&
+            first_code != RtlOp::kRotate && code != RtlOp::kRotate))) {
         const RtlExpr nz_rtx = RtlExpr::MakeConstInt(
             static_cast<HostWideInt>(state.NonzeroBits(varop, varop.mode, cfg)));
         const std::optional<RtlExpr> mask_rtx =

@@ -30,6 +30,7 @@ using ::rom_nom_nom::gcc_harness::Rtx;
 extern "C" {
 void GccInitRecogNoVolatile() asm("init_recog_no_volatile");
 int GccRecog(rtx_def* pat, rtx_def* insn, int* num_clobbers) asm("recog");
+int GccAsmNOperands(rtx_def* body) asm("asm_noperands");
 void GccRegScan(rtx_def* f, int nregs, int repeat) asm("reg_scan");
 extern int g_rtx_equal_function_value_matters asm("rtx_equal_function_value_matters");
 }
@@ -3030,6 +3031,304 @@ TEST(CombineModelUnitTest, FloatConstDoubleIdentitiesAndDistributiveMult) {
     EXPECT_FALSE(
         SimplifyBinaryOperation(RtlOp::kMult, RtlMachineMode::kDf, r86_sf, df_neg_one).has_value());
   }
+}
+
+TEST_F(CombineModelDifferentialTest, VolatileOkForceMemBlkAddressAndValidateInsnForChange) {
+  // 1. `CombineTargetConfig::FromProfile` defaults and `-fforce-mem` / `-fno-force-mem`.
+  const CombineTargetConfig o0_cfg =
+      CombineTargetConfig::FromProfile({.optimize_level = 0, .c_flags = {"-O0", "-mips1"}});
+  const CombineTargetConfig o1_cfg =
+      CombineTargetConfig::FromProfile({.optimize_level = 1, .c_flags = {"-O1", "-mips1"}});
+  const CombineTargetConfig o2_cfg =
+      CombineTargetConfig::FromProfile({.optimize_level = 2, .c_flags = {"-O2", "-mips1"}});
+  const CombineTargetConfig o0_force_mem = CombineTargetConfig::FromProfile(
+      {.optimize_level = 0, .c_flags = {"-O0", "-mips1", "-fforce-mem"}});
+  const CombineTargetConfig o2_no_force_mem = CombineTargetConfig::FromProfile(
+      {.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fno-force-mem"}});
+  EXPECT_FALSE(o0_cfg.volatile_ok);
+  EXPECT_FALSE(o2_cfg.volatile_ok);
+  EXPECT_FALSE(o0_cfg.flag_force_mem);
+  EXPECT_FALSE(o1_cfg.flag_force_mem);
+  EXPECT_TRUE(o2_cfg.flag_force_mem);
+  EXPECT_TRUE(o0_force_mem.flag_force_mem);
+  EXPECT_FALSE(o2_no_force_mem.flag_force_mem);
+
+  // 2. `volatile_ok`: `false` rejects `mem/v`, `true` accepts `mem/v`.
+  CombineTargetConfig v_cfg = o2_cfg;
+  v_cfg.volatile_ok = true;
+  RtlExpr vol_load = MustParseExpr("(set (reg:SI 72) (mem/v:SI (reg:SI 30 $fp)))");
+  EXPECT_EQ(RecogMipsInsnForCombine(vol_load, o2_cfg).insn_code, -1);
+  EXPECT_GE(RecogMipsInsnForCombine(vol_load, v_cfg).insn_code, 0);
+  EXPECT_FALSE(ValidateMipsInsnForChange(&vol_load, o2_cfg));
+  EXPECT_TRUE(ValidateMipsInsnForChange(&vol_load, v_cfg));
+
+  // 3. `IsLegitimateAddress` `BLKmode` bound (`mips.h:2320`, `GET_MODE_SIZE(BLKmode) == 0`).
+  const CombineTargetConfig debuga_cfg = CombineTargetConfig::FromProfile(
+      {.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mdebuga"}});
+  EXPECT_TRUE(IsLegitimateAddress(RtlMachineMode::kBlk,
+                                  MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32768))"),
+                                  debuga_cfg));
+  EXPECT_FALSE(IsLegitimateAddress(RtlMachineMode::kBlk,
+                                   MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32769))"),
+                                   debuga_cfg));
+  EXPECT_TRUE(IsLegitimateAddress(RtlMachineMode::kSi,
+                                  MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32764))"),
+                                  debuga_cfg));
+  EXPECT_FALSE(IsLegitimateAddress(RtlMachineMode::kSi,
+                                   MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32765))"),
+                                   debuga_cfg));
+
+  // 4. `ValidateMipsInsnForChange`: strict pre-reload `recog` (`added_clobbers.empty()`),
+  //    `USE`/`CLOBBER`, `ASM_OPERANDS`, and trailing-`CLOBBER` stripping.
+  RtlExpr bare_mul = MustParseExpr("(set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74)))");
+  EXPECT_GE(RecogMipsInsnForCombine(bare_mul, v_cfg).insn_code, 0);
+  EXPECT_FALSE(ValidateMipsInsnForChange(&bare_mul, v_cfg));
+
+  RtlExpr full_mul = MustParseExpr(
+      "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74))) "
+      "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&full_mul, v_cfg));
+
+  RtlExpr use_pat = MustParseExpr("(use (reg:SI 72))");
+  RtlExpr clob_pat = MustParseExpr("(clobber (reg:SI 72))");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&use_pat, v_cfg));
+  EXPECT_TRUE(ValidateMipsInsnForChange(&clob_pat, v_cfg));
+
+  // `ASM_OPERANDS` via `check_asm_operands` (`recog.c:108-128, 1137-1345`).
+  RtlExpr empty_asm = MustParseExpr("(asm_operands/v (\"\") (\"\") 0[ ] [ ] (\"\") 1)");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&empty_asm, v_cfg));
+
+  RtlExpr vol_asm = MustParseExpr(
+      "(set (reg:SI 72) (asm_operands:SI (\"nop\") (\"=r\") 0 "
+      "[ (mem/v:SI (reg:SI 30 $fp)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1))");
+  EXPECT_FALSE(ValidateMipsInsnForChange(&vol_asm, o2_cfg));
+  EXPECT_TRUE(ValidateMipsInsnForChange(&vol_asm, v_cfg));
+
+  RtlExpr bad_asm = MustParseExpr(
+      "(set (reg:SI 72) (asm_operands:SI (\"nop\") (\"=r\") 0 "
+      "[ (plus:SI (reg:SI 30 $fp) (const_int 4)) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1))");
+  EXPECT_FALSE(ValidateMipsInsnForChange(&bad_asm, v_cfg));
+
+  RtlExpr multi_asm = MustParseExpr(
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands:SI (\"nop\") (\"=r\") 0 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands:SI (\"nop\") (\"=r\") 1 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "(clobber (reg:SI 2 v0)) ] )");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&multi_asm, v_cfg));
+
+  // Trailing-`CLOBBER` stripping (`recog.c:251-279`).
+  RtlExpr strip_par =
+      MustParseExpr("(parallel[ (set (reg:SI 72) (reg:SI 73)) (clobber (reg:SI 74)) ] )");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&strip_par, v_cfg));
+  EXPECT_EQ(strip_par.op, RtlOp::kSet);
+  EXPECT_TRUE(RtxEqualP(strip_par, MustParseExpr("(set (reg:SI 72) (reg:SI 73))")));
+
+  RtlExpr fail_par = MustParseExpr(
+      "(parallel[ (set (reg:SI 72) (plus:SI (reg:SI 73) (const_int -32768))) "
+      "(clobber (reg:SI 74)) ] )");
+  const RtlExpr fail_par_orig = fail_par;
+  EXPECT_FALSE(ValidateMipsInsnForChange(&fail_par, v_cfg));
+  EXPECT_EQ(fail_par, fail_par_orig);
+}
+
+TEST_F(CombineModelDifferentialTest, MalformedMultiOutputParallelAsmOperandsRejected) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  CombineTargetConfig v_cfg = CombineTargetConfig::FromProfile(o2);
+  v_cfg.volatile_ok = true;
+
+  struct BadCase {
+    const char* label;
+    const char* sexpr;
+  };
+  static constexpr BadCase kCases[] = {
+      {
+          "mismatched_input_expr_deeper_arm0",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (plus:SI (reg:SI 69) (const_int 4))) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") "
+          "1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      {
+          "mismatched_input_constraint",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      {
+          "mismatched_template_string",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"move %0,%1\") (\"=r\") 1 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      {
+          "argp_vs_zero_input_mismatch",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (reg:SI 0 argp)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 0 $0)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      {
+          "mem_volatile_flag_mismatch",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem/v:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+  };
+
+  hooks->ApplyCompilationProfile(o2);
+  for (const BadCase& tc : kCases) {
+    RtlExpr pat = MustParseExpr(tc.sexpr);
+    ASSERT_EQ(pat.op, RtlOp::kParallel) << tc.label;
+    ASSERT_EQ(pat.children.size(), 2u) << tc.label;
+    EXPECT_FALSE(SameSharedAsmOperands(pat.children[0].SetSrc(), pat.children[1].SetSrc()))
+        << tc.label;
+    const RtlExpr orig = pat;
+    EXPECT_FALSE(ValidateMipsInsnForChange(&pat, v_cfg)) << tc.label;
+    EXPECT_EQ(pat, orig) << tc.label;
+
+    ctx->BeginFunction("asm_noperands_neg_test");
+    Rtx gcc_pat = ctx->ParseRtx(tc.sexpr);
+    ASSERT_NE(gcc_pat, nullptr) << tc.label;
+    EXPECT_EQ(GccAsmNOperands(gcc_pat), -1) << tc.label;
+  }
+}
+
+TEST(CombineModelUnitTest, StrictRtxEqualPNormalizesVoidAndChecksGenericItemsAndLabelChildren) {
+  // `kVoid` vs `kNone` must compare equal on `kUnspec`, `kUnspecVolatile`,
+  // `kConstDouble`, `kSymbolRef`, `kConstString`, and `kAsmInput`.
+  RtlExpr unspec_none = MustParseExpr("(unspec[ (reg:SI 72) ] 1)");
+  unspec_none.mode = RtlMachineMode::kNone;
+  RtlExpr unspec_void = unspec_none;
+  unspec_void.mode = RtlMachineMode::kVoid;
+  EXPECT_TRUE(StrictRtxEqualP(unspec_none, unspec_void));
+
+  RtlExpr uv_none = MustParseExpr("(unspec_volatile[ (reg:SI 72) ] 2)");
+  uv_none.mode = RtlMachineMode::kNone;
+  RtlExpr uv_void = uv_none;
+  uv_void.mode = RtlMachineMode::kVoid;
+  EXPECT_TRUE(StrictRtxEqualP(uv_none, uv_void));
+
+  RtlExpr cd_none = MustParseExpr("(const_double 0 1 2)");
+  cd_none.mode = RtlMachineMode::kNone;
+  RtlExpr cd_void = cd_none;
+  cd_void.mode = RtlMachineMode::kVoid;
+  EXPECT_TRUE(StrictRtxEqualP(cd_none, cd_void));
+
+  RtlExpr sym_none = MustParseExpr("(symbol_ref (\"g_sym\"))");
+  sym_none.mode = RtlMachineMode::kNone;
+  RtlExpr sym_void = sym_none;
+  sym_void.mode = RtlMachineMode::kVoid;
+  EXPECT_TRUE(StrictRtxEqualP(sym_none, sym_void));
+
+  RtlExpr asm_in_none = MustParseExpr("(asm_input (\"m\"))");
+  asm_in_none.mode = RtlMachineMode::kNone;
+  RtlExpr asm_in_void = asm_in_none;
+  asm_in_void.mode = RtlMachineMode::kVoid;
+  EXPECT_TRUE(StrictRtxEqualP(asm_in_none, asm_in_void));
+
+  // Distinct `kAsmOperands` templates (same children, different `generic_items`).
+  const RtlExpr asm_a = MustParseExpr(
+      "(asm_operands/v:SI (\"nop\") (\"=r\") 0 [ (reg:SI 74) ] "
+      "[ (asm_input:SI (\"r\")) ] (\"t.c\") 1)");
+  const RtlExpr asm_b = MustParseExpr(
+      "(asm_operands/v:SI (\"move %0,%1\") (\"=r\") 0 [ (reg:SI 74) ] "
+      "[ (asm_input:SI (\"r\")) ] (\"t.c\") 1)");
+  EXPECT_TRUE(StrictRtxEqualP(asm_a, asm_a));
+  EXPECT_FALSE(StrictRtxEqualP(asm_a, asm_b));
+
+  // Distinct `kLabelRef` children must not compare equal.
+  RtlExpr lr_a;
+  lr_a.op = RtlOp::kLabelRef;
+  lr_a.children.push_back(RtlExpr::MakeConstInt(10));
+  RtlExpr lr_b;
+  lr_b.op = RtlOp::kLabelRef;
+  lr_b.children.push_back(RtlExpr::MakeConstInt(20));
+  EXPECT_FALSE(StrictRtxEqualP(lr_a, lr_b));
+}
+
+TEST(CombineModelUnitTest, GeneralAndRegisterOperandRejectVoidConstantsForFloatAndTreatNoneAsVoid) {
+  const CombineTargetConfig cfg = CombineTargetConfig::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}});
+
+  RtlExpr void_const_double = MustParseExpr("(const_double 0 0 0)");
+  void_const_double.mode = RtlMachineMode::kNone;
+  const RtlExpr label_ref = MustParseExpr("(label_ref L0)");
+  const RtlExpr void_const_label = MustParseExpr("(const (plus (label_ref L0) (const_int 16)))");
+  const RtlExpr sf_const_double = MustParseExpr("(const_double:SF 0 0 0)");
+  const RtlExpr reg_si = MustParseExpr("(reg:SI 72)");
+  const RtlExpr mem_si = MustParseExpr("(mem:SI (reg:SI 72))");
+
+  // `recog.c:762-765`: `VOIDmode` constants (`CONST_DOUBLE`, `LABEL_REF`, `CONST`)
+  // are rejected for floating-point modes (`SF`/`DF`) and accepted for integer
+  // modes (`SI`) and wildcard (`kVoid` / `kNone`).
+  EXPECT_FALSE(IsGeneralOperand(void_const_double, RtlMachineMode::kSf, cfg));
+  EXPECT_FALSE(IsGeneralOperand(void_const_double, RtlMachineMode::kDf, cfg));
+  EXPECT_FALSE(IsGeneralOperand(label_ref, RtlMachineMode::kSf, cfg));
+  EXPECT_FALSE(IsGeneralOperand(label_ref, RtlMachineMode::kDf, cfg));
+  EXPECT_FALSE(IsGeneralOperand(void_const_label, RtlMachineMode::kSf, cfg));
+  EXPECT_FALSE(IsGeneralOperand(void_const_label, RtlMachineMode::kDf, cfg));
+
+  EXPECT_TRUE(IsGeneralOperand(void_const_double, RtlMachineMode::kSi, cfg));
+  EXPECT_TRUE(IsGeneralOperand(label_ref, RtlMachineMode::kSi, cfg));
+  EXPECT_TRUE(IsGeneralOperand(void_const_label, RtlMachineMode::kSi, cfg));
+  EXPECT_TRUE(IsGeneralOperand(sf_const_double, RtlMachineMode::kSf, cfg));
+
+  // `mode == kNone` must behave identically to `mode == kVoid`.
+  EXPECT_EQ(IsGeneralOperand(void_const_double, RtlMachineMode::kNone, cfg),
+            IsGeneralOperand(void_const_double, RtlMachineMode::kVoid, cfg));
+  EXPECT_EQ(IsGeneralOperand(label_ref, RtlMachineMode::kNone, cfg),
+            IsGeneralOperand(label_ref, RtlMachineMode::kVoid, cfg));
+  EXPECT_EQ(IsGeneralOperand(sf_const_double, RtlMachineMode::kNone, cfg),
+            IsGeneralOperand(sf_const_double, RtlMachineMode::kVoid, cfg));
+  EXPECT_EQ(IsGeneralOperand(reg_si, RtlMachineMode::kNone, cfg),
+            IsGeneralOperand(reg_si, RtlMachineMode::kVoid, cfg));
+  EXPECT_EQ(IsGeneralOperand(mem_si, RtlMachineMode::kNone, cfg),
+            IsGeneralOperand(mem_si, RtlMachineMode::kVoid, cfg));
+  EXPECT_TRUE(IsGeneralOperand(reg_si, RtlMachineMode::kNone, cfg));
+  EXPECT_TRUE(IsGeneralOperand(mem_si, RtlMachineMode::kNone, cfg));
+
+  EXPECT_TRUE(IsRegisterOperand(reg_si, RtlMachineMode::kVoid, cfg));
+  EXPECT_TRUE(IsRegisterOperand(reg_si, RtlMachineMode::kNone, cfg));
+  EXPECT_FALSE(IsRegisterOperand(reg_si, RtlMachineMode::kSf, cfg));
+}
+
+TEST(CombineModelUnitTest, CombineTargetConfigFromProfileHandlesNoPicFlags) {
+  const CombineTargetConfig fpic_then_no_pic = CombineTargetConfig::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fpic", "-fno-pic"}});
+  EXPECT_FALSE(fpic_then_no_pic.flag_pic);
+
+  const CombineTargetConfig fpic_upper_then_no_pic_upper = CombineTargetConfig::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fPIC", "-fno-PIC"}});
+  EXPECT_FALSE(fpic_upper_then_no_pic_upper.flag_pic);
+
+  const CombineTargetConfig fpic_upper_then_no_pic = CombineTargetConfig::FromProfile(
+      CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fPIC", "-fno-pic"}});
+  EXPECT_FALSE(fpic_upper_then_no_pic.flag_pic);
+
+  // `-mabicalls` and `-membedded-pic` still force `flag_pic = true` per `mips.c:3317, 3333`.
+  const CombineTargetConfig abicalls_no_pic = CombineTargetConfig::FromProfile(CompilationProfile{
+      .optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mabicalls", "-fno-pic"}});
+  EXPECT_TRUE(abicalls_no_pic.flag_pic);
+
+  const CombineTargetConfig emb_no_pic = CombineTargetConfig::FromProfile(CompilationProfile{
+      .optimize_level = 2, .c_flags = {"-O2", "-mips1", "-membedded-pic", "-fno-PIC"}});
+  EXPECT_TRUE(emb_no_pic.flag_pic);
 }
 
 }  // namespace

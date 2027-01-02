@@ -1583,7 +1583,7 @@ RightInverseResult RightInverseVerifier::VerifySuffixRightInverse(
         y = std::move(probed_redir);
       }
     }
-    y = inverses_->InvertInstantiateVirtualRegs(y);
+    y = inverses_->InvertInstantiateVirtualRegs(y, effective_profile);
     if (y.rpo_blocks.empty()) return step_fail("InvertInstantiateVirtualRegs");
     y.pass = RtlPassKind::kRtl;
   }
@@ -2534,7 +2534,8 @@ RightInverseResult BuildFailedStage13Result(const RtlControlFlowGraph& expected_
 
 RightInverseResult RightInverseVerifier::VerifyInstantiateVirtualRegsRightInverse(
     const RtlControlFlowGraph& post_cfg_x) const {
-  const RtlControlFlowGraph pre_y = inverses_->InvertInstantiateVirtualRegs(post_cfg_x);
+  const RtlControlFlowGraph pre_y =
+      inverses_->InvertInstantiateVirtualRegs(post_cfg_x, hooks_->ActiveCompilationProfile());
   if (!post_cfg_x.rpo_blocks.empty() && pre_y.rpo_blocks.empty()) {
     RightInverseResult result;
     result.expected_summary = post_cfg_x.FormatSummary();
@@ -2857,7 +2858,7 @@ RightInverseResult RightInverseVerifier::VerifySubfunctionBoundaryRightInverse(
   RtlControlFlowGraph cand_pre = snap.post_state;
   switch (snap.subfunction_id) {
     case SubfunctionId::kInstantiateVirtualRegs:
-      cand_pre = inverses_->InvertInstantiateVirtualRegs(snap.post_state);
+      cand_pre = inverses_->InvertInstantiateVirtualRegs(snap.post_state, snap_profile);
       break;
     case SubfunctionId::kJumpRedirect: {
       RtlControlFlowGraph probed = inverses_->InvertJumpRedirect(snap.post_state);

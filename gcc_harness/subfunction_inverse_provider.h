@@ -420,6 +420,10 @@ class SubfunctionInverseProvider {
   virtual RtlControlFlowGraph InvertInstantiateVirtualRegs(const RtlControlFlowGraph& /*x*/) const {
     return {};
   }
+  virtual RtlControlFlowGraph InvertInstantiateVirtualRegs(
+      const RtlControlFlowGraph& x, const CompilationProfile& /*profile*/) const {
+    return InvertInstantiateVirtualRegs(x);
+  }
 
   // 28. Inverse of `function.c:expand_function_end`.
   virtual absl::StatusOr<ExpandFunctionEndInput> InvertExpandFunctionEnd(
