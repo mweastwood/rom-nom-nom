@@ -1045,6 +1045,107 @@ void FooZeroParmSaveExpr(int *p) {
   }
 }
 
+TEST_F(InvertExpandFunctionEndTest, AdversarialRound3RegisterScalarAggregatesAndMgp32Mint64) {
+  const CompilationProfile o0_m1{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
+  const CompilationProfile o0_m1_pack{.optimize_level = 0,
+                                      .c_flags = {"-O0", "-mips1", "-fpack-struct"}};
+  const CompilationProfile o0_mint64_eb{.optimize_level = 0,
+                                        .c_flags = {"-O0", "-mips3", "-mint64"}};
+  const CompilationProfile o0_mint64_el{.optimize_level = 0,
+                                        .c_flags = {"-O0", "-mips3", "-mint64", "-mel"}};
+  const CompilationProfile o0_mint64_pack{.optimize_level = 0,
+                                          .c_flags = {"-O0", "-mips3", "-mint64", "-fpack-struct"}};
+  const CompilationProfile o0_mgp32_mint64{.optimize_level = 0,
+                                           .c_flags = {"-O0", "-mips3", "-mgp32", "-mint64"}};
+
+  const CType big = MakeRecord("BigR3", {{.name = "a", .type = CType::S32()},
+                                         {.name = "b", .type = CType::S32()},
+                                         {.name = "c", .type = CType::S32()},
+                                         {.name = "d", .type = CType::S32()},
+                                         {.name = "e", .type = CType::S32()}});
+  const CType s1 = MakeRecord("S1R3", {{.name = "a", .type = CType::S8()}});
+  const CType s2 = MakeRecord("S2R3", {{.name = "a", .type = CType::S16()}});
+  const CType s3 = MakeRecord("S3R3", {{.name = "a", .type = CType::S8()},
+                                       {.name = "b", .type = CType::S8()},
+                                       {.name = "c", .type = CType::S8()}});
+  const CType s4 = MakeRecord("S4R3", {{.name = "a", .type = CType::F32()}});
+  auto u2_rec = std::make_shared<CRecordType>();
+  u2_rec->tag = "U2PackedR3";
+  u2_rec->is_union = true;
+  u2_rec->fields = {{.name = "a", .type = CType::S16(), .bitfield_width = 16}};
+  const CType u2_packed = CType::Record(std::move(u2_rec));
+  auto s4_bf_rec = std::make_shared<CRecordType>();
+  s4_bf_rec->tag = "S4BfPackedR3";
+  s4_bf_rec->fields = {{.name = "a", .type = CType::S64(), .bitfield_width = 32}};
+  const CType s4_packed_bf = CType::Record(std::move(s4_bf_rec));
+
+  // 1. MEDIUM-R3-1: `register struct S1` (`QI /v`) and `register struct S2` / `union U2`
+  //    (`HI /v`) unmentioned under default `-O0 -mips1` and `-O0 -mips1 -fpack-struct`.
+  {
+    const RtlControlFlowGraph body_m1 =
+        MakeSingleBlockBodyCfg({"(set (reg:SI 75) (const_int 1))"}, false, false, 76);
+
+    const RtlControlFlowGraph post_s1 =
+        RunLiveForward(body_m1, MakeFn(big, {CParameter{s1, "s", /*is_register=*/true}}), o0_m1);
+    VerifyProductionAndAllChoicesLive(post_s1, o0_m1, "r3_reg_struct_s1_o0_m1");
+
+    const RtlControlFlowGraph post_s2 =
+        RunLiveForward(body_m1, MakeFn(big, {CParameter{s2, "s", /*is_register=*/true}}), o0_m1);
+    VerifyProductionAndAllChoicesLive(post_s2, o0_m1, "r3_reg_struct_s2_o0_m1");
+
+    const RtlControlFlowGraph post_s1_pack = RunLiveForward(
+        body_m1, MakeFn(big, {CParameter{s1, "s", /*is_register=*/true}}), o0_m1_pack);
+    VerifyProductionAndAllChoicesLive(post_s1_pack, o0_m1_pack, "r3_reg_struct_s1_o0_m1_pack");
+
+    const RtlControlFlowGraph post_u2_pack = RunLiveForward(
+        body_m1, MakeFn(big, {CParameter{u2_packed, "s", /*is_register=*/true}}), o0_m1_pack);
+    VerifyProductionAndAllChoicesLive(post_u2_pack, o0_m1_pack, "r3_reg_union_u2_o0_m1_pack");
+
+    // `void foo(register struct S1 s, char c)` must expose Kind 2 (`k = 2` and `k = 0`).
+    const RtlControlFlowGraph post_void_s1_c = RunLiveForward(
+        body_m1,
+        MakeFn(CType::Void(), {CParameter{s1, "s", /*is_register=*/true}, {CType::S8(), "c"}}),
+        o0_m1);
+    VerifyProductionAndAllChoicesLive(post_void_s1_c, o0_m1, "r3_void_reg_s1_char_o0_m1");
+    const StageStepOutput step_void = InvertExpandFunctionEndWithChoices(post_void_s1_c, o0_m1, {});
+    ASSERT_TRUE(step_void.ok) << step_void.conflict.reason;
+    ASSERT_EQ(step_void.choice_points.size(), 1u);
+    EXPECT_EQ(step_void.choice_points[0].num_alternatives, 2u);
+  }
+
+  // 2. MEDIUM-R3-1: `register struct S4` (`SI /v`) unmentioned under `-O0 -mips3 -mint64`
+  //    (both `-meb`, `-mel`, and `-fpack-struct`).
+  {
+    const RtlControlFlowGraph body_di =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 75) (const_int 1))"}, false, false, 76);
+
+    const RtlControlFlowGraph post_eb = RunLiveForward(
+        body_di, MakeFn(big, {CParameter{s4, "s", /*is_register=*/true}}), o0_mint64_eb);
+    VerifyProductionAndAllChoicesLive(post_eb, o0_mint64_eb, "r3_reg_struct_s4_o0_mint64_eb");
+
+    const RtlControlFlowGraph post_el = RunLiveForward(
+        body_di, MakeFn(big, {CParameter{s4, "s", /*is_register=*/true}}), o0_mint64_el);
+    VerifyProductionAndAllChoicesLive(post_el, o0_mint64_el, "r3_reg_struct_s4_o0_mint64_el");
+
+    const RtlControlFlowGraph post_pack =
+        RunLiveForward(body_di, MakeFn(big, {CParameter{s4_packed_bf, "s", /*is_register=*/true}}),
+                       o0_mint64_pack);
+    VerifyProductionAndAllChoicesLive(post_pack, o0_mint64_pack,
+                                      "r3_reg_struct_s4_bf_o0_mint64_pack");
+  }
+
+  // 3. LOW-R3-1: `-O0 -mips3 -mgp32 -mint64` (`!target_64bit && target_int64 && target_big_endian`)
+  //    with hidden return pointer (`Pmode = DI`, 2 arg words) + 3-byte `BLKmode` param (`WordMode =
+  //    SI`).
+  {
+    const RtlControlFlowGraph body_di =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 75) (const_int 1))"}, false, false, 76);
+    const RtlControlFlowGraph post =
+        RunLiveForward(body_di, MakeFn(big, {{s3, "s"}}), o0_mgp32_mint64);
+    VerifyProductionAndAllChoicesLive(post, o0_mgp32_mint64, "r3_mgp32_mint64_big_s3");
+  }
+}
+
 TEST_F(InvertExpandFunctionEndTest, TrailingDoWhileFallthroughExposesKind1AndStripsEndOnAlt0) {
   const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
   const FunctionDeclaration void_fn = MakeFn(CType::Void());

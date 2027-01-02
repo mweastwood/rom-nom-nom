@@ -829,6 +829,44 @@ CType MakeCanonicalSmallBlk5ParamType() {
   return CType::Record(std::move(rec));
 }
 
+CType MakeCanonicalRegStructQiParamType() {
+  auto rec = std::make_shared<CRecordType>();
+  rec->tag = "__parm_reg_qi";
+  rec->fields = {{.name = "a", .type = CType::S8()}};
+  return CType::Record(std::move(rec));
+}
+
+CType MakeCanonicalRegStructHiParamType(bool flag_pack_struct) {
+  auto rec = std::make_shared<CRecordType>();
+  if (flag_pack_struct) {
+    // `stor-layout.c:596-597`: `PCC_BITFIELD_TYPE_MATTERS` preserves 16-bit
+    // alignment (`HImode`) on union bitfields even under `-fpack-struct`.
+    rec->tag = "__parm_reg_hi_u";
+    rec->is_union = true;
+    rec->fields = {{.name = "a", .type = CType::S16(), .bitfield_width = 16}};
+  } else {
+    rec->tag = "__parm_reg_hi";
+    rec->fields = {{.name = "a", .type = CType::S16()}};
+  }
+  return CType::Record(std::move(rec));
+}
+
+CType MakeCanonicalRegStructSiParamType(bool flag_pack_struct) {
+  auto rec = std::make_shared<CRecordType>();
+  if (flag_pack_struct) {
+    // `stor-layout.c:267-278, 365-392`: a 32-bit bitfield at offset 0 upgrades
+    // to `SImode` (`align = 32`, `size = 32`) even under `-fpack-struct -mint64`.
+    rec->tag = "__parm_reg_si_bf";
+    rec->fields = {{.name = "a", .type = CType::S64(), .bitfield_width = 32}};
+  } else {
+    // `stor-layout.c:862-872`: 4-byte naturally aligned record gets `SImode`
+    // (`has_small_struct_arg == false`, not promoted by `PROMOTE_PROTOTYPES`).
+    rec->tag = "__parm_reg_si";
+    rec->fields = {{.name = "a", .type = CType::F32()}};
+  }
+  return CType::Record(std::move(rec));
+}
+
 CType RecoverCanonicalReturnType(const RtlControlFlowGraph& body_cfg, const ParsedPostCfg& parsed,
                                  bool returns_struct, size_t b0_erased_pos,
                                  size_t b0_erased_count) {
@@ -888,6 +926,9 @@ enum class ParmSlotChoice : uint8_t {
   kRegS16TwoSlot,
   kRegS8ThreeSlot,
   kRegS16ThreeSlot,
+  kRegStructQi,
+  kRegStructHi,
+  kRegStructSi,
 };
 
 struct ParmPartitionCell {
@@ -985,8 +1026,8 @@ std::optional<FunctionDeclaration> BuildCandidateFuncDecl(
             continue;
           }
         }
-        if (cfg.combine_cfg.target_64bit && cfg.combine_cfg.target_big_endian && aw < 4 &&
-            slot_matches(u0, RtlMachineMode::kDi, false) &&
+        if (cfg.combine_cfg.target_big_endian && aw < 4 &&
+            slot_matches(u0, cfg.WordMode(), false) &&
             try_trans(ParmSlotChoice::kSmallBlkOneSlot, 1, false)) {
           continue;
         }
@@ -1034,11 +1075,28 @@ std::optional<FunctionDeclaration> BuildCandidateFuncDecl(
               continue;
             }
           }
+          // Fallback 1-slot `register` scalar-mode aggregate params (`QI`, `HI`,
+          // and `SI` under `-mint64`), which are not promoted by `PROMOTE_PROTOTYPES`.
+          if (slot_matches(u0, RtlMachineMode::kQi, true) &&
+              try_trans(ParmSlotChoice::kRegStructQi, 1, false)) {
+            continue;
+          }
+          if (slot_matches(u0, RtlMachineMode::kHi, true) &&
+              try_trans(ParmSlotChoice::kRegStructHi, 1, false)) {
+            continue;
+          }
+          if (cfg.target_int64 && slot_matches(u0, RtlMachineMode::kSi, true) &&
+              try_trans(ParmSlotChoice::kRegStructSi, 1, false)) {
+            continue;
+          }
         }
       }
     }
 
-    const uint8_t initial_aw = returns_struct ? 1u : 0u;
+    const uint8_t initial_aw =
+        returns_struct
+            ? ((cfg.Pmode() == RtlMachineMode::kDi && !cfg.combine_cfg.target_64bit) ? 2u : 1u)
+            : 0u;
     if (!dp[0][initial_aw].reachable) {
       return std::nullopt;
     }
@@ -1057,12 +1115,13 @@ std::optional<FunctionDeclaration> BuildCandidateFuncDecl(
         case ParmSlotChoice::kNonRegS16TwoSlot:
           params.push_back(CParameter{CType::S16(), std::move(pname)});
           break;
-        case ParmSlotChoice::kSmallBlkOneSlot:
-          params.push_back(CParameter{prefer_small_blk3_sideband
-                                          ? MakeCanonicalSmallBlk3ParamType()
-                                          : MakeCanonicalSmallBlk5ParamType(),
-                                      std::move(pname)});
+        case ParmSlotChoice::kSmallBlkOneSlot: {
+          const bool use_blk5 = cfg.combine_cfg.target_64bit && !prefer_small_blk3_sideband;
+          params.push_back(CParameter{
+              use_blk5 ? MakeCanonicalSmallBlk5ParamType() : MakeCanonicalSmallBlk3ParamType(),
+              std::move(pname)});
           break;
+        }
         case ParmSlotChoice::kRegS32:
           params.push_back(CParameter{CType::S32(), std::move(pname), /*is_register=*/true});
           break;
@@ -1082,6 +1141,18 @@ std::optional<FunctionDeclaration> BuildCandidateFuncDecl(
         case ParmSlotChoice::kRegS16TwoSlot:
         case ParmSlotChoice::kRegS16ThreeSlot:
           params.push_back(CParameter{CType::S16(), std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegStructQi:
+          params.push_back(CParameter{MakeCanonicalRegStructQiParamType(), std::move(pname),
+                                      /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegStructHi:
+          params.push_back(CParameter{MakeCanonicalRegStructHiParamType(cfg.flag_pack_struct),
+                                      std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegStructSi:
+          params.push_back(CParameter{MakeCanonicalRegStructSiParamType(cfg.flag_pack_struct),
+                                      std::move(pname), /*is_register=*/true});
           break;
         case ParmSlotChoice::kNone:
           return std::nullopt;
