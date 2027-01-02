@@ -899,6 +899,9 @@ std::optional<CollapsedSplit> TryExtractNextSplitOnConsumer(
 
   // 2. Matcher S1 (`function.c:2793-2796`): `(set T_out C_post)` (or PIC move) +
   //    consumer containing `(plus BASE T_out)`.
+  //    Always emit `(plus vreg c_pre)` even when `c_pre == 0`, because S1 only
+  //    executes inside `case PLUS:` (`function.c:2743-2796`), never `case REG:`
+  //    (which calls `force_operand` -> S2b instead of `gen_move_insn`).
   if (std::optional<RtlExpr> base =
           FindUniformPlusBaseForTemp(cur_consumer_pat, t_out, offsets.pmode);
       base.has_value()) {
@@ -910,11 +913,8 @@ std::optional<CollapsedSplit> TryExtractNextSplitOnConsumer(
       }
       for (const auto& [vreg, off] : mappings) {
         const RtlExpr c_pre = PlusConstant(const_cand, -off);
-        const RtlExpr repl =
-            (off != 0 && c_pre.op == RtlOp::kConstInt && c_pre.int_val == 0)
-                ? RtlExpr::MakeReg(offsets.pmode, vreg)
-                : RtlExpr::MakeBinary(RtlOp::kPlus, offsets.pmode,
-                                      RtlExpr::MakeReg(offsets.pmode, vreg), c_pre);
+        const RtlExpr repl = RtlExpr::MakeBinary(RtlOp::kPlus, offsets.pmode,
+                                                 RtlExpr::MakeReg(offsets.pmode, vreg), c_pre);
         if (auto ok =
                 try_candidate(snap.prod_start, snap.t_min, snap.t_max,
                               CollapsedSplit::TransformKind::kReplacePlusBaseTemp, *base, repl);
@@ -1104,7 +1104,6 @@ std::vector<CollapsedSplit> DiscoverMaximalSplitSuffix(const RtlControlFlowGraph
 
 struct WorkingInsn {
   ParsedInsnEntry entry;
-  bool was_s4_collapsed = false;
 };
 
 struct WorkingCfg {
@@ -1156,9 +1155,6 @@ WorkingCfg BuildWorkingCfgForSplitSuffix(const RtlControlFlowGraph& post_cfg_x,
         const auto& splits_for_c = it->second;
         for (size_t k = splits_for_c.size(); k > 0; --k) {
           const CollapsedSplit* sp = splits_for_c[k - 1];
-          if (sp->transform_kind == CollapsedSplit::TransformKind::kReplaceSetPattern) {
-            w.was_s4_collapsed = true;
-          }
           const RtlMachineMode pmode = sp->replacement_expr.IsSet()
                                            ? sp->replacement_expr.SetDest().mode
                                            : sp->replacement_expr.mode;
@@ -1178,7 +1174,7 @@ struct UninstantiateOptions {
   bool rewrite_fp_special = true;
 };
 
-void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg,
+void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg, bool in_reg_notes,
                        const UninstantiateOptions& opts) {
   const RtlMachineMode pmode = opts.offsets.pmode;
   switch (expr->op) {
@@ -1213,8 +1209,11 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg,
                                        IsPlainFp(expr->children[0], pmode) ||
                                        IsPlainSp(expr->children[0], pmode);
       if (dst_is_special_hard) {
-        UninstantiateExpr(&expr->children[1], /*inside_mem=*/false, /*inside_subreg=*/false, opts);
-        if (!IsNonVirtualReg(expr->children[1])) {
+        UninstantiateExpr(&expr->children[1], /*inside_mem=*/false, /*inside_subreg=*/false,
+                          in_reg_notes, opts);
+        // `function.c:2702-2704` unconditionally aborts on virtual `SET_DEST`
+        // whenever `extra_insns == 0` (i.e. inside `REG_NOTES`).
+        if (in_reg_notes || !IsNonVirtualReg(expr->children[1])) {
           return;
         }
         if (IsPlainArgp(expr->children[0], pmode)) {
@@ -1233,20 +1232,24 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg,
         }
         return;
       }
-      UninstantiateExpr(&expr->children[0], /*inside_mem=*/false, /*inside_subreg=*/false, opts);
-      UninstantiateExpr(&expr->children[1], /*inside_mem=*/false, /*inside_subreg=*/false, opts);
+      UninstantiateExpr(&expr->children[0], /*inside_mem=*/false, /*inside_subreg=*/false,
+                        in_reg_notes, opts);
+      UninstantiateExpr(&expr->children[1], /*inside_mem=*/false, /*inside_subreg=*/false,
+                        in_reg_notes, opts);
       return;
     }
 
     case RtlOp::kMem:
       if (!expr->children.empty()) {
-        UninstantiateExpr(&expr->children[0], /*inside_mem=*/true, /*inside_subreg=*/false, opts);
+        UninstantiateExpr(&expr->children[0], /*inside_mem=*/true, /*inside_subreg=*/false,
+                          in_reg_notes, opts);
       }
       return;
 
     case RtlOp::kSubreg:
       if (!expr->children.empty()) {
-        UninstantiateExpr(&expr->children[0], inside_mem, /*inside_subreg=*/true, opts);
+        UninstantiateExpr(&expr->children[0], inside_mem, /*inside_subreg=*/true, in_reg_notes,
+                          opts);
       }
       return;
 
@@ -1285,7 +1288,7 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg,
           int off = 0;
           if (map_base(expr->children[0].children[0], &vreg, &off)) {
             UninstantiateExpr(&expr->children[0].children[1], inside_mem, /*inside_subreg=*/false,
-                              opts);
+                              in_reg_notes, opts);
             expr->children[0].children[0] = RtlExpr::MakeReg(pmode, vreg);
             expr->children[1] = PlusConstant(expr->children[1], -off);
             return;
@@ -1307,7 +1310,7 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg,
         }
       }
       for (RtlExpr& ch : expr->children) {
-        UninstantiateExpr(&ch, inside_mem, /*inside_subreg=*/false, opts);
+        UninstantiateExpr(&ch, inside_mem, /*inside_subreg=*/false, in_reg_notes, opts);
       }
       return;
     }
@@ -1346,7 +1349,7 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg,
 
     default:
       for (RtlExpr& ch : expr->children) {
-        UninstantiateExpr(&ch, inside_mem, /*inside_subreg=*/false, opts);
+        UninstantiateExpr(&ch, inside_mem, /*inside_subreg=*/false, in_reg_notes, opts);
       }
       return;
   }
@@ -1363,11 +1366,13 @@ RtlInsn UninstantiateAndFormatInsn(const WorkingInsn& w, const UninstantiateOpti
     return insn;
   }
   RtlPatternAndNotes pn = w.entry.pn;
-  UninstantiateExpr(&pn.pattern, /*inside_mem=*/false, /*inside_subreg=*/false, opts);
+  UninstantiateExpr(&pn.pattern, /*inside_mem=*/false, /*inside_subreg=*/false,
+                    /*in_reg_notes=*/false, opts);
   if (!w.entry.is_call) {
     for (RtlRegNote& note : pn.reg_notes) {
       if (note.list_op == RtlOp::kExprList) {
-        UninstantiateExpr(&note.datum, /*inside_mem=*/false, /*inside_subreg=*/false, opts);
+        UninstantiateExpr(&note.datum, /*inside_mem=*/false, /*inside_subreg=*/false,
+                          /*in_reg_notes=*/true, opts);
       }
     }
   }
@@ -1392,7 +1397,7 @@ struct InsnSiteAnalysis {
   bool has_fp_set_dest_zero_var_offset_reg_src = false;
 };
 
-void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg,
+void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg, bool in_reg_notes,
                    const VirtualRegsOffsets& offsets, InsnSiteAnalysis* out) {
   const RtlMachineMode pmode = offsets.pmode;
   switch (expr.op) {
@@ -1421,38 +1426,45 @@ void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg,
       const RtlExpr& dst = expr.children[0];
       const RtlExpr& src = expr.children[1];
       if (IsPlainSp(dst, pmode)) {
-        out->has_sp_set_dest = true;
-        if (IsNonVirtualReg(src)) {
-          out->has_non_mem_sp = true;
+        if (!in_reg_notes) {
+          out->has_sp_set_dest = true;
+          if (IsNonVirtualReg(src)) {
+            out->has_non_mem_sp = true;
+          }
         }
-        ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, offsets, out);
+        ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, in_reg_notes, offsets,
+                      out);
         return;
       }
       if (IsPlainFp(dst, pmode)) {
-        if (offsets.var_offset == 0 && IsNonVirtualReg(src)) {
+        if (!in_reg_notes && offsets.var_offset == 0 && IsNonVirtualReg(src)) {
           out->has_fp_set_dest_zero_var_offset_reg_src = true;
         }
-        ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, offsets, out);
+        ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, in_reg_notes, offsets,
+                      out);
         return;
       }
       if (IsPlainArgp(dst, pmode)) {
-        ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, offsets, out);
+        ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, in_reg_notes, offsets,
+                      out);
         return;
       }
-      ScanExprSites(dst, /*inside_mem=*/false, /*inside_subreg=*/false, offsets, out);
-      ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, offsets, out);
+      ScanExprSites(dst, /*inside_mem=*/false, /*inside_subreg=*/false, in_reg_notes, offsets, out);
+      ScanExprSites(src, /*inside_mem=*/false, /*inside_subreg=*/false, in_reg_notes, offsets, out);
       return;
     }
 
     case RtlOp::kMem:
       if (!expr.children.empty()) {
-        ScanExprSites(expr.children[0], /*inside_mem=*/true, /*inside_subreg=*/false, offsets, out);
+        ScanExprSites(expr.children[0], /*inside_mem=*/true, /*inside_subreg=*/false, in_reg_notes,
+                      offsets, out);
       }
       return;
 
     case RtlOp::kSubreg:
       if (!expr.children.empty()) {
-        ScanExprSites(expr.children[0], inside_mem, /*inside_subreg=*/true, offsets, out);
+        ScanExprSites(expr.children[0], inside_mem, /*inside_subreg=*/true, in_reg_notes, offsets,
+                      out);
       }
       return;
 
@@ -1467,12 +1479,12 @@ void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg,
               out->has_non_mem_sp = true;
             }
             ScanExprSites(expr.children[0].children[1], inside_mem, /*inside_subreg=*/false,
-                          offsets, out);
+                          in_reg_notes, offsets, out);
             return;
           }
           if (IsPlainFp(ib, pmode) || IsPlainArgp(ib, pmode)) {
             ScanExprSites(expr.children[0].children[1], inside_mem, /*inside_subreg=*/false,
-                          offsets, out);
+                          in_reg_notes, offsets, out);
             return;
           }
         }
@@ -1495,7 +1507,7 @@ void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg,
         }
       }
       for (const RtlExpr& ch : expr.children) {
-        ScanExprSites(ch, inside_mem, /*inside_subreg=*/false, offsets, out);
+        ScanExprSites(ch, inside_mem, /*inside_subreg=*/false, in_reg_notes, offsets, out);
       }
       return;
     }
@@ -1514,7 +1526,7 @@ void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg,
 
     default:
       for (const RtlExpr& ch : expr.children) {
-        ScanExprSites(ch, inside_mem, /*inside_subreg=*/false, offsets, out);
+        ScanExprSites(ch, inside_mem, /*inside_subreg=*/false, in_reg_notes, offsets, out);
       }
       return;
   }
@@ -1525,11 +1537,13 @@ InsnSiteAnalysis AnalyzeWorkingInsnSites(const WorkingInsn& w, const VirtualRegs
   if (w.entry.is_loop_note) {
     return info;
   }
-  ScanExprSites(w.entry.pn.pattern, /*inside_mem=*/false, /*inside_subreg=*/false, offsets, &info);
+  ScanExprSites(w.entry.pn.pattern, /*inside_mem=*/false, /*inside_subreg=*/false,
+                /*in_reg_notes=*/false, offsets, &info);
   if (!w.entry.is_call) {
     for (const RtlRegNote& note : w.entry.pn.reg_notes) {
       if (note.list_op == RtlOp::kExprList) {
-        ScanExprSites(note.datum, /*inside_mem=*/false, /*inside_subreg=*/false, offsets, &info);
+        ScanExprSites(note.datum, /*inside_mem=*/false, /*inside_subreg=*/false,
+                      /*in_reg_notes=*/true, offsets, &info);
       }
     }
   }
@@ -1935,12 +1949,12 @@ StageStepOutput InvertInstantiateVirtualRegsWithChoices(const RtlControlFlowGrap
   // Determine bounded replay-verified suffix cutoffs for `kCollapseVirtualRegSplit = 3`.
   size_t selected_split_cutoff = splits.size();
   if (!splits.empty()) {
-    bool all_split_blocks_suppressed = true;
+    bool any_split_block_suppressed = false;
     ChoiceScope split_scope;
     for (const CollapsedSplit& s : splits) {
       split_scope.block_indices.insert(s.block_idx);
-      if (!guidance.suppress_choice_blocks.contains(s.block_idx)) {
-        all_split_blocks_suppressed = false;
+      if (guidance.suppress_choice_blocks.contains(s.block_idx)) {
+        any_split_block_suppressed = true;
       }
       for (int r = s.t_min; r <= s.t_max; ++r) {
         split_scope.pseudo_regs.insert(r);
@@ -1963,7 +1977,7 @@ StageStepOutput InvertInstantiateVirtualRegsWithChoices(const RtlControlFlowGrap
           AssemblePreCfgWithBlockInsns(post_cfg_x, trial_work.pre_max_regno, trial_blocks);
       if (VerifyInstantiateVirtualRegsReplay(trial_cfg, post_cfg_x, profile).exact_match) {
         verified_cutoffs.push_back(r);
-        if (all_split_blocks_suppressed) {
+        if (any_split_block_suppressed) {
           break;
         }
       }
@@ -1971,7 +1985,7 @@ StageStepOutput InvertInstantiateVirtualRegsWithChoices(const RtlControlFlowGrap
 
     if (!verified_cutoffs.empty()) {
       size_t alt = 0;
-      if (verified_cutoffs.size() >= 2 && !all_split_blocks_suppressed) {
+      if (verified_cutoffs.size() >= 2 && !any_split_block_suppressed) {
         const uint64_t cid =
             MakeVirtualRegsChoiceId(splits[0].block_idx, splits[0].consumer_idx,
                                     VirtualRegsChoiceKind::kCollapseVirtualRegSplit);

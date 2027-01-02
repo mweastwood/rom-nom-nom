@@ -2650,6 +2650,52 @@ Rtx GccContext::ParseRtxImpl(std::string_view text, size_t* pos) {
     rt->fld[0].rtx->fld[5].rtint += 1;
   }
 
+  // Mirror GCC 2.7.2 `stmt.c:1500` (`recog.c:1179-1180`): multi-output
+  // `PARALLEL` `ASM_OPERANDS` share `ASM_OPERANDS_INPUT_VEC` (`fld[3]`) and
+  // `ASM_OPERANDS_INPUT_CONSTRAINT_VEC` (`fld[4]`) across sibling
+  // `SET(_, ASM_OPERANDS)` arms ONLY when the template string, input vector,
+  // and input-constraint vector match verbatim (so malformed `PARALLEL`s with
+  // distinct `ASM_OPERANDS` are never silently coerced into matching).
+  if (rtx_code == kParallel && rt->fld[0].rtvec != nullptr && rt->fld[0].rtvec->num_elem >= 2) {
+    Rtvec vec = rt->fld[0].rtvec;
+    Rtx arm0 = vec->elem[0].rtx;
+    if (arm0 != nullptr && arm0->code == kSet && arm0->fld[1].rtx != nullptr &&
+        rtx_name[arm0->fld[1].rtx->code] != nullptr &&
+        std::string_view(rtx_name[arm0->fld[1].rtx->code]) == "asm_operands") {
+      Rtx asm0 = arm0->fld[1].rtx;
+      const auto rtvec_matches = [&](Rtvec a, Rtvec b) -> bool {
+        if (a == nullptr || b == nullptr || a->num_elem != b->num_elem) {
+          return false;
+        }
+        for (int k = 0; k < a->num_elem; ++k) {
+          if (FormatRtx(a->elem[k].rtx) != FormatRtx(b->elem[k].rtx)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      const auto str_matches = [](const char* a, const char* b) -> bool {
+        if (a == nullptr || b == nullptr) {
+          return a == b;
+        }
+        return std::string_view(a) == std::string_view(b);
+      };
+      for (int i = 1; i < vec->num_elem; ++i) {
+        Rtx arm = vec->elem[i].rtx;
+        if (arm == nullptr || arm->code != kSet || arm->fld[1].rtx == nullptr) {
+          continue;
+        }
+        Rtx asm_i = arm->fld[1].rtx;
+        if (asm_i->code == asm0->code && str_matches(asm_i->fld[0].rtstr, asm0->fld[0].rtstr) &&
+            rtvec_matches(asm_i->fld[3].rtvec, asm0->fld[3].rtvec) &&
+            rtvec_matches(asm_i->fld[4].rtvec, asm0->fld[4].rtvec)) {
+          asm_i->fld[3].rtvec = asm0->fld[3].rtvec;
+          asm_i->fld[4].rtvec = asm0->fld[4].rtvec;
+        }
+      }
+    }
+  }
+
   // Canonicalize `(reg:M regno)` while preserving `/v`, `/i`, `/u`, `/s`, `/f`
   // flags and disambiguating `arg_pointer_rtx` (`(reg:SI 0 argp)`) from hardware
   // `$zero` (`(reg:SI 0 $0)`).

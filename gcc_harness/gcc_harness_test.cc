@@ -7274,6 +7274,128 @@ int vreg_profile_probe(int a, int b) {
         CompilationProfile{.optimize_level = opt_level, .c_flags = flags});
     EXPECT_TRUE(legacy_verifier.VerifyInstantiateVirtualRegsRightInverse(snap->post_state).matches);
     EXPECT_EQ(legacy_provider.one_arg_calls, 2);
+
+    // `CaptureSubfunctionBoundary` captures the identical `kInstantiateVirtualRegs`
+    // pre/post boundary without executing downstream passes.
+    RoundTripTestCase tc;
+    tc.test_name = "vreg_capture_probe";
+    tc.function_name = "vreg_profile_probe";
+    tc.original_c = std::string(kSrc);
+    tc.options.c_flags = flags;
+    const SubfunctionBoundarySnapshot captured =
+        hooks.CaptureSubfunctionBoundary(SubfunctionId::kInstantiateVirtualRegs, tc);
+    EXPECT_EQ(captured.subfunction_id, SubfunctionId::kInstantiateVirtualRegs);
+    EXPECT_EQ(captured.optimize_level, snap->optimize_level);
+    EXPECT_EQ(captured.c_flags, snap->c_flags);
+    EXPECT_TRUE(captured.pre_state.CompareAgainst(snap->pre_state).MatchesExactly());
+    EXPECT_TRUE(captured.post_state.CompareAgainst(snap->post_state).MatchesExactly());
+  }
+}
+
+TEST(GccHarnessTest, MultiOutputParallelAsmOperandsSharedInputVecValidation) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  // 1. Positive: valid 2-output `PARALLEL` `ASM_OPERANDS` with identical template,
+  //    input vector, and input-constraint vector shares `fld[3]`/`fld[4]` pointers
+  //    (`stmt.c:1500`) and executes `RunInstantiateVirtualRegs` under `-mdebuga`
+  //    emitting a single S3 split sequence (`3` insns, `max_regno == 77`).
+  {
+    RtlControlFlowGraph pre;
+    pre.pass = RtlPassKind::kRtl;
+    pre.sideband.outgoing_args_size = 16;
+    pre.sideband.max_regno = 74;
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly(
+        "(parallel[ "
+        "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+        "[ (mem:SI (plus:SI (reg:SI 69) (const_int 32760))) ] "
+        "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+        "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+        "[ (mem:SI (plus:SI (reg:SI 69) (const_int 32760))) ] "
+        "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+        "] )");
+    pre.rpo_blocks.push_back(std::move(blk));
+
+    Rtx first = ctx.MaterializeFromCfg(pre, /*reset_function=*/true);
+    ASSERT_NE(first, nullptr);
+    Rtx insn = first;
+    while (insn != nullptr && insn->code != kInsn) {
+      insn = insn->fld[2].rtx;
+    }
+    ASSERT_NE(insn, nullptr);
+    Rtx pat = insn->fld[3].rtx;
+    ASSERT_NE(pat, nullptr);
+    ASSERT_EQ(pat->code, kParallel);
+    ASSERT_EQ(pat->fld[0].rtvec->num_elem, 2);
+    Rtx asm0 = pat->fld[0].rtvec->elem[0].rtx->fld[1].rtx;
+    Rtx asm1 = pat->fld[0].rtvec->elem[1].rtx->fld[1].rtx;
+    EXPECT_EQ(asm1->fld[3].rtvec, asm0->fld[3].rtvec);
+    EXPECT_EQ(asm1->fld[4].rtvec, asm0->fld[4].rtvec);
+
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mdebuga"}});
+    const RtlControlFlowGraph post = hooks.RunInstantiateVirtualRegs(ctx, pre);
+    ASSERT_EQ(post.rpo_blocks.size(), 1u);
+    EXPECT_EQ(post.rpo_blocks[0].instructions.size(), 3u);
+    EXPECT_EQ(post.sideband.max_regno, 77);
+  }
+
+  // 2. Negative: malformed `PARALLEL` combining two `ASM_OPERANDS` with different
+  //    input expressions, different input constraints, or different templates MUST
+  //    NOT share or overwrite `fld[3]`/`fld[4]`.
+  const std::vector<std::string> mismatched_parallels = {
+      // Mismatched input expression (`reg 69` vs `plus reg 69 4`).
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+      "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+      "[ (mem:SI (plus:SI (reg:SI 69) (const_int 4))) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+      "] )",
+      // Mismatched input constraint (`"m"` vs `"r"`).
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "] )",
+      // Mismatched template string (`"nop"` vs `"move %0,%1"`).
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands/v:SI (\"move %0,%1\") (\"=r\") 1 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "] )",
+  };
+  for (size_t idx = 0; idx < mismatched_parallels.size(); ++idx) {
+    RtlControlFlowGraph bad;
+    bad.pass = RtlPassKind::kRtl;
+    bad.sideband.max_regno = 75;
+    RtlBasicBlock blk;
+    blk.id = 0;
+    blk.AddPatternOnly(mismatched_parallels[idx]);
+    bad.rpo_blocks.push_back(std::move(blk));
+
+    Rtx first = ctx.MaterializeFromCfg(bad, /*reset_function=*/true);
+    ASSERT_NE(first, nullptr) << "case " << idx;
+    Rtx insn = first;
+    while (insn != nullptr && insn->code != kInsn) {
+      insn = insn->fld[2].rtx;
+    }
+    ASSERT_NE(insn, nullptr) << "case " << idx;
+    Rtx pat = insn->fld[3].rtx;
+    ASSERT_NE(pat, nullptr) << "case " << idx;
+    ASSERT_EQ(pat->code, kParallel) << "case " << idx;
+    ASSERT_EQ(pat->fld[0].rtvec->num_elem, 2) << "case " << idx;
+    Rtx asm0 = pat->fld[0].rtvec->elem[0].rtx->fld[1].rtx;
+    Rtx asm1 = pat->fld[0].rtvec->elem[1].rtx->fld[1].rtx;
+    EXPECT_NE(asm1->fld[3].rtvec, asm0->fld[3].rtvec) << "case " << idx;
+    EXPECT_NE(asm1->fld[4].rtvec, asm0->fld[4].rtvec) << "case " << idx;
+    if (idx == 0) {
+      EXPECT_NE(ctx.FormatRtx(asm0->fld[3].rtvec->elem[0].rtx),
+                ctx.FormatRtx(asm1->fld[3].rtvec->elem[0].rtx));
+    }
   }
 }
 

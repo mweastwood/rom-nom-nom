@@ -7887,8 +7887,9 @@ FunctionCompilationTrace FunctionHooks::TraceForwardCompilation(
                           cc1_res.gp_symbol_sizes);
 }
 
-FunctionCompilationTrace FunctionHooks::TraceForwardCompilation(
-    const RoundTripTestCase& test_case) {
+namespace {
+
+std::string BuildRoundTripFullSource(const RoundTripTestCase& test_case) {
   static constexpr std::string_view kBaseTypesPreamble = R"(
 typedef signed char s8;
 typedef unsigned char u8;
@@ -7911,8 +7912,66 @@ typedef struct { u8 b[16]; } UnalignedBlock16;
     absl::StrAppend(&full_source, test_case.options.extra_types_header, "\n");
   }
   absl::StrAppend(&full_source, test_case.original_c);
+  return full_source;
+}
+
+}  // namespace
+
+FunctionCompilationTrace FunctionHooks::TraceForwardCompilation(
+    const RoundTripTestCase& test_case) {
+  const std::string full_source = BuildRoundTripFullSource(test_case);
   return TraceForwardCompilation(full_source, test_case.function_name, test_case.options.c_flags,
                                  test_case.test_name);
+}
+
+SubfunctionBoundarySnapshot FunctionHooks::CaptureSubfunctionBoundary(
+    SubfunctionId target_id, const RoundTripTestCase& test_case) {
+  const std::string full_source = BuildRoundTripFullSource(test_case);
+  int optimize_level = 2;
+  ApplyCompilerFlags(test_case.options.c_flags, &optimize_level);
+  if (!test_case.function_name.empty()) {
+    ctx_->BeginFunction(test_case.function_name);
+  }
+
+  InProcessCc1CompilationResult cc1_res =
+      RunInProcessCc1Compilation(full_source, test_case.function_name,
+                                 /*stop_after_initial_rtl=*/true);
+
+  RtlControlFlowGraph current_cfg = cc1_res.pass_cfgs[RtlPassKind::kRtl];
+  current_cfg.pass = RtlPassKind::kRtl;
+  current_cfg.sideband.frame_size_bytes = cc1_res.frame_size_bytes;
+  current_cfg.sideband.outgoing_args_size = cc1_res.outgoing_args_size;
+  current_cfg.sideband.is_variadic = cc1_res.is_variadic;
+  current_cfg.sideband.returns_aggregate_in_memory = cc1_res.returns_aggregate_in_memory;
+  current_cfg.sideband.prologue_args = cc1_res.prologue_args;
+  current_cfg.sideband.pointer_regnos = cc1_res.pointer_regnos;
+  current_cfg.sideband.constant_pool =
+      FilterReferencedConstantPool(current_cfg, cc1_res.constant_pool);
+  InferStackFrameSidebandFromRtlCfg(&current_cfg);
+
+  ApplyCompilerFlags(test_case.options.c_flags, &optimize_level);
+  SyncGasGpSymbols(cc1_res.gp_symbol_sizes);
+  if (!test_case.function_name.empty()) {
+    ctx_->BeginFunction(test_case.function_name);
+  }
+
+  std::vector<std::string> current_asm_lines;
+  SubfunctionBoundarySnapshot result;
+  for (SubfunctionId sub_id : AllSubfunctionIds()) {
+    SubfunctionBoundarySnapshot snap =
+        ExecuteSubfunctionBoundary(sub_id, current_cfg, current_asm_lines, optimize_level,
+                                   test_case.options.c_flags, cc1_res.gp_symbol_sizes);
+    current_cfg = snap.post_state;
+    if (sub_id != SubfunctionId::kFunctionPrologueEpilogue && !snap.post_asm_lines.empty()) {
+      current_asm_lines = snap.post_asm_lines;
+    }
+    if (sub_id == target_id) {
+      result = std::move(snap);
+      break;
+    }
+  }
+  clear_const_double_mem();
+  return result;
 }
 
 }  // namespace rom_nom_nom::gcc_harness
