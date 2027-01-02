@@ -4573,6 +4573,25 @@ bool ParseEpilogueDelayUses(const RtlControlFlowGraph& cfg, bool gp64, bool fp64
 // (`(ashift:SI (subreg:SI (reg:QI/HI d) 0) 24|16)`). Preserving `QImode`/`HImode`
 // on `d` prevents `combine.c:7258-7294` (`num_sign_bit_copies`) from eliminating
 // the downstream sign-extension pair.
+// Matches a subword memory store `(set (mem:sub_mode addr) (reg:sub_mode d))`
+// or `(set (mem:sub_mode addr) (subreg:sub_mode (reg:SI d) 0))` whose address
+// does not read `d` (`final.c` + `mips.md` `sb`/`sh`).
+bool MatchNarrowSubwordStoreUse(const RtlExpr& pat, int d, RtlMachineMode sub_mode) {
+  if (!pat.IsSet() || pat.children.size() != 2 || !pat.SetDest().IsMem() ||
+      pat.SetDest().mode != sub_mode || pat.SetDest().children.size() != 1 ||
+      pat.SetDest().children[0].ContainsReg(d)) {
+    return false;
+  }
+  const RtlExpr& rhs = pat.SetSrc();
+  if (rhs.IsHardReg() && !rhs.IsArgPointerReg() && rhs.mode == sub_mode && rhs.RegNo() == d) {
+    return true;
+  }
+  return rhs.op == RtlOp::kSubreg && rhs.mode == sub_mode && rhs.int_val == 0 &&
+         rhs.children.size() == 1 && rhs.children[0].IsHardReg() &&
+         !rhs.children[0].IsArgPointerReg() && rhs.children[0].mode == RtlMachineMode::kSi &&
+         rhs.children[0].RegNo() == d;
+}
+
 bool NarrowSignExtendedSubwordCopiesInBlocks(RtlControlFlowGraph* cfg,
                                              const CompilationProfile& profile) {
   const size_t nb = cfg->rpo_blocks.size();
@@ -4684,6 +4703,8 @@ bool NarrowSignExtendedSubwordCopiesInBlocks(RtlControlFlowGraph* cfg,
       absl::btree_set<std::pair<size_t, size_t>> ashift_sites;
       absl::btree_set<std::pair<size_t, size_t>> arith_sites;
       absl::btree_set<std::pair<size_t, size_t>> seq_slot_arith_sites;
+      absl::btree_set<std::pair<size_t, size_t>> store_sites;
+      absl::btree_set<std::pair<size_t, size_t>> seq_slot_store_sites;
       bool valid = true;
       const auto& live_at_start = cfg->sideband.basic_block_live_at_start;
       auto enqueue_live_edge = [&](size_t from_b, size_t succ) {
@@ -4736,6 +4757,14 @@ bool NarrowSignExtendedSubwordCopiesInBlocks(RtlControlFlowGraph* cfg,
             }
             continue;
           }
+          if (MatchNarrowSubwordStoreUse(jp, d, sub_mode)) {
+            store_sites.insert({cur_b, j});
+            if (HasHardRegDeadNote(cur_blk[j], d)) {
+              killed = true;
+              break;
+            }
+            continue;
+          }
           if (jp.op == RtlOp::kSequence) {
             if (jp.children.size() != 2) {
               valid = false;
@@ -4780,55 +4809,59 @@ bool NarrowSignExtendedSubwordCopiesInBlocks(RtlControlFlowGraph* cfg,
               }
               CollectHardRegDefsAndUses(slot_pn->pattern, gp64, fp64, &sdefs, &suses);
               if (suses.Test(d)) {
-                // `dbr_schedule` (`reorg.c:2950-3250`) may hoist a low-bits
-                // widened subword op `(set (reg:SI t) (op:SI (subreg:SI
-                // (reg:HI/QI d) 0) ...))` into the branch delay slot when `t`
-                // is immediately sign-extended at every live successor entry.
-                int slot_t = -1;
-                const bool is_annulled = jp.children[0].flags.unchanging;
-                bool slot_sext_ok = false;
-                if (j + 1 == cur_blk.size() && cfg->rpo_blocks[cur_b].addr_vec_targets.empty() &&
-                    !cfg->rpo_blocks[cur_b].successors.empty() &&
-                    MatchLowBitsArithRhs(slot_pn->pattern, d, fp_needed, &slot_t)) {
-                  const bool has_non_fallthrough_succ = std::any_of(
-                      cfg->rpo_blocks[cur_b].successors.begin(),
-                      cfg->rpo_blocks[cur_b].successors.end(),
-                      [fallthrough_b = cur_b + 1](size_t s) { return s != fallthrough_b; });
-                  bool saw_sext_succ = false;
-                  bool all_succs_ok = true;
-                  for (size_t succ : cfg->rpo_blocks[cur_b].successors) {
-                    if (is_annulled && has_non_fallthrough_succ && succ == cur_b + 1) continue;
-                    if (succ >= nb) {
-                      all_succs_ok = false;
-                      break;
-                    }
-                    if (!live_at_start.empty()) {
-                      if (const auto lit = live_at_start.find(static_cast<int>(succ));
-                          lit != live_at_start.end() && !lit->second.contains(slot_t)) {
-                        continue;
+                if (MatchNarrowSubwordStoreUse(slot_pn->pattern, d, sub_mode)) {
+                  seq_slot_store_sites.insert({cur_b, j});
+                } else {
+                  // `dbr_schedule` (`reorg.c:2950-3250`) may hoist a low-bits
+                  // widened subword op `(set (reg:SI t) (op:SI (subreg:SI
+                  // (reg:HI/QI d) 0) ...))` into the branch delay slot when `t`
+                  // is immediately sign-extended at every live successor entry.
+                  int slot_t = -1;
+                  const bool is_annulled = jp.children[0].flags.unchanging;
+                  bool slot_sext_ok = false;
+                  if (j + 1 == cur_blk.size() && cfg->rpo_blocks[cur_b].addr_vec_targets.empty() &&
+                      !cfg->rpo_blocks[cur_b].successors.empty() &&
+                      MatchLowBitsArithRhs(slot_pn->pattern, d, fp_needed, &slot_t)) {
+                    const bool has_non_fallthrough_succ = std::any_of(
+                        cfg->rpo_blocks[cur_b].successors.begin(),
+                        cfg->rpo_blocks[cur_b].successors.end(),
+                        [fallthrough_b = cur_b + 1](size_t s) { return s != fallthrough_b; });
+                    bool saw_sext_succ = false;
+                    bool all_succs_ok = true;
+                    for (size_t succ : cfg->rpo_blocks[cur_b].successors) {
+                      if (is_annulled && has_non_fallthrough_succ && succ == cur_b + 1) continue;
+                      if (succ >= nb) {
+                        all_succs_ok = false;
+                        break;
+                      }
+                      if (!live_at_start.empty()) {
+                        if (const auto lit = live_at_start.find(static_cast<int>(succ));
+                            lit != live_at_start.end() && !lit->second.contains(slot_t)) {
+                          continue;
+                        }
+                      }
+                      const auto& sblk = parsed_cfg.parsed[succ];
+                      size_t first_idx = 0;
+                      while (first_idx < sblk.size() &&
+                             (sblk[first_idx].pattern.op == RtlOp::kNote ||
+                              sblk[first_idx].pattern.op == RtlOp::kCodeLabel)) {
+                        ++first_idx;
+                      }
+                      if (MatchSextAshiftPairKillingSrc(sblk, first_idx, slot_t, shift_amt)) {
+                        saw_sext_succ = true;
+                      } else {
+                        all_succs_ok = false;
+                        break;
                       }
                     }
-                    const auto& sblk = parsed_cfg.parsed[succ];
-                    size_t first_idx = 0;
-                    while (first_idx < sblk.size() &&
-                           (sblk[first_idx].pattern.op == RtlOp::kNote ||
-                            sblk[first_idx].pattern.op == RtlOp::kCodeLabel)) {
-                      ++first_idx;
-                    }
-                    if (MatchSextAshiftPairKillingSrc(sblk, first_idx, slot_t, shift_amt)) {
-                      saw_sext_succ = true;
-                    } else {
-                      all_succs_ok = false;
-                      break;
-                    }
+                    slot_sext_ok = all_succs_ok && saw_sext_succ;
                   }
-                  slot_sext_ok = all_succs_ok && saw_sext_succ;
+                  if (!slot_sext_ok) {
+                    valid = false;
+                    break;
+                  }
+                  seq_slot_arith_sites.insert({cur_b, j});
                 }
-                if (!slot_sext_ok) {
-                  valid = false;
-                  break;
-                }
-                seq_slot_arith_sites.insert({cur_b, j});
               }
               if (sdefs.Test(d)) {
                 // Annulled branch (`INSN_ANNULLED_BRANCH_P`, `/u`): delay slot
@@ -4891,7 +4924,9 @@ bool NarrowSignExtendedSubwordCopiesInBlocks(RtlControlFlowGraph* cfg,
           }
         }
       }
-      if (!valid || ashift_sites.empty()) continue;
+      if (!valid || (ashift_sites.empty() && store_sites.empty() && seq_slot_store_sites.empty())) {
+        continue;
+      }
 
       // Require every use site not strictly after `i0` in `b0` to be transitively
       // dominated by live exits from `b0` (mirrors `is_dominated_by_copy_live_exit`),
@@ -4937,6 +4972,18 @@ bool NarrowSignExtendedSubwordCopiesInBlocks(RtlControlFlowGraph* cfg,
           break;
         }
       }
+      for (const auto& [ub, uj] : store_sites) {
+        if (!valid || !is_dominated_by_def_live_exit(ub, uj)) {
+          valid = false;
+          break;
+        }
+      }
+      for (const auto& [ub, uj] : seq_slot_store_sites) {
+        if (!valid || !is_dominated_by_def_live_exit(ub, uj)) {
+          valid = false;
+          break;
+        }
+      }
       if (!valid) continue;
 
       RtlExpr* mut_copy = in_seq_slot ? &parsed_cfg.parsed[b0][i0].pattern.children[1].children[0]
@@ -4970,6 +5017,21 @@ bool NarrowSignExtendedSubwordCopiesInBlocks(RtlControlFlowGraph* cfg,
       }
       for (const auto& [ub, uj] : seq_slot_arith_sites) {
         rewrite_arith_pat(parsed_cfg.parsed[ub][uj].pattern.children[1].children[0]);
+        parsed_cfg.CommitInsn(ub, uj, cfg);
+      }
+      auto rewrite_store_pat = [&](RtlExpr& store_pat) {
+        if (store_pat.SetSrc().op == RtlOp::kSubreg && !store_pat.SetSrc().children.empty()) {
+          RtlExpr d_narrow = store_pat.SetSrc().children[0];
+          d_narrow.mode = sub_mode;
+          store_pat.MutableSetSrc() = std::move(d_narrow);
+        }
+      };
+      for (const auto& [ub, uj] : store_sites) {
+        rewrite_store_pat(parsed_cfg.parsed[ub][uj].pattern);
+        parsed_cfg.CommitInsn(ub, uj, cfg);
+      }
+      for (const auto& [ub, uj] : seq_slot_store_sites) {
+        rewrite_store_pat(parsed_cfg.parsed[ub][uj].pattern.children[1].children[0]);
         parsed_cfg.CommitInsn(ub, uj, cfg);
       }
       changed = true;
@@ -6546,8 +6608,8 @@ void CollectEntryArgSiReadsInExpr(const RtlExpr& expr, const GprModeReachState& 
 
 void RewriteAlterSubregReadsInExpr(RtlExpr* expr, bool in_mem, bool allow_di_subreg, bool gp64,
                                    bool frame_pointer_needed, const GprModeReachState& state,
-                                   const std::array<bool, 32>& entry_arg_read_as_si,
-                                   bool* changed) {
+                                   const std::array<bool, 32>& entry_arg_read_as_si, bool* changed,
+                                   bool di_compare_only = false) {
   if (expr->op == RtlOp::kNote || expr->op == RtlOp::kCodeLabel || expr->op == RtlOp::kBarrier ||
       expr->op == RtlOp::kUse || expr->op == RtlOp::kClobber || expr->op == RtlOp::kReturn ||
       expr->op == RtlOp::kAsmOperands || expr->op == RtlOp::kAsmInput ||
@@ -6555,17 +6617,19 @@ void RewriteAlterSubregReadsInExpr(RtlExpr* expr, bool in_mem, bool allow_di_sub
     return;
   }
   if (expr->IsSet()) {
-    if (expr->SetDest().IsMem()) {
-      RewriteAlterSubregReadsInExpr(&expr->MutableSetDest(), /*in_mem=*/true,
-                                    /*allow_di_subreg=*/false, gp64, frame_pointer_needed, state,
-                                    entry_arg_read_as_si, changed);
-    } else if (expr->SetDest().op == RtlOp::kStrictLowPart ||
-               expr->SetDest().op == RtlOp::kZeroExtract ||
-               expr->SetDest().op == RtlOp::kSignExtract) {
-      for (size_t i = 1; i < expr->SetDest().children.size(); ++i) {
-        RewriteAlterSubregReadsInExpr(&expr->MutableSetDest().children[i], /*in_mem=*/false,
-                                      allow_di_subreg, gp64, frame_pointer_needed, state,
-                                      entry_arg_read_as_si, changed);
+    if (!di_compare_only) {
+      if (expr->SetDest().IsMem()) {
+        RewriteAlterSubregReadsInExpr(&expr->MutableSetDest(), /*in_mem=*/true,
+                                      /*allow_di_subreg=*/false, gp64, frame_pointer_needed, state,
+                                      entry_arg_read_as_si, changed, di_compare_only);
+      } else if (expr->SetDest().op == RtlOp::kStrictLowPart ||
+                 expr->SetDest().op == RtlOp::kZeroExtract ||
+                 expr->SetDest().op == RtlOp::kSignExtract) {
+        for (size_t i = 1; i < expr->SetDest().children.size(); ++i) {
+          RewriteAlterSubregReadsInExpr(&expr->MutableSetDest().children[i], /*in_mem=*/false,
+                                        allow_di_subreg, gp64, frame_pointer_needed, state,
+                                        entry_arg_read_as_si, changed, di_compare_only);
+        }
       }
     }
     // GCC 2.7.2 `mips.md` has no `cmpdi` instruction, so `DImode` conditional
@@ -6622,15 +6686,17 @@ void RewriteAlterSubregReadsInExpr(RtlExpr* expr, bool in_mem, bool allow_di_sub
     const bool src_allow_di =
         allow_di_subreg &&
         ((expr->SetDest().op == RtlOp::kPc && expr->SetSrc().op == RtlOp::kIfThenElse) ||
-         is_di_cmp_set || is_di_subword_alu_set || is_di_subword_copy_set);
+         is_di_cmp_set || (!di_compare_only && (is_di_subword_alu_set || is_di_subword_copy_set)));
     RewriteAlterSubregReadsInExpr(&expr->MutableSetSrc(), /*in_mem=*/false, src_allow_di, gp64,
-                                  frame_pointer_needed, state, entry_arg_read_as_si, changed);
+                                  frame_pointer_needed, state, entry_arg_read_as_si, changed,
+                                  di_compare_only);
     return;
   }
   if (expr->IsMem()) {
     for (RtlExpr& ch : expr->children) {
       RewriteAlterSubregReadsInExpr(&ch, /*in_mem=*/true, /*allow_di_subreg=*/false, gp64,
-                                    frame_pointer_needed, state, entry_arg_read_as_si, changed);
+                                    frame_pointer_needed, state, entry_arg_read_as_si, changed,
+                                    di_compare_only);
     }
     return;
   }
@@ -6639,7 +6705,8 @@ void RewriteAlterSubregReadsInExpr(RtlExpr* expr, bool in_mem, bool allow_di_sub
     const int r = expr->RegNo();
     if (IsAllocatableSubregGpr(r, frame_pointer_needed)) {
       const uint8_t reach = state[r];
-      if (expr->mode == RtlMachineMode::kQi || expr->mode == RtlMachineMode::kHi) {
+      if (!di_compare_only &&
+          (expr->mode == RtlMachineMode::kQi || expr->mode == RtlMachineMode::kHi)) {
         const bool from_si_def =
             ((reach & kGprReachSi) != 0) &&
             ((reach & static_cast<uint8_t>(~(kGprReachSi | kGprReachSiConstInt))) == 0);
@@ -6673,7 +6740,7 @@ void RewriteAlterSubregReadsInExpr(RtlExpr* expr, bool in_mem, bool allow_di_sub
   }
   for (RtlExpr& ch : expr->children) {
     RewriteAlterSubregReadsInExpr(&ch, in_mem, allow_di_subreg, gp64, frame_pointer_needed, state,
-                                  entry_arg_read_as_si, changed);
+                                  entry_arg_read_as_si, changed, di_compare_only);
   }
 }
 
@@ -6689,7 +6756,8 @@ bool RestoreLiveDiPairSubregOperands(RtlControlFlowGraph* cfg, const Compilation
                                      Stage0ParsedCfg* parsed_cfg);
 
 bool RestoreAlterSubregNarrowingOperands(RtlControlFlowGraph* cfg,
-                                         const CompilationProfile& profile) {
+                                         const CompilationProfile& profile,
+                                         bool di_compare_only = false) {
   const size_t nb = cfg->rpo_blocks.size();
   if (nb == 0) {
     return false;
@@ -6957,7 +7025,7 @@ bool RestoreAlterSubregNarrowingOperands(RtlControlFlowGraph* cfg,
           }
         }
         RewriteAlterSubregReadsInExpr(&pat, /*in_mem=*/false, allow_di, gp64, fp_needed, cur,
-                                      entry_arg_read_as_si, &insn_changed);
+                                      entry_arg_read_as_si, &insn_changed, di_compare_only);
         StepGprModeReachSinglePattern(pat, gp64, fp64, &cur);
       }
       if (insn_changed) {
@@ -6967,7 +7035,8 @@ bool RestoreAlterSubregNarrowingOperands(RtlControlFlowGraph* cfg,
     }
   }
   parsed_cfg.FlushDirtyBlocks(cfg);
-  if (!gp64 && RestoreLiveDiPairSubregOperands(cfg, profile, fp_needed, gp64, fp64, &parsed_cfg)) {
+  if (!di_compare_only && !gp64 &&
+      RestoreLiveDiPairSubregOperands(cfg, profile, fp_needed, gp64, fp64, &parsed_cfg)) {
     any_changed = true;
   }
   return any_changed;
@@ -10704,6 +10773,12 @@ RtlControlFlowGraph InvertFinalScanInsnLinesToCfg(
   }
   CanonicalizeCfgLabels(&cfg);
   return cfg;
+}
+
+bool RestoreAlterSubregNarrowingOperandsOnCfg(RtlControlFlowGraph* cfg,
+                                              const CompilationProfile& profile,
+                                              bool di_compare_only) {
+  return cfg != nullptr && RestoreAlterSubregNarrowingOperands(cfg, profile, di_compare_only);
 }
 
 }  // namespace rom_nom_nom::lifter

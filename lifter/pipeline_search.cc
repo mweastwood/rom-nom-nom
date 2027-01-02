@@ -285,6 +285,26 @@ absl::btree_set<NogoodKey> BuildInitialExplainKeys(
   return explain_keys;
 }
 
+// Selects only active upstream choices whose explicit scope intersects the
+// witness's blamed sets (no `is_global` widening or empty-set fallback).
+absl::btree_set<NogoodKey> BuildStrictScopedExplainKeys(
+    const std::vector<ActiveChoice>& active, const ConflictWitness& witness,
+    size_t fail_stage_limit, const std::vector<std::optional<StageStepOutput>>& cached_outputs) {
+  if (active.empty() || fail_stage_limit == 0 || witness.is_global_conflict) return {};
+  const auto witness_blocks_at =
+      ComputeBackwardBlockSets(witness.blamed_blocks, fail_stage_limit - 1, cached_outputs);
+  absl::btree_set<NogoodKey> explain_keys;
+  for (const ActiveChoice& c : active) {
+    const ChoiceScope& sc = c.scope;
+    if (!sc.is_global && (SetsOverlap(sc.block_indices, witness_blocks_at[c.stage_idx]) ||
+                          SetsOverlap(sc.hard_regs, witness.blamed_hard_regs) ||
+                          SetsOverlap(sc.pseudo_regs, witness.blamed_pseudos))) {
+      explain_keys.insert(c.Key());
+    }
+  }
+  return explain_keys;
+}
+
 // Computes the transitive set of same-stage choices strictly after `target`
 // that must be reset when `target` advances: any later choice in stage `k`
 // already exhausted in this backtrack, overlapping a reset choice's scope, or
@@ -1577,9 +1597,24 @@ PipelineSearchResult SolvePipelineImpl(
   NogoodSet nogoods;
   ConflictKeyMap conf_keys;
   size_t start_stage = 0;
+  std::optional<PipelineSearchResult> best_fallback_result;
+  size_t refinement_backtracks_used = 0;
+  size_t refinement_stage_evals_used = 0;
+  constexpr size_t kMaxRefinementBacktracks = 48;
+  constexpr size_t kMaxRefinementStageEvals = 256;
+  auto return_fallback_or_result = [&]() -> PipelineSearchResult {
+    if (best_fallback_result.has_value()) {
+      best_fallback_result->stats = result.stats;
+      best_fallback_result->stats.budget_exhausted = false;
+      best_fallback_result->last_conflict = result.last_conflict;
+      return std::move(*best_fallback_result);
+    }
+    return result;
+  };
 
   while (true) {
     bool failed = false;
+    bool is_refinement_step = false;
     size_t fail_stage_limit = 0;
     bool has_seeded_explain = false;
     absl::btree_set<NogoodKey> seeded_explain_keys;
@@ -1594,32 +1629,41 @@ PipelineSearchResult SolvePipelineImpl(
         step = std::move(*precomputed_step);
         precomputed_step.reset();
       } else {
-        if (result.stats.stage_evals >= options.max_stage_evaluations) {
-          result.stats.budget_exhausted = true;
-          result.last_conflict.failing_stage = stage_kinds[s];
-          result.last_conflict.is_global_conflict = true;
-          result.last_conflict.reason = "Exceeded max_stage_evaluations budget";
-          return result;
+        if (result.stats.stage_evals >= options.max_stage_evaluations ||
+            (best_fallback_result.has_value() &&
+             refinement_stage_evals_used >= kMaxRefinementStageEvals)) {
+          if (!best_fallback_result.has_value()) {
+            result.stats.budget_exhausted = true;
+            result.last_conflict.failing_stage = stage_kinds[s];
+            result.last_conflict.is_global_conflict = true;
+            result.last_conflict.reason = "Exceeded max_stage_evaluations budget";
+          }
+          return return_fallback_or_result();
         }
         ++result.stats.stage_evals;
         ++result.stats.per_stage_evals[stage_kinds[s]];
+        if (best_fallback_result.has_value()) {
+          ++refinement_stage_evals_used;
+        }
         StageGuidance effective_guidance = stage_guidance[s];
         if (s > 0 && !cached_must_precede[s - 1].empty()) {
           effective_guidance.input_insn_must_precede = cached_must_precede[s - 1];
         }
-        if (bounds.max_overlapping_nonzero_choices > 0 && s > 0 && supports_guidance[s] &&
+        const DiscrepancySearchBounds step_bounds =
+            best_fallback_result.has_value() ? DiscrepancySearchBounds{} : bounds;
+        if (step_bounds.max_overlapping_nonzero_choices > 0 && s > 0 && supports_guidance[s] &&
             prev_cfg != nullptr && active_assignments[s].empty()) {
           for (size_t b = 0; b < prev_cfg->rpo_blocks.size(); ++b) {
             if (CountUpstreamNonZeroChoicesForBlock(s, b, cached_outputs, active_assignments) >=
-                bounds.max_overlapping_nonzero_choices) {
+                step_bounds.max_overlapping_nonzero_choices) {
               effective_guidance.suppress_choice_blocks.insert(b);
             }
           }
         }
         if (s > 0 && prev_cfg != nullptr) {
-          PopulateSkipOrderGuidanceBlocks(s, prev_cfg->rpo_blocks.size(), supports_guidance, bounds,
-                                          cached_outputs, active_assignments, guidance_rounds,
-                                          &effective_guidance);
+          PopulateSkipOrderGuidanceBlocks(s, prev_cfg->rpo_blocks.size(), supports_guidance,
+                                          step_bounds, cached_outputs, active_assignments,
+                                          guidance_rounds, &effective_guidance);
         }
         step = run_stage(s, prev_cfg, active_assignments[s], effective_guidance);
       }
@@ -1647,7 +1691,8 @@ PipelineSearchResult SolvePipelineImpl(
 
       FreshStageCheckResult check = CheckFreshStageChoicesAndNogoods(
           s, stage_kinds[s], cached_outputs, stage_kinds,
-          options.enable_conflict_directed_backjumping, bounds.max_alts_per_choice,
+          options.enable_conflict_directed_backjumping,
+          best_fallback_result.has_value() ? size_t{0} : bounds.max_alts_per_choice,
           &active_assignments, &nogoods, &conf_keys, &result.stats);
       if (check.status == FreshStageCheckStatus::kNeedsRerunStage) {
         cached_outputs[s].reset();
@@ -1667,18 +1712,55 @@ PipelineSearchResult SolvePipelineImpl(
     }
 
     if (!failed) {
-      result.ok = true;
-      result.final_cfg = cached_outputs.back()->cfg;
-      for (size_t i = 0; i < num_stages; ++i) {
-        result.stage_cfgs[stage_kinds[i]] = cached_outputs[i]->cfg;
-        result.chosen_assignments[stage_kinds[i]] = active_assignments[i];
+      std::optional<size_t> ref_stage;
+      for (size_t rev = num_stages; rev > 0; --rev) {
+        if (cached_outputs[rev - 1]->refinement_conflict.has_value()) {
+          ref_stage = rev - 1;
+          break;
+        }
       }
-      return result;
+      PipelineSearchResult valid_solution;
+      valid_solution.ok = true;
+      valid_solution.final_cfg = cached_outputs.back()->cfg;
+      valid_solution.stats = result.stats;
+      valid_solution.last_conflict = result.last_conflict;
+      for (size_t i = 0; i < num_stages; ++i) {
+        valid_solution.stage_cfgs[stage_kinds[i]] = cached_outputs[i]->cfg;
+        valid_solution.chosen_assignments[stage_kinds[i]] = active_assignments[i];
+      }
+      if (!ref_stage.has_value()) {
+        return valid_solution;
+      }
+      best_fallback_result = std::move(valid_solution);
+      const ConflictWitness& ref_witness = *cached_outputs[*ref_stage]->refinement_conflict;
+      result.last_conflict = ref_witness;
+      if (result.stats.backtracks >= options.max_backtracks ||
+          refinement_backtracks_used >= kMaxRefinementBacktracks ||
+          refinement_stage_evals_used >= kMaxRefinementStageEvals) {
+        return return_fallback_or_result();
+      }
+      const std::vector<ActiveChoice> ref_active =
+          CollectActiveChoices(cached_outputs, *ref_stage, stage_kinds, /*max_alts_per_choice=*/0);
+      absl::btree_set<NogoodKey> strict_explain =
+          BuildStrictScopedExplainKeys(ref_active, ref_witness, *ref_stage, cached_outputs);
+      if (strict_explain.empty()) {
+        return return_fallback_or_result();
+      }
+      RecordNogoodForKeys(strict_explain, active_assignments, &nogoods);
+      current_conflict = ref_witness;
+      has_seeded_explain = true;
+      seeded_explain_keys = std::move(strict_explain);
+      fail_stage_limit = *ref_stage;
+      is_refinement_step = true;
     }
 
-    if (result.stats.backtracks >= options.max_backtracks) {
-      result.stats.budget_exhausted = true;
-      return result;
+    if (result.stats.backtracks >= options.max_backtracks ||
+        (best_fallback_result.has_value() &&
+         refinement_backtracks_used >= kMaxRefinementBacktracks)) {
+      if (!best_fallback_result.has_value()) {
+        result.stats.budget_exhausted = true;
+      }
+      return return_fallback_or_result();
     }
 
     if (!has_seeded_explain) {
@@ -1686,6 +1768,9 @@ PipelineSearchResult SolvePipelineImpl(
       if (TryApplyDeadNoteOrderGuidance(current_conflict, fail_stage_limit, &stage_guidance,
                                         &seen_dead_note_guidance, &dead_note_stage)) {
         ++result.stats.backtracks;
+        if (best_fallback_result.has_value()) {
+          ++refinement_backtracks_used;
+        }
         precomputed_step.reset();
         for (size_t i = dead_note_stage; i < num_stages; ++i) {
           cached_outputs[i].reset();
@@ -1698,12 +1783,14 @@ PipelineSearchResult SolvePipelineImpl(
           current_conflict.preferred_block_insn_orders.empty() &&
           current_conflict.blamed_blocks.size() > 1;
       bool applied_guided_step = false;
+      const DiscrepancySearchBounds active_bounds =
+          best_fallback_result.has_value() ? DiscrepancySearchBounds{} : bounds;
       while (true) {
         const std::optional<std::pair<size_t, size_t>> guided_target = TryApplyInputOrderGuidance(
-            current_conflict, fail_stage_limit, supports_guidance, bounds, last_guided_stage_block,
-            cached_outputs, active_assignments, nogoods, &stage_guidance, &guidance_source_stage,
-            &seen_guidance, &pending_guidance, &guidance_rounds, &empty_order_fallbacks,
-            &seen_guided_block_insns);
+            current_conflict, fail_stage_limit, supports_guidance, active_bounds,
+            last_guided_stage_block, cached_outputs, active_assignments, nogoods, &stage_guidance,
+            &guidance_source_stage, &seen_guidance, &pending_guidance, &guidance_rounds,
+            &empty_order_fallbacks, &seen_guided_block_insns);
         if (!guided_target.has_value()) {
           break;
         }
@@ -1717,30 +1804,37 @@ PipelineSearchResult SolvePipelineImpl(
           if (guided_stage > 0 && !cached_must_precede[guided_stage - 1].empty()) {
             effective_guidance.input_insn_must_precede = cached_must_precede[guided_stage - 1];
           }
-          if (bounds.max_overlapping_nonzero_choices > 0 && guided_stage > 0 &&
+          if (active_bounds.max_overlapping_nonzero_choices > 0 && guided_stage > 0 &&
               prev_cfg != nullptr && active_assignments[guided_stage].empty()) {
             for (size_t b = 0; b < prev_cfg->rpo_blocks.size(); ++b) {
               if (CountUpstreamNonZeroChoicesForBlock(guided_stage, b, cached_outputs,
                                                       active_assignments) >=
-                  bounds.max_overlapping_nonzero_choices) {
+                  active_bounds.max_overlapping_nonzero_choices) {
                 effective_guidance.suppress_choice_blocks.insert(b);
               }
             }
           }
           if (guided_stage > 0 && prev_cfg != nullptr) {
             PopulateSkipOrderGuidanceBlocks(
-                guided_stage, prev_cfg->rpo_blocks.size(), supports_guidance, bounds,
+                guided_stage, prev_cfg->rpo_blocks.size(), supports_guidance, active_bounds,
                 cached_outputs, active_assignments, guidance_rounds, &effective_guidance);
           }
-          if (result.stats.stage_evals >= options.max_stage_evaluations) {
-            result.stats.budget_exhausted = true;
-            result.last_conflict.failing_stage = stage_kinds[guided_stage];
-            result.last_conflict.is_global_conflict = true;
-            result.last_conflict.reason = "Exceeded max_stage_evaluations budget";
-            return result;
+          if (result.stats.stage_evals >= options.max_stage_evaluations ||
+              (best_fallback_result.has_value() &&
+               refinement_stage_evals_used >= kMaxRefinementStageEvals)) {
+            if (!best_fallback_result.has_value()) {
+              result.stats.budget_exhausted = true;
+              result.last_conflict.failing_stage = stage_kinds[guided_stage];
+              result.last_conflict.is_global_conflict = true;
+              result.last_conflict.reason = "Exceeded max_stage_evaluations budget";
+            }
+            return return_fallback_or_result();
           }
           ++result.stats.stage_evals;
           ++result.stats.per_stage_evals[stage_kinds[guided_stage]];
+          if (best_fallback_result.has_value()) {
+            ++refinement_stage_evals_used;
+          }
           StageStepOutput probe = run_stage(guided_stage, prev_cfg,
                                             active_assignments[guided_stage], effective_guidance);
           const bool is_dup = probe.ok && gb < probe.cfg.rpo_blocks.size() &&
@@ -1782,6 +1876,9 @@ PipelineSearchResult SolvePipelineImpl(
         }
         if (fresh_step.has_value()) {
           ++result.stats.backtracks;
+          if (best_fallback_result.has_value()) {
+            ++refinement_backtracks_used;
+          }
           last_guided_stage_block = std::make_pair(guided_stage, gb);
           precomputed_stage = guided_stage;
           precomputed_step = std::move(*fresh_step);
@@ -1807,10 +1904,15 @@ PipelineSearchResult SolvePipelineImpl(
       last_guided_stage_block.reset();
     }
 
+    const DiscrepancySearchBounds effective_bounds =
+        (is_refinement_step || best_fallback_result.has_value()) ? DiscrepancySearchBounds{}
+                                                                 : bounds;
     const std::vector<ActiveChoice> active = CollectActiveChoices(
-        cached_outputs, fail_stage_limit, stage_kinds, bounds.max_alts_per_choice);
-    const bool allow_record_nogoods = !ConflictHasActiveGuidanceOnBlamedBlocks(
-        current_conflict, fail_stage_limit, supports_guidance, cached_outputs, stage_guidance);
+        cached_outputs, fail_stage_limit, stage_kinds, effective_bounds.max_alts_per_choice);
+    const bool allow_record_nogoods =
+        is_refinement_step ||
+        !ConflictHasActiveGuidanceOnBlamedBlocks(current_conflict, fail_stage_limit,
+                                                 supports_guidance, cached_outputs, stage_guidance);
     absl::btree_set<NogoodKey> explain_keys;
     if (has_seeded_explain) {
       explain_keys = std::move(seeded_explain_keys);
@@ -1826,13 +1928,16 @@ PipelineSearchResult SolvePipelineImpl(
     const std::vector<StageAssignments> prev_assignments = active_assignments;
     const std::optional<size_t> resume_stage = TryBacktrackFromExplain(
         active, std::move(explain_keys), std::move(seeded_exhausted_keys),
-        options.enable_conflict_directed_backjumping, bounds, cached_outputs, &active_assignments,
-        &nogoods, &conf_keys, &result.stats, allow_record_nogoods);
+        options.enable_conflict_directed_backjumping, effective_bounds, cached_outputs,
+        &active_assignments, &nogoods, &conf_keys, &result.stats, allow_record_nogoods);
     if (!resume_stage.has_value()) {
-      return result;
+      return return_fallback_or_result();
     }
 
     ++result.stats.backtracks;
+    if (best_fallback_result.has_value()) {
+      ++refinement_backtracks_used;
+    }
     precomputed_step.reset();
     absl::btree_set<size_t> changed_blocks;
     bool global_changed = !cached_outputs[*resume_stage].has_value();

@@ -5479,7 +5479,7 @@ TEST_F(InvertDoCrossJumpTest,
         InvertDoCrossJumpWithChoices(pos_in, o2_prof, {}, nullptr, &choices);
     EXPECT_EQ(alt0.rpo_blocks.size(), 5u) << alt0.FormatSummary();
     auto cit = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
-      return (cp.choice_id >> 32) == 0x53320A00u && cp.debug_label == "stage2_join_uncross_b2";
+      return (cp.choice_id >> 32) == 0x53320A00u && cp.debug_label == "stage2_cond_join_clone_b2";
     });
     ASSERT_NE(cit, choices.end());
     EXPECT_EQ(cit->num_alternatives, 2u);

@@ -1050,6 +1050,7 @@ cc_library(
     hdrs = ["invert_fill_simple_delay_slots.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":invert_final_scan_insn",
         ":mips_idiom_utils",
         ":pipeline_search",
         ":reconstruct_hard_reg_liveness",

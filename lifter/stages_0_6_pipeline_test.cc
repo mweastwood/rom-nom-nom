@@ -2115,8 +2115,13 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
     EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
   }
 
-  // Negative 2: spill-heavy functions (`!spill_slots.empty()`) skip guided
-  // ChoicePoints when `mis > 0` so Stage 4 is never re-entered on spill stress.
+  // Positive 2b & Negative 2: spill-bearing functions (`!spill_slots.empty()`)
+  // and high-pressure single-block leaves (`rpo_blocks.size() == 1` with
+  // callee-saved local regs) emit the same lazy Stage-4 authentic-refs
+  // ChoicePoint (`alt == 0` reconciled, `alt == 1` authentic) only when a
+  // `mis == 0` intra-block reorder exists on a call-free block (positive),
+  // skipping multi-block spill-free `max_regno > 160` functions, low-pressure
+  // single-block leaves, and call-bearing / call-crossing blocks (negative).
   {
     RtlControlFlowGraph cfg = make_guided_lreg_cfg();
     cfg.sideband.spill_slots.push_back(
@@ -2124,8 +2129,142 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
     std::vector<ChoicePoint> choices;
     stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&cfg, o2_prof, /*assignments=*/{},
                                                               StageGuidance{}, &choices);
-    EXPECT_TRUE(choices.empty());
+    ASSERT_EQ(choices.size(), 1u);
+    EXPECT_EQ(choices[0].debug_label, "stage4_authentic_local_refs_b0");
+    EXPECT_EQ(choices[0].scope.pseudo_regs, (absl::btree_set<int>{74}));
     EXPECT_EQ(cfg.sideband.reg_n_refs.at(74), 5);
+
+    RtlControlFlowGraph alt1_cfg = make_guided_lreg_cfg();
+    alt1_cfg.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    StageAssignments alt1_assign;
+    alt1_assign[choices[0].choice_id] = 1;
+    std::vector<ChoicePoint> alt1_choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&alt1_cfg, o2_prof, alt1_assign,
+                                                              StageGuidance{}, &alt1_choices);
+    ASSERT_EQ(alt1_choices.size(), 1u);
+    EXPECT_EQ(alt1_cfg.sideband.reg_n_refs.at(74), 2);
+
+    // Stage 8 matching wide local-conflict detector triggers on call-free
+    // spill-bearing block (positive) and skips call-bearing block (negative).
+    RtlControlFlowGraph pre_flow = cfg;
+    pre_flow.pass = RtlPassKind::kCse2;
+    for (auto& blk : pre_flow.rpo_blocks) {
+      for (std::string& s : blk.instructions) {
+        if (const size_t pos = s.find(" (expr_list:"); pos != std::string::npos) {
+          s.erase(pos);
+        }
+      }
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(cfg, pre_flow, o2_prof,
+                                                                            StageGuidance{}),
+              std::optional<size_t>(0));
+
+    // Negative: single-block spill-free `max_regno > 160` function without
+    // callee-saved local pressure stays reconciled.
+    RtlControlFlowGraph single_wide_cfg = make_guided_lreg_cfg();
+    single_wide_cfg.sideband.max_regno = 170;
+    single_wide_cfg.rpo_blocks.resize(1);
+    single_wide_cfg.rpo_blocks[0].successors.clear();
+    single_wide_cfg.sideband.basic_block_live_at_start.erase(1);
+    single_wide_cfg.sideband.reg_renumber.erase(73);
+    single_wide_cfg.sideband.reg_n_refs.erase(73);
+    single_wide_cfg.sideband.reg_n_sets.erase(73);
+    single_wide_cfg.sideband.reg_n_deaths.erase(73);
+    single_wide_cfg.sideband.reg_live_length.erase(73);
+    single_wide_cfg.rpo_blocks[0].instructions[2] =
+        "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 72)) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))";
+    single_wide_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    std::vector<ChoicePoint> single_wide_choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(
+        &single_wide_cfg, o2_prof, /*assignments=*/{}, StageGuidance{}, &single_wide_choices);
+    EXPECT_TRUE(single_wide_choices.empty());
+    EXPECT_EQ(single_wide_cfg.sideband.reg_n_refs.at(74), 5);
+
+    // Negative: call-bearing block outside the tight Stage-8 gate skips wide
+    // local-ref emission and Stage-8 conflict even when the diffed pseudo does
+    // not cross the call.
+    RtlControlFlowGraph non_crossing_call_cfg = make_guided_lreg_cfg();
+    non_crossing_call_cfg.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    non_crossing_call_cfg.rpo_blocks[0].instructions.push_back(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"Helper\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    non_crossing_call_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    std::vector<ChoicePoint> non_crossing_call_choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&non_crossing_call_cfg, o2_prof,
+                                                              /*assignments=*/{}, StageGuidance{},
+                                                              &non_crossing_call_choices);
+    EXPECT_TRUE(non_crossing_call_choices.empty());
+    EXPECT_EQ(non_crossing_call_cfg.sideband.reg_n_refs.at(74), 5);
+    RtlControlFlowGraph non_crossing_pre_flow = non_crossing_call_cfg;
+    non_crossing_pre_flow.pass = RtlPassKind::kCse2;
+    for (auto& blk : non_crossing_pre_flow.rpo_blocks) {
+      for (std::string& s : blk.instructions) {
+        if (const size_t pos = s.find(" (expr_list:"); pos != std::string::npos) {
+          s.erase(pos);
+        }
+      }
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  non_crossing_call_cfg, non_crossing_pre_flow, o2_prof, StageGuidance{}),
+              std::nullopt);
+
+    // Negative: multi-block spill-free `max_regno > 160` functions stay
+    // reconciled rather than emitting wide authentic choices.
+    RtlControlFlowGraph wide_cfg = make_guided_lreg_cfg();
+    wide_cfg.sideband.max_regno = 170;
+    std::vector<ChoicePoint> wide_choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&wide_cfg, o2_prof,
+                                                              /*assignments=*/{}, StageGuidance{},
+                                                              &wide_choices);
+    EXPECT_TRUE(wide_choices.empty());
+    EXPECT_EQ(wide_cfg.sideband.reg_n_refs.at(74), 5);
+
+    // Negative: spill-bearing function exceeding `kStage48WideMaxMaxRegno`
+    // (`> 320`) skips wide local-ref choice emission and Stage-8 conflict.
+    RtlControlFlowGraph huge_regno_cfg = make_guided_lreg_cfg();
+    huge_regno_cfg.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    huge_regno_cfg.sideband.max_regno = 321;
+    std::vector<ChoicePoint> huge_regno_choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(
+        &huge_regno_cfg, o2_prof, /*assignments=*/{}, StageGuidance{}, &huge_regno_choices);
+    EXPECT_TRUE(huge_regno_choices.empty());
+    EXPECT_EQ(huge_regno_cfg.sideband.reg_n_refs.at(74), 5);
+    RtlControlFlowGraph huge_regno_pre_flow = huge_regno_cfg;
+    huge_regno_pre_flow.pass = RtlPassKind::kCse2;
+    for (auto& blk : huge_regno_pre_flow.rpo_blocks) {
+      for (std::string& s : blk.instructions) {
+        if (const size_t pos = s.find(" (expr_list:"); pos != std::string::npos) {
+          s.erase(pos);
+        }
+      }
+      blk.SyncRtlInsnsFromInstructions();
+    }
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  huge_regno_cfg, huge_regno_pre_flow, o2_prof, StageGuidance{}),
+              std::nullopt);
+
+    // Negative: call-crossing pseudos outside the tight Stage-8 gate skip wide
+    // emission to prevent cross-call schedule thrashing.
+    RtlControlFlowGraph wide_cc_cfg = make_guided_lreg_cfg();
+    wide_cc_cfg.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    wide_cc_cfg.rpo_blocks[0].instructions.insert(
+        wide_cc_cfg.rpo_blocks[0].instructions.begin() + 3,
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"Helper\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    wide_cc_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    std::vector<ChoicePoint> wide_cc_choices;
+    stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(&wide_cc_cfg, o2_prof,
+                                                              /*assignments=*/{}, StageGuidance{},
+                                                              &wide_cc_choices);
+    EXPECT_TRUE(wide_cc_choices.empty());
+    EXPECT_EQ(wide_cc_cfg.sideband.reg_n_refs.at(74), 5);
   }
 
   // Negative 3: when single-block `r74` already has authentic `reg_n_refs == 2`,
@@ -2396,8 +2535,9 @@ TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegativ
               std::nullopt);
   }
 
-  // Negative 2: spill-heavy functions (`!spill_slots.empty()`) and `-O1`
-  // (`!RunsSched2()`) skip the local-ref inflation conflict.
+  // Positive 1a & Negative 2: `-O1` (`!RunsSched2()`) skips the local-ref
+  // inflation conflict; call-free spill-bearing blocks (`!spill_slots.empty()`)
+  // trigger it under `-O2`, whereas call-bearing spill-bearing blocks skip it.
   {
     auto [post_flow, pre_flow] = make_flow_pair();
     EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
@@ -2405,6 +2545,30 @@ TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegativ
               std::nullopt);
     post_flow.sideband.spill_slots.push_back(
         RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 75});
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post_flow, pre_flow, o2_prof, StageGuidance{}),
+              std::optional<size_t>(0));
+    // Wide spill-bearing local-ref conflict emits soft `refinement_conflict`:
+    // without an upstream pseudo-scoped Stage-4 choice, `PipelineSolver`
+    // returns `ok == true` with zero backtracks while recording the witness.
+    {
+      const PipelineSolver solver = MakeStages0To6PipelineSolver(
+          o2_prof, RtlPassKind::kCse2,
+          {.verify_flow_replay = true, .start_pass = RtlPassKind::kFlow});
+      const PipelineSearchResult res = solver.SolveFromCfg(post_flow, {.max_backtracks = 4});
+      EXPECT_TRUE(res.ok);
+      EXPECT_EQ(res.stats.backtracks, size_t{0});
+      EXPECT_EQ(res.last_conflict.failing_stage, PipelineStage::kStage8Flow);
+      EXPECT_EQ(res.last_conflict.blamed_pseudos, (absl::btree_set<int>{74}));
+    }
+    post_flow.rpo_blocks[0].instructions.push_back(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"Helper\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    post_flow.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    pre_flow.rpo_blocks[0].instructions.push_back(
+        "(parallel[ (call (mem:SI (symbol_ref:SI (\"Helper\"))) (const_int 16)) "
+        "(clobber (reg:SI 31 ra)) ] )");
+    pre_flow.rpo_blocks[0].SyncRtlInsnsFromInstructions();
     EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
                   post_flow, pre_flow, o2_prof, StageGuidance{}),
               std::nullopt);

@@ -5317,5 +5317,109 @@ TEST(InvertFillSimpleDelaySlotsUnitTest,
   }
 }
 
+TEST(InvertFillSimpleDelaySlotsTest,
+     RefoldDelaySlotSplitAdddi3RestoresDownstreamDiSubregComparePositiveAndNegative) {
+  // Mirrors `final.c:1928-1946, 2095-2107` (`alter_subreg`) +
+  // `reorg.c:2950-3250` (`fill_simple_delay_slots`): once unfilling a jump
+  // delay slot re-folds a split `!gp64` `adddi3` back into `(set (reg:DI 8 t0)
+  // (plus:DI ...))`, re-running `RestoreAlterSubregNarrowingOperandsOnCfg`
+  // recovers `(subreg:SI (reg:DI 8 t0) 0)` on a downstream `DImode` compare
+  // (positive), whereas a competing `SImode` def on another path suppresses
+  // wrapping (negative).
+  const CompilationProfile o2_mips2{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto run_case = [&](bool competing_si_def) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6, 7, 29, 31}},
+        {1, {4, 5, 6, 7, 8, 9, 29, 31}},
+        {2, {4, 5, 6, 7, 8, 9, 29, 31}},
+        {3, {6, 7, 8, 9, 29, 31}},
+        {4, {2, 29, 31}},
+    };
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {2, 1};
+    b0.AddPatternOnly("(set (reg:DI 8 t0) (reg:DI 4 a0))");
+    b0.AddPatternOnly(
+        "(set (pc) (if_then_else (eq:SI (reg:SI 4 a0) (const_int 0)) (label_ref L2) (pc)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    // B1: delay-slot-split `adddi3` writing `$8:$9` (`t0:t1`).
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.predecessors = {0};
+    b1.successors = {3};
+    b1.AddPatternOnly("(set (reg:SI 9 t1) (plus:SI (reg:SI 9 t1) (reg:SI 7 a3)))");
+    b1.AddPatternOnly("(set (reg:SI 10 t2) (ltu:SI (reg:SI 9 t1) (reg:SI 7 a3)))");
+    b1.AddPatternOnly("(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 6 a2)))");
+    b1.AddPatternOnly(
+        "(sequence [(jump_insn (set (pc) (label_ref L3))) "
+        "(insn (set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (reg:SI 10 t2))))])");
+    b1.SyncRtlInsnsFromInstructions();
+
+    // B2: optional competing plain `SImode` write to `$8 t0`.
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {0};
+    b2.successors = {3};
+    if (competing_si_def) {
+      b2.AddPatternOnly("(set (reg:SI 8 t0) (const_int 7))");
+    } else {
+      b2.AddPatternOnly("(set (reg:DI 8 t0) (reg:DI 6 a2))");
+    }
+    b2.SyncRtlInsnsFromInstructions();
+
+    // B3: downstream compare testing bare `(reg:SI 8 t0)`.
+    RtlBasicBlock b3;
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.successors = {4};
+    b3.AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 8 t0) (subreg:SI (reg:DI 6 a2) 0)) "
+        "(label_ref L4) (pc)))");
+    if (competing_si_def) {
+      b3.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+    } else {
+      b3.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+    }
+    b3.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b4;
+    b4.id = 4;
+    b4.has_label = true;
+    b4.predecessors = {3};
+    if (competing_si_def) {
+      b4.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 8 t0))");
+      b4.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    } else {
+      b4.AddPatternOnly("(set (reg/i:DI 2 v0) (reg:DI 8 t0))");
+      b4.AddPatternOnly("(use (reg/i:DI 2 v0))");
+    }
+    b4.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b4.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2), std::move(b3), std::move(b4)};
+    return InvertFillSimpleDelaySlots(cfg, o2_mips2);
+  };
+
+  const RtlControlFlowGraph pos = run_case(/*competing_si_def=*/false);
+  ASSERT_GE(pos.rpo_blocks.size(), 4u);
+  EXPECT_NE(pos.rpo_blocks[3].instructions[0].find("(subreg:SI (reg:DI 8 t0) 0)"),
+            std::string::npos)
+      << pos.FormatSummary();
+
+  const RtlControlFlowGraph neg = run_case(/*competing_si_def=*/true);
+  ASSERT_GE(neg.rpo_blocks.size(), 4u);
+  EXPECT_EQ(neg.rpo_blocks[3].instructions[0].find("(subreg:SI (reg:DI 8 t0) 0)"),
+            std::string::npos)
+      << neg.FormatSummary();
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

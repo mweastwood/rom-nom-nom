@@ -2871,7 +2871,8 @@ void ApplyArgSelfMoveRestorePlan(RtlControlFlowGraph* cfg, const CompilationProf
 // ============================================================================
 
 void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile& profile,
-                                        bool allow_interblock_def_and_read = false) {
+                                        bool allow_interblock_def_and_read = false,
+                                        bool interblock_fpr_only = false) {
   const ParsedCfgContext ctx = BuildParsedCfgContext(*cfg, profile);
   const size_t n = cfg->rpo_blocks.size();
   if (!ctx.valid || n == 0) {
@@ -2975,8 +2976,16 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
           }
           const int hr = item.children[0].RegNo();
           const RtlMachineMode mode = item.children[0].mode;
-          if (!IsMipsO32CallArgReg(hr) || written_since_call.TestBit(hr) ||
-              self_move_since_call.TestBit(hr) || !BlockLiveInContains(*cfg, b, hr)) {
+          const int span = std::max(1, HardRegnoNregs(hr, {mode, ""}, ctx.mips_cfg));
+          bool all_live_in = true;
+          for (int w = 0; w < span; ++w) {
+            if (!BlockLiveInContains(*cfg, b, hr + w)) {
+              all_live_in = false;
+              break;
+            }
+          }
+          if (!IsMipsO32CallArgReg(hr) || HardRegSetIntersectsSpan(written_since_call, hr, span) ||
+              HardRegSetIntersectsSpan(self_move_since_call, hr, span) || !all_live_in) {
             continue;
           }
           // Mirrors `function.c:assign_parms` + `calls.c:479` + `combine.c` +
@@ -2985,15 +2994,18 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
           // collapses in `combine` to `(set (reg:M hr) (reg:M hr))` (no
           // `REG_DEAD`) right before the call and is deleted by `sched2`.
           if (b == 0) {
-            if (before_first_call_in_b && !read_before_call_in_b.TestBit(hr)) {
+            if (before_first_call_in_b &&
+                !HardRegSetIntersectsSpan(read_before_call_in_b, hr, span)) {
               call_self_moves.push_back(
                   PendingCallSelfMove{.hr = hr, .mode = mode, .attach_reg_dead = false});
             }
             continue;
           }
+          const bool allow_interblock_for_hr =
+              allow_interblock_def_and_read && (!interblock_fpr_only || hr >= kFirstFprRegnum);
           const bool read_before_call =
               read_before_call_in_b.TestBit(hr) ||
-              (allow_interblock_def_and_read && def_and_read_reaches_in[b].TestBit(hr));
+              (allow_interblock_for_hr && def_and_read_reaches_in[b].TestBit(hr));
           if (!def_reaches_in[b].TestBit(hr) || entry_unmodified_in[b].TestBit(hr) ||
               !read_before_call) {
             continue;
@@ -3005,13 +3017,83 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
                   [](const PendingCallSelfMove& a, const PendingCallSelfMove& b_item) {
                     return LookupAbiArgCanonicalOrder(a.hr) < LookupAbiArgCanonicalOrder(b_item.hr);
                   });
+        // Mirrors `caller-save.c:436-463` (`save_call_clobbered_regs`):
+        // `reload` inserts caller-save stack stores immediately before
+        // `CALL_INSN`, AFTER `calls.c:479` argument-setup moves. Place restored
+        // call-arg self-moves ahead of contiguous immediately-preceding
+        // caller-save stack stores of disjoint call-clobbered registers.
+        size_t insert_at = new_insns.size();
+        if (!call_self_moves.empty()) {
+          HardRegSet fusage_regs;
+          for (const RtlExpr& item : fusage) {
+            if (item.op == RtlOp::kUse && !item.children.empty() && item.children[0].IsHardReg()) {
+              MarkHardRegSpan(item.children[0].RegNo(), item.children[0].mode, ctx.mips_cfg,
+                              &fusage_regs);
+            }
+          }
+          const int stack_base = cfg->sideband.frame_pointer_needed ? 30 : 29;
+          auto is_plain_stack_slot = [&](const RtlExpr& mem) {
+            if (!mem.IsMem() || mem.children.size() != 1 || mem.flags.volatil ||
+                mem.flags.in_struct || mem.flags.unchanging) {
+              return false;
+            }
+            const RtlExpr& a = mem.children[0];
+            if (a.IsHardReg() && !a.IsArgPointerReg() && a.RegNo() == stack_base) {
+              return true;
+            }
+            return a.op == RtlOp::kPlus && a.children.size() == 2 && a.children[0].IsHardReg() &&
+                   !a.children[0].IsArgPointerReg() && a.children[0].RegNo() == stack_base &&
+                   a.children[1].IsConstInt() && a.children[1].int_val >= 0;
+          };
+          while (insert_at > 0) {
+            auto prev_pn = ParsePatternAndNotes(new_insns[insert_at - 1]);
+            if (!prev_pn.ok() || !prev_pn->pattern.IsSet() ||
+                prev_pn->pattern.children.size() != 2 || !prev_pn->pattern.SetSrc().IsHardReg() ||
+                prev_pn->pattern.SetSrc().flags.integrated ||
+                !is_plain_stack_slot(prev_pn->pattern.SetDest())) {
+              break;
+            }
+            const int cs_hr = prev_pn->pattern.SetSrc().RegNo();
+            const RtlMachineMode cs_mode = prev_pn->pattern.SetSrc().mode;
+            const bool cs_is_fpr = (cs_hr >= kFirstFprRegnum);
+            if (!IsCallerSavedInClass(cs_hr, cs_is_fpr, ctx.mips_cfg)) {
+              break;
+            }
+            const int cs_span = std::max(1, HardRegnoNregs(cs_hr, {cs_mode, ""}, ctx.mips_cfg));
+            if (HardRegSetIntersectsSpan(fusage_regs, cs_hr, cs_span)) {
+              break;
+            }
+            bool bad_note = false;
+            for (const RtlRegNote& n : prev_pn->reg_notes) {
+              if (n.kind == RtlMachineMode::kRegEquiv || n.kind == RtlMachineMode::kRegEqual) {
+                bad_note = true;
+                break;
+              }
+              if (n.kind == RtlMachineMode::kRegDead && n.datum.IsHardReg()) {
+                const int d_hr = n.datum.RegNo();
+                const int d_span =
+                    std::max(1, HardRegnoNregs(d_hr, {n.datum.mode, ""}, ctx.mips_cfg));
+                if (d_hr < cs_hr + cs_span && cs_hr < d_hr + d_span) {
+                  bad_note = true;
+                  break;
+                }
+              }
+            }
+            if (bad_note) {
+              break;
+            }
+            --insert_at;
+          }
+        }
         for (const PendingCallSelfMove& mv : call_self_moves) {
           std::string mv_s = MakeNoopSelfMoveInsn(mv.hr, mv.mode, mv.attach_reg_dead);
           RtlInsn rinsn;
           rinsn.canonical_pattern = mv_s;
           rinsn.is_synthetic_rtl_expansion = true;
-          new_insns.push_back(std::move(mv_s));
-          new_rtl_insns.push_back(std::move(rinsn));
+          new_insns.insert(new_insns.begin() + static_cast<ptrdiff_t>(insert_at), std::move(mv_s));
+          new_rtl_insns.insert(new_rtl_insns.begin() + static_cast<ptrdiff_t>(insert_at),
+                               std::move(rinsn));
+          ++insert_at;
           blk_changed = true;
           any_inserted = true;
         }
@@ -3026,7 +3108,7 @@ void RestorePreScheduleCallArgNoopMoves(RtlControlFlowGraph* cfg, const Compilat
         int self_hr = -1;
         RtlMachineMode self_mode = RtlMachineMode::kNone;
         if (IsLeadingNoopSelfMoveForReg(pn, &self_hr, &self_mode)) {
-          self_move_since_call.SetBit(self_hr);
+          MarkHardRegSpan(self_hr, self_mode, ctx.mips_cfg, &self_move_since_call);
         } else {
           HardRegSet unread_reads = s.read_regs;
           unread_reads.AndCompl(written_since_call);
@@ -3666,7 +3748,8 @@ void RestoreDeletedNoopMoves(RtlControlFlowGraph* cfg, const CompilationProfile&
                                 PlanArgSelfMoveRestores(ctx, /*check_sched2_multi_cycle=*/false),
                                 /*skip_block_end=*/true, /*only_block_end=*/false);
   }
-  RestorePreScheduleCallArgNoopMoves(cfg, profile);
+  RestorePreScheduleCallArgNoopMoves(cfg, profile, /*allow_interblock_def_and_read=*/true,
+                                     /*interblock_fpr_only=*/true);
   RestorePreScheduleCallReturnNoopMoves(cfg, profile);
   RestoreNoConflictSignExtendNoopMoves(cfg, profile);
 }

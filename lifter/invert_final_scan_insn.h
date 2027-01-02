@@ -34,6 +34,16 @@ RtlControlFlowGraph InvertFinalScanInsnLinesToCfg(
     absl::Span<const Stage0ConstantPoolEntry> constant_pool = {},
     const CompilationProfile* profile = nullptr);
 
+// Reverses GCC 2.7.2 `final.c:1928-1946, 2095-2107` (`final_scan_insn` ->
+// `alter_subreg`): restores narrowing `(subreg:QI/HI (reg:SI r) 0)` and
+// `(subreg:SI (reg:DI base) 0/1)` read operands over the CFG. When
+// `di_compare_only` is true (used after Stage 1 delay-slot unfilling re-folds
+// split `!gp64` `DImode` idioms), restricts rewriting to `DImode`
+// `if_then_else` / `setcc` comparison operands.
+bool RestoreAlterSubregNarrowingOperandsOnCfg(RtlControlFlowGraph* cfg,
+                                              const CompilationProfile& profile,
+                                              bool di_compare_only = false);
+
 }  // namespace rom_nom_nom::lifter
 
 namespace rom_nom_nom {

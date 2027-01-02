@@ -17,6 +17,7 @@
 #include "core/compiler_flags.h"
 #include "core/rtl_cfg.h"
 #include "core/rtl_expr.h"
+#include "lifter/invert_final_scan_insn.h"
 #include "lifter/mips_idiom_utils.h"
 #include "lifter/pipeline_search.h"
 #include "lifter/reconstruct_hard_reg_liveness.h"
@@ -1250,6 +1251,25 @@ bool RecombineReorgSplitIdioms(RtlControlFlowGraph* cfg, const CompilationProfil
   if (has_remaining_sequence) {
     RecomputePostReloadLiveAtStart(cfg, profile);
     return false;
+  }
+
+  // Mirrors `final.c:1928-1946, 2095-2107` (`alter_subreg`) +
+  // `reorg.c:2950-3250` (`fill_simple_delay_slots`): once delay-slot unfilling
+  // re-folds split `!gp64` `DImode` idioms (`adddi3`/`subdi3`/`xordi3`) back
+  // into `DImode` defs/uses, re-run `RestoreAlterSubregNarrowingOperandsOnCfg`
+  // so downstream `DImode` comparisons/reads recover `(subreg:SI (reg:DI dh) 0/1)`.
+  if (folded_bare_si_multi_insn && !gp64 && flags.opt_level > 0) {
+    std::vector<std::vector<std::string>> pre_subreg_insns(cfg->rpo_blocks.size());
+    for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+      pre_subreg_insns[b] = cfg->rpo_blocks[b].instructions;
+    }
+    if (RestoreAlterSubregNarrowingOperandsOnCfg(cfg, profile, /*di_compare_only=*/true)) {
+      for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
+        if (cfg->rpo_blocks[b].instructions != pre_subreg_insns[b]) {
+          touched_blocks->insert(b);
+        }
+      }
+    }
   }
 
   const auto saved_max_regno = cfg->sideband.max_regno;

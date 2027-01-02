@@ -7386,6 +7386,48 @@ void ApplyStage0SpeculativeCallArgsChoice(RtlControlFlowGraph* cfg,
   }
 }
 
+// Mirrors `combine.c:1898-1987, 10836-10846`: detects a 2-insn `SIGN_EXTEND`
+// `PARALLEL` (`added_sets_1 == 1`) result `(set (reg:SI r_ext) (sign_extend:SI
+// (mem:QI/HI ...)))` followed by `(set (reg:QI/HI r_sub) (subreg:QI/HI (reg:SI
+// r_ext) 0))` (`r_sub != r_ext`) whose eliminated `SImode` shift temporary
+// leaves a block-head `(use (mem:SI slot))` spill anchor in `b > 0`.
+bool BlockHasSignExtendSubwordCopyCombineCandidate(
+    const std::vector<std::pair<size_t, RtlPatternAndNotes>>& flat) {
+  for (size_t i = 0; i + 1 < flat.size(); ++i) {
+    const RtlExpr& p = flat[i].second.pattern;
+    if (!p.IsSet() || p.children.size() != 2 || !p.SetDest().IsHardReg() ||
+        p.SetDest().mode != RtlMachineMode::kSi || p.SetSrc().op != RtlOp::kSignExtend ||
+        p.SetSrc().mode != RtlMachineMode::kSi || p.SetSrc().children.size() != 1 ||
+        !p.SetSrc().children[0].IsMem() || p.SetSrc().children[0].flags.volatil) {
+      continue;
+    }
+    const RtlMachineMode sub_mode = p.SetSrc().children[0].mode;
+    if (sub_mode != RtlMachineMode::kQi && sub_mode != RtlMachineMode::kHi) {
+      continue;
+    }
+    const int r_ext = p.SetDest().RegNo();
+    for (size_t j = i + 1; j < flat.size(); ++j) {
+      const RtlExpr& q = flat[j].second.pattern;
+      bool is_call = false;
+      q.Visit([&](const RtlExpr& n) { is_call |= (n.op == RtlOp::kCall); });
+      if (is_call) break;
+      if (q.IsSet() && q.children.size() == 2 && q.SetDest().IsHardReg() &&
+          q.SetDest().mode == sub_mode && q.SetDest().RegNo() != r_ext &&
+          q.SetSrc().op == RtlOp::kSubreg && q.SetSrc().mode == sub_mode &&
+          q.SetSrc().int_val == 0 && q.SetSrc().children.size() == 1 &&
+          q.SetSrc().children[0].IsHardReg() &&
+          q.SetSrc().children[0].mode == RtlMachineMode::kSi &&
+          q.SetSrc().children[0].RegNo() == r_ext) {
+        return true;
+      }
+      if (q.IsSet() && q.SetDest().IsHardReg() && q.SetDest().RegNo() == r_ext) {
+        break;
+      }
+    }
+  }
+  return false;
+}
+
 // Mirrors `combine.c:1994-2022, 2306, 10836-10846` + `reload1.c:654, 2331, 2352`
 // + `final.c:1602-1607` (`case USE: case CLOBBER: break;`): reconstruct
 // `final`-erased `b > 0` `(use (mem:M slot)) (REG_DEAD (mem:M slot))` anchors
@@ -7438,7 +7480,12 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
 
   std::vector<bool> accessed(num_slots, false);
   bool b0_has_cand = false;
-  std::vector<std::pair<size_t, RtlMachineMode>> nonzero_cands;
+  struct CombineUseAnchorCand {
+    size_t block = 0;
+    RtlMachineMode mode = RtlMachineMode::kSi;
+    bool is_sext_subword_copy = false;
+  };
+  std::vector<CombineUseAnchorCand> nonzero_cands;
   for (size_t b = 0; b < cfg->rpo_blocks.size(); ++b) {
     const auto flat = unpack_blk(cfg->rpo_blocks[b], /*drop_annulled_slot=*/false, nullptr);
     absl::btree_map<int, int64_t> reg_const, reg_base_off;
@@ -7540,6 +7587,15 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
         flat.front().second.pattern.children[0].IsMem()) {
       continue;
     }
+    if (BlockHasSignExtendSubwordCopyCombineCandidate(flat)) {
+      if (b == 0) {
+        b0_has_cand = true;
+      } else {
+        nonzero_cands.push_back(CombineUseAnchorCand{
+            .block = b, .mode = RtlMachineMode::kSi, .is_sext_subword_copy = true});
+      }
+      continue;
+    }
     const RtlExpr& br = flat.back().second.pattern;
     if (!br.IsSet() || br.SetDest().op != RtlOp::kPc || br.SetSrc().op != RtlOp::kIfThenElse ||
         br.SetSrc().children.size() != 3) {
@@ -7596,17 +7652,37 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
     if (b == 0) {
       b0_has_cand = true;
     } else {
-      nonzero_cands.emplace_back(b, cm);
+      nonzero_cands.push_back(
+          CombineUseAnchorCand{.block = b, .mode = cm, .is_sext_subword_copy = false});
     }
   }
   if (nonzero_cands.empty()) return;
+  // Prioritize deterministic `combine.c:1898-1987` `SIGN_EXTEND` `PARALLEL`
+  // (`added_sets_1 == 1`) witnesses ahead of incidental `(set r_zero 0)` before
+  // `branch_zero` when fewer unaccessed spill slots exist than candidates.
+  std::stable_sort(nonzero_cands.begin(), nonzero_cands.end(),
+                   [](const CombineUseAnchorCand& a, const CombineUseAnchorCand& b_cand) {
+                     return a.is_sext_subword_copy && !b_cand.is_sext_subword_copy;
+                   });
 
   constexpr int kMaxPlausibleGap = 16;
   int last_accessed = -1;
   for (int s = num_slots - 1; s >= 0 && last_accessed < 0; --s) {
     if (accessed[s]) last_accessed = s;
   }
-  if (last_accessed < 0 || (num_slots - 1 - last_accessed) >= kMaxPlausibleGap) return;
+  if (last_accessed < 0) {
+    // When no stack slots are directly accessed in the function, only
+    // deterministic `combine.c:1898-1987` `SIGN_EXTEND` `PARALLEL` witnesses
+    // (not incidental `(set r_zero 0)` + `branch_zero` loops) may claim an
+    // unaccessed 8-byte frame slot.
+    nonzero_cands.erase(
+        std::remove_if(nonzero_cands.begin(), nonzero_cands.end(),
+                       [](const CombineUseAnchorCand& c) { return !c.is_sext_subword_copy; }),
+        nonzero_cands.end());
+    if (nonzero_cands.empty() || num_slots > 4) return;
+  } else if ((num_slots - 1 - last_accessed) >= kMaxPlausibleGap) {
+    return;
+  }
   int first_spill_slot = 0;
   for (int s = 0, run = 0; s <= last_accessed; ++s) {
     if (!accessed[s]) {
@@ -7630,7 +7706,7 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
   const uint64_t cid = kStage0CombineUseAnchorChoicePrefix;
   if (out_choices != nullptr) {
     ChoiceScope scope;
-    for (size_t i = 0; i < assign_count; ++i) scope.block_indices.insert(nonzero_cands[i].first);
+    for (size_t i = 0; i < assign_count; ++i) scope.block_indices.insert(nonzero_cands[i].block);
     out_choices->push_back(ChoicePoint{.stage = PipelineStage::kStage0FinalAndGas,
                                        .choice_id = cid,
                                        .scope = std::move(scope),
@@ -7643,8 +7719,8 @@ void ApplyStage0CombineUseAnchorChoices(RtlControlFlowGraph* cfg, const Compilat
       flags.RunsSched2() ? std::optional<RegFacts>(RegFacts::FromCfg(*cfg, profile, Phase::kSched2))
                          : std::nullopt;
   for (size_t i = 0; i < assign_count; ++i) {
-    const size_t b = nonzero_cands[i].first;
-    const RtlMachineMode cm = nonzero_cands[i].second;
+    const size_t b = nonzero_cands[i].block;
+    const RtlMachineMode cm = nonzero_cands[i].mode;
     const int64_t mem_off =
         start_off + 8 * int64_t{unaccessed_slots[slot_start + i]} + (8 - mode_bytes(cm));
     const RtlExpr base_expr = RtlExpr::MakeReg(RtlMachineMode::kSi, base_reg);

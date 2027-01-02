@@ -3881,5 +3881,207 @@ TEST(PipelineSearchTest,
   }
 }
 
+TEST(PipelineSearchTest, SoftRefinementConflictStrictlyScopedCbjAndFallback) {
+  auto make_base_cfg = [](int tag) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly("(nop)");
+    cfg.sideband.reg_n_refs[74] = tag;
+    return cfg;
+  };
+
+  // Case 1 (Positive): Stage 8 attaches `refinement_conflict` blaming pseudo
+  // `74` on an `ok == true` output. Stage 7 exposes a 10-alt `is_global` choice
+  // and Stage 4 exposes a 2-alt `pseudo_regs = {74}` choice. Solver jumps
+  // directly to Stage 4 in 1 backtrack without exploring Stage 7's global
+  // choice and converges to the refined (`alt == 1`) output.
+  {
+    size_t stage7_nonzero_evals = 0;
+    std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage4GregReload,
+        [&](const RtlControlFlowGraph& /*in*/, const StageAssignments& assign) {
+          const size_t alt = LookupChoiceAssignment(assign, 401);
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = make_base_cfg(alt == 0 ? 5 : 2);
+          ChoicePoint cp;
+          cp.stage = PipelineStage::kStage4GregReload;
+          cp.choice_id = 401;
+          cp.scope.pseudo_regs = {74};
+          cp.num_alternatives = 2;
+          out.choice_points.push_back(std::move(cp));
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage7Combine,
+        [&](const RtlControlFlowGraph& in, const StageAssignments& assign) {
+          if (LookupChoiceAssignment(assign, 701) != 0) {
+            ++stage7_nonzero_evals;
+          }
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kFlow;
+          ChoicePoint cp;
+          cp.stage = PipelineStage::kStage7Combine;
+          cp.choice_id = 701;
+          cp.scope.is_global = true;
+          cp.num_alternatives = 10;
+          out.choice_points.push_back(std::move(cp));
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage8Flow,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kCse2;
+          if (in.sideband.reg_n_refs.at(74) > 2) {
+            ConflictWitness rw;
+            rw.failing_stage = PipelineStage::kStage8Flow;
+            rw.blamed_pseudos = {74};
+            rw.reason = "inflated local ref";
+            out.refinement_conflict = std::move(rw);
+          }
+          return out;
+        }));
+
+    PipelineSolver solver(std::move(stages));
+    const PipelineSearchResult res = solver.SolveFromCfg(make_base_cfg(0));
+    ASSERT_TRUE(res.ok);
+    EXPECT_EQ(res.final_cfg.sideband.reg_n_refs.at(74), 2);
+    EXPECT_EQ(res.stats.backtracks, size_t{1});
+    EXPECT_EQ(stage7_nonzero_evals, size_t{0});
+    EXPECT_EQ(
+        LookupChoiceAssignment(res.chosen_assignments.at(PipelineStage::kStage4GregReload), 401),
+        size_t{1});
+  }
+
+  // Case 2 (Negative 1 - no matching scoped choice): when Stage 4 emits no
+  // `pseudo_regs = {74}` choice, Stage 8's `refinement_conflict` never widens
+  // into Stage 7's `is_global` or block-scoped choices; the solver immediately
+  // accepts Stage 8's valid output with 0 backtracks.
+  {
+    std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage4GregReload,
+        [&](const RtlControlFlowGraph& /*in*/, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = make_base_cfg(5);
+          ChoicePoint cp;
+          cp.stage = PipelineStage::kStage4GregReload;
+          cp.choice_id = 402;
+          cp.scope.block_indices = {0};
+          cp.num_alternatives = 5;
+          out.choice_points.push_back(std::move(cp));
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage7Combine,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kFlow;
+          ChoicePoint cp;
+          cp.stage = PipelineStage::kStage7Combine;
+          cp.choice_id = 702;
+          cp.scope.is_global = true;
+          cp.num_alternatives = 8;
+          out.choice_points.push_back(std::move(cp));
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage8Flow,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kCse2;
+          ConflictWitness rw;
+          rw.failing_stage = PipelineStage::kStage8Flow;
+          rw.blamed_pseudos = {74};
+          rw.reason = "inflated local ref";
+          out.refinement_conflict = std::move(rw);
+          return out;
+        }));
+
+    PipelineSolver solver(std::move(stages));
+    const PipelineSearchResult res = solver.SolveFromCfg(make_base_cfg(0));
+    ASSERT_TRUE(res.ok);
+    EXPECT_EQ(res.stats.backtracks, size_t{0});
+    EXPECT_EQ(res.final_cfg.sideband.reg_n_refs.at(74), 5);
+    EXPECT_EQ(res.last_conflict.failing_stage, PipelineStage::kStage8Flow);
+    EXPECT_EQ(res.last_conflict.blamed_pseudos, (absl::btree_set<int>{74}));
+  }
+
+  // Case 3 (Negative 2 - refinement fails downstream -> returns valid fallback):
+  // Stage 4's `alt == 1` triggers an unresolvable hard failure at Stage 5; the
+  // solver attempts the refinement (`backtracks >= 1`) and cleanly returns the
+  // saved valid `alt == 0` fallback solution (`ok == true`).
+  {
+    std::vector<std::unique_ptr<PipelineStageAdapter>> stages;
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage4GregReload,
+        [&](const RtlControlFlowGraph& /*in*/, const StageAssignments& assign) {
+          const size_t alt = LookupChoiceAssignment(assign, 403);
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = make_base_cfg(alt == 0 ? 5 : 2);
+          ChoicePoint cp;
+          cp.stage = PipelineStage::kStage4GregReload;
+          cp.choice_id = 403;
+          cp.scope.pseudo_regs = {74};
+          cp.num_alternatives = 2;
+          out.choice_points.push_back(std::move(cp));
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage5LregLocalAlloc,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          if (in.sideband.reg_n_refs.at(74) == 2) {
+            out.ok = false;
+            out.conflict.failing_stage = PipelineStage::kStage5LregLocalAlloc;
+            out.conflict.blamed_blocks = {0};
+            out.conflict.reason = "unresolvable block_alloc mismatch";
+            return out;
+          }
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kSched;
+          return out;
+        }));
+    stages.push_back(MakePipelineStageAdapter(
+        PipelineStage::kStage8Flow,
+        [](const RtlControlFlowGraph& in, const StageAssignments& /*assign*/) {
+          StageStepOutput out;
+          out.ok = true;
+          out.cfg = in;
+          out.cfg.pass = RtlPassKind::kCse2;
+          if (in.sideband.reg_n_refs.at(74) > 2) {
+            ConflictWitness rw;
+            rw.failing_stage = PipelineStage::kStage8Flow;
+            rw.blamed_pseudos = {74};
+            rw.reason = "inflated local ref";
+            out.refinement_conflict = std::move(rw);
+          }
+          return out;
+        }));
+
+    PipelineSolver solver(std::move(stages));
+    const PipelineSearchResult res = solver.SolveFromCfg(make_base_cfg(0));
+    ASSERT_TRUE(res.ok);
+    EXPECT_GE(res.stats.backtracks, size_t{1});
+    EXPECT_EQ(res.final_cfg.sideband.reg_n_refs.at(74), 5);
+    EXPECT_EQ(res.last_conflict.failing_stage, PipelineStage::kStage5LregLocalAlloc);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

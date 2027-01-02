@@ -4492,5 +4492,117 @@ TEST_F(InvertTryCombineTest, BareHardRegSelfMoveSplitPositiveAndNegative) {
   }
 }
 
+TEST_F(InvertTryCombineTest, SignExtendMemSubwordCopyAddedSets1SplitPositiveAndNegative) {
+  // Mirrors `combine.c:1898-1987, 10839` (`try_combine` `added_sets_1 == 1`
+  // `SIGN_EXTEND` `PARALLEL`): in `b > 0`, a leading `(use (reg:SI 120))`
+  // anchor (single CFG occurrence) enables `kind = 77` to split
+  // `(set r_ext (sign_extend:SI (mem:QI addr))); (set r_sub (subreg:QI r_ext
+  // 0))` into 3 instructions that replay through live GCC `combine` (positive);
+  // omitting the anchor or referencing `r120` elsewhere suppresses the split
+  // (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto build_cfg = [](bool with_anchor, bool extra_r120_use) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.max_regno = 121;
+    if (with_anchor) {
+      cfg.sideband.reg_n_refs[120] = 2;
+    }
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {72, 73, 77, 29, 31};
+    cfg.sideband.basic_block_live_at_start[2] = {73, 76, 77, 29, 31};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 73) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    b0.AddPatternOnly("(set (reg:SI 77) (const_int 0))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0, 1};
+    b1.successors = {1, 2};
+    if (with_anchor) {
+      b1.AddPatternOnly("(use (reg:SI 120)) (expr_list:REG_DEAD (reg:SI 120) (nil))");
+    }
+    b1.AddPatternOnly("(note NOTE_INSN_LOOP_BEG)");
+    b1.AddPatternOnly("(set (reg:SI 75) (sign_extend:SI (mem:QI (reg:SI 72))))");
+    b1.AddPatternOnly("(set (reg:QI 76) (subreg:QI (reg:SI 75) 0))");
+    b1.AddPatternOnly("(set (reg:SI 77) (plus:SI (reg:SI 77) (reg:SI 75)))");
+    b1.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 72) (const_int 1)))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (ne:SI (reg:SI 75) (const_int 0)) (label_ref L0) (pc))) "
+        "(expr_list:REG_DEAD (reg:SI 75) (nil))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly(
+        "(set (mem:QI (reg:SI 73)) (reg:QI 76)) (expr_list:REG_DEAD (reg:QI 76) (nil))");
+    if (extra_r120_use) {
+      b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 120))");
+    } else {
+      b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 77))");
+    }
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return cfg;
+  };
+
+  // Positive: `B1` drops `(use (reg:SI 120))` and splits via `kind = 77`.
+  {
+    const RtlControlFlowGraph pos = build_cfg(/*with_anchor=*/true, /*extra_r120_use=*/false);
+    const StageStepOutput out = InvertTryCombineWithChoices(pos, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    const std::string sum = out.cfg.FormatSummary();
+    EXPECT_NE(sum.find("(set (reg:QI 76) (mem:QI (reg:SI 72)))"), std::string::npos) << sum;
+    EXPECT_NE(sum.find("(set (reg:SI 120) (ashift:SI (subreg:SI (reg:QI 76) 0) (const_int 24)))"),
+              std::string::npos)
+        << sum;
+    EXPECT_NE(sum.find("(set (reg:SI 75) (ashiftrt:SI (reg:SI 120) (const_int 24)))"),
+              std::string::npos)
+        << sum;
+    EXPECT_EQ(sum.find("(use (reg:SI 120))"), std::string::npos) << sum;
+    ExpectStageAndGranularRightInverse(pos, o2_prof, "sext_mem_subword_copy_added_sets_1",
+                                       /*expect_expand=*/false);
+  }
+
+  // Positive 2: when Stage 0 places `(note NOTE_INSN_LOOP_BEG)` ahead of the
+  // block-head `(use (reg:SI 120))` anchor (`u_idx > 0`), `InvertTryCombineWithChoices`
+  // still splits cleanly via `kind = 77` matching `combine.c:10839` placement.
+  {
+    RtlControlFlowGraph pos_note_first = build_cfg(/*with_anchor=*/true, /*extra_r120_use=*/false);
+    std::swap(pos_note_first.rpo_blocks[1].instructions[0],
+              pos_note_first.rpo_blocks[1].instructions[1]);
+    pos_note_first.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    const StageStepOutput out =
+        InvertTryCombineWithChoices(pos_note_first, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    const std::string sum = out.cfg.FormatSummary();
+    EXPECT_NE(sum.find("(set (reg:SI 120) (ashift:SI (subreg:SI (reg:QI 76) 0) (const_int 24)))"),
+              std::string::npos)
+        << sum;
+    EXPECT_EQ(sum.find("(use (reg:SI 120))"), std::string::npos) << sum;
+  }
+
+  // Negative: without anchor or with extra `r120` reference, `kind = 77` does not split.
+  for (const auto& [with_anchor, extra_use] :
+       std::vector<std::pair<bool, bool>>{{false, false}, {true, true}}) {
+    const RtlControlFlowGraph neg = build_cfg(with_anchor, extra_use);
+    const StageStepOutput out = InvertTryCombineWithChoices(neg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    const std::string sum = out.cfg.FormatSummary();
+    EXPECT_EQ(sum.find("(set (reg:SI 120) (ashift:SI"), std::string::npos) << sum;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

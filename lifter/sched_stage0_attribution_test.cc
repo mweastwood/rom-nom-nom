@@ -17182,5 +17182,93 @@ TEST(SchedStage0AttributionTest,
             std::string::npos);
 }
 
+TEST(SchedStage0AttributionTest,
+     ApplyStage0CombineUseAnchorSignExtendSubwordCopyPriorityPositiveAndNegative) {
+  // Mirrors `combine.c:1898-1987, 10839` + `reload1.c:2352-2358`: with a single
+  // unaccessed 8-byte frame slot (`last_accessed < 0`), a deterministic
+  // `SIGN_EXTEND` `PARALLEL` (`added_sets_1 == 1`) witness in `B2` takes
+  // priority over an incidental `branch_zero` candidate in `B1` (positive),
+  // whereas a volatile `MEM` or `r_sub == r_ext` disqualifies `B2` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000"}};
+  auto make_cfg = [](bool volatile_mem, bool same_reg) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.frame_size_bytes = 8;
+    cfg.sideband.outgoing_args_size = 0;
+    cfg.sideband.basic_block_live_at_start = {
+        {0, {4, 5, 6, 29, 31}}, {1, {4, 5, 6, 29, 31}}, {2, {4, 5, 29, 31}}, {3, {2, 29, 31}}};
+    cfg.rpo_blocks.resize(4);
+
+    RtlBasicBlock& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int -8)))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    // B1: incidental `(set r 0)` + branch_zero candidate.
+    RtlBasicBlock& b1 = cfg.rpo_blocks[1];
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2, 3};
+    b1.AddPatternOnly("(set (reg:SI 2 v0) (const_int 0))");
+    b1.AddPatternOnly(
+        "(set (pc) (if_then_else (le:SI (reg:SI 6 a2) (const_int 0)) (label_ref L3) (pc)))");
+    b1.SyncRtlInsnsFromInstructions();
+
+    // B2: `SIGN_EXTEND` `PARALLEL` (`added_sets_1 == 1`) witness.
+    RtlBasicBlock& b2 = cfg.rpo_blocks[2];
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.successors = {3};
+    b2.AddPatternOnly(volatile_mem ? "(set (reg:SI 3 v1) (sign_extend:SI (mem/v:QI (reg:SI 4 a0))))"
+                                   : "(set (reg:SI 3 v1) (sign_extend:SI (mem:QI (reg:SI 4 a0))))");
+    b2.AddPatternOnly(same_reg ? "(set (reg:QI 3 v1) (subreg:QI (reg:SI 3 v1) 0))"
+                               : "(set (reg:QI 6 a2) (subreg:QI (reg:SI 3 v1) 0))");
+    b2.AddPatternOnly("(set (mem:QI (reg:SI 5 a1)) (reg:QI 6 a2))");
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 3 v1))");
+    b2.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock& b3 = cfg.rpo_blocks[3];
+    b3.id = 3;
+    b3.has_label = true;
+    b3.predecessors = {1, 2};
+    b3.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b3.AddPatternOnly("(set (reg:SI 29 sp) (plus:SI (reg:SI 29 sp) (const_int 8)))");
+    b3.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b3.SyncRtlInsnsFromInstructions();
+    return cfg;
+  };
+
+  // Positive: single unaccessed slot goes to `B2` ahead of `B1`, and alt=1 omits it.
+  {
+    RtlControlFlowGraph pos = make_cfg(/*volatile_mem=*/false, /*same_reg=*/false);
+    std::vector<ChoicePoint> choices;
+    ApplyStage0FinalNoteChoices(&pos, o2_prof, /*assignments=*/{}, &choices);
+    auto comb_it = std::find_if(choices.begin(), choices.end(), [](const ChoicePoint& cp) {
+      return cp.debug_label == "s0_combine_use_anchors";
+    });
+    ASSERT_NE(comb_it, choices.end());
+    EXPECT_EQ(pos.rpo_blocks[1].instructions.size(), 2u);
+    ASSERT_EQ(pos.rpo_blocks[2].instructions.size(), 5u);
+    EXPECT_NE(pos.rpo_blocks[2].instructions[0].find("(use (mem:SI"), std::string::npos);
+
+    RtlControlFlowGraph alt1 = make_cfg(/*volatile_mem=*/false, /*same_reg=*/false);
+    ApplyStage0FinalNoteChoices(&alt1, o2_prof, {{comb_it->choice_id, 1}}, nullptr);
+    EXPECT_EQ(alt1.rpo_blocks[2].instructions.size(), 4u);
+  }
+
+  // Negative: volatile `MEM` or `r_sub == r_ext` disqualifies `B2`, and with
+  // `last_accessed < 0` incidental `branch_zero` in `B1` must NOT claim the slot.
+  for (const auto& [vol, same] : std::vector<std::pair<bool, bool>>{{true, false}, {false, true}}) {
+    RtlControlFlowGraph neg = make_cfg(vol, same);
+    ApplyStage0FinalNoteChoices(&neg, o2_prof, /*assignments=*/{}, nullptr);
+    EXPECT_EQ(neg.rpo_blocks[1].instructions.size(), 2u) << "vol=" << vol << " same=" << same;
+    EXPECT_EQ(neg.rpo_blocks[2].instructions.size(), 4u) << "vol=" << vol << " same=" << same;
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::sched_model

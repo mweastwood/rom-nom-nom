@@ -1626,7 +1626,8 @@ TEST(PostReloadNoopMoveModelTest,
   EXPECT_EQ(pos[0], "(set (reg:SI 4 a0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
 
   // Negative 1 (`-O2`, `RunsSched2() == true`): neither `kJump2` nor
-  // `kSched2PreSchedule` inserts an inter-block self-move without an in-block read.
+  // `kSched2PreSchedule` inserts an inter-block GPR self-move without an
+  // in-block read (FPR inter-block restoration is covered separately below).
   const std::vector<std::string> neg_o2 = run_case(o2_prof, /*read_a0_in_b0=*/true);
   EXPECT_EQ(neg_o2.size(), 2u);
   const std::vector<std::string> neg_o2_pre_s2 =
@@ -1893,6 +1894,115 @@ TEST(PostReloadNoopMoveModelTest,
     for (const std::string& insn : neg_second) {
       EXPECT_NE(insn, "(set (reg:SI 4 a0) (reg:SI 4 a0))") << insn;
     }
+  }
+  // Multi-word `DFmode`/`DImode` span check in `b == 0`: an unmodified incoming
+  // `DImode` pair `$a0/$a1` (`4..5`) or `DFmode` pair `$f12/$f13` (`44..45`)
+  // restores its self-move, whereas writing/reading the upper word (`$a1` or
+  // `$f13`) or omitting the upper word from `live_at_start` suppresses it.
+  auto run_b0_multiword_call = [&](int hr, RtlMachineMode mode, bool upper_live_in,
+                                   const std::string& pre_call_insn) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kSched2;
+    absl::flat_hash_set<int> live0 = {hr, 29, 31};
+    if (upper_live_in) {
+      live0.insert(hr + 1);
+    }
+    cfg.sideband.basic_block_live_at_start = {{0, std::move(live0)}};
+    cfg.rpo_blocks.resize(1);
+    auto& b0 = cfg.rpo_blocks[0];
+    b0.id = 0;
+    if (!pre_call_insn.empty()) {
+      b0.AddPatternOnly(pre_call_insn);
+    }
+    const size_t target_call_idx = b0.instructions.size();
+    b0.AddPatternOnly(
+        "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"helper\"))) "
+        "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+    b0.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b0.SyncRtlInsnsFromInstructions();
+    b0.rtl_insns[target_call_idx].has_explicit_call_fusage = true;
+    b0.rtl_insns[target_call_idx].call_fusage = {RtlExpr::MakeUse(RtlExpr::MakeReg(mode, hr))};
+    RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+    return cfg.rpo_blocks[0].instructions;
+  };
+  {
+    const std::vector<std::string> di_pos =
+        run_b0_multiword_call(4, RtlMachineMode::kDi, /*upper_live_in=*/true, "");
+    ASSERT_GE(di_pos.size(), 3u);
+    EXPECT_EQ(di_pos[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
+    const std::vector<std::string> di_clobber_hi = run_b0_multiword_call(
+        4, RtlMachineMode::kDi, /*upper_live_in=*/true, "(set (reg:SI 5 a1) (const_int 7))");
+    EXPECT_EQ(di_clobber_hi.size(), 3u);
+    EXPECT_NE(di_clobber_hi[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
+    const std::vector<std::string> di_read_hi =
+        run_b0_multiword_call(4, RtlMachineMode::kDi, /*upper_live_in=*/true,
+                              "(set (reg:SI 8 t0) (plus:SI (reg:SI 5 a1) (const_int 1)))");
+    EXPECT_EQ(di_read_hi.size(), 3u);
+    EXPECT_NE(di_read_hi[0], "(set (reg:DI 4 a0) (reg:DI 4 a0))");
+    const std::vector<std::string> di_not_live_hi =
+        run_b0_multiword_call(4, RtlMachineMode::kDi, /*upper_live_in=*/false, "");
+    EXPECT_EQ(di_not_live_hi.size(), 2u);
+    const std::vector<std::string> df_pos =
+        run_b0_multiword_call(44, RtlMachineMode::kDf, /*upper_live_in=*/true, "");
+    ASSERT_GE(df_pos.size(), 3u);
+    EXPECT_EQ(df_pos[0], "(set (reg:DF 44 $f12) (reg:DF 44 $f12))");
+    const std::vector<std::string> df_clobber_hi = run_b0_multiword_call(
+        44, RtlMachineMode::kDf, /*upper_live_in=*/true, "(set (reg:SI 45 $f13) (const_int 0))");
+    EXPECT_EQ(df_clobber_hi.size(), 3u);
+    EXPECT_NE(df_clobber_hi[0], "(set (reg:DF 44 $f12) (reg:DF 44 $f12))");
+  }
+  // Caller-save store placement (`caller-save.c:436-463`): restored call-arg
+  // self-moves are inserted AHEAD of contiguous immediately-preceding
+  // caller-save stack stores of disjoint call-clobbered registers (positive),
+  // whereas a store carrying `(REG_DEAD ...)` on its source is NOT crossed
+  // (negative).
+  {
+    auto run_caller_save_order = [&](bool store_has_reg_dead) {
+      RtlControlFlowGraph cfg;
+      cfg.pass = RtlPassKind::kSched2;
+      cfg.sideband.basic_block_live_at_start = {{0, {44, 45, 42, 29, 31}},
+                                                {1, {44, 45, 42, 29, 31}}};
+      cfg.rpo_blocks.resize(2);
+      auto& b0 = cfg.rpo_blocks[0];
+      b0.id = 0;
+      b0.successors = {1};
+      b0.AddPatternOnly("(set (reg:DF 44 $f12) (mem:DF (reg:SI 4 a0)))");
+      b0.AddPatternOnly("(set (reg:DF 34 $f2) (plus:DF (reg:DF 44 $f12) (reg:DF 44 $f12)))");
+      b0.SyncRtlInsnsFromInstructions();
+
+      auto& b1 = cfg.rpo_blocks[1];
+      b1.id = 1;
+      b1.has_label = true;
+      b1.predecessors = {0};
+      b1.AddPatternOnly(
+          store_has_reg_dead
+              ? "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SF 42 $f10)) "
+                "(expr_list:REG_DEAD (reg:SF 42 $f10) (nil))"
+              : "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SF 42 $f10))");
+      b1.AddPatternOnly(
+          "(parallel[ (set (reg:DF 32 $f0) (call (mem:SI (symbol_ref:SI (\"sqrt\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] )");
+      b1.AddPatternOnly("(set (reg:SF 42 $f10) (mem:SF (plus:SI (reg:SI 29 sp) (const_int 48))))");
+      b1.AddPatternOnly("(use (reg/i:DF 32 $f0))");
+      b1.SyncRtlInsnsFromInstructions();
+      b1.rtl_insns[1].has_explicit_call_fusage = true;
+      b1.rtl_insns[1].call_fusage = {RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kDf, 44))};
+      RestoreDeletedNoopMoves(&cfg, o2_prof, DeletionStage::kSched2PreSchedule);
+      return cfg.rpo_blocks[1].instructions;
+    };
+    const std::vector<std::string> pos = run_caller_save_order(/*store_has_reg_dead=*/false);
+    ASSERT_EQ(pos.size(), 5u);
+    EXPECT_EQ(
+        pos[0],
+        "(set (reg:DF 44 $f12) (reg:DF 44 $f12)) (expr_list:REG_DEAD (reg:DF 44 $f12) (nil))");
+    EXPECT_EQ(pos[1], "(set (mem:SF (plus:SI (reg:SI 29 sp) (const_int 48))) (reg:SF 42 $f10))");
+
+    const std::vector<std::string> neg = run_caller_save_order(/*store_has_reg_dead=*/true);
+    ASSERT_EQ(neg.size(), 5u);
+    EXPECT_NE(neg[0].find("REG_DEAD (reg:SF 42 $f10)"), std::string::npos);
+    EXPECT_EQ(
+        neg[1],
+        "(set (reg:DF 44 $f12) (reg:DF 44 $f12)) (expr_list:REG_DEAD (reg:DF 44 $f12) (nil))");
   }
 }
 

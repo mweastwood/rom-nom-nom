@@ -141,6 +141,15 @@ struct StageStepOutput {
   // instruction indices in `cfg.rpo_blocks[b].instructions` that this stage
   // cannot invert without violating its own invariant.
   std::vector<std::vector<std::pair<size_t, size_t>>> output_insn_must_precede;
+  // Optional soft refinement witness attached to an otherwise valid (`ok == true`)
+  // stage output. When all stages succeed (`ok == true`) and a stage reports a
+  // `refinement_conflict`, `PipelineSolver` saves the valid full-pipeline
+  // solution as a fallback and attempts to resolve the witness solely via
+  // strictly-matching upstream choices (explicit scope overlap only, never
+  // widening to `is_global` choices or all active choices) within a bounded
+  // refinement budget; if no strictly-matching untried choice exists or
+  // refinement fails, the saved valid solution is returned.
+  std::optional<ConflictWitness> refinement_conflict;
 };
 
 // Adapter interface for Stage 0 (`Stage0FunctionInput -> RtlControlFlowGraph`).

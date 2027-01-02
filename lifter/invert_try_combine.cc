@@ -462,7 +462,7 @@ struct SplitCandidate {
   std::vector<int> used_phantom_ptrs;
   std::vector<int> used_phantom_spills;
   std::optional<size_t> hoist_first_after_idx;
-  std::optional<size_t> drop_insn_idx;
+  std::vector<size_t> drop_insn_indices;
   int frame_size_reduction_bytes = 0;
 };
 
@@ -1438,7 +1438,7 @@ void AddBranchZeroSccWithZeroInitSplits(size_t b, size_t k,
     cand.patterns = {i2_pat, i3_pat};
     cand.temp_pseudos = {t1};
     if (use_anchor.has_value()) {
-      cand.drop_insn_idx = use_anchor->insn_idx;
+      cand.drop_insn_indices.push_back(use_anchor->insn_idx);
     } else if (p_spill.has_value()) {
       cand.used_phantom_spills.push_back(*p_spill);
     } else {
@@ -1449,6 +1449,103 @@ void AddBranchZeroSccWithZeroInitSplits(size_t b, size_t k,
     }
     out->push_back(std::move(cand));
   }
+}
+
+// Mirrors `combine.c:1898-1987, 2306, 10836-10846` (`SIGN_EXTEND` `PARALLEL`
+// split with `added_sets_1 == 1`): un-combines `i2' = (set (reg:SI r_ext)
+// (sign_extend:SI (mem:QI/HI addr)))` + `i3' = (set (reg:QI/HI r_sub)
+// (subreg:QI/HI (reg:SI r_ext) 0))` backed by a head `(use (reg:SI t1))` spill
+// anchor (or phantom/unaccessed 8-byte spill slot in B0) back into the 3-insn
+// pre-combine sequence `(set r_sub mem)`, `(set t1 (ashift (subreg r_sub) S))`,
+// `(set r_ext (ashiftrt t1 S))`.
+void AddSignExtendMemSubwordCopySplits(size_t b, size_t k,
+                                       const std::vector<ParsedBlockInsn>& parsed,
+                                       const CombineAnalysisContext& ctx,
+                                       const SplitTempAllocator& alloc,
+                                       std::vector<SplitCandidate>* out) {
+  if (ctx.cfg.target_64bit || k >= parsed.size() || !CanSplitInstruction(parsed[k])) {
+    return;
+  }
+  const RtlExpr& pat = parsed[k].pn.pattern;
+  if (!pat.IsSet() || pat.children.size() != 2 || !pat.SetDest().IsPseudoReg() ||
+      pat.SetDest().mode != RtlMachineMode::kSi || pat.SetSrc().op != RtlOp::kSignExtend ||
+      pat.SetSrc().mode != RtlMachineMode::kSi || pat.SetSrc().children.size() != 1 ||
+      !pat.SetSrc().children[0].IsMem() || pat.SetSrc().children[0].flags.volatil) {
+    return;
+  }
+  const RtlExpr& mem = pat.SetSrc().children[0];
+  const RtlMachineMode sub_mode = mem.mode;
+  if (sub_mode != RtlMachineMode::kQi && sub_mode != RtlMachineMode::kHi) {
+    return;
+  }
+  const int r_ext = pat.SetDest().RegNo();
+  if (r_ext < kMipsFirstUserPseudoRegister) {
+    return;
+  }
+  size_t k2 = k + 1;
+  while (k2 < parsed.size() && parsed[k2].is_loop_note) {
+    ++k2;
+  }
+  if (k2 >= parsed.size() || !parsed[k2].pn.reg_notes.empty()) {
+    return;
+  }
+  const RtlExpr& p2 = parsed[k2].pn.pattern;
+  if (!p2.IsSet() || p2.children.size() != 2 || !p2.SetDest().IsPseudoReg() ||
+      p2.SetDest().mode != sub_mode || p2.SetDest().RegNo() == r_ext ||
+      p2.SetDest().RegNo() < kMipsFirstUserPseudoRegister || p2.SetSrc().op != RtlOp::kSubreg ||
+      p2.SetSrc().mode != sub_mode || p2.SetSrc().int_val != 0 ||
+      p2.SetSrc().children.size() != 1 || !p2.SetSrc().children[0].IsPseudoReg() ||
+      p2.SetSrc().children[0].mode != RtlMachineMode::kSi ||
+      p2.SetSrc().children[0].RegNo() != r_ext) {
+    return;
+  }
+  std::optional<HeadUseSpillAnchor> use_anchor;
+  if (const auto ait = ctx.head_use_spill_anchor_by_block.find(b);
+      ait != ctx.head_use_spill_anchor_by_block.end() && ait->second.mode == RtlMachineMode::kSi &&
+      ait->second.insn_idx < k) {
+    use_anchor = ait->second;
+  }
+  constexpr int kSlotBytes = 8;
+  const std::optional<int> p_spill =
+      use_anchor.has_value() ? std::nullopt : alloc.PeekSpillPhantom(0);
+  const bool can_use_fresh = !use_anchor.has_value() && !p_spill.has_value() && b == 0 &&
+                             alloc.remaining_unaccessed_frame_bytes >= kSlotBytes;
+  if (!use_anchor.has_value() && !p_spill.has_value() && !can_use_fresh) {
+    return;
+  }
+  const int t1 = use_anchor.has_value() ? use_anchor->regno
+                                        : (p_spill.has_value() ? *p_spill : alloc.PeekFresh(0));
+  const int64_t shift_amt = (sub_mode == RtlMachineMode::kQi) ? 24 : 16;
+  const RtlExpr r_sub_reg = p2.SetDest();
+  const RtlExpr t1_reg = RtlExpr::MakeReg(RtlMachineMode::kSi, t1);
+  const RtlExpr i1_pat = RtlExpr::MakeSet(r_sub_reg, mem);
+  const RtlExpr i2_pat = RtlExpr::MakeSet(
+      t1_reg, RtlExpr::MakeBinary(RtlOp::kAshift, RtlMachineMode::kSi,
+                                  RtlExpr::MakeSubreg(RtlMachineMode::kSi, r_sub_reg, /*word=*/0),
+                                  RtlExpr::MakeConstInt(shift_amt)));
+  const RtlExpr i3_pat = RtlExpr::MakeSet(
+      pat.SetDest(), RtlExpr::MakeBinary(RtlOp::kAshiftrt, RtlMachineMode::kSi, t1_reg,
+                                         RtlExpr::MakeConstInt(shift_amt)));
+  if (!IsDirectlyRecognizableInsn(i1_pat, ctx.cfg) ||
+      !IsDirectlyRecognizableInsn(i2_pat, ctx.cfg) ||
+      !IsDirectlyRecognizableInsn(i3_pat, ctx.cfg)) {
+    return;
+  }
+  SplitCandidate cand;
+  cand.tier = 1;
+  cand.kind = 77;
+  cand.label = "sign_extend_mem_subword_copy_added_sets_1";
+  cand.patterns = {i1_pat, i2_pat, i3_pat};
+  cand.temp_pseudos = {t1};
+  cand.drop_insn_indices.push_back(k2);
+  if (use_anchor.has_value()) {
+    cand.drop_insn_indices.push_back(use_anchor->insn_idx);
+  } else if (p_spill.has_value()) {
+    cand.used_phantom_spills.push_back(*p_spill);
+  } else {
+    cand.frame_size_reduction_bytes = kSlotBytes;
+  }
+  out->push_back(std::move(cand));
 }
 
 // Enumerates MIPS `mips.md` Tier-1 & Tier-2 split candidates (`step38_design.md` §4.2).
@@ -1828,8 +1925,8 @@ BlockBuildResult BuildBlockWithSplits(const RtlBasicBlock& orig_blk,
   absl::btree_map<size_t, HoistedSplitTail> hoisted_tail_at_k;
   absl::btree_set<size_t> drop_indices;
   for (const auto& [k, cand] : active_splits) {
-    if (cand.drop_insn_idx.has_value()) {
-      drop_indices.insert(*cand.drop_insn_idx);
+    for (size_t drop_idx : cand.drop_insn_indices) {
+      drop_indices.insert(drop_idx);
     }
     if (!cand.hoist_first_after_idx.has_value() || cand.patterns.size() != 2 ||
         *cand.hoist_first_after_idx >= k || k >= parsed.size()) {
@@ -1946,6 +2043,43 @@ bool ReplayMatchesBothModes(const RtlControlFlowGraph& cand_cfg,
   const CombineReplayResult r_full =
       VerifyCombineReplay(cand_cfg, expected_cfg, profile, DispatchMode::kGccCombineInstructions);
   return r_full.exact_match;
+}
+
+// Mirrors `combine.c:10839` (`distribute_notes` `emit_insn_after (...,
+// basic_block_head[b])`): when an active split consumes a block-head `(use
+// (reg:M p))` that Stage 0 placed after leading `NOTE_INSN_LOOP_*` notes
+// (`u_idx > 0`), `combine` recreates `(use (reg:M p))` immediately after
+// `CODE_LABEL` (index `0`, ahead of leading loop notes).
+void SyncExpectedHeadUseBlock(size_t b, const RtlControlFlowGraph& combine_cfg_x,
+                              const CombineAnalysisContext& ctx,
+                              const absl::btree_map<size_t, SplitCandidate>& active_splits,
+                              RtlControlFlowGraph* expected_cfg) {
+  expected_cfg->rpo_blocks[b] = combine_cfg_x.rpo_blocks[b];
+  const auto ait = ctx.head_use_spill_anchor_by_block.find(b);
+  if (ait == ctx.head_use_spill_anchor_by_block.end() || ait->second.insn_idx == 0) {
+    return;
+  }
+  const size_t u_idx = ait->second.insn_idx;
+  bool drops_anchor = false;
+  for (const auto& [k, cand] : active_splits) {
+    if (cand.kind == 77 && std::find(cand.drop_insn_indices.begin(), cand.drop_insn_indices.end(),
+                                     u_idx) != cand.drop_insn_indices.end()) {
+      drops_anchor = true;
+      break;
+    }
+  }
+  if (!drops_anchor) {
+    return;
+  }
+  RtlBasicBlock& blk = expected_cfg->rpo_blocks[b];
+  if (u_idx < blk.instructions.size()) {
+    std::rotate(blk.instructions.begin(), blk.instructions.begin() + static_cast<ptrdiff_t>(u_idx),
+                blk.instructions.begin() + static_cast<ptrdiff_t>(u_idx + 1));
+  }
+  if (u_idx < blk.rtl_insns.size()) {
+    std::rotate(blk.rtl_insns.begin(), blk.rtl_insns.begin() + static_cast<ptrdiff_t>(u_idx),
+                blk.rtl_insns.begin() + static_cast<ptrdiff_t>(u_idx + 1));
+  }
 }
 
 // Checks all 4 non-adjacent legality barriers (`step38_design.md` §4.3 Hazard #2)
@@ -4122,8 +4256,12 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
       const SplitTempAllocator alloc{next_fresh_reg,          &ctx.phantom_pointer_pool,
                                      &claimed_phantoms,       &ctx.phantom_spill_pool,
                                      &claimed_spill_phantoms, remaining_unaccessed_frame_bytes};
-      std::vector<SplitCandidate> cands =
+      std::vector<SplitCandidate> cands;
+      AddSignExtendMemSubwordCopySplits(b, k, parsed, ctx, alloc, &cands);
+      std::vector<SplitCandidate> insn_cands =
           EnumerateInsnSplitCandidates(parsed[k], ctx.insn_states[b][k], ctx.cfg, alloc);
+      cands.insert(cands.end(), std::make_move_iterator(insn_cands.begin()),
+                   std::make_move_iterator(insn_cands.end()));
       AddBranchZeroSccWithZeroInitSplits(b, k, parsed, ctx, alloc, &cands);
       if (cands.empty()) {
         continue;
@@ -4245,19 +4383,21 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
 
   // Phase 2: Assemble candidate CFG and run fast batch `combine_model` replay.
   RtlControlFlowGraph cand_cfg = combine_cfg_x;
+  RtlControlFlowGraph expected_cfg = combine_cfg_x;
   for (size_t b = 0; b < n; ++b) {
     cand_cfg.rpo_blocks[b] = built_blocks[b].block;
+    SyncExpectedHeadUseBlock(b, combine_cfg_x, ctx, block_active_splits[b], &expected_cfg);
   }
   ReconstructPreCombineSideband(combine_cfg_x, all_added_temps, all_extra_sets, next_fresh_reg,
                                 &cand_cfg, collect_frame_reduction_excluding(std::nullopt));
 
   absl::btree_map<size_t, absl::btree_map<size_t, std::vector<int>>> dead_note_diffs_by_block;
   // Fast path: 1 replay call verifies the entire function!
-  if (!ReplayMatchesBothModes(cand_cfg, combine_cfg_x, profile, require_full_mode)) {
+  if (!ReplayMatchesBothModes(cand_cfg, expected_cfg, profile, require_full_mode)) {
     const CombineReplayResult batch_gran =
-        VerifyCombineReplay(cand_cfg, combine_cfg_x, profile, DispatchMode::kGranularPass);
+        VerifyCombineReplay(cand_cfg, expected_cfg, profile, DispatchMode::kGranularPass);
     const CombineReplayResult batch_full =
-        require_full_mode ? VerifyCombineReplay(cand_cfg, combine_cfg_x, profile,
+        require_full_mode ? VerifyCombineReplay(cand_cfg, expected_cfg, profile,
                                                 DispatchMode::kGccCombineInstructions)
                           : CombineReplayResult{.exact_match = true, .pointer_regnos_match = true};
     absl::btree_set<size_t> bad_blocks = batch_gran.mismatched_blocks;
@@ -4360,15 +4500,16 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
         ApplyPinnedJumpMetadata(*pinned_jump, &built_blocks[b].block);
       }
       cand_cfg.rpo_blocks[b] = built_blocks[b].block;
+      SyncExpectedHeadUseBlock(b, combine_cfg_x, ctx, block_active_splits[b], &expected_cfg);
     }
     rebuild_temps();
     rebuild_claimed_phantoms();
 
     const absl::btree_set<size_t> base_bad_gran =
-        VerifyCombineReplay(cand_cfg, combine_cfg_x, profile, DispatchMode::kGranularPass)
+        VerifyCombineReplay(cand_cfg, expected_cfg, profile, DispatchMode::kGranularPass)
             .mismatched_blocks;
     const absl::btree_set<size_t> base_bad_full =
-        require_full_mode ? VerifyCombineReplay(cand_cfg, combine_cfg_x, profile,
+        require_full_mode ? VerifyCombineReplay(cand_cfg, expected_cfg, profile,
                                                 DispatchMode::kGccCombineInstructions)
                                 .mismatched_blocks
                           : absl::btree_set<size_t>{};
@@ -4388,6 +4529,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
           ApplyPinnedJumpMetadata(*pinned_jump, &trial_br.block);
         }
         cand_cfg.rpo_blocks[b] = trial_br.block;
+        SyncExpectedHeadUseBlock(b, combine_cfg_x, ctx, block_active_splits[b], &expected_cfg);
         std::vector<int> trial_temps = collect_temps_excluding(b);
         trial_temps.insert(trial_temps.end(), trial_br.added_temps.begin(),
                            trial_br.added_temps.end());
@@ -4398,13 +4540,13 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
             combine_cfg_x, trial_temps, trial_extra_sets, next_fresh_reg, &cand_cfg,
             collect_frame_reduction_excluding(b) + trial_br.frame_size_reduction_bytes);
         const CombineReplayResult rg =
-            VerifyCombineReplay(cand_cfg, combine_cfg_x, profile, DispatchMode::kGranularPass);
+            VerifyCombineReplay(cand_cfg, expected_cfg, profile, DispatchMode::kGranularPass);
         const bool ok_g = !rg.mismatched_blocks.contains(b) && rg.pointer_regnos_match &&
                           std::includes(base_bad_gran.begin(), base_bad_gran.end(),
                                         rg.mismatched_blocks.begin(), rg.mismatched_blocks.end());
         bool ok_f = true;
         if (ok_g && require_full_mode) {
-          const CombineReplayResult rf = VerifyCombineReplay(cand_cfg, combine_cfg_x, profile,
+          const CombineReplayResult rf = VerifyCombineReplay(cand_cfg, expected_cfg, profile,
                                                              DispatchMode::kGccCombineInstructions);
           ok_f = !rf.mismatched_blocks.contains(b) && rf.pointer_regnos_match &&
                  std::includes(base_bad_full.begin(), base_bad_full.end(),
@@ -4416,6 +4558,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
         } else {
           block_active_splits[b].erase(k);
           cand_cfg.rpo_blocks[b] = built_blocks[b].block;
+          SyncExpectedHeadUseBlock(b, combine_cfg_x, ctx, block_active_splits[b], &expected_cfg);
           rebuild_temps();
         }
       }
@@ -4429,12 +4572,12 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
       const PinnedJumpGuard* pinned_jump =
           (pj_it != pinned_jump_insns.end()) ? &pj_it->second : nullptr;
       const CombineReplayResult after_b_gran =
-          VerifyCombineReplay(cand_cfg, combine_cfg_x, profile, DispatchMode::kGranularPass);
+          VerifyCombineReplay(cand_cfg, expected_cfg, profile, DispatchMode::kGranularPass);
       bool needs_resolve =
           after_b_gran.mismatched_blocks.contains(b) || !after_b_gran.pointer_regnos_match;
       if (!needs_resolve && require_full_mode) {
         const CombineReplayResult after_b_full = VerifyCombineReplay(
-            cand_cfg, combine_cfg_x, profile, DispatchMode::kGccCombineInstructions);
+            cand_cfg, expected_cfg, profile, DispatchMode::kGccCombineInstructions);
         needs_resolve =
             after_b_full.mismatched_blocks.contains(b) || !after_b_full.pointer_regnos_match;
       }
@@ -4442,7 +4585,7 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
         const std::vector<int> other_temps = collect_temps_excluding(b);
         const std::vector<int> other_extra_sets = collect_extra_sets_excluding(b);
         absl::btree_map<size_t, std::vector<int>> block_dead_diffs;
-        if (TryResolveNonIdempotentBlock(b, combine_cfg_x, profile, require_full_mode, ctx,
+        if (TryResolveNonIdempotentBlock(b, expected_cfg, profile, require_full_mode, ctx,
                                          other_temps, other_extra_sets, pinned_jump, &cand_cfg,
                                          &built_blocks[b], &next_fresh_reg, &claimed_phantoms,
                                          &block_dead_diffs)) {
@@ -4458,8 +4601,8 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
     // (`combine.c:528-544, 718-789`) when a residual `kGccCombineInstructions`
     // mismatch is driven by a multi-set cross-block pseudo's pre-pass mask.
     if (require_full_mode && TryResolveCrossBlockNonzeroMasks(
-                                 combine_cfg_x, profile, ctx, block_active_splits,
-                                 pinned_jump_insns, &next_fresh_reg, &cand_cfg, &built_blocks)) {
+                                 expected_cfg, profile, ctx, block_active_splits, pinned_jump_insns,
+                                 &next_fresh_reg, &cand_cfg, &built_blocks)) {
       rebuild_temps();
       rebuild_claimed_phantoms();
     }
@@ -4467,10 +4610,10 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
 
   // Final verification & minimal 1-block `ConflictWitness` emission if still rejected.
   CombineReplayResult final_replay =
-      VerifyCombineReplay(cand_cfg, combine_cfg_x, profile, DispatchMode::kGranularPass);
+      VerifyCombineReplay(cand_cfg, expected_cfg, profile, DispatchMode::kGranularPass);
   if (final_replay.exact_match && require_full_mode) {
-    final_replay = VerifyCombineReplay(cand_cfg, combine_cfg_x, profile,
-                                       DispatchMode::kGccCombineInstructions);
+    final_replay =
+        VerifyCombineReplay(cand_cfg, expected_cfg, profile, DispatchMode::kGccCombineInstructions);
   }
   if (!final_replay.exact_match) {
     const size_t first_bad =

@@ -4743,6 +4743,67 @@ TEST(InvertFinalScanInsnUnitTest, RestoreStage0NaturalLoopNotesPositiveAndNegati
   }
 }
 
+TEST_F(InvertFinalScanInsnTest, NarrowSignExtendedSubwordCopiesStoreOnlyUsePositiveAndNegative) {
+  // Mirrors `combine.c:1898-1987` (`try_combine` `added_sets_1 == 1`) +
+  // `final.c:1933, 2095` (`alter_subreg`): after `lb`/`lh` -> `move $d,$s`,
+  // when `$d` is consumed solely by a matching-width `sb`/`sh` store value
+  // (including inside a branch delay slot), narrow the copy to `(set (reg:QI|HI
+  // d) (subreg:QI|HI (reg:SI s) 0))` (positive); when `$d` is also read in the
+  // store address or an `SImode` consumer, keep `SImode` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2,
+                                   .c_flags = {"-O2", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  RtlSidebandState sb;
+  sb.is_leaf_function = true;
+  sb.frame_size_bytes = 0;
+
+  // Positive 1: `lb` -> `move` -> `sb` store-only use narrows to `QImode`.
+  {
+    const std::vector<std::string> lines = {
+        "lb\t$8,0($4)", "move\t$9,$8", "sb\t$9,0($5)", "move\t$2,$8", "j\t$31", "nop",
+    };
+    const std::string out =
+        InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_NE(out.find("(set (reg:QI 9 t1) (subreg:QI (reg:SI 8 t0) 0))"), std::string::npos)
+        << out;
+    EXPECT_NE(out.find("(set (mem:QI (reg:SI 5 a1)) (reg:QI 9 t1))"), std::string::npos) << out;
+  }
+
+  // Positive 2: `lh` -> `move` -> `sh` in a jump delay slot narrows to `HImode`.
+  {
+    const std::vector<std::string> lines = {
+        "lh\t$8,0($4)", "move\t$9,$8",   ".set\tnoreorder", "bne\t$8,$0,$L2",
+        "sh\t$9,0($5)", ".set\treorder", "move\t$2,$0",     "j\t$31",
+        "nop",          "$L2:",          "move\t$2,$8",     "j\t$31",
+        "nop",
+    };
+    const std::string out =
+        InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_NE(out.find("(set (reg:HI 9 t1) (subreg:HI (reg:SI 8 t0) 0))"), std::string::npos)
+        << out;
+    EXPECT_NE(out.find("(set (mem:HI (reg:SI 5 a1)) (reg:HI 9 t1))"), std::string::npos) << out;
+  }
+
+  // Negative 1: `$9` also read in the store's address (`sb $9,0($9)`).
+  {
+    const std::vector<std::string> lines = {
+        "lb\t$8,0($4)", "move\t$9,$8", "sb\t$9,0($9)", "move\t$2,$8", "j\t$31", "nop",
+    };
+    const std::string out =
+        InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_EQ(out.find("(subreg:QI (reg:SI 8 t0) 0)"), std::string::npos) << out;
+  }
+
+  // Negative 2: `$9` also read by an `SImode` consumer (`addu`).
+  {
+    const std::vector<std::string> lines = {
+        "lb\t$8,0($4)", "move\t$9,$8", "sb\t$9,0($5)", "addu\t$2,$9,$5", "j\t$31", "nop",
+    };
+    const std::string out =
+        InvertFinalScanInsnLinesToCfg(lines, sb, {}, {}, &o2_prof).FormatSummary();
+    EXPECT_EQ(out.find("(subreg:QI (reg:SI 8 t0) 0)"), std::string::npos) << out;
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(SharedRoundTripSuite, InvertFinalScanInsnRoundTripTest,
                          ::testing::ValuesIn(GetSharedRoundTripTestCases()),
                          [](const ::testing::TestParamInfo<RoundTripTestCase>& info) {

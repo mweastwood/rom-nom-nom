@@ -4594,13 +4594,13 @@ bool UnCrossJumpIntraLoopStolenJoin(RtlControlFlowGraph* cfg,
       cfg->rpo_blocks.insert(cfg->rpo_blocks.begin() + static_cast<ptrdiff_t>(pred_b + 1),
                              std::move(pre_exit_blk));
 
-      if (!trailing_notes.empty() && pred_b + 1 == loop_hdr) {
-        auto& hdr_mut = cfg->rpo_blocks[loop_hdr + 1];
-        SyncBlockRtl(hdr_mut);
-        hdr_mut.instructions.insert(hdr_mut.instructions.begin(), trailing_notes.begin(),
-                                    trailing_notes.end());
-        hdr_mut.rtl_insns.insert(hdr_mut.rtl_insns.begin(), trailing_rtl.begin(),
-                                 trailing_rtl.end());
+      if (!trailing_notes.empty() && pred_b + 2 < cfg->rpo_blocks.size()) {
+        auto& next_mut = cfg->rpo_blocks[pred_b + 2];
+        SyncBlockRtl(next_mut);
+        next_mut.instructions.insert(next_mut.instructions.begin(), trailing_notes.begin(),
+                                     trailing_notes.end());
+        next_mut.rtl_insns.insert(next_mut.rtl_insns.begin(), trailing_rtl.begin(),
+                                  trailing_rtl.end());
       }
       any_changed = changed = true;
       break;
@@ -5855,7 +5855,11 @@ RtlControlFlowGraph InvertDoCrossJumpWithChoices(const RtlControlFlowGraph& jump
           .choice_id = pc.choice_id,
           .scope = std::move(scope),
           .num_alternatives = 2,
-          .debug_label = absl::StrCat("stage2_join_uncross_b", pc.join_b),
+          .debug_label = absl::StrCat((pc.choice_id & (uint64_t{0xFFFFFFFFu} << 32)) ==
+                                              kStage2CondBranchJoinCloneChoicePrefix
+                                          ? "stage2_cond_join_clone_b"
+                                          : "stage2_join_uncross_b",
+                                      pc.join_b),
       });
     }
   }
