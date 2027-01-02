@@ -294,14 +294,13 @@ bool ValidateAndParsePostCfg(const RtlControlFlowGraph& post_cfg_x, ParsedPostCf
           return false;
         }
       }
-      item.has_explicit_call_fusage =
-          pn->has_explicit_call_fusage ||
-          (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage);
+      if (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage) {
+        pn->has_explicit_call_fusage = true;
+        pn->call_fusage = blk.rtl_insns[i].call_fusage;
+      }
+      item.has_explicit_call_fusage = pn->has_explicit_call_fusage;
       if (item.has_explicit_call_fusage) {
-        const auto& fusage = (i < blk.rtl_insns.size() && blk.rtl_insns[i].has_explicit_call_fusage)
-                                 ? blk.rtl_insns[i].call_fusage
-                                 : pn->call_fusage;
-        for (const RtlExpr& u : fusage) {
+        for (const RtlExpr& u : pn->call_fusage) {
           if (HasOutOfRangeRegno(u, &bad_regno)) {
             *conflict = MakeBlocksConflict(
                 {b}, absl::StrFormat("Out-of-range call_fusage regno %lld in block %zu insn %zu",
@@ -435,14 +434,12 @@ bool HasNonReturnJumpRefToEndBlock(const RtlControlFlowGraph& post_cfg_x,
     }
     const auto& insns = parsed.blocks[b];
     if (!insns.empty() && !insns.back().is_loop_note &&
-        IsConditionalJumpAst(insns.back().pn.pattern)) {
+        IsConditionalJumpAst(insns.back().pn.pattern) &&
+        ExprReferencesLabelToken(insns.back().pn.pattern, end_label)) {
       for (size_t s : blk.successors) {
-        if (s == last_idx) {
+        if (s != last_idx) {
           return true;
         }
-      }
-      if (ExprReferencesLabelToken(insns.back().pn.pattern, end_label)) {
-        return true;
       }
     }
     for (size_t i = 0; i < insns.size(); ++i) {
@@ -609,6 +606,14 @@ RtlControlFlowGraph BuildCandidateBodyCfg(const RtlControlFlowGraph& post_cfg_x,
 absl::btree_set<int> CollectMentionedPseudosInBody(const RtlControlFlowGraph& body_cfg,
                                                    const ParsedPostCfg& parsed) {
   absl::btree_set<int> mentioned;
+  auto visit_expr = [&](const RtlExpr& expr) {
+    expr.Visit([&](const RtlExpr& node) {
+      if (node.op == RtlOp::kReg && !node.IsArgPointerReg() &&
+          node.int_val >= kMipsFirstUserPseudoRegister) {
+        mentioned.insert(static_cast<int>(node.int_val));
+      }
+    });
+  };
   const size_t n = body_cfg.rpo_blocks.size();
   for (size_t b = 0; b < n; ++b) {
     const size_t m = body_cfg.rpo_blocks[b].instructions.size();
@@ -617,12 +622,15 @@ absl::btree_set<int> CollectMentionedPseudosInBody(const RtlControlFlowGraph& bo
       if (insn.is_loop_note) {
         continue;
       }
-      insn.pn.pattern.Visit([&](const RtlExpr& node) {
-        if (node.op == RtlOp::kReg && !node.IsArgPointerReg() &&
-            node.int_val >= kMipsFirstUserPseudoRegister) {
-          mentioned.insert(static_cast<int>(node.int_val));
+      visit_expr(insn.pn.pattern);
+      for (const RtlRegNote& note : insn.pn.reg_notes) {
+        if (note.list_op == RtlOp::kExprList) {
+          visit_expr(note.datum);
         }
-      });
+      }
+      for (const RtlExpr& fu : insn.pn.call_fusage) {
+        visit_expr(fu);
+      }
     }
   }
   return mentioned;
@@ -713,11 +721,14 @@ FunctionDeclaration BuildCandidateFuncDecl(const RtlControlFlowGraph& body_cfg,
     for (size_t i = 0; i < extra_params; ++i) {
       const TrailingUseInfo& slot_use = suffix_uses[suffix_offset + k_min + i];
       // If `slot_use.regno` is unmentioned in `body_cfg`, `assign_parms` owns its
-      // initial mode (`SI` for `s8` `tempreg`, or `DI` under `-mips3` for a
-      // 3-byte `BLKmode` arg-reg struct shift pseudo). If it IS mentioned in
-      // `body_cfg`, `restore_reg_data` updates `regno_reg_rtx[r]` from `body_cfg`.
+      // initial mode (`SI` for `s8` `tempreg`, or `DI` under `-mips3` big-endian
+      // (`expr.c:1754` `BYTES_BIG_ENDIAN`) for a 3-byte `BLKmode` arg-reg struct
+      // shift pseudo). If it IS mentioned in `body_cfg` (pattern, `REG_NOTES`, or
+      // `call_fusage`), `ParseRtx` / `restore_reg_data` updates `regno_reg_rtx[r]`
+      // from `body_cfg`.
       if (!mentioned.contains(slot_use.regno) && slot_use.mode == RtlMachineMode::kDi &&
-          !slot_use.flags.Any() && cfg.combine_cfg.target_64bit && arg_words < 4) {
+          !slot_use.flags.Any() && cfg.combine_cfg.target_64bit &&
+          cfg.combine_cfg.target_big_endian && arg_words < 4) {
         params.push_back(CParameter{MakeCanonicalSmallBlk3ParamType(), absl::StrCat("p", i)});
       } else {
         params.push_back(CParameter{CType::S8(), absl::StrCat("p", i)});

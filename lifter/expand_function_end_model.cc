@@ -709,8 +709,9 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
   return slots;
 }
 
-// Mirrors GCC 2.7.2 `varasm.c:379-445` (`decode_reg_name`) on MIPS
-// (`config/mips/mips.h:3067-3232`, `config/mips/mips.c:239-265`).
+// Mirrors GCC 2.7.2 `varasm.c:379-445` (`decode_reg_name`) on default MIPS
+// (`config/mips/mips.c:239-250` `mips_reg_names`,
+// `config/mips/mips.h:3162-3232` `ADDITIONAL_REGISTER_NAMES`).
 bool IsValidMipsDecodeRegName(std::string_view spec) {
   if (spec.empty()) {
     return false;
@@ -721,6 +722,8 @@ bool IsValidMipsDecodeRegName(std::string_view spec) {
   if (spec.empty()) {
     return false;
   }
+  // `varasm.c:411-421`: bare decimal digits matching `[0, FIRST_PSEUDO_REGISTER)`,
+  // clamped to avoid signed overflow UB.
   bool all_digits = true;
   int numeric = 0;
   for (char c : spec) {
@@ -728,71 +731,48 @@ bool IsValidMipsDecodeRegName(std::string_view spec) {
       all_digits = false;
       break;
     }
-    if (numeric < 1000) {
+    if (numeric < kMipsFirstVirtualRegister) {
       numeric = numeric * 10 + (c - '0');
     }
   }
   if (all_digits) {
     return numeric >= 0 && numeric < kMipsFirstVirtualRegister;
   }
-  // `$0..$31` and `$f0..$f31`.
-  if (spec.front() == '$') {
-    std::string_view rest = spec.substr(1);
-    if (!rest.empty() && rest.front() == 'f') {
-      rest.remove_prefix(1);
-      int idx = 0;
-      bool ok = !rest.empty();
-      for (char c : rest) {
-        if (c < '0' || c > '9') {
-          ok = false;
-          break;
-        }
-        idx = idx * 10 + (c - '0');
-      }
-      if (ok && idx >= 0 && idx < 32) {
-        return true;
-      }
-    } else if (!rest.empty()) {
-      int idx = 0;
-      bool ok = true;
-      for (char c : rest) {
-        if (c < '0' || c > '9') {
-          ok = false;
-          break;
-        }
-        idx = idx * 10 + (c - '0');
-      }
-      if (ok && idx >= 0 && idx < 32) {
-        return true;
-      }
-    }
-    if (spec == "$sp" || spec == "$fp" || spec == "$zero" || spec == "$at" || spec == "$v0" ||
-        spec == "$v1" || spec == "$a0" || spec == "$a1" || spec == "$a2" || spec == "$a3" ||
-        spec == "$t0" || spec == "$t1" || spec == "$t2" || spec == "$t3" || spec == "$t4" ||
-        spec == "$t5" || spec == "$t6" || spec == "$t7" || spec == "$t8" || spec == "$t9" ||
-        spec == "$s0" || spec == "$s1" || spec == "$s2" || spec == "$s3" || spec == "$s4" ||
-        spec == "$s5" || spec == "$s6" || spec == "$s7" || spec == "$k0" || spec == "$k1" ||
-        spec == "$gp" || spec == "$ra" || spec == "$fcr31") {
+  // Exact union of default `mips_reg_names` (`mips.c:239-250`) and
+  // `ADDITIONAL_REGISTER_NAMES` (`mips.h:3162-3232`).
+  static constexpr std::string_view kValidMipsRegNames[] = {
+      // `$0`..`$31` (`mips_reg_names` `$0`..`$28`, `$31` + `ADDITIONAL_REGISTER_NAMES` `$0`..`$31`)
+      "$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12", "$13", "$14",
+      "$15", "$16", "$17", "$18", "$19", "$20", "$21", "$22", "$23", "$24", "$25", "$26", "$27",
+      "$28", "$29", "$30", "$31",
+      // `$f0`..`$f31` (`mips_reg_names`)
+      "$f0", "$f1", "$f2", "$f3", "$f4", "$f5", "$f6", "$f7", "$f8", "$f9", "$f10", "$f11", "$f12",
+      "$f13", "$f14", "$f15", "$f16", "$f17", "$f18", "$f19", "$f20", "$f21", "$f22", "$f23",
+      "$f24", "$f25", "$f26", "$f27", "$f28", "$f29", "$f30", "$f31",
+      // Named entries in `mips_reg_names`
+      "$sp", "$fp", "hi", "lo", "accum", "$fcr31",
+      // Named entries in `ADDITIONAL_REGISTER_NAMES`
+      "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+      "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp",
+      "ra", "cc"};
+  for (std::string_view valid : kValidMipsRegNames) {
+    if (spec == valid) {
       return true;
     }
   }
-  return spec == "at" || spec == "v0" || spec == "v1" || spec == "a0" || spec == "a1" ||
-         spec == "a2" || spec == "a3" || spec == "t0" || spec == "t1" || spec == "t2" ||
-         spec == "t3" || spec == "t4" || spec == "t5" || spec == "t6" || spec == "t7" ||
-         spec == "t8" || spec == "t9" || spec == "s0" || spec == "s1" || spec == "s2" ||
-         spec == "s3" || spec == "s4" || spec == "s5" || spec == "s6" || spec == "s7" ||
-         spec == "k0" || spec == "k1" || spec == "gp" || spec == "sp" || spec == "fp" ||
-         spec == "ra" || spec == "hi" || spec == "lo" || spec == "accum" || spec == "cc";
+  return false;
 }
 
-// Counts pseudo registers allocated by `BeginFunctionFromAst(..., declare_body_locals=true)`
-// (`gcc_context.cc:1520-1556, 1741-1751`, `stmt.c:3357-3365`).
-int CountBodyLocalPseudoAllocations(const FunctionDeclaration& func_decl,
-                                    const ExpandFunctionEndTargetConfig& cfg, LayoutCache* cache) {
+// Collects pseudo registers allocated by `BeginFunctionFromAst(..., declare_body_locals=true)`
+// (`gcc_context.cc:1520-1556, 1741-1751`, `stmt.c:3357-3391`), each marked `REG_USERVAR_P = 1`.
+std::vector<AssignParmsPseudoSlot> CollectBodyLocalPseudoSlots(
+    const FunctionDeclaration& func_decl, const ExpandFunctionEndTargetConfig& cfg, int first_regno,
+    LayoutCache* cache) {
+  std::vector<AssignParmsPseudoSlot> slots;
   if (!func_decl.HasBody()) {
-    return 0;
+    return slots;
   }
-  int count = 0;
+  int next_regno = first_regno;
   for (const auto& stmt : func_decl.Body().Statements()) {
     if (stmt == nullptr || stmt->Kind() != CStatementKind::kVariableDeclarationStatement) {
       continue;
@@ -813,7 +793,7 @@ int CountBodyLocalPseudoAllocations(const FunctionDeclaration& func_decl,
         IsValidMipsDecodeRegName(*vdecl.RegisterAnnotation())) {
       continue;
     }
-    // Mirrors `stmt.c:3357-3365`: `DECL_MODE != BLKmode`, not `-ffloat-store` real,
+    // Mirrors `stmt.c:3357-3391`: `DECL_MODE != BLKmode`, not `-ffloat-store` real,
     // not volatile/addressable, and `(DECL_REGISTER || !obey_regdecls)`.
     if (lowered.layout.mode == RtlMachineMode::kBlk ||
         lowered.layout.mode == RtlMachineMode::kVoid || lowered.top_volatile ||
@@ -822,9 +802,13 @@ int CountBodyLocalPseudoAllocations(const FunctionDeclaration& func_decl,
         (!is_register && cfg.obey_regdecls)) {
       continue;
     }
-    ++count;
+    slots.push_back(AssignParmsPseudoSlot{
+        .regno = next_regno++,
+        .mode = lowered.layout.mode,
+        .user_var = true,
+    });
   }
-  return count;
+  return slots;
 }
 
 // -----------------------------------------------------------------------------
@@ -1694,9 +1678,11 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
   const std::vector<AssignParmsPseudoSlot> assign_slots = ComputeAssignParmsAllSlots(
       func_decl, cfg, &returns_struct, &has_small_struct_arg, &layout_cache);
   const int max_parm_reg = kMipsFirstUserPseudoRegister + static_cast<int>(assign_slots.size());
-  const int body_local_pseudos = CountBodyLocalPseudoAllocations(func_decl, cfg, &layout_cache);
+  const std::vector<AssignParmsPseudoSlot> body_local_slots =
+      CollectBodyLocalPseudoSlots(func_decl, cfg, max_parm_reg, &layout_cache);
 
-  int max_regno = std::max(max_parm_reg + body_local_pseudos, body_cfg.sideband.max_regno);
+  int max_regno = std::max(max_parm_reg + static_cast<int>(body_local_slots.size()),
+                           body_cfg.sideband.max_regno);
   absl::btree_set<int> ptr_regnos;
   for (int r : body_cfg.sideband.pointer_regnos) {
     max_regno = SafeNextRegnoAfter(max_regno, r);
@@ -1728,13 +1714,18 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
     }
   }
 
-  // Seed canonical pseudo-register table with virtual registers `68..71` and
-  // `assign_parms` slots `[72, max_parm_reg)`.
+  // Seed canonical pseudo-register table with virtual registers `68..71`,
+  // `assign_parms` slots `[72, max_parm_reg)`, and `stmt.c:expand_decl` body
+  // local slots `[max_parm_reg, max_parm_reg + body_local_slots.size())`.
   absl::btree_map<int, CanonPseudoReg> canon_regs;
   for (int vr = kMipsFirstVirtualRegister; vr <= kMipsLastVirtualRegister; ++vr) {
     canon_regs[vr] = CanonPseudoReg{.mode = cfg.Pmode(), .flags = {}};
   }
   for (const AssignParmsPseudoSlot& slot : assign_slots) {
+    canon_regs[slot.regno] =
+        CanonPseudoReg{.mode = slot.mode, .flags = RtlFlags{.volatil = slot.user_var}};
+  }
+  for (const AssignParmsPseudoSlot& slot : body_local_slots) {
     canon_regs[slot.regno] =
         CanonPseudoReg{.mode = slot.mode, .flags = RtlFlags{.volatil = slot.user_var}};
   }

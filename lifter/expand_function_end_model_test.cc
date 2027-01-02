@@ -901,6 +901,77 @@ TEST_F(ExpandFunctionEndModelDifferentialTest,
   }
 }
 
+TEST_F(ExpandFunctionEndModelDifferentialTest, DecodeRegNameParityMatchesDefaultMipsTables) {
+  const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(kMipsFirstUserPseudoRegister);
+
+  struct RegNameCase {
+    const char* label;
+    const char* reg_spec;
+    bool expect_allocates_pseudo;
+  };
+  const std::vector<RegNameCase> cases = {
+      // Non-`-mrnames` `$s0` and `$zero` are rejected by `decode_reg_name` -> allocate pseudo!
+      {"dollar_s0_unrecognized", "$s0", true},
+      {"dollar_zero_unrecognized", "$zero", true},
+      {"dollar_a0_unrecognized", "$a0", true},
+      // `ADDITIONAL_REGISTER_NAMES` `s0` / `a0` / `cc` and `mips_reg_names` `$sp` / `$f0` ->
+      // pinned (0 pseudos!).
+      {"s0_pinned", "s0", false},
+      {"a0_pinned", "a0", false},
+      {"dollar_sp_pinned", "$sp", false},
+      {"dollar_f0_pinned", "$f0", false},
+      {"cc_pinned", "cc", false},
+      // Leading-zero `$00` / `$f00` fail `strcmp` against tables -> allocate pseudo!
+      {"dollar_00_unrecognized", "$00", true},
+      {"dollar_f00_unrecognized", "$f00", true},
+      // Bare decimal digits `"00"` / `"67"` succeed via `varasm.c:411-418` -> pinned (0 pseudos!).
+      {"bare_00_pinned", "00", false},
+      {"bare_67_pinned", "67", false},
+      {"percent_00_pinned", "%00", false},
+      // Out-of-range decimal `"68"` and huge digit string (no signed overflow UB) -> allocate!
+      {"bare_68_unrecognized", "68", true},
+      {"bare_huge_no_ub", "99999999999999999999", true},
+  };
+
+  for (const RegNameCase& tc : cases) {
+    std::vector<std::unique_ptr<CStatement>> stmts;
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(
+        CType::S32(), "r_var", /*initializer=*/nullptr, /*array_size=*/std::nullopt,
+        /*register_annotation=*/std::string(tc.reg_spec)));
+    const FunctionDeclaration fn(CType::Void(), "harness_func", {},
+                                 std::make_unique<CompoundStatement>(std::move(stmts)));
+    const int expected_max_regno =
+        kMipsFirstUserPseudoRegister + (tc.expect_allocates_pseudo ? 1 : 0);
+
+    ExpectExactLiveGccParity(empty_body, fn, o0, absl::StrCat("o0_", tc.label));
+    ExpectExactLiveGccParity(empty_body, fn, o2, absl::StrCat("o2_", tc.label));
+    EXPECT_EQ(RunExpandFunctionEndPass(empty_body, fn, o0).post_cfg.sideband.max_regno,
+              expected_max_regno)
+        << "o0_" << tc.label;
+    EXPECT_EQ(RunExpandFunctionEndPass(empty_body, fn, o2).post_cfg.sideband.max_regno,
+              expected_max_regno)
+        << "o2_" << tc.label;
+  }
+
+  // Body-local pseudo allocated by `stmt.c:3357-3391` carries `REG_USERVAR_P = 1` (`/v`),
+  // so referencing `(reg:SI 72)` in `body_cfg` must materialize as `(reg/v:SI 72)`.
+  {
+    std::vector<std::unique_ptr<CStatement>> stmts;
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(
+        CType::S32(), "reg_local", /*initializer=*/nullptr, /*array_size=*/std::nullopt,
+        /*register_annotation=*/std::string("")));
+    const FunctionDeclaration fn(CType::Void(), "harness_func", {},
+                                 std::make_unique<CompoundStatement>(std::move(stmts)));
+    const RtlControlFlowGraph body_ref72 =
+        MakeSingleBlockBodyCfg({"(set (reg:SI 72) (const_int 123))"}, /*has_label=*/false,
+                               /*has_trailing_barrier=*/false, kMipsFirstUserPseudoRegister);
+    ExpectExactLiveGccParity(body_ref72, fn, o0, "body_local_uservar_v_flag_o0");
+    ExpectExactLiveGccParity(body_ref72, fn, o2, "body_local_uservar_v_flag_o2");
+  }
+}
+
 // =============================================================================
 // Full Shared Corpus Differential Parity Sweep (4,928 Cases, 32 Shards)
 // =============================================================================
