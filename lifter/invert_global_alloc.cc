@@ -6148,13 +6148,17 @@ bool BumpInvertedLocalReloadRegs(const ReloadOrderContext& rctx,
 // as an even-aligned 2-reg group start `(hr, hr + 1)` (`reload1.c:1708-1726`)
 // or as a single-register spill (`reload1.c:1809-1875`).
 // Mirrors `reload1.c:3594-3638` (`hard_reg_use_compare` /
-// `order_regs_for_reload`) and `global.c:594-608` (`allocno_compare`): when a
-// global allocno assigned to a proven spill hard register (`spilled_hrs`) was
-// bumped above its natural `orig_reg_n_refs` during priority reconciliation and
-// inverted `order_regs_for_reload` against kept local hard registers, lower it
-// back to `orig_reg_n_refs` (scaling `reg_live_length` proportionally to
-// preserve `allocno_compare` priority) and commit iff `SimulateGlobalAlloc`
-// does not regress and `has_spill_inversion` clears.
+// `order_regs_for_reload`), `global.c:594-608` (`allocno_compare`), and
+// `global.c:1115-1156` (`find_reg` local-alloc eviction): when a global
+// allocno assigned to a proven spill hard register (`spilled_hrs`) was bumped
+// above its natural `orig_reg_n_refs` during priority reconciliation and
+// inverted `order_regs_for_reload` against kept hard registers, lower it back
+// to `orig_reg_n_refs` — first scaling `reg_live_length` to preserve
+// `allocno_compare` priority, and if that raises `n_refs / live_length` above
+// a local-eviction density cap (`global.c:1115-1156`), scaling
+// `reg_live_length` to preserve `orig_refs / new_len <= cur_refs / cur_len` —
+// committing iff `SimulateGlobalAlloc` does not regress and
+// `has_spill_inversion` clears.
 template <typename HasSpillInversionFn, typename PreservesLocalBlockAllocsFn>
 bool TryLowerBumpedSpilledHardRegOwners(
     const ReloadOrderContext& rctx, const absl::flat_hash_map<int, int>& orig_reg_n_refs,
@@ -6165,71 +6169,87 @@ bool TryLowerBumpedSpilledHardRegOwners(
     RtlControlFlowGraph* dst_out) {
   const auto saved_refs = dst_out->sideband.reg_n_refs;
   const auto saved_lens = dst_out->sideband.reg_live_length;
-  bool lowered_any = false;
   std::vector<std::pair<int, int>> sorted_renumber(rctx.base_greg_cfg.sideband.reg_renumber.begin(),
                                                    rctx.base_greg_cfg.sideband.reg_renumber.end());
   std::sort(sorted_renumber.begin(), sorted_renumber.end());
-  for (const auto& [p, p_hr] : sorted_renumber) {
-    if (p < kFirstPseudoRegister || p_hr < 0 || dst_out->sideband.reg_renumber.contains(p)) {
-      continue;
-    }
-    const int p_nregs = HardRegnoNregs(p_hr, rctx.PseudoMode(p), rctx.mips_cfg);
-    bool all_spilled = true;
-    for (int k = p_hr; k < p_hr + p_nregs && k < kFirstPseudoRegister; ++k) {
-      if (!spilled_hrs.TestBit(k)) {
-        all_spilled = false;
-        break;
-      }
-    }
-    if (!all_spilled) {
-      continue;
-    }
-    const auto rit = dst_out->sideband.reg_n_refs.find(p);
-    const auto oit = orig_reg_n_refs.find(p);
-    if (rit == dst_out->sideband.reg_n_refs.end() || oit == orig_reg_n_refs.end() ||
-        oit->second <= 0 || rit->second <= oit->second) {
-      continue;
-    }
-    const int cur_refs = rit->second;
-    const int orig_refs = oit->second;
-    if (equiv_doubled.contains(p) && ((cur_refs == 2) != (orig_refs == 2))) {
-      continue;
-    }
-    const auto cc_it = dst_out->sideband.reg_n_calls_crossed.find(p);
-    const int cc = (cc_it != dst_out->sideband.reg_n_calls_crossed.end()) ? cc_it->second : 0;
-    if (rctx.mips_cfg.caller_saves && cc > 0 && call_used.TestBit(p_hr) && orig_refs <= 4 * cc) {
-      continue;
-    }
-    rit->second = orig_refs;
-    if (allow_cfg_live_len_scale || !rctx.HasCfgSchedLiveLength(p)) {
-      const auto lit = dst_out->sideband.reg_live_length.find(p);
-      if (lit != dst_out->sideband.reg_live_length.end() && lit->second > 0) {
-        const int sz = std::max(1, PseudoRegnoSize(rctx.PseudoMode(p), rctx.mips_cfg));
-        ScaleLiveLengthToPreservePriority(cur_refs, orig_refs, sz, &lit->second);
-      }
-    }
-    lowered_any = true;
-  }
-  if (!lowered_any) {
-    return false;
-  }
-  if (!VerifyOrRollbackGlobalAllocRefs(rctx, dst_out, saved_refs, saved_lens,
-                                       /*retry_reconcile=*/false)) {
-    return false;
-  }
-  if (!preserves_all_local_block_allocs()) {
+  for (const bool preserve_density : {false, true}) {
     dst_out->sideband.reg_n_refs = saved_refs;
     dst_out->sideband.reg_live_length = saved_lens;
-    return false;
+    bool lowered_any = false;
+    bool scaled_any_len = false;
+    for (const auto& [p, p_hr] : sorted_renumber) {
+      if (p < kFirstPseudoRegister || p_hr < 0 || dst_out->sideband.reg_renumber.contains(p)) {
+        continue;
+      }
+      const int p_nregs = HardRegnoNregs(p_hr, rctx.PseudoMode(p), rctx.mips_cfg);
+      bool all_spilled = true;
+      for (int k = p_hr; k < p_hr + p_nregs && k < kFirstPseudoRegister; ++k) {
+        if (!spilled_hrs.TestBit(k)) {
+          all_spilled = false;
+          break;
+        }
+      }
+      if (!all_spilled) {
+        continue;
+      }
+      const auto rit = dst_out->sideband.reg_n_refs.find(p);
+      const auto oit = orig_reg_n_refs.find(p);
+      if (rit == dst_out->sideband.reg_n_refs.end() || oit == orig_reg_n_refs.end() ||
+          oit->second <= 0 || rit->second <= oit->second) {
+        continue;
+      }
+      const int cur_refs = rit->second;
+      const int orig_refs = oit->second;
+      if (equiv_doubled.contains(p) && ((cur_refs == 2) != (orig_refs == 2))) {
+        continue;
+      }
+      const auto cc_it = dst_out->sideband.reg_n_calls_crossed.find(p);
+      const int cc = (cc_it != dst_out->sideband.reg_n_calls_crossed.end()) ? cc_it->second : 0;
+      if (rctx.mips_cfg.caller_saves && cc > 0 && call_used.TestBit(p_hr) && orig_refs <= 4 * cc) {
+        continue;
+      }
+      rit->second = orig_refs;
+      if (allow_cfg_live_len_scale || !rctx.HasCfgSchedLiveLength(p)) {
+        const auto lit = dst_out->sideband.reg_live_length.find(p);
+        if (lit != dst_out->sideband.reg_live_length.end() && lit->second > 0) {
+          scaled_any_len = true;
+          if (!preserve_density) {
+            const int sz = std::max(1, PseudoRegnoSize(rctx.PseudoMode(p), rctx.mips_cfg));
+            ScaleLiveLengthToPreservePriority(cur_refs, orig_refs, sz, &lit->second);
+          } else {
+            const int64_t cur_len = lit->second;
+            int new_len = static_cast<int>(std::clamp<int64_t>(
+                (static_cast<int64_t>(orig_refs) * cur_len + cur_refs - 1) / cur_refs, 1, 1000000));
+            if (equiv_doubled.contains(p) && (new_len % 2) != 0) {
+              new_len = std::min(1000000, new_len + 1);
+            }
+            lit->second = new_len;
+          }
+        }
+      }
+      lowered_any = true;
+    }
+    if (!lowered_any || (preserve_density && !scaled_any_len)) {
+      dst_out->sideband.reg_n_refs = saved_refs;
+      dst_out->sideband.reg_live_length = saved_lens;
+      return false;
+    }
+    if (!VerifyOrRollbackGlobalAllocRefs(rctx, dst_out, saved_refs, saved_lens,
+                                         /*retry_reconcile=*/false)) {
+      continue;
+    }
+    if (!preserves_all_local_block_allocs()) {
+      continue;
+    }
+    const std::array<int, kFirstPseudoRegister> post_uses = ComputeHardRegUsesFromRefs(
+        rctx.base_greg_cfg, dst_out->sideband.reg_n_refs, rctx.pseudo_modes, rctx.mips_cfg);
+    if (!has_spill_inversion(post_uses)) {
+      return true;
+    }
   }
-  const std::array<int, kFirstPseudoRegister> post_uses = ComputeHardRegUsesFromRefs(
-      rctx.base_greg_cfg, dst_out->sideband.reg_n_refs, rctx.pseudo_modes, rctx.mips_cfg);
-  if (has_spill_inversion(post_uses)) {
-    dst_out->sideband.reg_n_refs = saved_refs;
-    dst_out->sideband.reg_live_length = saved_lens;
-    return false;
-  }
-  return true;
+  dst_out->sideband.reg_n_refs = saved_refs;
+  dst_out->sideband.reg_live_length = saved_lens;
+  return false;
 }
 
 void EnforceSpillSlotReloadHardRegOrder(const ReloadOrderContext& rctx,
@@ -10551,7 +10571,24 @@ void PopulateAuthenticGlobalMismatchReport(
     const int cur_refs = (cur_it != dst_out->sideband.reg_n_refs.end()) ? cur_it->second : 0;
     const int clean_refs =
         (clean_it != clean_pre_reconcile_cfg.sideband.reg_n_refs.end()) ? clean_it->second : 0;
-    if (cur_refs > clean_refs) report_out->inflated_global_pseudos.insert(p);
+    bool mutated = (cur_refs > clean_refs);
+    if (!mutated && !mips_cfg.runs_sched1) {
+      // Mirrors `flow.c:1679-1686` + `global.c:364-398`: when `sched1` does not
+      // run (`-O1`), `flow.c` directly recomputes `reg_live_length`, so any
+      // Stage 4 priority-reconciliation mutation to `reg_live_length[p]` is
+      // also wiped out at Stage 8.
+      const auto cur_len_it = dst_out->sideband.reg_live_length.find(p);
+      const auto clean_len_it = clean_pre_reconcile_cfg.sideband.reg_live_length.find(p);
+      const int cur_len =
+          (cur_len_it != dst_out->sideband.reg_live_length.end()) ? cur_len_it->second : 0;
+      const int clean_len = (clean_len_it != clean_pre_reconcile_cfg.sideband.reg_live_length.end())
+                                ? clean_len_it->second
+                                : 0;
+      if (clean_len > 0 && cur_len != clean_len) {
+        mutated = true;
+      }
+    }
+    if (mutated) report_out->inflated_global_pseudos.insert(p);
   }
 }
 

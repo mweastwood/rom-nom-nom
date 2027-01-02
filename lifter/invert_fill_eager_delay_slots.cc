@@ -4945,9 +4945,12 @@ void SelectSchedAchievableEagerStolenPositions(RtlControlFlowGraph* cfg,
                                                const StageAssignments& assignments,
                                                uint64_t choice_id_prefix,
                                                std::vector<ChoicePoint>* out_choices) {
+  // Mirrors `reorg.c:3258-3460` (`fill_slots_from_thread`): eager delay-slot
+  // stealing skips ineligible/trapping/opposite-live insns at ALL `-O1+`
+  // optimization levels (including `-O1` where neither `sched1` nor `sched2`
+  // runs), so emit legal repositioning `ChoicePoint`s whenever `opt_level > 0`.
   const ParsedCompilerFlags flags = ParseCompilationProfileFlags(profile);
-  if (cfg == nullptr || sites.empty() || flags.opt_level <= 0 ||
-      (!flags.RunsSched1() && !flags.RunsSched2())) {
+  if (cfg == nullptr || sites.empty() || flags.opt_level <= 0) {
     return;
   }
   const sched_model::MachineModel mm = sched_model::MachineModel::FromProfile(profile);

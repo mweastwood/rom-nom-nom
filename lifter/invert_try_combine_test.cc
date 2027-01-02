@@ -4604,5 +4604,305 @@ TEST_F(InvertTryCombineTest, SignExtendMemSubwordCopyAddedSets1SplitPositiveAndN
   }
 }
 
+TEST_F(InvertTryCombineTest, O1ZeroExtendMemAndFloatMemDefaultUnsplitTier2PositiveAndNegative) {
+  // Mirrors `config/mips/mips.md:2190-2263, 2595-2660` + `toplev.c:3020-3030`:
+  // both `zero_extend_mem` (`kind = 12`) and `float_mem` (`kind = 40`) accept
+  // `memory_operand` directly without `force_not_mem`. At `-O1`
+  // (`!runs_sched1`), default `alt = 0` keeps them unsplit (`tier = 2`) to
+  // avoid live-length bloat (positive), whereas `-O2` (`runs_sched1`) splits
+  // them at `alt = 0` (`tier = 1`) and replays bit-exact (contrast/negative).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. `zero_extend_mem` (`kind = 12`):
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (reg:SI 73) (zero_extend:SI (mem:QI (reg:SI 4 a0)))) "
+            "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+            "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (const_int 1))) "
+            "(expr_list:REG_DEAD (reg:SI 73) (nil))",
+            "(use (reg/i:SI 2 v0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31};
+
+    const StageStepOutput o1_out = InvertTryCombineWithChoices(cfg, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(o1_out.ok) << o1_out.conflict.reason;
+    EXPECT_EQ(o1_out.cfg.rpo_blocks[0].instructions.size(), 3u) << o1_out.cfg.FormatSummary();
+    EXPECT_NE(o1_out.cfg.rpo_blocks[0].instructions[0].find("(zero_extend:SI (mem:QI"),
+              std::string::npos);
+
+    const StageStepOutput o2_out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(o2_out.ok) << o2_out.conflict.reason;
+    EXPECT_EQ(o2_out.cfg.rpo_blocks[0].instructions.size(), 4u) << o2_out.cfg.FormatSummary();
+    EXPECT_NE(o2_out.cfg.rpo_blocks[0].instructions[0].find("(mem:QI (reg:SI 4 a0))"),
+              std::string::npos);
+    ExpectStageAndGranularRightInverse(cfg, o2_prof, "o2_zero_extend_mem_split",
+                                       /*expect_expand=*/true);
+  }
+
+  // 2. `float_mem` (`kind = 40`):
+  {
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(
+        {
+            "(set (reg:DF 73) (float:DF (mem:SI (reg:SI 4 a0)))) "
+            "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+            "(set (reg/i:DF 32 $f0) (plus:DF (reg:DF 73) (reg:DF 44 $f12))) "
+            "(expr_list:REG_DEAD (reg:DF 73) (expr_list:REG_DEAD (reg:DF 44 $f12) (nil)))",
+            "(use (reg/i:DF 32 $f0))",
+        },
+        /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {4, 29, 31, 44, 45};
+
+    const StageStepOutput o1_out = InvertTryCombineWithChoices(cfg, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(o1_out.ok) << o1_out.conflict.reason;
+    EXPECT_EQ(o1_out.cfg.rpo_blocks[0].instructions.size(), 3u) << o1_out.cfg.FormatSummary();
+    EXPECT_NE(o1_out.cfg.rpo_blocks[0].instructions[0].find("(float:DF (mem:SI"),
+              std::string::npos);
+
+    const StageStepOutput o2_out = InvertTryCombineWithChoices(cfg, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(o2_out.ok) << o2_out.conflict.reason;
+    EXPECT_EQ(o2_out.cfg.rpo_blocks[0].instructions.size(), 4u) << o2_out.cfg.FormatSummary();
+    EXPECT_NE(o2_out.cfg.rpo_blocks[0].instructions[0].find("(mem:SI (reg:SI 4 a0))"),
+              std::string::npos);
+    ExpectStageAndGranularRightInverse(cfg, o2_prof, "o2_float_mem_split",
+                                       /*expect_expand=*/true);
+  }
+}
+
+TEST_F(InvertTryCombineTest, ReversedRegDeadDestCopySplitPositiveAndNegative) {
+  // Mirrors `combine.c:2196-2278` + `flow.c:2504-2554, 2652-2675` +
+  // `reload.c:1578-1605`: under `-O1` (`!runs_sched1`), when `REG_DEAD` notes
+  // on `(set dst (plus r72 r73))` are reversed (`r73, r72` instead of `flow.c`
+  // order `r72, r73`) and `dst` is a non-`/i` hard reg, `subreg`, or spilled
+  // pseudo, `kind = 82` splits into `(set t1 src); (set dst t1)` (positives).
+  // Under `-O2`, with flow-order `REG_DEAD`, with a plain non-spilled pseudo
+  // dest, with an integrated `(reg/i ...)` dest, or with a `CC_FP` hard reg
+  // `$fcr31`, `kind = 82` does NOT fire (negatives).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto build_cfg = [](const std::string& dst_expr, bool reversed_dead, bool mark_r74_spilled) {
+    const std::string dead_notes =
+        reversed_dead ? "(expr_list:REG_DEAD (reg:SI 73) (expr_list:REG_DEAD (reg:SI 72) (nil)))"
+                      : "(expr_list:REG_DEAD (reg:SI 72) (expr_list:REG_DEAD (reg:SI 73) (nil)))";
+    std::vector<std::string> insns = {
+        absl::StrCat("(set ", dst_expr, " (plus:SI (reg:SI 72) (reg:SI 73))) ", dead_notes),
+    };
+    if (dst_expr.find("74") != std::string::npos) {
+      insns.push_back("(set (mem:SI (reg:SI 6 a2)) (reg:SI 74))");
+      insns.push_back("(set (reg/i:SI 2 v0) (reg:SI 74)) (expr_list:REG_DEAD (reg:SI 74) (nil))");
+    } else if (dst_expr.find("75") != std::string::npos) {
+      insns.push_back("(set (mem:DI (reg:SI 6 a2)) (reg:DI 75))");
+      insns.push_back(
+          "(set (reg/i:SI 2 v0) (subreg:SI (reg:DI 75) 1)) (expr_list:REG_DEAD (reg:DI 75) (nil))");
+    }
+    insns.push_back("(use (reg/i:SI 2 v0))");
+    RtlControlFlowGraph cfg = MakeSingleBlockCombineCfg(insns, /*max_regno=*/80);
+    cfg.sideband.basic_block_live_at_start[0] = {6, 29, 31, 72, 73};
+    if (dst_expr.find("75") != std::string::npos) {
+      cfg.sideband.basic_block_live_at_start[0].insert(75);
+    }
+    if (mark_r74_spilled) {
+      cfg.sideband.spill_slots.push_back(
+          RtlSpillSlotInfo{.frame_offset = 0, .byte_size = 4, .recovered_pseudo_regno = 74});
+    }
+    return cfg;
+  };
+
+  // Positive 1: non-`/i` hard reg `(reg:SI 2 v0)` at `-O1` splits and replays bit-exact.
+  {
+    const RtlControlFlowGraph pos = build_cfg("(reg:SI 2 v0)", /*reversed_dead=*/true, false);
+    const StageStepOutput out = InvertTryCombineWithChoices(pos, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 3u) << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[0].instructions[0].find("(set (reg:SI 80) (plus:SI"),
+              std::string::npos)
+        << out.cfg.FormatSummary();
+    ExpectStageAndGranularRightInverse(pos, o1_prof, "reversed_reg_dead_hard_reg",
+                                       /*expect_expand=*/true);
+  }
+
+  // Positive 2: spilled pseudo `(reg:SI 74)` at `-O1` splits cleanly.
+  {
+    const RtlControlFlowGraph pos = build_cfg("(reg:SI 74)", /*reversed_dead=*/true, true);
+    const StageStepOutput out = InvertTryCombineWithChoices(pos, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 5u) << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[0].instructions[0].find("(set (reg:SI 80) (plus:SI"),
+              std::string::npos)
+        << out.cfg.FormatSummary();
+  }
+
+  // Positive 3: `(subreg:SI (reg:DI 75) 1)` dest at `-O1` splits cleanly.
+  {
+    const RtlControlFlowGraph pos =
+        build_cfg("(subreg:SI (reg:DI 75) 1)", /*reversed_dead=*/true, false);
+    const StageStepOutput out = InvertTryCombineWithChoices(pos, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.rpo_blocks[0].instructions.size(), 5u) << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[0].instructions[0].find("(set (reg:SI 80) (plus:SI"),
+              std::string::npos)
+        << out.cfg.FormatSummary();
+  }
+
+  // Negatives: `-O2`, flow-order `REG_DEAD`, plain non-spilled pseudo, `/i`
+  // hard reg, and `CC_FP` hard reg `$fcr31`.
+  {
+    const RtlControlFlowGraph neg_o2 = build_cfg("(reg:SI 2 v0)", /*reversed_dead=*/true, false);
+    const StageStepOutput out_o2 = InvertTryCombineWithChoices(neg_o2, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out_o2.ok) << out_o2.conflict.reason;
+    EXPECT_EQ(out_o2.cfg.rpo_blocks[0].instructions.size(), 2u) << out_o2.cfg.FormatSummary();
+
+    const RtlControlFlowGraph neg_flow = build_cfg("(reg:SI 2 v0)", /*reversed_dead=*/false, false);
+    const StageStepOutput out_flow =
+        InvertTryCombineWithChoices(neg_flow, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out_flow.ok) << out_flow.conflict.reason;
+    EXPECT_EQ(out_flow.cfg.rpo_blocks[0].instructions.size(), 2u) << out_flow.cfg.FormatSummary();
+
+    const RtlControlFlowGraph neg_plain = build_cfg("(reg:SI 74)", /*reversed_dead=*/true, false);
+    const StageStepOutput out_plain =
+        InvertTryCombineWithChoices(neg_plain, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out_plain.ok) << out_plain.conflict.reason;
+    EXPECT_EQ(out_plain.cfg.rpo_blocks[0].instructions.size(), 4u) << out_plain.cfg.FormatSummary();
+
+    const RtlControlFlowGraph neg_integ =
+        build_cfg("(reg/i:SI 2 v0)", /*reversed_dead=*/true, false);
+    const StageStepOutput out_integ =
+        InvertTryCombineWithChoices(neg_integ, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out_integ.ok) << out_integ.conflict.reason;
+    EXPECT_EQ(out_integ.cfg.rpo_blocks[0].instructions.size(), 2u) << out_integ.cfg.FormatSummary();
+
+    RtlControlFlowGraph neg_ccfp = MakeSingleBlockCombineCfg(
+        {
+            "(set (reg:CC_FP 67 $fcr31) (lt:CC_FP (reg:SF 6 a2) (reg:SF 7 a3))) "
+            "(expr_list:REG_DEAD (reg:SF 7 a3) (expr_list:REG_DEAD (reg:SF 6 a2) (nil)))",
+            "(use (reg:CC_FP 67 $fcr31)) (expr_list:REG_DEAD (reg:CC_FP 67 $fcr31) (nil))",
+        },
+        /*max_regno=*/80);
+    neg_ccfp.sideband.basic_block_live_at_start[0] = {6, 7, 29, 31};
+    const StageStepOutput out_ccfp =
+        InvertTryCombineWithChoices(neg_ccfp, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out_ccfp.ok) << out_ccfp.conflict.reason;
+    EXPECT_EQ(out_ccfp.cfg.rpo_blocks[0].instructions.size(), 2u) << out_ccfp.cfg.FormatSummary();
+  }
+}
+
+TEST_F(InvertTryCombineTest, CombineRefPreservingRmwSplitPositiveAndNegative) {
+  // Mirrors `combine.c:56, 2313, 2336` + `flow.c:2063-2067, 2501`: when
+  // non-call-crossing pseudo `r72` dies on `(set (reg:SI 73) (plus:SI (reg:SI 72)
+  // (reg:SI 4 a0)))` with a genuine `reg_n_refs` surplus above textual flow
+  // count + `sched1` `large_int` split delta, `kind = 83` splits into
+  // `(set (reg:SI 72) (plus ...)); (set (reg:SI 73) (reg:SI 72))` and
+  // increments `reg_n_sets[72]`, replaying bit-exact through live GCC `combine`
+  // (positive). With zero deficit, call-crossing `r72`, or a `large_int`-only
+  // `+2` delta at `-O2`, `kind = 83` does NOT fire (negatives).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto build_cfg = [](int r72_target_refs, bool call_crossing, bool large_int_init) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kCombine;
+    cfg.sideband.max_regno = 80;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 29, 31};
+    cfg.sideband.basic_block_live_at_start[1] = {4, 6, 29, 31, 72};
+    cfg.sideband.reg_n_refs[72] = r72_target_refs;
+    cfg.sideband.reg_n_sets[72] = 1;
+    cfg.sideband.reg_n_refs[73] = 3;
+    cfg.sideband.reg_n_sets[73] = 1;
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    if (large_int_init) {
+      b0.AddPatternOnly("(set (reg:SI 72) (const_int 305419896))");
+    } else {
+      b0.AddPatternOnly("(set (reg:SI 72) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))");
+    }
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    if (call_crossing) {
+      b1.AddPatternOnly(
+          "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
+          "(clobber (reg:SI 31 ra)) ] )");
+    }
+    b1.AddPatternOnly(
+        "(set (reg:SI 73) (plus:SI (reg:SI 72) (const_int 7))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))");
+    b1.AddPatternOnly("(set (mem:SI (reg:SI 6 a2)) (reg:SI 73))");
+    b1.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 73)) (expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b1.SyncRtlInsnsFromInstructions();
+    if (call_crossing) {
+      b1.rtl_insns[0].has_explicit_call_fusage = true;
+    }
+
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  // Positive: non-call-crossing `r72` with `reg_n_refs = 4` (textual = 2,
+  // deficit = +2) splits via `kind = 83`, preserves `reg_n_sets[72] == 1`
+  // (`combine.c:2306` `!i2dest_in_i2src`), and replays bit-exact through real
+  // GCC `combine`.
+  {
+    const RtlControlFlowGraph pos = build_cfg(/*r72_target_refs=*/4, false, false);
+    const StageStepOutput out = InvertTryCombineWithChoices(pos, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    ASSERT_EQ(out.cfg.rpo_blocks[1].instructions.size(), 5u) << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[1].instructions[0].find("(set (reg:SI 72) (plus:SI (reg:SI 72)"),
+              std::string::npos)
+        << out.cfg.FormatSummary();
+    EXPECT_NE(out.cfg.rpo_blocks[1].instructions[1].find("(set (reg:SI 73) (reg:SI 72))"),
+              std::string::npos)
+        << out.cfg.FormatSummary();
+    EXPECT_EQ(out.cfg.sideband.reg_n_sets.at(72), 1);
+    ExpectStageAndGranularRightInverse(pos, o1_prof, "combine_ref_preserving_rmw_split",
+                                       /*expect_expand=*/true);
+  }
+
+  // Negative 1: zero deficit (`r72_target_refs == 2`) -> no split.
+  {
+    const RtlControlFlowGraph neg = build_cfg(/*r72_target_refs=*/2, false, false);
+    const StageStepOutput out = InvertTryCombineWithChoices(neg, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.rpo_blocks[1].instructions.size(), 4u) << out.cfg.FormatSummary();
+    EXPECT_EQ(out.cfg.sideband.reg_n_sets.at(72), 1);
+  }
+
+  // Negative 2: call-crossing `r72` -> no `kind = 83` split.
+  {
+    const RtlControlFlowGraph neg = build_cfg(/*r72_target_refs=*/4, true, false);
+    const StageStepOutput out = InvertTryCombineWithChoices(neg, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out.ok) << out.conflict.reason;
+    EXPECT_EQ(out.cfg.rpo_blocks[1].instructions.size(), 5u) << out.cfg.FormatSummary();
+    EXPECT_EQ(out.cfg.sideband.reg_n_sets.at(72), 1);
+  }
+
+  // Negative 3 (`local-alloc.c:1031-1064` + `toplev.c:3020-3030`): single-set
+  // `MEM` `REG_EQUIV` candidate `r72` (`reg_n_sets == 1`) is NOT split by
+  // `kind = 83`, and under `-O2` (`runs_sched1 == true`), `kind = 83` does NOT
+  // split even with a `reg_n_refs` surplus.
+  {
+    RtlControlFlowGraph neg_mem = build_cfg(/*r72_target_refs=*/4, false, false);
+    neg_mem.rpo_blocks[0].instructions[0] = "(set (reg:SI 72) (mem:SI (reg:SI 5 a1)))";
+    neg_mem.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const StageStepOutput out_mem =
+        InvertTryCombineWithChoices(neg_mem, o1_prof, /*assignments=*/{});
+    ASSERT_TRUE(out_mem.ok) << out_mem.conflict.reason;
+    EXPECT_EQ(out_mem.cfg.rpo_blocks[1].instructions.size(), 4u) << out_mem.cfg.FormatSummary();
+
+    const RtlControlFlowGraph neg_o2 = build_cfg(/*r72_target_refs=*/5, false, false);
+    const StageStepOutput out_o2 = InvertTryCombineWithChoices(neg_o2, o2_prof, /*assignments=*/{});
+    ASSERT_TRUE(out_o2.ok) << out_o2.conflict.reason;
+    EXPECT_EQ(out_o2.cfg.rpo_blocks[1].instructions.size(), 4u) << out_o2.cfg.FormatSummary();
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter

@@ -1094,16 +1094,27 @@ TEST(InvertFillEagerDelaySlotsUnitTest,
                            << base_o2.FormatSummary() << "\nactual:\n"
                            << res.actual_summary;
 
-  // Negative check: under `-O1` (`!RunsSched1 && !RunsSched2`), emits zero
-  // relocation choices and preserves index 0.
+  // Positive `-O1` check: under `-O1` (`RunsDbrSchedule() && !RunsSched1 && !RunsSched2`),
+  // legal eager delay-slot relocation choices are also emitted while preserving index 0
+  // on the default path (`reorg.c:3258-3460`).
   const CompilationProfile o1_prof{.optimize_level = 1,
                                    .c_flags = {"-O1", "-mips2", "-mcpu=r4000"}};
   std::vector<ChoicePoint> o1_choices;
   const RtlControlFlowGraph lifted_o1 =
       InvertFillEagerDelaySlotsWithChoices(cfg, o1_prof, {}, 0, &o1_choices);
-  EXPECT_TRUE(o1_choices.empty());
+  EXPECT_FALSE(o1_choices.empty());
   ASSERT_EQ(lifted_o1.rpo_blocks.size(), 3u);
   EXPECT_EQ(lifted_o1.rpo_blocks[1].instructions[0], "(set (reg:SI 2 v0) (const_int -67174400))");
+
+  // Negative `-O0` check: without `reorg`, emits zero relocation choices.
+  const CompilationProfile o0_prof{.optimize_level = 0,
+                                   .c_flags = {"-O0", "-mips2", "-mcpu=r4000"}};
+  std::vector<ChoicePoint> o0_choices;
+  const RtlControlFlowGraph lifted_o0 =
+      InvertFillEagerDelaySlotsWithChoices(cfg, o0_prof, {}, 0, &o0_choices);
+  EXPECT_TRUE(o0_choices.empty());
+  ASSERT_EQ(lifted_o0.rpo_blocks.size(), 3u);
+  EXPECT_EQ(lifted_o0.rpo_blocks[1].instructions[0], "(set (reg:SI 2 v0) (const_int -67174400))");
 }
 
 TEST(InvertFillEagerDelaySlotsUnitTest,

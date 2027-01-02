@@ -1690,10 +1690,25 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
     return false;
   }
   size_t total_reads = 0;
+  bool saw_plain_move_or_call_read = false;
+  auto is_plain_reg_copy_or_call = [](const HardRegElemSummary& es, const RtlExpr& pat) {
+    if (es.is_call) return true;
+    if (!pat.IsSet() || pat.children.size() != 2) return false;
+    const RtlExpr& d = pat.SetDest();
+    const RtlExpr& s = pat.SetSrc();
+    const bool dst_reg_like =
+        d.IsReg() || (d.op == RtlOp::kSubreg && !d.children.empty() && d.children[0].IsReg());
+    const bool src_reg_like =
+        s.IsReg() || (s.op == RtlOp::kSubreg && !s.children.empty() && s.children[0].IsReg());
+    return dst_reg_like && src_reg_like;
+  };
   for (size_t k = s_def + 1; k < ns; ++k) {
     if (b_steps[k].pn->pattern.op == RtlOp::kUse && (b_esums[k].uses & reg_m) != 0) return false;
     if (!ctx.IsStolenSlotIn(ctx.b, k) && (b_esums[k].uses & reg_m) != 0) {
       ++total_reads;
+      if (is_plain_reg_copy_or_call(b_esums[k], b_steps[k].pn->pattern)) {
+        saw_plain_move_or_call_read = true;
+      }
     }
   }
 
@@ -1812,6 +1827,9 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
       if ((ues[k].uses & reg_m) == 0) continue;
       if (!ctx.IsStolenSlotIn(u, k)) {
         ++total_reads;
+        if (is_plain_reg_copy_or_call(ues[k], ubp.steps[k].pn->pattern)) {
+          saw_plain_move_or_call_read = true;
+        }
         if (!ues[k].is_call) {
           ++reads_by_block[u];
         }
@@ -1832,6 +1850,9 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
             (ctx.BlockParsed(target_b).steps.empty() ||
              ctx.BlockParsed(target_b).steps[0].pn->pattern != ubp.steps[k].pn->pattern)) {
           ++total_reads;
+          if (is_plain_reg_copy_or_call(ues[k], ubp.steps[k].pn->pattern)) {
+            saw_plain_move_or_call_read = true;
+          }
           annulled_slot_read_edges.emplace_back(u, target_b);
         }
       }
@@ -1915,14 +1936,28 @@ bool IsSingleDefCrossBlockConstRegEquiv(const Stage0MemEquivContext& ctx, size_t
       ++reads_in_cycle;
     }
   }
-  // Mirrors `toplev.c:2956` (`flag_rerun_cse_after_loop` at `-O2+`),
-  // `loop.c:1673-1725`, and `local-alloc.c:1024-1032`: plain loop-hoisted
-  // constants receive `REG_EQUAL` -> `REG_EQUIV` when post-loop `cse2` runs,
-  // or at `-O1` when `>= 2` cycle reads share a CSE'd/coalesced constant.
-  const bool loop_carried_const = ((ctx.flags.RunsCse2() || reads_in_cycle >= 2) &&
-                                   reads_in_cycle >= 1 && !saw_unannotated_block_death);
+  // Mirrors `toplev.c:2857-2905, 3020-3035`, `cse.c:6497-6505, 6923-6935`,
+  // `loop.c:1708-1713, 1856` (`move_movables`), `config/mips/mips.c:416-436`
+  // (`large_int`), `config/mips/mips.c:696-740` (`arith_operand`), and
+  // `local-alloc.c:1024-1105`: at `-O1+`, `cse1` attaches `REG_EQUAL` to every
+  // single-set constant load before `loop`, `move_movables` preserves/attaches
+  // `REG_EQUAL` when hoisting loop invariants, and `update_equiv_regs` promotes
+  // single-def pseudos to `REG_EQUIV`. Furthermore, under `-O1`
+  // (`!RunsSched1()`, where `sched1` has not split `large_int` into 2-set
+  // `lui+ori`), a cross-block `large_int` (`(val & 0xffff) != 0` and
+  // `< -32768 || > 65535`) whose consumer is not a plain register move or call
+  // cannot be replaced by `local-alloc.c:1079-1105` (`validate_replace_rtx`)
+  // and keeps its `REG_EQUIV` even when `total_reads == 1`.
+  const bool loop_carried_const = (reads_in_cycle >= 1 && !saw_unannotated_block_death);
+  const bool unreplaceable_large_const_int =
+      !ctx.flags.RunsSched1() && is_const_int && (src.int_val & 0xffff) != 0 &&
+      (src.int_val < -32768 || src.int_val > 65535) && total_reads >= 1 &&
+      !saw_plain_move_or_call_read && saw_explicit_reg_dead;
   if (!saw_explicit_reg_dead && !loop_carried_const) return false;
-  if ((is_sym_or_const || is_const_int) && total_reads < 2 && !loop_carried_const) return false;
+  if ((is_sym_or_const || is_const_int) && total_reads < 2 && !loop_carried_const &&
+      !unreplaceable_large_const_int) {
+    return false;
+  }
   // Single-def reaching-definition check (`local-alloc.c:1021`): no block
   // outside `{ctx.b} U pass_through` may feed `reg_m` live-out into any block
   // of `visited`, nor via an un-stolen duplicate delay slot.
@@ -3362,14 +3397,25 @@ void SynthesizeStage0MemRegEquivNotesForBlock(
     // consumer distinguishes allocated pseudos from note-less `reload`-emitted
     // spill-register rematerializations (`reload1.c:517-524, 5641-6130`) and
     // direct hard-register return defs.
-    const bool is_fp_const_double = src.mode == dst.mode && (dst.mode == RtlMachineMode::kSf ||
-                                                             dst.mode == RtlMachineMode::kDf);
-    const bool is_si_void_const_double = !df.gp64 && dst.mode == RtlMachineMode::kSi &&
-                                         src.mode == RtlMachineMode::kNone && src.int_val < 0 &&
-                                         src.int_val_high == 0;
-    if (!added_incoming_param_equiv && effective_init_s == s_def && src.op == RtlOp::kConstDouble &&
-        (is_fp_const_double || is_si_void_const_double) && !ctx.IsPostUeqFrameStep(b, s_dead) &&
-        steps[s_dead].pn->pattern.op != RtlOp::kUse && !esums[s_dead].is_call &&
+    const bool is_fp_const_double =
+        src.op == RtlOp::kConstDouble && src.mode == dst.mode &&
+        (dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf);
+    const bool is_si_void_const_double =
+        src.op == RtlOp::kConstDouble && !df.gp64 && dst.mode == RtlMachineMode::kSi &&
+        src.mode == RtlMachineMode::kNone && src.int_val < 0 && src.int_val_high == 0;
+    // Mirrors `toplev.c:3020-3035` + `config/mips/mips.c:416-436` (`large_int`):
+    // only under `-O1` (`!RunsSched1()`) does a 2-insn `large_int` constant
+    // (`(val & 0xffff) != 0`) remain unsplit across `local-alloc` (`reg_n_sets == 1`);
+    // under `-O2+`, `sched1` splits `large_int` into `lui+ori` (`reg_n_sets == 2`),
+    // and `(val & 0xffff) == 0` is a 1-insn `lui` (often a reload large-offset temp).
+    const bool is_large_const_int =
+        !flags.RunsSched1() && src.op == RtlOp::kConstInt &&
+        (dst.mode == RtlMachineMode::kSi || (df.gp64 && dst.mode == RtlMachineMode::kDi)) &&
+        (src.int_val & 0xffff) != 0 && (src.int_val < -32768 || src.int_val > 65535);
+    if (!added_incoming_param_equiv && effective_init_s == s_def &&
+        (is_fp_const_double || is_si_void_const_double || is_large_const_int) &&
+        !ctx.IsPostUeqFrameStep(b, s_dead) && steps[s_dead].pn->pattern.op != RtlOp::kUse &&
+        !esums[s_dead].is_call &&
         HasRegNote(steps[s_dead].pn->reg_notes, RtlMachineMode::kRegDead, r)) {
       ctx.PrependRegEquiv(s_def, src);
     }

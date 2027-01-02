@@ -4196,7 +4196,9 @@ TEST(InvertFillSimpleDelaySlotsUnitTest, RecombineO1ReorgSplitLargeIntsPositiveA
     return InvertFillSimpleDelaySlots(cfg, prof);
   };
 
-  // Positive 1a: adjacent `lui` + `ori` pair recombines at `hi_idx`.
+  // Positive 1a: adjacent `lui` + `ori` pair recombines at `hi_idx` and
+  // attaches local `REG_EQUIV (const_int 305419896)` for single-def `$t0`
+  // (`local-alloc.c:1031-1064` + `reorg.c:3380, 3399`).
   {
     const RtlControlFlowGraph lifted = run_lift(
         {
@@ -4212,6 +4214,33 @@ TEST(InvertFillSimpleDelaySlotsUnitTest, RecombineO1ReorgSplitLargeIntsPositiveA
     EXPECT_NE(
         lifted.rpo_blocks[0].instructions[0].find("(set (reg:SI 8 t0) (const_int 305419896))"),
         std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_NE(lifted.rpo_blocks[0].instructions[0].find(
+                  "(expr_list:REG_EQUIV (const_int 305419896) (nil))"),
+              std::string::npos)
+        << lifted.FormatSummary();
+  }
+
+  // Negative 1d: multi-def `$t0` (another write to `$t0` elsewhere in the CFG)
+  // still recombines the large int at `-O1`, but MUST NOT attach `REG_EQUIV`.
+  {
+    const RtlControlFlowGraph lifted = run_lift(
+        {
+            "(set (reg:SI 8 t0) (const_int 305397760))",
+            "(set (reg:SI 8 t0) (ior:SI (reg:SI 8 t0) (const_int 22136)))",
+            "(set (reg:SI 8 t0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0)))",
+            "(set (reg/i:SI 2 v0) (reg:SI 8 t0))",
+            "(use (reg/i:SI 2 v0))",
+            "(parallel[ (return) (use (reg:SI 31 ra)) ] )",
+        },
+        o1_prof);
+    ASSERT_EQ(lifted.rpo_blocks.size(), 1u);
+    ASSERT_EQ(lifted.rpo_blocks[0].instructions.size(), 5u) << lifted.FormatSummary();
+    EXPECT_NE(
+        lifted.rpo_blocks[0].instructions[0].find("(set (reg:SI 8 t0) (const_int 305419896))"),
+        std::string::npos)
+        << lifted.FormatSummary();
+    EXPECT_EQ(lifted.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
         << lifted.FormatSummary();
   }
 

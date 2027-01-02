@@ -2161,8 +2161,9 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
                                                                             StageGuidance{}),
               std::optional<size_t>(0));
 
-    // Negative: single-block spill-free `max_regno > 160` function without
-    // callee-saved local pressure stays reconciled.
+    // Positive + Negative: single-block spill-free `max_regno > 160` leaf
+    // without callee-saved regs emits a Stage-4 authentic-local-refs choice
+    // when `<= 90` insns, and stays reconciled when `> 90` insns (`91` insns).
     RtlControlFlowGraph single_wide_cfg = make_guided_lreg_cfg();
     single_wide_cfg.sideband.max_regno = 170;
     single_wide_cfg.rpo_blocks.resize(1);
@@ -2176,6 +2177,18 @@ TEST_F(Stages0To6PipelineTest, Stage4AuthenticLocalRefsChoicePositiveAndNegative
     single_wide_cfg.rpo_blocks[0].instructions[2] =
         "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 4))) (reg:SI 72)) "
         "(expr_list:REG_DEAD (reg:SI 72) (nil))";
+    single_wide_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    {
+      RtlControlFlowGraph bounded_cfg = single_wide_cfg;
+      std::vector<ChoicePoint> bounded_choices;
+      stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(
+          &bounded_cfg, o2_prof, /*assignments=*/{}, StageGuidance{}, &bounded_choices);
+      EXPECT_EQ(bounded_choices.size(), size_t{1});
+    }
+    while (single_wide_cfg.rpo_blocks[0].instructions.size() <= 90) {
+      single_wide_cfg.rpo_blocks[0].instructions.push_back(
+          "(set (mem:SI (plus:SI (reg:SI 5 a1) (const_int 16))) (reg:SI 4 a0))");
+    }
     single_wide_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
     std::vector<ChoicePoint> single_wide_choices;
     stages_0_6_internal::ApplyStage4AuthenticLocalRefsChoices(
@@ -2590,12 +2603,12 @@ TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegativ
               std::nullopt);
   }
 
-  // Positive 1b vs Negative 4 (`kMaxGuidedBlockPseudos = 16`): 13 inflated
-  // single-block local pseudos trigger a Stage-8 conflict on block 0
-  // (positive), whereas cascading inflation across `> 16` (17) pseudos in one
-  // block does not (negative).
+  // Positive 1b vs Negative 4 (`kMaxGuidedBlockPseudos = 16`, single-block wide
+  // cap `24`): 13 and 17 inflated single-block local pseudos trigger a Stage-8
+  // conflict on block 0 (positive), whereas 25 (`> 24`) or 17 in a 2-block
+  // spill-free CFG (`> 16`) does not (negative).
   {
-    auto build_n_pseudo_pair = [](int n_pseudos) {
+    auto build_n_pseudo_pair = [](int n_pseudos, bool add_second_block) {
       RtlControlFlowGraph pre_flow;
       pre_flow.pass = RtlPassKind::kCse2;
       pre_flow.sideband.max_regno = 72 + n_pseudos + 2;
@@ -2606,11 +2619,23 @@ TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegativ
         b0.instructions.push_back(absl::StrCat("(set (reg:SI ", 72 + i, ") (plus:SI (reg:SI ",
                                                72 + i - 1, ") (const_int 1)))"));
       }
-      b0.instructions.push_back(absl::StrCat("(set (reg/i:SI 2 v0) (plus:SI (reg:SI ",
-                                             72 + n_pseudos - 1, ") (const_int 1)))"));
-      b0.instructions.push_back("(use (reg/i:SI 2 v0))");
-      b0.SyncRtlInsnsFromInstructions();
-      pre_flow.rpo_blocks = {b0};
+      if (add_second_block) {
+        b0.successors = {1};
+        b0.SyncRtlInsnsFromInstructions();
+        RtlBasicBlock b1;
+        b1.id = 1;
+        b1.predecessors = {0};
+        b1.instructions.push_back("(set (reg/i:SI 2 v0) (const_int 0))");
+        b1.instructions.push_back("(use (reg/i:SI 2 v0))");
+        b1.SyncRtlInsnsFromInstructions();
+        pre_flow.rpo_blocks = {b0, b1};
+      } else {
+        b0.instructions.push_back(absl::StrCat("(set (reg/i:SI 2 v0) (plus:SI (reg:SI ",
+                                               72 + n_pseudos - 1, ") (const_int 1)))"));
+        b0.instructions.push_back("(use (reg/i:SI 2 v0))");
+        b0.SyncRtlInsnsFromInstructions();
+        pre_flow.rpo_blocks = {b0};
+      }
       RtlControlFlowGraph post_flow = pre_flow;
       post_flow.pass = RtlPassKind::kFlow;
       for (int i = 0; i < n_pseudos; ++i) {
@@ -2618,13 +2643,21 @@ TEST_F(Stages0To6PipelineTest, Stage8LocalRefInflationConflictPositiveAndNegativ
       }
       return std::make_pair(std::move(post_flow), std::move(pre_flow));
     };
-    const auto [post13, pre13] = build_n_pseudo_pair(13);
+    const auto [post13, pre13] = build_n_pseudo_pair(13, /*add_second_block=*/false);
     EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post13, pre13, o2_prof,
                                                                             StageGuidance{}),
               std::optional<size_t>{0});
-    const auto [post17, pre17] = build_n_pseudo_pair(17);
-    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(post17, pre17, o2_prof,
-                                                                            StageGuidance{}),
+    const auto [post17_single, pre17_single] = build_n_pseudo_pair(17, /*add_second_block=*/false);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post17_single, pre17_single, o2_prof, StageGuidance{}),
+              std::optional<size_t>{0});
+    const auto [post25_single, pre25_single] = build_n_pseudo_pair(25, /*add_second_block=*/false);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post25_single, pre25_single, o2_prof, StageGuidance{}),
+              std::nullopt);
+    const auto [post17_multi, pre17_multi] = build_n_pseudo_pair(17, /*add_second_block=*/true);
+    EXPECT_EQ(stages_0_6_internal::FindStage8LocalRefInflationConflictBlock(
+                  post17_multi, pre17_multi, o2_prof, StageGuidance{}),
               std::nullopt);
   }
 
@@ -3001,8 +3034,9 @@ TEST(Stages0To6PipelineUnitTest, Stage8ToStage4GlobalAllocAuthenticRefsCbjPositi
   b1.instructions = {
       "(parallel[ (call (mem:SI (symbol_ref:SI (\"callee\"))) (const_int 16)) "
       "(clobber (reg:SI 31 ra)) ] ) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
-      "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 17 s1) (reg:SI 16 s0))) "
-      "(expr_list:REG_DEAD (reg:SI 17 s1) (expr_list:REG_DEAD (reg:SI 16 s0) (nil)))",
+      "(set (mem:SI (symbol_ref:SI (\"g\"))) (reg:SI 16 s0)) "
+      "(expr_list:REG_DEAD (reg:SI 16 s0) (nil))",
+      "(set (reg/i:SI 2 v0) (reg:SI 17 s1)) (expr_list:REG_DEAD (reg:SI 17 s1) (nil))",
       "(use (reg/i:SI 2 v0)) (expr_list:REG_DEAD (reg/i:SI 2 v0) (nil))",
   };
   b1.SyncRtlInsnsFromInstructions();
@@ -3033,8 +3067,10 @@ TEST(Stages0To6PipelineUnitTest, Stage8ToStage4GlobalAllocAuthenticRefsCbjPositi
         << res.last_conflict.reason;
   }
 
-  // Negative (-O1, `!RunsSched2()`): Stage 8 does not fire global ref-inflation
-  // CBJ back to Stage 4, so `SolveFromCfg` succeeds without backtracking.
+  // Positive (-O1 soft-refinement): Stage 8 detects global ref inflation on
+  // `r73`, emits a soft refinement conflict scoped to `r73`, backtracks once to
+  // Stage 4's `stage4_authentic_global_refs` ChoicePoint, and falls back
+  // cleanly (`res.ok == true`, `backtracks == 1`) when no Stage-1 fix exists.
   {
     Stages0To6PipelineOptions opts;
     opts.start_pass = RtlPassKind::kGreg;
@@ -3044,6 +3080,28 @@ TEST(Stages0To6PipelineUnitTest, Stage8ToStage4GlobalAllocAuthenticRefsCbjPositi
     opts.verify_flow_replay = true;
     const PipelineSolver solver = MakeStages0To6PipelineSolver(o1_prof, RtlPassKind::kCse2, opts);
     const PipelineSearchResult res = solver.SolveFromCfg(cfg, {.max_backtracks = 4});
+    EXPECT_TRUE(res.ok) << res.last_conflict.reason;
+    EXPECT_EQ(res.stats.backtracks, size_t{1});
+  }
+
+  // Negative (-O1 with authentic non-inflated refs): swapping `$s0`/`$s1` so
+  // `global_alloc` assigns `r73 -> $s1`, `r74 -> $s0` with authentic refs means
+  // Stage 8 sees zero ref inflation and `SolveFromCfg` succeeds with 0 backtracks.
+  {
+    RtlControlFlowGraph clean_cfg = cfg;
+    clean_cfg.rpo_blocks[0].instructions[0] =
+        "(set (reg:SI 17 s1) (reg:SI 5 a1)) (expr_list:REG_DEAD (reg:SI 5 a1) (nil))";
+    clean_cfg.rpo_blocks[0].instructions[3] =
+        "(set (reg:SI 16 s0) (reg:SI 4 a0)) (expr_list:REG_DEAD (reg:SI 4 a0) (nil))";
+    clean_cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    Stages0To6PipelineOptions opts;
+    opts.start_pass = RtlPassKind::kGreg;
+    opts.verify_sched_replay = true;
+    opts.verify_sched2_replay = false;
+    opts.verify_combine_replay = false;
+    opts.verify_flow_replay = true;
+    const PipelineSolver solver = MakeStages0To6PipelineSolver(o1_prof, RtlPassKind::kCse2, opts);
+    const PipelineSearchResult res = solver.SolveFromCfg(clean_cfg, {.max_backtracks = 4});
     EXPECT_TRUE(res.ok) << res.last_conflict.reason;
     EXPECT_EQ(res.stats.backtracks, size_t{0});
   }
@@ -3127,6 +3185,98 @@ TEST(Stages0To6PipelineUnitTest, GlobalAllocGuidanceKeepsPrecedingNonMemLeafSibl
     auto pos0 = std::find(perm.begin(), perm.end(), size_t{0});
     auto pos3 = std::find(perm.begin(), perm.end(), size_t{3});
     EXPECT_LT(pos0, pos3);
+  }
+}
+
+TEST_F(Stages0To6PipelineTest, LocalAllocGuidanceDirectionCSbGtObLoadSinkPositiveAndNegative) {
+  // Mirrors `local-alloc.c:1277-1305` (`qty_compare_1`) + `sched.c:2385-2429`:
+  // when `sb > ob` and `site` (`r74`, target `$v0 = 2`, span `[1, 6]`, len 5)
+  // loses `$v0` to earlier-born `other_p` (`r72`, target `$v1 = 3`, span
+  // `[0, 4]`, len 4) because `sched2` hoisted `r74`'s independent non-volatile
+  // load `[1]` ahead of `[2..4]`, `TryLocalAllocGuidanceDirectionC` sinks `[1]`
+  // past `[2..4]` to shorten `r74`'s span below `r72`'s (positive). Marking
+  // `[1]` volatile `(mem/v:SI ...)` forbids sinking `[1]` past `[2..4]` (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  auto build_cfg = [](bool volatile_r74_load) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kLreg;
+    cfg.sideband.max_regno = 90;
+    cfg.sideband.basic_block_live_at_start[0] = {4, 5, 6, 7};
+    cfg.sideband.basic_block_live_at_start[1] = {86, 87};
+    cfg.sideband.reg_renumber = {{72, 3}, {74, 2}, {86, 8}, {87, 9}};
+    cfg.sideband.reg_n_refs = {{72, 2}, {74, 2}, {86, 4}, {87, 4}};
+    cfg.sideband.reg_n_sets = {{72, 1}, {74, 1}, {86, 2}, {87, 2}};
+    cfg.sideband.reg_n_deaths = {{72, 1}, {74, 1}, {86, 1}, {87, 1}};
+    cfg.sideband.reg_live_length = {{72, 4}, {74, 5}, {86, 6}, {87, 6}};
+
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    const std::string mem_tag = volatile_r74_load ? "mem/v:SI" : "mem:SI";
+    b0.instructions = {
+        "(set (reg:SI 72) (plus:SI (reg:SI 4 a0) (const_int 1)))",
+        absl::StrCat("(set (reg:SI 74) (", mem_tag, " (reg:SI 5 a1)))"),
+        "(set (reg:SI 86) (plus:SI (reg:SI 6 a2) (const_int 3)))",
+        "(set (reg:SI 87) (plus:SI (reg:SI 7 a3) (const_int 5)))",
+        "(set (reg:SI 86) (plus:SI (reg:SI 86) (reg:SI 72))) "
+        "(expr_list:REG_DEAD (reg:SI 72) (nil))",
+        "(set (reg:SI 87) (plus:SI (reg:SI 87) (reg:SI 4 a0))) "
+        "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))",
+        "(set (reg:SI 87) (plus:SI (reg:SI 87) (reg:SI 74))) "
+        "(expr_list:REG_DEAD (reg:SI 74) (nil))",
+        "(set (reg:SI 86) (plus:SI (reg:SI 86) (reg:SI 5 a1))) "
+        "(expr_list:REG_DEAD (reg:SI 5 a1) (nil))",
+    };
+    b0.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.instructions = {
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 86) (reg:SI 87))) "
+        "(expr_list:REG_DEAD (reg:SI 86) (expr_list:REG_DEAD (reg:SI 87) (nil)))",
+        "(use (reg/i:SI 2 v0))",
+    };
+    b1.SyncRtlInsnsFromInstructions();
+    cfg.rpo_blocks = {std::move(b0), std::move(b1)};
+    return cfg;
+  };
+
+  // Positive: non-volatile load `[1]` sinks past `[3]` (to index 3, right
+  // before `r72`'s death `[4]`), shrinking `r74`'s span from `5` to `3` (`< 4`)
+  // while keeping `[3, 6]` overlapping `[0, 4]` so `r74` wins `$v0` and `r72`
+  // gets `$v1`.
+  {
+    const RtlControlFlowGraph cfg = build_cfg(/*volatile_r74_load=*/false);
+    const stages_0_6_internal::LocalAllocReplayCheckResult res =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(res.mismatch.has_value());
+    bool found_sunk_load = false;
+    for (const std::vector<size_t>& perm : res.mismatch->guidance_perms) {
+      const auto p1 = std::find(perm.begin(), perm.end(), size_t{1});
+      const auto p3 = std::find(perm.begin(), perm.end(), size_t{3});
+      if (p1 != perm.end() && p3 != perm.end() && p1 > p3) {
+        found_sunk_load = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found_sunk_load);
+  }
+
+  // Negative: volatile load `(mem/v:SI ...)` is NOT sunk by the non-volatile
+  // load-sink branch (`!dm.has_volatile_mem[sb]`) past `[3]`.
+  {
+    const RtlControlFlowGraph cfg = build_cfg(/*volatile_r74_load=*/true);
+    const stages_0_6_internal::LocalAllocReplayCheckResult res =
+        stages_0_6_internal::CheckLocalAllocReplayAndExtractMustPrecede(cfg, o2_prof);
+    ASSERT_TRUE(res.mismatch.has_value());
+    for (const std::vector<size_t>& perm : res.mismatch->guidance_perms) {
+      const auto p1 = std::find(perm.begin(), perm.end(), size_t{1});
+      const auto p3 = std::find(perm.begin(), perm.end(), size_t{3});
+      EXPECT_LT(p1, p3);
+    }
   }
 }
 

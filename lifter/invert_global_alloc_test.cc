@@ -7785,6 +7785,175 @@ TEST_F(InvertGlobalAllocTest, AuthenticGlobalMismatchedPseudosPositiveAndNegativ
     EXPECT_TRUE(rep.authentic_global_mismatched_blocks.empty());
     EXPECT_TRUE(rep.inflated_global_pseudos.empty());
   }
+
+  // Positive + Negative (`flow.c:1679-1686`, `global.c:364-398` at `-O1`):
+  // when `!runs_sched1`, `ReconcileGlobalAllocPriorities` reconciles `r73`
+  // (`$s0`) ahead of `r72` (`$s1`) by mutating `reg_live_length` without
+  // inflating `reg_n_refs`, and `PopulateAuthenticGlobalMismatchReport` still
+  // reports the live-length-mutated pseudo in `inflated_global_pseudos`
+  // (positive), while the authentic assignment leaves it empty (negative).
+  const CompilationProfile o1_prof{.optimize_level = 1,
+                                   .c_flags = {"-O1", "-mips2", "-mcpu=r4000", "-Wa,-g"}};
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*r72_hr=*/17, /*r73_hr=*/16), o1_prof, &rep,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+    EXPECT_EQ(lreg->sideband.reg_n_refs.at(72), 2);
+    EXPECT_EQ(lreg->sideband.reg_n_refs.at(73), 2);
+    EXPECT_TRUE(rep.authentic_global_mismatched_pseudos.contains(73));
+    EXPECT_FALSE(rep.inflated_global_pseudos.empty());
+  }
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*r72_hr=*/16, /*r73_hr=*/17), o1_prof, &rep,
+                                        /*allow_pseudo_renumbering=*/false);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+    EXPECT_TRUE(rep.authentic_global_mismatched_pseudos.empty());
+    EXPECT_TRUE(rep.inflated_global_pseudos.empty());
+  }
+}
+
+TEST_F(InvertGlobalAllocTest,
+       TryLowerBumpedSpilledHardRegOwnersDensityFallbackPositiveAndNegative) {
+  // Mirrors `reload1.c:3594-3638` (`order_regs_for_reload`) +
+  // `global.c:594-608, 1115-1156`: when `r74` (`$3 v1`, spilled, `orig_refs = 2`,
+  // `len = 9`) is bumped to `cur_refs = 4` (`pri = 888`) to beat `r77` (`$4 a0`,
+  // `3` refs, `len = 8`, `pri = 375`) while staying below `r79` (`$2 v0`, `5`
+  // refs, `len = 11`, `pri = 909`), Pass 0 (`preserve_density = false`) scales
+  // `r74`'s length to `2` (`pri = 1000 > 909`), jumping above `r79` and failing
+  // `VerifyOrRollbackGlobalAllocRefs`. Pass 1 (`preserve_density = true`) sets
+  // `new_len = ceil(2 * 9 / 4) = 5` (`pri = 400`, `375 < 400 < 909`), lowering
+  // `uses[$3]` `4 -> 2 < uses[$17] = 3` cleanly (positive). When `r77` has
+  // higher priority (`len = 6`, `pri = 500 > 400`), both passes fail and roll
+  // back (negative).
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  auto build_cfg = [&](bool high_r77_prio) {
+    RtlControlFlowGraph greg_cfg;
+    greg_cfg.pass = RtlPassKind::kGreg;
+    greg_cfg.sideband.basic_block_live_at_start[0] = {20, 21, 29, 31};
+    greg_cfg.sideband.basic_block_live_at_start[1] = {20, 21, 29, 31};
+    greg_cfg.sideband.basic_block_live_at_start[2] = {20, 21, 29, 31, 74, 77, 78, 79};
+
+    // B0: locked local-alloc setup (`q = {73, 76}` on `$16 s0`, `r75` on
+    // `$17 s1` with `3` refs) blocking upward bump of `$17 s1`.
+    RtlBasicBlock b0;
+    b0.id = 0;
+    b0.successors = {1};
+    b0.AddPatternOnly("(set (reg:SI 73) (const_int 1))");
+    for (int u = 0; u < 7; ++u) {
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int " +
+                        std::to_string(4 + 4 * u) + "))) (reg:SI 73))");
+    }
+    for (int pad = 0; pad < 10; ++pad) {
+      b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int " +
+                        std::to_string(40 + 4 * pad) + "))) (reg:SI 21 s5))");
+    }
+    b0.AddPatternOnly("(set (reg:SI 75) (const_int 2))");
+    for (int c = 1; c <= 3; ++c) {
+      b0.AddPatternOnly("(parallel[ (call (mem:SI (symbol_ref:SI (\"callee" + std::to_string(c) +
+                        "\"))) (const_int 16)) (clobber (reg:SI 31 ra)) ] )");
+    }
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 84))) (reg:SI 75))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 88))) (reg:SI 75)) "
+        "(expr_list:REG_DEAD (reg:SI 75) (nil))");
+    b0.AddPatternOnly(
+        "(set (reg:SI 76) (plus:SI (reg:SI 73) (const_int 3))) "
+        "(expr_list:REG_DEAD (reg:SI 73) (nil))");
+    b0.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 92))) (reg:SI 76))");
+    b0.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 96))) (reg:SI 76)) "
+        "(expr_list:REG_DEAD (reg:SI 76) (nil))");
+    b0.SyncRtlInsnsFromInstructions();
+
+    // B1 -> B2: K4 clique `{79, 74, 77, 78}` with exact live lengths
+    // `r79: 5 refs / len 11 (pri 909)`, `r74: 2 refs / len 9 (orig 222,
+    // bumped 4->888, pass0 2/2=1000>909, pass1 2/5=400)`,
+    // `r77: 3 refs / len 8 (pri 375)` vs `len 6 (pri 500)`,
+    // `r78: 2 refs / len 11 (pri 181)`.
+    RtlBasicBlock b1;
+    b1.id = 1;
+    b1.has_label = true;
+    b1.predecessors = {0};
+    b1.successors = {2};
+    b1.AddPatternOnly("(set (reg:SI 79) (const_int 7))");   // idx 0
+    b1.AddPatternOnly("(set (reg:SI 78) (const_int 13))");  // idx 1
+    b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 100))) (reg:SI 79))");  // 2
+    b1.AddPatternOnly("(set (reg:SI 74) (const_int 9))");  // idx 3
+    b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 108))) (reg:SI 79))");  // 4
+    if (!high_r77_prio) {
+      b1.AddPatternOnly("(set (reg:SI 77) (const_int 11))");  // idx 5
+    } else {
+      b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 104))) (reg:SI 21 s5))");
+    }
+    b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 116))) (reg:SI 79))");  // 6
+    if (high_r77_prio) {
+      b1.AddPatternOnly("(set (reg:SI 77) (const_int 11))");  // idx 7
+    } else {
+      b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 112))) (reg:SI 21 s5))");
+    }
+    b1.AddPatternOnly("(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 120))) (reg:SI 77))");  // 8
+    b1.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 124))) (reg:SI 21 s5))");  // 9
+    b1.SyncRtlInsnsFromInstructions();
+
+    RtlBasicBlock b2;
+    b2.id = 2;
+    b2.has_label = true;
+    b2.predecessors = {1};
+    b2.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 128))) (reg:SI 79)) "
+        "(expr_list:REG_DEAD (reg:SI 79) (nil))");  // idx 10 -> len(79) = 11
+    b2.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 132))) (reg:SI 74)) "
+        "(expr_list:REG_DEAD (reg:SI 74) (nil))");  // idx 11 -> len(74) = 10/9
+    b2.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 136))) (reg:SI 77)) "
+        "(expr_list:REG_DEAD (reg:SI 77) (nil))");  // idx 12 -> len(77) = 8/6
+    b2.AddPatternOnly(
+        "(set (mem:SI (plus:SI (reg:SI 20 s4) (const_int 140))) (reg:SI 78)) "
+        "(expr_list:REG_DEAD (reg:SI 78) (nil))");  // idx 13 -> len(78) = 12
+    b2.AddPatternOnly("(set (reg/i:SI 2 v0) (const_int 0))");
+    b2.AddPatternOnly("(use (reg/i:SI 2 v0))");
+    b2.AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    b2.SyncRtlInsnsFromInstructions();
+
+    greg_cfg.rpo_blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    greg_cfg.sideband.reg_renumber = {
+        {73, 16}, {74, 3}, {75, 17}, {76, 2}, {77, 4}, {78, 5}, {79, 2},
+    };
+    greg_cfg.sideband.spill_slots.push_back(
+        RtlSpillSlotInfo{.frame_offset = 16, .byte_size = 4, .recovered_pseudo_regno = 74});
+    return greg_cfg;
+  };
+
+  // Positive: Pass 0 (`preserve_density = false`) jumps above `r79` (`pri 1000
+  // > 909`) and fails; Pass 1 (`preserve_density = true`) sets `len = 5`
+  // (`pri = 400`, `375 < 400 < 909`) and lowers `r74` back to `2` refs!
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*high_r77_prio=*/false), o2_prof, &rep);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+    EXPECT_EQ(lreg->sideband.reg_n_refs.at(74), 2);
+    EXPECT_LT(lreg->sideband.reg_n_refs.at(74), lreg->sideband.reg_n_refs.at(75));
+    // Verify Pass 1 (density-preserving `len >= 5`) rather than Pass 0 (`len == 2`) succeeded.
+    EXPECT_GE(lreg->sideband.reg_live_length.at(74), 5);
+  }
+
+  // Negative: when `r77` has higher priority (`pri = 500 > 400`), Pass 0 fails
+  // against `r79` AND Pass 1 fails against `r77`, so lowering rolls back.
+  {
+    GlobalAllocReplayReport rep;
+    const auto lreg = InvertGlobalAlloc(build_cfg(/*high_r77_prio=*/true), o2_prof, &rep);
+    ASSERT_TRUE(lreg.ok()) << lreg.status();
+    EXPECT_EQ(rep.primary_mismatches, 0);
+    EXPECT_GT(lreg->sideband.reg_n_refs.at(74), 2);
+  }
 }
 
 TEST_F(InvertGlobalAllocTest, SpilledUseOnlyCombineAnchorPreservesSidebandPositiveAndNegative) {

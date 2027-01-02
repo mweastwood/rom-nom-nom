@@ -4183,6 +4183,7 @@ bool RecombineO1ReorgSplitLargeInts(RtlControlFlowGraph* cfg,
                 // following non-volatile store `(set (mem:SI addr) (reg:SI r))`
                 // where `r` dies and `addr` does not mention `r`, attach
                 // `REG_EQUIV <mem>` locally without disturbing any other block.
+                bool attached_mem_equiv = false;
                 if (!has_equiv_or_libcall && (adjacent || !place_at_hi)) {
                   for (size_t st_idx = lo_idx + 1; st_idx < n; ++st_idx) {
                     if (!parsed[st_idx].has_value()) break;
@@ -4206,9 +4207,42 @@ bool RecombineO1ReorgSplitLargeInts(RtlControlFlowGraph* cfg,
                             .list_op = RtlOp::kExprList,
                             .datum = st_pat.SetDest(),
                         });
+                        attached_mem_equiv = true;
                       }
                     }
                     break;
+                  }
+                }
+                // Mirrors `local-alloc.c:1031-1064` (`update_equiv_regs`) +
+                // `reorg.c:3380, 3399` (`try_split` strips `REG_NOTES`): when
+                // `r` has no other write anywhere in the function, the original
+                // single-def large-int pseudo unconditionally carried
+                // `REG_EQUIV (const_int combined)` prior to `reorg`.
+                if (!has_equiv_or_libcall && !attached_mem_equiv) {
+                  bool has_other_def = false;
+                  for (size_t ob = 0; ob < cfg->rpo_blocks.size() && !has_other_def; ++ob) {
+                    const auto& ob_insns = cfg->rpo_blocks[ob].instructions;
+                    for (size_t oi = 0; oi < ob_insns.size() && !has_other_def; ++oi) {
+                      if (ob == b && (oi == hi_idx || oi == lo_idx)) continue;
+                      const auto opn = ParsePatternAndNotes(ob_insns[oi]);
+                      if (!opn.ok()) continue;
+                      NoteStores(opn->pattern, [&](const RtlExpr& d, const RtlExpr&) {
+                        if (has_other_def) return;
+                        const RtlExpr* u = UnwrapNoteStoresDest(d);
+                        if (u != nullptr && u->IsHardReg() && !u->IsArgPointerReg()) {
+                          const int ur = u->RegNo();
+                          const int unr = std::max(1, mm.HardRegNRegs(ur, u->mode));
+                          if (r >= ur && r < ur + unr) has_other_def = true;
+                        }
+                      });
+                    }
+                  }
+                  if (!has_other_def) {
+                    merged_notes.push_back(RtlRegNote{
+                        .kind = RtlMachineMode::kRegEquiv,
+                        .list_op = RtlOp::kExprList,
+                        .datum = RtlExpr::MakeConstInt(combined),
+                    });
                   }
                 }
                 const std::string merged_str = FormatGccPrintRtlPatternAndNotes(
@@ -4911,13 +4945,14 @@ RtlControlFlowGraph InvertFillSimpleDelaySlotsWithChoices(
     if (flags.RunsDbrSchedule() && !flags.SplitsMultiInsnMovesBeforeDbr()) {
       (void)RecombineO1ReorgSplitLargeInts(&out, unpacked_sites, mm);
     }
+    bool moved_delay_slot = false;
     if (flags.RunsDbrSchedule() && (out_choices != nullptr || !assignments.empty())) {
-      const bool moved_delay_slot =
+      moved_delay_slot =
           SelectSchedAchievableDelaySlotPositions(&out, unpacked_sites, profile, flags, mm, gp64,
                                                   fp64, assignments, choice_id_prefix, out_choices);
-      if (recombined_bare_si && moved_delay_slot) {
-        SynthesizePostReloadMemRegEquivNotes(&out, profile);
-      }
+    }
+    if (recombined_bare_si && moved_delay_slot) {
+      SynthesizePostReloadMemRegEquivNotes(&out, profile);
     }
   }
 

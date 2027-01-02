@@ -174,6 +174,9 @@ struct CombineAnalysisContext {
   std::vector<int> phantom_spill_pool;
   absl::btree_map<size_t, HeadUseSpillAnchor> head_use_spill_anchor_by_block;
   absl::btree_map<int, int> ref_deficit_by_pseudo;
+  absl::btree_set<int> spilled_pseudos;
+  absl::btree_set<int> call_crossing_pseudos;
+  absl::btree_set<int> single_set_equiv_candidates;
   int unaccessed_top_frame_bytes = 0;
   absl::btree_set<int> used_pseudos;
   std::vector<std::vector<ParsedBlockInsn>> parsed_blocks;
@@ -322,6 +325,32 @@ CombineAnalysisContext AnalyzeCombineContext(const RtlControlFlowGraph& combine_
   ctx.phantom_spill_pool.erase(
       std::unique(ctx.phantom_spill_pool.begin(), ctx.phantom_spill_pool.end()),
       ctx.phantom_spill_pool.end());
+  for (const RtlSpillSlotInfo& slot : combine_cfg_x.sideband.spill_slots) {
+    if (slot.recovered_pseudo_regno >= kMipsFirstUserPseudoRegister) {
+      ctx.spilled_pseudos.insert(slot.recovered_pseudo_regno);
+    }
+  }
+  for (const auto& blk_parsed : ctx.parsed_blocks) {
+    for (const ParsedBlockInsn& slot : blk_parsed) {
+      if (slot.is_loop_note) continue;
+      const RtlExpr& pat = slot.pn.pattern;
+      if (!pat.IsSet() || pat.children.size() != 2 || !pat.SetDest().IsPseudoReg()) {
+        continue;
+      }
+      const int p = pat.SetDest().RegNo();
+      const auto sit = combine_cfg_x.sideband.reg_n_sets.find(p);
+      if (sit != combine_cfg_x.sideband.reg_n_sets.end() && sit->second != 1) {
+        continue;
+      }
+      const bool has_equiv_note =
+          std::any_of(slot.pn.reg_notes.begin(), slot.pn.reg_notes.end(), [](const RtlRegNote& rn) {
+            return rn.kind == RtlMachineMode::kRegEquiv || rn.kind == RtlMachineMode::kRegEqual;
+          });
+      if (has_equiv_note || pat.SetSrc().IsMem() || IsConstantDatum(pat.SetSrc())) {
+        ctx.single_set_equiv_candidates.insert(p);
+      }
+    }
+  }
   if (!combine_cfg_x.sideband.reg_n_refs.empty()) {
     RtlControlFlowGraph flow_probe = combine_cfg_x;
     ReconstructRtlLiveness(&flow_probe, profile,
@@ -338,6 +367,11 @@ CombineAnalysisContext AnalyzeCombineContext(const RtlControlFlowGraph& combine_
       const int flow_refs = (fit != flow_probe.sideband.reg_n_refs.end()) ? fit->second : 0;
       if (target_refs > flow_refs) {
         ctx.ref_deficit_by_pseudo[r] = target_refs - flow_refs;
+      }
+    }
+    for (const auto& [r, cc] : flow_probe.sideband.reg_n_calls_crossed) {
+      if (r >= kMipsFirstUserPseudoRegister && cc > 0) {
+        ctx.call_crossing_pseudos.insert(r);
       }
     }
   }
@@ -603,8 +637,13 @@ void AddExtendAndMemSplits(const RtlExpr& dst, const RtlExpr& src, const Combine
                ModeBitSize(n) < ModeBitSize(m)) {
       const int t1 = alloc.PeekFresh(0);
       const RtlExpr t1_reg = RtlExpr::MakeReg(n, t1);
+      // Mirrors `config/mips/mips.md:2190-2263` (`zero_extend{hi,qi}{si,hi,di}2`)
+      // + `toplev.c:3020-3030`: `zero_extend` directly accepts `memory_operand`
+      // without `force_not_mem`, so at `-O1` (no `sched1` to rebuild
+      // `reg_live_length`), speculative splitting bloats live lengths. Keep
+      // `tier = 2` (unsplit by default) when `!cfg.mips_cfg.runs_sched1`.
       out->push_back(SplitCandidate{
-          .tier = 1,
+          .tier = cfg.mips_cfg.runs_sched1 ? 1 : 2,
           .kind = 12,
           .label = "zero_extend_mem",
           .patterns =
@@ -861,8 +900,11 @@ void AddTarget64AndFpSplits(const RtlExpr& dst, const RtlExpr& src, const Combin
     if (im == RtlMachineMode::kSi || (im == RtlMachineMode::kDi && cfg.target_64bit)) {
       const int t1 = alloc.PeekFresh(0);
       const RtlExpr t1_reg = RtlExpr::MakeReg(im, t1);
+      // Mirrors `config/mips/mips.md:2595-2660` (`float{si,di}{sf,df}2`) +
+      // `toplev.c:3020-3030`: `float` directly accepts `memory_operand` without
+      // `force_not_mem`, so keep `tier = 2` when `!cfg.mips_cfg.runs_sched1`.
       out->push_back(SplitCandidate{
-          .tier = 1,
+          .tier = cfg.mips_cfg.runs_sched1 ? 1 : 2,
           .kind = 40,
           .label = "float_mem",
           .patterns =
@@ -1546,6 +1588,174 @@ void AddSignExtendMemSubwordCopySplits(size_t b, size_t k,
     cand.frame_size_reduction_bytes = kSlotBytes;
   }
   out->push_back(std::move(cand));
+}
+
+// Mirrors `flow.c:2504-2554, 2652-2675` (`mark_used_regs`): scans `e` right-to-left
+// and prepends `REG_DEAD` on first encounter of each dying register. Recording
+// visits in right-to-left order directly yields the exact reverse of `flow.c`'s
+// head-to-tail `REG_NOTES` list, i.e., the order produced by `combine.c:2196-2278`
+// (`distribute_notes`) when `i2`'s `REG_DEAD` notes are reversed onto `i3`.
+void CollectFlowMarkUsedRegOrder(const RtlExpr& e, const absl::btree_set<int>& dead_regnos,
+                                 absl::btree_set<int>* seen, std::vector<int>* rtl_first_visits) {
+  if (e.op == RtlOp::kReg && !e.IsArgPointerReg()) {
+    const int r = e.RegNo();
+    if (dead_regnos.contains(r) && seen->insert(r).second) {
+      rtl_first_visits->push_back(r);
+    }
+    return;
+  }
+  for (size_t i = e.children.size(); i-- > 0;) {
+    CollectFlowMarkUsedRegOrder(e.children[i], dead_regnos, seen, rtl_first_visits);
+  }
+}
+
+// Mirrors `combine.c:2196-2278` (`distribute_notes`) + `flow.c:2504-2554,
+// 2652-2675` (`mark_used_regs`) + `reload.c:1578-1605` (`find_output_reload`):
+// when `combine` merges `i2 = (set t1 src)` (`REG_DEAD` in `flow.c` order) with
+// `i3 = (set dst t1)`, `distribute_notes` walks `i2`'s `REG_NOTES` head-to-tail
+// and prepends onto `i3`, reversing `REG_DEAD` notes on `(set dst src)`. Under
+// `-O1` (where `sched1` does not rebuild `REG_DEAD` notes), `reload.c:1578`
+// selects the first `REG_DEAD` register in `REG_NOTES`, so recovering the
+// pre-combine `(set t1 src); (set dst t1)` pair restores both exact `flow.c`
+// note order and downstream output-reload register selection.
+void AddReversedRegDeadDestCopySplit(const ParsedBlockInsn& slot, const CombineAnalysisContext& ctx,
+                                     const SplitTempAllocator& alloc,
+                                     std::vector<SplitCandidate>* out) {
+  if (!CanSplitInstruction(slot) || ctx.cfg.mips_cfg.runs_sched1) return;
+  const RtlExpr& pat = slot.pn.pattern;
+  if (!pat.IsSet() || pat.children.size() != 2) return;
+  const RtlExpr& dst = pat.SetDest();
+  const RtlExpr& src = pat.SetSrc();
+  int dst_regno = -1;
+  bool dst_needs_reload_or_hard = false;
+  if (dst.op == RtlOp::kReg && !dst.IsArgPointerReg() && !dst.flags.integrated) {
+    dst_regno = dst.RegNo();
+    dst_needs_reload_or_hard = dst.IsHardReg() || ctx.spilled_pseudos.contains(dst_regno);
+  } else if (dst.op == RtlOp::kSubreg && dst.children.size() == 1 &&
+             dst.children[0].op == RtlOp::kReg && !dst.children[0].IsArgPointerReg() &&
+             !dst.children[0].flags.integrated) {
+    dst_regno = dst.children[0].RegNo();
+    dst_needs_reload_or_hard = true;
+  } else {
+    return;
+  }
+  const bool valid_data_mode =
+      (dst.mode == RtlMachineMode::kQi || dst.mode == RtlMachineMode::kHi ||
+       dst.mode == RtlMachineMode::kSi || dst.mode == RtlMachineMode::kDi ||
+       dst.mode == RtlMachineMode::kSf || dst.mode == RtlMachineMode::kDf);
+  if (!dst_needs_reload_or_hard || !valid_data_mode) {
+    return;
+  }
+  if (src.op == RtlOp::kReg || IsConstantDatum(src) ||
+      (src.op == RtlOp::kSubreg && src.children.size() == 1 && src.children[0].op == RtlOp::kReg)) {
+    return;
+  }
+  bool dst_mentioned_in_src = false;
+  src.Visit([&](const RtlExpr& n) {
+    if (n.op == RtlOp::kReg && !n.IsArgPointerReg() && n.RegNo() == dst_regno) {
+      dst_mentioned_in_src = true;
+    }
+  });
+  if (dst_mentioned_in_src) return;
+
+  std::vector<int> actual_dead;
+  absl::btree_set<int> dead_set;
+  for (const RtlRegNote& note : slot.pn.reg_notes) {
+    if (note.kind != RtlMachineMode::kRegDead) continue;
+    if (note.datum.op != RtlOp::kReg || note.datum.IsArgPointerReg()) return;
+    const int r = note.datum.RegNo();
+    if (!dead_set.insert(r).second) return;
+    actual_dead.push_back(r);
+  }
+  if (actual_dead.size() < 2) return;
+
+  absl::btree_set<int> seen;
+  std::vector<int> rtl_first_visits;
+  CollectFlowMarkUsedRegOrder(src, dead_set, &seen, &rtl_first_visits);
+  if (rtl_first_visits.size() != actual_dead.size() || actual_dead != rtl_first_visits) {
+    return;
+  }
+  std::vector<int> flow_order(rtl_first_visits.rbegin(), rtl_first_visits.rend());
+  if (actual_dead == flow_order) return;
+
+  const int t1 = alloc.PeekFresh(0);
+  const RtlExpr t1_reg = RtlExpr::MakeReg(dst.mode, t1);
+  const RtlExpr i2_pat = RtlExpr::MakeSet(t1_reg, src);
+  const RtlExpr i3_pat = RtlExpr::MakeSet(dst, t1_reg);
+  if (!IsDirectlyRecognizableInsn(i2_pat, ctx.cfg) ||
+      !IsDirectlyRecognizableInsn(i3_pat, ctx.cfg)) {
+    return;
+  }
+  out->push_back(SplitCandidate{
+      .tier = 1,
+      .kind = 82,
+      .label = "reversed_reg_dead_dest_copy_split",
+      .patterns = {i2_pat, i3_pat},
+      .temp_pseudos = {t1},
+  });
+}
+
+// Mirrors `combine.c:56, 2306-2314` + `flow.c:2063-2067, 2501` +
+// `local-alloc.c:1031-1064` + `toplev.c:3020-3030`: at `-O1`
+// (`!runs_sched1`), when `combine` folds an in-place RMW
+// `i2 = (set (reg:M p) src)` (`i2dest_in_i2src == 1`) into
+// `i3 = (set dst (reg:M p))` `(REG_DEAD (reg:M p))`, `combine` deletes `i2`
+// without decrementing `reg_n_refs[p]` or `reg_n_sets[p]`. When the
+// post-`combine` sideband carries a `reg_n_refs[p]` surplus above textual
+// occurrences and `p` is not call-crossing or a single-set
+// `REG_EQUIV`/`MEM`/`CONST` candidate (which `flow.c` turning into
+// `reg_n_sets == 2` would disqualify in `update_equiv_regs`), split back into
+// `(set p src); (set dst p)` without bumping `reg_n_sets[p]` so `combine`
+// replays bit-exact and `flow.c` authentically restores `reg_n_refs[p]`.
+void AddCombineRefPreservingRmwSplit(const ParsedBlockInsn& slot, const CombineAnalysisContext& ctx,
+                                     std::vector<SplitCandidate>* out) {
+  if (!CanSplitInstruction(slot) || ctx.cfg.mips_cfg.runs_sched1 ||
+      ctx.ref_deficit_by_pseudo.empty()) {
+    return;
+  }
+  const RtlExpr& pat = slot.pn.pattern;
+  if (!pat.IsSet() || pat.children.size() != 2) {
+    return;
+  }
+  const RtlExpr& dst = pat.SetDest();
+  const RtlExpr& src = pat.SetSrc();
+  if (dst.mode == RtlMachineMode::kNone || src.op == RtlOp::kReg || IsConstantDatum(src) ||
+      (src.op == RtlOp::kSubreg && src.children.size() == 1 && src.children[0].op == RtlOp::kReg)) {
+    return;
+  }
+  absl::btree_set<int> emitted_pseudos;
+  for (const RtlRegNote& note : slot.pn.reg_notes) {
+    if (note.kind != RtlMachineMode::kRegDead || !note.datum.IsPseudoReg() ||
+        note.datum.mode != dst.mode) {
+      continue;
+    }
+    const int p = note.datum.RegNo();
+    if (p < kMipsFirstUserPseudoRegister || !emitted_pseudos.insert(p).second ||
+        ctx.call_crossing_pseudos.contains(p) || ctx.single_set_equiv_candidates.contains(p)) {
+      continue;
+    }
+    const auto dit = ctx.ref_deficit_by_pseudo.find(p);
+    if (dit == ctx.ref_deficit_by_pseudo.end() || dit->second <= 0) {
+      continue;
+    }
+    const RtlExpr p_reg = RtlExpr::MakeReg(dst.mode, p);
+    if (!RegReferencedP(p_reg, src, ctx.cfg) || RegReferencedP(p_reg, dst, ctx.cfg) ||
+        RegSetP(p_reg, dst, ctx.cfg)) {
+      continue;
+    }
+    const RtlExpr i2_pat = RtlExpr::MakeSet(p_reg, src);
+    const RtlExpr i3_pat = RtlExpr::MakeSet(dst, p_reg);
+    if (!IsDirectlyRecognizableInsn(i2_pat, ctx.cfg) ||
+        !IsDirectlyRecognizableInsn(i3_pat, ctx.cfg)) {
+      continue;
+    }
+    out->push_back(SplitCandidate{
+        .tier = 1,
+        .kind = 83,
+        .label = "combine_ref_preserving_rmw_split",
+        .patterns = {i2_pat, i3_pat},
+    });
+  }
 }
 
 // Enumerates MIPS `mips.md` Tier-1 & Tier-2 split candidates (`step38_design.md` §4.2).
@@ -4258,6 +4468,8 @@ StageStepOutput InvertTryCombineWithChoices(const RtlControlFlowGraph& combine_c
                                      &claimed_spill_phantoms, remaining_unaccessed_frame_bytes};
       std::vector<SplitCandidate> cands;
       AddSignExtendMemSubwordCopySplits(b, k, parsed, ctx, alloc, &cands);
+      AddCombineRefPreservingRmwSplit(parsed[k], ctx, &cands);
+      AddReversedRegDeadDestCopySplit(parsed[k], ctx, alloc, &cands);
       std::vector<SplitCandidate> insn_cands =
           EnumerateInsnSplitCandidates(parsed[k], ctx.insn_states[b][k], ctx.cfg, alloc);
       cands.insert(cands.end(), std::make_move_iterator(insn_cands.begin()),

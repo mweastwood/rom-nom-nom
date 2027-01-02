@@ -16650,11 +16650,15 @@ TEST(SchedStage0AttributionTest, SynthesizeStage0ConstRegEquivCycleAnnulledSlotA
       return cfg;
     };
 
-    RtlControlFlowGraph neg_o1 = build_o1_loop(/*two_reads=*/false);
-    const HardRegDataflowResult df_neg = RunHardRegDataflow(neg_o1, &o1_prof);
-    SynthesizeStage0PostReloadMemRegEquivNotes(&neg_o1, df_neg, o1_prof);
-    EXPECT_EQ(neg_o1.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
-        << neg_o1.FormatSummary();
+    // Mirrors `toplev.c:2857-2905` + `cse.c:6497-6505, 6923-6935` +
+    // `loop.c:1708-1713` + `local-alloc.c:1031-1105`: under `-O1`, a single-def
+    // loop-hoisted constant read once in the loop cycle carries `REG_EQUIV`.
+    RtlControlFlowGraph pos_o1_one = build_o1_loop(/*two_reads=*/false);
+    const HardRegDataflowResult df_pos_one = RunHardRegDataflow(pos_o1_one, &o1_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&pos_o1_one, df_pos_one, o1_prof);
+    EXPECT_NE(pos_o1_one.rpo_blocks[0].instructions[0].find("REG_EQUIV (const_int 305419896)"),
+              std::string::npos)
+        << pos_o1_one.FormatSummary();
 
     RtlControlFlowGraph pos_o1 = build_o1_loop(/*two_reads=*/true);
     const HardRegDataflowResult df_pos = RunHardRegDataflow(pos_o1, &o1_prof);
@@ -16662,6 +16666,16 @@ TEST(SchedStage0AttributionTest, SynthesizeStage0ConstRegEquivCycleAnnulledSlotA
     EXPECT_NE(pos_o1.rpo_blocks[0].instructions[0].find("REG_EQUIV (const_int 305419896)"),
               std::string::npos)
         << pos_o1.FormatSummary();
+
+    // Negative check: when `t0` is redefined inside the loop (multi-def),
+    // `local-alloc.c:1031` (`reg_n_sets != 1`) never attaches `REG_EQUIV`.
+    RtlControlFlowGraph neg_o1_multidef = build_o1_loop(/*two_reads=*/false);
+    neg_o1_multidef.rpo_blocks[1].AddPatternOnly(
+        "(set (reg:SI 8 t0) (plus:SI (reg:SI 8 t0) (const_int 1)))");
+    const HardRegDataflowResult df_neg = RunHardRegDataflow(neg_o1_multidef, &o1_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&neg_o1_multidef, df_neg, o1_prof);
+    EXPECT_EQ(neg_o1_multidef.rpo_blocks[0].instructions[0].find("REG_EQUIV"), std::string::npos)
+        << neg_o1_multidef.FormatSummary();
   }
 }
 
@@ -17268,6 +17282,95 @@ TEST(SchedStage0AttributionTest,
     EXPECT_EQ(neg.rpo_blocks[1].instructions.size(), 2u) << "vol=" << vol << " same=" << same;
     EXPECT_EQ(neg.rpo_blocks[2].instructions.size(), 4u) << "vol=" << vol << " same=" << same;
   }
+}
+
+TEST(SchedStage0AttributionTest, SynthesizeStage0LargeConstIntRegEquivPositiveAndNegative) {
+  // Mirrors `cse.c:6923-6935` + `local-alloc.c:1024-1105` +
+  // `config/mips/mips.c:696-740`:
+  // 1) Single-block non-16-bit `const_int` (`< -32768 || > 65535`) consumed
+  //    with explicit `REG_DEAD` in a non-frame ALU insn gets `REG_EQUIV`
+  //    (positive), whereas a 16-bit `const_int` does not (negative).
+  // 2) Cross-block non-16-bit `const_int` with a single non-move/non-call
+  //    consumer (`total_reads == 1`, unreplaceable by `validate_replace_rtx`)
+  //    gets `REG_EQUIV` (positive), whereas a plain register move or call
+  //    consumer does not (negatives).
+  const CompilationProfile o1_prof{.optimize_level = 1, .c_flags = {"-O1", "-mips2"}};
+  const CompilationProfile o2_prof{.optimize_level = 2, .c_flags = {"-O2", "-mips2"}};
+
+  // 1. Single-block `-O1` `large_int` (positive) vs 16-bit `const_int`,
+  //    `lui`-only `0x10000` (`(val & 0xffff) == 0`), and `-O2` (negatives).
+  auto run_single_block = [&](int64_t val, const CompilationProfile& prof) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = true;
+    cfg.rpo_blocks.resize(1);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].AddPatternOnly(absl::StrCat("(set (reg:SI 8 t0) (const_int ", val, "))"));
+    cfg.rpo_blocks[0].AddPatternOnly(
+        "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0))) "
+        "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    cfg.rpo_blocks[0].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[0].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, prof);
+    return cfg.rpo_blocks[0].instructions[0];
+  };
+  EXPECT_NE(run_single_block(305419896, o1_prof).find("REG_EQUIV (const_int 305419896)"),
+            std::string::npos);
+  EXPECT_EQ(run_single_block(100, o1_prof).find("REG_EQUIV"), std::string::npos);
+  EXPECT_EQ(run_single_block(65536, o1_prof).find("REG_EQUIV"), std::string::npos);
+  EXPECT_EQ(run_single_block(305419896, o2_prof).find("REG_EQUIV"), std::string::npos);
+
+  // 2. Cross-block single-read large `const_int`: non-move ALU consumer
+  //    (positive) vs plain move consumer / call consumer (negatives).
+  enum class CrossConsumer { kAlu, kPlainMove, kCall };
+  auto run_cross_block = [&](CrossConsumer consumer) {
+    RtlControlFlowGraph cfg;
+    cfg.pass = RtlPassKind::kDbr;
+    cfg.sideband.is_leaf_function = (consumer != CrossConsumer::kCall);
+    cfg.sideband.outgoing_args_size = (consumer == CrossConsumer::kCall) ? 16 : 0;
+    cfg.rpo_blocks.resize(2);
+    cfg.rpo_blocks[0].id = 0;
+    cfg.rpo_blocks[0].successors = {1};
+    const int regno = (consumer == CrossConsumer::kCall) ? 4 : 8;
+    const std::string reg_str =
+        (consumer == CrossConsumer::kCall) ? "(reg:SI 4 a0)" : "(reg:SI 8 t0)";
+    cfg.rpo_blocks[0].AddPatternOnly(absl::StrCat("(set ", reg_str, " (const_int 305419896))"));
+    cfg.rpo_blocks[0].SyncRtlInsnsFromInstructions();
+
+    cfg.rpo_blocks[1].id = 1;
+    cfg.rpo_blocks[1].has_label = true;
+    cfg.rpo_blocks[1].predecessors = {0};
+    if (consumer == CrossConsumer::kAlu) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 4 a0) (reg:SI 8 t0))) "
+          "(expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    } else if (consumer == CrossConsumer::kPlainMove) {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(set (reg/i:SI 2 v0) (reg:SI 8 t0)) (expr_list:REG_DEAD (reg:SI 8 t0) (nil))");
+    } else {
+      cfg.rpo_blocks[1].AddPatternOnly(
+          "(parallel[ (set (reg:SI 2 v0) (call (mem:SI (symbol_ref:SI (\"callee\"))) "
+          "(const_int 16))) (clobber (reg:SI 31 ra)) ] ) "
+          "(expr_list:REG_DEAD (reg:SI 4 a0) (nil))");
+    }
+    cfg.rpo_blocks[1].AddPatternOnly("(use (reg/i:SI 2 v0))");
+    cfg.rpo_blocks[1].AddPatternOnly("(parallel[ (return) (use (reg:SI 31 ra)) ] )");
+    cfg.rpo_blocks[1].SyncRtlInsnsFromInstructions();
+    if (consumer == CrossConsumer::kCall) {
+      cfg.rpo_blocks[1].rtl_insns[0].has_explicit_call_fusage = true;
+      cfg.rpo_blocks[1].rtl_insns[0].call_fusage = {
+          RtlExpr::MakeUse(RtlExpr::MakeReg(RtlMachineMode::kSi, regno))};
+    }
+    const HardRegDataflowResult df = RunHardRegDataflow(cfg, &o1_prof);
+    SynthesizeStage0PostReloadMemRegEquivNotes(&cfg, df, o1_prof);
+    return cfg.rpo_blocks[0].instructions[0];
+  };
+  EXPECT_NE(run_cross_block(CrossConsumer::kAlu).find("REG_EQUIV (const_int 305419896)"),
+            std::string::npos);
+  EXPECT_EQ(run_cross_block(CrossConsumer::kPlainMove).find("REG_EQUIV"), std::string::npos);
+  EXPECT_EQ(run_cross_block(CrossConsumer::kCall).find("REG_EQUIV"), std::string::npos);
 }
 
 }  // namespace
