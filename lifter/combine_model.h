@@ -55,6 +55,12 @@ struct CombineTargetConfig {
   bool target_debug_h = false;
   bool is_r4000 = false;
   bool is_r4650 = false;
+  // Mirrors `recog.c` `volatile_ok`: `0` in `combine.c:491` (`init_recog_no_volatile`),
+  // `1` in `function.c:2468` (`init_recog`).
+  bool volatile_ok = false;
+  // Mirrors `toplev.c:3395` (`flag_force_mem`, default `optimize_level >= 2`,
+  // overridden by `-fforce-mem` / `-fno-force-mem`).
+  bool flag_force_mem = true;
 
   int UnitsPerWord() const { return target_64bit ? 8 : 4; }
   int BitsPerWord() const { return target_64bit ? 64 : 32; }
@@ -157,9 +163,16 @@ bool IsLegitimateAddress(RtlMachineMode mem_mode, const RtlExpr& addr,
                          const CombineTargetConfig& cfg);
 
 // Verbatim MIPS `define_insn` recognizer for `combine.c:recog_for_combine`
-// (`combine.c:8368-8455`) with `volatile_ok = 0` (`combine.c:491`) and
-// `reload_completed = 0`.
+// (`combine.c:8368-8455`) with `cfg.volatile_ok` (`false` in `combine.c:491`,
+// `true` in `function.c:2468`) and `reload_completed = 0`.
 RecognizedInsn RecogMipsInsnForCombine(const RtlExpr& pat, const CombineTargetConfig& cfg);
+
+// Verbatim pre-reload (`reload_completed = 0`) validation for `validate_change`
+// / `apply_change_group` (`recog.c:108-128, 236-286`): accepts strict `recog`
+// matches (`added_clobbers.empty()`), `ASM_OPERANDS` via `check_asm_operands`,
+// `USE`/`CLOBBER` insns, and iterative trailing-`CLOBBER` stripping on non-asm
+// `PARALLEL` patterns (mutating `*pat` only on acceptance).
+bool ValidateMipsInsnForChange(RtlExpr* pat, const CombineTargetConfig& cfg);
 
 // Verbatim pre-reload (`reload_completed == 0`) MIPS `define_split` patterns:
 // - `large_int` `movsi` (`config/mips/mips.md:3208-3221`, `!TARGET_DEBUG_D_MODE`)

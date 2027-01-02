@@ -3032,5 +3032,105 @@ TEST(CombineModelUnitTest, FloatConstDoubleIdentitiesAndDistributiveMult) {
   }
 }
 
+TEST_F(CombineModelDifferentialTest, VolatileOkForceMemBlkAddressAndValidateInsnForChange) {
+  // 1. `CombineTargetConfig::FromProfile` defaults and `-fforce-mem` / `-fno-force-mem`.
+  const CombineTargetConfig o0_cfg =
+      CombineTargetConfig::FromProfile({.optimize_level = 0, .c_flags = {"-O0", "-mips1"}});
+  const CombineTargetConfig o1_cfg =
+      CombineTargetConfig::FromProfile({.optimize_level = 1, .c_flags = {"-O1", "-mips1"}});
+  const CombineTargetConfig o2_cfg =
+      CombineTargetConfig::FromProfile({.optimize_level = 2, .c_flags = {"-O2", "-mips1"}});
+  const CombineTargetConfig o0_force_mem = CombineTargetConfig::FromProfile(
+      {.optimize_level = 0, .c_flags = {"-O0", "-mips1", "-fforce-mem"}});
+  const CombineTargetConfig o2_no_force_mem = CombineTargetConfig::FromProfile(
+      {.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fno-force-mem"}});
+  EXPECT_FALSE(o0_cfg.volatile_ok);
+  EXPECT_FALSE(o2_cfg.volatile_ok);
+  EXPECT_FALSE(o0_cfg.flag_force_mem);
+  EXPECT_FALSE(o1_cfg.flag_force_mem);
+  EXPECT_TRUE(o2_cfg.flag_force_mem);
+  EXPECT_TRUE(o0_force_mem.flag_force_mem);
+  EXPECT_FALSE(o2_no_force_mem.flag_force_mem);
+
+  // 2. `volatile_ok`: `false` rejects `mem/v`, `true` accepts `mem/v`.
+  CombineTargetConfig v_cfg = o2_cfg;
+  v_cfg.volatile_ok = true;
+  RtlExpr vol_load = MustParseExpr("(set (reg:SI 72) (mem/v:SI (reg:SI 30 $fp)))");
+  EXPECT_EQ(RecogMipsInsnForCombine(vol_load, o2_cfg).insn_code, -1);
+  EXPECT_GE(RecogMipsInsnForCombine(vol_load, v_cfg).insn_code, 0);
+  EXPECT_FALSE(ValidateMipsInsnForChange(&vol_load, o2_cfg));
+  EXPECT_TRUE(ValidateMipsInsnForChange(&vol_load, v_cfg));
+
+  // 3. `IsLegitimateAddress` `BLKmode` bound (`mips.h:2320`, `GET_MODE_SIZE(BLKmode) == 0`).
+  const CombineTargetConfig debuga_cfg = CombineTargetConfig::FromProfile(
+      {.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mdebuga"}});
+  EXPECT_TRUE(IsLegitimateAddress(RtlMachineMode::kBlk,
+                                  MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32768))"),
+                                  debuga_cfg));
+  EXPECT_FALSE(IsLegitimateAddress(RtlMachineMode::kBlk,
+                                   MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32769))"),
+                                   debuga_cfg));
+  EXPECT_TRUE(IsLegitimateAddress(RtlMachineMode::kSi,
+                                  MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32764))"),
+                                  debuga_cfg));
+  EXPECT_FALSE(IsLegitimateAddress(RtlMachineMode::kSi,
+                                   MustParseExpr("(plus:SI (reg:SI 30 $fp) (const_int 32765))"),
+                                   debuga_cfg));
+
+  // 4. `ValidateMipsInsnForChange`: strict pre-reload `recog` (`added_clobbers.empty()`),
+  //    `USE`/`CLOBBER`, `ASM_OPERANDS`, and trailing-`CLOBBER` stripping.
+  RtlExpr bare_mul = MustParseExpr("(set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74)))");
+  EXPECT_GE(RecogMipsInsnForCombine(bare_mul, v_cfg).insn_code, 0);
+  EXPECT_FALSE(ValidateMipsInsnForChange(&bare_mul, v_cfg));
+
+  RtlExpr full_mul = MustParseExpr(
+      "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74))) "
+      "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&full_mul, v_cfg));
+
+  RtlExpr use_pat = MustParseExpr("(use (reg:SI 72))");
+  RtlExpr clob_pat = MustParseExpr("(clobber (reg:SI 72))");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&use_pat, v_cfg));
+  EXPECT_TRUE(ValidateMipsInsnForChange(&clob_pat, v_cfg));
+
+  // `ASM_OPERANDS` via `check_asm_operands` (`recog.c:108-128, 1137-1345`).
+  RtlExpr empty_asm = MustParseExpr("(asm_operands/v (\"\") (\"\") 0[ ] [ ] (\"\") 1)");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&empty_asm, v_cfg));
+
+  RtlExpr vol_asm = MustParseExpr(
+      "(set (reg:SI 72) (asm_operands:SI (\"nop\") (\"=r\") 0 "
+      "[ (mem/v:SI (reg:SI 30 $fp)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1))");
+  EXPECT_FALSE(ValidateMipsInsnForChange(&vol_asm, o2_cfg));
+  EXPECT_TRUE(ValidateMipsInsnForChange(&vol_asm, v_cfg));
+
+  RtlExpr bad_asm = MustParseExpr(
+      "(set (reg:SI 72) (asm_operands:SI (\"nop\") (\"=r\") 0 "
+      "[ (plus:SI (reg:SI 30 $fp) (const_int 4)) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1))");
+  EXPECT_FALSE(ValidateMipsInsnForChange(&bad_asm, v_cfg));
+
+  RtlExpr multi_asm = MustParseExpr(
+      "(parallel[ "
+      "(set (reg:SI 72) (asm_operands:SI (\"nop\") (\"=r\") 0 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "(set (reg:SI 73) (asm_operands:SI (\"nop\") (\"=r\") 1 "
+      "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+      "(clobber (reg:SI 2 v0)) ] )");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&multi_asm, v_cfg));
+
+  // Trailing-`CLOBBER` stripping (`recog.c:251-279`).
+  RtlExpr strip_par =
+      MustParseExpr("(parallel[ (set (reg:SI 72) (reg:SI 73)) (clobber (reg:SI 74)) ] )");
+  EXPECT_TRUE(ValidateMipsInsnForChange(&strip_par, v_cfg));
+  EXPECT_EQ(strip_par.op, RtlOp::kSet);
+  EXPECT_TRUE(RtxEqualP(strip_par, MustParseExpr("(set (reg:SI 72) (reg:SI 73))")));
+
+  RtlExpr fail_par = MustParseExpr(
+      "(parallel[ (set (reg:SI 72) (plus:SI (reg:SI 73) (const_int -32768))) "
+      "(clobber (reg:SI 74)) ] )");
+  const RtlExpr fail_par_orig = fail_par;
+  EXPECT_FALSE(ValidateMipsInsnForChange(&fail_par, v_cfg));
+  EXPECT_EQ(fail_par, fail_par_orig);
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::lifter::combine_model

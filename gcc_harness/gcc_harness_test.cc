@@ -7182,5 +7182,100 @@ TEST(GccContextDifferentialExpandTest, ReorgUnfilledSlotsObstackLifecycleAndChun
   }
 }
 
+TEST(GccHarnessTest, InvertInstantiateVirtualRegsForwardsCompilationProfile) {
+  class RecordingVirtualRegsProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit RecordingVirtualRegsProvider(RtlControlFlowGraph preimage)
+        : preimage_(std::move(preimage)) {}
+
+    RtlControlFlowGraph InvertInstantiateVirtualRegs(
+        const RtlControlFlowGraph& /*x*/, const CompilationProfile& profile) const override {
+      seen_profiles.push_back(profile);
+      return preimage_;
+    }
+
+    mutable std::vector<CompilationProfile> seen_profiles;
+
+   private:
+    RtlControlFlowGraph preimage_;
+  };
+
+  class LegacyOneArgVirtualRegsProvider final : public SubfunctionInverseProvider {
+   public:
+    explicit LegacyOneArgVirtualRegsProvider(RtlControlFlowGraph preimage)
+        : preimage_(std::move(preimage)) {}
+
+    RtlControlFlowGraph InvertInstantiateVirtualRegs(
+        const RtlControlFlowGraph& /*x*/) const override {
+      ++one_arg_calls;
+      return preimage_;
+    }
+
+    mutable int one_arg_calls = 0;
+
+   private:
+    RtlControlFlowGraph preimage_;
+  };
+
+  static constexpr std::string_view kSrc = R"c(
+int vreg_profile_probe(int a, int b) {
+  int local = a + b;
+  return local;
+}
+)c";
+
+  auto find_vreg_snap = [](const FunctionCompilationTrace& trace) {
+    for (const SubfunctionBoundarySnapshot& s : trace.subfunction_snapshots) {
+      if (s.subfunction_id == SubfunctionId::kInstantiateVirtualRegs) {
+        return &s;
+      }
+    }
+    return static_cast<const SubfunctionBoundarySnapshot*>(nullptr);
+  };
+
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  const std::vector<std::pair<int, std::vector<std::string>>> profiles = {
+      {2, {"-O2", "-mips3"}},
+      {0, {"-O0", "-mips1", "-mabicalls"}},
+  };
+  for (const auto& [opt_level, flags] : profiles) {
+    const FunctionCompilationTrace trace =
+        hooks.TraceForwardCompilation(kSrc, "vreg_profile_probe", flags, "vreg_prof");
+    const SubfunctionBoundarySnapshot* snap = find_vreg_snap(trace);
+    ASSERT_NE(snap, nullptr);
+
+    RecordingVirtualRegsProvider recording_provider(snap->pre_state);
+    RightInverseVerifier recording_verifier(&ctx, &hooks, &recording_provider);
+
+    const RightInverseResult boundary_res =
+        recording_verifier.VerifySubfunctionBoundaryRightInverse(*snap);
+    EXPECT_TRUE(boundary_res.matches) << boundary_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, opt_level);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, flags);
+
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = opt_level, .c_flags = flags});
+    recording_provider.seen_profiles.clear();
+    const RightInverseResult direct_res =
+        recording_verifier.VerifyInstantiateVirtualRegsRightInverse(snap->post_state);
+    EXPECT_TRUE(direct_res.matches) << direct_res.diff_detail;
+    ASSERT_EQ(recording_provider.seen_profiles.size(), 1u);
+    EXPECT_EQ(recording_provider.seen_profiles[0].optimize_level, opt_level);
+    EXPECT_EQ(recording_provider.seen_profiles[0].c_flags, flags);
+
+    // Backward-compatible 1-arg virtual fallback works in both verifier entry points.
+    LegacyOneArgVirtualRegsProvider legacy_provider(snap->pre_state);
+    RightInverseVerifier legacy_verifier(&ctx, &hooks, &legacy_provider);
+    EXPECT_TRUE(legacy_verifier.VerifySubfunctionBoundaryRightInverse(*snap).matches);
+    hooks.ApplyCompilationProfile(
+        CompilationProfile{.optimize_level = opt_level, .c_flags = flags});
+    EXPECT_TRUE(legacy_verifier.VerifyInstantiateVirtualRegsRightInverse(snap->post_state).matches);
+    EXPECT_EQ(legacy_provider.one_arg_calls, 2);
+  }
+}
+
 }  // namespace
 }  // namespace rom_nom_nom::gcc_harness
