@@ -35,7 +35,7 @@ struct GccLangIndepOption {
   int* variable;
   int on_value;
 };
-extern GccLangIndepOption f_options[52];
+extern GccLangIndepOption f_options[39];
 extern int obey_regdecls;
 extern int flag_thread_jumps;
 extern int flag_delayed_branch;
@@ -2559,7 +2559,8 @@ RightInverseResult RightInverseVerifier::VerifyInstantiateVirtualRegsRightInvers
 
 RightInverseResult RightInverseVerifier::VerifyExpandFunctionEndRightInverse(
     const RtlControlFlowGraph& post_cfg_x) const {
-  auto lifted_y = inverses_->InvertExpandFunctionEnd(post_cfg_x);
+  auto lifted_y =
+      inverses_->InvertExpandFunctionEnd(post_cfg_x, hooks_->ActiveCompilationProfile());
   if (!lifted_y.ok()) {
     return BuildFailedStage13Result(post_cfg_x, lifted_y.status());
   }

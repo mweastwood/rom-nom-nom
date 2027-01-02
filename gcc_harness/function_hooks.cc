@@ -104,7 +104,7 @@ struct GccLangIndepOption {
   int* variable;
   int on_value;
 };
-extern GccLangIndepOption f_options[52];
+extern GccLangIndepOption f_options[39];
 
 extern rtx_def* pc_rtx;
 extern rtx_def* stack_pointer_rtx;
@@ -179,6 +179,34 @@ extern GccExternList* extern_head;
 extern void* char_type_node;
 extern void* signed_char_type_node;
 extern void* unsigned_char_type_node;
+extern void* short_integer_type_node;
+extern void* short_unsigned_type_node;
+extern void* integer_type_node;
+extern void* unsigned_type_node;
+extern void* long_integer_type_node;
+extern void* long_unsigned_type_node;
+extern void* long_long_integer_type_node;
+extern void* long_long_unsigned_type_node;
+extern void* intQI_type_node;
+extern void* intHI_type_node;
+extern void* intSI_type_node;
+extern void* intDI_type_node;
+extern void* unsigned_intQI_type_node;
+extern void* unsigned_intHI_type_node;
+extern void* unsigned_intSI_type_node;
+extern void* unsigned_intDI_type_node;
+extern void* float_type_node;
+extern void* double_type_node;
+extern void* long_double_type_node;
+extern void* wchar_type_node;
+extern void* ptr_type_node;
+extern void* const_ptr_type_node;
+extern void* string_type_node;
+extern void* const_string_type_node;
+extern void* sizetype;
+extern void* ptrdiff_type_node;
+extern void* size_zero_node;
+extern void* size_one_node;
 extern void* void_type_node;
 extern void* error_mark_node;
 int int_size_in_bytes(void* type);
@@ -5765,7 +5793,7 @@ constexpr SubfunctionId kAllSubfunctionIds[] = {
 };
 
 void SetGccFOption(std::string_view opt_name, int enabled) {
-  for (int i = 0; i < 52; ++i) {
+  for (int i = 0; i < 39; ++i) {
     if (f_options[i].string != nullptr && opt_name == f_options[i].string &&
         f_options[i].variable != nullptr) {
       if (enabled) {
@@ -5774,6 +5802,143 @@ void SetGccFOption(std::string_view opt_name, int enabled) {
         *f_options[i].variable = !f_options[i].on_value;
       }
       return;
+    }
+  }
+}
+
+void SyncBuiltinTypesForProfile() {
+  // Synchronize `char_type_node` (and any qualified variants on its
+  // `TYPE_NEXT_VARIANT` chain) with `flag_signed_char`, since `init_lex()` only
+  // initializes `char_type_node` once at process startup.
+  if (char_type_node != nullptr && signed_char_type_node != nullptr &&
+      unsigned_char_type_node != nullptr) {
+    void* src_char = (flag_signed_char != 0) ? signed_char_type_node : unsigned_char_type_node;
+    void* min_val = *reinterpret_cast<void**>(static_cast<char*>(src_char) + 96);
+    void* max_val = *reinterpret_cast<void**>(static_cast<char*>(src_char) + 104);
+    for (void* v = char_type_node; v != nullptr;
+         v = *reinterpret_cast<void**>(static_cast<char*>(v) + 112)) {
+      uint32_t& flags = *reinterpret_cast<uint32_t*>(static_cast<char*>(v) + 16);
+      if (flag_signed_char != 0) {
+        flags &= ~(1u << 14);
+      } else {
+        flags |= (1u << 14);
+      }
+      *reinterpret_cast<void**>(static_cast<char*>(v) + 96) = min_val;
+      *reinterpret_cast<void**>(static_cast<char*>(v) + 104) = max_val;
+    }
+  }
+
+  // Synchronize `long_integer_type_node` / `long_unsigned_type_node` (and their
+  // `TYPE_NEXT_VARIANT` chains), `sizetype` / `ptrdiff_type_node`, and all
+  // cached permanent `POINTER_TYPE` / `REFERENCE_TYPE` nodes reachable via
+  // `TYPE_NEXT_VARIANT` (+112), `TYPE_MAIN_VARIANT` (+120), and
+  // `TYPE_POINTER_TO` (+64) with `TARGET_LONG64` / `ptr_mode`
+  // (`c-decl.c:2799-2829, 2957-2988`, `stor-layout.c:733-739, 986-995`,
+  // `tree.c:3638-3653`).
+  const bool target_long64 = (target_flags & 0x0002) != 0;
+  auto sync_integer_type_variants = [](void* dst_main, void* src_type) {
+    if (dst_main == nullptr || src_type == nullptr) {
+      return;
+    }
+    void* src_size = *reinterpret_cast<void**>(static_cast<char*>(src_type) + 32);
+    const uint8_t src_prec = *reinterpret_cast<uint8_t*>(static_cast<char*>(src_type) + 52);
+    const uint8_t src_mode = *reinterpret_cast<uint8_t*>(static_cast<char*>(src_type) + 53);
+    const uint32_t src_align = *reinterpret_cast<uint32_t*>(static_cast<char*>(src_type) + 56);
+    void* src_min = *reinterpret_cast<void**>(static_cast<char*>(src_type) + 96);
+    void* src_max = *reinterpret_cast<void**>(static_cast<char*>(src_type) + 104);
+    for (void* v = dst_main; v != nullptr;
+         v = *reinterpret_cast<void**>(static_cast<char*>(v) + 112)) {
+      *reinterpret_cast<void**>(static_cast<char*>(v) + 32) = src_size;
+      *reinterpret_cast<uint8_t*>(static_cast<char*>(v) + 52) = src_prec;
+      *reinterpret_cast<uint8_t*>(static_cast<char*>(v) + 53) = src_mode;
+      *reinterpret_cast<uint32_t*>(static_cast<char*>(v) + 56) = src_align;
+      *reinterpret_cast<void**>(static_cast<char*>(v) + 96) = src_min;
+      *reinterpret_cast<void**>(static_cast<char*>(v) + 104) = src_max;
+    }
+  };
+  sync_integer_type_variants(long_integer_type_node,
+                             target_long64 ? long_long_integer_type_node : integer_type_node);
+  sync_integer_type_variants(long_unsigned_type_node,
+                             target_long64 ? long_long_unsigned_type_node : unsigned_type_node);
+
+  if (long_unsigned_type_node != nullptr && unsigned_type_node != nullptr) {
+    sizetype = target_long64 ? long_unsigned_type_node : unsigned_type_node;
+    if (size_zero_node != nullptr) {
+      *reinterpret_cast<void**>(static_cast<char*>(size_zero_node) + 8) = sizetype;
+    }
+    if (size_one_node != nullptr) {
+      *reinterpret_cast<void**>(static_cast<char*>(size_one_node) + 8) = sizetype;
+    }
+  }
+  if (long_integer_type_node != nullptr && integer_type_node != nullptr) {
+    ptrdiff_type_node = target_long64 ? long_integer_type_node : integer_type_node;
+  }
+
+  if (unsigned_type_node != nullptr && long_long_unsigned_type_node != nullptr) {
+    void* ptr_size_node = *reinterpret_cast<void**>(
+        static_cast<char*>(target_long64 ? long_long_unsigned_type_node : unsigned_type_node) + 32);
+    const uint8_t ptr_prec = target_long64 ? 64 : 32;
+    const uint8_t ptr_mode_val = static_cast<uint8_t>(ptr_mode);
+    const uint32_t ptr_align = target_long64 ? 64u : 32u;
+    constexpr uint8_t kPointerTypeCode = 13;
+    constexpr uint8_t kReferenceTypeCode = 15;
+
+    absl::flat_hash_set<void*> visited_types;
+    std::vector<void*> worklist = {
+        void_type_node,
+        char_type_node,
+        signed_char_type_node,
+        unsigned_char_type_node,
+        short_integer_type_node,
+        short_unsigned_type_node,
+        integer_type_node,
+        unsigned_type_node,
+        long_integer_type_node,
+        long_unsigned_type_node,
+        long_long_integer_type_node,
+        long_long_unsigned_type_node,
+        intQI_type_node,
+        intHI_type_node,
+        intSI_type_node,
+        intDI_type_node,
+        unsigned_intQI_type_node,
+        unsigned_intHI_type_node,
+        unsigned_intSI_type_node,
+        unsigned_intDI_type_node,
+        float_type_node,
+        double_type_node,
+        long_double_type_node,
+        wchar_type_node,
+        ptr_type_node,
+        const_ptr_type_node,
+        string_type_node,
+        const_string_type_node,
+    };
+    while (!worklist.empty()) {
+      void* t = worklist.back();
+      worklist.pop_back();
+      if (t == nullptr || !visited_types.insert(t).second) {
+        continue;
+      }
+      const uint8_t code = *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 16);
+      if (code == kPointerTypeCode || code == kReferenceTypeCode) {
+        *reinterpret_cast<void**>(static_cast<char*>(t) + 32) = ptr_size_node;
+        *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 52) = ptr_prec;
+        *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 53) = ptr_mode_val;
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(t) + 56) = ptr_align;
+      }
+      void* ptr_to = *reinterpret_cast<void**>(static_cast<char*>(t) + 64);
+      void* next_var = *reinterpret_cast<void**>(static_cast<char*>(t) + 112);
+      void* main_var = *reinterpret_cast<void**>(static_cast<char*>(t) + 120);
+      if (ptr_to != nullptr) {
+        worklist.push_back(ptr_to);
+      }
+      if (next_var != nullptr) {
+        worklist.push_back(next_var);
+      }
+      if (main_var != nullptr) {
+        worklist.push_back(main_var);
+      }
     }
   }
 }
@@ -5838,6 +6003,9 @@ void ApplyOptimizeLevelFlags(int optimize_level) {
 void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize_level) {
   flag_signed_char = 1;
   flag_pic = 0;
+  SetGccFOption("pcc-struct-return", 1);
+  SetGccFOption("pack-struct", 0);
+  SetGccFOption("float-store", 0);
   ApplyOptimizeLevelFlags(out_optimize_level != nullptr ? *out_optimize_level : 2);
 
   init_reg_sets();
@@ -6028,26 +6196,7 @@ void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize
     expression_obstack = saved_expression_obstack;
   }
 
-  // Synchronize `char_type_node` (and any qualified variants on its
-  // `TYPE_NEXT_VARIANT` chain) with `flag_signed_char`, since `init_lex()` only
-  // initializes `char_type_node` once at process startup.
-  if (char_type_node != nullptr && signed_char_type_node != nullptr &&
-      unsigned_char_type_node != nullptr) {
-    void* src_char = (flag_signed_char != 0) ? signed_char_type_node : unsigned_char_type_node;
-    void* min_val = *reinterpret_cast<void**>(static_cast<char*>(src_char) + 96);
-    void* max_val = *reinterpret_cast<void**>(static_cast<char*>(src_char) + 104);
-    for (void* v = char_type_node; v != nullptr;
-         v = *reinterpret_cast<void**>(static_cast<char*>(v) + 112)) {
-      uint32_t& flags = *reinterpret_cast<uint32_t*>(static_cast<char*>(v) + 16);
-      if (flag_signed_char != 0) {
-        flags &= ~(1u << 14);
-      } else {
-        flags |= (1u << 14);
-      }
-      *reinterpret_cast<void**>(static_cast<char*>(v) + 96) = min_val;
-      *reinterpret_cast<void**>(static_cast<char*>(v) + 104) = max_val;
-    }
-  }
+  SyncBuiltinTypesForProfile();
 
   // Configure in-process Binutils 2.6 GAS globals (`tc-mips.c:md_parse_option`)
   // to match `Toolchain::BuildKmcAsArgs`:

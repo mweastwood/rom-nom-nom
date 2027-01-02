@@ -430,6 +430,10 @@ class SubfunctionInverseProvider {
       const RtlControlFlowGraph& /*x*/) const {
     return absl::UnimplementedError("InvertExpandFunctionEnd not implemented");
   }
+  virtual absl::StatusOr<ExpandFunctionEndInput> InvertExpandFunctionEnd(
+      const RtlControlFlowGraph& x, const CompilationProfile& /*profile*/) const {
+    return InvertExpandFunctionEnd(x);
+  }
 
   // 29. Inverse of `stmt.c:expand_return`.
   virtual absl::StatusOr<ExpandReturnInput> InvertExpandReturn(
