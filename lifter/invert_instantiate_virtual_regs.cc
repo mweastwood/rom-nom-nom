@@ -40,6 +40,7 @@ using virtual_regs_model::kVirtualStackDynamicRegnum;
 using virtual_regs_model::kVirtualStackVarsRegnum;
 using virtual_regs_model::PlusConstant;
 using virtual_regs_model::RunInstantiateVirtualRegsPass;
+using virtual_regs_model::SingleSetOfPattern;
 using virtual_regs_model::StrictRtxEqualP;
 using virtual_regs_model::VerifyInstantiateVirtualRegsReplay;
 using virtual_regs_model::VirtualRegsOffsets;
@@ -135,26 +136,6 @@ bool IsPlainUserPseudo(const RtlExpr& expr, RtlMachineMode pmode, int* out_regno
     return true;
   }
   return false;
-}
-
-const RtlExpr* SingleSetOfPattern(const RtlExpr& pat) {
-  if (pat.IsSet()) {
-    return &pat;
-  }
-  if (pat.op != RtlOp::kParallel) {
-    return nullptr;
-  }
-  const RtlExpr* found = nullptr;
-  for (const RtlExpr& elem : pat.children) {
-    if (elem.op == RtlOp::kUse || elem.op == RtlOp::kClobber) {
-      continue;
-    }
-    if (!elem.IsSet() || found != nullptr) {
-      return nullptr;
-    }
-    found = &elem;
-  }
-  return found;
 }
 
 // Extracts an optional pseudo `(clobber (reg:SI T_clob))` from a 2-element
@@ -588,6 +569,19 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
   }
   maybe_record_snapshot();
 
+  auto has_earlier_pattern_use = [&](int regno, size_t before_idx) -> bool {
+    const auto it = usage.pattern_insns.find(regno);
+    if (it == usage.pattern_insns.end()) {
+      return false;
+    }
+    for (const auto& [pb, pi] : it->second) {
+      if (pb == block_idx && pi < before_idx) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   constexpr size_t kMaxUnwindSteps = 16;
   for (size_t step = 0; step < kMaxUnwindSteps && cur_start > 0; ++step) {
     const size_t prev_idx = cur_start - 1;
@@ -605,8 +599,11 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
     if (!in_expr && !in_pending) {
       break;
     }
-    // Check that `t_p` is NOT used outside `[prev_idx, prev_end)` (and never in consumer!).
-    if (!IsPseudoPrivateToProducerRange(usage, t_p, block_idx, prev_idx, prev_end,
+    // Check that `t_p` is NOT used outside `[0, prev_end)` (and never in consumer!).
+    // Earlier occurrences `< prev_idx` inside `block_idx` are allowed so `-O0`/`-O1`
+    // `synth_mult` in-place `accum` reuse (`expmed.c:2234-2312`) can unwind cleanly;
+    // `maybe_record_snapshot()` still enforces exact `[cur_start, prev_end)` privacy.
+    if (!IsPseudoPrivateToProducerRange(usage, t_p, block_idx, /*prod_start=*/0, prev_end,
                                         /*allow_consumer=*/false, 0)) {
       break;
     }
@@ -630,7 +627,9 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
       absl::btree_set<int> rhs_regs;
       CollectUserPseudosInExpr(prev_rhs, &rhs_regs);
       for (int r : rhs_regs) {
-        if (!defined.contains(r) && !ContainsRegno(*eq, r) &&
+        const bool can_queue =
+            !defined.contains(r) || (r == t_p && has_earlier_pattern_use(r, prev_idx));
+        if (can_queue && !ContainsRegno(*eq, r) &&
             IsPseudoPrivateToProducerRange(usage, r, block_idx, 0, prev_end,
                                            /*allow_consumer=*/false, 0)) {
           pending_subtemps.insert(r);
@@ -643,7 +642,9 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
       absl::btree_set<int> rhs_regs;
       CollectUserPseudosInExpr(prev_rhs, &rhs_regs);
       for (int r : rhs_regs) {
-        if (!defined.contains(r) && !ContainsRegno(cur_expr, r) &&
+        const bool can_queue =
+            !defined.contains(r) || (r == t_p && has_earlier_pattern_use(r, prev_idx));
+        if (can_queue && !ContainsRegno(cur_expr, r) &&
             IsPseudoPrivateToProducerRange(usage, r, block_idx, 0, prev_end,
                                            /*allow_consumer=*/false, 0)) {
           pending_subtemps.insert(r);

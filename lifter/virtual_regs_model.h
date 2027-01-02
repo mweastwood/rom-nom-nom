@@ -58,12 +58,16 @@ VirtualRegsOffsets ComputeVirtualRegsOffsets(const RtlSidebandState& sideband,
 // `CONST_DOUBLE` handling.
 RtlExpr PlusConstant(const RtlExpr& x, int64_t delta);
 
+// Mirrors `rtlanal.c:579-610` (`single_set`) on pattern ASTs.
+const RtlExpr* SingleSetOfPattern(const RtlExpr& pat);
+
 // Recursive semantic equality mirroring `rtlanal.c:rtx_equal_p` while also
 // distinguishing `arg_pointer_rtx` (`argp`) from `$0` at every AST depth.
 bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b);
 
 // Formats a pattern and `REG_NOTES` list into canonical GCC print-rtl text,
-// preserving `print-rtl.c:133-158` exact bracket spacing on `ASM_OPERANDS`.
+// preserving `print-rtl.c:133-158` exact bracket spacing on `ASM_OPERANDS` and
+// `UNSPEC` / `UNSPEC_VOLATILE`.
 std::string FormatPatternAndNotesExact(const RtlExpr& pattern, absl::Span<const RtlRegNote> notes);
 
 // Executes the deterministic GCC 2.7.2 `function.c:instantiate_virtual_regs`

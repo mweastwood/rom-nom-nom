@@ -7969,6 +7969,10 @@ SubfunctionBoundarySnapshot FunctionHooks::CaptureSubfunctionBoundary(
       result = std::move(snap);
       break;
     }
+    if (sub_id == SubfunctionId::kFinalScanInsn) {
+      Rtx final_head = ctx_->MaterializeFromCfg(current_cfg);
+      current_asm_lines = ExtractAsmLinesWithLabels(RunFinal(final_head));
+    }
   }
   clear_const_double_mem();
   return result;

@@ -779,53 +779,15 @@ int RecogPatternOnce(const RtlExpr& pat, const CombineTargetConfig& cfg,
   return RecogSingleSetCore(pat, e0, cfg, added_clobbers);
 }
 
-// Extracts the input operand slice (`XVEC(asmop, 3)`) from a `kAsmOperands`
-// `RtlExpr` (`rtl.def:417` `"ssiEEsi"`).
-bool GetAsmOperandsInputSlice(const RtlExpr& asm_op, size_t* start, size_t* count) {
-  if (asm_op.op != RtlOp::kAsmOperands) {
-    return false;
-  }
-  for (const RtlExpr::GenericItem& item : asm_op.generic_items) {
-    if (item.kind == RtlExpr::GenericItem::Kind::kBracketedChildSlice) {
-      if (item.child_index + item.child_count > asm_op.children.size()) {
-        return false;
-      }
-      *start = item.child_index;
-      *count = item.child_count;
-      return true;
-    }
-  }
-  return false;
-}
-
-bool SameAsmInputSlice(const RtlExpr& a, const RtlExpr& b) {
-  size_t a_start = 0;
-  size_t a_count = 0;
-  size_t b_start = 0;
-  size_t b_count = 0;
-  if (!GetAsmOperandsInputSlice(a, &a_start, &a_count) ||
-      !GetAsmOperandsInputSlice(b, &b_start, &b_count) || a_count != b_count) {
-    return false;
-  }
-  for (size_t i = 0; i < a_count; ++i) {
-    if (!RtxEqualP(a.children[a_start + i], b.children[b_start + i])) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Mirrors `recog.c:1137-1202` (`asm_noperands`).
 int AsmNOperands(const RtlExpr& body) {
-  size_t in_start = 0;
-  size_t in_count = 0;
   if (body.op == RtlOp::kAsmOperands) {
-    return GetAsmOperandsInputSlice(body, &in_start, &in_count) ? static_cast<int>(in_count) : -1;
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(body);
+    return parts.has_value() ? static_cast<int>(parts->input_count) : -1;
   }
   if (body.IsSet() && body.SetSrc().op == RtlOp::kAsmOperands) {
-    return GetAsmOperandsInputSlice(body.SetSrc(), &in_start, &in_count)
-               ? static_cast<int>(in_count + 1)
-               : -1;
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(body.SetSrc());
+    return parts.has_value() ? static_cast<int>(parts->input_count + 1) : -1;
   }
   if (body.op == RtlOp::kParallel && !body.children.empty() && body.children[0].IsSet() &&
       body.children[0].SetSrc().op == RtlOp::kAsmOperands) {
@@ -840,17 +802,18 @@ int AsmNOperands(const RtlExpr& body) {
     }
     const size_t n_sets = i;
     const RtlExpr& first_asm = body.children[0].SetSrc();
-    if (!GetAsmOperandsInputSlice(first_asm, &in_start, &in_count)) {
+    const std::optional<AsmOperandsParts> first_parts = ExtractAsmOperandsParts(first_asm);
+    if (!first_parts.has_value()) {
       return -1;
     }
-    for (size_t k = 0; k < n_sets; ++k) {
+    for (size_t k = 1; k < n_sets; ++k) {
       const RtlExpr& elt = body.children[k];
       if (!elt.IsSet() || elt.SetSrc().op != RtlOp::kAsmOperands ||
-          !SameAsmInputSlice(elt.SetSrc(), first_asm)) {
+          !SameSharedAsmOperands(elt.SetSrc(), first_asm)) {
         return -1;
       }
     }
-    return static_cast<int>(in_count + n_sets);
+    return static_cast<int>(first_parts->input_count + n_sets);
   }
   if (body.op == RtlOp::kParallel && !body.children.empty() &&
       body.children[0].op == RtlOp::kAsmOperands) {
@@ -859,9 +822,8 @@ int AsmNOperands(const RtlExpr& body) {
         return -1;
       }
     }
-    return GetAsmOperandsInputSlice(body.children[0], &in_start, &in_count)
-               ? static_cast<int>(in_count)
-               : -1;
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(body.children[0]);
+    return parts.has_value() ? static_cast<int>(parts->input_count) : -1;
   }
   return -1;
 }
@@ -876,13 +838,12 @@ bool CheckAsmOperands(const RtlExpr& body, const CombineTargetConfig& cfg) {
     return true;
   }
   auto check_inputs = [&](const RtlExpr& asm_op) {
-    size_t in_start = 0;
-    size_t in_count = 0;
-    if (!GetAsmOperandsInputSlice(asm_op, &in_start, &in_count)) {
+    const std::optional<AsmOperandsParts> parts = ExtractAsmOperandsParts(asm_op);
+    if (!parts.has_value()) {
       return false;
     }
-    for (size_t i = 0; i < in_count; ++i) {
-      if (!IsGeneralOperand(asm_op.children[in_start + i], RtlMachineMode::kVoid, cfg)) {
+    for (size_t i = 0; i < parts->input_count; ++i) {
+      if (!IsGeneralOperand(asm_op.children[parts->input_start + i], RtlMachineMode::kVoid, cfg)) {
         return false;
       }
     }
@@ -914,6 +875,127 @@ bool CheckAsmOperands(const RtlExpr& body, const CombineTargetConfig& cfg) {
 }
 
 }  // namespace
+
+bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
+  if (a.op != b.op) {
+    return false;
+  }
+  if (a.op == RtlOp::kScratch) {
+    return false;
+  }
+  if (a.op == RtlOp::kReg) {
+    return a.RegNo() == b.RegNo() && a.mode == b.mode && a.raw_mode == b.raw_mode &&
+           a.IsArgPointerReg() == b.IsArgPointerReg();
+  }
+  if (a.op == RtlOp::kConstInt) {
+    return static_cast<HostWideInt>(a.int_val) == static_cast<HostWideInt>(b.int_val);
+  }
+  if (a.op == RtlOp::kConstDouble) {
+    return a.mode == b.mode && a.int_val == b.int_val && a.int_val_high == b.int_val_high;
+  }
+  if (a.op == RtlOp::kSymbolRef || a.op == RtlOp::kConstString || a.op == RtlOp::kAsmInput) {
+    return a.mode == b.mode && a.raw_mode == b.raw_mode && a.str_val == b.str_val;
+  }
+  if (a.op == RtlOp::kLabelRef) {
+    return a.int_val == b.int_val && a.str_val == b.str_val;
+  }
+  if (a.op == RtlOp::kSubreg) {
+    return a.mode == b.mode && a.int_val == b.int_val && a.children.size() == b.children.size() &&
+           (a.children.empty() || StrictRtxEqualP(a.children[0], b.children[0]));
+  }
+  if (a.op == RtlOp::kUnspec || a.op == RtlOp::kUnspecVolatile) {
+    if (a.mode != b.mode || a.int_val != b.int_val || a.children.size() != b.children.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (!StrictRtxEqualP(a.children[i], b.children[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  auto norm_mode = [](RtlMachineMode m) {
+    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
+  };
+  if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
+      (a.op == RtlOp::kUnknown && a.raw_op != b.raw_op) || a.children.size() != b.children.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.children.size(); ++i) {
+    if (!StrictRtxEqualP(a.children[i], b.children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<AsmOperandsParts> ExtractAsmOperandsParts(const RtlExpr& asm_op) {
+  if (asm_op.op != RtlOp::kAsmOperands || asm_op.generic_items.empty()) {
+    return std::nullopt;
+  }
+  const RtlExpr::GenericItem& tmpl = asm_op.generic_items[0];
+  if (tmpl.kind != RtlExpr::GenericItem::Kind::kQuotedString &&
+      tmpl.kind != RtlExpr::GenericItem::Kind::kParenQuotedString) {
+    return std::nullopt;
+  }
+  AsmOperandsParts parts;
+  parts.template_str = tmpl.text;
+  int found_slices = 0;
+  for (const RtlExpr::GenericItem& item : asm_op.generic_items) {
+    if (item.kind != RtlExpr::GenericItem::Kind::kBracketedChildSlice) {
+      continue;
+    }
+    if (item.child_index + item.child_count > asm_op.children.size()) {
+      return std::nullopt;
+    }
+    if (found_slices == 0) {
+      parts.input_start = item.child_index;
+      parts.input_count = item.child_count;
+      ++found_slices;
+    } else if (found_slices == 1) {
+      parts.constraint_start = item.child_index;
+      parts.constraint_count = item.child_count;
+      ++found_slices;
+      break;
+    }
+  }
+  if (found_slices < 2 || parts.input_count != parts.constraint_count) {
+    return std::nullopt;
+  }
+  return parts;
+}
+
+bool SameSharedAsmOperands(const RtlExpr& a, const RtlExpr& b) {
+  const std::optional<AsmOperandsParts> pa = ExtractAsmOperandsParts(a);
+  const std::optional<AsmOperandsParts> pb = ExtractAsmOperandsParts(b);
+  if (!pa.has_value() || !pb.has_value()) {
+    return false;
+  }
+  if (pa->template_str != pb->template_str || pa->input_count != pb->input_count ||
+      pa->constraint_count != pb->constraint_count) {
+    return false;
+  }
+  for (size_t i = 0; i < pa->input_count; ++i) {
+    if (!StrictRtxEqualP(a.children[pa->input_start + i], b.children[pb->input_start + i])) {
+      return false;
+    }
+  }
+  auto norm_mode = [](RtlMachineMode m) {
+    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
+  };
+  for (size_t i = 0; i < pa->constraint_count; ++i) {
+    const RtlExpr& ca = a.children[pa->constraint_start + i];
+    const RtlExpr& cb = b.children[pb->constraint_start + i];
+    if (ca.op != cb.op || norm_mode(ca.mode) != norm_mode(cb.mode) || ca.raw_mode != cb.raw_mode ||
+        ca.str_val != cb.str_val || ca.generic_items != cb.generic_items) {
+      return false;
+    }
+    if (ca.op != RtlOp::kAsmInput && !StrictRtxEqualP(ca, cb)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 CombineTargetConfig CombineTargetConfig::FromProfile(const CompilationProfile& profile) {
   const ParsedCompilerFlags flags = ParseProfileFlags(profile);

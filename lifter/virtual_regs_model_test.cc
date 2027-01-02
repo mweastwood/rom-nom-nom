@@ -543,65 +543,12 @@ TEST(VirtualRegsModelUnitTest, StrictRtxEqualPRecursiveArgPointerDistinction) {
 }
 
 extern "C" {
-void GccUnshareAllRtl(rtx_def* first) asm("unshare_all_rtl");
-void GccInstantiateVirtualRegs(void* fndecl, rtx_def* first) asm("instantiate_virtual_regs");
-extern int virtuals_instantiated;
+int GccAsmNOperands(rtx_def* body) asm("asm_noperands");
 }  // extern "C"
 
-// Links `ASM_OPERANDS_INPUT_VEC` (`fld[3]`) and `ASM_OPERANDS_INPUT_CONSTRAINT_VEC`
-// (`fld[4]`) across sibling `SET(_, ASM_OPERANDS)` arms of a multi-output `PARALLEL`,
-// mirroring GCC 2.7.2 `stmt.c:1500` (`recog.c:1179-1180`).
-void ShareMultiOutputAsmInputVecs(rtx_def* first) {
-  for (rtx_def* insn = first; insn != nullptr; insn = insn->fld[2].rtx) {
-    if (insn->code != kInsn || insn->fld[3].rtx == nullptr) {
-      continue;
-    }
-    rtx_def* pat = insn->fld[3].rtx;
-    if (pat->code != kParallel || pat->fld[0].rtvec == nullptr || pat->fld[0].rtvec->num_elem < 2) {
-      continue;
-    }
-    rtvec_def* vec = pat->fld[0].rtvec;
-    rtx_def* arm0 = vec->elem[0].rtx;
-    if (arm0 == nullptr || arm0->code != kSet || arm0->fld[1].rtx == nullptr) {
-      continue;
-    }
-    rtx_def* asm0 = arm0->fld[1].rtx;
-    for (int i = 1; i < vec->num_elem; ++i) {
-      rtx_def* arm = vec->elem[i].rtx;
-      if (arm != nullptr && arm->code == kSet && arm->fld[1].rtx != nullptr &&
-          arm->fld[1].rtx->code == asm0->code) {
-        arm->fld[1].rtx->fld[3].rtvec = asm0->fld[3].rtvec;
-        arm->fld[1].rtx->fld[4].rtvec = asm0->fld[4].rtvec;
-      }
-    }
-  }
-}
-
 TEST_F(VirtualRegsModelDifferentialTest, LiveGccMultiOutputParallelAsmOperandsSharedInputVec) {
-  auto run_live_gcc_shared_asm = [&](const RtlControlFlowGraph& pre,
-                                     const CompilationProfile& profile, std::string_view label,
-                                     VirtualRegsPassResult* out) {
-    hooks->ApplyCompilationProfile(profile);
-    RtlControlFlowGraph rtl_cfg = pre;
-    rtl_cfg.pass = RtlPassKind::kRtl;
-    rtx_def* first = ctx->MaterializeFromCfg(rtl_cfg, /*reset_function=*/true);
-    ASSERT_NE(first, nullptr) << label;
-    ShareMultiOutputAsmInputVecs(first);
-    GccUnshareAllRtl(first);
-    virtuals_instantiated = 0;
-    GccInstantiateVirtualRegs(current_function_decl, first);
-    const RtlControlFlowGraph gcc_post = ctx->DematerializeToCfg(first, pre.pass);
-
-    *out = RunInstantiateVirtualRegsPass(pre, profile);
-    ASSERT_TRUE(out->ok) << label << ": " << out->error_detail;
-    const RtlCfgPassComparison cmp = out->post_cfg.CompareAgainst(gcc_post);
-    EXPECT_TRUE(cmp.MatchesExactly()) << label << ":\n  diff: " << cmp.mismatch_detail
-                                      << "\n  model max_regno=" << out->post_cfg.sideband.max_regno
-                                      << " gcc max_regno=" << gcc_post.sideband.max_regno;
-    EXPECT_EQ(out->post_cfg.sideband.max_regno, gcc_post.sideband.max_regno) << label;
-  };
-
-  // 1. In-place 2-output `PARALLEL` `ASM_OPERANDS` consuming `(mem:SI (reg:SI 69))`.
+  // 1. In-place 2-output `PARALLEL` `ASM_OPERANDS` consuming `(mem:SI (reg:SI 69))`
+  //    (shared input/constraint vectors are natively linked by `gcc_context.cc:2653-2697`).
   const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
   const RtlControlFlowGraph in_place_asm = MakeSingleBlockRtlCfg(
       {
@@ -615,8 +562,9 @@ TEST_F(VirtualRegsModelDifferentialTest, LiveGccMultiOutputParallelAsmOperandsSh
           "] )",
       },
       /*outgoing_args_size=*/16, /*max_regno=*/74);
-  VirtualRegsPassResult in_place_res;
-  run_live_gcc_shared_asm(in_place_asm, o2, "multi_out_asm_in_place", &in_place_res);
+  ExpectExactLiveGccParity(in_place_asm, o2, "multi_out_asm_in_place");
+  const VirtualRegsPassResult in_place_res = RunInstantiateVirtualRegsPass(in_place_asm, o2);
+  ASSERT_TRUE(in_place_res.ok) << in_place_res.error_detail;
   ASSERT_EQ(in_place_res.post_cfg.rpo_blocks[0].instructions.size(), 1u);
   EXPECT_EQ(in_place_res.post_cfg.sideband.max_regno, 74);
 
@@ -636,8 +584,9 @@ TEST_F(VirtualRegsModelDifferentialTest, LiveGccMultiOutputParallelAsmOperandsSh
           "] )",
       },
       /*outgoing_args_size=*/16, /*max_regno=*/74);
-  VirtualRegsPassResult split_res;
-  run_live_gcc_shared_asm(split_asm, o2_debuga, "multi_out_asm_mdebuga_s3_split", &split_res);
+  ExpectExactLiveGccParity(split_asm, o2_debuga, "multi_out_asm_mdebuga_s3_split");
+  const VirtualRegsPassResult split_res = RunInstantiateVirtualRegsPass(split_asm, o2_debuga);
+  ASSERT_TRUE(split_res.ok) << split_res.error_detail;
   EXPECT_EQ(split_res.post_cfg.sideband.max_regno, 77);
   const auto& insns = split_res.post_cfg.rpo_blocks[0].instructions;
   ASSERT_EQ(insns.size(), 3u);
@@ -650,6 +599,165 @@ TEST_F(VirtualRegsModelDifferentialTest, LiveGccMultiOutputParallelAsmOperandsSh
             "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1[ (mem:SI (reg:SI 75)) ] "
             "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
             "] )");
+}
+
+TEST_F(VirtualRegsModelDifferentialTest, LiveGccTrailingClobberStripCollapseAndShrinkPathSafety) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. 2-element `PARALLEL` collapse during recursive traversal of a trailing
+  //    `(clobber (plus:SI (reg:SI 69) (reg:SI 68)))`:
+  //    - Insn 0 has non-empty `SET_SRC` `(plus:SI (reg:SI 73) (reg:SI 74))` so
+  //      unadjusted path `[1, 0]` would alias element 0's `SET_SRC`.
+  //    - Insn 1 has leaf `SET_SRC` `(reg:SI 73)` so `[1, 0]` would index OOB.
+  const RtlControlFlowGraph collapse_cfg = MakeSingleBlockRtlCfg(
+      {
+          "(parallel[ (set (reg:SI 72) (plus:SI (reg:SI 73) (reg:SI 74))) "
+          "(clobber (plus:SI (reg:SI 69) (reg:SI 68))) ] )",
+          "(parallel[ (set (reg:SI 72) (reg:SI 73)) "
+          "(clobber (plus:SI (reg:SI 69) (reg:SI 68))) ] )",
+          "(set (reg/i:SI 2 v0) (reg:SI 72))",
+          "(use (reg/i:SI 2 v0))",
+      },
+      /*outgoing_args_size=*/16, /*max_regno=*/75);
+  ExpectExactLiveGccParity(collapse_cfg, o2, "trailing_clobber_2elem_parallel_collapse");
+  const VirtualRegsPassResult collapse_res = RunInstantiateVirtualRegsPass(collapse_cfg, o2);
+  ASSERT_TRUE(collapse_res.ok) << collapse_res.error_detail;
+  EXPECT_EQ(collapse_res.post_cfg.sideband.max_regno, 75);
+  EXPECT_EQ(collapse_res.post_cfg.rpo_blocks[0].instructions[0],
+            "(set (reg:SI 72) (plus:SI (reg:SI 73) (reg:SI 74)))");
+  EXPECT_EQ(collapse_res.post_cfg.rpo_blocks[0].instructions[1], "(set (reg:SI 72) (reg:SI 73))");
+
+  // 2. 4-element `PARALLEL` shrink (`mulsi3_internal` with 2 scratches + extra
+  //    4th trailing `(clobber (plus:SI (reg:SI 69) (reg:SI 68)))` stripped down
+  //    to 3-element `PARALLEL` during traversal of element 3).
+  const RtlControlFlowGraph shrink_cfg = MakeSingleBlockRtlCfg(
+      {
+          "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74))) "
+          "(clobber (scratch:SI)) (clobber (scratch:SI)) "
+          "(clobber (plus:SI (reg:SI 69) (reg:SI 68))) ] )",
+          "(set (reg/i:SI 2 v0) (reg:SI 72))",
+          "(use (reg/i:SI 2 v0))",
+      },
+      /*outgoing_args_size=*/16, /*max_regno=*/75);
+  ExpectExactLiveGccParity(shrink_cfg, o2, "trailing_clobber_4elem_parallel_shrink");
+  const VirtualRegsPassResult shrink_res = RunInstantiateVirtualRegsPass(shrink_cfg, o2);
+  ASSERT_TRUE(shrink_res.ok) << shrink_res.error_detail;
+  EXPECT_EQ(shrink_res.post_cfg.sideband.max_regno, 75);
+  EXPECT_EQ(shrink_res.post_cfg.rpo_blocks[0].instructions[0],
+            "(parallel[ (set (reg:SI 72) (mult:SI (reg:SI 73) (reg:SI 74))) "
+            "(clobber (scratch:SI)) (clobber (scratch:SI)) ] )");
+}
+
+TEST_F(VirtualRegsModelDifferentialTest, MalformedMultiOutputParallelAsmOperandsRejectedNoOob) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  struct BadCase {
+    const char* label;
+    const char* sexpr;
+  };
+  static constexpr BadCase kCases[] = {
+      // 1. Mismatched input exprs with arm 0 strictly deeper than arm 1
+      //    (`(mem (plus (reg 69) 4))` vs `(mem (reg 69))`) — must NOT alias or crash OOB.
+      {
+          "mismatched_input_expr_deeper_arm0",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (plus:SI (reg:SI 69) (const_int 4))) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") "
+          "1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      // 2. Mismatched input constraints (`"m"` vs `"r"`).
+      {
+          "mismatched_input_constraint",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      // 3. Mismatched template strings (`"nop"` vs `"move %0,%1"`).
+      {
+          "mismatched_template_string",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"move %0,%1\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      // 4. `argp` vs `$0` input mismatch (`(mem (reg 0 argp))` vs `(mem (reg 0 $0))`),
+      //    with `(mem (reg 68))` on arm 0 turning into `(mem (reg 0 argp))` before recog.
+      {
+          "argp_vs_zero_input_mismatch",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (reg:SI 68)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 0 $0)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+  };
+
+  hooks->ApplyCompilationProfile(o2);
+  for (const BadCase& tc : kCases) {
+    const RtlControlFlowGraph bad_cfg =
+        MakeSingleBlockRtlCfg({tc.sexpr}, /*outgoing_args_size=*/16, /*max_regno=*/74);
+    const VirtualRegsPassResult res = RunInstantiateVirtualRegsPass(bad_cfg, o2);
+    EXPECT_FALSE(res.ok) << tc.label;
+    EXPECT_FALSE(res.error_detail.empty()) << tc.label;
+
+    // Verify exact live-GCC `asm_noperands` rejection on the materialized pattern.
+    ctx->BeginFunction("harness_func");
+    rtx_def* gcc_pat = ctx->ParseRtx(tc.sexpr);
+    ASSERT_NE(gcc_pat, nullptr) << tc.label;
+    EXPECT_EQ(GccAsmNOperands(gcc_pat), -1) << tc.label;
+  }
+}
+
+TEST_F(VirtualRegsModelDifferentialTest, LiveGccEmbeddedPicTextSymbolAndLabelRefGetFnaddr) {
+  const CompilationProfile embedded_pic{.optimize_level = 2,
+                                        .c_flags = {"-O2", "-mips1", "-membedded-pic"}};
+  ctx->BeginFunction("harness_func");
+
+  // 1. Text `symbol_ref` virtual-reg S1 split under `-O2 -mips1 -membedded-pic`:
+  //    emits `get_fnaddr` at function start with `VOIDmode` bracketed
+  //    `(unspec[ (symbol_ref:SI ("harness_func")) ] 1)`.
+  const RtlControlFlowGraph sym_cfg = MakeSingleBlockRtlCfg(
+      {
+          "(set (reg:SI 72) (plus:SI (reg:SI 69) (symbol_ref:SI (\"ext_text_fn\"))))",
+          "(set (reg/i:SI 2 v0) (reg:SI 72))",
+          "(use (reg/i:SI 2 v0))",
+      },
+      /*outgoing_args_size=*/0, /*max_regno=*/73);
+  ExpectExactLiveGccParity(sym_cfg, embedded_pic, "embedded_pic_text_symbol_ref_s1");
+  const VirtualRegsPassResult sym_res = RunInstantiateVirtualRegsPass(sym_cfg, embedded_pic);
+  ASSERT_TRUE(sym_res.ok) << sym_res.error_detail;
+  ASSERT_FALSE(sym_res.post_cfg.rpo_blocks[0].instructions.empty());
+  EXPECT_EQ(sym_res.post_cfg.rpo_blocks[0].instructions[0],
+            "(parallel[ (set (reg:SI 74) (unspec[ (symbol_ref:SI (\"harness_func\")) ] 1)) "
+            "(clobber (reg:SI 31 ra)) ] )");
+
+  // 2. `label_ref` virtual-reg S1 split under `-O2 -mips1 -membedded-pic` in a
+  //    2-block CFG with labeled block 1 (`L0`).
+  RtlControlFlowGraph lbl_cfg;
+  lbl_cfg.pass = RtlPassKind::kRtl;
+  lbl_cfg.sideband.outgoing_args_size = 0;
+  lbl_cfg.sideband.max_regno = 73;
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.successors = {1};
+  b0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 69) (label_ref L0)))");
+  RtlBasicBlock b1;
+  b1.id = 1;
+  b1.has_label = true;
+  b1.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+  b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  lbl_cfg.rpo_blocks.push_back(std::move(b0));
+  lbl_cfg.rpo_blocks.push_back(std::move(b1));
+  ExpectExactLiveGccParity(lbl_cfg, embedded_pic, "embedded_pic_label_ref_s1");
 }
 
 // =============================================================================

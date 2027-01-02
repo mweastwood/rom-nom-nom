@@ -30,6 +30,7 @@ using ::rom_nom_nom::gcc_harness::Rtx;
 extern "C" {
 void GccInitRecogNoVolatile() asm("init_recog_no_volatile");
 int GccRecog(rtx_def* pat, rtx_def* insn, int* num_clobbers) asm("recog");
+int GccAsmNOperands(rtx_def* body) asm("asm_noperands");
 void GccRegScan(rtx_def* f, int nregs, int repeat) asm("reg_scan");
 extern int g_rtx_equal_function_value_matters asm("rtx_equal_function_value_matters");
 }
@@ -3130,6 +3131,73 @@ TEST_F(CombineModelDifferentialTest, VolatileOkForceMemBlkAddressAndValidateInsn
   const RtlExpr fail_par_orig = fail_par;
   EXPECT_FALSE(ValidateMipsInsnForChange(&fail_par, v_cfg));
   EXPECT_EQ(fail_par, fail_par_orig);
+}
+
+TEST_F(CombineModelDifferentialTest, MalformedMultiOutputParallelAsmOperandsRejected) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  CombineTargetConfig v_cfg = CombineTargetConfig::FromProfile(o2);
+  v_cfg.volatile_ok = true;
+
+  struct BadCase {
+    const char* label;
+    const char* sexpr;
+  };
+  static constexpr BadCase kCases[] = {
+      {
+          "mismatched_input_expr_deeper_arm0",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (plus:SI (reg:SI 69) (const_int 4))) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") "
+          "1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      {
+          "mismatched_input_constraint",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      {
+          "mismatched_template_string",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"move %0,%1\") (\"=r\") 1 "
+          "[ (reg:SI 74) ] [ (asm_input:SI (\"r\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      {
+          "argp_vs_zero_input_mismatch",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (reg:SI 0 argp)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 0 $0)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+  };
+
+  hooks->ApplyCompilationProfile(o2);
+  for (const BadCase& tc : kCases) {
+    RtlExpr pat = MustParseExpr(tc.sexpr);
+    ASSERT_EQ(pat.op, RtlOp::kParallel) << tc.label;
+    ASSERT_EQ(pat.children.size(), 2u) << tc.label;
+    EXPECT_FALSE(SameSharedAsmOperands(pat.children[0].SetSrc(), pat.children[1].SetSrc()))
+        << tc.label;
+    const RtlExpr orig = pat;
+    EXPECT_FALSE(ValidateMipsInsnForChange(&pat, v_cfg)) << tc.label;
+    EXPECT_EQ(pat, orig) << tc.label;
+
+    ctx->BeginFunction("asm_noperands_neg_test");
+    Rtx gcc_pat = ctx->ParseRtx(tc.sexpr);
+    ASSERT_NE(gcc_pat, nullptr) << tc.label;
+    EXPECT_EQ(GccAsmNOperands(gcc_pat), -1) << tc.label;
+  }
 }
 
 }  // namespace

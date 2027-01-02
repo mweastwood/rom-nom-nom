@@ -877,6 +877,113 @@ TEST_F(InvertInstantiateVirtualRegsTest,
   }
 }
 
+TEST_F(InvertInstantiateVirtualRegsTest, MalformedMultiOutputParallelAsmOperandsRejected) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  struct BadCase {
+    const char* label;
+    const char* sexpr;
+  };
+  static constexpr BadCase kCases[] = {
+      // 1. Mismatched input exprs with arm 0 strictly deeper than arm 1
+      //    (uninstantiates to `(mem (plus (reg 69) 4))` vs `(mem (reg 69))`).
+      {
+          "mismatched_input_expr_deeper_arm0",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 20))) ] [ (asm_input:SI (\"m\")) ] "
+          "(\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) ] [ (asm_input:SI (\"m\")) ] "
+          "(\"t.c\") 1)) "
+          "] )",
+      },
+      // 2. Mismatched input constraints (`"m"` vs `"r"`).
+      {
+          "mismatched_input_constraint",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) ] [ (asm_input:SI (\"m\")) ] "
+          "(\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) ] [ (asm_input:SI (\"r\")) ] "
+          "(\"t.c\") 1)) "
+          "] )",
+      },
+      // 3. Mismatched template strings (`"nop"` vs `"move %0,%1"`).
+      {
+          "mismatched_template_string",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) ] [ (asm_input:SI (\"m\")) ] "
+          "(\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"move %0,%1\") (\"=r\") 1 "
+          "[ (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))) ] [ (asm_input:SI (\"m\")) ] "
+          "(\"t.c\") 1)) "
+          "] )",
+      },
+      // 4. `argp` vs `$0` input mismatch (`(mem (reg 0 argp))` vs `(mem (reg 0 $0))`).
+      {
+          "argp_vs_zero_input_mismatch",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (reg:SI 0 argp)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 0 $0)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+  };
+
+  for (const BadCase& tc : kCases) {
+    const RtlControlFlowGraph bad_post =
+        MakeSingleBlockRtlCfg({tc.sexpr}, /*outgoing_args_size=*/16, /*max_regno=*/74);
+    const StageStepOutput step = InvertInstantiateVirtualRegsWithChoices(bad_post, o2, {});
+    EXPECT_FALSE(step.ok) << tc.label;
+    EXPECT_FALSE(InvertInstantiateVirtualRegsCfg(bad_post, o2).ok()) << tc.label;
+  }
+}
+
+TEST_F(InvertInstantiateVirtualRegsTest, CollapsesO0AndO1SynthMultInPlaceAccumReuseSplits) {
+  const std::vector<std::pair<std::string, CompilationProfile>> profiles = {
+      {"o0", CompilationProfile{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}}},
+      {"o1", CompilationProfile{.optimize_level = 1, .c_flags = {"-O1", "-mips1"}}},
+  };
+  const std::vector<std::pair<std::string, std::string_view>> mult_cases = {
+      {"mult_3",
+       "(set (reg:SI 73) (mem:SI (plus:SI (plus:SI (reg:SI 69) "
+       "(mult:SI (reg:SI 72) (const_int 3))) (const_int 4))))"},
+      {"mult_12",
+       "(set (reg:SI 73) (mem:SI (plus:SI (plus:SI (reg:SI 69) "
+       "(mult:SI (reg:SI 72) (const_int 12))) (const_int 4))))"},
+  };
+
+  for (const auto& [prof_name, prof] : profiles) {
+    for (const auto& [case_name, pre_pat] : mult_cases) {
+      const std::string label = absl::StrCat(prof_name, "_", case_name);
+      const RtlControlFlowGraph orig_pre =
+          MakeSingleBlockRtlCfg({pre_pat}, /*outgoing_args_size=*/16, /*max_regno=*/74);
+      const RtlControlFlowGraph post = RunLiveForward(orig_pre, prof);
+      // `-O0`/`-O1` `synth_mult` S3 expands into >= 6 insns (`*3`: 6, `*12`: 7) with
+      // in-place `accum` reuse and a burnt pseudo `r74`.
+      ASSERT_GE(post.rpo_blocks[0].instructions.size(), 6u) << label;
+      ASSERT_GT(post.sideband.max_regno, 74) << label;
+
+      const StageStepOutput step = InvertInstantiateVirtualRegsWithChoices(post, prof, {});
+      ASSERT_TRUE(step.ok) << label << ": " << step.conflict.reason;
+      // Must collapse all helper insns back to a single pre-pass instruction restoring
+      // `(reg:SI 69)` and reclaiming `[t_burnt, t_max]`.
+      ASSERT_EQ(step.cfg.rpo_blocks[0].instructions.size(), 1u) << label;
+      EXPECT_EQ(step.cfg.rpo_blocks[0].instructions[0], pre_pat) << label;
+      EXPECT_EQ(step.cfg.sideband.max_regno, 74) << label;
+
+      hooks->ApplyCompilationProfile(prof);
+      const RightInverseResult res = verifier->VerifyInstantiateVirtualRegsRightInverse(post);
+      EXPECT_TRUE(res.matches) << label << ": " << res.diff_detail;
+      VerifyAllChoicesReplayLive(post, prof, label);
+    }
+  }
+}
+
 // =============================================================================
 // Full Shared Corpus Live Right-Inverse Sweep (4,928 Cases, 32 Shards)
 // =============================================================================

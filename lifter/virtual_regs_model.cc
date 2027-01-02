@@ -49,27 +49,6 @@ HostWideInt Wrap32(int64_t val) {
   return static_cast<HostWideInt>(static_cast<UHostWideInt>(val));
 }
 
-// Mirrors `rtlanal.c:579-610` (`single_set`) on pattern ASTs.
-const RtlExpr* SingleSetOfPattern(const RtlExpr& pat) {
-  if (pat.IsSet()) {
-    return &pat;
-  }
-  if (pat.op != RtlOp::kParallel) {
-    return nullptr;
-  }
-  const RtlExpr* found = nullptr;
-  for (const RtlExpr& elem : pat.children) {
-    if (elem.op == RtlOp::kUse || elem.op == RtlOp::kClobber) {
-      continue;
-    }
-    if (!elem.IsSet() || found != nullptr) {
-      return nullptr;
-    }
-    found = &elem;
-  }
-  return found;
-}
-
 // Mirrors `expmed.c:184-200` (`negate_rtx` on `CONST_INT`).
 RtlExpr NegateConstInt(RtlMachineMode mode, const RtlExpr& x) {
   HostWideInt val =
@@ -296,29 +275,50 @@ const RtlExpr& ResolvePathConst(const RtlExpr& root, absl::Span<const size_t> pa
   return *cur;
 }
 
-// Adjusts `path` in-place when `ValidateMipsInsnForChange` collapsed a 2-element
-// `PARALLEL` root down to its element 0 (`recog.c:257-258`).
-void AdjustPathForCollapsedParallel(std::vector<size_t>* path, bool collapsed) {
-  if (collapsed && !path->empty() && (*path)[0] == 0) {
-    path->erase(path->begin());
-  }
-}
+// Tracks trailing-`CLOBBER` stripping mutations on `*root` performed by
+// `ValidateMipsInsnForChange` (`recog.c:251-279`).
+struct ParallelStripState {
+  // True when a `PARALLEL` root collapsed down to its element 0 (`recog.c:257-258`).
+  bool collapsed_to_elem0 = false;
+  // True when `!collapsed_to_elem0` and a `>= 3`-element `PARALLEL` root shrank
+  // by stripping trailing `CLOBBER`s down to `new_parallel_size >= 2` elements.
+  bool shrank_parallel = false;
+  size_t new_parallel_size = 0;
 
-bool GetAsmOperandsInputSlice(const RtlExpr& asm_op, size_t* start, size_t* count) {
-  if (asm_op.op != RtlOp::kAsmOperands) {
-    return false;
-  }
-  for (const RtlExpr::GenericItem& item : asm_op.generic_items) {
-    if (item.kind == RtlExpr::GenericItem::Kind::kBracketedChildSlice) {
-      if (item.child_index + item.child_count > asm_op.children.size()) {
-        return false;
+  bool AnyMutation() const { return collapsed_to_elem0 || shrank_parallel; }
+
+  void Merge(const ParallelStripState& next) {
+    if (next.collapsed_to_elem0) {
+      collapsed_to_elem0 = true;
+      shrank_parallel = false;
+      new_parallel_size = 0;
+    } else if (next.shrank_parallel && !collapsed_to_elem0) {
+      if (!shrank_parallel) {
+        shrank_parallel = true;
+        new_parallel_size = next.new_parallel_size;
+      } else {
+        new_parallel_size = std::min(new_parallel_size, next.new_parallel_size);
       }
-      *start = item.child_index;
-      *count = item.child_count;
-      return true;
     }
   }
-  return false;
+};
+
+// Adjusts `*path` in-place after `ValidateMipsInsnForChange` stripped trailing
+// `CLOBBER`(s) on `*root`. Returns `true` if `*path` remains valid, or `false`
+// if `*path` lived inside a stripped trailing `CLOBBER` (either by 2-element
+// `PARALLEL` collapse or `>= 3`-element `PARALLEL` shrink).
+bool ApplyParallelStripToPath(std::vector<size_t>* path, const ParallelStripState& strip) {
+  if (!strip.AnyMutation() || path->empty()) {
+    return true;
+  }
+  if (strip.collapsed_to_elem0) {
+    if ((*path)[0] != 0) {
+      return false;
+    }
+    path->erase(path->begin());
+    return true;
+  }
+  return (*path)[0] < strip.new_parallel_size;
 }
 
 struct MultiOutputAsmParallelInfo {
@@ -329,7 +329,8 @@ struct MultiOutputAsmParallelInfo {
 
 // Detects multi-output `PARALLEL` `ASM_OPERANDS` patterns (`recog.c:1150-1185`),
 // where GCC 2.7.2 shares a single `ASM_OPERANDS_INPUT_VEC` pointer across all
-// `n_sets >= 2` leading `SET(_, ASM_OPERANDS)` arms.
+// `n_sets >= 2` leading `SET(_, ASM_OPERANDS)` arms (verified by full 3-way
+// template + `argp`-aware input + constraint equivalence).
 std::optional<MultiOutputAsmParallelInfo> GetMultiOutputAsmParallelInfo(const RtlExpr& root) {
   if (root.op != RtlOp::kParallel || root.children.size() < 2 || !root.children[0].IsSet() ||
       root.children[0].SetSrc().op != RtlOp::kAsmOperands) {
@@ -348,25 +349,29 @@ std::optional<MultiOutputAsmParallelInfo> GetMultiOutputAsmParallelInfo(const Rt
   if (n_sets < 2) {
     return std::nullopt;
   }
+  const RtlExpr& first_asm = root.children[0].SetSrc();
+  const std::optional<combine_model::AsmOperandsParts> first_parts =
+      combine_model::ExtractAsmOperandsParts(first_asm);
+  if (!first_parts.has_value()) {
+    return std::nullopt;
+  }
   MultiOutputAsmParallelInfo info;
   info.n_sets = n_sets;
+  info.in_count = first_parts->input_count;
   info.in_starts.reserve(n_sets);
-  for (size_t k = 0; k < n_sets; ++k) {
+  info.in_starts.push_back(first_parts->input_start);
+  for (size_t k = 1; k < n_sets; ++k) {
     const RtlExpr& elt = root.children[k];
-    if (!elt.IsSet() || elt.SetSrc().op != RtlOp::kAsmOperands) {
+    if (!elt.IsSet() || elt.SetSrc().op != RtlOp::kAsmOperands ||
+        !combine_model::SameSharedAsmOperands(elt.SetSrc(), first_asm)) {
       return std::nullopt;
     }
-    size_t start = 0;
-    size_t count = 0;
-    if (!GetAsmOperandsInputSlice(elt.SetSrc(), &start, &count)) {
+    const std::optional<combine_model::AsmOperandsParts> parts =
+        combine_model::ExtractAsmOperandsParts(elt.SetSrc());
+    if (!parts.has_value()) {
       return std::nullopt;
     }
-    if (k == 0) {
-      info.in_count = count;
-    } else if (count != info.in_count) {
-      return std::nullopt;
-    }
-    info.in_starts.push_back(start);
+    info.in_starts.push_back(parts->input_start);
   }
   return info;
 }
@@ -637,8 +642,8 @@ class VirtualRegsSimulator {
     ObjectRef obj;
     obj.kind = ObjectRef::Kind::kInsn;
     std::vector<size_t> root_path;
-    bool collapsed = false;
-    Instantiate1(pat, &root_path, obj, /*extra_insns=*/true, before_insns, &collapsed);
+    ParallelStripState strip;
+    Instantiate1(pat, &root_path, obj, /*extra_insns=*/true, before_insns, &strip);
   }
 
   void InstantiateRegNotes(std::vector<RtlRegNote>* reg_notes) {
@@ -650,8 +655,8 @@ class VirtualRegsSimulator {
         continue;
       }
       std::vector<size_t> root_path;
-      bool collapsed = false;
-      Instantiate1(&note.datum, &root_path, obj, /*extra_insns=*/false, &unused_seq, &collapsed);
+      ParallelStripState strip;
+      Instantiate1(&note.datum, &root_path, obj, /*extra_insns=*/false, &unused_seq, &strip);
     }
   }
 
@@ -673,8 +678,8 @@ class VirtualRegsSimulator {
   }
 
   bool ValidateChange(RtlExpr* root, const ObjectRef& obj, absl::Span<const size_t> loc_path,
-                      const RtlExpr& new_val, bool* collapsed_parallel) {
-    *collapsed_parallel = false;
+                      const RtlExpr& new_val, ParallelStripState* strip_out) {
+    *strip_out = {};
     const std::vector<std::vector<size_t>> paths = ExpandSharedAsmInputPaths(*root, loc_path);
     bool all_equal = true;
     for (const std::vector<size_t>& p : paths) {
@@ -711,8 +716,16 @@ class VirtualRegsSimulator {
       return false;
     }
     const bool was_parallel = (root->op == RtlOp::kParallel);
+    const size_t prev_size = root->children.size();
     if (ValidateMipsInsnForChange(root, cfg_)) {
-      *collapsed_parallel = was_parallel && (root->op != RtlOp::kParallel);
+      if (was_parallel) {
+        if (root->op != RtlOp::kParallel) {
+          strip_out->collapsed_to_elem0 = true;
+        } else if (root->children.size() < prev_size) {
+          strip_out->shrank_parallel = true;
+          strip_out->new_parallel_size = root->children.size();
+        }
+      }
       return true;
     }
     for (size_t i = 0; i < paths.size(); ++i) {
@@ -723,8 +736,8 @@ class VirtualRegsSimulator {
 
   // Mirrors `recog.c:512-517` (`validate_replace_rtx`).
   bool ValidateReplaceRtx(RtlExpr* root, const ObjectRef& obj, const RtlExpr& from,
-                          const RtlExpr& to, bool* collapsed_parallel) {
-    *collapsed_parallel = false;
+                          const RtlExpr& to, ParallelStripState* strip_out) {
+    *strip_out = {};
     RtlExpr cand = *root;
     int num_changes = 0;
     ReplaceRtxInTree(&cand, from, to, &num_changes, cfg_);
@@ -745,8 +758,16 @@ class VirtualRegsSimulator {
       return false;
     }
     const bool was_parallel = (root->op == RtlOp::kParallel);
+    const size_t prev_size = root->children.size();
     if (ValidateMipsInsnForChange(&cand, cfg_)) {
-      *collapsed_parallel = was_parallel && (cand.op != RtlOp::kParallel);
+      if (was_parallel) {
+        if (cand.op != RtlOp::kParallel) {
+          strip_out->collapsed_to_elem0 = true;
+        } else if (cand.children.size() < prev_size) {
+          strip_out->shrank_parallel = true;
+          strip_out->new_parallel_size = cand.children.size();
+        }
+      }
       *root = std::move(cand);
       return true;
     }
@@ -761,7 +782,8 @@ class VirtualRegsSimulator {
       embedded_pic_fnaddr_ = GenRegRtx(offsets_.pmode);
       RtlExpr unspec;
       unspec.op = RtlOp::kUnspec;
-      unspec.mode = offsets_.pmode;
+      unspec.mode = RtlMachineMode::kVoid;
+      unspec.bracketed_children = true;
       unspec.int_val = 1;
       unspec.children.push_back(fn_sym);
       std::vector<RtlExpr> par;
@@ -1196,7 +1218,7 @@ class VirtualRegsSimulator {
   // Mirrors `function.c:2668-2707` (`case SET` with virtual destination).
   bool HandleSetVirtualDest(RtlExpr* root, std::vector<size_t>* loc_path, const ObjectRef& obj,
                             bool extra_insns, int vreg, std::vector<EmittedInsn>* before_insns,
-                            bool* collapsed_out) {
+                            ParallelStripState* strip_out) {
     const auto [new_reg, raw_off] = VirtualMapping(vreg);
     const int neg_offset = -raw_off;
     const RtlExpr& set_expr = ResolvePathConst(*root, *loc_path);
@@ -1215,16 +1237,14 @@ class VirtualRegsSimulator {
     ResolvePath(*root, *loc_path).children[0] = new_reg;
     std::vector<size_t> src_path = *loc_path;
     src_path.push_back(1);
-    bool collapsed = false;
-    if (!ValidateChange(root, obj, src_path, temp, &collapsed) || !extra_insns) {
+    ParallelStripState strip;
+    if (!ValidateChange(root, obj, src_path, temp, &strip) || !extra_insns) {
       ok_ = false;
       error_detail_ = "instantiate_virtual_regs: SET of virtual reg failed validate_change";
       return false;
     }
-    if (collapsed) {
-      AdjustPathForCollapsedParallel(loc_path, true);
-      *collapsed_out = true;
-    }
+    strip_out->Merge(strip);
+    ApplyParallelStripToPath(loc_path, strip);
     return true;
   }
 
@@ -1233,7 +1253,7 @@ class VirtualRegsSimulator {
   std::pair<bool, bool> HandlePlusWithConst(RtlExpr* root, std::vector<size_t>* loc_path,
                                             const ObjectRef& obj, bool extra_insns,
                                             std::vector<EmittedInsn>* before_insns,
-                                            bool* collapsed_out) {
+                                            ParallelStripState* strip_out) {
     RtlExpr new_lhs;
     int offset = 0;
     const RtlExpr& x_init = ResolvePathConst(*root, *loc_path);
@@ -1245,11 +1265,11 @@ class VirtualRegsSimulator {
         std::vector<size_t> foo_path = *loc_path;
         foo_path.push_back(0);
         foo_path.push_back(1);
-        bool inner_collapsed = false;
-        Instantiate1(root, &foo_path, obj, extra_insns, before_insns, &inner_collapsed);
-        if (inner_collapsed) {
-          AdjustPathForCollapsedParallel(loc_path, true);
-          *collapsed_out = true;
+        ParallelStripState inner_strip;
+        Instantiate1(root, &foo_path, obj, extra_insns, before_insns, &inner_strip);
+        strip_out->Merge(inner_strip);
+        if (!ApplyParallelStripToPath(loc_path, inner_strip)) {
+          return {true, true};
         }
         const RtlExpr& x_after = ResolvePathConst(*root, *loc_path);
         new_lhs = RtlExpr::MakeBinary(RtlOp::kPlus, offsets_.pmode, hard_reg,
@@ -1273,12 +1293,10 @@ class VirtualRegsSimulator {
 
     const RtlExpr new_offset = PlusConstant(ResolvePathConst(*root, *loc_path).children[1], offset);
     if (new_offset.op == RtlOp::kConstInt && new_offset.int_val == 0) {
-      bool collapsed = false;
-      if (ValidateChange(root, obj, *loc_path, new_lhs, &collapsed)) {
-        if (collapsed) {
-          AdjustPathForCollapsedParallel(loc_path, true);
-          *collapsed_out = true;
-        }
+      ParallelStripState strip;
+      if (ValidateChange(root, obj, *loc_path, new_lhs, &strip)) {
+        strip_out->Merge(strip);
+        ApplyParallelStripToPath(loc_path, strip);
         return {true, true};
       }
     }
@@ -1289,19 +1307,17 @@ class VirtualRegsSimulator {
     std::vector<size_t> rhs_path = *loc_path;
     rhs_path.push_back(1);
 
-    bool collapsed = false;
+    ParallelStripState strip;
     bool valid = false;
     if (offset == 0) {
-      valid = ValidateChange(root, obj, lhs_path, new_lhs, &collapsed);
+      valid = ValidateChange(root, obj, lhs_path, new_lhs, &strip);
     } else {
       AssignSharedPath(root, lhs_path, new_lhs);
-      valid = ValidateChange(root, obj, rhs_path, new_offset, &collapsed);
-    }
-    if (collapsed) {
-      AdjustPathForCollapsedParallel(loc_path, true);
-      *collapsed_out = true;
+      valid = ValidateChange(root, obj, rhs_path, new_offset, &strip);
     }
     if (valid) {
+      strip_out->Merge(strip);
+      ApplyParallelStripToPath(loc_path, strip);
       return {true, true};
     }
 
@@ -1315,12 +1331,10 @@ class VirtualRegsSimulator {
     AssignSharedPath(root, lhs_path, new_lhs);
     rhs_path = *loc_path;
     rhs_path.push_back(1);
-    bool s1_collapsed = false;
-    if (ValidateChange(root, obj, rhs_path, temp, &s1_collapsed)) {
-      if (s1_collapsed) {
-        AdjustPathForCollapsedParallel(loc_path, true);
-        *collapsed_out = true;
-      }
+    ParallelStripState s1_strip;
+    if (ValidateChange(root, obj, rhs_path, temp, &s1_strip)) {
+      strip_out->Merge(s1_strip);
+      ApplyParallelStripToPath(loc_path, s1_strip);
       EmitMoveInsn(temp, new_offset, before_insns);
       return {true, true};
     }
@@ -1334,23 +1348,22 @@ class VirtualRegsSimulator {
     for (EmittedInsn& insn : seq) {
       before_insns->push_back(std::move(insn));
     }
-    bool s3_collapsed = false;
-    if (!ValidateChange(root, obj, *loc_path, forced, &s3_collapsed) &&
-        !ValidateReplaceRtx(root, obj, orig_x, forced, &s3_collapsed)) {
+    ParallelStripState s3_strip;
+    if (!ValidateChange(root, obj, *loc_path, forced, &s3_strip) &&
+        !ValidateReplaceRtx(root, obj, orig_x, forced, &s3_strip)) {
       ok_ = false;
       error_detail_ = "instantiate_virtual_regs: PLUS fallback failed validate_change/replace";
       return {true, false};
     }
-    if (s3_collapsed) {
-      AdjustPathForCollapsedParallel(loc_path, true);
-      *collapsed_out = true;
-    }
+    strip_out->Merge(s3_strip);
+    ApplyParallelStripToPath(loc_path, s3_strip);
     return {true, true};
   }
 
   // Mirrors `function.c:2628-2980` (`instantiate_virtual_regs_1`).
   bool Instantiate1(RtlExpr* root, std::vector<size_t>* loc_path, const ObjectRef& obj,
-                    bool extra_insns, std::vector<EmittedInsn>* before_insns, bool* collapsed_out) {
+                    bool extra_insns, std::vector<EmittedInsn>* before_insns,
+                    ParallelStripState* strip_out) {
     while (ok_) {
       const RtlExpr& x = ResolvePathConst(*root, *loc_path);
       if (IsLeafForInstantiate(x)) {
@@ -1360,22 +1373,22 @@ class VirtualRegsSimulator {
         int dst_vreg = -1;
         if (IsVirtualReg(x.SetDest(), &dst_vreg)) {
           return HandleSetVirtualDest(root, loc_path, obj, extra_insns, dst_vreg, before_insns,
-                                      collapsed_out);
+                                      strip_out);
         }
         std::vector<size_t> dst_path = *loc_path;
         dst_path.push_back(0);
-        bool dst_collapsed = false;
-        Instantiate1(root, &dst_path, obj, extra_insns, before_insns, &dst_collapsed);
-        if (dst_collapsed) {
-          AdjustPathForCollapsedParallel(loc_path, true);
-          *collapsed_out = true;
+        ParallelStripState dst_strip;
+        Instantiate1(root, &dst_path, obj, extra_insns, before_insns, &dst_strip);
+        strip_out->Merge(dst_strip);
+        if (!ApplyParallelStripToPath(loc_path, dst_strip)) {
+          return true;
         }
         loc_path->push_back(1);
         continue;
       }
       if (x.op == RtlOp::kPlus && x.children.size() == 2 && IsConstantP(x.children[1])) {
         const auto [handled, ret] =
-            HandlePlusWithConst(root, loc_path, obj, extra_insns, before_insns, collapsed_out);
+            HandlePlusWithConst(root, loc_path, obj, extra_insns, before_insns, strip_out);
         if (handled) {
           return ret;
         }
@@ -1385,11 +1398,11 @@ class VirtualRegsSimulator {
         if (x.children.size() >= 2 && !x.children[1].IsNil() && !IsConstantP(x.children[1])) {
           std::vector<size_t> rhs_path = *loc_path;
           rhs_path.push_back(1);
-          bool rhs_collapsed = false;
-          Instantiate1(root, &rhs_path, obj, extra_insns, before_insns, &rhs_collapsed);
-          if (rhs_collapsed) {
-            AdjustPathForCollapsedParallel(loc_path, true);
-            *collapsed_out = true;
+          ParallelStripState rhs_strip;
+          Instantiate1(root, &rhs_path, obj, extra_insns, before_insns, &rhs_strip);
+          strip_out->Merge(rhs_strip);
+          if (!ApplyParallelStripToPath(loc_path, rhs_strip)) {
+            return true;
           }
         }
         if (ResolvePathConst(*root, *loc_path).children.empty()) {
@@ -1425,13 +1438,11 @@ class VirtualRegsSimulator {
           }
           std::vector<size_t> addr_path = *loc_path;
           addr_path.push_back(0);
-          bool trial_collapsed = false;
-          if (Instantiate1(root, &addr_path, trial_obj, /*extra_insns=*/false, before_insns,
-                           &trial_collapsed)) {
-            if (trial_collapsed) {
-              AdjustPathForCollapsedParallel(loc_path, true);
-              *collapsed_out = true;
-            }
+          ParallelStripState trial_strip;
+          const bool trial_ok = Instantiate1(root, &addr_path, trial_obj, /*extra_insns=*/false,
+                                             before_insns, &trial_strip);
+          strip_out->Merge(trial_strip);
+          if (!ApplyParallelStripToPath(loc_path, trial_strip) || trial_ok) {
             return true;
           }
         }
@@ -1450,8 +1461,8 @@ class VirtualRegsSimulator {
         if (IsVirtualReg(x, &vreg)) {
           const auto [hard_reg, off] = VirtualMapping(vreg);
           const RtlExpr temp = PlusConstant(hard_reg, off);
-          bool collapsed = false;
-          if (!ValidateChange(root, obj, *loc_path, temp, &collapsed)) {
+          ParallelStripState strip;
+          if (!ValidateChange(root, obj, *loc_path, temp, &strip)) {
             if (!extra_insns) {
               return false;
             }
@@ -1461,17 +1472,15 @@ class VirtualRegsSimulator {
             for (EmittedInsn& insn : seq) {
               before_insns->push_back(std::move(insn));
             }
-            if (!ValidateChange(root, obj, *loc_path, forced, &collapsed) &&
-                !ValidateReplaceRtx(root, obj, orig_x, forced, &collapsed)) {
+            if (!ValidateChange(root, obj, *loc_path, forced, &strip) &&
+                !ValidateReplaceRtx(root, obj, orig_x, forced, &strip)) {
               ok_ = false;
               error_detail_ = "instantiate_virtual_regs: REG fallback failed validate_change";
               return false;
             }
           }
-          if (collapsed) {
-            AdjustPathForCollapsedParallel(loc_path, true);
-            *collapsed_out = true;
-          }
+          strip_out->Merge(strip);
+          ApplyParallelStripToPath(loc_path, strip);
         }
         return true;
       }
@@ -1492,16 +1501,20 @@ class VirtualRegsSimulator {
           // visit only `SET_DEST` on sibling arms to avoid double instantiation.
           child_path.push_back(0);
         }
-        bool child_collapsed = false;
-        if (!Instantiate1(root, &child_path, obj, extra_insns, before_insns, &child_collapsed)) {
+        ParallelStripState child_strip;
+        if (!Instantiate1(root, &child_path, obj, extra_insns, before_insns, &child_strip)) {
+          strip_out->Merge(child_strip);
+          ApplyParallelStripToPath(loc_path, child_strip);
           return false;
         }
-        if (child_collapsed) {
-          AdjustPathForCollapsedParallel(loc_path, true);
-          *collapsed_out = true;
+        if (child_strip.AnyMutation()) {
+          strip_out->Merge(child_strip);
+          if (!ApplyParallelStripToPath(loc_path, child_strip)) {
+            return true;
+          }
           // If the `PARALLEL` we were scanning just collapsed to its element 0,
           // no further sibling elements remain to visit.
-          if (ResolvePathConst(*root, *loc_path).op != RtlOp::kParallel) {
+          if (child_strip.collapsed_to_elem0 && loc_path->empty()) {
             break;
           }
         }
@@ -1600,10 +1613,12 @@ int ComputeInitialNextRegno(const RtlControlFlowGraph& pre_cfg,
   return next_regno;
 }
 
-bool ContainsAsmOperands(const RtlExpr& expr) {
+bool NeedsExactBracketFormatting(const RtlExpr& expr) {
   bool found = false;
   expr.Visit([&](const RtlExpr& node) {
-    if (node.op == RtlOp::kAsmOperands) {
+    if (node.op == RtlOp::kAsmOperands ||
+        ((node.op == RtlOp::kUnspec || node.op == RtlOp::kUnspecVolatile) &&
+         node.bracketed_children)) {
       found = true;
     }
   });
@@ -1641,21 +1656,26 @@ RtlExpr BuildRegNotesChainExpr(absl::Span<const RtlRegNote> notes) {
   return tail;
 }
 
+void AppendExprFlagsAndMode(const RtlExpr& expr, std::string* out) {
+  if (expr.flags.in_struct) out->append("/s");
+  if (expr.flags.volatil) out->append("/v");
+  if (expr.flags.unchanging) out->append("/u");
+  if (expr.flags.integrated) out->append("/i");
+  if (expr.flags.frame_related) out->append("/f");
+  if (expr.mode != RtlMachineMode::kNone && expr.mode != RtlMachineMode::kVoid) {
+    out->push_back(':');
+    out->append(expr.mode == RtlMachineMode::kUnknown ? expr.raw_mode
+                                                      : RtlExpr::ModeToString(expr.mode));
+  }
+}
+
 // Formats an `RtlExpr` matching GCC 2.7.2 `print-rtl.c:133-158` (`case 'E'`)
-// exact bracket spacing on `ASM_OPERANDS` (`0[ (elem) ] [ (asm_input ...) ]`).
-void FormatGccExprWithAsmOperands(const RtlExpr& expr, std::string* out) {
+// exact bracket spacing on `ASM_OPERANDS` (`0[ (elem) ] [ (asm_input ...) ]`)
+// and `UNSPEC` / `UNSPEC_VOLATILE` (`(unspec[ (elem) ] 1)`).
+void FormatGccExprWithExactBrackets(const RtlExpr& expr, std::string* out) {
   if (expr.op == RtlOp::kAsmOperands) {
     out->append("(asm_operands");
-    if (expr.flags.in_struct) out->append("/s");
-    if (expr.flags.volatil) out->append("/v");
-    if (expr.flags.unchanging) out->append("/u");
-    if (expr.flags.integrated) out->append("/i");
-    if (expr.flags.frame_related) out->append("/f");
-    if (expr.mode != RtlMachineMode::kNone && expr.mode != RtlMachineMode::kVoid) {
-      out->push_back(':');
-      out->append(expr.mode == RtlMachineMode::kUnknown ? expr.raw_mode
-                                                        : RtlExpr::ModeToString(expr.mode));
-    }
+    AppendExprFlagsAndMode(expr, out);
     bool saw_close = false;
     for (const RtlExpr::GenericItem& item : expr.generic_items) {
       switch (item.kind) {
@@ -1668,7 +1688,7 @@ void FormatGccExprWithAsmOperands(const RtlExpr& expr, std::string* out) {
             if (i > 0) {
               out->push_back(' ');
             }
-            FormatGccExprWithAsmOperands(expr.children.at(item.child_index + i), out);
+            FormatGccExprWithExactBrackets(expr.children.at(item.child_index + i), out);
           }
           if (item.child_count > 0) {
             out->push_back(' ');
@@ -1678,7 +1698,7 @@ void FormatGccExprWithAsmOperands(const RtlExpr& expr, std::string* out) {
           break;
         case RtlExpr::GenericItem::Kind::kChildExpr:
           out->push_back(' ');
-          FormatGccExprWithAsmOperands(expr.children.at(item.child_index), out);
+          FormatGccExprWithExactBrackets(expr.children.at(item.child_index), out);
           saw_close = true;
           break;
         case RtlExpr::GenericItem::Kind::kInt:
@@ -1706,21 +1726,37 @@ void FormatGccExprWithAsmOperands(const RtlExpr& expr, std::string* out) {
     out->push_back(')');
     return;
   }
-  if (expr.IsSet() && ContainsAsmOperands(expr)) {
+  if ((expr.op == RtlOp::kUnspec || expr.op == RtlOp::kUnspecVolatile) && expr.bracketed_children) {
+    out->append(expr.op == RtlOp::kUnspec ? "(unspec" : "(unspec_volatile");
+    AppendExprFlagsAndMode(expr, out);
+    out->append("[ ");
+    for (size_t i = 0; i < expr.children.size(); ++i) {
+      if (i > 0) {
+        out->push_back(' ');
+      }
+      FormatGccExprWithExactBrackets(expr.children[i], out);
+    }
+    if (!expr.children.empty()) {
+      out->push_back(' ');
+    }
+    absl::StrAppend(out, "] ", expr.int_val, ")");
+    return;
+  }
+  if (expr.IsSet() && NeedsExactBracketFormatting(expr)) {
     out->append("(set ");
-    FormatGccExprWithAsmOperands(expr.SetDest(), out);
+    FormatGccExprWithExactBrackets(expr.SetDest(), out);
     out->push_back(' ');
-    FormatGccExprWithAsmOperands(expr.SetSrc(), out);
+    FormatGccExprWithExactBrackets(expr.SetSrc(), out);
     out->push_back(')');
     return;
   }
-  if (expr.op == RtlOp::kParallel && ContainsAsmOperands(expr)) {
+  if (expr.op == RtlOp::kParallel && NeedsExactBracketFormatting(expr)) {
     out->append("(parallel[ ");
     for (size_t i = 0; i < expr.children.size(); ++i) {
       if (i > 0) {
         out->push_back(' ');
       }
-      FormatGccExprWithAsmOperands(expr.children[i], out);
+      FormatGccExprWithExactBrackets(expr.children[i], out);
     }
     out->append(" ] )");
     return;
@@ -1736,67 +1772,38 @@ RtlInsn FormatEmittedInsn(const EmittedInsn& emitted) {
 
 }  // namespace
 
+const RtlExpr* SingleSetOfPattern(const RtlExpr& pat) {
+  if (pat.IsSet()) {
+    return &pat;
+  }
+  if (pat.op != RtlOp::kParallel) {
+    return nullptr;
+  }
+  const RtlExpr* found = nullptr;
+  for (const RtlExpr& elem : pat.children) {
+    if (elem.op == RtlOp::kUse || elem.op == RtlOp::kClobber) {
+      continue;
+    }
+    if (!elem.IsSet() || found != nullptr) {
+      return nullptr;
+    }
+    found = &elem;
+  }
+  return found;
+}
+
 bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
-  if (a.op != b.op) {
-    return false;
-  }
-  if (a.op == RtlOp::kScratch) {
-    return false;
-  }
-  if (a.op == RtlOp::kReg) {
-    return a.RegNo() == b.RegNo() && a.mode == b.mode && a.raw_mode == b.raw_mode &&
-           a.IsArgPointerReg() == b.IsArgPointerReg();
-  }
-  if (a.op == RtlOp::kConstInt) {
-    return static_cast<HostWideInt>(a.int_val) == static_cast<HostWideInt>(b.int_val);
-  }
-  if (a.op == RtlOp::kConstDouble) {
-    return a.mode == b.mode && a.int_val == b.int_val && a.int_val_high == b.int_val_high;
-  }
-  if (a.op == RtlOp::kSymbolRef) {
-    return a.mode == b.mode && a.str_val == b.str_val;
-  }
-  if (a.op == RtlOp::kLabelRef) {
-    return a.int_val == b.int_val && a.str_val == b.str_val;
-  }
-  if (a.op == RtlOp::kSubreg) {
-    return a.mode == b.mode && a.int_val == b.int_val && a.children.size() == b.children.size() &&
-           (a.children.empty() || StrictRtxEqualP(a.children[0], b.children[0]));
-  }
-  if (a.op == RtlOp::kUnspec || a.op == RtlOp::kUnspecVolatile) {
-    if (a.mode != b.mode || a.int_val != b.int_val || a.children.size() != b.children.size()) {
-      return false;
-    }
-    for (size_t i = 0; i < a.children.size(); ++i) {
-      if (!StrictRtxEqualP(a.children[i], b.children[i])) {
-        return false;
-      }
-    }
-    return true;
-  }
-  auto norm_mode = [](RtlMachineMode m) {
-    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
-  };
-  if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
-      (a.op == RtlOp::kUnknown && a.raw_op != b.raw_op) || a.children.size() != b.children.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < a.children.size(); ++i) {
-    if (!StrictRtxEqualP(a.children[i], b.children[i])) {
-      return false;
-    }
-  }
-  return true;
+  return combine_model::StrictRtxEqualP(a, b);
 }
 
 std::string FormatPatternAndNotesExact(const RtlExpr& pattern, absl::Span<const RtlRegNote> notes) {
-  if (!ContainsAsmOperands(pattern)) {
+  if (!NeedsExactBracketFormatting(pattern)) {
     return CanonicalizeRtlPattern(FormatGccPrintRtlPatternAndNotes(pattern, notes,
                                                                    /*bracketed=*/false,
                                                                    /*call_fusage=*/{}));
   }
   std::string out;
-  FormatGccExprWithAsmOperands(pattern, &out);
+  FormatGccExprWithExactBrackets(pattern, &out);
   if (!notes.empty()) {
     out.push_back(' ');
     out.append(BuildRegNotesChainExpr(notes).ToGccPrintRtlString());
