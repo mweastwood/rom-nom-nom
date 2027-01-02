@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/container/btree_set.h"
@@ -74,15 +75,17 @@ std::string FormatPatternAndNotesExact(const RtlExpr& pattern, absl::Span<const 
 // forward pass (`function.c:2449-2980`, `explow.c:40-133, 605-673`,
 // `recog.c:108-517`, `expr.c:3686-3753`, `optabs.c:249-497, 3264`,
 // `expmed.c:1898-2339`, `config/mips/mips.md`) on `pre_cfg` under `profile`.
+// When `function_name` is empty, defaults to `"harness_func"`.
 VirtualRegsPassResult RunInstantiateVirtualRegsPass(const RtlControlFlowGraph& pre_cfg,
-                                                    const CompilationProfile& profile = {});
+                                                    const CompilationProfile& profile = {},
+                                                    std::string_view function_name = "");
 
-// Runs `RunInstantiateVirtualRegsPass(pre_cfg, profile)` and compares the
-// resulting CFG bit-for-bit against `expected_post_cfg` via
+// Runs `RunInstantiateVirtualRegsPass(pre_cfg, profile, function_name)` and
+// compares the resulting CFG bit-for-bit against `expected_post_cfg` via
 // `CompareAgainst().MatchesExactly()`.
 VirtualRegsReplayResult VerifyInstantiateVirtualRegsReplay(
     const RtlControlFlowGraph& pre_cfg, const RtlControlFlowGraph& expected_post_cfg,
-    const CompilationProfile& profile = {});
+    const CompilationProfile& profile = {}, std::string_view function_name = "");
 
 }  // namespace rom_nom_nom::lifter::virtual_regs_model
 

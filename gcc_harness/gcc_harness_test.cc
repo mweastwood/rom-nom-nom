@@ -21,6 +21,7 @@
 
 extern "C" {
 extern char call_fixed_regs[];
+extern int flag_pic;
 }  // extern "C"
 
 namespace rom_nom_nom::gcc_harness {
@@ -7396,6 +7397,51 @@ TEST(GccHarnessTest, MultiOutputParallelAsmOperandsSharedInputVecValidation) {
       EXPECT_NE(ctx.FormatRtx(asm0->fld[3].rtvec->elem[0].rtx),
                 ctx.FormatRtx(asm1->fld[3].rtvec->elem[0].rtx));
     }
+  }
+}
+
+TEST(GccHarnessTest, ApplyCompilerFlagsResetsFlagPicAcrossProfiles) {
+  GccContext ctx;
+  FunctionHooks hooks(&ctx);
+
+  const CompilationProfile non_pic{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const std::vector<std::pair<std::string, CompilationProfile>> pic_profiles = {
+      {"mabicalls",
+       CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mabicalls"}}},
+      {"fpic", CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-fpic"}}},
+      {"membedded_pic",
+       CompilationProfile{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-membedded-pic"}}},
+  };
+
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kRtl;
+  pre.sideband.outgoing_args_size = 0;
+  pre.sideband.max_regno = 73;
+  RtlBasicBlock blk;
+  blk.id = 0;
+  blk.AddPatternOnly(
+      "(set (reg:SI 72) (plus:SI (reg:SI 69) "
+      "(const:SI (plus:SI (symbol_ref:SI (\"g_arr\")) (const_int 40000)))))");
+  pre.rpo_blocks.push_back(std::move(blk));
+
+  for (const auto& [label, pic_prof] : pic_profiles) {
+    hooks.ApplyCompilationProfile(pic_prof);
+    EXPECT_NE(flag_pic, 0) << label;
+
+    hooks.ApplyCompilationProfile(non_pic);
+    EXPECT_EQ(flag_pic, 0) << label << " leaked flag_pic into non-PIC profile";
+
+    const RtlControlFlowGraph post = hooks.RunInstantiateVirtualRegs(ctx, pre);
+    ASSERT_EQ(post.rpo_blocks.size(), 1u) << label;
+    ASSERT_EQ(post.rpo_blocks[0].instructions.size(), 2u) << label;
+    EXPECT_EQ(post.rpo_blocks[0].instructions[0],
+              "(set (reg:SI 73) "
+              "(const:SI (plus:SI (symbol_ref:SI (\"g_arr\")) (const_int 40000))))")
+        << label;
+    EXPECT_EQ(post.rpo_blocks[0].instructions[1],
+              "(set (reg:SI 72) (plus:SI (reg:SI 30 $fp) (reg:SI 73)))")
+        << label;
+    EXPECT_EQ(post.sideband.max_regno, 74) << label;
   }
 }
 

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -67,10 +68,12 @@ class VirtualRegsModelDifferentialTest : public ::testing::Test {
 
   static void ExpectExactLiveGccParity(const RtlControlFlowGraph& pre_cfg,
                                        const CompilationProfile& profile, std::string_view label,
-                                       bool check_max_regno = true) {
+                                       bool check_max_regno = true,
+                                       std::string_view function_name = "") {
     hooks->ApplyCompilationProfile(profile);
     const RtlControlFlowGraph gcc_post = hooks->RunInstantiateVirtualRegs(*ctx, pre_cfg);
-    const VirtualRegsPassResult model_res = RunInstantiateVirtualRegsPass(pre_cfg, profile);
+    const VirtualRegsPassResult model_res =
+        RunInstantiateVirtualRegsPass(pre_cfg, profile, function_name);
     ASSERT_TRUE(model_res.ok) << label << ": model error: " << model_res.error_detail;
     const RtlCfgPassComparison cmp = model_res.post_cfg.CompareAgainst(gcc_post);
     EXPECT_TRUE(cmp.MatchesExactly())
@@ -81,7 +84,7 @@ class VirtualRegsModelDifferentialTest : public ::testing::Test {
       EXPECT_EQ(model_res.post_cfg.sideband.max_regno, gcc_post.sideband.max_regno) << label;
     }
     const VirtualRegsReplayResult replay =
-        VerifyInstantiateVirtualRegsReplay(pre_cfg, gcc_post, profile);
+        VerifyInstantiateVirtualRegsReplay(pre_cfg, gcc_post, profile, function_name);
     EXPECT_TRUE(replay.exact_match) << label << ": " << replay.first_diff_detail;
     EXPECT_TRUE(replay.mismatched_blocks.empty()) << label;
     EXPECT_TRUE(replay.pointer_regnos_match) << label;
@@ -699,6 +702,16 @@ TEST_F(VirtualRegsModelDifferentialTest, MalformedMultiOutputParallelAsmOperands
           "[ (mem:SI (reg:SI 0 $0)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
           "] )",
       },
+      // 5. Volatile flag mismatch on shared `MEM` input (`(mem/v ...)` vs `(mem ...)`).
+      {
+          "mem_volatile_flag_mismatch",
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem/v:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] [ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
   };
 
   hooks->ApplyCompilationProfile(o2);
@@ -758,6 +771,178 @@ TEST_F(VirtualRegsModelDifferentialTest, LiveGccEmbeddedPicTextSymbolAndLabelRef
   lbl_cfg.rpo_blocks.push_back(std::move(b0));
   lbl_cfg.rpo_blocks.push_back(std::move(b1));
   ExpectExactLiveGccParity(lbl_cfg, embedded_pic, "embedded_pic_label_ref_s1");
+
+  // 3. Non-default function name (`"custom_pic_fn"`) AND labeled entry block `L0`:
+  //    `mips.c:890` emits `get_fnaddr` before `L0`, producing a new unlabeled
+  //    entry block 0 (`successors = {1}`) and shifting all existing blocks by +1.
+  ctx->BeginFunction("custom_pic_fn");
+  RtlControlFlowGraph labeled_entry_cfg;
+  labeled_entry_cfg.pass = RtlPassKind::kRtl;
+  labeled_entry_cfg.sideband.outgoing_args_size = 0;
+  labeled_entry_cfg.sideband.max_regno = 73;
+  RtlBasicBlock le0;
+  le0.id = 0;
+  le0.has_label = true;
+  le0.successors = {1};
+  le0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 69) (symbol_ref:SI (\"ext_text_fn\"))))");
+  RtlBasicBlock le1;
+  le1.id = 1;
+  le1.has_label = true;
+  le1.predecessors = {0};
+  le1.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+  le1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  labeled_entry_cfg.rpo_blocks.push_back(std::move(le0));
+  labeled_entry_cfg.rpo_blocks.push_back(std::move(le1));
+
+  ExpectExactLiveGccParity(labeled_entry_cfg, embedded_pic, "embedded_pic_custom_fn_labeled_entry",
+                           /*check_max_regno=*/true, "custom_pic_fn");
+  const VirtualRegsPassResult le_res =
+      RunInstantiateVirtualRegsPass(labeled_entry_cfg, embedded_pic, "custom_pic_fn");
+  ASSERT_TRUE(le_res.ok) << le_res.error_detail;
+  ASSERT_EQ(le_res.post_cfg.rpo_blocks.size(), 3u);
+  EXPECT_FALSE(le_res.post_cfg.rpo_blocks[0].has_label);
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[0].id, 0u);
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[0].successors, (std::vector<size_t>{1}));
+  ASSERT_EQ(le_res.post_cfg.rpo_blocks[0].instructions.size(), 1u);
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[0].instructions[0],
+            "(parallel[ (set (reg:SI 74) (unspec[ (symbol_ref:SI (\"custom_pic_fn\")) ] 1)) "
+            "(clobber (reg:SI 31 ra)) ] )");
+  EXPECT_TRUE(le_res.post_cfg.rpo_blocks[1].has_label);
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[1].id, 1u);
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[1].successors, (std::vector<size_t>{2}));
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[1].predecessors, (std::vector<size_t>{0}));
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[2].id, 2u);
+  EXPECT_EQ(le_res.post_cfg.rpo_blocks[2].predecessors, (std::vector<size_t>{1}));
+  ASSERT_EQ(le_res.emitted_insns_per_block.size(), 3u);
+  EXPECT_EQ(le_res.emitted_insns_per_block[0], 1u);
+
+  // Restore default function name for subsequent tests on the shared suite fixture.
+  ctx->BeginFunction("harness_func");
+}
+
+TEST_F(VirtualRegsModelDifferentialTest, LiveGccPlusConstantVoidModeLabelRefWithNonZeroOffset) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // `explow.c:55, 125, 130`: `plus_constant((label_ref L0), 16)` preserves
+  // `VOIDmode` (`(const (plus (label_ref L0) (const_int 16)))`, NOT `:SI`).
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kRtl;
+  pre.sideband.outgoing_args_size = 16;
+  pre.sideband.max_regno = 73;
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.successors = {1};
+  b0.AddPatternOnly("(set (reg:SI 72) (plus:SI (reg:SI 69) (label_ref L0)))");
+  RtlBasicBlock b1;
+  b1.id = 1;
+  b1.has_label = true;
+  b1.AddPatternOnly("(set (reg/i:SI 2 v0) (reg:SI 72))");
+  b1.AddPatternOnly("(use (reg/i:SI 2 v0))");
+  pre.rpo_blocks.push_back(std::move(b0));
+  pre.rpo_blocks.push_back(std::move(b1));
+
+  ExpectExactLiveGccParity(pre, o2, "plus_constant_voidmode_label_ref_out16");
+  const VirtualRegsPassResult res = RunInstantiateVirtualRegsPass(pre, o2);
+  ASSERT_TRUE(res.ok) << res.error_detail;
+  ASSERT_EQ(res.post_cfg.rpo_blocks[0].instructions.size(), 2u);
+  EXPECT_EQ(res.post_cfg.rpo_blocks[0].instructions[0],
+            "(set (reg:SI 73) (const (plus (label_ref L0) (const_int 16))))");
+
+  // Unsigned 32-bit wrap in `PlusConstant` without signed-overflow UB.
+  const RtlExpr max_ci = RtlExpr::MakeConstInt(std::numeric_limits<int32_t>::max());
+  const RtlExpr wrapped = PlusConstant(max_ci, 1);
+  EXPECT_EQ(wrapped.op, RtlOp::kConstInt);
+  EXPECT_EQ(wrapped.int_val, std::numeric_limits<int32_t>::min());
+
+  const RtlExpr sym_plus_max =
+      MustParse("(const:SI (plus:SI (symbol_ref:SI (\"g\")) (const_int 2147483647)))");
+  const RtlExpr sym_wrapped = PlusConstant(sym_plus_max, 1);
+  EXPECT_EQ(sym_wrapped.ToGccPrintRtlString(),
+            "(const:SI (plus:SI (symbol_ref:SI (\"g\")) (const_int -2147483648)))");
+}
+
+TEST(VirtualRegsModelUnitTest, FormatPatternAndNotesExactRecursesAndBoundsChecksGenericItems) {
+  // 1. `(unspec[ (reg:SI 72) ] 0)` inside `REG_EQUAL` note.
+  const RtlExpr pat_move = MustParse("(set (reg:SI 73) (reg:SI 72))");
+  RtlRegNote eq_note;
+  eq_note.list_op = RtlOp::kExprList;
+  eq_note.kind = RtlMachineMode::kRegEqual;
+  eq_note.datum = MustParse("(unspec[ (reg:SI 72) ] 0)");
+  EXPECT_EQ(FormatPatternAndNotesExact(pat_move, {eq_note}),
+            "(set (reg:SI 73) (reg:SI 72)) "
+            "(expr_list:REG_EQUAL (unspec[ (reg:SI 72) ] 0) (nil))");
+
+  // 2. `(unspec[ (reg:SI 72) ] 0)` inside `(use ...)`.
+  const RtlExpr use_unspec = MustParse("(use (unspec[ (reg:SI 72) ] 0))");
+  EXPECT_EQ(FormatPatternAndNotesExact(use_unspec, {}), "(use (unspec[ (reg:SI 72) ] 0))");
+
+  // 3. Out-of-bounds `GenericItem` indices (including `SIZE_MAX` wrap) must never
+  //    abort/throw via out-of-range indexing.
+  RtlExpr bad_asm;
+  bad_asm.op = RtlOp::kAsmOperands;
+  bad_asm.mode = RtlMachineMode::kSi;
+  bad_asm.generic_items.push_back(
+      RtlExpr::GenericItem{.kind = RtlExpr::GenericItem::Kind::kParenQuotedString, .text = "nop"});
+  bad_asm.generic_items.push_back(
+      RtlExpr::GenericItem{.kind = RtlExpr::GenericItem::Kind::kBracketedChildSlice,
+                           .child_index = 5,
+                           .child_count = 3});
+  bad_asm.generic_items.push_back(
+      RtlExpr::GenericItem{.kind = RtlExpr::GenericItem::Kind::kBracketedChildSlice,
+                           .child_index = std::numeric_limits<size_t>::max(),
+                           .child_count = 2});
+  bad_asm.generic_items.push_back(
+      RtlExpr::GenericItem{.kind = RtlExpr::GenericItem::Kind::kChildExpr, .child_index = 99});
+  EXPECT_EQ(FormatPatternAndNotesExact(bad_asm, {}), "(asm_operands:SI (\"nop\")[ ] [ ])");
+
+  RtlExpr bad_unknown;
+  bad_unknown.op = RtlOp::kUnknown;
+  bad_unknown.raw_op = "custom_op";
+  bad_unknown.generic_items.push_back(
+      RtlExpr::GenericItem{.kind = RtlExpr::GenericItem::Kind::kChildExpr, .child_index = 42});
+  bad_unknown.generic_items.push_back(
+      RtlExpr::GenericItem{.kind = RtlExpr::GenericItem::Kind::kBracketedChildSlice,
+                           .child_index = 10,
+                           .child_count = 4});
+  EXPECT_EQ(FormatPatternAndNotesExact(bad_unknown, {}), "(custom_op [])");
+}
+
+TEST(VirtualRegsModelUnitTest, VerifyReplayBlamesEffectiveLoopNoteAndCallFusageMismatches) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. Effective `call_fusage` mismatch on block 1 when `expected` encodes
+  //    `call_fusage` on `rtl_insns` vs inline-parsed `instructions`.
+  RtlControlFlowGraph pre;
+  pre.pass = RtlPassKind::kRtl;
+  pre.sideband.max_regno = 73;
+  RtlBasicBlock b0;
+  b0.id = 0;
+  b0.successors = {1};
+  b0.AddPatternOnly("(set (reg:SI 72) (const_int 1))");
+  RtlBasicBlock b1;
+  b1.id = 1;
+  RtlInsn call_insn;
+  call_insn.canonical_pattern = "(call (mem:QI (symbol_ref:SI (\"callee\"))) (const_int 0))";
+  call_insn.has_explicit_call_fusage = true;
+  call_insn.call_fusage = {MustParse("(use (reg:SI 4 a0))")};
+  b1.AddInsn(call_insn);
+  pre.rpo_blocks.push_back(std::move(b0));
+  pre.rpo_blocks.push_back(std::move(b1));
+
+  RtlControlFlowGraph exp_wrong_fu = pre;
+  exp_wrong_fu.rpo_blocks[1].rtl_insns[0].call_fusage = {MustParse("(use (reg:SI 5 a1))")};
+  const VirtualRegsReplayResult fu_res = VerifyInstantiateVirtualRegsReplay(pre, exp_wrong_fu, o2);
+  EXPECT_FALSE(fu_res.exact_match);
+  EXPECT_EQ(fu_res.mismatched_blocks, (absl::btree_set<size_t>{1}));
+
+  // 2. Effective per-insn `loop_note_kind` mismatch when `rtl_insns` loop note
+  //    metadata disagrees with `expected` at the same instruction index.
+  RtlControlFlowGraph exp_wrong_note = pre;
+  exp_wrong_note.rpo_blocks[0].rtl_insns[0].loop_note_kind = RtlLoopNoteKind::kLoopBeg;
+  const VirtualRegsReplayResult note_res =
+      VerifyInstantiateVirtualRegsReplay(pre, exp_wrong_note, o2);
+  EXPECT_FALSE(note_res.exact_match);
+  EXPECT_EQ(note_res.mismatched_blocks, (absl::btree_set<size_t>{0}));
 }
 
 // =============================================================================

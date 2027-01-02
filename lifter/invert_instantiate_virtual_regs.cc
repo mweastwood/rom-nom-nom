@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -67,12 +68,16 @@ enum class SpOrigin : uint8_t {
 // Namespaces Step 54 choice IDs with top byte `0xD1` on
 // `PipelineStage::kStage13Expand` (disjoint from Steps 55..67: `0xD2..0xDD`).
 uint64_t MakeVirtualRegsChoiceId(size_t block_idx, size_t insn_idx, VirtualRegsChoiceKind kind) {
-  return (uint64_t{0xD1} << 56) | (static_cast<uint64_t>(block_idx) << 24) |
-         (static_cast<uint64_t>(insn_idx) << 8) | static_cast<uint64_t>(kind);
+  return (uint64_t{0xD1} << 56) | ((static_cast<uint64_t>(block_idx) & 0xFFFFFFULL) << 32) |
+         ((static_cast<uint64_t>(insn_idx) & 0xFFFFFFULL) << 8) | static_cast<uint64_t>(kind);
 }
 
 HostWideInt Wrap32(int64_t val) {
   return static_cast<HostWideInt>(static_cast<UHostWideInt>(val));
+}
+
+HostWideInt NegateWrap32(int64_t val) {
+  return static_cast<HostWideInt>(UHostWideInt{0} - static_cast<UHostWideInt>(val));
 }
 
 bool IsValidRegNoteKind(RtlMachineMode kind) {
@@ -224,6 +229,20 @@ ConflictWitness MakeBlockConflict(size_t block_idx, std::string reason,
   return w;
 }
 
+bool HasOutOfRangeRegno(const RtlExpr& expr, int64_t* bad_regno) {
+  bool bad = false;
+  expr.Visit([&](const RtlExpr& node) {
+    if (!bad && node.op == RtlOp::kReg &&
+        (node.int_val < 0 || node.int_val >= std::numeric_limits<int>::max())) {
+      bad = true;
+      if (bad_regno != nullptr) {
+        *bad_regno = node.int_val;
+      }
+    }
+  });
+  return bad;
+}
+
 bool ValidateAndParsePostCfg(const RtlControlFlowGraph& post_cfg_x, RtlMachineMode pmode,
                              ParsedPostCfg* out, ConflictWitness* conflict) {
   const size_t n_blocks = post_cfg_x.rpo_blocks.size();
@@ -231,10 +250,51 @@ bool ValidateAndParsePostCfg(const RtlControlFlowGraph& post_cfg_x, RtlMachineMo
     *conflict = MakeGlobalConflict("Empty CFG for InvertInstantiateVirtualRegs");
     return false;
   }
-  if (post_cfg_x.sideband.outgoing_args_size < 0) {
-    *conflict = MakeGlobalConflict(absl::StrFormat("Negative outgoing_args_size (%d)",
+  constexpr int kMaxSafeOutgoingArgsSize = std::numeric_limits<int>::max() - 8;
+  if (post_cfg_x.sideband.outgoing_args_size < 0 ||
+      post_cfg_x.sideband.outgoing_args_size > kMaxSafeOutgoingArgsSize) {
+    *conflict = MakeGlobalConflict(absl::StrFormat("Out-of-range outgoing_args_size (%d)",
                                                    post_cfg_x.sideband.outgoing_args_size));
     return false;
+  }
+  if (post_cfg_x.sideband.max_regno < 0) {
+    *conflict = MakeGlobalConflict(
+        absl::StrFormat("Negative sideband max_regno (%d)", post_cfg_x.sideband.max_regno));
+    return false;
+  }
+  auto check_sideband_regno = [&](int r, std::string_view field) -> bool {
+    if (r < 0 || r >= std::numeric_limits<int>::max()) {
+      *conflict =
+          MakeGlobalConflict(absl::StrFormat("Out-of-range sideband %s regno (%d)", field, r));
+      return false;
+    }
+    return true;
+  };
+  for (int r : post_cfg_x.sideband.pointer_regnos) {
+    if (!check_sideband_regno(r, "pointer_regnos")) return false;
+  }
+  for (const auto& [r, _] : post_cfg_x.sideband.reg_renumber) {
+    if (!check_sideband_regno(r, "reg_renumber")) return false;
+  }
+  for (const auto& [r, _] : post_cfg_x.sideband.reg_n_refs) {
+    if (!check_sideband_regno(r, "reg_n_refs")) return false;
+  }
+  for (const auto& [r, _] : post_cfg_x.sideband.reg_n_sets) {
+    if (!check_sideband_regno(r, "reg_n_sets")) return false;
+  }
+  for (const auto& [r, _] : post_cfg_x.sideband.reg_n_deaths) {
+    if (!check_sideband_regno(r, "reg_n_deaths")) return false;
+  }
+  for (const auto& [r, _] : post_cfg_x.sideband.reg_live_length) {
+    if (!check_sideband_regno(r, "reg_live_length")) return false;
+  }
+  for (const auto& [r, _] : post_cfg_x.sideband.reg_n_calls_crossed) {
+    if (!check_sideband_regno(r, "reg_n_calls_crossed")) return false;
+  }
+  for (const auto& [_, live_set] : post_cfg_x.sideband.basic_block_live_at_start) {
+    for (int r : live_set) {
+      if (!check_sideband_regno(r, "basic_block_live_at_start")) return false;
+    }
   }
 
   out->blocks.clear();
@@ -308,16 +368,31 @@ bool ValidateAndParsePostCfg(const RtlControlFlowGraph& post_cfg_x, RtlMachineMo
             b, absl::StrFormat("Block %zu insn %zu invalid RTL pattern subtree", b, i));
         return false;
       }
+      int64_t bad_regno = 0;
+      if (HasOutOfRangeRegno(parsed->pattern, &bad_regno)) {
+        *conflict =
+            MakeBlockConflict(b, absl::StrFormat("Block %zu insn %zu out-of-range regno (%lld)", b,
+                                                 i, static_cast<long long>(bad_regno)));
+        return false;
+      }
       for (const RtlRegNote& note : parsed->reg_notes) {
         if (!IsValidRegNoteKind(note.kind)) {
           *conflict = MakeBlockConflict(
               b, absl::StrFormat("Block %zu insn %zu invalid REG_NOTE kind", b, i));
           return false;
         }
-        if (note.list_op == RtlOp::kExprList && !IsValidRtlExprSubtree(note.datum)) {
-          *conflict = MakeBlockConflict(
-              b, absl::StrFormat("Block %zu insn %zu invalid REG_NOTE datum subtree", b, i));
-          return false;
+        if (note.list_op == RtlOp::kExprList) {
+          if (!IsValidRtlExprSubtree(note.datum)) {
+            *conflict = MakeBlockConflict(
+                b, absl::StrFormat("Block %zu insn %zu invalid REG_NOTE datum subtree", b, i));
+            return false;
+          }
+          if (HasOutOfRangeRegno(note.datum, &bad_regno)) {
+            *conflict = MakeBlockConflict(
+                b, absl::StrFormat("Block %zu insn %zu out-of-range REG_NOTE regno (%lld)", b, i,
+                                   static_cast<long long>(bad_regno)));
+            return false;
+          }
         }
       }
 
@@ -334,6 +409,14 @@ bool ValidateAndParsePostCfg(const RtlControlFlowGraph& post_cfg_x, RtlMachineMo
           entry.orig_rtl_insn.has_explicit_call_fusage) {
         parsed->has_explicit_call_fusage = true;
         parsed->call_fusage = entry.orig_rtl_insn.call_fusage;
+      }
+      for (const RtlExpr& fu : parsed->call_fusage) {
+        if (HasOutOfRangeRegno(fu, &bad_regno)) {
+          *conflict = MakeBlockConflict(
+              b, absl::StrFormat("Block %zu insn %zu out-of-range call_fusage regno (%lld)", b, i,
+                                 static_cast<long long>(bad_regno)));
+          return false;
+        }
       }
 
       entry.is_call = parsed->pattern.IsCallPattern();
@@ -461,7 +544,8 @@ bool IsContiguousPseudoRange(const absl::btree_set<int>& pseudos, int* out_min, 
   }
   const int lo = *pseudos.begin();
   const int hi = *pseudos.rbegin();
-  if (static_cast<size_t>(hi - lo + 1) != pseudos.size()) {
+  const int64_t span = static_cast<int64_t>(hi) - static_cast<int64_t>(lo) + 1;
+  if (span <= 0 || static_cast<uint64_t>(span) != pseudos.size()) {
     return false;
   }
   *out_min = lo;
@@ -557,18 +641,6 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
     });
   };
 
-  // Handle PIC / `synth_mult` `REG_EQUAL` shortcut on `tail` itself if applicable.
-  if (const RtlExpr* eq = FindRegEqualNoteDatum(tail.pn.reg_notes);
-      eq != nullptr && IsConstantP(*eq) && !IsConstantP(cur_expr)) {
-    absl::btree_set<int> rhs_regs;
-    CollectUserPseudosInExpr(cur_expr, &rhs_regs);
-    if (!rhs_regs.empty()) {
-      cur_expr = *eq;
-      for (int r : rhs_regs) pending_subtemps.insert(r);
-    }
-  }
-  maybe_record_snapshot();
-
   auto has_earlier_pattern_use = [&](int regno, size_t before_idx) -> bool {
     const auto it = usage.pattern_insns.find(regno);
     if (it == usage.pattern_insns.end()) {
@@ -581,6 +653,40 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
     }
     return false;
   };
+
+  auto is_eq_shortcut_applicable = [](const RtlExpr* eq, const RtlExpr& rhs) -> bool {
+    return eq != nullptr && ((IsConstantP(*eq) && !IsConstantP(rhs)) ||
+                             (eq->op == RtlOp::kMult && eq->children.size() == 2 &&
+                              eq->children[1].op == RtlOp::kConstInt && rhs.op != RtlOp::kMult));
+  };
+
+  auto queue_private_rhs_subtemps = [&](const RtlExpr& rhs, const RtlExpr& skip_expr, int dest_reg,
+                                        size_t insn_idx) {
+    absl::btree_set<int> rhs_regs;
+    CollectUserPseudosInExpr(rhs, &rhs_regs);
+    for (int r : rhs_regs) {
+      const bool can_queue =
+          !defined.contains(r) || (r == dest_reg && has_earlier_pattern_use(r, insn_idx));
+      if (can_queue && !ContainsRegno(skip_expr, r) &&
+          IsPseudoPrivateToProducerRange(usage, r, block_idx, /*prod_start=*/0, prev_end,
+                                         /*allow_consumer=*/(r == t_out), consumer_idx)) {
+        pending_subtemps.insert(r);
+      }
+    }
+  };
+
+  // Handle PIC / `synth_mult` `REG_EQUAL` shortcut on `tail` itself if applicable.
+  if (const RtlExpr* eq = FindRegEqualNoteDatum(tail.pn.reg_notes);
+      is_eq_shortcut_applicable(eq, cur_expr)) {
+    const RtlExpr orig_rhs = cur_expr;
+    absl::btree_set<int> rhs_regs;
+    CollectUserPseudosInExpr(orig_rhs, &rhs_regs);
+    if (eq->op == RtlOp::kMult || !rhs_regs.empty()) {
+      cur_expr = *eq;
+      queue_private_rhs_subtemps(orig_rhs, *eq, t_out, last_idx);
+    }
+  }
+  maybe_record_snapshot();
 
   constexpr size_t kMaxUnwindSteps = 16;
   for (size_t step = 0; step < kMaxUnwindSteps && cur_start > 0; ++step) {
@@ -599,12 +705,13 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
     if (!in_expr && !in_pending) {
       break;
     }
-    // Check that `t_p` is NOT used outside `[0, prev_end)` (and never in consumer!).
-    // Earlier occurrences `< prev_idx` inside `block_idx` are allowed so `-O0`/`-O1`
-    // `synth_mult` in-place `accum` reuse (`expmed.c:2234-2312`) can unwind cleanly;
-    // `maybe_record_snapshot()` still enforces exact `[cur_start, prev_end)` privacy.
+    // Check that `t_p` is NOT used outside `[0, prev_end)` (and never in consumer
+    // unless `t_p == t_out` via in-place reuse!). Earlier occurrences `< prev_idx`
+    // inside `block_idx` are allowed so `-O0`/`-O1` `synth_mult` in-place `accum`
+    // reuse (`expmed.c:2234-2312`) can unwind cleanly; `maybe_record_snapshot()`
+    // still enforces exact `[cur_start, prev_end)` privacy.
     if (!IsPseudoPrivateToProducerRange(usage, t_p, block_idx, /*prod_start=*/0, prev_end,
-                                        /*allow_consumer=*/false, 0)) {
+                                        /*allow_consumer=*/(t_p == t_out), consumer_idx)) {
       break;
     }
 
@@ -617,39 +724,14 @@ std::vector<UnwoundSnapshot> UnwindForceOperandChain(const ParsedPostCfg& parsed
 
     const RtlExpr& prev_rhs = prev_set->SetSrc();
     const RtlExpr* eq = FindRegEqualNoteDatum(prev.pn.reg_notes);
-    const bool use_eq_shortcut =
-        in_expr && eq != nullptr &&
-        ((IsConstantP(*eq) && !IsConstantP(prev_rhs)) ||
-         (eq->op == RtlOp::kMult && eq->children.size() == 2 &&
-          eq->children[1].op == RtlOp::kConstInt && prev_rhs.op != RtlOp::kMult));
-    if (use_eq_shortcut) {
+    if (in_expr && is_eq_shortcut_applicable(eq, prev_rhs)) {
       ReplaceRegInTree(&cur_expr, t_p, pmode, *eq);
-      absl::btree_set<int> rhs_regs;
-      CollectUserPseudosInExpr(prev_rhs, &rhs_regs);
-      for (int r : rhs_regs) {
-        const bool can_queue =
-            !defined.contains(r) || (r == t_p && has_earlier_pattern_use(r, prev_idx));
-        if (can_queue && !ContainsRegno(*eq, r) &&
-            IsPseudoPrivateToProducerRange(usage, r, block_idx, 0, prev_end,
-                                           /*allow_consumer=*/false, 0)) {
-          pending_subtemps.insert(r);
-        }
-      }
+      queue_private_rhs_subtemps(prev_rhs, *eq, t_p, prev_idx);
     } else if (in_expr) {
       ReplaceRegInTree(&cur_expr, t_p, pmode, prev_rhs);
     } else {
       // `t_p` was in `pending_subtemps`: add any earlier private temps from `prev_rhs`.
-      absl::btree_set<int> rhs_regs;
-      CollectUserPseudosInExpr(prev_rhs, &rhs_regs);
-      for (int r : rhs_regs) {
-        const bool can_queue =
-            !defined.contains(r) || (r == t_p && has_earlier_pattern_use(r, prev_idx));
-        if (can_queue && !ContainsRegno(cur_expr, r) &&
-            IsPseudoPrivateToProducerRange(usage, r, block_idx, 0, prev_end,
-                                           /*allow_consumer=*/false, 0)) {
-          pending_subtemps.insert(r);
-        }
-      }
+      queue_private_rhs_subtemps(prev_rhs, cur_expr, t_p, prev_idx);
     }
     maybe_record_snapshot();
   }
@@ -864,7 +946,7 @@ std::optional<CollapsedSplit> TryExtractNextSplitOnConsumer(
         if (off != 0) {
           if (snap.expr.op == RtlOp::kPlus && snap.expr.mode == offsets.pmode &&
               snap.expr.children.size() == 2 && snap.expr.children[1].op == RtlOp::kConstInt &&
-              Wrap32(snap.expr.children[1].int_val) == Wrap32(-off)) {
+              Wrap32(snap.expr.children[1].int_val) == NegateWrap32(off)) {
             const RtlExpr& src_cand = snap.expr.children[0];
             if (IsNonVirtualReg(src_cand) || src_cand.op == RtlOp::kPlus) {
               const RtlExpr repl =
@@ -913,7 +995,7 @@ std::optional<CollapsedSplit> TryExtractNextSplitOnConsumer(
         continue;
       }
       for (const auto& [vreg, off] : mappings) {
-        const RtlExpr c_pre = PlusConstant(const_cand, -off);
+        const RtlExpr c_pre = PlusConstant(const_cand, NegateWrap32(off));
         const RtlExpr repl = RtlExpr::MakeBinary(RtlOp::kPlus, offsets.pmode,
                                                  RtlExpr::MakeReg(offsets.pmode, vreg), c_pre);
         if (auto ok =
@@ -944,7 +1026,7 @@ std::optional<CollapsedSplit> TryExtractNextSplitOnConsumer(
       const RtlExpr& inner_base = lhs.children[0];
       const RtlExpr& foo = lhs.children[1];
       for (const auto& [vreg, off] : CandidateBaseVirtualMappings(inner_base, offsets)) {
-        const RtlExpr c_pre = PlusConstant(rhs_const, -off);
+        const RtlExpr c_pre = PlusConstant(rhs_const, NegateWrap32(off));
         const RtlExpr inner = RtlExpr::MakeBinary(RtlOp::kPlus, offsets.pmode,
                                                   RtlExpr::MakeReg(offsets.pmode, vreg), foo);
         const RtlExpr repl = RtlExpr::MakeBinary(RtlOp::kPlus, offsets.pmode, inner, c_pre);
@@ -959,7 +1041,7 @@ std::optional<CollapsedSplit> TryExtractNextSplitOnConsumer(
     // 3b. S3-flat: `(plus BASE C_post)` with burnt temp `t_burnt = t_min - 1`.
     if (burnt_ok && IsConstantP(rhs_const)) {
       for (const auto& [vreg, off] : CandidateBaseVirtualMappings(lhs, offsets)) {
-        const RtlExpr c_pre = PlusConstant(rhs_const, -off);
+        const RtlExpr c_pre = PlusConstant(rhs_const, NegateWrap32(off));
         const RtlExpr repl = RtlExpr::MakeBinary(RtlOp::kPlus, offsets.pmode,
                                                  RtlExpr::MakeReg(offsets.pmode, vreg), c_pre);
         if (auto ok = try_candidate(snap.prod_start, t_burnt, snap.t_max,
@@ -996,8 +1078,8 @@ int ComputeMaxNonSplitRegno(const RtlControlFlowGraph& post_cfg_x, const ParsedP
     for (size_t i = s.prod_start; i < s.prod_end; ++i) {
       removed_insns.insert({s.block_idx, i});
     }
-    for (int r = s.t_min; r <= s.t_max; ++r) {
-      collapsed_pseudos.insert(r);
+    for (int64_t r = s.t_min; r <= s.t_max; ++r) {
+      collapsed_pseudos.insert(static_cast<int>(r));
     }
   }
 
@@ -1256,6 +1338,8 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg, bool 
 
     case RtlOp::kPlus: {
       if (expr->children.size() == 2 && expr->mode == pmode && IsConstantP(expr->children[1])) {
+        const bool is_const_zero =
+            (expr->children[1].op == RtlOp::kConstInt && Wrap32(expr->children[1].int_val) == 0);
         const SpOrigin sp_orig = inside_mem ? opts.sp_mem_origin : opts.sp_value_origin;
         auto map_base = [&](const RtlExpr& b, int* out_vreg, int* out_off) -> bool {
           if (IsPlainArgp(b, pmode)) {
@@ -1285,22 +1369,38 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg, bool 
 
         // Nested `(plus (plus BASE foo) CONST)` (`function.c:2720-2741`).
         if (expr->children[0].op == RtlOp::kPlus && expr->children[0].children.size() == 2) {
+          const RtlExpr& inner_base = expr->children[0].children[0];
+          if (is_const_zero && (IsPlainFp(inner_base, pmode) || IsPlainArgp(inner_base, pmode) ||
+                                IsPlainSp(inner_base, pmode))) {
+            // `function.c:2768-2770` folds `new_offset == 0` away to `(plus BASE foo)`
+            // whenever valid; keep native `BASE` and recurse only into `foo`.
+            UninstantiateExpr(&expr->children[0].children[1], inside_mem, /*inside_subreg=*/false,
+                              in_reg_notes, opts);
+            return;
+          }
           int vreg = -1;
           int off = 0;
-          if (map_base(expr->children[0].children[0], &vreg, &off)) {
+          if (map_base(inner_base, &vreg, &off)) {
             UninstantiateExpr(&expr->children[0].children[1], inside_mem, /*inside_subreg=*/false,
                               in_reg_notes, opts);
             expr->children[0].children[0] = RtlExpr::MakeReg(pmode, vreg);
-            expr->children[1] = PlusConstant(expr->children[1], -off);
+            expr->children[1] = PlusConstant(expr->children[1], NegateWrap32(off));
             return;
           }
         }
 
         // Flat `(plus BASE CONST)` (`function.c:2743-2770`).
+        if (is_const_zero &&
+            (IsPlainFp(expr->children[0], pmode) || IsPlainArgp(expr->children[0], pmode) ||
+             IsPlainSp(expr->children[0], pmode))) {
+          // `function.c:2768-2770` folds `new_offset == 0` away to bare `BASE`
+          // whenever valid; preserve native `BASE` so `(plus BASE 0)` replays verbatim.
+          return;
+        }
         int vreg = -1;
         int off = 0;
         if (map_base(expr->children[0], &vreg, &off)) {
-          const RtlExpr c_pre = PlusConstant(expr->children[1], -off);
+          const RtlExpr c_pre = PlusConstant(expr->children[1], NegateWrap32(off));
           if (off != 0 && c_pre.op == RtlOp::kConstInt && c_pre.int_val == 0) {
             *expr = RtlExpr::MakeReg(pmode, vreg);
           } else {
@@ -1327,7 +1427,7 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg, bool 
         } else if (!inside_subreg && opts.rewrite_fp_special) {
           *expr = RtlExpr::MakeBinary(RtlOp::kPlus, pmode,
                                       RtlExpr::MakeReg(pmode, kVirtualStackVarsRegnum),
-                                      RtlExpr::MakeConstInt(-opts.offsets.var_offset));
+                                      RtlExpr::MakeConstInt(NegateWrap32(opts.offsets.var_offset)));
         }
         return;
       }
@@ -1339,9 +1439,9 @@ void UninstantiateExpr(RtlExpr* expr, bool inside_mem, bool inside_subreg, bool 
           if (opts.offsets.dynamic_offset == 0) {
             *expr = RtlExpr::MakeReg(pmode, kVirtualStackDynamicRegnum);
           } else if (!inside_subreg) {
-            *expr = RtlExpr::MakeBinary(RtlOp::kPlus, pmode,
-                                        RtlExpr::MakeReg(pmode, kVirtualStackDynamicRegnum),
-                                        RtlExpr::MakeConstInt(-opts.offsets.dynamic_offset));
+            *expr = RtlExpr::MakeBinary(
+                RtlOp::kPlus, pmode, RtlExpr::MakeReg(pmode, kVirtualStackDynamicRegnum),
+                RtlExpr::MakeConstInt(NegateWrap32(opts.offsets.dynamic_offset)));
           }
         }
       }
@@ -1471,13 +1571,17 @@ void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg, boo
 
     case RtlOp::kPlus: {
       if (expr.children.size() == 2 && expr.mode == pmode && IsConstantP(expr.children[1])) {
+        const bool is_const_zero =
+            (expr.children[1].op == RtlOp::kConstInt && Wrap32(expr.children[1].int_val) == 0);
         if (expr.children[0].op == RtlOp::kPlus && expr.children[0].children.size() == 2) {
           const RtlExpr& ib = expr.children[0].children[0];
           if (IsPlainSp(ib, pmode)) {
-            if (inside_mem) {
-              out->has_mem_sp = true;
-            } else {
-              out->has_non_mem_sp = true;
+            if (!is_const_zero) {
+              if (inside_mem) {
+                out->has_mem_sp = true;
+              } else {
+                out->has_non_mem_sp = true;
+              }
             }
             ScanExprSites(expr.children[0].children[1], inside_mem, /*inside_subreg=*/false,
                           in_reg_notes, offsets, out);
@@ -1490,15 +1594,17 @@ void ScanExprSites(const RtlExpr& expr, bool inside_mem, bool inside_subreg, boo
           }
         }
         if (IsPlainSp(expr.children[0], pmode)) {
-          if (inside_mem) {
-            out->has_mem_sp = true;
-          } else {
-            out->has_non_mem_sp = true;
-            if (offsets.dynamic_offset > 0 && expr.children[1].op == RtlOp::kConstInt &&
-                Wrap32(expr.children[1].int_val) == Wrap32(offsets.dynamic_offset)) {
-              out->has_sp_plus_dynamic_offset = true;
+          if (!is_const_zero) {
+            if (inside_mem) {
+              out->has_mem_sp = true;
             } else {
-              out->has_sp_plus_other_const = true;
+              out->has_non_mem_sp = true;
+              if (offsets.dynamic_offset > 0 && expr.children[1].op == RtlOp::kConstInt &&
+                  Wrap32(expr.children[1].int_val) == Wrap32(offsets.dynamic_offset)) {
+                out->has_sp_plus_dynamic_offset = true;
+              } else {
+                out->has_sp_plus_other_const = true;
+              }
             }
           }
           return;
@@ -1957,8 +2063,8 @@ StageStepOutput InvertInstantiateVirtualRegsWithChoices(const RtlControlFlowGrap
       if (guidance.suppress_choice_blocks.contains(s.block_idx)) {
         any_split_block_suppressed = true;
       }
-      for (int r = s.t_min; r <= s.t_max; ++r) {
-        split_scope.pseudo_regs.insert(r);
+      for (int64_t r = s.t_min; r <= s.t_max; ++r) {
+        split_scope.pseudo_regs.insert(static_cast<int>(r));
       }
     }
 

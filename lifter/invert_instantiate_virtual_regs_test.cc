@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -982,6 +983,133 @@ TEST_F(InvertInstantiateVirtualRegsTest, CollapsesO0AndO1SynthMultInPlaceAccumRe
       VerifyAllChoicesReplayLive(post, prof, label);
     }
   }
+}
+
+TEST_F(InvertInstantiateVirtualRegsTest, PreservesInImageZeroOffsetFrameAndArgPointerPlus) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  struct ZeroPlusCase {
+    const char* label;
+    const char* pattern;
+  };
+  static constexpr ZeroPlusCase kCases[] = {
+      {"fp_plus_zero_set", "(set (reg:SI 72) (plus:SI (reg:SI 30 $fp) (const_int 0)))"},
+      {"fp_plus_zero_mem", "(set (reg:SI 72) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 0))))"},
+      {"argp_plus_zero_set", "(set (reg:SI 72) (plus:SI (reg:SI 0 argp) (const_int 0)))"},
+      {"reg_equal_nested_fp_plus_zero",
+       "(set (reg:SI 72) (reg:SI 73)) "
+       "(expr_list:REG_EQUAL (plus:SI (plus:SI (reg:SI 30 $fp) (reg:SI 74)) (const_int 0)) (nil))"},
+  };
+
+  for (int out_args : {0, 16}) {
+    for (const ZeroPlusCase& tc : kCases) {
+      const std::string label = absl::StrCat(tc.label, "_out", out_args);
+      const RtlControlFlowGraph post =
+          MakeSingleBlockRtlCfg({tc.pattern}, /*outgoing_args_size=*/out_args, /*max_regno=*/75);
+      // Confirm input really is in the image of live GCC `instantiate_virtual_regs`.
+      const RtlControlFlowGraph live_id = RunLiveForward(post, o2);
+      ASSERT_TRUE(live_id.CompareAgainst(post).MatchesExactly())
+          << label << ": input not in live GCC image";
+
+      const StageStepOutput step = InvertInstantiateVirtualRegsWithChoices(post, o2, {});
+      ASSERT_TRUE(step.ok) << label << ": " << step.conflict.reason;
+      const absl::StatusOr<RtlControlFlowGraph> cfg_res = InvertInstantiateVirtualRegsCfg(post, o2);
+      ASSERT_TRUE(cfg_res.ok()) << label << ": " << cfg_res.status();
+
+      hooks->ApplyCompilationProfile(o2);
+      const RightInverseResult res = verifier->VerifyInstantiateVirtualRegsRightInverse(post);
+      EXPECT_TRUE(res.matches) << label << ": " << res.diff_detail;
+      VerifyAllChoicesReplayLive(post, o2, label);
+    }
+  }
+}
+
+TEST_F(InvertInstantiateVirtualRegsTest, RejectsExtremeOutgoingArgsSizeAndMaxIntRegnoWithoutUb) {
+  const CompilationProfile abicalls{.optimize_level = 2,
+                                    .c_flags = {"-O2", "-mips1", "-mabicalls"}};
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. `outgoing_args_size = INT_MAX` under `-mabicalls` (`+8` would overflow `int`).
+  {
+    const RtlControlFlowGraph extreme_out = MakeSingleBlockRtlCfg(
+        {"(set (reg:SI 72) (mem:SI (plus:SI (reg:SI 30 $fp) (const_int 16))))"},
+        /*outgoing_args_size=*/std::numeric_limits<int>::max(), /*max_regno=*/73);
+    const StageStepOutput step = InvertInstantiateVirtualRegsWithChoices(extreme_out, abicalls, {});
+    EXPECT_FALSE(step.ok);
+    EXPECT_TRUE(step.conflict.is_global_conflict);
+    EXPECT_FALSE(InvertInstantiateVirtualRegsCfg(extreme_out, abicalls).ok());
+  }
+
+  // 2. `(reg:SI 2147483647)` (`INT_MAX` regno) in pattern: must cleanly reject without
+  //    `r + 1` overflow or `for (int r = ...; r <= INT_MAX; ++r)` infinite loop.
+  {
+    const RtlControlFlowGraph max_reg = MakeSingleBlockRtlCfg(
+        {
+            "(set (reg:SI 2147483647) (const_int 40000))",
+            "(set (reg:SI 72) (plus:SI (reg:SI 30 $fp) (reg:SI 2147483647)))",
+        },
+        /*outgoing_args_size=*/0, /*max_regno=*/0);
+    const StageStepOutput step = InvertInstantiateVirtualRegsWithChoices(max_reg, o2, {});
+    EXPECT_FALSE(step.ok);
+    EXPECT_FALSE(InvertInstantiateVirtualRegsCfg(max_reg, o2).ok());
+  }
+
+  // 3. `INT_MAX` regno in `sideband.pointer_regnos` and `REG_NOTES`.
+  {
+    const RtlControlFlowGraph bad_sb = MakeSingleBlockRtlCfg(
+        {"(set (reg:SI 72) (reg:SI 4 a0))"}, /*outgoing_args_size=*/0, /*max_regno=*/73,
+        /*pointer_regnos=*/{std::numeric_limits<int>::max()});
+    EXPECT_FALSE(InvertInstantiateVirtualRegsCfg(bad_sb, o2).ok());
+
+    const RtlControlFlowGraph bad_note =
+        MakeSingleBlockRtlCfg({"(set (reg:SI 72) (reg:SI 4 a0)) "
+                               "(expr_list:REG_EQUAL (reg:SI 2147483647) (nil))"},
+                              /*outgoing_args_size=*/0, /*max_regno=*/73);
+    EXPECT_FALSE(InvertInstantiateVirtualRegsCfg(bad_note, o2).ok());
+  }
+}
+
+TEST_F(InvertInstantiateVirtualRegsTest, UnwindForceOperandChainTailRegEqualMultAndPrivacyFilter) {
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+
+  // 1. `tail` has a `kMult` `REG_EQUAL` shortcut with in-place `t_out` (`r74`)
+  //    reuse AND a live non-private input pseudo (`r72`, also inside `REG_EQUAL`),
+  //    immediately before a consumer using `r74`: unwinding on `tail` must filter
+  //    `r72` cleanly, unwind `r74` without failing or mis-collapsing, and replay
+  //    bit-for-bit in live GCC.
+  const RtlControlFlowGraph tail_mult_cfg = MakeSingleBlockRtlCfg(
+      {
+          "(set (reg:SI 72) (reg:SI 4 a0))",
+          "(set (reg:SI 74) (ashift:SI (reg:SI 72) (const_int 1)))",
+          "(set (reg:SI 74) (plus:SI (reg:SI 74) (reg:SI 72))) "
+          "(expr_list:REG_EQUAL (mult:SI (reg:SI 72) (const_int 3)) (nil))",
+          "(set (reg:SI 73) (plus:SI (reg:SI 30 $fp) (reg:SI 74)))",
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 72)))",
+          "(use (reg/i:SI 2 v0))",
+      },
+      /*outgoing_args_size=*/16, /*max_regno=*/75);
+  const StageStepOutput step_mult = InvertInstantiateVirtualRegsWithChoices(tail_mult_cfg, o2, {});
+  ASSERT_TRUE(step_mult.ok) << step_mult.conflict.reason;
+  VerifyAllChoicesReplayLive(tail_mult_cfg, o2, "tail_reg_equal_mult_privacy");
+
+  // 2. `tail` has a constant `REG_EQUAL` whose RHS references a non-private live
+  //    pseudo (`r72`) alongside a private temp (`r74`): `r72` must not pollute
+  //    `pending_subtemps` and block clean inversion/replay.
+  const RtlControlFlowGraph tail_const_cfg = MakeSingleBlockRtlCfg(
+      {
+          "(set (reg:SI 72) (reg:SI 4 a0))",
+          "(set (reg:SI 74) (const_int 40000))",
+          "(set (reg:SI 75) (plus:SI (reg:SI 74) (reg:SI 72))) "
+          "(expr_list:REG_EQUAL (const_int 40000) (nil))",
+          "(set (reg:SI 73) (plus:SI (reg:SI 30 $fp) (reg:SI 75)))",
+          "(set (reg/i:SI 2 v0) (plus:SI (reg:SI 73) (reg:SI 72)))",
+          "(use (reg/i:SI 2 v0))",
+      },
+      /*outgoing_args_size=*/0, /*max_regno=*/76);
+  const StageStepOutput step_const =
+      InvertInstantiateVirtualRegsWithChoices(tail_const_cfg, o2, {});
+  ASSERT_TRUE(step_const.ok) << step_const.conflict.reason;
+  VerifyAllChoicesReplayLive(tail_const_cfg, o2, "tail_reg_equal_const_privacy");
 }
 
 // =============================================================================

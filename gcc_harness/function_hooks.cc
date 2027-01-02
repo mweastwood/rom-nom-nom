@@ -5837,6 +5837,7 @@ void ApplyOptimizeLevelFlags(int optimize_level) {
 
 void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize_level) {
   flag_signed_char = 1;
+  flag_pic = 0;
   ApplyOptimizeLevelFlags(out_optimize_level != nullptr ? *out_optimize_level : 2);
 
   init_reg_sets();
@@ -5945,9 +5946,9 @@ void ApplyCompilerFlags(absl::Span<const std::string> c_flags, int* out_optimize
   ptr_mode = (target_flags & 0x0002) != 0 ? kDiMode : kSiMode;
   init_regs();
   static bool has_cached_backend_init = false;
-  static std::tuple<int, int, int, int, int> cached_backend_key{};
-  const auto cur_backend_key =
-      std::make_tuple(target_flags, mips_isa, mips_cpu, optimize > 0 ? 1 : 0, flag_caller_saves);
+  static std::tuple<int, int, int, int, int, int> cached_backend_key{};
+  const auto cur_backend_key = std::make_tuple(target_flags, mips_isa, mips_cpu,
+                                               optimize > 0 ? 1 : 0, flag_caller_saves, flag_pic);
   const bool need_backend_reinit =
       !has_cached_backend_init || cur_backend_key != cached_backend_key;
   if (add_optab != nullptr && (need_backend_reinit || flag_caller_saves != 0)) {

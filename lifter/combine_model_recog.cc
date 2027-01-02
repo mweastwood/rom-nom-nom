@@ -874,59 +874,85 @@ bool CheckAsmOperands(const RtlExpr& body, const CombineTargetConfig& cfg) {
   return false;
 }
 
-}  // namespace
-
-bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
+bool StrictRtxEqualPImpl(const RtlExpr& a, const RtlExpr& b, bool check_flags) {
   if (a.op != b.op) {
+    return false;
+  }
+  if (check_flags && a.flags != b.flags) {
     return false;
   }
   if (a.op == RtlOp::kScratch) {
     return false;
   }
+  auto norm_mode = [](RtlMachineMode m) {
+    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
+  };
   if (a.op == RtlOp::kReg) {
-    return a.RegNo() == b.RegNo() && a.mode == b.mode && a.raw_mode == b.raw_mode &&
-           a.IsArgPointerReg() == b.IsArgPointerReg();
+    return a.RegNo() == b.RegNo() && norm_mode(a.mode) == norm_mode(b.mode) &&
+           a.raw_mode == b.raw_mode && a.IsArgPointerReg() == b.IsArgPointerReg();
   }
   if (a.op == RtlOp::kConstInt) {
     return static_cast<HostWideInt>(a.int_val) == static_cast<HostWideInt>(b.int_val);
   }
   if (a.op == RtlOp::kConstDouble) {
-    return a.mode == b.mode && a.int_val == b.int_val && a.int_val_high == b.int_val_high;
+    return norm_mode(a.mode) == norm_mode(b.mode) && a.raw_mode == b.raw_mode &&
+           a.int_val == b.int_val && a.int_val_high == b.int_val_high;
   }
   if (a.op == RtlOp::kSymbolRef || a.op == RtlOp::kConstString || a.op == RtlOp::kAsmInput) {
-    return a.mode == b.mode && a.raw_mode == b.raw_mode && a.str_val == b.str_val;
+    return norm_mode(a.mode) == norm_mode(b.mode) && a.raw_mode == b.raw_mode &&
+           a.str_val == b.str_val;
   }
   if (a.op == RtlOp::kLabelRef) {
-    return a.int_val == b.int_val && a.str_val == b.str_val;
-  }
-  if (a.op == RtlOp::kSubreg) {
-    return a.mode == b.mode && a.int_val == b.int_val && a.children.size() == b.children.size() &&
-           (a.children.empty() || StrictRtxEqualP(a.children[0], b.children[0]));
-  }
-  if (a.op == RtlOp::kUnspec || a.op == RtlOp::kUnspecVolatile) {
-    if (a.mode != b.mode || a.int_val != b.int_val || a.children.size() != b.children.size()) {
+    if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
+        a.int_val != b.int_val || a.str_val != b.str_val ||
+        a.children.size() != b.children.size()) {
       return false;
     }
     for (size_t i = 0; i < a.children.size(); ++i) {
-      if (!StrictRtxEqualP(a.children[i], b.children[i])) {
+      if (!StrictRtxEqualPImpl(a.children[i], b.children[i], check_flags)) {
         return false;
       }
     }
     return true;
   }
-  auto norm_mode = [](RtlMachineMode m) {
-    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
-  };
+  if (a.op == RtlOp::kSubreg) {
+    return norm_mode(a.mode) == norm_mode(b.mode) && a.raw_mode == b.raw_mode &&
+           a.int_val == b.int_val && a.children.size() == b.children.size() &&
+           (a.children.empty() || StrictRtxEqualPImpl(a.children[0], b.children[0], check_flags));
+  }
+  if (a.op == RtlOp::kUnspec || a.op == RtlOp::kUnspecVolatile) {
+    if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
+        a.int_val != b.int_val || a.children.size() != b.children.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (!StrictRtxEqualPImpl(a.children[i], b.children[i], check_flags)) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
       (a.op == RtlOp::kUnknown && a.raw_op != b.raw_op) || a.children.size() != b.children.size()) {
     return false;
   }
+  if ((a.op == RtlOp::kAsmOperands || a.op == RtlOp::kUnknown || !a.generic_items.empty() ||
+       !b.generic_items.empty()) &&
+      a.generic_items != b.generic_items) {
+    return false;
+  }
   for (size_t i = 0; i < a.children.size(); ++i) {
-    if (!StrictRtxEqualP(a.children[i], b.children[i])) {
+    if (!StrictRtxEqualPImpl(a.children[i], b.children[i], check_flags)) {
       return false;
     }
   }
   return true;
+}
+
+}  // namespace
+
+bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
+  return StrictRtxEqualPImpl(a, b, /*check_flags=*/false);
 }
 
 std::optional<AsmOperandsParts> ExtractAsmOperandsParts(const RtlExpr& asm_op) {
@@ -975,8 +1001,12 @@ bool SameSharedAsmOperands(const RtlExpr& a, const RtlExpr& b) {
       pa->constraint_count != pb->constraint_count) {
     return false;
   }
+  // Match `gcc_context.cc:2671` (`FormatRtx` equality on `ASM_OPERANDS_INPUT_VEC`
+  // and `ASM_OPERANDS_INPUT_CONSTRAINT_VEC`), including RTL header flags (`/v`,
+  // `/u`, `/s`, `/i`, `/f`).
   for (size_t i = 0; i < pa->input_count; ++i) {
-    if (!StrictRtxEqualP(a.children[pa->input_start + i], b.children[pb->input_start + i])) {
+    if (!StrictRtxEqualPImpl(a.children[pa->input_start + i], b.children[pb->input_start + i],
+                             /*check_flags=*/true)) {
       return false;
     }
   }
@@ -986,11 +1016,12 @@ bool SameSharedAsmOperands(const RtlExpr& a, const RtlExpr& b) {
   for (size_t i = 0; i < pa->constraint_count; ++i) {
     const RtlExpr& ca = a.children[pa->constraint_start + i];
     const RtlExpr& cb = b.children[pb->constraint_start + i];
-    if (ca.op != cb.op || norm_mode(ca.mode) != norm_mode(cb.mode) || ca.raw_mode != cb.raw_mode ||
-        ca.str_val != cb.str_val || ca.generic_items != cb.generic_items) {
+    if (ca.op != cb.op || ca.flags != cb.flags || norm_mode(ca.mode) != norm_mode(cb.mode) ||
+        ca.raw_mode != cb.raw_mode || ca.str_val != cb.str_val ||
+        ca.generic_items != cb.generic_items) {
       return false;
     }
-    if (ca.op != RtlOp::kAsmInput && !StrictRtxEqualP(ca, cb)) {
+    if (ca.op != RtlOp::kAsmInput && !StrictRtxEqualPImpl(ca, cb, /*check_flags=*/true)) {
       return false;
     }
   }
@@ -1053,6 +1084,8 @@ CombineTargetConfig CombineTargetConfig::FromProfile(const CompilationProfile& p
       {"-mel", &CombineTargetConfig::target_big_endian, false},
       {"-fpic", &CombineTargetConfig::flag_pic, true},
       {"-fPIC", &CombineTargetConfig::flag_pic, true},
+      {"-fno-pic", &CombineTargetConfig::flag_pic, false},
+      {"-fno-PIC", &CombineTargetConfig::flag_pic, false},
       {"-fforce-mem", &CombineTargetConfig::flag_force_mem, true},
       {"-fno-force-mem", &CombineTargetConfig::flag_force_mem, false},
       {"-mdebuga", &CombineTargetConfig::target_debug_a, true},
@@ -1254,12 +1287,16 @@ bool MipsConstDoubleOk(const RtlExpr& op, RtlMachineMode mode) {
 // Mirrors `recog.c:755-819` (`general_operand`, honoring `cfg.volatile_ok`,
 // `reload_completed = 0`).
 bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
+  const bool mode_void = (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone);
+  const bool op_void = (op.mode == RtlMachineMode::kVoid || op.mode == RtlMachineMode::kNone);
+  // `recog.c:762-765`: reject any `VOIDmode` constant (`CONST_INT`, `VOIDmode`
+  // `CONST_DOUBLE`, `LABEL_REF`, `VOIDmode` `CONST`, etc.) when caller requires
+  // a non-integer mode (e.g. `SFmode`/`DFmode`).
+  if (op_void && !mode_void && !IsIntModeForCombine(mode)) {
+    return false;
+  }
   if (IsConstantP(op)) {
-    const bool op_void = op.mode == RtlMachineMode::kVoid || op.mode == RtlMachineMode::kNone;
-    if (op.op == RtlOp::kConstInt && mode != RtlMachineMode::kVoid && !IsIntModeForCombine(mode)) {
-      return false;
-    }
-    if (mode != RtlMachineMode::kVoid && !op_void && op.mode != mode) {
+    if (!mode_void && !op_void && op.mode != mode) {
       return false;
     }
     if (cfg.flag_pic && PicAddressNeedsScratch(op)) {
@@ -1270,7 +1307,7 @@ bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTarge
     }
     return true;
   }
-  if (mode != RtlMachineMode::kVoid && op.mode != mode) {
+  if (!mode_void && op.mode != mode) {
     return false;
   }
   const RtlExpr* cur = &op;
@@ -1280,9 +1317,8 @@ bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTarge
     }
     const RtlExpr& inner = cur->children[0];
     // `recog.c:785-787` (`INSN_SCHEDULING`): reject paradoxical `SUBREG(MEM)`.
-    if (inner.op == RtlOp::kMem &&
-        ModeByteSizeForCombine(mode != RtlMachineMode::kVoid ? mode : cur->mode) >
-            ModeByteSizeForCombine(inner.mode)) {
+    if (inner.op == RtlOp::kMem && ModeByteSizeForCombine(!mode_void ? mode : cur->mode) >
+                                       ModeByteSizeForCombine(inner.mode)) {
       return false;
     }
     cur = &inner;
@@ -1301,7 +1337,8 @@ bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTarge
 }
 
 bool IsRegisterOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  if (mode != RtlMachineMode::kVoid && op.mode != mode) {
+  const bool mode_void = (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone);
+  if (!mode_void && op.mode != mode) {
     return false;
   }
   const RtlExpr* cur = &op;

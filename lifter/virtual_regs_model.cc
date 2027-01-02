@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -49,10 +51,17 @@ HostWideInt Wrap32(int64_t val) {
   return static_cast<HostWideInt>(static_cast<UHostWideInt>(val));
 }
 
+HostWideInt AddWrap32(int64_t a, int64_t b) {
+  return static_cast<HostWideInt>(static_cast<UHostWideInt>(a) + static_cast<UHostWideInt>(b));
+}
+
+HostWideInt NegateWrap32(int64_t val) {
+  return static_cast<HostWideInt>(UHostWideInt{0} - static_cast<UHostWideInt>(val));
+}
+
 // Mirrors `expmed.c:184-200` (`negate_rtx` on `CONST_INT`).
 RtlExpr NegateConstInt(RtlMachineMode mode, const RtlExpr& x) {
-  HostWideInt val =
-      static_cast<HostWideInt>(UHostWideInt{0} - static_cast<UHostWideInt>(Wrap32(x.int_val)));
+  HostWideInt val = NegateWrap32(x.int_val);
   const int bits = ModeBitSize(mode);
   if (bits > 0 && bits < combine_model::kHostBitsPerWideInt) {
     const UHostWideInt sign_bit = UHostWideInt{1} << (bits - 1);
@@ -72,14 +81,14 @@ RtlExpr EliminateConstantTerm(const RtlExpr& x, HostWideInt* const_term) {
     return x;
   }
   if (x.children[1].op == RtlOp::kConstInt) {
-    *const_term = Wrap32(static_cast<int64_t>(*const_term) + x.children[1].int_val);
+    *const_term = AddWrap32(*const_term, x.children[1].int_val);
     return EliminateConstantTerm(x.children[0], const_term);
   }
   HostWideInt tem = 0;
   const RtlExpr x0 = EliminateConstantTerm(x.children[0], &tem);
   const RtlExpr x1 = EliminateConstantTerm(x.children[1], &tem);
   if (!StrictRtxEqualP(x0, x.children[0]) || !StrictRtxEqualP(x1, x.children[1])) {
-    *const_term = Wrap32(static_cast<int64_t>(*const_term) + static_cast<int64_t>(tem));
+    *const_term = AddWrap32(*const_term, tem);
     return RtlExpr::MakeBinary(RtlOp::kPlus, x.mode, x0, x1);
   }
   return x;
@@ -598,10 +607,13 @@ void ReplaceRtxInTree(RtlExpr* expr, const RtlExpr& from, const RtlExpr& to, int
           from.op == RtlOp::kReg && to.op == RtlOp::kMem && !to.children.empty() &&
           !to.flags.volatil &&
           ModeByteSizeForCombine(expr->mode) <= ModeByteSizeForCombine(to.mode)) {
-        int offset = static_cast<int>(expr->int_val) * cfg.UnitsPerWord();
+        HostWideInt offset =
+            static_cast<HostWideInt>(static_cast<UHostWideInt>(expr->int_val) *
+                                     static_cast<UHostWideInt>(cfg.UnitsPerWord()));
         if (cfg.target_big_endian) {
-          offset += std::min(cfg.UnitsPerWord(), ModeByteSizeForCombine(expr->children[0].mode)) -
-                    std::min(cfg.UnitsPerWord(), ModeByteSizeForCombine(expr->mode));
+          offset = AddWrap32(
+              offset, std::min(cfg.UnitsPerWord(), ModeByteSizeForCombine(expr->children[0].mode)) -
+                          std::min(cfg.UnitsPerWord(), ModeByteSizeForCombine(expr->mode)));
         }
         *expr = RtlExpr::MakeMem(expr->mode, PlusConstant(to.children[0], offset), to.flags);
         ++(*num_changes);
@@ -661,7 +673,14 @@ class VirtualRegsSimulator {
   }
 
  private:
-  RtlExpr GenRegRtx(RtlMachineMode mode) { return RtlExpr::MakeReg(mode, next_regno_++); }
+  RtlExpr GenRegRtx(RtlMachineMode mode) {
+    if (next_regno_ >= std::numeric_limits<int>::max()) {
+      ok_ = false;
+      error_detail_ = "instantiate_virtual_regs: pseudo-register number overflow";
+      return RtlExpr::MakeReg(mode, std::numeric_limits<int>::max());
+    }
+    return RtlExpr::MakeReg(mode, next_regno_++);
+  }
 
   std::pair<RtlExpr, int> VirtualMapping(int vreg) const {
     switch (vreg) {
@@ -1220,7 +1239,7 @@ class VirtualRegsSimulator {
                             bool extra_insns, int vreg, std::vector<EmittedInsn>* before_insns,
                             ParallelStripState* strip_out) {
     const auto [new_reg, raw_off] = VirtualMapping(vreg);
-    const int neg_offset = -raw_off;
+    const HostWideInt neg_offset = NegateWrap32(raw_off);
     const RtlExpr& set_expr = ResolvePathConst(*root, *loc_path);
     const RtlExpr& src = set_expr.SetSrc();
     if (src.op != RtlOp::kReg && src.op != RtlOp::kPlus) {
@@ -1534,15 +1553,24 @@ class VirtualRegsSimulator {
   std::string error_detail_;
 };
 
+int SafeNextRegnoAfter(int current, int64_t r) {
+  if (r < 0) {
+    return current;
+  }
+  const int64_t cand =
+      std::min<int64_t>(r + 1, static_cast<int64_t>(std::numeric_limits<int>::max()));
+  return std::max(current, static_cast<int>(cand));
+}
+
 void CollectRegsAndPointerFlags(const RtlExpr& expr, int* max_regno,
                                 absl::btree_set<int>* explicit_ptr_regnos) {
   expr.Visit([&](const RtlExpr& node) {
     if (node.op == RtlOp::kReg && !node.IsArgPointerReg()) {
-      const int r = node.RegNo();
-      if (r >= kFirstUserPseudoRegnum) {
-        *max_regno = std::max(*max_regno, r + 1);
-        if (node.flags.frame_related) {
-          explicit_ptr_regnos->insert(r);
+      const int64_t raw_r = node.int_val;
+      if (raw_r >= kFirstUserPseudoRegnum) {
+        *max_regno = SafeNextRegnoAfter(*max_regno, raw_r);
+        if (node.flags.frame_related && raw_r <= std::numeric_limits<int>::max()) {
+          explicit_ptr_regnos->insert(static_cast<int>(raw_r));
         }
       }
     }
@@ -1554,32 +1582,32 @@ int ComputeInitialNextRegno(const RtlControlFlowGraph& pre_cfg,
                             absl::btree_set<int>* explicit_ptr_regnos) {
   int next_regno = std::max(kFirstUserPseudoRegnum, pre_cfg.sideband.max_regno);
   for (int r : pre_cfg.sideband.pointer_regnos) {
-    next_regno = std::max(next_regno, r + 1);
+    next_regno = SafeNextRegnoAfter(next_regno, r);
     if (r >= kFirstUserPseudoRegnum) {
       explicit_ptr_regnos->insert(r);
     }
   }
   for (const auto& [r, _] : pre_cfg.sideband.reg_renumber) {
-    next_regno = std::max(next_regno, r + 1);
+    next_regno = SafeNextRegnoAfter(next_regno, r);
   }
   for (const auto& [r, _] : pre_cfg.sideband.reg_n_refs) {
-    next_regno = std::max(next_regno, r + 1);
+    next_regno = SafeNextRegnoAfter(next_regno, r);
   }
   for (const auto& [r, _] : pre_cfg.sideband.reg_n_sets) {
-    next_regno = std::max(next_regno, r + 1);
+    next_regno = SafeNextRegnoAfter(next_regno, r);
   }
   for (const auto& [r, _] : pre_cfg.sideband.reg_n_deaths) {
-    next_regno = std::max(next_regno, r + 1);
+    next_regno = SafeNextRegnoAfter(next_regno, r);
   }
   for (const auto& [r, _] : pre_cfg.sideband.reg_live_length) {
-    next_regno = std::max(next_regno, r + 1);
+    next_regno = SafeNextRegnoAfter(next_regno, r);
   }
   for (const auto& [r, _] : pre_cfg.sideband.reg_n_calls_crossed) {
-    next_regno = std::max(next_regno, r + 1);
+    next_regno = SafeNextRegnoAfter(next_regno, r);
   }
   for (const auto& [_, live_set] : pre_cfg.sideband.basic_block_live_at_start) {
     for (int r : live_set) {
-      next_regno = std::max(next_regno, r + 1);
+      next_regno = SafeNextRegnoAfter(next_regno, r);
     }
   }
   for (const RtlBasicBlock& blk : pre_cfg.rpo_blocks) {
@@ -1623,6 +1651,30 @@ bool NeedsExactBracketFormatting(const RtlExpr& expr) {
     }
   });
   return found;
+}
+
+bool HasOutOfBoundsGenericItem(const RtlExpr& expr) {
+  bool oob = false;
+  expr.Visit([&](const RtlExpr& node) {
+    if (oob) {
+      return;
+    }
+    for (const RtlExpr::GenericItem& item : node.generic_items) {
+      if (item.kind == RtlExpr::GenericItem::Kind::kChildExpr) {
+        if (item.child_index >= node.children.size()) {
+          oob = true;
+          return;
+        }
+      } else if (item.kind == RtlExpr::GenericItem::Kind::kBracketedChildSlice) {
+        if (item.child_count > 0 && (item.child_index >= node.children.size() ||
+                                     item.child_count > node.children.size() - item.child_index)) {
+          oob = true;
+          return;
+        }
+      }
+    }
+  });
+  return oob;
 }
 
 void AppendEscapedString(std::string_view text, std::string* out) {
@@ -1669,9 +1721,19 @@ void AppendExprFlagsAndMode(const RtlExpr& expr, std::string* out) {
   }
 }
 
+void AppendHeaderTokenExact(const RtlExpr& expr, std::string* out) {
+  if (expr.op == RtlOp::kUnknown) {
+    out->append(expr.raw_op);
+  } else {
+    out->append(RtlExpr::OpToString(expr.op));
+  }
+  AppendExprFlagsAndMode(expr, out);
+}
+
 // Formats an `RtlExpr` matching GCC 2.7.2 `print-rtl.c:133-158` (`case 'E'`)
 // exact bracket spacing on `ASM_OPERANDS` (`0[ (elem) ] [ (asm_input ...) ]`)
-// and `UNSPEC` / `UNSPEC_VOLATILE` (`(unspec[ (elem) ] 1)`).
+// and `UNSPEC` / `UNSPEC_VOLATILE` (`(unspec[ (elem) ] 1)`), recursing through
+// arbitrary containers and `REG_NOTES` with bounds-checked `GenericItem` access.
 void FormatGccExprWithExactBrackets(const RtlExpr& expr, std::string* out) {
   if (expr.op == RtlOp::kAsmOperands) {
     out->append("(asm_operands");
@@ -1679,27 +1741,34 @@ void FormatGccExprWithExactBrackets(const RtlExpr& expr, std::string* out) {
     bool saw_close = false;
     for (const RtlExpr::GenericItem& item : expr.generic_items) {
       switch (item.kind) {
-        case RtlExpr::GenericItem::Kind::kBracketedChildSlice:
+        case RtlExpr::GenericItem::Kind::kBracketedChildSlice: {
           if (saw_close) {
             out->push_back(' ');
           }
           out->append("[ ");
-          for (size_t i = 0; i < item.child_count; ++i) {
+          const size_t avail = (item.child_index < expr.children.size())
+                                   ? (expr.children.size() - item.child_index)
+                                   : 0;
+          const size_t count = std::min(item.child_count, avail);
+          for (size_t i = 0; i < count; ++i) {
             if (i > 0) {
               out->push_back(' ');
             }
-            FormatGccExprWithExactBrackets(expr.children.at(item.child_index + i), out);
+            FormatGccExprWithExactBrackets(expr.children[item.child_index + i], out);
           }
-          if (item.child_count > 0) {
+          if (count > 0) {
             out->push_back(' ');
           }
           out->push_back(']');
           saw_close = true;
           break;
+        }
         case RtlExpr::GenericItem::Kind::kChildExpr:
-          out->push_back(' ');
-          FormatGccExprWithExactBrackets(expr.children.at(item.child_index), out);
-          saw_close = true;
+          if (item.child_index < expr.children.size()) {
+            out->push_back(' ');
+            FormatGccExprWithExactBrackets(expr.children[item.child_index], out);
+            saw_close = true;
+          }
           break;
         case RtlExpr::GenericItem::Kind::kInt:
           absl::StrAppend(out, " ", item.int_val);
@@ -1742,32 +1811,203 @@ void FormatGccExprWithExactBrackets(const RtlExpr& expr, std::string* out) {
     absl::StrAppend(out, "] ", expr.int_val, ")");
     return;
   }
-  if (expr.IsSet() && NeedsExactBracketFormatting(expr)) {
-    out->append("(set ");
-    FormatGccExprWithExactBrackets(expr.SetDest(), out);
-    out->push_back(' ');
-    FormatGccExprWithExactBrackets(expr.SetSrc(), out);
+  if (!NeedsExactBracketFormatting(expr) && !HasOutOfBoundsGenericItem(expr)) {
+    out->append(expr.ToGccPrintRtlString());
+    return;
+  }
+  if (!expr.generic_items.empty()) {
+    out->push_back('(');
+    AppendHeaderTokenExact(expr, out);
+    for (const RtlExpr::GenericItem& item : expr.generic_items) {
+      switch (item.kind) {
+        case RtlExpr::GenericItem::Kind::kChildExpr:
+          if (item.child_index < expr.children.size()) {
+            out->push_back(' ');
+            FormatGccExprWithExactBrackets(expr.children[item.child_index], out);
+          }
+          break;
+        case RtlExpr::GenericItem::Kind::kBracketedChildSlice: {
+          out->append(" [");
+          const size_t avail = (item.child_index < expr.children.size())
+                                   ? (expr.children.size() - item.child_index)
+                                   : 0;
+          const size_t count = std::min(item.child_count, avail);
+          for (size_t i = 0; i < count; ++i) {
+            if (i > 0) {
+              out->push_back(' ');
+            }
+            FormatGccExprWithExactBrackets(expr.children[item.child_index + i], out);
+          }
+          out->push_back(']');
+          break;
+        }
+        case RtlExpr::GenericItem::Kind::kInt:
+          absl::StrAppend(out, " ", item.int_val);
+          break;
+        case RtlExpr::GenericItem::Kind::kQuotedString:
+          out->push_back(' ');
+          AppendEscapedString(item.text, out);
+          break;
+        case RtlExpr::GenericItem::Kind::kParenQuotedString:
+          out->append(" (");
+          AppendEscapedString(item.text, out);
+          out->push_back(')');
+          break;
+        case RtlExpr::GenericItem::Kind::kBareAtom:
+        case RtlExpr::GenericItem::Kind::kBracketedRaw:
+          absl::StrAppend(out, " ", item.text);
+          break;
+      }
+    }
     out->push_back(')');
     return;
   }
-  if (expr.op == RtlOp::kParallel && NeedsExactBracketFormatting(expr)) {
-    out->append("(parallel[ ");
-    for (size_t i = 0; i < expr.children.size(); ++i) {
-      if (i > 0) {
-        out->push_back(' ');
+
+  out->push_back('(');
+  AppendHeaderTokenExact(expr, out);
+  switch (expr.op) {
+    case RtlOp::kParallel:
+      if (expr.bracketed_children) {
+        out->append("[ ");
+        for (size_t i = 0; i < expr.children.size(); ++i) {
+          if (i > 0) {
+            out->push_back(' ');
+          }
+          FormatGccExprWithExactBrackets(expr.children[i], out);
+        }
+        out->append(" ] )");
+        return;
       }
-      FormatGccExprWithExactBrackets(expr.children[i], out);
-    }
-    out->append(" ] )");
-    return;
+      for (const RtlExpr& ch : expr.children) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(ch, out);
+      }
+      out->push_back(')');
+      return;
+
+    case RtlOp::kSequence:
+    case RtlOp::kAddrVec:
+      if (expr.bracketed_children) {
+        out->append(" [");
+        for (size_t i = 0; i < expr.children.size(); ++i) {
+          if (i > 0) {
+            out->push_back(' ');
+          }
+          FormatGccExprWithExactBrackets(expr.children[i], out);
+        }
+        out->append("])");
+        return;
+      }
+      for (const RtlExpr& ch : expr.children) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(ch, out);
+      }
+      out->push_back(')');
+      return;
+
+    case RtlOp::kSubreg:
+      if (!expr.children.empty()) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(expr.children[0], out);
+      }
+      absl::StrAppend(out, " ", expr.int_val, ")");
+      return;
+
+    case RtlOp::kInsnList:
+      if (expr.children.size() == 2) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(expr.children[0], out);
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(expr.children[1], out);
+      } else {
+        if (expr.int_val >= 0) {
+          absl::StrAppend(out, " ", expr.int_val);
+        }
+        if (!expr.children.empty()) {
+          out->push_back(' ');
+          FormatGccExprWithExactBrackets(expr.children[0], out);
+        }
+      }
+      out->push_back(')');
+      return;
+
+    case RtlOp::kLabelRef:
+      if (!expr.children.empty()) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(expr.children[0], out);
+      } else if (!expr.str_val.empty()) {
+        absl::StrAppend(out, " ", expr.str_val);
+      } else {
+        absl::StrAppend(out, " ", expr.int_val);
+      }
+      out->push_back(')');
+      return;
+
+    case RtlOp::kUnspec:
+    case RtlOp::kUnspecVolatile:
+      for (const RtlExpr& ch : expr.children) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(ch, out);
+      }
+      absl::StrAppend(out, " ", expr.int_val, ")");
+      return;
+
+    case RtlOp::kConstDouble:
+      for (const RtlExpr& ch : expr.children) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(ch, out);
+      }
+      if (!expr.extra_ints.empty()) {
+        for (int64_t val : expr.extra_ints) {
+          absl::StrAppend(out, " ", val);
+        }
+      } else {
+        absl::StrAppend(out, " ", expr.int_val, " ", expr.int_val_high);
+      }
+      out->push_back(')');
+      return;
+
+    default:
+      for (const RtlExpr& ch : expr.children) {
+        out->push_back(' ');
+        FormatGccExprWithExactBrackets(ch, out);
+      }
+      out->push_back(')');
+      return;
   }
-  out->append(expr.ToGccPrintRtlString());
 }
 
 RtlInsn FormatEmittedInsn(const EmittedInsn& emitted) {
   RtlInsn insn;
   insn.canonical_pattern = FormatPatternAndNotesExact(emitted.pattern, emitted.reg_notes);
   return insn;
+}
+
+// Mirrors `core/rtl_cfg.cc:81-103` (`ExtractEffectiveLoopNoteKind` and
+// `ExtractEffectiveCallFusage`) so `VerifyInstantiateVirtualRegsReplay` blames
+// the exact same blocks that `CompareAgainst` flags.
+std::optional<RtlLoopNoteKind> ExtractEffectiveLoopNoteKind(const RtlBasicBlock& blk, size_t k) {
+  if (k < blk.rtl_insns.size() && k < blk.instructions.size() &&
+      blk.rtl_insns[k].canonical_pattern == blk.instructions[k]) {
+    return blk.rtl_insns[k].loop_note_kind;
+  }
+  if (k < blk.instructions.size()) {
+    return ParseRtlLoopNoteKind(blk.instructions[k]);
+  }
+  return std::nullopt;
+}
+
+std::pair<bool, std::string> ExtractEffectiveCallFusage(const RtlBasicBlock& blk, size_t k) {
+  if (k < blk.rtl_insns.size() && blk.rtl_insns[k].has_explicit_call_fusage) {
+    return {true, BuildCallFusageChainExpr(blk.rtl_insns[k].call_fusage).ToGccPrintRtlString()};
+  }
+  if (k < blk.instructions.size()) {
+    if (auto parsed = ParsePatternAndNotes(blk.instructions[k]);
+        parsed.ok() && parsed->has_explicit_call_fusage) {
+      return {true, BuildCallFusageChainExpr(parsed->call_fusage).ToGccPrintRtlString()};
+    }
+  }
+  return {false, ""};
 }
 
 }  // namespace
@@ -1797,7 +2037,17 @@ bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
 }
 
 std::string FormatPatternAndNotesExact(const RtlExpr& pattern, absl::Span<const RtlRegNote> notes) {
-  if (!NeedsExactBracketFormatting(pattern)) {
+  bool need_exact = NeedsExactBracketFormatting(pattern) || HasOutOfBoundsGenericItem(pattern);
+  if (!need_exact) {
+    for (const RtlRegNote& note : notes) {
+      if (note.list_op == RtlOp::kExprList &&
+          (NeedsExactBracketFormatting(note.datum) || HasOutOfBoundsGenericItem(note.datum))) {
+        need_exact = true;
+        break;
+      }
+    }
+  }
+  if (!need_exact) {
     return CanonicalizeRtlPattern(FormatGccPrintRtlPatternAndNotes(pattern, notes,
                                                                    /*bracketed=*/false,
                                                                    /*call_fusage=*/{}));
@@ -1806,7 +2056,7 @@ std::string FormatPatternAndNotesExact(const RtlExpr& pattern, absl::Span<const 
   FormatGccExprWithExactBrackets(pattern, &out);
   if (!notes.empty()) {
     out.push_back(' ');
-    out.append(BuildRegNotesChainExpr(notes).ToGccPrintRtlString());
+    FormatGccExprWithExactBrackets(BuildRegNotesChainExpr(notes), &out);
   }
   return CanonicalizeRtlPattern(out);
 }
@@ -1815,11 +2065,14 @@ VirtualRegsOffsets ComputeVirtualRegsOffsets(const RtlSidebandState& sideband,
                                              const CombineTargetConfig& cfg) {
   // `config/mips/mips.h:1649-1651, 2061`: `MIPS_STACK_ALIGN(UNITS_PER_WORD)` is
   // `8` for both 32-bit (`UNITS_PER_WORD == 4`) and 64-bit (`UNITS_PER_WORD == 8`).
-  const int abicalls_slot = cfg.target_abicalls ? 8 : 0;
+  const int64_t abicalls_slot = cfg.target_abicalls ? 8 : 0;
+  const int64_t raw_var_offset = static_cast<int64_t>(sideband.outgoing_args_size) + abicalls_slot;
+  const int clamped_var_offset = static_cast<int>(std::clamp<int64_t>(
+      raw_var_offset, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
   return VirtualRegsOffsets{
       .pmode = cfg.Pmode(),
       .in_arg_offset = 0,
-      .var_offset = sideband.outgoing_args_size + abicalls_slot,
+      .var_offset = clamped_var_offset,
       .dynamic_offset = sideband.outgoing_args_size,
       .out_arg_offset = 0,
   };
@@ -1836,7 +2089,7 @@ RtlExpr PlusConstant(const RtlExpr& x_in, int64_t delta) {
     const RtlMachineMode mode = x.mode;
     switch (x.op) {
       case RtlOp::kConstInt:
-        return RtlExpr::MakeConstInt(Wrap32(x.int_val + static_cast<int64_t>(c)));
+        return RtlExpr::MakeConstInt(AddWrap32(x.int_val, c));
 
       case RtlOp::kConstDouble: {
         // Verbatim `explow.c:61-72` + `varasm.c:1857-1958` (`immed_double_const(..., VOIDmode)`).
@@ -1874,7 +2127,7 @@ RtlExpr PlusConstant(const RtlExpr& x_in, int64_t delta) {
       case RtlOp::kPlus:
         if (x.children.size() == 2) {
           if (x.children[1].op == RtlOp::kConstInt) {
-            return PlusConstant(x.children[0], static_cast<int64_t>(c) + x.children[1].int_val);
+            return PlusConstant(x.children[0], AddWrap32(c, x.children[1].int_val));
           }
           if (IsConstantP(x.children[0])) {
             return RtlExpr::MakeBinary(RtlOp::kPlus, mode, PlusConstant(x.children[0], c),
@@ -1891,19 +2144,19 @@ RtlExpr PlusConstant(const RtlExpr& x_in, int64_t delta) {
         break;
     }
 
-    const RtlMachineMode plus_mode =
-        (mode != RtlMachineMode::kNone && mode != RtlMachineMode::kVoid) ? mode
-                                                                         : RtlMachineMode::kSi;
-    x = RtlExpr::MakeBinary(RtlOp::kPlus, plus_mode, std::move(x), RtlExpr::MakeConstInt(c));
+    // Verbatim `explow.c:55, 125, 130`: preserve `GET_MODE(x)` (`VOIDmode` on
+    // `LABEL_REF` stays `VOIDmode`/`kNone`).
+    x = RtlExpr::MakeBinary(RtlOp::kPlus, mode, std::move(x), RtlExpr::MakeConstInt(c));
     if (all_constant) {
-      return RtlExpr::MakeUnary(RtlOp::kConst, plus_mode, std::move(x));
+      return RtlExpr::MakeUnary(RtlOp::kConst, mode, std::move(x));
     }
     return x;
   }
 }
 
 VirtualRegsPassResult RunInstantiateVirtualRegsPass(const RtlControlFlowGraph& pre_cfg,
-                                                    const CompilationProfile& profile) {
+                                                    const CompilationProfile& profile,
+                                                    std::string_view function_name) {
   VirtualRegsPassResult result;
   result.post_cfg = pre_cfg;
   result.emitted_insns_per_block.assign(pre_cfg.rpo_blocks.size(), 0);
@@ -1915,8 +2168,10 @@ VirtualRegsPassResult RunInstantiateVirtualRegsPass(const RtlControlFlowGraph& p
   const VirtualRegsOffsets offsets = ComputeVirtualRegsOffsets(pre_cfg.sideband, cfg);
   absl::btree_set<int> ptr_regnos;
   const int init_next_regno = ComputeInitialNextRegno(pre_cfg, &ptr_regnos);
+  const std::string resolved_fn_name =
+      function_name.empty() ? std::string("harness_func") : std::string(function_name);
 
-  VirtualRegsSimulator sim(cfg, offsets, init_next_regno, "harness_func");
+  VirtualRegsSimulator sim(cfg, offsets, init_next_regno, resolved_fn_name);
 
   for (size_t b = 0; b < pre_cfg.rpo_blocks.size(); ++b) {
     const RtlBasicBlock& pre_blk = pre_cfg.rpo_blocks[b];
@@ -1988,21 +2243,52 @@ VirtualRegsPassResult RunInstantiateVirtualRegsPass(const RtlControlFlowGraph& p
   }
 
   if (!sim.FunctionStartInsns().empty() && !result.post_cfg.rpo_blocks.empty()) {
-    RtlBasicBlock& entry = result.post_cfg.rpo_blocks[0];
-    std::vector<RtlInsn> prepended;
-    prepended.reserve(sim.FunctionStartInsns().size() + entry.rtl_insns.size());
-    for (const EmittedInsn& fn_insn : sim.FunctionStartInsns()) {
-      prepended.push_back(FormatEmittedInsn(fn_insn));
+    if (result.post_cfg.rpo_blocks[0].has_label) {
+      // Mirrors `config/mips/mips.c:890` (`emit_insn_after(seq, get_insns())`):
+      // emits before `CODE_LABEL L0` of block 0, forming a new unlabeled entry
+      // block 0 that falls through to shifted block 1.
+      for (size_t b = 0; b < result.post_cfg.rpo_blocks.size(); ++b) {
+        RtlBasicBlock& blk = result.post_cfg.rpo_blocks[b];
+        blk.id = static_cast<uint32_t>(b + 1);
+        for (size_t& succ : blk.successors) {
+          ++succ;
+        }
+        for (size_t& pred : blk.predecessors) {
+          ++pred;
+        }
+        for (size_t& target : blk.addr_vec_targets) {
+          ++target;
+        }
+      }
+      result.post_cfg.rpo_blocks[0].predecessors.insert(
+          result.post_cfg.rpo_blocks[0].predecessors.begin(), 0);
+      RtlBasicBlock new_entry;
+      new_entry.id = 0;
+      new_entry.has_label = false;
+      new_entry.successors = {1};
+      for (const EmittedInsn& fn_insn : sim.FunctionStartInsns()) {
+        new_entry.AddInsn(FormatEmittedInsn(fn_insn));
+      }
+      result.post_cfg.rpo_blocks.insert(result.post_cfg.rpo_blocks.begin(), std::move(new_entry));
+      result.emitted_insns_per_block.insert(result.emitted_insns_per_block.begin(),
+                                            sim.FunctionStartInsns().size());
+    } else {
+      RtlBasicBlock& entry = result.post_cfg.rpo_blocks[0];
+      std::vector<RtlInsn> prepended;
+      prepended.reserve(sim.FunctionStartInsns().size() + entry.rtl_insns.size());
+      for (const EmittedInsn& fn_insn : sim.FunctionStartInsns()) {
+        prepended.push_back(FormatEmittedInsn(fn_insn));
+      }
+      for (RtlInsn& orig : entry.rtl_insns) {
+        prepended.push_back(std::move(orig));
+      }
+      entry.instructions.clear();
+      entry.rtl_insns.clear();
+      for (RtlInsn& insn : prepended) {
+        entry.AddInsn(std::move(insn));
+      }
+      result.emitted_insns_per_block[0] += sim.FunctionStartInsns().size();
     }
-    for (RtlInsn& orig : entry.rtl_insns) {
-      prepended.push_back(std::move(orig));
-    }
-    entry.instructions.clear();
-    entry.rtl_insns.clear();
-    for (RtlInsn& insn : prepended) {
-      entry.AddInsn(std::move(insn));
-    }
-    result.emitted_insns_per_block[0] += sim.FunctionStartInsns().size();
   }
 
   result.post_cfg.sideband.max_regno = sim.NextRegno();
@@ -2012,9 +2298,10 @@ VirtualRegsPassResult RunInstantiateVirtualRegsPass(const RtlControlFlowGraph& p
 
 VirtualRegsReplayResult VerifyInstantiateVirtualRegsReplay(
     const RtlControlFlowGraph& pre_cfg, const RtlControlFlowGraph& expected_post_cfg,
-    const CompilationProfile& profile) {
+    const CompilationProfile& profile, std::string_view function_name) {
   VirtualRegsReplayResult out;
-  const VirtualRegsPassResult pass_res = RunInstantiateVirtualRegsPass(pre_cfg, profile);
+  const VirtualRegsPassResult pass_res =
+      RunInstantiateVirtualRegsPass(pre_cfg, profile, function_name);
   if (!pass_res.ok) {
     out.exact_match = false;
     out.first_diff_detail = pass_res.error_detail;
@@ -2042,12 +2329,11 @@ VirtualRegsReplayResult VerifyInstantiateVirtualRegsReplay(
             blk_ok = false;
             break;
           }
-          const bool act_has_fu =
-              k < act.rtl_insns.size() && act.rtl_insns[k].has_explicit_call_fusage;
-          const bool exp_has_fu =
-              k < exp.rtl_insns.size() && exp.rtl_insns[k].has_explicit_call_fusage;
-          if (act_has_fu != exp_has_fu ||
-              (act_has_fu && act.rtl_insns[k].call_fusage != exp.rtl_insns[k].call_fusage)) {
+          if (ExtractEffectiveLoopNoteKind(act, k) != ExtractEffectiveLoopNoteKind(exp, k)) {
+            blk_ok = false;
+            break;
+          }
+          if (ExtractEffectiveCallFusage(act, k) != ExtractEffectiveCallFusage(exp, k)) {
             blk_ok = false;
             break;
           }
