@@ -6058,6 +6058,8 @@ void SyncBuiltinTypesForProfile() {
       }
     }
 
+    constexpr uint8_t kMinTypeCode = 6;   // VOID_TYPE
+    constexpr uint8_t kMaxTypeCode = 24;  // LANG_TYPE
     std::vector<void*> permanent_function_types;
     std::vector<void*> permanent_array_types;
     while (!worklist.empty()) {
@@ -6067,6 +6069,9 @@ void SyncBuiltinTypesForProfile() {
         continue;
       }
       const uint8_t code = *reinterpret_cast<uint8_t*>(static_cast<char*>(t) + 16);
+      if (t == error_mark_node || code < kMinTypeCode || code > kMaxTypeCode) {
+        continue;
+      }
       auto* type_obstack = *reinterpret_cast<GccObstack**>(static_cast<char*>(t) + 152);
       const bool is_permanent = (type_obstack == &permanent_obstack);
 

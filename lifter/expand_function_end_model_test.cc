@@ -1124,6 +1124,53 @@ TEST_F(ExpandFunctionEndModelDifferentialTest,
   }
 }
 
+TEST_F(ExpandFunctionEndModelDifferentialTest,
+       AdversarialRound2SaveExprUnmentionedGapAndVirtualRegParity) {
+  const CompilationProfile o0_m1{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
+  const CompilationProfile o0_m3{.optimize_level = 0, .c_flags = {"-O0", "-mips3"}};
+  const CompilationProfile o0_m3_l64{.optimize_level = 0, .c_flags = {"-O0", "-mips3", "-mlong64"}};
+  const FunctionDeclaration void_fn = MakeFn(CType::Void(), {});
+
+  auto expect_save_expr_parity =
+      [&](const RtlControlFlowGraph& body, const CompilationProfile& prof,
+          const std::vector<int>& se_regs, size_t birth_idx, std::string_view label) {
+        hooks->ApplyCompilationProfile(prof);
+        const RtlControlFlowGraph live_post =
+            hooks->RunExpandFunctionEnd(body, void_fn, se_regs, birth_idx);
+        const ExpandFunctionEndPassResult model_res =
+            RunExpandFunctionEndPass(body, void_fn, prof, se_regs, birth_idx);
+        ASSERT_TRUE(model_res.ok) << label << ": " << model_res.error_detail;
+        const RtlCfgPassComparison cmp = model_res.post_cfg.CompareAgainst(live_post);
+        EXPECT_TRUE(cmp.MatchesExactly()) << label << ": " << cmp.mismatch_detail;
+      };
+
+  // 1. Unmentioned pseudo `75` below `sideband.max_regno = 80` defaults to `SImode`,
+  //    while out-of-range `99` (`>= max_regno`) is skipped identically on both sides.
+  {
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(/*max_regno=*/80);
+    expect_save_expr_parity(empty_body, o0_m1, {75, 99}, /*birth_idx=*/0,
+                            "unmentioned_si_and_oob_99");
+  }
+
+  // 2. Unmentioned gap pseudo `75` before mentioned `(reg:DI 76)` inherits `DImode`
+  //    from `GccContext::EnsurePseudoRegsUpTo(76, kDiMode)`.
+  {
+    const RtlControlFlowGraph body =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 76) (const_int 1))"}, /*has_label=*/false,
+                               /*has_trailing_barrier=*/false, /*max_regno=*/77);
+    expect_save_expr_parity(body, o0_m3, {75}, /*birth_idx=*/0, "unmentioned_di_gap_75");
+  }
+
+  // 3. Virtual register `68` (`virtual_incoming_args_rtx`) emits `Pmode` (`SI` on 32-bit,
+  //    `DI` on `-mlong64`).
+  {
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(kMipsFirstUserPseudoRegister);
+    expect_save_expr_parity(empty_body, o0_m1, {68}, /*birth_idx=*/0, "virtual_reg_68_o0_m1");
+    expect_save_expr_parity(empty_body, o0_m3_l64, {68}, /*birth_idx=*/0,
+                            "virtual_reg_68_o0_m3_l64");
+  }
+}
+
 // =============================================================================
 // Full Shared Corpus Differential Parity Sweep (4,928 Cases, 32 Shards)
 // =============================================================================

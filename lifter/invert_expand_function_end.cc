@@ -1,6 +1,7 @@
 #include "lifter/invert_expand_function_end.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -473,9 +474,11 @@ struct TrailingUseInfo {
   bool operator!=(const TrailingUseInfo& other) const { return !(*this == other); }
 };
 
-struct ObeyUseSuffixInfo {
+struct ObeyUseCandidate {
+  size_t k = 0;  // Ascending parameter USEs `72..72+k-1`.
   std::vector<TrailingUseInfo> parm_uses;
   std::vector<TrailingUseInfo> save_expr_uses;
+  std::vector<int> save_expr_regnos;
   size_t save_expr_birth_insn_index = 0;
 };
 
@@ -531,15 +534,20 @@ std::optional<size_t> FindReversedSaveExprBirthRunInBlock0(
   return std::nullopt;
 }
 
-// Finds the longest contiguous suffix of plain `(use (reg... r))` instructions
-// at the end of `B_{last_idx - 1}` forming either:
-//  1. Pure ascending parameter USEs `72, 73, ..., 72 + m - 1`, OR
-//  2. Ascending parameter USEs `72..72+m-1` (`m >= 1`) followed by `s >= 1`
-//     `save_expr_regs` USEs whose exact reversed run appears in block 0
-//     (`function.c:5320-5332`).
-ObeyUseSuffixInfo FindObeyUseSuffixAndSaveExprs(const RtlControlFlowGraph& post_cfg_x,
-                                                const ParsedPostCfg& parsed) {
-  ObeyUseSuffixInfo out;
+// Collects all mathematically feasible `-O0` (`obey_regdecls`) trailing USE
+// decompositions of `B_{last_idx - 1}` (`function.c:5320-5335`):
+//  1. Paired `save_expr_regs` decompositions (`s >= 1`) whose exact reversed
+//     `use_variable_after(..., parm_birth_insn)` birth run appears in `B0`
+//     (covering both `m >= 1` ascending `72..72+m-1` + `s` save_expr USEs and
+//     `m == 0` when `k_min == 0`).
+//  2. Pure ascending parameter USE suffix `72..72+m-1` (`s == 0`, `m >= max(1, k_min)`).
+//  3. Zero-strip baseline (`k == 0, s == 0`, only when `k_min == 0`).
+// Paired `save_expr_regs` candidates come first so a verified birth/end pair
+// (including when a `SAVE_EXPR` reg equals `max_parm_reg`) is preferred and
+// never masked by Step 2.
+std::vector<ObeyUseCandidate> CollectFeasibleObeyUseCandidates(
+    const RtlControlFlowGraph& post_cfg_x, const ParsedPostCfg& parsed, size_t k_min) {
+  std::vector<ObeyUseCandidate> out;
   const size_t n_blocks = post_cfg_x.rpo_blocks.size();
   if (n_blocks < 2) {
     return out;
@@ -547,40 +555,36 @@ ObeyUseSuffixInfo FindObeyUseSuffixAndSaveExprs(const RtlControlFlowGraph& post_
   const size_t prev_idx = n_blocks - 2;
   const RtlBasicBlock& prev_blk = post_cfg_x.rpo_blocks[prev_idx];
   const auto& prev_insns = parsed.blocks[prev_idx];
-  if (prev_blk.has_trailing_barrier || prev_insns.empty()) {
-    return out;
-  }
-  if (!prev_insns.back().is_loop_note && IsJumpPatternAst(prev_insns.back().pn.pattern)) {
-    return out;
-  }
 
   std::vector<TrailingUseInfo> tail_uses;
-  for (size_t k = prev_insns.size(); k > 0; --k) {
-    const std::optional<TrailingUseInfo> info = ExtractPlainPseudoUseInfo(prev_insns[k - 1]);
-    if (!info.has_value()) {
-      break;
-    }
-    tail_uses.push_back(*info);
-  }
-  std::reverse(tail_uses.begin(), tail_uses.end());
-
-  // 1. Pure ascending parameter USE suffix `72..72+m-1` with no trailing SAVE_EXPRs.
-  for (size_t start = 0; start < tail_uses.size(); ++start) {
-    bool matches = true;
-    for (size_t j = start; j < tail_uses.size(); ++j) {
-      if (tail_uses[j].regno != kMipsFirstUserPseudoRegister + static_cast<int>(j - start)) {
-        matches = false;
+  if (!prev_blk.has_trailing_barrier && !prev_insns.empty() &&
+      (prev_insns.back().is_loop_note || !IsJumpPatternAst(prev_insns.back().pn.pattern))) {
+    for (size_t k = prev_insns.size(); k > 0; --k) {
+      const std::optional<TrailingUseInfo> info = ExtractPlainPseudoUseInfo(prev_insns[k - 1]);
+      if (!info.has_value()) {
         break;
       }
+      tail_uses.push_back(*info);
     }
-    if (matches) {
-      out.parm_uses.assign(tail_uses.begin() + static_cast<ptrdiff_t>(start), tail_uses.end());
-      return out;
-    }
+    std::reverse(tail_uses.begin(), tail_uses.end());
   }
 
-  // 2. Ascending `72..72+m-1` followed by `s >= 1` `save_expr_regs` USEs paired
-  //    with their reversed `use_variable_after(..., parm_birth_insn)` run in `B0`.
+  auto make_save_expr_cand = [&](size_t parm_start, size_t m, size_t se_start, size_t birth_pos) {
+    ObeyUseCandidate cand;
+    cand.k = m;
+    cand.parm_uses.assign(tail_uses.begin() + static_cast<ptrdiff_t>(parm_start),
+                          tail_uses.begin() + static_cast<ptrdiff_t>(parm_start + m));
+    cand.save_expr_uses.assign(tail_uses.begin() + static_cast<ptrdiff_t>(se_start),
+                               tail_uses.end());
+    cand.save_expr_regnos.reserve(cand.save_expr_uses.size());
+    for (const TrailingUseInfo& u : cand.save_expr_uses) {
+      cand.save_expr_regnos.push_back(u.regno);
+    }
+    cand.save_expr_birth_insn_index = birth_pos;
+    return cand;
+  };
+
+  // 1a. Ascending `72..72+m-1` (`m >= max(1, k_min)`) + `s >= 1` paired `save_expr_regs`.
   for (size_t start = 0; start < tail_uses.size(); ++start) {
     if (tail_uses[start].regno != kMipsFirstUserPseudoRegister) {
       continue;
@@ -591,7 +595,8 @@ ObeyUseSuffixInfo FindObeyUseSuffixAndSaveExprs(const RtlControlFlowGraph& post_
                kMipsFirstUserPseudoRegister + static_cast<int>(max_m)) {
       ++max_m;
     }
-    for (size_t m = max_m; m >= 1; --m) {
+    const size_t min_m = std::max<size_t>(1, k_min);
+    for (size_t m = max_m; m >= min_m; --m) {
       const size_t se_start = start + m;
       if (se_start >= tail_uses.size()) {
         continue;
@@ -603,13 +608,48 @@ ObeyUseSuffixInfo FindObeyUseSuffixAndSaveExprs(const RtlControlFlowGraph& post_
       const std::optional<size_t> birth_pos =
           FindReversedSaveExprBirthRunInBlock0(parsed, cand_se, max_b0_end);
       if (birth_pos.has_value()) {
-        out.parm_uses.assign(tail_uses.begin() + static_cast<ptrdiff_t>(start),
-                             tail_uses.begin() + static_cast<ptrdiff_t>(se_start));
-        out.save_expr_uses.assign(cand_se.begin(), cand_se.end());
-        out.save_expr_birth_insn_index = *birth_pos;
-        return out;
+        out.push_back(make_save_expr_cand(start, m, se_start, *birth_pos));
       }
     }
+  }
+
+  // 1b. Zero parameter USEs (`m == 0`, only when `k_min == 0`) + `s >= 1` paired `save_expr_regs`.
+  if (k_min == 0) {
+    for (size_t se_start = 0; se_start < tail_uses.size(); ++se_start) {
+      const size_t se_count = tail_uses.size() - se_start;
+      const absl::Span<const TrailingUseInfo> cand_se(tail_uses.data() + se_start, se_count);
+      const size_t max_b0_end =
+          (prev_idx == 0) ? (prev_insns.size() - se_count) : parsed.blocks[0].size();
+      const std::optional<size_t> birth_pos =
+          FindReversedSaveExprBirthRunInBlock0(parsed, cand_se, max_b0_end);
+      if (birth_pos.has_value()) {
+        out.push_back(make_save_expr_cand(se_start, /*m=*/0, se_start, *birth_pos));
+      }
+    }
+  }
+
+  // 2. Pure ascending parameter USE suffix `72..72+m-1` (`s == 0`, `m >= max(1, k_min)`).
+  for (size_t start = 0; start < tail_uses.size(); ++start) {
+    bool matches = true;
+    for (size_t j = start; j < tail_uses.size(); ++j) {
+      if (tail_uses[j].regno != kMipsFirstUserPseudoRegister + static_cast<int>(j - start)) {
+        matches = false;
+        break;
+      }
+    }
+    const size_t m = tail_uses.size() - start;
+    if (matches && m >= k_min) {
+      ObeyUseCandidate cand;
+      cand.k = m;
+      cand.parm_uses.assign(tail_uses.begin() + static_cast<ptrdiff_t>(start), tail_uses.end());
+      out.push_back(std::move(cand));
+      break;
+    }
+  }
+
+  // 3. Zero-strip baseline (`k == 0, s == 0`, only when `k_min == 0`).
+  if (k_min == 0) {
+    out.push_back(ObeyUseCandidate{});
   }
   return out;
 }
@@ -676,7 +716,7 @@ bool BlockEndsInJumpOrBarrier(const RtlControlFlowGraph& cfg, const ParsedPostCf
 // `-O0` USEs from `B_{last_idx - 1}` (plus any paired `save_expr_count` birth
 // USEs at `save_expr_birth_insn_index` in `B0`) and either stripping `B_end`
 // (`retain_end_label == false`) or retaining empty labeled `B_end`
-// (`retain_end_label == true`, only valid when `k == 0`).
+// (`retain_end_label == true`, only valid when `k == 0 && save_expr_count == 0`).
 RtlControlFlowGraph BuildCandidateBodyCfg(const RtlControlFlowGraph& post_cfg_x,
                                           const ParsedPostCfg& parsed, size_t k,
                                           bool retain_end_label, size_t save_expr_count = 0,
@@ -685,8 +725,8 @@ RtlControlFlowGraph BuildCandidateBodyCfg(const RtlControlFlowGraph& post_cfg_x,
   const size_t n = body.rpo_blocks.size();
   const size_t last_idx = n - 1;
 
-  if (k > 0) {
-    // When `k > 0`, `B_end` is ALWAYS stripped.
+  if (k > 0 || save_expr_count > 0) {
+    // When `k + save_expr_count > 0`, `B_end` is ALWAYS stripped.
     RtlBasicBlock& prev = body.rpo_blocks[last_idx - 1];
     PopTrailingInstructionsPreservingMetadata(&prev, k + save_expr_count);
     if (save_expr_count > 0) {
@@ -834,13 +874,34 @@ CType RecoverCanonicalReturnType(const RtlControlFlowGraph& body_cfg, const Pars
   }
 }
 
-FunctionDeclaration BuildCandidateFuncDecl(const RtlControlFlowGraph& body_cfg,
-                                           const ParsedPostCfg& parsed,
-                                           const ExpandFunctionEndTargetConfig& cfg,
-                                           bool returns_struct, size_t k,
-                                           absl::Span<const TrailingUseInfo> suffix_uses,
-                                           bool prefer_small_blk3_sideband, size_t b0_erased_pos,
-                                           size_t b0_erased_count, std::string_view function_name) {
+enum class ParmSlotChoice : uint8_t {
+  kNone = 0,
+  kNonRegS8OneSlot,
+  kNonRegS8TwoSlot,
+  kNonRegS16TwoSlot,
+  kSmallBlkOneSlot,
+  kRegS32,
+  kRegS64,
+  kRegF32,
+  kRegF64,
+  kRegS8TwoSlot,
+  kRegS16TwoSlot,
+  kRegS8ThreeSlot,
+  kRegS16ThreeSlot,
+};
+
+struct ParmPartitionCell {
+  bool reachable = false;
+  ParmSlotChoice choice = ParmSlotChoice::kNone;
+  uint8_t step = 0;
+  uint8_t next_aw = 0;
+};
+
+std::optional<FunctionDeclaration> BuildCandidateFuncDecl(
+    const RtlControlFlowGraph& body_cfg, const ParsedPostCfg& parsed,
+    const ExpandFunctionEndTargetConfig& cfg, bool returns_struct, size_t k,
+    absl::Span<const TrailingUseInfo> suffix_uses, bool prefer_small_blk3_sideband,
+    size_t b0_erased_pos, size_t b0_erased_count, std::string_view function_name) {
   CType ret_type =
       RecoverCanonicalReturnType(body_cfg, parsed, returns_struct, b0_erased_pos, b0_erased_count);
   std::string name = function_name.empty() ? "harness_func" : std::string(function_name);
@@ -848,141 +909,189 @@ FunctionDeclaration BuildCandidateFuncDecl(const RtlControlFlowGraph& body_cfg,
   std::vector<CParameter> params;
   const size_t k_min = returns_struct ? 1u : 0u;
   if (cfg.obey_regdecls && k > k_min) {
+    if (suffix_uses.size() < k) {
+      return std::nullopt;
+    }
     const absl::btree_set<int> mentioned =
         CollectMentionedPseudosInBody(body_cfg, parsed, b0_erased_pos, b0_erased_count);
     const size_t extra_params = k - k_min;
     const size_t suffix_offset = suffix_uses.size() - k;
-    int arg_words = returns_struct ? 1 : 0;
-    params.reserve(extra_params);
-    size_t i = 0;
     const bool mint64_64bit = cfg.target_int64 && cfg.combine_cfg.target_64bit;
-    while (i < extra_params) {
-      const TrailingUseInfo& slot_use = suffix_uses[suffix_offset + k_min + i];
-      const bool is_mentioned = mentioned.contains(slot_use.regno);
-      if (!is_mentioned && slot_use.flags.volatil) {
-        // Unmentioned `REG_USERVAR_P = 1` (`/v`) parameter slot at `-O0`:
-        // comes from a `register` parameter (`DECL_REGISTER`, `function.c:3605`).
-        // Sub-`int` (`QI`/`HI`) `register` params allocate:
-        // - 2 slots `[r:QI/HI /v, r+1:SI]` when `!mint64_64bit`, or
-        // - 3 slots `[r:QI/HI /v, r+1:DI, r+2:QI/HI]` when `mint64_64bit`
-        //   (`mips.md:2028-2044` `truncdiqi2`/`truncdihi2` temp).
-        if (slot_use.mode == RtlMachineMode::kQi || slot_use.mode == RtlMachineMode::kHi) {
-          if (mint64_64bit && i + 2 < extra_params) {
-            const TrailingUseInfo& next_use = suffix_uses[suffix_offset + k_min + i + 1];
-            const TrailingUseInfo& trunc_use = suffix_uses[suffix_offset + k_min + i + 2];
-            if (next_use.mode == RtlMachineMode::kDi && !next_use.flags.volatil &&
-                trunc_use.mode == slot_use.mode && !trunc_use.flags.volatil) {
-              CType ptype = (slot_use.mode == RtlMachineMode::kQi) ? CType::S8() : CType::S16();
-              params.push_back(CParameter{std::move(ptype), absl::StrCat("p", params.size()),
-                                          /*is_register=*/true});
-              ++arg_words;
-              i += 3;
-              continue;
-            }
-          } else if (!mint64_64bit && i + 1 < extra_params) {
-            const TrailingUseInfo& next_use = suffix_uses[suffix_offset + k_min + i + 1];
-            if (next_use.mode == cfg.IntMode() && !next_use.flags.volatil) {
-              CType ptype = (slot_use.mode == RtlMachineMode::kQi) ? CType::S8() : CType::S16();
-              params.push_back(CParameter{std::move(ptype), absl::StrCat("p", params.size()),
-                                          /*is_register=*/true});
-              ++arg_words;
-              i += 2;
-              continue;
-            }
-          }
-        }
-        std::optional<CType> reg_type;
-        switch (slot_use.mode) {
-          case RtlMachineMode::kSi:
-            if (!cfg.target_int64) {
-              reg_type = CType::S32();
-            }
-            break;
-          case RtlMachineMode::kDi:
-            reg_type = CType::S64();
-            break;
-          case RtlMachineMode::kSf:
-            if (!cfg.flag_float_store) {
-              reg_type = CType::F32();
-            }
-            break;
-          case RtlMachineMode::kDf:
-            if (!cfg.flag_float_store) {
-              reg_type = CType::F64();
-            }
-            break;
-          default:
-            break;
-        }
-        if (reg_type.has_value()) {
-          if (!cfg.combine_cfg.target_64bit &&
-              (slot_use.mode == RtlMachineMode::kDi || slot_use.mode == RtlMachineMode::kDf)) {
-            arg_words += (arg_words & 1);
-            arg_words += 2;
-          } else {
-            ++arg_words;
-          }
-          params.push_back(CParameter{std::move(*reg_type), absl::StrCat("p", params.size()),
-                                      /*is_register=*/true});
-          ++i;
-          continue;
-        }
+    const RtlMachineMode int_mode = cfg.IntMode();
+    const bool int_is_double_word = (int_mode == RtlMachineMode::kDi);
+
+    // Exact compatibility between a candidate `assign_parms` slot `(slot_mode, slot_user_var)`
+    // and observed trailing USE `u`: if `u.regno` is mentioned in `body_cfg`, `ParseRtx`
+    // overwrites its mode and sticky-ORs flags, so `slot_user_var = true` requires
+    // `u.flags.volatil`; if unmentioned, `assign_parms` owns both exact mode and flags.
+    auto slot_matches = [&](const TrailingUseInfo& u, RtlMachineMode slot_mode,
+                            bool slot_user_var) {
+      if (mentioned.contains(u.regno)) {
+        return !slot_user_var || u.flags.volatil;
       }
-      // Under `-mips3 -mint64 -O0`, a non-`register` `s8`/`s16` parameter
-      // allocates 2 consecutive non-`/v` slots `[r:DI, r+1:QI/HI]` (`truncdiqi2`/`truncdihi2`).
-      if (mint64_64bit && !slot_use.flags.volatil && i + 1 < extra_params) {
-        const TrailingUseInfo& next_use = suffix_uses[suffix_offset + k_min + i + 1];
-        if (!next_use.flags.volatil &&
-            (next_use.mode == RtlMachineMode::kQi || next_use.mode == RtlMachineMode::kHi ||
-             mentioned.contains(next_use.regno))) {
-          CType ptype = (next_use.mode == RtlMachineMode::kHi) ? CType::S16() : CType::S8();
-          params.push_back(CParameter{std::move(ptype), absl::StrCat("p", params.size())});
-          ++arg_words;
-          i += 2;
-          continue;
-        }
-      }
-      // If `slot_use.regno` is unmentioned in `body_cfg`, `assign_parms` owns its
-      // initial mode (`IntMode()` for `s8` `tempreg`, or `DI` under `-mips3`
-      // big-endian (`expr.c:1754` `BYTES_BIG_ENDIAN`) for a small `BLKmode`
-      // arg-reg struct shift pseudo: 5-byte by default to preserve
-      // `has_small_struct_arg == false`, or 3-byte when `post_cfg_x` carries
-      // small-struct prologue sideband). If it IS mentioned in `body_cfg`,
-      // `ParseRtx` / `restore_reg_data` updates `regno_reg_rtx[r]` from `body_cfg`.
-      if (!is_mentioned && slot_use.mode == RtlMachineMode::kDi && !slot_use.flags.Any() &&
-          cfg.combine_cfg.target_64bit && cfg.combine_cfg.target_big_endian && arg_words < 4) {
-        params.push_back(CParameter{prefer_small_blk3_sideband ? MakeCanonicalSmallBlk3ParamType()
-                                                               : MakeCanonicalSmallBlk5ParamType(),
-                                    absl::StrCat("p", params.size())});
-      } else if (mint64_64bit && slot_use.flags.volatil) {
-        params.push_back(
-            CParameter{CType::S64(), absl::StrCat("p", params.size()), /*is_register=*/true});
+      return u.mode == slot_mode && u.flags.volatil == slot_user_var && !u.flags.in_struct &&
+             !u.flags.unchanging && !u.flags.integrated && !u.flags.frame_related;
+    };
+    auto advance_aw = [&](int aw, bool double_word_on_32bit) -> uint8_t {
+      if (double_word_on_32bit && !cfg.combine_cfg.target_64bit) {
+        aw += (aw & 1);
+        aw += 2;
       } else {
-        params.push_back(CParameter{CType::S8(), absl::StrCat("p", params.size())});
+        aw += 1;
       }
-      ++arg_words;
-      ++i;
+      return static_cast<uint8_t>(std::min(aw, 4));
+    };
+
+    // Exact backward DP over `(slot_index, arg_words_clamped_to_4)` so every
+    // emitted `CParameter` consumes the exact number of `assign_parms` pseudo
+    // slots (1, 2, or 3) across all MIPS profiles including `-mips3 -mint64`.
+    std::vector<std::array<ParmPartitionCell, 5>> dp(extra_params + 1);
+    for (int aw = 0; aw <= 4; ++aw) {
+      dp[extra_params][aw].reachable = true;
+    }
+
+    for (size_t i = extra_params; i > 0; --i) {
+      const size_t idx = i - 1;
+      const TrailingUseInfo& u0 = suffix_uses[suffix_offset + k_min + idx];
+      for (int aw = 0; aw <= 4; ++aw) {
+        auto try_trans = [&](ParmSlotChoice choice, uint8_t step, bool double_word_on_32bit) {
+          const uint8_t naw = advance_aw(aw, double_word_on_32bit);
+          if (dp[idx + step][naw].reachable) {
+            dp[idx][aw] = ParmPartitionCell{
+                .reachable = true,
+                .choice = choice,
+                .step = step,
+                .next_aw = naw,
+            };
+            return true;
+          }
+          return false;
+        };
+
+        if (!mint64_64bit && slot_matches(u0, int_mode, false) &&
+            try_trans(ParmSlotChoice::kNonRegS8OneSlot, 1, int_is_double_word)) {
+          continue;
+        }
+        if (mint64_64bit && idx + 1 < extra_params) {
+          const TrailingUseInfo& u1 = suffix_uses[suffix_offset + k_min + idx + 1];
+          if (slot_matches(u0, RtlMachineMode::kDi, false) &&
+              slot_matches(u1, RtlMachineMode::kQi, false) &&
+              try_trans(ParmSlotChoice::kNonRegS8TwoSlot, 2, false)) {
+            continue;
+          }
+          if (slot_matches(u0, RtlMachineMode::kDi, false) &&
+              slot_matches(u1, RtlMachineMode::kHi, false) &&
+              try_trans(ParmSlotChoice::kNonRegS16TwoSlot, 2, false)) {
+            continue;
+          }
+        }
+        if (cfg.combine_cfg.target_64bit && cfg.combine_cfg.target_big_endian && aw < 4 &&
+            slot_matches(u0, RtlMachineMode::kDi, false) &&
+            try_trans(ParmSlotChoice::kSmallBlkOneSlot, 1, false)) {
+          continue;
+        }
+        if (u0.flags.volatil) {
+          if (!cfg.target_int64 && slot_matches(u0, RtlMachineMode::kSi, true) &&
+              try_trans(ParmSlotChoice::kRegS32, 1, false)) {
+            continue;
+          }
+          if (slot_matches(u0, RtlMachineMode::kDi, true) &&
+              try_trans(ParmSlotChoice::kRegS64, 1, true)) {
+            continue;
+          }
+          if (!cfg.flag_float_store && slot_matches(u0, RtlMachineMode::kSf, true) &&
+              try_trans(ParmSlotChoice::kRegF32, 1, false)) {
+            continue;
+          }
+          if (!cfg.flag_float_store && slot_matches(u0, RtlMachineMode::kDf, true) &&
+              try_trans(ParmSlotChoice::kRegF64, 1, true)) {
+            continue;
+          }
+          if (!mint64_64bit && idx + 1 < extra_params) {
+            const TrailingUseInfo& u1 = suffix_uses[suffix_offset + k_min + idx + 1];
+            if (slot_matches(u0, RtlMachineMode::kQi, true) && slot_matches(u1, int_mode, false) &&
+                try_trans(ParmSlotChoice::kRegS8TwoSlot, 2, int_is_double_word)) {
+              continue;
+            }
+            if (slot_matches(u0, RtlMachineMode::kHi, true) && slot_matches(u1, int_mode, false) &&
+                try_trans(ParmSlotChoice::kRegS16TwoSlot, 2, int_is_double_word)) {
+              continue;
+            }
+          }
+          if (mint64_64bit && idx + 2 < extra_params) {
+            const TrailingUseInfo& u1 = suffix_uses[suffix_offset + k_min + idx + 1];
+            const TrailingUseInfo& u2 = suffix_uses[suffix_offset + k_min + idx + 2];
+            if (slot_matches(u0, RtlMachineMode::kQi, true) &&
+                slot_matches(u1, RtlMachineMode::kDi, false) &&
+                slot_matches(u2, RtlMachineMode::kQi, false) &&
+                try_trans(ParmSlotChoice::kRegS8ThreeSlot, 3, false)) {
+              continue;
+            }
+            if (slot_matches(u0, RtlMachineMode::kHi, true) &&
+                slot_matches(u1, RtlMachineMode::kDi, false) &&
+                slot_matches(u2, RtlMachineMode::kHi, false) &&
+                try_trans(ParmSlotChoice::kRegS16ThreeSlot, 3, false)) {
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    const uint8_t initial_aw = returns_struct ? 1u : 0u;
+    if (!dp[0][initial_aw].reachable) {
+      return std::nullopt;
+    }
+
+    params.reserve(extra_params);
+    size_t cur_i = 0;
+    uint8_t cur_aw = initial_aw;
+    while (cur_i < extra_params) {
+      const ParmPartitionCell& cell = dp[cur_i][cur_aw];
+      std::string pname = absl::StrCat("p", params.size());
+      switch (cell.choice) {
+        case ParmSlotChoice::kNonRegS8OneSlot:
+        case ParmSlotChoice::kNonRegS8TwoSlot:
+          params.push_back(CParameter{CType::S8(), std::move(pname)});
+          break;
+        case ParmSlotChoice::kNonRegS16TwoSlot:
+          params.push_back(CParameter{CType::S16(), std::move(pname)});
+          break;
+        case ParmSlotChoice::kSmallBlkOneSlot:
+          params.push_back(CParameter{prefer_small_blk3_sideband
+                                          ? MakeCanonicalSmallBlk3ParamType()
+                                          : MakeCanonicalSmallBlk5ParamType(),
+                                      std::move(pname)});
+          break;
+        case ParmSlotChoice::kRegS32:
+          params.push_back(CParameter{CType::S32(), std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegS64:
+          params.push_back(CParameter{CType::S64(), std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegF32:
+          params.push_back(CParameter{CType::F32(), std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegF64:
+          params.push_back(CParameter{CType::F64(), std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegS8TwoSlot:
+        case ParmSlotChoice::kRegS8ThreeSlot:
+          params.push_back(CParameter{CType::S8(), std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kRegS16TwoSlot:
+        case ParmSlotChoice::kRegS16ThreeSlot:
+          params.push_back(CParameter{CType::S16(), std::move(pname), /*is_register=*/true});
+          break;
+        case ParmSlotChoice::kNone:
+          return std::nullopt;
+      }
+      cur_i += cell.step;
+      cur_aw = cell.next_aw;
     }
   }
   return FunctionDeclaration(std::move(ret_type), std::move(name), std::move(params),
                              std::make_unique<CompoundStatement>());
-}
-
-// Because `parm_uses` is strictly ascending `72..72+max_k-1`, any intermediate
-// `0 < k < max_k` would leave `72 + max_k - k - 1` at the tail of `body_cfg`
-// and append `72..72+k-1` on replay (`72 != 72 + max_k - k`), which cannot match.
-// Thus only `{max_k}` (when `max_k >= k_min`) and `{0}` (when `k_min == 0`) are
-// mathematically feasible.
-std::vector<size_t> BuildFeasibleObeyKCandidates(size_t k_min, size_t max_k) {
-  std::vector<size_t> candidates;
-  if (max_k < k_min) {
-    return candidates;
-  }
-  candidates.push_back(max_k);
-  if (k_min == 0 && max_k > 0) {
-    candidates.push_back(0);
-  }
-  return candidates;
 }
 
 void PopulateProvenance(size_t input_num_blocks, const RtlControlFlowGraph& body_cfg,
@@ -1067,8 +1176,7 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
   // Step 1: Analyze `-O0` (`obey_regdecls`) trailing ascending parameter USEs
   // and optional `save_expr_regs` suffix paired with block-0 birth USEs.
   const size_t k_min = (cfg.obey_regdecls && returns_struct) ? 1u : 0u;
-  ObeyUseSuffixInfo obey_suffix;
-  std::vector<int> candidate_save_expr_regnos;
+  std::vector<ObeyUseCandidate> obey_candidates;
   if (cfg.obey_regdecls) {
     if (n_blocks == 1) {
       if (returns_struct) {
@@ -1080,12 +1188,8 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
         return out;
       }
     } else {
-      obey_suffix = FindObeyUseSuffixAndSaveExprs(post_cfg_x, parsed);
-      candidate_save_expr_regnos.reserve(obey_suffix.save_expr_uses.size());
-      for (const TrailingUseInfo& u : obey_suffix.save_expr_uses) {
-        candidate_save_expr_regnos.push_back(u.regno);
-      }
-      if (obey_suffix.parm_uses.size() < k_min) {
+      obey_candidates = CollectFeasibleObeyUseCandidates(post_cfg_x, parsed, k_min);
+      if (obey_candidates.empty()) {
         out.ok = false;
         out.conflict = MakeBlocksConflict(
             {last_idx - 1, last_idx},
@@ -1096,20 +1200,31 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     }
   }
 
-  // Helper: test whether `(k, retain_end_label)` replays identically.
-  auto verify_candidate = [&](size_t k, bool retain_end_label,
+  // Helper: test whether `(cand, retain_end_label)` replays identically.
+  auto verify_candidate = [&](const ObeyUseCandidate& cand, bool retain_end_label,
                               ExpandFunctionEndReplayResult* last_replay) -> bool {
-    const absl::Span<const int> se_regs =
-        (k > 0) ? absl::MakeConstSpan(candidate_save_expr_regnos) : absl::Span<const int>{};
-    const size_t se_birth =
-        (k > 0 && !se_regs.empty()) ? obey_suffix.save_expr_birth_insn_index : 0;
-    RtlControlFlowGraph trial_body =
-        BuildCandidateBodyCfg(post_cfg_x, parsed, k, retain_end_label, se_regs.size(), se_birth);
-    FunctionDeclaration trial_decl =
-        BuildCandidateFuncDecl(trial_body, parsed, cfg, returns_struct, k, obey_suffix.parm_uses,
+    const absl::Span<const int> se_regs(cand.save_expr_regnos);
+    const size_t se_birth = !se_regs.empty() ? cand.save_expr_birth_insn_index : 0;
+    RtlControlFlowGraph trial_body = BuildCandidateBodyCfg(
+        post_cfg_x, parsed, cand.k, retain_end_label, se_regs.size(), se_birth);
+    std::optional<FunctionDeclaration> trial_decl =
+        BuildCandidateFuncDecl(trial_body, parsed, cfg, returns_struct, cand.k, cand.parm_uses,
                                prefer_small_blk3_sideband, se_birth, se_regs.size(), function_name);
+    if (!trial_decl.has_value()) {
+      if (last_replay != nullptr) {
+        ExpandFunctionEndReplayResult fail;
+        fail.exact_match = false;
+        fail.first_diff_detail =
+            "No exact assign_parms parameter partition for trailing -O0 USE slots";
+        if (last_idx > 0) {
+          fail.mismatched_blocks.insert(last_idx - 1);
+        }
+        *last_replay = std::move(fail);
+      }
+      return false;
+    }
     ExpandFunctionEndReplayResult replay = VerifyExpandFunctionEndReplay(
-        trial_body, trial_decl, post_cfg_x, profile, se_regs, se_birth);
+        trial_body, *trial_decl, post_cfg_x, profile, se_regs, se_birth);
     const bool matched = replay.exact_match;
     if (last_replay != nullptr) {
       *last_replay = std::move(replay);
@@ -1117,7 +1232,8 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     return matched;
   };
 
-  size_t selected_k = 0;
+  ObeyUseCandidate selected_cand;
+  bool any_verified_has_save_expr = false;
   std::optional<ChoicePoint> pending_kind2_choice;
   ExpandFunctionEndReplayResult last_failed_replay;
   bool have_failed_replay = false;
@@ -1130,24 +1246,25 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     const bool suppress_kind2 =
         guidance.suppress_choice_blocks.contains(use_input_blk) && (explicit_alt2 == 0);
 
-    const std::vector<size_t> k_candidates =
-        BuildFeasibleObeyKCandidates(k_min, obey_suffix.parm_uses.size());
-    std::vector<size_t> verified_k;
-    for (size_t cand_k : k_candidates) {
-      bool ok_k = false;
+    std::vector<ObeyUseCandidate> verified_candidates;
+    for (const ObeyUseCandidate& cand : obey_candidates) {
+      bool ok_cand = false;
       ExpandFunctionEndReplayResult rep;
-      if (cand_k > 0) {
-        ok_k = verify_candidate(cand_k, /*retain_end_label=*/false, &rep);
+      if (cand.k > 0 || !cand.save_expr_regnos.empty()) {
+        ok_cand = verify_candidate(cand, /*retain_end_label=*/false, &rep);
       } else {
         if (!has_non_return_jump_ref) {
-          ok_k = verify_candidate(/*k=*/0, /*retain_end_label=*/false, &rep);
+          ok_cand = verify_candidate(cand, /*retain_end_label=*/false, &rep);
         }
-        if (!ok_k) {
-          ok_k = verify_candidate(/*k=*/0, /*retain_end_label=*/true, &rep);
+        if (!ok_cand) {
+          ok_cand = verify_candidate(cand, /*retain_end_label=*/true, &rep);
         }
       }
-      if (ok_k) {
-        verified_k.push_back(cand_k);
+      if (ok_cand) {
+        if (!cand.save_expr_regnos.empty()) {
+          any_verified_has_save_expr = true;
+        }
+        verified_candidates.push_back(cand);
         if (suppress_kind2) {
           break;
         }
@@ -1157,7 +1274,7 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
       }
     }
 
-    if (verified_k.empty()) {
+    if (verified_candidates.empty()) {
       out.ok = false;
       out.conflict = have_failed_replay
                          ? BuildConflictFromReplay(last_failed_replay, last_idx)
@@ -1167,31 +1284,34 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     }
 
     size_t alt2 = 0;
-    if (verified_k.size() >= 2 && !suppress_kind2) {
-      alt2 = std::min(explicit_alt2, verified_k.size() - 1);
+    if (verified_candidates.size() >= 2 && !suppress_kind2) {
+      alt2 = std::min(explicit_alt2, verified_candidates.size() - 1);
       ChoicePoint cp;
       cp.stage = PipelineStage::kStage13Expand;
       cp.choice_id = cid2;
-      cp.num_alternatives = verified_k.size();
-      const size_t max_verified_k = verified_k.front();
-      for (size_t r = 0; r < max_verified_k; ++r) {
-        cp.scope.pseudo_regs.insert(kMipsFirstUserPseudoRegister + static_cast<int>(r));
-      }
-      for (int r : candidate_save_expr_regnos) {
-        cp.scope.pseudo_regs.insert(r);
+      cp.num_alternatives = verified_candidates.size();
+      size_t max_verified_strip = 0;
+      for (const ObeyUseCandidate& vc : verified_candidates) {
+        max_verified_strip = std::max(max_verified_strip, vc.k + vc.save_expr_regnos.size());
+        for (size_t r = 0; r < vc.k; ++r) {
+          cp.scope.pseudo_regs.insert(kMipsFirstUserPseudoRegister + static_cast<int>(r));
+        }
+        for (int r : vc.save_expr_regnos) {
+          cp.scope.pseudo_regs.insert(r);
+        }
       }
       cp.debug_label =
-          absl::StrFormat("obey_regdecls_use_count_b%zu_max%zu", use_input_blk, max_verified_k);
+          absl::StrFormat("obey_regdecls_use_count_b%zu_max%zu", use_input_blk, max_verified_strip);
       pending_kind2_choice = std::move(cp);
     }
-    selected_k = verified_k[alt2];
+    selected_cand = std::move(verified_candidates[alt2]);
   }
 
   // Step 2: Resolve `B_end` coalesced-label retention (`Kind 1`).
   bool selected_retain_end = false;
   std::optional<ChoicePoint> pending_kind1_choice;
 
-  if (selected_k > 0) {
+  if (selected_cand.k > 0 || !selected_cand.save_expr_regnos.empty()) {
     selected_retain_end = false;
   } else if (has_non_return_jump_ref) {
     selected_retain_end = true;
@@ -1204,7 +1324,7 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
 
     std::vector<bool> verified_retain_opts;
     ExpandFunctionEndReplayResult rep0;
-    if (verify_candidate(/*k=*/0, /*retain_end_label=*/false, &rep0)) {
+    if (verify_candidate(selected_cand, /*retain_end_label=*/false, &rep0)) {
       verified_retain_opts.push_back(false);
     } else if (!have_failed_replay) {
       last_failed_replay = std::move(rep0);
@@ -1212,7 +1332,7 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     }
     if (verified_retain_opts.empty() || !suppress_kind1) {
       ExpandFunctionEndReplayResult rep1;
-      if (verify_candidate(/*k=*/0, /*retain_end_label=*/true, &rep1)) {
+      if (verify_candidate(selected_cand, /*retain_end_label=*/true, &rep1)) {
         verified_retain_opts.push_back(true);
       } else if (!have_failed_replay) {
         last_failed_replay = std::move(rep1);
@@ -1244,20 +1364,26 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
 
   // Step 3: Materialize final preimage, attach exact output-space choice scopes
   // & provenance, and run mandatory final local replay verification.
-  const std::vector<int> selected_save_expr_regnos =
-      (selected_k > 0) ? candidate_save_expr_regnos : std::vector<int>{};
+  const std::vector<int>& selected_save_expr_regnos = selected_cand.save_expr_regnos;
   const size_t selected_save_expr_birth =
-      (!selected_save_expr_regnos.empty()) ? obey_suffix.save_expr_birth_insn_index : 0;
+      !selected_save_expr_regnos.empty() ? selected_cand.save_expr_birth_insn_index : 0;
   RtlControlFlowGraph body_cfg =
-      BuildCandidateBodyCfg(post_cfg_x, parsed, selected_k, selected_retain_end,
+      BuildCandidateBodyCfg(post_cfg_x, parsed, selected_cand.k, selected_retain_end,
                             selected_save_expr_regnos.size(), selected_save_expr_birth);
-  FunctionDeclaration func_decl = BuildCandidateFuncDecl(
-      body_cfg, parsed, cfg, returns_struct, selected_k, obey_suffix.parm_uses,
+  std::optional<FunctionDeclaration> func_decl = BuildCandidateFuncDecl(
+      body_cfg, parsed, cfg, returns_struct, selected_cand.k, selected_cand.parm_uses,
       prefer_small_blk3_sideband, selected_save_expr_birth, selected_save_expr_regnos.size(),
       function_name);
+  if (!func_decl.has_value()) {
+    out.ok = false;
+    out.conflict =
+        MakeBlocksConflict({last_idx > 0 ? last_idx - 1 : 0},
+                           "No exact assign_parms parameter partition for trailing -O0 USE slots");
+    return out;
+  }
 
   const ExpandFunctionEndReplayResult final_replay =
-      VerifyExpandFunctionEndReplay(body_cfg, func_decl, post_cfg_x, profile,
+      VerifyExpandFunctionEndReplay(body_cfg, *func_decl, post_cfg_x, profile,
                                     selected_save_expr_regnos, selected_save_expr_birth);
   if (!final_replay.exact_match) {
     out.ok = false;
@@ -1276,7 +1402,7 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
     if (last_idx > 0) {
       pending_kind2_choice->scope.block_indices.insert(std::min(last_idx - 1, output_boundary_blk));
     }
-    if (!candidate_save_expr_regnos.empty()) {
+    if (any_verified_has_save_expr) {
       pending_kind2_choice->scope.block_indices.insert(0);
     }
     // Include every surviving predecessor whose `successors` changes when
@@ -1307,7 +1433,7 @@ StageStepOutput InvertExpandFunctionEndWithChoices(const RtlControlFlowGraph& po
   out.ok = true;
   if (out_preimage != nullptr) {
     out_preimage->body_cfg = body_cfg;
-    out_preimage->func_decl = std::move(func_decl);
+    out_preimage->func_decl = std::move(*func_decl);
     out_preimage->save_expr_regnos = selected_save_expr_regnos;
     out_preimage->save_expr_birth_insn_index = selected_save_expr_birth;
   }

@@ -942,6 +942,109 @@ struct Big FooWithUnusedRegParm(register int x) {
   }
 }
 
+TEST_F(InvertExpandFunctionEndTest, AdversarialRound2Mint64DpPartitionAndSaveExprAtMaxParmReg) {
+  const CompilationProfile o0_m1{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
+  const CompilationProfile o0_mint64_eb{.optimize_level = 0,
+                                        .c_flags = {"-O0", "-mips3", "-mint64"}};
+  const CompilationProfile o0_mint64_el{.optimize_level = 0,
+                                        .c_flags = {"-O0", "-mips3", "-mint64", "-mel"}};
+
+  const CType big40 = MakeRecord("Big40R2", {{.name = "a", .type = CType::S32()},
+                                             {.name = "b", .type = CType::S32()},
+                                             {.name = "c", .type = CType::S32()},
+                                             {.name = "d", .type = CType::S32()},
+                                             {.name = "e", .type = CType::S32()}});
+  const CType blk5 = MakeRecord("S5R2", {{.name = "a", .type = CType::S8()},
+                                         {.name = "b", .type = CType::S8()},
+                                         {.name = "c", .type = CType::S8()},
+                                         {.name = "d", .type = CType::S8()},
+                                         {.name = "e", .type = CType::S8()}});
+
+  // 1. HIGH-R2-1 Repro A: `-O0 -mips3 -mint64` (default `-meb`) with a single mentioned
+  //    5-byte `BLKmode` param (`struct Big foo(struct S5 s)` and `void foo(struct S5 s)`).
+  {
+    const RtlControlFlowGraph body73 =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 73) (const_int 1))"}, false, false, 74);
+    const RtlControlFlowGraph post_big =
+        RunLiveForward(body73, MakeFn(big40, {{blk5, "s"}}), o0_mint64_eb);
+    VerifyProductionAndAllChoicesLive(post_big, o0_mint64_eb, "r2_high1_repro_a_big_s5_mentioned");
+
+    const RtlControlFlowGraph body72 =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 72) (const_int 1))"}, false, false, 73);
+    const RtlControlFlowGraph post_void =
+        RunLiveForward(body72, MakeFn(CType::Void(), {{blk5, "s"}}), o0_mint64_eb);
+    VerifyProductionAndAllChoicesLive(post_void, o0_mint64_eb,
+                                      "r2_high1_repro_a_void_s5_mentioned");
+    const StageStepOutput void_step =
+        InvertExpandFunctionEndWithChoices(post_void, o0_mint64_eb, {});
+    ASSERT_TRUE(void_step.ok) << void_step.conflict.reason;
+    ASSERT_EQ(void_step.choice_points.size(), 1u);
+    EXPECT_EQ(void_step.choice_points[0].num_alternatives, 2u);
+  }
+
+  // 2. HIGH-R2-1 Repro B: `-O0 -mips3 -mint64` (default `-meb`) mixed `(struct S5, char)`
+  //    with pseudo `74` mentioned (`extra_params = 3`: `[73:DI, 74:DI (mentioned), 75:QI]`).
+  {
+    const RtlControlFlowGraph body74 =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 74) (const_int 1))"}, false, false, 76);
+    const RtlControlFlowGraph post =
+        RunLiveForward(body74, MakeFn(big40, {{blk5, "s"}, {CType::S8(), "c"}}), o0_mint64_eb);
+    VerifyProductionAndAllChoicesLive(post, o0_mint64_eb, "r2_high1_repro_b_mixed_s5_char");
+  }
+
+  // 3. HIGH-R2-2 Repro: `SAVE_EXPR` pseudo equals `max_parm_reg` (`73`) in `struct Big foo()`:
+  //    must succeed under `-O0 -mips3 -mint64 -mel` (where 1 non-`/v` param slot is impossible)
+  //    and cleanly strip the birth USE under `-O0 -mips1`.
+  {
+    const RtlControlFlowGraph body_el =
+        MakeSingleBlockBodyCfg({"(set (reg:DI 73) (const_int 1))"}, false, false, 74);
+    const RtlControlFlowGraph post_el =
+        RunLiveForward(body_el, MakeFn(big40, {}), o0_mint64_el, /*save_expr_regnos=*/{73},
+                       /*save_expr_birth_insn_index=*/0);
+    VerifyProductionAndAllChoicesLive(post_el, o0_mint64_el, "r2_high2_mint64_mel_save_expr_73");
+    const absl::StatusOr<ExpandFunctionEndPreImage> pre_el =
+        InvertExpandFunctionEnd(post_el, o0_mint64_el);
+    ASSERT_TRUE(pre_el.ok()) << pre_el.status();
+    EXPECT_EQ(pre_el->save_expr_regnos, std::vector<int>({73}));
+    EXPECT_EQ(pre_el->body_cfg.rpo_blocks[0].instructions.size(), 1u);
+
+    const RtlControlFlowGraph body_m1 =
+        MakeSingleBlockBodyCfg({"(set (reg:SI 73) (const_int 1))"}, false, false, 74);
+    const RtlControlFlowGraph post_m1 =
+        RunLiveForward(body_m1, MakeFn(big40, {}), o0_m1, /*save_expr_regnos=*/{73},
+                       /*save_expr_birth_insn_index=*/0);
+    VerifyProductionAndAllChoicesLive(post_m1, o0_m1, "r2_high2_mips1_save_expr_73");
+    const absl::StatusOr<ExpandFunctionEndPreImage> pre_m1 =
+        InvertExpandFunctionEnd(post_m1, o0_m1);
+    ASSERT_TRUE(pre_m1.ok()) << pre_m1.status();
+    EXPECT_EQ(pre_m1->save_expr_regnos, std::vector<int>({73}));
+    EXPECT_EQ(pre_m1->body_cfg.rpo_blocks[0].instructions.size(), 1u);
+  }
+
+  // 4. Real `cc1 -O0 -mips1` `SAVE_EXPR` function with zero parameter USEs (`m == 0`,
+  //    `max_parm_reg == 72`) recovers `save_expr_regnos` and strips the birth USE cleanly.
+  {
+    RoundTripTestCase tc;
+    tc.test_name = "r2_real_cc1_zero_parm_save_expr";
+    tc.function_name = "FooZeroParmSaveExpr";
+    tc.original_c = R"C(
+int idx(void);
+void FooZeroParmSaveExpr(int *p) {
+    p[idx()] += 1;
+}
+)C";
+    tc.options.c_flags = o0_m1.c_flags;
+    const SubfunctionBoundarySnapshot snap =
+        hooks->CaptureSubfunctionBoundary(SubfunctionId::kInstantiateVirtualRegs, tc);
+    ASSERT_FALSE(snap.pre_state.rpo_blocks.empty());
+    VerifyProductionAndAllChoicesLive(snap.pre_state, o0_m1, tc.test_name);
+    const absl::StatusOr<ExpandFunctionEndPreImage> pre =
+        InvertExpandFunctionEnd(snap.pre_state, o0_m1);
+    ASSERT_TRUE(pre.ok()) << pre.status();
+    EXPECT_FALSE(pre->save_expr_regnos.empty());
+  }
+}
+
 TEST_F(InvertExpandFunctionEndTest, TrailingDoWhileFallthroughExposesKind1AndStripsEndOnAlt0) {
   const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
   const FunctionDeclaration void_fn = MakeFn(CType::Void());

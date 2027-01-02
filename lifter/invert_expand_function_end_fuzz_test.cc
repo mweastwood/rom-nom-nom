@@ -1035,10 +1035,26 @@ std::string CheckProvenance(const StageStepOutput& step, const RtlControlFlowGra
     if (step.output_insn_to_input_insn[b].size() != step.cfg.rpo_blocks[b].instructions.size()) {
       return absl::StrFormat("insn provenance size mismatch at B%zu", b);
     }
+    const size_t post_m = post_cfg.rpo_blocks[b].instructions.size();
     for (size_t j = 0; j < step.output_insn_to_input_insn[b].size(); ++j) {
-      if (!step.output_insn_to_input_insn[b][j].has_value() ||
-          *step.output_insn_to_input_insn[b][j] != j) {
-        return absl::StrFormat("Unexpected insn provenance at B%zu j=%zu", b, j);
+      if (!step.output_insn_to_input_insn[b][j].has_value()) {
+        return absl::StrFormat("Missing insn provenance at B%zu j=%zu", b, j);
+      }
+      const size_t in_j = *step.output_insn_to_input_insn[b][j];
+      if (in_j >= post_m) {
+        return absl::StrFormat("Out-of-range insn provenance %zu >= %zu at B%zu j=%zu", in_j,
+                               post_m, b, j);
+      }
+      if (b > 0 && in_j != j) {
+        return absl::StrFormat("Unexpected non-B0 insn provenance %zu != %zu at B%zu", in_j, j, b);
+      }
+      if (j > 0 && in_j <= *step.output_insn_to_input_insn[b][j - 1]) {
+        return absl::StrFormat("Non-monotone insn provenance at B%zu j=%zu", b, j);
+      }
+      if (CanonicalizeRtlPattern(step.cfg.rpo_blocks[b].instructions[j]) !=
+          CanonicalizeRtlPattern(post_cfg.rpo_blocks[b].instructions[in_j])) {
+        return absl::StrFormat("Insn provenance content mismatch at B%zu j=%zu -> in_j=%zu", b, j,
+                               in_j);
       }
     }
   }

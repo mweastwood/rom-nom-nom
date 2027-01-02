@@ -874,6 +874,7 @@ void ResetVirtualRegisterFlags() {
       {&virtual_stack_vars_rtx, -1},    {&virtual_stack_dynamic_rtx, -1},
       {&virtual_outgoing_args_rtx, -1},
   };
+  const int pmode = ((target_flags & 0x0002) != 0) ? kDiMode : kSiMode;
   for (auto& sr : special_regs) {
     Rtx reg = *sr.ptr;
     if (reg != nullptr) {
@@ -882,7 +883,7 @@ void ResetVirtualRegisterFlags() {
       }
       reg->code = kReg;
       reg->fld[0].rtint = sr.initial_regno;
-      reg->mode = kSiMode;
+      reg->mode = pmode;
       reg->volatil = 0;
       reg->integrated = 0;
       reg->unchanging = 0;
@@ -2725,7 +2726,7 @@ Rtx GccContext::ParseRtxImpl(std::string_view text, size_t* pos) {
       return rt;
     } else if (regno == 0) {
       if (is_argp_tok && !flag_v && !flag_i && !flag_u && !flag_s && arg_pointer_rtx != nullptr &&
-          mode == kSiMode) {
+          mode == arg_pointer_rtx->mode) {
         return arg_pointer_rtx;
       }
       // Hardware `$zero` (`$0`): return freshly allocated `rt` (`rt != arg_pointer_rtx`).

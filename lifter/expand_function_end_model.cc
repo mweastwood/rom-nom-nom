@@ -1053,11 +1053,20 @@ int SafeNextRegnoAfter(int current, int64_t r) {
   return std::max(current, static_cast<int>(cand));
 }
 
+struct PseudoGapFill {
+  int lo = 0;  // inclusive
+  int hi = 0;  // exclusive
+  RtlMachineMode mode = RtlMachineMode::kSi;
+  std::string raw_mode;
+};
+
 // Mirrors `gcc_context.cc:2705-2720`: every occurrence of pseudo `r >= 68`
-// updates the shared canonical `regno_reg_rtx[r]` mode and sticky-ORs flags.
+// ensures `[max_regno, r]` exists with `node.mode` and updates the shared
+// canonical `regno_reg_rtx[r]` mode and sticky-ORs flags.
 void UpdateCanonPseudoRegsFromExpr(const RtlExpr& expr,
                                    absl::btree_map<int, CanonPseudoReg>* canon_regs, int* max_regno,
-                                   absl::btree_set<int>* ptr_regnos) {
+                                   absl::btree_set<int>* ptr_regnos,
+                                   std::vector<PseudoGapFill>* gap_fills) {
   expr.Visit([&](const RtlExpr& node) {
     if (node.op != RtlOp::kReg || node.IsArgPointerReg()) {
       return;
@@ -1068,6 +1077,14 @@ void UpdateCanonPseudoRegsFromExpr(const RtlExpr& expr,
     }
     const int r = static_cast<int>(raw_r);
     if (r >= kMipsFirstUserPseudoRegister) {
+      if (gap_fills != nullptr && r >= *max_regno) {
+        gap_fills->push_back(PseudoGapFill{
+            .lo = *max_regno,
+            .hi = r,
+            .mode = node.mode,
+            .raw_mode = node.raw_mode,
+        });
+      }
       *max_regno = SafeNextRegnoAfter(*max_regno, r);
       if (node.flags.frame_related) {
         ptr_regnos->insert(r);
@@ -1432,7 +1449,8 @@ void BuildMaterializedChain(const RtlControlFlowGraph& body_cfg,
                             const std::vector<std::vector<ParsedBodyInsn>>& parsed_blocks,
                             std::vector<SimChainNode>* chain,
                             absl::btree_map<int, CanonPseudoReg>* canon_regs, int* max_regno,
-                            absl::btree_set<int>* ptr_regnos, int* out_return_label_uid) {
+                            absl::btree_set<int>* ptr_regnos, std::vector<PseudoGapFill>* gap_fills,
+                            int* out_return_label_uid) {
   const size_t num_blocks = body_cfg.rpo_blocks.size();
   std::vector<int> block_label_uids(num_blocks, 0);
   std::vector<bool> block_needs_label(num_blocks, false);
@@ -1602,16 +1620,16 @@ void BuildMaterializedChain(const RtlControlFlowGraph& body_cfg,
       }
 
       resolve_label_refs(&pat);
-      UpdateCanonPseudoRegsFromExpr(pat, canon_regs, max_regno, ptr_regnos);
+      UpdateCanonPseudoRegsFromExpr(pat, canon_regs, max_regno, ptr_regnos, gap_fills);
       for (RtlRegNote& note : notes) {
         if (note.list_op == RtlOp::kExprList) {
           resolve_label_refs(&note.datum);
-          UpdateCanonPseudoRegsFromExpr(note.datum, canon_regs, max_regno, ptr_regnos);
+          UpdateCanonPseudoRegsFromExpr(note.datum, canon_regs, max_regno, ptr_regnos, gap_fills);
         }
       }
       for (RtlExpr& fu : fusage) {
         resolve_label_refs(&fu);
-        UpdateCanonPseudoRegsFromExpr(fu, canon_regs, max_regno, ptr_regnos);
+        UpdateCanonPseudoRegsFromExpr(fu, canon_regs, max_regno, ptr_regnos, gap_fills);
       }
 
       SimChainNode node;
@@ -2039,9 +2057,34 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
   const std::vector<AssignParmsPseudoSlot> body_local_slots =
       CollectBodyLocalPseudoSlots(func_decl, cfg, max_parm_reg, &layout_cache);
 
-  int max_regno = std::max(max_parm_reg + static_cast<int>(body_local_slots.size()),
-                           body_cfg.sideband.max_regno);
+  int max_regno = max_parm_reg + static_cast<int>(body_local_slots.size());
   absl::btree_set<int> ptr_regnos;
+
+  // Seed canonical pseudo-register table with virtual registers `68..71`,
+  // `assign_parms` slots `[72, max_parm_reg)`, and `stmt.c:expand_decl` body
+  // local slots `[max_parm_reg, max_parm_reg + body_local_slots.size())`.
+  absl::btree_map<int, CanonPseudoReg> canon_regs;
+  for (int vr = kMipsFirstVirtualRegister; vr <= kMipsLastVirtualRegister; ++vr) {
+    canon_regs[vr] = CanonPseudoReg{.mode = cfg.Pmode(), .flags = {}};
+  }
+  for (const AssignParmsPseudoSlot& slot : assign_slots) {
+    canon_regs[slot.regno] =
+        CanonPseudoReg{.mode = slot.mode, .flags = RtlFlags{.volatil = slot.user_var}};
+  }
+  for (const AssignParmsPseudoSlot& slot : body_local_slots) {
+    canon_regs[slot.regno] =
+        CanonPseudoReg{.mode = slot.mode, .flags = RtlFlags{.volatil = slot.user_var}};
+  }
+
+  std::vector<SimChainNode> chain;
+  std::vector<PseudoGapFill> gap_fills;
+  int return_label_uid = 0;
+  BuildMaterializedChain(body_cfg, parsed_blocks, &chain, &canon_regs, &max_regno, &ptr_regnos,
+                         &gap_fills, &return_label_uid);
+
+  // Merge sideband `max_regno` and `pointer_regnos` after instruction parsing
+  // (`gcc_context.cc:4285-4315`, where remaining pseudos default to `SImode`).
+  max_regno = std::max(max_regno, body_cfg.sideband.max_regno);
   for (int r : body_cfg.sideband.pointer_regnos) {
     max_regno = SafeNextRegnoAfter(max_regno, r);
     if (r >= kMipsFirstUserPseudoRegister) {
@@ -2072,27 +2115,6 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
     }
   }
 
-  // Seed canonical pseudo-register table with virtual registers `68..71`,
-  // `assign_parms` slots `[72, max_parm_reg)`, and `stmt.c:expand_decl` body
-  // local slots `[max_parm_reg, max_parm_reg + body_local_slots.size())`.
-  absl::btree_map<int, CanonPseudoReg> canon_regs;
-  for (int vr = kMipsFirstVirtualRegister; vr <= kMipsLastVirtualRegister; ++vr) {
-    canon_regs[vr] = CanonPseudoReg{.mode = cfg.Pmode(), .flags = {}};
-  }
-  for (const AssignParmsPseudoSlot& slot : assign_slots) {
-    canon_regs[slot.regno] =
-        CanonPseudoReg{.mode = slot.mode, .flags = RtlFlags{.volatil = slot.user_var}};
-  }
-  for (const AssignParmsPseudoSlot& slot : body_local_slots) {
-    canon_regs[slot.regno] =
-        CanonPseudoReg{.mode = slot.mode, .flags = RtlFlags{.volatil = slot.user_var}};
-  }
-
-  std::vector<SimChainNode> chain;
-  int return_label_uid = 0;
-  BuildMaterializedChain(body_cfg, parsed_blocks, &chain, &canon_regs, &max_regno, &ptr_regnos,
-                         &return_label_uid);
-
   // Locate block 0 `parm_birth_insn` insertion slot before appending end-of-body
   // `obey_regdecls` USEs (`function.c:5331`).
   size_t birth_chain_pos = 0;
@@ -2121,8 +2143,20 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
   // `use_variable_after(..., parm_birth_insn)`).
   int obey_uses = 0;
   if (cfg.obey_regdecls) {
+    auto resolve_canon_reg = [&](int r) -> CanonPseudoReg {
+      if (auto it = canon_regs.find(r); it != canon_regs.end()) {
+        return it->second;
+      }
+      for (const PseudoGapFill& g : gap_fills) {
+        if (r >= g.lo && r < g.hi) {
+          return CanonPseudoReg{.mode = g.mode, .raw_mode = g.raw_mode};
+        }
+      }
+      // Mirrors `GccContext::EnsurePseudoRegsUpTo(target_max_regno - 1)` default `kSiMode`.
+      return CanonPseudoReg{.mode = RtlMachineMode::kSi};
+    };
     auto make_use_node = [&](int r) {
-      const CanonPseudoReg& creg = canon_regs[r];
+      const CanonPseudoReg creg = resolve_canon_reg(r);
       RtlExpr reg = RtlExpr::MakeReg(creg.mode, r, creg.flags);
       reg.raw_mode = creg.raw_mode;
       reg.flags.frame_related = false;
@@ -2137,7 +2171,7 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
     }
     std::vector<SimChainNode> birth_uses;
     for (int r : save_expr_regnos) {
-      if (r < kMipsFirstUserPseudoRegister || r >= max_regno || !canon_regs.contains(r)) {
+      if (r < kMipsFirstVirtualRegister || r >= max_regno) {
         continue;
       }
       chain.push_back(make_use_node(r));
