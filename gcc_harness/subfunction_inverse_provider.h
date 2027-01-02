@@ -25,6 +25,11 @@ struct ExpandFunctionEndInput {
   RtlControlFlowGraph body_cfg;
   FunctionDeclaration func_decl =
       FunctionDeclaration(CType::S32(), "harness_func", {}, std::make_unique<CompoundStatement>());
+  // Optional `-O0` (`obey_regdecls`) `SAVE_EXPR` pseudo-register list
+  // (`function.c:5328-5332`) in `save_expr_regs` traversal order, plus the
+  // instruction offset in block 0 where `parm_birth_insn` sits.
+  std::vector<int> save_expr_regnos;
+  size_t save_expr_birth_insn_index = 0;
 };
 
 // Input bundle recovered by `InvertExpandReturn` for `stmt.c:expand_return`.
@@ -429,6 +434,10 @@ class SubfunctionInverseProvider {
   virtual absl::StatusOr<ExpandFunctionEndInput> InvertExpandFunctionEnd(
       const RtlControlFlowGraph& /*x*/) const {
     return absl::UnimplementedError("InvertExpandFunctionEnd not implemented");
+  }
+  virtual absl::StatusOr<ExpandFunctionEndInput> InvertExpandFunctionEnd(
+      const RtlControlFlowGraph& x, const CompilationProfile& /*profile*/) const {
+    return InvertExpandFunctionEnd(x);
   }
 
   // 29. Inverse of `stmt.c:expand_return`.

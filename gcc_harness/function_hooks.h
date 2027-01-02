@@ -278,9 +278,13 @@ class FunctionHooks {
   RtlControlFlowGraph RunInstantiateVirtualRegs(const RtlControlFlowGraph& pre_cfg);
 
   RtlControlFlowGraph RunExpandFunctionEnd(GccContext& ctx, const RtlControlFlowGraph& body_cfg,
-                                           const FunctionDeclaration& func_decl);
+                                           const FunctionDeclaration& func_decl,
+                                           absl::Span<const int> save_expr_regnos = {},
+                                           size_t save_expr_birth_insn_index = 0);
   RtlControlFlowGraph RunExpandFunctionEnd(const RtlControlFlowGraph& body_cfg,
-                                           const FunctionDeclaration& func_decl);
+                                           const FunctionDeclaration& func_decl,
+                                           absl::Span<const int> save_expr_regnos = {},
+                                           size_t save_expr_birth_insn_index = 0);
   RtlControlFlowGraph RunExpandFunctionEnd(GccContext& ctx, const RtlControlFlowGraph& body_cfg);
   RtlControlFlowGraph RunExpandFunctionEnd(const RtlControlFlowGraph& body_cfg);
 

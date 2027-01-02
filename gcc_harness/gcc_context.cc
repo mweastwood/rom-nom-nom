@@ -874,6 +874,7 @@ void ResetVirtualRegisterFlags() {
       {&virtual_stack_vars_rtx, -1},    {&virtual_stack_dynamic_rtx, -1},
       {&virtual_outgoing_args_rtx, -1},
   };
+  const int pmode = ((target_flags & 0x0002) != 0) ? kDiMode : kSiMode;
   for (auto& sr : special_regs) {
     Rtx reg = *sr.ptr;
     if (reg != nullptr) {
@@ -882,7 +883,7 @@ void ResetVirtualRegisterFlags() {
       }
       reg->code = kReg;
       reg->fld[0].rtint = sr.initial_regno;
-      reg->mode = kSiMode;
+      reg->mode = pmode;
       reg->volatil = 0;
       reg->integrated = 0;
       reg->unchanging = 0;
@@ -1677,6 +1678,9 @@ void* GccContext::BeginFunctionFromAst(const FunctionDeclaration& func_decl,
     void* parm = build_decl(kParmDeclCode, p_id, p_type);
     SetDeclContext(parm, fn_decl);
     ApplyDeclQualifiers(parm, lowered.top_const, lowered.top_volatile);
+    if (p.is_register) {
+      SetDeclRegister(parm, true);
+    }
     layout_decl(parm, 0);
 
     // Set `DECL_ARG_TYPE(parm)` (`decl.initial` at offset 88), promoting subword
@@ -2722,7 +2726,7 @@ Rtx GccContext::ParseRtxImpl(std::string_view text, size_t* pos) {
       return rt;
     } else if (regno == 0) {
       if (is_argp_tok && !flag_v && !flag_i && !flag_u && !flag_s && arg_pointer_rtx != nullptr &&
-          mode == kSiMode) {
+          mode == arg_pointer_rtx->mode) {
         return arg_pointer_rtx;
       }
       // Hardware `$zero` (`$0`): return freshly allocated `rt` (`rt != arg_pointer_rtx`).
@@ -3767,11 +3771,27 @@ Rtx GccContext::MaterializeFromCfg(const RtlControlFlowGraph& cfg, bool reset_fu
     label_map_.clear();
     insn_uid_to_rpo_block_.clear();
     Rtx head_note = get_insns();
-    if (head_note != nullptr) {
-      head_note->fld[2].rtx = nullptr;
-      set_last_insn(head_note);
+    Rtx fn_beg_note = nullptr;
+    for (Rtx insn = head_note; insn != nullptr; insn = insn->fld[2].rtx) {
+      if (insn->code == kNote && insn->fld[4].rtint == kNoteInsnFunctionBeg) {
+        fn_beg_note = insn;
+        break;
+      }
     }
-    emit_note(nullptr, kNoteInsnFunctionBeg);
+    if (head_note != nullptr) {
+      if (fn_beg_note != nullptr && fn_beg_note != head_note) {
+        head_note->fld[2].rtx = fn_beg_note;
+        fn_beg_note->fld[1].rtx = head_note;
+        fn_beg_note->fld[2].rtx = nullptr;
+        set_last_insn(fn_beg_note);
+      } else {
+        head_note->fld[2].rtx = nullptr;
+        set_last_insn(head_note);
+        emit_note(nullptr, kNoteInsnFunctionBeg);
+      }
+    } else {
+      emit_note(nullptr, kNoteInsnFunctionBeg);
+    }
   }
   ResetVirtualRegisterFlags();
   if (regno_pointer_flag != nullptr && regno_pointer_flag_length > 0) {
