@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <string>
 #include <utility>
@@ -27,13 +26,18 @@ namespace {
 
 using combine_model::CombineTargetConfig;
 using combine_model::HostWideInt;
+using combine_model::IsArithOperand;
 using combine_model::IsConstantAddressP;
-using combine_model::IsIntModeForCombine;
+using combine_model::IsConstantP;
+using combine_model::IsConstZero;
+using combine_model::IsGeneralOperand;
 using combine_model::IsLegitimateAddress;
+using combine_model::IsRegisterOperand;
+using combine_model::IsRegOr0Operand;
 using combine_model::IsSmallInt;
 using combine_model::ModeBitSize;
 using combine_model::ModeByteSizeForCombine;
-using combine_model::RtxEqualP;
+using combine_model::PicAddressNeedsScratch;
 using combine_model::UHostWideInt;
 using combine_model::ValidateMipsInsnForChange;
 
@@ -43,143 +47,6 @@ inline constexpr int kMaxMultOps = 64;
 
 HostWideInt Wrap32(int64_t val) {
   return static_cast<HostWideInt>(static_cast<UHostWideInt>(val));
-}
-
-bool IsConstantP(const RtlExpr& expr) {
-  return expr.op == RtlOp::kConstInt || expr.op == RtlOp::kConstDouble ||
-         expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef || expr.op == RtlOp::kConst ||
-         expr.op == RtlOp::kHigh;
-}
-
-bool IsConstZero(const RtlExpr& expr, RtlMachineMode mode) {
-  if (expr.op == RtlOp::kConstInt) {
-    return expr.int_val == 0;
-  }
-  return expr.op == RtlOp::kConstDouble && expr.int_val == 0 && expr.int_val_high == 0 &&
-         (mode == RtlMachineMode::kVoid || expr.mode == RtlMachineMode::kVoid ||
-          expr.mode == RtlMachineMode::kNone || expr.mode == mode);
-}
-
-// Mirrors `config/mips/mips.c:1672-1682` (`pic_address_needs_scratch`).
-bool PicAddressNeedsScratch(const RtlExpr& x) {
-  return x.op == RtlOp::kConst && !x.children.empty() && x.children[0].op == RtlOp::kPlus &&
-         x.children[0].children.size() == 2 && x.children[0].children[0].op == RtlOp::kSymbolRef &&
-         x.children[0].children[1].op == RtlOp::kConstInt &&
-         !IsSmallInt(x.children[0].children[1].int_val);
-}
-
-// Mirrors `config/mips/mips.c:470-514` (`mips_const_double_ok`, `ABI_64BIT == 0`).
-bool MipsConstDoubleOk(const RtlExpr& op, RtlMachineMode mode) {
-  if (op.op != RtlOp::kConstDouble) {
-    return false;
-  }
-  if (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone) {
-    return true;
-  }
-  if (mode != RtlMachineMode::kSf && mode != RtlMachineMode::kDf) {
-    return false;
-  }
-  const uint32_t lo = static_cast<uint32_t>(Wrap32(op.int_val));
-  const uint32_t hi = static_cast<uint32_t>(Wrap32(op.int_val_high));
-  if (lo == 0 && hi == 0) {
-    return true;
-  }
-  const uint64_t bits = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
-  double d = 0.0;
-  std::memcpy(&d, &bits, sizeof(d));
-  if (!(d == d)) {
-    return false;
-  }
-  if (d < 0.0) {
-    d = -d;
-  }
-  return mode == RtlMachineMode::kDf ? (d < 1.0e300 && 1.0e-300 < d) : (d < 1.0e38 && 1.0e-38 < d);
-}
-
-// Mirrors `recog.c:750-819` (`general_operand`, honoring `cfg.volatile_ok`).
-bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  if (IsConstantP(op)) {
-    const bool op_void = op.mode == RtlMachineMode::kVoid || op.mode == RtlMachineMode::kNone;
-    if (op.op == RtlOp::kConstInt && mode != RtlMachineMode::kVoid && !IsIntModeForCombine(mode)) {
-      return false;
-    }
-    if (mode != RtlMachineMode::kVoid && !op_void && op.mode != mode) {
-      return false;
-    }
-    if (cfg.flag_pic && PicAddressNeedsScratch(op)) {
-      return false;
-    }
-    if (op.op == RtlOp::kConstDouble && !MipsConstDoubleOk(op, op.mode)) {
-      return false;
-    }
-    return true;
-  }
-  if (mode != RtlMachineMode::kVoid && op.mode != mode) {
-    return false;
-  }
-  const RtlExpr* cur = &op;
-  if (cur->op == RtlOp::kSubreg) {
-    if (cur->children.empty()) {
-      return false;
-    }
-    const RtlExpr& inner = cur->children[0];
-    if (inner.op == RtlOp::kMem &&
-        ModeByteSizeForCombine(mode != RtlMachineMode::kVoid ? mode : cur->mode) >
-            ModeByteSizeForCombine(inner.mode)) {
-      return false;
-    }
-    cur = &inner;
-  }
-  if (cur->op == RtlOp::kReg) {
-    return cur->RegNo() >= kFirstPseudoRegister ||
-           RegNoRegClass(cur->RegNo()) != MipsRegClass::kNoRegs;
-  }
-  if (cur->op == RtlOp::kMem) {
-    return (cfg.volatile_ok || !cur->flags.volatil) && !cur->children.empty() &&
-           IsLegitimateAddress(cur->mode, cur->children[0], cfg);
-  }
-  return false;
-}
-
-bool IsRegisterOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  if (mode != RtlMachineMode::kVoid && op.mode != mode) {
-    return false;
-  }
-  const RtlExpr* cur = &op;
-  if (cur->op == RtlOp::kSubreg) {
-    if (cur->children.empty()) {
-      return false;
-    }
-    if (cur->children[0].op == RtlOp::kMem) {
-      return IsGeneralOperand(op, mode, cfg);
-    }
-    cur = &cur->children[0];
-  }
-  return cur->op == RtlOp::kReg && (cur->RegNo() >= kFirstPseudoRegister ||
-                                    RegNoRegClass(cur->RegNo()) != MipsRegClass::kNoRegs);
-}
-
-bool IsRegOr0Operand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  if (op.op == RtlOp::kConstInt || op.op == RtlOp::kConstDouble) {
-    return IsConstZero(op, mode);
-  }
-  return (op.op == RtlOp::kReg || op.op == RtlOp::kSubreg) && IsRegisterOperand(op, mode, cfg);
-}
-
-bool IsArithOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg) {
-  return (op.op == RtlOp::kConstInt && IsSmallInt(op.int_val)) || IsRegisterOperand(op, mode, cfg);
-}
-
-// Strict semantic equality distinguishing `arg_pointer_rtx` (`argp`) from `$0`.
-bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
-  if (a.op != b.op) {
-    return false;
-  }
-  if (a.op == RtlOp::kReg) {
-    return a.RegNo() == b.RegNo() && a.mode == b.mode && a.raw_mode == b.raw_mode &&
-           a.IsArgPointerReg() == b.IsArgPointerReg();
-  }
-  return RtxEqualP(a, b);
 }
 
 // Mirrors `rtlanal.c:579-610` (`single_set`) on pattern ASTs.
@@ -434,6 +301,110 @@ const RtlExpr& ResolvePathConst(const RtlExpr& root, absl::Span<const size_t> pa
 void AdjustPathForCollapsedParallel(std::vector<size_t>* path, bool collapsed) {
   if (collapsed && !path->empty() && (*path)[0] == 0) {
     path->erase(path->begin());
+  }
+}
+
+bool GetAsmOperandsInputSlice(const RtlExpr& asm_op, size_t* start, size_t* count) {
+  if (asm_op.op != RtlOp::kAsmOperands) {
+    return false;
+  }
+  for (const RtlExpr::GenericItem& item : asm_op.generic_items) {
+    if (item.kind == RtlExpr::GenericItem::Kind::kBracketedChildSlice) {
+      if (item.child_index + item.child_count > asm_op.children.size()) {
+        return false;
+      }
+      *start = item.child_index;
+      *count = item.child_count;
+      return true;
+    }
+  }
+  return false;
+}
+
+struct MultiOutputAsmParallelInfo {
+  size_t n_sets = 0;
+  std::vector<size_t> in_starts;
+  size_t in_count = 0;
+};
+
+// Detects multi-output `PARALLEL` `ASM_OPERANDS` patterns (`recog.c:1150-1185`),
+// where GCC 2.7.2 shares a single `ASM_OPERANDS_INPUT_VEC` pointer across all
+// `n_sets >= 2` leading `SET(_, ASM_OPERANDS)` arms.
+std::optional<MultiOutputAsmParallelInfo> GetMultiOutputAsmParallelInfo(const RtlExpr& root) {
+  if (root.op != RtlOp::kParallel || root.children.size() < 2 || !root.children[0].IsSet() ||
+      root.children[0].SetSrc().op != RtlOp::kAsmOperands) {
+    return std::nullopt;
+  }
+  size_t i = root.children.size();
+  for (; i > 0; --i) {
+    if (root.children[i - 1].IsSet()) {
+      break;
+    }
+    if (root.children[i - 1].op != RtlOp::kClobber) {
+      return std::nullopt;
+    }
+  }
+  const size_t n_sets = i;
+  if (n_sets < 2) {
+    return std::nullopt;
+  }
+  MultiOutputAsmParallelInfo info;
+  info.n_sets = n_sets;
+  info.in_starts.reserve(n_sets);
+  for (size_t k = 0; k < n_sets; ++k) {
+    const RtlExpr& elt = root.children[k];
+    if (!elt.IsSet() || elt.SetSrc().op != RtlOp::kAsmOperands) {
+      return std::nullopt;
+    }
+    size_t start = 0;
+    size_t count = 0;
+    if (!GetAsmOperandsInputSlice(elt.SetSrc(), &start, &count)) {
+      return std::nullopt;
+    }
+    if (k == 0) {
+      info.in_count = count;
+    } else if (count != info.in_count) {
+      return std::nullopt;
+    }
+    info.in_starts.push_back(start);
+  }
+  return info;
+}
+
+// Expands `loc_path` to all sibling input-vector mirror paths when it targets
+// inside a multi-output `PARALLEL` `ASM_OPERANDS` shared input vector.
+std::vector<std::vector<size_t>> ExpandSharedAsmInputPaths(const RtlExpr& root,
+                                                           absl::Span<const size_t> loc_path) {
+  std::vector<std::vector<size_t>> paths;
+  paths.emplace_back(loc_path.begin(), loc_path.end());
+  if (loc_path.size() < 3 || loc_path[1] != 1) {
+    return paths;
+  }
+  const std::optional<MultiOutputAsmParallelInfo> info = GetMultiOutputAsmParallelInfo(root);
+  if (!info.has_value() || loc_path[0] >= info->n_sets) {
+    return paths;
+  }
+  const size_t in_start = info->in_starts[loc_path[0]];
+  const size_t c_idx = loc_path[2];
+  if (c_idx < in_start || c_idx >= in_start + info->in_count) {
+    return paths;
+  }
+  const size_t rel_in = c_idx - in_start;
+  paths.clear();
+  paths.reserve(info->n_sets);
+  for (size_t k = 0; k < info->n_sets; ++k) {
+    std::vector<size_t> p(loc_path.begin(), loc_path.end());
+    p[0] = k;
+    p[2] = info->in_starts[k] + rel_in;
+    paths.push_back(std::move(p));
+  }
+  return paths;
+}
+
+void AssignSharedPath(RtlExpr* root, absl::Span<const size_t> loc_path, const RtlExpr& val) {
+  const std::vector<std::vector<size_t>> paths = ExpandSharedAsmInputPaths(*root, loc_path);
+  for (const std::vector<size_t>& p : paths) {
+    ResolvePath(*root, p) = val;
   }
 }
 
@@ -704,23 +675,39 @@ class VirtualRegsSimulator {
   bool ValidateChange(RtlExpr* root, const ObjectRef& obj, absl::Span<const size_t> loc_path,
                       const RtlExpr& new_val, bool* collapsed_parallel) {
     *collapsed_parallel = false;
-    RtlExpr& target = ResolvePath(*root, loc_path);
-    if (StrictRtxEqualP(target, new_val)) {
+    const std::vector<std::vector<size_t>> paths = ExpandSharedAsmInputPaths(*root, loc_path);
+    bool all_equal = true;
+    for (const std::vector<size_t>& p : paths) {
+      if (!StrictRtxEqualP(ResolvePathConst(*root, p), new_val)) {
+        all_equal = false;
+        break;
+      }
+    }
+    if (all_equal) {
       return true;
     }
     if (obj.kind == ObjectRef::Kind::kNone) {
-      target = new_val;
+      for (const std::vector<size_t>& p : paths) {
+        ResolvePath(*root, p) = new_val;
+      }
       return true;
     }
-    RtlExpr old_val = std::move(target);
-    target = new_val;
+    std::vector<RtlExpr> old_vals;
+    old_vals.reserve(paths.size());
+    for (const std::vector<size_t>& p : paths) {
+      RtlExpr& slot = ResolvePath(*root, p);
+      old_vals.push_back(std::move(slot));
+      slot = new_val;
+    }
     if (obj.kind == ObjectRef::Kind::kMem) {
       const RtlExpr& mem = ResolvePathConst(*root, obj.mem_path);
       if (mem.op == RtlOp::kMem && !mem.children.empty() &&
           IsLegitimateAddress(mem.mode, mem.children[0], cfg_)) {
         return true;
       }
-      ResolvePath(*root, loc_path) = std::move(old_val);
+      for (size_t i = 0; i < paths.size(); ++i) {
+        ResolvePath(*root, paths[i]) = std::move(old_vals[i]);
+      }
       return false;
     }
     const bool was_parallel = (root->op == RtlOp::kParallel);
@@ -728,7 +715,9 @@ class VirtualRegsSimulator {
       *collapsed_parallel = was_parallel && (root->op != RtlOp::kParallel);
       return true;
     }
-    ResolvePath(*root, loc_path) = std::move(old_val);
+    for (size_t i = 0; i < paths.size(); ++i) {
+      ResolvePath(*root, paths[i]) = std::move(old_vals[i]);
+    }
     return false;
   }
 
@@ -1041,10 +1030,11 @@ class VirtualRegsSimulator {
       const_op1 = &op1;
     }
     if (const_op1 != nullptr) {
-      const int add_cost = CostsNInsns((mode == RtlMachineMode::kDi && !cfg_.target_64bit) ? 4 : 1);
-      const int shift_cost =
-          CostsNInsns((mode == RtlMachineMode::kDi && !cfg_.target_64bit) ? 4 : 1);
-      const int negate_cost = add_cost;
+      // Mirrors `expmed.c:97, 126, 139`: `init_expmed` computes `add_cost`,
+      // `shift_cost`, and `negate_cost` in `word_mode` (`COSTS_N_INSNS(1)` on MIPS).
+      const int add_cost = CostsNInsns(1);
+      const int shift_cost = CostsNInsns(1);
+      const int negate_cost = CostsNInsns(1);
       const int raw_mult_cost = RtxCost(RtlExpr::MakeBinary(RtlOp::kMult, mode, op0, op1), cfg_);
       const int mult_cost = std::min(12 * add_cost, raw_mult_cost);
       const HostWideInt val = Wrap32(const_op1->int_val);
@@ -1304,7 +1294,7 @@ class VirtualRegsSimulator {
     if (offset == 0) {
       valid = ValidateChange(root, obj, lhs_path, new_lhs, &collapsed);
     } else {
-      ResolvePath(*root, *loc_path).children[0] = new_lhs;
+      AssignSharedPath(root, lhs_path, new_lhs);
       valid = ValidateChange(root, obj, rhs_path, new_offset, &collapsed);
     }
     if (collapsed) {
@@ -1316,13 +1306,13 @@ class VirtualRegsSimulator {
     }
 
     if (!extra_insns) {
-      ResolvePath(*root, *loc_path).children[0] = std::move(old_lhs);
+      AssignSharedPath(root, lhs_path, old_lhs);
       return {true, false};
     }
 
     // `function.c:2793-2796`: allocate `temp` (increments `next_regno_` even if S1 fails!).
     const RtlExpr temp = GenRegRtx(offsets_.pmode);
-    ResolvePath(*root, *loc_path).children[0] = new_lhs;
+    AssignSharedPath(root, lhs_path, new_lhs);
     rhs_path = *loc_path;
     rhs_path.push_back(1);
     bool s1_collapsed = false;
@@ -1336,7 +1326,7 @@ class VirtualRegsSimulator {
     }
 
     // `function.c:2797-2814` (Split S3).
-    ResolvePath(*root, *loc_path).children[0] = std::move(old_lhs);
+    AssignSharedPath(root, lhs_path, old_lhs);
     const RtlExpr orig_x = ResolvePathConst(*root, *loc_path);
     const RtlExpr sum = RtlExpr::MakeBinary(RtlOp::kPlus, offsets_.pmode, new_lhs, new_offset);
     std::vector<EmittedInsn> seq;
@@ -1487,6 +1477,8 @@ class VirtualRegsSimulator {
       }
 
       // Generic operand scan in forward index order (`function.c:2966-2979`).
+      const std::optional<MultiOutputAsmParallelInfo> multi_asm =
+          loc_path->empty() ? GetMultiOutputAsmParallelInfo(x) : std::nullopt;
       const size_t num_children = x.children.size();
       for (size_t i = 0; i < num_children; ++i) {
         if (i >= ResolvePathConst(*root, *loc_path).children.size()) {
@@ -1494,6 +1486,12 @@ class VirtualRegsSimulator {
         }
         std::vector<size_t> child_path = *loc_path;
         child_path.push_back(i);
+        if (multi_asm.has_value() && i >= 1 && i < multi_asm->n_sets) {
+          // Arm 0 already instantiated and atomically synced the shared
+          // `ASM_OPERANDS_INPUT_VEC` (`recog.c:1179-1180`) into arms `1..n_sets-1`;
+          // visit only `SET_DEST` on sibling arms to avoid double instantiation.
+          child_path.push_back(0);
+        }
         bool child_collapsed = false;
         if (!Instantiate1(root, &child_path, obj, extra_insns, before_insns, &child_collapsed)) {
           return false;
@@ -1730,6 +1728,67 @@ void FormatGccExprWithAsmOperands(const RtlExpr& expr, std::string* out) {
   out->append(expr.ToGccPrintRtlString());
 }
 
+RtlInsn FormatEmittedInsn(const EmittedInsn& emitted) {
+  RtlInsn insn;
+  insn.canonical_pattern = FormatPatternAndNotesExact(emitted.pattern, emitted.reg_notes);
+  return insn;
+}
+
+}  // namespace
+
+bool StrictRtxEqualP(const RtlExpr& a, const RtlExpr& b) {
+  if (a.op != b.op) {
+    return false;
+  }
+  if (a.op == RtlOp::kScratch) {
+    return false;
+  }
+  if (a.op == RtlOp::kReg) {
+    return a.RegNo() == b.RegNo() && a.mode == b.mode && a.raw_mode == b.raw_mode &&
+           a.IsArgPointerReg() == b.IsArgPointerReg();
+  }
+  if (a.op == RtlOp::kConstInt) {
+    return static_cast<HostWideInt>(a.int_val) == static_cast<HostWideInt>(b.int_val);
+  }
+  if (a.op == RtlOp::kConstDouble) {
+    return a.mode == b.mode && a.int_val == b.int_val && a.int_val_high == b.int_val_high;
+  }
+  if (a.op == RtlOp::kSymbolRef) {
+    return a.mode == b.mode && a.str_val == b.str_val;
+  }
+  if (a.op == RtlOp::kLabelRef) {
+    return a.int_val == b.int_val && a.str_val == b.str_val;
+  }
+  if (a.op == RtlOp::kSubreg) {
+    return a.mode == b.mode && a.int_val == b.int_val && a.children.size() == b.children.size() &&
+           (a.children.empty() || StrictRtxEqualP(a.children[0], b.children[0]));
+  }
+  if (a.op == RtlOp::kUnspec || a.op == RtlOp::kUnspecVolatile) {
+    if (a.mode != b.mode || a.int_val != b.int_val || a.children.size() != b.children.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+      if (!StrictRtxEqualP(a.children[i], b.children[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  auto norm_mode = [](RtlMachineMode m) {
+    return m == RtlMachineMode::kVoid ? RtlMachineMode::kNone : m;
+  };
+  if (norm_mode(a.mode) != norm_mode(b.mode) || a.raw_mode != b.raw_mode ||
+      (a.op == RtlOp::kUnknown && a.raw_op != b.raw_op) || a.children.size() != b.children.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.children.size(); ++i) {
+    if (!StrictRtxEqualP(a.children[i], b.children[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::string FormatPatternAndNotesExact(const RtlExpr& pattern, absl::Span<const RtlRegNote> notes) {
   if (!ContainsAsmOperands(pattern)) {
     return CanonicalizeRtlPattern(FormatGccPrintRtlPatternAndNotes(pattern, notes,
@@ -1744,14 +1803,6 @@ std::string FormatPatternAndNotesExact(const RtlExpr& pattern, absl::Span<const 
   }
   return CanonicalizeRtlPattern(out);
 }
-
-RtlInsn FormatEmittedInsn(const EmittedInsn& emitted) {
-  RtlInsn insn;
-  insn.canonical_pattern = FormatPatternAndNotesExact(emitted.pattern, emitted.reg_notes);
-  return insn;
-}
-
-}  // namespace
 
 VirtualRegsOffsets ComputeVirtualRegsOffsets(const RtlSidebandState& sideband,
                                              const CombineTargetConfig& cfg) {

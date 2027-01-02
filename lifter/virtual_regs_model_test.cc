@@ -523,6 +523,135 @@ TEST(VirtualRegsModelUnitTest, PureModelMips3Long64DImodePointers) {
   EXPECT_EQ(insns[8], "(set (reg:DI 30 $fp) (reg:DI 80))");
 }
 
+TEST(VirtualRegsModelUnitTest, StrictRtxEqualPRecursiveArgPointerDistinction) {
+  const RtlExpr argp = RtlExpr::MakeArgPointerReg(RtlMachineMode::kSi);
+  const RtlExpr zero = MustParse("(reg:SI 0 $0)");
+  EXPECT_FALSE(StrictRtxEqualP(argp, zero));
+  EXPECT_TRUE(StrictRtxEqualP(argp, RtlExpr::MakeArgPointerReg(RtlMachineMode::kSi)));
+  EXPECT_TRUE(StrictRtxEqualP(zero, MustParse("(reg:SI 0 $0)")));
+
+  const RtlExpr plus_argp = MustParse("(plus:SI (reg:SI 0 argp) (const_int 4))");
+  const RtlExpr plus_zero = MustParse("(plus:SI (reg:SI 0 $0) (const_int 4))");
+  EXPECT_FALSE(StrictRtxEqualP(plus_argp, plus_zero));
+  EXPECT_TRUE(StrictRtxEqualP(plus_argp, MustParse("(plus:SI (reg:SI 0 argp) (const_int 4))")));
+
+  const RtlExpr mem_argp = MustParse("(mem:SI (plus:SI (reg:SI 0 argp) (const_int 4)))");
+  const RtlExpr mem_zero = MustParse("(mem:SI (plus:SI (reg:SI 0 $0) (const_int 4)))");
+  EXPECT_FALSE(StrictRtxEqualP(mem_argp, mem_zero));
+  EXPECT_TRUE(
+      StrictRtxEqualP(mem_argp, MustParse("(mem:SI (plus:SI (reg:SI 0 argp) (const_int 4)))")));
+}
+
+extern "C" {
+void GccUnshareAllRtl(rtx_def* first) asm("unshare_all_rtl");
+void GccInstantiateVirtualRegs(void* fndecl, rtx_def* first) asm("instantiate_virtual_regs");
+extern int virtuals_instantiated;
+}  // extern "C"
+
+// Links `ASM_OPERANDS_INPUT_VEC` (`fld[3]`) and `ASM_OPERANDS_INPUT_CONSTRAINT_VEC`
+// (`fld[4]`) across sibling `SET(_, ASM_OPERANDS)` arms of a multi-output `PARALLEL`,
+// mirroring GCC 2.7.2 `stmt.c:1500` (`recog.c:1179-1180`).
+void ShareMultiOutputAsmInputVecs(rtx_def* first) {
+  for (rtx_def* insn = first; insn != nullptr; insn = insn->fld[2].rtx) {
+    if (insn->code != kInsn || insn->fld[3].rtx == nullptr) {
+      continue;
+    }
+    rtx_def* pat = insn->fld[3].rtx;
+    if (pat->code != kParallel || pat->fld[0].rtvec == nullptr || pat->fld[0].rtvec->num_elem < 2) {
+      continue;
+    }
+    rtvec_def* vec = pat->fld[0].rtvec;
+    rtx_def* arm0 = vec->elem[0].rtx;
+    if (arm0 == nullptr || arm0->code != kSet || arm0->fld[1].rtx == nullptr) {
+      continue;
+    }
+    rtx_def* asm0 = arm0->fld[1].rtx;
+    for (int i = 1; i < vec->num_elem; ++i) {
+      rtx_def* arm = vec->elem[i].rtx;
+      if (arm != nullptr && arm->code == kSet && arm->fld[1].rtx != nullptr &&
+          arm->fld[1].rtx->code == asm0->code) {
+        arm->fld[1].rtx->fld[3].rtvec = asm0->fld[3].rtvec;
+        arm->fld[1].rtx->fld[4].rtvec = asm0->fld[4].rtvec;
+      }
+    }
+  }
+}
+
+TEST_F(VirtualRegsModelDifferentialTest, LiveGccMultiOutputParallelAsmOperandsSharedInputVec) {
+  auto run_live_gcc_shared_asm = [&](const RtlControlFlowGraph& pre,
+                                     const CompilationProfile& profile, std::string_view label,
+                                     VirtualRegsPassResult* out) {
+    hooks->ApplyCompilationProfile(profile);
+    RtlControlFlowGraph rtl_cfg = pre;
+    rtl_cfg.pass = RtlPassKind::kRtl;
+    rtx_def* first = ctx->MaterializeFromCfg(rtl_cfg, /*reset_function=*/true);
+    ASSERT_NE(first, nullptr) << label;
+    ShareMultiOutputAsmInputVecs(first);
+    GccUnshareAllRtl(first);
+    virtuals_instantiated = 0;
+    GccInstantiateVirtualRegs(current_function_decl, first);
+    const RtlControlFlowGraph gcc_post = ctx->DematerializeToCfg(first, pre.pass);
+
+    *out = RunInstantiateVirtualRegsPass(pre, profile);
+    ASSERT_TRUE(out->ok) << label << ": " << out->error_detail;
+    const RtlCfgPassComparison cmp = out->post_cfg.CompareAgainst(gcc_post);
+    EXPECT_TRUE(cmp.MatchesExactly()) << label << ":\n  diff: " << cmp.mismatch_detail
+                                      << "\n  model max_regno=" << out->post_cfg.sideband.max_regno
+                                      << " gcc max_regno=" << gcc_post.sideband.max_regno;
+    EXPECT_EQ(out->post_cfg.sideband.max_regno, gcc_post.sideband.max_regno) << label;
+  };
+
+  // 1. In-place 2-output `PARALLEL` `ASM_OPERANDS` consuming `(mem:SI (reg:SI 69))`.
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const RtlControlFlowGraph in_place_asm = MakeSingleBlockRtlCfg(
+      {
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (reg:SI 69)) ] "
+          "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (reg:SI 69)) ] "
+          "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      /*outgoing_args_size=*/16, /*max_regno=*/74);
+  VirtualRegsPassResult in_place_res;
+  run_live_gcc_shared_asm(in_place_asm, o2, "multi_out_asm_in_place", &in_place_res);
+  ASSERT_EQ(in_place_res.post_cfg.rpo_blocks[0].instructions.size(), 1u);
+  EXPECT_EQ(in_place_res.post_cfg.sideband.max_regno, 74);
+
+  // 2. 2-output `PARALLEL` `ASM_OPERANDS` whose shared input fails `-mdebuga`
+  //    address validation and triggers an S3 split: sibling arms stay synchronized
+  //    and only ONE split sequence (not two!) is emitted.
+  const CompilationProfile o2_debuga{.optimize_level = 2, .c_flags = {"-O2", "-mips1", "-mdebuga"}};
+  const RtlControlFlowGraph split_asm = MakeSingleBlockRtlCfg(
+      {
+          "(parallel[ "
+          "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0 "
+          "[ (mem:SI (plus:SI (reg:SI 69) (const_int 32760))) ] "
+          "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1 "
+          "[ (mem:SI (plus:SI (reg:SI 69) (const_int 32760))) ] "
+          "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+          "] )",
+      },
+      /*outgoing_args_size=*/16, /*max_regno=*/74);
+  VirtualRegsPassResult split_res;
+  run_live_gcc_shared_asm(split_asm, o2_debuga, "multi_out_asm_mdebuga_s3_split", &split_res);
+  EXPECT_EQ(split_res.post_cfg.sideband.max_regno, 77);
+  const auto& insns = split_res.post_cfg.rpo_blocks[0].instructions;
+  ASSERT_EQ(insns.size(), 3u);
+  EXPECT_EQ(insns[0], "(set (reg:SI 76) (const_int 32776))");
+  EXPECT_EQ(insns[1], "(set (reg:SI 75) (plus:SI (reg:SI 30 $fp) (reg:SI 76)))");
+  EXPECT_EQ(insns[2],
+            "(parallel[ "
+            "(set (reg:SI 72) (asm_operands/v:SI (\"nop\") (\"=r\") 0[ (mem:SI (reg:SI 75)) ] "
+            "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+            "(set (reg:SI 73) (asm_operands/v:SI (\"nop\") (\"=r\") 1[ (mem:SI (reg:SI 75)) ] "
+            "[ (asm_input:SI (\"m\")) ] (\"t.c\") 1)) "
+            "] )");
+}
+
 // =============================================================================
 // Full Shared Corpus Differential Parity Sweep (4,928 Cases, 32 Shards)
 // =============================================================================

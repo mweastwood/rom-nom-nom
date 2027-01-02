@@ -29,12 +29,6 @@ bool IsConstIntVal(const RtlExpr& expr, int64_t val) {
          static_cast<HostWideInt>(expr.int_val) == static_cast<HostWideInt>(val);
 }
 
-bool IsConstantP(const RtlExpr& expr) {
-  return expr.op == RtlOp::kConstInt || expr.op == RtlOp::kConstDouble ||
-         expr.op == RtlOp::kSymbolRef || expr.op == RtlOp::kLabelRef || expr.op == RtlOp::kConst ||
-         expr.op == RtlOp::kHigh;
-}
-
 bool IsCompareOp(const RtlExpr& expr) {
   return expr.op == RtlOp::kUnknown && expr.raw_op == "compare";
 }
@@ -444,7 +438,7 @@ std::optional<RtlExpr> IfThenElseCond(const RtlExpr& x, RtlExpr* ptrue, RtlExpr*
     cond0 = IfThenElseCond(x.children[0], &t0, &f0, state, cfg);
     const std::optional<RtlExpr> cond1 = IfThenElseCond(x.children[1], &t1, &f1, state, cfg);
     if ((cond0.has_value() || cond1.has_value()) &&
-        !(cond0.has_value() && cond1.has_value() && !RtxEqualP(*cond0, *cond1))) {
+        (!cond0.has_value() || !cond1.has_value() || RtxEqualP(*cond0, *cond1))) {
       *ptrue = GenBinaryCombine(code, mode, t0, t1);
       *pfalse = GenBinaryCombine(code, mode, f0, f1);
       return cond0.has_value() ? cond0 : cond1;
@@ -1156,8 +1150,8 @@ RtlExpr SimplifyRtxUnaryAlu(RtlExpr x, const CombineValueState& state,
         return SimplifyShiftConst(&exp, RtlOp::kLshiftrt, mode, exp.children[0],
                                   ModeBitSize(mode) - 1, state, cfg);
       }
-      if (exp.op != RtlOp::kReg && !(exp.op == RtlOp::kSubreg && !exp.children.empty() &&
-                                     exp.children[0].op == RtlOp::kReg)) {
+      if (exp.op != RtlOp::kReg &&
+          (exp.op != RtlOp::kSubreg || exp.children.empty() || exp.children[0].op != RtlOp::kReg)) {
         const int bit = ExactLog2U32(state.NonzeroBits(exp, mode, cfg));
         if (bit >= 0) {
           const int sh = ModeBitSize(mode) - 1 - bit;
@@ -1165,9 +1159,9 @@ RtlExpr SimplifyRtxUnaryAlu(RtlExpr x, const CombineValueState& state,
               nullptr, RtlOp::kAshiftrt, mode,
               SimplifyShiftConst(nullptr, RtlOp::kAshift, mode, exp, sh, state, cfg), sh, state,
               cfg);
-          if (!(t1.op == RtlOp::kAshiftrt && !t1.children.empty() &&
-                t1.children[0].op == RtlOp::kAshift && !t1.children[0].children.empty() &&
-                RtxEqualP(t1.children[0].children[0], exp))) {
+          if (t1.op != RtlOp::kAshiftrt || t1.children.empty() ||
+              t1.children[0].op != RtlOp::kAshift || t1.children[0].children.empty() ||
+              !RtxEqualP(t1.children[0].children[0], exp)) {
             return t1;
           }
         }
@@ -1283,8 +1277,7 @@ RtlExpr SimplifyRtxBinaryAlu(RtlExpr x, const CombineValueState& state,
             GenBinaryCombine(ReverseCondition(op0.op), mode, op0.children[0], op0.children[1]));
       }
       if (IsConstIntVal(op1, -1) && op0.op != RtlOp::kReg &&
-          !(op0.op == RtlOp::kSubreg && !op0.children.empty() &&
-            op0.children[0].op == RtlOp::kReg) &&
+          (op0.op != RtlOp::kSubreg || op0.children.empty() || op0.children[0].op != RtlOp::kReg) &&
           state.NonzeroBits(op0, mode, cfg) == 1U) {
         const int sh = ModeBitSize(mode) - 1;
         return SimplifyShiftConst(nullptr, RtlOp::kAshiftrt, mode,
@@ -1882,7 +1875,7 @@ RtlOp SimplifyComparison(RtlOp code, RtlExpr* pop0, RtlExpr* pop1, const Combine
     const RtlMachineMode mode = op0.mode;
     const bool mode_void = (mode == RtlMachineMode::kVoid || mode == RtlMachineMode::kNone);
     if (!IsIntModeForCombine(mode) &&
-        !(mode_void && (IsCompareOp(op0) || RtxClassOf(op0.op) == '<'))) {
+        (!mode_void || (!IsCompareOp(op0) && RtxClassOf(op0.op) != '<'))) {
       break;
     }
     const int mode_width = ModeBitSize(mode);
@@ -2447,7 +2440,7 @@ RtlExpr Subst(const RtlExpr& x_in, const RtlExpr& from, const RtlExpr& to, bool 
         // Verbatim `combine.c:2885-2895` (`MODES_TIEABLE_P` guard).
         if (to.op == RtlOp::kSubreg && !to.children.empty() &&
             !ModesTieableP(to.mode, to.children[0].mode) &&
-            !(code == RtlOp::kSubreg && ModesTieableP(x.mode, to.children[0].mode))) {
+            (code != RtlOp::kSubreg || !ModesTieableP(x.mode, to.children[0].mode))) {
           return MakeClobberZero(RtlMachineMode::kVoid);
         }
         ++n_occ;

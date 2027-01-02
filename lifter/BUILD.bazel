@@ -3754,6 +3754,55 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "invert_instantiate_virtual_regs",
+    srcs = ["invert_instantiate_virtual_regs.cc"],
+    hdrs = ["invert_instantiate_virtual_regs.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":combine_model",
+        ":mips_reg_alloc_common",
+        ":pipeline_search",
+        ":rtl_cfg_utils",
+        ":virtual_regs_model",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "invert_instantiate_virtual_regs_test",
+    size = "medium",
+    srcs = ["invert_instantiate_virtual_regs_test.cc"],
+    linkstatic = True,
+    shard_count = 32,
+    deps = [
+        ":invert_instantiate_virtual_regs",
+        ":pipeline_search",
+        ":virtual_regs_model",
+        "//core:round_trip_test_cases",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "//gcc_harness:function_hooks",
+        "//gcc_harness:gcc_context",
+        "//gcc_harness:right_inverse_verifier",
+        "//gcc_harness:shared_corpus_trace_loader",
+        "//gcc_harness:subfunction_inverse_provider",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_binary(
     name = "lifter",
     srcs = ["main.cc"],

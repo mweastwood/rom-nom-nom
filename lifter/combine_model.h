@@ -162,6 +162,18 @@ bool IsConstantAddressP(const RtlExpr& expr, const CombineTargetConfig& cfg);
 bool IsLegitimateAddress(RtlMachineMode mem_mode, const RtlExpr& addr,
                          const CombineTargetConfig& cfg);
 
+// Mirrors `rtl.h:CONSTANT_P`, `CONST0_RTX`, `mips.c:pic_address_needs_scratch`,
+// `mips.c:mips_const_double_ok`, and `recog.c` / `mips.c` operand predicates
+// (honoring `cfg.volatile_ok` with `reload_completed = 0`).
+bool IsConstantP(const RtlExpr& expr);
+bool IsConstZero(const RtlExpr& expr, RtlMachineMode mode);
+bool PicAddressNeedsScratch(const RtlExpr& x);
+bool MipsConstDoubleOk(const RtlExpr& op, RtlMachineMode mode);
+bool IsGeneralOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+bool IsRegisterOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+bool IsRegOr0Operand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+bool IsArithOperand(const RtlExpr& op, RtlMachineMode mode, const CombineTargetConfig& cfg);
+
 // Verbatim MIPS `define_insn` recognizer for `combine.c:recog_for_combine`
 // (`combine.c:8368-8455`) with `cfg.volatile_ok` (`false` in `combine.c:491`,
 // `true` in `function.c:2468`) and `reload_completed = 0`.
