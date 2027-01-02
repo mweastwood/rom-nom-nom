@@ -120,6 +120,10 @@ class ExpandFunctionEndModelDifferentialTest : public ::testing::Test {
           << label << " block " << b;
     }
     EXPECT_EQ(model_res.post_cfg.sideband.max_regno, gcc_post.sideband.max_regno) << label;
+    EXPECT_EQ(model_res.post_cfg.sideband.is_variadic, gcc_post.sideband.is_variadic) << label;
+    EXPECT_EQ(model_res.post_cfg.sideband.returns_aggregate_in_memory,
+              gcc_post.sideband.returns_aggregate_in_memory)
+        << label;
 
     const ExpandFunctionEndReplayResult replay =
         VerifyExpandFunctionEndReplay(body_cfg, func_decl, gcc_post, profile);
@@ -744,6 +748,157 @@ TEST_F(ExpandFunctionEndModelDifferentialTest,
   }
   call_body.rpo_blocks.push_back(std::move(cblk));
   ExpectExactLiveGccParity(call_body, void_fn, o2, "call_notes_drop_fusage_and_ptrs");
+}
+
+TEST_F(ExpandFunctionEndModelDifferentialTest,
+       F2RegressionReplayMismatchedBlocksBodyLocalsAndSidebandGating) {
+  const CompilationProfile o0{.optimize_level = 0, .c_flags = {"-O0", "-mips1"}};
+  const CompilationProfile o2{.optimize_level = 2, .c_flags = {"-O2", "-mips1"}};
+  const CompilationProfile o2_reg{.optimize_level = 2,
+                                  .c_flags = {"-O2", "-mips1", "-freg-struct-return"}};
+
+  // 1a. Block-count mismatch (prefix match, expected has extra block): must blame `common_n`.
+  const FunctionDeclaration void_fn = MakeFn(CType::Void());
+  const RtlControlFlowGraph one_blk_body =
+      MakeSingleBlockBodyCfg({"(set (reg:SI 72) (const_int 1))"}, /*has_label=*/false,
+                             /*has_trailing_barrier=*/false, /*max_regno=*/73);
+  const ExpandFunctionEndPassResult base_pass = RunExpandFunctionEndPass(one_blk_body, void_fn, o2);
+  ASSERT_TRUE(base_pass.ok);
+  ASSERT_EQ(base_pass.post_cfg.rpo_blocks.size(), 2u);
+  {
+    RtlControlFlowGraph extra_exp = base_pass.post_cfg;
+    RtlBasicBlock extra_blk;
+    extra_blk.id = 2;
+    extra_blk.has_label = true;
+    extra_exp.rpo_blocks.push_back(std::move(extra_blk));
+    const ExpandFunctionEndReplayResult replay =
+        VerifyExpandFunctionEndReplay(one_blk_body, void_fn, extra_exp, o2);
+    EXPECT_FALSE(replay.exact_match);
+    EXPECT_EQ(replay.mismatched_blocks, absl::btree_set<size_t>({2u}));
+  }
+
+  // 1b. Block-count mismatch (expected is shorter): must blame minimal diverging block in exp.
+  {
+    RtlControlFlowGraph shorter_exp = base_pass.post_cfg;
+    shorter_exp.rpo_blocks.pop_back();
+    const ExpandFunctionEndReplayResult replay =
+        VerifyExpandFunctionEndReplay(one_blk_body, void_fn, shorter_exp, o2);
+    EXPECT_FALSE(replay.exact_match);
+    EXPECT_EQ(replay.mismatched_blocks, absl::btree_set<size_t>({0u}));
+  }
+
+  // 1c. Explicit-empty vs implicit `call_fusage`: must fail replay and blame the call block.
+  {
+    RtlControlFlowGraph call_body;
+    call_body.pass = RtlPassKind::kRtl;
+    call_body.sideband.max_regno = 73;
+    RtlBasicBlock blk;
+    blk.id = 0;
+    RtlInsn call_insn;
+    call_insn.canonical_pattern =
+        "(set (reg:SI 2 v0) (call (mem:QI (symbol_ref:SI (\"ext_fn\"))) (const_int 0)))";
+    call_insn.has_explicit_call_fusage = true;
+    call_insn.call_fusage = {};
+    blk.AddInsn(std::move(call_insn));
+    call_body.rpo_blocks.push_back(std::move(blk));
+    const ExpandFunctionEndPassResult pass_res = RunExpandFunctionEndPass(call_body, void_fn, o2);
+    ASSERT_TRUE(pass_res.ok);
+
+    RtlControlFlowGraph implicit_exp = pass_res.post_cfg;
+    ASSERT_FALSE(implicit_exp.rpo_blocks[0].rtl_insns.empty());
+    implicit_exp.rpo_blocks[0].rtl_insns[0].has_explicit_call_fusage = false;
+    implicit_exp.rpo_blocks[0].rtl_insns[0].call_fusage.clear();
+    const ExpandFunctionEndReplayResult replay =
+        VerifyExpandFunctionEndReplay(call_body, void_fn, implicit_exp, o2);
+    EXPECT_FALSE(replay.exact_match);
+    EXPECT_EQ(replay.mismatched_blocks, absl::btree_set<size_t>({0u}));
+  }
+
+  // 2a. Top-level `register s32 r;` local at `-O0` (unpinned) vs pinned `asm("$16")` vs bad reg.
+  auto make_fn_with_locals = [](CType ret_type, std::vector<CParameter> params,
+                                std::vector<std::unique_ptr<CStatement>> stmts,
+                                bool is_variadic = false) {
+    return FunctionDeclaration(std::move(ret_type), "harness_func", std::move(params),
+                               std::make_unique<CompoundStatement>(std::move(stmts)),
+                               /*is_static=*/false, FunctionOptimizationMode::kAuto, is_variadic);
+  };
+  {
+    std::vector<std::unique_ptr<CStatement>> stmts;
+    // Unpinned `register s32 reg_unpinned;` -> allocates 1 pseudo even at `-O0`.
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(
+        CType::S32(), "reg_unpinned", /*initializer=*/nullptr, /*array_size=*/std::nullopt,
+        /*register_annotation=*/std::string("")));
+    // Pinned `register s32 reg_pinned asm("$16");` -> skips `expand_decl` (0 pseudos).
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(
+        CType::S32(), "reg_pinned", /*initializer=*/nullptr, /*array_size=*/std::nullopt,
+        /*register_annotation=*/std::string("$16")));
+    // Plain `s32 plain_local;` -> 0 pseudos at `-O0`, 1 pseudo at `-O2`.
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(CType::S32(), "plain_local",
+                                                                   /*initializer=*/nullptr));
+    // Single-element array via legacy `ArraySize() == 1` (`SImode`) -> 0 at `-O0`, 1 at `-O2`.
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(
+        CType::S32(), "arr1_legacy", /*initializer=*/nullptr, /*array_size=*/1));
+    // Two-element array via legacy `ArraySize() == 2` (`BLKmode`) -> 0 at both `-O0` and `-O2`.
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(
+        CType::S32(), "arr2_legacy", /*initializer=*/nullptr, /*array_size=*/2));
+    const FunctionDeclaration fn = make_fn_with_locals(CType::Void(), {}, std::move(stmts));
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(kMipsFirstUserPseudoRegister);
+    ExpectExactLiveGccParity(empty_body, fn, o0, "body_locals_register_and_arr1_o0");
+    ExpectExactLiveGccParity(empty_body, fn, o2, "body_locals_register_and_arr1_o2");
+  }
+
+  // 2b. `C_TYPE_FIELDS_VOLATILE` struct param & local vs 1-element array of volatile-field struct.
+  {
+    CType vol_s32 = CType::S32();
+    vol_s32.is_volatile = true;
+    const CType s_vol = MakeRecord("SVolField", {{.name = "x", .type = vol_s32}});
+    CType s_vol_arr1 = s_vol;
+    s_vol_arr1.array_dimensions = {1};
+
+    std::vector<std::unique_ptr<CStatement>> stmts;
+    // Direct struct with volatile field -> `C_TYPE_FIELDS_VOLATILE` -> `mark_addressable` -> stack.
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(s_vol, "local_svol",
+                                                                   /*initializer=*/nullptr));
+    // 1-element array of struct with volatile field -> `ARRAY_TYPE` (`SImode`, not marked
+    // addressable by `ApplyDeclQualifiers`) -> pseudo at `-O2`!
+    stmts.push_back(std::make_unique<VariableDeclarationStatement>(s_vol_arr1, "local_svol_arr1",
+                                                                   /*initializer=*/nullptr));
+    const FunctionDeclaration fn =
+        make_fn_with_locals(CType::Void(), {{s_vol, "p_svol"}}, std::move(stmts));
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(kMipsFirstUserPseudoRegister);
+    ExpectExactLiveGccParity(empty_body, fn, o2, "volatile_field_struct_vs_array1_o2");
+    ExpectExactLiveGccParity(empty_body, fn, o2_reg, "volatile_field_struct_vs_array1_o2_reg");
+  }
+
+  // 3. `sideband.returns_aggregate_in_memory` gating (`is_variadic || has_small_struct_arg`).
+  {
+    const CType ret20 = MakeRecord("Ret20Gate", {{.name = "a", .type = CType::S32()},
+                                                 {.name = "b", .type = CType::S32()},
+                                                 {.name = "c", .type = CType::S32()},
+                                                 {.name = "d", .type = CType::S32()},
+                                                 {.name = "e", .type = CType::S32()}});
+    const CType s2 = MakeRecord("SmallArg2", {{.name = "x", .type = CType::S16()}});
+    const RtlControlFlowGraph empty_body = MakeEmptyBodyCfg(73);
+
+    // Non-variadic without small struct arg -> `returns_aggregate_in_memory == false`.
+    const FunctionDeclaration fn_plain = MakeFn(ret20, {{CType::S32(), "a"}});
+    ExpectExactLiveGccParity(empty_body, fn_plain, o2, "sideband_agg_plain");
+    EXPECT_FALSE(RunExpandFunctionEndPass(empty_body, fn_plain, o2)
+                     .post_cfg.sideband.returns_aggregate_in_memory);
+
+    // Non-variadic WITH 2-byte struct arg -> `returns_aggregate_in_memory == true`.
+    const FunctionDeclaration fn_small_arg = MakeFn(ret20, {{s2, "s"}});
+    ExpectExactLiveGccParity(empty_body, fn_small_arg, o2, "sideband_agg_small_struct_arg");
+    EXPECT_TRUE(RunExpandFunctionEndPass(empty_body, fn_small_arg, o2)
+                    .post_cfg.sideband.returns_aggregate_in_memory);
+
+    // Variadic returning aggregate -> `returns_aggregate_in_memory == true`.
+    const FunctionDeclaration fn_variadic =
+        MakeFn(ret20, {{CType::S32(), "n"}}, "harness_func", /*is_variadic=*/true);
+    ExpectExactLiveGccParity(empty_body, fn_variadic, o2, "sideband_agg_variadic");
+    EXPECT_TRUE(RunExpandFunctionEndPass(empty_body, fn_variadic, o2)
+                    .post_cfg.sideband.returns_aggregate_in_memory);
+  }
 }
 
 // =============================================================================

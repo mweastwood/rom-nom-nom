@@ -152,7 +152,9 @@ GccTypeLayout ApplyArrayDimensions(GccTypeLayout elem, absl::Span<const size_t> 
     arr.align_bits = std::max(elem.align_bits, 8);
     arr.mode = RtlMachineMode::kBlk;
     arr.no_force_blk = false;
-    arr.has_volatile_field = elem.has_volatile_field;
+    // `C_TYPE_FIELDS_VOLATILE` (`c-decl.c:5486-5487`, `c-tree.h:77`) is only set
+    // on `RECORD_TYPE`/`UNION_TYPE`, never propagated onto `ARRAY_TYPE`.
+    arr.has_volatile_field = false;
     // Mirrors `stor-layout.c:804-823`.
     if (elem.mode != RtlMachineMode::kBlk || elem.no_force_blk) {
       arr.mode = ModeForSizeInt(arr.size_bits, /*limit=*/true);
@@ -545,11 +547,14 @@ bool AggregateValuePFromLayout(const GccTypeLayout& layout,
 // `config/mips/mips.c:2747-3027` for all optimization levels (`-O0` and `-O1+`).
 std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
     const FunctionDeclaration& func_decl, const ExpandFunctionEndTargetConfig& cfg,
-    bool* out_returns_struct, LayoutCache* cache) {
+    bool* out_returns_struct, bool* out_has_small_struct_arg, LayoutCache* cache) {
   const LoweredTypeLayout ret_lowered = LowerCTypeLayout(func_decl.ReturnType(), cfg, cache);
   const bool returns_struct = AggregateValuePFromLayout(ret_lowered.layout, cfg);
   if (out_returns_struct != nullptr) {
     *out_returns_struct = returns_struct;
+  }
+  if (out_has_small_struct_arg != nullptr) {
+    *out_has_small_struct_arg = false;
   }
 
   struct ParmSpec {
@@ -580,6 +585,13 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
       if (passed.kind == GccTypeLayout::Kind::kInteger && passed.precision_bits < 32) {
         passed = {
             GccTypeLayout::Kind::kInteger, RtlMachineMode::kSi, 32, 32, 32, false, false, false};
+      }
+      if (out_has_small_struct_arg != nullptr && (passed.kind == GccTypeLayout::Kind::kRecord ||
+                                                  passed.kind == GccTypeLayout::Kind::kUnion)) {
+        const int64_t tsz = passed.size_bits / 8;
+        if (tsz > 0 && tsz < 4) {
+          *out_has_small_struct_arg = true;
+        }
       }
       parms.push_back(ParmSpec{
           .nominal = lowered.layout,
@@ -697,11 +709,87 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsAllSlots(
   return slots;
 }
 
+// Mirrors GCC 2.7.2 `varasm.c:379-445` (`decode_reg_name`) on MIPS
+// (`config/mips/mips.h:3067-3232`, `config/mips/mips.c:239-265`).
+bool IsValidMipsDecodeRegName(std::string_view spec) {
+  if (spec.empty()) {
+    return false;
+  }
+  if (spec.front() == '%' || spec.front() == '#') {
+    spec.remove_prefix(1);
+  }
+  if (spec.empty()) {
+    return false;
+  }
+  bool all_digits = true;
+  int numeric = 0;
+  for (char c : spec) {
+    if (c < '0' || c > '9') {
+      all_digits = false;
+      break;
+    }
+    if (numeric < 1000) {
+      numeric = numeric * 10 + (c - '0');
+    }
+  }
+  if (all_digits) {
+    return numeric >= 0 && numeric < kMipsFirstVirtualRegister;
+  }
+  // `$0..$31` and `$f0..$f31`.
+  if (spec.front() == '$') {
+    std::string_view rest = spec.substr(1);
+    if (!rest.empty() && rest.front() == 'f') {
+      rest.remove_prefix(1);
+      int idx = 0;
+      bool ok = !rest.empty();
+      for (char c : rest) {
+        if (c < '0' || c > '9') {
+          ok = false;
+          break;
+        }
+        idx = idx * 10 + (c - '0');
+      }
+      if (ok && idx >= 0 && idx < 32) {
+        return true;
+      }
+    } else if (!rest.empty()) {
+      int idx = 0;
+      bool ok = true;
+      for (char c : rest) {
+        if (c < '0' || c > '9') {
+          ok = false;
+          break;
+        }
+        idx = idx * 10 + (c - '0');
+      }
+      if (ok && idx >= 0 && idx < 32) {
+        return true;
+      }
+    }
+    if (spec == "$sp" || spec == "$fp" || spec == "$zero" || spec == "$at" || spec == "$v0" ||
+        spec == "$v1" || spec == "$a0" || spec == "$a1" || spec == "$a2" || spec == "$a3" ||
+        spec == "$t0" || spec == "$t1" || spec == "$t2" || spec == "$t3" || spec == "$t4" ||
+        spec == "$t5" || spec == "$t6" || spec == "$t7" || spec == "$t8" || spec == "$t9" ||
+        spec == "$s0" || spec == "$s1" || spec == "$s2" || spec == "$s3" || spec == "$s4" ||
+        spec == "$s5" || spec == "$s6" || spec == "$s7" || spec == "$k0" || spec == "$k1" ||
+        spec == "$gp" || spec == "$ra" || spec == "$fcr31") {
+      return true;
+    }
+  }
+  return spec == "at" || spec == "v0" || spec == "v1" || spec == "a0" || spec == "a1" ||
+         spec == "a2" || spec == "a3" || spec == "t0" || spec == "t1" || spec == "t2" ||
+         spec == "t3" || spec == "t4" || spec == "t5" || spec == "t6" || spec == "t7" ||
+         spec == "t8" || spec == "t9" || spec == "s0" || spec == "s1" || spec == "s2" ||
+         spec == "s3" || spec == "s4" || spec == "s5" || spec == "s6" || spec == "s7" ||
+         spec == "k0" || spec == "k1" || spec == "gp" || spec == "sp" || spec == "fp" ||
+         spec == "ra" || spec == "hi" || spec == "lo" || spec == "accum" || spec == "cc";
+}
+
 // Counts pseudo registers allocated by `BeginFunctionFromAst(..., declare_body_locals=true)`
-// (`gcc_context.cc:1741-1751`, `stmt.c:expand_decl`) for top-level body local declarations.
+// (`gcc_context.cc:1520-1556, 1741-1751`, `stmt.c:3357-3365`).
 int CountBodyLocalPseudoAllocations(const FunctionDeclaration& func_decl,
                                     const ExpandFunctionEndTargetConfig& cfg, LayoutCache* cache) {
-  if (!func_decl.HasBody() || cfg.obey_regdecls) {
+  if (!func_decl.HasBody()) {
     return 0;
   }
   int count = 0;
@@ -710,18 +798,28 @@ int CountBodyLocalPseudoAllocations(const FunctionDeclaration& func_decl,
       continue;
     }
     const auto& vdecl = static_cast<const VariableDeclarationStatement&>(*stmt);
-    if (vdecl.ArraySize().has_value()) {
+    LoweredTypeLayout lowered = LowerCTypeLayout(vdecl.Type(), cfg, cache);
+    // Mirrors `gcc_context.cc:1526-1536`: apply legacy `ArraySize()` only when
+    // `Type().array_dimensions` is empty and `*ArraySize() > 0`.
+    if (vdecl.Type().array_dimensions.empty() && vdecl.ArraySize().has_value() &&
+        *vdecl.ArraySize() > 0) {
+      lowered.layout =
+          ApplyArrayDimensions(lowered.layout, {static_cast<size_t>(*vdecl.ArraySize())});
+    }
+    const bool is_array = (lowered.layout.kind == GccTypeLayout::Kind::kArray);
+    const bool is_register = (!is_array && vdecl.RegisterAnnotation().has_value());
+    // Mirrors `gcc_context.cc:1549-1556`: pinned valid hard reg skips `expand_decl`.
+    if (is_register && !vdecl.RegisterAnnotation()->empty() &&
+        IsValidMipsDecodeRegName(*vdecl.RegisterAnnotation())) {
       continue;
     }
-    if (vdecl.RegisterAnnotation().has_value() && !vdecl.RegisterAnnotation()->empty() &&
-        vdecl.Type().array_dimensions.empty()) {
-      continue;
-    }
-    const LoweredTypeLayout lowered = LowerCTypeLayout(vdecl.Type(), cfg, cache);
+    // Mirrors `stmt.c:3357-3365`: `DECL_MODE != BLKmode`, not `-ffloat-store` real,
+    // not volatile/addressable, and `(DECL_REGISTER || !obey_regdecls)`.
     if (lowered.layout.mode == RtlMachineMode::kBlk ||
         lowered.layout.mode == RtlMachineMode::kVoid || lowered.top_volatile ||
         lowered.layout.has_volatile_field ||
-        (cfg.flag_float_store && lowered.layout.kind == GccTypeLayout::Kind::kReal)) {
+        (cfg.flag_float_store && lowered.layout.kind == GccTypeLayout::Kind::kReal) ||
+        (!is_register && cfg.obey_regdecls)) {
       continue;
     }
     ++count;
@@ -1521,15 +1619,16 @@ std::optional<RtlLoopNoteKind> ExtractEffectiveLoopNoteKind(const RtlBasicBlock&
   return ParseRtlLoopNoteKind(blk.instructions[k]);
 }
 
-std::vector<RtlExpr> ExtractEffectiveCallFusage(const RtlBasicBlock& blk, size_t k) {
+std::pair<bool, std::vector<RtlExpr>> ExtractEffectiveCallFusage(const RtlBasicBlock& blk,
+                                                                 size_t k) {
   if (k < blk.rtl_insns.size() && blk.rtl_insns[k].has_explicit_call_fusage) {
-    return blk.rtl_insns[k].call_fusage;
+    return {true, blk.rtl_insns[k].call_fusage};
   }
   absl::StatusOr<RtlPatternAndNotes> pn = ParsePatternAndNotes(blk.instructions[k]);
   if (pn.ok() && pn->has_explicit_call_fusage) {
-    return std::move(pn->call_fusage);
+    return {true, std::move(pn->call_fusage)};
   }
-  return {};
+  return {false, {}};
 }
 
 }  // namespace
@@ -1542,7 +1641,6 @@ ExpandFunctionEndTargetConfig ExpandFunctionEndTargetConfig::FromProfile(
   cfg.flag_pcc_struct_return = true;
   cfg.flag_pack_struct = false;
   cfg.flag_float_store = false;
-  cfg.target_int64 = false;
 
   for (std::string_view flag : profile.c_flags) {
     if (flag == "-fpcc-struct-return" || flag == "-fno-reg-struct-return") {
@@ -1557,8 +1655,6 @@ ExpandFunctionEndTargetConfig ExpandFunctionEndTargetConfig::FromProfile(
       cfg.flag_float_store = true;
     } else if (flag == "-fno-float-store") {
       cfg.flag_float_store = false;
-    } else if (flag == "-mint64") {
-      cfg.target_int64 = true;
     }
   }
   return cfg;
@@ -1576,7 +1672,8 @@ std::vector<AssignParmsPseudoSlot> ComputeAssignParmsObeyRegdeclsSlots(
     return {};
   }
   LayoutCache cache;
-  return ComputeAssignParmsAllSlots(func_decl, cfg, /*out_returns_struct=*/nullptr, &cache);
+  return ComputeAssignParmsAllSlots(func_decl, cfg, /*out_returns_struct=*/nullptr,
+                                    /*out_has_small_struct_arg=*/nullptr, &cache);
 }
 
 ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& body_cfg,
@@ -1593,8 +1690,9 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
 
   LayoutCache layout_cache;
   bool returns_struct = false;
-  const std::vector<AssignParmsPseudoSlot> assign_slots =
-      ComputeAssignParmsAllSlots(func_decl, cfg, &returns_struct, &layout_cache);
+  bool has_small_struct_arg = false;
+  const std::vector<AssignParmsPseudoSlot> assign_slots = ComputeAssignParmsAllSlots(
+      func_decl, cfg, &returns_struct, &has_small_struct_arg, &layout_cache);
   const int max_parm_reg = kMipsFirstUserPseudoRegister + static_cast<int>(assign_slots.size());
   const int body_local_pseudos = CountBodyLocalPseudoAllocations(func_decl, cfg, &layout_cache);
 
@@ -1692,8 +1790,12 @@ ExpandFunctionEndPassResult RunExpandFunctionEndPass(const RtlControlFlowGraph& 
   result.post_cfg.sideband.outgoing_args_size = body_cfg.sideband.outgoing_args_size;
   result.post_cfg.sideband.frame_pointer_needed = body_cfg.sideband.frame_pointer_needed;
   result.post_cfg.sideband.constant_pool = body_cfg.sideband.constant_pool;
-  result.post_cfg.sideband.is_variadic = func_decl.IsVariadic();
-  result.post_cfg.sideband.returns_aggregate_in_memory = returns_struct;
+  // Mirrors `gcc_context.cc:1513-1517, 4951-4952`: only populated when
+  // `is_variadic || has_small_struct_arg`.
+  const bool populate_prologue_sideband = func_decl.IsVariadic() || has_small_struct_arg;
+  result.post_cfg.sideband.is_variadic = populate_prologue_sideband && func_decl.IsVariadic();
+  result.post_cfg.sideband.returns_aggregate_in_memory =
+      populate_prologue_sideband && returns_struct;
 
   result.returns_struct = returns_struct;
   result.max_parm_reg = max_parm_reg;
@@ -1718,52 +1820,73 @@ ExpandFunctionEndReplayResult VerifyExpandFunctionEndReplay(
   out.pointer_regnos_match = cmp.pointer_regnos_match;
   out.first_diff_detail = cmp.mismatch_detail;
 
-  if (pass_res.post_cfg.rpo_blocks.size() == expected_post_cfg.rpo_blocks.size()) {
-    for (size_t b = 0; b < pass_res.post_cfg.rpo_blocks.size(); ++b) {
-      const RtlBasicBlock& act = pass_res.post_cfg.rpo_blocks[b];
-      const RtlBasicBlock& exp = expected_post_cfg.rpo_blocks[b];
-      bool blk_ok =
-          (act.successors == exp.successors && act.instructions.size() == exp.instructions.size() &&
-           act.LoopNotes() == exp.LoopNotes());
-      if (act.has_label != exp.has_label) {
-        blk_ok = false;
-        out.exact_match = false;
-        if (out.first_diff_detail.empty()) {
-          out.first_diff_detail = absl::StrFormat("Block %zu has_label mismatch: actual=%d exp=%d",
-                                                  b, act.has_label ? 1 : 0, exp.has_label ? 1 : 0);
-        }
-      }
-      if (act.has_trailing_barrier != exp.has_trailing_barrier) {
-        blk_ok = false;
-        out.exact_match = false;
-        if (out.first_diff_detail.empty()) {
-          out.first_diff_detail =
-              absl::StrFormat("Block %zu has_trailing_barrier mismatch: actual=%d exp=%d", b,
-                              act.has_trailing_barrier ? 1 : 0, exp.has_trailing_barrier ? 1 : 0);
-        }
-      }
-      if (act.addr_vec_targets != exp.addr_vec_targets) {
-        blk_ok = false;
-        out.exact_match = false;
-        if (out.first_diff_detail.empty()) {
-          out.first_diff_detail = absl::StrFormat("Block %zu addr_vec_targets mismatch", b);
-        }
-      }
-      if (blk_ok) {
-        for (size_t k = 0; k < act.instructions.size(); ++k) {
-          if (CanonicalizeRtlPattern(act.instructions[k]) !=
-                  CanonicalizeRtlPattern(exp.instructions[k]) ||
-              ExtractEffectiveLoopNoteKind(act, k) != ExtractEffectiveLoopNoteKind(exp, k) ||
-              ExtractEffectiveCallFusage(act, k) != ExtractEffectiveCallFusage(exp, k)) {
-            blk_ok = false;
-            break;
-          }
-        }
-      }
-      if (!blk_ok) {
-        out.mismatched_blocks.insert(b);
+  const size_t act_n = pass_res.post_cfg.rpo_blocks.size();
+  const size_t exp_n = expected_post_cfg.rpo_blocks.size();
+  const size_t common_n = std::min(act_n, exp_n);
+  const bool size_mismatch = (act_n != exp_n);
+  if (size_mismatch) {
+    out.exact_match = false;
+    if (out.first_diff_detail.empty()) {
+      out.first_diff_detail =
+          absl::StrFormat("Block count mismatch: actual=%zu exp=%zu", act_n, exp_n);
+    }
+  }
+
+  for (size_t b = 0; b < common_n; ++b) {
+    const RtlBasicBlock& act = pass_res.post_cfg.rpo_blocks[b];
+    const RtlBasicBlock& exp = expected_post_cfg.rpo_blocks[b];
+    bool blk_ok =
+        (act.successors == exp.successors && act.instructions.size() == exp.instructions.size() &&
+         act.LoopNotes() == exp.LoopNotes());
+    if (act.has_label != exp.has_label) {
+      blk_ok = false;
+      out.exact_match = false;
+      if (out.first_diff_detail.empty()) {
+        out.first_diff_detail = absl::StrFormat("Block %zu has_label mismatch: actual=%d exp=%d", b,
+                                                act.has_label ? 1 : 0, exp.has_label ? 1 : 0);
       }
     }
+    if (act.has_trailing_barrier != exp.has_trailing_barrier) {
+      blk_ok = false;
+      out.exact_match = false;
+      if (out.first_diff_detail.empty()) {
+        out.first_diff_detail =
+            absl::StrFormat("Block %zu has_trailing_barrier mismatch: actual=%d exp=%d", b,
+                            act.has_trailing_barrier ? 1 : 0, exp.has_trailing_barrier ? 1 : 0);
+      }
+    }
+    if (act.addr_vec_targets != exp.addr_vec_targets) {
+      blk_ok = false;
+      out.exact_match = false;
+      if (out.first_diff_detail.empty()) {
+        out.first_diff_detail = absl::StrFormat("Block %zu addr_vec_targets mismatch", b);
+      }
+    }
+    if (blk_ok) {
+      for (size_t k = 0; k < act.instructions.size(); ++k) {
+        if (CanonicalizeRtlPattern(act.instructions[k]) !=
+                CanonicalizeRtlPattern(exp.instructions[k]) ||
+            ExtractEffectiveLoopNoteKind(act, k) != ExtractEffectiveLoopNoteKind(exp, k) ||
+            ExtractEffectiveCallFusage(act, k) != ExtractEffectiveCallFusage(exp, k)) {
+          blk_ok = false;
+          out.exact_match = false;
+          if (out.first_diff_detail.empty()) {
+            out.first_diff_detail = absl::StrFormat("Block %zu instruction %zu mismatch", b, k);
+          }
+          break;
+        }
+      }
+    }
+    if (!blk_ok) {
+      out.mismatched_blocks.insert(b);
+      if (size_mismatch) {
+        break;
+      }
+    }
+  }
+
+  if (size_mismatch && out.mismatched_blocks.empty() && exp_n > 0) {
+    out.mismatched_blocks.insert(exp_n > act_n ? common_n : (exp_n - 1));
   }
   return out;
 }

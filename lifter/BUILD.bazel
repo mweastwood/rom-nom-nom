@@ -3878,6 +3878,54 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "invert_expand_function_end",
+    srcs = ["invert_expand_function_end.cc"],
+    hdrs = ["invert_expand_function_end.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":expand_function_end_model",
+        ":pipeline_search",
+        "//core:c_ast",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "invert_expand_function_end_test",
+    size = "medium",
+    srcs = ["invert_expand_function_end_test.cc"],
+    linkstatic = True,
+    shard_count = 32,
+    deps = [
+        ":expand_function_end_model",
+        ":invert_expand_function_end",
+        ":pipeline_search",
+        "//core:c_ast",
+        "//core:round_trip_test_cases",
+        "//core:rtl_cfg",
+        "//core:rtl_expr",
+        "//gcc_harness:function_hooks",
+        "//gcc_harness:gcc_context",
+        "//gcc_harness:right_inverse_verifier",
+        "//gcc_harness:shared_corpus_trace_loader",
+        "//gcc_harness:subfunction_inverse_provider",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_binary(
     name = "lifter",
     srcs = ["main.cc"],

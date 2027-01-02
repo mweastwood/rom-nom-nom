@@ -22,7 +22,6 @@ struct ExpandFunctionEndTargetConfig {
   bool flag_pcc_struct_return = true;
   bool flag_pack_struct = false;
   bool flag_float_store = false;
-  bool target_int64 = false;
 
   int BitsPerUnit() const { return 8; }
   int UnitsPerWord() const { return combine_cfg.UnitsPerWord(); }
